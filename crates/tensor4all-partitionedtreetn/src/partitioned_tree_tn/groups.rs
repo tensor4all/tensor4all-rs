@@ -38,13 +38,13 @@ where
     /// one named topology, site-index placement, and scalar dtype, validated
     /// through [`Self::from_subdomains`].
     ///
-    /// The coverage contract of [`Self::coverage`] is preserved when `f` returns
-    /// patches whose projector set matches `self`'s projectors identically and
-    /// the old coverage remains valid on the mapped site space. If `f` adds,
-    /// drops, merges, or changes any projector, or removes or changes a site
-    /// index referenced by the coverage, the old coverage cannot be transported
-    /// in general, so the result carries no coverage (`None`); re-attach one
-    /// with [`Self::with_coverage`].
+    /// When [`Self::coverage`] is `Some(cov)` and `cov` remains valid on the
+    /// mapped site space, the result carries the canonicalized union of `cov`
+    /// and the output patch projectors, so merging or dropping groups never
+    /// widens partial coverage to `None`. If `f` removes or changes a site
+    /// index referenced by `cov`, the old coverage cannot be transported and
+    /// the result carries no coverage (`None`); re-attach one with
+    /// [`Self::with_coverage`].
     /// `f` is `Sync` so a lane-parallel
     /// variant can reuse the same closure bound without changing callers. On
     /// any error, `self` is left untouched.
@@ -114,10 +114,6 @@ where
     where
         F: Fn(&Projector, &[&SubDomainTreeTN<V>]) -> Result<Vec<SubDomainTreeTN<V>>> + Sync,
     {
-        if self.is_empty() {
-            return Ok(Self::new().with_canonical_coverage(self.coverage().map(<[_]>::to_vec)));
-        }
-
         let mut groups: HashMap<Projector, Vec<&SubDomainTreeTN<V>>> = HashMap::new();
         for (projector, patch) in self.iter() {
             let group_key = projector.filter_indices(group_by);
@@ -146,30 +142,30 @@ where
         }
 
         let result = Self::from_subdomains(mapped)?;
-        // A coverage is stated in terms of projectors, so it can only be carried
-        // over when `f` left the set of projectors unchanged.
-        let projectors_preserved =
-            seen_projectors.len() == self.len() && seen_projectors.iter().all(|p| self.contains(p));
-        if projectors_preserved {
-            if let Some(cov) = self.coverage() {
-                let site_indices = if let Some(template) = result.data.values().next() {
-                    let (sites, _) = template
-                        .data()
-                        .all_site_indices()
-                        .map_err(PartitionedTreeTNError::from)?;
-                    Some(sites)
-                } else {
-                    None
-                };
-                if super::validate_coverage(
-                    cov,
-                    site_indices.as_deref(),
-                    std::iter::empty::<&Projector>(),
-                )
-                .is_ok()
-                {
-                    return Ok(result.with_canonical_coverage(Some(cov.to_vec())));
-                }
+        // Carry the canonicalized union of input coverage and output projectors
+        // whenever the input coverage remains valid on the mapped site space, so
+        // merging or dropping groups never widens partial coverage to `None`.
+        if let Some(cov) = self.coverage() {
+            let site_indices = if let Some(template) = result.data.values().next() {
+                let (sites, _) = template
+                    .data()
+                    .all_site_indices()
+                    .map_err(PartitionedTreeTNError::from)?;
+                Some(sites)
+            } else {
+                None
+            };
+            if super::validate_coverage(
+                cov,
+                site_indices.as_deref(),
+                std::iter::empty::<&Projector>(),
+            )
+            .is_ok()
+            {
+                let mut union = Vec::with_capacity(cov.len() + result.data.len());
+                union.extend(cov.iter().cloned());
+                union.extend(result.data.keys().cloned());
+                return Ok(result.with_canonical_coverage(Some(union)));
             }
         }
         Ok(result)
