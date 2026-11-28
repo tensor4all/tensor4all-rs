@@ -49,9 +49,11 @@ fn make_complex_chain(
     for br in 0..bond_dim {
         for is in 0..s.dim {
             for bl in 0..bond_dim {
+                let cross = 1.0 / (1.0 + ((is + 1) * (bl + 1) + (br + 1) * (is + 2)) as f64);
                 let re = 0.5 + 0.07 * seed + 0.29 * (is as f64) + 0.17 * (bl as f64)
-                    - 0.23 * (br as f64);
-                let im = 0.11 * (is as f64) - 0.05 * (bl as f64) + 0.13 * (br as f64);
+                    - 0.23 * (br as f64)
+                    + cross;
+                let im = 0.11 * (is as f64) - 0.05 * (bl as f64) + 0.13 * (br as f64) - 0.5 * cross;
                 d1.push(Complex64::new(re, im));
             }
         }
@@ -60,8 +62,9 @@ fn make_complex_chain(
     let mut d2 = Vec::with_capacity(bond_dim * x.dim);
     for ix in 0..x.dim {
         for b in 0..bond_dim {
-            let re = 0.3 * seed - 0.41 * (ix as f64) + 0.31 * (b as f64);
-            let im = 0.27 * (ix as f64) + 0.09 * (b as f64) - 0.15 * seed;
+            let cross = 1.0 / (1.0 + ((ix + 1) * (b + 1)) as f64);
+            let re = 0.3 * seed - 0.41 * (ix as f64) + 0.31 * (b as f64) + cross;
+            let im = 0.27 * (ix as f64) + 0.09 * (b as f64) - 0.15 * seed + 0.5 * cross;
             d2.push(Complex64::new(re, im));
         }
     }
@@ -202,7 +205,7 @@ fn partition_relative_error(
 #[test]
 fn lane_truncation_keeps_budget() {
     let k = DynIndex::new_dyn(2);
-    let s = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(4);
     let x = DynIndex::new_dyn(4);
 
     // Asymmetric multi-patch layout: coarse patch on k=0, finer patches on k=1.
@@ -227,6 +230,19 @@ fn lane_truncation_keeps_budget() {
         let serial_layout: HashSet<Projector> = serial.projectors().cloned().collect();
 
         let mut lanes_ref = make_lanes(1);
+        let uncapped =
+            truncate_adaptive_on_lanes(&mut lanes_ref, &partition, &0, 1e-14, allocation, None)
+                .unwrap();
+        let uncapped_largest_bond = uncapped
+            .values()
+            .flat_map(|patch| patch.data().link_dims())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            uncapped_largest_bond > configured_cap,
+            "allocation {allocation:?} uncapped largest_bond {uncapped_largest_bond} must exceed {configured_cap} so the cap is active"
+        );
+
         let lane1_ref = truncate_adaptive_on_lanes(
             &mut lanes_ref,
             &partition,
@@ -433,6 +449,66 @@ fn lane_truncation_is_independent_of_index_allocation_order() {
             }
         }
     }
+
+    // Non-associative IEEE-754 Volume sum order: under logical (node, axis, coord)
+    // order, both allocation orders sum ((((1 + 1) + 2^54) + 1) + 1) + 1 == 2^54
+    // (since 2.0 is half-ULP of 2^54 and rounds to even), so local_cutoff_squared
+    // < 1.0 and all 6 patches survive; sorting by DynIndex allocation ID would
+    // reorder order B to sum four 1.0s (= 4.0) before 2^54, giving 2^54 + 4.0 and
+    // dropping the 5 small patches.
+    let k_na_a = DynIndex::new_dyn(2);
+    let s_na_a = DynIndex::new_dyn(4);
+    let s_na_b = DynIndex::new_dyn(4);
+    let k_na_b = DynIndex::new_dyn(2);
+    let build_non_assoc = |k: &DynIndex, s: &DynIndex| {
+        let mut subdomains = Vec::new();
+        for ik in 0..2usize {
+            for is in 0..4usize {
+                let active = if ik == 0 && is == 2 {
+                    Complex64::new(2.0_f64.powi(27), 0.0)
+                } else {
+                    Complex64::new(1.0, 0.0)
+                };
+                let b = DynIndex::new_dyn(1);
+                let mut v0 = vec![Complex64::new(0.0, 0.0); 2];
+                v0[ik] = active;
+                let mut v1 = vec![Complex64::new(0.0, 0.0); 4];
+                v1[is] = Complex64::new(1.0, 0.0);
+                let t0 = IdxTensor::from_dense(vec![k.clone(), b.clone()], v0).unwrap();
+                let t1 = IdxTensor::from_dense(vec![b, s.clone()], v1).unwrap();
+                let tree = TreeTN::from_tensors(vec![t0, t1], vec![0usize, 1]).unwrap();
+                let p = Projector::from_pairs([(k.clone(), ik), (s.clone(), is)]).unwrap();
+                subdomains.push(SubDomainTreeTN::new(tree, p).unwrap());
+            }
+        }
+        PartitionedTreeTN::from_subdomains(subdomains).unwrap()
+    };
+    let na_a = build_non_assoc(&k_na_a, &s_na_a);
+    let na_b = build_non_assoc(&k_na_b, &s_na_b);
+    let p_big = Projector::from_pairs([(k_na_a.clone(), 0), (s_na_a.clone(), 2)]).unwrap();
+    let big_ns = na_a.get(&p_big).unwrap().norm_squared().unwrap();
+    let sum_a = ((((((1.0 + 1.0) + big_ns) + 1.0) + 1.0) + 1.0) + 1.0) + 1.0;
+    let cutoff = f64::from_bits((8.0 / sum_a).to_bits() - 1);
+    let na_res_a = truncate_adaptive_on_lanes(
+        &mut lanes,
+        &na_a,
+        &0,
+        cutoff,
+        BudgetAllocation::Volume,
+        None,
+    )
+    .unwrap();
+    let na_res_b = truncate_adaptive_on_lanes(
+        &mut lanes,
+        &na_b,
+        &0,
+        cutoff,
+        BudgetAllocation::Volume,
+        None,
+    )
+    .unwrap();
+    assert_eq!(na_res_a.len(), 8);
+    assert_eq!(na_res_b.len(), 8);
 }
 
 #[test]
