@@ -39,12 +39,12 @@ where
     /// through [`Self::from_subdomains`].
     ///
     /// When [`Self::coverage`] is `Some(cov)` and `cov` remains valid on the
-    /// mapped site space, the result carries the canonicalized union of `cov`
-    /// and the output patch projectors, so merging or dropping groups never
-    /// widens partial coverage to `None`. If `f` removes or changes a site
-    /// index referenced by `cov`, the old coverage cannot be transported and
-    /// the result carries no coverage (`None`); re-attach one with
-    /// [`Self::with_coverage`].
+    /// mapped site space, `cov` is preserved and every output projector must
+    /// lie inside `cov`; any output projector reaching outside `cov` returns
+    /// [`PartitionedTreeTNError::OutsideCoverage`]. If `f` removes or changes
+    /// a site index referenced by `cov` so `cov` cannot be transported, the
+    /// result carries no coverage (`None`, meaning absent patches read as
+    /// exact zeros everywhere); re-attach one with [`Self::with_coverage`].
     /// `f` is `Sync` so a lane-parallel
     /// variant can reuse the same closure bound without changing callers. On
     /// any error, `self` is left untouched.
@@ -56,7 +56,10 @@ where
     /// projector disagrees with its group's projector on any index in
     /// `group_by`,
     /// [`PartitionedTreeTNError::OverlappingProjectors`] if two returned
-    /// patches have equal or overlapping projectors, or the first validation
+    /// patches have equal or overlapping projectors,
+    /// [`PartitionedTreeTNError::OutsideCoverage`] if `self.coverage()` is
+    /// `Some(cov)` on a compatible site space and a returned patch's projector
+    /// reaches outside `cov`, or the first validation
     /// error from [`Self::from_subdomains`]:
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`],
@@ -142,9 +145,8 @@ where
         }
 
         let result = Self::from_subdomains(mapped)?;
-        // Carry the canonicalized union of input coverage and output projectors
-        // whenever the input coverage remains valid on the mapped site space, so
-        // merging or dropping groups never widens partial coverage to `None`.
+        // Preserve input coverage whenever it remains valid on the mapped site
+        // space, and reject any output projector that reaches outside it.
         if let Some(cov) = self.coverage() {
             let site_indices = if let Some(template) = result.data.values().next() {
                 let (sites, _) = template
@@ -162,10 +164,10 @@ where
             )
             .is_ok()
             {
-                let mut union = Vec::with_capacity(cov.len() + result.data.len());
-                union.extend(cov.iter().cloned());
-                union.extend(result.data.keys().cloned());
-                return Ok(result.with_canonical_coverage(Some(union)));
+                for projector in result.data.keys() {
+                    super::ensure_covered(projector, Some(cov))?;
+                }
+                return Ok(result.with_canonical_coverage(Some(cov.to_vec())));
             }
         }
         Ok(result)
