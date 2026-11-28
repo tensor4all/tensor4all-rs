@@ -20,6 +20,7 @@ mod adaptive_rounding_calibration;
 mod builder;
 mod coverage;
 mod dense_restrict_coverage;
+mod groups;
 mod heavy_adaptive_l2_corner_miss;
 mod heavy_project_first_add;
 mod map;
