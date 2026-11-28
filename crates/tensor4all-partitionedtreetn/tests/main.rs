@@ -23,6 +23,7 @@ mod dense_restrict_coverage;
 mod heavy_adaptive_l2_corner_miss;
 mod heavy_project_first_add;
 mod map;
+mod materialize;
 mod materialize_dense;
 mod operator_state_network;
 mod output_region_contract;
