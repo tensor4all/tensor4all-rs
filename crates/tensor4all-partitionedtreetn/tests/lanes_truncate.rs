@@ -242,6 +242,24 @@ fn lane_truncation_keeps_budget() {
             uncapped_largest_bond > configured_cap,
             "allocation {allocation:?} uncapped largest_bond {uncapped_largest_bond} must exceed {configured_cap} so the cap is active"
         );
+        let capped_tight = truncate_adaptive_on_lanes(
+            &mut lanes_ref,
+            &partition,
+            &0,
+            1e-14,
+            allocation,
+            Some(configured_cap),
+        )
+        .unwrap();
+        let capped_tight_largest_bond = capped_tight
+            .values()
+            .flat_map(|patch| patch.data().link_dims())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            capped_tight_largest_bond, configured_cap,
+            "allocation {allocation:?} tight-cutoff capped largest_bond must equal {configured_cap}"
+        );
 
         let lane1_ref = truncate_adaptive_on_lanes(
             &mut lanes_ref,
