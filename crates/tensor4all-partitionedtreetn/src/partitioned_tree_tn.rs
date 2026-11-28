@@ -3,6 +3,7 @@
 mod coverage;
 mod evaluate;
 mod lanes_add;
+mod lanes_truncate;
 mod map;
 mod materialize;
 mod restrict;
