@@ -1536,27 +1536,22 @@ where
                 .cloned()
             {
                 let dim = canonical.dim();
-                let mask_storage = match scalar_kind(&tensor)? {
+                let mask = match scalar_kind(&tensor)? {
                     ScalarKind::F32 | ScalarKind::C32 => {
                         let mut indicator = vec![0.0_f32; dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f32;
                         }
-                        tensor4all_tensorbackend::Storage::from_dense_col_major(indicator, &[dim])
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)
                     }
                     ScalarKind::F64 | ScalarKind::C64 => {
                         let mut indicator = vec![0.0_f64; dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f64;
                         }
-                        tensor4all_tensorbackend::Storage::from_dense_col_major(indicator, &[dim])
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)
                     }
                 }
-                .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
-                let mask = IdxTensor::from_storage(
-                    vec![canonical.clone()],
-                    std::sync::Arc::new(mask_storage),
-                )
                 .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
                 tensor = tensor4all_core::contract_with_options_on_session(
                     session,
