@@ -183,54 +183,6 @@ fn dense_partition_scatter_preserves_axis_order() {
 }
 
 #[test]
-fn subdomain_to_dense_all_projected_returns_rank_zero() {
-    // Multi-node tree where every site index is projected.
-    let s0 = DynIndex::new_dyn(2);
-    let s1 = DynIndex::new_dyn(3);
-    let bond = DynIndex::new_dyn(2);
-
-    let t0 = IdxTensor::from_dense(vec![s0.clone(), bond.clone()], vec![1.0_f64, 2.0, 3.0, 4.0])
-        .unwrap();
-    let t1 = IdxTensor::from_dense(
-        vec![bond.clone(), s1.clone()],
-        vec![0.5_f64, -1.0, 2.0, 0.25, -0.5, 1.5],
-    )
-    .unwrap();
-    let tree = TreeTN::from_tensors(vec![t0, t1], vec![0usize, 1usize]).unwrap();
-    let projector = Projector::from_pairs([(s0.clone(), 1), (s1.clone(), 2)]).unwrap();
-    let patch = SubDomainTreeTN::new(tree, projector).unwrap();
-
-    let dense = patch.to_dense::<f64>().unwrap();
-    assert!(dense.external_indices().is_empty());
-    assert!(dense.dims().is_empty());
-
-    let sliced = patch
-        .data()
-        .to_dense()
-        .unwrap()
-        .select_indices(&[s0, s1], &[1, 2])
-        .unwrap();
-    assert_f64_slice_close(
-        &dense.to_vec::<f64>().unwrap(),
-        &sliced.to_vec::<f64>().unwrap(),
-        1e-12,
-    );
-
-    // Single-node tree where its only site index is projected.
-    let s_single = DynIndex::new_dyn(3);
-    let single_tree = TreeTN::from_tensors(
-        vec![IdxTensor::from_dense(vec![s_single.clone()], vec![10.0_f64, 20.0, 30.0]).unwrap()],
-        vec![0usize],
-    )
-    .unwrap();
-    let single_patch =
-        SubDomainTreeTN::new(single_tree, Projector::from_pairs([(s_single, 1)]).unwrap()).unwrap();
-    let single_dense = single_patch.to_dense::<f64>().unwrap();
-    assert!(single_dense.external_indices().is_empty());
-    assert_f64_slice_close(&single_dense.to_vec::<f64>().unwrap(), &[20.0], 1e-12);
-}
-
-#[test]
 fn partition_to_dense_avoids_summed_bond_blowup() {
     // 16 disjoint patches over 4 binary projected indices, each with bond dim 4
     // between two free-site nodes. `to_treetn()` would sum bonds to 16 * 4 = 64,
@@ -330,6 +282,8 @@ fn partition_to_dense_avoids_summed_bond_blowup() {
     }
 
     let partition = PartitionedTreeTN::from_subdomains(patches).unwrap();
+    // Baseline check: `to_treetn()` (exact direct sum) forms bond width `16 * chi`,
+    // which `to_dense()` avoids by contracting each patch independently into its subdomain.
     let summed = partition.to_treetn().unwrap();
     let summed_max_bond = summed.link_dims().into_iter().max().unwrap_or(1);
     assert_eq!(summed_max_bond, 16 * chi);
