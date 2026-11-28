@@ -1,7 +1,7 @@
-//! Tests for `PartitionedTreeTN::truncate_adaptive_on_lanes` (#1495, #1498):
-//! budget allocation (`Volume` and `Norm`), bond-cap enforcement, bit-for-bit
-//! invariance across lane counts and `item_sites` groupings, serial parity,
-//! coverage preservation, typed error reporting, and zero global-backend entry.
+//! Tests for `truncate_adaptive_on_lanes` (#1495): budget allocation
+//! (`Volume` and `Norm`), bond-cap enforcement, bit-for-bit invariance across
+//! lane counts and `DynIndex` allocation order, serial parity, coverage
+//! preservation, typed error reporting, and zero global-backend entry.
 
 use std::collections::HashSet;
 use std::sync::mpsc;
@@ -12,8 +12,8 @@ use num_complex::{Complex32, Complex64};
 use tenferro_cpu::CpuEngine;
 use tensor4all_core::{DynIndex, IdxTensor};
 use tensor4all_partitionedtreetn::{
-    truncate_adaptive, BudgetAllocation, PartitionedTreeTN, PartitionedTreeTNError, Projector,
-    SubDomainTreeTN,
+    truncate_adaptive, truncate_adaptive_on_lanes, BudgetAllocation, PartitionedTreeTN,
+    PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::TreeTN;
@@ -226,54 +226,48 @@ fn lane_truncation_keeps_budget() {
             truncate_adaptive(&partition, &0, cutoff, allocation, Some(configured_cap)).unwrap();
         let serial_layout: HashSet<Projector> = serial.projectors().cloned().collect();
 
-        let groupings = vec![None, Some(vec![]), Some(vec![k.clone()])];
-
         let mut lanes_ref = make_lanes(1);
-        let lane1_ref = partition
-            .truncate_adaptive_on_lanes(
-                &0,
-                cutoff,
-                allocation,
-                Some(configured_cap),
-                None,
-                &mut lanes_ref,
-            )
-            .unwrap();
+        let lane1_ref = truncate_adaptive_on_lanes(
+            &mut lanes_ref,
+            &partition,
+            &0,
+            cutoff,
+            allocation,
+            Some(configured_cap),
+        )
+        .unwrap();
         assert_partitions_close_to_serial(&lane1_ref, &serial, 1e-12);
 
         for lane_count in [1usize, 2, 4] {
             let mut lanes = make_lanes(lane_count);
-            for item_sites in &groupings {
-                let lane_res = partition
-                    .truncate_adaptive_on_lanes(
-                        &0,
-                        cutoff,
-                        allocation,
-                        Some(configured_cap),
-                        item_sites.clone(),
-                        &mut lanes,
-                    )
-                    .unwrap();
-                let lane_layout: HashSet<Projector> = lane_res.projectors().cloned().collect();
-                let lane_error = partition_relative_error(&partition, &lane_res);
-                let largest_bond = lane_res
-                    .values()
-                    .flat_map(|patch| patch.data().link_dims())
-                    .max()
-                    .unwrap_or(0);
+            let lane_res = truncate_adaptive_on_lanes(
+                &mut lanes,
+                &partition,
+                &0,
+                cutoff,
+                allocation,
+                Some(configured_cap),
+            )
+            .unwrap();
+            let lane_layout: HashSet<Projector> = lane_res.projectors().cloned().collect();
+            let lane_error = partition_relative_error(&partition, &lane_res);
+            let largest_bond = lane_res
+                .values()
+                .flat_map(|patch| patch.data().link_dims())
+                .max()
+                .unwrap_or(0);
 
-                assert_eq!(lane_layout, serial_layout);
-                assert!(
-                    lane_error <= configured_bound,
-                    "allocation {allocation:?} error {lane_error:e} exceeded {configured_bound:e}"
-                );
-                assert!(
-                    largest_bond <= configured_cap,
-                    "allocation {allocation:?} largest_bond {largest_bond} exceeded {configured_cap}"
-                );
-                assert_partitions_bit_identical(&lane_res, &lane1_ref);
-                assert_partitions_close_to_serial(&lane_res, &serial, 1e-12);
-            }
+            assert_eq!(lane_layout, serial_layout);
+            assert!(
+                lane_error <= configured_bound,
+                "allocation {allocation:?} error {lane_error:e} exceeded {configured_bound:e}"
+            );
+            assert!(
+                largest_bond <= configured_cap,
+                "allocation {allocation:?} largest_bond {largest_bond} exceeded {configured_cap}"
+            );
+            assert_partitions_bit_identical(&lane_res, &lane1_ref);
+            assert_partitions_close_to_serial(&lane_res, &serial, 1e-12);
         }
     }
 }
@@ -293,51 +287,159 @@ fn lane_truncation_volume_drops_small_patches_and_preserves_coverage() {
         SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 3, 2.0, 1e-4), p01.clone()).unwrap(),
         SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 3, 3.0, 1.0), p10.clone()).unwrap(),
     ])
+    .unwrap()
+    .with_coverage(vec![p00.clone(), p01.clone(), p10.clone()])
     .unwrap();
+    assert!(partition.coverage().is_some());
 
     let mut lanes = make_lanes(2);
 
     let vol_serial =
         truncate_adaptive(&partition, &0, 1e-3, BudgetAllocation::Volume, Some(2)).unwrap();
-    let vol_lanes = partition
-        .truncate_adaptive_on_lanes(
-            &0,
-            1e-3,
-            BudgetAllocation::Volume,
-            Some(2),
-            Some(vec![k.clone(), s.clone()]),
-            &mut lanes,
-        )
-        .unwrap();
+    let vol_lanes = truncate_adaptive_on_lanes(
+        &mut lanes,
+        &partition,
+        &0,
+        1e-3,
+        BudgetAllocation::Volume,
+        Some(2),
+    )
+    .unwrap();
     assert_eq!(vol_lanes.len(), 2, "Volume should drop the tiny p01 patch");
     assert!(!vol_lanes.contains(&p01));
+    assert!(vol_lanes.coverage().is_some());
     assert_eq!(vol_lanes.coverage(), partition.coverage());
     assert_partitions_close_to_serial(&vol_lanes, &vol_serial, 1e-12);
 
     let norm_serial =
         truncate_adaptive(&partition, &0, 1e-3, BudgetAllocation::Norm, Some(2)).unwrap();
-    let norm_lanes = partition
-        .truncate_adaptive_on_lanes(
-            &0,
-            1e-3,
-            BudgetAllocation::Norm,
-            Some(2),
-            Some(vec![s, k]),
-            &mut lanes,
-        )
-        .unwrap();
+    let norm_lanes = truncate_adaptive_on_lanes(
+        &mut lanes,
+        &partition,
+        &0,
+        1e-3,
+        BudgetAllocation::Norm,
+        Some(2),
+    )
+    .unwrap();
     assert_eq!(norm_lanes.len(), 3, "Norm must not drop any nonzero patch");
+    assert!(norm_lanes.coverage().is_some());
     assert_eq!(norm_lanes.coverage(), partition.coverage());
     assert_partitions_close_to_serial(&norm_lanes, &norm_serial, 1e-12);
+
+    // Dropping all patches under Volume still preserves Some(...) coverage.
+    let drop_all = truncate_adaptive_on_lanes(
+        &mut lanes,
+        &partition,
+        &0,
+        10.0,
+        BudgetAllocation::Volume,
+        Some(2),
+    )
+    .unwrap();
+    assert!(drop_all.is_empty());
+    assert!(drop_all.coverage().is_some());
+    assert_eq!(drop_all.coverage(), partition.coverage());
+
+    // Empty partition with explicit coverage preserves Some(...) coverage.
+    let empty_with_cov = PartitionedTreeTN::<usize>::new()
+        .with_coverage(vec![p00, p01])
+        .unwrap();
+    let empty_res = truncate_adaptive_on_lanes(
+        &mut lanes,
+        &empty_with_cov,
+        &0,
+        1e-6,
+        BudgetAllocation::Volume,
+        None,
+    )
+    .unwrap();
+    assert!(empty_res.is_empty());
+    assert!(empty_res.coverage().is_some());
+    assert_eq!(empty_res.coverage(), empty_with_cov.coverage());
 }
 
 #[test]
-fn lane_truncation_rejects_invalid_options_center_and_item_sites() {
+fn lane_truncation_is_independent_of_index_allocation_order() {
+    // Allocation order A: k before s.
+    let k_a = DynIndex::new_dyn(2);
+    let s_a = DynIndex::new_dyn(2);
+    let x_a = DynIndex::new_dyn(3);
+
+    // Allocation order B: s before k.
+    let s_b = DynIndex::new_dyn(2);
+    let k_b = DynIndex::new_dyn(2);
+    let x_b = DynIndex::new_dyn(3);
+
+    let build = |k: &DynIndex, s: &DynIndex, x: &DynIndex| {
+        let mut subdomains = Vec::new();
+        for ik in 0..2usize {
+            for is in 0..2usize {
+                let seed = 1.0 + (ik * 2 + is) as f64;
+                let scale = 0.5 + 0.3 * (ik + is) as f64;
+                let p = Projector::from_pairs([(k.clone(), ik), (s.clone(), is)]).unwrap();
+                subdomains.push(
+                    SubDomainTreeTN::new(make_complex_chain(k, s, x, 3, seed, scale), p).unwrap(),
+                );
+            }
+        }
+        PartitionedTreeTN::from_subdomains(subdomains).unwrap()
+    };
+
+    let part_a = build(&k_a, &s_a, &x_a);
+    let part_b = build(&k_b, &s_b, &x_b);
+    let mut lanes = make_lanes(2);
+
+    for allocation in [BudgetAllocation::Volume, BudgetAllocation::Norm] {
+        let res_a =
+            truncate_adaptive_on_lanes(&mut lanes, &part_a, &0, 1e-6, allocation, Some(2)).unwrap();
+        let res_b =
+            truncate_adaptive_on_lanes(&mut lanes, &part_b, &0, 1e-6, allocation, Some(2)).unwrap();
+
+        for ik in 0..2usize {
+            for is in 0..2usize {
+                let pa = Projector::from_pairs([(k_a.clone(), ik), (s_a.clone(), is)]).unwrap();
+                let pb = Projector::from_pairs([(k_b.clone(), ik), (s_b.clone(), is)]).unwrap();
+                let patch_a = res_a.get(&pa).unwrap();
+                let patch_b = res_b.get(&pb).unwrap();
+                assert_eq!(patch_a.data().link_dims(), patch_b.data().link_dims());
+                for node in 0..3usize {
+                    let va = patch_a
+                        .data()
+                        .tensor(patch_a.data().node_index(&node).unwrap())
+                        .unwrap()
+                        .to_vec::<Complex64>()
+                        .unwrap();
+                    let vb = patch_b
+                        .data()
+                        .tensor(patch_b.data().node_index(&node).unwrap())
+                        .unwrap()
+                        .to_vec::<Complex64>()
+                        .unwrap();
+                    assert_eq!(va.len(), vb.len());
+                    for (i, (a, b)) in va.iter().zip(vb.iter()).enumerate() {
+                        assert_eq!(
+                            a.re.to_bits(),
+                            b.re.to_bits(),
+                            "{allocation:?} real bit mismatch at (k={ik}, s={is}) node {node} entry {i}"
+                        );
+                        assert_eq!(
+                            a.im.to_bits(),
+                            b.im.to_bits(),
+                            "{allocation:?} imag bit mismatch at (k={ik}, s={is}) node {node} entry {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn lane_truncation_rejects_invalid_options_and_center() {
     let k = DynIndex::new_dyn(2);
     let s = DynIndex::new_dyn(2);
     let x = DynIndex::new_dyn(2);
-    let foreign = DynIndex::new_dyn(2);
-    let wrong_dim_k = DynIndex::new(k.id, 3);
 
     let p0 = Projector::from_pairs([(k.clone(), 0)]).unwrap();
     let partition = PartitionedTreeTN::from_subdomain(
@@ -347,87 +449,54 @@ fn lane_truncation_rejects_invalid_options_center_and_item_sites() {
     let mut lanes = make_lanes(2);
 
     assert!(matches!(
-        partition.truncate_adaptive_on_lanes(
+        truncate_adaptive_on_lanes(
+            &mut lanes,
+            &partition,
             &0,
             -1.0,
             BudgetAllocation::Volume,
             None,
-            None,
-            &mut lanes,
         ),
         Err(PartitionedTreeTNError::InvalidOptions { .. })
     ));
     assert!(matches!(
-        partition.truncate_adaptive_on_lanes(
+        truncate_adaptive_on_lanes(
+            &mut lanes,
+            &partition,
             &0,
             f64::NAN,
             BudgetAllocation::Norm,
             None,
-            None,
-            &mut lanes,
         ),
         Err(PartitionedTreeTNError::InvalidOptions { .. })
     ));
     assert!(matches!(
-        partition.truncate_adaptive_on_lanes(
+        truncate_adaptive_on_lanes(
+            &mut lanes,
+            &partition,
             &0,
             1e-6,
             BudgetAllocation::Volume,
             Some(0),
-            None,
-            &mut lanes,
         ),
         Err(PartitionedTreeTNError::InvalidOptions { .. })
     ));
     assert!(matches!(
-        partition.truncate_adaptive_on_lanes(
+        truncate_adaptive_on_lanes(
+            &mut lanes,
+            &partition,
             &99,
             1e-6,
             BudgetAllocation::Volume,
             None,
-            None,
-            &mut lanes,
         ),
         Err(PartitionedTreeTNError::InvalidCenter)
     ));
-    assert!(matches!(
-        partition.truncate_adaptive_on_lanes(
-            &0,
-            1e-6,
-            BudgetAllocation::Volume,
-            None,
-            Some(vec![foreign]),
-            &mut lanes,
-        ),
-        Err(PartitionedTreeTNError::InvalidItemSites { .. })
-    ));
-    assert!(matches!(
-        partition.truncate_adaptive_on_lanes(
-            &0,
-            1e-6,
-            BudgetAllocation::Norm,
-            None,
-            Some(vec![s]),
-            &mut lanes,
-        ),
-        Err(PartitionedTreeTNError::InvalidItemSites { .. })
-    ));
-    assert!(matches!(
-        partition.truncate_adaptive_on_lanes(
-            &0,
-            1e-6,
-            BudgetAllocation::Volume,
-            None,
-            Some(vec![wrong_dim_k]),
-            &mut lanes,
-        ),
-        Err(PartitionedTreeTNError::SiteIndexMismatch)
-    ));
 
     let empty = PartitionedTreeTN::<usize>::new();
-    let empty_res = empty
-        .truncate_adaptive_on_lanes(&0, 1e-6, BudgetAllocation::Volume, None, None, &mut lanes)
-        .unwrap();
+    let empty_res =
+        truncate_adaptive_on_lanes(&mut lanes, &empty, &0, 1e-6, BudgetAllocation::Volume, None)
+            .unwrap();
     assert!(empty_res.is_empty());
 }
 
@@ -477,49 +546,44 @@ fn lane_truncation_zero_global_engine_entry_multi_and_single_node_f32_c32() {
 
     let (f32_vol, f32_norm, c32_vol, c32_norm) = with_default_backend(|_global| {
         let (tx, rx) = mpsc::channel();
-        let k_worker = k.clone();
         let worker = std::thread::spawn(move || {
             let mut lanes = make_lanes(2);
-            let f32_v = f32_part
-                .truncate_adaptive_on_lanes(
-                    &0,
-                    1e-5,
-                    BudgetAllocation::Volume,
-                    Some(1),
-                    Some(vec![k_worker.clone()]),
-                    &mut lanes,
-                )
-                .unwrap();
-            let f32_n = f32_part
-                .truncate_adaptive_on_lanes(
-                    &0,
-                    1e-5,
-                    BudgetAllocation::Norm,
-                    Some(1),
-                    Some(vec![k_worker.clone()]),
-                    &mut lanes,
-                )
-                .unwrap();
-            let c32_v = c32_part
-                .truncate_adaptive_on_lanes(
-                    &0,
-                    1e-5,
-                    BudgetAllocation::Volume,
-                    None,
-                    Some(vec![k_worker.clone()]),
-                    &mut lanes,
-                )
-                .unwrap();
-            let c32_n = c32_part
-                .truncate_adaptive_on_lanes(
-                    &0,
-                    1e-5,
-                    BudgetAllocation::Norm,
-                    None,
-                    Some(vec![k_worker]),
-                    &mut lanes,
-                )
-                .unwrap();
+            let f32_v = truncate_adaptive_on_lanes(
+                &mut lanes,
+                &f32_part,
+                &0,
+                1e-5,
+                BudgetAllocation::Volume,
+                Some(1),
+            )
+            .unwrap();
+            let f32_n = truncate_adaptive_on_lanes(
+                &mut lanes,
+                &f32_part,
+                &0,
+                1e-5,
+                BudgetAllocation::Norm,
+                Some(1),
+            )
+            .unwrap();
+            let c32_v = truncate_adaptive_on_lanes(
+                &mut lanes,
+                &c32_part,
+                &0,
+                1e-5,
+                BudgetAllocation::Volume,
+                None,
+            )
+            .unwrap();
+            let c32_n = truncate_adaptive_on_lanes(
+                &mut lanes,
+                &c32_part,
+                &0,
+                1e-5,
+                BudgetAllocation::Norm,
+                None,
+            )
+            .unwrap();
             tx.send((f32_v, f32_n, c32_v, c32_n)).unwrap();
         });
         let res = rx
