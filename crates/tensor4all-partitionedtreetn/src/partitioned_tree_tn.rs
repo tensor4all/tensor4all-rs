@@ -4,6 +4,7 @@ mod builder;
 mod coverage;
 mod evaluate;
 mod groups;
+mod lanes_add;
 mod map;
 mod materialize;
 mod restrict;
