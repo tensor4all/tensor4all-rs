@@ -311,7 +311,7 @@ fn try_map_patch_groups_empty_partition() {
 }
 
 #[test]
-fn try_map_patch_groups_preserves_coverage_only_when_projectors_unchanged() {
+fn try_map_patch_groups_preserves_coverage_within_cov_and_rejects_widening() {
     let site_g = DynIndex::new_dyn(2);
     let site_s = DynIndex::new_dyn(3);
     let pairs = [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2)];
@@ -335,7 +335,7 @@ fn try_map_patch_groups_preserves_coverage_only_when_projectors_unchanged() {
         .unwrap();
     assert_eq!(preserved.coverage(), Some(expected_cov.as_slice()));
 
-    // 2. Merging groups carries the canonicalized union of input coverage and output projectors.
+    // 2. Merging groups whose merged projectors lie inside cov preserves cov unchanged.
     let merged = partition
         .try_map_patch_groups(std::slice::from_ref(&site_g), |group_proj, group| {
             let mut sum = group[0].data().clone();
@@ -347,12 +347,7 @@ fn try_map_patch_groups_preserves_coverage_only_when_projectors_unchanged() {
             Ok(vec![SubDomainTreeTN::new(sum, group_proj.clone())?])
         })
         .unwrap();
-    let merged_cov = merged.coverage().expect("merged must retain Some coverage");
-    assert!(merged_cov.contains(&Projector::from_pairs([(site_g.clone(), 0)]).unwrap()));
-    assert!(merged_cov.contains(&Projector::from_pairs([(site_g.clone(), 1)]).unwrap()));
-    for p in &expected_cov {
-        assert!(merged_cov.contains(p));
-    }
+    assert_eq!(merged.coverage(), Some(expected_cov.as_slice()));
 
     // 3. Dropping a group retains the input coverage instead of widening to None.
     let dropped = partition
@@ -426,6 +421,29 @@ fn try_map_patch_groups_preserves_coverage_only_when_projectors_unchanged() {
         })
         .unwrap();
     assert_eq!(reduced.coverage(), None);
+
+    // 6. Merging a partially covered group into a wider projector reaching outside cov
+    // fails with OutsideCoverage instead of widening cov.
+    let partial_g0_cov = vec![
+        Projector::from_pairs([(site_g.clone(), 0), (site_s.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(site_g.clone(), 0), (site_s.clone(), 1)]).unwrap(),
+    ];
+    let partial_g0 = make_grouped_complex_partition(&site_g, &site_s, &[(0, 0), (0, 1)])
+        .with_coverage(partial_g0_cov)
+        .unwrap();
+    let widen_err = partial_g0
+        .try_map_patch_groups(std::slice::from_ref(&site_g), |group_proj, group| {
+            let sum = group[0]
+                .data()
+                .add(group[1].data())
+                .map_err(PartitionedTreeTNError::from)?;
+            Ok(vec![SubDomainTreeTN::new(sum, group_proj.clone())?])
+        })
+        .unwrap_err();
+    assert!(
+        matches!(widen_err, PartitionedTreeTNError::OutsideCoverage { .. }),
+        "expected OutsideCoverage when merged projector widens cov, got {widen_err:?}"
+    );
 }
 
 #[test]
