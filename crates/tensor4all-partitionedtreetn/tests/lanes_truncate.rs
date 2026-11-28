@@ -10,7 +10,7 @@ use std::time::Duration;
 use hataori_tenferro::TenferroLanes;
 use num_complex::{Complex32, Complex64};
 use tenferro_cpu::CpuEngine;
-use tensor4all_core::{DynIndex, IdxTensor};
+use tensor4all_core::{DynId, DynIndex, IdxTensor};
 use tensor4all_partitionedtreetn::{
     truncate_adaptive, truncate_adaptive_on_lanes, BudgetAllocation, PartitionedTreeTN,
     PartitionedTreeTNError, Projector, SubDomainTreeTN,
@@ -395,15 +395,15 @@ fn lane_truncation_volume_drops_small_patches_and_preserves_coverage() {
 
 #[test]
 fn lane_truncation_is_independent_of_index_allocation_order() {
-    // Allocation order A: k before s.
-    let k_a = DynIndex::new_dyn(2);
-    let s_a = DynIndex::new_dyn(2);
-    let x_a = DynIndex::new_dyn(3);
+    // Deterministic opposite DynId order A: k.id < s.id.
+    let k_a = DynIndex::new(DynId(101), 2);
+    let s_a = DynIndex::new(DynId(102), 2);
+    let x_a = DynIndex::new(DynId(103), 3);
 
-    // Allocation order B: s before k.
-    let s_b = DynIndex::new_dyn(2);
-    let k_b = DynIndex::new_dyn(2);
-    let x_b = DynIndex::new_dyn(3);
+    // Deterministic opposite DynId order B: s.id < k.id.
+    let s_b = DynIndex::new(DynId(201), 2);
+    let k_b = DynIndex::new(DynId(202), 2);
+    let x_b = DynIndex::new(DynId(203), 3);
 
     let build = |k: &DynIndex, s: &DynIndex, x: &DynIndex| {
         let mut subdomains = Vec::new();
@@ -469,15 +469,15 @@ fn lane_truncation_is_independent_of_index_allocation_order() {
     }
 
     // Non-associative IEEE-754 Volume sum order: under logical (node, axis, coord)
-    // order, both allocation orders sum ((((1 + 1) + 2^54) + 1) + 1) + 1 == 2^54
+    // order, both DynId orders sum ((((((1 + 1) + 2^54) + 1) + 1) + 1) + 1) + 1 == 2^54
     // (since 2.0 is half-ULP of 2^54 and rounds to even), so local_cutoff_squared
-    // < 1.0 and all 6 patches survive; sorting by DynIndex allocation ID would
+    // < 1.0 and all 8 patches survive; sorting by DynIndex allocation ID would
     // reorder order B to sum four 1.0s (= 4.0) before 2^54, giving 2^54 + 4.0 and
-    // dropping the 5 small patches.
-    let k_na_a = DynIndex::new_dyn(2);
-    let s_na_a = DynIndex::new_dyn(4);
-    let s_na_b = DynIndex::new_dyn(4);
-    let k_na_b = DynIndex::new_dyn(2);
+    // dropping the 7 small patches.
+    let k_na_a = DynIndex::new(DynId(1), 2);
+    let s_na_a = DynIndex::new(DynId(2), 4);
+    let s_na_b = DynIndex::new(DynId(10), 4);
+    let k_na_b = DynIndex::new(DynId(20), 2);
     let build_non_assoc = |k: &DynIndex, s: &DynIndex| {
         let mut subdomains = Vec::new();
         for ik in 0..2usize {
