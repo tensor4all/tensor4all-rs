@@ -335,7 +335,7 @@ fn try_map_patch_groups_preserves_coverage_only_when_projectors_unchanged() {
         .unwrap();
     assert_eq!(preserved.coverage(), Some(expected_cov.as_slice()));
 
-    // 2. Merging groups changes projectors -> coverage is cleared to None.
+    // 2. Merging groups carries the canonicalized union of input coverage and output projectors.
     let merged = partition
         .try_map_patch_groups(std::slice::from_ref(&site_g), |group_proj, group| {
             let mut sum = group[0].data().clone();
@@ -347,9 +347,14 @@ fn try_map_patch_groups_preserves_coverage_only_when_projectors_unchanged() {
             Ok(vec![SubDomainTreeTN::new(sum, group_proj.clone())?])
         })
         .unwrap();
-    assert_eq!(merged.coverage(), None);
+    let merged_cov = merged.coverage().expect("merged must retain Some coverage");
+    assert!(merged_cov.contains(&Projector::from_pairs([(site_g.clone(), 0)]).unwrap()));
+    assert!(merged_cov.contains(&Projector::from_pairs([(site_g.clone(), 1)]).unwrap()));
+    for p in &expected_cov {
+        assert!(merged_cov.contains(p));
+    }
 
-    // 3. Dropping a group changes the projector set -> coverage is cleared to None.
+    // 3. Dropping a group retains the input coverage instead of widening to None.
     let dropped = partition
         .try_map_patch_groups(std::slice::from_ref(&site_g), |group_proj, group| {
             if group_proj.get(&site_g) == Some(0) {
@@ -359,7 +364,7 @@ fn try_map_patch_groups_preserves_coverage_only_when_projectors_unchanged() {
             }
         })
         .unwrap();
-    assert_eq!(dropped.coverage(), None);
+    assert_eq!(dropped.coverage(), Some(expected_cov.as_slice()));
 
     // 4. Empty partition with coverage preserves its coverage.
     let empty_with_cov: PartitionedTreeTN<usize> =
@@ -421,4 +426,66 @@ fn try_map_patch_groups_preserves_coverage_only_when_projectors_unchanged() {
         })
         .unwrap();
     assert_eq!(reduced.coverage(), None);
+}
+
+#[test]
+fn try_map_patch_groups_partial_coverage_keeps_omitted_cell_outside_coverage() {
+    let site_g = DynIndex::new_dyn(2);
+    let site_s = DynIndex::new_dyn(2);
+    let bond = DynIndex::new_dyn(1);
+    let make_patch = |g: usize, s: usize| -> SubDomainTreeTN<usize> {
+        let t0 = IdxTensor::from_dense(
+            vec![site_g.clone(), bond.clone()],
+            vec![Complex64::new(1.0, 0.0), Complex64::new(2.0, 0.0)],
+        )
+        .unwrap();
+        let t1 = IdxTensor::from_dense(
+            vec![bond.clone(), site_s.clone()],
+            vec![Complex64::new(3.0, 0.0), Complex64::new(4.0, 0.0)],
+        )
+        .unwrap();
+        let tree = TreeTN::from_tensors(vec![t0, t1], vec![0usize, 1usize]).unwrap();
+        SubDomainTreeTN::new(
+            tree,
+            Projector::from_pairs([(site_g.clone(), g), (site_s.clone(), s)]).unwrap(),
+        )
+        .unwrap()
+    };
+
+    // Partial coverage omits (site_g = 1, site_s = 1).
+    let partial_cov = vec![
+        Projector::from_pairs([(site_g.clone(), 0), (site_s.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(site_g.clone(), 0), (site_s.clone(), 1)]).unwrap(),
+        Projector::from_pairs([(site_g.clone(), 1), (site_s.clone(), 0)]).unwrap(),
+    ];
+    let partition = PartitionedTreeTN::from_subdomains(vec![
+        make_patch(0, 0),
+        make_patch(0, 1),
+        make_patch(1, 0),
+    ])
+    .unwrap()
+    .with_coverage(partial_cov)
+    .unwrap();
+
+    // Merge group g = 0 into one patch, keep group g = 1 as (g = 1, s = 0).
+    let out = partition
+        .try_map_patch_groups(std::slice::from_ref(&site_g), |group_proj, group| {
+            if group_proj.get(&site_g) == Some(0) {
+                let sum = group[0]
+                    .data()
+                    .add(group[1].data())
+                    .map_err(PartitionedTreeTNError::from)?;
+                Ok(vec![SubDomainTreeTN::new(sum, group_proj.clone())?])
+            } else {
+                Ok(group.iter().map(|&p| p.clone()).collect())
+            }
+        })
+        .unwrap();
+
+    assert!(out.coverage().is_some());
+    let err = out.to_dense::<Complex64>().unwrap_err();
+    assert!(
+        matches!(err, PartitionedTreeTNError::OutsideCoverage { .. }),
+        "expected OutsideCoverage on omitted cell (1, 1), got {err:?}"
+    );
 }
