@@ -23,6 +23,7 @@ mod dense_restrict_coverage;
 mod groups;
 mod heavy_adaptive_l2_corner_miss;
 mod heavy_project_first_add;
+mod lanes_add;
 mod map;
 mod materialize;
 mod materialize_dense;
