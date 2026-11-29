@@ -145,13 +145,21 @@ where
     /// This is the lanes counterpart of [`Self::add`]: it performs the same
     /// validation, automatic common refinement, and coverage intersection and
     /// clipping, then distributes the patch additions over `lanes`. Every lane
-    /// runs its assigned item's patches sequentially through the same code path
-    /// as the serial routine, with no `lanes.len() == 1` special case.
+    /// runs its assigned item's patches sequentially through the
+    /// explicit-session patch operations (`project_on_session` and
+    /// `add_on_session`), with no `lanes.len() == 1` special case.
+    ///
+    /// Session projection (`project_on_session`, used when common refinement or
+    /// coverage clipping splits a patch) operates on dense patch tensors;
+    /// structured or diagonal patch storage returns a typed
+    /// [`PartitionedTreeTNError::TreeTN`] error if it must be projected on a
+    /// lane.
     ///
     /// # Grouping and deterministic order
     ///
-    /// `item_sites` is optional so callers can choose lane granularity without
-    /// changing the mathematical result:
+    /// `item_sites` wraps `&[DynIndex]` in `Option` so callers can distinguish
+    /// ungrouped per-patch dispatch from grouped dispatch without changing the
+    /// mathematical result:
     ///
     /// - `None` schedules one lane item per patch without grouping, matching
     ///   [`crate::adaptive_interpolation::patched_elementwise_on_lanes`].
@@ -161,11 +169,14 @@ where
     /// - `Some(sites)` groups patches that agree on the projected coordinates
     ///   of `sites` into one item that runs sequentially on one lane, aligning
     ///   with [`Self::try_map_patch_groups`] and letting callers coarsen work
-    ///   items when individual patches are small. Groups are enumerated in
-    ///   deterministic order sorted by their `(node_name, axis, coord)` tuple
-    ///   on `sites` (independent of `sites` slice order, insertion order, and
-    ///   `DynIndex` allocation IDs), and patches within each item keep the
-    ///   logical `(node_name, axis, coord)` patch order.
+    ///   items when individual patches are small. In particular, `Some(&[])`
+    ///   groups all patches into a single lane item (matching
+    ///   `try_map_patch_groups(&[], ...)`), whereas `None` puts each patch in
+    ///   its own lane item. Groups are enumerated in deterministic order sorted
+    ///   by their `(node_name, axis, coord)` tuple on `sites` (independent of
+    ///   `sites` slice order, insertion order, and `DynIndex` allocation IDs),
+    ///   and patches within each item keep the logical `(node_name, axis, coord)`
+    ///   patch order.
     ///
     /// # Arguments
     ///
@@ -189,7 +200,9 @@ where
     /// [`PartitionedTreeTNError::InvalidItemSites`] when `item_sites` names a
     /// site outside the layout or not projected by every patch,
     /// [`PartitionedTreeTNError::LaneFanOut`] when the lane executor fails, or
-    /// a typed TreeTN error for addition.
+    /// [`PartitionedTreeTNError::TreeTN`] for addition or session projection
+    /// failures (including non-dense/structured patch storage that requires
+    /// projection during refinement or clipping).
     ///
     /// # Examples
     ///
@@ -227,16 +240,10 @@ where
     pub fn add_on_lanes(
         &self,
         other: &Self,
-        item_sites: Option<Vec<DynIndex>>,
+        item_sites: Option<&[DynIndex]>,
         lanes: &mut TenferroLanes,
     ) -> Result<Self> {
-        self.add_with_lanes(
-            other,
-            None,
-            item_sites.as_deref(),
-            AUTOMATIC_REFINEMENT_LIMIT,
-            lanes,
-        )
+        self.add_with_lanes(other, None, item_sites, AUTOMATIC_REFINEMENT_LIMIT, lanes)
     }
 
     /// Add two partitions patch-wise and truncate every key present in both,
@@ -246,8 +253,10 @@ where
     /// the same validation, automatic common refinement, and coverage
     /// intersection and clipping, then distributes the patch additions and
     /// truncations over `lanes`. Every lane runs its assigned item's patches
-    /// sequentially through the same code path as the serial routine, with no
-    /// `lanes.len() == 1` special case.
+    /// sequentially through the explicit-session patch operations
+    /// (`project_on_session`, `add_on_session`, and
+    /// [`SubDomainTreeTN::truncate_on_session`]), with no `lanes.len() == 1`
+    /// special case.
     ///
     /// See [`Self::add_on_lanes`] for why `item_sites` is optional (`None` for
     /// one lane item per patch, matching
@@ -318,7 +327,7 @@ where
     ///     &partition,
     ///     &0,
     ///     TruncationOptions::default().with_max_bond_dim(1),
-    ///     Some(vec![k]),
+    ///     Some(&[k]),
     ///     &mut lanes,
     /// )?;
     /// assert_eq!(truncated.get(&key).ok_or("missing key")?.data().link_dims(), vec![1]);
@@ -329,14 +338,14 @@ where
         other: &Self,
         center: &V,
         options: TruncationOptions,
-        item_sites: Option<Vec<DynIndex>>,
+        item_sites: Option<&[DynIndex]>,
         lanes: &mut TenferroLanes,
     ) -> Result<Self> {
         validate_truncation_options(&options)?;
         self.add_with_lanes(
             other,
             Some((center, options)),
-            item_sites.as_deref(),
+            item_sites,
             AUTOMATIC_REFINEMENT_LIMIT,
             lanes,
         )
