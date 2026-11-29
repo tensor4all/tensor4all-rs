@@ -1,7 +1,8 @@
 //! Tests for `PartitionedTreeTN::add_on_lanes` and `add_truncated_on_lanes`
-//! (#1495, #1498): bit-for-bit parity with serial `add` / `add_truncated`,
-//! coverage intersection and clipping (#1494), `item_sites` grouping, and
-//! typed error reporting.
+//! (#1495, #1498): bit-for-bit parity of `add_on_lanes` with serial `add` (on
+//! dense patches), session truncation parity and `f32`/`Complex32` support for
+//! `add_truncated_on_lanes`, coverage intersection and clipping (#1494),
+//! `item_sites` grouping, and typed error reporting.
 
 use hataori_tenferro::TenferroLanes;
 use num_complex::Complex64;
@@ -221,12 +222,12 @@ fn lane_add_matches_serial() {
         assert_eq!(lanes.lane_count(), lane_count);
         for item_sites in &groupings {
             let exact = left
-                .add_on_lanes(&right, item_sites.clone(), &mut lanes)
+                .add_on_lanes(&right, item_sites.as_deref(), &mut lanes)
                 .unwrap();
             assert_partitions_bit_identical(&exact, &serial_exact);
 
             let trunc = left
-                .add_truncated_on_lanes(&right, &0, trunc_opts, item_sites.clone(), &mut lanes)
+                .add_truncated_on_lanes(&right, &0, trunc_opts, item_sites.as_deref(), &mut lanes)
                 .unwrap();
             assert_partitions_bit_identical(&trunc, &lane1_trunc_ref);
             assert_partitions_close_to_serial(&trunc, &serial_trunc, 1e-12);
@@ -277,7 +278,7 @@ fn lane_add_preserves_coverage_intersection_and_clipping() {
             &right,
             &0,
             trunc_opts,
-            Some(vec![k.clone()]),
+            Some(std::slice::from_ref(&k)),
             &mut lanes_ref,
         )
         .unwrap();
@@ -286,12 +287,18 @@ fn lane_add_preserves_coverage_intersection_and_clipping() {
     for lane_count in [1usize, 2] {
         let mut lanes = make_lanes(lane_count);
         let exact = left
-            .add_on_lanes(&right, Some(vec![k.clone()]), &mut lanes)
+            .add_on_lanes(&right, Some(std::slice::from_ref(&k)), &mut lanes)
             .unwrap();
         assert_partitions_bit_identical(&exact, &serial_exact);
 
         let trunc = left
-            .add_truncated_on_lanes(&right, &0, trunc_opts, Some(vec![k.clone()]), &mut lanes)
+            .add_truncated_on_lanes(
+                &right,
+                &0,
+                trunc_opts,
+                Some(std::slice::from_ref(&k)),
+                &mut lanes,
+            )
             .unwrap();
         assert_partitions_bit_identical(&trunc, &lane1_trunc_ref);
         assert_partitions_close_to_serial(&trunc, &serial_trunc, 1e-12);
@@ -323,7 +330,7 @@ fn lane_add_rejects_invalid_item_sites() {
 
     // Foreign site outside layout.
     let err = left
-        .add_on_lanes(&left, Some(vec![foreign.clone()]), &mut lanes)
+        .add_on_lanes(&left, Some(std::slice::from_ref(&foreign)), &mut lanes)
         .unwrap_err();
     assert!(matches!(
         err,
@@ -335,7 +342,7 @@ fn lane_add_rejects_invalid_item_sites() {
             &left,
             &0,
             trunc_opts,
-            Some(vec![foreign.clone()]),
+            Some(std::slice::from_ref(&foreign)),
             &mut lanes,
         )
         .unwrap_err();
@@ -346,7 +353,7 @@ fn lane_add_rejects_invalid_item_sites() {
 
     // Site not projected by all patches (`s` is absent from `pk1`).
     let err = left
-        .add_on_lanes(&left, Some(vec![s.clone()]), &mut lanes)
+        .add_on_lanes(&left, Some(std::slice::from_ref(&s)), &mut lanes)
         .unwrap_err();
     assert!(matches!(
         err,
@@ -354,7 +361,13 @@ fn lane_add_rejects_invalid_item_sites() {
     ));
 
     let err = left
-        .add_truncated_on_lanes(&left, &0, trunc_opts, Some(vec![s.clone()]), &mut lanes)
+        .add_truncated_on_lanes(
+            &left,
+            &0,
+            trunc_opts,
+            Some(std::slice::from_ref(&s)),
+            &mut lanes,
+        )
         .unwrap_err();
     assert!(matches!(
         err,
@@ -393,7 +406,7 @@ fn lane_add_rejects_invalid_item_sites_on_empty_clipped_intersection_and_dim_mis
 
     let mut lanes = make_lanes(2);
     let err = left
-        .add_on_lanes(&right, Some(vec![foreign.clone()]), &mut lanes)
+        .add_on_lanes(&right, Some(std::slice::from_ref(&foreign)), &mut lanes)
         .unwrap_err();
     assert!(matches!(
         err,
@@ -403,7 +416,7 @@ fn lane_add_rejects_invalid_item_sites_on_empty_clipped_intersection_and_dim_mis
     // Template site `s` is in the layout, but not projected by the patches;
     // must still be rejected even when coverage clipping empties the result.
     let err = left
-        .add_on_lanes(&right, Some(vec![s.clone()]), &mut lanes)
+        .add_on_lanes(&right, Some(std::slice::from_ref(&s)), &mut lanes)
         .unwrap_err();
     assert!(matches!(
         err,
@@ -414,14 +427,14 @@ fn lane_add_rejects_invalid_item_sites_on_empty_clipped_intersection_and_dim_mis
     let mut k_larger = k.clone();
     k_larger.dim = 4;
     let err = left
-        .add_on_lanes(&left, Some(vec![k_larger]), &mut lanes)
+        .add_on_lanes(&left, Some(std::slice::from_ref(&k_larger)), &mut lanes)
         .unwrap_err();
     assert!(matches!(err, PartitionedTreeTNError::SiteIndexMismatch));
 
     let mut k_smaller = k.clone();
     k_smaller.dim = 1;
     let err = left
-        .add_on_lanes(&left, Some(vec![k_smaller]), &mut lanes)
+        .add_on_lanes(&left, Some(std::slice::from_ref(&k_smaller)), &mut lanes)
         .unwrap_err();
     assert!(matches!(err, PartitionedTreeTNError::SiteIndexMismatch));
 }
@@ -460,10 +473,8 @@ fn lane_add_handles_empty_or_cheap_subproblem_item() {
         .unwrap();
     assert_partitions_close_to_serial(&lane_trunc_ref, &serial_trunc, 1e-12);
 
-    for item_sites in [None, Some(vec![k])] {
-        let exact = left
-            .add_on_lanes(&right, item_sites.clone(), &mut lanes)
-            .unwrap();
+    for item_sites in [None, Some(std::slice::from_ref(&k))] {
+        let exact = left.add_on_lanes(&right, item_sites, &mut lanes).unwrap();
         assert_partitions_bit_identical(&exact, &serial_exact);
 
         let trunc = left
@@ -601,46 +612,60 @@ fn lane_add_and_truncated_add_never_enter_global_backend() {
             let mut lanes = make_lanes(2);
             // (i) Multi-node disjoint.
             let exact = left
-                .add_on_lanes(&right, Some(vec![k_worker.clone()]), &mut lanes)
+                .add_on_lanes(&right, Some(std::slice::from_ref(&k_worker)), &mut lanes)
                 .unwrap();
             let trunc = left
                 .add_truncated_on_lanes(
                     &right,
                     &0,
                     trunc_opts,
-                    Some(vec![k_worker.clone()]),
+                    Some(std::slice::from_ref(&k_worker)),
                     &mut lanes,
                 )
                 .unwrap();
             // (ii) 1-node partition with permuted site order.
             let one_exact = one_node_left
-                .add_on_lanes(&one_node_right, Some(vec![k_worker.clone()]), &mut lanes)
+                .add_on_lanes(
+                    &one_node_right,
+                    Some(std::slice::from_ref(&k_worker)),
+                    &mut lanes,
+                )
                 .unwrap();
             let one_trunc = one_node_left
                 .add_truncated_on_lanes(
                     &one_node_right,
                     &0,
                     trunc_opts,
-                    Some(vec![k_worker.clone()]),
+                    Some(std::slice::from_ref(&k_worker)),
                     &mut lanes,
                 )
                 .unwrap();
             // (iii) Overlapping patches + coverage clipping.
             let clip_exact = clip_left
-                .add_on_lanes(&clip_right, Some(vec![k_worker.clone()]), &mut lanes)
+                .add_on_lanes(
+                    &clip_right,
+                    Some(std::slice::from_ref(&k_worker)),
+                    &mut lanes,
+                )
                 .unwrap();
             let clip_trunc = clip_left
                 .add_truncated_on_lanes(
                     &clip_right,
                     &0,
                     trunc_opts,
-                    Some(vec![k_worker.clone()]),
+                    Some(std::slice::from_ref(&k_worker)),
                     &mut lanes,
                 )
                 .unwrap();
             // (iv) Site-free endpoint node.
             let sf_trunc = sf_left
-                .add_truncated_on_lanes(&sf_right, &1, trunc_opts, Some(vec![k_worker]), &mut lanes)
+                .add_truncated_on_lanes(
+                    &sf_right,
+                    &1,
+                    trunc_opts,
+                    Some(std::slice::from_ref(&k_worker)),
+                    &mut lanes,
+                )
                 .unwrap();
             done_tx
                 .send((
@@ -722,17 +747,17 @@ fn lane_add_is_independent_of_index_allocation_and_item_sites_order() {
     let mut lanes = make_lanes(2);
 
     let exact_a = left_a
-        .add_on_lanes(&right_a, Some(vec![k_a.clone()]), &mut lanes)
+        .add_on_lanes(&right_a, Some(std::slice::from_ref(&k_a)), &mut lanes)
         .unwrap();
     let exact_b = left_b
-        .add_on_lanes(&right_b, Some(vec![k_b.clone()]), &mut lanes)
+        .add_on_lanes(&right_b, Some(std::slice::from_ref(&k_b)), &mut lanes)
         .unwrap();
     let trunc_a = left_a
         .add_truncated_on_lanes(
             &right_a,
             &0,
             trunc_opts,
-            Some(vec![k_a.clone()]),
+            Some(std::slice::from_ref(&k_a)),
             &mut lanes,
         )
         .unwrap();
@@ -741,37 +766,27 @@ fn lane_add_is_independent_of_index_allocation_and_item_sites_order() {
             &right_b,
             &0,
             trunc_opts,
-            Some(vec![k_b.clone()]),
+            Some(std::slice::from_ref(&k_b)),
             &mut lanes,
         )
         .unwrap();
 
     // Slice order [k, s] vs [s, k] produces bit-identical results.
+    let ks_a = [k_a.clone(), s_a.clone()];
+    let sk_a = [s_a.clone(), k_a.clone()];
     let exact_ks = left_a
-        .add_on_lanes(&right_a, Some(vec![k_a.clone(), s_a.clone()]), &mut lanes)
+        .add_on_lanes(&right_a, Some(&ks_a), &mut lanes)
         .unwrap();
     let exact_sk = left_a
-        .add_on_lanes(&right_a, Some(vec![s_a.clone(), k_a.clone()]), &mut lanes)
+        .add_on_lanes(&right_a, Some(&sk_a), &mut lanes)
         .unwrap();
     assert_partitions_bit_identical(&exact_ks, &exact_sk);
 
     let trunc_ks = left_a
-        .add_truncated_on_lanes(
-            &right_a,
-            &0,
-            trunc_opts,
-            Some(vec![k_a.clone(), s_a.clone()]),
-            &mut lanes,
-        )
+        .add_truncated_on_lanes(&right_a, &0, trunc_opts, Some(&ks_a), &mut lanes)
         .unwrap();
     let trunc_sk = left_a
-        .add_truncated_on_lanes(
-            &right_a,
-            &0,
-            trunc_opts,
-            Some(vec![s_a.clone(), k_a.clone()]),
-            &mut lanes,
-        )
+        .add_truncated_on_lanes(&right_a, &0, trunc_opts, Some(&sk_a), &mut lanes)
         .unwrap();
     assert_partitions_bit_identical(&trunc_ks, &trunc_sk);
 
@@ -897,10 +912,18 @@ fn lane_add_preserves_f32_and_c32_under_refinement_and_single_node_on_session() 
         let worker = std::thread::spawn(move || {
             let mut lanes = make_lanes(2);
             let f32_res = f32_left
-                .add_on_lanes(&f32_right, Some(vec![k_worker.clone()]), &mut lanes)
+                .add_on_lanes(
+                    &f32_right,
+                    Some(std::slice::from_ref(&k_worker)),
+                    &mut lanes,
+                )
                 .unwrap();
             let c32_res = c32_left
-                .add_on_lanes(&c32_right, Some(vec![k_worker]), &mut lanes)
+                .add_on_lanes(
+                    &c32_right,
+                    Some(std::slice::from_ref(&k_worker)),
+                    &mut lanes,
+                )
                 .unwrap();
             tx.send((f32_res, c32_res)).unwrap();
         });
@@ -1023,10 +1046,12 @@ fn lane_add_coverage_matches_serial_on_common_refinement() {
 
     for lane_count in [1usize, 2] {
         let mut lanes = make_lanes(lane_count);
-        for item_sites in [None, Some(vec![k.clone()]), Some(vec![s.clone()])] {
-            let exact = left
-                .add_on_lanes(&right, item_sites.clone(), &mut lanes)
-                .unwrap();
+        for item_sites in [
+            None,
+            Some(std::slice::from_ref(&k)),
+            Some(std::slice::from_ref(&s)),
+        ] {
+            let exact = left.add_on_lanes(&right, item_sites, &mut lanes).unwrap();
             assert_partitions_bit_identical(&exact, &serial_exact);
 
             let trunc = left
