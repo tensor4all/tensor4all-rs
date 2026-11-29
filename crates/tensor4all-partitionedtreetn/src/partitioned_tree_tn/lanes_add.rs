@@ -150,16 +150,22 @@ where
     ///
     /// # Grouping and deterministic order
     ///
-    /// - When `item_sites` is `None`, each patch is one lane item, ordered by
-    ///   its logical `(node_name, axis, coord)` key in the shared topology
-    ///   (independent of `DynIndex` allocation IDs and insertion order).
-    /// - When `item_sites` is `Some(sites)`, patches that agree on the
-    ///   projected coordinates of `sites` form one item and run sequentially on
-    ///   one lane. Groups are enumerated in deterministic order sorted by their
-    ///   `(node_name, axis, coord)` tuple on `sites` (independent of `sites`
-    ///   slice order, insertion order, and `DynIndex` allocation IDs), and
-    ///   patches within each item keep the logical `(node_name, axis, coord)`
-    ///   patch order.
+    /// `item_sites` is optional so callers can choose lane granularity without
+    /// changing the mathematical result:
+    ///
+    /// - `None` schedules one lane item per patch without grouping, matching
+    ///   [`crate::adaptive_interpolation::patched_elementwise_on_lanes`].
+    ///   Patches are ordered by their logical `(node_name, axis, coord)` key in
+    ///   the shared topology (independent of `DynIndex` allocation IDs and
+    ///   insertion order).
+    /// - `Some(sites)` groups patches that agree on the projected coordinates
+    ///   of `sites` into one item that runs sequentially on one lane, aligning
+    ///   with [`Self::try_map_patch_groups`] and letting callers coarsen work
+    ///   items when individual patches are small. Groups are enumerated in
+    ///   deterministic order sorted by their `(node_name, axis, coord)` tuple
+    ///   on `sites` (independent of `sites` slice order, insertion order, and
+    ///   `DynIndex` allocation IDs), and patches within each item keep the
+    ///   logical `(node_name, axis, coord)` patch order.
     ///
     /// # Arguments
     ///
@@ -243,8 +249,27 @@ where
     /// sequentially through the same code path as the serial routine, with no
     /// `lanes.len() == 1` special case.
     ///
-    /// See [`Self::add_on_lanes`] for the `item_sites` grouping and
-    /// deterministic ordering contract.
+    /// See [`Self::add_on_lanes`] for why `item_sites` is optional (`None` for
+    /// one lane item per patch, matching
+    /// [`crate::adaptive_interpolation::patched_elementwise_on_lanes`];
+    /// `Some(sites)` to group patches by `sites`, aligning with
+    /// [`Self::try_map_patch_groups`]) and for the deterministic ordering
+    /// contract.
+    ///
+    /// # Rounding and scalar types
+    ///
+    /// Results are bit-identical across lane counts and repeated runs. For
+    /// `f64` and `Complex64` operands, results agree with eager
+    /// [`Self::add_truncated`] up to the floating-point rounding difference
+    /// documented on [`TreeTN::truncate_on_session`] (verified within `1e-12`
+    /// relative tolerance in tests).
+    ///
+    /// Unlike eager [`Self::add_truncated`], which rejects `f32` and
+    /// `Complex32` operands during eager factorization,
+    /// `add_truncated_on_lanes` truncates through
+    /// [`SubDomainTreeTN::truncate_on_session`] and
+    /// [`TreeTN::truncate_mut_on_session`], so `f32` and `Complex32` operands
+    /// succeed and preserve their operand dtype.
     ///
     /// # Arguments
     ///

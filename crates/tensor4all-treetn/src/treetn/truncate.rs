@@ -432,18 +432,27 @@ where
     /// internal contraction run through `session`, so no stage enters the
     /// process-global execution backend.
     ///
-    /// # Rounding
+    /// # Rounding and scalar types
     ///
     /// The concrete-session SVD multiplies `S * V^H` via dense contraction on
-    /// `session`, whereas the legacy eager `truncate` path scales `V^H` by a
-    /// compact diagonal tensor. Results are bit-identical across repeated
-    /// session runs, and agree with eager `truncate` up to ~1 ULP rounding.
+    /// `session`, whereas the legacy eager [`Self::truncate`] path scales `V^H`
+    /// by a compact diagonal tensor. Results are bit-identical across repeated
+    /// session runs, and for `f64`/`Complex64` operands agree with eager
+    /// [`Self::truncate`] up to floating-point rounding difference (verified
+    /// within `1e-12` relative tolerance in tests, not a measured ULP bound).
+    ///
+    /// Unlike eager [`Self::truncate`] — which rejects `f32`/`Complex32`
+    /// operands with an unsupported-storage-type error — `truncate_on_session`
+    /// factorizes through `factorize_*_on_session`, so `f32` and `Complex32`
+    /// operands succeed and preserve their operand dtype.
     ///
     /// # Errors
     ///
     /// Returns [`TreeTNOperationError`] when truncation options are invalid,
     /// when `canonical_region` has more than one node, or when canonicalization
-    /// or a two-site factorization on `session` fails.
+    /// or a two-site factorization on `session` fails. Unlike eager
+    /// [`Self::truncate`], `f32` and `Complex32` operands are supported rather
+    /// than rejected.
     ///
     /// # Examples
     ///
@@ -491,6 +500,11 @@ where
     ///
     /// The `&mut self` twin of [`Self::truncate_on_session`]. The network is
     /// left unchanged if an error is returned.
+    ///
+    /// Like [`Self::truncate_on_session`], and unlike eager
+    /// [`Self::truncate_mut`], this method supports `f32` and `Complex32`
+    /// operands (preserving their storage dtype) in addition to `f64` and
+    /// `Complex64`.
     ///
     /// # Errors
     ///

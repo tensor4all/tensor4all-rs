@@ -814,14 +814,29 @@ where
     /// `session` via [`TreeTN::truncate_mut_on_session`], so no stage enters
     /// the process-global execution backend.
     ///
-    /// Results are bit-identical across repeated session runs and agree with
-    /// eager [`Self::truncate`] up to the ~1 ULP concrete-session `S * V^H`
-    /// rounding boundary documented on [`TreeTN::truncate_on_session`].
+    /// Results are bit-identical across repeated session runs and, for
+    /// `f64`/`Complex64` operands, agree with eager [`Self::truncate`] up to
+    /// the floating-point rounding difference documented on
+    /// [`TreeTN::truncate_on_session`] (verified within `1e-12` relative
+    /// tolerance in tests).
+    ///
+    /// Unlike eager [`Self::truncate`], which rejects `f32` and `Complex32`
+    /// operands with an unsupported-storage-type error, `truncate_on_session`
+    /// delegates to [`TreeTN::truncate_mut_on_session`] and supports `f32` and
+    /// `Complex32` while preserving the operand dtype.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::truncate`]. The receiver is unchanged
-    /// on error.
+    /// Returns [`PartitionedTreeTNError::InvalidCenter`] when `center` is absent,
+    /// [`PartitionedTreeTNError::InvalidOptions`] when `options` requests an
+    /// invalid bond dimension or SVD policy,
+    /// [`PartitionedTreeTNError::TopologyMismatch`] or
+    /// [`PartitionedTreeTNError::SiteIndexMismatch`] if truncation changes the
+    /// site structure, or [`PartitionedTreeTNError::TreeTN`] for
+    /// canonicalization, SVD, or backend failures on `session`. Unlike eager
+    /// [`Self::truncate`], `f32` and `Complex32` operands are supported rather
+    /// than rejected as unsupported storage types. The receiver is unchanged on
+    /// error.
     ///
     /// # Examples
     ///
