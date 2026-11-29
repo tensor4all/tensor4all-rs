@@ -1037,3 +1037,181 @@ fn lane_add_coverage_matches_serial_on_common_refinement() {
         }
     }
 }
+
+/// Option (b) on #1543: `truncate_on_session` factorizes through
+/// `factorize_*_on_session`, which preserves `f32`/`Complex32` storage, while
+/// eager `truncate` rejects `f32`/`Complex32` (`Unsupported storage type`).
+/// Pin that `add_truncated_on_lanes` succeeds, truncates the bond dimension,
+/// preserves the operand dtype, and matches the exact sum for rank-1 sums,
+/// while eager `add_truncated` rejects the same inputs.
+#[test]
+fn lane_add_truncated_supports_f32_and_c32_while_eager_rejects() {
+    use num_complex::Complex32;
+
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let p00 = Projector::from_pairs([(k.clone(), 0), (s.clone(), 0)]).unwrap();
+    let opts = TruncationOptions::default().with_max_bond_dim(1);
+    let mut lanes = make_lanes(2);
+
+    // 2-node f32 chains sharing the node-1 factor so their direct sum has bond
+    // dim 2 and mathematical rank 1.
+    let make_f32_chain = |seed: f32| {
+        let b = DynIndex::new_dyn(1);
+        let t0 = IdxTensor::from_dense(vec![k.clone(), b.clone()], vec![seed, seed + 1.0]).unwrap();
+        let t1 = IdxTensor::from_dense(vec![b, s.clone()], vec![1.5_f32, 2.5]).unwrap();
+        TreeTN::from_tensors(vec![t0, t1], vec![0usize, 1]).unwrap()
+    };
+    let f32_left = PartitionedTreeTN::from_subdomains(vec![SubDomainTreeTN::new(
+        make_f32_chain(1.25),
+        p00.clone(),
+    )
+    .unwrap()])
+    .unwrap();
+    let f32_right = PartitionedTreeTN::from_subdomains(vec![SubDomainTreeTN::new(
+        make_f32_chain(2.75),
+        p00.clone(),
+    )
+    .unwrap()])
+    .unwrap();
+
+    let f32_eager_err = f32_left.add_truncated(&f32_right, &0, opts).unwrap_err();
+    assert!(
+        matches!(f32_eager_err, PartitionedTreeTNError::TreeTN { .. }),
+        "expected TreeTN error from eager f32 add_truncated, got {f32_eager_err:?}"
+    );
+    assert!(
+        f32_eager_err
+            .to_string()
+            .contains("Unsupported storage type"),
+        "expected Unsupported storage type diagnostic for eager f32, got: {f32_eager_err}"
+    );
+
+    let f32_exact = f32_left.add(&f32_right).unwrap();
+    let f32_trunc = f32_left
+        .add_truncated_on_lanes(&f32_right, &0, opts, None, &mut lanes)
+        .unwrap();
+    assert_eq!(f32_trunc.len(), 1);
+    let f32_patch = f32_trunc.get(&p00).unwrap();
+    assert_eq!(f32_patch.data().link_dims(), vec![1]);
+    for node in 0..2usize {
+        let t = f32_patch
+            .data()
+            .tensor(f32_patch.data().node_index(&node).unwrap())
+            .unwrap();
+        assert!(t.is_f32(), "expected f32 tensor at node {node}");
+    }
+    let f32_trunc_dense = f32_patch
+        .data()
+        .contract_to_tensor()
+        .unwrap()
+        .to_vec::<f32>()
+        .unwrap();
+    let f32_exact_dense = f32_exact
+        .get(&p00)
+        .unwrap()
+        .data()
+        .contract_to_tensor()
+        .unwrap()
+        .to_vec::<f32>()
+        .unwrap();
+    let f32_diff: f32 = f32_trunc_dense
+        .iter()
+        .zip(f32_exact_dense.iter())
+        .map(|(a, e)| (a - e) * (a - e))
+        .sum::<f32>()
+        .sqrt();
+    let f32_ref: f32 = f32_exact_dense.iter().map(|e| e * e).sum::<f32>().sqrt();
+    assert!(
+        f32_diff <= 1e-5 * f32_ref.max(1.0),
+        "f32 truncated sum relative diff {f32_diff:e} / {f32_ref:e} exceeds 1e-5"
+    );
+
+    // 2-node Complex32 chains sharing the node-1 factor (direct sum has bond
+    // dim 2 and mathematical rank 1).
+    let make_c32_chain = |seed: f32| {
+        let b = DynIndex::new_dyn(1);
+        let t0 = IdxTensor::from_dense(
+            vec![k.clone(), b.clone()],
+            vec![
+                Complex32::new(seed, -0.5 * seed),
+                Complex32::new(seed + 1.0, 0.25 * seed),
+            ],
+        )
+        .unwrap();
+        let t1 = IdxTensor::from_dense(
+            vec![b, s.clone()],
+            vec![Complex32::new(1.5, 0.5), Complex32::new(2.0, -0.25)],
+        )
+        .unwrap();
+        TreeTN::from_tensors(vec![t0, t1], vec![0usize, 1]).unwrap()
+    };
+    let c32_left = PartitionedTreeTN::from_subdomains(vec![SubDomainTreeTN::new(
+        make_c32_chain(1.5),
+        p00.clone(),
+    )
+    .unwrap()])
+    .unwrap();
+    let c32_right = PartitionedTreeTN::from_subdomains(vec![SubDomainTreeTN::new(
+        make_c32_chain(2.5),
+        p00.clone(),
+    )
+    .unwrap()])
+    .unwrap();
+
+    let c32_eager_err = c32_left.add_truncated(&c32_right, &0, opts).unwrap_err();
+    assert!(
+        matches!(c32_eager_err, PartitionedTreeTNError::TreeTN { .. }),
+        "expected TreeTN error from eager Complex32 add_truncated, got {c32_eager_err:?}"
+    );
+    assert!(
+        c32_eager_err
+            .to_string()
+            .contains("Unsupported storage type"),
+        "expected Unsupported storage type diagnostic for eager Complex32, got: {c32_eager_err}"
+    );
+
+    let c32_exact = c32_left.add(&c32_right).unwrap();
+    let c32_trunc = c32_left
+        .add_truncated_on_lanes(&c32_right, &0, opts, None, &mut lanes)
+        .unwrap();
+    assert_eq!(c32_trunc.len(), 1);
+    let c32_patch = c32_trunc.get(&p00).unwrap();
+    assert_eq!(c32_patch.data().link_dims(), vec![1]);
+    for node in 0..2usize {
+        let t = c32_patch
+            .data()
+            .tensor(c32_patch.data().node_index(&node).unwrap())
+            .unwrap();
+        assert!(t.is_c32(), "expected Complex32 tensor at node {node}");
+    }
+    let c32_trunc_dense = c32_patch
+        .data()
+        .contract_to_tensor()
+        .unwrap()
+        .to_vec::<Complex32>()
+        .unwrap();
+    let c32_exact_dense = c32_exact
+        .get(&p00)
+        .unwrap()
+        .data()
+        .contract_to_tensor()
+        .unwrap()
+        .to_vec::<Complex32>()
+        .unwrap();
+    let c32_diff: f32 = c32_trunc_dense
+        .iter()
+        .zip(c32_exact_dense.iter())
+        .map(|(a, e)| (a - e).norm_sqr())
+        .sum::<f32>()
+        .sqrt();
+    let c32_ref: f32 = c32_exact_dense
+        .iter()
+        .map(|e| e.norm_sqr())
+        .sum::<f32>()
+        .sqrt();
+    assert!(
+        c32_diff <= 1e-5 * c32_ref.max(1.0),
+        "Complex32 truncated sum relative diff {c32_diff:e} / {c32_ref:e} exceeds 1e-5"
+    );
+}
