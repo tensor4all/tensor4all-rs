@@ -317,15 +317,9 @@ impl<T: Scalar + TTScalar + Default + MatrixLuciScalar> MatrixTCI2Result<T> {
         // matrices `current` and `tail`; an interior core's slab at coordinate `xk`
         // starts at `left * xk` with column stride `left * site` (see
         // `col_major_gemm_ld`), so no slab is copied.
-        fn buffer<T: TTScalar>(core: &Tensor3<T>) -> Result<&[T]> {
-            core.as_col_major_slice()
-                .ok_or_else(|| TCIError::InvalidOperation {
-                    message: "site tensor is not host-backed".to_string(),
-                })
-        }
         let first = tci.site_tensor(0);
         let mut width = first.right_dim();
-        let mut current = Cow::Borrowed(buffer(first)?);
+        let mut current = Cow::Borrowed(col_major_buffer(first)?);
         for (k, &xk) in x.iter().enumerate() {
             let core = tci.site_tensor(k + 1);
             let (left, site) = (core.left_dim(), core.site_dim());
@@ -333,14 +327,14 @@ impl<T: Scalar + TTScalar + Default + MatrixLuciScalar> MatrixTCI2Result<T> {
                 &current,
                 rows,
                 width,
-                buffer(core)?,
+                col_major_buffer(core)?,
                 left * xk,
                 left * site,
                 core.right_dim(),
             ));
             width = core.right_dim();
         }
-        let tail = buffer(tci.site_tensor(n_physical + 1))?;
+        let tail = col_major_buffer(tci.site_tensor(n_physical + 1))?;
         let out = col_major_gemm(&current, rows, width, tail, cols);
         Ok(Matrix::from_col_major_vec(rows, cols, out))
     }
@@ -367,6 +361,14 @@ fn check_physical_point(physical_dims: &[usize], x: &[usize]) -> Result<()> {
     Ok(())
 }
 
+/// Borrows a core's column-major host buffer without copying.
+fn col_major_buffer<T: TTScalar>(core: &Tensor3<T>) -> Result<&[T]> {
+    core.as_col_major_slice()
+        .ok_or_else(|| TCIError::InvalidOperation {
+            message: "site tensor is not host-backed".to_string(),
+        })
+}
+
 /// Column-major `(m x k) * (k x n)` product in plain loops.
 fn col_major_gemm<T: Scalar>(a: &[T], m: usize, k: usize, b: &[T], n: usize) -> Vec<T> {
     col_major_gemm_ld(a, m, k, b, 0, k, n)
@@ -389,12 +391,31 @@ fn col_major_gemm_ld<T: Scalar>(
     b_col_stride: usize,
     n: usize,
 ) -> Vec<T> {
+    col_major_gemm_strided(a, 0, m, m, k, b, b_offset, b_col_stride, n)
+}
+
+/// [`col_major_gemm_ld`] with the `m x k` operand also read in place from `a`:
+/// element `(i, l)` is `a[a_offset + i + a_col_stride * l]`. The summation
+/// order is that of the contiguous product, so the result is bit-identical to
+/// a product with copied operands.
+#[allow(clippy::too_many_arguments)]
+fn col_major_gemm_strided<T: Scalar>(
+    a: &[T],
+    a_offset: usize,
+    a_col_stride: usize,
+    m: usize,
+    k: usize,
+    b: &[T],
+    b_offset: usize,
+    b_col_stride: usize,
+    n: usize,
+) -> Vec<T> {
     let mut out = vec![T::zero(); m * n];
     for j in 0..n {
         for l in 0..k {
             let blj = b[b_offset + l + b_col_stride * j];
             for i in 0..m {
-                out[i + m * j] = out[i + m * j] + a[i + m * l] * blj;
+                out[i + m * j] = out[i + m * j] + a[a_offset + i + a_col_stride * l] * blj;
             }
         }
     }

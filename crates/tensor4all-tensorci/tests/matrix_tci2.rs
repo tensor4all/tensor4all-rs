@@ -12,11 +12,11 @@ use tensor4all_simplett::{AbstractTensorTrain, TTScalar};
 use tensor4all_tensorbackend::Matrix;
 use tensor4all_tensorci::{
     crossinterpolate2, crossinterpolate2_matrix, crossinterpolate2_matrix_with_rng,
-    crossinterpolate2_with_rng, MatrixShape, PivotSearchStrategy, TCI2OptimizationResult,
-    TCI2Options, TCI2Termination,
+    crossinterpolate2_with_rng, FoldedMatrixTT, MatrixShape, MatrixTCI2Result, PivotSearchStrategy,
+    TCI2OptimizationResult, TCI2Options, TCI2Termination,
 };
 
-trait TestScalar: Scalar + TTScalar + Default + MatrixLuciScalar {
+trait TestScalar: Scalar + TTScalar + Default + MatrixLuciScalar + PartialEq + std::fmt::Debug {
     fn make(re: f64, im: f64) -> Self;
 }
 
@@ -187,7 +187,7 @@ fn parity<T: TestScalar>(shape: MatrixShape, pivot_search: PivotSearchStrategy) 
 /// Largest entrywise deviation of the fit from `block` over `points`,
 /// materializing each point once as a dense matrix.
 fn max_deviation<T: TestScalar>(
-    fit: &tensor4all_tensorci::MatrixTCI2Result<T>,
+    fit: &MatrixTCI2Result<T>,
     points: &[Vec<usize>],
     block: impl Fn(&[usize]) -> Matrix<T>,
 ) -> f64 {
@@ -245,6 +245,66 @@ fn reconstruction<T: TestScalar>(shape: MatrixShape, pivot_search: PivotSearchSt
     );
 }
 
+/// The conversions between the `L + 2` chain and the folded train of one fit:
+/// `from_tensor_train` of the fit's chain is `to_folded`, the folded cores
+/// round-trip exactly through `to_tensor_train`, and the unfolded chain
+/// evaluates like the fit's chain on every point at the reconstruction tolerance.
+fn folded_conversions<T: TestScalar>(
+    fit: &MatrixTCI2Result<T>,
+    shape: MatrixShape,
+    physical: &[usize],
+    block: impl Fn(&[usize]) -> Matrix<T>,
+) {
+    let tt = fit.to_tensor_train().unwrap();
+    let folded = fit.to_folded().unwrap();
+
+    // `to_folded` is `from_tensor_train` of the fit's chain (same cores, same bits).
+    let from_chain = FoldedMatrixTT::from_tensor_train(&tt, shape).unwrap();
+    assert_eq!(from_chain.site_tensors(), folded.site_tensors());
+    assert_eq!(from_chain.shape(), shape);
+
+    // Bond bookkeeping against the chain: the folded internal bonds are the
+    // chain's bonds without the two next to the row and column cores.
+    let l = physical.len();
+    let chain_links = tt.link_dims();
+    assert_eq!(folded.link_dims(), chain_links[1..l].to_vec());
+    assert_eq!(folded.link_dims().len(), l - 1);
+    assert_eq!(
+        folded.rank(),
+        chain_links[1..l].iter().copied().max().unwrap_or(1)
+    );
+    for (k, &d) in physical.iter().enumerate() {
+        assert_eq!(folded.site_dim(k), d);
+        assert_eq!(folded.site_tensor(k).dim(1), d);
+    }
+
+    // folded -> chain -> folded reproduces the cores exactly.
+    let unfolded = folded.to_tensor_train().unwrap();
+    assert_eq!(unfolded.len(), l + 2);
+    let again = FoldedMatrixTT::from_tensor_train(&unfolded, shape).unwrap();
+    assert_eq!(again.site_tensors(), folded.site_tensors());
+
+    // chain -> folded -> chain is the same function, not the same cores.
+    let points = all_points(physical);
+    let bound = RECONSTRUCTION_RTOL * scale(&points, &block);
+    for x in &points {
+        let mut at = vec![0; l + 2];
+        at[1..=l].copy_from_slice(x);
+        for j in 0..shape.cols {
+            for i in 0..shape.rows {
+                at[0] = i;
+                at[l + 1] = j;
+                let want = tt.evaluate(&at).unwrap();
+                let got = unfolded.evaluate(&at).unwrap();
+                assert!(
+                    Scalar::abs_sq(got - want).sqrt() < bound,
+                    "unfolded chain vs fit chain at {at:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Folded readout against the `L + 2` readout and the target on every point:
 /// both at the scalar reconstruction tolerance, and the two layouts against
 /// each other at the same tolerance (folding adds only two contractions).
@@ -267,6 +327,7 @@ fn folded_reconstruction<T: TestScalar>(
     assert_eq!(folded.shape(), shape);
     assert_eq!(folded.len(), physical.len());
     assert_eq!(folded.site_dims(), physical);
+    folded_conversions(&fit, shape, physical, block);
 
     let points = all_points(physical);
     let bound = RECONSTRUCTION_RTOL * scale(&points, block);
@@ -835,4 +896,19 @@ fn with_rng_parity_rook_f64() {
 #[test]
 fn with_rng_parity_rook_complex64() {
     with_rng_parity::<Complex64>(PivotSearchStrategy::Rook);
+}
+
+/// Two physical sites: the case between `L == 1` (both ends fold into one core)
+/// and the three-site fits above.
+#[test]
+fn folded_two_sites_f64_and_complex64() {
+    let shape = MatrixShape { rows: 2, cols: 3 };
+    let pivot = vec![1, 1, 2, 1];
+    folded_reconstruction::<f64>(
+        shape,
+        &[3, 4],
+        vec![pivot.clone()],
+        PivotSearchStrategy::Full,
+    );
+    folded_reconstruction::<Complex64>(shape, &[3, 4], vec![pivot], PivotSearchStrategy::Rook);
 }

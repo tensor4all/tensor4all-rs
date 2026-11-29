@@ -577,3 +577,22 @@ fn strided_gemm_reads_a_slab_in_place() {
         );
     }
 }
+
+#[test]
+fn strided_gemm_reads_both_operands_in_place() {
+    // `a` is the slab at site 1 of a 2 x 3 x 2 core (a 2 x 2 matrix), `b` the
+    // slab at site 2 of a 2 x 4 x 3 core (a 2 x 3 matrix).
+    let a_core: Vec<f64> = (0..12).map(|i| 0.5 + i as f64 * 0.37).collect();
+    let b_core: Vec<f64> = (0..24).map(|i| 1.0 - i as f64 * 0.11).collect();
+    let (a_ref, b_ref) = (&a_core, &b_core);
+    let a_slab: Vec<f64> = (0..2)
+        .flat_map(|r| (0..2).map(move |l| a_ref[l + 2 * (1 + 3 * r)]))
+        .collect();
+    let b_slab: Vec<f64> = (0..3)
+        .flat_map(|r| (0..2).map(move |l| b_ref[l + 2 * (2 + 4 * r)]))
+        .collect();
+    let strided = col_major_gemm_strided(&a_core, 2, 2 * 3, 2, 2, &b_core, 2 * 2, 2 * 4, 3);
+    let copied = col_major_gemm(&a_slab, 2, 2, &b_slab, 3);
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&strided), bits(&copied));
+}
