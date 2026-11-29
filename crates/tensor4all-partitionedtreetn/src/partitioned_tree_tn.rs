@@ -1547,7 +1547,12 @@ where
         ensure_refinement_within(atoms.len(), limit)?;
         let left = self.refine_to(&atoms)?;
         let right = other.refine_to(&atoms)?;
-        left.add_patchwise(&right, truncation)
+        let mut summed = left.add_patchwise(&right, truncation)?;
+        // `refine_to` narrows each coverage to the atoms, which would drop
+        // known-zero cells that lie in no patch; keep the documented
+        // intersection of the operands' coverages instead.
+        summed.coverage = intersect_coverages(self.coverage(), other.coverage());
+        Ok(summed)
     }
 
     fn add_patchwise(
