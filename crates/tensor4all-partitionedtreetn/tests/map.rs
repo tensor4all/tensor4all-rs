@@ -311,3 +311,150 @@ fn try_map_patches_drops_coverage_when_projectors_change() {
         .unwrap();
     assert_eq!(mapped.coverage(), None);
 }
+
+#[test]
+fn try_map_patches_preserves_coverage_within_cov_and_rejects_widening() {
+    let site_a = DynIndex::new_dyn(2);
+    let site_b = DynIndex::new_dyn(3);
+    let bond = DynIndex::new_dyn(1);
+    let make_patch = |proj: Projector| -> SubDomainTreeTN<usize> {
+        let t0 = IdxTensor::from_dense(
+            vec![site_a.clone(), bond.clone()],
+            vec![Complex64::new(1.0, 0.0), Complex64::new(2.0, 0.0)],
+        )
+        .unwrap();
+        let t1 = IdxTensor::from_dense(
+            vec![bond.clone(), site_b.clone()],
+            vec![
+                Complex64::new(1.0, 0.0),
+                Complex64::new(2.0, 0.0),
+                Complex64::new(3.0, 0.0),
+            ],
+        )
+        .unwrap();
+        let tree = TreeTN::from_tensors(vec![t0, t1], vec![0usize, 1usize]).unwrap();
+        SubDomainTreeTN::new(tree, proj).unwrap()
+    };
+
+    // Partial coverage on a 2x3 grid: omits (site_a = 1, site_b = 2).
+    let partial_cov = vec![
+        Projector::from_pairs([(site_a.clone(), 0), (site_b.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(site_a.clone(), 0), (site_b.clone(), 1)]).unwrap(),
+        Projector::from_pairs([(site_a.clone(), 0), (site_b.clone(), 2)]).unwrap(),
+        Projector::from_pairs([(site_a.clone(), 1), (site_b.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(site_a.clone(), 1), (site_b.clone(), 1)]).unwrap(),
+    ];
+    let omitted = Projector::from_pairs([(site_a.clone(), 1), (site_b.clone(), 2)]).unwrap();
+    let partition = PartitionedTreeTN::from_subdomains(vec![
+        make_patch(Projector::from_pairs([(site_a.clone(), 0), (site_b.clone(), 0)]).unwrap()),
+        make_patch(Projector::from_pairs([(site_a.clone(), 1), (site_b.clone(), 0)]).unwrap()),
+    ])
+    .unwrap()
+    .with_coverage(partial_cov.clone())
+    .unwrap();
+    let expected_cov = partition.coverage().unwrap().to_vec();
+
+    // 1. Coarsening a patch projector within cov (partial merge on site_a = 0,
+    // which is fully covered across site_b = 0, 1, 2) preserves cov and keeps
+    // the omitted cell (1, 2) outside coverage.
+    let coarsened_within = partition
+        .try_map_patches(|patch| {
+            if patch.projector().get(&site_a) == Some(0) {
+                SubDomainTreeTN::new(
+                    patch.data().clone(),
+                    Projector::from_pairs([(site_a.clone(), 0)])?,
+                )
+            } else {
+                Ok(patch.clone())
+            }
+        })
+        .unwrap();
+    assert_eq!(coarsened_within.coverage(), Some(expected_cov.as_slice()));
+    let dense_err = coarsened_within.to_dense::<Complex64>().unwrap_err();
+    assert!(
+        matches!(
+            dense_err,
+            PartitionedTreeTNError::OutsideCoverage { ref projector } if projector == &omitted
+        ),
+        "expected OutsideCoverage on omitted cell (1, 2), got {dense_err:?}"
+    );
+
+    // 2. Coarsening a patch projector so it reaches outside cov (site_a = 1
+    // covers the omitted cell (1, 2)) fails with OutsideCoverage instead of
+    // dropping coverage to None.
+    let widen_err = partition
+        .try_map_patches(|patch| {
+            if patch.projector().get(&site_a) == Some(1) {
+                SubDomainTreeTN::new(
+                    patch.data().clone(),
+                    Projector::from_pairs([(site_a.clone(), 1)])?,
+                )
+            } else {
+                Ok(patch.clone())
+            }
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            widen_err,
+            PartitionedTreeTNError::OutsideCoverage { ref projector } if projector == &omitted
+        ),
+        "expected OutsideCoverage on omitted cell (1, 2), got {widen_err:?}"
+    );
+
+    // 3. Moving a patch directly onto the omitted cell outside cov fails with OutsideCoverage.
+    let move_outside_err = partition
+        .try_map_patches(|patch| {
+            if patch.projector().get(&site_a) == Some(1) {
+                SubDomainTreeTN::new(patch.data().clone(), omitted.clone())
+            } else {
+                Ok(patch.clone())
+            }
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            move_outside_err,
+            PartitionedTreeTNError::OutsideCoverage { ref projector } if projector == &omitted
+        ),
+        "expected OutsideCoverage on omitted cell (1, 2), got {move_outside_err:?}"
+    );
+
+    // 4. Empty partition with coverage preserves its coverage.
+    let empty_with_cov: PartitionedTreeTN<usize> =
+        PartitionedTreeTN::new().with_coverage(partial_cov).unwrap();
+    let empty_mapped = empty_with_cov
+        .try_map_patches(|_| Err(PartitionedTreeTNError::InvalidCenter))
+        .unwrap();
+    assert_eq!(empty_mapped.coverage(), empty_with_cov.coverage());
+
+    // 5. Contracting out an unprojected site referenced by coverage drops coverage to None
+    // even when stored patch projectors remain unchanged.
+    let partial_unprojected = PartitionedTreeTN::from_subdomains(vec![make_patch(
+        Projector::from_pairs([(site_a.clone(), 0)]).unwrap(),
+    )])
+    .unwrap()
+    .with_coverage(vec![
+        Projector::from_pairs([(site_a.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(site_a.clone(), 1), (site_b.clone(), 0)]).unwrap(),
+    ])
+    .unwrap();
+    let ones_b = IdxTensor::from_dense(
+        vec![site_b.clone()],
+        vec![
+            Complex64::new(1.0, 0.0),
+            Complex64::new(1.0, 0.0),
+            Complex64::new(1.0, 0.0),
+        ],
+    )
+    .unwrap();
+    let reduced = partial_unprojected
+        .try_map_patches(|patch| {
+            let dense = patch.data().to_dense().unwrap();
+            let contracted = dense.contract_pair(&ones_b).unwrap();
+            let new_tree = TreeTN::from_tensors(vec![contracted], vec![0usize]).unwrap();
+            SubDomainTreeTN::new(new_tree, patch.projector().clone())
+        })
+        .unwrap();
+    assert_eq!(reduced.coverage(), None);
+}
