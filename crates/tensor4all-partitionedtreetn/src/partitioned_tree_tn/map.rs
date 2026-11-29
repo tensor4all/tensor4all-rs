@@ -24,17 +24,24 @@ where
     ///
     /// The collected patches are validated through [`Self::from_subdomains`].
     ///
-    /// The coverage contract of [`Self::coverage`] is preserved when `f` returns
-    /// every patch with its original projector. If `f` changes any projector the
-    /// old coverage cannot be transported in general, so the result carries no
-    /// coverage (`None`); re-attach one with [`Self::with_coverage`].
+    /// When [`Self::coverage`] is `Some(cov)` and `cov` remains valid on the
+    /// mapped site space, `cov` is preserved and every output projector must
+    /// lie inside `cov`; any output projector reaching outside `cov` returns
+    /// [`PartitionedTreeTNError::OutsideCoverage`](crate::PartitionedTreeTNError::OutsideCoverage).
+    /// If `f` removes or changes a site index referenced by `cov` so `cov`
+    /// cannot be transported, the result carries no coverage (`None`, meaning
+    /// absent patches read as exact zeros everywhere); re-attach one with
+    /// [`Self::with_coverage`].
     /// `f` is `Sync` so a lane-parallel variant can reuse the same closure
     /// bound without changing callers. On any error, `self` is left untouched.
     ///
     /// # Errors
     ///
-    /// Returns the first error raised by `f`, or the first validation error
-    /// from [`Self::from_subdomains`]:
+    /// Returns the first error raised by `f`,
+    /// [`PartitionedTreeTNError::OutsideCoverage`](crate::PartitionedTreeTNError::OutsideCoverage)
+    /// if `self.coverage()` is `Some(cov)` on a compatible site space and a
+    /// returned patch's projector reaches outside `cov`, or the first
+    /// validation error from [`Self::from_subdomains`]:
     /// [`PartitionedTreeTNError::TopologyMismatch`](crate::PartitionedTreeTNError::TopologyMismatch),
     /// [`PartitionedTreeTNError::SiteIndexMismatch`](crate::PartitionedTreeTNError::SiteIndexMismatch),
     /// [`PartitionedTreeTNError::DTypeMismatch`](crate::PartitionedTreeTNError::DTypeMismatch),
@@ -83,20 +90,10 @@ where
         F: Fn(&SubDomainTreeTN<V>) -> Result<SubDomainTreeTN<V>> + Sync,
     {
         let mut mapped = Vec::with_capacity(self.len());
-        let mut projectors_preserved = true;
-        for (projector, patch) in self.iter() {
-            let new_patch = f(patch)?;
-            projectors_preserved &= new_patch.projector() == projector;
-            mapped.push(new_patch);
+        for (_projector, patch) in self.iter() {
+            mapped.push(f(patch)?);
         }
-        let result = Self::from_subdomains(mapped)?;
-        // A coverage is stated in terms of projectors, so it can only be carried
-        // over when `f` left every projector as it was.
-        if projectors_preserved {
-            Ok(result.with_canonical_coverage(self.coverage().map(<[_]>::to_vec)))
-        } else {
-            Ok(result)
-        }
+        Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())
     }
 
     /// Return the elementwise complex conjugate of every patch in the

@@ -7,10 +7,13 @@
 //! - `None` means the partition is defined everywhere.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Debug;
+use std::hash::Hash;
 
 use tensor4all_core::DynIndex;
 
 use crate::error::{PartitionedTreeTNError, Result};
+use crate::partitioned_tree_tn::PartitionedTreeTN;
 use crate::projector::Projector;
 
 /// Canonicalize a list of coverage projectors: deterministic order, no duplicates.
@@ -177,4 +180,46 @@ pub(crate) fn validate_coverage(
         ensure_covered(stored.borrow(), Some(coverage))?;
     }
     Ok(())
+}
+
+impl<V> PartitionedTreeTN<V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    /// Preserve `coverage` on `self` when `coverage` remains valid on `self`'s
+    /// site space, rejecting any stored patch projector that reaches outside it.
+    ///
+    /// If `coverage` is `None`, or if `coverage` references a site index no
+    /// longer compatible with `self`'s site space, returns `self` with no
+    /// coverage.
+    pub(crate) fn preserve_compatible_coverage(
+        self,
+        coverage: Option<&[Projector]>,
+    ) -> Result<Self> {
+        let Some(cov) = coverage else {
+            return Ok(self);
+        };
+        let site_indices = if let Some(template) = self.data.values().next() {
+            let (sites, _) = template
+                .data()
+                .all_site_indices()
+                .map_err(PartitionedTreeTNError::from)?;
+            Some(sites)
+        } else {
+            None
+        };
+        if validate_coverage(
+            cov,
+            site_indices.as_deref(),
+            std::iter::empty::<&Projector>(),
+        )
+        .is_ok()
+        {
+            for (projector, _) in self.iter() {
+                ensure_covered(projector, Some(cov))?;
+            }
+            return Ok(self.with_canonical_coverage(Some(cov.to_vec())));
+        }
+        Ok(self)
+    }
 }
