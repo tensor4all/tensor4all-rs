@@ -970,3 +970,70 @@ fn lane_add_preserves_f32_and_c32_under_refinement_and_single_node_on_session() 
         assert_eq!(av, ev);
     }
 }
+
+/// Review item on #1543: on the common-refinement path (overlapping layouts
+/// `{k=0}` vs `{s=0}`), coverage coarser than the patches must survive.
+/// `{k=1,s=1}` is a known zero in both operands, so both serial `add` and the
+/// lanes route must carry the full intersection of the operands' coverages
+/// (all four cells), not only the refinement atoms.
+#[test]
+fn lane_add_coverage_matches_serial_on_common_refinement() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+
+    let pk0 = Projector::from_pairs([(k.clone(), 0)]).unwrap();
+    let pk1 = Projector::from_pairs([(k.clone(), 1)]).unwrap();
+    let ps0 = Projector::from_pairs([(s.clone(), 0)]).unwrap();
+    let ps1 = Projector::from_pairs([(s.clone(), 1)]).unwrap();
+
+    let left = PartitionedTreeTN::from_subdomains(vec![SubDomainTreeTN::new(
+        make_complex_chain(&k, &s, &x, 2, 1.0),
+        pk0.clone(),
+    )
+    .unwrap()])
+    .unwrap()
+    .with_coverage(vec![pk0, pk1])
+    .unwrap();
+    let right = PartitionedTreeTN::from_subdomains(vec![SubDomainTreeTN::new(
+        make_complex_chain(&k, &s, &x, 2, 2.0),
+        ps0.clone(),
+    )
+    .unwrap()])
+    .unwrap()
+    .with_coverage(vec![ps0, ps1])
+    .unwrap();
+
+    let serial_exact = left.add(&right).unwrap();
+    let trunc_opts = TruncationOptions::default().with_max_bond_dim(2);
+    let serial_trunc = left.add_truncated(&right, &0, trunc_opts).unwrap();
+
+    // Three refinement atoms carry data; the coverage keeps all four cells.
+    assert_eq!(serial_exact.len(), 3);
+    assert_eq!(serial_exact.coverage().map(<[Projector]>::len), Some(4));
+    assert_eq!(serial_trunc.coverage().map(<[Projector]>::len), Some(4));
+    // The known-zero cell {k=1,s=1} is inside coverage, so materializing works.
+    serial_exact.to_treetn().unwrap();
+
+    let mut lanes_ref = make_lanes(1);
+    let lane1_trunc_ref = left
+        .add_truncated_on_lanes(&right, &0, trunc_opts, None, &mut lanes_ref)
+        .unwrap();
+    assert_partitions_close_to_serial(&lane1_trunc_ref, &serial_trunc, 1e-12);
+
+    for lane_count in [1usize, 2] {
+        let mut lanes = make_lanes(lane_count);
+        for item_sites in [None, Some(vec![k.clone()]), Some(vec![s.clone()])] {
+            let exact = left
+                .add_on_lanes(&right, item_sites.clone(), &mut lanes)
+                .unwrap();
+            assert_partitions_bit_identical(&exact, &serial_exact);
+
+            let trunc = left
+                .add_truncated_on_lanes(&right, &0, trunc_opts, item_sites, &mut lanes)
+                .unwrap();
+            assert_partitions_bit_identical(&trunc, &lane1_trunc_ref);
+            assert_partitions_close_to_serial(&trunc, &serial_trunc, 1e-12);
+        }
+    }
+}
