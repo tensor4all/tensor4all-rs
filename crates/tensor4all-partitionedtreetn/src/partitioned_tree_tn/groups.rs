@@ -144,32 +144,6 @@ where
             }
         }
 
-        let result = Self::from_subdomains(mapped)?;
-        // Preserve input coverage whenever it remains valid on the mapped site
-        // space, and reject any output projector that reaches outside it.
-        if let Some(cov) = self.coverage() {
-            let site_indices = if let Some(template) = result.data.values().next() {
-                let (sites, _) = template
-                    .data()
-                    .all_site_indices()
-                    .map_err(PartitionedTreeTNError::from)?;
-                Some(sites)
-            } else {
-                None
-            };
-            if super::validate_coverage(
-                cov,
-                site_indices.as_deref(),
-                std::iter::empty::<&Projector>(),
-            )
-            .is_ok()
-            {
-                for projector in result.data.keys() {
-                    super::ensure_covered(projector, Some(cov))?;
-                }
-                return Ok(result.with_canonical_coverage(Some(cov.to_vec())));
-            }
-        }
-        Ok(result)
+        Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())
     }
 }
