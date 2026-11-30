@@ -22,7 +22,9 @@ use crate::subdomain_tree_tn::SubDomainTreeTN;
 /// Callback errors are returned as data, never short-circuited, so callers can
 /// apply the shared "first fault in group order wins" rule (see
 /// `GroupOutputCollector`) over callback results and output validation
-/// together. Only an executor failure is an `Err` here.
+/// together. Only an executor failure is an `Err` here. Consequently every
+/// item's callback runs even after an earlier item has failed (the serial path
+/// stops at the first fault); only the reported fault is the same.
 fn run_in_lanes<Item, Out, F>(
     lanes: &mut TenferroLanes,
     items: Vec<Item>,
@@ -40,6 +42,8 @@ where
 
     match outcome {
         Ok(results) => Ok(results),
+        // Unreachable today: the closure above never returns `Err`. Kept as a
+        // typed error in case `map_in_lanes` ever starts reporting one.
         Err(MapInError::Callback(error)) => Err(PartitionedTreeTNError::LaneFanOut {
             message: format!("a lane callback failed unexpectedly: {error}"),
         }),
