@@ -1517,7 +1517,10 @@ fn validate_patching_options(options: &PatchingOptions) -> Result<()> {
     Ok(())
 }
 
-fn validate_adaptive_truncation_options(cutoff: f64, max_bond_dim: Option<usize>) -> Result<()> {
+pub(crate) fn validate_adaptive_truncation_options(
+    cutoff: f64,
+    max_bond_dim: Option<usize>,
+) -> Result<()> {
     if !cutoff.is_finite() || cutoff < 0.0 {
         return Err(PartitionedTreeTNError::InvalidOptions {
             operation: "patching",
@@ -1681,7 +1684,7 @@ where
     Ok((stats, total_volume, total_norm_squared))
 }
 
-fn subdomain_volume<V>(subdomain: &SubDomainTreeTN<V>) -> Result<usize>
+pub(crate) fn subdomain_volume<V>(subdomain: &SubDomainTreeTN<V>) -> Result<usize>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
@@ -1712,7 +1715,7 @@ fn checked_product(
     })
 }
 
-fn checked_finite_sum(values: impl IntoIterator<Item = f64>) -> Result<f64> {
+pub(crate) fn checked_finite_sum(values: impl IntoIterator<Item = f64>) -> Result<f64> {
     values.into_iter().try_fold(0.0, |sum, value| {
         if !value.is_finite() {
             return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);

@@ -6,10 +6,13 @@ mod evaluate;
 mod groups;
 mod lanes_add;
 mod lanes_map;
+mod lanes_truncate;
 mod map;
 mod materialize;
 mod restrict;
 mod summaries;
+
+pub use lanes_truncate::truncate_adaptive_on_lanes;
 
 pub(crate) use coverage::{
     canonicalize_coverage, derive_contraction_coverage, disjoint_cover, ensure_covered,
