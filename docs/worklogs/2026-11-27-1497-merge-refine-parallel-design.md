@@ -74,3 +74,23 @@ keys never re-join. Wider cases require selected splits or initial spectator
 cells; their realistic repeated cost remains unmeasured. The synthetic test's
 work-item/final-value assertions are distinguished from the direct width trace.
 The IR source repository is private, limiting public reproduction.
+
+## November 30 region decision
+
+The [downstream Tolerance runs](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7279511765)
+add a merge-dominated, four-spectator-cell case. The
+[maintainer decision](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7275542014)
+selects region fan-out as the next adaptive change. The
+[sequencing decision](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7284576670)
+puts the separate fixed-layout butterfly (#1566) first in merge order.
+The earlier width-one and parent-granularity results still apply to the
+inputs they measured.
+
+The [region proposal](../design/merge-refine-parallel-execution.md#parallel-incoming-regions)
+validates speculative results with the largest local admission counts across
+all attempted candidates. Validating just the selected counts misses limits
+that would stop a losing probe early. A shared serial retry also preserves
+the ordered dropped-error fold without recording one event per dropped term.
+The retry rate on drop-heavy inputs and the memory and dispatch costs remain
+open measurements. The proposal needs design review and serial-equivalence
+tests before any numerical or performance claims about lane execution.

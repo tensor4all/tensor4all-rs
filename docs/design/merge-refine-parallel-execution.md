@@ -1,8 +1,168 @@
 # Parallel merge-refine execution
 
+## Parallel incoming regions
+
+The [adaptive scope decision](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7275542014)
+selects candidate (b), which runs the incoming regions of one merge level on
+caller-owned CPU lanes. The [sequencing decision](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7284576670)
+puts the [fixed-output-layout butterfly](https://github.com/tensor4all/tensor4all-rs/issues/1566)
+first in merge order and keeps this design in review in parallel. The
+butterfly has its own public entry point and static schedule. Reconsidering
+the adaptive stopping rule is a separate decision after (b) lands.
+
+A region is the `OutputKey` entry described in
+[the baseline](#what-the-baseline-establishes). Each region keeps its serial
+sibling, term, child and candidate order. Finish the current level before
+planning the next. Level-zero operator applications run serially for this
+slice. Parallel leaf applications and splitting the work inside a region
+each have their own implementation scope.
+
+The [downstream serial runs](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7279511765)
+at `rtol = 1e-5` report four incoming jobs per executed merge level, one per
+spectator cell. No case selected a split or dropped a term. Merge dominated
+the patched cases, including the high-rank `16 × 16` depth sweep. This gives
+a representative case for four-lane evaluation and a reason to start with
+the Tolerance policy. The original single-region M6a runs still describe
+width-one workloads.
+
+The following proposal was checked against `4f4ea05c`. The first lane slice
+dispatches `MergePolicy::Tolerance`. Exact and RankGoal retain their serial
+level runners through the shared schedule. Both use a different level
+accounting path in [`schedule.rs`](../../crates/tensor4all-partitionedtreetn/src/reconstruction/schedule.rs).
+Stage-zero coverage validation and `output_regions` resolution stay in the
+shared front end. Grouping by `item_sites` is a separate
+[#1498 decision](https://github.com/tensor4all/tensor4all-rs/issues/1498#issuecomment-7230285776).
+
+### Region evaluation and admission
+
+Use the same region trial for the explicit serial and lane paths. Preserve
+the current shape pass and budget calculation in
+[`tolerance::advance`](../../crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance.rs).
+The region and child shares depend on the level allowance, shapes and
+requested child keys. `RegionTrial::choose` tries the required unsplit
+candidate, the eligible single-axis candidates and then the joint candidate
+when the passing axes warrant it. Keep those calls in their existing
+order. Each candidate starts with the same incoming `RetainedWork` and
+checks the cumulative item and term counts after each child. The selected
+candidate supplies the prefix for the next region. A limit can reject a
+split, change the passing axes and prevent a later probe from being run.
+
+1. Take consecutive jobs in `OutputKey` order, up to one job per available
+   lane in a batch. Each job borrows its immutable region input and runs the
+   region trial with an empty incoming `RetainedWork` and local counters. It
+   retains the selected children, the selected candidate's local item and
+   term totals, and the greatest local item and term totals seen at
+   admission checks across **all reached candidates**, including probes that
+   lose. Track these two maxima as scalars as the serial candidate runs.
+2. Consume the batch in `OutputKey` order. Adopt a successful result when
+   it had no resource rejection or dropped term, and checked additions of
+   the real incoming prefix and both local maxima fit the corresponding
+   limits. This proves that every reached admission check would have
+   passed with the real prefix. The same checks then admit the same
+   candidates, so the same axes pass and the same joint probe, if any, is
+   reached. Advance the real prefix by the **chosen** candidate's local
+   totals.
+3. If that proof fails, or a worker returned an error, discard its
+   speculative result and run that region once on the coordinator using
+   the shared serial trial and the actual counters and prefix. Drop the
+   speculative output before retrying to release its tensors. A required
+   candidate may fail and an optional probe may stop partway through its
+   children. Re-execution preserves the exact failing check, typed error
+   payload, and counters for work before an optional probe stops. Continue
+   to validate later completed trials against the updated prefix, or stop
+   if the serial trial fails.
+
+For a reused result, add the local integer increments with checked
+arithmetic and take the maximum of `max_transient_bond_dim`. Stage the counter
+update before publishing the result. If the checked update fails, use the
+same serial retry to preserve the first failure. Each child's `incurred`
+value stays in the original local fold. Only selected child components
+enter the level ledger, with the existing `hypot` fold in output-key order.
+The diagnostics still count work from probes the serial trial attempted.
+`dropped_error` is a schedule-wide floating-point fold, so a trial that
+dropped a term reruns serially even if its resource checks would pass.
+This avoids keeping an ordered drop-event buffer for every region. It is
+deliberately conservative for workloads that regularly drop terms. Measure
+how often that retry occurs before considering a reusable event buffer.
+
+### Execution, cancellation and storage
+
+The coordinator uses an explicit caller-supplied serial engine for
+preparation, level zero, serial levels and retries. The caller supplies
+the lane engines through `TenferroLanes`. Each lane borrows its engine for
+the original serial numerical operations within one region. Use the same
+CPU engine profile on the coordinator and every lane, with one compute
+thread per engine. The bitwise promise is lane-count identity on one
+machine and build with that fixed profile. Validate engine and placement
+compatibility at the owning boundary and preserve the serial result's
+runtime and gradient metadata. Speculation requires the ability to abandon
+a trial without publishing its effects. Use the shared serial path for
+tracked work when the runtime cannot isolate speculative effects. A
+one-lane call or a level with at most one region uses that path directly
+after ordinary validation.
+
+Use Hataori's ordered batch execution, following the result-as-data idiom
+of [`lanes_map.rs`](../../crates/tensor4all-partitionedtreetn/src/partitioned_tree_tn/lanes_map.rs)
+and [#1556](https://github.com/tensor4all/tensor4all-rs/pull/1556).
+An error reported by a worker cannot cancel a batch because an earlier
+region may fail validation or a resource check first. Join the current
+batch, consume it in order, and stop at the first confirmed typed error.
+Discard later outcomes and submit no further batch or level. An executor
+failure follows the existing `LaneFanOut` error route after the executor
+stops and joins its lanes. Work already inside a numerical kernel can
+finish. The caller receives a complete result or a typed error and can
+reuse the engines after the join.
+
+Batch storage uses contiguous job and result slots and inline accounting.
+This bounds scheduler allocation by batches rather than by regions.
+Callbacks run on the supplied engines. Existing tensor allocations and the
+executor's batch buffers remain part of the peak. At most one batch of
+speculative region results is live beside the
+serial level state. This bounds the number of jobs and buffered results,
+while the existing item and term limits still govern serial admission.
+The bound permits several numerical working sets to coexist. Report peak
+RSS and batch overhead before drawing a performance conclusion.
+
+### Review and verification
+
+- First extract the serial trial and accounting seam. Compare the old and
+  extracted paths before adding worker dispatch. Route every consumed
+  numerical operation through the explicit engine path, including
+  projection, addition, norm, truncation, remasking and residual
+  measurement. Preserve factorization dispatch as well as thread count,
+  and compare the explicit serial route with the existing route under the
+  same CPU profile. The existing Fourier entry still reaches implicit routes
+  in [the front end](../../crates/tensor4all-quanticstransform/src/patched_fourier.rs)
+  and [the residual helper](../../crates/tensor4all-partitionedtreetn/src/reconstruction/engine.rs).
+  Verify the new route with global defaults unavailable. The earlier
+  leaf-application branch is evidence for parts of this migration. Check
+  which changes are needed by this path before reusing them.
+- Compare the explicit serial reference with 1, 2 and 4 lanes. Check stored
+  tensor bits under consistent internal bond renaming, selected children,
+  counters, error-ledger fields and coverage metadata. Include one spectator
+  cell, multiple spectator cells with observed concurrent jobs, a selected
+  split, an `output_regions` filter, and both `Complete` and
+  `ZeroForMissingLeaves` coverage. Check refusal before numerical work.
+- Exercise both limits, including a losing probe whose intermediate peak
+  exceeds the **remaining** cap and a rejected single-axis probe that
+  changes the joint probe's eligibility. Check a nonzero drop with a
+  nonzero prior `dropped_error` to distinguish the serial fold from a
+  subtotal. Check an earlier confirmed error against a later fast failure,
+  no further work submitted after confirmation, full join, reuse after
+  failure, and scheduler allocation counts that do not grow per region
+  within a batch.
+- Measure the one-lane overhead, four-lane elapsed time, retry frequency and
+  peak RSS on a representative four-cell workload. Keep a single-region
+  case as a non-regression control. Use a reviewed protocol and the
+  repository's measurement gate. The downstream observations are serial
+  baselines.
+
 ## Status and decisions for review
 
-Proposal for [#1497](https://github.com/tensor4all/tensor4all-rs/issues/1497).
+The first proposal for [#1497](https://github.com/tensor4all/tensor4all-rs/issues/1497)
+and the sections below record the original diagnostics and earlier
+implementation options. The current sequence is the
+[region slice above](#parallel-incoming-regions).
 The serial baseline is `8ce72e4e`; its numerical sources match the initial
 inspection at `379868e0`. Hataori is pinned to `092eecdd`, tenferro to
 `5df83672`. No `_on_lanes` implementation is included. Maintainer agreement
