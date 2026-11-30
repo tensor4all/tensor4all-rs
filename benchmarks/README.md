@@ -97,6 +97,12 @@ taskset -c 0-4 python3 scripts/run-sum-benchmark.py \
   --output target/sum-gate
 ```
 
+The CPU numbers above are only an example. On many 4-core/8-thread hosts CPU 4
+is the SMT sibling of CPU 0, so that command is refused there. Take the
+measured CPU's siblings from
+`/sys/devices/system/cpu/cpu<N>/topology/thread_siblings_list` and choose
+observers outside that list.
+
 The runner builds the locked release example with the benchmark package’s
 `fourier` feature. It records the actual commit, build command, default CPU
 provider, toolchain, source/lockfile and

@@ -42,10 +42,8 @@ THREADS = ("RAYON_NUM_THREADS", "BLAS_NUM_THREADS", "OMP_NUM_THREADS",
            "TENFERRO_NUM_THREADS")
 METHODS = ("aci", "sequential", "balanced", "density", "exact", "exact_truncate")
 CHECKSUM_FIELDS = ("sum_re", "sum_im", "sum_sq", "maxabs", "weighted_re", "weighted_im")
-# Older saved runs predate the optional Fourier dependency.
-LEGACY_BUILD_COMMAND = ["cargo", "build", "--locked", "--release", "-p", "tensor4all-benchmarks",
-                        "--example", "sum_benchmark", "--message-format=json"]
-BUILD_COMMAND = [*LEGACY_BUILD_COMMAND, "--features", "fourier"]
+BUILD_COMMAND = ["cargo", "build", "--locked", "--release", "-p", "tensor4all-benchmarks",
+                 "--example", "sum_benchmark", "--message-format=json", "--features", "fourier"]
 BUILD_FEATURES = ["default", "fourier"]
 
 
@@ -220,8 +218,16 @@ def audit_affinities(proc, observers, protected, worker_pid=None, worker_cpu=Non
                 fields = (folder / "stat").read_text().rsplit(") ", 1)[1].split()
                 if fields[0] == "Z" or int(fields[6]) & 0x00200000:
                     continue
-            for task in (folder / "task").iterdir():
-                affinity = status_affinity(task / "status")
+            for task in sorted((folder / "task").iterdir()):
+                try:
+                    affinity = status_affinity(task / "status")
+                except (FileNotFoundError, ProcessLookupError):
+                    # A thread that exits after the listing cannot run on the
+                    # protected CPUs afterwards; /proc/stat counters catch any
+                    # noise it caused before exiting.
+                    if task.exists():
+                        raise
+                    continue
                 worker = int(folder.name) == worker_pid
                 if worker and affinity != ({worker_cpu} if worker_cpu is not None else protected):
                     raise ValueError(f"worker thread {task.name} affinity {sorted(affinity)}")
@@ -231,7 +237,7 @@ def audit_affinities(proc, observers, protected, worker_pid=None, worker_cpu=Non
                                          executable=os.fsdecode(command.split(b"\0", 1)[0]),
                                          command_sha256=hashlib.sha256(command).hexdigest(),
                                          affinity=sorted(affinity)))
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             if folder.exists():
                 raise ValueError(f"cannot audit process/thread in {folder}")
         except PermissionError as error:
@@ -801,7 +807,7 @@ def verify_saved_build(protocol, build):
         raise ValueError("missing or inconsistent saved Cargo configuration hashes")
     build_mode = (build["features"], build["build_command"])
     if (build["profile"] != "release" or not build["provider"]
-            or build_mode not in ((BUILD_FEATURES, BUILD_COMMAND), (["default"], LEGACY_BUILD_COMMAND))
+            or build_mode != (BUILD_FEATURES, BUILD_COMMAND)
             or build["cargo_profile"]["opt_level"] != "3"
             or build["cargo_profile"]["debug_assertions"] is not False
             or build["cargo_profile"]["overflow_checks"] is not False):
@@ -908,6 +914,7 @@ def main(argv=None):
             frequency_bounds = frozen_frequency_bounds(host)
             with (output / "samples.jsonl").open("x") as samples:
                 if not args.prepare_only:
+                    total = len(list(schedule(protocol)))
                     for index, (repetition, config) in enumerate(schedule(protocol)):
                         if digest(output / "protocol.json") != frozen_protocol_hash:
                             raise ValueError("frozen protocol changed during measurement")
@@ -920,7 +927,7 @@ def main(argv=None):
                         samples.write(canonical(record) + "\n")
                         samples.flush()
                         os.fsync(samples.fileno())
-                        print(f"{index + 1}/{len(protocol['cases']) * 11 * args.repetitions} {config['family']} {config['method']} {'invalid' if record.get('error') or record['validity_failures'] else 'recorded'}", flush=True)
+                        print(f"{index + 1}/{total} {config['family']} {config['method']} {'invalid' if record.get('error') or record['validity_failures'] else 'recorded'}", flush=True)
                         if record.get("error") or record["validity_failures"]:
                             break  # No selective retries; the missing remainder is inconclusive.
             check_immutable(repo, binary, manifest, protocol["provenance"])

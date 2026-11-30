@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -95,6 +96,35 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 MODULE.audit_affinities(proc, {0, 1}, {2}, 101)
 
+    def test_proc_audit_skips_thread_that_exits_after_listing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory)
+            folder = proc / "100"
+            for tid in (100, 101):
+                (folder / "task" / str(tid)).mkdir(parents=True)
+                (folder / "task" / str(tid) / "status").write_text("Cpus_allowed_list:\t0-1\n")
+            (folder / "cmdline").write_bytes(b"daemon\0")
+            real = MODULE.status_affinity
+
+            def exits(error, remove=True):
+                def read(path):
+                    if path.parent.name == "101":
+                        if remove:
+                            shutil.rmtree(path.parent)
+                        raise error
+                    return real(path)
+                return read
+
+            for error in (FileNotFoundError(), ProcessLookupError()):
+                with patch.object(MODULE, "status_affinity", exits(error)):
+                    tasks = MODULE.audit_affinities(proc, {0, 1}, {2})
+                self.assertEqual([task["tid"] for task in tasks], [100])
+                (folder / "task/101").mkdir()
+                (folder / "task/101/status").write_text("Cpus_allowed_list:\t0-1\n")
+            # A status read that fails while the thread still exists is an audit failure.
+            with patch.object(MODULE, "status_affinity", exits(FileNotFoundError(), remove=False)):
+                with self.assertRaises(ValueError):
+                    MODULE.audit_affinities(proc, {0, 1}, {2})
 
     def test_proc_audit_does_not_mistake_empty_userspace_for_kernel(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -146,10 +176,11 @@ class AnalysisTests(unittest.TestCase):
             protocol["provenance"] |= {key: build[key] for key in ("source_sha256", "cargo_lock_sha256", "binary_sha256", "cargo_config_sha256")}
             protocol["provenance"]["build_sha256"] = MODULE.digest(root / "build.json")
             MODULE.verify_saved_build(protocol, build)
-            legacy = build | {"features": ["default"], "build_command": build["build_command"][:-2]}
-            MODULE.verify_saved_build(protocol, legacy)
+            default_only = build | {"features": ["default"], "build_command": build["build_command"][:-2]}
             with self.assertRaises(ValueError):
-                MODULE.verify_saved_build(protocol, legacy | {"features": ["default", "fourier"]})
+                MODULE.verify_saved_build(protocol, default_only)
+            with self.assertRaises(ValueError):
+                MODULE.verify_saved_build(protocol, default_only | {"features": ["default", "fourier"]})
             audit = [dict(pid=100, tid=100, affinity=[0])]
             protocol["host"] = dict(measured_cpu=2, observer_cpus=[0], protected_cpus=[2, 3],
                                     initial_affinity=[0, 2], runner_affinity=[0], affinity_audit=audit,
