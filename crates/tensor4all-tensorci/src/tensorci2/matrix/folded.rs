@@ -6,6 +6,7 @@ use super::{
     MatrixTCI2Result,
 };
 use crate::error::{Result, TCIError};
+use crate::tensorci2::TCI2OptimizationResult;
 use tensor4all_core::{MatrixLuciScalar, Scalar};
 use tensor4all_simplett::{
     tensor3_from_data, AbstractTensorTrain, SimpleTensorTrain, TTScalar, Tensor3, Tensor3Ops,
@@ -25,6 +26,8 @@ use tensor4all_tensorbackend::Matrix;
 /// `AbstractTensorTrain` (its `sum` and `norm` assume unit boundary bonds, and
 /// [`Self::evaluate`] returns a matrix, not a scalar). The inherent methods
 /// mirror the trait's names instead.
+///
+/// A scalar fit folds to a 1 × 1 train: see [`TCI2OptimizationResult::to_folded`].
 ///
 /// The cores are stored as [`Tensor3`] values, column-major `(left, site,
 /// right)`; [`Self::site_tensors`] borrows them and [`Self::new`] builds a
@@ -766,6 +769,52 @@ impl<T: Scalar + TTScalar + Default + MatrixLuciScalar> MatrixTCI2Result<T> {
             });
         }
         FoldedMatrixTT::from_tensor_train(&self.to_tensor_train()?, self.shape)
+    }
+}
+
+impl<T: Scalar + TTScalar + Default + MatrixLuciScalar> TCI2OptimizationResult<T> {
+    /// The scalar fit as a 1 × 1 folded matrix train.
+    ///
+    /// The cores of [`TensorCI2::to_tensor_train`](crate::TensorCI2::to_tensor_train)
+    /// are used unchanged: the unit outer bonds are the open legs of a 1 × 1
+    /// matrix. No contraction and no copy beyond `to_tensor_train`. Use this to
+    /// handle scalar and matrix fits ([`MatrixTCI2Result::to_folded`])
+    /// uniformly. Do not pass a scalar train to
+    /// [`FoldedMatrixTT::from_tensor_train`]: that expects the `L + 2` chain
+    /// with row and column end sites.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same error as
+    /// [`TensorCI2::to_tensor_train`](crate::TensorCI2::to_tensor_train), for
+    /// example when the site tensors are unavailable.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_simplett::AbstractTensorTrain;
+    /// use tensor4all_tensorci::{crossinterpolate2, MatrixShape, TCI2Options};
+    ///
+    /// let f = |idx: &Vec<usize>| (idx[0] + idx[1] + 1) as f64;
+    /// let fit = crossinterpolate2::<f64, _, fn(&[Vec<usize>]) -> Vec<f64>>(
+    ///     f,
+    ///     None,
+    ///     vec![4, 4],
+    ///     vec![vec![3, 3]],
+    ///     TCI2Options { tolerance: 1e-10, seed: Some(42), ..TCI2Options::default() },
+    /// )
+    /// .unwrap();
+    /// let folded = fit.to_folded().unwrap();
+    /// assert_eq!(folded.shape(), MatrixShape { rows: 1, cols: 1 });
+    /// assert_eq!(folded.len(), 2); // same cores as the scalar train
+    ///
+    /// let m = folded.evaluate(&[2, 3]).unwrap();
+    /// assert!((m[[0, 0]] - 6.0).abs() < 1e-9); // f(2, 3) = 2 + 3 + 1
+    /// assert!((m[[0, 0]] - fit.tci.to_tensor_train().unwrap().evaluate(&[2, 3]).unwrap()).abs() < 1e-12);
+    /// ```
+    pub fn to_folded(&self) -> Result<FoldedMatrixTT<T>> {
+        let tt = self.tci.to_tensor_train()?;
+        FoldedMatrixTT::new(tt.into_site_tensors(), MatrixShape { rows: 1, cols: 1 })
     }
 }
 

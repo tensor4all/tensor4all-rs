@@ -1,4 +1,5 @@
 use super::*;
+use crate::TCI2Options;
 use num_complex::Complex64;
 
 const SHAPE: MatrixShape = MatrixShape { rows: 2, cols: 3 };
@@ -529,4 +530,67 @@ fn link_dim_panics_out_of_range() {
 fn site_dim_panics_out_of_range() {
     let folded = folded_of::<f64>(&[3, 4], &[5]);
     let _ = folded.site_dim(2);
+}
+
+fn scalar_fit() -> TCI2OptimizationResult<f64> {
+    crate::crossinterpolate2::<f64, _, fn(&[Vec<usize>]) -> Vec<f64>>(
+        |x: &Vec<usize>| x.iter().map(|&c| 1.0 + c as f64).product::<f64>() + x[0] as f64,
+        None,
+        vec![3, 2, 4],
+        vec![],
+        TCI2Options {
+            seed: Some(5),
+            tolerance: 1e-12,
+            ..TCI2Options::default()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn scalar_fit_folds_to_a_one_by_one_train_with_the_same_values() {
+    let fit = scalar_fit();
+    let tt = fit.tci.to_tensor_train().unwrap();
+    let folded = fit.to_folded().unwrap();
+    assert_eq!(folded.shape(), MatrixShape { rows: 1, cols: 1 });
+    for x in all_points(&[3, 2, 4]) {
+        let m = folded.evaluate(&x).unwrap();
+        assert_eq!(m[[0, 0]], tt.evaluate(&x).unwrap());
+    }
+}
+
+#[test]
+fn scalar_fit_fold_keeps_length_and_dimensions() {
+    let fit = scalar_fit();
+    let tt = fit.tci.to_tensor_train().unwrap();
+    let folded = fit.to_folded().unwrap();
+    assert_eq!(folded.len(), tt.len());
+    assert_eq!(folded.site_dims(), tt.site_dims());
+    assert_eq!(folded.link_dims(), tt.link_dims());
+}
+
+#[test]
+fn scalar_fit_fold_unfolds_to_the_padded_chain() {
+    let fit = scalar_fit();
+    let tt = fit.tci.to_tensor_train().unwrap();
+    let chain = fit.to_folded().unwrap().to_tensor_train().unwrap();
+    assert_eq!(chain.len(), tt.len() + 2);
+    assert_eq!(chain.site_dims()[0], 1);
+    assert_eq!(chain.site_dims()[tt.len() + 1], 1);
+    for x in all_points(&[3, 2, 4]) {
+        let mut padded = vec![0];
+        padded.extend(&x);
+        padded.push(0);
+        let got = chain.evaluate(&padded).unwrap();
+        assert!((got - tt.evaluate(&x).unwrap()).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn scalar_fit_fold_reports_the_to_tensor_train_error_without_site_tensors() {
+    let mut fit = scalar_fit();
+    fit.tci.invalidate_site_tensors();
+    let expected = fit.tci.to_tensor_train().unwrap_err();
+    let got = fit.to_folded().unwrap_err();
+    assert_eq!(got.to_string(), expected.to_string());
 }
