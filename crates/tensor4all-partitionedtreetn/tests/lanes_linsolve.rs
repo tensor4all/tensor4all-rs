@@ -751,4 +751,35 @@ fn partitioned_linsolve_on_lanes_validation_errors() {
     )
     .unwrap_err();
     assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+
+    // Absent operator block with gradient-tracked a0 fails in `scale_treetn_on_session`
+    // and preserves `IdxTensorError` in the `Error::source()` chain.
+    let tracked_a0 = AnyScalar::new_real(2.0).enable_grad().unwrap();
+    let err = partitioned_linsolve_on_lanes(
+        &mut lanes,
+        &empty,
+        &non_empty,
+        non_empty.clone(),
+        &0usize,
+        LinsolveOptions::default().with_coefficients(tracked_a0, AnyScalar::new_real(1.0)),
+        None,
+        None,
+    )
+    .unwrap_err();
+    let mut has_idx_tensor_source = false;
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&err);
+    while let Some(src) = cur {
+        if src
+            .downcast_ref::<tensor4all_core::IdxTensorError>()
+            .is_some()
+        {
+            has_idx_tensor_source = true;
+            break;
+        }
+        cur = src.source();
+    }
+    assert!(
+        has_idx_tensor_source,
+        "expected IdxTensorError in Error::source() chain, got: {err:?}"
+    );
 }

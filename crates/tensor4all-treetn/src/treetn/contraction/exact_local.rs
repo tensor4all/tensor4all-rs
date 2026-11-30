@@ -96,6 +96,34 @@ where
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
+    let retained = prepare_local_exact(a, b, center, topology)?;
+    let result = contract_local_exact_impl(
+        a,
+        b,
+        |lhs, rhs| lhs.contract_pair(rhs).map_err(anyhow::Error::from),
+        |tensor, old_indices, product_link| {
+            tensor
+                .fuse_indices(old_indices, product_link, LinearizationOrder::ColumnMajor)
+                .map_err(anyhow::Error::from)
+        },
+    )?;
+    prune_to_nodes(result, center, &retained, |lhs, rhs| {
+        lhs.contract_pair(rhs).map_err(anyhow::Error::from)
+    })
+    .map_err(TreeTNOperationError::from)
+}
+
+fn prepare_local_exact<T, V>(
+    a: &TreeTN<T, V>,
+    b: &TreeTN<T, V>,
+    center: &V,
+    topology: ContractionTopology,
+) -> std::result::Result<HashSet<V>, TreeTNOperationError>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
     a.validate_tree()?;
     b.validate_tree()?;
     if a.node_count() == 0 || !a.same_topology(b) || a.node_index(center).is_none() {
@@ -132,21 +160,8 @@ where
     }
     let has_outputs = output_site_nodes(a, b);
     let chain = zipup_chain_order(a, b, center);
-    let retained = output_nodes(a, center, topology, chain.as_deref(), has_outputs)?;
-    let result = contract_local_exact_impl(
-        a,
-        b,
-        |lhs, rhs| lhs.contract_pair(rhs).map_err(anyhow::Error::from),
-        |tensor, old_indices, product_link| {
-            tensor
-                .fuse_indices(old_indices, product_link, LinearizationOrder::ColumnMajor)
-                .map_err(anyhow::Error::from)
-        },
-    )?;
-    prune_to_nodes(result, center, &retained, |lhs, rhs| {
-        lhs.contract_pair(rhs).map_err(anyhow::Error::from)
-    })
-    .map_err(TreeTNOperationError::from)
+    output_nodes(a, center, topology, chain.as_deref(), has_outputs)
+        .map_err(TreeTNOperationError::from)
 }
 
 pub(crate) fn contract_local_exact_on_session<V>(
@@ -159,41 +174,7 @@ pub(crate) fn contract_local_exact_on_session<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
-    a.validate_tree()?;
-    b.validate_tree()?;
-    if a.node_count() == 0 || !a.same_topology(b) || a.node_index(center).is_none() {
-        return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
-            "exact local contraction needs matching nonempty trees and an existing center"
-        )));
-    }
-    let (b_indices, b_nodes) = b.all_site_indices()?;
-    let b_sites: HashMap<_, _> = b_indices.into_iter().zip(b_nodes).collect();
-    let (a_indices, a_nodes) = a.all_site_indices()?;
-    for (index, node) in a_indices.into_iter().zip(a_nodes) {
-        if let Some(other_node) = b_sites.get(&index.conj()) {
-            if other_node != &node {
-                return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
-                    "exact local contraction: shared site index is assigned to different nodes"
-                )));
-            }
-        }
-    }
-    for (left, right) in a.site_index_network().edges() {
-        let dimension = |tree: &TreeTN<tensor4all_core::IdxTensor, V>| {
-            tree.edge_between(&left, &right)
-                .and_then(|edge| tree.bond_index(edge))
-                .map(IndexLike::dim)
-        };
-        let (left_dim, right_dim) = dimension(a).zip(dimension(b)).ok_or_else(|| {
-            TreeTNOperationError::invalid_graph(anyhow::anyhow!(
-                "exact local contraction: missing edge bond"
-            ))
-        })?;
-        checked_product_bond_dimension(left_dim, right_dim)?;
-    }
-    let has_outputs = output_site_nodes(a, b);
-    let chain = zipup_chain_order(a, b, center);
-    let retained = output_nodes(a, center, topology, chain.as_deref(), has_outputs)?;
+    let retained = prepare_local_exact(a, b, center, topology)?;
     let session = std::cell::RefCell::new(session);
     let result = contract_local_exact_impl(
         a,

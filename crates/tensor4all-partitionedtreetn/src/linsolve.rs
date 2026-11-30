@@ -528,8 +528,11 @@ where
     let tensor = result
         .tensor(node_idx)
         .ok_or_else(|| PartitionedTreeTNError::tree("scale tensor missing from TreeTN"))?;
-    let scaled = scale_on_session(session, tensor, scalar)
-        .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
+    let scaled = scale_on_session(session, tensor, scalar).map_err(|err| {
+        PartitionedTreeTNError::TreeTN {
+            source: anyhow::Error::new(err).into(),
+        }
+    })?;
     result
         .replace_tensor(node_idx, scaled)
         .map_err(PartitionedTreeTNError::from)?;
