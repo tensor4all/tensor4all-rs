@@ -133,8 +133,8 @@ fn reference_values<T: CachedEvaluatorTestScalar>(
 fn assert_values_close<T: CachedEvaluatorTestScalar>(actual: &[T], expected: &[T], label: &str) {
     assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
     for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
-        let a_any = a.clone().into_any_scalar();
-        let e_any = e.clone().into_any_scalar();
+        let a_any = (*a).into_any_scalar();
+        let e_any = (*e).into_any_scalar();
         let dr = (a_any.real() - e_any.real()).abs();
         let di = (a_any.imag() - e_any.imag()).abs();
         let err = dr.hypot(di);
