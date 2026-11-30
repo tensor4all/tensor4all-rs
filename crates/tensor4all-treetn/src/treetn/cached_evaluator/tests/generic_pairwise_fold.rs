@@ -31,7 +31,8 @@ fn branched_generic_fixture<T: CachedEvaluatorTestScalar>(
 ) {
     let s0a = DynIndex::new_dyn(2);
     let s0b = DynIndex::new_dyn(2);
-    let s1 = DynIndex::new_dyn(2);
+    let s1a = DynIndex::new_dyn(2);
+    let s1b = DynIndex::new_dyn(2);
     let s2 = DynIndex::new_dyn(2);
     let s3 = DynIndex::new_dyn(2);
     let s4 = DynIndex::new_dyn(2);
@@ -60,8 +61,19 @@ fn branched_generic_fixture<T: CachedEvaluatorTestScalar>(
     } else {
         vec![s0a.clone(), b01.clone(), b02.clone(), b03.clone()]
     };
+    let t1_indices = if multi_site {
+        vec![
+            s1a.clone(),
+            s1b.clone(),
+            b01.clone(),
+            b14.clone(),
+            b15.clone(),
+        ]
+    } else {
+        vec![s1a.clone(), b01.clone(), b14.clone(), b15.clone()]
+    };
     let t0 = make_tensor(t0_indices, 1);
-    let t1 = make_tensor(vec![s1.clone(), b01.clone(), b14.clone(), b15.clone()], 101);
+    let t1 = make_tensor(t1_indices, 101);
     let t2 = make_tensor(vec![s2.clone(), b02.clone()], 201);
     let t3 = make_tensor(vec![s3.clone(), b03.clone()], 301);
     let t4 = make_tensor(vec![s4.clone(), b14.clone()], 401);
@@ -74,9 +86,9 @@ fn branched_generic_fixture<T: CachedEvaluatorTestScalar>(
     .unwrap();
 
     let sites = if multi_site {
-        vec![s0a, s0b, s1, s2, s3, s4, s5]
+        vec![s0a, s0b, s1a, s1b, s2, s3, s4, s5]
     } else {
-        vec![s0a, s1, s2, s3, s4, s5]
+        vec![s0a, s1a, s2, s3, s4, s5]
     };
 
     let n_sites = sites.len();

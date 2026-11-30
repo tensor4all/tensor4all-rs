@@ -267,6 +267,41 @@ impl<'route, 'session> CachedEvaluationRoute<'route, 'session> {
         }
     }
 
+    /// Folds `operands` left-to-right pairwise in their assembled positional
+    /// order so the generic evaluator path never invokes an N-ary contraction
+    /// planner, while keeping every pairwise step on the same `route` / session.
+    fn contract_pairwise(
+        &mut self,
+        operands: Vec<IdxTensor>,
+        options: ContractionOptions<'_>,
+    ) -> Result<IdxTensor> {
+        let mut iter = operands.into_iter();
+        let mut acc = iter
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("contract_pairwise requires at least one operand"))?;
+        #[cfg(test)]
+        GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
+            let mut counts = cell.get();
+            counts.pairwise_fold_calls += 1;
+            cell.set(counts);
+        });
+        for operand in iter {
+            #[cfg(test)]
+            let on_session = self.session.is_some();
+            acc = self.contract_nary(&[&acc, &operand], options)?;
+            #[cfg(test)]
+            GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
+                let mut counts = cell.get();
+                counts.pairwise_steps += 1;
+                if on_session {
+                    counts.pairwise_session_steps += 1;
+                }
+                cell.set(counts);
+            });
+        }
+        Ok(acc)
+    }
+
     fn select_indices(
         &mut self,
         tensor: &IdxTensor,
@@ -5327,8 +5362,7 @@ where
 
         let retain = [assignment_index.clone()];
         let options = ContractionOptions::new().with_retain_indices(&retain);
-        let operand_refs = operands.iter().collect::<Vec<_>>();
-        let tensor = route.contract_nary(&operand_refs, options).context(
+        let tensor = route.contract_pairwise(operands, options).context(
             "TreeTNCachedEvaluator::evaluate_batched: failed to contract batched directed message",
         )?;
         let tensor = ensure_assignment_axis_last(tensor, &assignment_index, route)?;
@@ -6079,8 +6113,7 @@ where
         } else {
             let retain = [point_index.clone()];
             let options = ContractionOptions::new().with_retain_indices(&retain);
-            let operand_refs = operands.iter().collect::<Vec<_>>();
-            route.contract_nary(&operand_refs, options).context(
+            route.contract_pairwise(operands, options).context(
                 "TreeTNCachedEvaluator::evaluate_batched: failed to contract center batch",
             )?
         };
