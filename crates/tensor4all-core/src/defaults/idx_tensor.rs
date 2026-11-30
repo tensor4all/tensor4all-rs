@@ -10071,6 +10071,15 @@ impl IdxTensor {
     /// `operation`, so neither AD tracking nor a structured payload can be dropped silently, and no
     /// default-context entry happens behind the caller's held session. Every floating dtype the
     /// compatibility route serves is accepted, and the result keeps the operand's own precision.
+    /// Return already-materialized compact host storage without entering any
+    /// execution backend.
+    pub(crate) fn existing_compact_storage(&self) -> Option<Arc<Storage>> {
+        match &self.storage {
+            IdxTensorStorage::Materialized(storage) => Some(Arc::clone(storage)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn session_dense_operand(
         &self,
         operation: &'static str,

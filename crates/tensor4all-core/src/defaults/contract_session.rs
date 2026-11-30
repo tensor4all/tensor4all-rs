@@ -1276,9 +1276,12 @@ pub fn structured_outer_product_ones(
 ) -> Result<IdxTensor, IdxTensorError> {
     const OP: &str = "structured_outer_product_ones";
     let check_all_ones = |tensor: &IdxTensor, side: &str| -> Result<(), IdxTensorError> {
-        let storage = tensor
-            .storage()
-            .map_err(|err| IdxTensorError::operation(OP, anyhow::Error::from(err)))?;
+        let storage = tensor.existing_compact_storage().ok_or_else(|| {
+            IdxTensorError::operation(
+                OP,
+                anyhow::anyhow!("{side} operand must hold compact host storage"),
+            )
+        })?;
         let is_ones = if let Ok(Some(slice)) = storage.payload_f64_col_major_view_if_contiguous() {
             slice.iter().all(|&v| v == 1.0_f64)
         } else if let Ok(Some(slice)) = storage.payload_c64_col_major_view_if_contiguous() {
@@ -1308,9 +1311,12 @@ pub fn structured_outer_product_ones(
     let rhs_inds = rhs.indices().to_vec();
     let (lhs_dims, lhs_classes) =
         if lhs.storage_kind() != tensor4all_tensorbackend::StorageKind::Dense {
-            let s = lhs
-                .storage()
-                .map_err(|err| IdxTensorError::operation(OP, anyhow::Error::from(err)))?;
+            let s = lhs.existing_compact_storage().ok_or_else(|| {
+                IdxTensorError::operation(
+                    OP,
+                    anyhow::anyhow!("lhs operand must hold compact host storage"),
+                )
+            })?;
             (s.payload_dims().to_vec(), s.axis_classes().to_vec())
         } else {
             let dims: Vec<usize> = lhs_inds.iter().map(IndexLike::dim).collect();
@@ -1319,9 +1325,12 @@ pub fn structured_outer_product_ones(
         };
     let (rhs_dims, rhs_classes) =
         if rhs.storage_kind() != tensor4all_tensorbackend::StorageKind::Dense {
-            let s = rhs
-                .storage()
-                .map_err(|err| IdxTensorError::operation(OP, anyhow::Error::from(err)))?;
+            let s = rhs.existing_compact_storage().ok_or_else(|| {
+                IdxTensorError::operation(
+                    OP,
+                    anyhow::anyhow!("rhs operand must hold compact host storage"),
+                )
+            })?;
             (s.payload_dims().to_vec(), s.axis_classes().to_vec())
         } else {
             let dims: Vec<usize> = rhs_inds.iter().map(IndexLike::dim).collect();
