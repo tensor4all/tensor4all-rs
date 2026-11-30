@@ -771,6 +771,29 @@ pub(crate) fn compact_on_session(
     IdxTensor::publish_dense_session_result_owned(tensor.indices().to_vec(), value)
 }
 
+/// Extract compact host storage for one operand on the caller's session without entering any runtime.
+fn compact_storage_on_session(
+    op: &'static str,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    tensor: &IdxTensor,
+) -> Result<Arc<tensor4all_tensorbackend::Storage>, IdxTensorError> {
+    match tensor.session_dense_operand(op)? {
+        SessionDenseOperand::Storage(storage, _) => Ok(storage),
+        operand @ SessionDenseOperand::Read(_, _) => {
+            let value = materialize_on_session(op, session, operand)?;
+            let compact =
+                IdxTensor::publish_dense_session_result_owned(tensor.indices().to_vec(), value)?;
+            match compact.session_dense_operand(op)? {
+                SessionDenseOperand::Storage(storage, _) => Ok(storage),
+                SessionDenseOperand::Read(_, _) => Err(anyhow_error(
+                    op,
+                    anyhow::anyhow!("published dense session result was not compact host storage"),
+                )),
+            }
+        }
+    }
+}
+
 /// Contract a connected tensor network on a caller-held explicit session.
 ///
 /// The runtime-free counterpart of [`contract_with_options`](crate::contract_with_options)
@@ -1062,10 +1085,7 @@ pub fn scale_on_session(
             ),
         ));
     }
-    let compact = compact_on_session(OP, session, tensor)?;
-    let storage = compact
-        .storage()
-        .map_err(|error| anyhow_error(OP, anyhow::Error::new(error)))?;
+    let storage = compact_storage_on_session(OP, session, tensor)?;
     let scaled = storage.scale(&scalar.to_backend_scalar());
     IdxTensor::from_storage(tensor.indices().to_vec(), Arc::new(scaled))
 }
@@ -1126,14 +1146,8 @@ pub fn axpby_on_session(
         ));
     }
     let rhs_aligned = permute_indices_on_session(session, rhs, lhs.indices())?;
-    let lhs_compact = compact_on_session(OP, session, lhs)?;
-    let rhs_compact = compact_on_session(OP, session, &rhs_aligned)?;
-    let lhs_storage = lhs_compact
-        .storage()
-        .map_err(|error| anyhow_error(OP, anyhow::Error::new(error)))?;
-    let rhs_storage = rhs_compact
-        .storage()
-        .map_err(|error| anyhow_error(OP, anyhow::Error::new(error)))?;
+    let lhs_storage = compact_storage_on_session(OP, session, lhs)?;
+    let rhs_storage = compact_storage_on_session(OP, session, &rhs_aligned)?;
     let combined = lhs_storage
         .axpby(
             &a.to_backend_scalar(),
