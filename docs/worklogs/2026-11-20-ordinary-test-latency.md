@@ -22,8 +22,19 @@
   scanned the whole graph, and conjugation handling repeatedly allocated slot
   tables and copied shape metadata. The repair belongs in tenferro-rs
   (tensor4all/tenferro-rs#2678, with the matching Hataori pin in
-  tensor4all/hataori-rs#52). The SDK pins here stay at the revisions on `main`;
-  they move only to commits that are on the upstream default branches.
+  tensor4all/hataori-rs#52). The SDK pins first stayed at the revisions on
+  `main`, so they would move only to commits on the upstream default branches.
+  After both repairs merged, tenferro moved to `2bd44458` (the tenferro-rs#2678
+  merge) and Hataori to `57d160a4` on its `main`, which pins the same tenferro
+  revision, so one tenferro identity resolves. tenferro's own `main` was not
+  used: Hataori does not pin it yet.
+- The repaired tenferro revision also contains tenferro-rs#2725, which accepts
+  rectangular input to the tenferro-backed full-pivot LU. That contract is
+  accepted, not hidden: the backend and session tests that expected a
+  non-square rejection now check the rectangular factor shapes and
+  `P A Qᵀ = L U`, and the rejection path is covered by a rank-1 input. The
+  colmat-backed capped LU and the full-pivot solve keep their own square
+  checks.
 
 ## Verification conclusions and constraints
 
@@ -36,12 +47,21 @@
   the historical error of approximately `7.72e-5`.
 - Independent fixture review found no actionable defects. The original broad
   oracle and exponential witnesses remain available to nightly execution.
-- `Cargo.toml`, `Cargo.lock`, and the CUDA feature fixture lock are identical
-  to `main`. On those pins, all 2,072 ordinary checks across the five affected
-  crates pass in release mode.
+- Before the pin bump, `Cargo.toml`, `Cargo.lock`, and the CUDA feature
+  fixture lock were identical to `main`. On those pins, all 2,072 ordinary
+  checks across the five affected crates passed in release mode.
+- With the repaired pins, the GSE fixture runs in about 0.5 s and the
+  coefficient-gradient solve in about 0.3 s. Before, they took 5.2 s and 1.35 s,
+  measured in isolation on one macOS machine with the `ci` profile. Both
+  fixtures and their assertions are unchanged. The only other lock change the
+  bump brings is `t4a-cuda-kernels` 0.4, which the new tenferro GPU crate
+  requires.
+- The CUDA feature configuration, which builds the new GPU code and
+  `t4a-cuda-kernels` 0.4, and the HDF5 crates were not built locally; hosted CI
+  covers them.
 - Strict local Clippy on Homebrew Rust 1.98 reports pre-existing
   `nonminimal_bool` diagnostics in unchanged core/treetn code. The focused
   changed-crate lint check passes with only that diagnostic allowed; no lint
-  suppression was added to source. Exact-head hosted CI remains pending.
+  suppression was added to source.
 - Local disk pressure required removing only task-owned completed validation
   artifacts; no other worktree's artifacts were removed.

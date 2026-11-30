@@ -1329,14 +1329,17 @@ impl<'session> Session<'session> {
         )
     }
 
-    /// Full-pivoting LU decomposition `P A Q = L U`, returning
+    /// Full-pivoting LU decomposition `P A Qᵀ = L U`, returning
     /// `(P, L, U, Q, parity)`.
+    ///
+    /// `A` may be square or rectangular: for an `m x n` input with
+    /// `k = min(m, n)`, `P` is `m x m`, `L` is unit-lower `m x k`, `U` is upper
+    /// `k x n` and `Q` is `n x n`.
     ///
     /// # Errors
     ///
-    /// Returns [`tenferro_tensor::Error::Validation`] for a non-square `A` or an
-    /// unsupported dtype, and [`tenferro_tensor::Error::BackendSource`] when the
-    /// factorization itself fails.
+    /// Returns a [`tenferro_tensor::Error`] when `A` has fewer than two axes or
+    /// an unsupported dtype, or when the factorization itself fails.
     ///
     /// # Examples
     ///

@@ -1951,10 +1951,15 @@ where
 }
 
 /// Compute complete-pivoting LU with the configured tenferro backend.
+///
+/// `a` may be square or rectangular; the factor shapes are those documented on
+/// [`full_piv_lu_matrix_owned`].
+///
 /// # Errors
 ///
-/// Returns a [`BackendLinalgError`] when `a` is not host-backed, when the
-/// context rejects the entry, or when the factorization fails.
+/// Returns a [`BackendLinalgError`] when `a` is not host-backed or has fewer
+/// than two axes, when the context rejects the entry, or when the
+/// factorization fails.
 ///
 #[cfg(feature = "global-defaults")]
 pub fn full_piv_lu_backend<T>(
@@ -2001,7 +2006,8 @@ where
 
 /// Compute complete-pivoting LU for a column-major [`Matrix`].
 /// This is a convenience wrapper over [`full_piv_lu_backend`] for callers that
-/// use [`Matrix`] as their dense boundary type.
+/// use [`Matrix`] as their dense boundary type. The matrix may be rectangular;
+/// the factor shapes are those documented on [`full_piv_lu_matrix_owned`].
 /// # Errors
 ///
 /// Returns a [`BackendLinalgError`] when the context rejects the entry
@@ -2064,14 +2070,15 @@ where
 /// the matrix so its column-major buffer can be transferred to tenferro without
 /// cloning the input before factorization.
 /// The returned factors satisfy `P * A * Qᵀ = L * U` when interpreted as
-/// column-major matrices.
+/// column-major matrices. The input may be rectangular: for an `m x n` matrix
+/// with `k = min(m, n)`, `P` is `m x m`, `L` is `m x k`, `U` is `k x n` and `Q`
+/// is `n x n`.
 ///
 /// # Errors
 ///
-/// Returns [`BackendLinalgError`] when the input is not square (tenferro
-/// reports an incompatible shape), the configured backend rejects the scalar
-/// dtype, the complete-pivoting factorization fails, or a factor produced by
-/// the backend cannot be converted back to a matrix.
+/// Returns [`BackendLinalgError`] when the configured backend rejects the
+/// scalar dtype, the complete-pivoting factorization fails, or a factor
+/// produced by the backend cannot be converted back to a matrix.
 ///
 /// # Examples
 /// ```

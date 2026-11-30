@@ -108,12 +108,12 @@ ndarray = "0.17"
 faer = { package = "colmat", version = "0.34.0", default-features = false, features = ["std"] }
 quanticsgrids = { git = "https://github.com/tensor4all/quanticsgrids-rs", rev = "8214b72" }
 hdf5-rt = { git = "https://github.com/tensor4all/hdf5-rt", default-features = false }
-hataori = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "092eecdd949ca8a415085bb978d54b44cabaca67", default-features = false }
-hataori-tenferro = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "092eecdd949ca8a415085bb978d54b44cabaca67" }
-tenferro = { package = "tenferro-runtime", git = "https://github.com/tensor4all/tenferro-rs.git", rev = "5df83672071fd50136d00b821606d5674e8c5f2c", default-features = false }
-tenferro-ad = { git = "https://github.com/tensor4all/tenferro-rs.git", rev = "5df83672071fd50136d00b821606d5674e8c5f2c", default-features = false }
-tenferro-cpu = { git = "https://github.com/tensor4all/tenferro-rs.git", rev = "5df83672071fd50136d00b821606d5674e8c5f2c", default-features = false }
-tenferro-einsum = { git = "https://github.com/tensor4all/tenferro-rs.git", rev = "5df83672071fd50136d00b821606d5674e8c5f2c", default-features = false }
-tenferro-linalg = { git = "https://github.com/tensor4all/tenferro-rs.git", rev = "5df83672071fd50136d00b821606d5674e8c5f2c", default-features = false }
-tenferro-tensor = { git = "https://github.com/tensor4all/tenferro-rs.git", rev = "5df83672071fd50136d00b821606d5674e8c5f2c", default-features = false }
-tenferro-gpu = { git = "https://github.com/tensor4all/tenferro-rs.git", rev = "5df83672071fd50136d00b821606d5674e8c5f2c", default-features = false }
+hataori = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "57d160a4c285e804c99a42f5200d5879ee8829a7", default-features = false }
+hataori-tenferro = { git = "https://github.com/tensor4all/hataori-rs.git", rev = "57d160a4c285e804c99a42f5200d5879ee8829a7" }
+tenferro = { package = "tenferro-runtime", git = "https://github.com/tensor4all/tenferro-rs.git", rev = "2bd44458b819afe7eab2d71bbb97166c59fd4e1a", default-features = false }
+tenferro-ad = { git = "https://github.com/tensor4all/tenferro-rs.git", rev = "2bd44458b819afe7eab2d71bbb97166c59fd4e1a", default-features = false }
+tenferro-cpu = { git = "https://github.com/tensor4all/tenferro-rs.git", rev = "2bd44458b819afe7eab2d71bbb97166c59fd4e1a", default-features = false }
+tenferro-einsum = { git = "https://github.com/tensor4all/tenferro-rs.git", rev = "2bd44458b819afe7eab2d71bbb97166c59fd4e1a", default-features = false }
+tenferro-linalg = { git = "https://github.com/tensor4all/tenferro-rs.git", rev = "2bd44458b819afe7eab2d71bbb97166c59fd4e1a", default-features = false }
+tenferro-tensor = { git = "https://github.com/tensor4all/tenferro-rs.git", rev = "2bd44458b819afe7eab2d71bbb97166c59fd4e1a", default-features = false }
+tenferro-gpu = { git = "https://github.com/tensor4all/tenferro-rs.git", rev = "2bd44458b819afe7eab2d71bbb97166c59fd4e1a", default-features = false }
