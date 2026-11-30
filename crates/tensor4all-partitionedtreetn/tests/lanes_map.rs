@@ -1057,3 +1057,73 @@ fn try_map_patch_groups_on_lanes_preserves_typed_errors_and_leaves_input_untouch
     assert_eq!(seen_keys.len(), 5);
     assert_partitions_bit_identical(&partition, &snapshot);
 }
+
+/// Early group returns the same patch twice (serial: `OverlappingProjectors`),
+/// later group returns a patch failing centre validation (serial:
+/// `InvalidCenter`). The first fault in group order wins on every path (#1555).
+fn assert_first_fault_in_group_order_matches_serial(lane_count: usize) {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(3);
+    let x = DynIndex::new_dyn(2);
+    let specs = [
+        (0, 0, 2, 1.0),
+        (0, 1, 2, 2.0),
+        (1, 0, 2, 3.0),
+        (1, 1, 2, 4.0),
+        (1, 2, 2, 5.0),
+    ];
+    let partition = make_uneven_grouped_partition(&k, &s, &x, &specs);
+    let snapshot = partition.clone();
+    let group_by = std::slice::from_ref(&k);
+
+    // Group k=0 (first): double patch. Group k=1 (later): centre validation fails.
+    let serial = partition
+        .try_map_patch_groups(group_by, |group_proj, group| {
+            if group_proj.get(&k) == Some(0) {
+                Ok(vec![group[0].clone(), group[0].clone()])
+            } else {
+                let mut bad = group[0].clone();
+                bad.truncate(&usize::MAX, TruncationOptions::default())?;
+                Ok(vec![bad])
+            }
+        })
+        .unwrap_err();
+    assert!(
+        matches!(serial, PartitionedTreeTNError::OverlappingProjectors),
+        "serial: expected OverlappingProjectors, got {serial:?}"
+    );
+
+    let mut lanes = make_lanes(lane_count);
+    // Make the later group finish first when there are several lanes.
+    let lane_err = partition
+        .try_map_patch_groups_on_lanes(
+            group_by,
+            |group_proj, group, _session| {
+                if group_proj.get(&k) == Some(0) {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    Ok(vec![group[0].clone(), group[0].clone()])
+                } else {
+                    let mut bad = group[0].clone();
+                    bad.truncate(&usize::MAX, TruncationOptions::default())?;
+                    Ok(vec![bad])
+                }
+            },
+            &mut lanes,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(lane_err, PartitionedTreeTNError::OverlappingProjectors),
+        "{lane_count} lane(s): expected OverlappingProjectors, got {lane_err:?}"
+    );
+    assert_partitions_bit_identical(&partition, &snapshot);
+}
+
+#[test]
+fn try_map_patch_groups_on_lanes_first_fault_in_group_order_one_lane() {
+    assert_first_fault_in_group_order_matches_serial(1);
+}
+
+#[test]
+fn try_map_patch_groups_on_lanes_first_fault_in_group_order_four_lanes() {
+    assert_first_fault_in_group_order_matches_serial(4);
+}

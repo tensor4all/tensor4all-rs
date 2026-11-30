@@ -11,6 +11,65 @@ use crate::partitioned_tree_tn::PartitionedTreeTN;
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
 
+/// Accepts group outputs strictly in group order and validates them.
+///
+/// **Fault-ordering rule: the first fault in group order wins.** Faults are
+/// examined group by group (canonical group order); within a group, the
+/// callback's own `Err` comes first, then each returned patch in order is
+/// checked for `ProjectorMismatch` and then `OverlappingProjectors`. Both the
+/// serial [`PartitionedTreeTN::try_map_patch_groups`] and the lane path
+/// `try_map_patch_groups_on_lanes` feed this single collector, so they cannot
+/// disagree on which fault is reported.
+///
+/// To add a new per-output fault kind, add its check in [`Self::accept`] at
+/// the position that defines its precedence. Faults that depend on the whole
+/// output set belong after the loop, in `from_subdomains`.
+pub(super) struct GroupOutputCollector<'a, V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    group_by: &'a [DynIndex],
+    mapped: Vec<SubDomainTreeTN<V>>,
+    seen_projectors: HashSet<Projector>,
+}
+
+impl<'a, V> GroupOutputCollector<'a, V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    pub(super) fn new(group_by: &'a [DynIndex]) -> Self {
+        Self {
+            group_by,
+            mapped: Vec::new(),
+            seen_projectors: HashSet::new(),
+        }
+    }
+
+    /// Validate one group's output; the caller must call this in group order.
+    pub(super) fn accept(
+        &mut self,
+        group_proj: &Projector,
+        out_patches: Vec<SubDomainTreeTN<V>>,
+    ) -> Result<()> {
+        for out_patch in out_patches {
+            for idx in self.group_by {
+                if out_patch.projector().get(idx) != group_proj.get(idx) {
+                    return Err(PartitionedTreeTNError::ProjectorMismatch);
+                }
+            }
+            if !self.seen_projectors.insert(out_patch.projector().clone()) {
+                return Err(PartitionedTreeTNError::OverlappingProjectors);
+            }
+            self.mapped.push(out_patch);
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_mapped(self) -> Vec<SubDomainTreeTN<V>> {
+        self.mapped
+    }
+}
+
 impl<V> PartitionedTreeTN<V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -127,22 +186,13 @@ where
             groups.into_iter().collect();
         ordered_groups.sort_by(|(left, _), (right, _)| left.canonical_cmp(right));
 
-        let mut mapped = Vec::new();
-        let mut seen_projectors = HashSet::new();
+        let mut collector = GroupOutputCollector::new(group_by);
         for (group_proj, group_patches) in &ordered_groups {
+            // Serial path: a fault stops the run before later groups execute.
             let out_patches = f(group_proj, group_patches)?;
-            for out_patch in out_patches {
-                for idx in group_by {
-                    if out_patch.projector().get(idx) != group_proj.get(idx) {
-                        return Err(PartitionedTreeTNError::ProjectorMismatch);
-                    }
-                }
-                if !seen_projectors.insert(out_patch.projector().clone()) {
-                    return Err(PartitionedTreeTNError::OverlappingProjectors);
-                }
-                mapped.push(out_patch);
-            }
+            collector.accept(group_proj, out_patches)?;
         }
+        let mapped = collector.into_mapped();
 
         Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())
     }
