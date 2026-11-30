@@ -2,7 +2,8 @@
 //! scheduling (`schedule_merge_refine_uniform` and
 //! `schedule_merge_refine_uniform_on_lanes`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -14,13 +15,18 @@ use tensor4all_partitionedtreetn::{
     reconstruction::{
         schedule_merge_refine, schedule_merge_refine_uniform,
         schedule_merge_refine_uniform_on_lanes, CoordinateGroup, CoverageContract, MergePolicy,
-        MergeRefineOptions, MergeRefineResult, OutputRegion, ReconstructionTarget,
-        ReconstructionTolerance, SubsetOperatorOptions, UniformMergeRefineOptions,
+        MergeRefineOptions, MergeRefineResult, OperatorApplication, OutputRegion,
+        ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
+        UniformMergeRefineOptions,
     },
-    PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN, SumEngine, TreeTN,
+    PartitionedContractionOptions, PartitionedTreeTN, PartitionedTreeTNError, Projector,
+    SubDomainTreeTN, SumEngine, TreeTN,
 };
 use tensor4all_tensorbackend::with_default_backend;
-use tensor4all_treetn::{IndexMapping, LinearOperator, TruncationOptions};
+use tensor4all_treetn::{
+    contraction::{ContractionMethod, ContractionOptions},
+    ApplyOptions, IndexMapping, LinearOperator, TruncationOptions,
+};
 
 fn make_lanes(count: usize) -> TenferroLanes {
     let engines = (0..count).map(|_| CpuEngine::serial()).collect();
@@ -186,10 +192,10 @@ fn uniform_partition(
     PartitionedTreeTN::from_subdomains(patches).unwrap()
 }
 
+type BitSignature<B> = Vec<(Vec<(usize, usize)>, Vec<Vec<B>>)>;
+
 /// Extract bitwise representation of every retained region in canonical order.
-fn result_bit_signature_f64(
-    result: &MergeRefineResult<usize>,
-) -> Vec<(Vec<(usize, usize)>, Vec<Vec<u64>>)> {
+fn result_bit_signature_f64(result: &MergeRefineResult<usize>) -> BitSignature<u64> {
     let mut out = Vec::new();
     for (proj, terms) in result.regions() {
         assert_eq!(terms.len(), 1);
@@ -221,9 +227,7 @@ fn result_bit_signature_f64(
     out
 }
 
-fn result_bit_signature_c64(
-    result: &MergeRefineResult<usize>,
-) -> Vec<(Vec<(usize, usize)>, Vec<Vec<(u64, u64)>>)> {
+fn result_bit_signature_c64(result: &MergeRefineResult<usize>) -> BitSignature<(u64, u64)> {
     let mut out = Vec::new();
     for (proj, terms) in result.regions() {
         assert_eq!(terms.len(), 1);
@@ -322,9 +326,15 @@ fn uniform_exact_matches_merge_policy_exact_f64_and_c64() {
             },
         ] {
             let uniform_opts = UniformMergeRefineOptions {
-                coordinate_groups: Some(groups.clone()),
-                sum_engine,
-                ..Default::default()
+                merge_refine: MergeRefineOptions {
+                    coordinate_groups: Some(groups.clone()),
+                    ..Default::default()
+                },
+                contraction: PartitionedContractionOptions {
+                    sum_engine,
+                    ..Default::default()
+                },
+                truncation: TruncationOptions::default(),
             };
             let result = schedule_merge_refine_uniform(
                 &preimage,
@@ -337,6 +347,7 @@ fn uniform_exact_matches_merge_policy_exact_f64_and_c64() {
             .unwrap();
 
             assert_eq!(result.report().stopped_regions, 0);
+            assert_eq!(result.report().error_bound, 0.0);
             assert_eq!(
                 result.report().region_count,
                 reference.report().region_count
@@ -349,7 +360,7 @@ fn uniform_exact_matches_merge_policy_exact_f64_and_c64() {
                 .unwrap()
                 .to_dense()
                 .unwrap();
-            let err = dense.sub(&ref_dense).unwrap().maxabs();
+            let err = dense.sub(&ref_dense).unwrap().maxabs().unwrap();
             assert!(
                 err < 1e-12,
                 "is_complex={is_complex} engine={sum_engine:?}: maxabs={err}"
@@ -383,7 +394,10 @@ fn uniform_truncated_within_bound_across_sum_engines() {
         &selection,
         &SubsetOperatorOptions { unitary: true },
         &UniformMergeRefineOptions {
-            coordinate_groups: Some(groups.clone()),
+            merge_refine: MergeRefineOptions {
+                coordinate_groups: Some(groups.clone()),
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -411,10 +425,15 @@ fn uniform_truncated_within_bound_across_sum_engines() {
         },
     ] {
         let opts = UniformMergeRefineOptions {
-            coordinate_groups: Some(groups.clone()),
-            truncation: Some(trunc),
-            sum_engine,
-            ..Default::default()
+            merge_refine: MergeRefineOptions {
+                coordinate_groups: Some(groups.clone()),
+                ..Default::default()
+            },
+            contraction: PartitionedContractionOptions {
+                sum_engine,
+                ..Default::default()
+            },
+            truncation: trunc,
         };
         let res = schedule_merge_refine_uniform(
             &preimage,
@@ -427,6 +446,7 @@ fn uniform_truncated_within_bound_across_sum_engines() {
         .unwrap();
         assert_eq!(res.report().stopped_regions, 0);
         assert!(res.report().max_bond_dim <= 4);
+        let reported_bound = res.report().error_bound;
         let dense = res
             .into_partition()
             .unwrap()
@@ -434,9 +454,51 @@ fn uniform_truncated_within_bound_across_sum_engines() {
             .unwrap()
             .to_dense()
             .unwrap();
-        let rel = dense.sub(&exact_dense).unwrap().norm().unwrap() / exact_dense.norm().unwrap();
+        let abs_err = dense.sub(&exact_dense).unwrap().norm().unwrap();
+        let rel = abs_err / exact_dense.norm().unwrap();
         assert!(rel < 1e-5, "engine={sum_engine:?} rel={rel}");
+        assert!(
+            abs_err <= reported_bound + 1e-12,
+            "engine={sum_engine:?} abs_err={abs_err} exceeded reported_bound={reported_bound}"
+        );
     }
+
+    // Aggressive rank-1 cap forces non-trivial truncation error: verify
+    // `report().error_bound > 0.0` and still bounds the actual dense error.
+    let aggressive = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            coordinate_groups: Some(groups),
+            ..Default::default()
+        },
+        truncation: TruncationOptions::default().with_max_bond_dim(1),
+        ..Default::default()
+    };
+    let res = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &selection,
+        &SubsetOperatorOptions { unitary: true },
+        &aggressive,
+    )
+    .unwrap();
+    let reported_bound = res.report().error_bound;
+    assert!(
+        reported_bound > 0.0,
+        "expected positive error_bound under rank-1 truncation, got {reported_bound}"
+    );
+    let dense = res
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap();
+    let abs_err = dense.sub(&exact_dense).unwrap().norm().unwrap();
+    assert!(
+        abs_err <= reported_bound + 1e-12,
+        "abs_err={abs_err} exceeded reported_bound={reported_bound}"
+    );
 }
 
 #[test]
@@ -464,22 +526,25 @@ fn uniform_periodic_symmetric_2d_with_2x30_spectator_bits() {
         let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
 
         let opts = UniformMergeRefineOptions {
-            output_depth: Some(bits_per_axis),
-            coordinate_groups: Some(groups),
-            truncation: Some(
-                TruncationOptions::default()
-                    .with_svd_policy(
-                        SvdTruncationPolicy::new(1e-12)
-                            .with_squared_values()
-                            .with_discarded_tail_sum(),
-                    )
-                    .with_max_bond_dim(2),
-            ),
-            sum_engine: SumEngine::Nary,
-            ..Default::default()
+            merge_refine: MergeRefineOptions {
+                output_depth: Some(bits_per_axis),
+                coordinate_groups: Some(groups),
+                ..Default::default()
+            },
+            contraction: PartitionedContractionOptions {
+                sum_engine: SumEngine::Nary,
+                ..Default::default()
+            },
+            truncation: TruncationOptions::default()
+                .with_svd_policy(
+                    SvdTruncationPolicy::new(1e-12)
+                        .with_squared_values()
+                        .with_discarded_tail_sum(),
+                )
+                .with_max_bond_dim(2),
         };
 
-        let mut lanes = make_lanes(2);
+        let mut lanes = make_lanes(4);
         let result = schedule_merge_refine_uniform_on_lanes(
             &mut lanes,
             &preimage,
@@ -538,20 +603,34 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
         )
         .with_max_bond_dim(4);
 
-    // f64 bit-for-bit across 1, 2, 4 lanes (both exact and truncated)
+    // f64 bit-for-bit across serial, 1, 2, 4 lanes (both exact and truncated)
     {
         let state = build_chain_state::<f64>(&sites, 2);
         let op = build_hadamard_mpo::<f64>(4);
         let partition = uniform_partition(&state, &selection);
         let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
 
-        for truncation in [None, Some(trunc)] {
+        for truncation in [TruncationOptions::default(), trunc] {
             let opts = UniformMergeRefineOptions {
-                coordinate_groups: Some(groups.clone()),
+                merge_refine: MergeRefineOptions {
+                    coordinate_groups: Some(groups.clone()),
+                    ..Default::default()
+                },
+                contraction: PartitionedContractionOptions {
+                    sum_engine: SumEngine::Nary,
+                    ..Default::default()
+                },
                 truncation,
-                sum_engine: SumEngine::Nary,
-                ..Default::default()
             };
+            let rs = schedule_merge_refine_uniform(
+                &preimage,
+                &0,
+                &op,
+                &selection,
+                &SubsetOperatorOptions { unitary: true },
+                &opts,
+            )
+            .unwrap();
             let mut l1 = make_lanes(1);
             let mut l2 = make_lanes(2);
             let mut l4 = make_lanes(4);
@@ -586,30 +665,50 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
             )
             .unwrap();
 
+            let ss = result_bit_signature_f64(&rs);
             let s1 = result_bit_signature_f64(&r1);
             let s2 = result_bit_signature_f64(&r2);
             let s4 = result_bit_signature_f64(&r4);
+            assert_eq!(ss, s1, "f64 serial vs 1-lane bit mismatch");
             assert_eq!(s1, s2, "f64 1-lane vs 2-lane bit mismatch");
             assert_eq!(s1, s4, "f64 1-lane vs 4-lane bit mismatch");
             assert_eq!(r1.report().region_count, r2.report().region_count);
             assert_eq!(r1.report().additions, r4.report().additions);
+            assert_eq!(
+                r1.report().error_bound.to_bits(),
+                r4.report().error_bound.to_bits()
+            );
         }
     }
 
-    // Complex64 bit-for-bit across 1, 2, 4 lanes (both exact and truncated)
+    // Complex64 bit-for-bit across serial, 1, 2, 4 lanes (both exact and truncated)
     {
         let state = build_complex_chain_state(&sites, 2);
         let op = build_hadamard_mpo::<Complex64>(4);
         let partition = uniform_partition(&state, &selection);
         let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
 
-        for truncation in [None, Some(trunc)] {
+        for truncation in [TruncationOptions::default(), trunc] {
             let opts = UniformMergeRefineOptions {
-                coordinate_groups: Some(groups.clone()),
+                merge_refine: MergeRefineOptions {
+                    coordinate_groups: Some(groups.clone()),
+                    ..Default::default()
+                },
+                contraction: PartitionedContractionOptions {
+                    sum_engine: SumEngine::Binary,
+                    ..Default::default()
+                },
                 truncation,
-                sum_engine: SumEngine::Binary,
-                ..Default::default()
             };
+            let rs = schedule_merge_refine_uniform(
+                &preimage,
+                &0,
+                &op,
+                &selection,
+                &SubsetOperatorOptions { unitary: true },
+                &opts,
+            )
+            .unwrap();
             let mut l1 = make_lanes(1);
             let mut l2 = make_lanes(2);
             let mut l4 = make_lanes(4);
@@ -644,9 +743,11 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
             )
             .unwrap();
 
+            let ss = result_bit_signature_c64(&rs);
             let s1 = result_bit_signature_c64(&r1);
             let s2 = result_bit_signature_c64(&r2);
             let s4 = result_bit_signature_c64(&r4);
+            assert_eq!(ss, s1, "c64 serial vs 1-lane bit mismatch");
             assert_eq!(s1, s2, "c64 1-lane vs 2-lane bit mismatch");
             assert_eq!(s1, s4, "c64 1-lane vs 4-lane bit mismatch");
         }
@@ -672,12 +773,15 @@ fn uniform_output_regions_filter_and_validation() {
         &sites,
         &SubsetOperatorOptions { unitary: true },
         &UniformMergeRefineOptions {
-            coordinate_groups: Some(groups.clone()),
+            merge_refine: MergeRefineOptions {
+                coordinate_groups: Some(groups.clone()),
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
     .unwrap();
-    let full_map: BTreeMap<_, _> = full
+    let full_map: HashMap<_, _> = full
         .regions()
         .map(|(p, t)| (p.clone(), t[0].data().clone().to_dense().unwrap()))
         .collect();
@@ -687,8 +791,11 @@ fn uniform_output_regions_filter_and_validation() {
         OutputRegion::per_axis([(2, 0b11), (1, 1)]),
     ];
     let filtered_opts = UniformMergeRefineOptions {
-        coordinate_groups: Some(groups.clone()),
-        output_regions: Some(wanted),
+        merge_refine: MergeRefineOptions {
+            coordinate_groups: Some(groups.clone()),
+            output_regions: Some(wanted),
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -723,7 +830,7 @@ fn uniform_output_regions_filter_and_validation() {
     for (proj, terms) in filtered_lanes.regions() {
         let expected = full_map.get(proj).expect("filtered region exists in full");
         let actual = terms[0].data().clone().to_dense().unwrap();
-        assert!(actual.sub(expected).unwrap().maxabs() < 1e-12);
+        assert!(actual.sub(expected).unwrap().maxabs().unwrap() < 1e-12);
     }
 
     // Empty output_regions is rejected.
@@ -734,8 +841,11 @@ fn uniform_output_regions_filter_and_validation() {
         &sites,
         &SubsetOperatorOptions { unitary: true },
         &UniformMergeRefineOptions {
-            coordinate_groups: Some(groups.clone()),
-            output_regions: Some(Vec::new()),
+            merge_refine: MergeRefineOptions {
+                coordinate_groups: Some(groups.clone()),
+                output_regions: Some(Vec::new()),
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -750,8 +860,11 @@ fn uniform_output_regions_filter_and_validation() {
         &sites,
         &SubsetOperatorOptions { unitary: true },
         &UniformMergeRefineOptions {
-            coordinate_groups: Some(groups.clone()),
-            output_depth: Some(3),
+            merge_refine: MergeRefineOptions {
+                coordinate_groups: Some(groups.clone()),
+                output_depth: Some(3),
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -766,8 +879,110 @@ fn uniform_output_regions_filter_and_validation() {
         &sites,
         &SubsetOperatorOptions { unitary: true },
         &UniformMergeRefineOptions {
-            coordinate_groups: Some(groups),
-            truncation: Some(TruncationOptions::default().with_max_bond_dim(0)),
+            merge_refine: MergeRefineOptions {
+                coordinate_groups: Some(groups),
+                ..Default::default()
+            },
+            truncation: TruncationOptions::default().with_max_bond_dim(0),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+}
+
+#[test]
+fn uniform_rejects_ignored_adaptive_knobs() {
+    let sites: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let state = build_chain_state::<f64>(&sites, 1);
+    let op = build_hadamard_mpo::<f64>(2);
+    let partition = uniform_partition(&state, &sites);
+    let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+
+    // Reject MergePolicy::RankGoal
+    let err = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                merge_policy: MergePolicy::RankGoal(NonZeroUsize::new(4).unwrap()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+
+    // Reject MergePolicy::Tolerance
+    let err = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                merge_policy: MergePolicy::Tolerance,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+
+    // Reject OperatorApplication::Measured
+    let err = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                application: OperatorApplication::Measured(ApplyOptions::zipup()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+
+    // Reject OperatorApplication::Certified
+    let err = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                application: OperatorApplication::certified(0.5),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+
+    // Reject ContractionMethod::Naive inside PartitionedContractionOptions
+    let err = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            contraction: PartitionedContractionOptions {
+                contraction: ContractionOptions::new(ContractionMethod::Naive),
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -789,8 +1004,14 @@ fn uniform_canonical_first_error_across_lane_counts() {
 
     // Limit of 1 byte causes every butterfly group sum to fail with GroupSumLimit.
     let opts = UniformMergeRefineOptions {
-        coordinate_groups: Some(groups),
-        group_sum_limit_bytes: 1,
+        merge_refine: MergeRefineOptions {
+            coordinate_groups: Some(groups),
+            ..Default::default()
+        },
+        contraction: PartitionedContractionOptions {
+            group_sum_limit_bytes: 1,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -841,19 +1062,22 @@ fn uniform_lanes_zero_global_engine_entry() {
     let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
 
     let opts = UniformMergeRefineOptions {
-        coordinate_groups: Some(groups),
-        truncation: Some(
-            TruncationOptions::default()
-                .with_svd_policy(
-                    SvdTruncationPolicy::new(1e-12)
-                        .with_squared_values()
-                        .with_discarded_tail_sum(),
-                )
-                .with_max_bond_dim(4),
-        ),
-        sum_engine: SumEngine::Nary,
-        coverage: CoverageContract::Complete,
-        ..Default::default()
+        merge_refine: MergeRefineOptions {
+            coordinate_groups: Some(groups),
+            coverage: CoverageContract::Complete,
+            ..Default::default()
+        },
+        contraction: PartitionedContractionOptions {
+            sum_engine: SumEngine::Nary,
+            ..Default::default()
+        },
+        truncation: TruncationOptions::default()
+            .with_svd_policy(
+                SvdTruncationPolicy::new(1e-12)
+                    .with_squared_values()
+                    .with_discarded_tail_sum(),
+            )
+            .with_max_bond_dim(4),
     };
 
     let mut lanes = make_lanes(2);
@@ -893,4 +1117,217 @@ fn uniform_lanes_zero_global_engine_entry() {
     );
     assert_eq!(result.report().stopped_regions, 0);
     assert_eq!(result.report().region_count, 16);
+}
+
+#[test]
+fn uniform_canonical_input_key_summation_order_is_pinned() {
+    // 1-node, 2-bit state with non-associative binary sum values across the 4
+    // canonical InputKeys [00, 01, 10, 11]: ((1.0 + 1e16) - 1e16) + 0.0 == 0.0
+    // whereas reversed order yields ((0.0 - 1e16) + 1e16) + 1.0 == 1.0.
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    // Column-major over [s0, s1]:
+    // (s0=0, s1=0) -> idx 0: 1.0
+    // (s0=1, s1=0) -> idx 1: -1e16
+    // (s0=0, s1=1) -> idx 2: 1e16
+    // (s0=1, s1=1) -> idx 3: 0.0
+    // InputKey order for single axis [s0, s1]: (0,0)=1.0, (0,1)=1e16, (1,0)=-1e16, (1,1)=0.0.
+    // Use an all-ones rank-1 operator on each bit so every output coordinate
+    // sums all 4 input leaves in canonical InputKey order.
+    let state = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0.clone(), s1.clone()], vec![1.0, -1e16, 1e16, 0.0])
+                .unwrap(),
+        ],
+        vec![0usize],
+    )
+    .unwrap();
+    let partition = uniform_partition(&state, &[s0.clone(), s1.clone()]);
+    let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+
+    let mut tensors = Vec::new();
+    let mut in_map = HashMap::new();
+    let mut out_map = HashMap::new();
+    let bond = DynIndex::new_dyn(1);
+    for (i, b_inds) in [vec![bond.clone()], vec![bond]].into_iter().enumerate() {
+        let in_int = DynIndex::new_dyn(2);
+        let out_int = DynIndex::new_dyn(2);
+        let in_true = DynIndex::new_dyn(2);
+        let out_true = DynIndex::new_dyn(2);
+        let mut inds = vec![in_int.clone(), out_int.clone()];
+        inds.extend(b_inds);
+        tensors.push(IdxTensor::from_dense(inds, vec![1.0_f64; 4]).unwrap());
+        in_map.insert(
+            i,
+            IndexMapping {
+                true_index: in_true,
+                internal_index: in_int,
+            },
+        );
+        out_map.insert(
+            i,
+            IndexMapping {
+                true_index: out_true,
+                internal_index: out_int,
+            },
+        );
+    }
+    let op = LinearOperator::new(
+        TreeTN::from_tensors(tensors, vec![0usize, 1]).unwrap(),
+        in_map,
+        out_map,
+    );
+
+    // CoordinateGroup with 2 axes of 1 bit each merges all 4 siblings in one
+    // level in canonical InputKey order [(0,0), (0,1), (1,0), (1,1)]:
+    // (((1.0 + 1e16) - 1e16) + 0.0) == 0.0 (reversed order gives 1.0).
+    let opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            coordinate_groups: Some(vec![
+                CoordinateGroup::new(vec![s0.clone()]),
+                CoordinateGroup::new(vec![s1.clone()]),
+            ]),
+            ..Default::default()
+        },
+        contraction: PartitionedContractionOptions {
+            sum_engine: SumEngine::Binary,
+            ..Default::default()
+        },
+        truncation: TruncationOptions::default(),
+    };
+
+    for n_lanes in [1usize, 2, 4] {
+        let mut lanes = make_lanes(n_lanes);
+        let res = schedule_merge_refine_uniform_on_lanes(
+            &mut lanes,
+            &preimage,
+            &0,
+            &op,
+            &[s0.clone(), s1.clone()],
+            &SubsetOperatorOptions { unitary: false },
+            &opts,
+        )
+        .unwrap();
+        let dense = res
+            .into_partition()
+            .unwrap()
+            .to_treetn()
+            .unwrap()
+            .to_dense()
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        assert_eq!(
+            dense,
+            vec![0.0; 4],
+            "non-associative binary sum must follow canonical InputKey order on {n_lanes} lanes"
+        );
+    }
+}
+
+#[test]
+fn uniform_lanes_zero_global_engine_entry_with_spectators_steiner_gap_and_product() {
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    // Case A: 5-site chain with 1 leaf spectator (selection = sites[0..4]).
+    let sites_leaf: Vec<DynIndex> = (0..5).map(|_| DynIndex::new_dyn(2)).collect();
+    let tree_leaf = build_chain_state::<f64>(&sites_leaf, 2);
+    let part_leaf = uniform_partition(&tree_leaf, &[sites_leaf[0].clone()]);
+    let preimage_leaf = ReconstructionTarget::from_partition(&part_leaf).unwrap();
+    let op_leaf = build_hadamard_mpo::<f64>(4);
+
+    // Case B: 3-site chain with interior Steiner-gap spectator [s0, spec_mid, s1], selection = [s0, s1].
+    let sites_gap: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let tree_gap = build_chain_state::<f64>(&sites_gap, 2);
+    let part_gap = uniform_partition(&tree_gap, &[sites_gap[0].clone()]);
+    let preimage_gap = ReconstructionTarget::from_partition(&part_gap).unwrap();
+    let op_gap = build_hadamard_mpo::<f64>(2);
+
+    // Case C: from_tensor_products preimage on 2 sites (same topology, disjoint site indices).
+    let sites_prod: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let t_left = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense_compact(vec![sites_prod[0].clone()], vec![1.0_f64, 2.0]).unwrap(),
+        ],
+        vec![0usize],
+    )
+    .unwrap();
+    let t_right = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense_compact(vec![sites_prod[1].clone()], vec![3.0_f64, 4.0]).unwrap(),
+        ],
+        vec![0usize],
+    )
+    .unwrap();
+    let sub_left = SubDomainTreeTN::from_treetn(t_left).unwrap();
+    let sub_right = SubDomainTreeTN::from_treetn(t_right).unwrap();
+    let preimage_prod =
+        ReconstructionTarget::from_tensor_products(vec![(sub_left, sub_right)]).unwrap();
+    let op_prod = build_hadamard_mpo::<f64>(2);
+
+    let mut lanes = make_lanes(2);
+    let entered = Arc::new(Barrier::new(2));
+    let entered_bg = Arc::clone(&entered);
+    let hold_duration = Duration::from_millis(600);
+    let holder = std::thread::spawn(move || {
+        tensor4all_tensorbackend::with_default_backend(|_ctx| {
+            entered_bg.wait();
+            std::thread::sleep(hold_duration);
+        });
+    });
+
+    entered.wait();
+    let start = Instant::now();
+
+    let res_leaf = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes,
+        &preimage_leaf,
+        &0,
+        &op_leaf,
+        &sites_leaf[0..4],
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions::default(),
+    )
+    .unwrap();
+    let res_gap = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes,
+        &preimage_gap,
+        &0,
+        &op_gap,
+        &[sites_gap[0].clone(), sites_gap[2].clone()],
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions::default(),
+    )
+    .unwrap();
+    let res_prod = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes,
+        &preimage_prod,
+        &0,
+        &op_prod,
+        &sites_prod,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions::default(),
+    )
+    .unwrap();
+
+    let elapsed = start.elapsed();
+    holder.join().unwrap();
+
+    assert!(
+        elapsed < hold_duration,
+        "uniform_on_lanes with spectators/Steiner-gap/product blocked on global backend ({elapsed:?} >= {hold_duration:?})"
+    );
+    assert_eq!(res_leaf.report().stopped_regions, 0);
+    assert_eq!(res_gap.report().stopped_regions, 0);
+    assert_eq!(res_prod.report().stopped_regions, 0);
+    assert!(
+        (res_gap.into_partition().unwrap().norm().unwrap() - tree_gap.clone().norm().unwrap())
+            .abs()
+            < 1e-10
+    );
+    assert!(
+        (res_prod.into_partition().unwrap().norm().unwrap() - (5.0_f64 * 25.0).sqrt()).abs()
+            < 1e-10
+    );
 }

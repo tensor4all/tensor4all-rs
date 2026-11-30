@@ -185,7 +185,8 @@ pub use defaults::{
     dense_values_on_session, fuse_indices_on_session, index_select_on_session,
     inner_product_on_session, norm_on_session, norm_squared_on_session, permute_indices_on_session,
     permute_on_session, scale_on_session, select_indices_on_session,
-    stack_along_new_index_on_session, sum_on_session,
+    stack_along_new_index_on_session, structured_identity_tensor, structured_outer_product_ones,
+    sum_on_session,
 };
 
 // Re-export linear algebra modules from defaults for backwards compatibility

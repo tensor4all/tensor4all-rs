@@ -1,0 +1,1109 @@
+//! Fixed-output-layout uniform butterfly merge-refine scheduler.
+//!
+//! Unlike the adaptive [`super::schedule_merge_refine`] path (which probes
+//! unsplit candidates and per-axis splits under [`super::MergePolicy`]), this
+//! module executes a deterministic uniform butterfly schedule:
+//!
+//! - **Stage 0** applies the subset operator once per input patch independently
+//!   and restricts each image to its disjoint spectator cells.
+//! - **Levels `1..=output_depth`** deterministically drop one input bit and fix
+//!   one output bit per active axis at every level (filtered by
+//!   `options.merge_refine.output_regions` when set). Because every active axis
+//!   advances by exactly one input bit and one output bit per level, the
+//!   butterfly plan and target output layout are unique. Nothing is ever sized
+//!   to an unsplit network (`stopped_regions == 0`), and every
+//!   `(spectator_cell, output_prefix, input_parent_key)` butterfly group is an
+//!   independent job that runs in parallel on caller-owned [`TenferroLanes`]
+//!   with zero process-global backend re-entry.
+
+use std::{
+    collections::{btree_map::Entry, BTreeMap},
+    fmt::Debug,
+    hash::Hash,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+};
+
+use hataori::{map_in_lanes, MapInError};
+use hataori_tenferro::TenferroLanes;
+use tensor4all_core::{AnyScalar, IdxTensor, SvdTruncationPolicy};
+use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
+use tensor4all_treetn::{
+    apply_linear_operator_to_indices_on_session, ApplyOptions, LinearOperator, SumEngine, TreeTN,
+    TruncationOptions,
+};
+
+use super::super::engine::checked_add;
+use super::super::target::{merging, SubsetOperatorPlan};
+use super::super::{finite, invalid, ReconstructionTarget, SubsetOperatorOptions};
+use super::{
+    spectators, InputKey, MergeCounters, MergePolicy, MergeRefineLevelReport, MergeRefineOptions,
+    MergeRefineRegion, MergeRefineReport, MergeRefineResult, OperatorApplication, OutputKey,
+    ScheduleGeometry,
+};
+use crate::patching::logical_parameter_count;
+use crate::subdomain_tree_tn::{validate_contraction_options, validate_truncation_options};
+use crate::{
+    DynIndex, PartitionedContractionOptions, PartitionedTreeTNError, Projector, Result,
+    SubDomainTreeTN,
+};
+
+/// Configuration for the fixed-output-layout uniform butterfly schedulers
+/// [`schedule_merge_refine_uniform`] and
+/// [`schedule_merge_refine_uniform_on_lanes`].
+///
+/// Composes [`MergeRefineOptions`], [`PartitionedContractionOptions`], and
+/// [`TruncationOptions`] directly rather than re-declaring their fields. Each
+/// butterfly level deterministically drops one input bit and fixes one output
+/// bit per active coordinate axis, so no adaptive rank probing or unsplit
+/// baseline is constructed.
+///
+/// # Defaults and exact vs. truncated mode
+///
+/// - [`TruncationOptions::default()`] (`svd_policy().is_none() &&
+///   max_bond_dim().is_none()`) keeps exact sums without SVD truncation, so
+///   [`MergeRefineReport::error_bound`] stays `0.0`.
+/// - Setting `.with_svd_policy(...)` and/or `.with_max_bond_dim(...)` on
+///   `truncation` truncates each butterfly merge once towards `center` on the
+///   lane's explicit session and records the accumulated truncation error
+///   `‖sum − truncated‖_F` in [`MergeRefineReport::error_bound`] (combined in
+///   L2 across disjoint output regions within each level and summed across
+///   levels by the triangle inequality).
+/// - `contraction.sum_engine` and `contraction.group_sum_limit_bytes` govern
+///   exact sibling summation in each butterfly group. `contraction.contraction`
+///   is validated upfront and otherwise unused because Stage 0 applies the
+///   operator exactly and butterfly merges use `contraction.sum_engine` and
+///   `truncation`.
+/// - `merge_refine.merge_policy` must be [`MergePolicy::Exact`] and
+///   `merge_refine.application` must be [`OperatorApplication::Exact`]; any
+///   other value is rejected as invalid configuration.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_partitionedtreetn::{
+///     reconstruction::{
+///         CoverageContract, MergePolicy, OperatorApplication, UniformMergeRefineOptions,
+///     },
+///     SumEngine, DEFAULT_GROUP_SUM_LIMIT_BYTES,
+/// };
+///
+/// let options = UniformMergeRefineOptions::<usize>::default();
+/// assert_eq!(options.merge_refine.output_depth, None);
+/// assert_eq!(options.merge_refine.merge_policy, MergePolicy::Exact);
+/// assert!(matches!(
+///     options.merge_refine.application,
+///     OperatorApplication::Exact
+/// ));
+/// assert_eq!(options.merge_refine.coverage, CoverageContract::Complete);
+/// assert_eq!(options.contraction.sum_engine, SumEngine::Binary);
+/// assert_eq!(
+///     options.contraction.group_sum_limit_bytes,
+///     DEFAULT_GROUP_SUM_LIMIT_BYTES
+/// );
+/// assert!(options.truncation.svd_policy().is_none());
+/// assert!(options.truncation.max_bond_dim().is_none());
+/// ```
+#[derive(Debug, Clone)]
+pub struct UniformMergeRefineOptions<V> {
+    /// Scheduler geometry, depth, output-region filter, coverage, and work/term
+    /// limits. `merge_policy` must be [`MergePolicy::Exact`] and `application`
+    /// must be [`OperatorApplication::Exact`].
+    pub merge_refine: MergeRefineOptions<V>,
+    /// Group-summation controls (`sum_engine` and `group_sum_limit_bytes`).
+    /// `contraction.contraction` is validated upfront and otherwise unused.
+    pub contraction: PartitionedContractionOptions,
+    /// Per-butterfly-group SVD truncation applied once at `center` after
+    /// summing siblings. [`TruncationOptions::default()`] means exact sum (no
+    /// SVD truncation).
+    pub truncation: TruncationOptions,
+}
+
+impl<V> Default for UniformMergeRefineOptions<V> {
+    fn default() -> Self {
+        Self {
+            merge_refine: MergeRefineOptions::default(),
+            contraction: PartitionedContractionOptions::default(),
+            truncation: TruncationOptions::default(),
+        }
+    }
+}
+
+impl<V> UniformMergeRefineOptions<V> {
+    fn is_truncating(&self) -> bool {
+        self.truncation.svd_policy().is_some() || self.truncation.max_bond_dim().is_some()
+    }
+}
+
+/// Validated metadata shared by serial and lane-parallel uniform butterfly runs.
+struct ValidatedUniformPlan {
+    geometry: ScheduleGeometry,
+    output_depth: usize,
+    wanted: Option<Vec<InputKey>>,
+    leaf_count: usize,
+    is_empty: bool,
+}
+
+/// One independent butterfly job at a given level: restrict `siblings` (already
+/// in canonical `InputKey` order) to `child_projector`, sum them using
+/// `contraction.sum_engine` within `contraction.group_sum_limit_bytes`, and
+/// optionally truncate once at `center`.
+struct ButterflyJob<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    child_key: OutputKey,
+    child_projector: Projector,
+    parent_input: InputKey,
+    siblings: Vec<SubDomainTreeTN<V>>,
+}
+
+/// Per-job output and counters merged in canonical job order after a level.
+struct ButterflyOutcome<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    child_key: OutputKey,
+    parent_input: InputKey,
+    value: Option<SubDomainTreeTN<V>>,
+    projections: usize,
+    additions: usize,
+    max_transient_bond_dim: usize,
+    compression_attempts: usize,
+    compressions: usize,
+    residual: f64,
+}
+
+/// Per-patch Stage 0 job: apply the operator to one preimage patch and restrict
+/// its image to its disjoint spectator cells.
+struct Stage0Job<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    term: SubDomainTreeTN<V>,
+    term_center: Option<V>,
+    leaf_key: InputKey,
+    spectator_groups: Vec<usize>,
+}
+
+/// Per-patch Stage 0 output collected in canonical patch order.
+struct Stage0Outcome<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    entries: Vec<(OutputKey, InputKey, SubDomainTreeTN<V>)>,
+    normalization_projections: usize,
+}
+
+fn validate_uniform_plan<V>(
+    preimage: &ReconstructionTarget<V>,
+    selection: &[DynIndex],
+    options: &UniformMergeRefineOptions<V>,
+) -> Result<ValidatedUniformPlan>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if options.merge_refine.merge_policy != MergePolicy::Exact {
+        return Err(invalid(
+            "uniform merge-refine requires MergePolicy::Exact; use schedule_merge_refine for adaptive merge policies",
+        ));
+    }
+    if !matches!(options.merge_refine.application, OperatorApplication::Exact) {
+        return Err(invalid(
+            "uniform merge-refine requires OperatorApplication::Exact; use schedule_merge_refine for measured or certified operator applications",
+        ));
+    }
+    validate_contraction_options(&options.contraction.contraction)?;
+    validate_truncation_options(&options.truncation)?;
+
+    let mut geometry =
+        ScheduleGeometry::new(selection, options.merge_refine.coordinate_groups.as_deref())?;
+    let levels = geometry.level_count();
+    let output_depth = options.merge_refine.output_depth.unwrap_or(levels);
+    if output_depth > levels {
+        return Err(invalid(
+            "output_depth must not exceed the longest coordinate group",
+        ));
+    }
+    let wanted: Option<Vec<InputKey>> = match options.merge_refine.output_regions.as_deref() {
+        None => None,
+        Some([]) => {
+            return Err(invalid(
+                "output_regions must name at least one region when specified",
+            ))
+        }
+        Some(regions) => Some(
+            regions
+                .iter()
+                .map(|region| geometry.output_prefix(region))
+                .collect::<Result<Vec<_>>>()?,
+        ),
+    };
+    let input_count = preimage.patch_projectors().count();
+    if input_count > options.merge_refine.max_work_items {
+        return Err(invalid(
+            "max_work_items must cover every present input leaf; raise the limit or reduce the selection",
+        ));
+    }
+    let leaf_count = spectators::prepare(
+        preimage.patch_projectors(),
+        &mut geometry,
+        options.merge_refine.coverage,
+        options.merge_refine.max_work_items,
+        options.merge_refine.max_terms,
+    )?;
+    let is_empty = preimage.patch_projectors().next().is_none();
+    Ok(ValidatedUniformPlan {
+        geometry,
+        output_depth,
+        wanted,
+        leaf_count,
+        is_empty,
+    })
+}
+
+fn empty_uniform_result<V>(reference_scale: f64) -> MergeRefineResult<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    MergeRefineResult {
+        regions: Vec::new(),
+        report: MergeRefineReport {
+            reference_scale,
+            absolute_tolerance: 0.0,
+            error_bound: 0.0,
+            merge_policy: MergePolicy::Exact,
+            application_error_bound: 0.0,
+            levels: Vec::new(),
+            level_count: 0,
+            applied_operator_count: 0,
+            additions: 0,
+            projections: 0,
+            dropped_terms: 0,
+            dropped_error: 0.0,
+            compression_attempts: 0,
+            compressions: 0,
+            work_items_per_level: vec![0],
+            peak_work_items: 0,
+            refined_regions: 0,
+            stopped_regions: 0,
+            pruned_regions: 0,
+            region_count: 0,
+            term_count: 0,
+            max_bond_dim: 0,
+            max_transient_bond_dim: 0,
+            logical_parameters: 0,
+        },
+    }
+}
+
+/// Run `jobs` in parallel across `lanes`, reporting the **first** typed error
+/// in canonical job order while cooperatively cancelling any job with index
+/// greater than the lowest failing index observed so far.
+fn run_jobs_on_lanes<Job, Out, F>(
+    lanes: &mut TenferroLanes,
+    jobs: Vec<Job>,
+    f: F,
+) -> Result<Vec<Out>>
+where
+    Job: Send,
+    Out: Send,
+    F: Fn(Job, &mut Session<'_>) -> Result<Out> + Sync,
+{
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n_jobs = jobs.len();
+    let indexed_jobs: Vec<(usize, Job)> = jobs.into_iter().enumerate().collect();
+    let first_failed = AtomicUsize::new(usize::MAX);
+    let errors: Mutex<Vec<Option<PartitionedTreeTNError>>> =
+        Mutex::new((0..n_jobs).map(|_| None).collect());
+
+    let outcome = map_in_lanes(lanes, indexed_jobs, |(job_idx, job), lane| {
+        // Cooperative cancellation: skip any job strictly after an already
+        // failed canonical index, while letting earlier indices finish so the
+        // first error in canonical order always wins.
+        if job_idx > first_failed.load(Ordering::Relaxed) {
+            return Ok::<Option<Out>, String>(None);
+        }
+        let mut session = Session::new(lane);
+        match f(job, &mut session) {
+            Ok(out) => Ok(Some(out)),
+            Err(err) => {
+                first_failed.fetch_min(job_idx, Ordering::Relaxed);
+                if let Ok(mut slots) = errors.lock()
+                    && let Some(slot) = slots.get_mut(job_idx)
+                {
+                    *slot = Some(err);
+                }
+                Ok(None)
+            }
+        }
+    });
+
+    let results = match outcome {
+        Ok(results) => results,
+        Err(MapInError::Callback(error)) => {
+            return Err(PartitionedTreeTNError::LaneFanOut {
+                message: format!("a lane callback failed unexpectedly: {error}"),
+            });
+        }
+        Err(error) => {
+            return Err(PartitionedTreeTNError::LaneFanOut {
+                message: format!("the lane executor failed: {error}"),
+            });
+        }
+    };
+
+    if first_failed.load(Ordering::Relaxed) != usize::MAX {
+        let first_err = errors
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .next();
+        return match first_err {
+            Some(err) => Err(err),
+            None => Err(PartitionedTreeTNError::LaneFanOut {
+                message: "a lane job failed without a recorded error".to_string(),
+            }),
+        };
+    }
+
+    let mut collected = Vec::with_capacity(n_jobs);
+    for item in results {
+        let Some(value) = item else {
+            return Err(PartitionedTreeTNError::LaneFanOut {
+                message: "a lane job produced no output without recording an error".to_string(),
+            });
+        };
+        collected.push(value);
+    }
+    Ok(collected)
+}
+
+fn build_stage0_jobs<V>(
+    terms: Vec<SubDomainTreeTN<V>>,
+    centers: Vec<Option<V>>,
+    geometry: &ScheduleGeometry,
+) -> Result<Vec<Stage0Job<V>>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut jobs = Vec::with_capacity(terms.len());
+    for ((term, term_center), groups) in terms.into_iter().zip(centers).zip(&geometry.source_groups)
+    {
+        let leaf_key = geometry.input_prefix(term.projector()).ok_or_else(|| {
+            invalid(
+                "every preimage patch must fix a contiguous prefix of the selected indices and leave the trailing selected indices free",
+            )
+        })?;
+        jobs.push(Stage0Job {
+            term,
+            term_center,
+            leaf_key,
+            spectator_groups: groups.clone(),
+        });
+    }
+    Ok(jobs)
+}
+
+fn execute_stage0_job_on_session<V>(
+    job: Stage0Job<V>,
+    operator: &LinearOperator<IdxTensor, V>,
+    input_pairs: &[(DynIndex, DynIndex)],
+    output_pairs: &[(DynIndex, DynIndex)],
+    selection: &[DynIndex],
+    geometry: &ScheduleGeometry,
+    session: &mut Session<'_>,
+) -> Result<Stage0Outcome<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let exact_options = ApplyOptions {
+        svd_policy: Some(SvdTruncationPolicy::new(0.0)),
+        max_bond_dim: None,
+        center: job.term_center,
+        ..ApplyOptions::zipup()
+    };
+    let data = apply_linear_operator_to_indices_on_session(
+        operator,
+        job.term.data(),
+        input_pairs,
+        output_pairs,
+        exact_options,
+        session,
+    )
+    .map_err(|error| PartitionedTreeTNError::tree(format!("subset operator apply: {error}")))?;
+
+    let mut projector = job.term.projector().clone();
+    for index in selection {
+        projector.remove(index);
+    }
+    let image = SubDomainTreeTN::new_on_session(data, projector, session)?;
+
+    let mut entries = Vec::with_capacity(job.spectator_groups.len());
+    let mut normalization_projections = 0usize;
+    for group in job.spectator_groups {
+        let cell = &geometry.spectators[group];
+        let value = if image.projector() == cell {
+            image.clone()
+        } else {
+            normalization_projections = checked_add(normalization_projections, 1)?;
+            image
+                .project_on_session(cell, session)?
+                .ok_or_else(|| invalid("spectator cell must intersect its source image"))?
+        };
+        entries.push((geometry.root_output(group), job.leaf_key.clone(), value));
+    }
+    Ok(Stage0Outcome {
+        entries,
+        normalization_projections,
+    })
+}
+
+fn build_level_jobs<V>(
+    level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
+    geometry: &ScheduleGeometry,
+    level_index: usize,
+    wanted: Option<&[InputKey]>,
+    counters: &mut MergeCounters,
+) -> Result<Vec<ButterflyJob<V>>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    // Deterministically advance every axis that still has an output bit at
+    // `level_index`. One input bit is dropped and one output bit is fixed per
+    // active axis; no axis ever stops early.
+    let active_axes: Vec<usize> = geometry
+        .axes
+        .iter()
+        .enumerate()
+        .filter(|(_, axis)| level_index <= axis.outputs.len())
+        .map(|(axis_index, _)| axis_index)
+        .collect();
+
+    let mut jobs = Vec::new();
+    for (region, items) in level {
+        let child_keys = geometry.child_keys(
+            &region,
+            &active_axes,
+            wanted,
+            (usize::MAX, "max_work_items"),
+        )?;
+        counters.record_refinement(active_axes.len(), child_keys.len())?;
+
+        // Group sibling input items by their parent input key. Because `items`
+        // is a `BTreeMap<InputKey, _>`, siblings inside each group are in
+        // canonical `InputKey` order.
+        let mut grouped_inputs: BTreeMap<InputKey, Vec<SubDomainTreeTN<V>>> = BTreeMap::new();
+        for (input_key, term) in items {
+            grouped_inputs
+                .entry(ScheduleGeometry::input_parent(&input_key))
+                .or_default()
+                .push(term);
+        }
+
+        for child_key in child_keys {
+            let child_projector = geometry.output_projector(&child_key)?;
+            for (parent_input, siblings) in &grouped_inputs {
+                jobs.push(ButterflyJob {
+                    child_key: child_key.clone(),
+                    child_projector: child_projector.clone(),
+                    parent_input: parent_input.clone(),
+                    siblings: siblings.clone(),
+                });
+            }
+        }
+    }
+    Ok(jobs)
+}
+
+fn execute_butterfly_job_on_session<V>(
+    job: ButterflyJob<V>,
+    center: &V,
+    options: &UniformMergeRefineOptions<V>,
+    session: &mut Session<'_>,
+) -> Result<ButterflyOutcome<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let projections = job.siblings.len();
+    let mut restricted = Vec::with_capacity(job.siblings.len());
+    for sibling in &job.siblings {
+        if let Some(projected) = sibling.project_on_session(&job.child_projector, session)? {
+            restricted.push(projected);
+        }
+    }
+    let Some(first) = restricted.first() else {
+        return Ok(ButterflyOutcome {
+            child_key: job.child_key,
+            parent_input: job.parent_input,
+            value: None,
+            projections,
+            additions: 0,
+            max_transient_bond_dim: 0,
+            compression_attempts: 0,
+            compressions: 0,
+            residual: 0.0,
+        });
+    };
+    let additions = restricted.len().saturating_sub(1);
+    let mut value = if restricted.len() == 1 {
+        first.clone()
+    } else {
+        let refs: Vec<&SubDomainTreeTN<V>> = restricted.iter().collect();
+        SubDomainTreeTN::ensure_exact_sum_within(
+            &refs,
+            options.contraction.group_sum_limit_bytes,
+            "uniform merge-refine",
+        )?;
+        SubDomainTreeTN::exact_sum_checked_on_session(
+            &refs,
+            options.contraction.sum_engine,
+            session,
+        )?
+    };
+    let transient = value.max_bond_dim();
+    let mut compression_attempts = 0usize;
+    let mut compressions = 0usize;
+    let mut residual = 0.0_f64;
+    if options.is_truncating() {
+        compression_attempts = 1;
+        let before = value.clone();
+        value.truncate_on_session(center, options.truncation, session)?;
+        if value.max_bond_dim() < transient {
+            compressions = 1;
+        }
+        // Measure the exact local truncation residual `‖before − value‖_F` on
+        // the lane's explicit session so `report().error_bound` reports a
+        // genuine finite L2 bound whenever truncation ran.
+        let neg = value
+            .data()
+            .scale_on_session(AnyScalar::new_real(-1.0), session)?;
+        let mut diff =
+            TreeTN::exact_sum_on_session(&[before.data(), &neg], SumEngine::Binary, session)?
+                .network;
+        residual = finite(diff.norm_on_session(session)?)?;
+    }
+    Ok(ButterflyOutcome {
+        child_key: job.child_key,
+        parent_input: job.parent_input,
+        value: Some(value),
+        projections,
+        additions,
+        max_transient_bond_dim: transient,
+        compression_attempts,
+        compressions,
+        residual,
+    })
+}
+
+struct LevelAssembly<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    next: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
+    additions: usize,
+    compression_attempts: usize,
+    compressions: usize,
+    error_bound: f64,
+}
+
+fn assemble_level<V>(
+    outcomes: Vec<ButterflyOutcome<V>>,
+    counters: &mut MergeCounters,
+    options: &UniformMergeRefineOptions<V>,
+) -> Result<LevelAssembly<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut next: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> = BTreeMap::new();
+    let mut region_errors: BTreeMap<OutputKey, f64> = BTreeMap::new();
+    let mut level_additions = 0usize;
+    let mut level_compression_attempts = 0usize;
+    let mut level_compressions = 0usize;
+    for outcome in outcomes {
+        counters.projections = checked_add(counters.projections, outcome.projections)?;
+        counters.additions = checked_add(counters.additions, outcome.additions)?;
+        counters.compression_attempts =
+            checked_add(counters.compression_attempts, outcome.compression_attempts)?;
+        counters.compressions = checked_add(counters.compressions, outcome.compressions)?;
+        counters.max_transient_bond_dim = counters
+            .max_transient_bond_dim
+            .max(outcome.max_transient_bond_dim);
+        level_additions = checked_add(level_additions, outcome.additions)?;
+        level_compression_attempts =
+            checked_add(level_compression_attempts, outcome.compression_attempts)?;
+        level_compressions = checked_add(level_compressions, outcome.compressions)?;
+        if outcome.residual > 0.0 {
+            let entry = region_errors
+                .entry(outcome.child_key.clone())
+                .or_insert(0.0);
+            *entry = finite(*entry + outcome.residual)?;
+        }
+        if let Some(value) = outcome.value {
+            next.entry(outcome.child_key)
+                .or_default()
+                .insert(outcome.parent_input, value);
+        }
+    }
+    let live_items: usize = next.values().map(BTreeMap::len).sum();
+    if live_items > options.merge_refine.max_work_items {
+        return Err(PartitionedTreeTNError::ResourceLimit {
+            operation: "uniform merge-refine scheduling",
+            limit: "max_work_items",
+            value: live_items,
+        });
+    }
+    if live_items > options.merge_refine.max_terms {
+        return Err(PartitionedTreeTNError::ResourceLimit {
+            operation: "uniform merge-refine scheduling",
+            limit: "max_terms",
+            value: live_items,
+        });
+    }
+    counters.peak_work_items = counters.peak_work_items.max(live_items);
+    let error_bound = region_errors
+        .values()
+        .try_fold(0.0_f64, |total, region_err| {
+            finite(total.hypot(*region_err))
+        })?;
+    Ok(LevelAssembly {
+        next,
+        additions: level_additions,
+        compression_attempts: level_compression_attempts,
+        compressions: level_compressions,
+        error_bound,
+    })
+}
+
+struct UniformRunSummary {
+    scale: f64,
+    error_bound: f64,
+    output_depth: usize,
+    applied_operator_count: usize,
+    counters: MergeCounters,
+    work_items_per_level: Vec<usize>,
+    level_reports: Vec<MergeRefineLevelReport>,
+}
+
+fn finalize_uniform_result<V>(
+    level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
+    geometry: &ScheduleGeometry,
+    summary: UniformRunSummary,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let UniformRunSummary {
+        scale,
+        error_bound,
+        output_depth,
+        applied_operator_count,
+        counters,
+        work_items_per_level,
+        level_reports,
+    } = summary;
+    let mut max_bond_dim = 0usize;
+    let mut logical_parameters = 0usize;
+    let mut grouped: BTreeMap<OutputKey, MergeRefineRegion<V>> = BTreeMap::new();
+    for (region, items) in level {
+        let output = geometry.output_projector(&region)?;
+        for (input_key, value) in items {
+            let input = geometry.input_projector(&input_key)?;
+            max_bond_dim = max_bond_dim.max(value.max_bond_dim());
+            logical_parameters = logical_parameters
+                .checked_add(logical_parameter_count(&value)?)
+                .ok_or(PartitionedTreeTNError::LogicalParameterCountOverflow)?;
+            match grouped.entry(region.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(MergeRefineRegion::new(output.clone(), input, value));
+                }
+                Entry::Occupied(mut slot) => slot.get_mut().push(input, value),
+            }
+        }
+    }
+    let regions: Vec<MergeRefineRegion<V>> = grouped.into_values().collect();
+    let term_count = regions.iter().map(|region| region.terms.len()).sum();
+    let report = MergeRefineReport {
+        reference_scale: scale,
+        absolute_tolerance: 0.0,
+        error_bound,
+        merge_policy: MergePolicy::Exact,
+        application_error_bound: 0.0,
+        levels: level_reports,
+        level_count: output_depth,
+        applied_operator_count,
+        additions: counters.additions,
+        projections: counters.projections,
+        dropped_terms: 0,
+        dropped_error: 0.0,
+        compression_attempts: counters.compression_attempts,
+        compressions: counters.compressions,
+        work_items_per_level,
+        peak_work_items: counters.peak_work_items,
+        refined_regions: counters.refined_regions,
+        stopped_regions: 0,
+        pruned_regions: counters.pruned_regions,
+        region_count: regions.len(),
+        term_count,
+        max_bond_dim,
+        max_transient_bond_dim: counters.max_transient_bond_dim,
+        logical_parameters,
+    };
+    Ok(MergeRefineResult { regions, report })
+}
+
+/// Schedule `operator` on `selection` as a fixed-output-layout uniform
+/// butterfly transform (single-lane convenience wrapper).
+///
+/// Thin wrapper over [`schedule_merge_refine_uniform_on_lanes`] using a single
+/// serial lane (`CpuEngine::serial()`), so serial and multi-lane runs share one
+/// implementation and produce bit-identical results.
+///
+/// Stage 0 applies `operator` once per input patch and restricts each image to
+/// its disjoint spectator cells. Levels `1..=output_depth` deterministically
+/// drop one input bit and fix one output bit per active coordinate axis
+/// (filtered by `options.merge_refine.output_regions` when set), so the
+/// butterfly plan and target layout are unique and nothing is ever sized to an
+/// unsplit network (`stopped_regions == 0`). Each butterfly sibling group is
+/// summed in canonical `InputKey` order using `options.contraction.sum_engine`
+/// within `options.contraction.group_sum_limit_bytes`. When `options.truncation`
+/// sets a policy or bond cap, each merge is truncated once at `center` and
+/// [`MergeRefineReport::error_bound`] reports the accumulated truncation error
+/// (`0.0` when no truncation runs).
+///
+/// For caller-owned parallel lanes, call
+/// [`schedule_merge_refine_uniform_on_lanes`]. For adaptive error-budgeted
+/// refinement, call [`super::schedule_merge_refine`].
+///
+/// # Errors
+///
+/// Returns [`PartitionedTreeTNError::InvalidOptions`] for unsupported adaptive
+/// knobs (`merge_policy != MergePolicy::Exact`, non-`Exact` `application`),
+/// invalid truncation/contraction/depth/region/coverage options,
+/// [`PartitionedTreeTNError::InvalidCenter`] when `center` is absent,
+/// [`PartitionedTreeTNError::RefinementTooLarge`] or
+/// [`PartitionedTreeTNError::ResourceLimit`] when spectator or live item/term
+/// limits are exceeded, [`PartitionedTreeTNError::GroupSumLimit`] when a
+/// butterfly group sum exceeds `group_sum_limit_bytes`,
+/// [`PartitionedTreeTNError::LaneFanOut`] when the single-lane executor fails,
+/// and typed TreeTN or backend errors; see
+/// [`schedule_merge_refine_uniform_on_lanes`] for the full list.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::HashMap;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     reconstruction::{
+///         schedule_merge_refine_uniform, ReconstructionTarget, SubsetOperatorOptions,
+///         UniformMergeRefineOptions,
+///     },
+///     PartitionedTreeTN, Projector, SubDomainTreeTN,
+/// };
+/// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let site = DynIndex::new_dyn(2);
+/// let leaf = |value: usize| -> Result<SubDomainTreeTN, Box<dyn std::error::Error>> {
+///     let tree = TreeTN::from_tensors(
+///         vec![IdxTensor::from_dense_compact(vec![site.clone()], vec![3.0, 4.0])?],
+///         vec![0usize],
+///     )?;
+///     Ok(SubDomainTreeTN::new(tree, Projector::from_pairs([(site.clone(), value)])?)?)
+/// };
+/// let preimage = ReconstructionTarget::from_partition(
+///     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+/// )?;
+/// let (internal_in, internal_out) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+/// let mpo = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense_compact(
+///         vec![internal_in.clone(), internal_out.clone()],
+///         vec![1.0, 0.0, 0.0, 1.0],
+///     )?],
+///     vec![0usize],
+/// )?;
+/// let mut input_mapping = HashMap::new();
+/// input_mapping.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_in });
+/// let mut output_mapping = HashMap::new();
+/// output_mapping.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_out });
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+///
+/// let result = schedule_merge_refine_uniform(
+///     &preimage,
+///     &0,
+///     &operator,
+///     std::slice::from_ref(&site),
+///     &SubsetOperatorOptions { unitary: true },
+///     &UniformMergeRefineOptions::default(),
+/// )?;
+/// assert_eq!(result.report().stopped_regions, 0);
+/// assert_eq!(result.report().region_count, 2);
+/// assert_eq!(result.report().error_bound, 0.0);
+/// assert!((result.into_partition()?.norm()? - 5.0).abs() < 1e-12);
+/// # Ok(())
+/// # }
+/// ```
+pub fn schedule_merge_refine_uniform<V, OperatorV>(
+    preimage: &ReconstructionTarget<V>,
+    center: &V,
+    operator: &LinearOperator<IdxTensor, OperatorV>,
+    selection: &[DynIndex],
+    operator_options: &SubsetOperatorOptions,
+    options: &UniformMergeRefineOptions<V>,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).map_err(|error| {
+        PartitionedTreeTNError::LaneFanOut {
+            message: format!("failed to create single-lane executor: {error}"),
+        }
+    })?;
+    schedule_merge_refine_uniform_on_lanes(
+        &mut lanes,
+        preimage,
+        center,
+        operator,
+        selection,
+        operator_options,
+        options,
+    )
+}
+
+/// Schedule `operator` on `selection` as a fixed-output-layout uniform
+/// butterfly transform in parallel on caller-owned scheduler `lanes`.
+///
+/// Stage 0 applies `operator` to every input patch independently in parallel on
+/// `lanes` via explicit `Session` handles and restricts each image to its
+/// disjoint spectator cells. Levels `1..=output_depth` deterministically drop
+/// one input bit and fix one output bit per active axis (filtered by
+/// `options.merge_refine.output_regions` when set), running every
+/// `(spectator_cell, output_prefix, input_parent_key)` butterfly group as an
+/// independent lane job with zero process-global backend re-entry.
+///
+/// Results are bit-for-bit identical across lane counts (and identical to
+/// [`schedule_merge_refine_uniform`]) when every lane runs a deterministic
+/// serial engine (such as `CpuEngine::serial()`), and errors are reported in
+/// canonical job order with cooperative cancellation of later jobs.
+/// [`MergeRefineReport::error_bound`] reports the accumulated truncation error
+/// (`0.0` when no truncation runs).
+///
+/// # Errors
+///
+/// Returns [`PartitionedTreeTNError::InvalidOptions`] when
+/// `options.merge_refine.merge_policy` is not [`MergePolicy::Exact`], when
+/// `options.merge_refine.application` is not [`OperatorApplication::Exact`],
+/// for invalid truncation or contraction options, a non-binary or empty
+/// selection, an `output_depth` above the longest coordinate group, invalid
+/// `coordinate_groups` or `output_regions`, `max_work_items` below the
+/// input-leaf count, or a preimage whose leaves do not satisfy
+/// `options.merge_refine.coverage`; [`PartitionedTreeTNError::InvalidCenter`]
+/// when `center` is absent from the preimage topology;
+/// [`PartitionedTreeTNError::RefinementTooLarge`] when spectator refinement
+/// exceeds `max_work_items` or `max_terms`;
+/// [`PartitionedTreeTNError::ResourceLimit`] when live work items or retained
+/// terms exceed their limits, or when an exact zip-up block on a non-chain tree
+/// exceeds `2^28` elements; [`PartitionedTreeTNError::GroupSumLimit`] when a
+/// butterfly group's estimated exact sum exceeds
+/// `options.contraction.group_sum_limit_bytes`;
+/// [`PartitionedTreeTNError::LaneFanOut`] when the lane executor fails; and
+/// typed TreeTN or backend errors from operator binding, fusion, application,
+/// projection, summation, truncation, or residual norm evaluation.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::HashMap;
+/// use hataori_tenferro::TenferroLanes;
+/// use tenferro_cpu::CpuEngine;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     reconstruction::{
+///         schedule_merge_refine_uniform_on_lanes, ReconstructionTarget, SubsetOperatorOptions,
+///         UniformMergeRefineOptions,
+///     },
+///     PartitionedTreeTN, Projector, SubDomainTreeTN,
+/// };
+/// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let site = DynIndex::new_dyn(2);
+/// let leaf = |value: usize| -> Result<SubDomainTreeTN, Box<dyn std::error::Error>> {
+///     let tree = TreeTN::from_tensors(
+///         vec![IdxTensor::from_dense_compact(vec![site.clone()], vec![3.0, 4.0])?],
+///         vec![0usize],
+///     )?;
+///     Ok(SubDomainTreeTN::new(tree, Projector::from_pairs([(site.clone(), value)])?)?)
+/// };
+/// let preimage = ReconstructionTarget::from_partition(
+///     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+/// )?;
+/// let (internal_in, internal_out) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+/// let mpo = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense_compact(
+///         vec![internal_in.clone(), internal_out.clone()],
+///         vec![1.0, 0.0, 0.0, 1.0],
+///     )?],
+///     vec![0usize],
+/// )?;
+/// let mut input_mapping = HashMap::new();
+/// input_mapping.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_in });
+/// let mut output_mapping = HashMap::new();
+/// output_mapping.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_out });
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+///
+/// let result = schedule_merge_refine_uniform_on_lanes(
+///     &mut lanes,
+///     &preimage,
+///     &0,
+///     &operator,
+///     std::slice::from_ref(&site),
+///     &SubsetOperatorOptions { unitary: true },
+///     &UniformMergeRefineOptions::default(),
+/// )?;
+/// assert_eq!(result.report().stopped_regions, 0);
+/// assert_eq!(result.report().region_count, 2);
+/// assert_eq!(result.report().error_bound, 0.0);
+/// assert!((result.into_partition()?.norm()? - 5.0).abs() < 1e-12);
+/// # Ok(())
+/// # }
+/// ```
+pub fn schedule_merge_refine_uniform_on_lanes<V, OperatorV>(
+    lanes: &mut TenferroLanes,
+    preimage: &ReconstructionTarget<V>,
+    center: &V,
+    operator: &LinearOperator<IdxTensor, OperatorV>,
+    selection: &[DynIndex],
+    operator_options: &SubsetOperatorOptions,
+    options: &UniformMergeRefineOptions<V>,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let plan = validate_uniform_plan(preimage, selection, options)?;
+    if plan.is_empty {
+        return Ok(empty_uniform_result(preimage.reference_scale()));
+    }
+    let SubsetOperatorPlan {
+        target,
+        input_pairs,
+        output_pairs,
+    } = ReconstructionTarget::plan_subset_operator(preimage, operator, selection)?;
+    // Run term materialization, operator node fusion, and optional norm on
+    // lane 0's explicit session so no call ever enters the process-global
+    // backend.
+    let mut prep_outcomes = run_jobs_on_lanes(lanes, vec![()], |(), session| {
+        let terms = preimage.materialize_terms_for_uniform_on_session(center, session)?;
+        let fused = operator
+            .fuse_to_on_session(&target, session)
+            .map_err(merging)?;
+        let amplification = if operator_options.unitary {
+            1.0
+        } else {
+            finite(fused.mpo().clone().norm_on_session(session)?)?
+        };
+        Ok((terms, fused, amplification))
+    })?;
+    let Some((terms, fused_operator, amplification)) = prep_outcomes.pop() else {
+        return Err(PartitionedTreeTNError::LaneFanOut {
+            message: "operator preparation on lane 0 produced no result".to_string(),
+        });
+    };
+    let centers = ReconstructionTarget::validate_exact_zipup_centers(&terms, &fused_operator)?;
+    let scale = finite(amplification * preimage.reference_scale())?;
+
+    let stage0_jobs = build_stage0_jobs(terms, centers, &plan.geometry)?;
+    let applied_operator_count = stage0_jobs.len();
+    let stage0_outcomes = run_jobs_on_lanes(lanes, stage0_jobs, |job, session| {
+        execute_stage0_job_on_session(
+            job,
+            &fused_operator,
+            &input_pairs,
+            &output_pairs,
+            selection,
+            &plan.geometry,
+            session,
+        )
+    })?;
+
+    let mut level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> = BTreeMap::new();
+    let mut normalization_projections = 0usize;
+    for out in stage0_outcomes {
+        normalization_projections =
+            checked_add(normalization_projections, out.normalization_projections)?;
+        for (output_key, input_key, value) in out.entries {
+            level
+                .entry(output_key)
+                .or_default()
+                .insert(input_key, value);
+        }
+    }
+
+    let mut counters = MergeCounters {
+        peak_work_items: plan.leaf_count,
+        projections: normalization_projections,
+        ..MergeCounters::default()
+    };
+    let mut work_items_per_level = Vec::with_capacity(plan.output_depth + 1);
+    work_items_per_level.push(plan.leaf_count);
+    let mut level_reports = Vec::with_capacity(plan.output_depth);
+    let mut total_error_bound = 0.0_f64;
+
+    for level_index in 1..=plan.output_depth {
+        let jobs = build_level_jobs(
+            std::mem::take(&mut level),
+            &plan.geometry,
+            level_index,
+            plan.wanted.as_deref(),
+            &mut counters,
+        )?;
+        let outcomes = run_jobs_on_lanes(lanes, jobs, |job, session| {
+            execute_butterfly_job_on_session(job, center, options, session)
+        })?;
+        let assembled = assemble_level(outcomes, &mut counters, options)?;
+        let live_items: usize = assembled.next.values().map(BTreeMap::len).sum();
+        work_items_per_level.push(live_items);
+        total_error_bound = finite(total_error_bound + assembled.error_bound)?;
+        level = assembled.next;
+        level_reports.push(MergeRefineLevelReport {
+            level: level_index,
+            merging_levels_left: None,
+            allocated_error: 0.0,
+            error_bound: assembled.error_bound,
+            remaining_before: 0.0,
+            remaining_after: 0.0,
+            budget_spent: 0.0,
+            unused_allocation: 0.0,
+            additions: assembled.additions,
+            compression_attempts: assembled.compression_attempts,
+            compressions: assembled.compressions,
+            dropped_terms: 0,
+        });
+    }
+
+    finalize_uniform_result(
+        level,
+        &plan.geometry,
+        UniformRunSummary {
+            scale,
+            error_bound: total_error_bound,
+            output_depth: plan.output_depth,
+            applied_operator_count,
+            counters,
+            work_items_per_level,
+            level_reports,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests;

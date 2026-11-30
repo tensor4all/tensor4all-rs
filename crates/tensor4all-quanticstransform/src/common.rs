@@ -240,7 +240,7 @@ fn chain_operator<C>(
                 }
             }
         }
-        tensors.push(IdxTensor::from_dense(indices, data)?);
+        tensors.push(IdxTensor::from_dense_compact(indices, data)?);
         input_mapping.insert(
             i,
             IndexMapping {

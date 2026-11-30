@@ -14,8 +14,8 @@ use tensor4all_quanticstransform::{
     patched_fourier_transform, patched_fourier_transform_uniform,
     patched_fourier_transform_uniform_on_lanes, quantics_fourier_operator,
     quantics_fourier_operator_multiaxis, AxisBit, CoordinateGroup, FourierOptions,
-    PatchedFourierOptions, QuanticsTransformError, SumEngine, TenferroLanes,
-    UniformMergeRefineOptions,
+    MergeRefineOptions, PartitionedContractionOptions, PatchedFourierOptions,
+    QuanticsTransformError, SumEngine, TenferroLanes, UniformMergeRefineOptions,
 };
 use tensor4all_tensorbackend::CpuEngine;
 use tensor4all_treetn::{
@@ -909,7 +909,14 @@ fn patched_fourier_uniform_matches_exact_and_lanes_bit_identical() {
         vec![sites[0].clone(), sites[1].clone()],
         vec![sites[2].clone(), sites[3].clone()],
     ];
-    let tree = chain(&sites, 2, 11);
+    let values: Vec<Complex64> = (0..(1usize << sites.len()))
+        .map(|k| {
+            let x = (k as f64) * 0.17;
+            Complex64::new(x.cos(), 0.5 * x.sin())
+        })
+        .collect();
+    let names: Vec<usize> = (0..sites.len()).collect();
+    let tree = chain(&sites, &values, &names);
     let mut keys = Vec::new();
     for code in 0..16usize {
         keys.push(vec![
@@ -938,7 +945,10 @@ fn patched_fourier_uniform_matches_exact_and_lanes_bit_identical() {
         .unwrap();
 
     let uniform_opts = UniformMergeRefineOptions {
-        sum_engine: SumEngine::Nary,
+        contraction: PartitionedContractionOptions {
+            sum_engine: SumEngine::Nary,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let serial = patched_fourier_transform_uniform(
@@ -958,7 +968,7 @@ fn patched_fourier_uniform_matches_exact_and_lanes_bit_identical() {
         .unwrap()
         .to_dense()
         .unwrap();
-    assert!(serial_dense.sub(&ref_dense).unwrap().maxabs() < 1e-12);
+    assert!(serial_dense.sub(&ref_dense).unwrap().maxabs().unwrap() < 1e-12);
 
     let make_lanes = |n: usize| {
         TenferroLanes::new((0..n).map(|_| CpuEngine::serial()).collect())
@@ -1021,19 +1031,205 @@ fn patched_fourier_uniform_matches_exact_and_lanes_bit_identical() {
         .unwrap()
         .to_vec::<Complex64>()
         .unwrap();
+    let d_serial = serial_dense.to_vec::<Complex64>().unwrap();
     let bits = |v: &[Complex64]| -> Vec<(u64, u64)> {
         v.iter().map(|z| (z.re.to_bits(), z.im.to_bits())).collect()
     };
+    assert_eq!(bits(&d_serial), bits(&d1));
     assert_eq!(bits(&d1), bits(&d2));
     assert_eq!(bits(&d1), bits(&d4));
 
+    // Truncated uniform patched Fourier transform: error_bound > 0 and bounds actual L2 error.
+    let trunc_opts = UniformMergeRefineOptions {
+        truncation: tensor4all_treetn::TruncationOptions::default().with_max_bond_dim(2),
+        ..Default::default()
+    };
+    let trunc_serial = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &trunc_opts,
+    )
+    .unwrap();
+    let trunc_lanes = patched_fourier_transform_uniform_on_lanes(
+        &mut l2,
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &trunc_opts,
+    )
+    .unwrap();
+    assert!(trunc_serial.report().error_bound > 0.0);
+    assert_eq!(
+        trunc_serial.report().error_bound.to_bits(),
+        trunc_lanes.report().error_bound.to_bits()
+    );
+    let trunc_dense = result_dense(&trunc_serial);
+    let exact_dense = result_dense(
+        &patched_fourier_transform(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &PatchedFourierOptions::default(),
+        )
+        .unwrap(),
+    );
+    let actual_err = trunc_dense.distance(&exact_dense).unwrap();
+    assert!(
+        actual_err <= trunc_serial.report().error_bound + 1e-12,
+        "actual_err={actual_err} exceeded error_bound={}",
+        trunc_serial.report().error_bound
+    );
+
+    // Reversed DynIndex allocation order must give the same transform.
+    let mut rev_sites: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    rev_sites.reverse();
+    let rev_tree = chain(&rev_sites, &values[..16], &[0, 1, 2, 3]);
+    let rev_state = partition(
+        &rev_tree,
+        &[
+            vec![(rev_sites[0].clone(), 0)],
+            vec![(rev_sites[0].clone(), 1)],
+        ],
+    );
+    let rev_axes = vec![rev_sites[0..2].to_vec(), rev_sites[2..4].to_vec()];
+    let rev_res = patched_fourier_transform_uniform(
+        &rev_state,
+        &0,
+        &rev_axes,
+        FourierOptions::forward(),
+        &uniform_opts,
+    )
+    .unwrap();
+    assert_dense(
+        &result_dense(&rev_res),
+        &rev_sites,
+        &dft(
+            &values[..16],
+            &logical_layout(&rev_sites, &rev_axes),
+            -1.0,
+            true,
+        ),
+        ROUND_OFF,
+    );
+
     // Caller-supplied coordinate_groups must be rejected.
     let bad = UniformMergeRefineOptions {
-        coordinate_groups: Some(vec![CoordinateGroup::new(sites[0..2].to_vec())]),
+        merge_refine: MergeRefineOptions {
+            coordinate_groups: Some(vec![CoordinateGroup::new(sites[0..2].to_vec())]),
+            ..Default::default()
+        },
         ..Default::default()
     };
     assert!(matches!(
         patched_fourier_transform_uniform(&state, &0, &axes, FourierOptions::forward(), &bad),
         Err(QuanticsTransformError::InvalidConfiguration { .. })
     ));
+    assert!(matches!(
+        patched_fourier_transform_uniform_on_lanes(
+            &mut l1,
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &bad,
+        ),
+        Err(QuanticsTransformError::InvalidConfiguration { .. })
+    ));
+
+    // Ignored adaptive merge_policy must be rejected.
+    let bad_policy = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            merge_policy: MergePolicy::Tolerance,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        patched_fourier_transform_uniform(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &bad_policy
+        ),
+        Err(QuanticsTransformError::Reconstruction {
+            source: PartitionedTreeTNError::InvalidOptions { .. }
+        })
+    ));
+}
+
+#[test]
+fn patched_fourier_transform_uniform_on_lanes_zero_global_engine_entry() {
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    // 4-site chain with 1 leaf spectator (sites[3]):
+    // - monotone axis [sites[0], sites[1], sites[2]]
+    // - non-monotone axis [sites[0], sites[2], sites[1]]
+    let sites: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let input = values(4);
+    let tree = chain(&sites, &input, &[0, 1, 2, 3]);
+    let state = partition(
+        &tree,
+        &[vec![(sites[0].clone(), 0)], vec![(sites[0].clone(), 1)]],
+    );
+    let mono_axes = vec![vec![sites[0].clone(), sites[1].clone(), sites[2].clone()]];
+    let nonmono_axes = vec![vec![sites[0].clone(), sites[2].clone(), sites[1].clone()]];
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+
+    let entered = Arc::new(Barrier::new(2));
+    let entered_bg = Arc::clone(&entered);
+    let hold_duration = Duration::from_millis(600);
+    let holder = std::thread::spawn(move || {
+        tensor4all_tensorbackend::with_default_backend(|_ctx| {
+            entered_bg.wait();
+            std::thread::sleep(hold_duration);
+        });
+    });
+
+    entered.wait();
+    let start = Instant::now();
+
+    let res_mono = patched_fourier_transform_uniform_on_lanes(
+        &mut lanes,
+        &state,
+        &0,
+        &mono_axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions::default(),
+    )
+    .unwrap();
+    let res_nonmono = patched_fourier_transform_uniform_on_lanes(
+        &mut lanes,
+        &state,
+        &0,
+        &nonmono_axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions::default(),
+    )
+    .unwrap();
+
+    let elapsed = start.elapsed();
+    holder.join().unwrap();
+
+    assert!(
+        elapsed < hold_duration,
+        "patched_fourier_transform_uniform_on_lanes blocked on global backend ({elapsed:?} >= {hold_duration:?})"
+    );
+    assert_dense(
+        &result_dense(&res_mono),
+        &sites,
+        &dft(&input, &logical_layout(&sites, &mono_axes), -1.0, true),
+        ROUND_OFF,
+    );
+    assert_dense(
+        &result_dense(&res_nonmono),
+        &sites,
+        &dft(&input, &logical_layout(&sites, &nonmono_axes), -1.0, true),
+        ROUND_OFF,
+    );
 }

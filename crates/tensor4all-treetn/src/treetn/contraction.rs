@@ -165,7 +165,11 @@ fn zipup_block_options(
 /// the operator's own support, so it is one of its dimension-one dummy links and
 /// summing it out drops the leg exactly; a wider leg would mean the caller
 /// handed in a bond of the operator itself, and a silent sum would be wrong.
-fn sum_out_identity_legs<T: TensorLike>(tensor: &T, legs: &[T::Index]) -> Result<T> {
+fn sum_out_identity_legs<T: TensorLike>(
+    tensor: &T,
+    legs: &[T::Index],
+    leaves: &dyn LeafOps<T>,
+) -> Result<T> {
     if legs.is_empty() {
         return Ok(tensor.clone());
     }
@@ -176,8 +180,12 @@ fn sum_out_identity_legs<T: TensorLike>(tensor: &T, legs: &[T::Index]) -> Result
             wide.dim()
         ));
     }
-    let ones = T::ones(legs).context("Failed to build the identity legs' ones tensor")?;
-    T::contract_pair(&ones, tensor).context("Failed to sum out an identity leg")
+    let ones = leaves
+        .ones(legs)
+        .context("Failed to build the identity legs' ones tensor")?;
+    leaves
+        .contract_pair(&ones, tensor)
+        .context("Failed to sum out an identity leg")
 }
 
 /// The node-local identities an [`apply`](crate::operator::apply_linear_operator)
@@ -245,6 +253,23 @@ where
     /// Element-wise complex conjugate of `tensor`.
     fn conj(&self, tensor: &T) -> Result<T> {
         Ok(tensor.conj())
+    }
+
+    /// Build an all-ones tensor on `indices`.
+    fn ones(&self, indices: &[T::Index]) -> Result<T> {
+        T::ones(indices).map_err(anyhow::Error::from)
+    }
+
+    /// Scale `tensor` by `scalar`.
+    fn scale(&self, tensor: &T, scalar: AnyScalar) -> Result<T> {
+        tensor.scale(scalar).map_err(anyhow::Error::from)
+    }
+
+    /// If `tensor` is a structured identity/bridge delta that this `LeafOps`
+    /// implementation cannot contract directly, return its index equivalence
+    /// classes so zip-up can apply it algebraically on the dense operands.
+    fn structured_delta_classes(&self, _tensor: &T) -> Option<Vec<Vec<T::Index>>> {
+        None
     }
 
     /// Factorize `tensor` against `left_inds` (the direct factorization the
@@ -426,7 +451,135 @@ impl<'a, 'session> SessionViewLeaves<'a, 'session> {
     }
 }
 
+fn idx_tensor_structured_delta_classes(
+    tensor: &tensor4all_core::IdxTensor,
+) -> Option<Vec<Vec<tensor4all_core::DynIndex>>> {
+    if tensor.storage_kind() == tensor4all_tensorbackend::StorageKind::Dense {
+        return None;
+    }
+    let storage = tensor.storage().ok()?;
+    let is_all_ones = if let Ok(Some(slice)) = storage.payload_f64_col_major_view_if_contiguous() {
+        slice.iter().all(|&v| v == 1.0_f64)
+    } else if let Ok(Some(slice)) = storage.payload_c64_col_major_view_if_contiguous() {
+        slice
+            .iter()
+            .all(|&v| v == num_complex::Complex64::new(1.0, 0.0))
+    } else if let Ok(Some(slice)) = storage.payload_f32_col_major_view_if_contiguous() {
+        slice.iter().all(|&v| v == 1.0_f32)
+    } else if let Ok(Some(slice)) = storage.payload_c32_col_major_view_if_contiguous() {
+        slice
+            .iter()
+            .all(|&v| v == num_complex::Complex32::new(1.0, 0.0))
+    } else {
+        false
+    };
+    if !is_all_ones {
+        return None;
+    }
+    let classes = storage.axis_classes();
+    let inds = tensor.external_indices();
+    if classes.len() != inds.len() {
+        return None;
+    }
+    let n_classes = classes.iter().copied().max().map(|m| m + 1).unwrap_or(0);
+    let mut groups: Vec<Vec<tensor4all_core::DynIndex>> = vec![Vec::new(); n_classes];
+    for (idx, &cls) in inds.into_iter().zip(classes.iter()) {
+        groups[cls].push(idx);
+    }
+    Some(groups)
+}
+
+fn apply_structured_delta_block<T: TensorLike>(
+    mut r_list: Vec<T>,
+    mut tensor_a: T,
+    tensor_b: &T,
+    classes: &[Vec<T::Index>],
+    orphan_legs: &[T::Index],
+    leaves: &dyn LeafOps<T>,
+) -> Result<T> {
+    if tensor_b.is_complex() && !tensor_a.is_complex() {
+        tensor_a = leaves.scale(&tensor_a, AnyScalar::new_complex(1.0, 0.0))?;
+    }
+    let mut dummy_legs = Vec::new();
+    for group in classes {
+        match group.as_slice() {
+            [u, v] => {
+                let a_inds = tensor_a.external_indices();
+                let a_has_u = a_inds.iter().any(|x| x.same_id(u));
+                let a_has_v = a_inds.iter().any(|x| x.same_id(v));
+                if a_has_u && !a_has_v {
+                    tensor_a = tensor_a.replaceind(u, v)?;
+                } else if a_has_v && !a_has_u {
+                    tensor_a = tensor_a.replaceind(v, u)?;
+                } else {
+                    for r in &mut r_list {
+                        let r_inds = r.external_indices();
+                        if r_inds.iter().any(|x| x.same_id(u)) {
+                            *r = r.replaceind(u, v)?;
+                            break;
+                        } else if r_inds.iter().any(|x| x.same_id(v)) {
+                            *r = r.replaceind(v, u)?;
+                            break;
+                        }
+                    }
+                }
+            }
+            [u] if u.dim() == 1 => {
+                dummy_legs.push(u.clone());
+            }
+            _ => {
+                return Err(anyhow::anyhow!(
+                    "contract_zipup_with: unsupported structured delta class of size {}",
+                    group.len()
+                ));
+            }
+        }
+    }
+    let mut c_temp = if r_list.is_empty() {
+        tensor_a
+    } else {
+        r_list.push(tensor_a);
+        leaves
+            .contract_list(&r_list)
+            .context("Failed to contract dense operands across structured delta")?
+    };
+    for leg in dummy_legs {
+        let in_c = c_temp.external_indices().iter().any(|x| x.same_id(&leg));
+        if in_c {
+            c_temp = sum_out_identity_legs(&c_temp, std::slice::from_ref(&leg), leaves)?;
+        } else if !orphan_legs.iter().any(|x| x.same_id(&leg)) {
+            let ones = leaves.ones(std::slice::from_ref(&leg))?;
+            c_temp = leaves.outer_product(&c_temp, &ones)?;
+        }
+    }
+    Ok(c_temp)
+}
+
 impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
+    fn structured_delta_classes(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+    ) -> Option<Vec<Vec<tensor4all_core::DynIndex>>> {
+        idx_tensor_structured_delta_classes(tensor)
+    }
+    fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
+        let len = indices.iter().try_fold(1usize, |acc, idx| {
+            acc.checked_mul(idx.dim())
+                .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
+        })?;
+        tensor4all_core::IdxTensor::from_dense_compact(indices.to_vec(), vec![1.0_f64; len])
+            .map_err(anyhow::Error::from)
+    }
+
+    fn scale(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+        scalar: AnyScalar,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::scale_on_session(&mut session, tensor, scalar).map_err(anyhow::Error::from)
+    }
+
     fn contract_pair(
         &self,
         lhs: &tensor4all_core::IdxTensor,
@@ -543,6 +696,30 @@ impl<'a, 'b, 'session> SharedSessionLeaves<'a, 'b, 'session> {
 }
 
 impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
+    fn structured_delta_classes(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+    ) -> Option<Vec<Vec<tensor4all_core::DynIndex>>> {
+        idx_tensor_structured_delta_classes(tensor)
+    }
+    fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
+        let len = indices.iter().try_fold(1usize, |acc, idx| {
+            acc.checked_mul(idx.dim())
+                .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
+        })?;
+        tensor4all_core::IdxTensor::from_dense_compact(indices.to_vec(), vec![1.0_f64; len])
+            .map_err(anyhow::Error::from)
+    }
+
+    fn scale(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+        scalar: AnyScalar,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::scale_on_session(&mut session, tensor, scalar).map_err(anyhow::Error::from)
+    }
+
     fn contract_pair(
         &self,
         lhs: &tensor4all_core::IdxTensor,
@@ -781,6 +958,15 @@ where
 }
 
 impl LeafOps<tensor4all_core::IdxTensor> for SessionLeaves {
+    fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
+        let len = indices.iter().try_fold(1usize, |acc, idx| {
+            acc.checked_mul(idx.dim())
+                .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
+        })?;
+        tensor4all_core::IdxTensor::from_dense_compact(indices.to_vec(), vec![1.0_f64; len])
+            .map_err(anyhow::Error::from)
+    }
+
     fn contract_pair(
         &self,
         lhs: &tensor4all_core::IdxTensor,
@@ -1984,13 +2170,16 @@ where
             ));
         }
 
-        if form == CanonicalForm::Unitary {
+        if form == CanonicalForm::Unitary
+            && (identity_nodes.is_empty() || !zipup_is_exact(form, svd_policy, max_bond_dim))
+        {
             if let Some(chain) = exact_local::zipup_chain_order(self, other, center) {
-                // The chain schedule hands exactly one remainder per edge to
-                // its successor, so it cannot emit a node without one and
-                // does not take `identity_nodes` into account; a chain-shaped
-                // first operand therefore keeps this schedule and factorizes
-                // every node.
+                // Non-exact (truncated) chain applies and full-support exact
+                // chain applies keep the chain schedule, which conditions both
+                // operands up front. Exact partial applies with spectator
+                // identity nodes fall through to the general tree zip-up so
+                // untouched spectator subtrees are emitted by relabeling
+                // without contracting or factorizing their identity tensors.
                 let network = self.contract_zipup_chain(
                     other,
                     center,
@@ -2146,7 +2335,7 @@ where
                     // promotion too: a complex identity times a real state is
                     // complex, including on untouched spectator branches.
                     if tensor_b.is_complex() && !emitted.is_complex() {
-                        emitted = emitted.scale(AnyScalar::new_complex(1.0, 0.0))?;
+                        emitted = leaves.scale(&emitted, AnyScalar::new_complex(1.0, 0.0))?;
                     }
                     for (input, output) in pairs {
                         emitted = emitted.replaceind(input, output).with_context(|| {
@@ -2173,7 +2362,22 @@ where
                 }
             }
 
-            let mut c_temp = if is_leaf {
+            let orphan_legs = orphan_identity_legs.remove(source_name).unwrap_or_default();
+            let structured_classes = identity_nodes
+                .contains_key(source_name)
+                .then(|| leaves.structured_delta_classes(&tensor_b))
+                .flatten();
+            let mut c_temp = if let Some(classes) = structured_classes {
+                let r_list = intermediate_tensors.remove(source_name).unwrap_or_default();
+                apply_structured_delta_block(
+                    r_list,
+                    tensor_a,
+                    &tensor_b,
+                    &classes,
+                    &orphan_legs,
+                    leaves,
+                )?
+            } else if is_leaf {
                 // Leaf node: contract A[source] * B[source]
                 leaves
                     .contract_pair(&tensor_a, &tensor_b)
@@ -2190,8 +2394,12 @@ where
                     .contract_list(&tensor_list)
                     .context("Failed to contract internal node tensors")?
             };
-            if let Some(legs) = orphan_identity_legs.remove(source_name) {
-                c_temp = sum_out_identity_legs(&c_temp, &legs)?;
+            let remaining_orphans: Vec<_> = orphan_legs
+                .into_iter()
+                .filter(|leg| c_temp.external_indices().iter().any(|x| x.same_id(leg)))
+                .collect();
+            if !remaining_orphans.is_empty() {
+                c_temp = sum_out_identity_legs(&c_temp, &remaining_orphans, leaves)?;
             }
 
             // left_inds = all indices except the two parent bonds (keep site + child bonds)
@@ -2261,14 +2469,39 @@ where
                 .clone();
 
             // Contract [R_list..., A[root], B[root]]
-            let mut tensor_list = r_list;
-            tensor_list.push(root_tensor_a);
-            tensor_list.push(root_tensor_b);
-            let mut root_result = leaves
-                .contract_list(&tensor_list)
-                .context("Failed to contract root node tensors")?;
-            if let Some(legs) = orphan_identity_legs.remove(&root_name) {
-                root_result = sum_out_identity_legs(&root_result, &legs)?;
+            let orphan_legs = orphan_identity_legs.remove(&root_name).unwrap_or_default();
+            let structured_classes = identity_nodes
+                .contains_key(&root_name)
+                .then(|| leaves.structured_delta_classes(&root_tensor_b))
+                .flatten();
+            let mut root_result = if let Some(classes) = structured_classes {
+                apply_structured_delta_block(
+                    r_list,
+                    root_tensor_a,
+                    &root_tensor_b,
+                    &classes,
+                    &orphan_legs,
+                    leaves,
+                )?
+            } else {
+                let mut tensor_list = r_list;
+                tensor_list.push(root_tensor_a);
+                tensor_list.push(root_tensor_b);
+                leaves
+                    .contract_list(&tensor_list)
+                    .context("Failed to contract root node tensors")?
+            };
+            let remaining_orphans: Vec<_> = orphan_legs
+                .into_iter()
+                .filter(|leg| {
+                    root_result
+                        .external_indices()
+                        .iter()
+                        .any(|x| x.same_id(leg))
+                })
+                .collect();
+            if !remaining_orphans.is_empty() {
+                root_result = sum_out_identity_legs(&root_result, &remaining_orphans, leaves)?;
             }
 
             // Store root result (no factorization needed)
@@ -2291,11 +2524,36 @@ where
                     .tensor(root_b_idx)
                     .ok_or_else(|| anyhow::anyhow!("Root tensor not found in tn_b"))?;
 
-                let mut root_result = center_ops
-                    .contract_root_pair(root_tensor_a, root_tensor_b)
-                    .context("Failed to contract root node tensors")?;
-                if let Some(legs) = orphan_identity_legs.remove(&root_name) {
-                    root_result = sum_out_identity_legs(&root_result, &legs)?;
+                let orphan_legs = orphan_identity_legs.remove(&root_name).unwrap_or_default();
+                let structured_classes = identity_nodes
+                    .contains_key(&root_name)
+                    .then(|| leaves.structured_delta_classes(root_tensor_b))
+                    .flatten();
+                let mut root_result = if let Some(classes) = structured_classes {
+                    apply_structured_delta_block(
+                        Vec::new(),
+                        root_tensor_a.clone(),
+                        root_tensor_b,
+                        &classes,
+                        &orphan_legs,
+                        leaves,
+                    )?
+                } else {
+                    center_ops
+                        .contract_root_pair(root_tensor_a, root_tensor_b)
+                        .context("Failed to contract root node tensors")?
+                };
+                let remaining_orphans: Vec<_> = orphan_legs
+                    .into_iter()
+                    .filter(|leg| {
+                        root_result
+                            .external_indices()
+                            .iter()
+                            .any(|x| x.same_id(leg))
+                    })
+                    .collect();
+                if !remaining_orphans.is_empty() {
+                    root_result = sum_out_identity_legs(&root_result, &remaining_orphans, leaves)?;
                 }
 
                 result_tensors.insert(root_name.clone(), root_result);
