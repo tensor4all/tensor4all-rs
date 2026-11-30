@@ -254,6 +254,12 @@ impl<'route, 'session> CachedEvaluationRoute<'route, 'session> {
         operands: &[&IdxTensor],
         options: ContractionOptions<'_>,
     ) -> Result<IdxTensor> {
+        #[cfg(test)]
+        GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
+            let mut counts = cell.get();
+            counts.max_contract_nary_arity = counts.max_contract_nary_arity.max(operands.len());
+            cell.set(counts);
+        });
         match self.session.as_mut() {
             None => contract_with_options(operands, options).map_err(anyhow::Error::from),
             Some(session) => contract_with_options_on_session(session, operands, options)
@@ -376,6 +382,38 @@ const BRANCH_BLAS_WORK_THRESHOLD: usize = 4096;
 /// not, so beyond this size the flat kernel runs instead and allocates
 /// nothing. At 4 Mi scalars this is 32 MiB of `f64` or 64 MiB of `Complex64`.
 const MULTI_BRANCH_MAX_PREPARED_ELEMENTS: usize = 1 << 22;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct GenericContractionTestCounts {
+    pairwise_fold_calls: usize,
+    pairwise_steps: usize,
+    pairwise_session_steps: usize,
+    max_contract_nary_arity: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static GENERIC_CONTRACTION_TEST_COUNTS: std::cell::Cell<GenericContractionTestCounts> =
+        const {
+            std::cell::Cell::new(GenericContractionTestCounts {
+                pairwise_fold_calls: 0,
+                pairwise_steps: 0,
+                pairwise_session_steps: 0,
+                max_contract_nary_arity: 0,
+            })
+        };
+}
+
+#[cfg(test)]
+fn reset_generic_contraction_test_counts() {
+    GENERIC_CONTRACTION_TEST_COUNTS.set(GenericContractionTestCounts::default());
+}
+
+#[cfg(test)]
+fn generic_contraction_test_counts() -> GenericContractionTestCounts {
+    GENERIC_CONTRACTION_TEST_COUNTS.get()
+}
 
 // [AI Supplied] Test-only A/B seam for independently checking whether the
 // existing generic `contract_with_options` path can replace the specialized
