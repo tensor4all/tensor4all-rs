@@ -4,8 +4,18 @@
 
 This accompanies the [design proposal](./merge-refine-parallel-execution.md)
 and the [whole-region](../experiments/1497-baseline/README.md) and
-[finer merge](../experiments/1497-merge-granularity/README.md) diagnostics. It is a plan
-for maintainer review, not authorization to implement the lanes variant.
+[finer merge](../experiments/1497-merge-granularity/README.md) diagnostics.
+The [adaptive scope decision](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7275542014)
+selected incoming region jobs for the next adaptive implementation.
+The [sequencing decision](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7284576670)
+puts the fixed-output-layout butterfly (#1566) first in merge order and
+continues [region design](./merge-refine-parallel-execution.md#parallel-incoming-regions)
+review in parallel.
+Review that design before extracting the shared serial trial, routing the
+consumed operations through caller-owned engines and adding dispatch.
+The plan below records the earlier input-parent option for future review.
+
+## Earlier input-parent plan
 
 The original inspected baseline is `8ce72e4e`; the finer diagnostic uses
 `5fbd73e5`, merged by #1407 as `9ddffd17`, including #1511.
