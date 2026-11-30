@@ -250,7 +250,7 @@ fn patch_local_lanes_match_serial_preserve_coverage_and_are_lane_count_invariant
         make_state_patch(&s0, &s1, 2, &[a0 * x2[0], a0 * x2[1]]),
     ])
     .unwrap()
-    .with_coverage(vec![p0.clone(), p1.clone(), p2.clone()])
+    .with_coverage(vec![p0.clone(), p1.clone(), p2.clone(), p3.clone()])
     .unwrap();
 
     let init = PartitionedTreeTN::from_subdomains(vec![
@@ -367,6 +367,114 @@ fn patch_local_lanes_match_serial_preserve_coverage_and_are_lane_count_invariant
         )
         .unwrap();
         assert_results_bit_identical(&res, &ref_lane1, 2);
+    }
+
+    // Reversed DynIndex allocation order must also produce bit-identical
+    // results across 1/2/4 lanes and match the forward-allocation run bit for bit.
+    let s1_out_r = DynIndex::new_dyn(2);
+    let s1_in_r = DynIndex::new_dyn(2);
+    let s0_out_r = DynIndex::new_dyn(4);
+    let s0_in_r = DynIndex::new_dyn(4);
+    let s1_r = DynIndex::new_dyn(2);
+    let s0_r = DynIndex::new_dyn(4);
+    let (in_map_r, out_map_r) =
+        make_mappings(&s0_r, &s1_r, &s0_in_r, &s0_out_r, &s1_in_r, &s1_out_r);
+    let p0_r = Projector::from_pairs([(s0_r.clone(), 0)]).unwrap();
+    let p1_r = Projector::from_pairs([(s0_r.clone(), 1)]).unwrap();
+    let p2_r = Projector::from_pairs([(s0_r.clone(), 2)]).unwrap();
+    let p3_r = Projector::from_pairs([(s0_r.clone(), 3)]).unwrap();
+    let op_diag_r = PartitionedTreeTN::from_subdomains(vec![
+        make_op_block(&s0_out_r, &s0_in_r, &s1_out_r, &s1_in_r, 0, 0, &m00),
+        make_op_block(&s0_out_r, &s0_in_r, &s1_out_r, &s1_in_r, 1, 1, &m11),
+    ])
+    .unwrap();
+    let rhs_r = PartitionedTreeTN::from_subdomains(vec![
+        make_state_patch(
+            &s0_r,
+            &s1_r,
+            0,
+            &[a0 * x0[0] + a1 * ax0[0], a0 * x0[1] + a1 * ax0[1]],
+        ),
+        make_state_patch(
+            &s0_r,
+            &s1_r,
+            1,
+            &[a0 * x1[0] + a1 * ax1[0], a0 * x1[1] + a1 * ax1[1]],
+        ),
+        make_state_patch(&s0_r, &s1_r, 2, &[a0 * x2[0], a0 * x2[1]]),
+    ])
+    .unwrap()
+    .with_coverage(vec![p0_r, p1_r, p2_r, p3_r])
+    .unwrap();
+    let init_r = PartitionedTreeTN::from_subdomains(vec![
+        make_state_patch(&s0_r, &s1_r, 0, &[Complex64::new(0.0, 0.0); 2]),
+        make_state_patch(&s0_r, &s1_r, 3, &[Complex64::new(9.0, 1.0); 2]),
+    ])
+    .unwrap();
+    let mut lanes1_r = make_lanes(1);
+    let ref_lane1_r = partitioned_linsolve_on_lanes(
+        &mut lanes1_r,
+        &op_diag_r,
+        &rhs_r,
+        init_r.clone(),
+        &0usize,
+        options.clone(),
+        Some(in_map_r.clone()),
+        Some(out_map_r.clone()),
+    )
+    .unwrap();
+    assert_eq!(ref_lane1_r.route, ref_lane1.route);
+    assert_eq!(ref_lane1_r.converged, ref_lane1.converged);
+    assert_eq!(ref_lane1_r.residual.to_bits(), ref_lane1.residual.to_bits());
+    assert_eq!(
+        ref_lane1_r.patch_residuals.len(),
+        ref_lane1.patch_residuals.len()
+    );
+    for ((_, r_rev), (_, r_fwd)) in ref_lane1_r
+        .patch_residuals
+        .iter()
+        .zip(ref_lane1.patch_residuals.iter())
+    {
+        assert_eq!(r_rev.to_bits(), r_fwd.to_bits());
+    }
+    for ((_, s_rev), (_, s_fwd)) in ref_lane1_r.sweeps.iter().zip(ref_lane1.sweeps.iter()) {
+        assert_eq!(s_rev, s_fwd);
+    }
+    for ((_, p_rev), (_, p_fwd)) in ref_lane1_r.solution.iter().zip(ref_lane1.solution.iter()) {
+        for node in 0..2usize {
+            let rev_vals = p_rev
+                .data()
+                .tensor(p_rev.data().node_index(&node).unwrap())
+                .unwrap()
+                .to_vec::<Complex64>()
+                .unwrap();
+            let fwd_vals = p_fwd
+                .data()
+                .tensor(p_fwd.data().node_index(&node).unwrap())
+                .unwrap()
+                .to_vec::<Complex64>()
+                .unwrap();
+            assert_eq!(rev_vals.len(), fwd_vals.len());
+            for (rv, fv) in rev_vals.iter().zip(fwd_vals.iter()) {
+                assert_eq!(rv.re.to_bits(), fv.re.to_bits());
+                assert_eq!(rv.im.to_bits(), fv.im.to_bits());
+            }
+        }
+    }
+    for lane_count in [2usize, 4] {
+        let mut lanes = make_lanes(lane_count);
+        let res = partitioned_linsolve_on_lanes(
+            &mut lanes,
+            &op_diag_r,
+            &rhs_r,
+            init_r.clone(),
+            &0usize,
+            options.clone(),
+            Some(in_map_r.clone()),
+            Some(out_map_r.clone()),
+        )
+        .unwrap();
+        assert_results_bit_identical(&res, &ref_lane1_r, 2);
     }
 }
 
@@ -752,7 +860,8 @@ fn partitioned_linsolve_on_lanes_validation_errors() {
     .unwrap_err();
     assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
 
-    // Absent operator block with gradient-tracked a0 fails in `scale_treetn_on_session`
+    // Documented explicit-session difference: unlike serial `partitioned_linsolve`,
+    // the explicit-session `PatchLocal` path rejects gradient-tracked `a0`/`a1`
     // and preserves `IdxTensorError` in the `Error::source()` chain.
     let tracked_a0 = AnyScalar::new_real(2.0).enable_grad().unwrap();
     let err = partitioned_linsolve_on_lanes(
@@ -781,5 +890,380 @@ fn partitioned_linsolve_on_lanes_validation_errors() {
     assert!(
         has_idx_tensor_source,
         "expected IdxTensorError in Error::source() chain, got: {err:?}"
+    );
+}
+
+#[test]
+fn patch_local_and_global_krylov_coverage_reject_preserve_and_drop() {
+    let s0 = DynIndex::new_dyn(3);
+    let s1 = DynIndex::new_dyn(2);
+    let s0_in = DynIndex::new_dyn(3);
+    let s0_out = DynIndex::new_dyn(3);
+    let s1_in = DynIndex::new_dyn(2);
+    let s1_out = DynIndex::new_dyn(2);
+    let (in_map, out_map) = make_mappings(&s0, &s1, &s0_in, &s0_out, &s1_in, &s1_out);
+
+    let p0 = Projector::from_pairs([(s0.clone(), 0)]).unwrap();
+    let p1 = Projector::from_pairs([(s0.clone(), 1)]).unwrap();
+    let p2 = Projector::from_pairs([(s0.clone(), 2)]).unwrap();
+
+    let m00 = [
+        Complex64::new(0.2, 0.05),
+        Complex64::new(-0.04, 0.06),
+        Complex64::new(0.03, -0.02),
+        Complex64::new(0.15, -0.05),
+    ];
+    let m11 = [
+        Complex64::new(0.18, -0.03),
+        Complex64::new(0.05, 0.02),
+        Complex64::new(-0.02, 0.04),
+        Complex64::new(0.22, 0.01),
+    ];
+    let m01 = [
+        Complex64::new(0.08, -0.01),
+        Complex64::new(0.02, 0.03),
+        Complex64::new(-0.01, 0.02),
+        Complex64::new(0.06, 0.01),
+    ];
+
+    let op_diag = PartitionedTreeTN::from_subdomains(vec![
+        make_op_block(&s0_out, &s0_in, &s1_out, &s1_in, 0, 0, &m00),
+        make_op_block(&s0_out, &s0_in, &s1_out, &s1_in, 1, 1, &m11),
+    ])
+    .unwrap();
+    let op_coupled = PartitionedTreeTN::from_subdomains(vec![
+        make_op_block(&s0_out, &s0_in, &s1_out, &s1_in, 0, 0, &m00),
+        make_op_block(&s0_out, &s0_in, &s1_out, &s1_in, 1, 1, &m11),
+        make_op_block(&s0_out, &s0_in, &s1_out, &s1_in, 0, 1, &m01),
+    ])
+    .unwrap();
+
+    let rhs_none = PartitionedTreeTN::from_subdomains(vec![
+        make_state_patch(
+            &s0,
+            &s1,
+            0,
+            &[Complex64::new(1.0, 0.2), Complex64::new(-0.4, 0.5)],
+        ),
+        make_state_patch(
+            &s0,
+            &s1,
+            1,
+            &[Complex64::new(-0.3, 0.7), Complex64::new(0.8, -0.1)],
+        ),
+    ])
+    .unwrap();
+    let full_cov = vec![p0.clone(), p1.clone(), p2];
+    let partial_cov = vec![p0, p1];
+    let rhs_full = rhs_none.clone().with_coverage(full_cov.clone()).unwrap();
+    let rhs_partial = rhs_none.clone().with_coverage(partial_cov).unwrap();
+    let init_with_cov = rhs_none
+        .scale(AnyScalar::new_real(0.0))
+        .unwrap()
+        .with_coverage(full_cov)
+        .unwrap();
+
+    let options = LinsolveOptions::default()
+        .with_coefficients(AnyScalar::new_real(1.0), AnyScalar::new_real(-1.0))
+        .with_nfullsweeps(5)
+        .with_gmres_tol(1e-10)
+        .with_gmres_restart_dim(10)
+        .with_gmres_max_restarts(10)
+        .with_convergence_tol(1e-9);
+
+    // 1. Partial coverage is rejected with OutsideCoverage on BOTH routes (serial and lanes).
+    for lane_count in [1usize, 2] {
+        let mut lanes = make_lanes(lane_count);
+        let err_local = partitioned_linsolve_on_lanes(
+            &mut lanes,
+            &op_diag,
+            &rhs_partial,
+            rhs_partial.clone(),
+            &0usize,
+            options.clone(),
+            Some(in_map.clone()),
+            Some(out_map.clone()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_local,
+            PartitionedTreeTNError::OutsideCoverage { .. }
+        ));
+
+        let err_global = partitioned_linsolve_on_lanes(
+            &mut lanes,
+            &op_coupled,
+            &rhs_partial,
+            rhs_partial.clone(),
+            &0usize,
+            options.clone(),
+            Some(in_map.clone()),
+            Some(out_map.clone()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_global,
+            PartitionedTreeTNError::OutsideCoverage { .. }
+        ));
+    }
+
+    // 2. Full coverage on GlobalKrylov is preserved and matches serial bit for bit.
+    let serial_global = partitioned_linsolve(
+        &op_coupled,
+        &rhs_full,
+        init_with_cov.clone(),
+        &0usize,
+        options.clone(),
+        Some(in_map.clone()),
+        Some(out_map.clone()),
+    )
+    .unwrap();
+    assert_eq!(serial_global.route, LinsolveRoute::GlobalKrylov);
+    assert_eq!(serial_global.solution.coverage(), rhs_full.coverage());
+    let mut lanes = make_lanes(2);
+    let lanes_global = partitioned_linsolve_on_lanes(
+        &mut lanes,
+        &op_coupled,
+        &rhs_full,
+        init_with_cov.clone(),
+        &0usize,
+        options.clone(),
+        Some(in_map.clone()),
+        Some(out_map.clone()),
+    )
+    .unwrap();
+    assert_eq!(lanes_global.solution.coverage(), rhs_full.coverage());
+    assert_results_bit_identical(&lanes_global, &serial_global, 2);
+
+    // 3. When rhs has coverage == None, init's explicit coverage is dropped on the solution.
+    let serial_drop = partitioned_linsolve(
+        &op_diag,
+        &rhs_none,
+        init_with_cov.clone(),
+        &0usize,
+        options.clone(),
+        Some(in_map.clone()),
+        Some(out_map.clone()),
+    )
+    .unwrap();
+    assert_eq!(serial_drop.solution.coverage(), None);
+    let mut lanes = make_lanes(2);
+    let lanes_drop = partitioned_linsolve_on_lanes(
+        &mut lanes,
+        &op_diag,
+        &rhs_none,
+        init_with_cov,
+        &0usize,
+        options,
+        Some(in_map),
+        Some(out_map),
+    )
+    .unwrap();
+    assert_eq!(lanes_drop.solution.coverage(), None);
+}
+
+#[test]
+fn patch_local_lanes_with_site_free_spectator_node() {
+    // 3-node chain 0 - 1 - 2 where node 1 is a site-free spectator node
+    // (carries only bond indices b01 and b12).
+    let s0 = DynIndex::new_dyn(2);
+    let s2 = DynIndex::new_dyn(2);
+    let s0_in = DynIndex::new_dyn(2);
+    let s0_out = DynIndex::new_dyn(2);
+    let s2_in = DynIndex::new_dyn(2);
+    let s2_out = DynIndex::new_dyn(2);
+
+    let make_3node_state = |s0_val: usize, v: &[Complex64; 2]| -> SubDomainTreeTN<usize> {
+        let b01 = DynIndex::new_dyn(1);
+        let b12 = DynIndex::new_dyn(1);
+        let mut t0_data = vec![Complex64::new(0.0, 0.0); 2];
+        t0_data[s0_val] = Complex64::new(1.0, 0.0);
+        let t0 = IdxTensor::from_dense(vec![s0.clone(), b01.clone()], t0_data).unwrap();
+        let t1 = IdxTensor::from_dense(
+            vec![b01.clone(), b12.clone()],
+            vec![Complex64::new(1.0, 0.0)],
+        )
+        .unwrap();
+        let t2 = IdxTensor::from_dense(vec![b12.clone(), s2.clone()], v.to_vec()).unwrap();
+        let mut tree = TreeTN::<IdxTensor, usize>::new();
+        let n0 = tree.add_tensor(0, t0).unwrap();
+        let n1 = tree.add_tensor(1, t1).unwrap();
+        let n2 = tree.add_tensor(2, t2).unwrap();
+        tree.connect(n0, &b01, n1, &b01).unwrap();
+        tree.connect(n1, &b12, n2, &b12).unwrap();
+        let proj = Projector::from_pairs([(s0.clone(), s0_val)]).unwrap();
+        SubDomainTreeTN::new(tree, proj).unwrap()
+    };
+
+    let make_3node_op = |s0_val: usize, mat: &[Complex64; 4]| -> SubDomainTreeTN<usize> {
+        let b01 = DynIndex::new_dyn(1);
+        let b12 = DynIndex::new_dyn(1);
+        let mut m0_data = vec![Complex64::new(0.0, 0.0); 4];
+        m0_data[s0_val + 2 * s0_val] = Complex64::new(1.0, 0.0);
+        let m0 = IdxTensor::from_dense(vec![s0_out.clone(), s0_in.clone(), b01.clone()], m0_data)
+            .unwrap();
+        let m1 = IdxTensor::from_dense(
+            vec![b01.clone(), b12.clone()],
+            vec![Complex64::new(1.0, 0.0)],
+        )
+        .unwrap();
+        let m2 = IdxTensor::from_dense(
+            vec![b12.clone(), s2_out.clone(), s2_in.clone()],
+            mat.to_vec(),
+        )
+        .unwrap();
+        let mut tree = TreeTN::<IdxTensor, usize>::new();
+        let n0 = tree.add_tensor(0, m0).unwrap();
+        let n1 = tree.add_tensor(1, m1).unwrap();
+        let n2 = tree.add_tensor(2, m2).unwrap();
+        tree.connect(n0, &b01, n1, &b01).unwrap();
+        tree.connect(n1, &b12, n2, &b12).unwrap();
+        let proj =
+            Projector::from_pairs([(s0_out.clone(), s0_val), (s0_in.clone(), s0_val)]).unwrap();
+        SubDomainTreeTN::new(tree, proj).unwrap()
+    };
+
+    let mut in_map = HashMap::new();
+    in_map.insert(
+        0usize,
+        IndexMapping {
+            true_index: s0.clone(),
+            internal_index: s0_in.clone(),
+        },
+    );
+    in_map.insert(
+        2usize,
+        IndexMapping {
+            true_index: s2.clone(),
+            internal_index: s2_in.clone(),
+        },
+    );
+    let mut out_map = HashMap::new();
+    out_map.insert(
+        0usize,
+        IndexMapping {
+            true_index: s0.clone(),
+            internal_index: s0_out.clone(),
+        },
+    );
+    out_map.insert(
+        2usize,
+        IndexMapping {
+            true_index: s2.clone(),
+            internal_index: s2_out.clone(),
+        },
+    );
+
+    let x0 = [Complex64::new(1.1, -0.3), Complex64::new(-0.4, 0.7)];
+    let x1 = [Complex64::new(-0.6, 0.5), Complex64::new(0.8, 0.2)];
+    let m00 = [
+        Complex64::new(0.25, 0.04),
+        Complex64::new(-0.03, 0.05),
+        Complex64::new(0.02, -0.01),
+        Complex64::new(0.18, -0.04),
+    ];
+    let m11 = [
+        Complex64::new(0.20, -0.02),
+        Complex64::new(0.04, 0.03),
+        Complex64::new(-0.01, 0.02),
+        Complex64::new(0.22, 0.01),
+    ];
+    let ax0 = mat_vec2(&m00, &x0);
+    let ax1 = mat_vec2(&m11, &x1);
+    let a0 = Complex64::new(1.4, -0.1);
+    let a1 = Complex64::new(-1.0, 0.0);
+
+    let op =
+        PartitionedTreeTN::from_subdomains(vec![make_3node_op(0, &m00), make_3node_op(1, &m11)])
+            .unwrap();
+    let rhs = PartitionedTreeTN::from_subdomains(vec![
+        make_3node_state(0, &[a0 * x0[0] + a1 * ax0[0], a0 * x0[1] + a1 * ax0[1]]),
+        make_3node_state(1, &[a0 * x1[0] + a1 * ax1[0], a0 * x1[1] + a1 * ax1[1]]),
+    ])
+    .unwrap();
+    let x_exact = PartitionedTreeTN::from_subdomains(vec![
+        make_3node_state(0, &x0),
+        make_3node_state(1, &x1),
+    ])
+    .unwrap();
+    let init = rhs.scale(AnyScalar::new_real(0.0)).unwrap();
+
+    let tol = 1e-9;
+    let options = LinsolveOptions::default()
+        .with_coefficients(
+            AnyScalar::new_complex(a0.re, a0.im),
+            AnyScalar::new_complex(a1.re, a1.im),
+        )
+        .with_nfullsweeps(6)
+        .with_gmres_tol(1e-11)
+        .with_convergence_tol(tol);
+
+    let serial_res = partitioned_linsolve(
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        options.clone(),
+        Some(in_map.clone()),
+        Some(out_map.clone()),
+    )
+    .unwrap();
+    let mut lanes1 = make_lanes(1);
+    let lanes1_res = partitioned_linsolve_on_lanes(
+        &mut lanes1,
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        options.clone(),
+        Some(in_map.clone()),
+        Some(out_map.clone()),
+    )
+    .unwrap();
+    let mut lanes2 = make_lanes(2);
+    let lanes2_res = partitioned_linsolve_on_lanes(
+        &mut lanes2,
+        &op,
+        &rhs,
+        init,
+        &0usize,
+        options,
+        Some(in_map),
+        Some(out_map),
+    )
+    .unwrap();
+
+    assert_eq!(lanes1_res.route, LinsolveRoute::PatchLocal);
+    assert!(lanes1_res.converged);
+    assert!(lanes1_res.residual <= 10.0 * tol);
+    assert_results_bit_identical(&lanes2_res, &lanes1_res, 3);
+
+    let err_vs_exact = lanes1_res
+        .solution
+        .axpby(
+            AnyScalar::new_real(1.0),
+            &x_exact,
+            AnyScalar::new_real(-1.0),
+        )
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(
+        err_vs_exact <= 10.0 * tol,
+        "site-free spectator node err vs exact = {err_vs_exact:e}"
+    );
+    let err_vs_serial = lanes1_res
+        .solution
+        .axpby(
+            AnyScalar::new_real(1.0),
+            &serial_res.solution,
+            AnyScalar::new_real(-1.0),
+        )
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(
+        err_vs_serial <= 10.0 * tol,
+        "site-free spectator node err vs serial = {err_vs_serial:e}"
     );
 }

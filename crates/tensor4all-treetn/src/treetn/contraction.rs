@@ -524,6 +524,8 @@ where
         max_bond_dim: Option<usize>,
         context_name: &str,
     ) -> Result<()>;
+
+    fn contract_root_pair(&self, a: &T, b: &T) -> Result<T>;
 }
 
 struct GlobalZipupCenterOps;
@@ -552,6 +554,10 @@ where
         context_name: &str,
     ) -> Result<()> {
         tn.truncate_impl([center], svd_policy, max_bond_dim, context_name)
+    }
+
+    fn contract_root_pair(&self, a: &T, b: &T) -> Result<T> {
+        T::contract(&[a, b]).map_err(anyhow::Error::from)
     }
 }
 
@@ -590,6 +596,14 @@ where
             context_name,
             &mut session,
         )
+    }
+
+    fn contract_root_pair(
+        &self,
+        a: &tensor4all_core::IdxTensor,
+        b: &tensor4all_core::IdxTensor,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        self.contract_pair(a, b)
     }
 }
 
@@ -2071,8 +2085,8 @@ where
                     .tensor(root_b_idx)
                     .ok_or_else(|| anyhow::anyhow!("Root tensor not found in tn_b"))?;
 
-                let mut root_result = leaves
-                    .contract_pair(root_tensor_a, root_tensor_b)
+                let mut root_result = center_ops
+                    .contract_root_pair(root_tensor_a, root_tensor_b)
                     .context("Failed to contract root node tensors")?;
                 if let Some(legs) = orphan_identity_legs.remove(&root_name) {
                     root_result = sum_out_identity_legs(&root_result, &legs)?;

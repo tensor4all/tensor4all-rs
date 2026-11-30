@@ -1037,7 +1037,37 @@ where
         Ok(n * n)
     }
 
-    pub(crate) fn scale_mut_on_session(
+    /// Scale the TreeTN in place by `scalar` on a caller-owned explicit `Session`.
+    ///
+    /// Mirrors [`TreeTN::scale_mut`] without entering the process-global backend:
+    /// when canonicalized to a single center, only that center tensor is scaled
+    /// (preserving canonical form and `ortho_towards`); otherwise the first
+    /// vertex in `node_names()` is scaled and canonical metadata is cleared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] when the network is empty, when `scalar`
+    /// tracks gradients, when the target tensor is refused by session admission,
+    /// or when scaling or tensor replacement fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tensor = IdxTensor::from_dense(vec![site], vec![1.0_f64, -2.0])?;
+    /// let mut tree = TreeTN::<_, usize>::from_tensors(vec![tensor], vec![0])?;
+    ///
+    /// let mut backend = CpuBackend::with_threads(1)?;
+    /// let mut session = Session::new(backend.engine_mut());
+    /// tree.scale_mut_on_session(AnyScalar::new_real(3.0), &mut session)?;
+    /// assert_eq!(tree.to_dense()?.to_vec::<f64>()?, vec![3.0, -6.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn scale_mut_on_session(
         &mut self,
         scalar: AnyScalar,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
@@ -1046,5 +1076,41 @@ where
             tensor4all_core::scale_on_session(session, tensor, scalar)
                 .context("scale_mut_on_session: tensor scaling failed")
         })
+    }
+
+    /// Return a scaled copy of this TreeTN on a caller-owned explicit `Session`.
+    ///
+    /// Clones the network and delegates to [`Self::scale_mut_on_session`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] under the same conditions as
+    /// [`Self::scale_mut_on_session`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tensor = IdxTensor::from_dense(vec![site], vec![2.0_f64, 5.0])?;
+    /// let tree = TreeTN::<_, usize>::from_tensors(vec![tensor], vec![0])?;
+    ///
+    /// let mut backend = CpuBackend::with_threads(1)?;
+    /// let mut session = Session::new(backend.engine_mut());
+    /// let scaled = tree.scale_on_session(AnyScalar::new_real(-2.0), &mut session)?;
+    /// assert_eq!(scaled.to_dense()?.to_vec::<f64>()?, vec![-4.0, -10.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn scale_on_session(
+        &self,
+        scalar: AnyScalar,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<Self, TreeTNOperationError> {
+        let mut cloned = self.clone();
+        cloned.scale_mut_on_session(scalar, session)?;
+        Ok(cloned)
     }
 }

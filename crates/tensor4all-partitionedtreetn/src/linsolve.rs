@@ -16,16 +16,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use hataori::map_in_lanes;
 use hataori_tenferro::TenferroLanes;
 use tensor4all_core::krylov::{gmres_with_truncation, GmresOptions};
-use tensor4all_core::{
-    scale_on_session, AnyScalar, DynIndex, IdxTensor, TensorIndex, TensorVectorSpace,
-};
+use tensor4all_core::{AnyScalar, DynIndex, TensorIndex, TensorVectorSpace};
 use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_treetn::{
     contraction::ContractionOptions, square_linsolve, square_linsolve_on_session, IndexMapping,
-    LinsolveOptions, TreeTN,
+    LinsolveOptions,
 };
 
 use crate::error::{PartitionedTreeTNError, Result};
+use crate::partitioned_tree_tn::coverage::ensure_covered;
 use crate::partitioned_tree_tn::PartitionedTreeTN;
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
@@ -186,6 +185,7 @@ where
     if rhs.is_empty() {
         return Err(PartitionedTreeTNError::Empty);
     }
+    ensure_covered(&Projector::new(), rhs.coverage())?;
 
     // Inspect operator incidence from projectors alone, before any numerics.
     let mut is_coupled = false;
@@ -241,11 +241,16 @@ where
 /// On both routes, [`PartitionedLinsolveResult::residual`] is the residual of
 /// the whole coupled system, not the maximum of per-patch residuals. No
 /// solution patch is created where there is neither an operator block nor a
-/// right-hand-side block.
+/// right-hand-side block, and [`PartitionedLinsolveResult::solution`] preserves
+/// `rhs.coverage()` when compatible (`None` stays `None`, and full-domain
+/// explicit coverage is carried onto the returned solution).
 ///
 /// # Errors
 ///
 /// Returns [`PartitionedTreeTNError::Empty`] if `rhs` is empty,
+/// [`PartitionedTreeTNError::OutsideCoverage`] when `rhs` carries a partial
+/// coverage that does not cover the full domain (matching
+/// [`PartitionedTreeTN::norm`]),
 /// [`PartitionedTreeTNError::InvalidOptions`] when mappings are half-specified
 /// or `a0 == 0` on a patch with no operator block, or
 /// [`PartitionedTreeTNError::TreeTN`] (preserving the underlying
@@ -365,6 +370,10 @@ where
 ///   function falls back to the serial [`partitioned_linsolve`] global Krylov
 ///   path and produces bit-for-bit identical output.
 ///
+/// On both routes, [`PartitionedLinsolveResult::solution`] preserves
+/// `rhs.coverage()` when compatible (`None` stays `None`, and full-domain
+/// explicit coverage is carried onto the returned solution).
+///
 /// # Arguments
 ///
 /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
@@ -379,12 +388,19 @@ where
 /// # Errors
 ///
 /// Returns [`PartitionedTreeTNError::Empty`] if `rhs` is empty,
+/// [`PartitionedTreeTNError::OutsideCoverage`] when `rhs` carries a partial
+/// coverage that does not cover the full domain (matching
+/// [`PartitionedTreeTN::norm`]),
 /// [`PartitionedTreeTNError::InvalidOptions`] when mappings are half-specified
 /// or `a0 == 0` on a patch with no operator block,
 /// [`PartitionedTreeTNError::LaneFanOut`] when the lane executor fails on
 /// [`LinsolveRoute::PatchLocal`], or [`PartitionedTreeTNError::TreeTN`]
-/// (preserving the underlying `TreeTNOperationError` as source) when a
-/// per-patch solve or serial [`LinsolveRoute::GlobalKrylov`] fallback fails.
+/// (preserving the underlying `TreeTNOperationError` and `IdxTensorError`
+/// source chain) when a per-patch solve, explicit-session scaling (including
+/// gradient-tracked `options.a0` or `options.a1` on [`LinsolveRoute::PatchLocal`],
+/// which the explicit-session path rejects unlike serial
+/// [`partitioned_linsolve`]), or serial [`LinsolveRoute::GlobalKrylov`]
+/// fallback fails.
 ///
 /// # Examples
 ///
@@ -508,38 +524,6 @@ where
     subdomain: SubDomainTreeTN<V>,
 }
 
-fn scale_treetn_on_session<V>(
-    tree: &TreeTN<IdxTensor, V>,
-    scalar: AnyScalar,
-    session: &mut Session<'_>,
-) -> Result<TreeTN<IdxTensor, V>>
-where
-    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
-{
-    let mut result = tree.clone();
-    let scale_node = result
-        .node_names()
-        .into_iter()
-        .min()
-        .ok_or(PartitionedTreeTNError::Empty)?;
-    let node_idx = result
-        .node_index(&scale_node)
-        .ok_or_else(|| PartitionedTreeTNError::tree("scale node missing from TreeTN"))?;
-    let tensor = result
-        .tensor(node_idx)
-        .ok_or_else(|| PartitionedTreeTNError::tree("scale tensor missing from TreeTN"))?;
-    let scaled = scale_on_session(session, tensor, scalar).map_err(|err| {
-        PartitionedTreeTNError::TreeTN {
-            source: anyhow::Error::new(err).into(),
-        }
-    })?;
-    result
-        .replace_tensor(node_idx, scaled)
-        .map_err(PartitionedTreeTNError::from)?;
-    result.clear_canonical_region();
-    Ok(result)
-}
-
 // INVARIANT: internal patch-local lane dispatcher mirrors `solve_patch_local` with `lanes` added.
 #[allow(clippy::too_many_arguments)]
 fn solve_patch_local_on_lanes<V>(
@@ -578,11 +562,10 @@ where
                 if let Some(op_patch) = diag_blocks.get(proj) {
                     let init_tree = match init.get(proj) {
                         Some(p) => p.data().clone(),
-                        None => scale_treetn_on_session(
-                            rhs_patch.data(),
-                            AnyScalar::new_real(0.0),
-                            &mut session,
-                        )?,
+                        None => rhs_patch
+                            .data()
+                            .scale_on_session(AnyScalar::new_real(0.0), &mut session)
+                            .map_err(PartitionedTreeTNError::from)?,
                     };
                     let mut patch_options = options.clone();
                     patch_options.check_residual = true;
@@ -616,7 +599,10 @@ where
                         });
                     }
                     let inv_a0 = AnyScalar::new_real(1.0) / options.a0.clone();
-                    let sol_tree = scale_treetn_on_session(rhs_patch.data(), inv_a0, &mut session)?;
+                    let sol_tree = rhs_patch
+                        .data()
+                        .scale_on_session(inv_a0, &mut session)
+                        .map_err(PartitionedTreeTNError::from)?;
                     let subdomain =
                         SubDomainTreeTN::new_on_session(sol_tree, proj.clone(), &mut session)?;
                     Ok(PatchSolveOutput {
@@ -892,8 +878,12 @@ where
         diff.norm()? / b_norm
     };
 
+    let solution = gmres_res
+        .solution
+        .preserve_compatible_coverage(rhs.coverage())?;
+
     Ok(PartitionedLinsolveResult {
-        solution: gmres_res.solution,
+        solution,
         converged: gmres_res.converged,
         residual,
         patch_residuals: Vec::new(),
