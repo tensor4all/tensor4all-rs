@@ -785,9 +785,14 @@ impl<T: Scalar + TTScalar + Default + MatrixLuciScalar> TCI2OptimizationResult<T
     ///
     /// # Errors
     ///
-    /// Returns the same error as
-    /// [`TensorCI2::to_tensor_train`](crate::TensorCI2::to_tensor_train), for
-    /// example when the site tensors are unavailable.
+    /// Returns [`TCIError::SimpleTensorTrain`] when the site tensors do not form
+    /// a valid train, for example after
+    /// [`TensorCI2::invalidate_site_tensors`](crate::TensorCI2::invalidate_site_tensors)
+    /// (the same error as
+    /// [`TensorCI2::to_tensor_train`](crate::TensorCI2::to_tensor_train)).
+    /// [`TCIError::Empty`] and [`TCIError::DimensionMismatch`] from
+    /// [`FoldedMatrixTT::new`] are not expected: a valid train has at least one
+    /// core and unit outer bonds, which match `rows == cols == 1`.
     ///
     /// # Examples
     ///
