@@ -233,7 +233,12 @@ fn square_linsolve_on_session_matches_serial_and_never_enters_global_backend() {
         .with_nfullsweeps(6)
         .with_gmres_tol(1e-12)
         .with_convergence_tol(tol)
-        .with_enrichment(ResidualEnrichment::new(2, 1e-12).with_max_bond_dim(4));
+        .with_enrichment(
+            ResidualEnrichment::default()
+                .with_max_added(2)
+                .with_cutoff(1e-12)
+                .with_max_bond_dim(4),
+        );
 
     let cg_opts = LinsolveOptions::default()
         .with_coefficients(AnyScalar::new_real(0.5), AnyScalar::new_real(1.0))
@@ -265,10 +270,10 @@ fn square_linsolve_on_session_matches_serial_and_never_enters_global_backend() {
         .with_convergence_tol(tol)
         .with_max_bond_dim(4);
 
-    let id_only_opts = LinsolveOptions::default()
+    let mut id_only_opts = LinsolveOptions::default()
         .with_coefficients(AnyScalar::new_real(2.5), AnyScalar::new_real(0.0))
-        .with_check_residual(true)
         .with_convergence_tol(tol);
+    id_only_opts.check_residual = true;
 
     // Serial references before locking the global backend.
     let ref_mals = square_linsolve(

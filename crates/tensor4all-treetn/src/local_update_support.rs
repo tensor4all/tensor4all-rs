@@ -185,6 +185,52 @@ where
     T::contract(&tensor_refs).map_err(anyhow::Error::new)
 }
 
+/// Contract all tensors in a local region into one dense tensor on a caller-held
+/// explicit `Session`.
+pub(crate) fn contract_region_on_session<V>(
+    subtree: &TreeTN<tensor4all_core::IdxTensor, V>,
+    region: &[V],
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> Result<tensor4all_core::IdxTensor>
+where
+    V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
+{
+    if region.is_empty() {
+        return Err(anyhow::anyhow!("Region cannot be empty"));
+    }
+
+    let tensors: Vec<tensor4all_core::IdxTensor> = region
+        .iter()
+        .map(|node| {
+            let idx = subtree
+                .node_index(node)
+                .ok_or_else(|| anyhow::anyhow!("Node {:?} not found in subtree", node))?;
+            let tensor = subtree
+                .tensor(idx)
+                .ok_or_else(|| anyhow::anyhow!("Tensor not found for node {:?}", node))?;
+            Ok(tensor.clone())
+        })
+        .collect::<Result<_>>()?;
+
+    let tensor_refs: Vec<&tensor4all_core::IdxTensor> = tensors.iter().collect();
+    match tensor_refs.as_slice() {
+        [only] => Ok((*only).clone()),
+        [lhs, rhs] => tensor4all_core::contract_pair_on_session(
+            session,
+            lhs,
+            rhs,
+            tensor4all_core::PairwiseContractionOptions::new(),
+        )
+        .map_err(anyhow::Error::from),
+        _ => tensor4all_core::contract_with_options_on_session(
+            session,
+            &tensor_refs,
+            tensor4all_core::ContractionOptions::new(),
+        )
+        .map_err(anyhow::Error::from),
+    }
+}
+
 /// Build a decomposition topology for a solved local tensor.
 pub(crate) fn build_subtree_topology<T, V>(
     solved_tensor: &T,

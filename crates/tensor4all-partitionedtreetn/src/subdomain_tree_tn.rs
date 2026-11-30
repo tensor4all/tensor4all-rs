@@ -425,6 +425,19 @@ where
         Self::from_masked_data(data, projector, None)
     }
 
+    /// Construct an eagerly masked subdomain on a caller-held explicit `Session`,
+    /// without entering the process-global backend.
+    pub(crate) fn new_on_session(
+        data: TreeTN<IdxTensor, V>,
+        projector: Projector,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<Self> {
+        let _ = validate_data(&data)?;
+        validate_projector_against_data(&data, &projector)?;
+        let data = rebuild_masked_tree_on_session(&data, &projector, session)?;
+        Self::from_masked_data(data, projector, None)
+    }
+
     /// Construct an eagerly rebuilt subdomain with an empty projector.
     ///
     /// Rebuilding also clears canonical and orthogonality metadata present on

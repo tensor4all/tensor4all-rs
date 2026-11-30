@@ -41,9 +41,10 @@ pub use contract::{
     print_and_reset_contract_profile, reset_contract_profile, tensordot, ContractionOptions,
 };
 pub use contract_session::{
-    contract_pair_on_session, contract_with_options_on_session, dense_values_on_session,
-    index_select_on_session, inner_product_on_session, norm_on_session, norm_squared_on_session,
-    permute_indices_on_session, permute_on_session, select_indices_on_session,
+    axpby_on_session, conj_on_session, contract_pair_on_session, contract_with_options_on_session,
+    dense_values_on_session, fuse_indices_on_session, index_select_on_session,
+    inner_product_on_session, norm_on_session, norm_squared_on_session, permute_indices_on_session,
+    permute_on_session, scale_on_session, select_indices_on_session,
     stack_along_new_index_on_session, sum_on_session,
 };
 #[cfg(feature = "tenferro-cuda")]
@@ -55,7 +56,7 @@ pub use idx_tensor::{
 pub use index::{DefaultIndex, DefaultTagSet, DynId, DynIndex, Index, TagSet};
 
 // Re-export linear algebra functions and types
-pub use direct_sum::{direct_sum, direct_sum_many};
+pub use direct_sum::{direct_sum, direct_sum_many, direct_sum_on_session};
 pub use factorize::{
     factorize, Canonical, FactorizeAlg, FactorizeError, FactorizeOptions, FactorizeResult,
 };

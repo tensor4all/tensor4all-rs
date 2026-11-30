@@ -316,6 +316,13 @@ where
         &mut self,
         scalar: AnyScalar,
     ) -> std::result::Result<(), TreeTNOperationError> {
+        self.scale_mut_with(|tensor| tensor.scale(scalar).context("scale: tensor scaling failed"))
+    }
+
+    pub(crate) fn scale_mut_with(
+        &mut self,
+        scale_tensor: impl FnOnce(&T) -> anyhow::Result<T>,
+    ) -> std::result::Result<(), TreeTNOperationError> {
         // Scaling the single-site canonical centre keeps every other tensor an
         // isometry towards that centre, so the cached gauge state stays valid.
         // A multi-site region has no single centre to scale, so fall back to the
@@ -343,9 +350,7 @@ where
             .ok_or_else(|| anyhow::anyhow!("Node tensor not found for {:?}", scale_node))
             .context("scale: selected node tensor must exist")?
             .clone();
-        let scaled = tensor
-            .scale(scalar)
-            .context("scale: tensor scaling failed")?;
+        let scaled = scale_tensor(&tensor)?;
         self.replace_tensor(node_idx, scaled)?
             .ok_or_else(|| anyhow::anyhow!("Node {:?} not found", scale_node))
             .context("scale: failed to replace scaled tensor")?;
@@ -972,8 +977,7 @@ where
             .ok_or_else(|| anyhow::anyhow!("Center tensor not found"))
             .context("log_norm_on_session: center tensor must exist")?;
 
-        let norm = center_tensor
-            .norm()
+        let norm = tensor4all_core::norm_on_session(session, center_tensor)
             .map_err(|e| TreeTNOperationError::from(anyhow::Error::new(e)))?;
         Ok(norm.ln())
     }
@@ -1031,5 +1035,16 @@ where
             .norm_on_session(session)
             .context("norm_squared_on_session: failed to compute norm_on_session")?;
         Ok(n * n)
+    }
+
+    pub(crate) fn scale_mut_on_session(
+        &mut self,
+        scalar: AnyScalar,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<(), TreeTNOperationError> {
+        self.scale_mut_with(|tensor| {
+            tensor4all_core::scale_on_session(session, tensor, scalar)
+                .context("scale_mut_on_session: tensor scaling failed")
+        })
     }
 }

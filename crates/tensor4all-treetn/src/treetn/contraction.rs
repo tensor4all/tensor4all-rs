@@ -58,6 +58,7 @@ use tensor4all_tensorbackend::ExecutionContext;
 use super::TreeTN;
 
 mod exact_local;
+pub(crate) use exact_local::contract_local_exact_on_session;
 pub use exact_local::{contract_local_exact, ContractionTopology};
 
 pub(super) mod randomized;
@@ -500,6 +501,95 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         options: &FactorizeOptions,
     ) -> Result<tensor4all_core::FactorizeResult<tensor4all_core::IdxTensor>> {
         self.factorize(tensor, left_inds, options)
+    }
+}
+
+trait ZipupCenterOps<T, V>
+where
+    T: TensorLike,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    fn canonicalize_unitary(
+        &self,
+        tn: &mut TreeTN<T, V>,
+        center: V,
+        context_name: &str,
+    ) -> Result<()>;
+
+    fn truncate_unitary(
+        &self,
+        tn: &mut TreeTN<T, V>,
+        center: V,
+        svd_policy: Option<SvdTruncationPolicy>,
+        max_bond_dim: Option<usize>,
+        context_name: &str,
+    ) -> Result<()>;
+}
+
+struct GlobalZipupCenterOps;
+
+impl<T, V> ZipupCenterOps<T, V> for GlobalZipupCenterOps
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    fn canonicalize_unitary(
+        &self,
+        tn: &mut TreeTN<T, V>,
+        center: V,
+        context_name: &str,
+    ) -> Result<()> {
+        tn.canonicalize_impl([center], CanonicalForm::Unitary, context_name)
+    }
+
+    fn truncate_unitary(
+        &self,
+        tn: &mut TreeTN<T, V>,
+        center: V,
+        svd_policy: Option<SvdTruncationPolicy>,
+        max_bond_dim: Option<usize>,
+        context_name: &str,
+    ) -> Result<()> {
+        tn.truncate_impl([center], svd_policy, max_bond_dim, context_name)
+    }
+}
+
+impl<V> ZipupCenterOps<tensor4all_core::IdxTensor, V> for SessionViewLeaves<'_, '_>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    fn canonicalize_unitary(
+        &self,
+        tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
+        center: V,
+        context_name: &str,
+    ) -> Result<()> {
+        let mut session = self.session.borrow_mut();
+        tn.canonicalize_impl_on_session(
+            [center],
+            CanonicalForm::Unitary,
+            context_name,
+            &mut session,
+        )
+    }
+
+    fn truncate_unitary(
+        &self,
+        tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
+        center: V,
+        svd_policy: Option<SvdTruncationPolicy>,
+        max_bond_dim: Option<usize>,
+        context_name: &str,
+    ) -> Result<()> {
+        let mut session = self.session.borrow_mut();
+        tn.truncate_impl_on_session(
+            [center],
+            svd_policy,
+            max_bond_dim,
+            context_name,
+            &mut session,
+        )
     }
 }
 
@@ -1250,6 +1340,7 @@ where
         max_bond_dim: Option<usize>,
         topology_mode: ContractionTopology,
         leaves: &dyn LeafOps<T>,
+        center_ops: &dyn ZipupCenterOps<T, V>,
     ) -> Result<Self>
     where
         V: Ord,
@@ -1273,14 +1364,14 @@ where
         // well-conditioned without altering either caller-owned operand.
         let mut tn_a = self.clone();
         let mut tn_b = other.clone();
-        tn_a.canonicalize_impl(
-            [chain[0].clone()],
-            CanonicalForm::Unitary,
+        center_ops.canonicalize_unitary(
+            &mut tn_a,
+            chain[0].clone(),
             "contract_zipup: first operand QR",
         )?;
-        tn_b.canonicalize_impl(
-            [chain[0].clone()],
-            CanonicalForm::Unitary,
+        center_ops.canonicalize_unitary(
+            &mut tn_b,
+            chain[0].clone(),
             "contract_zipup: second operand QR",
         )?;
         let tn_a = tn_a.sim_internal_inds();
@@ -1557,15 +1648,16 @@ where
 
         if result.node_index(center).is_some() {
             match topology_mode {
-                ContractionTopology::PruneScalarSubtrees => result.truncate_impl(
-                    [center.clone()],
+                ContractionTopology::PruneScalarSubtrees => center_ops.truncate_unitary(
+                    &mut result,
+                    center.clone(),
                     svd_policy,
                     max_bond_dim,
                     "contract_zipup: final truncate",
                 )?,
-                ContractionTopology::PreserveInputTopology => result.canonicalize_impl(
-                    [center.clone()],
-                    CanonicalForm::Unitary,
+                ContractionTopology::PreserveInputTopology => center_ops.canonicalize_unitary(
+                    &mut result,
+                    center.clone(),
                     "contract_zipup: move center",
                 )?,
             }
@@ -1575,7 +1667,7 @@ where
 
     // INVARIANT: this owner-level entry passes the existing schedule and execution strategy intact.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn contract_zipup_impl(
+    pub(crate) fn contract_zipup_impl(
         &self,
         other: &Self,
         center: &V,
@@ -1591,7 +1683,7 @@ where
         <T::Index as IndexLike>::Id:
             Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     {
-        self.contract_zipup_controlled(
+        self.contract_zipup_controlled_with(
             other,
             center,
             form,
@@ -1600,6 +1692,7 @@ where
             topology_mode,
             identity_nodes,
             leaves,
+            &GlobalZipupCenterOps,
             zipup_control::Complete,
         )
     }
@@ -1616,6 +1709,40 @@ where
         topology_mode: ContractionTopology,
         identity_nodes: &IdentityNodes<T::Index, V>,
         leaves: &dyn LeafOps<T>,
+        control: C,
+    ) -> Result<C::Output>
+    where
+        V: Ord,
+        <T::Index as IndexLike>::Id:
+            Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    {
+        self.contract_zipup_controlled_with(
+            other,
+            center,
+            form,
+            svd_policy,
+            max_bond_dim,
+            topology_mode,
+            identity_nodes,
+            leaves,
+            &GlobalZipupCenterOps,
+            control,
+        )
+    }
+
+    // INVARIANT: the completion policy is static; the schedule and numerical leaves are shared.
+    #[allow(clippy::too_many_arguments)]
+    fn contract_zipup_controlled_with<C: zipup_control::ZipupControl<T, V>>(
+        &self,
+        other: &Self,
+        center: &V,
+        form: CanonicalForm,
+        svd_policy: Option<SvdTruncationPolicy>,
+        max_bond_dim: Option<usize>,
+        topology_mode: ContractionTopology,
+        identity_nodes: &IdentityNodes<T::Index, V>,
+        leaves: &dyn LeafOps<T>,
+        center_ops: &dyn ZipupCenterOps<T, V>,
         control: C,
     ) -> Result<C::Output>
     where
@@ -1652,6 +1779,7 @@ where
                     max_bond_dim,
                     topology_mode,
                     leaves,
+                    center_ops,
                 )?;
                 return control.finish(network);
             }
@@ -1943,7 +2071,8 @@ where
                     .tensor(root_b_idx)
                     .ok_or_else(|| anyhow::anyhow!("Root tensor not found in tn_b"))?;
 
-                let mut root_result = T::contract(&[root_tensor_a, root_tensor_b])
+                let mut root_result = leaves
+                    .contract_pair(root_tensor_a, root_tensor_b)
                     .context("Failed to contract root node tensors")?;
                 if let Some(legs) = orphan_identity_legs.remove(&root_name) {
                     root_result = sum_out_identity_legs(&root_result, &legs)?;
@@ -3576,6 +3705,40 @@ where
     )?;
 
     Ok(result)
+}
+
+impl<V> TreeTN<tensor4all_core::IdxTensor, V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    // INVARIANT: mirrors `contract_zipup_impl` with `&mut Session<'_>` so
+    // session-scoped callers reuse the exact zip-up schedule without global backend entry.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn contract_zipup_on_session(
+        &self,
+        other: &Self,
+        center: &V,
+        form: CanonicalForm,
+        svd_policy: Option<SvdTruncationPolicy>,
+        max_bond_dim: Option<usize>,
+        topology_mode: ContractionTopology,
+        identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<Self> {
+        let leaves = SessionViewLeaves::new(session);
+        self.contract_zipup_controlled_with(
+            other,
+            center,
+            form,
+            svd_policy,
+            max_bond_dim,
+            topology_mode,
+            identity_nodes,
+            &leaves,
+            &leaves,
+            zipup_control::Complete,
+        )
+    }
 }
 
 #[cfg(test)]

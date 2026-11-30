@@ -9,10 +9,12 @@
 
 use super::vector_ops::{
     finite_norm, normalization_exponent, scale_pow2, scale_real_pow2, true_residual,
+    DefaultKrylovOps, KrylovOps, SessionKrylovOps,
 };
 use super::KrylovError;
-use crate::{AnyScalar, TensorVectorSpace};
+use crate::{AnyScalar, IdxTensor, TensorVectorSpace};
 use anyhow::Result;
+use tensor4all_tensorbackend::explicit::Session;
 
 /// Convergence and iteration controls for [`cg`].
 /// Unlike [`super::GmresOptions`], CG needs no restart dimension: it keeps a
@@ -192,24 +194,97 @@ where
     T: TensorVectorSpace,
     F: Fn(&T) -> Result<T>,
 {
-    cg_impl(apply_a, b, x0, options).map_err(|source| match source.downcast::<KrylovError>() {
-        Ok(classified) => classified,
-        Err(source) => KrylovError::Operation {
-            solver: "cg",
-            source,
-        },
+    let mut ops = DefaultKrylovOps;
+    cg_impl(&mut ops, |_, x| apply_a(x), b, x0, options).map_err(|source| {
+        match source.downcast::<KrylovError>() {
+            Ok(classified) => classified,
+            Err(source) => KrylovError::Operation {
+                solver: "cg",
+                source,
+            },
+        }
     })
 }
 
-fn cg_impl<T, F>(apply_a: F, b: &T, x0: &T, options: &CgOptions) -> Result<CgResult<T>>
+/// Solve `A x = b` with matrix-free conjugate gradients on a caller-held explicit session.
+///
+/// The runtime-free counterpart of [`cg`] for dense host [`IdxTensor`] operands:
+/// every norm, inner product, scaling, and linear combination executes on
+/// `session` without entering the process-global execution backend.
+///
+/// # Errors
+///
+/// Returns [`KrylovError::InvalidOptions`] for invalid tolerances or an
+/// overflowing stopping threshold, [`KrylovError::NonHermitian`] for a visited
+/// curvature with an excessive imaginary part,
+/// [`KrylovError::NonPositiveCurvature`] for zero or negative curvature,
+/// [`KrylovError::NumericalBreakdown`] for nonfinite or unusable recurrence
+/// quantities, and [`KrylovError::Operation`] for incompatible vector spaces,
+/// invalid tensor structures, operator errors, or failed session operations.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{
+///     krylov::{cg_on_session, CgOptions},
+///     scale_on_session, AnyScalar, DynIndex, IdxTensor,
+/// };
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let i = DynIndex::new_dyn(2);
+/// let b = IdxTensor::from_dense(vec![i.clone()], vec![2.0_f64, 4.0])?;
+/// let x0 = IdxTensor::zeros::<f64>(vec![i])?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let result = cg_on_session(
+///     &mut session,
+///     |s, x| Ok(scale_on_session(s, x, AnyScalar::new_real(2.0))?),
+///     &b,
+///     &x0,
+///     &CgOptions::default(),
+/// )?;
+/// assert!(result.converged);
+/// assert_eq!(result.solution.dense_host_values::<f64>()?, vec![1.0, 2.0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn cg_on_session<F>(
+    session: &mut Session<'_>,
+    mut apply_a: F,
+    b: &IdxTensor,
+    x0: &IdxTensor,
+    options: &CgOptions,
+) -> std::result::Result<CgResult<IdxTensor>, KrylovError>
 where
-    T: TensorVectorSpace,
-    F: Fn(&T) -> Result<T>,
+    F: FnMut(&mut Session<'_>, &IdxTensor) -> Result<IdxTensor>,
+{
+    let mut ops = SessionKrylovOps::new(session);
+    cg_impl(&mut ops, |ops, x| apply_a(ops.session(), x), b, x0, options).map_err(|source| {
+        match source.downcast::<KrylovError>() {
+            Ok(classified) => classified,
+            Err(source) => KrylovError::Operation {
+                solver: "cg",
+                source,
+            },
+        }
+    })
+}
+
+fn cg_impl<T, Ops, F>(
+    ops: &mut Ops,
+    mut apply_a: F,
+    b: &T,
+    x0: &T,
+    options: &CgOptions,
+) -> Result<CgResult<T>>
+where
+    T: Clone,
+    Ops: KrylovOps<T>,
+    F: FnMut(&mut Ops, &T) -> Result<T>,
 {
     options.validate()?;
-    b.validate()?;
-    x0.validate()?;
-    let b_norm = finite_norm(b, "cg", 0, "right-hand-side norm")?;
+    ops.validate(b)?;
+    ops.validate(x0)?;
+    let b_norm = finite_norm(ops, b, "cg", 0, "right-hand-side norm")?;
     let threshold = options.atol.max(options.rtol * b_norm);
     if !threshold.is_finite() {
         return Err(KrylovError::InvalidOptions {
@@ -220,8 +295,8 @@ where
     }
     // A KrylovError from the callback belongs to the callback, not to this
     // solver; wrapping it keeps it from being reported as CG's own failure.
-    let apply_a = |x: &T| {
-        apply_a(x).map_err(|source| {
+    let mut apply_a = |ops: &mut Ops, x: &T| {
+        apply_a(ops, x).map_err(|source| {
             anyhow::Error::new(KrylovError::Operation {
                 solver: "cg",
                 source,
@@ -229,12 +304,12 @@ where
         })
     };
     let mut x = x0.clone();
-    let mut r = true_residual(&apply_a, b, &x)?;
-    let mut residual_norm = finite_norm(&r, "cg", 0, "initial residual norm")?;
+    let mut r = true_residual(ops, &mut apply_a, b, &x)?;
+    let mut residual_norm = finite_norm(ops, &r, "cg", 0, "initial residual norm")?;
     let mut iterations = 0;
     if b_norm == 0.0 {
         return Ok(CgResult {
-            solution: b.scale(AnyScalar::new_real(0.0))?,
+            solution: ops.scale(b, AnyScalar::new_real(0.0))?,
             iterations,
             residual_norm: 0.0,
             converged: true,
@@ -252,11 +327,11 @@ where
     // Common power-of-two rescaling preserves the CG recurrence exactly in real
     // arithmetic, while keeping self-inner-products in the scalar dtype's range.
     let mut residual_exponent = normalization_exponent(residual_norm);
-    r = scale_pow2(r, -residual_exponent)?;
+    r = scale_pow2(ops, r, -residual_exponent)?;
     let mut p = r.clone();
-    let mut rho = residual_inner_product(&r, 0)?;
+    let mut rho = residual_inner_product(ops, &r, 0)?;
     for iteration in 1..=options.max_iter {
-        let p_norm = finite_norm(&p, "cg", iteration, "search direction norm")?;
+        let p_norm = finite_norm(ops, &p, "cg", iteration, "search direction norm")?;
         if p_norm == 0.0 {
             return Err(KrylovError::NumericalBreakdown {
                 solver: "cg",
@@ -266,10 +341,10 @@ where
             .into());
         }
         let direction_exponent = normalization_exponent(p_norm);
-        p = scale_pow2(p, -direction_exponent)?;
-        let ap = apply_a(&p)?;
-        ap.validate()?;
-        let ap_norm = finite_norm(&ap, "cg", iteration, "operator image norm")?;
+        p = scale_pow2(ops, p, -direction_exponent)?;
+        let ap = apply_a(ops, &p)?;
+        ops.validate(&ap)?;
+        let ap_norm = finite_norm(ops, &ap, "cg", iteration, "operator image norm")?;
         if ap_norm == 0.0 {
             return Err(KrylovError::NonPositiveCurvature {
                 solver: "cg",
@@ -279,8 +354,8 @@ where
             .into());
         }
         let image_exponent = normalization_exponent(ap_norm);
-        let ap = scale_pow2(ap, -image_exponent)?;
-        let curvature = p.inner_product(&ap)?;
+        let ap = scale_pow2(ops, ap, -image_exponent)?;
+        let curvature = ops.inner_product(&p, &ap)?;
         finite_scalar(&curvature, iteration, "directional curvature")?;
         let normalized_p_norm = scale_real_pow2(p_norm, -direction_exponent);
         let rayleigh_imaginary = scale_real_pow2(
@@ -314,15 +389,22 @@ where
         finite_scalar(&alpha, iteration, "step length")?;
         // Undo the residual/direction/image scales on vectors, not on scalar
         // coefficients: a representable update must not need an overflowing ratio.
+        let scaled_p = ops.scale(&p, alpha.clone())?;
         let step = scale_pow2(
-            p.scale(alpha.clone())?,
+            ops,
+            scaled_p,
             residual_exponent - direction_exponent - image_exponent,
         )?;
-        x = x.axpby(AnyScalar::new_real(1.0), &step, AnyScalar::new_real(1.0))?;
-        let image = scale_pow2(ap, -direction_exponent)?;
-        r = r.axpby(AnyScalar::new_real(1.0), &image, -alpha)?;
+        x = ops.axpby(
+            &x,
+            AnyScalar::new_real(1.0),
+            &step,
+            AnyScalar::new_real(1.0),
+        )?;
+        let image = scale_pow2(ops, ap, -direction_exponent)?;
+        r = ops.axpby(&r, AnyScalar::new_real(1.0), &image, -alpha)?;
         iterations = iteration;
-        let working_norm = finite_norm(&r, "cg", iteration, "recursive residual norm")?;
+        let working_norm = finite_norm(ops, &r, "cg", iteration, "recursive residual norm")?;
         residual_norm = scale_real_pow2(working_norm, residual_exponent);
         if !residual_norm.is_finite() {
             return Err(KrylovError::NumericalBreakdown {
@@ -333,28 +415,28 @@ where
             .into());
         }
         if residual_norm <= threshold || iteration == options.max_iter {
-            r = true_residual(&apply_a, b, &x)?;
-            residual_norm = finite_norm(&r, "cg", iteration, "true residual norm")?;
+            r = true_residual(ops, &mut apply_a, b, &x)?;
+            residual_norm = finite_norm(ops, &r, "cg", iteration, "true residual norm")?;
             if residual_norm <= threshold || iteration == options.max_iter {
                 break;
             }
             // Replacing r invalidates the old conjugacy recurrence.
             residual_exponent = normalization_exponent(residual_norm);
-            r = scale_pow2(r, -residual_exponent)?;
+            r = scale_pow2(ops, r, -residual_exponent)?;
             p = r.clone();
-            rho = residual_inner_product(&r, iteration)?;
+            rho = residual_inner_product(ops, &r, iteration)?;
             continue;
         }
         let next_exponent = normalization_exponent(working_norm);
-        r = scale_pow2(r, -next_exponent)?;
-        let next_rho = residual_inner_product(&r, iteration)?;
+        r = scale_pow2(ops, r, -next_exponent)?;
+        let next_rho = residual_inner_product(ops, &r, iteration)?;
         let beta = &next_rho / &rho;
         finite_scalar(&beta, iteration, "direction coefficient")?;
         // If r_new = 2^next_exponent * r_normalized, the usual squared-residual
         // beta becomes this ratio times 2^(next_exponent + direction_exponent)
         // in the newly scaled vector space.
-        p = scale_pow2(p, next_exponent + direction_exponent)?;
-        p = r.axpby(AnyScalar::new_real(1.0), &p, beta)?;
+        p = scale_pow2(ops, p, next_exponent + direction_exponent)?;
+        p = ops.axpby(&r, AnyScalar::new_real(1.0), &p, beta)?;
         rho = next_rho;
         // INVARIANT: the physical residual on this path is finite and positive;
         // its rescaled exponent stays within the finite f64 range. All exponent
@@ -381,8 +463,12 @@ fn finite_scalar(value: &AnyScalar, iteration: usize, quantity: &'static str) ->
     Ok(())
 }
 
-fn residual_inner_product<T: TensorVectorSpace>(r: &T, iteration: usize) -> Result<AnyScalar> {
-    let rho = r.inner_product(r)?.real_part();
+fn residual_inner_product<T: Clone, Ops: KrylovOps<T>>(
+    ops: &mut Ops,
+    r: &T,
+    iteration: usize,
+) -> Result<AnyScalar> {
+    let rho = ops.inner_product(r, r)?.real_part();
     finite_scalar(&rho, iteration, "residual inner product")?;
     if rho.real() <= 0.0 {
         return Err(KrylovError::NumericalBreakdown {

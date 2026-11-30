@@ -316,31 +316,37 @@ fn patch_local_lanes_match_serial_preserve_coverage_and_are_lane_count_invariant
     assert_eq!(ref_lane1.sweeps[2], (p2.clone(), 0));
     assert_eq!(ref_lane1.patch_residuals[2], (p2, 0.0));
 
-    let err_vs_exact = ref_lane1
+    let diff_vs_exact = ref_lane1
         .solution
         .axpby(
             AnyScalar::new_real(1.0),
             &x_exact,
             AnyScalar::new_real(-1.0),
         )
-        .unwrap()
-        .norm()
         .unwrap();
+    assert_eq!(diff_vs_exact.len(), 3);
+    assert_eq!(diff_vs_exact.coverage(), rhs.coverage());
+    let err_vs_exact = diff_vs_exact
+        .iter()
+        .fold(0.0_f64, |acc, (_, p)| acc.hypot(p.norm().unwrap()));
     assert!(
         err_vs_exact <= 10.0 * tol,
         "err vs exact = {err_vs_exact:e}"
     );
 
-    let err_vs_serial = ref_lane1
+    let diff_vs_serial = ref_lane1
         .solution
         .axpby(
             AnyScalar::new_real(1.0),
             &serial_res.solution,
             AnyScalar::new_real(-1.0),
         )
-        .unwrap()
-        .norm()
         .unwrap();
+    assert_eq!(diff_vs_serial.len(), 3);
+    assert_eq!(diff_vs_serial.coverage(), rhs.coverage());
+    let err_vs_serial = diff_vs_serial
+        .iter()
+        .fold(0.0_f64, |acc, (_, p)| acc.hypot(p.norm().unwrap()));
     assert!(
         err_vs_serial <= 10.0 * tol,
         "err vs serial = {err_vs_serial:e}"
@@ -429,7 +435,12 @@ fn patch_local_lanes_never_enter_global_backend() {
         .with_coefficients(AnyScalar::new_real(1.0), AnyScalar::new_real(-1.0))
         .with_nfullsweeps(4)
         .with_convergence_tol(1e-8)
-        .with_enrichment(ResidualEnrichment::new(2, 1e-10).with_max_bond_dim(4));
+        .with_enrichment(
+            ResidualEnrichment::default()
+                .with_max_added(2)
+                .with_cutoff(1e-10)
+                .with_max_bond_dim(4),
+        );
 
     let (mals_res, als_res) = with_default_backend(|_global| {
         let (tx, rx) = mpsc::channel();

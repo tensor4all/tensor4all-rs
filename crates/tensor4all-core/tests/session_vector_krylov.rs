@@ -16,8 +16,7 @@ use tensor4all_core::krylov::{
 use tensor4all_core::{
     axpby_on_session, conj_on_session, contract_pair_on_session, direct_sum, direct_sum_on_session,
     fuse_indices_on_session, scale_on_session, AnyScalar, DynIndex, IdxTensor, IdxTensorError,
-    LinearizationOrder, PairwiseContractionOptions, TensorContractionLike, TensorLike,
-    TensorVectorSpace,
+    LinearizationOrder, PairwiseContractionOptions, TensorContractionLike,
 };
 use tensor4all_tensorbackend::{explicit::Session, with_default_backend, CpuBackend};
 

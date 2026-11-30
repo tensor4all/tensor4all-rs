@@ -15,20 +15,27 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use tensor4all_core::{
-    AnyScalar, Canonical, FactorizeAlg, FactorizeOptions, IndexLike, SvdTruncationPolicy,
-    TensorLike,
+    axpby_on_session, conj_on_session, contract_pair_on_session, direct_sum_on_session,
+    factorize_full_rank_on_session, factorize_on_session, inner_product_on_session,
+    norm_on_session, permute_indices_on_session, scale_on_session, AnyScalar, Canonical,
+    FactorizeAlg, FactorizeOptions, IdxTensor, IndexLike, PairwiseContractionOptions,
+    SvdTruncationPolicy, TensorIndex, TensorLike,
 };
+use tensor4all_tensorbackend::explicit::Session;
 
 use super::local_linop::LocalLinOp;
 use super::pow2_scaling;
 use super::projected_state::ProjectedState;
 use crate::linsolve::common::{
-    solve_local_system, LinsolveOptions, ProjectedOperator, ResidualEnrichment,
-    ResidualEnrichmentRangeError,
+    solve_local_system, solve_local_system_on_session, LinsolveOptions, ProjectedOperator,
+    ResidualEnrichment, ResidualEnrichmentRangeError,
 };
 use crate::local_update_support;
 use crate::operator::IndexMapping;
-use crate::{factorize_tensor_to_treetn_with, LocalUpdateStep, LocalUpdater, TreeTN, TreeTopology};
+use crate::{
+    factorize_tensor_to_treetn_with, factorize_tensor_to_treetn_with_on_session, LocalUpdateStep,
+    LocalUpdater, TreeTN, TreeTopology,
+};
 
 static LOCAL_SOLVE_TRACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -1081,6 +1088,530 @@ where
         }
 
         Ok(())
+    }
+}
+
+/// Session-scoped adapter around [`SquareLinsolveUpdater`] that routes every
+/// local contraction, Krylov solve, factorization, and enrichment step through
+/// a caller-held [`Session`].
+pub(super) struct SessionSquareLinsolveUpdater<'a, 'b, V>
+where
+    V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
+{
+    inner: &'a mut SquareLinsolveUpdater<IdxTensor, V>,
+    session: &'a mut Session<'b>,
+}
+
+impl<'a, 'b, V> SessionSquareLinsolveUpdater<'a, 'b, V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug + 'static,
+{
+    pub(super) fn new(
+        inner: &'a mut SquareLinsolveUpdater<IdxTensor, V>,
+        session: &'a mut Session<'b>,
+    ) -> Self {
+        Self { inner, session }
+    }
+
+    fn local_rhs_on_session(
+        &mut self,
+        region: &[V],
+        init_indices: &[tensor4all_core::DynIndex],
+        state: &TreeTN<IdxTensor, V>,
+    ) -> Result<IdxTensor> {
+        let topology = state.site_index_network();
+        let rhs_local_raw = self.inner.projected_state.local_constant_term_on_session(
+            region,
+            &self.inner.reference_state,
+            topology,
+            self.session,
+        )?;
+        let rhs_local_raw =
+            self.inner
+                .replace_reference_boundary_bonds_with_state(rhs_local_raw, region, state)?;
+
+        let rhs_indices = rhs_local_raw.external_indices();
+        if !self.inner.index_sets_match(init_indices, &rhs_indices) {
+            return Err(anyhow::anyhow!(
+                "{}",
+                self.inner.index_structure_mismatch_message(
+                    init_indices,
+                    &rhs_indices,
+                    "Index structure mismatch between init and RHS (local tensors)",
+                    "This suggests:\n  - ProjectedState environment construction may have contracted/left open unexpected indices\n  - External indices may not be properly aligned between x and b\n  - full contraction may have over-contracted external indices in the environment\n\nSee the rustdoc on [`ProjectedState`](crate::linsolve::square::ProjectedState) and `docs/design/treetn-linsolve-mpo.md` for analysis of external index handling.",
+                )
+            ));
+        }
+        let in_order = init_indices
+            .iter()
+            .zip(rhs_indices.iter())
+            .all(|(ii, ri)| ii == ri && ii.dim() == ri.dim());
+        if in_order {
+            Ok(rhs_local_raw)
+        } else {
+            Ok(permute_indices_on_session(
+                self.session,
+                &rhs_local_raw,
+                init_indices,
+            )?)
+        }
+    }
+
+    fn precheck_ref_bra_ket_convention_on_session(
+        &mut self,
+        step: &LocalUpdateStep<V>,
+        full_treetn_before: &TreeTN<IdxTensor, V>,
+    ) -> Result<()> {
+        let subtree = full_treetn_before.extract_subtree(&step.nodes)?;
+        let init_local =
+            local_update_support::contract_region_on_session(&subtree, &step.nodes, self.session)?;
+
+        let topology = full_treetn_before.site_index_network();
+        let rhs_local_raw = self.inner.projected_state.local_constant_term_on_session(
+            &step.nodes,
+            &self.inner.reference_state,
+            topology,
+            self.session,
+        )?;
+        let rhs_local_raw = self.inner.replace_reference_boundary_bonds_with_state(
+            rhs_local_raw,
+            &step.nodes,
+            full_treetn_before,
+        )?;
+
+        let init_indices = init_local.external_indices();
+        let rhs_indices = rhs_local_raw.external_indices();
+
+        if !self.inner.index_sets_match(&init_indices, &rhs_indices) {
+            return Err(anyhow::anyhow!(
+                "{}",
+                self.inner.index_structure_mismatch_message(
+                    &init_indices,
+                    &rhs_indices,
+                    "linsolve precheck failed (local index structure mismatch)",
+                    "This suggests `<ref|H|x>` vs `<ref|b>` conventions (or external-index contraction rules) are inconsistent for the current region. See `docs/design/treetn-linsolve-mpo.md` and the [`ProjectedState`](crate::linsolve::square::ProjectedState) rustdoc for analysis.",
+                )
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn solve_local_on_session(
+        &mut self,
+        region: &[V],
+        init: &IdxTensor,
+        state: &TreeTN<IdxTensor, V>,
+    ) -> Result<IdxTensor> {
+        let solve_index = LOCAL_SOLVE_TRACE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let trace_limit = std::env::var("T4A_LINSOLVE_TRACE_LIMIT")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok());
+        let trace = trace_limit.is_some_and(|limit| solve_index < limit);
+        let abort_after = std::env::var("T4A_LINSOLVE_ABORT_AFTER")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok());
+        let solve_started = Instant::now();
+
+        let init_indices = init.external_indices();
+        let rhs_local = self.local_rhs_on_session(region, &init_indices, state)?;
+
+        let linop = LocalLinOp::with_expected_input_indices(
+            Arc::clone(&self.inner.projected_operator),
+            region.to_vec(),
+            state,
+            &self.inner.reference_state,
+            init_indices,
+        );
+
+        let apply_calls = Cell::new(0usize);
+        let apply_elapsed_micros = Cell::new(0u128);
+        let apply_a = |session: &mut Session<'_>, x: &IdxTensor| {
+            let apply_started = Instant::now();
+            let result = linop.apply_projected_on_session(x, session);
+            apply_calls.set(apply_calls.get() + 1);
+            apply_elapsed_micros
+                .set(apply_elapsed_micros.get() + apply_started.elapsed().as_micros());
+            result.map_err(anyhow::Error::from)
+        };
+
+        let result = solve_local_system_on_session(
+            &self.inner.options,
+            apply_a,
+            &rhs_local,
+            init,
+            trace && std::env::var_os("T4A_LINSOLVE_VERBOSE_GMRES").is_some(),
+            self.session,
+        )?;
+
+        if trace {
+            let rhs_norm = norm_on_session(self.session, &rhs_local)?;
+            let init_norm = norm_on_session(self.session, init)?;
+            eprintln!(
+                "T4A local_solve #{solve_index}: region={region:?} solver={} residual_kind={} rhs_norm={rhs_norm:.6e} init_norm={init_norm:.6e} iterations={} residual={:.6e} converged={} apply_calls={} apply_ms={:.3} total_ms={:.3}",
+                self.inner.options.local_solver.name(),
+                if result.residual_is_relative {
+                    "relative"
+                } else {
+                    "absolute"
+                },
+                result.iterations,
+                result.residual_norm,
+                result.converged,
+                apply_calls.get(),
+                apply_elapsed_micros.get() as f64 / 1000.0,
+                solve_started.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        if abort_after.is_some_and(|limit| solve_index + 1 >= limit) {
+            anyhow::bail!("T4A_LINSOLVE_ABORT_AFTER reached after local solve #{solve_index}");
+        }
+
+        Ok(result.solution)
+    }
+
+    fn enrich_bond_on_session(
+        &mut self,
+        subtree: &mut TreeTN<IdxTensor, V>,
+        src_name: &V,
+        dst_name: &V,
+        enrichment: &ResidualEnrichment,
+        state: &TreeTN<IdxTensor, V>,
+    ) -> Result<()> {
+        let src = subtree
+            .node_index(src_name)
+            .ok_or_else(|| anyhow::anyhow!("enrichment source node missing"))?;
+        let dst = subtree
+            .node_index(dst_name)
+            .ok_or_else(|| anyhow::anyhow!("enrichment destination node missing"))?;
+        let edge = subtree
+            .edge_between(src_name, dst_name)
+            .ok_or_else(|| anyhow::anyhow!("enrichment edge missing"))?;
+        let bond = subtree
+            .bond_index(edge)
+            .ok_or_else(|| anyhow::anyhow!("enrichment bond missing"))?
+            .clone();
+        let basis = subtree
+            .tensor(src)
+            .ok_or_else(|| anyhow::anyhow!("enrichment source tensor missing"))?
+            .clone();
+        let center = subtree
+            .tensor(dst)
+            .ok_or_else(|| anyhow::anyhow!("enrichment destination tensor missing"))?
+            .clone();
+
+        let src_side: Vec<tensor4all_core::DynIndex> = basis
+            .external_indices()
+            .into_iter()
+            .filter(|index| index != &bond)
+            .collect();
+        let src_side_dim: usize = src_side.iter().map(|index| index.dim()).product();
+        let mut budget = enrichment
+            .max_added
+            .min(src_side_dim.saturating_sub(bond.dim()));
+        if let Some(cap) = enrichment.max_bond_dim {
+            budget = budget.min(cap.saturating_sub(bond.dim()));
+        }
+        if budget == 0 {
+            return Ok(());
+        }
+
+        let region = [src_name.clone(), dst_name.clone()];
+        let two_site = contract_pair_on_session(
+            self.session,
+            &basis,
+            &center,
+            PairwiseContractionOptions::new(),
+        )?;
+        let two_site_indices = two_site.external_indices();
+        let rhs = self.local_rhs_on_session(&region, &two_site_indices, state)?;
+        if rhs.maxabs()? == 0.0 {
+            return Ok(());
+        }
+
+        let one = AnyScalar::new_real(1.0);
+        let mut residual = rhs.clone();
+        if !self.inner.options.a0.is_zero() {
+            residual = axpby_on_session(
+                self.session,
+                &residual,
+                one.clone(),
+                &two_site,
+                -self.inner.options.a0.clone(),
+            )?;
+        }
+        if !self.inner.options.a1.is_zero() {
+            let linop = LocalLinOp::with_expected_input_indices(
+                Arc::clone(&self.inner.projected_operator),
+                region.to_vec(),
+                state,
+                &self.inner.reference_state,
+                two_site_indices,
+            );
+            let applied = linop.apply_projected_on_session(&two_site, self.session)?;
+            residual = axpby_on_session(
+                self.session,
+                &residual,
+                one,
+                &applied,
+                -self.inner.options.a1.clone(),
+            )?;
+        }
+
+        let Some((smallest_exp, smallest)) =
+            pow2_scaling::smallest_exponent_on_session(self.session, &residual)?
+        else {
+            return Ok(());
+        };
+        let largest_exp = pow2_scaling::largest_exponent_on_session(self.session, &residual)?;
+        let spread = largest_exp - smallest_exp;
+        let shift = -largest_exp;
+        let largest = residual.maxabs()?;
+        let residual = pow2_scaling::scale_pow2_on_session(self.session, &residual, shift)?;
+
+        let threshold = if enrichment.cutoff == 0.0 {
+            0.0
+        } else {
+            let rhs_exp = pow2_scaling::largest_exponent_on_session(self.session, &rhs)?;
+            let scaled_rhs = pow2_scaling::scale_pow2_on_session(self.session, &rhs, -rhs_exp)?;
+            let rhs_norm = norm_on_session(self.session, &scaled_rhs)?;
+            pow2_scaling::scaled_product(enrichment.cutoff, rhs_norm, shift + rhs_exp)
+        };
+        if !threshold.is_finite() {
+            return Ok(());
+        }
+        if spread > ResidualEnrichment::MAX_RESIDUAL_SPREAD {
+            let len: usize = residual
+                .external_indices()
+                .iter()
+                .map(|index| index.dim())
+                .product();
+            let lost_bound = (len as f64).sqrt() * f64::MIN_POSITIVE;
+            if threshold <= lost_bound {
+                return Err(ResidualEnrichmentRangeError {
+                    largest,
+                    smallest,
+                    spread,
+                    max_spread: ResidualEnrichment::MAX_RESIDUAL_SPREAD,
+                    shift,
+                }
+                .into());
+            }
+        }
+
+        let basis_conj = conj_on_session(self.session, &basis)?;
+        let overlap = contract_pair_on_session(
+            self.session,
+            &basis_conj,
+            &residual,
+            PairwiseContractionOptions::new(),
+        )?;
+        let projected = contract_pair_on_session(
+            self.session,
+            &basis,
+            &overlap,
+            PairwiseContractionOptions::new(),
+        )?;
+        let residual = axpby_on_session(
+            self.session,
+            &residual,
+            AnyScalar::new_real(1.0),
+            &projected,
+            AnyScalar::new_real(-1.0),
+        )?;
+        let svd = factorize_on_session(
+            self.session,
+            &residual,
+            &src_side,
+            &FactorizeOptions::svd()
+                .with_canonical(Canonical::Left)
+                .with_svd_policy(SvdTruncationPolicy::new(threshold).with_absolute())
+                .with_max_bond_dim(budget),
+        )?;
+        let leading = svd
+            .singular_values
+            .as_ref()
+            .and_then(|values| values.first().copied())
+            .ok_or_else(|| anyhow::anyhow!("SVD did not report singular values"))?;
+        if leading <= threshold {
+            return Ok(());
+        }
+
+        let complex_one = AnyScalar::new_complex(1.0, 0.0);
+        let (basis, left) = match (
+            inner_product_on_session(self.session, &basis, &basis)?.is_complex(),
+            inner_product_on_session(self.session, &svd.left, &svd.left)?.is_complex(),
+        ) {
+            (false, true) => (
+                scale_on_session(self.session, &basis, complex_one)?,
+                svd.left,
+            ),
+            (true, false) => (
+                basis,
+                scale_on_session(self.session, &svd.left, complex_one)?,
+            ),
+            _ => (basis, svd.left),
+        };
+        let stacked =
+            direct_sum_on_session(self.session, &basis, &left, &[(bond, svd.bond_index)])?.0;
+        let enlarged = factorize_full_rank_on_session(
+            self.session,
+            &stacked,
+            &src_side,
+            FactorizeAlg::QR,
+            Canonical::Left,
+        )?;
+        let enlarged_conj = conj_on_session(self.session, &enlarged.left)?;
+        let new_center = contract_pair_on_session(
+            self.session,
+            &enlarged_conj,
+            &two_site,
+            PairwiseContractionOptions::new(),
+        )?;
+
+        subtree.replace_edge_bond(edge, enlarged.bond_index)?;
+        subtree.replace_tensor(src, enlarged.left)?;
+        subtree.replace_tensor(dst, new_center)?;
+        subtree.set_edge_ortho_towards(edge, Some(dst_name.clone()))?;
+        Ok(())
+    }
+}
+
+impl<V> LocalUpdater<IdxTensor, V> for SessionSquareLinsolveUpdater<'_, '_, V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug + 'static,
+{
+    fn before_step(
+        &mut self,
+        step: &LocalUpdateStep<V>,
+        full_treetn_before: &TreeTN<IdxTensor, V>,
+    ) -> std::result::Result<(), TreeTNOperationError> {
+        self.inner.options.validate_update_mode()?;
+        self.inner
+            .ensure_reference_state_initialized(full_treetn_before)?;
+
+        if !self.inner.did_ref_bra_ket_precheck {
+            self.precheck_ref_bra_ket_convention_on_session(step, full_treetn_before)?;
+            self.inner.did_ref_bra_ket_precheck = true;
+        }
+
+        if !self.inner.did_mpo_validation {
+            self.inner
+                .validate_mpo_external_indices(full_treetn_before)?;
+            self.inner.did_mpo_validation = true;
+        }
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        mut subtree: TreeTN<IdxTensor, V>,
+        step: &LocalUpdateStep<V>,
+        full_treetn: &TreeTN<IdxTensor, V>,
+    ) -> std::result::Result<TreeTN<IdxTensor, V>, TreeTNOperationError> {
+        if self.inner.options.nsite == 1 {
+            if !(matches!(step.nodes.as_slice(), [node] if node == &step.new_center)
+                || matches!(step.nodes.as_slice(), [src, dst] if src != dst && dst == &step.new_center))
+            {
+                return Err(anyhow::anyhow!(
+                    "one-site ALS requires a single node or an oriented transport edge"
+                )
+                .into());
+            }
+            let node = step
+                .nodes
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("empty ALS update region"))?;
+            let center = full_treetn.canonical_region();
+            if center.len() != 1 || !center.contains(node) {
+                return Err(anyhow::anyhow!(
+                    "one-site ALS must solve at the orthogonality center: \
+                     source {node:?}, canonical region {center:?}"
+                )
+                .into());
+            }
+            let src = subtree
+                .node_index(node)
+                .ok_or_else(|| anyhow::anyhow!("ALS source node missing"))?;
+            let init = subtree
+                .tensor(src)
+                .ok_or_else(|| anyhow::anyhow!("ALS source tensor missing"))?;
+            let solved =
+                self.solve_local_on_session(std::slice::from_ref(node), init, full_treetn)?;
+            subtree.replace_tensor(src, solved)?;
+            if step.nodes.len() == 2 {
+                let dst = subtree
+                    .node_index(&step.new_center)
+                    .ok_or_else(|| anyhow::anyhow!("ALS destination node missing"))?;
+                subtree.sweep_edge_full_rank_on_session(
+                    src,
+                    dst,
+                    FactorizeAlg::QR,
+                    Canonical::Left,
+                    "ALS center transport",
+                    self.session,
+                )?;
+                if let Some(enrichment) = self.inner.options.enrichment {
+                    self.enrich_bond_on_session(
+                        &mut subtree,
+                        node,
+                        &step.new_center,
+                        &enrichment,
+                        full_treetn,
+                    )?;
+                }
+            }
+            subtree.set_canonical_region([step.new_center.clone()])?;
+            return Ok(subtree);
+        }
+
+        let init_local =
+            local_update_support::contract_region_on_session(&subtree, &step.nodes, self.session)?;
+        let solved_local = self.solve_local_on_session(&step.nodes, &init_local, full_treetn)?;
+        let topology =
+            self.inner
+                .build_subtree_topology(&solved_local, &step.nodes, full_treetn)?;
+
+        let mut factorize_options = FactorizeOptions::svd();
+        if let Some(max_bond_dim) = self.inner.options.truncation.max_bond_dim() {
+            factorize_options = factorize_options.with_max_bond_dim(max_bond_dim);
+        }
+        if let Some(policy) = self.inner.options.truncation.svd_policy() {
+            factorize_options = factorize_options.with_svd_policy(policy);
+        }
+        let decomposed = factorize_tensor_to_treetn_with_on_session(
+            &solved_local,
+            &topology,
+            factorize_options,
+            &step.new_center,
+            self.session,
+        )?;
+
+        self.inner.copy_decomposed_to_subtree(
+            &mut subtree,
+            &decomposed,
+            &step.nodes,
+            full_treetn,
+        )?;
+
+        subtree.set_canonical_region([step.new_center.clone()])?;
+        if let Some(edges) = subtree.edges_to_canonicalize_by_names(&step.new_center) {
+            for (from, to) in edges {
+                if let Some(edge) = subtree.edge_between(&from, &to) {
+                    subtree.set_edge_ortho_towards(edge, Some(to))?;
+                }
+            }
+        }
+
+        Ok(subtree)
+    }
+
+    fn after_step(
+        &mut self,
+        step: &LocalUpdateStep<V>,
+        full_treetn_after: &TreeTN<IdxTensor, V>,
+    ) -> std::result::Result<(), TreeTNOperationError> {
+        self.inner.after_step(step, full_treetn_after)
     }
 }
 

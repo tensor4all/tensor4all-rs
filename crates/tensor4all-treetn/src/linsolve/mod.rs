@@ -30,6 +30,7 @@ pub use common::{
     ProjectedOperator, ResidualEnrichment, ResidualEnrichmentRangeError,
 };
 pub use square::{
-    relative_linear_system_residual, square_linsolve, LinsolveVerifyReport, NodeVerifyDetail,
-    ProjectedState, SquareLinsolveResult, SquareLinsolveUpdater,
+    relative_linear_system_residual, relative_linear_system_residual_on_session, square_linsolve,
+    square_linsolve_on_session, LinsolveVerifyReport, NodeVerifyDetail, ProjectedState,
+    SquareLinsolveResult, SquareLinsolveUpdater,
 };
