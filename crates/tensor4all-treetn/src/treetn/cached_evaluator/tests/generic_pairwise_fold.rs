@@ -17,18 +17,25 @@ fn det_scalar<T: CachedEvaluatorTestScalar>(seed: usize) -> T {
     T::from_parts(x * 0.125 + 0.05, y * 0.1 - 0.03)
 }
 
+struct BranchedGenericFixture {
+    tree: TreeTN<IdxTensor, usize>,
+    sites: Vec<DynIndex>,
+    flat: Vec<usize>,
+    shape: [usize; 2],
+    b01: DynIndex,
+    b02: DynIndex,
+    b03: DynIndex,
+    b14: DynIndex,
+    b15: DynIndex,
+}
+
 /// Builds a 6-node branched tree where:
 /// - node 0 (center) has 3 neighbors: 1, 2, 3 (so center contraction has 4 operands);
 /// - node 1 has 2 children: 4, 5 (so directed message 1 -> 0 has 3 operands);
-/// - if `multi_site` is true, node 0 carries 2 site indices (forcing the generic path even for `f64`).
+/// - if `multi_site` is true, nodes 0 and 1 each carry 2 site indices (forcing the generic path even for `f64`).
 fn branched_generic_fixture<T: CachedEvaluatorTestScalar>(
     multi_site: bool,
-) -> (
-    TreeTN<IdxTensor, usize>,
-    Vec<DynIndex>,
-    Vec<usize>,
-    [usize; 2],
-) {
+) -> BranchedGenericFixture {
     let s0a = DynIndex::new_dyn(2);
     let s0b = DynIndex::new_dyn(2);
     let s1a = DynIndex::new_dyn(2);
@@ -99,7 +106,92 @@ fn branched_generic_fixture<T: CachedEvaluatorTestScalar>(
             flat.push((p.wrapping_mul(3).wrapping_add(s)) % 2);
         }
     }
-    (tree, sites, flat, [n_sites, n_points])
+    BranchedGenericFixture {
+        tree,
+        sites,
+        flat,
+        shape: [n_sites, n_points],
+        b01,
+        b02,
+        b03,
+        b14,
+        b15,
+    }
+}
+
+/// Asserts that the recorded pairwise contraction steps follow exact
+/// left-to-right positional order:
+/// - directed message `1 -> 0`: `(node 1 slice, child 4 msg)` eliminates `b14`,
+///   then `(acc, child 5 msg)` eliminates `b15`;
+/// - center `0`: `(center 0 slice, msg 1)` eliminates `b01`,
+///   then `(acc, msg 2)` eliminates `b02`,
+///   then `(acc, msg 3)` eliminates `b03`.
+fn assert_positional_fold_order(
+    steps: &[(Vec<DynIndex>, Vec<DynIndex>)],
+    fixture: &BranchedGenericFixture,
+    label: &str,
+) {
+    assert_eq!(
+        steps.len(),
+        5,
+        "{label}: expected 5 pairwise steps (2 for 1->0, 3 for center 0), got {}",
+        steps.len()
+    );
+
+    // Step 0: directed message 1 -> 0, first fold (node 1 slice with child 4 message).
+    let (lhs0, rhs0) = &steps[0];
+    assert!(
+        lhs0.contains(&fixture.b01) && lhs0.contains(&fixture.b14) && lhs0.contains(&fixture.b15),
+        "{label}: step 0 lhs must be node 1 slice carrying b01, b14, b15; got {lhs0:?}"
+    );
+    assert!(
+        rhs0.contains(&fixture.b14) && !rhs0.contains(&fixture.b15),
+        "{label}: step 0 rhs must be child 4 message carrying b14; got {rhs0:?}"
+    );
+
+    // Step 1: directed message 1 -> 0, second fold (acc with child 5 message).
+    let (lhs1, rhs1) = &steps[1];
+    assert!(
+        lhs1.contains(&fixture.b01) && !lhs1.contains(&fixture.b14) && lhs1.contains(&fixture.b15),
+        "{label}: step 1 lhs must have eliminated b14 and kept b01, b15; got {lhs1:?}"
+    );
+    assert!(
+        rhs1.contains(&fixture.b15) && !rhs1.contains(&fixture.b14),
+        "{label}: step 1 rhs must be child 5 message carrying b15; got {rhs1:?}"
+    );
+
+    // Step 2: center 0, first fold (center 0 slice with neighbor 1 message).
+    let (lhs2, rhs2) = &steps[2];
+    assert!(
+        lhs2.contains(&fixture.b01) && lhs2.contains(&fixture.b02) && lhs2.contains(&fixture.b03),
+        "{label}: step 2 lhs must be center 0 slice carrying b01, b02, b03; got {lhs2:?}"
+    );
+    assert!(
+        rhs2.contains(&fixture.b01) && !rhs2.contains(&fixture.b02) && !rhs2.contains(&fixture.b03),
+        "{label}: step 2 rhs must be neighbor 1 message carrying b01; got {rhs2:?}"
+    );
+
+    // Step 3: center 0, second fold (acc with neighbor 2 message).
+    let (lhs3, rhs3) = &steps[3];
+    assert!(
+        !lhs3.contains(&fixture.b01) && lhs3.contains(&fixture.b02) && lhs3.contains(&fixture.b03),
+        "{label}: step 3 lhs must have eliminated b01 and kept b02, b03; got {lhs3:?}"
+    );
+    assert!(
+        rhs3.contains(&fixture.b02) && !rhs3.contains(&fixture.b01) && !rhs3.contains(&fixture.b03),
+        "{label}: step 3 rhs must be neighbor 2 message carrying b02; got {rhs3:?}"
+    );
+
+    // Step 4: center 0, third fold (acc with neighbor 3 message).
+    let (lhs4, rhs4) = &steps[4];
+    assert!(
+        !lhs4.contains(&fixture.b01) && !lhs4.contains(&fixture.b02) && lhs4.contains(&fixture.b03),
+        "{label}: step 4 lhs must have eliminated b01, b02 and kept b03; got {lhs4:?}"
+    );
+    assert!(
+        rhs4.contains(&fixture.b03) && !rhs4.contains(&fixture.b01) && !rhs4.contains(&fixture.b02),
+        "{label}: step 4 rhs must be neighbor 3 message carrying b03; got {rhs4:?}"
+    );
 }
 
 fn reference_values<T: CachedEvaluatorTestScalar>(
@@ -150,15 +242,16 @@ fn assert_generic_pairwise_fold_and_session<T: CachedEvaluatorTestScalar>(
     multi_site: bool,
     label: &str,
 ) {
-    let (tree, sites, flat, shape) = branched_generic_fixture::<T>(multi_site);
-    let expected = reference_values::<T>(&tree, &sites, &flat, shape);
-    let points = ColMajorArrayRef::new(&flat, &shape).unwrap();
+    let fixture = branched_generic_fixture::<T>(multi_site);
+    let expected =
+        reference_values::<T>(&fixture.tree, &fixture.sites, &fixture.flat, fixture.shape);
+    let points = ColMajorArrayRef::new(&fixture.flat, &fixture.shape).unwrap();
 
-    // 1. Global route: must take generic path, fold pairwise, never call contract_nary with >2 operands.
+    // 1. Global route: must take generic path, fold pairwise in positional order, never call contract_nary with >2 operands.
     reset_generic_contraction_test_counts();
     let mut evaluator = TreeTNCachedEvaluator::new(
-        &tree,
-        &sites,
+        &fixture.tree,
+        &fixture.sites,
         CachedEvaluatorOptions {
             center: Some(0),
             ..Default::default()
@@ -177,6 +270,7 @@ fn assert_generic_pairwise_fold_and_session<T: CachedEvaluatorTestScalar>(
         )
         .unwrap();
     let global_counts = generic_contraction_test_counts();
+    let global_steps = generic_contraction_test_steps();
     assert!(
         global_counts.pairwise_fold_calls >= 2,
         "{label}: expected >= 2 pairwise fold calls (directed message + center), got {global_counts:?}"
@@ -193,15 +287,16 @@ fn assert_generic_pairwise_fold_and_session<T: CachedEvaluatorTestScalar>(
         global_counts.pairwise_session_steps, 0,
         "{label}: global route must not record session steps, got {global_counts:?}"
     );
+    assert_positional_fold_order(&global_steps, &fixture, &format!("{label} (global)"));
     assert_values_close(&global_out, &expected, &format!("{label} (global)"));
 
-    // 2. Explicit session route: every pairwise step must stay on-session.
+    // 2. Explicit session route: every pairwise step must stay on-session in the same positional order.
     reset_generic_contraction_test_counts();
     let mut backend = CpuBackend::with_threads(1).unwrap();
     let mut session = Session::new(backend.engine_mut());
     let mut session_evaluator = TreeTNCachedEvaluator::new(
-        &tree,
-        &sites,
+        &fixture.tree,
+        &fixture.sites,
         CachedEvaluatorOptions {
             center: Some(0),
             ..Default::default()
@@ -221,6 +316,7 @@ fn assert_generic_pairwise_fold_and_session<T: CachedEvaluatorTestScalar>(
         )
         .unwrap();
     let session_counts = generic_contraction_test_counts();
+    let session_steps = generic_contraction_test_steps();
     assert_eq!(
         session_counts.pairwise_fold_calls, global_counts.pairwise_fold_calls,
         "{label}: session route fold count must match global route"
@@ -237,6 +333,7 @@ fn assert_generic_pairwise_fold_and_session<T: CachedEvaluatorTestScalar>(
         session_counts.max_contract_nary_arity, 2,
         "{label}: session generic path must never pass >2 operands to contract_nary"
     );
+    assert_positional_fold_order(&session_steps, &fixture, &format!("{label} (session)"));
     assert_values_close(&session_out, &expected, &format!("{label} (session)"));
 }
 
@@ -244,17 +341,16 @@ fn assert_generic_fresh_thread_determinism<T: CachedEvaluatorTestScalar>(
     multi_site: bool,
     label: &'static str,
 ) {
-    let (tree, sites, flat, shape) = branched_generic_fixture::<T>(multi_site);
-
-    let eval_once = move |tree: &TreeTN<IdxTensor, usize>,
-                          sites: &[DynIndex],
-                          flat: &[usize]|
-          -> Vec<(u64, u64)> {
+    // Rebuild the fixture from raw deterministic data on every repetition and
+    // inside every spawned thread so fresh DynIndex IDs and empty thread-local
+    // plan caches are exercised (M3 open question 8 / 9).
+    let eval_once = move || -> Vec<(u64, u64)> {
+        let fixture = branched_generic_fixture::<T>(multi_site);
         reset_generic_contraction_test_counts();
-        let points = ColMajorArrayRef::new(flat, &shape).unwrap();
+        let points = ColMajorArrayRef::new(&fixture.flat, &fixture.shape).unwrap();
         let mut evaluator = TreeTNCachedEvaluator::new(
-            tree,
-            sites,
+            &fixture.tree,
+            &fixture.sites,
             CachedEvaluatorOptions {
                 center: Some(0),
                 ..Default::default()
@@ -282,21 +378,14 @@ fn assert_generic_fresh_thread_determinism<T: CachedEvaluatorTestScalar>(
             .collect()
     };
 
-    let baseline = eval_once(&tree, &sites, &flat);
-    let repeated = eval_once(&tree, &sites, &flat);
+    let baseline = eval_once();
+    let repeated = eval_once();
     assert_eq!(
         baseline, repeated,
         "{label}: repeated run must be bit-identical"
     );
 
-    let handles: Vec<_> = (0..4)
-        .map(|_| {
-            let tree = tree.clone();
-            let sites = sites.clone();
-            let flat = flat.clone();
-            std::thread::spawn(move || eval_once(&tree, &sites, &flat))
-        })
-        .collect();
+    let handles: Vec<_> = (0..4).map(|_| std::thread::spawn(eval_once)).collect();
     for (idx, handle) in handles.into_iter().enumerate() {
         let bits = handle.join().unwrap();
         assert_eq!(

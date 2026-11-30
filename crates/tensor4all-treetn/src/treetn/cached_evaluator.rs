@@ -255,15 +255,33 @@ impl<'route, 'session> CachedEvaluationRoute<'route, 'session> {
         options: ContractionOptions<'_>,
     ) -> Result<IdxTensor> {
         #[cfg(test)]
-        GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
-            let mut counts = cell.get();
-            counts.max_contract_nary_arity = counts.max_contract_nary_arity.max(operands.len());
-            cell.set(counts);
-        });
+        {
+            GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
+                let mut counts = cell.get();
+                counts.max_contract_nary_arity = counts.max_contract_nary_arity.max(operands.len());
+                cell.set(counts);
+            });
+            if operands.len() == 2 {
+                GENERIC_CONTRACTION_TEST_STEPS.with(|steps| {
+                    steps.borrow_mut().push((
+                        operands[0].indices().to_vec(),
+                        operands[1].indices().to_vec(),
+                    ));
+                });
+            }
+        }
         match self.session.as_mut() {
             None => contract_with_options(operands, options).map_err(anyhow::Error::from),
-            Some(session) => contract_with_options_on_session(session, operands, options)
-                .map_err(anyhow::Error::from),
+            Some(session) => {
+                #[cfg(test)]
+                GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
+                    let mut counts = cell.get();
+                    counts.pairwise_session_steps += 1;
+                    cell.set(counts);
+                });
+                contract_with_options_on_session(session, operands, options)
+                    .map_err(anyhow::Error::from)
+            }
         }
     }
 
@@ -286,16 +304,11 @@ impl<'route, 'session> CachedEvaluationRoute<'route, 'session> {
             cell.set(counts);
         });
         for operand in iter {
-            #[cfg(test)]
-            let on_session = self.session.is_some();
             acc = self.contract_nary(&[&acc, &operand], options)?;
             #[cfg(test)]
             GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
                 let mut counts = cell.get();
                 counts.pairwise_steps += 1;
-                if on_session {
-                    counts.pairwise_session_steps += 1;
-                }
                 cell.set(counts);
             });
         }
@@ -438,16 +451,24 @@ thread_local! {
                 max_contract_nary_arity: 0,
             })
         };
+    static GENERIC_CONTRACTION_TEST_STEPS: std::cell::RefCell<Vec<(Vec<DynIndex>, Vec<DynIndex>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
 fn reset_generic_contraction_test_counts() {
     GENERIC_CONTRACTION_TEST_COUNTS.set(GenericContractionTestCounts::default());
+    GENERIC_CONTRACTION_TEST_STEPS.with(|steps| steps.borrow_mut().clear());
 }
 
 #[cfg(test)]
 fn generic_contraction_test_counts() -> GenericContractionTestCounts {
     GENERIC_CONTRACTION_TEST_COUNTS.get()
+}
+
+#[cfg(test)]
+fn generic_contraction_test_steps() -> Vec<(Vec<DynIndex>, Vec<DynIndex>)> {
+    GENERIC_CONTRACTION_TEST_STEPS.with(|steps| steps.borrow().clone())
 }
 
 // [AI Supplied] Test-only A/B seam for independently checking whether the

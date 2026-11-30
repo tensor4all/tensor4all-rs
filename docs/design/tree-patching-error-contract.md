@@ -14,9 +14,9 @@ side (M3b) is scoped here and is not implemented
 ([Patched algebra](#patched-algebra-m3b)).
 
 The two prerequisites: the frozen M2 golden outputs were committed before the
-refactor ([Tests](#tests)); the evaluator fix of
-[Determinism](#determinism) is still open, with its order decided (open
-question 8). Issue [#795](https://github.com/tensor4all/tensor4all-rs/issues/795)
+refactor ([Tests](#tests)); the accepted evaluator steps of
+[Determinism](#determinism) (open question 8: `(c)`, `(a)`, and upstream `(b)`)
+are done, while the two-process CI test remains unimplemented. Issue [#795](https://github.com/tensor4all/tensor4all-rs/issues/795)
 closed the tracking and test gap through PR #816, and the upstream planner fix
 ([tenferro-rs#1963](https://github.com/tensor4all/tenferro-rs/issues/1963)) was
 closed by [tenferro-rs#2014](https://github.com/tensor4all/tenferro-rs/pull/2014),
