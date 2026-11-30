@@ -75,6 +75,11 @@ same-library comparison of one ACI run, sequential and balanced pairwise
 truncation, density-matrix summation, an exact N-ary sum, and an exact N-ary
 sum truncated once. They use existing public APIs; this harness does not add
 an ACI summation API or establish that the proposal passes its gate.
+Pull-request CI compiles the worker and runs the runner's tests
+(`scripts/test-run-sum-benchmark.py`). The worker's own tests need the
+`fourier` feature, so they run nightly in the feature matrix's
+`fourier-without-simplett` configuration:
+`cargo test --locked -p tensor4all-benchmarks --features fourier --example sum_benchmark`.
 
 Use a clean, committed checkout on **Linux** with Rust, Cargo and Python 3.9+.
 Choose CPU numbers from the actual machine's topology, for example with
@@ -104,10 +109,10 @@ measured CPU's siblings from
 observers outside that list.
 
 The runner builds the locked release example with the benchmark package’s
-`fourier` feature. It records the actual commit, build command, default CPU
-provider, toolchain, source/lockfile and
-binary hashes, and freezes the protocol before sampling. On Linux the default
-CPU provider is faer. Each operation runs in a fresh process with all seven
+`fourier` feature. It records the actual commit, build command, the worker's
+features and the resolved `tenferro-cpu` package and features as Cargo
+reported them, toolchain, source/lockfile and binary hashes, and freezes the
+protocol before sampling. Each operation runs in a fresh process with all seven
 CPU-library thread variables set to one. Identical time-based priming,
 input preparation and oracle construction are outside operation timing.
 Per-process peak RSS includes those phases and dense verification. The
@@ -126,7 +131,10 @@ clock changes violate the declared bound.
 The full suite covers the seeded Fourier cancellation case with 4, 5 and 6
 Fourier qubits plus three spectators, including three input seeds at the
 principal 6-qubit case. It also covers #1107's smooth, random and mixed
-complex chains at `R=12`, `D=10`, and `N=8,16,32,64`. Every output is compared
+complex chains at `R=12`, `D=10`, and `N=8,16,32,64`. Input seed zero keeps
+#1107's original streams; each further input seed starts every #1107 term and
+every Fourier size from its own random stream, so neighbouring seeds do not
+reuse each other's draws. Every output is compared
 with a bounded dense reference; Fourier outputs also use an independent
 normalized DFT with the documented bit order. Pointwise cancellation is
 measured as `|sum_i t_i(x)| / sum_i |t_i(x)|`, with error on those entries

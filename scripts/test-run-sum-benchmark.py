@@ -168,7 +168,8 @@ class AnalysisTests(unittest.TestCase):
             (root / "raw").mkdir()
             build = dict(commit="a" * 40, source_sha256="b" * 64, cargo_lock_sha256="c" * 64,
                          binary_sha256="d" * 64, cargo_config_sha256={"/fixture/.cargo/config.toml": None},
-                         profile="release", provider="faer", features=["default", "fourier"],
+                         profile="release", cpu_backend=dict(package_id="tenferro-cpu@0.13.0", features=[]),
+                         features=["fourier"],
                          build_command=["cargo", "build", "--locked", "--release", "-p", "tensor4all-benchmarks",
                                         "--example", "sum_benchmark", "--message-format=json", "--features", "fourier"],
                          cargo_profile=dict(opt_level="3", debug_assertions=False, overflow_checks=False))
@@ -176,11 +177,13 @@ class AnalysisTests(unittest.TestCase):
             protocol["provenance"] |= {key: build[key] for key in ("source_sha256", "cargo_lock_sha256", "binary_sha256", "cargo_config_sha256")}
             protocol["provenance"]["build_sha256"] = MODULE.digest(root / "build.json")
             MODULE.verify_saved_build(protocol, build)
-            default_only = build | {"features": ["default"], "build_command": build["build_command"][:-2]}
-            with self.assertRaises(ValueError):
-                MODULE.verify_saved_build(protocol, default_only)
-            with self.assertRaises(ValueError):
-                MODULE.verify_saved_build(protocol, default_only | {"features": ["default", "fourier"]})
+            default_only = build | {"features": [], "build_command": build["build_command"][:-2]}
+            for invalid in (default_only, default_only | {"features": ["fourier"]},
+                            build | {"features": []}, build | {"features": "fourier"},
+                            build | {"cpu_backend": None},
+                            build | {"cpu_backend": {"package_id": "", "features": []}}):
+                with self.assertRaises(ValueError):
+                    MODULE.verify_saved_build(protocol, invalid)
             audit = [dict(pid=100, tid=100, affinity=[0])]
             protocol["host"] = dict(measured_cpu=2, observer_cpus=[0], protected_cpus=[2, 3],
                                     initial_affinity=[0, 2], runner_affinity=[0], affinity_audit=audit,
@@ -404,6 +407,29 @@ class ProvenanceTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(sorted(path.name for path in output.iterdir()), ["evidence"])
 
+    def test_build_record_reads_features_and_cpu_backend_from_cargo(self):
+        def artifact(name, kind, features, **extra):
+            return json.dumps(dict(reason="compiler-artifact", package_id=f"fixture#{name}@0.1.0",
+                                   target=dict(name=name, kind=[kind]), features=features, **extra))
+        release = dict(opt_level="3", debug_assertions=False, overflow_checks=False)
+        worker = artifact("sum_benchmark", "example", ["fourier"], profile=release,
+                          executable="/fixture/sum_benchmark")
+        backend = artifact("tenferro_cpu", "lib", ["b", "a"])
+        lines = [artifact("tenferro_cpu_basic", "lib", []), backend, worker,
+                 json.dumps(dict(reason="build-finished", success=True))]
+        binary, profile, features, cpu_backend = MODULE.parse_build_output(lines)
+        self.assertEqual((binary, profile, features), (Path("/fixture/sum_benchmark").resolve(), release, ["fourier"]))
+        self.assertEqual(cpu_backend, dict(package_id="fixture#tenferro_cpu@0.1.0", features=["a", "b"]))
+        debug = artifact("sum_benchmark", "example", ["fourier"], executable="/fixture/sum_benchmark",
+                         profile=release | {"debug_assertions": True})
+        no_fourier = artifact("sum_benchmark", "example", [], profile=release,
+                              executable="/fixture/sum_benchmark")
+        unnamed = json.dumps(json.loads(backend) | {"package_id": None})
+        for invalid in ([worker], [backend], [backend, backend, worker], [backend, debug],
+                        [backend, no_fourier], [unnamed, worker]):
+            with self.subTest(lines=invalid), self.assertRaises(ValueError):
+                MODULE.parse_build_output(invalid)
+
     def test_checkout_binary_and_manifest_are_frozen(self):
         with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as cargo_directory, \
                 patch.dict(os.environ, {"CARGO_HOME": cargo_directory}):
@@ -420,7 +446,7 @@ class ProvenanceTests(unittest.TestCase):
                 binary.write_bytes(b"binary")
                 commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
                 manifest.write_text(json.dumps(dict(commit=commit, profile="release",
-                    provider="faer", features=["tenferro-cpu-platform"],
+                    cpu_backend=dict(package_id="tenferro-cpu@0.13.0", features=[]), features=["fourier"],
                     build_command=["cargo", "build", "--release", "--locked"],
                     binary_sha256=MODULE.digest(binary), source_sha256=MODULE.source_digest(repo),
                     cargo_lock_sha256=MODULE.digest(source),

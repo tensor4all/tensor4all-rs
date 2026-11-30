@@ -7,6 +7,29 @@ use super::{Net, Result};
 
 pub(super) const BOND: usize = 10;
 
+/// Distance between the streams of consecutive input seeds.
+///
+/// Every per-term (#1107) and per-size (Fourier) start state is below it, so
+/// two distinct `(start, input_seed)` pairs never begin the same stream, and
+/// offset zero keeps the original #1107 streams.
+const INPUT_SEED_STRIDE: u64 = 1 << 32;
+
+/// Start state of the fixture stream `start` under input seed `input_seed`.
+///
+/// # Errors
+///
+/// Returns an error if `start` reaches [`INPUT_SEED_STRIDE`] or the offset
+/// overflows `u64`.
+pub(super) fn stream_start(start: u64, input_seed: u64) -> Result<u64> {
+    if start >= INPUT_SEED_STRIDE {
+        return Err("fixture stream start exceeds the input seed stride".into());
+    }
+    input_seed
+        .checked_mul(INPUT_SEED_STRIDE)
+        .and_then(|offset| offset.checked_add(start))
+        .ok_or_else(|| "input seed offset overflows u64".into())
+}
+
 pub(super) fn signed(state: &mut u64) -> f64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
@@ -23,10 +46,7 @@ pub(super) fn term(sites: &[DynIndex], family: &str, i: usize, input_seed: u64) 
         "mixed" => 9000,
         _ => return Err("family must be smooth, random or mixed".into()),
     };
-    let mut state = (seed as u64)
-        .checked_add(i as u64)
-        .and_then(|seed| seed.checked_add(input_seed))
-        .ok_or("input seed offset overflows u64")?;
+    let mut state = stream_start(seed + i as u64, input_seed)?;
     let rates: Vec<_> = match family {
         "smooth" => (0..BOND)
             .map(|r| {

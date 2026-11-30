@@ -186,11 +186,6 @@ jobs:
         # CI time budget).
         run: python3 scripts/ci-build-diagnostics.py --budget-seconds 300 nextest -- cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests --timings -v
 
-      - name: Test the ACI sum benchmark worker
-        # `sum_benchmark` needs the `fourier` feature, so the workspace run above
-        # skips its tests (#1127 harness).
-        run: cargo test --locked --profile ci -p tensor4all-benchmarks --features fourier --example sum_benchmark
-
       - name: Save the kache store
         # Compiled artifacts are valid whatever the tests did, so save on failure too. Pull
         # requests save as well: a snapshot is scoped to the PR's merge ref, where the next

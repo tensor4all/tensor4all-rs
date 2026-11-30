@@ -44,7 +44,8 @@ METHODS = ("aci", "sequential", "balanced", "density", "exact", "exact_truncate"
 CHECKSUM_FIELDS = ("sum_re", "sum_im", "sum_sq", "maxabs", "weighted_re", "weighted_im")
 BUILD_COMMAND = ["cargo", "build", "--locked", "--release", "-p", "tensor4all-benchmarks",
                  "--example", "sum_benchmark", "--message-format=json", "--features", "fourier"]
-BUILD_FEATURES = ["default", "fourier"]
+# Library target whose resolved package and features identify the CPU backend.
+CPU_BACKEND_TARGET = "tenferro_cpu"
 
 
 def canonical(value):
@@ -111,7 +112,7 @@ def provenance(repo, binary, manifest):
     for key in ("commit", "source_sha256", "cargo_lock_sha256", "cargo_config_sha256"):
         if build.get(key) != current[key]:
             raise ValueError(f"build provenance mismatch: {key}")
-    if (build.get("profile") != "release" or not build.get("provider")
+    if (build.get("profile") != "release" or not valid_cpu_backend(build.get("cpu_backend"))
             or not isinstance(build.get("features"), list) or not build.get("build_command")
             or build.get("binary_sha256") != digest(binary)):
         raise ValueError("invalid release build provenance or binary hash")
@@ -602,6 +603,40 @@ def build_environment(inherited, commit):
     return env, {key: env[key] for key in safe if key in env}
 
 
+def valid_cpu_backend(value):
+    return (isinstance(value, dict) and set(value) == {"package_id", "features"}
+            and isinstance(value["package_id"], str) and value["package_id"]
+            and isinstance(value["features"], list) and all(isinstance(f, str) for f in value["features"]))
+
+
+def parse_build_output(lines):
+    """Worker binary, profile and features, plus the resolved CPU backend, from Cargo JSON."""
+    binaries = set()
+    cargo_profile = features = None
+    backends = []
+    for line in lines:
+        event = json.loads(line)
+        if event.get("reason") != "compiler-artifact":
+            continue
+        target = event.get("target", {})
+        if target.get("name") == "sum_benchmark" and "example" in target.get("kind", []) and event.get("executable"):
+            cargo_profile = event.get("profile", {})
+            if (cargo_profile.get("debug_assertions") is not False or cargo_profile.get("opt_level") != "3"
+                    or cargo_profile.get("overflow_checks") is not False):
+                raise ValueError("Cargo profile is not the default optimized release profile")
+            features = sorted(event.get("features", []))
+            binaries.add(Path(event["executable"]).resolve())
+        elif target.get("name") == CPU_BACKEND_TARGET and "lib" in target.get("kind", []):
+            backends.append(dict(package_id=event.get("package_id"), features=sorted(event.get("features", []))))
+    if len(binaries) != 1:
+        raise ValueError("Cargo must identify exactly one sum_benchmark executable")
+    if "fourier" not in features:
+        raise ValueError("sum_benchmark was built without the fourier feature")
+    if len(backends) != 1 or not valid_cpu_backend(backends[0]):
+        raise ValueError(f"Cargo must report exactly one {CPU_BACKEND_TARGET} library artifact")
+    return binaries.pop(), cargo_profile, features, backends[0]
+
+
 def build_worker(repo, output):
     source = clean_checkout(repo) | {"cargo_config_sha256": cargo_config_snapshot(repo)}
     env, recorded_environment = build_environment(dict(os.environ), source["commit"])
@@ -609,24 +644,12 @@ def build_worker(repo, output):
         process = subprocess.run(BUILD_COMMAND, cwd=repo, env=env, stdout=stdout, stderr=stderr, check=False)
     if process.returncode:
         raise ValueError(f"release build failed ({process.returncode}); see build.stderr")
-    binaries = set()
-    cargo_profile = None
-    for line in (output / "build.stdout").read_text().splitlines():
-        event = json.loads(line)
-        if (event.get("reason") == "compiler-artifact" and event.get("target", {}).get("name") == "sum_benchmark"
-                and "example" in event["target"].get("kind", []) and event.get("executable")):
-            cargo_profile = event.get("profile", {})
-            if (cargo_profile.get("debug_assertions") is not False or cargo_profile.get("opt_level") != "3"
-                    or cargo_profile.get("overflow_checks") is not False):
-                raise ValueError("Cargo profile is not the default optimized release profile")
-            binaries.add(Path(event["executable"]).resolve())
-    if len(binaries) != 1:
-        raise ValueError("Cargo must identify exactly one sum_benchmark executable")
-    binary = binaries.pop()
+    binary, cargo_profile, features, cpu_backend = parse_build_output(
+        (output / "build.stdout").read_text().splitlines())
     if clean_checkout(repo) | {"cargo_config_sha256": cargo_config_snapshot(repo)} != source:
         raise ValueError("checkout or Cargo configuration changed during release build")
-    build = source | dict(profile="release", provider="faer (Linux tenferro-cpu-platform default)",
-                          features=BUILD_FEATURES, build_command=BUILD_COMMAND,
+    build = source | dict(profile="release", cpu_backend=cpu_backend,
+                          features=features, build_command=BUILD_COMMAND,
                           binary_sha256=digest(binary),
                           environment=recorded_environment, cargo_profile=cargo_profile,
                           build_stdout_sha256=digest(output / "build.stdout"),
@@ -805,9 +828,9 @@ def verify_saved_build(protocol, build):
     configs = provenance["cargo_config_sha256"]
     if not isinstance(configs, dict) or not configs or configs != build["cargo_config_sha256"]:
         raise ValueError("missing or inconsistent saved Cargo configuration hashes")
-    build_mode = (build["features"], build["build_command"])
-    if (build["profile"] != "release" or not build["provider"]
-            or build_mode != (BUILD_FEATURES, BUILD_COMMAND)
+    if (build["profile"] != "release" or not valid_cpu_backend(build.get("cpu_backend"))
+            or not isinstance(build["features"], list) or "fourier" not in build["features"]
+            or build["build_command"] != BUILD_COMMAND
             or build["cargo_profile"]["opt_level"] != "3"
             or build["cargo_profile"]["debug_assertions"] is not False
             or build["cargo_profile"]["overflow_checks"] is not False):

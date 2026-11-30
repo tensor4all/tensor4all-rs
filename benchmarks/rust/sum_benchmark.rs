@@ -92,12 +92,13 @@ fn parse_config(value: Value) -> Result<Config> {
     let tolerance = number("tolerance")?;
     let cutoff = number("cutoff")?;
     let prime_seconds = number("prime_seconds")?;
-    let seed_base = match family.as_str() {
+    // Validate the largest stream start the fixture will use under `input_seed`.
+    match family.as_str() {
         "fourier" => {
             if !(1..=6).contains(&size) || terms != 1usize << size {
                 return Err("Fourier requires 1 <= size <= 6 and terms = 2^size".into());
             }
-            0x5EED_0000 + size as u64
+            inputs::fourier_stream_start(size, input_seed)?
         }
         "smooth" | "random" | "mixed" => {
             if !(2..=12).contains(&size) || !(1..=64).contains(&terms) {
@@ -110,13 +111,10 @@ fn parse_config(value: Value) -> Result<Config> {
                 "random" => 5000,
                 _ => 9000,
             };
-            base + terms as u64 - 1
+            sum_benchmark_inputs::stream_start(base + terms as u64 - 1, input_seed)?
         }
         _ => return Err("family must be fourier, smooth, random or mixed".into()),
     };
-    input_seed
-        .checked_add(seed_base)
-        .ok_or("input seed offset overflows u64")?;
     if ![
         "aci",
         "sequential",

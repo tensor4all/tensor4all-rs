@@ -191,6 +191,29 @@ fn fixture_oracles_and_seed_streams_are_reproducible() {
 }
 
 #[test]
+fn neighbouring_input_seeds_do_not_share_streams() {
+    use sum_benchmark_inputs::{stream_start, term};
+    // Offset zero is the original #1107 stream start.
+    assert_eq!(stream_start(1000, 0).unwrap(), 1000);
+    // Fourier: size n under seed 1 must not restart size n + 1 under seed 0.
+    assert_eq!(inputs::fourier_stream_start(4, 0).unwrap(), 0x5EED_0004);
+    assert_ne!(
+        inputs::fourier_stream_start(4, 1).unwrap(),
+        inputs::fourier_stream_start(5, 0).unwrap()
+    );
+    assert!(stream_start(1 << 32, 0).is_err());
+    assert!(stream_start(0, u64::MAX).is_err());
+    // #1107: term i under seed 1 must not repeat term i + 1 under seed 0.
+    let sites: Vec<_> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    for family in ["smooth", "random", "mixed"] {
+        let shifted = term(&sites, family, 0, 1).unwrap().to_dense().unwrap();
+        let next = term(&sites, family, 1, 0).unwrap().to_dense().unwrap();
+        let difference = shifted.sub(&next).unwrap().maxabs().unwrap();
+        assert!(difference > 1e-3, "{family} seed 1 repeats term 1");
+    }
+}
+
+#[test]
 fn original_1107_streams_match_known_dense_values() {
     for (family, values) in [
         (

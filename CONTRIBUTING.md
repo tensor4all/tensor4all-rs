@@ -176,6 +176,10 @@ with their default features.
 | hdf5-runtime-loading | `-p tensor4all-hdf5 --no-default-features --features runtime-loading,tenferro-cpu-faer` | Nightly feature matrix, including a panic audit |
 | cuda | `-p tensor4all-core -p tensor4all-treetn -p tensor4all-treersi --features tenferro-cuda` | Nightly feature matrix, compile only; CUDA execution is verified locally on a GPU only |
 
+The fourier-without-simplett nightly job also runs the tests of the #1127 ACI
+summation worker, which need the benchmark package's `fourier` feature:
+`cargo test --locked -p tensor4all-benchmarks --features fourier --example sum_benchmark`.
+
 The PR CI panic audit compares the default configuration against
 `scripts/library-panics-baseline.json`. A non-default configuration reuses that
 baseline as an allowlist and does not report unmatched entries as stale, because

@@ -6,7 +6,7 @@ use tensor4all_partitionedtreetn::{Projector, SubDomainTreeTN};
 use tensor4all_quanticstransform::{quantics_fourier_operator, FourierOptions};
 use tensor4all_treetn::{apply_linear_operator_to_indices, ApplyOptions};
 
-use super::sum_benchmark_inputs::{signed, term};
+use super::sum_benchmark_inputs::{signed, stream_start, term};
 use super::{Config, IdxTensor, Net, Result, C};
 
 pub(super) struct Case {
@@ -68,11 +68,18 @@ fn random_chain(sites: &[DynIndex], state: &mut u64) -> Result<Net> {
     Ok(Net::from_tensors(tensors, (0..n).collect())?)
 }
 
+/// Start state of the random input chain for `nf` Fourier qubits.
+///
+/// # Errors
+///
+/// Returns an error if the input seed offset overflows `u64`.
+pub(super) fn fourier_stream_start(nf: usize, input_seed: u64) -> Result<u64> {
+    stream_start(0x5EED_0000 + nf as u64, input_seed)
+}
+
 fn fourier_terms(config: &Config, sites: &[DynIndex]) -> Result<(Vec<Net>, IdxTensor)> {
     let nf = config.size;
-    let mut seed = (0x5EED_0000 + nf as u64)
-        .checked_add(config.input_seed)
-        .ok_or("Fourier input seed offset overflows u64")?;
+    let mut seed = fourier_stream_start(nf, config.input_seed)?;
     let tree = random_chain(sites, &mut seed)?;
     let input = tree.to_dense()?.permute_indices(sites)?.to_vec::<C>()?;
     let oracle = IdxTensor::from_dense(sites.to_vec(), normalized_dft(&input, nf)?)?;
