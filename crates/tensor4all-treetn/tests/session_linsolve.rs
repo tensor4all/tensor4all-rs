@@ -531,3 +531,86 @@ fn square_linsolve_on_session_single_node_works() {
     assert!((vals[0] - 2.0).abs() < 1e-10);
     assert!((vals[1] - 7.0 / 3.0).abs() < 1e-10);
 }
+
+#[test]
+fn scale_on_session_preserves_single_canonical_center_and_uses_min_node_fallback() {
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let bond = DynIndex::new_dyn(1);
+
+    // Insert nodes in reverse order [1, 0] so node_names()[0] == 1 != min == 0.
+    let t1 = IdxTensor::from_dense(vec![bond.clone(), s1.clone()], vec![1.0_f64, 2.0]).unwrap();
+    let t0 = IdxTensor::from_dense(vec![s0.clone(), bond.clone()], vec![3.0_f64, 4.0]).unwrap();
+    let mut tree = TreeTN::<IdxTensor, usize>::new();
+    let n1 = tree.add_tensor(1, t1).unwrap();
+    let n0 = tree.add_tensor(0, t0).unwrap();
+    tree.connect(n1, &bond, n0, &bond).unwrap();
+    assert_eq!(tree.node_names(), vec![1usize, 0usize]);
+
+    // (a) Canonicalized to single center 1 (!= 0): scale_on_session scales only
+    // node 1 (node 0 stays unchanged) and preserves canonical_region == {1}.
+    let canonical = tree
+        .clone()
+        .canonicalize(
+            [1usize],
+            tensor4all_treetn::CanonicalizationOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(canonical.canonical_region().len(), 1);
+    assert!(canonical.canonical_region().contains(&1usize));
+    let before_0 = canonical
+        .tensor(canonical.node_index(&0usize).unwrap())
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let before_1 = canonical
+        .tensor(canonical.node_index(&1usize).unwrap())
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+
+    let scaled = with_session(|session| {
+        canonical
+            .scale_on_session(AnyScalar::new_real(3.5), session)
+            .unwrap()
+    });
+    assert_eq!(scaled.canonical_region().len(), 1);
+    assert!(scaled.canonical_region().contains(&1usize));
+    let after_0 = scaled
+        .tensor(scaled.node_index(&0usize).unwrap())
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let after_1 = scaled
+        .tensor(scaled.node_index(&1usize).unwrap())
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    assert_eq!(after_0, before_0);
+    for (a, b) in after_1.iter().zip(before_1.iter()) {
+        assert!((a - 3.5 * b).abs() < 1e-12);
+    }
+
+    // (b) Uncanonicalized: scale_mut_on_session scales minimum-named node 0
+    // (!= node_names()[0] == 1) and clears canonical_region.
+    let mut uncanonical = tree;
+    assert!(uncanonical.canonical_region().is_empty());
+    with_session(|session| {
+        uncanonical
+            .scale_mut_on_session(AnyScalar::new_real(-2.0), session)
+            .unwrap();
+    });
+    assert!(uncanonical.canonical_region().is_empty());
+    let u0 = uncanonical
+        .tensor(uncanonical.node_index(&0usize).unwrap())
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let u1 = uncanonical
+        .tensor(uncanonical.node_index(&1usize).unwrap())
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    assert_eq!(u0, vec![-6.0, -8.0]);
+    assert_eq!(u1, vec![1.0, 2.0]);
+}

@@ -1041,8 +1041,9 @@ where
     ///
     /// Mirrors [`TreeTN::scale_mut`] without entering the process-global backend:
     /// when canonicalized to a single center, only that center tensor is scaled
-    /// (preserving canonical form and `ortho_towards`); otherwise the first
-    /// vertex in `node_names()` is scaled and canonical metadata is cleared.
+    /// (preserving canonical form and `ortho_towards`); otherwise the
+    /// minimum-named vertex is scaled and the cached canonical region and
+    /// orthogonality directions are cleared.
     ///
     /// # Errors
     ///
