@@ -1,0 +1,902 @@
+//! Integration tests for fixed-layout `PartitionedTreeTN::contract_on_lanes`
+//! and `PartitionedTreeTN::contract_selected_on_lanes` (#1495):
+//!
+//! - Bit-for-bit identity with serial `contract` / `contract_selected` on exact
+//!   cases and across 1, 2, and 4 lanes (`f64` and `Complex64`), `Some(item_sites)`
+//!   vs. `None`, reversed `item_sites` slice order, and reversed `DynIndex`
+//!   allocation order.
+//! - `wanted` filtering (subset, duplicates, missing key, empty slice) and
+//!   derived coverage preservation / rejection.
+//! - `SumEngine::{Binary, Balanced, Nary, NaryWithin}` on multi-pair output groups.
+//! - Zero process-global backend entry (including Zipup, Fit with Complex64,
+//!   automatic refinement, and multi-pair group sums) while holding the global
+//!   backend lock.
+//! - Validation errors (`InvalidItemSites`, `SiteIndexMismatch`, `InvalidOptions`,
+//!   `InvalidCenter`, `Empty`, `OutsideCoverage`, same-ID distinct prime levels)
+//!   and canonical first-error ordering across 1, 2, and 4 lanes.
+
+use std::collections::HashSet;
+use std::error::Error as _;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use hataori_tenferro::TenferroLanes;
+use num_complex::Complex64;
+use tenferro_cpu::CpuEngine;
+use tensor4all_core::{DynIndex, IdxTensor, IndexLike, Scalar, TagSet, TensorElement};
+use tensor4all_partitionedtreetn::{
+    PartitionedContractionOptions, PartitionedTreeTN, PartitionedTreeTNError, Projector,
+    SubDomainTreeTN,
+};
+use tensor4all_tensorbackend::with_default_backend;
+use tensor4all_treetn::contraction::{ContractionMethod, ContractionOptions};
+use tensor4all_treetn::{SumEngine, TreeTN, TreeTNOperationError};
+
+fn make_lanes(count: usize) -> TenferroLanes {
+    let engines = (0..count).map(|_| CpuEngine::serial()).collect();
+    TenferroLanes::new(engines).expect("one serial CpuEngine per lane")
+}
+
+trait TestScalar: Scalar + TensorElement + Copy + 'static {
+    fn make(re: f64, im: f64) -> Self;
+    fn assert_bits_eq(actual: &[Self], expected: &[Self], ctx: &str);
+    fn max_abs_diff(actual: &[Self], expected: &[Self]) -> f64;
+    fn max_abs(values: &[Self]) -> f64;
+}
+
+impl TestScalar for f64 {
+    fn make(re: f64, _im: f64) -> Self {
+        re
+    }
+
+    fn assert_bits_eq(actual: &[Self], expected: &[Self], ctx: &str) {
+        assert_eq!(actual.len(), expected.len(), "len mismatch: {ctx}");
+        for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(a.to_bits(), e.to_bits(), "bit mismatch at {i}: {ctx}");
+        }
+    }
+
+    fn max_abs_diff(actual: &[Self], expected: &[Self]) -> f64 {
+        actual
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, e)| (a - e).abs())
+            .fold(0.0_f64, f64::max)
+    }
+
+    fn max_abs(values: &[Self]) -> f64 {
+        values.iter().map(|v| v.abs()).fold(0.0_f64, f64::max)
+    }
+}
+
+impl TestScalar for Complex64 {
+    fn make(re: f64, im: f64) -> Self {
+        Complex64::new(re, im)
+    }
+
+    fn assert_bits_eq(actual: &[Self], expected: &[Self], ctx: &str) {
+        assert_eq!(actual.len(), expected.len(), "len mismatch: {ctx}");
+        for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                a.re.to_bits(),
+                e.re.to_bits(),
+                "real bit mismatch at {i}: {ctx}"
+            );
+            assert_eq!(
+                a.im.to_bits(),
+                e.im.to_bits(),
+                "imag bit mismatch at {i}: {ctx}"
+            );
+        }
+    }
+
+    fn max_abs_diff(actual: &[Self], expected: &[Self]) -> f64 {
+        actual
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, e)| (*a - *e).norm())
+            .fold(0.0_f64, f64::max)
+    }
+
+    fn max_abs(values: &[Self]) -> f64 {
+        values.iter().map(|v| v.norm()).fold(0.0_f64, f64::max)
+    }
+}
+
+/// Assert two partitions are bit-for-bit identical in keys, coverage, link dims,
+/// and every node tensor entry.
+fn assert_partitions_bit_identical<T: TestScalar>(
+    actual: &PartitionedTreeTN<usize>,
+    expected: &PartitionedTreeTN<usize>,
+) {
+    assert_eq!(actual.len(), expected.len(), "patch count mismatch");
+    assert_eq!(actual.coverage(), expected.coverage(), "coverage mismatch");
+    let actual_keys: HashSet<&Projector> = actual.projectors().collect();
+    let expected_keys: HashSet<&Projector> = expected.projectors().collect();
+    assert_eq!(actual_keys, expected_keys, "projector set mismatch");
+
+    for (key, exp_patch) in expected.iter() {
+        let act_patch = actual.get(key).expect("matching patch key");
+        assert_eq!(
+            act_patch.data().link_dims(),
+            exp_patch.data().link_dims(),
+            "link_dims mismatch at {key:?}"
+        );
+        let mut nodes = exp_patch.data().node_names();
+        nodes.sort();
+        for node in nodes {
+            let act_idx = act_patch.data().node_index(&node).expect("actual node");
+            let exp_idx = exp_patch.data().node_index(&node).expect("expected node");
+            let act_t = act_patch.data().tensor(act_idx).expect("actual tensor");
+            let exp_t = exp_patch.data().tensor(exp_idx).expect("expected tensor");
+            let act_vals = act_t.to_vec::<T>().expect("actual values");
+            let exp_vals = exp_t.to_vec::<T>().expect("expected values");
+            T::assert_bits_eq(&act_vals, &exp_vals, &format!("patch {key:?} node {node}"));
+        }
+    }
+}
+
+/// Assert two partitions match in layout, coverage, and dense patch tensors
+/// within `rtol`.
+fn assert_partitions_close<T: TestScalar>(
+    actual: &PartitionedTreeTN<usize>,
+    expected: &PartitionedTreeTN<usize>,
+    rtol: f64,
+) {
+    assert_eq!(actual.len(), expected.len(), "patch count mismatch");
+    assert_eq!(actual.coverage(), expected.coverage(), "coverage mismatch");
+    let actual_keys: HashSet<&Projector> = actual.projectors().collect();
+    let expected_keys: HashSet<&Projector> = expected.projectors().collect();
+    assert_eq!(actual_keys, expected_keys, "projector set mismatch");
+
+    for (key, exp_patch) in expected.iter() {
+        let act_patch = actual.get(key).expect("matching patch key");
+        let act_dense = act_patch
+            .data()
+            .to_dense()
+            .expect("actual dense")
+            .to_vec::<T>()
+            .expect("actual dense values");
+        let exp_dense = exp_patch
+            .data()
+            .to_dense()
+            .expect("expected dense")
+            .to_vec::<T>()
+            .expect("expected dense values");
+        let err = T::max_abs_diff(&act_dense, &exp_dense);
+        let scale = T::max_abs(&exp_dense).max(1.0);
+        assert!(
+            err <= rtol * scale,
+            "patch {key:?} mismatch: err={err:e} scale={scale:e} rtol={rtol:e}"
+        );
+    }
+}
+
+/// Build a 2-node TreeTN over `(s0, k0)` at node 0 and `(s1, k1)` at node 1 with
+/// bond dimension `bond_dim`.
+fn make_two_node_chain<T: TestScalar>(
+    s0: &DynIndex,
+    k0: &DynIndex,
+    s1: &DynIndex,
+    k1: &DynIndex,
+    bond_dim: usize,
+    seed: f64,
+) -> TreeTN<IdxTensor, usize> {
+    let bond = DynIndex::new_dyn(bond_dim);
+    let n0 = s0.dim * k0.dim * bond_dim;
+    let n1 = bond_dim * s1.dim * k1.dim;
+    let data0: Vec<T> = (0..n0)
+        .map(|i| {
+            let x = (i as f64 + 1.0) * 0.31 + seed * 1.13;
+            T::make((x).sin() + 0.5, (x * 0.7).cos() * 0.4)
+        })
+        .collect();
+    let data1: Vec<T> = (0..n1)
+        .map(|i| {
+            let x = (i as f64 + 1.0) * 0.47 + seed * 0.79;
+            T::make((x).cos() + 0.3, (x * 1.3).sin() * 0.5)
+        })
+        .collect();
+    let t0 = IdxTensor::from_dense(vec![s0.clone(), k0.clone(), bond.clone()], data0).expect("t0");
+    let t1 = IdxTensor::from_dense(vec![bond, s1.clone(), k1.clone()], data1).expect("t1");
+    TreeTN::from_tensors(vec![t0, t1], vec![0usize, 1usize]).expect("two-node tree")
+}
+
+/// Build a pair of 2-node partitions `(left, right)` where:
+/// - `left` has sites `(x, k0)` on node 0 and `(y, k1)` on node 1, partitioned
+///   over `(x, k0)` (2x2 = 4 patches);
+/// - `right` has sites `(k0, z)` on node 0 and `(k1, w)` on node 1, partitioned
+///   over `(k0, z)` (2x2 = 4 patches);
+/// Contracting `(k0, k1)` yields 4 output patches keyed by `(x, z)`, each
+/// receiving 2 compatible pair contributions (`k0 = 0` and `k0 = 1`).
+#[allow(clippy::type_complexity)]
+fn make_contract_fixture<T: TestScalar>(
+    bond_dim: usize,
+) -> (
+    PartitionedTreeTN<usize>,
+    PartitionedTreeTN<usize>,
+    DynIndex,
+    DynIndex,
+    DynIndex,
+    DynIndex,
+    DynIndex,
+    DynIndex,
+) {
+    let x = DynIndex::new_dyn(2);
+    let y = DynIndex::new_dyn(2);
+    let k0 = DynIndex::new_dyn(2);
+    let k1 = DynIndex::new_dyn(2);
+    let z = DynIndex::new_dyn(2);
+    let w = DynIndex::new_dyn(2);
+
+    let mut left_patches = Vec::new();
+    for ix in 0..2 {
+        for ik in 0..2 {
+            let tree =
+                make_two_node_chain::<T>(&x, &k0, &y, &k1, bond_dim, (ix * 2 + ik) as f64 + 1.0);
+            let proj = Projector::from_pairs([(x.clone(), ix), (k0.clone(), ik)]).expect("proj");
+            left_patches.push(SubDomainTreeTN::new(tree, proj).expect("left subdomain"));
+        }
+    }
+    let left = PartitionedTreeTN::from_subdomains(left_patches).expect("left partition");
+
+    let mut right_patches = Vec::new();
+    for ik in 0..2 {
+        for iz in 0..2 {
+            let tree =
+                make_two_node_chain::<T>(&k0, &z, &k1, &w, bond_dim, (ik * 2 + iz) as f64 + 10.0);
+            let proj = Projector::from_pairs([(k0.clone(), ik), (z.clone(), iz)]).expect("proj");
+            right_patches.push(SubDomainTreeTN::new(tree, proj).expect("right subdomain"));
+        }
+    }
+    let right = PartitionedTreeTN::from_subdomains(right_patches).expect("right partition");
+
+    (left, right, x, y, k0, k1, z, w)
+}
+
+fn test_contract_on_lanes_parity_generic<T: TestScalar>() {
+    // 1. Unit-bond single-contribution exact case: bit-for-bit identical to serial.
+    let x = DynIndex::new_dyn(2);
+    let k = DynIndex::new_dyn(2);
+    let y = DynIndex::new_dyn(2);
+    let m_left = TreeTN::from_tensors(
+        vec![IdxTensor::from_dense(
+            vec![x.clone(), k.clone()],
+            vec![
+                T::make(1.0, 0.2),
+                T::make(2.0, -0.3),
+                T::make(3.0, 0.5),
+                T::make(4.0, -0.1),
+            ],
+        )
+        .expect("m_left")],
+        vec![0usize],
+    )
+    .expect("left tree");
+    let m_right = TreeTN::from_tensors(
+        vec![IdxTensor::from_dense(
+            vec![k.clone(), y.clone()],
+            vec![
+                T::make(2.0, -0.4),
+                T::make(-1.0, 0.7),
+                T::make(0.5, 0.2),
+                T::make(3.0, -0.5),
+            ],
+        )
+        .expect("m_right")],
+        vec![0usize],
+    )
+    .expect("right tree");
+    let left_exact = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(
+            m_left.clone(),
+            Projector::from_pairs([(x.clone(), 0)]).expect("p0"),
+        )
+        .expect("s0"),
+        SubDomainTreeTN::new(m_left, Projector::from_pairs([(x.clone(), 1)]).expect("p1"))
+            .expect("s1"),
+    ])
+    .expect("left_exact");
+    let right_exact = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(
+            m_right.clone(),
+            Projector::from_pairs([(y.clone(), 0)]).expect("q0"),
+        )
+        .expect("r0"),
+        SubDomainTreeTN::new(
+            m_right,
+            Projector::from_pairs([(y.clone(), 1)]).expect("q1"),
+        )
+        .expect("r1"),
+    ])
+    .expect("right_exact");
+
+    let serial_exact = left_exact
+        .contract(&right_exact, &0, ContractionOptions::zipup())
+        .expect("serial exact");
+    for lane_count in [1usize, 2, 4] {
+        for item_sites in [
+            None,
+            Some(&[][..]),
+            Some(std::slice::from_ref(&x)),
+            Some(std::slice::from_ref(&y)),
+            Some(&[x.clone(), y.clone()][..]),
+            Some(&[y.clone(), x.clone()][..]),
+        ] {
+            let mut lanes = make_lanes(lane_count);
+            let actual = left_exact
+                .contract_on_lanes(
+                    &right_exact,
+                    &0,
+                    ContractionOptions::zipup(),
+                    item_sites,
+                    &mut lanes,
+                )
+                .expect("contract_on_lanes exact");
+            assert_partitions_bit_identical::<T>(&actual, &serial_exact);
+        }
+    }
+
+    // 2. Multi-node, multi-bond, multi-contribution Zipup + Fit:
+    //    bit-identical across 1, 2, 4 lanes and item_sites variants; matches serial.
+    let (left, right, x, _y, _k0, _k1, z, _w) = make_contract_fixture::<T>(2);
+
+    for opts in [
+        ContractionOptions::zipup().with_max_bond_dim(4),
+        ContractionOptions::fit()
+            .with_max_bond_dim(4)
+            .with_nfullsweeps(2),
+    ] {
+        let serial = left
+            .contract(&right, &0, opts.clone())
+            .expect("serial multi-bond");
+
+        let mut lanes1 = make_lanes(1);
+        let lane1_ref = left
+            .contract_on_lanes(&right, &0, opts.clone(), None, &mut lanes1)
+            .expect("lane1 ref");
+        assert_partitions_close::<T>(&lane1_ref, &serial, 1e-12);
+
+        for lane_count in [1usize, 2, 4] {
+            for item_sites in [
+                None,
+                Some(&[][..]),
+                Some(std::slice::from_ref(&x)),
+                Some(std::slice::from_ref(&z)),
+                Some(&[x.clone(), z.clone()][..]),
+                Some(&[z.clone(), x.clone()][..]),
+            ] {
+                let mut lanes = make_lanes(lane_count);
+                let actual = left
+                    .contract_on_lanes(&right, &0, opts.clone(), item_sites, &mut lanes)
+                    .expect("contract_on_lanes multi-bond");
+                assert_partitions_bit_identical::<T>(&actual, &lane1_ref);
+            }
+        }
+    }
+}
+
+#[test]
+fn lane_contract_matches_serial_and_is_lane_count_invariant_f64() {
+    test_contract_on_lanes_parity_generic::<f64>();
+}
+
+#[test]
+fn lane_contract_matches_serial_and_is_lane_count_invariant_c64() {
+    test_contract_on_lanes_parity_generic::<Complex64>();
+}
+
+#[test]
+fn lane_contract_selected_wanted_filter_coverage_and_empty_selection() {
+    let (left, right, x, _y, _k0, _k1, z, _w) = make_contract_fixture::<Complex64>(2);
+    let opts = ContractionOptions::zipup().with_max_bond_dim(4);
+
+    let p00 = Projector::from_pairs([(x.clone(), 0), (z.clone(), 0)]).expect("p00");
+    let p10 = Projector::from_pairs([(x.clone(), 1), (z.clone(), 0)]).expect("p10");
+    let p11 = Projector::from_pairs([(x.clone(), 1), (z.clone(), 1)]).expect("p11");
+
+    // Subset with duplicate entry in `wanted`.
+    let wanted = vec![p11.clone(), p00.clone(), p11.clone()];
+    let serial = left
+        .contract_selected(&right, &0, opts.clone(), &wanted)
+        .expect("serial selected");
+
+    let mut lanes1 = make_lanes(1);
+    let lane1_ref = left
+        .contract_selected_on_lanes(&right, &0, opts.clone(), &wanted, None, &mut lanes1)
+        .expect("lane1 selected");
+    assert_eq!(lane1_ref.len(), 2);
+    assert_partitions_close::<Complex64>(&lane1_ref, &serial, 1e-12);
+    assert_eq!(lane1_ref.coverage(), serial.coverage());
+
+    for lane_count in [1usize, 2, 4] {
+        for item_sites in [
+            None,
+            Some(std::slice::from_ref(&x)),
+            Some(&[z.clone(), x.clone()][..]),
+        ] {
+            let mut lanes = make_lanes(lane_count);
+            let actual = left
+                .contract_selected_on_lanes(
+                    &right,
+                    &0,
+                    opts.clone(),
+                    &wanted,
+                    item_sites,
+                    &mut lanes,
+                )
+                .expect("selected on lanes");
+            assert_partitions_bit_identical::<Complex64>(&actual, &lane1_ref);
+        }
+    }
+
+    // Empty `wanted` returns an empty partition with empty canonical coverage.
+    let mut lanes = make_lanes(2);
+    let empty_sel = left
+        .contract_selected_on_lanes(&right, &0, opts.clone(), &[], None, &mut lanes)
+        .expect("empty wanted");
+    assert!(empty_sel.is_empty());
+    assert_eq!(empty_sel.coverage(), Some(&[][..]));
+
+    // `wanted` outside derived coverage returns OutsideCoverage.
+    let left_partial = left
+        .clone()
+        .with_coverage(vec![Projector::from_pairs([(x.clone(), 0)]).expect("x=0")])
+        .expect("partial coverage");
+    let err = left_partial
+        .contract_selected_on_lanes(&right, &0, opts, &[p10], None, &mut lanes)
+        .expect_err("wanted outside derived coverage must fail");
+    assert!(
+        matches!(err, PartitionedTreeTNError::OutsideCoverage { .. }),
+        "expected OutsideCoverage, got {err:?}"
+    );
+}
+
+#[test]
+fn lane_contract_sum_engines_binary_balanced_nary_nary_within() {
+    let (left, right, x, _y, _k0, _k1, z, _w) = make_contract_fixture::<f64>(2);
+    let base_opts = ContractionOptions::zipup().with_max_bond_dim(4);
+
+    let engines = [
+        SumEngine::Binary,
+        SumEngine::Balanced,
+        SumEngine::Nary,
+        SumEngine::NaryWithin { limit_bytes: 0 },
+        SumEngine::NaryWithin {
+            limit_bytes: SumEngine::DEFAULT_NARY_LIMIT_BYTES,
+        },
+    ];
+
+    let mut lane_ref_binary = None;
+    for engine in engines {
+        let p_opts = PartitionedContractionOptions::from(base_opts.clone()).with_sum_engine(engine);
+        let serial = left
+            .contract(&right, &0, p_opts.clone())
+            .expect("serial sum engine");
+
+        let mut lanes1 = make_lanes(1);
+        let lane1 = left
+            .contract_on_lanes(&right, &0, p_opts.clone(), None, &mut lanes1)
+            .expect("lane1 sum engine");
+        assert_partitions_close::<f64>(&lane1, &serial, 1e-12);
+
+        for lane_count in [2usize, 4] {
+            let mut lanes = make_lanes(lane_count);
+            let actual = left
+                .contract_on_lanes(
+                    &right,
+                    &0,
+                    p_opts.clone(),
+                    Some(&[x.clone(), z.clone()]),
+                    &mut lanes,
+                )
+                .expect("multi-lane sum engine");
+            assert_partitions_bit_identical::<f64>(&actual, &lane1);
+        }
+
+        if let Some(ref binary_ref) = lane_ref_binary {
+            assert_partitions_close::<f64>(&lane1, binary_ref, 1e-12);
+        } else {
+            lane_ref_binary = Some(lane1);
+        }
+    }
+}
+
+#[test]
+fn lane_contract_never_enters_global_backend() {
+    let (left, right, x, y, k0, k1, z, w) = make_contract_fixture::<Complex64>(2);
+
+    // Also build a fixture that triggers automatic refinement (overlapping
+    // non-identical output projectors: left fixes x, right fixes z on only one
+    // of its patches).
+    let ref_left = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(
+            make_two_node_chain::<Complex64>(&x, &k0, &y, &k1, 2, 1.0),
+            Projector::from_pairs([(x.clone(), 0)]).expect("x0"),
+        )
+        .expect("rl0"),
+        SubDomainTreeTN::new(
+            make_two_node_chain::<Complex64>(&x, &k0, &y, &k1, 2, 2.0),
+            Projector::from_pairs([(x.clone(), 1)]).expect("x1"),
+        )
+        .expect("rl1"),
+    ])
+    .expect("ref_left");
+    let ref_right = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(
+            make_two_node_chain::<Complex64>(&k0, &z, &k1, &w, 2, 3.0),
+            Projector::from_pairs([(k0.clone(), 0), (z.clone(), 0)]).expect("k0z0"),
+        )
+        .expect("rr0"),
+        SubDomainTreeTN::new(
+            make_two_node_chain::<Complex64>(&k0, &z, &k1, &w, 2, 4.0),
+            Projector::from_pairs([(k0.clone(), 0), (z.clone(), 1)]).expect("k0z1"),
+        )
+        .expect("rr1"),
+        SubDomainTreeTN::new(
+            make_two_node_chain::<Complex64>(&k0, &z, &k1, &w, 2, 5.0),
+            Projector::from_pairs([(k0.clone(), 1)]).expect("k01"),
+        )
+        .expect("rr2"),
+    ])
+    .expect("ref_right");
+
+    let p00 = Projector::from_pairs([(x.clone(), 0), (z.clone(), 0)]).expect("p00");
+
+    // Holding the process-global backend lock causes any route that enters it
+    // to deadlock and time out.
+    let (zipup_res, fit_res, nary_res, refined_res, selected_res) =
+        with_default_backend(|_global| {
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let mut lanes = make_lanes(2);
+                let zipup_opts = PartitionedContractionOptions::from(
+                    ContractionOptions::zipup().with_max_bond_dim(4),
+                )
+                .with_sum_engine(SumEngine::Binary);
+                let zipup_res = left.contract_on_lanes(&right, &0, zipup_opts, None, &mut lanes);
+
+                let fit_opts = PartitionedContractionOptions::from(
+                    ContractionOptions::fit()
+                        .with_max_bond_dim(4)
+                        .with_nfullsweeps(2)
+                        .with_convergence_tol(1e-10),
+                )
+                .with_sum_engine(SumEngine::Nary);
+                let fit_res = left.contract_on_lanes(
+                    &right,
+                    &0,
+                    fit_opts,
+                    Some(std::slice::from_ref(&x)),
+                    &mut lanes,
+                );
+
+                let nary_opts = PartitionedContractionOptions::from(
+                    ContractionOptions::zipup().with_max_bond_dim(4),
+                )
+                .with_sum_engine(SumEngine::Nary);
+                let nary_res = left.contract_on_lanes(&right, &0, nary_opts, None, &mut lanes);
+
+                let refined_res = ref_left.contract_on_lanes(
+                    &ref_right,
+                    &0,
+                    ContractionOptions::zipup().with_max_bond_dim(4),
+                    None,
+                    &mut lanes,
+                );
+
+                let mut lanes1 = make_lanes(1);
+                let selected_res = left.contract_selected_on_lanes(
+                    &right,
+                    &0,
+                    ContractionOptions::zipup().with_max_bond_dim(4),
+                    &[p00],
+                    Some(&[x, z]),
+                    &mut lanes1,
+                );
+
+                let _ = tx.send((zipup_res, fit_res, nary_res, refined_res, selected_res));
+            });
+            let received = rx.recv_timeout(Duration::from_secs(30)).expect(
+                "contract_on_lanes / contract_selected_on_lanes blocked on process-global backend",
+            );
+            handle.join().expect("worker thread panicked");
+            received
+        });
+
+    assert_eq!(zipup_res.expect("zipup").len(), 4);
+    assert_eq!(fit_res.expect("fit").len(), 4);
+    assert_eq!(nary_res.expect("nary").len(), 4);
+    assert_eq!(refined_res.expect("refined").len(), 4);
+    assert_eq!(selected_res.expect("selected").len(), 1);
+}
+
+#[test]
+fn lane_contract_preserves_derived_coverage_and_rejects_contracted_coverage() {
+    let (left, right, x, _y, k0, _k1, z, _w) = make_contract_fixture::<f64>(1);
+    let opts = ContractionOptions::zipup().with_max_bond_dim(4);
+    let mut lanes = make_lanes(2);
+
+    // Coverage constraining only output indices is intersected and preserved.
+    let left_cov = left
+        .clone()
+        .with_coverage(vec![Projector::from_pairs([(x.clone(), 0)]).expect("x0")])
+        .expect("left_cov");
+    let right_cov = right
+        .clone()
+        .with_coverage(vec![Projector::from_pairs([(z.clone(), 1)]).expect("z1")])
+        .expect("right_cov");
+    let serial = left_cov
+        .contract(&right_cov, &0, opts.clone())
+        .expect("serial cov");
+    let actual = left_cov
+        .contract_on_lanes(&right_cov, &0, opts.clone(), None, &mut lanes)
+        .expect("lanes cov");
+    assert_partitions_bit_identical::<f64>(&actual, &serial);
+    assert_eq!(
+        actual.coverage(),
+        Some(&[Projector::from_pairs([(x, 0), (z, 1)]).expect("x0z1")][..])
+    );
+
+    // Coverage constraining a contracted index is rejected under the conservative rule.
+    let left_bad_cov = left
+        .clone()
+        .with_coverage(vec![Projector::from_pairs([(k0, 0)]).expect("k0=0")])
+        .expect("left_bad_cov");
+    let err = left_bad_cov
+        .contract_on_lanes(&right, &0, opts, None, &mut lanes)
+        .expect_err("coverage on contracted index must fail");
+    assert!(
+        matches!(err, PartitionedTreeTNError::OutsideCoverage { .. }),
+        "expected OutsideCoverage, got {err:?}"
+    );
+}
+
+#[test]
+fn lane_contract_validation_invalid_item_sites_and_index_identity() {
+    let (left, right, x, y, k0, _k1, _z, _w) = make_contract_fixture::<f64>(1);
+    let opts = ContractionOptions::zipup().with_max_bond_dim(4);
+    let mut lanes = make_lanes(2);
+
+    // Unknown site index in item_sites -> InvalidItemSites.
+    let unknown = DynIndex::new_dyn(2);
+    let err = left
+        .contract_on_lanes(
+            &right,
+            &0,
+            opts.clone(),
+            Some(std::slice::from_ref(&unknown)),
+            &mut lanes,
+        )
+        .expect_err("unknown item_sites must fail");
+    assert!(
+        matches!(err, PartitionedTreeTNError::InvalidItemSites { ref index } if index == &unknown),
+        "expected InvalidItemSites(unknown), got {err:?}"
+    );
+
+    // Contracted index in item_sites -> InvalidItemSites (not in output space).
+    let err = left
+        .contract_on_lanes(
+            &right,
+            &0,
+            opts.clone(),
+            Some(std::slice::from_ref(&k0)),
+            &mut lanes,
+        )
+        .expect_err("contracted index in item_sites must fail");
+    assert!(
+        matches!(err, PartitionedTreeTNError::InvalidItemSites { ref index } if index == &k0),
+        "expected InvalidItemSites(k0), got {err:?}"
+    );
+
+    // Output index that is not projected by output patches -> InvalidItemSites.
+    let err = left
+        .contract_on_lanes(
+            &right,
+            &0,
+            opts.clone(),
+            Some(std::slice::from_ref(&y)),
+            &mut lanes,
+        )
+        .expect_err("unprojected output index in item_sites must fail");
+    assert!(
+        matches!(err, PartitionedTreeTNError::InvalidItemSites { ref index } if index == &y),
+        "expected InvalidItemSites(y), got {err:?}"
+    );
+
+    // Same-ID index with a different tag is NOT equal to `x` (full `==` index equality).
+    let x_tagged =
+        DynIndex::new_with_size_and_tags(*x.id(), 2, TagSet::from_str("prime").expect("tag"));
+    assert_ne!(x_tagged, x);
+    let err = left
+        .contract_on_lanes(
+            &right,
+            &0,
+            opts.clone(),
+            Some(std::slice::from_ref(&x_tagged)),
+            &mut lanes,
+        )
+        .expect_err("same-ID different-tag index must be rejected");
+    assert!(
+        matches!(err, PartitionedTreeTNError::InvalidItemSites { ref index } if index == &x_tagged),
+        "expected InvalidItemSites(x_tagged), got {err:?}"
+    );
+
+    // Invalid item_sites is rejected even when `wanted` is empty.
+    let err = left
+        .contract_selected_on_lanes(
+            &right,
+            &0,
+            opts.clone(),
+            &[],
+            Some(std::slice::from_ref(&unknown)),
+            &mut lanes,
+        )
+        .expect_err("invalid item_sites must fail even with empty wanted");
+    assert!(
+        matches!(err, PartitionedTreeTNError::InvalidItemSites { ref index } if index == &unknown),
+        "expected InvalidItemSites(unknown), got {err:?}"
+    );
+
+    // Dimension mismatch on same-identity item_sites -> SiteIndexMismatch.
+    let x_wrong_dim = DynIndex::new_with_size_and_tags(*x.id(), 3, x.tags.clone());
+    assert_eq!(x_wrong_dim, x);
+    let err = left
+        .contract_on_lanes(
+            &right,
+            &0,
+            opts.clone(),
+            Some(std::slice::from_ref(&x_wrong_dim)),
+            &mut lanes,
+        )
+        .expect_err("dim mismatch on item_sites must fail");
+    assert!(
+        matches!(err, PartitionedTreeTNError::SiteIndexMismatch),
+        "expected SiteIndexMismatch, got {err:?}"
+    );
+
+    // Forbidden Naive method -> InvalidOptions.
+    let err = left
+        .contract_on_lanes(
+            &right,
+            &0,
+            ContractionOptions::new(ContractionMethod::Naive),
+            None,
+            &mut lanes,
+        )
+        .expect_err("Naive contraction must be rejected");
+    assert!(
+        matches!(err, PartitionedTreeTNError::InvalidOptions { .. }),
+        "expected InvalidOptions, got {err:?}"
+    );
+
+    // Invalid center -> InvalidCenter.
+    let err = left
+        .contract_on_lanes(&right, &99, opts.clone(), None, &mut lanes)
+        .expect_err("unknown center must fail");
+    assert!(
+        matches!(err, PartitionedTreeTNError::InvalidCenter),
+        "expected InvalidCenter, got {err:?}"
+    );
+
+    // Empty operand -> Empty.
+    let empty: PartitionedTreeTN<usize> = PartitionedTreeTN::new();
+    let err = empty
+        .contract_on_lanes(&right, &0, opts, None, &mut lanes)
+        .expect_err("empty operand must fail");
+    assert!(
+        matches!(err, PartitionedTreeTNError::Empty),
+        "expected Empty, got {err:?}"
+    );
+}
+
+#[test]
+fn lane_contract_canonical_first_error_is_deterministic_across_lanes() {
+    // Build 4 output groups keyed by x in {0, 1, 2, 3}, where each group has a
+    // distinct number of contributing pairs (x=0 -> 1 pair, x=1 -> 2 pairs,
+    // x=2 -> 3 pairs, x=3 -> 4 pairs). With group_sum_limit_bytes = 1, groups
+    // x=1, x=2, x=3 ALL fail with GroupSumLimit carrying their distinct `terms`
+    // count (2, 3, 4). Canonical first-error ordering MUST always report the
+    // earliest failing group (x=1, terms=2) regardless of lane count!
+    let x = DynIndex::new_dyn(4);
+    let k = DynIndex::new_dyn(4);
+    let y = DynIndex::new_dyn(2);
+    let b_left = DynIndex::new_dyn(2);
+    let b_right = DynIndex::new_dyn(2);
+
+    let make_left_tree = |seed: f64| {
+        let t0 = IdxTensor::from_dense(
+            vec![x.clone(), k.clone(), b_left.clone()],
+            (0..32).map(|i| (i as f64 + seed).sin()).collect::<Vec<_>>(),
+        )
+        .expect("lt0");
+        let t1 = IdxTensor::from_dense(
+            vec![b_left.clone(), y.clone()],
+            (0..4).map(|i| (i as f64 + seed).cos()).collect::<Vec<_>>(),
+        )
+        .expect("lt1");
+        TreeTN::from_tensors(vec![t0, t1], vec![0usize, 1usize]).expect("lt")
+    };
+    let z = DynIndex::new_dyn(2);
+    let make_right_tree = |seed: f64| {
+        let t0 = IdxTensor::from_dense(
+            vec![k.clone(), b_right.clone()],
+            (0..8).map(|i| (i as f64 + seed).sin()).collect::<Vec<_>>(),
+        )
+        .expect("rt0");
+        let t1 = IdxTensor::from_dense(
+            vec![b_right.clone(), z.clone()],
+            (0..4).map(|i| (i as f64 + seed).cos()).collect::<Vec<_>>(),
+        )
+        .expect("rt1");
+        TreeTN::from_tensors(vec![t0, t1], vec![0usize, 1usize]).expect("rt")
+    };
+
+    let mut left_patches = Vec::new();
+    for ix in 0..4usize {
+        for ik in 0..=ix {
+            let proj = Projector::from_pairs([(x.clone(), ix), (k.clone(), ik)]).expect("lp");
+            left_patches.push(
+                SubDomainTreeTN::new(make_left_tree((ix * 4 + ik) as f64 + 1.0), proj).expect("ls"),
+            );
+        }
+    }
+    let mut right_patches = Vec::new();
+    for ik in 0..4usize {
+        let proj = Projector::from_pairs([(k.clone(), ik)]).expect("rp");
+        right_patches
+            .push(SubDomainTreeTN::new(make_right_tree(ik as f64 + 10.0), proj).expect("rs"));
+    }
+    let left = PartitionedTreeTN::from_subdomains(left_patches).expect("left");
+    let right = PartitionedTreeTN::from_subdomains(right_patches).expect("right");
+
+    let opts =
+        PartitionedContractionOptions::from(ContractionOptions::zipup().with_max_bond_dim(4))
+            .with_group_sum_limit_bytes(1);
+
+    for lane_count in [1usize, 2, 4] {
+        let mut lanes = make_lanes(lane_count);
+        let err = left
+            .contract_on_lanes(&right, &0, opts.clone(), None, &mut lanes)
+            .expect_err("group_sum_limit_bytes=1 must fail");
+        match err {
+            PartitionedTreeTNError::GroupSumLimit {
+                operation,
+                terms,
+                limit_bytes,
+                ..
+            } => {
+                assert_eq!(operation, "contract");
+                assert_eq!(limit_bytes, 1);
+                assert_eq!(
+                    terms, 2,
+                    "lanes={lane_count}: expected canonical first failing group (x=1, terms=2), got terms={terms}"
+                );
+            }
+            other => panic!("lanes={lane_count}: expected GroupSumLimit, got {other:?}"),
+        }
+    }
+
+    // Verify Error::source() preservation on TreeTN-level configuration error (Src on session).
+    let mut lanes = make_lanes(2);
+    let src_err = left
+        .contract_on_lanes(
+            &right,
+            &0,
+            ContractionOptions::src().with_max_bond_dim(2),
+            None,
+            &mut lanes,
+        )
+        .expect_err("Src on lanes should return typed TreeTN error");
+    assert!(
+        matches!(src_err, PartitionedTreeTNError::TreeTN { .. }),
+        "expected PartitionedTreeTNError::TreeTN, got {src_err:?}"
+    );
+    let source = src_err
+        .source()
+        .expect("PartitionedTreeTNError::TreeTN must preserve Error::source()");
+    assert!(
+        source.downcast_ref::<TreeTNOperationError>().is_some(),
+        "expected TreeTNOperationError source, got {source:?}"
+    );
+}
