@@ -11,9 +11,13 @@ use tensor4all_partitionedtreetn::{
     PartitionedTreeTN, PartitionedTreeTNError, PatchingOptions, Projector, SubDomainTreeTN,
 };
 use tensor4all_quanticstransform::{
-    patched_fourier_transform, quantics_fourier_operator, quantics_fourier_operator_multiaxis,
-    AxisBit, CoordinateGroup, FourierOptions, PatchedFourierOptions, QuanticsTransformError,
+    patched_fourier_transform, patched_fourier_transform_uniform,
+    patched_fourier_transform_uniform_on_lanes, quantics_fourier_operator,
+    quantics_fourier_operator_multiaxis, AxisBit, CoordinateGroup, FourierOptions,
+    PatchedFourierOptions, QuanticsTransformError, SumEngine, TenferroLanes,
+    UniformMergeRefineOptions,
 };
+use tensor4all_tensorbackend::CpuEngine;
 use tensor4all_treetn::{
     apply_linear_operator_to_indices, contraction::ContractionOptions, ApplyOptions,
     RestructureOptions, SiteIndexNetwork, TreeTN,
@@ -895,5 +899,141 @@ fn validation_and_scheduler_sources_are_preserved() {
             &PatchedFourierOptions::default()
         ),
         Err(QuanticsTransformError::Reconstruction { .. })
+    ));
+}
+
+#[test]
+fn patched_fourier_uniform_matches_exact_and_lanes_bit_identical() {
+    let sites: Vec<DynIndex> = (0..5).map(|_| DynIndex::new_dyn(2)).collect();
+    let axes = vec![
+        vec![sites[0].clone(), sites[1].clone()],
+        vec![sites[2].clone(), sites[3].clone()],
+    ];
+    let tree = chain(&sites, 2, 11);
+    let mut keys = Vec::new();
+    for code in 0..16usize {
+        keys.push(vec![
+            (sites[0].clone(), (code >> 3) & 1),
+            (sites[1].clone(), (code >> 2) & 1),
+            (sites[2].clone(), (code >> 1) & 1),
+            (sites[3].clone(), code & 1),
+        ]);
+    }
+    let state = partition(&tree, &keys);
+
+    let exact_ref = patched_fourier_transform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &PatchedFourierOptions::default(),
+    )
+    .unwrap();
+    let ref_dense = exact_ref
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap();
+
+    let uniform_opts = UniformMergeRefineOptions {
+        sum_engine: SumEngine::Nary,
+        ..Default::default()
+    };
+    let serial = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &uniform_opts,
+    )
+    .unwrap();
+    assert_eq!(serial.report().stopped_regions, 0);
+    assert_eq!(serial.report().region_count, 16);
+    let serial_dense = serial
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap();
+    assert!(serial_dense.sub(&ref_dense).unwrap().maxabs() < 1e-12);
+
+    let make_lanes = |n: usize| {
+        TenferroLanes::new((0..n).map(|_| CpuEngine::serial()).collect())
+            .expect("one serial CpuEngine per lane")
+    };
+    let mut l1 = make_lanes(1);
+    let mut l2 = make_lanes(2);
+    let mut l4 = make_lanes(4);
+    let r1 = patched_fourier_transform_uniform_on_lanes(
+        &mut l1,
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &uniform_opts,
+    )
+    .unwrap();
+    let r2 = patched_fourier_transform_uniform_on_lanes(
+        &mut l2,
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &uniform_opts,
+    )
+    .unwrap();
+    let r4 = patched_fourier_transform_uniform_on_lanes(
+        &mut l4,
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &uniform_opts,
+    )
+    .unwrap();
+    let d1 = r1
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap()
+        .to_vec::<Complex64>()
+        .unwrap();
+    let d2 = r2
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap()
+        .to_vec::<Complex64>()
+        .unwrap();
+    let d4 = r4
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap()
+        .to_vec::<Complex64>()
+        .unwrap();
+    let bits = |v: &[Complex64]| -> Vec<(u64, u64)> {
+        v.iter().map(|z| (z.re.to_bits(), z.im.to_bits())).collect()
+    };
+    assert_eq!(bits(&d1), bits(&d2));
+    assert_eq!(bits(&d1), bits(&d4));
+
+    // Caller-supplied coordinate_groups must be rejected.
+    let bad = UniformMergeRefineOptions {
+        coordinate_groups: Some(vec![CoordinateGroup::new(sites[0..2].to_vec())]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        patched_fourier_transform_uniform(&state, &0, &axes, FourierOptions::forward(), &bad),
+        Err(QuanticsTransformError::InvalidConfiguration { .. })
     ));
 }
