@@ -212,6 +212,8 @@ pub mod svd {
 
 // Re-export linear algebra items for top-level access
 pub use defaults::direct_sum::{direct_sum, direct_sum_many, direct_sum_on_session};
+#[doc(hidden)]
+pub use defaults::factorize::factorize_svd_with_rank_on_session;
 pub use defaults::factorize::{
     factorize, factorize_full_rank, factorize_full_rank_in, factorize_full_rank_on_session,
     factorize_in, factorize_on_session, factorize_with_rng, factorize_with_rng_in,

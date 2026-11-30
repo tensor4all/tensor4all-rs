@@ -720,6 +720,35 @@ where
     <T as TensorScalar>::Real: Into<f64>,
     T: num_traits::NumCast,
 {
+    svd_for_factorize_with_rank_on_session::<T>(session, t, left_inds, |singular_values, k| {
+        retained_svd_rank(singular_values, k, options)
+    })
+}
+
+/// [`svd_for_factorize_on_session`] with the retained rank chosen by `rank_of`.
+///
+/// `rank_of` receives the descending singular values of the full decomposition and the full
+/// width `k = min(m, n)`, and returns the number of leading singular directions to keep. The
+/// decomposition is computed exactly as in [`svd_for_factorize_on_session`]; only the first
+/// `rank` columns of `U` and rows of `V^H` are copied into the published factors, so a rank
+/// below `k` never materializes the discarded directions.
+///
+/// # Errors
+///
+/// Returns the error of `rank_of`, [`SvdError::ComputationError`] when it returns a rank outside
+/// `1..=k` (for a non-empty spectrum), and the errors of [`svd_for_factorize_on_session`].
+pub(crate) fn svd_for_factorize_with_rank_on_session<T>(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    t: &IdxTensor,
+    left_inds: &[DynIndex],
+    rank_of: impl FnOnce(&[f64], usize) -> Result<usize, SvdError>,
+) -> Result<SvdFactorizeResult, SvdError>
+where
+    T: TensorElement + ComplexFloat + tensor4all_tensorbackend::StorageScalar,
+    <T as ComplexFloat>::Real: Into<f64>,
+    <T as TensorScalar>::Real: Into<f64>,
+    T: num_traits::NumCast,
+{
     if t.tracks_grad() {
         return Err(SvdError::UnsupportedStorage(
             crate::defaults::idx_tensor::TRACKED_SESSION_OPERAND_REFUSAL,
@@ -760,7 +789,12 @@ where
     };
     // Source column of `U` (and row of `V^H`) for each kept bond position.
     let source = |position: usize| order.as_ref().map_or(position, |order| order[position]);
-    let rank = retained_svd_rank(&s_full, k, options)?;
+    let rank = rank_of(&s_full, k)?;
+    if rank > k || (rank == 0 && k > 0) {
+        return Err(SvdError::ComputationError(anyhow::anyhow!(
+            "retained SVD rank {rank} is outside 1..={k}"
+        )));
+    }
     let u_payload = u_value
         .as_slice::<T>()
         .map_err(|error| SvdError::ComputationError(anyhow::Error::new(error)))?;
