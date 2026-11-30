@@ -8,10 +8,12 @@
 
 use super::vector_ops::{
     finite_norm, normalization_exponent, scale_pow2, scale_real_pow2, true_residual,
+    DefaultKrylovOps, KrylovOps, SessionKrylovOps,
 };
 use super::KrylovError;
-use crate::{AnyScalar, TensorVectorSpace};
+use crate::{AnyScalar, IdxTensor, TensorVectorSpace};
 use anyhow::Result;
+use tensor4all_tensorbackend::explicit::Session;
 
 /// Convergence controls for [`bicgstab`], which retains a fixed number of vectors.
 /// Start with the defaults for double precision and use `rtol = 1e-5` for
@@ -183,7 +185,8 @@ where
     T: TensorVectorSpace,
     F: Fn(&T) -> Result<T>,
 {
-    bicgstab_impl(apply_a, b, x0, options).map_err(|source| {
+    let mut ops = DefaultKrylovOps;
+    bicgstab_impl(&mut ops, |_, x| apply_a(x), b, x0, options).map_err(|source| {
         match source.downcast::<KrylovError>() {
             Ok(classified) => classified,
             Err(source) => KrylovError::Operation {
@@ -194,20 +197,83 @@ where
     })
 }
 
-fn bicgstab_impl<T, F>(
-    apply_a: F,
+/// Solve `A x = b` with matrix-free BiCGSTAB on a caller-held explicit session.
+///
+/// The runtime-free counterpart of [`bicgstab`] for dense host [`IdxTensor`]
+/// operands: every norm, inner product, scaling, and linear combination
+/// executes on `session` without entering the process-global execution backend.
+///
+/// # Errors
+///
+/// Returns [`KrylovError::InvalidOptions`] for invalid tolerances or an
+/// overflowing stopping threshold, [`KrylovError::NumericalBreakdown`] for
+/// unusable recurrence quantities, and [`KrylovError::Operation`] for invalid
+/// or incompatible vector spaces, callback failures, or failed session
+/// operations.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{
+///     krylov::{bicgstab_on_session, BiCgStabOptions},
+///     scale_on_session, AnyScalar, DynIndex, IdxTensor,
+/// };
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let i = DynIndex::new_dyn(2);
+/// let b = IdxTensor::from_dense(vec![i.clone()], vec![2.0_f64, 4.0])?;
+/// let x0 = IdxTensor::zeros::<f64>(vec![i])?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let result = bicgstab_on_session(
+///     &mut session,
+///     |s, x| Ok(scale_on_session(s, x, AnyScalar::new_real(2.0))?),
+///     &b,
+///     &x0,
+///     &BiCgStabOptions::default(),
+/// )?;
+/// assert!(result.converged);
+/// assert_eq!(result.solution.dense_host_values::<f64>()?, vec![1.0, 2.0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn bicgstab_on_session<F>(
+    session: &mut Session<'_>,
+    mut apply_a: F,
+    b: &IdxTensor,
+    x0: &IdxTensor,
+    options: &BiCgStabOptions,
+) -> std::result::Result<BiCgStabResult<IdxTensor>, KrylovError>
+where
+    F: FnMut(&mut Session<'_>, &IdxTensor) -> Result<IdxTensor>,
+{
+    let mut ops = SessionKrylovOps::new(session);
+    bicgstab_impl(&mut ops, |ops, x| apply_a(ops.session(), x), b, x0, options).map_err(|source| {
+        match source.downcast::<KrylovError>() {
+            Ok(classified) => classified,
+            Err(source) => KrylovError::Operation {
+                solver: "bicgstab",
+                source,
+            },
+        }
+    })
+}
+
+fn bicgstab_impl<T, Ops, F>(
+    ops: &mut Ops,
+    mut apply_a: F,
     b: &T,
     x0: &T,
     options: &BiCgStabOptions,
 ) -> Result<BiCgStabResult<T>>
 where
-    T: TensorVectorSpace,
-    F: Fn(&T) -> Result<T>,
+    T: Clone,
+    Ops: KrylovOps<T>,
+    F: FnMut(&mut Ops, &T) -> Result<T>,
 {
     options.validate()?;
-    b.validate()?;
-    x0.validate()?;
-    let b_norm = finite_norm(b, "bicgstab", 0, "right-hand-side norm")?;
+    ops.validate(b)?;
+    ops.validate(x0)?;
+    let b_norm = finite_norm(ops, b, "bicgstab", 0, "right-hand-side norm")?;
     let threshold = options.atol.max(options.rtol * b_norm);
     if !threshold.is_finite() {
         return Err(KrylovError::InvalidOptions {
@@ -218,8 +284,8 @@ where
     }
     // Callback failures keep their origin, including nested Krylov failures;
     // only this solver's own numerical breakdowns may enter recovery.
-    let apply_a = |x: &T| {
-        apply_a(x).map_err(|source| {
+    let mut apply_a = |ops: &mut Ops, x: &T| {
+        apply_a(ops, x).map_err(|source| {
             anyhow::Error::new(KrylovError::Operation {
                 solver: "bicgstab",
                 source,
@@ -227,11 +293,11 @@ where
         })
     };
     let mut x = x0.clone();
-    let mut r = true_residual(&apply_a, b, &x)?;
-    let mut residual_norm = finite_norm(&r, "bicgstab", 0, "initial residual norm")?;
+    let mut r = true_residual(ops, &mut apply_a, b, &x)?;
+    let mut residual_norm = finite_norm(ops, &r, "bicgstab", 0, "initial residual norm")?;
     if b_norm == 0.0 {
         return Ok(BiCgStabResult {
-            solution: b.scale(AnyScalar::new_real(0.0))?,
+            solution: ops.scale(b, AnyScalar::new_real(0.0))?,
             iterations: 0,
             residual_norm: 0.0,
             converged: true,
@@ -246,10 +312,10 @@ where
         });
     }
     let mut residual_exponent = normalization_exponent(residual_norm);
-    r = scale_pow2(r, -residual_exponent)?;
+    r = scale_pow2(ops, r, -residual_exponent)?;
     let mut shadow = r.clone();
     let mut p = r.clone();
-    let mut rho = shadow.inner_product(&r)?;
+    let mut rho = ops.inner_product(&shadow, &r)?;
     let mut iteration = 0;
     let run = (|| -> Result<()> {
         loop {
@@ -259,20 +325,20 @@ where
             if !usable(&rho) {
                 return Err(breakdown(iteration, "shadow residual inner product"));
             }
-            let p_norm = finite_norm(&p, "bicgstab", iteration, "search direction norm")?;
+            let p_norm = finite_norm(ops, &p, "bicgstab", iteration, "search direction norm")?;
             if p_norm == 0.0 {
                 return Err(breakdown(iteration, "search direction norm"));
             }
-            p = scale_pow2(p, -normalization_exponent(p_norm))?;
-            let v = apply_a(&p)?;
-            v.validate()?;
-            let v_norm = finite_norm(&v, "bicgstab", iteration, "first operator image norm")?;
+            p = scale_pow2(ops, p, -normalization_exponent(p_norm))?;
+            let v = apply_a(ops, &p)?;
+            ops.validate(&v)?;
+            let v_norm = finite_norm(ops, &v, "bicgstab", iteration, "first operator image norm")?;
             if v_norm == 0.0 {
                 return Err(breakdown(iteration, "alpha denominator"));
             }
             let image_exponent = normalization_exponent(v_norm);
-            let v = scale_pow2(v, -image_exponent)?;
-            let sigma = shadow.inner_product(&v)?;
+            let v = scale_pow2(ops, v, -image_exponent)?;
+            let sigma = ops.inner_product(&shadow, &v)?;
             if !usable(&sigma) {
                 return Err(breakdown(iteration, "alpha denominator"));
             }
@@ -280,75 +346,78 @@ where
             if !usable(&alpha) {
                 return Err(breakdown(iteration, "alpha"));
             }
-            let s = r.axpby(1.0.into(), &v, -alpha.clone())?;
-            let step = scale_pow2(p.scale(alpha.clone())?, residual_exponent - image_exponent)?;
-            x = x.axpby(1.0.into(), &step, 1.0.into())?;
-            let s_norm = finite_norm(&s, "bicgstab", iteration, "intermediate residual norm")?;
+            let s = ops.axpby(&r, 1.0.into(), &v, -alpha.clone())?;
+            let scaled_p = ops.scale(&p, alpha.clone())?;
+            let step = scale_pow2(ops, scaled_p, residual_exponent - image_exponent)?;
+            x = ops.axpby(&x, 1.0.into(), &step, 1.0.into())?;
+            let s_norm = finite_norm(ops, &s, "bicgstab", iteration, "intermediate residual norm")?;
             let estimate = scale_real_pow2(s_norm, residual_exponent);
             if !estimate.is_finite() {
                 return Err(breakdown(iteration, "physical intermediate residual norm"));
             }
             if estimate <= threshold {
-                r = true_residual(&apply_a, b, &x)?;
-                residual_norm = finite_norm(&r, "bicgstab", iteration, "true residual norm")?;
+                r = true_residual(ops, &mut apply_a, b, &x)?;
+                residual_norm = finite_norm(ops, &r, "bicgstab", iteration, "true residual norm")?;
                 if residual_norm <= threshold || iteration == options.max_iter {
                     return Ok(());
                 }
                 residual_exponent = normalization_exponent(residual_norm);
-                r = scale_pow2(r, -residual_exponent)?;
+                r = scale_pow2(ops, r, -residual_exponent)?;
                 shadow = r.clone();
                 p = r.clone();
-                rho = shadow.inner_product(&r)?;
+                rho = ops.inner_product(&shadow, &r)?;
                 continue;
             }
             // R = 2^er r, A p = 2^ev v; S = 2^(er+es) s after this normalization.
             let intermediate_exponent = normalization_exponent(s_norm);
-            let s = scale_pow2(s, -intermediate_exponent)?;
-            let t = apply_a(&s)?;
-            t.validate()?;
-            let t_norm = finite_norm(&t, "bicgstab", iteration, "second operator image norm")?;
+            let s = scale_pow2(ops, s, -intermediate_exponent)?;
+            let t = apply_a(ops, &s)?;
+            ops.validate(&t)?;
+            let t_norm = finite_norm(ops, &t, "bicgstab", iteration, "second operator image norm")?;
             if t_norm == 0.0 {
                 return Err(breakdown(iteration, "stabilization denominator"));
             }
             let stabilization_exponent = normalization_exponent(t_norm);
-            let t = scale_pow2(t, -stabilization_exponent)?;
-            let denominator = t.inner_product(&t)?.real_part();
+            let t = scale_pow2(ops, t, -stabilization_exponent)?;
+            let denominator = ops.inner_product(&t, &t)?.real_part();
             if !usable(&denominator) {
                 return Err(breakdown(iteration, "stabilization denominator"));
             }
-            let omega = t.inner_product(&s)? / denominator;
+            let omega = ops.inner_product(&t, &s)? / denominator;
             if !usable(&omega) {
                 return Err(breakdown(iteration, "omega"));
             }
+            let scaled_s = ops.scale(&s, omega.clone())?;
             let step = scale_pow2(
-                s.scale(omega.clone())?,
+                ops,
+                scaled_s,
                 residual_exponent + intermediate_exponent - stabilization_exponent,
             )?;
-            x = x.axpby(1.0.into(), &step, 1.0.into())?;
-            r = s.axpby(1.0.into(), &t, -omega.clone())?;
+            x = ops.axpby(&x, 1.0.into(), &step, 1.0.into())?;
+            r = ops.axpby(&s, 1.0.into(), &t, -omega.clone())?;
             residual_exponent += intermediate_exponent;
-            let r_norm = finite_norm(&r, "bicgstab", iteration, "recursive residual norm")?;
+            let r_norm = finite_norm(ops, &r, "bicgstab", iteration, "recursive residual norm")?;
             let estimate = scale_real_pow2(r_norm, residual_exponent);
             if !estimate.is_finite() {
                 return Err(breakdown(iteration, "physical residual norm"));
             }
             if estimate <= threshold || iteration == options.max_iter {
-                r = true_residual(&apply_a, b, &x)?;
-                residual_norm = finite_norm(&r, "bicgstab", iteration, "true residual norm")?;
+                r = true_residual(ops, &mut apply_a, b, &x)?;
+                residual_norm = finite_norm(ops, &r, "bicgstab", iteration, "true residual norm")?;
                 if residual_norm <= threshold || iteration == options.max_iter {
                     return Ok(());
                 }
                 residual_exponent = normalization_exponent(residual_norm);
-                r = scale_pow2(r, -residual_exponent)?;
+                r = scale_pow2(ops, r, -residual_exponent)?;
                 shadow = r.clone();
                 p = r.clone();
-                rho = shadow.inner_product(&r)?;
+                rho = ops.inner_product(&shadow, &r)?;
                 continue;
             }
             let next_exponent = normalization_exponent(r_norm);
-            r = scale_pow2(r, -next_exponent)?;
+            r = scale_pow2(ops, r, -next_exponent)?;
             residual_exponent += next_exponent;
-            let next_rho = shadow.inner_product(&r)?;
+            let next_rho = ops.inner_product(&shadow, &r)?;
             if !usable(&next_rho) {
                 return Err(breakdown(iteration, "shadow residual inner product"));
             }
@@ -361,9 +430,11 @@ where
             // scale makes all power-of-two factors nonpositive before adding.
             let shift = stabilization_exponent - image_exponent;
             let common = shift.max(0);
-            let direction =
-                scale_pow2(p, shift - common)?.axpby(beta, &scale_pow2(v, -common)?, -gamma)?;
-            p = scale_pow2(r.clone(), -common)?.axpby(1.0.into(), &direction, 1.0.into())?;
+            let p_shifted = scale_pow2(ops, p, shift - common)?;
+            let v_shifted = scale_pow2(ops, v, -common)?;
+            let direction = ops.axpby(&p_shifted, beta, &v_shifted, -gamma)?;
+            let r_shifted = scale_pow2(ops, r.clone(), -common)?;
+            p = ops.axpby(&r_shifted, 1.0.into(), &direction, 1.0.into())?;
             rho = next_rho;
         }
     })();
@@ -377,8 +448,9 @@ where
                 // A rounded recurrence can break down after reaching a true
                 // solution. Only a callback failure outranks the breakdown; a
                 // residual that cannot be evaluated reports the breakdown.
-                let check = true_residual(&apply_a, b, &x)
-                    .and_then(|r| finite_norm(&r, "bicgstab", iteration, "true residual norm"));
+                let check = true_residual(ops, &mut apply_a, b, &x).and_then(|r| {
+                    finite_norm(ops, &r, "bicgstab", iteration, "true residual norm")
+                });
                 match check {
                     Ok(norm) if norm <= threshold => residual_norm = norm,
                     Ok(_) => return Err(error.into()),

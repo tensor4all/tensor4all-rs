@@ -530,7 +530,7 @@ where
         }
     }
 
-    fn truncate_impl_on_session(
+    pub(super) fn truncate_impl_on_session(
         &mut self,
         canonical_region: impl IntoIterator<Item = V>,
         svd_policy: Option<SvdTruncationPolicy>,

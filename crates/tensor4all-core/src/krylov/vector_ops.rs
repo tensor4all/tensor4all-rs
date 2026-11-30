@@ -1,6 +1,133 @@
 use super::KrylovError;
-use crate::{AnyScalar, TensorVectorSpace};
+use crate::{
+    axpby_on_session, inner_product_on_session, norm_on_session, scale_on_session, AnyScalar,
+    IdxTensor, TensorVectorSpace,
+};
 use anyhow::Result;
+use tensor4all_tensorbackend::explicit::Session;
+
+/// Vector-space operations parameterized so Krylov solvers share one
+/// implementation between the generic [`TensorVectorSpace`] route and the
+/// explicit-session [`IdxTensor`] route.
+pub(super) trait KrylovOps<T: Clone> {
+    fn validate(&mut self, x: &T) -> Result<()>;
+    fn norm(&mut self, x: &T) -> Result<f64>;
+    fn inner_product(&mut self, lhs: &T, rhs: &T) -> Result<AnyScalar>;
+    fn axpby(&mut self, x: &T, a: AnyScalar, y: &T, b: AnyScalar) -> Result<T>;
+    fn scale(&mut self, x: &T, scalar: AnyScalar) -> Result<T>;
+    fn sub(&mut self, lhs: &T, rhs: &T) -> Result<T>;
+    fn maxabs(&mut self, x: &T) -> Result<f64>;
+    fn is_all_finite(&mut self, x: &T) -> Result<bool>;
+    fn is_single_precision(&self, x: &T) -> bool;
+}
+
+/// Default route delegating directly to [`TensorVectorSpace`].
+pub(super) struct DefaultKrylovOps;
+
+impl<T: TensorVectorSpace> KrylovOps<T> for DefaultKrylovOps {
+    fn validate(&mut self, x: &T) -> Result<()> {
+        x.validate().map_err(anyhow::Error::from)
+    }
+
+    fn norm(&mut self, x: &T) -> Result<f64> {
+        x.norm().map_err(anyhow::Error::from)
+    }
+
+    fn inner_product(&mut self, lhs: &T, rhs: &T) -> Result<AnyScalar> {
+        lhs.inner_product(rhs).map_err(anyhow::Error::from)
+    }
+
+    fn axpby(&mut self, x: &T, a: AnyScalar, y: &T, b: AnyScalar) -> Result<T> {
+        x.axpby(a, y, b).map_err(anyhow::Error::from)
+    }
+
+    fn scale(&mut self, x: &T, scalar: AnyScalar) -> Result<T> {
+        x.scale(scalar).map_err(anyhow::Error::from)
+    }
+
+    fn sub(&mut self, lhs: &T, rhs: &T) -> Result<T> {
+        lhs.sub(rhs).map_err(anyhow::Error::from)
+    }
+
+    fn maxabs(&mut self, x: &T) -> Result<f64> {
+        x.maxabs().map_err(anyhow::Error::from)
+    }
+
+    fn is_all_finite(&mut self, x: &T) -> Result<bool> {
+        x.is_all_finite().map_err(anyhow::Error::from)
+    }
+
+    fn is_single_precision(&self, x: &T) -> bool {
+        x.is_single_precision()
+    }
+}
+
+/// Explicit-session route for dense host [`IdxTensor`] operands; never enters
+/// the process-global execution backend.
+pub(super) struct SessionKrylovOps<'a, 'session> {
+    session: &'a mut Session<'session>,
+}
+
+impl<'a, 'session> SessionKrylovOps<'a, 'session> {
+    pub(super) fn new(session: &'a mut Session<'session>) -> Self {
+        Self { session }
+    }
+
+    pub(super) fn session(&mut self) -> &mut Session<'session> {
+        self.session
+    }
+}
+
+impl KrylovOps<IdxTensor> for SessionKrylovOps<'_, '_> {
+    fn validate(&mut self, x: &IdxTensor) -> Result<()> {
+        x.validate().map_err(anyhow::Error::from)
+    }
+
+    fn norm(&mut self, x: &IdxTensor) -> Result<f64> {
+        norm_on_session(self.session, x).map_err(anyhow::Error::from)
+    }
+
+    fn inner_product(&mut self, lhs: &IdxTensor, rhs: &IdxTensor) -> Result<AnyScalar> {
+        inner_product_on_session(self.session, lhs, rhs).map_err(anyhow::Error::from)
+    }
+
+    fn axpby(
+        &mut self,
+        x: &IdxTensor,
+        a: AnyScalar,
+        y: &IdxTensor,
+        b: AnyScalar,
+    ) -> Result<IdxTensor> {
+        axpby_on_session(self.session, x, a, y, b).map_err(anyhow::Error::from)
+    }
+
+    fn scale(&mut self, x: &IdxTensor, scalar: AnyScalar) -> Result<IdxTensor> {
+        scale_on_session(self.session, x, scalar).map_err(anyhow::Error::from)
+    }
+
+    fn sub(&mut self, lhs: &IdxTensor, rhs: &IdxTensor) -> Result<IdxTensor> {
+        axpby_on_session(
+            self.session,
+            lhs,
+            AnyScalar::new_real(1.0),
+            rhs,
+            AnyScalar::new_real(-1.0),
+        )
+        .map_err(anyhow::Error::from)
+    }
+
+    fn maxabs(&mut self, x: &IdxTensor) -> Result<f64> {
+        x.maxabs().map_err(anyhow::Error::from)
+    }
+
+    fn is_all_finite(&mut self, x: &IdxTensor) -> Result<bool> {
+        x.is_all_finite().map_err(anyhow::Error::from)
+    }
+
+    fn is_single_precision(&self, x: &IdxTensor) -> bool {
+        x.is_single_precision()
+    }
+}
 
 // INVARIANT: callers supply a positive finite f64 norm; its binary exponent
 // lies in [-1074, 1024], including subnormals and log2 rounding at f64::MAX.
@@ -11,10 +138,14 @@ pub(super) fn normalization_exponent(norm: f64) -> i32 {
 // Each factor is a normal, finite power of two even in f32/Complex32.
 const SCALE_CHUNK: i32 = 126;
 
-pub(super) fn scale_pow2<T: TensorVectorSpace>(mut value: T, mut exponent: i32) -> Result<T> {
+pub(super) fn scale_pow2<T: Clone, Ops: KrylovOps<T>>(
+    ops: &mut Ops,
+    mut value: T,
+    mut exponent: i32,
+) -> Result<T> {
     while exponent != 0 {
         let chunk = exponent.clamp(-SCALE_CHUNK, SCALE_CHUNK);
-        value = value.scale(AnyScalar::new_real(2.0_f64.powi(chunk)))?;
+        value = ops.scale(&value, AnyScalar::new_real(2.0_f64.powi(chunk)))?;
         exponent -= chunk;
     }
     Ok(value)
@@ -39,34 +170,40 @@ pub(super) fn scale_real_pow2(mut value: f64, mut exponent: i32) -> f64 {
 /// scaled by `2^-e` with `norm * 2^-e` in `[1, 2)`. Every factor is normal in
 /// `f32` and `f64`. Returns the result and the number of `scale` calls, or an
 /// error for a `norm` that is zero, negative or not finite.
+#[cfg(test)]
 pub(super) fn divide_by_norm<T: TensorVectorSpace>(value: &T, norm: f64) -> Result<(T, usize)> {
+    divide_by_norm_with(&mut DefaultKrylovOps, value, norm)
+}
+
+pub(super) fn divide_by_norm_with<T: Clone, Ops: KrylovOps<T>>(
+    ops: &mut Ops,
+    value: &T,
+    norm: f64,
+) -> Result<(T, usize)> {
     if !(norm.is_finite() && norm > 0.0) {
         anyhow::bail!("normalization needs a positive finite norm, got {norm}");
     }
     let inverse = AnyScalar::new_real(1.0 / norm);
     if inverse.is_in_single_precision_range() {
-        return Ok((value.scale(inverse)?, 1));
+        return Ok((ops.scale(value, inverse)?, 1));
     }
     let exponent = normalization_exponent(norm);
     let mantissa = scale_real_pow2(norm, -exponent);
     let calls = scale_pow2_calls(exponent) + 1;
-    let scaled = scale_pow2(value.clone(), -exponent)?;
-    Ok((scaled.scale(AnyScalar::new_real(1.0 / mantissa))?, calls))
+    let scaled = scale_pow2(ops, value.clone(), -exponent)?;
+    Ok((
+        ops.scale(&scaled, AnyScalar::new_real(1.0 / mantissa))?,
+        calls,
+    ))
 }
 
 /// Largest `s` for which `scale_pow2(x, -s)` keeps a nonzero component, or
 /// `None` for `x = 0`.
-///
-/// Where that ends depends on the storage precision (`2^-1074` for `f64`
-/// entries, `2^-149` for `f32`) and on the mantissa of the largest component
-/// (`1.5 * 2^-1075` still rounds up to `2^-1074`), so it is found on the scaled
-/// vector itself, with the same `scale_pow2` the retry applies: bisection
-/// between `0` (nonzero) and an exponent past the `f64` range, which zeroes
-/// every entry. Being nonzero is monotone in `s`, since a larger scaling
-/// never makes a rounded-to-zero entry nonzero again. About 11 `scale_pow2`
-/// calls and no `apply_a` call.
-pub(super) fn largest_informative_exponent<T: TensorVectorSpace>(x: &T) -> Result<Option<i32>> {
-    if x.maxabs()? == 0.0 {
+pub(super) fn largest_informative_exponent<T: Clone, Ops: KrylovOps<T>>(
+    ops: &mut Ops,
+    x: &T,
+) -> Result<Option<i32>> {
+    if ops.maxabs(x)? == 0.0 {
         return Ok(None);
     }
     // Every component is below 2^1024 and every nonzero entry is at least
@@ -75,7 +212,8 @@ pub(super) fn largest_informative_exponent<T: TensorVectorSpace>(x: &T) -> Resul
     let mut zero = 1024 + 1076;
     while zero - nonzero > 1 {
         let middle = nonzero + (zero - nonzero) / 2;
-        if scale_pow2(x.clone(), -middle)?.maxabs()? > 0.0 {
+        let scaled = scale_pow2(ops, x.clone(), -middle)?;
+        if ops.maxabs(&scaled)? > 0.0 {
             nonzero = middle;
         } else {
             zero = middle;
@@ -86,26 +224,23 @@ pub(super) fn largest_informative_exponent<T: TensorVectorSpace>(x: &T) -> Resul
 
 /// The smallest `s` in `1..=limit` for which `A(x 2^-s)` has only finite
 /// components, with that image, or `None` when no `s` in that range gives one.
-/// `s` is found by doubling (1, 2, 4, ..., with the last step clamped to
-/// `limit`, so every exponent up to `limit` is covered) and then bisecting
-/// between the last non-finite and the first finite exponent, which assumes
-/// that the image stays finite once it is (true for a linear `A` in floating
-/// point). A NaN image, as `inf - inf` inside `A` forms, counts as non-finite.
-/// Also returns the number of `apply_a` calls.
-pub(super) fn smallest_finite_scaling<T, F>(
-    apply_a: &F,
+pub(super) fn smallest_finite_scaling<T, Ops, F>(
+    ops: &mut Ops,
+    apply_a: &mut F,
     x: &T,
     limit: i32,
 ) -> Result<(Option<(i32, T)>, usize)>
 where
-    T: TensorVectorSpace,
-    F: Fn(&T) -> Result<T>,
+    T: Clone,
+    Ops: KrylovOps<T>,
+    F: FnMut(&mut Ops, &T) -> Result<T>,
 {
     let mut calls = 0;
-    let mut probe = |exponent: i32| -> Result<Option<T>> {
+    let mut probe = |ops: &mut Ops, exponent: i32| -> Result<Option<T>> {
         calls += 1;
-        let image = apply_a(&scale_pow2(x.clone(), -exponent)?)?;
-        Ok(image.is_all_finite()?.then_some(image))
+        let scaled = scale_pow2(ops, x.clone(), -exponent)?;
+        let image = apply_a(ops, &scaled)?;
+        Ok(ops.is_all_finite(&image)?.then_some(image))
     };
     let mut non_finite = 0;
     let mut exponent = 1;
@@ -116,7 +251,7 @@ where
     // The last doubling step is clamped to `limit`, so every exponent up to
     // it is covered.
     loop {
-        if let Some(image) = probe(exponent)? {
+        if let Some(image) = probe(ops, exponent)? {
             found = Some((exponent, image));
             break;
         }
@@ -129,7 +264,7 @@ where
     if let Some((mut upper, mut image)) = found {
         while upper - non_finite > 1 {
             let middle = non_finite + (upper - non_finite) / 2;
-            match probe(middle)? {
+            match probe(ops, middle)? {
                 Some(finite) => {
                     upper = middle;
                     image = finite;
@@ -156,23 +291,8 @@ fn scale_scalar_pow2(divisor: &AnyScalar, mut exponent: i32) -> AnyScalar {
 }
 
 /// `value * 2^exponent / divisor` for a finite nonzero `divisor`.
-///
-/// The part of `2^exponent` that points against the division (`exponent > 0`
-/// with `|divisor| > 2`, or `exponent < 0` with `|divisor| < 1`) is folded
-/// into the divisor first, as `divisor * 2^-c` with `c` the smaller of the two
-/// exponents in magnitude, so that `divisor * 2^-c` moves toward 1. What is
-/// left, the division by `divisor * 2^-c` through
-/// [`AnyScalar::reciprocal_factors`] and the remaining `2^(exponent - c)`,
-/// scales in one direction only. For a real divisor every intermediate
-/// component then lies between the input component and the result component,
-/// so a component that is normal in both is never flushed or overflowed on
-/// the way; the result is rounded at most twice. A complex divisor has the
-/// guarantees of `reciprocal_factors` for the scaled divisor, whose smaller
-/// component can lose bits when it is more than `2^1022` below the larger.
-///
-/// Errors when single-precision entries need a factor outside the `f32`
-/// range. Returns the result and the number of `scale` calls.
-pub(super) fn scaled_quotient<T: TensorVectorSpace>(
+pub(super) fn scaled_quotient<T: Clone, Ops: KrylovOps<T>>(
+    ops: &mut Ops,
     value: T,
     exponent: i32,
     divisor: &AnyScalar,
@@ -187,7 +307,7 @@ pub(super) fn scaled_quotient<T: TensorVectorSpace>(
         0
     };
     let factors = scale_scalar_pow2(divisor, -cancel).reciprocal_factors()?;
-    if value.is_single_precision() {
+    if ops.is_single_precision(&value) {
         if let Some(factor) = factors.iter().find(|f| !f.is_in_single_precision_range()) {
             return Err(KrylovError::InvalidOptions {
                 solver,
@@ -201,29 +321,31 @@ pub(super) fn scaled_quotient<T: TensorVectorSpace>(
     }
     let quotient = factors
         .iter()
-        .try_fold(value, |value, factor| value.scale(factor.clone()))?;
+        .try_fold(value, |value, factor| ops.scale(&value, factor.clone()))?;
     let rest = exponent - cancel;
     let scale_calls = factors.len() + scale_pow2_calls(rest);
-    Ok((scale_pow2(quotient, rest)?, scale_calls))
+    Ok((scale_pow2(ops, quotient, rest)?, scale_calls))
 }
 
-pub(super) fn true_residual<T, F>(apply_a: &F, b: &T, x: &T) -> Result<T>
+pub(super) fn true_residual<T, Ops, F>(ops: &mut Ops, apply_a: &mut F, b: &T, x: &T) -> Result<T>
 where
-    T: TensorVectorSpace,
-    F: Fn(&T) -> Result<T>,
+    T: Clone,
+    Ops: KrylovOps<T>,
+    F: FnMut(&mut Ops, &T) -> Result<T>,
 {
-    let ax = apply_a(x)?;
-    ax.validate()?;
-    Ok(b.sub(&ax)?)
+    let ax = apply_a(ops, x)?;
+    ops.validate(&ax)?;
+    ops.sub(b, &ax)
 }
 
-pub(super) fn finite_norm<T: TensorVectorSpace>(
+pub(super) fn finite_norm<T: Clone, Ops: KrylovOps<T>>(
+    ops: &mut Ops,
     x: &T,
     solver: &'static str,
     iteration: usize,
     quantity: &'static str,
 ) -> Result<f64> {
-    let norm = x.norm()?;
+    let norm = ops.norm(x)?;
     if !norm.is_finite() || norm < 0.0 {
         return Err(KrylovError::NumericalBreakdown {
             solver,

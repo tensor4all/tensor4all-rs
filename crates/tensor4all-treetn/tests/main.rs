@@ -33,6 +33,7 @@ mod randomized_factorization;
 mod repro_swap_truncation;
 mod session_cached_evaluator;
 mod session_factorization;
+mod session_linsolve;
 #[cfg(feature = "simplett-bridge")]
 mod simplett_bridge;
 mod site_free_nodes;

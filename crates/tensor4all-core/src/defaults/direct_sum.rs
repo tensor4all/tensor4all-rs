@@ -96,6 +96,58 @@ pub fn direct_sum(
     direct_sum_dispatch(kind, &[a, b], Groups::Pairs(pairs))
 }
 
+/// Compute the direct sum of two dense host tensors on a caller-held explicit session.
+///
+/// The runtime-free counterpart of [`direct_sum`]: both operands are published
+/// as compact host storage on `session`, then combined by the shared host
+/// block-copy kernel without entering the process-global context or any eager
+/// runtime. Operands of differing floating dtypes among `f32`, `f64`,
+/// `Complex32`, and `Complex64` are promoted to their common type.
+///
+/// # Errors
+///
+/// Returns [`IdxTensorError::ShapeMismatch`] when non-paired indices do not
+/// match between `a` and `b`, and [`IdxTensorError::Operation`] when `pairs` is
+/// empty, when either operand is refused by session admission (tracked,
+/// device-resident, diagonal/structured, non-floating dtype, or deferred
+/// storage error), when a paired index is missing, when a common index differs
+/// in dimension, or when result publication fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{direct_sum_on_session, DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let j = DynIndex::new_dyn(2);
+/// let k = DynIndex::new_dyn(3);
+/// let a = IdxTensor::from_dense(vec![j.clone()], vec![1.0_f64, 2.0])?;
+/// let b = IdxTensor::from_dense(vec![k.clone()], vec![3.0_f64, 4.0, 5.0])?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let (result, new_indices) = direct_sum_on_session(&mut session, &a, &b, &[(j, k)])?;
+/// assert_eq!(new_indices.len(), 1);
+/// assert_eq!(result.dense_host_values::<f64>()?, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn direct_sum_on_session(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    a: &IdxTensor,
+    b: &IdxTensor,
+    pairs: &[(DynIndex, DynIndex)],
+) -> std::result::Result<(IdxTensor, Vec<DynIndex>), IdxTensorError> {
+    const OP: &str = "direct_sum_on_session";
+    if pairs.is_empty() {
+        return Err(IdxTensorError::operation(
+            OP,
+            anyhow::anyhow!("direct_sum requires at least one index pair"),
+        ));
+    }
+    let a_compact = crate::defaults::contract_session::compact_on_session(OP, session, a)?;
+    let b_compact = crate::defaults::contract_session::compact_on_session(OP, session, b)?;
+    direct_sum(&a_compact, &b_compact, pairs)
+}
+
 /// Compute the direct sum of any number of tensors in one pass.
 ///
 /// Each entry of `groups` lists one index per operand, in operand order, and

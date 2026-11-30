@@ -96,6 +96,34 @@ where
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
+    let retained = prepare_local_exact(a, b, center, topology)?;
+    let result = contract_local_exact_impl(
+        a,
+        b,
+        |lhs, rhs| lhs.contract_pair(rhs).map_err(anyhow::Error::from),
+        |tensor, old_indices, product_link| {
+            tensor
+                .fuse_indices(old_indices, product_link, LinearizationOrder::ColumnMajor)
+                .map_err(anyhow::Error::from)
+        },
+    )?;
+    prune_to_nodes(result, center, &retained, |lhs, rhs| {
+        lhs.contract_pair(rhs).map_err(anyhow::Error::from)
+    })
+    .map_err(TreeTNOperationError::from)
+}
+
+fn prepare_local_exact<T, V>(
+    a: &TreeTN<T, V>,
+    b: &TreeTN<T, V>,
+    center: &V,
+    topology: ContractionTopology,
+) -> std::result::Result<HashSet<V>, TreeTNOperationError>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
     a.validate_tree()?;
     b.validate_tree()?;
     if a.node_count() == 0 || !a.same_topology(b) || a.node_index(center).is_none() {
@@ -132,9 +160,55 @@ where
     }
     let has_outputs = output_site_nodes(a, b);
     let chain = zipup_chain_order(a, b, center);
-    let retained = output_nodes(a, center, topology, chain.as_deref(), has_outputs)?;
-    let result = contract_local_exact_impl(a, b)?;
-    prune_to_nodes(result, center, &retained).map_err(TreeTNOperationError::from)
+    output_nodes(a, center, topology, chain.as_deref(), has_outputs)
+        .map_err(TreeTNOperationError::from)
+}
+
+pub(crate) fn contract_local_exact_on_session<V>(
+    a: &TreeTN<tensor4all_core::IdxTensor, V>,
+    b: &TreeTN<tensor4all_core::IdxTensor, V>,
+    center: &V,
+    topology: ContractionTopology,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<tensor4all_core::IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let retained = prepare_local_exact(a, b, center, topology)?;
+    let session = std::cell::RefCell::new(session);
+    let result = contract_local_exact_impl(
+        a,
+        b,
+        |lhs, rhs| {
+            tensor4all_core::contract_pair_on_session(
+                &mut session.borrow_mut(),
+                lhs,
+                rhs,
+                tensor4all_core::PairwiseContractionOptions::new(),
+            )
+            .map_err(anyhow::Error::from)
+        },
+        |tensor, old_indices, product_link| {
+            tensor4all_core::fuse_indices_on_session(
+                &mut session.borrow_mut(),
+                tensor,
+                old_indices,
+                product_link,
+                LinearizationOrder::ColumnMajor,
+            )
+            .map_err(anyhow::Error::from)
+        },
+    )?;
+    prune_to_nodes(result, center, &retained, |lhs, rhs| {
+        tensor4all_core::contract_pair_on_session(
+            &mut session.borrow_mut(),
+            lhs,
+            rhs,
+            tensor4all_core::PairwiseContractionOptions::new(),
+        )
+        .map_err(anyhow::Error::from)
+    })
+    .map_err(TreeTNOperationError::from)
 }
 
 /// Preserve zip-up's established chain-vs-rooted dispatch, including directed
@@ -253,6 +327,7 @@ fn prune_to_nodes<T, V>(
     mut tree: TreeTN<T, V>,
     center: &V,
     retained: &HashSet<V>,
+    mut contract_pair: impl FnMut(&T, &T) -> Result<T>,
 ) -> Result<TreeTN<T, V>>
 where
     T: TensorLike,
@@ -296,7 +371,7 @@ where
         let destination_tensor = tensors
             .get_mut(&destination)
             .ok_or_else(|| anyhow::anyhow!("exact cleanup destination is absent"))?;
-        *destination_tensor = destination_tensor.contract_pair(&source_tensor)?;
+        *destination_tensor = contract_pair(destination_tensor, &source_tensor)?;
     }
     let names: Vec<_> = names
         .into_iter()
@@ -316,6 +391,8 @@ where
 fn contract_local_exact_impl<T, V>(
     transformed_state: &TreeTN<T, V>,
     mpo: &TreeTN<T, V>,
+    mut contract_pair: impl FnMut(&T, &T) -> Result<T>,
+    mut fuse_indices: impl FnMut(&T, &[T::Index], T::Index) -> Result<T>,
 ) -> Result<TreeTN<T, V>>
 where
     T: TensorLike,
@@ -350,8 +427,7 @@ where
         // A node may carry only distinct external axes on the two operands,
         // even when both site spaces are nonempty. The binary primitive
         // handles that outer product as well as shared-index contraction.
-        let contracted = state_tensor
-            .contract_pair(mpo_tensor)
+        let contracted = contract_pair(state_tensor, mpo_tensor)
             .with_context(|| format!("contract_local_exact: failed at {:?}", node))?;
         tensors_by_node.insert(node.clone(), contracted);
     }
@@ -402,13 +478,8 @@ where
                     node
                 )
             })?;
-            *tensor = tensor
-                .fuse_indices(
-                    &old_indices,
-                    product_link.clone(),
-                    LinearizationOrder::ColumnMajor,
-                )
-                .with_context(|| {
+            *tensor =
+                fuse_indices(tensor, &old_indices, product_link.clone()).with_context(|| {
                     format!(
                         "contract_local_exact: failed to fuse product link at {:?}",
                         node

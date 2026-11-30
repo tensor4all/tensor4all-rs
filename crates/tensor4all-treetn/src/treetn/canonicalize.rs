@@ -437,6 +437,30 @@ where
         Ok(())
     }
 
+    pub(crate) fn sweep_edge_full_rank_on_session(
+        &mut self,
+        src: NodeIndex,
+        dst: NodeIndex,
+        alg: FactorizeAlg,
+        canonical: Canonical,
+        context_name: &str,
+        session: &mut Session<'_>,
+    ) -> Result<()> {
+        self.sweep_edge_with_on_session(
+            src,
+            dst,
+            alg,
+            context_name,
+            session,
+            |session, tensor, left| {
+                tensor4all_core::factorize_full_rank_on_session(
+                    session, tensor, left, alg, canonical,
+                )
+                .map_err(anyhow::Error::from)
+            },
+        )
+    }
+
     pub(super) fn sweep_edge_with_on_session(
         &mut self,
         src: NodeIndex,

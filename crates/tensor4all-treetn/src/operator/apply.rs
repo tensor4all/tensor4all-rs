@@ -524,6 +524,86 @@ where
     Ok(result)
 }
 
+pub(crate) fn apply_linear_operator_on_session<V>(
+    operator: &LinearOperator<IdxTensor, V>,
+    state: &TreeTN<IdxTensor, V>,
+    options: ApplyOptions<V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let center: V = match options.center.as_ref() {
+        Some(center) => {
+            if state.node_index(center).is_none() {
+                return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
+                    "apply_linear_operator_on_session: contraction center {center:?} is not a node of the state"
+                )));
+            }
+            center.clone()
+        }
+        None => state.preferred_contraction_center().ok_or_else(|| {
+            TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
+                "apply_linear_operator_on_session: empty state"
+            ))
+        })?,
+    };
+
+    let state_nodes: HashSet<V> = state.node_names().into_iter().collect();
+    let op_nodes: HashSet<V> = operator.node_names();
+
+    let (full_operator, identity_nodes) = if op_nodes == state_nodes {
+        let operator = if options.method == ContractionMethod::Naive {
+            embed_full_operator_on_state_topology_for_naive(operator, state)?
+        } else {
+            operator.clone()
+        };
+        (operator, IdentityNodes::new())
+    } else if op_nodes.is_subset(&state_nodes) {
+        extend_operator_to_full_space(operator, state)?
+    } else {
+        return Err(anyhow::anyhow!(
+            "Operator nodes {:?} are not a subset of state nodes {:?}",
+            op_nodes,
+            state_nodes
+        )
+        .into());
+    };
+
+    let transformed_state = transform_state_to_input(&full_operator, state)?;
+
+    let contracted = match options.method {
+        ContractionMethod::Naive => crate::treetn::contraction::contract_local_exact_on_session(
+            &transformed_state,
+            full_operator.mpo(),
+            &center,
+            ContractionTopology::PreserveInputTopology,
+            session,
+        )
+        .context("Failed to locally apply state with operator on session")?,
+        ContractionMethod::Zipup => transformed_state
+            .contract_zipup_on_session(
+                full_operator.mpo(),
+                &center,
+                crate::CanonicalForm::Unitary,
+                options.svd_policy,
+                options.max_bond_dim,
+                ContractionTopology::PruneScalarSubtrees,
+                &identity_nodes,
+                session,
+            )
+            .context("Failed to contract state with operator on session")?,
+        other => {
+            return Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
+                "apply_linear_operator_on_session supports ApplyOptions::naive() and ApplyOptions::zipup(), got {other:?}; use ApplyOptions::naive() for an exact residual"
+            )));
+        }
+    };
+
+    let result = transform_output_to_true(&full_operator, contracted)?;
+    Ok(result)
+}
+
 /// Return a copy of `operator` with selected true indices rebound explicitly.
 ///
 /// This rewrites only the external true-index side of the operator mappings.

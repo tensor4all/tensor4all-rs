@@ -34,6 +34,7 @@ mod index_mapping;
 mod linear_operator;
 mod state_network;
 
+pub(crate) use apply::apply_linear_operator_on_session;
 pub use apply::{
     apply_linear_operator, apply_linear_operator_to_indices,
     apply_linear_operator_to_numbered_tags, bind_linear_operator_indices, ApplyOptions,

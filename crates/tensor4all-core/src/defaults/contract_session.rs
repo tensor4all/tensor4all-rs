@@ -761,7 +761,7 @@ pub fn dense_values_on_session<T: TensorScalar + Copy>(
 /// The copy is the representation boundary the runtime-free indexed operations
 /// use: once an operand is compact, selection, stacking, gathering and
 /// permutation move host values without entering any runtime.
-fn compact_on_session(
+pub(crate) fn compact_on_session(
     op: &'static str,
     session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     tensor: &IdxTensor,
@@ -769,6 +769,29 @@ fn compact_on_session(
     let operand = tensor.session_dense_operand(op)?;
     let value = materialize_on_session(op, session, operand)?;
     IdxTensor::publish_dense_session_result_owned(tensor.indices().to_vec(), value)
+}
+
+/// Extract compact host storage for one operand on the caller's session without entering any runtime.
+fn compact_storage_on_session(
+    op: &'static str,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    tensor: &IdxTensor,
+) -> Result<Arc<tensor4all_tensorbackend::Storage>, IdxTensorError> {
+    match tensor.session_dense_operand(op)? {
+        SessionDenseOperand::Storage(storage, _) => Ok(storage),
+        operand @ SessionDenseOperand::Read(_, _) => {
+            let value = materialize_on_session(op, session, operand)?;
+            let compact =
+                IdxTensor::publish_dense_session_result_owned(tensor.indices().to_vec(), value)?;
+            match compact.session_dense_operand(op)? {
+                SessionDenseOperand::Storage(storage, _) => Ok(storage),
+                SessionDenseOperand::Read(_, _) => Err(anyhow_error(
+                    op,
+                    anyhow::anyhow!("published dense session result was not compact host storage"),
+                )),
+            }
+        }
+    }
 }
 
 /// Contract a connected tensor network on a caller-held explicit session.
@@ -1017,6 +1040,328 @@ pub fn index_select_on_session(
     }
     let compact = compact_on_session(OP, session, tensor)?;
     compact.gather_dense_host(axis, positions, target_index)
+}
+
+/// Scale a dense host tensor by a scalar on a caller-held explicit session.
+///
+/// The runtime-free counterpart of [`IdxTensor::scale`]: the operand is brought
+/// onto compact host storage through `session` and multiplied by `scalar` using
+/// the same dtype promotion rule (`f32`/`f64`/`Complex32`/`Complex64` preserve
+/// payload width and promote to complex only when `scalar` is complex). Neither
+/// the process-global context nor an ambient eager runtime is entered.
+///
+/// # Errors
+///
+/// Returns a typed [`IdxTensorError`] when `scalar` tracks gradients, when
+/// `tensor` is refused by session admission (tracked, device-resident,
+/// diagonal/structured, non-floating dtype, or deferred storage error), or when
+/// compact storage access or publication fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{scale_on_session, AnyScalar, DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let i = DynIndex::new_dyn(3);
+/// let tensor = IdxTensor::from_dense(vec![i], vec![1.0_f64, -2.0, 3.0])?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let scaled = scale_on_session(&mut session, &tensor, AnyScalar::new_real(2.5))?;
+/// assert_eq!(scaled.dense_host_values::<f64>()?, vec![2.5, -5.0, 7.5]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn scale_on_session(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    tensor: &IdxTensor,
+    scalar: crate::AnyScalar,
+) -> Result<IdxTensor, IdxTensorError> {
+    const OP: &str = "scale_on_session";
+    if scalar.tracks_grad() {
+        return Err(IdxTensorError::operation(
+            OP,
+            anyhow::anyhow!(
+                "scale_on_session does not support gradient-tracked scalars; detach the scalar first"
+            ),
+        ));
+    }
+    let storage = compact_storage_on_session(OP, session, tensor)?;
+    let scaled = storage.scale(&scalar.to_backend_scalar());
+    IdxTensor::from_storage(tensor.indices().to_vec(), Arc::new(scaled))
+}
+
+/// Compute `a * lhs + b * rhs` for dense host tensors on a caller-held explicit session.
+///
+/// The runtime-free counterpart of [`IdxTensor::axpby`]: `rhs` is aligned to
+/// `lhs`'s index order via [`permute_indices_on_session`], both operands are
+/// published as compact host storage on `session`, and the linear combination
+/// uses the shared host promotion rule (`f32 < f64`, `Complex32 < Complex64`,
+/// real `<` complex; scalars add complexity without widening payload width).
+///
+/// # Errors
+///
+/// Returns a typed [`IdxTensorError`] when `a` or `b` tracks gradients, when
+/// `lhs` and `rhs` do not carry the same index set and matching dimensions,
+/// when either operand is refused by session admission (tracked,
+/// device-resident, diagonal/structured, non-floating dtype, or deferred
+/// storage error), or when host combination or publication fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{axpby_on_session, AnyScalar, DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let i = DynIndex::new_dyn(2);
+/// let j = DynIndex::new_dyn(2);
+/// let lhs = IdxTensor::from_dense(vec![i.clone(), j.clone()], vec![1.0_f64, 2.0, 3.0, 4.0])?;
+/// // Reversed axis order on rhs: transposed in column-major layout.
+/// let rhs = IdxTensor::from_dense(vec![j, i], vec![10.0_f64, 30.0, 20.0, 40.0])?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let out = axpby_on_session(
+///     &mut session,
+///     &lhs,
+///     AnyScalar::new_real(2.0),
+///     &rhs,
+///     AnyScalar::new_real(-0.5),
+/// )?;
+/// assert_eq!(out.dense_host_values::<f64>()?, vec![-3.0, -6.0, -9.0, -12.0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn axpby_on_session(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    lhs: &IdxTensor,
+    a: crate::AnyScalar,
+    rhs: &IdxTensor,
+    b: crate::AnyScalar,
+) -> Result<IdxTensor, IdxTensorError> {
+    const OP: &str = "axpby_on_session";
+    if a.tracks_grad() || b.tracks_grad() {
+        return Err(IdxTensorError::operation(
+            OP,
+            anyhow::anyhow!(
+                "axpby_on_session does not support gradient-tracked scalars; detach the scalars first"
+            ),
+        ));
+    }
+    let rhs_aligned = permute_indices_on_session(session, rhs, lhs.indices())?;
+    let lhs_storage = compact_storage_on_session(OP, session, lhs)?;
+    let rhs_storage = compact_storage_on_session(OP, session, &rhs_aligned)?;
+    let combined = lhs_storage
+        .axpby(
+            &a.to_backend_scalar(),
+            rhs_storage.as_ref(),
+            &b.to_backend_scalar(),
+        )
+        .map_err(|error| anyhow_error(OP, anyhow::anyhow!("storage axpby failed: {error}")))?;
+    IdxTensor::from_storage(lhs.indices().to_vec(), Arc::new(combined))
+}
+
+/// Elementwise complex conjugate of a dense host tensor on a caller-held explicit session.
+///
+/// The runtime-free counterpart of [`IdxTensor::conj`]: conjugates the payload
+/// on `session`, maps indices through [`IndexLike::conj`], and publishes dense
+/// host storage without entering the process-global backend.
+///
+/// # Errors
+///
+/// Returns a typed [`IdxTensorError`] when `tensor` is refused by session
+/// admission (tracked, device-resident, diagonal/structured, non-floating
+/// dtype, or deferred storage error), when `session.conj` fails, or when
+/// publishing the dense result fails.
+///
+/// # Examples
+///
+/// ```
+/// use num_complex::Complex64;
+/// use tensor4all_core::{conj_on_session, DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let i = DynIndex::new_dyn(2);
+/// let tensor = IdxTensor::from_dense(
+///     vec![i],
+///     vec![Complex64::new(1.0, 2.0), Complex64::new(-3.0, -4.0)],
+/// )?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let conj = conj_on_session(&mut session, &tensor)?;
+/// assert_eq!(
+///     conj.dense_host_values::<Complex64>()?,
+///     vec![Complex64::new(1.0, -2.0), Complex64::new(-3.0, 4.0)]
+/// );
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn conj_on_session(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    tensor: &IdxTensor,
+) -> Result<IdxTensor, IdxTensorError> {
+    const OP: &str = "conj_on_session";
+    let operand = tensor.session_dense_operand(OP)?;
+    let value = materialize_on_session(OP, session, operand)?;
+    let conjugated = session
+        .conj(&value)
+        .map_err(|error| session_error(OP, error))?;
+    let new_indices = tensor.indices().iter().map(IndexLike::conj).collect();
+    IdxTensor::publish_dense_session_result_owned(new_indices, conjugated)
+}
+
+/// Fuse multiple indices into one replacement index on a caller-held explicit session.
+///
+/// The runtime-free counterpart of [`IdxTensor::fuse_indices`]: validates the
+/// fused index set and product dimension, permutes the fused axes together via
+/// [`permute_on_session`], reshapes on `session`, and publishes dense host
+/// storage without entering the process-global backend.
+///
+/// # Errors
+///
+/// Returns a typed [`IdxTensorError`] when `old_indices` is empty, repeats an
+/// index, names an index absent from `tensor` or with a mismatched dimension,
+/// when the fused dimension product differs from `new_index.dim()`, when the
+/// resulting index list contains duplicates, when `tensor` is refused by
+/// session admission, or when permutation, reshape, or publication fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{fuse_indices_on_session, DynIndex, IdxTensor, LinearizationOrder};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let i = DynIndex::new_dyn(2);
+/// let j = DynIndex::new_dyn(2);
+/// let fused_idx = DynIndex::new_dyn(4);
+/// let tensor = IdxTensor::from_dense(vec![i.clone(), j.clone()], vec![1.0_f64, 2.0, 3.0, 4.0])?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let fused = fuse_indices_on_session(
+///     &mut session,
+///     &tensor,
+///     &[i, j],
+///     fused_idx.clone(),
+///     LinearizationOrder::ColumnMajor,
+/// )?;
+/// assert_eq!(fused.indices(), &[fused_idx]);
+/// assert_eq!(fused.dense_host_values::<f64>()?, vec![1.0, 2.0, 3.0, 4.0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn fuse_indices_on_session(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    tensor: &IdxTensor,
+    old_indices: &[crate::defaults::DynIndex],
+    new_index: crate::defaults::DynIndex,
+    order: crate::LinearizationOrder,
+) -> Result<IdxTensor, IdxTensorError> {
+    const OP: &str = "fuse_indices_on_session";
+    if old_indices.is_empty() {
+        return Err(IdxTensorError::operation(
+            OP,
+            anyhow::anyhow!("fuse_indices requires at least one index to fuse"),
+        ));
+    }
+
+    let old_dims = tensor.dims();
+    let mut seen_indices = std::collections::HashSet::new();
+    let mut old_axes = Vec::with_capacity(old_indices.len());
+    for old_index in old_indices {
+        if !seen_indices.insert(old_index) {
+            return Err(IdxTensorError::operation(
+                OP,
+                anyhow::anyhow!("duplicate index in old_indices"),
+            ));
+        }
+        let axis = tensor
+            .indices()
+            .iter()
+            .position(|idx| idx == old_index)
+            .ok_or_else(|| {
+                IdxTensorError::operation(
+                    OP,
+                    anyhow::anyhow!("index {:?} not found in tensor", old_index),
+                )
+            })?;
+        if old_index.dim() != old_dims[axis] {
+            return Err(IdxTensorError::operation(
+                OP,
+                anyhow::anyhow!("old index dimension does not match tensor axis dimension"),
+            ));
+        }
+        old_axes.push(axis);
+    }
+
+    let fused_product = old_axes.iter().try_fold(1usize, |acc, &axis| {
+        acc.checked_mul(old_dims[axis]).ok_or_else(|| {
+            IdxTensorError::operation(
+                OP,
+                anyhow::anyhow!("fused index dimension overflowed usize"),
+            )
+        })
+    })?;
+    if fused_product != new_index.dim() {
+        return Err(IdxTensorError::operation(
+            OP,
+            anyhow::anyhow!(
+                "product of old index dimensions must match the replacement index dimension"
+            ),
+        ));
+    }
+
+    let insertion_axis = old_axes.iter().copied().min().ok_or_else(|| {
+        IdxTensorError::operation(
+            OP,
+            anyhow::anyhow!("fuse_indices requires at least one index to fuse"),
+        )
+    })?;
+    let old_axis_set: std::collections::HashSet<usize> = old_axes.iter().copied().collect();
+
+    let mut result_indices = Vec::with_capacity(tensor.indices().len() - old_indices.len() + 1);
+    let mut new_dims = Vec::with_capacity(old_dims.len() - old_indices.len() + 1);
+    for (axis, (index, dim)) in tensor
+        .indices()
+        .iter()
+        .zip(old_dims.iter().copied())
+        .enumerate()
+    {
+        if axis == insertion_axis {
+            result_indices.push(new_index.clone());
+            new_dims.push(new_index.dim());
+        }
+        if !old_axis_set.contains(&axis) {
+            result_indices.push(index.clone());
+            new_dims.push(dim);
+        }
+    }
+
+    let mut result_seen = std::collections::HashSet::new();
+    for index in &result_indices {
+        if !result_seen.insert(index) {
+            return Err(IdxTensorError::operation(
+                OP,
+                anyhow::anyhow!("fuse_indices result would contain duplicate index"),
+            ));
+        }
+    }
+
+    // Refuse unsupported representations before doing any work.
+    let _ = tensor.session_dense_operand(OP)?;
+
+    let mut grouped_axes = old_axes;
+    if matches!(order, crate::LinearizationOrder::RowMajor) {
+        grouped_axes.reverse();
+    }
+    let mut perm = Vec::with_capacity(tensor.indices().len());
+    perm.extend((0..insertion_axis).filter(|axis| !old_axis_set.contains(axis)));
+    perm.extend(grouped_axes);
+    perm.extend(
+        ((insertion_axis + 1)..tensor.indices().len()).filter(|axis| !old_axis_set.contains(axis)),
+    );
+
+    let packed = permute_on_session(session, tensor, &perm)?;
+    let operand = packed.session_dense_operand(OP)?;
+    let value = materialize_on_session(OP, session, operand)?;
+    let reshaped = session
+        .reshape(&value, &new_dims)
+        .map_err(|error| session_error(OP, error))?;
+    IdxTensor::publish_dense_session_result_owned(result_indices, reshaped)
 }
 
 /// A contraction operand held for one session call: an owned value or a borrowed read.
