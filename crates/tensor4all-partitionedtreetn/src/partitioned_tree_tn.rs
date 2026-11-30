@@ -5,6 +5,7 @@ mod coverage;
 mod evaluate;
 mod groups;
 mod lanes_add;
+mod lanes_map;
 mod lanes_truncate;
 mod map;
 mod materialize;
