@@ -990,6 +990,7 @@ where
         options: ContractionOptions,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     ) -> Result<Option<Self>> {
+        validate_session_contraction_options(&options)?;
         let Some(merged) = self.prepare_pair_contraction(other, center, &options)? else {
             return Ok(None);
         };
@@ -1374,6 +1375,26 @@ pub(crate) fn validate_contraction_options(options: &ContractionOptions) -> Resu
         });
     }
     options.validate()?;
+    Ok(())
+}
+
+/// Validate contraction options for explicit-session / lane execution.
+///
+/// Enforces [`validate_contraction_options`] and additionally rejects
+/// [`ContractionMethod::Src`] up front — before unit-bond shortcuts, empty
+/// `wanted` selections, or automatic refinement — because SRC has no
+/// explicit-session route.
+pub(crate) fn validate_session_contraction_options(options: &ContractionOptions) -> Result<()> {
+    validate_contraction_options(options)?;
+    if matches!(options.method, ContractionMethod::Src) {
+        return Err(PartitionedTreeTNError::from(
+            tensor4all_treetn::TreeTNOperationError::InvalidConfiguration {
+                source: anyhow::anyhow!(
+                    "contract_on_lanes does not support ContractionMethod::Src; use ContractionMethod::Zipup or ContractionMethod::Fit"
+                ),
+            },
+        ));
+    }
     Ok(())
 }
 

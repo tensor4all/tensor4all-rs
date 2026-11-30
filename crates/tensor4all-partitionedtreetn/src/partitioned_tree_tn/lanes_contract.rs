@@ -14,12 +14,15 @@ use tensor4all_treetn::TreeTN;
 use super::{
     derive_contraction_coverage, ensure_covered, ensure_refinement_within, fixed_projector_indices,
     grid_len, has_overlapping_pair, nonempty_templates, prepare_contraction, refine_coverage,
-    truncation_options_from_contraction, validate_contraction_options, value_grid,
-    PartitionedContractionOptions, PartitionedTreeTN, ProjectorIndex, AUTOMATIC_REFINEMENT_LIMIT,
+    truncation_options_from_contraction, value_grid, PartitionedContractionOptions,
+    PartitionedTreeTN, ProjectorIndex, AUTOMATIC_REFINEMENT_LIMIT,
 };
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
-use crate::subdomain_tree_tn::SubDomainTreeTN;
+use crate::subdomain_tree_tn::{validate_session_contraction_options, SubDomainTreeTN};
+
+#[cfg(test)]
+pub(super) static LANE_CONTRACTED_PAIRS: AtomicUsize = AtomicUsize::new(0);
 
 /// Logical position `(node_name, side, axis, dim)` of an output site index in
 /// the contraction's uncontracted site space (`side = 0` for left operand,
@@ -275,7 +278,7 @@ where
         lanes: &mut TenferroLanes,
     ) -> Result<Self> {
         let options = options.into();
-        validate_contraction_options(&options.contraction)?;
+        validate_session_contraction_options(&options.contraction)?;
         self.validate_contents()?;
         other.validate_contents()?;
         if let Some((left, right)) =
@@ -520,7 +523,7 @@ where
             sum_engine,
             group_sum_limit_bytes,
         } = options;
-        validate_contraction_options(&options)?;
+        validate_session_contraction_options(&options)?;
         self.validate_contents()?;
         other.validate_contents()?;
         nonempty_templates(self, other)?;
@@ -595,6 +598,8 @@ where
                             if item_idx > first_error_idx.load(Ordering::Acquire) {
                                 return Ok(None);
                             }
+                            #[cfg(test)]
+                            LANE_CONTRACTED_PAIRS.fetch_add(1, Ordering::Relaxed);
                             let Some(contribution) = left.contract_partition_pair_on_session(
                                 right,
                                 center,

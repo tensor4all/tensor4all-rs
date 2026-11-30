@@ -932,3 +932,241 @@ fn lane_contract_canonical_first_error_is_deterministic_across_lanes() {
         "expected TreeTNOperationError source, got {source:?}"
     );
 }
+
+#[test]
+fn lane_contract_rejects_src_up_front_on_unit_bond_and_empty_wanted() {
+    let (left, right, _x, _y, _k0, _k1, _z, _w) = make_contract_fixture::<f64>(1);
+    let src_opts = ContractionOptions::src().with_max_bond_dim(2);
+    let mut lanes = make_lanes(2);
+
+    // Unit-bond operands must still reject ContractionMethod::Src up front
+    // instead of silently succeeding through `contract_local_exact_on_session`.
+    let unit_err = left
+        .contract_on_lanes(&right, &0, src_opts.clone(), None, &mut lanes)
+        .expect_err("unit-bond operands must reject Src on lanes");
+    assert!(
+        matches!(unit_err, PartitionedTreeTNError::TreeTN { .. }),
+        "expected PartitionedTreeTNError::TreeTN on unit-bond Src, got {unit_err:?}"
+    );
+    assert!(
+        unit_err
+            .source()
+            .and_then(|s| s.downcast_ref::<TreeTNOperationError>())
+            .is_some(),
+        "unit-bond Src error must preserve TreeTNOperationError source"
+    );
+
+    // Empty `wanted = &[]` must also reject ContractionMethod::Src up front.
+    let empty_wanted_err = left
+        .contract_selected_on_lanes(&right, &0, src_opts, &[], None, &mut lanes)
+        .expect_err("empty wanted must still reject Src on lanes");
+    assert!(
+        matches!(empty_wanted_err, PartitionedTreeTNError::TreeTN { .. }),
+        "expected PartitionedTreeTNError::TreeTN on empty-wanted Src, got {empty_wanted_err:?}"
+    );
+    assert!(
+        empty_wanted_err
+            .source()
+            .and_then(|s| s.downcast_ref::<TreeTNOperationError>())
+            .is_some(),
+        "empty-wanted Src error must preserve TreeTNOperationError source"
+    );
+}
+
+#[test]
+fn lane_contract_preserves_canonical_pair_summation_order_vs_serial() {
+    // 1-node TreeTN (0 edges, so post-sum truncation is a no-op) with 3
+    // compatible pairs (k = 0, 1, 2) contributing to the same output projector
+    // x = 0 with non-associative f64 payloads 1.0, 1e16, -1e16.
+    // Canonical order: ((1.0 + 1e16) + (-1e16)) == 0.0.
+    // Reversed order:  ((-1e16 + 1e16) + 1.0) == 1.0.
+    let x = DynIndex::new_dyn(2);
+    let k = DynIndex::new_dyn(3);
+    let y = DynIndex::new_dyn(2);
+
+    let contributions = [1.0_f64, 1.0e16_f64, -1.0e16_f64];
+    let mut left_patches = Vec::new();
+    for (ik, &val) in contributions.iter().enumerate() {
+        let mut data = vec![0.0_f64; x.dim * k.dim];
+        // Column-major (x, k): entry (x=0, k=ik) is at offset ik * x.dim.
+        data[ik * x.dim] = val;
+        let tree = TreeTN::from_tensors(
+            vec![IdxTensor::from_dense(vec![x.clone(), k.clone()], data).expect("lt")],
+            vec![0usize],
+        )
+        .expect("left tree");
+        let proj = Projector::from_pairs([(x.clone(), 0), (k.clone(), ik)]).expect("lp");
+        left_patches.push(SubDomainTreeTN::new(tree, proj).expect("ls"));
+    }
+
+    let mut right_patches = Vec::new();
+    for ik in 0..3usize {
+        let mut data = vec![0.0_f64; k.dim * y.dim];
+        // Column-major (k, y): entry (k=ik, y=0) is at offset ik.
+        data[ik] = 1.0_f64;
+        let tree = TreeTN::from_tensors(
+            vec![IdxTensor::from_dense(vec![k.clone(), y.clone()], data).expect("rt")],
+            vec![0usize],
+        )
+        .expect("right tree");
+        let proj = Projector::from_pairs([(k.clone(), ik), (y.clone(), 0)]).expect("rp");
+        right_patches.push(SubDomainTreeTN::new(tree, proj).expect("rs"));
+    }
+
+    let left = PartitionedTreeTN::from_subdomains(left_patches).expect("left");
+    let right = PartitionedTreeTN::from_subdomains(right_patches).expect("right");
+    let opts = PartitionedContractionOptions {
+        contraction: ContractionOptions::zipup(),
+        sum_engine: SumEngine::Binary,
+        ..PartitionedContractionOptions::default()
+    };
+
+    let serial = left
+        .contract(&right, &0, opts.clone())
+        .expect("serial non-associative sum");
+    let out_key = Projector::from_pairs([(x.clone(), 0), (y.clone(), 0)]).expect("out_key");
+    let serial_val = serial
+        .get(&out_key)
+        .expect("serial output patch")
+        .data()
+        .to_dense()
+        .expect("serial dense")
+        .to_vec::<f64>()
+        .expect("serial f64")[0];
+    assert_eq!(
+        serial_val.to_bits(),
+        0.0_f64.to_bits(),
+        "canonical order ((1.0 + 1e16) - 1e16) must equal 0.0, got {serial_val}"
+    );
+
+    for lane_count in [1usize, 2, 4] {
+        for item_sites in [
+            None,
+            Some(&[][..]),
+            Some(std::slice::from_ref(&x)),
+            Some(&[y.clone(), x.clone()][..]),
+        ] {
+            let mut lanes = make_lanes(lane_count);
+            let actual = left
+                .contract_on_lanes(&right, &0, opts.clone(), item_sites, &mut lanes)
+                .expect("contract_on_lanes non-associative sum");
+            assert_partitions_bit_identical::<f64>(&actual, &serial);
+        }
+    }
+}
+
+#[test]
+fn lane_contract_is_independent_of_dyn_index_allocation_order() {
+    // Allocate indices in forward order (x, y, k0, k1, z, w) vs reverse order
+    // (w, z, k1, k0, y, x) with identical deterministic payloads and verify
+    // bit-identical output node tensors across 1, 2, and 4 lanes.
+    let build_from_indices =
+        |x: DynIndex, y: DynIndex, k0: DynIndex, k1: DynIndex, z: DynIndex, w: DynIndex| {
+            let mut left_patches = Vec::new();
+            for ix in 0..2 {
+                for ik in 0..2 {
+                    let tree = make_two_node_chain::<Complex64>(
+                        &x,
+                        &k0,
+                        &y,
+                        &k1,
+                        2,
+                        (ix * 2 + ik) as f64 + 1.0,
+                    );
+                    let proj =
+                        Projector::from_pairs([(x.clone(), ix), (k0.clone(), ik)]).expect("lproj");
+                    left_patches.push(SubDomainTreeTN::new(tree, proj).expect("lsub"));
+                }
+            }
+            let mut right_patches = Vec::new();
+            for ik in 0..2 {
+                for iz in 0..2 {
+                    let tree = make_two_node_chain::<Complex64>(
+                        &k0,
+                        &z,
+                        &k1,
+                        &w,
+                        2,
+                        (ik * 2 + iz) as f64 + 10.0,
+                    );
+                    let proj =
+                        Projector::from_pairs([(k0.clone(), ik), (z.clone(), iz)]).expect("rproj");
+                    right_patches.push(SubDomainTreeTN::new(tree, proj).expect("rsub"));
+                }
+            }
+            (
+                PartitionedTreeTN::from_subdomains(left_patches).expect("left"),
+                PartitionedTreeTN::from_subdomains(right_patches).expect("right"),
+                x,
+                z,
+            )
+        };
+
+    // Forward allocation order.
+    let fx = DynIndex::new_dyn(2);
+    let fy = DynIndex::new_dyn(2);
+    let fk0 = DynIndex::new_dyn(2);
+    let fk1 = DynIndex::new_dyn(2);
+    let fz = DynIndex::new_dyn(2);
+    let fw = DynIndex::new_dyn(2);
+    let (f_left, f_right, fx, fz) = build_from_indices(fx, fy, fk0, fk1, fz, fw);
+
+    // Reversed allocation order.
+    let rw = DynIndex::new_dyn(2);
+    let rz = DynIndex::new_dyn(2);
+    let rk1 = DynIndex::new_dyn(2);
+    let rk0 = DynIndex::new_dyn(2);
+    let ry = DynIndex::new_dyn(2);
+    let rx = DynIndex::new_dyn(2);
+    let (r_left, r_right, rx, rz) = build_from_indices(rx, ry, rk0, rk1, rz, rw);
+
+    let opts = ContractionOptions::zipup().with_max_bond_dim(4);
+    let mut f_lanes = make_lanes(1);
+    let f_ref = f_left
+        .contract_on_lanes(&f_right, &0, opts.clone(), None, &mut f_lanes)
+        .expect("forward ref");
+
+    for lane_count in [1usize, 2, 4] {
+        let mut r_lanes = make_lanes(lane_count);
+        let r_res = r_left
+            .contract_on_lanes(
+                &r_right,
+                &0,
+                opts.clone(),
+                Some(&[rz.clone(), rx.clone()]),
+                &mut r_lanes,
+            )
+            .expect("reversed run");
+        assert_eq!(r_res.len(), f_ref.len());
+        for ix in 0..2usize {
+            for iz in 0..2usize {
+                let f_key =
+                    Projector::from_pairs([(fx.clone(), ix), (fz.clone(), iz)]).expect("fkey");
+                let r_key =
+                    Projector::from_pairs([(rx.clone(), ix), (rz.clone(), iz)]).expect("rkey");
+                let f_patch = f_ref.get(&f_key).expect("f_patch");
+                let r_patch = r_res.get(&r_key).expect("r_patch");
+                assert_eq!(r_patch.data().link_dims(), f_patch.data().link_dims());
+                for node in [0usize, 1usize] {
+                    let f_vals = f_patch
+                        .data()
+                        .tensor(f_patch.data().node_index(&node).expect("fn"))
+                        .expect("ft")
+                        .to_vec::<Complex64>()
+                        .expect("fvals");
+                    let r_vals = r_patch
+                        .data()
+                        .tensor(r_patch.data().node_index(&node).expect("rn"))
+                        .expect("rt")
+                        .to_vec::<Complex64>()
+                        .expect("rvals");
+                    Complex64::assert_bits_eq(
+                        &r_vals,
+                        &f_vals,
+                        &format!("lanes={lane_count} (x={ix}, z={iz}) node={node}"),
+                    );
+                }
+            }
+        }
+    }
+}
