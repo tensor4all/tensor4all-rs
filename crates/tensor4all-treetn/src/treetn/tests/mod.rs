@@ -557,3 +557,4 @@ fn truncate_in_rejects_invalid_options_and_multi_node_centers() {
 }
 
 mod chain_compression;
+mod sweep_bookkeeping;
