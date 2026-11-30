@@ -207,6 +207,7 @@ fn make_two_node_chain<T: TestScalar>(
 ///   over `(x, k0)` (2x2 = 4 patches);
 /// - `right` has sites `(k0, z)` on node 0 and `(k1, w)` on node 1, partitioned
 ///   over `(k0, z)` (2x2 = 4 patches);
+///
 /// Contracting `(k0, k1)` yields 4 output patches keyed by `(x, z)`, each
 /// receiving 2 compatible pair contributions (`k0 = 0` and `k0 = 1`).
 #[allow(clippy::type_complexity)]
@@ -439,10 +440,16 @@ fn lane_contract_selected_wanted_filter_coverage_and_empty_selection() {
     assert_eq!(empty_sel.coverage(), Some(&[][..]));
 
     // `wanted` outside derived coverage returns OutsideCoverage.
-    let left_partial = left
-        .clone()
-        .with_coverage(vec![Projector::from_pairs([(x.clone(), 0)]).expect("x=0")])
-        .expect("partial coverage");
+    let x0 = Projector::from_pairs([(x.clone(), 0)]).expect("x=0");
+    let left_partial = PartitionedTreeTN::from_subdomains(
+        left.iter()
+            .filter(|(p, _)| p.get(&x) == Some(0))
+            .map(|(_, s)| s.clone())
+            .collect(),
+    )
+    .expect("left_partial patches")
+    .with_coverage(vec![x0])
+    .expect("partial coverage");
     let err = left_partial
         .contract_selected_on_lanes(&right, &0, opts, &[p10], None, &mut lanes)
         .expect_err("wanted outside derived coverage must fail");
@@ -469,7 +476,11 @@ fn lane_contract_sum_engines_binary_balanced_nary_nary_within() {
 
     let mut lane_ref_binary = None;
     for engine in engines {
-        let p_opts = PartitionedContractionOptions::from(base_opts.clone()).with_sum_engine(engine);
+        let p_opts = PartitionedContractionOptions {
+            contraction: base_opts.clone(),
+            sum_engine: engine,
+            ..PartitionedContractionOptions::default()
+        };
         let serial = left
             .contract(&right, &0, p_opts.clone())
             .expect("serial sum engine");
@@ -550,19 +561,21 @@ fn lane_contract_never_enters_global_backend() {
             let (tx, rx) = mpsc::channel();
             let handle = std::thread::spawn(move || {
                 let mut lanes = make_lanes(2);
-                let zipup_opts = PartitionedContractionOptions::from(
-                    ContractionOptions::zipup().with_max_bond_dim(4),
-                )
-                .with_sum_engine(SumEngine::Binary);
+                let zipup_opts = PartitionedContractionOptions {
+                    contraction: ContractionOptions::zipup().with_max_bond_dim(4),
+                    sum_engine: SumEngine::Binary,
+                    ..PartitionedContractionOptions::default()
+                };
                 let zipup_res = left.contract_on_lanes(&right, &0, zipup_opts, None, &mut lanes);
 
-                let fit_opts = PartitionedContractionOptions::from(
-                    ContractionOptions::fit()
+                let fit_opts = PartitionedContractionOptions {
+                    contraction: ContractionOptions::fit()
                         .with_max_bond_dim(4)
                         .with_nfullsweeps(2)
                         .with_convergence_tol(1e-10),
-                )
-                .with_sum_engine(SumEngine::Nary);
+                    sum_engine: SumEngine::Nary,
+                    ..PartitionedContractionOptions::default()
+                };
                 let fit_res = left.contract_on_lanes(
                     &right,
                     &0,
@@ -571,10 +584,11 @@ fn lane_contract_never_enters_global_backend() {
                     &mut lanes,
                 );
 
-                let nary_opts = PartitionedContractionOptions::from(
-                    ContractionOptions::zipup().with_max_bond_dim(4),
-                )
-                .with_sum_engine(SumEngine::Nary);
+                let nary_opts = PartitionedContractionOptions {
+                    contraction: ContractionOptions::zipup().with_max_bond_dim(4),
+                    sum_engine: SumEngine::Nary,
+                    ..PartitionedContractionOptions::default()
+                };
                 let nary_res = left.contract_on_lanes(&right, &0, nary_opts, None, &mut lanes);
 
                 let refined_res = ref_left.contract_on_lanes(
@@ -618,14 +632,25 @@ fn lane_contract_preserves_derived_coverage_and_rejects_contracted_coverage() {
     let mut lanes = make_lanes(2);
 
     // Coverage constraining only output indices is intersected and preserved.
-    let left_cov = left
-        .clone()
-        .with_coverage(vec![Projector::from_pairs([(x.clone(), 0)]).expect("x0")])
-        .expect("left_cov");
-    let right_cov = right
-        .clone()
-        .with_coverage(vec![Projector::from_pairs([(z.clone(), 1)]).expect("z1")])
-        .expect("right_cov");
+    let left_cov = PartitionedTreeTN::from_subdomains(
+        left.iter()
+            .filter(|(p, _)| p.get(&x) == Some(0))
+            .map(|(_, s)| s.clone())
+            .collect(),
+    )
+    .expect("left_cov patches")
+    .with_coverage(vec![Projector::from_pairs([(x.clone(), 0)]).expect("x0")])
+    .expect("left_cov");
+    let right_cov = PartitionedTreeTN::from_subdomains(
+        right
+            .iter()
+            .filter(|(p, _)| p.get(&z) == Some(1))
+            .map(|(_, s)| s.clone())
+            .collect(),
+    )
+    .expect("right_cov patches")
+    .with_coverage(vec![Projector::from_pairs([(z.clone(), 1)]).expect("z1")])
+    .expect("right_cov");
     let serial = left_cov
         .contract(&right_cov, &0, opts.clone())
         .expect("serial cov");
@@ -639,10 +664,15 @@ fn lane_contract_preserves_derived_coverage_and_rejects_contracted_coverage() {
     );
 
     // Coverage constraining a contracted index is rejected under the conservative rule.
-    let left_bad_cov = left
-        .clone()
-        .with_coverage(vec![Projector::from_pairs([(k0, 0)]).expect("k0=0")])
-        .expect("left_bad_cov");
+    let left_bad_cov = PartitionedTreeTN::from_subdomains(
+        left.iter()
+            .filter(|(p, _)| p.get(&k0) == Some(0))
+            .map(|(_, s)| s.clone())
+            .collect(),
+    )
+    .expect("left_bad_cov patches")
+    .with_coverage(vec![Projector::from_pairs([(k0, 0)]).expect("k0=0")])
+    .expect("left_bad_cov");
     let err = left_bad_cov
         .contract_on_lanes(&right, &0, opts, None, &mut lanes)
         .expect_err("coverage on contracted index must fail");
@@ -850,9 +880,11 @@ fn lane_contract_canonical_first_error_is_deterministic_across_lanes() {
     let left = PartitionedTreeTN::from_subdomains(left_patches).expect("left");
     let right = PartitionedTreeTN::from_subdomains(right_patches).expect("right");
 
-    let opts =
-        PartitionedContractionOptions::from(ContractionOptions::zipup().with_max_bond_dim(4))
-            .with_group_sum_limit_bytes(1);
+    let opts = PartitionedContractionOptions {
+        contraction: ContractionOptions::zipup().with_max_bond_dim(4),
+        group_sum_limit_bytes: 1,
+        ..PartitionedContractionOptions::default()
+    };
 
     for lane_count in [1usize, 2, 4] {
         let mut lanes = make_lanes(lane_count);

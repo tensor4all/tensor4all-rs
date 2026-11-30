@@ -56,7 +56,9 @@ pub use idx_tensor::{
 pub use index::{DefaultIndex, DefaultTagSet, DynId, DynIndex, Index, TagSet};
 
 // Re-export linear algebra functions and types
-pub use direct_sum::{direct_sum, direct_sum_many, direct_sum_on_session};
+pub use direct_sum::{
+    direct_sum, direct_sum_many, direct_sum_many_on_session, direct_sum_on_session,
+};
 pub use factorize::{
     factorize, Canonical, FactorizeAlg, FactorizeError, FactorizeOptions, FactorizeResult,
 };
