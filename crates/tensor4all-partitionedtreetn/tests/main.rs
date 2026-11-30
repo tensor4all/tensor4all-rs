@@ -24,6 +24,7 @@ mod groups;
 mod heavy_adaptive_l2_corner_miss;
 mod heavy_project_first_add;
 mod lanes_add;
+mod lanes_map;
 mod map;
 mod materialize;
 mod materialize_dense;
