@@ -705,6 +705,39 @@ where
         let other_aligned = other.reindex_site_space_like(self)?;
         self.add_on_session(&other_aligned, session)
     }
+
+    pub(crate) fn add_many_on_session(
+        terms: &[&Self],
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<Self, TreeTNOperationError> {
+        if let [only] = terms {
+            return Ok((*only).clone());
+        }
+        let session = std::cell::RefCell::new(session);
+        Self::direct_sum_networks(
+            terms,
+            |lhs, rhs| {
+                tensor4all_core::axpby_on_session(
+                    &mut session.borrow_mut(),
+                    lhs,
+                    AnyScalar::new_real(1.0),
+                    rhs,
+                    AnyScalar::new_real(1.0),
+                )
+            },
+            |tensors, groups| {
+                let (tensor, new_indices) = tensor4all_core::direct_sum_many_on_session(
+                    &mut session.borrow_mut(),
+                    tensors,
+                    groups,
+                )?;
+                Ok(DirectSumResult {
+                    tensor,
+                    new_indices,
+                })
+            },
+        )
+    }
 }
 
 #[cfg(test)]

@@ -726,6 +726,25 @@ where
         Self::build_exact_sum(first, terms, engine)
     }
 
+    /// [`exact_sum_checked`](Self::exact_sum_checked) executed on a caller-owned
+    /// explicit [`Session`](tensor4all_tensorbackend::explicit::Session) so no
+    /// node addition or direct sum enters the process-global backend.
+    pub(crate) fn exact_sum_checked_on_session(
+        terms: &[&Self],
+        engine: SumEngine,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<Self> {
+        let first = terms.first().ok_or(PartitionedTreeTNError::Empty)?;
+        #[cfg(test)]
+        EXACT_SUMS_BUILT.with(|count| count.set(count.get() + 1));
+        let data: Vec<_> = terms.iter().map(|term| &term.data).collect();
+        let network = TreeTN::exact_sum_on_session(&data, engine, session)
+            .map_err(PartitionedTreeTNError::from)?
+            .network;
+        ensure_same_tree_structure(&first.data, &network)?;
+        Self::from_masked_data(network, first.projector.clone(), first.budget_squared)
+    }
+
     /// Compare the estimated size of the exact sum of validated `terms` with
     /// `limit_bytes`.
     fn check_sum_size(terms: &[&Self], limit_bytes: usize, operation: &'static str) -> Result<()> {
@@ -959,6 +978,39 @@ where
         options: ContractionOptions,
     ) -> Result<Option<Self>> {
         self.contract_pair(other, center, options, true)
+    }
+
+    /// [`contract_partition_pair`](Self::contract_partition_pair) executed on a
+    /// caller-owned explicit [`Session`](tensor4all_tensorbackend::explicit::Session)
+    /// so no stage enters the process-global backend.
+    pub(crate) fn contract_partition_pair_on_session(
+        &self,
+        other: &Self,
+        center: &V,
+        options: ContractionOptions,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<Option<Self>> {
+        validate_session_contraction_options(&options)?;
+        let Some(merged) = self.prepare_pair_contraction(other, center, &options)? else {
+            return Ok(None);
+        };
+        let data = if self.max_bond_dim() == 1 || other.max_bond_dim() == 1 {
+            let topology = if options.method == ContractionMethod::Zipup {
+                ContractionTopology::PruneScalarSubtrees
+            } else {
+                ContractionTopology::PreserveInputTopology
+            };
+            contraction::contract_local_exact_on_session(
+                &self.data,
+                &other.data,
+                center,
+                topology,
+                session,
+            )?
+        } else {
+            contraction::contract_on_session(&self.data, &other.data, center, options, session)?
+        };
+        self.finish_pair_contraction(data, merged).map(Some)
     }
 
     fn contract_pair(
@@ -1323,6 +1375,26 @@ pub(crate) fn validate_contraction_options(options: &ContractionOptions) -> Resu
         });
     }
     options.validate()?;
+    Ok(())
+}
+
+/// Validate contraction options for explicit-session / lane execution.
+///
+/// Enforces [`validate_contraction_options`] and additionally rejects
+/// [`ContractionMethod::Src`] up front — before unit-bond shortcuts, empty
+/// `wanted` selections, or automatic refinement — because SRC has no
+/// explicit-session route.
+pub(crate) fn validate_session_contraction_options(options: &ContractionOptions) -> Result<()> {
+    validate_contraction_options(options)?;
+    if matches!(options.method, ContractionMethod::Src) {
+        return Err(PartitionedTreeTNError::from(
+            tensor4all_treetn::TreeTNOperationError::InvalidConfiguration {
+                source: anyhow::anyhow!(
+                    "contract_on_lanes does not support ContractionMethod::Src; use ContractionMethod::Zipup or ContractionMethod::Fit"
+                ),
+            },
+        ));
+    }
     Ok(())
 }
 

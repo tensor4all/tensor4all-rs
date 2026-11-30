@@ -164,7 +164,60 @@ where
         .map_err(TreeTNOperationError::from)
 }
 
-pub(crate) fn contract_local_exact_on_session<V>(
+/// Contract two [`TreeTN`]s locally without bond truncation on a caller-owned
+/// explicit [`Session`](tensor4all_tensorbackend::explicit::Session).
+///
+/// Identical to [`contract_local_exact`] except that every local pair
+/// contraction, bond-index fusion, and scalar-subtree prune runs on `session`
+/// instead of entering the process-global execution backend.
+///
+/// # Arguments
+///
+/// * `a` - First TreeTN operand.
+/// * `b` - Second TreeTN operand with matching topology.
+/// * `center` - Existing node kept when pruning scalar subtrees.
+/// * `topology` - Whether to prune site-free subtrees or preserve the input
+///   topology.
+/// * `session` - Caller-owned explicit execution session.
+///
+/// # Errors
+///
+/// Returns [`TreeTNOperationError`] for the same topology, center, bond-product
+/// overflow, or contraction failures as [`contract_local_exact`], or when an
+/// underlying contraction or index fusion on `session` fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+/// use tensor4all_treetn::contraction::{contract_local_exact_on_session, ContractionTopology};
+/// use tensor4all_treetn::TreeTN;
+///
+/// let shared = DynIndex::new_dyn(2);
+/// let out_a = DynIndex::new_dyn(2);
+/// let out_b = DynIndex::new_dyn(2);
+/// let a = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(vec![out_a.clone(), shared.clone()], vec![1.0_f64, 2.0, 3.0, 4.0])?],
+///     vec![0usize],
+/// )?;
+/// let b = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(vec![shared, out_b.clone()], vec![1.0_f64, 0.0, 0.0, 1.0])?],
+///     vec![0usize],
+/// )?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let res = contract_local_exact_on_session(
+///     &a,
+///     &b,
+///     &0,
+///     ContractionTopology::PruneScalarSubtrees,
+///     &mut session,
+/// )?;
+/// assert_eq!(res.to_dense()?.to_vec::<f64>()?, vec![1.0, 2.0, 3.0, 4.0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn contract_local_exact_on_session<V>(
     a: &TreeTN<tensor4all_core::IdxTensor, V>,
     b: &TreeTN<tensor4all_core::IdxTensor, V>,
     center: &V,

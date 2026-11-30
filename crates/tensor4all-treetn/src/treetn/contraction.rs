@@ -58,8 +58,7 @@ use tensor4all_tensorbackend::ExecutionContext;
 use super::TreeTN;
 
 mod exact_local;
-pub(crate) use exact_local::contract_local_exact_on_session;
-pub use exact_local::{contract_local_exact, ContractionTopology};
+pub use exact_local::{contract_local_exact, contract_local_exact_on_session, ContractionTopology};
 
 pub(super) mod randomized;
 pub use randomized::{contract_with_rng, contract_with_rng_in};
@@ -242,6 +241,11 @@ where
     /// Outer-product two tensors that share no contracted index (the fit
     /// environment's disconnected components).
     fn outer_product(&self, lhs: &T, rhs: &T) -> Result<T>;
+
+    /// Element-wise complex conjugate of `tensor`.
+    fn conj(&self, tensor: &T) -> Result<T> {
+        Ok(tensor.conj())
+    }
 
     /// Factorize `tensor` against `left_inds` (the direct factorization the
     /// general-graph path used).
@@ -467,6 +471,11 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         self.contract(lhs, rhs)
     }
 
+    fn conj(&self, tensor: &tensor4all_core::IdxTensor) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::conj_on_session(&mut session, tensor).map_err(anyhow::Error::from)
+    }
+
     fn factorize(
         &self,
         tensor: &tensor4all_core::IdxTensor,
@@ -504,7 +513,171 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
     }
 }
 
-trait ZipupCenterOps<T, V>
+/// Shared-cell variant of [`SessionViewLeaves`] so callers that need both
+/// boxed `LeafOps` (such as `FitUpdater` or `RandomizedLeaves`) and
+/// `ZipupCenterOps` or `log_norm_on_session` can reborrow the same caller
+/// `Session` without cloning or entering the process-global backend.
+#[derive(Clone, Copy)]
+pub(crate) struct SharedSessionLeaves<'a, 'b, 'session> {
+    session: &'a std::cell::RefCell<&'b mut tensor4all_tensorbackend::explicit::Session<'session>>,
+}
+
+impl<'a, 'b, 'session> SharedSessionLeaves<'a, 'b, 'session> {
+    pub(crate) fn new(
+        session: &'a std::cell::RefCell<
+            &'b mut tensor4all_tensorbackend::explicit::Session<'session>,
+        >,
+    ) -> Self {
+        Self { session }
+    }
+
+    fn contract(
+        &self,
+        lhs: &tensor4all_core::IdxTensor,
+        rhs: &tensor4all_core::IdxTensor,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        contract_pair_on_session(&mut session, lhs, rhs, PairwiseContractionOptions::new())
+            .map_err(anyhow::Error::from)
+    }
+}
+
+impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
+    fn contract_pair(
+        &self,
+        lhs: &tensor4all_core::IdxTensor,
+        rhs: &tensor4all_core::IdxTensor,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        self.contract(lhs, rhs)
+    }
+
+    fn contract_list(
+        &self,
+        tensors: &[tensor4all_core::IdxTensor],
+    ) -> Result<tensor4all_core::IdxTensor> {
+        if tensors.len() == 1 {
+            return Ok(tensors[0].clone());
+        }
+        let mut acc = self.contract(&tensors[0], &tensors[1])?;
+        for tensor in &tensors[2..] {
+            acc = self.contract(&acc, tensor)?;
+        }
+        Ok(acc)
+    }
+
+    fn contract_refs(
+        &self,
+        tensors: &[&tensor4all_core::IdxTensor],
+    ) -> Result<tensor4all_core::IdxTensor> {
+        if tensors.len() == 1 {
+            return Ok(tensors[0].clone());
+        }
+        let mut acc = self.contract(tensors[0], tensors[1])?;
+        for tensor in &tensors[2..] {
+            acc = self.contract(&acc, tensor)?;
+        }
+        Ok(acc)
+    }
+
+    fn outer_product(
+        &self,
+        lhs: &tensor4all_core::IdxTensor,
+        rhs: &tensor4all_core::IdxTensor,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        self.contract(lhs, rhs)
+    }
+
+    fn conj(&self, tensor: &tensor4all_core::IdxTensor) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::conj_on_session(&mut session, tensor).map_err(anyhow::Error::from)
+    }
+
+    fn factorize(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+        left_inds: &[tensor4all_core::DynIndex],
+        options: &FactorizeOptions,
+    ) -> Result<tensor4all_core::FactorizeResult<tensor4all_core::IdxTensor>> {
+        let mut session = self.session.borrow_mut();
+        factorize_on_session(&mut session, tensor, left_inds, options)
+            .map_err(|error| anyhow::anyhow!("session factorization failed: {error}"))
+    }
+
+    fn factorize_with_rng(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+        left_inds: &[tensor4all_core::DynIndex],
+        options: &FactorizeOptions,
+        rng: &mut dyn rand::RngCore,
+    ) -> Result<tensor4all_core::FactorizeResult<tensor4all_core::IdxTensor>> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::factorize_with_rng_on_session(
+            &mut session,
+            tensor,
+            left_inds,
+            options,
+            rng,
+        )
+        .map_err(anyhow::Error::from)
+    }
+
+    fn factorize_auto(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+        left_inds: &[tensor4all_core::DynIndex],
+        options: &FactorizeOptions,
+    ) -> Result<tensor4all_core::FactorizeResult<tensor4all_core::IdxTensor>> {
+        self.factorize(tensor, left_inds, options)
+    }
+}
+
+impl<V> ZipupCenterOps<tensor4all_core::IdxTensor, V> for SharedSessionLeaves<'_, '_, '_>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    fn canonicalize_unitary(
+        &self,
+        tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
+        center: V,
+        context_name: &str,
+    ) -> Result<()> {
+        let mut session = self.session.borrow_mut();
+        tn.canonicalize_impl_on_session(
+            [center],
+            CanonicalForm::Unitary,
+            context_name,
+            &mut session,
+        )
+    }
+
+    fn truncate_unitary(
+        &self,
+        tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
+        center: V,
+        svd_policy: Option<SvdTruncationPolicy>,
+        max_bond_dim: Option<usize>,
+        context_name: &str,
+    ) -> Result<()> {
+        let mut session = self.session.borrow_mut();
+        tn.truncate_impl_on_session(
+            [center],
+            svd_policy,
+            max_bond_dim,
+            context_name,
+            &mut session,
+        )
+    }
+
+    fn contract_root_pair(
+        &self,
+        a: &tensor4all_core::IdxTensor,
+        b: &tensor4all_core::IdxTensor,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        self.contract_pair(a, b)
+    }
+}
+
+pub(crate) trait ZipupCenterOps<T, V>
 where
     T: TensorLike,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
@@ -1677,6 +1850,39 @@ where
             }
         }
         Ok(result)
+    }
+
+    // INVARIANT: this owner-level entry passes the existing schedule and execution strategy intact.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn contract_zipup_impl_with_center_ops(
+        &self,
+        other: &Self,
+        center: &V,
+        form: CanonicalForm,
+        svd_policy: Option<SvdTruncationPolicy>,
+        max_bond_dim: Option<usize>,
+        topology_mode: ContractionTopology,
+        identity_nodes: &IdentityNodes<T::Index, V>,
+        leaves: &dyn LeafOps<T>,
+        center_ops: &dyn ZipupCenterOps<T, V>,
+    ) -> Result<Self>
+    where
+        V: Ord,
+        <T::Index as IndexLike>::Id:
+            Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    {
+        self.contract_zipup_controlled_with(
+            other,
+            center,
+            form,
+            svd_policy,
+            max_bond_dim,
+            topology_mode,
+            identity_nodes,
+            leaves,
+            center_ops,
+            zipup_control::Complete,
+        )
     }
 
     // INVARIANT: this owner-level entry passes the existing schedule and execution strategy intact.
@@ -3283,6 +3489,105 @@ where
         }
     }
 }
+/// Contract two `IdxTensor` [`TreeTN`]s on a caller-owned explicit
+/// [`Session`](tensor4all_tensorbackend::explicit::Session).
+///
+/// Mirrors [`contract`] while routing every contraction, conjugation,
+/// canonicalization, factorization, and convergence norm evaluation through
+/// `session`, so no stage enters the process-global execution backend.
+///
+/// Supports [`ContractionMethod::Zipup`] and [`ContractionMethod::Fit`]
+/// (including [`FactorizeAlg::RSVD`]). [`ContractionMethod::Src`] and
+/// [`ContractionMethod::Naive`] are not supported on an explicit session and
+/// return [`TreeTNOperationError::InvalidConfiguration`].
+///
+/// # Arguments
+///
+/// * `tn_a` - First TreeTN operand.
+/// * `tn_b` - Second TreeTN operand with matching topology.
+/// * `center` - Existing node used as the contraction and truncation center.
+/// * `options` - Contraction method, truncation policy, and solver options.
+/// * `session` - Caller-owned explicit execution session.
+///
+/// # Errors
+///
+/// Returns [`TreeTNOperationError::InvalidConfiguration`] when `options` fails
+/// validation or selects [`ContractionMethod::Src`] or
+/// [`ContractionMethod::Naive`], or a [`TreeTNOperationError`] when topology
+/// validation, contraction, or factorization on `session` fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+/// use tensor4all_treetn::contraction::{contract_on_session, ContractionOptions};
+/// use tensor4all_treetn::TreeTN;
+///
+/// let shared = DynIndex::new_dyn(2);
+/// let out_a = DynIndex::new_dyn(2);
+/// let out_b = DynIndex::new_dyn(2);
+/// let a = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(vec![out_a.clone(), shared.clone()], vec![1.0_f64, 2.0, 3.0, 4.0])?],
+///     vec![0usize],
+/// )?;
+/// let b = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(vec![shared, out_b.clone()], vec![1.0_f64, 0.0, 0.0, 1.0])?],
+///     vec![0usize],
+/// )?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let res = contract_on_session(&a, &b, &0, ContractionOptions::zipup(), &mut session)?;
+/// assert_eq!(res.to_dense()?.to_vec::<f64>()?, vec![1.0, 2.0, 3.0, 4.0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn contract_on_session<V>(
+    tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
+    tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
+    center: &V,
+    options: ContractionOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<tensor4all_core::IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    validate_contract_options(&options)?;
+    if options.factorize_alg == FactorizeAlg::RSVD {
+        let mut rng = ChaCha8Rng::seed_from_u64(options.rsvd_seed);
+        return randomized::contract_with_rng_on_session(
+            tn_a, tn_b, center, options, &mut rng, session,
+        );
+    }
+
+    match options.method {
+        ContractionMethod::Zipup => tn_a
+            .contract_zipup_on_session(
+                tn_b,
+                center,
+                CanonicalForm::Unitary,
+                options.svd_policy,
+                options.max_bond_dim,
+                ContractionTopology::PruneScalarSubtrees,
+                &IdentityNodes::new(),
+                session,
+            )
+            .map_err(TreeTNOperationError::from),
+        ContractionMethod::Fit => super::fit::contract_fit_on_session(
+            tn_a,
+            tn_b,
+            center,
+            fit_options_from(&options),
+            session,
+        ),
+        ContractionMethod::Src => Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
+            "contract_on_session does not support ContractionMethod::Src; use ContractionMethod::Zipup or ContractionMethod::Fit"
+        ))),
+        ContractionMethod::Naive => Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
+            "contract_on_session does not support ContractionMethod::Naive; use ContractionMethod::Zipup or ContractionMethod::Fit"
+        ))),
+    }
+}
+
 /// Contract two TreeTNs using the specified method.
 ///
 /// This is the main entry point for TreeTN contraction. It dispatches to the

@@ -230,6 +230,81 @@ pub fn direct_sum_many(
     direct_sum_dispatch(kind, operands, Groups::Lists(groups))
 }
 
+/// Compute the direct sum of any number of tensors in one pass on a
+/// caller-owned explicit [`Session`](tensor4all_tensorbackend::explicit::Session).
+///
+/// Identical to [`direct_sum_many`] except that each operand is compacted onto
+/// host storage through `session` first so no call enters the process-global
+/// execution backend.
+///
+/// # Arguments
+///
+/// * `session` - Caller-owned explicit execution session.
+/// * `operands` - The tensors to combine; at least one.
+/// * `groups` - The grouped indices; at least one group, each with one index
+///   per operand in operand order.
+///
+/// # Returns
+///
+/// A tuple of the direct-sum tensor and the new indices (one per group, in
+/// `groups` order).
+///
+/// # Errors
+///
+/// Returns [`IdxTensorError::ShapeMismatch`] or [`IdxTensorError::Operation`]
+/// for the same validation and backend conditions as [`direct_sum_many`], or
+/// [`IdxTensorError::Operation`] when compacting an operand on `session` fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{direct_sum_many_on_session, DynIndex, IdxTensor, IndexLike};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let site = DynIndex::new_dyn(2);
+/// let (b0, b1, b2) = (DynIndex::new_dyn(1), DynIndex::new_dyn(2), DynIndex::new_dyn(1));
+/// let t0 = IdxTensor::from_dense(vec![site.clone(), b0.clone()], vec![1.0_f64, 2.0])?;
+/// let t1 = IdxTensor::from_dense(vec![site.clone(), b1.clone()], vec![3.0_f64, 4.0, 5.0, 6.0])?;
+/// let t2 = IdxTensor::from_dense(vec![b2.clone(), site.clone()], vec![7.0_f64, 8.0])?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let (result, new_indices) =
+///     direct_sum_many_on_session(&mut session, &[&t0, &t1, &t2], &[vec![b0, b1, b2]])?;
+/// assert_eq!(new_indices[0].dim(), 4);
+/// assert_eq!(
+///     result.dense_host_values::<f64>()?,
+///     vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+/// );
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn direct_sum_many_on_session(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    operands: &[&IdxTensor],
+    groups: &[Vec<DynIndex>],
+) -> std::result::Result<(IdxTensor, Vec<DynIndex>), IdxTensorError> {
+    const OP: &str = "direct_sum_many_on_session";
+    if operands.is_empty() {
+        return Err(IdxTensorError::operation(
+            OP,
+            anyhow::anyhow!("direct_sum requires at least one operand"),
+        ));
+    }
+    if groups.is_empty() {
+        return Err(IdxTensorError::operation(
+            OP,
+            anyhow::anyhow!("direct_sum requires at least one index group"),
+        ));
+    }
+    let mut compacted = Vec::with_capacity(operands.len());
+    for operand in operands {
+        compacted.push(crate::defaults::contract_session::compact_on_session(
+            OP, session, operand,
+        )?);
+    }
+    let compact_refs: Vec<&IdxTensor> = compacted.iter().collect();
+    direct_sum_many(&compact_refs, groups)
+}
+
 /// The dense scalar types `direct_sum` supports.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DenseKind {

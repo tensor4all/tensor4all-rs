@@ -1,0 +1,678 @@
+//! Fixed-layout patch-wise contraction on caller-owned scheduler lanes (#1495).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Debug;
+use std::hash::Hash;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use hataori::map_in_lanes;
+use hataori_tenferro::TenferroLanes;
+use tensor4all_core::{DynIndex, IdxTensor};
+use tensor4all_tensorbackend::explicit::Session;
+use tensor4all_treetn::TreeTN;
+
+use super::{
+    derive_contraction_coverage, ensure_covered, ensure_refinement_within, fixed_projector_indices,
+    grid_len, has_overlapping_pair, nonempty_templates, prepare_contraction, refine_coverage,
+    truncation_options_from_contraction, value_grid, PartitionedContractionOptions,
+    PartitionedTreeTN, ProjectorIndex, AUTOMATIC_REFINEMENT_LIMIT,
+};
+use crate::error::{PartitionedTreeTNError, Result};
+use crate::projector::Projector;
+use crate::subdomain_tree_tn::{validate_session_contraction_options, SubDomainTreeTN};
+
+#[cfg(test)]
+pub(super) static LANE_CONTRACTED_PAIRS: AtomicUsize = AtomicUsize::new(0);
+
+/// Logical position `(node_name, side, axis, dim)` of an output site index in
+/// the contraction's uncontracted site space (`side = 0` for left operand,
+/// `side = 1` for right operand), independent of `DynIndex` allocation IDs.
+type OutputSitePositions<V> = HashMap<DynIndex, (V, u8, usize, usize)>;
+type LogicalKey<V> = Vec<(V, u8, usize, usize)>;
+type PairList<'a, V> = Vec<(&'a SubDomainTreeTN<V>, &'a SubDomainTreeTN<V>)>;
+type OutputGroup<'a, V> = (Projector, PairList<'a, V>);
+
+/// Map every uncontracted output site index to its logical `(node_name, side,
+/// axis, dim)` position across `left_template` and `right_template`.
+fn output_site_positions<V>(
+    left_template: &TreeTN<IdxTensor, V>,
+    right_template: &TreeTN<IdxTensor, V>,
+    output_sites: &[DynIndex],
+) -> OutputSitePositions<V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let output_set: HashSet<&DynIndex> = output_sites.iter().collect();
+    let mut names = left_template.node_names();
+    names.sort();
+    let mut positions = HashMap::with_capacity(output_sites.len());
+    for name in names {
+        for (axis, index) in left_template
+            .node_site_indices(&name)
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
+            if output_set.contains(&index) {
+                positions.insert(index.clone(), (name.clone(), 0u8, axis, index.dim));
+            }
+        }
+        for (axis, index) in right_template
+            .node_site_indices(&name)
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
+            if output_set.contains(&index) {
+                positions.insert(index.clone(), (name.clone(), 1u8, axis, index.dim));
+            }
+        }
+    }
+    positions
+}
+
+/// Validate `item_sites` against the contraction's output site space and return
+/// the deduplicated `(node_name, side, axis, index)` entries in logical order.
+fn resolve_output_item_sites<V>(
+    site_positions: &OutputSitePositions<V>,
+    item_sites: &[DynIndex],
+) -> Result<Vec<(V, u8, usize, DynIndex)>>
+where
+    V: Clone + Ord,
+{
+    let mut resolved: Vec<(V, u8, usize, DynIndex)> = Vec::with_capacity(item_sites.len());
+    for site in item_sites {
+        let Some((node, side, axis, template_dim)) = site_positions.get(site) else {
+            return Err(PartitionedTreeTNError::InvalidItemSites {
+                index: site.clone(),
+            });
+        };
+        if *template_dim != site.dim {
+            return Err(PartitionedTreeTNError::SiteIndexMismatch);
+        }
+        resolved.push((node.clone(), *side, *axis, site.clone()));
+    }
+    resolved.sort_by(|a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
+    resolved.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
+    Ok(resolved)
+}
+
+/// Logical ordering key for an output projector: sorted `(node_name, side,
+/// axis, coord)` tuples in the contraction's output site space, independent of
+/// `DynIndex` allocation IDs.
+fn output_logical_key<V>(
+    projector: &Projector,
+    site_positions: &OutputSitePositions<V>,
+) -> LogicalKey<V>
+where
+    V: Clone + Ord,
+{
+    let mut entries: LogicalKey<V> = projector
+        .iter()
+        .filter_map(|(index, &coord)| {
+            site_positions
+                .get(index)
+                .map(|(node, side, axis, _)| (node.clone(), *side, *axis, coord))
+        })
+        .collect();
+    entries.sort_by(|a, b| (&a.0, a.1, a.2, a.3).cmp(&(&b.0, b.1, b.2, b.3)));
+    entries
+}
+
+/// Group output-projector groups into deterministic lane items.
+///
+/// - `item_sites == None`: one lane item per output projector, sorted by its
+///   logical `(node_name, side, axis, coord)` key.
+/// - `item_sites == Some(sites)`: every site in `sites` must belong to the
+///   output site space with matching dimension and be projected by every
+///   planned output projector. Output groups sharing the projected coordinates
+///   on `sites` are bundled into one lane item; items are ordered by their
+///   sorted `(node_name, side, axis, coord)` tuple on `sites`, and output
+///   groups within each item keep their logical key order.
+fn group_output_items<'a, V>(
+    site_positions: &OutputSitePositions<V>,
+    mut groups: Vec<OutputGroup<'a, V>>,
+    item_sites: Option<&[DynIndex]>,
+) -> Result<Vec<Vec<OutputGroup<'a, V>>>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    groups.sort_by_key(|(proj, _)| output_logical_key(proj, site_positions));
+
+    let Some(sites) = item_sites else {
+        return Ok(groups.into_iter().map(|group| vec![group]).collect());
+    };
+
+    let resolved = resolve_output_item_sites(site_positions, sites)?;
+    let mut items: BTreeMap<LogicalKey<V>, Vec<OutputGroup<'a, V>>> = BTreeMap::new();
+    for group in groups {
+        let mut group_key: LogicalKey<V> = Vec::with_capacity(resolved.len());
+        for (node, side, axis, site) in &resolved {
+            let Some(coord) = group.0.get(site) else {
+                return Err(PartitionedTreeTNError::InvalidItemSites {
+                    index: site.clone(),
+                });
+            };
+            group_key.push((node.clone(), *side, *axis, coord));
+        }
+        items.entry(group_key).or_default().push(group);
+    }
+
+    Ok(items.into_values().collect())
+}
+
+impl<V> PartitionedTreeTN<V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    /// Contract two partitions on caller-owned scheduler lanes using the
+    /// fixed-layout decomposition of [`Self::contract`].
+    ///
+    /// This is the lanes counterpart of [`Self::contract`]: it performs the
+    /// same validation, automatic operand refinement when needed (via
+    /// explicit-session projection on `lanes`), compatible pair grouping by
+    /// output projector, exact per-group summation in canonical pair order,
+    /// single per-group truncation, and derived coverage propagation, while
+    /// executing every tensor contraction, exact sum, truncation, and
+    /// refinement projection on each lane's explicit [`Session`] so no stage
+    /// enters the process-global execution backend.
+    ///
+    /// # Grouping and deterministic order
+    ///
+    /// `item_sites` controls how output-projector groups are bundled into lane
+    /// work items without changing the canonical order of summed contributions
+    /// inside any output projector:
+    ///
+    /// - `None` schedules one lane item per output projector, ordered by its
+    ///   logical `(node_name, side, axis, coord)` key in the contraction's
+    ///   output site space.
+    /// - `Some(sites)` groups output projectors that agree on the projected
+    ///   coordinates of `sites` into one lane item that runs sequentially on
+    ///   one lane. Every index in `sites` must belong to the uncontracted
+    ///   output site space with matching dimension and be projected by every
+    ///   planned output projector.
+    ///
+    /// Results are bit-identical across 1, 2, and 4 lanes and independent of
+    /// `item_sites` grouping, `item_sites` slice order, and `DynIndex`
+    /// allocation order. When multiple items fail, the first error in
+    /// canonical item order is returned and later items cooperatively cancel.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - Second operand, with the same named topology.
+    /// * `center` - Existing node used as the contraction and truncation center.
+    /// * `options` - TreeTN contraction method, rank policy, and group-sum options.
+    /// * `item_sites` - Optional subset of projected output site indices
+    ///   defining one parallel lane item, or `None` for one output projector
+    ///   per lane item.
+    /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
+    ///
+    /// # Returns
+    ///
+    /// A new partition holding the contracted output patches and derived
+    /// coverage.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::contract`] —
+    /// [`PartitionedTreeTNError::Empty`],
+    /// [`PartitionedTreeTNError::TopologyMismatch`],
+    /// [`PartitionedTreeTNError::SiteIndexMismatch`] (including dimension
+    /// mismatch in `item_sites`),
+    /// [`PartitionedTreeTNError::DTypeMismatch`],
+    /// [`PartitionedTreeTNError::InvalidCenter`],
+    /// [`PartitionedTreeTNError::InvalidOptions`],
+    /// [`PartitionedTreeTNError::OverlappingProjectors`],
+    /// [`PartitionedTreeTNError::RefinementTooLarge`],
+    /// [`PartitionedTreeTNError::GroupSumLimit`],
+    /// [`PartitionedTreeTNError::OutsideCoverage`] — as well as
+    /// [`PartitionedTreeTNError::InvalidItemSites`] when `item_sites` names an
+    /// index outside the output site space or not projected by every output
+    /// group, [`PartitionedTreeTNError::LaneFanOut`] when the lane executor
+    /// fails, or [`PartitionedTreeTNError::TreeTN`] for contraction, sum,
+    /// truncation, or unsupported session method (such as
+    /// [`ContractionMethod::Src`](tensor4all_treetn::contraction::ContractionMethod::Src))
+    /// failures.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hataori_tenferro::TenferroLanes;
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_treetn::{contraction::ContractionOptions, TreeTN};
+    ///
+    /// let x = DynIndex::new_dyn(2);
+    /// let k = DynIndex::new_dyn(2);
+    /// let matrix = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![x.clone(), k.clone()], vec![1.0_f64, 2.0, 3.0, 4.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let rows = PartitionedTreeTN::from_subdomains(vec![
+    ///     SubDomainTreeTN::new(matrix.clone(), Projector::from_pairs([(x.clone(), 0)])?)?,
+    ///     SubDomainTreeTN::new(matrix, Projector::from_pairs([(x.clone(), 1)])?)?,
+    /// ])?;
+    /// let ones = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(
+    ///     TreeTN::from_tensors(vec![IdxTensor::from_dense(vec![k], vec![1.0_f64, 1.0])?], vec![0usize])?,
+    /// )?)?;
+    /// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+    ///
+    /// let contracted = rows.contract_on_lanes(
+    ///     &ones,
+    ///     &0,
+    ///     ContractionOptions::default(),
+    ///     None,
+    ///     &mut lanes,
+    /// )?;
+    /// assert_eq!(contracted.len(), 2);
+    /// assert_eq!(contracted.to_treetn()?.to_dense()?.to_vec::<f64>()?, vec![4.0, 6.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn contract_on_lanes(
+        &self,
+        other: &Self,
+        center: &V,
+        options: impl Into<PartitionedContractionOptions>,
+        item_sites: Option<&[DynIndex]>,
+        lanes: &mut TenferroLanes,
+    ) -> Result<Self> {
+        let options = options.into();
+        validate_session_contraction_options(&options.contraction)?;
+        self.validate_contents()?;
+        other.validate_contents()?;
+        if let Some((left, right)) =
+            self.refined_for_contract_on_lanes(other, center, AUTOMATIC_REFINEMENT_LIMIT, lanes)?
+        {
+            return left.contract_with_selection_on_lanes(
+                &right, center, options, None, item_sites, lanes,
+            );
+        }
+        self.contract_with_selection_on_lanes(other, center, options, None, item_sites, lanes)
+    }
+
+    /// Contract two partitions on caller-owned scheduler lanes, forming only
+    /// the output patches whose projector is in `wanted`.
+    ///
+    /// This is the lanes counterpart of [`Self::contract_selected`]: pairs
+    /// whose output projector is not in `wanted` are skipped before dispatch,
+    /// operands are never automatically refined, and every wanted output group
+    /// is contracted, summed in canonical pair order, and truncated on its
+    /// lane's explicit [`Session`] without entering the process-global
+    /// execution backend.
+    ///
+    /// See [`Self::contract_on_lanes`] for the `item_sites` grouping,
+    /// determinism, canonical first-error, and cooperative cancellation
+    /// contracts.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - Second operand, with the same named topology.
+    /// * `center` - Existing node used as the contraction and truncation center.
+    /// * `options` - TreeTN contraction method, rank policy, and group-sum options.
+    /// * `wanted` - Exact output projector keys to form (duplicates ignored;
+    ///   empty slice returns an empty partition with empty canonical coverage).
+    /// * `item_sites` - Optional subset of projected output site indices
+    ///   defining one parallel lane item, or `None` for one output projector
+    ///   per lane item.
+    /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
+    ///
+    /// # Returns
+    ///
+    /// A new partition holding at most one patch per wanted key, with coverage
+    /// set to the canonicalized `wanted` projectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::contract_on_lanes`], including
+    /// [`PartitionedTreeTNError::OutsideCoverage`] when any projector in
+    /// `wanted` lies outside the operands' derived output coverage and
+    /// [`PartitionedTreeTNError::InvalidItemSites`] even when `wanted` is
+    /// empty.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hataori_tenferro::TenferroLanes;
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_treetn::{contraction::ContractionOptions, TreeTN};
+    ///
+    /// let x = DynIndex::new_dyn(2);
+    /// let k = DynIndex::new_dyn(2);
+    /// let matrix = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![x.clone(), k.clone()], vec![1.0_f64, 2.0, 3.0, 4.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let rows = PartitionedTreeTN::from_subdomains(vec![
+    ///     SubDomainTreeTN::new(matrix.clone(), Projector::from_pairs([(x.clone(), 0)])?)?,
+    ///     SubDomainTreeTN::new(matrix, Projector::from_pairs([(x.clone(), 1)])?)?,
+    /// ])?;
+    /// let ones = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(
+    ///     TreeTN::from_tensors(vec![IdxTensor::from_dense(vec![k], vec![1.0_f64, 1.0])?], vec![0usize])?,
+    /// )?)?;
+    /// let row1 = Projector::from_pairs([(x, 1)])?;
+    /// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+    ///
+    /// let selected = rows.contract_selected_on_lanes(
+    ///     &ones,
+    ///     &0,
+    ///     ContractionOptions::default(),
+    ///     &[row1.clone()],
+    ///     None,
+    ///     &mut lanes,
+    /// )?;
+    /// assert_eq!(selected.len(), 1);
+    /// let patch = selected.get(&row1).ok_or("missing row 1")?;
+    /// assert_eq!(patch.data().to_dense()?.to_vec::<f64>()?, vec![0.0, 6.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn contract_selected_on_lanes(
+        &self,
+        other: &Self,
+        center: &V,
+        options: impl Into<PartitionedContractionOptions>,
+        wanted: &[Projector],
+        item_sites: Option<&[DynIndex]>,
+        lanes: &mut TenferroLanes,
+    ) -> Result<Self> {
+        let wanted: HashSet<Projector> = wanted.iter().cloned().collect();
+        self.contract_with_selection_on_lanes(
+            other,
+            center,
+            options.into(),
+            Some(&wanted),
+            item_sites,
+            lanes,
+        )
+    }
+
+    /// Explicit-session counterpart of [`Self::refined_for_contract`]: detects
+    /// overlapping non-identical pair output projectors from metadata alone,
+    /// then refines both operands on `lanes` via `project_on_session` so no
+    /// refinement projection enters the process-global backend.
+    fn refined_for_contract_on_lanes(
+        &self,
+        other: &Self,
+        center: &V,
+        limit: usize,
+        lanes: &mut TenferroLanes,
+    ) -> Result<Option<(Self, Self)>> {
+        let Some((left_template, right_template, output_sites)) =
+            prepare_contraction(self, other, center)?
+        else {
+            return Ok(None);
+        };
+
+        let rights: Vec<&SubDomainTreeTN<V>> = other.data.values().collect();
+        let right_projectors: Vec<&Projector> =
+            rights.iter().map(|right| right.projector()).collect();
+        let right_index = ProjectorIndex::new(&right_projectors);
+        let mut outputs: Vec<Projector> = Vec::new();
+        for left in self.data.values() {
+            for position in right_index.overlapping(left.projector()) {
+                let Some(merged) = left.projector().intersection(right_projectors[position]) else {
+                    continue;
+                };
+                outputs.push(merged.filter_indices(&output_sites));
+            }
+        }
+        let output_references: Vec<&Projector> = outputs.iter().collect();
+        if !has_overlapping_pair(&output_references, true) {
+            return Ok(None);
+        }
+
+        let fixed = fixed_projector_indices(&outputs);
+        let (left_sites, _) = left_template
+            .data()
+            .all_site_indices()
+            .map_err(PartitionedTreeTNError::from)?;
+        let (right_sites, _) = right_template
+            .data()
+            .all_site_indices()
+            .map_err(PartitionedTreeTNError::from)?;
+        let on = |sites: &[DynIndex]| -> Vec<DynIndex> {
+            fixed
+                .iter()
+                .filter(|index| sites.contains(index))
+                .cloned()
+                .collect()
+        };
+        let left_fixed = on(&left_sites);
+        let right_fixed = on(&right_sites);
+        ensure_refinement_within(grid_len(&left_fixed).max(grid_len(&right_fixed)), limit)?;
+        let left_refined = self.refine_to_on_lanes(&value_grid(&left_fixed), lanes)?;
+        let right_refined = other.refine_to_on_lanes(&value_grid(&right_fixed), lanes)?;
+        Ok(Some((left_refined, right_refined)))
+    }
+
+    /// Refine `self` onto `layout` using `project_on_session` across `lanes`.
+    fn refine_to_on_lanes(&self, layout: &[Projector], lanes: &mut TenferroLanes) -> Result<Self> {
+        self.validate_contents()?;
+        if !Projector::are_disjoint(layout) {
+            return Err(PartitionedTreeTNError::OverlappingProjectors);
+        }
+        let mut tasks: Vec<(&SubDomainTreeTN<V>, Projector)> = Vec::new();
+        for patch in self.ordered_patches() {
+            for projector in layout {
+                if patch.projector().intersection(projector).is_some() {
+                    tasks.push((patch, projector.clone()));
+                }
+            }
+        }
+        let indexed: Vec<(usize, (&SubDomainTreeTN<V>, Projector))> =
+            tasks.into_iter().enumerate().collect();
+        let first_error_idx = AtomicUsize::new(usize::MAX);
+
+        let outcome = map_in_lanes(
+            lanes,
+            indexed,
+            |(item_idx, (patch, projector)), lane| -> std::result::Result<Option<Result<Option<SubDomainTreeTN<V>>>>, String> {
+                if item_idx > first_error_idx.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let mut session = Session::new(lane);
+                match patch.project_on_session(&projector, &mut session) {
+                    Ok(projected) => Ok(Some(Ok(projected))),
+                    Err(err) => {
+                        first_error_idx.fetch_min(item_idx, Ordering::AcqRel);
+                        Ok(Some(Err(err)))
+                    }
+                }
+            },
+        );
+
+        let per_task = match outcome {
+            Ok(results) => results,
+            Err(error) => {
+                return Err(PartitionedTreeTNError::LaneFanOut {
+                    message: format!("the lane executor failed: {error}"),
+                });
+            }
+        };
+
+        let mut patches = Vec::with_capacity(per_task.len());
+        for (item_idx, slot) in per_task.into_iter().enumerate() {
+            let Some(result) = slot else {
+                return Err(PartitionedTreeTNError::LaneFanOut {
+                    message: format!(
+                        "refinement item {item_idx} was skipped without an earlier recorded error"
+                    ),
+                });
+            };
+            if let Some(projected) = result? {
+                patches.push(projected);
+            }
+        }
+        let result = Self::from_subdomains(patches)?;
+        Ok(result.with_canonical_coverage(refine_coverage(self.coverage(), layout)))
+    }
+
+    fn contract_with_selection_on_lanes(
+        &self,
+        other: &Self,
+        center: &V,
+        options: PartitionedContractionOptions,
+        wanted: Option<&HashSet<Projector>>,
+        item_sites: Option<&[DynIndex]>,
+        lanes: &mut TenferroLanes,
+    ) -> Result<Self> {
+        let PartitionedContractionOptions {
+            contraction: options,
+            sum_engine,
+            group_sum_limit_bytes,
+        } = options;
+        validate_session_contraction_options(&options)?;
+        self.validate_contents()?;
+        other.validate_contents()?;
+        nonempty_templates(self, other)?;
+        let Some((left_template, right_template, output_sites)) =
+            prepare_contraction(self, other, center)?
+        else {
+            return Err(PartitionedTreeTNError::Empty);
+        };
+        let derived_coverage =
+            derive_contraction_coverage(self.coverage(), other.coverage(), &output_sites)?;
+        let result_coverage = if let Some(wanted_set) = wanted {
+            let mut canonical_wanted: Vec<Projector> = wanted_set.iter().cloned().collect();
+            canonical_wanted.sort_by(Projector::canonical_cmp);
+            for projector in &canonical_wanted {
+                ensure_covered(projector, derived_coverage.as_deref())?;
+            }
+            Some(canonical_wanted)
+        } else {
+            derived_coverage
+        };
+
+        let site_positions =
+            output_site_positions(left_template.data(), right_template.data(), &output_sites);
+        if let Some(sites) = item_sites {
+            // Validate item_sites against the output site space up front so
+            // invalid or contracted sites are rejected even when `wanted` is
+            // empty or matches no pairs.
+            let _ = resolve_output_item_sites(&site_positions, sites)?;
+        }
+
+        // Plan compatible pairs in exact canonical left-then-right order and
+        // group them by output projector without changing pair order inside any
+        // output projector group.
+        let mut groups: Vec<OutputGroup<'_, V>> = Vec::new();
+        let mut positions: HashMap<Projector, usize> = HashMap::new();
+        self.for_each_planned_pair(other, center, wanted, |(left, right, output)| {
+            match positions.get(&output) {
+                Some(&position) => groups[position].1.push((left, right)),
+                None => {
+                    positions.insert(output.clone(), groups.len());
+                    groups.push((output, vec![(left, right)]));
+                }
+            }
+            Ok(())
+        })?;
+
+        let items = group_output_items(&site_positions, groups, item_sites)?;
+        let indexed_items: Vec<(usize, Vec<OutputGroup<'_, V>>)> =
+            items.into_iter().enumerate().collect();
+        let duplicate_options = truncation_options_from_contraction(&options);
+        let first_error_idx = AtomicUsize::new(usize::MAX);
+
+        let outcome = map_in_lanes(
+            lanes,
+            indexed_items,
+            |(item_idx, output_groups),
+             lane|
+             -> std::result::Result<Option<Result<Vec<SubDomainTreeTN<V>>>>, String> {
+                if item_idx > first_error_idx.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let mut session = Session::new(lane);
+                let mut item_subdomains = Vec::with_capacity(output_groups.len());
+
+                let run_item = || -> Result<Option<Vec<SubDomainTreeTN<V>>>> {
+                    for (expected_output, pairs) in output_groups {
+                        if item_idx > first_error_idx.load(Ordering::Acquire) {
+                            return Ok(None);
+                        }
+                        let mut contributions = Vec::with_capacity(pairs.len());
+                        for (left, right) in pairs {
+                            if item_idx > first_error_idx.load(Ordering::Acquire) {
+                                return Ok(None);
+                            }
+                            #[cfg(test)]
+                            LANE_CONTRACTED_PAIRS.fetch_add(1, Ordering::Relaxed);
+                            let Some(contribution) = left.contract_partition_pair_on_session(
+                                right,
+                                center,
+                                options.clone(),
+                                &mut session,
+                            )?
+                            else {
+                                continue;
+                            };
+                            debug_assert_eq!(
+                                contribution.projector(),
+                                &expected_output,
+                                "predicted output projector differs from the contracted pair's"
+                            );
+                            contributions.push(contribution);
+                        }
+                        if contributions.is_empty() {
+                            continue;
+                        }
+                        if contributions.len() == 1 {
+                            item_subdomains.extend(contributions.pop());
+                            continue;
+                        }
+                        let terms: Vec<_> = contributions.iter().collect();
+                        SubDomainTreeTN::ensure_exact_sum_within(
+                            &terms,
+                            group_sum_limit_bytes,
+                            "contract",
+                        )?;
+                        let mut combined = SubDomainTreeTN::exact_sum_checked_on_session(
+                            &terms,
+                            sum_engine,
+                            &mut session,
+                        )?;
+                        combined.truncate_on_session(center, duplicate_options, &mut session)?;
+                        item_subdomains.push(combined);
+                    }
+                    Ok(Some(item_subdomains))
+                };
+
+                match run_item() {
+                    Ok(Some(subdomains)) => Ok(Some(Ok(subdomains))),
+                    Ok(None) => Ok(None),
+                    Err(err) => {
+                        first_error_idx.fetch_min(item_idx, Ordering::AcqRel);
+                        Ok(Some(Err(err)))
+                    }
+                }
+            },
+        );
+
+        let per_item = match outcome {
+            Ok(results) => results,
+            Err(error) => {
+                return Err(PartitionedTreeTNError::LaneFanOut {
+                    message: format!("the lane executor failed: {error}"),
+                });
+            }
+        };
+
+        let mut subdomains = Vec::new();
+        for (item_idx, slot) in per_item.into_iter().enumerate() {
+            let Some(result) = slot else {
+                return Err(PartitionedTreeTNError::LaneFanOut {
+                    message: format!(
+                        "contraction item {item_idx} was skipped without an earlier recorded error"
+                    ),
+                });
+            };
+            subdomains.extend(result?);
+        }
+
+        let result = PartitionedTreeTN::from_subdomains(subdomains)?;
+        Ok(result.with_canonical_coverage(result_coverage))
+    }
+}

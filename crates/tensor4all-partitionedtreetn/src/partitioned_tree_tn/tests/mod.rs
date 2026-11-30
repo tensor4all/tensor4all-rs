@@ -16,6 +16,7 @@ use tensor4all_treetn::TreeTN;
 mod exact_unit_bond;
 mod group_sum_limit;
 mod iteration_order;
+mod lanes_contract;
 mod refinement_limit;
 
 const BRANCHES: usize = 3;
