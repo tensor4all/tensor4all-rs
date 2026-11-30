@@ -12,9 +12,10 @@ use tensor4all_treetn::{TreeTN, TruncationOptions};
 
 use super::{ensure_center, PartitionedTreeTN};
 use crate::error::{PartitionedTreeTNError, Result};
-use crate::patching::BudgetAllocation;
+use crate::patching::{
+    checked_finite_sum, subdomain_volume, validate_adaptive_truncation_options, BudgetAllocation,
+};
 use crate::projector::Projector;
-use crate::subdomain_tree_tn::SubDomainTreeTN;
 
 type SitePositions<V> = HashMap<DynIndex, (V, usize, usize)>;
 type LogicalKey<V> = Vec<(V, usize, usize)>;
@@ -57,61 +58,6 @@ where
         .collect();
     entries.sort_by(|a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
     entries
-}
-
-fn validate_adaptive_options(cutoff: f64, max_bond_dim: Option<usize>) -> Result<()> {
-    if !cutoff.is_finite() || cutoff < 0.0 {
-        return Err(PartitionedTreeTNError::InvalidOptions {
-            operation: "patching",
-            reason: "cutoff must be finite and non-negative",
-        });
-    }
-    if max_bond_dim == Some(0) {
-        return Err(PartitionedTreeTNError::InvalidOptions {
-            operation: "patching",
-            reason: "max_bond_dim must be at least 1",
-        });
-    }
-    Ok(())
-}
-
-fn subdomain_volume<V>(subdomain: &SubDomainTreeTN<V>) -> Result<usize>
-where
-    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
-{
-    subdomain
-        .all_indices()
-        .into_iter()
-        .try_fold(1usize, |product, index| {
-            if index.dim == 0 {
-                return Err(PartitionedTreeTNError::InvalidOptions {
-                    operation: "patching",
-                    reason: "TreeTN site indices must have positive dimensions",
-                });
-            }
-            let factor = if subdomain.projector().is_projected_at(&index) {
-                1
-            } else {
-                index.dim
-            };
-            product
-                .checked_mul(factor)
-                .ok_or(PartitionedTreeTNError::VolumeOverflow)
-        })
-}
-
-fn checked_finite_sum(values: impl IntoIterator<Item = f64>) -> Result<f64> {
-    values.into_iter().try_fold(0.0, |sum, value| {
-        if !value.is_finite() {
-            return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
-        }
-        let next = sum + value;
-        if next.is_finite() {
-            Ok(next)
-        } else {
-            Err(PartitionedTreeTNError::NonFiniteAdaptiveValue)
-        }
-    })
 }
 
 fn truncation_options(
@@ -252,7 +198,7 @@ pub fn truncate_adaptive_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    validate_adaptive_options(cutoff, max_bond_dim)?;
+    validate_adaptive_truncation_options(cutoff, max_bond_dim)?;
     partitioned.validate_contents()?;
     let coverage = partitioned.coverage().map(|cov| cov.to_vec());
     if partitioned.is_empty() {
