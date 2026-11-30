@@ -1,10 +1,9 @@
 //! Per-patch and grouped patch mapping on caller-owned scheduler lanes
 //! (#1495, #1498).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::sync::Mutex;
 
 use hataori::{map_in_lanes, MapInError};
 use hataori_tenferro::TenferroLanes;
@@ -12,52 +11,38 @@ use tensor4all_core::DynIndex;
 use tensor4all_tensorbackend::explicit::Session;
 
 use crate::error::{PartitionedTreeTNError, Result};
+use crate::partitioned_tree_tn::groups::GroupOutputCollector;
 use crate::partitioned_tree_tn::PartitionedTreeTN;
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
 
 /// Distribute `items` over `lanes`, opening an explicit [`Session`] per lane
-/// item and preserving the first typed [`PartitionedTreeTNError`] in input
-/// item order.
-fn run_in_lanes<Item, Out, F>(lanes: &mut TenferroLanes, items: Vec<Item>, f: F) -> Result<Vec<Out>>
+/// item, and return every item's own result in input item order.
+///
+/// Callback errors are returned as data, never short-circuited, so callers can
+/// apply the shared "first fault in group order wins" rule (see
+/// `GroupOutputCollector`) over callback results and output validation
+/// together. Only an executor failure is an `Err` here.
+fn run_in_lanes<Item, Out, F>(
+    lanes: &mut TenferroLanes,
+    items: Vec<Item>,
+    f: F,
+) -> Result<Vec<Result<Out>>>
 where
     Item: Send,
     Out: Send,
     F: Fn(Item, &mut Session<'_>) -> Result<Out> + Sync,
 {
-    let indexed_items: Vec<(usize, Item)> = items.into_iter().enumerate().collect();
-    let errors: Mutex<Vec<Option<PartitionedTreeTNError>>> =
-        Mutex::new((0..indexed_items.len()).map(|_| None).collect());
-
-    let outcome = map_in_lanes(lanes, indexed_items, |(item_idx, item), lane| {
+    let outcome = map_in_lanes(lanes, items, |item, lane| {
         let mut session = Session::new(lane);
-        f(item, &mut session).map_err(|err| {
-            let msg = err.to_string();
-            if let Ok(mut slots) = errors.lock()
-                && let Some(slot) = slots.get_mut(item_idx)
-            {
-                *slot = Some(err);
-            }
-            msg
-        })
+        Ok::<_, String>(f(item, &mut session))
     });
 
     match outcome {
         Ok(results) => Ok(results),
-        Err(MapInError::Callback(error)) => {
-            let stored = errors
-                .into_inner()
-                .unwrap_or_default()
-                .into_iter()
-                .flatten()
-                .next();
-            match stored {
-                Some(err) => Err(err),
-                None => Err(PartitionedTreeTNError::LaneFanOut {
-                    message: format!("a lane callback failed without a recorded error: {error}"),
-                }),
-            }
-        }
+        Err(MapInError::Callback(error)) => Err(PartitionedTreeTNError::LaneFanOut {
+            message: format!("a lane callback failed unexpectedly: {error}"),
+        }),
         Err(error) => Err(PartitionedTreeTNError::LaneFanOut {
             message: format!("the lane executor failed: {error}"),
         }),
@@ -160,7 +145,9 @@ where
         F: Fn(&SubDomainTreeTN<V>, &mut Session<'_>) -> Result<SubDomainTreeTN<V>> + Sync,
     {
         let patches: Vec<&SubDomainTreeTN<V>> = self.iter().map(|(_, patch)| patch).collect();
-        let mapped = run_in_lanes(lanes, patches, |patch, session| f(patch, session))?;
+        let mapped = run_in_lanes(lanes, patches, |patch, session| f(patch, session))?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
         Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())
     }
 
@@ -308,32 +295,24 @@ where
             groups.into_iter().collect();
         ordered_groups.sort_by(|(left, _), (right, _)| left.canonical_cmp(right));
 
+        let group_projectors: Vec<Projector> = ordered_groups
+            .iter()
+            .map(|(proj, _)| proj.clone())
+            .collect();
         let group_results = run_in_lanes(
             lanes,
             ordered_groups,
-            |(group_proj, group_patches), session| {
-                let out_patches = f(&group_proj, &group_patches, session)?;
-                for out_patch in &out_patches {
-                    for idx in group_by {
-                        if out_patch.projector().get(idx) != group_proj.get(idx) {
-                            return Err(PartitionedTreeTNError::ProjectorMismatch);
-                        }
-                    }
-                }
-                Ok(out_patches)
-            },
+            |(group_proj, group_patches), session| f(&group_proj, &group_patches, session),
         )?;
 
-        let mut mapped = Vec::new();
-        let mut seen_projectors = HashSet::new();
-        for out_patches in group_results {
-            for out_patch in out_patches {
-                if !seen_projectors.insert(out_patch.projector().clone()) {
-                    return Err(PartitionedTreeTNError::OverlappingProjectors);
-                }
-                mapped.push(out_patch);
-            }
+        // The first fault in group order wins: every group's callback result
+        // and output validation go through the same collector as the serial
+        // path, in group order, regardless of completion order.
+        let mut collector = GroupOutputCollector::new(group_by);
+        for (group_proj, result) in group_projectors.iter().zip(group_results) {
+            collector.accept(group_proj, result?)?;
         }
+        let mapped = collector.into_mapped();
 
         Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())
     }
