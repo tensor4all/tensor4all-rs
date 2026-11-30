@@ -12,6 +12,7 @@ mod chunking;
 mod components;
 mod edge_cut;
 mod evaluation;
+mod generic_pairwise_fold;
 mod grouped_contraction;
 mod heavy_measurements;
 mod measurements;

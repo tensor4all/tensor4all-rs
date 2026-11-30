@@ -254,11 +254,65 @@ impl<'route, 'session> CachedEvaluationRoute<'route, 'session> {
         operands: &[&IdxTensor],
         options: ContractionOptions<'_>,
     ) -> Result<IdxTensor> {
+        #[cfg(test)]
+        {
+            GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
+                let mut counts = cell.get();
+                counts.max_contract_nary_arity = counts.max_contract_nary_arity.max(operands.len());
+                cell.set(counts);
+            });
+            if operands.len() == 2 {
+                GENERIC_CONTRACTION_TEST_STEPS.with(|steps| {
+                    steps.borrow_mut().push((
+                        operands[0].indices().to_vec(),
+                        operands[1].indices().to_vec(),
+                    ));
+                });
+            }
+        }
         match self.session.as_mut() {
             None => contract_with_options(operands, options).map_err(anyhow::Error::from),
-            Some(session) => contract_with_options_on_session(session, operands, options)
-                .map_err(anyhow::Error::from),
+            Some(session) => {
+                #[cfg(test)]
+                GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
+                    let mut counts = cell.get();
+                    counts.pairwise_session_steps += 1;
+                    cell.set(counts);
+                });
+                contract_with_options_on_session(session, operands, options)
+                    .map_err(anyhow::Error::from)
+            }
         }
+    }
+
+    /// Folds `operands` left-to-right pairwise in their assembled positional
+    /// order so the generic evaluator path never invokes an N-ary contraction
+    /// planner, while keeping every pairwise step on the same `route` / session.
+    fn contract_pairwise(
+        &mut self,
+        operands: Vec<IdxTensor>,
+        options: ContractionOptions<'_>,
+    ) -> Result<IdxTensor> {
+        let mut iter = operands.into_iter();
+        let mut acc = iter
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("contract_pairwise requires at least one operand"))?;
+        #[cfg(test)]
+        GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
+            let mut counts = cell.get();
+            counts.pairwise_fold_calls += 1;
+            cell.set(counts);
+        });
+        for operand in iter {
+            acc = self.contract_nary(&[&acc, &operand], options)?;
+            #[cfg(test)]
+            GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
+                let mut counts = cell.get();
+                counts.pairwise_steps += 1;
+                cell.set(counts);
+            });
+        }
+        Ok(acc)
     }
 
     fn select_indices(
@@ -376,6 +430,46 @@ const BRANCH_BLAS_WORK_THRESHOLD: usize = 4096;
 /// not, so beyond this size the flat kernel runs instead and allocates
 /// nothing. At 4 Mi scalars this is 32 MiB of `f64` or 64 MiB of `Complex64`.
 const MULTI_BRANCH_MAX_PREPARED_ELEMENTS: usize = 1 << 22;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct GenericContractionTestCounts {
+    pairwise_fold_calls: usize,
+    pairwise_steps: usize,
+    pairwise_session_steps: usize,
+    max_contract_nary_arity: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static GENERIC_CONTRACTION_TEST_COUNTS: std::cell::Cell<GenericContractionTestCounts> =
+        const {
+            std::cell::Cell::new(GenericContractionTestCounts {
+                pairwise_fold_calls: 0,
+                pairwise_steps: 0,
+                pairwise_session_steps: 0,
+                max_contract_nary_arity: 0,
+            })
+        };
+    static GENERIC_CONTRACTION_TEST_STEPS: std::cell::RefCell<Vec<(Vec<DynIndex>, Vec<DynIndex>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn reset_generic_contraction_test_counts() {
+    GENERIC_CONTRACTION_TEST_COUNTS.set(GenericContractionTestCounts::default());
+    GENERIC_CONTRACTION_TEST_STEPS.with(|steps| steps.borrow_mut().clear());
+}
+
+#[cfg(test)]
+fn generic_contraction_test_counts() -> GenericContractionTestCounts {
+    GENERIC_CONTRACTION_TEST_COUNTS.get()
+}
+
+#[cfg(test)]
+fn generic_contraction_test_steps() -> Vec<(Vec<DynIndex>, Vec<DynIndex>)> {
+    GENERIC_CONTRACTION_TEST_STEPS.with(|steps| steps.borrow().clone())
+}
 
 // [AI Supplied] Test-only A/B seam for independently checking whether the
 // existing generic `contract_with_options` path can replace the specialized
@@ -5289,8 +5383,7 @@ where
 
         let retain = [assignment_index.clone()];
         let options = ContractionOptions::new().with_retain_indices(&retain);
-        let operand_refs = operands.iter().collect::<Vec<_>>();
-        let tensor = route.contract_nary(&operand_refs, options).context(
+        let tensor = route.contract_pairwise(operands, options).context(
             "TreeTNCachedEvaluator::evaluate_batched: failed to contract batched directed message",
         )?;
         let tensor = ensure_assignment_axis_last(tensor, &assignment_index, route)?;
@@ -6041,8 +6134,7 @@ where
         } else {
             let retain = [point_index.clone()];
             let options = ContractionOptions::new().with_retain_indices(&retain);
-            let operand_refs = operands.iter().collect::<Vec<_>>();
-            route.contract_nary(&operand_refs, options).context(
+            route.contract_pairwise(operands, options).context(
                 "TreeTNCachedEvaluator::evaluate_batched: failed to contract center batch",
             )?
         };

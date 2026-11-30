@@ -1,0 +1,1 @@
+- `tensor4all-treetn`: Fold `TreeTNCachedEvaluator`'s generic-path N-ary contractions (batched directed messages and center batches for multi-site nodes and `f32`/`Complex32` trees) left-to-right pairwise in positional order on the same execution route/session, removing N-ary planner dependence from those calls (#1561).
