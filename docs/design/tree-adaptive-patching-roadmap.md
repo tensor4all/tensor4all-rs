@@ -516,11 +516,13 @@ Scope:
   execution order;
 - a documented outer/inner parallelism policy.
 
-Remaining accepted generic-path prerequisite (M3 open question 8): (c) raw
-kernels of `TreeTNCachedEvaluator` for site-free nodes, then (a) pairwise
-positional generic contractions. These remove generic-message overhead and
-make the evaluator independent of planner choices; they remain the local M7
-work by the 2026-11-27 decision in
+Remaining accepted generic-path prerequisite (M3 open question 8):
+(c) raw kernels of `TreeTNCachedEvaluator` for site-free nodes (`f64`/`Complex64`)
+is **done** ([#1559](https://github.com/tensor4all/tensor4all-rs/issues/1559));
+(a) pairwise positional generic contractions (multi-site nodes and `f32`/`c32`)
+is **still open**. Together these remove generic-message overhead for site-free
+nodes and make the generic evaluator independent of planner choices; (a) remains
+open local M7 work by the 2026-11-27 decision in
 [#1497](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7229306374).
 They are not evidence of a continuing default-planner defect.
 
