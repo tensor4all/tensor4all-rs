@@ -426,8 +426,47 @@ where
     }
 
     /// Construct an eagerly masked subdomain on a caller-held explicit `Session`,
-    /// without entering the process-global backend.
-    pub(crate) fn new_on_session(
+    /// without entering the process-global execution backend.
+    ///
+    /// Identical to [`Self::new`] except that every local index mask contraction
+    /// runs on `session` instead of the process-global default backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::Empty`] for a zero-node input or
+    /// [`PartitionedTreeTNError::InvalidTopology`] for a non-tree input,
+    /// [`PartitionedTreeTNError::DTypeMismatch`] or
+    /// [`PartitionedTreeTNError::UnsupportedDType`] for invalid node dtypes,
+    /// [`PartitionedTreeTNError::ProjectorIndexNotFound`] for an absent full
+    /// site identity, [`PartitionedTreeTNError::ProjectorCoordinateOutOfBounds`]
+    /// for an invalid coordinate, or a typed backend/TreeTN error when local
+    /// masking or rebuilding fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{Projector, SubDomainTreeTN};
+    /// use tensor4all_tensorbackend::explicit::Session;
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![site.clone()], vec![1.0_f64, 2.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    /// let subdomain = SubDomainTreeTN::new_on_session(
+    ///     tree,
+    ///     Projector::from_pairs([(site.clone(), 0)])?,
+    ///     &mut session,
+    /// )?;
+    /// assert_eq!(subdomain.projector().get(&site), Some(0));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new_on_session(
         data: TreeTN<IdxTensor, V>,
         projector: Projector,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
@@ -532,8 +571,53 @@ where
     /// Project this subdomain onto `projector` on a caller-owned explicit `Session`.
     ///
     /// Identical to [`Self::project`] except that every index mask contraction
-    /// runs on `session` instead of the process-global execution backend.
-    pub(crate) fn project_on_session(
+    /// runs on `session` instead of the process-global execution backend. A
+    /// conflicting projector returns `Ok(None)` without changing `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ProjectorIndexNotFound`] or
+    /// [`PartitionedTreeTNError::ProjectorCoordinateOutOfBounds`] for invalid
+    /// restrictions, [`PartitionedTreeTNError::TensorStorage`] or
+    /// [`PartitionedTreeTNError::TensorConstruction`] when masking fails, and
+    /// [`PartitionedTreeTNError::TreeTN`] when site-space validation or rebuilding
+    /// the TreeTN fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{Projector, SubDomainTreeTN};
+    /// use tensor4all_tensorbackend::explicit::Session;
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let left = DynIndex::new_dyn(2);
+    /// let right = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(
+    ///         vec![left.clone(), right.clone()],
+    ///         vec![1.0_f64, 2.0, 3.0, 4.0],
+    ///     )?],
+    ///     vec![0usize],
+    /// )?;
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    /// let source = SubDomainTreeTN::new_on_session(
+    ///     tree,
+    ///     Projector::from_pairs([(left.clone(), 0)])?,
+    ///     &mut session,
+    /// )?;
+    /// let result = source.project_on_session(
+    ///     &Projector::from_pairs([(right.clone(), 1)])?,
+    ///     &mut session,
+    /// )?;
+    /// let result = result.ok_or("conflicting projector")?;
+    /// assert_eq!(result.projector().get(&left), Some(0));
+    /// assert_eq!(result.projector().get(&right), Some(1));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn project_on_session(
         &self,
         projector: &Projector,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
