@@ -12,8 +12,9 @@ use super::{
     PartitionedTreeTN,
 };
 use crate::error::{PartitionedTreeTNError, Result};
+use crate::projector::index::ProjectorIndex;
 use crate::projector::Projector;
-use crate::subdomain_tree_tn::SubDomainTreeTN;
+use crate::subdomain_tree_tn::{validate_projector_against_data, SubDomainTreeTN};
 
 impl<V> PartitionedTreeTN<V>
 where
@@ -24,17 +25,56 @@ where
         projectors: &[Projector],
         lanes: &mut TenferroLanes,
     ) -> Result<Vec<SubDomainTreeTN<V>>> {
-        let mut pairs: Vec<(&SubDomainTreeTN<V>, &Projector)> =
-            Vec::with_capacity(self.len().saturating_mul(projectors.len()));
-        for patch in self.ordered_patches() {
-            for projector in projectors {
-                pairs.push((patch, projector));
+        let ordered = self.ordered_patches();
+        let Some(&first_patch) = ordered.first() else {
+            return Ok(Vec::new());
+        };
+        if projectors.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // `self.validate_contents()` guarantees every patch shares one site
+        // space, so validating `projectors` once against `first_patch` finds
+        // the exact first projector error that serial `(ordered, projectors)`
+        // iteration would hit, while allowing lane dispatch to visit only
+        // intersecting `(patch, projector)` pairs.
+        let mut first_invalid: Option<(usize, PartitionedTreeTNError)> = None;
+        for (idx, projector) in projectors.iter().enumerate() {
+            if let Err(err) = validate_projector_against_data(first_patch.data(), projector) {
+                first_invalid = Some((idx, err));
+                break;
+            }
+        }
+
+        let valid_len = first_invalid.as_ref().map_or(projectors.len(), |(i, _)| *i);
+        let valid_refs: Vec<&Projector> = projectors[..valid_len].iter().collect();
+        let proj_index = ProjectorIndex::new(&valid_refs);
+
+        let mut pairs: Vec<(&SubDomainTreeTN<V>, &Projector)> = Vec::new();
+        if let Some((_, first_err)) = first_invalid {
+            for pos in proj_index.overlapping(first_patch.projector()) {
+                pairs.push((first_patch, valid_refs[pos]));
+            }
+            if !pairs.is_empty() {
+                let results = run_in_lanes(lanes, pairs, |(patch, projector), session| {
+                    patch.project_on_session(projector, session)
+                })?;
+                for result in results {
+                    let _ = result?;
+                }
+            }
+            return Err(first_err);
+        }
+
+        for patch in ordered {
+            for pos in proj_index.overlapping(patch.projector()) {
+                pairs.push((patch, valid_refs[pos]));
             }
         }
         let results = run_in_lanes(lanes, pairs, |(patch, projector), session| {
             patch.project_on_session(projector, session)
         })?;
-        let mut projected_patches = Vec::new();
+        let mut projected_patches = Vec::with_capacity(results.len());
         for result in results {
             if let Some(projected) = result? {
                 projected_patches.push(projected);
