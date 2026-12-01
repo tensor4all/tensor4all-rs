@@ -63,6 +63,26 @@ use tensor4all_treetn::{
 /// Pairs where both operands have a link dimension
 /// above one use the requested contraction method as usual.
 ///
+/// # Scalar-prefactor patches
+///
+/// When a unit-bond operand acts as a scalar multiple of the identity on the
+/// other operand (every node tensor is either a scalar on empty site legs or
+/// `c_v * delta(s_in, s_out)` on a contracted/output site pair), [`PartitionedTreeTN::contract`],
+/// [`PartitionedTreeTN::contract_selected`], [`PartitionedTreeTN::contract_on_lanes`],
+/// and [`PartitionedTreeTN::contract_selected_on_lanes`] multiply the product of
+/// the per-node scalars into a single tensor of the other operand via
+/// [`TreeTN::scale`] / [`TreeTN::scale_on_session`] after reindexing `s_in` to
+/// `s_out`. This preserves the other operand's link dimensions without
+/// contracting the full network, and contracting two such prefactor operands
+/// yields a scalar-prefactor patch with the product of their scalars.
+///
+/// Because scalar-prefactor patches use the existing [`SubDomainTreeTN`]
+/// representation with no separate patch kind, non-contraction operations such
+/// as [`PartitionedTreeTN::add`], [`PartitionedTreeTN::add_truncated`],
+/// [`PartitionedTreeTN::truncate`], and [`PartitionedTreeTN::refine_to`] handle
+/// them through standard [`TreeTN`] operations whenever their site spaces and
+/// dtypes match.
+///
 /// A single contribution is returned without further truncation. Multiple
 /// contributions to one output projector are still summed exactly and
 /// truncated once with `contraction`'s policy, including exact patch pairs.

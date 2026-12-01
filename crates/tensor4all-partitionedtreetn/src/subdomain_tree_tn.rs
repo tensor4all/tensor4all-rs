@@ -7,8 +7,8 @@ use std::hash::Hash;
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
 use tensor4all_core::{
-    validate_svd_truncation_options, DynIndex, IdxTensor, IndexLike, SvdTruncationOptionsError,
-    TagSetLike, TensorElement,
+    validate_svd_truncation_options, AnyScalar, DynIndex, IdxTensor, IndexLike,
+    SvdTruncationOptionsError, TagSetLike, TensorElement, TensorIndex,
 };
 use tensor4all_treetn::{
     contraction::{self, ContractionMethod, ContractionOptions, ContractionTopology},
@@ -72,6 +72,10 @@ pub(crate) type PatchOrderKey<V> = (
     Vec<(V, usize)>,
     Vec<(V, usize, usize)>,
 );
+
+#[cfg(test)]
+pub(crate) static SCALAR_PREFACTOR_FAST_PATHS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 thread_local! {
@@ -1088,18 +1092,26 @@ where
             return Ok(None);
         };
         let data = if self.max_bond_dim() == 1 || other.max_bond_dim() == 1 {
-            let topology = if options.method == ContractionMethod::Zipup {
-                ContractionTopology::PruneScalarSubtrees
+            if let Some((target, scalar, replacements)) =
+                self.try_scalar_prefactor_pair(other, &options)
+            {
+                #[cfg(test)]
+                SCALAR_PREFACTOR_FAST_PATHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                apply_scalar_prefactor_on_session(&target.data, scalar, &replacements, session)?
             } else {
-                ContractionTopology::PreserveInputTopology
-            };
-            contraction::contract_local_exact_on_session(
-                &self.data,
-                &other.data,
-                center,
-                topology,
-                session,
-            )?
+                let topology = if options.method == ContractionMethod::Zipup {
+                    ContractionTopology::PruneScalarSubtrees
+                } else {
+                    ContractionTopology::PreserveInputTopology
+                };
+                contraction::contract_local_exact_on_session(
+                    &self.data,
+                    &other.data,
+                    center,
+                    topology,
+                    session,
+                )?
+            }
         } else {
             contraction::contract_on_session(&self.data, &other.data, center, options, session)?
         };
@@ -1117,16 +1129,146 @@ where
             return Ok(None);
         };
         let data = if exact_unit_bonds && (self.max_bond_dim() == 1 || other.max_bond_dim() == 1) {
-            let topology = if options.method == ContractionMethod::Zipup {
-                ContractionTopology::PruneScalarSubtrees
+            if let Some((target, scalar, replacements)) =
+                self.try_scalar_prefactor_pair(other, &options)
+            {
+                #[cfg(test)]
+                SCALAR_PREFACTOR_FAST_PATHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                apply_scalar_prefactor(&target.data, scalar, &replacements)?
             } else {
-                ContractionTopology::PreserveInputTopology
-            };
-            contraction::contract_local_exact(&self.data, &other.data, center, topology)?
+                let topology = if options.method == ContractionMethod::Zipup {
+                    ContractionTopology::PruneScalarSubtrees
+                } else {
+                    ContractionTopology::PreserveInputTopology
+                };
+                contraction::contract_local_exact(&self.data, &other.data, center, topology)?
+            }
         } else {
             contraction::contract(&self.data, &other.data, center, options)?
         };
         self.finish_pair_contraction(data, merged).map(Some)
+    }
+
+    /// Detect whether either unit-bond operand acts as a scalar multiple of the
+    /// identity on the other operand, returning `(target, scalar, replacements)`.
+    fn try_scalar_prefactor_pair<'a>(
+        &'a self,
+        other: &'a Self,
+        options: &ContractionOptions,
+    ) -> Option<(&'a Self, AnyScalar, IndexReplacements)> {
+        if self.max_bond_dim() == 1 {
+            if let Some((scalar, replacements)) = self.try_extract_scalar_prefactor(other, options)
+            {
+                return Some((other, scalar, replacements));
+            }
+        }
+        if other.max_bond_dim() == 1 {
+            if let Some((scalar, replacements)) = other.try_extract_scalar_prefactor(self, options)
+            {
+                return Some((self, scalar, replacements));
+            }
+        }
+        None
+    }
+
+    fn try_extract_scalar_prefactor(
+        &self,
+        target: &Self,
+        options: &ContractionOptions,
+    ) -> Option<(AnyScalar, Vec<(DynIndex, DynIndex)>)> {
+        let kind = self.scalar_kind().ok()??;
+        match kind {
+            ScalarKind::F64 => {
+                self.extract_scalar_prefactor_typed::<f64>(target, options, 1.0, 0.0)
+            }
+            ScalarKind::F32 => {
+                self.extract_scalar_prefactor_typed::<f32>(target, options, 1.0, 0.0)
+            }
+            ScalarKind::C64 => self.extract_scalar_prefactor_typed::<num_complex::Complex64>(
+                target,
+                options,
+                num_complex::Complex64::new(1.0, 0.0),
+                num_complex::Complex64::new(0.0, 0.0),
+            ),
+            ScalarKind::C32 => self.extract_scalar_prefactor_typed::<num_complex::Complex32>(
+                target,
+                options,
+                num_complex::Complex32::new(1.0, 0.0),
+                num_complex::Complex32::new(0.0, 0.0),
+            ),
+        }
+    }
+
+    fn extract_scalar_prefactor_typed<T>(
+        &self,
+        target: &Self,
+        options: &ContractionOptions,
+        one: T,
+        zero: T,
+    ) -> Option<(AnyScalar, Vec<(DynIndex, DynIndex)>)>
+    where
+        T: tensor4all_tensorbackend::StorageScalar
+            + Copy
+            + PartialEq
+            + std::ops::MulAssign
+            + Into<AnyScalar>,
+    {
+        let mut names = self.data.node_names();
+        names.sort();
+        let mut product = one;
+        let mut replacements = Vec::new();
+        for name in names {
+            let node_idx = self.data.node_index(&name)?;
+            let tensor = self.data.tensor(node_idx)?;
+            let p_sites = self.data.node_site_indices(&name).unwrap_or_default();
+            let t_sites = target.data.node_site_indices(&name).unwrap_or_default();
+            let mut contracted = Vec::new();
+            let mut uncontracted = Vec::new();
+            for site in p_sites {
+                if t_sites.contains(&site) {
+                    contracted.push(site);
+                } else {
+                    uncontracted.push(site);
+                }
+            }
+            match (contracted.len(), uncontracted.len()) {
+                (0, 0) => {
+                    if options.method == ContractionMethod::Zipup
+                        && t_sites.is_empty()
+                        && self.node_count() > 1
+                    {
+                        return None;
+                    }
+                    let factor = tensor
+                        .with_dense_host_slice::<T, _>(|values| {
+                            (values.len() == 1).then_some(values[0])
+                        })
+                        .ok()??;
+                    product *= factor;
+                }
+                (1, 1) => {
+                    let s_in = &contracted[0];
+                    let s_out = &uncontracted[0];
+                    let d = s_in.dim;
+                    if d == 0 || d != s_out.dim {
+                        return None;
+                    }
+                    let pos_in = tensor.indices().iter().position(|idx| idx == s_in)?;
+                    let pos_out = tensor.indices().iter().position(|idx| idx == s_out)?;
+                    let in_first = pos_in < pos_out;
+                    let active_in = target.projector().get(s_in);
+                    let factor = tensor
+                        .with_dense_host_slice::<T, _>(|values| {
+                            extract_matrix_scalar_identity(values, d, in_first, active_in, zero)
+                        })
+                        .ok()??;
+                    product *= factor;
+                    replacements.push((s_in.clone(), s_out.clone()));
+                }
+                _ => return None,
+            }
+        }
+        Some((product.into(), replacements))
     }
 
     /// Probe a pair through the TreeTN outcome owner, retaining the ordinary
@@ -1304,6 +1446,96 @@ where
             .inner(&other.data)
             .map_err(PartitionedTreeTNError::from)
     }
+}
+
+type IndexReplacements = Vec<(DynIndex, DynIndex)>;
+
+fn extract_matrix_scalar_identity<T: Copy + PartialEq>(
+    values: &[T],
+    dim: usize,
+    in_first: bool,
+    active_in: Option<usize>,
+    zero: T,
+) -> Option<T> {
+    if values.len() != dim.checked_mul(dim)? {
+        return None;
+    }
+    if let Some(k) = active_in {
+        if k >= dim {
+            return None;
+        }
+        let diag = values[k + k * dim];
+        for j in 0..dim {
+            if j == k {
+                continue;
+            }
+            let entry = if in_first {
+                values[k + j * dim]
+            } else {
+                values[j + k * dim]
+            };
+            if entry != zero {
+                return None;
+            }
+        }
+        return Some(diag);
+    }
+    let diag = values[0];
+    for col in 0..dim {
+        for row in 0..dim {
+            let entry = values[row + col * dim];
+            if row == col {
+                if entry != diag {
+                    return None;
+                }
+            } else if entry != zero {
+                return None;
+            }
+        }
+    }
+    Some(diag)
+}
+
+fn replace_target_site_indices<V>(
+    data: &TreeTN<IdxTensor, V>,
+    replacements: &[(DynIndex, DynIndex)],
+) -> Result<TreeTN<IdxTensor, V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut result = data.clone();
+    for (old, new) in replacements {
+        result =
+            TensorIndex::replaceind(&result, old, new).map_err(PartitionedTreeTNError::from)?;
+    }
+    Ok(result)
+}
+
+fn apply_scalar_prefactor<V>(
+    target: &TreeTN<IdxTensor, V>,
+    scalar: AnyScalar,
+    replacements: &[(DynIndex, DynIndex)],
+) -> Result<TreeTN<IdxTensor, V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut result = replace_target_site_indices(target, replacements)?;
+    result.scale_mut(scalar)?;
+    Ok(result)
+}
+
+fn apply_scalar_prefactor_on_session<V>(
+    target: &TreeTN<IdxTensor, V>,
+    scalar: AnyScalar,
+    replacements: &[(DynIndex, DynIndex)],
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> Result<TreeTN<IdxTensor, V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut result = replace_target_site_indices(target, replacements)?;
+    result.scale_mut_on_session(scalar, session)?;
+    Ok(result)
 }
 
 pub(crate) fn ensure_same_topology<V>(
