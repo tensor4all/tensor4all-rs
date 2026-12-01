@@ -24,6 +24,7 @@ mod groups;
 mod heavy_adaptive_l2_corner_miss;
 mod heavy_project_first_add;
 mod lanes_add;
+mod lanes_conj_norms;
 mod lanes_contract;
 mod lanes_linsolve;
 mod lanes_map;
