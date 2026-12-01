@@ -11,7 +11,10 @@ use std::sync::Mutex;
 use hataori_tenferro::TenferroLanes;
 use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
-use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorContractionLike, TensorIndex};
+use tensor4all_core::{
+    diag_idx_tensor, AnyScalar, DynIndex, IdxTensor, IdxTensorError, TensorContractionLike,
+    TensorIndex,
+};
 use tensor4all_partitionedtreetn::{
     PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
@@ -1159,6 +1162,14 @@ fn subdomain_new_and_project_on_session_parity_and_errors() {
     let expected_new_c64 = SubDomainTreeTN::new(c64_tree.clone(), proj_k0.clone()).unwrap();
     let expected_proj_c64 = expected_new_c64.project(&proj_s2).unwrap().unwrap();
 
+    // 3. Diagonal tensor constructed outside the held default backend.
+    let diag_a = DynIndex::new_dyn(2);
+    let diag_b = DynIndex::new_dyn(2);
+    let diag_tensor =
+        diag_idx_tensor(vec![diag_a.clone(), diag_b.clone()], vec![1.0_f64, 2.0]).unwrap();
+    let diag_tree = TreeTN::from_tensors(vec![diag_tensor], vec![0usize]).unwrap();
+    let diag_proj_a = Projector::from_pairs([(diag_a.clone(), 0)]).unwrap();
+
     // Run all on_session paths while holding the process-global default backend.
     let (actual_new_f64, actual_proj_f64, actual_new_c64, actual_proj_c64) =
         with_default_backend(|_global| {
@@ -1188,7 +1199,7 @@ fn subdomain_new_and_project_on_session_parity_and_errors() {
                 .unwrap()
                 .unwrap();
 
-            // Error paths on session: Empty tree, ProjectorIndexNotFound, ProjectorCoordinateOutOfBounds.
+            // Error paths on session: Empty tree, ProjectorIndexNotFound, and session-refused diagonal tensor.
             let empty_tree: TreeTN<IdxTensor, usize> = TreeTN::new();
             let empty_err =
                 SubDomainTreeTN::new_on_session(empty_tree, Projector::new(), &mut session)
@@ -1213,6 +1224,35 @@ fn subdomain_new_and_project_on_session_parity_and_errors() {
                 missing_proj_err,
                 PartitionedTreeTNError::ProjectorIndexNotFound { .. }
             ));
+
+            // Session admission refuses structured diagonal tensors, preserving the typed IdxTensorError source.
+            let diag_new_err = SubDomainTreeTN::new_on_session(
+                diag_tree.clone(),
+                diag_proj_a.clone(),
+                &mut session,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    diag_new_err,
+                    PartitionedTreeTNError::TensorConstruction { ref source }
+                        if source.downcast_ref::<IdxTensorError>().is_some()
+                ),
+                "expected TensorConstruction with IdxTensorError source, got {diag_new_err:?}"
+            );
+            let diag_unprojected =
+                SubDomainTreeTN::new_on_session(diag_tree, Projector::new(), &mut session).unwrap();
+            let diag_proj_err = diag_unprojected
+                .project_on_session(&diag_proj_a, &mut session)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    diag_proj_err,
+                    PartitionedTreeTNError::TensorConstruction { ref source }
+                        if source.downcast_ref::<IdxTensorError>().is_some()
+                ),
+                "expected TensorConstruction with IdxTensorError source, got {diag_proj_err:?}"
+            );
 
             (
                 actual_new_f64,
