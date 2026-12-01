@@ -426,8 +426,52 @@ where
     }
 
     /// Construct an eagerly masked subdomain on a caller-held explicit `Session`,
-    /// without entering the process-global backend.
-    pub(crate) fn new_on_session(
+    /// without entering the process-global execution backend.
+    ///
+    /// Constructs a `SubDomainTreeTN` on an explicit `session`, matching
+    /// [`Self::new`] on dense host tensors without gradient tracking (a strict
+    /// subset: structured/diagonal, AD-tracked, and device-resident operands
+    /// are refused on `session`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::Empty`] for a zero-node input or
+    /// [`PartitionedTreeTNError::InvalidTopology`] for a non-tree input,
+    /// [`PartitionedTreeTNError::DTypeMismatch`] or
+    /// [`PartitionedTreeTNError::UnsupportedDType`] for invalid node dtypes,
+    /// [`PartitionedTreeTNError::ProjectorIndexNotFound`] for an absent full
+    /// site identity, [`PartitionedTreeTNError::ProjectorCoordinateOutOfBounds`]
+    /// for an invalid coordinate, [`PartitionedTreeTNError::TensorStorage`] or
+    /// [`PartitionedTreeTNError::TensorConstruction`] when local masking fails
+    /// (including when a projected tensor is refused by `Session` admission,
+    /// such as structured/diagonal, AD-tracked, or device-resident operands),
+    /// or [`PartitionedTreeTNError::TreeTN`] when rebuilding the TreeTN fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{Projector, SubDomainTreeTN};
+    /// use tensor4all_tensorbackend::explicit::Session;
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![site.clone()], vec![1.0_f64, 2.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    /// let subdomain = SubDomainTreeTN::new_on_session(
+    ///     tree,
+    ///     Projector::from_pairs([(site.clone(), 0)])?,
+    ///     &mut session,
+    /// )?;
+    /// assert_eq!(subdomain.projector().get(&site), Some(0));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new_on_session(
         data: TreeTN<IdxTensor, V>,
         projector: Projector,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
@@ -531,9 +575,58 @@ where
 
     /// Project this subdomain onto `projector` on a caller-owned explicit `Session`.
     ///
-    /// Identical to [`Self::project`] except that every index mask contraction
-    /// runs on `session` instead of the process-global execution backend.
-    pub(crate) fn project_on_session(
+    /// Projects a `SubDomainTreeTN` on an explicit `session`, matching
+    /// [`Self::project`] on dense host tensors without gradient tracking (a
+    /// strict subset: structured/diagonal, AD-tracked, and device-resident
+    /// operands are refused on `session`). A conflicting projector returns
+    /// `Ok(None)` without changing `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ProjectorIndexNotFound`] or
+    /// [`PartitionedTreeTNError::ProjectorCoordinateOutOfBounds`] for invalid
+    /// restrictions, [`PartitionedTreeTNError::TensorStorage`] or
+    /// [`PartitionedTreeTNError::TensorConstruction`] when local masking fails
+    /// (including when a projected tensor is refused by `Session` admission,
+    /// such as structured/diagonal, AD-tracked, or device-resident operands),
+    /// and [`PartitionedTreeTNError::TreeTN`] when site-space validation or
+    /// rebuilding the TreeTN fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{Projector, SubDomainTreeTN};
+    /// use tensor4all_tensorbackend::explicit::Session;
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let left = DynIndex::new_dyn(2);
+    /// let right = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(
+    ///         vec![left.clone(), right.clone()],
+    ///         vec![1.0_f64, 2.0, 3.0, 4.0],
+    ///     )?],
+    ///     vec![0usize],
+    /// )?;
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    /// let source = SubDomainTreeTN::new_on_session(
+    ///     tree,
+    ///     Projector::from_pairs([(left.clone(), 0)])?,
+    ///     &mut session,
+    /// )?;
+    /// let result = source.project_on_session(
+    ///     &Projector::from_pairs([(right.clone(), 1)])?,
+    ///     &mut session,
+    /// )?;
+    /// let result = result.ok_or("conflicting projector")?;
+    /// assert_eq!(result.projector().get(&left), Some(0));
+    /// assert_eq!(result.projector().get(&right), Some(1));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn project_on_session(
         &self,
         projector: &Projector,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
@@ -1637,29 +1730,41 @@ where
             {
                 let dim = canonical.dim();
                 let mask = match scalar_kind(&tensor)? {
-                    ScalarKind::F32 | ScalarKind::C32 => {
+                    ScalarKind::F32 => {
                         let mut indicator = vec![0.0_f32; dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f32;
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
                     }
-                    ScalarKind::F64 | ScalarKind::C64 => {
+                    ScalarKind::F64 => {
                         let mut indicator = vec![0.0_f64; dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f64;
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
                     }
-                }
-                .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
+                    ScalarKind::C32 => {
+                        let mut indicator = vec![num_complex::Complex32::new(0.0, 0.0); dim];
+                        if let Some(slot) = indicator.get_mut(value) {
+                            *slot = num_complex::Complex32::new(1.0, 0.0);
+                        }
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                    }
+                    ScalarKind::C64 => {
+                        let mut indicator = vec![num_complex::Complex64::new(0.0, 0.0); dim];
+                        if let Some(slot) = indicator.get_mut(value) {
+                            *slot = num_complex::Complex64::new(1.0, 0.0);
+                        }
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                    }
+                };
                 tensor = tensor4all_core::contract_with_options_on_session(
                     session,
                     &[&tensor, &mask],
                     tensor4all_core::ContractionOptions::new()
                         .with_retain_indices(std::slice::from_ref(&canonical)),
-                )
-                .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
+                )?;
             }
         }
         tensors.push(tensor);
