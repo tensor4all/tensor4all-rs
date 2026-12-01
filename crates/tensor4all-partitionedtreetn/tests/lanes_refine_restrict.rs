@@ -57,11 +57,11 @@ fn assert_partitions_bit_identical(
 
         let act_dense = act_patch
             .data()
-            .to_tensor()
+            .to_dense()
             .expect("actual patch dense conversion");
         let exp_dense = exp_patch
             .data()
-            .to_tensor()
+            .to_dense()
             .expect("expected patch dense conversion");
         assert_eq!(act_dense.indices(), exp_dense.indices());
         assert_eq!(dense_bits(&act_dense), dense_bits(&exp_dense));
@@ -97,9 +97,7 @@ fn make_uneven_partition<T: TensorElement>(
     let d0 = s0.dim;
     let d1 = s1.dim;
     let build_patch = |proj: Projector, bond_dim: usize, offset: usize| {
-        let left: Vec<T> = (0..(d0 * bond_dim))
-            .map(|i| make_val(offset + i))
-            .collect();
+        let left: Vec<T> = (0..(d0 * bond_dim)).map(|i| make_val(offset + i)).collect();
         let right: Vec<T> = (0..(bond_dim * d1))
             .map(|i| make_val(offset + 100 + i))
             .collect();
@@ -205,8 +203,10 @@ fn refine_to_on_lanes_empty_non_intersecting_overlapping_and_coverage() {
     let p01 = Projector::from_pairs([(s0.clone(), 0), (s1.clone(), 1)]).unwrap();
     let p10 = Projector::from_pairs([(s0.clone(), 1), (s1.clone(), 0)]).unwrap();
     assert_partitions_bit_identical(
-        &empty.refine_to_on_lanes(&[p00.clone()], &mut lanes).unwrap(),
-        &empty.refine_to(&[p00.clone()]).unwrap(),
+        &empty
+            .refine_to_on_lanes(std::slice::from_ref(&p00), &mut lanes)
+            .unwrap(),
+        &empty.refine_to(std::slice::from_ref(&p00)).unwrap(),
     );
 
     // Non-empty partition with explicit coverage
@@ -218,10 +218,11 @@ fn refine_to_on_lanes_empty_non_intersecting_overlapping_and_coverage() {
         vec![0.5_f64, -1.0, 2.0, 1.5],
     );
     let p0 = Projector::from_pairs([(s0.clone(), 0)]).unwrap();
-    let partition = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(tree, p0.clone()).unwrap())
-        .unwrap()
-        .with_coverage(vec![p0.clone()])
-        .unwrap();
+    let partition =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(tree, p0.clone()).unwrap())
+            .unwrap()
+            .with_coverage(vec![p0.clone()])
+            .unwrap();
 
     // Empty layout
     assert_partitions_bit_identical(
@@ -230,8 +231,10 @@ fn refine_to_on_lanes_empty_non_intersecting_overlapping_and_coverage() {
     );
 
     // Non-intersecting layout drops patches
-    let dropped_lanes = partition.refine_to_on_lanes(&[p10.clone()], &mut lanes).unwrap();
-    let dropped_serial = partition.refine_to(&[p10.clone()]).unwrap();
+    let dropped_lanes = partition
+        .refine_to_on_lanes(std::slice::from_ref(&p10), &mut lanes)
+        .unwrap();
+    let dropped_serial = partition.refine_to(std::slice::from_ref(&p10)).unwrap();
     assert!(dropped_lanes.is_empty());
     assert_partitions_bit_identical(&dropped_lanes, &dropped_serial);
 
@@ -274,15 +277,16 @@ fn restrict_on_lanes_validation_order_coverage_empty_and_splitting() {
     let p00 = Projector::from_pairs([(s0.clone(), 0), (s1.clone(), 0)]).unwrap();
     let p01 = Projector::from_pairs([(s0.clone(), 0), (s1.clone(), 1)]).unwrap();
 
-    let partial = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(tree.clone(), p0.clone()).unwrap())
-        .unwrap()
-        .with_coverage(vec![p0.clone()])
-        .unwrap();
+    let partial =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(tree.clone(), p0.clone()).unwrap())
+            .unwrap()
+            .with_coverage(vec![p0.clone()])
+            .unwrap();
 
     // Site-space validation (ProjectorIndexNotFound) MUST happen BEFORE coverage check (OutsideCoverage).
     let foreign_proj = Projector::from_pairs([(foreign, 0)]).unwrap();
     assert!(matches!(
-        partial.restrict_on_lanes(&[foreign_proj.clone()], &mut lanes),
+        partial.restrict_on_lanes(std::slice::from_ref(&foreign_proj), &mut lanes),
         Err(PartitionedTreeTNError::ProjectorIndexNotFound { .. })
     ));
     assert!(matches!(
@@ -292,8 +296,8 @@ fn restrict_on_lanes_validation_order_coverage_empty_and_splitting() {
 
     // OutsideCoverage when site index is valid but outside coverage
     assert!(matches!(
-        partial.restrict_on_lanes(&[p1.clone()], &mut lanes),
-        Err(PartitionedTreeTNError::OutsideCoverage)
+        partial.restrict_on_lanes(std::slice::from_ref(&p1), &mut lanes),
+        Err(PartitionedTreeTNError::OutsideCoverage { .. })
     ));
 
     // Overlapping selection rejected
@@ -312,24 +316,30 @@ fn restrict_on_lanes_validation_order_coverage_empty_and_splitting() {
     // Empty partition
     let empty: PartitionedTreeTN<usize> = PartitionedTreeTN::new();
     assert_partitions_bit_identical(
-        &empty.restrict_on_lanes(&[p0.clone()], &mut lanes).unwrap(),
-        &empty.restrict(&[p0.clone()]).unwrap(),
+        &empty
+            .restrict_on_lanes(std::slice::from_ref(&p0), &mut lanes)
+            .unwrap(),
+        &empty.restrict(std::slice::from_ref(&p0)).unwrap(),
     );
 
     // Whole-domain selection on full-coverage partition keeps coverage == None
-    let full = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(tree, p0.clone()).unwrap()).unwrap();
-    let all_lanes = full.restrict_on_lanes(&[Projector::new()], &mut lanes).unwrap();
+    let full =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(tree, p0.clone()).unwrap()).unwrap();
+    let all_lanes = full
+        .restrict_on_lanes(&[Projector::new()], &mut lanes)
+        .unwrap();
     let all_serial = full.restrict(&[Projector::new()]).unwrap();
     assert_eq!(all_lanes.coverage(), None);
     assert_partitions_bit_identical(&all_lanes, &all_serial);
 
     // Splitting: one patch coarser on s1 split by fine selection
     let split_lanes = partial.restrict_on_lanes(&[p00, p01], &mut lanes).unwrap();
-    let split_serial = partial.restrict(&[
-        Projector::from_pairs([(s0.clone(), 0), (s1.clone(), 0)]).unwrap(),
-        Projector::from_pairs([(s0, 0), (s1, 1)]).unwrap(),
-    ])
-    .unwrap();
+    let split_serial = partial
+        .restrict(&[
+            Projector::from_pairs([(s0.clone(), 0), (s1.clone(), 0)]).unwrap(),
+            Projector::from_pairs([(s0, 0), (s1, 1)]).unwrap(),
+        ])
+        .unwrap();
     assert_eq!(split_lanes.len(), 2);
     assert_partitions_bit_identical(&split_lanes, &split_serial);
 }
@@ -348,8 +358,11 @@ fn refine_to_on_lanes_preserves_canonical_first_error_order_across_lane_counts()
         vec![0.5_f64, -1.0, 2.0, 1.5],
     );
     let partition = PartitionedTreeTN::from_subdomains(vec![
-        SubDomainTreeTN::new(tree.clone(), Projector::from_pairs([(s0.clone(), 0)]).unwrap())
-            .unwrap(),
+        SubDomainTreeTN::new(
+            tree.clone(),
+            Projector::from_pairs([(s0.clone(), 0)]).unwrap(),
+        )
+        .unwrap(),
         SubDomainTreeTN::new(tree, Projector::from_pairs([(s0.clone(), 1)]).unwrap()).unwrap(),
     ])
     .unwrap();
