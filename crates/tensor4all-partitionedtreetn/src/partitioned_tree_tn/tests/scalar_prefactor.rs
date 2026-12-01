@@ -2,6 +2,8 @@
 //! `contract_on_lanes`, and `contract_selected_on_lanes` (#1410 Step 1).
 
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use hataori_tenferro::TenferroLanes;
 use num_complex::{Complex32, Complex64};
@@ -69,13 +71,18 @@ fn build_scalar_identity_tree<T: TensorElement>(
     outputs: &[DynIndex],
     node_scalars: &[T],
     zero: T,
+    reverse_legs: bool,
 ) -> TreeTN<IdxTensor, usize> {
     let nodes = inputs.len();
     let bonds: Vec<_> = (1..nodes).map(|_| DynIndex::new_dyn(1)).collect();
     let tensors = (0..nodes)
         .map(|node| {
             let d = inputs[node].dim;
-            let mut indices = vec![inputs[node].clone(), outputs[node].clone()];
+            let mut indices = if reverse_legs {
+                vec![outputs[node].clone(), inputs[node].clone()]
+            } else {
+                vec![inputs[node].clone(), outputs[node].clone()]
+            };
             if node == 0 {
                 indices.extend(bonds.iter().cloned());
             } else {
@@ -95,6 +102,7 @@ fn check_scalar_prefactor_contract<T: TensorElement>(
     node_scalars: &[T],
     zero: T,
     tol: f64,
+    reverse_legs: bool,
     value: impl Fn(f64) -> T,
 ) {
     let nodes = node_scalars.len();
@@ -102,7 +110,7 @@ fn check_scalar_prefactor_contract<T: TensorElement>(
     // Same logical IDs at different prime levels must remain output legs.
     let outputs: Vec<_> = inputs.iter().map(DynIndex::prime).collect();
     let state = build_state_tree(&inputs, 2, &value);
-    let prefactor = build_scalar_identity_tree(&inputs, &outputs, node_scalars, zero);
+    let prefactor = build_scalar_identity_tree(&inputs, &outputs, node_scalars, zero, reverse_legs);
     let expected = state
         .to_dense()
         .unwrap()
@@ -140,10 +148,12 @@ fn check_scalar_prefactor_contract<T: TensorElement>(
 
 #[test]
 fn scalar_prefactor_f64_f32_c64_c32_and_complex_real_combinations() {
-    // f64
-    check_scalar_prefactor_contract(&[2.5_f64, -1.5, 0.5], 0.0_f64, 1e-11, |x| x);
+    // Single-node (nodes = 1) and multi-node f64, including reversed leg order [s_out, s_in].
+    check_scalar_prefactor_contract(&[2.5_f64], 0.0_f64, 1e-11, false, |x| x);
+    check_scalar_prefactor_contract(&[2.5_f64, -1.5, 0.5], 0.0_f64, 1e-11, false, |x| x);
+    check_scalar_prefactor_contract(&[2.5_f64, -1.5, 0.5], 0.0_f64, 1e-11, true, |x| x);
     // f32
-    check_scalar_prefactor_contract(&[2.5_f32, -1.5, 0.5], 0.0_f32, 1e-5, |x| x as f32);
+    check_scalar_prefactor_contract(&[2.5_f32, -1.5, 0.5], 0.0_f32, 1e-5, false, |x| x as f32);
     // Complex64: complex scalar x complex patch
     check_scalar_prefactor_contract(
         &[
@@ -153,6 +163,7 @@ fn scalar_prefactor_f64_f32_c64_c32_and_complex_real_combinations() {
         ],
         Complex64::new(0.0, 0.0),
         1e-11,
+        false,
         |x| Complex64::new(x, 0.2 * x),
     );
     // Complex64: complex scalar x real-valued patch
@@ -164,6 +175,7 @@ fn scalar_prefactor_f64_f32_c64_c32_and_complex_real_combinations() {
         ],
         Complex64::new(0.0, 0.0),
         1e-11,
+        false,
         |x| Complex64::new(x, 0.0),
     );
     // Complex64: real scalar x complex-valued patch
@@ -175,6 +187,7 @@ fn scalar_prefactor_f64_f32_c64_c32_and_complex_real_combinations() {
         ],
         Complex64::new(0.0, 0.0),
         1e-11,
+        false,
         |x| Complex64::new(x, -0.3 * x),
     );
     // Complex32
@@ -186,6 +199,7 @@ fn scalar_prefactor_f64_f32_c64_c32_and_complex_real_combinations() {
         ],
         Complex32::new(0.0, 0.0),
         1e-5,
+        false,
         |x| Complex32::new(x as f32, 0.2 * x as f32),
     );
 }
@@ -201,12 +215,14 @@ fn scalar_prefactor_two_prefactors_yield_prefactor() {
         &s1,
         &[2.0_f64, -1.5, 0.5],
         0.0,
+        false,
     ));
     let p2 = partition(build_scalar_identity_tree(
         &s1,
         &s2,
         &[-0.5_f64, 3.0, 1.0],
         0.0,
+        false,
     ));
     let expected_p12 = p1
         .get(&Projector::new())
@@ -331,43 +347,68 @@ fn scalar_prefactor_on_lanes_matches_serial_and_avoids_global_backend() {
         &outputs,
         &[2.0_f64, -0.5, 3.0],
         0.0,
+        false,
     ));
     let options = truncating(ContractionMethod::Zipup);
     let serial = state.contract(&prefactor, &0, options.clone()).unwrap();
-
-    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
-    let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
-    let on_lanes = state
-        .contract_on_lanes(&prefactor, &0, options.clone(), None, &mut lanes)
-        .unwrap();
-    let mid = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
-    assert!(
-        mid > before,
-        "contract_on_lanes must use scalar-prefactor fast path"
-    );
-
-    let selected_on_lanes = state
-        .contract_selected_on_lanes(
-            &prefactor,
-            &0,
-            options,
-            &[Projector::new()],
-            None,
-            &mut lanes,
-        )
-        .unwrap();
-    let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
-    assert!(
-        after > mid,
-        "contract_selected_on_lanes must use scalar-prefactor fast path"
-    );
-
     let expected = serial
         .get(&Projector::new())
         .unwrap()
         .data()
         .to_dense()
         .unwrap();
+
+    // Hold the process-global backend lock on the main thread while running
+    // contract_on_lanes and contract_selected_on_lanes on a worker thread with
+    // a 5-second watchdog: any accidental global-backend entry would deadlock.
+    let state_w = state.clone();
+    let prefactor_w = prefactor.clone();
+    let options_w = options.clone();
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+
+    let (on_lanes, selected_on_lanes, delta_lanes, delta_selected) =
+        tensor4all_tensorbackend::with_default_backend(|_| {
+            let handle = std::thread::spawn(move || {
+                ready_rx.recv().unwrap();
+                let mut lanes =
+                    TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+                let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+                let on_lanes = state_w
+                    .contract_on_lanes(&prefactor_w, &0, options_w.clone(), None, &mut lanes)
+                    .unwrap();
+                let mid = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+                let selected_on_lanes = state_w
+                    .contract_selected_on_lanes(
+                        &prefactor_w,
+                        &0,
+                        options_w,
+                        &[Projector::new()],
+                        None,
+                        &mut lanes,
+                    )
+                    .unwrap();
+                let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+                done_tx
+                    .send((on_lanes, selected_on_lanes, mid - before, after - mid))
+                    .unwrap();
+            });
+            ready_tx.send(()).unwrap();
+            let result = done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("lanes scalar-prefactor contraction deadlocked on global backend");
+            handle.join().unwrap();
+            result
+        });
+
+    assert!(
+        delta_lanes > 0,
+        "contract_on_lanes must use scalar-prefactor fast path"
+    );
+    assert!(
+        delta_selected > 0,
+        "contract_selected_on_lanes must use scalar-prefactor fast path"
+    );
     assert_dense_tol(
         on_lanes.get(&Projector::new()).unwrap().data(),
         &expected,
@@ -381,12 +422,195 @@ fn scalar_prefactor_on_lanes_matches_serial_and_avoids_global_backend() {
 }
 
 #[test]
+fn scalar_prefactor_ad_fallback_and_session_admission_parity() {
+    // 1. On serial contract, an AD-tracked prefactor must NOT take the scalar-prefactor
+    //    fast path (extracting primal floats would silently drop the gradient tape).
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = s0.prime();
+    let state = partition(build_state_tree(std::slice::from_ref(&s0), 2, |x| x));
+    let tracked = IdxTensor::from_dense(vec![s0.clone(), s1.clone()], vec![2.0_f64, 0.0, 0.0, 2.0])
+        .unwrap()
+        .enable_grad()
+        .unwrap();
+    assert!(tracked.tracks_grad());
+    let ad_prefactor = partition(TreeTN::from_tensors(vec![tracked], vec![0]).unwrap());
+
+    let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let out = state
+        .contract(&ad_prefactor, &0, truncating(ContractionMethod::Zipup))
+        .unwrap();
+    let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    assert_eq!(
+        after, before,
+        "AD-tracked prefactor must fall back to contract_local_exact, not drop grad tape"
+    );
+    let expected = state
+        .get(&Projector::new())
+        .unwrap()
+        .data()
+        .to_dense()
+        .unwrap()
+        .contract_pair(
+            &ad_prefactor
+                .get(&Projector::new())
+                .unwrap()
+                .data()
+                .to_dense()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_dense_tol(out.get(&Projector::new()).unwrap().data(), &expected, 1e-11);
+
+    // 2. On contract_on_lanes, Session admission must still refuse AD-tracked and
+    //    Diagonal-storage prefactors rather than bypassing admission via host slices.
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
+    assert!(
+        state
+            .contract_on_lanes(
+                &ad_prefactor,
+                &0,
+                truncating(ContractionMethod::Zipup),
+                None,
+                &mut lanes,
+            )
+            .is_err(),
+        "contract_on_lanes must refuse AD-tracked prefactor"
+    );
+    let diag = IdxTensor::from_diag(vec![s0, s1], vec![2.0_f64, 2.0]).unwrap();
+    assert!(diag.is_diag());
+    let diag_prefactor = partition(TreeTN::from_tensors(vec![diag], vec![0]).unwrap());
+    assert!(
+        state
+            .contract_on_lanes(
+                &diag_prefactor,
+                &0,
+                truncating(ContractionMethod::Zipup),
+                None,
+                &mut lanes,
+            )
+            .is_err(),
+        "contract_on_lanes must refuse Diagonal-storage prefactor"
+    );
+}
+
+#[test]
+fn scalar_prefactor_preserves_eager_masking_and_reversed_active_in_leg_order() {
+    // 1. Eager-masking invariant: 2-node tree where prefactor projects s_out on node 1
+    //    with a zero tensor while target is unprojected on s_in. Scaling only node 0 by
+    //    0.0 would leave node 1 nonzero outside out.projector(); fast path must decline.
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let s0_out = s0.prime();
+    let s1_out = s1.prime();
+    let target = partition(build_state_tree(&[s0.clone(), s1.clone()], 2, |x| x));
+    let unit = DynIndex::new_dyn(1);
+    let p_t0 = IdxTensor::from_dense(vec![s0, s0_out, unit.clone()], vec![1.0_f64, 0.0, 0.0, 1.0])
+        .unwrap();
+    let p_t1 = IdxTensor::from_dense(vec![s1, s1_out.clone(), unit], vec![0.0_f64, 0.0, 0.0, 0.0])
+        .unwrap();
+    let p_proj = Projector::from_pairs([(s1_out.clone(), 0)]).unwrap();
+    let prefactor = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::new(
+            TreeTN::from_tensors(vec![p_t0, p_t1], vec![0, 1]).unwrap(),
+            p_proj.clone(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let out = target
+        .contract(&prefactor, &0, truncating(ContractionMethod::Zipup))
+        .unwrap();
+    let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    assert_eq!(
+        after, before,
+        "must not take scalar-prefactor fast path when self.projector fixes s_out without target fixing s_in"
+    );
+    let out_patch = out.get(&p_proj).unwrap();
+    let node1 = out_patch
+        .data()
+        .tensor(out_patch.data().node_index(&1).unwrap())
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    assert!(
+        node1.iter().all(|&v| v == 0.0),
+        "node 1 must be eagerly masked to zero outside projector, got {node1:?}"
+    );
+
+    // 2. Reversed leg order [s_out, s_in] (in_first == false) with active_in = Some(0)
+    //    and an asymmetric matrix: T(s_out=0, s_in=0) = 3.0, T(s_out=1, s_in=0) = 0.0,
+    //    T(s_out=0, s_in=1) = 7.0 (irrelevant because target is projected at s_in = 0).
+    let a = DynIndex::new_dyn(2);
+    let b = a.prime();
+    let proj_a0 = Projector::from_pairs([(a.clone(), 0)]).unwrap();
+    let t_state = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::new(
+            build_state_tree(std::slice::from_ref(&a), 1, |x| x),
+            proj_a0,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // Column-major for [b (s_out), a (s_in)]:
+    // col 0 (a=0): [b=0 -> 3.0, b=1 -> 0.0]
+    // col 1 (a=1): [b=0 -> 7.0, b=1 -> 0.0]
+    let asym = partition(
+        TreeTN::from_tensors(
+            vec![IdxTensor::from_dense(vec![b, a], vec![3.0_f64, 0.0, 7.0, 0.0]).unwrap()],
+            vec![0],
+        )
+        .unwrap(),
+    );
+    let expected = t_state
+        .values()
+        .next()
+        .unwrap()
+        .data()
+        .to_dense()
+        .unwrap()
+        .contract_pair(
+            &asym
+                .get(&Projector::new())
+                .unwrap()
+                .data()
+                .to_dense()
+                .unwrap(),
+        )
+        .unwrap();
+    let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let res = t_state
+        .contract(&asym, &0, truncating(ContractionMethod::Zipup))
+        .unwrap();
+    let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    assert!(
+        after > before,
+        "reversed leg order [s_out, s_in] with active_in=Some(0) must take fast path"
+    );
+    assert_dense_tol(res.get(&Projector::new()).unwrap().data(), &expected, 1e-11);
+}
+
+#[test]
 fn scalar_prefactor_add_and_mixed_sum_behavior() {
-    // Prefactor patches are ordinary SubDomainTreeTN values, so `add` with a full
-    // patch sharing the same site space works via standard TreeTN addition.
+    // 1. Adding a prefactor patch to a full patch with the same site space works via
+    //    standard TreeTN addition; adding an operator prefactor (s0, s1) to a state
+    //    patch (s0) is refused with SiteIndexMismatch.
     let s0: Vec<_> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
     let s1: Vec<_> = s0.iter().map(DynIndex::prime).collect();
-    let prefactor = partition(build_scalar_identity_tree(&s0, &s1, &[2.0_f64, 1.5], 0.0));
+    let prefactor = partition(build_scalar_identity_tree(
+        &s0,
+        &s1,
+        &[2.0_f64, 1.5],
+        0.0,
+        false,
+    ));
+    let state = partition(build_state_tree(&s0, 2, |x| x));
+    assert!(matches!(
+        prefactor.add(&state),
+        Err(PartitionedTreeTNError::SiteIndexMismatch)
+    ));
+
     let full_op = {
         let bond = DynIndex::new_dyn(2);
         let t0 = IdxTensor::from_dense(
@@ -423,75 +647,83 @@ fn scalar_prefactor_add_and_mixed_sum_behavior() {
         1e-11,
     );
 
-    // Mixed call: two contributions to the same output projector (one prefactor pair,
-    // one D > 1 pair) are summed exactly and truncated once.
-    let mid = DynIndex::new_dyn(2);
+    // 2. Mixed call: two contributions to Projector::new() (one genuine (1, 1) prefactor
+    //    pair at {x: 0} exercising active_in = Some(0), one D = 2 full pair at {x: 1})
+    //    are summed exactly and truncated once.
     let x = DynIndex::new_dyn(2);
     let y = x.prime();
+    let z = DynIndex::new_dyn(2);
     let bond = DynIndex::new_dyn(2);
-    let left_t0 = IdxTensor::from_dense(
-        vec![mid.clone(), x.clone(), bond.clone()],
-        vec![1.0_f64, 2.0, 3.0, 4.0, 2.0, 1.0, 4.0, 3.0],
-    )
-    .unwrap();
-    let left_t1 = IdxTensor::from_dense(
-        vec![bond.clone(), DynIndex::new_dyn(2)],
-        vec![1.0_f64, 0.5, -0.5, 2.0],
-    )
-    .unwrap();
+    let left_t0 =
+        IdxTensor::from_dense(vec![x.clone(), bond.clone()], vec![1.0_f64, 2.0, 3.0, 4.0]).unwrap();
+    let left_t1 = IdxTensor::from_dense(vec![bond, z], vec![1.0_f64, 0.5, -0.5, 2.0]).unwrap();
     let left_tree = TreeTN::from_tensors(vec![left_t0, left_t1], vec![0, 1]).unwrap();
     let left = PartitionedTreeTN::from_subdomains(vec![
         SubDomainTreeTN::new(
             left_tree.clone(),
-            Projector::from_pairs([(mid.clone(), 0)]).unwrap(),
+            Projector::from_pairs([(x.clone(), 0)]).unwrap(),
         )
         .unwrap(),
-        SubDomainTreeTN::new(
-            left_tree,
-            Projector::from_pairs([(mid.clone(), 1)]).unwrap(),
-        )
-        .unwrap(),
+        SubDomainTreeTN::new(left_tree, Projector::from_pairs([(x.clone(), 1)]).unwrap()).unwrap(),
     ])
     .unwrap();
 
-    // Right patch 0: scalar-times-identity on x -> y (masked at mid = 0).
+    // Right patch 0: scalar-times-identity on x -> y (masked at x = 0), unit bond.
     let unit = DynIndex::new_dyn(1);
     let r0_t0 = IdxTensor::from_dense(
-        vec![mid.clone(), x.clone(), y.clone(), unit.clone()],
-        vec![
-            3.0_f64, 0.0, 0.0, 0.0, // y=0, x=0: mid=0 -> 3.0; y=0, x=1: 0
-            0.0, 0.0, 3.0, 0.0, // y=1, x=0: 0; y=1, x=1: mid=0 -> 3.0
-        ],
+        vec![x.clone(), y.clone(), unit.clone()],
+        vec![3.0_f64, 0.0, 0.0, 0.0],
     )
     .unwrap();
     let r0_t1 = IdxTensor::from_dense(vec![unit], vec![1.0_f64]).unwrap();
     let r0 = SubDomainTreeTN::new(
         TreeTN::from_tensors(vec![r0_t0, r0_t1], vec![0, 1]).unwrap(),
-        Projector::from_pairs([(mid.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(x.clone(), 0)]).unwrap(),
     )
     .unwrap();
 
-    // Right patch 1: D = 2 full patch (masked at mid = 1).
+    // Right patch 1: D = 2 full patch (masked at x = 1).
     let r_bond = DynIndex::new_dyn(2);
     let r1_t0 = IdxTensor::from_dense(
-        vec![mid.clone(), x, y, r_bond.clone()],
-        (0..16).map(|i| (i as f64 + 1.0) / 5.0).collect(),
+        vec![x.clone(), y, r_bond.clone()],
+        vec![0.0_f64, 1.5, 0.0, -0.5, 0.0, 2.0, 0.0, 0.75],
     )
     .unwrap();
     let r1_t1 = IdxTensor::from_dense(vec![r_bond], vec![1.0_f64, -1.0]).unwrap();
     let r1 = SubDomainTreeTN::new(
         TreeTN::from_tensors(vec![r1_t0, r1_t1], vec![0, 1]).unwrap(),
-        Projector::from_pairs([(mid, 1)]).unwrap(),
+        Projector::from_pairs([(x, 1)]).unwrap(),
     )
     .unwrap();
     let right = PartitionedTreeTN::from_subdomains(vec![r0, r1]).unwrap();
 
-    let opts = PartitionedContractionOptions {
-        sum_engine: SumEngine::Binary,
-        ..truncating(ContractionMethod::Zipup).into()
-    };
-    let result = left.contract(&right, &0, opts).unwrap();
+    let options = truncating(ContractionMethod::Zipup);
+    let pairs = left.contract_pairs(&right, &0, &options, None).unwrap();
+    assert_eq!(pairs.len(), 2);
+    let terms: Vec<_> = pairs.iter().map(|(_, _, c)| c).collect();
+    let mut expected = SubDomainTreeTN::exact_sum_checked(&terms, SumEngine::Binary).unwrap();
+    expected
+        .truncate(&0, truncation_options_from_contraction(&options))
+        .unwrap();
+
+    let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let result = left
+        .contract(
+            &right,
+            &0,
+            PartitionedContractionOptions {
+                sum_engine: SumEngine::Binary,
+                ..options.into()
+            },
+        )
+        .unwrap();
+    let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    assert_eq!(
+        after - before,
+        1,
+        "mixed call must take scalar-prefactor fast path for r0 only"
+    );
     let out = result.get(&Projector::new()).unwrap();
-    // Truncated once to max_bond_dim = 1 after summing both contributions.
     assert_eq!(out.max_bond_dim(), 1);
+    assert_dense_tol(out.data(), &expected.data().to_dense().unwrap(), 1e-11);
 }
