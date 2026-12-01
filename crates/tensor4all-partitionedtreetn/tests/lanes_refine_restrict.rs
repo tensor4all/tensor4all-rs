@@ -464,3 +464,54 @@ fn refine_and_restrict_on_lanes_never_enter_global_default_backend() {
     assert_partitions_bit_identical(&lanes_refined, &serial_refined);
     assert_partitions_bit_identical(&lanes_restricted, &serial_restricted);
 }
+
+#[test]
+fn refine_and_restrict_on_lanes_sparse_grid_and_non_intersecting_error_parity() {
+    let s0 = DynIndex::new_dyn(8);
+    let s1 = DynIndex::new_dyn(8);
+    let foreign = DynIndex::new_dyn(2);
+    let tree = make_two_site_tree(
+        &s0,
+        &s1,
+        1,
+        (0..8).map(|i| (i as f64) + 1.0).collect(),
+        (0..8).map(|i| (i as f64) * 0.5 + 0.25).collect(),
+    );
+
+    // 64 disjoint patches (8 x 8), refined/restricted against 64 disjoint projectors
+    // (only 64 intersecting pairs out of 4,096 total pairs).
+    let mut patches = Vec::with_capacity(64);
+    let mut layout = Vec::with_capacity(64);
+    for i in 0..8 {
+        for j in 0..8 {
+            let proj = Projector::from_pairs([(s0.clone(), i), (s1.clone(), j)]).unwrap();
+            patches.push(SubDomainTreeTN::new(tree.clone(), proj.clone()).unwrap());
+            layout.push(proj);
+        }
+    }
+    let partition = PartitionedTreeTN::from_subdomains(patches).unwrap();
+    let serial_refined = partition.refine_to(&layout).unwrap();
+    let serial_restricted = partition.restrict(&layout).unwrap();
+
+    let mut lanes = make_lanes(4);
+    let lanes_refined = partition.refine_to_on_lanes(&layout, &mut lanes).unwrap();
+    let lanes_restricted = partition.restrict_on_lanes(&layout, &mut lanes).unwrap();
+    assert_eq!(lanes_refined.len(), 64);
+    assert_eq!(lanes_restricted.len(), 64);
+    assert_partitions_bit_identical(&lanes_refined, &serial_refined);
+    assert_partitions_bit_identical(&lanes_restricted, &serial_restricted);
+
+    // Non-intersecting invalid projector still fails identically to serial `refine_to`.
+    let invalid_non_intersecting = vec![
+        Projector::from_pairs([(s0.clone(), 0), (s1.clone(), 0)]).unwrap(),
+        Projector::from_pairs([(s0, 7), (s1, 7), (foreign, 0)]).unwrap(),
+    ];
+    assert!(matches!(
+        partition.refine_to(&invalid_non_intersecting),
+        Err(PartitionedTreeTNError::ProjectorIndexNotFound { .. })
+    ));
+    assert!(matches!(
+        partition.refine_to_on_lanes(&invalid_non_intersecting, &mut lanes),
+        Err(PartitionedTreeTNError::ProjectorIndexNotFound { .. })
+    ));
+}
