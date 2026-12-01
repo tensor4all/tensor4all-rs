@@ -504,7 +504,7 @@ fn refine_and_restrict_on_lanes_sparse_grid_and_non_intersecting_error_parity() 
     // Non-intersecting invalid projector still fails identically to serial `refine_to`.
     let invalid_non_intersecting = vec![
         Projector::from_pairs([(s0.clone(), 0), (s1.clone(), 0)]).unwrap(),
-        Projector::from_pairs([(s0, 7), (s1, 7), (foreign, 0)]).unwrap(),
+        Projector::from_pairs([(s0.clone(), 7), (s1.clone(), 7), (foreign, 0)]).unwrap(),
     ];
     assert!(matches!(
         partition.refine_to(&invalid_non_intersecting),
@@ -512,6 +512,21 @@ fn refine_and_restrict_on_lanes_sparse_grid_and_non_intersecting_error_parity() 
     ));
     assert!(matches!(
         partition.refine_to_on_lanes(&invalid_non_intersecting, &mut lanes),
+        Err(PartitionedTreeTNError::ProjectorIndexNotFound { .. })
+    ));
+
+    // Also test against a partition that has NO `(7, 7)` patch so the invalid
+    // projector is strictly disjoint from every stored patch.
+    let only_00 = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::new(tree, Projector::from_pairs([(s0, 0), (s1, 0)]).unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        only_00.refine_to(&invalid_non_intersecting),
+        Err(PartitionedTreeTNError::ProjectorIndexNotFound { .. })
+    ));
+    assert!(matches!(
+        only_00.refine_to_on_lanes(&invalid_non_intersecting, &mut lanes),
         Err(PartitionedTreeTNError::ProjectorIndexNotFound { .. })
     ));
 }
