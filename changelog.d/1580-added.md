@@ -1,0 +1,1 @@
+- Add `PartitionedTreeTN::refine_to_on_lanes` and `PartitionedTreeTN::restrict_on_lanes` for lane-parallel patch refinement and restriction over `SubDomainTreeTN::project_on_session`. (#1580)
