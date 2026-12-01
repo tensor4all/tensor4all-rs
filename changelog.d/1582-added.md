@@ -1,0 +1,1 @@
+- Add `PartitionedTreeTN::try_from_projectors_on_lanes` to build patches over caller-owned `TenferroLanes` without entering the process-global default backend.

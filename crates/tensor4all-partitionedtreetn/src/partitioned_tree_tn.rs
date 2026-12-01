@@ -7,6 +7,8 @@ mod groups;
 mod lanes_add;
 mod lanes_contract;
 mod lanes_map;
+mod lanes_refine_restrict;
+mod lanes_scale_axpby;
 mod lanes_summaries;
 mod lanes_truncate;
 mod map;

@@ -1,0 +1,1 @@
+- Added `PartitionedTreeTN::scale_on_lanes` and `PartitionedTreeTN::axpby_truncated_on_lanes` for caller-owned lane execution over explicit-session patch operations (#1575, #1495, #1498).

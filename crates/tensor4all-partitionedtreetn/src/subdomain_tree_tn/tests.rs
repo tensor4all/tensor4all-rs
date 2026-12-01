@@ -16,6 +16,7 @@ use tensor4all_treetn::{TreeTN, TruncationOptions};
 use crate::projector::Projector;
 
 mod exact_sum;
+mod mask_after_operations;
 use crate::subdomain_tree_tn::{
     sort_by_patch_order, tree_content_digest, SubDomainTreeTN, CONTENT_DIGEST_CALLS,
 };
