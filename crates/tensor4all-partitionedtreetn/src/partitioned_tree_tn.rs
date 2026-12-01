@@ -7,6 +7,7 @@ mod groups;
 mod lanes_add;
 mod lanes_contract;
 mod lanes_map;
+mod lanes_summaries;
 mod lanes_truncate;
 mod map;
 mod materialize;

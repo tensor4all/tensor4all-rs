@@ -4,7 +4,7 @@ use std::time::Duration;
 use hataori_tenferro::TenferroLanes;
 use num_complex::{Complex32, Complex64};
 use tenferro_cpu::CpuEngine;
-use tensor4all_core::{DynIndex, IdxTensor};
+use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
 use tensor4all_partitionedtreetn::{
     PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };

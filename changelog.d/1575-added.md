@@ -1,0 +1,1 @@
+- `tensor4all-partitionedtreetn`: Added `PartitionedTreeTN::{conj_on_lanes, norm_squared_on_lanes, norm_on_lanes, patch_norms_on_lanes, patch_distances_on_lanes}` so callers can conjugate partitions and compute global/per-patch norms and distances on caller-owned `TenferroLanes` without entering the process-global execution backend (#1575).
