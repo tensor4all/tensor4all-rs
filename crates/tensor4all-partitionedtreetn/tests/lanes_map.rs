@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use hataori_tenferro::TenferroLanes;
-use num_complex::Complex64;
+use num_complex::{Complex32, Complex64};
 use tenferro_cpu::CpuEngine;
 use tensor4all_core::{
     diag_idx_tensor, AnyScalar, DynIndex, IdxTensor, IdxTensorError, TensorContractionLike,
@@ -1367,16 +1367,34 @@ fn try_map_patches_and_groups_on_lanes_never_enter_default_backend() {
         })
         .unwrap();
 
-    // Hold the process-global default backend lock across both lane dispatches:
-    // any accidental global-backend entry would deadlock immediately.
-    let (lanes_patches, lanes_groups) = with_default_backend(|_global| {
+    // Hold the process-global default backend lock on a background thread and run
+    // both lane dispatches on a worker thread with a bounded deadline so any
+    // accidental global-backend entry fails promptly instead of deadlocking CI.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        with_default_backend(|_global| {
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+    });
+    locked_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("timed out acquiring process-global default backend lock");
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker_partition = partition.clone();
+    let worker_k = k.clone();
+    let worker_proj_x0 = proj_x0.clone();
+    let worker_scale = scale.clone();
+    let worker = std::thread::spawn(move || {
         let mut lanes = make_lanes(2);
-        let mapped_patches = partition
+        let mapped_patches = worker_partition
             .try_map_patches_on_lanes(
                 |patch, session| {
                     let mut scaled = patch.data().clone();
                     scaled
-                        .scale_mut_on_session(scale.clone(), session)
+                        .scale_mut_on_session(worker_scale.clone(), session)
                         .map_err(PartitionedTreeTNError::from)?;
                     let rebuilt = SubDomainTreeTN::new_on_session(
                         scaled,
@@ -1384,16 +1402,16 @@ fn try_map_patches_and_groups_on_lanes_never_enter_default_backend() {
                         session,
                     )?;
                     Ok(rebuilt
-                        .project_on_session(&proj_x0, session)?
+                        .project_on_session(&worker_proj_x0, session)?
                         .expect("compatible projector"))
                 },
                 &mut lanes,
             )
             .unwrap();
 
-        let mapped_groups = partition
+        let mapped_groups = worker_partition
             .try_map_patch_groups_on_lanes(
-                std::slice::from_ref(&k),
+                std::slice::from_ref(&worker_k),
                 |group_proj, group, session| {
                     let mut sum = group[0].data().clone();
                     for patch in &group[1..] {
@@ -1401,21 +1419,151 @@ fn try_map_patches_and_groups_on_lanes_never_enter_default_backend() {
                             .add(patch.data())
                             .map_err(PartitionedTreeTNError::from)?;
                     }
-                    sum.scale_mut_on_session(scale.clone(), session)
+                    sum.scale_mut_on_session(worker_scale.clone(), session)
                         .map_err(PartitionedTreeTNError::from)?;
                     let rebuilt =
                         SubDomainTreeTN::new_on_session(sum, group_proj.clone(), session)?;
                     Ok(vec![rebuilt
-                        .project_on_session(&proj_x0, session)?
+                        .project_on_session(&worker_proj_x0, session)?
                         .expect("compatible projector")])
                 },
                 &mut lanes,
             )
             .unwrap();
 
-        (mapped_patches, mapped_groups)
+        let _ = done_tx.send((mapped_patches, mapped_groups));
     });
+
+    let recv_result = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+    let _ = release_tx.send(());
+    holder
+        .join()
+        .expect("default-backend holder thread panicked");
+    let (lanes_patches, lanes_groups) = recv_result.expect(
+        "timed out waiting for lane dispatch while process-global default backend was held",
+    );
+    worker.join().expect("lane worker thread panicked");
 
     assert_partitions_bit_identical(&lanes_patches, &serial_patches);
     assert_partitions_bit_identical(&lanes_groups, &serial_groups);
+}
+
+#[test]
+fn subdomain_new_and_project_on_session_c32_parity_and_ad_refusal() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(3);
+    let c32_tensor = IdxTensor::from_dense(
+        vec![k.clone(), s.clone()],
+        vec![
+            Complex32::new(1.0, -0.5),
+            Complex32::new(-2.25, 0.75),
+            Complex32::new(3.5, 1.25),
+            Complex32::new(-4.0, -1.5),
+            Complex32::new(5.25, 0.25),
+            Complex32::new(6.0, -2.0),
+        ],
+    )
+    .unwrap();
+    let c32_tree = TreeTN::from_tensors(vec![c32_tensor], vec![0usize]).unwrap();
+    let proj_k0 = Projector::from_pairs([(k.clone(), 0)]).unwrap();
+    let proj_s2 = Projector::from_pairs([(s.clone(), 2)]).unwrap();
+
+    let expected_new_c32 = SubDomainTreeTN::new(c32_tree.clone(), proj_k0.clone()).unwrap();
+    let expected_proj_c32 = expected_new_c32.project(&proj_s2).unwrap().unwrap();
+
+    // AD-tracked tensor constructed outside the held default backend.
+    let ad_a = DynIndex::new_dyn(2);
+    let ad_tensor = IdxTensor::from_dense(vec![ad_a.clone()], vec![1.0_f64, 2.0])
+        .unwrap()
+        .enable_grad()
+        .unwrap();
+    let ad_tree = TreeTN::from_tensors(vec![ad_tensor], vec![0usize]).unwrap();
+    let ad_proj = Projector::from_pairs([(ad_a.clone(), 0)]).unwrap();
+
+    let (actual_new_c32, actual_proj_c32) = with_default_backend(|_global| {
+        let mut engine = CpuEngine::serial();
+        let mut session = Session::new(&mut engine);
+
+        let actual_new_c32 =
+            SubDomainTreeTN::new_on_session(c32_tree.clone(), proj_k0.clone(), &mut session)
+                .unwrap();
+        let actual_proj_c32 = actual_new_c32
+            .project_on_session(&proj_s2, &mut session)
+            .unwrap()
+            .unwrap();
+
+        let ad_new_err =
+            SubDomainTreeTN::new_on_session(ad_tree.clone(), ad_proj.clone(), &mut session)
+                .unwrap_err();
+        assert!(
+            matches!(
+                ad_new_err,
+                PartitionedTreeTNError::TensorConstruction { ref source }
+                    if source.downcast_ref::<IdxTensorError>().is_some()
+            ),
+            "expected TensorConstruction with IdxTensorError source for AD-tracked new_on_session, got {ad_new_err:?}"
+        );
+
+        let ad_unprojected =
+            SubDomainTreeTN::new_on_session(ad_tree, Projector::new(), &mut session).unwrap();
+        let ad_proj_err = ad_unprojected
+            .project_on_session(&ad_proj, &mut session)
+            .unwrap_err();
+        assert!(
+            matches!(
+                ad_proj_err,
+                PartitionedTreeTNError::TensorConstruction { ref source }
+                    if source.downcast_ref::<IdxTensorError>().is_some()
+            ),
+            "expected TensorConstruction with IdxTensorError source for AD-tracked project_on_session, got {ad_proj_err:?}"
+        );
+
+        (actual_new_c32, actual_proj_c32)
+    });
+
+    let actual_new_tensor = actual_new_c32
+        .data()
+        .tensor(actual_new_c32.data().node_index(&0).unwrap())
+        .unwrap();
+    assert!(actual_new_tensor.is_c32(), "expected exact C32 dtype");
+    let expected_new_vals = expected_new_c32
+        .data()
+        .tensor(expected_new_c32.data().node_index(&0).unwrap())
+        .unwrap()
+        .to_vec::<Complex32>()
+        .unwrap();
+    let actual_new_vals = actual_new_tensor.to_vec::<Complex32>().unwrap();
+    assert_eq!(
+        actual_new_vals
+            .iter()
+            .map(|v| (v.re.to_bits(), v.im.to_bits()))
+            .collect::<Vec<_>>(),
+        expected_new_vals
+            .iter()
+            .map(|v| (v.re.to_bits(), v.im.to_bits()))
+            .collect::<Vec<_>>(),
+    );
+
+    let actual_proj_tensor = actual_proj_c32
+        .data()
+        .tensor(actual_proj_c32.data().node_index(&0).unwrap())
+        .unwrap();
+    assert!(actual_proj_tensor.is_c32(), "expected exact C32 dtype");
+    let expected_proj_vals = expected_proj_c32
+        .data()
+        .tensor(expected_proj_c32.data().node_index(&0).unwrap())
+        .unwrap()
+        .to_vec::<Complex32>()
+        .unwrap();
+    let actual_proj_vals = actual_proj_tensor.to_vec::<Complex32>().unwrap();
+    assert_eq!(
+        actual_proj_vals
+            .iter()
+            .map(|v| (v.re.to_bits(), v.im.to_bits()))
+            .collect::<Vec<_>>(),
+        expected_proj_vals
+            .iter()
+            .map(|v| (v.re.to_bits(), v.im.to_bits()))
+            .collect::<Vec<_>>(),
+    );
 }

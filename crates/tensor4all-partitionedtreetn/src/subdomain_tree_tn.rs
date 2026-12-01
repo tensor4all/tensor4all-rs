@@ -428,8 +428,10 @@ where
     /// Construct an eagerly masked subdomain on a caller-held explicit `Session`,
     /// without entering the process-global execution backend.
     ///
-    /// Identical to [`Self::new`] except that every local index mask contraction
-    /// runs on `session` instead of the process-global default backend.
+    /// Constructs a `SubDomainTreeTN` on an explicit `session`, matching
+    /// [`Self::new`] on dense host tensors without gradient tracking (a strict
+    /// subset: structured/diagonal, AD-tracked, and device-resident operands
+    /// are refused on `session`).
     ///
     /// # Errors
     ///
@@ -573,9 +575,11 @@ where
 
     /// Project this subdomain onto `projector` on a caller-owned explicit `Session`.
     ///
-    /// Identical to [`Self::project`] except that every index mask contraction
-    /// runs on `session` instead of the process-global execution backend. A
-    /// conflicting projector returns `Ok(None)` without changing `self`.
+    /// Projects a `SubDomainTreeTN` on an explicit `session`, matching
+    /// [`Self::project`] on dense host tensors without gradient tracking (a
+    /// strict subset: structured/diagonal, AD-tracked, and device-resident
+    /// operands are refused on `session`). A conflicting projector returns
+    /// `Ok(None)` without changing `self`.
     ///
     /// # Errors
     ///
