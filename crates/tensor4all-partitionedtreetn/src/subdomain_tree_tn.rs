@@ -439,8 +439,11 @@ where
     /// [`PartitionedTreeTNError::UnsupportedDType`] for invalid node dtypes,
     /// [`PartitionedTreeTNError::ProjectorIndexNotFound`] for an absent full
     /// site identity, [`PartitionedTreeTNError::ProjectorCoordinateOutOfBounds`]
-    /// for an invalid coordinate, or a typed backend/TreeTN error when local
-    /// masking or rebuilding fails.
+    /// for an invalid coordinate, [`PartitionedTreeTNError::TensorStorage`] or
+    /// [`PartitionedTreeTNError::TensorConstruction`] when local masking fails
+    /// (including when a projected tensor is refused by `Session` admission,
+    /// such as structured/diagonal, AD-tracked, or device-resident operands),
+    /// or [`PartitionedTreeTNError::TreeTN`] when rebuilding the TreeTN fails.
     ///
     /// # Examples
     ///
@@ -579,9 +582,11 @@ where
     /// Returns [`PartitionedTreeTNError::ProjectorIndexNotFound`] or
     /// [`PartitionedTreeTNError::ProjectorCoordinateOutOfBounds`] for invalid
     /// restrictions, [`PartitionedTreeTNError::TensorStorage`] or
-    /// [`PartitionedTreeTNError::TensorConstruction`] when masking fails, and
-    /// [`PartitionedTreeTNError::TreeTN`] when site-space validation or rebuilding
-    /// the TreeTN fails.
+    /// [`PartitionedTreeTNError::TensorConstruction`] when local masking fails
+    /// (including when a projected tensor is refused by `Session` admission,
+    /// such as structured/diagonal, AD-tracked, or device-resident operands),
+    /// and [`PartitionedTreeTNError::TreeTN`] when site-space validation or
+    /// rebuilding the TreeTN fails.
     ///
     /// # Examples
     ///
@@ -1721,29 +1726,41 @@ where
             {
                 let dim = canonical.dim();
                 let mask = match scalar_kind(&tensor)? {
-                    ScalarKind::F32 | ScalarKind::C32 => {
+                    ScalarKind::F32 => {
                         let mut indicator = vec![0.0_f32; dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f32;
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
                     }
-                    ScalarKind::F64 | ScalarKind::C64 => {
+                    ScalarKind::F64 => {
                         let mut indicator = vec![0.0_f64; dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f64;
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
                     }
-                }
-                .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
+                    ScalarKind::C32 => {
+                        let mut indicator = vec![num_complex::Complex32::new(0.0, 0.0); dim];
+                        if let Some(slot) = indicator.get_mut(value) {
+                            *slot = num_complex::Complex32::new(1.0, 0.0);
+                        }
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                    }
+                    ScalarKind::C64 => {
+                        let mut indicator = vec![num_complex::Complex64::new(0.0, 0.0); dim];
+                        if let Some(slot) = indicator.get_mut(value) {
+                            *slot = num_complex::Complex64::new(1.0, 0.0);
+                        }
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                    }
+                };
                 tensor = tensor4all_core::contract_with_options_on_session(
                     session,
                     &[&tensor, &mask],
                     tensor4all_core::ContractionOptions::new()
                         .with_retain_indices(std::slice::from_ref(&canonical)),
-                )
-                .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
+                )?;
             }
         }
         tensors.push(tensor);
