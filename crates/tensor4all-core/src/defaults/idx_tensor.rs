@@ -10065,14 +10065,7 @@ pub(crate) fn validate_permutation(rank: usize, perm: &[usize]) -> std::result::
 }
 
 impl IdxTensor {
-    /// Prepare this tensor as a dense host operand for the explicit-session contraction route.
-    ///
-    /// Every representation and dtype this slice does not serve is refused with a typed error naming
-    /// `operation`, so neither AD tracking nor a structured payload can be dropped silently, and no
-    /// default-context entry happens behind the caller's held session. Every floating dtype the
-    /// compatibility route serves is accepted, and the result keeps the operand's own precision.
-    /// Return already-materialized compact host storage without entering any
-    /// execution backend.
+    /// Return already-materialized compact host storage without materializing.
     pub(crate) fn existing_compact_storage(&self) -> Option<Arc<Storage>> {
         match &self.storage {
             IdxTensorStorage::Materialized(storage) => Some(Arc::clone(storage)),
@@ -10080,6 +10073,12 @@ impl IdxTensor {
         }
     }
 
+    /// Prepare this tensor as a dense host operand for the explicit-session contraction route.
+    ///
+    /// Every representation and dtype this slice does not serve is refused with a typed error naming
+    /// `operation`, so neither AD tracking nor a structured payload can be dropped silently, and no
+    /// default-context entry happens behind the caller's held session. Every floating dtype the
+    /// compatibility route serves is accepted, and the result keeps the operand's own precision.
     pub(crate) fn session_dense_operand(
         &self,
         operation: &'static str,
