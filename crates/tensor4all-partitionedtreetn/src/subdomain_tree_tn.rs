@@ -18,9 +18,11 @@ use tensor4all_treetn::{
 /// A TreeTN together with the projector defining its subdomain.
 ///
 /// The stored TreeTN is always eagerly masked. Every original site axis is
-/// retained, and values outside the projector are zero. Rebuilding from local
-/// tensors also clears canonical and orthogonality metadata; a subdomain does
-/// not store a canonical center.
+/// retained, and values outside the projector are zero. The operations that
+/// re-factorize the stored network — [`truncate`](Self::truncate) and the pair
+/// contractions — mask it again before they store it, so the invariant holds
+/// after them too. Rebuilding from local tensors also clears canonical and
+/// orthogonality metadata; a subdomain does not store a canonical center.
 ///
 /// `V` names TreeTN nodes. The tensor storage is intentionally fixed to
 /// [`IdxTensor`] because projection uses its differentiable `mask_index` API.
@@ -927,7 +929,7 @@ where
         ensure_same_tree_structure(&original, &data)?;
         validate_data(&data)?;
         validate_projector_against_data(&data, &self.projector)?;
-        self.data = data;
+        self.data = rebuild_masked_tree(&data, &self.projector)?;
         Ok(())
     }
 
@@ -1004,7 +1006,7 @@ where
         ensure_same_tree_structure(&original, &data)?;
         validate_data(&data)?;
         validate_projector_against_data(&data, &self.projector)?;
-        self.data = data;
+        self.data = rebuild_masked_tree_on_session(&data, &self.projector, session)?;
         Ok(())
     }
 
@@ -1103,7 +1105,8 @@ where
         } else {
             contraction::contract_on_session(&self.data, &other.data, center, options, session)?
         };
-        self.finish_pair_contraction(data, merged).map(Some)
+        self.finish_pair_contraction_on_session(data, merged, session)
+            .map(Some)
     }
 
     fn contract_pair(
@@ -1191,10 +1194,24 @@ where
         data: TreeTN<IdxTensor, V>,
         merged_projector: Projector,
     ) -> Result<Self> {
-        let (site_indices, _) = data
-            .all_site_indices()
-            .map_err(PartitionedTreeTNError::from)?;
-        let projector = merged_projector.filter_indices(&site_indices);
+        let projector = contraction_output_projector(&data, merged_projector)?;
+        // Contraction factorizes the contracted bonds, so it can move weight
+        // into the masked axis of a projected site; mask the output again
+        // before storing it (#1477).
+        let data = rebuild_masked_tree(&data, &projector)?;
+        Self::from_masked_data(data, projector, self.budget_squared)
+    }
+
+    /// [`Self::finish_pair_contraction`] on a caller-owned explicit `Session`,
+    /// so remasking never enters the process-global backend.
+    fn finish_pair_contraction_on_session(
+        &self,
+        data: TreeTN<IdxTensor, V>,
+        merged_projector: Projector,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<Self> {
+        let projector = contraction_output_projector(&data, merged_projector)?;
+        let data = rebuild_masked_tree_on_session(&data, &projector, session)?;
         Self::from_masked_data(data, projector, self.budget_squared)
     }
 
@@ -1546,6 +1563,25 @@ where
     let mut output = unpaired(&left_indices, &right_indices);
     output.extend(unpaired(&right_indices, &left_indices));
     Ok(output)
+}
+
+/// Projector of a contracted pair: the merged input projector restricted to the
+/// site indices the contracted output still carries.
+///
+/// The entries on contracted site indices describe the operands' subdomains and
+/// have no axis to mask in the output, so they are dropped before the output
+/// tensors are masked.
+fn contraction_output_projector<V>(
+    data: &TreeTN<IdxTensor, V>,
+    merged_projector: Projector,
+) -> Result<Projector>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let (site_indices, _) = data
+        .all_site_indices()
+        .map_err(PartitionedTreeTNError::from)?;
+    Ok(merged_projector.filter_indices(&site_indices))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

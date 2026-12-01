@@ -163,6 +163,28 @@ fn dense_difference(left: &SubDomainTreeTN, right: &SubDomainTreeTN) -> f64 {
         .unwrap()
 }
 
+/// Largest stored entry of `patch` that its own projector zeroes: the masked
+/// coordinate of a projected site must be zero in the stored node tensors, and
+/// a wrong representation can cancel in a contraction and stay invisible in the
+/// dense tensor (#1477).
+fn stored_entry_outside_projector(patch: &SubDomainTreeTN) -> f64 {
+    let mut largest = 0.0_f64;
+    for name in patch.data().node_names() {
+        let node = patch.data().node_index(&name).unwrap();
+        let stored = patch.data().tensor(node).unwrap();
+        let mut masked = stored.clone();
+        for (index, &value) in patch.projector().iter() {
+            // Mask through the canonical axis of this tensor, as projection does.
+            let canonical = masked.indices().iter().find(|axis| *axis == index).cloned();
+            if let Some(canonical) = canonical {
+                masked = masked.mask_index(&canonical, value).unwrap();
+            }
+        }
+        largest = largest.max(stored.sub(&masked).unwrap().maxabs().unwrap());
+    }
+    largest
+}
+
 fn dense_maxabs(patch: &SubDomainTreeTN) -> f64 {
     patch.data().to_dense().unwrap().maxabs().unwrap()
 }
@@ -427,4 +449,43 @@ fn contract_adaptive_selected_budgets_over_the_selected_outputs() {
     let with_large = run(&[(2, 2), (0, 0)]);
     assert!(!with_large.contains(&small));
     assert!(with_large.contains(&large));
+}
+
+/// Contracting and truncating a partition re-factorizes the patch networks; the
+/// stored tensors of every projected site must stay inside its projector
+/// (#1477).
+#[test]
+fn contraction_and_truncation_keep_stored_patches_inside_their_projectors() {
+    let product = BlockProduct::new(None, 1.0);
+    let contracted = product
+        .a
+        .contract(&product.b, &0, ContractionOptions::default())
+        .unwrap();
+    for patch in contracted.values() {
+        assert_eq!(
+            stored_entry_outside_projector(patch),
+            0.0,
+            "patch {:?} left its projector after contraction",
+            patch.projector()
+        );
+    }
+
+    // Summing two patches of one projector truncates the sum, which
+    // re-factorizes it the same way a plain truncation does.
+    let truncated = product
+        .a
+        .add_truncated(
+            &product.a,
+            &0,
+            TruncationOptions::new().with_max_bond_dim(1),
+        )
+        .unwrap();
+    for patch in truncated.values() {
+        assert_eq!(
+            stored_entry_outside_projector(patch),
+            0.0,
+            "patch {:?} left its projector after add_truncated",
+            patch.projector()
+        );
+    }
 }

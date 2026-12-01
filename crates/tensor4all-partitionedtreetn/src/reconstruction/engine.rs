@@ -345,7 +345,7 @@ fn compress<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
 /// `source`.
 ///
 /// # Errors
-/// Propagates canonicalization, SVD, remasking, and norm errors.
+/// Propagates canonicalization, SVD, and norm errors.
 pub(crate) fn truncate_toward_allowance<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
     source: &SubDomainTreeTN<V>,
     center: &V,
@@ -365,9 +365,9 @@ pub(crate) fn truncate_toward_allowance<V: Clone + Hash + Eq + Ord + Send + Sync
         .with_squared_values()
         .with_discarded_tail_sum();
     let mut candidate = source.clone();
+    // `truncate` restores the support zeros of every projected site, so the
+    // candidate is measured in exactly the representation it is returned in.
     candidate.truncate(center, TruncationOptions::default().with_svd_policy(policy))?;
-    // Restore exact support zeros even if factorization introduced roundoff.
-    let candidate = SubDomainTreeTN::new(candidate.into_data(), source.projector().clone())?;
     let mut difference = source.data().axpby(1.0, candidate.data(), -1.0)?;
     let residual = finite(difference.norm()?)?;
     if residual <= allowance {
