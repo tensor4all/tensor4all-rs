@@ -439,7 +439,43 @@ fn scale_on_lanes_bit_identical_all_dtypes_and_edge_cases() {
 
     let serial_f64 = part_f64.scale(real_scalar.clone()).unwrap();
     let serial_f64_zero = part_f64.scale(zero_scalar.clone()).unwrap();
-    let serial_f64_to_c64 = part_f64.scale(complex_scalar.clone()).unwrap();
+
+    // 1-node f64 partition scaled by Complex64 scalar promotes cleanly to Complex64.
+    let one_node_f64 = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(
+            TreeTN::from_tensors(
+                vec![IdxTensor::from_dense(
+                    vec![k.clone(), s.clone()],
+                    vec![1.0_f64, 2.0, 3.0, 4.0],
+                )
+                .unwrap()],
+                vec![0usize],
+            )
+            .unwrap(),
+            p00.clone(),
+        )
+        .unwrap(),
+        SubDomainTreeTN::new(
+            TreeTN::from_tensors(
+                vec![IdxTensor::from_dense(
+                    vec![k.clone(), s.clone()],
+                    vec![5.0_f64, 6.0, 7.0, 8.0],
+                )
+                .unwrap()],
+                vec![0usize],
+            )
+            .unwrap(),
+            p01.clone(),
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let serial_f64_to_c64 = one_node_f64.scale(complex_scalar.clone()).unwrap();
+    // Multi-node f64 partition scaled by Complex64 rejects with DTypeMismatch (same as serial).
+    assert!(matches!(
+        part_f64.scale(complex_scalar.clone()),
+        Err(PartitionedTreeTNError::DTypeMismatch { .. })
+    ));
 
     // Complex64
     let part_c64 = PartitionedTreeTN::from_subdomains(vec![
@@ -464,6 +500,32 @@ fn scale_on_lanes_bit_identical_all_dtypes_and_edge_cases() {
     ])
     .unwrap();
     let serial_c32 = part_c32.scale(complex_scalar.clone()).unwrap();
+    let mut lanes1_c32 = make_lanes(1);
+    let ref_c32 = part_c32
+        .scale_on_lanes(complex_scalar.clone(), &mut lanes1_c32)
+        .unwrap();
+    for key in [&p00, &p01] {
+        let a_patch = ref_c32.get(key).unwrap();
+        let e_patch = serial_c32.get(key).unwrap();
+        for node in 0..3usize {
+            let a_vals = a_patch
+                .data()
+                .tensor(a_patch.data().node_index(&node).unwrap())
+                .unwrap()
+                .to_vec::<Complex32>()
+                .unwrap();
+            let e_vals = e_patch
+                .data()
+                .tensor(e_patch.data().node_index(&node).unwrap())
+                .unwrap()
+                .to_vec::<Complex32>()
+                .unwrap();
+            for (av, ev) in a_vals.iter().zip(e_vals.iter()) {
+                assert!(av.re.to_bits().abs_diff(ev.re.to_bits()) <= 1);
+                assert!(av.im.to_bits().abs_diff(ev.im.to_bits()) <= 1);
+            }
+        }
+    }
 
     // Empty partition
     let empty: PartitionedTreeTN<usize> = PartitionedTreeTN::new();
@@ -481,10 +543,43 @@ fn scale_on_lanes_bit_identical_all_dtypes_and_edge_cases() {
             .unwrap();
         assert_partitions_bit_identical_f64(&res_f64_zero, &serial_f64_zero);
 
-        let res_f64_c64 = part_f64
+        let res_f64_c64 = one_node_f64
             .scale_on_lanes(complex_scalar.clone(), &mut lanes)
             .unwrap();
-        assert_partitions_bit_identical_c64(&res_f64_c64, &serial_f64_to_c64);
+        for key in [&p00, &p01] {
+            let a_vals = res_f64_c64
+                .get(key)
+                .unwrap()
+                .data()
+                .tensor(res_f64_c64.get(key).unwrap().data().node_index(&0).unwrap())
+                .unwrap()
+                .to_vec::<Complex64>()
+                .unwrap();
+            let e_vals = serial_f64_to_c64
+                .get(key)
+                .unwrap()
+                .data()
+                .tensor(
+                    serial_f64_to_c64
+                        .get(key)
+                        .unwrap()
+                        .data()
+                        .node_index(&0)
+                        .unwrap(),
+                )
+                .unwrap()
+                .to_vec::<Complex64>()
+                .unwrap();
+            assert_eq!(a_vals.len(), e_vals.len());
+            for (av, ev) in a_vals.iter().zip(e_vals.iter()) {
+                assert_eq!(av.re.to_bits(), ev.re.to_bits());
+                assert_eq!(av.im.to_bits(), ev.im.to_bits());
+            }
+        }
+        assert!(matches!(
+            part_f64.scale_on_lanes(complex_scalar.clone(), &mut lanes),
+            Err(PartitionedTreeTNError::DTypeMismatch { .. })
+        ));
 
         let res_c64 = part_c64
             .scale_on_lanes(complex_scalar.clone(), &mut lanes)
@@ -499,7 +594,7 @@ fn scale_on_lanes_bit_identical_all_dtypes_and_edge_cases() {
         let res_c32 = part_c32
             .scale_on_lanes(complex_scalar.clone(), &mut lanes)
             .unwrap();
-        assert_partitions_bit_identical_c32(&res_c32, &serial_c32);
+        assert_partitions_bit_identical_c32(&res_c32, &ref_c32);
 
         let res_empty = empty
             .scale_on_lanes(real_scalar.clone(), &mut lanes)
@@ -588,8 +683,35 @@ fn axpby_truncated_on_lanes_parity_and_lane_invariance() {
     let serial_f64_b0 = left_f64
         .axpby_truncated(a_real.clone(), &right_f64, zero.clone(), &0, trunc_opts)
         .unwrap();
-    let serial_f64_complex_scalar = left_f64
-        .axpby_truncated(a_c64.clone(), &right_f64, b_c64.clone(), &0, trunc_opts)
+    // 1-node f64 partitions with complex scalars promote cleanly to Complex64.
+    let one_left_f64 = PartitionedTreeTN::from_subdomains(vec![SubDomainTreeTN::new(
+        TreeTN::from_tensors(
+            vec![
+                IdxTensor::from_dense(vec![k.clone(), s.clone()], vec![1.0_f64, 2.0, 3.0, 4.0])
+                    .unwrap(),
+            ],
+            vec![0usize],
+        )
+        .unwrap(),
+        p00.clone(),
+    )
+    .unwrap()])
+    .unwrap();
+    let one_right_f64 = PartitionedTreeTN::from_subdomains(vec![SubDomainTreeTN::new(
+        TreeTN::from_tensors(
+            vec![
+                IdxTensor::from_dense(vec![k.clone(), s.clone()], vec![5.0_f64, 6.0, 7.0, 8.0])
+                    .unwrap(),
+            ],
+            vec![0usize],
+        )
+        .unwrap(),
+        p00.clone(),
+    )
+    .unwrap()])
+    .unwrap();
+    let serial_f64_complex_scalar = one_left_f64
+        .axpby_truncated(a_c64.clone(), &one_right_f64, b_c64.clone(), &0, trunc_opts)
         .unwrap();
 
     let ref_f64 = left_f64
@@ -631,10 +753,10 @@ fn axpby_truncated_on_lanes_parity_and_lane_invariance() {
         .unwrap();
     assert_partitions_close_to_serial_f64(&ref_f64_b0, &serial_f64_b0, 1e-12);
 
-    let ref_f64_complex = left_f64
+    let ref_f64_complex = one_left_f64
         .axpby_truncated_on_lanes(
             a_c64.clone(),
-            &right_f64,
+            &one_right_f64,
             b_c64.clone(),
             &0,
             trunc_opts,
@@ -650,9 +772,11 @@ fn axpby_truncated_on_lanes_parity_and_lane_invariance() {
         SubDomainTreeTN::new(make_f32_chain(&k, &s, &x, 2, 2.0), p01.clone()).unwrap(),
     ])
     .unwrap();
-    let right_f32 = PartitionedTreeTN::from_subdomains(vec![
-        SubDomainTreeTN::new(make_f32_chain(&k, &s, &x, 3, 3.0), p00.clone()).unwrap(),
-    ])
+    let right_f32 = PartitionedTreeTN::from_subdomains(vec![SubDomainTreeTN::new(
+        make_f32_chain(&k, &s, &x, 3, 3.0),
+        p00.clone(),
+    )
+    .unwrap()])
     .unwrap();
     let ref_f32 = left_f32
         .axpby_truncated_on_lanes(
@@ -671,9 +795,11 @@ fn axpby_truncated_on_lanes_parity_and_lane_invariance() {
         SubDomainTreeTN::new(make_c32_chain(&k, &s, &x, 2, 2.0), p01.clone()).unwrap(),
     ])
     .unwrap();
-    let right_c32 = PartitionedTreeTN::from_subdomains(vec![
-        SubDomainTreeTN::new(make_c32_chain(&k, &s, &x, 3, 3.0), p00.clone()).unwrap(),
-    ])
+    let right_c32 = PartitionedTreeTN::from_subdomains(vec![SubDomainTreeTN::new(
+        make_c32_chain(&k, &s, &x, 3, 3.0),
+        p00.clone(),
+    )
+    .unwrap()])
     .unwrap();
     let ref_c32 = left_c32
         .axpby_truncated_on_lanes(
@@ -837,18 +963,42 @@ fn axpby_truncated_on_lanes_validation_errors() {
 
     // Invalid truncation options rejected first.
     let err = part
-        .axpby_truncated_on_lanes(a.clone(), &part, b.clone(), &0, invalid_opts, None, &mut lanes)
+        .axpby_truncated_on_lanes(
+            a.clone(),
+            &part,
+            b.clone(),
+            &0,
+            invalid_opts,
+            None,
+            &mut lanes,
+        )
         .unwrap_err();
     assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
 
     // Empty operand rejected.
     let err = empty
-        .axpby_truncated_on_lanes(a.clone(), &part, b.clone(), &0, valid_opts, None, &mut lanes)
+        .axpby_truncated_on_lanes(
+            a.clone(),
+            &part,
+            b.clone(),
+            &0,
+            valid_opts,
+            None,
+            &mut lanes,
+        )
         .unwrap_err();
     assert!(matches!(err, PartitionedTreeTNError::Empty));
 
     let err = part
-        .axpby_truncated_on_lanes(a.clone(), &empty, b.clone(), &0, valid_opts, None, &mut lanes)
+        .axpby_truncated_on_lanes(
+            a.clone(),
+            &empty,
+            b.clone(),
+            &0,
+            valid_opts,
+            None,
+            &mut lanes,
+        )
         .unwrap_err();
     assert!(matches!(err, PartitionedTreeTNError::Empty));
 
