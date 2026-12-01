@@ -81,7 +81,11 @@ use tensor4all_treetn::{
 /// as [`PartitionedTreeTN::add`], [`PartitionedTreeTN::add_truncated`],
 /// [`PartitionedTreeTN::truncate`], and [`PartitionedTreeTN::refine_to`] handle
 /// them through standard [`TreeTN`] operations whenever their site spaces and
-/// dtypes match.
+/// dtypes match. Adding an operator prefactor patch `(s_in, s_out)` to a state
+/// patch `(s_in)` is refused with [`PartitionedTreeTNError::SiteIndexMismatch`].
+/// Standalone [`SubDomainTreeTN::contract`] and adaptive contraction probes
+/// (`contract_adaptive*`) keep their compressed-pair policy rather than taking
+/// this partition fast path.
 ///
 /// A single contribution is returned without further truncation. Multiple
 /// contributions to one output projector are still summed exactly and
@@ -1682,6 +1686,8 @@ where
     /// `TreeTNOperationError::InvalidConfiguration` source; the other invalid
     /// options listed above use [`PartitionedTreeTNError::InvalidOptions`].
     /// The operation returns a new partition, so failure cannot mutate either input.
+    /// See [`PartitionedContractionOptions`] (`# Scalar-prefactor patches`) for
+    /// the scalar-times-identity fast path and its acceptance/refusal contract.
     pub fn contract(
         &self,
         other: &Self,
@@ -1780,7 +1786,8 @@ where
     /// under the same key when both operate on the same patch pairs: the same
     /// pairs are summed in the same order. Unlike [`Self::contract`], this method
     /// never refines the operands, so for different patch layouts its keys are the
-    /// unrefined pair output keys.
+    /// unrefined pair output keys. See [`PartitionedContractionOptions`]
+    /// (`# Scalar-prefactor patches`) for the scalar-times-identity fast path.
     ///
     /// # Arguments
     ///

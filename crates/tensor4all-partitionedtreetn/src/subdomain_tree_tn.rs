@@ -1093,7 +1093,7 @@ where
         };
         let data = if self.max_bond_dim() == 1 || other.max_bond_dim() == 1 {
             if let Some((target, scalar, replacements)) =
-                self.try_scalar_prefactor_pair(other, &options)
+                self.try_scalar_prefactor_pair(other, &options, true)
             {
                 #[cfg(test)]
                 SCALAR_PREFACTOR_FAST_PATHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1130,7 +1130,7 @@ where
         };
         let data = if exact_unit_bonds && (self.max_bond_dim() == 1 || other.max_bond_dim() == 1) {
             if let Some((target, scalar, replacements)) =
-                self.try_scalar_prefactor_pair(other, &options)
+                self.try_scalar_prefactor_pair(other, &options, false)
             {
                 #[cfg(test)]
                 SCALAR_PREFACTOR_FAST_PATHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1155,15 +1155,18 @@ where
         &'a self,
         other: &'a Self,
         options: &ContractionOptions,
+        on_session: bool,
     ) -> Option<(&'a Self, AnyScalar, IndexReplacements)> {
         if self.max_bond_dim() == 1 {
-            if let Some((scalar, replacements)) = self.try_extract_scalar_prefactor(other, options)
+            if let Some((scalar, replacements)) =
+                self.try_extract_scalar_prefactor(other, options, on_session)
             {
                 return Some((other, scalar, replacements));
             }
         }
         if other.max_bond_dim() == 1 {
-            if let Some((scalar, replacements)) = other.try_extract_scalar_prefactor(self, options)
+            if let Some((scalar, replacements)) =
+                other.try_extract_scalar_prefactor(self, options, on_session)
             {
                 return Some((self, scalar, replacements));
             }
@@ -1175,24 +1178,27 @@ where
         &self,
         target: &Self,
         options: &ContractionOptions,
+        on_session: bool,
     ) -> Option<(AnyScalar, Vec<(DynIndex, DynIndex)>)> {
         let kind = self.scalar_kind().ok()??;
         match kind {
             ScalarKind::F64 => {
-                self.extract_scalar_prefactor_typed::<f64>(target, options, 1.0, 0.0)
+                self.extract_scalar_prefactor_typed::<f64>(target, options, on_session, 1.0, 0.0)
             }
             ScalarKind::F32 => {
-                self.extract_scalar_prefactor_typed::<f32>(target, options, 1.0, 0.0)
+                self.extract_scalar_prefactor_typed::<f32>(target, options, on_session, 1.0, 0.0)
             }
             ScalarKind::C64 => self.extract_scalar_prefactor_typed::<num_complex::Complex64>(
                 target,
                 options,
+                on_session,
                 num_complex::Complex64::new(1.0, 0.0),
                 num_complex::Complex64::new(0.0, 0.0),
             ),
             ScalarKind::C32 => self.extract_scalar_prefactor_typed::<num_complex::Complex32>(
                 target,
                 options,
+                on_session,
                 num_complex::Complex32::new(1.0, 0.0),
                 num_complex::Complex32::new(0.0, 0.0),
             ),
@@ -1203,6 +1209,7 @@ where
         &self,
         target: &Self,
         options: &ContractionOptions,
+        on_session: bool,
         one: T,
         zero: T,
     ) -> Option<(AnyScalar, Vec<(DynIndex, DynIndex)>)>
@@ -1220,6 +1227,19 @@ where
         for name in names {
             let node_idx = self.data.node_index(&name)?;
             let tensor = self.data.tensor(node_idx)?;
+            // Never extract primal floats from AD-tracked tensors (would drop the grad tape).
+            if tensor.tracks_grad() {
+                return None;
+            }
+            // On explicit-session paths, defer non-dense or unmaterialized payloads to
+            // `contract_local_exact_on_session` so `Session` admission rules stay uniform
+            // and `with_dense_host_slice` never falls back to the process-global backend.
+            if on_session
+                && (tensor.storage_kind() != tensor4all_tensorbackend::StorageKind::Dense
+                    || tensor.content_digest().is_none())
+            {
+                return None;
+            }
             let p_sites = self.data.node_site_indices(&name).unwrap_or_default();
             let t_sites = target.data.node_site_indices(&name).unwrap_or_default();
             let mut contracted = Vec::new();
@@ -1253,10 +1273,20 @@ where
                     if d == 0 || d != s_out.dim {
                         return None;
                     }
+                    let active_in = target.projector().get(s_in);
+                    // Preserve per-node eager masking: if `self` projects `s_out` to a
+                    // coordinate not already fixed on `target`'s `s_in`, scaling only one
+                    // node of `target` could leave other nodes nonzero outside `out.projector()`.
+                    if self
+                        .projector
+                        .get(s_out)
+                        .is_some_and(|k_out| active_in != Some(k_out))
+                    {
+                        return None;
+                    }
                     let pos_in = tensor.indices().iter().position(|idx| idx == s_in)?;
                     let pos_out = tensor.indices().iter().position(|idx| idx == s_out)?;
                     let in_first = pos_in < pos_out;
-                    let active_in = target.projector().get(s_in);
                     let factor = tensor
                         .with_dense_host_slice::<T, _>(|values| {
                             extract_matrix_scalar_identity(values, d, in_first, active_in, zero)
