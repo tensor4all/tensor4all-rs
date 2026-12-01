@@ -23,7 +23,7 @@ use crate::subdomain_tree_tn::SubDomainTreeTN;
 /// apply the shared "first fault in group order wins" rule (see
 /// `GroupOutputCollector`) over callback results and output validation
 /// together. Only an executor failure is an `Err` here.
-fn run_in_lanes<Item, Out, F>(
+pub(super) fn run_in_lanes<Item, Out, F>(
     lanes: &mut TenferroLanes,
     items: Vec<Item>,
     f: F,
