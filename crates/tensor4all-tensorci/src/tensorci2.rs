@@ -163,6 +163,22 @@ pub struct TCI2Options {
     ///
     /// Set to `Some(seed)` for deterministic results.
     pub seed: Option<u64>,
+    /// Whether to measure the error of the returned tensor after the final
+    /// one-site cleanup sweep (default: `true`).
+    ///
+    /// The per-sweep history in [`TCI2OptimizationResult::errors`] is recorded
+    /// before that sweep, so on its own it can describe a tensor the caller
+    /// never receives. When enabled, the [global pivot
+    /// search](GlobalPivotFinder::find_global_pivots) runs once more, on the
+    /// returned state, and its largest sampled residual is folded into
+    /// [`TCI2OptimizationResult::cleanup_error`] together with the bond errors
+    /// the cleanup sweep measured.
+    ///
+    /// This costs one extra search: the pivots it finds are discarded, the
+    /// sweeps are not repeated, and it consumes `nsearch` draws from the
+    /// random stream. Disable it to keep a run's evaluation count and random
+    /// draw count unchanged; `cleanup_error` is then `None`, not zero.
+    pub report_cleanup_error: bool,
 }
 
 impl TCI2Options {
@@ -208,6 +224,7 @@ impl Default for TCI2Options {
             strictly_nested: false,
             tol_margin_global_search: 10.0,
             seed: None,
+            report_cleanup_error: true,
         }
     }
 }
@@ -294,9 +311,34 @@ pub struct TCI2OptimizationResult<T: Scalar + TTScalar> {
     /// largest residual the global pivot search measured on the swept
     /// approximation. Both are sampled, so these are diagnostics, not bounds
     /// on the full-tensor error.
+    ///
+    /// The last entry is recorded before the final one-site cleanup sweep, so
+    /// it describes the state the last two-site sweep produced, not
+    /// necessarily [`Self::tci`]: the cleanup resets the index sets, and the
+    /// error of the returned tensor can be smaller or larger than the last
+    /// entry. [`Self::cleanup_error`] measures the returned tensor.
     pub errors: Vec<f64>,
     /// Reason why optimization stopped.
     pub termination: TCI2Termination,
+    /// Error estimate of [`Self::tci`], measured after the final one-site
+    /// cleanup sweep and reported in the same normalization as
+    /// [`Self::errors`] (`None` when it was not measured).
+    ///
+    /// It answers the question [`Self::errors`] cannot: how large is the
+    /// error of the tensor that is actually returned? `Some(error)` is the
+    /// largest of the last entry of [`Self::errors`], the bond errors the
+    /// cleanup sweep left on the returned state, and the largest residual one
+    /// more [global pivot search](GlobalPivotFinder::find_global_pivots)
+    /// measured on it, divided by the maximum sample value. A search samples
+    /// `nsearch` walks and can miss a residual an earlier search found, so the
+    /// field keeps the largest measurement of the run rather than the last
+    /// sample. It is a sampled diagnostic, not a bound, and it can exceed the
+    /// true error of the returned tensor when the cleanup improves it.
+    ///
+    /// It is `None` when [`TCI2Options::report_cleanup_error`] is `false`,
+    /// because the measurement costs one extra global pivot search. A missing
+    /// measurement is not a zero error.
+    pub cleanup_error: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -2245,11 +2287,39 @@ where
         linalg,
     )?;
 
+    // The sweep history stops before that cleanup, so its last entry can
+    // describe a state that no longer exists. Measure the returned state
+    // itself; the extra search costs one search, not one sweep, and its
+    // pivots are discarded (#1259).
+    let cleanup_error = if options.report_cleanup_error {
+        let (normalization, abs_tol) = options.sweep_tolerance(tci.max_sample_value)?;
+        let input = GlobalPivotSearchInput {
+            local_dims: tci.local_dims.clone(),
+            current_tt: tci.to_tensor_train()?,
+            max_sample_value: tci.max_sample_value,
+            i_set: tci.i_set.clone(),
+            j_set: tci.j_set.clone(),
+        };
+        let mut stream: &mut R = &mut *rng;
+        let search = finder.find_global_pivots(&input, &f, abs_tol, &mut stream)?;
+        validate_nonnegative_finite("max_sampled_error", search.max_sampled_error)?;
+        let measured = errors
+            .last()
+            .copied()
+            .unwrap_or(0.0)
+            .max(tci.max_bond_error() / normalization)
+            .max(search.max_sampled_error / normalization);
+        Some(measured)
+    } else {
+        None
+    };
+
     Ok(TCI2OptimizationResult {
         tci,
         ranks,
         errors,
         termination,
+        cleanup_error,
     })
 }
 
