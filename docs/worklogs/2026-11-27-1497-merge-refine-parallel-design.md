@@ -77,8 +77,8 @@ The IR source repository is private, limiting public reproduction.
 
 ## November 30 region decision
 
-The [downstream Tolerance runs](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7279511765)
-add a merge-dominated, four-spectator-cell case. The
+The [accepted downstream baseline](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7286177037)
+adds a merge-dominated, four-spectator-cell workload. The
 [maintainer decision](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7275542014)
 selects region fan-out as the next adaptive change. The
 [sequencing decision](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7284576670)
@@ -90,7 +90,11 @@ The [region proposal](../design/merge-refine-parallel-execution.md#parallel-inco
 validates speculative results with the largest local admission counts across
 all attempted candidates. Validating just the selected counts misses limits
 that would stop a losing probe early. A shared serial retry also preserves
-the ordered dropped-error fold without recording one event per dropped term.
-The retry rate on drop-heavy inputs and the memory and dispatch costs remain
-open measurements. The proposal needs design review and serial-equivalence
-tests before any numerical or performance claims about lane execution.
+the ordered dropped-error fold for nonzero norms. Exact-zero drops can keep
+the worker result. A byte reservation caps overlap because a fixed batch
+count does not account for high-rank transient buffers or buffered results.
+Serial fallback preserves results when the speculative reservation is too
+small. The retry rate on drop-heavy inputs, the coverage of owner-supplied
+allocation bounds and the dispatch costs remain open. The proposal needs
+serial-equivalence tests before numerical or performance claims about
+lane execution.

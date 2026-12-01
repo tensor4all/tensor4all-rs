@@ -17,15 +17,22 @@ planning the next. Level-zero operator applications run serially for this
 slice. Parallel leaf applications and splitting the work inside a region
 each have their own implementation scope.
 
-The [downstream serial runs](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7279511765)
-at `rtol = 1e-5` report four incoming jobs per executed merge level, one per
-spectator cell. No case selected a split or dropped a term. Merge dominated
-the patched cases, including the high-rank `16 × 16` depth sweep. This gives
-a representative case for four-lane evaluation and a reason to start with
-the Tolerance policy. The original single-region M6a runs still describe
+The [accepted production baseline](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7286177037)
+is the [uncapped downstream sweep](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7285309825)
+with `2 × 30` spectator bits and `rtol = 1e-5`. It generally exposes four
+incoming jobs per merge level. The sole reported splitting case (1D 128,
+`L = 1`) starts with four jobs and returns six regions. Six is the width
+those outputs could give a subsequent level if it ran. The 4–6-region
+range is a workload-specific width bound, and the sweep measures serial
+execution. The 2D `16 × 16`, `L = 2` run reports an output bond dimension
+of 1,718, a transient dimension of 1,722 and 7,157 MiB process peak RSS.
+That RSS motivates the memory cap below. Sizing a region reservation
+requires allocation bounds from the operations in its call chain.
+For uniform-layout workloads, #1566 addresses the high-rank unsplit
+intermediate directly. The original single-region M6a runs still describe
 width-one workloads.
 
-The following proposal was checked against `4f4ea05c`. The first lane slice
+The following proposal was checked against `99c9a6be`. The first lane slice
 dispatches `MergePolicy::Tolerance`. Exact and RankGoal retain their serial
 level runners through the shared schedule. Both use a different level
 accounting path in [`schedule.rs`](../../crates/tensor4all-partitionedtreetn/src/reconstruction/schedule.rs).
@@ -38,6 +45,20 @@ shared front end. Grouping by `item_sites` is a separate
 Use the same region trial for the explicit serial and lane paths. Preserve
 the current shape pass and budget calculation in
 [`tolerance::advance`](../../crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance.rs).
+Finish the whole-level `merge_shape` pass and checked `total_pairs`
+reduction before dispatch. Within each job, evaluate its fallible budget
+and `child_limit` setup before `choose`. Setup and choice return one
+ordered outcome, so a later setup failure cannot preempt an earlier
+choice failure.
+
+**Prefix invariant.** A trial reads the incoming `RetainedWork` prefix
+only in checked `prefix + local <= limit` comparisons at
+`RetainedWork::include`. Local item and term totals are nonnegative and
+increase within a candidate. The shape pass, region/child shares, child
+key limits and axes eligible for probing depend only on the current
+inputs and options. A policy that needs the prefix elsewhere takes the
+serial path.
+
 The region and child shares depend on the level allowance, shapes and
 requested child keys. `RegionTrial::choose` tries the required unsplit
 candidate, the eligible single-axis candidates and then the joint candidate
@@ -47,30 +68,31 @@ checks the cumulative item and term counts after each child. The selected
 candidate supplies the prefix for the next region. A limit can reject a
 split, change the passing axes and prevent a later probe from being run.
 
-1. Take consecutive jobs in `OutputKey` order, up to one job per available
-   lane in a batch. Each job borrows its immutable region input and runs the
-   region trial with an empty incoming `RetainedWork` and local counters. It
+1. Admit consecutive jobs in `OutputKey` order under the
+   [in-flight byte cap](#aggregate-in-flight-memory), up to one job per
+   lane in a batch. Each job borrows its immutable region input and runs
+   the trial with an empty incoming `RetainedWork` and local counters. It
    retains the selected children, the selected candidate's local item and
    term totals, and the greatest local item and term totals seen at
    admission checks across **all reached candidates**, including probes that
    lose. Track these two maxima as scalars as the serial candidate runs.
 2. Consume the batch in `OutputKey` order. Adopt a successful result when
-   it had no resource rejection or dropped term, and checked additions of
+   it had no resource rejection or nonzero drop, and checked additions of
    the real incoming prefix and both local maxima fit the corresponding
    limits. This proves that every reached admission check would have
    passed with the real prefix. The same checks then admit the same
    candidates, so the same axes pass and the same joint probe, if any, is
    reached. Advance the real prefix by the **chosen** candidate's local
    totals.
-3. If that proof fails, or a worker returned an error, discard its
-   speculative result and run that region once on the coordinator using
-   the shared serial trial and the actual counters and prefix. Drop the
-   speculative output before retrying to release its tensors. A required
-   candidate may fail and an optional probe may stop partway through its
-   children. Re-execution preserves the exact failing check, typed error
-   payload, and counters for work before an optional probe stops. Continue
-   to validate later completed trials against the updated prefix, or stop
-   if the serial trial fails.
+3. If the proof fails, a worker returns an error, or the byte cap defers
+   a trial, discard that result and all later uncommitted results in the
+   batch. Rerun the region on the coordinator using the actual counters
+   and prefix while only the ordinary serial level state is live. A
+   required candidate may fail and an optional probe may stop partway
+   through its children. The serial trial preserves the exact failing
+   check, typed error payload and counters for work before an optional
+   probe stops. On success resume batching at the next region. A confirmed
+   typed error ends the level before any more work is submitted.
 
 For a reused result, add the local integer increments with checked
 arithmetic and take the maximum of `max_transient_bond_dim`. Stage the counter
@@ -79,90 +101,171 @@ same serial retry to preserve the first failure. Each child's `incurred`
 value stays in the original local fold. Only selected child components
 enter the level ledger, with the existing `hypot` fold in output-key order.
 The diagnostics still count work from probes the serial trial attempted.
-`dropped_error` is a schedule-wide floating-point fold, so a trial that
-dropped a term reruns serially even if its resource checks would pass.
-This avoids keeping an ordered drop-event buffer for every region. It is
-deliberately conservative for workloads that regularly drop terms. Measure
-how often that retry occurs before considering a reusable event buffer.
+`dropped_error` is a schedule-wide floating-point fold. A worker records
+whether any dropped norm was nonzero. Exact-zero drops increment the
+integer counter and leave the nonnegative floating accumulator unchanged.
+A nonzero drop takes the serial retry, which preserves the order of the
+floating additions without a per-region event buffer. Measure how often
+that retry occurs before considering a reusable buffer.
 
-### Execution, cancellation and storage
+### Execution engines and cancellation
 
-The coordinator uses an explicit caller-supplied serial engine for
-preparation, level zero, serial levels and retries. The caller supplies
-the lane engines through `TenferroLanes`. Each lane borrows its engine for
-the original serial numerical operations within one region. Use the same
-CPU engine profile on the coordinator and every lane, with one compute
-thread per engine. The bitwise promise is lane-count identity on one
-machine and build with that fixed profile. Validate engine and placement
-compatibility at the owning boundary and preserve the serial result's
-runtime and gradient metadata. Speculation requires the ability to abandon
-a trial without publishing its effects. Use the shared serial path for
-tracked work when the runtime cannot isolate speculative effects. A
-one-lane call or a level with at most one region uses that path directly
-after ordinary validation.
+The lane entry takes caller-owned `TenferroLanes` and a separate
+`exec: &mut dyn ExecutionEngine` parameter last, following
+[the explicit-engine convention](./explicit-engine-migration.md#62-parameter-shape).
+The coordinator borrows `exec` on the calling thread for preparation,
+level zero, serial levels and retries outside the worker batch. A one-lane
+call or a level with at most one region goes directly through this path
+after ordinary validation. It starts no worker threads. A worker borrows
+its own provided CPU engine. All used engines have the same serial CPU
+profile. The explicit serial reference, coordinator retries and workers
+use a single numerical implementation and the same factorization kernels.
+The 1/2/4-lane bitwise contract applies on that route, on one machine and
+build. Compare against the legacy eager route separately during the
+migration and resolve any difference in truncation decisions before
+enabling a profile.
 
-Use Hataori's ordered batch execution, following the result-as-data idiom
-of [`lanes_map.rs`](../../crates/tensor4all-partitionedtreetn/src/partitioned_tree_tn/lanes_map.rs)
-and [#1556](https://github.com/tensor4all/tensor4all-rs/pull/1556).
-An error reported by a worker cannot cancel a batch because an earlier
-region may fail validation or a resource check first. Join the current
-batch, consume it in order, and stop at the first confirmed typed error.
-Discard later outcomes and submit no further batch or level. An executor
-failure follows the existing `LaneFanOut` error route after the executor
-stops and joins its lanes. Work already inside a numerical kernel can
-finish. The caller receives a complete result or a typed error and can
-reuse the engines after the join.
+Reuse concrete `Session` primitives privately where they implement the
+consumed path. The following owner-level gaps must be closed before
+enabling region dispatch:
 
-Batch storage uses contiguous job and result slots and inline accounting.
-This bounds scheduler allocation by batches rather than by regions.
-Callbacks run on the supplied engines. Existing tensor allocations and the
-executor's batch buffers remain part of the peak. At most one batch of
-speculative region results is live beside the
-serial level state. This bounds the number of jobs and buffered results,
-while the existing item and term limits still govern serial admission.
-The bound permits several numerical working sets to coexist. Report peak
-RSS and batch overhead before drawing a performance conclusion.
+- Pass the supplied engine through Fourier operator construction, level-zero
+  application and normalization, including the exact, measured or certified
+  application routes the entry exposes. The
+  [Fourier front end](../../crates/tensor4all-quanticstransform/src/patched_fourier.rs)
+  currently invokes the implicit scheduler.
+- Reuse session projection and remasking. Route multi-node binary addition
+  through the explicit exact-sum/direct-sum path with the same validation
+  and operand order. The current
+  [`add_on_session`](../../crates/tensor4all-partitionedtreetn/src/subdomain_tree_tn.rs)
+  delegates multi-node inputs to the legacy add. The explicit exact-sum
+  seam is available in the same file.
+- Pass the engine through norm checks, truncation and the residual in
+  [`truncate_toward_allowance`](../../crates/tensor4all-partitionedtreetn/src/reconstruction/engine.rs).
+  The residual uses explicit scaling, direct sum and norm on its TreeTN.
+  Remask the candidate through the explicit constructor. A shared
+  truncation body is necessary because the session and legacy eager
+  factorization paths can round differently.
+
+Validate runtime and placement compatibility at the owning boundary.
+The explicit serial and lane entries reject tracked operands up front
+with a typed error because their consumed direct-sum primitives require
+untracked values. Keep the existing implicit entry's behavior. Speculative
+values stay local until the coordinator adopts them.
+
+Use the result-as-data rule from
+[`lanes_map.rs`](../../crates/tensor4all-partitionedtreetn/src/partitioned_tree_tn/lanes_map.rs)
+and [#1556](https://github.com/tensor4all/tensor4all-rs/pull/1556). Drive a
+batch through Hataori's `Lanes::run` so callbacks can see `LaneControl`.
+Place one job and one result slot per active lane in contiguous buffers.
+A lane with no slot returns without numerical work.
+A region's setup or numerical error occupies its slot as an ordinary
+outcome. Join before consuming those outcomes in `OutputKey` order. On
+a confirmed typed error, drop later outcomes and submit no further work.
+For executor cancellation or a peer panic, poll `LaneControl` before
+starting each candidate and child. An in-progress kernel can finish.
+Executor failures use `LaneFanOut`; the executor joins lanes before
+returning a failure or resuming a panic.
+
+### Aggregate in-flight memory
+
+The caller supplies `max_in_flight_bytes` for batches of two or more
+regions. This cap controls scheduler-managed tensor payload and
+operation workspace while work overlaps. The coordinator compares the
+cap with the checked sum of the resident incoming and next level and
+the reservations of all active jobs, covering temporary allocations,
+their live incumbent and probe, residual work, and outputs buffered
+through the join. Conservatively counting shared payload more than once
+is valid. Report process RSS separately to capture allocator retention,
+thread stacks and other process memory.
+
+1. Before starting a batch, derive per-job reservations from allocation
+   bounds provided by the owning operations and take the largest
+   consecutive prefix that fits. Reserve for known allocations and
+   completed output. For later data-dependent stages, the job may use
+   any free capacity in its reservation or defer under step 2. A single
+   job, exhausted cap, unknown resident total, or unavailable bound for
+   the initial reservation uses the direct serial path for the next
+   region. Overflow and saturated estimates count as unavailable.
+2. Within each job, check its remaining reservation before an allocating
+   step, including backend scratch and any newly retained output.
+   `TreeTN::estimate_exact_sum_bytes` sizes the sum payload. The owners
+   of projection, direct sum, factorization and residual evaluation must
+   also bound their extra live buffers and workspace. If an operation
+   cannot bound its allocation before it starts, defer that job to the
+   coordinator. Exhaustion is a private scheduling outcome and does
+   not enter the optional probe's `ResourceLimit` handling. Checking RSS
+   or the result size after the kernel returns is too late.
+3. Keep each completed result charged until it is dropped or reclassified
+   as resident in the next level. Charge any workspace kept live by
+   the operation owner to the next batch's resident state as well.
+   Before a serial retry, release the uncommitted
+   results for that and later regions. Recalculate reservations before
+   the next batch from the resulting resident state. The original
+   serial resource checks apply on all serial paths, including one
+   lane and retry. The in-flight cap only reduces concurrency, so a
+   region too large to speculate can still succeed serially under
+   the ordinary limits. It never introduces a public resource error.
 
 ### Review and verification
 
-- First extract the serial trial and accounting seam. Compare the old and
-  extracted paths before adding worker dispatch. Route every consumed
-  numerical operation through the explicit engine path, including
-  projection, addition, norm, truncation, remasking and residual
-  measurement. Preserve factorization dispatch as well as thread count,
-  and compare the explicit serial route with the existing route under the
-  same CPU profile. The existing Fourier entry still reaches implicit routes
-  in [the front end](../../crates/tensor4all-quanticstransform/src/patched_fourier.rs)
-  and [the residual helper](../../crates/tensor4all-partitionedtreetn/src/reconstruction/engine.rs).
-  Verify the new route with global defaults unavailable. The earlier
-  leaf-application branch is evidence for parts of this migration. Check
-  which changes are needed by this path before reusing them.
+First extract the serial trial and accounting seam. Compare the old and
+extracted paths before adding worker dispatch. The earlier leaf-application
+branch can supply parts of the explicit application migration.
+
+The implementation must add the following acceptance tests. The test names
+listed here are planned.
+
+- Add `merge_refine_multi_node_uses_only_supplied_engines`. Hold the global
+  backend while a branching TreeTN fixture exercises multi-node addition,
+  truncation, remasking, norm and residual on the explicit serial and lane
+  paths. Include a tracked-input refusal test before numerical work.
 - Compare the explicit serial reference with 1, 2 and 4 lanes. Check stored
   tensor bits under consistent internal bond renaming, selected children,
   counters, error-ledger fields and coverage metadata. Include one spectator
   cell, multiple spectator cells with observed concurrent jobs, a selected
   split, an `output_regions` filter, and both `Complete` and
-  `ZeroForMissingLeaves` coverage. Check refusal before numerical work.
-- Exercise both limits, including a losing probe whose intermediate peak
-  exceeds the **remaining** cap and a rejected single-axis probe that
-  changes the joint probe's eligibility. Check a nonzero drop with a
-  nonzero prior `dropped_error` to distinguish the serial fold from a
-  subtotal. Check an earlier confirmed error against a later fast failure,
-  no further work submitted after confirmation, full join, reuse after
-  failure, and scheduler allocation counts that do not grow per region
-  within a batch.
-- Measure the one-lane overhead, four-lane elapsed time, retry frequency and
-  peak RSS on a representative four-cell workload. Keep a single-region
-  case as a non-regression control. Use a reviewed protocol and the
-  repository's measurement gate. The downstream observations are serial
-  baselines.
+  `ZeroForMissingLeaves` coverage. Exercise `f64`, `Complex64` and supported
+  32-bit profiles under the same kernel path, including a forced serial
+  retry near a truncation decision boundary.
+- In `tolerance_prefix_changes_admission_only`, vary the incoming prefix with
+  both limits slack and compare shapes, shares, child limits, candidate
+  order and selected output. In `tolerance_retries_losing_probe_peak`, make
+  a losing probe exceed the remaining cap with each limit binding in turn.
+  Check the early stop, joint eligibility and accounting against serial.
+  Compare an exact-zero drop's counter and unchanged
+  `dropped_error` bits. Check two nonzero `2^-53` drops with a prior
+  `dropped_error` of `1.0` to distinguish the ordered fold from a subtotal.
+- In `tolerance_keeps_first_region_fault`, trigger a mandatory `ResourceLimit`
+  in an earlier region and a setup or numerical fault in a later region.
+  In parallel runs, make the later fault finish first. At 1, 2 and 4 lanes,
+  assert the earlier variant and payload with the actual
+  prefix, pre-fault counters in the trial fixture, a complete join, and no
+  subsequent dispatch. In `tolerance_prunes_unreachable_worker_error`, make
+  the actual prefix stop an optional single-axis probe partway through its
+  children. Assert that the speculative error in the now-unreachable joint
+  probe is discarded and that the final reply and attempted-work counters
+  match serial.
+  Test executor failure and peer-panic cancellation separately.
+- In `tolerance_batch_cap_preserves_serial_result`, instrument reservations
+  before allocation. Include skewed job sizes, resident and completed
+  outputs that reduce the available bytes, a workspace check that defers a
+  job, and an unavailable or overflowing bound. A region whose bound fits
+  alone must succeed identically at 1, 2 and 4 lanes even when it cannot
+  overlap another job, with no scheduler heap allocation per region slot.
 
-## Status and decisions for review
+After implementation, measure the one-lane overhead, four-lane elapsed time,
+retry frequency and peak RSS on a representative four-cell workload. Keep
+a single-region case as a non-regression control. Use a reviewed protocol
+and the repository's measurement gate. The downstream observations are
+serial baselines.
+
+## Earlier proposal and decisions
 
 The first proposal for [#1497](https://github.com/tensor4all/tensor4all-rs/issues/1497)
-and the sections below record the original diagnostics and earlier
-implementation options. The current sequence is the
-[region slice above](#parallel-incoming-regions).
+and the following sections record the original diagnostics and implementation
+options. The current decision is recorded in the
+[region design](#parallel-incoming-regions).
 The serial baseline is `8ce72e4e`; its numerical sources match the initial
 inspection at `379868e0`. Hataori is pinned to `092eecdd`, tenferro to
 `5df83672`. No `_on_lanes` implementation is included. Maintainer agreement
@@ -178,17 +281,15 @@ The [finer serial investigation](../experiments/1497-merge-granularity/README.md
 is complete at integrated #1407/#1511 source `5fbd73e5`. Input-parent work in
 child probes with multiple addition-bearing parents occupies median 30.0%
 (R4) and 74.8% (R6) of Fourier time; observed same-probe widths reach 35 and 38.
-Both pass the declared need screen. Design that internal seam next, preserving
-canonical folds and per-child admission; this does not establish parallel speedup. Keep leaf-only execution
-as an option, rather than a committed implementation step: its opportunity
-is limited in the larger repeated M6a case, and the IR observation needs
-repeats. Defer whole-region lane execution until a relevant repeated workload
-has both costly region jobs and width above one. A tiny multi-region example
-establishes what the count means, not a reason to implement parallelism.
+Both passed the declared need screen. At that point the proposal prioritized
+the input-parent seam, kept leaf-only execution optional, and deferred
+whole-region lane execution pending a repeated workload with costly region
+jobs and width above one. The tiny multi-region example established the
+count's meaning. Parallel speedup remained unmeasured.
 
 | Issue question | Proposed answer | Reason and trade-off |
 | --- | --- | --- |
-| Unit of parallelism | Design input-parent work within one child probe next; retain candidate-level work as an alternative. Keep leaf-only execution as a possible later scope with a serial tail. | Leaves are independent, but their R=6 share is small. Whole-region jobs have width one here; finer parent costs now pass the need screen, while ordering and admission remain prerequisites. |
+| Unit of parallelism | The original recommendation prioritized input-parent work within one child probe. Candidate-level and leaf-only work were alternatives. | Leaves are independent, but their R=6 share was small. The M6a runs had whole-region width one, while finer parent costs passed the need screen. |
 | Accuracy allocation | Preserve the existing allocation and arithmetic order. | Application budgets and each level's share can be fixed before its numerical work. Workers need no peer's measurements. |
 | Sum/report order | Keep source, sibling, term and scalar-fold orders. | Sorting completed outputs alone cannot preserve intermediate truncation decisions or the next level's budget. |
 | M7 prerequisite | Design now; expose lanes only after the consumed numerical paths are deterministic and engine-explicit. | A cached-evaluator topology/dtype allowlist alone does not prove application, QR, SVD or residual determinism. |
@@ -201,7 +302,7 @@ Its head `5fbd73e5` is the measured source; all consumed crates, benchmarks
 and the lockfile are identical at that head and merge. Preserve those settled
 semantics when designing the parallel merge seam.
 
-## Code-level answers at `281f5122`
+### Code-level answers at `281f5122`
 
 This section checks the five issue questions against `main` at `281f5122`
 (tenferro pinned at `5df83672`). Paths are relative to
@@ -226,15 +327,16 @@ upper bounds, not speedups:
 Shares come from the [baseline](../experiments/1497-baseline/README.md) and
 [granularity](../experiments/1497-merge-granularity/README.md) campaigns. Their
 Fourier times agree within 1%, so the last column, which adds the two, is approximate.
-Whole-region jobs, (b), have width one in every completed case and buy nothing.
+Whole-region jobs, (b), have width one in every completed case in this table.
 In the hottest R6 probe, the largest parent takes 16.9% of the parent time, which caps
 that probe near 6x. Neither campaign is decision grade. Both are downscaled
 (T = 0.1, caps 8/16). At the resolution of #1364 (R = 10, T = 0.01, 113 patches),
 no serial merge-refine run completes: exact is killed at 12 GB, and certified
 times out after 60 min. The serial algorithm is the first bottleneck there
-(#1373, #1130). The deciding measurement is a completed serial run of that
-workload with the same phase split (leaf application against eligible
-parent work) and its leaf count.
+(#1373, #1130). The original M6a investigation sought a completed serial
+run of that workload with the leaf count and the phase split between leaf
+application and eligible parent work. The downstream baseline above supplied
+separate evidence for incoming region jobs.
 
 **2. Budget allocation.** Every accuracy share is fixed before a level's
 items run, so no item reads a peer's measurement:
@@ -357,7 +459,7 @@ Tests that pin this, after `tests/adaptive_lanes.rs` and
 - A routing test makes the global defaults unavailable.
 - Two failing leaves return the first failure in source order.
 
-## What the baseline establishes
+### What the baseline establishes
 
 An **incoming region job** is one iteration over the incoming level's
 `BTreeMap<OutputKey, BTreeMap<InputKey, Item>>`. Its `OutputKey` identifies a
@@ -416,7 +518,7 @@ is established. The preregistered 20% phase-share screen is a need screen for
 the measured Fourier front end, not an acceptance threshold for a candidate's
 speedup. A job family also needs independent work to distribute.
 
-## Numerical contract to preserve
+### Numerical contract to preserve
 
 The owners are
 [`schedule.rs`](../../crates/tensor4all-partitionedtreetn/src/reconstruction/schedule.rs),
@@ -454,7 +556,7 @@ positive binary64 contributions `a=1`, `b=c=2^-53` satisfy
 `(a+b)+c != a+(b+c)`. Preserve the inherited scalar folds directly. Operator
 construction error and backend roundoff remain outside `report.error_bound`.
 
-## Possible leaf-only executor: three stages on supplied engines
+### Possible leaf-only executor: three stages on supplied engines
 
 Use one common orchestration path with private stages at the existing owners.
 The sequential entry borrows the caller's engine. The lanes entry executes
@@ -494,7 +596,7 @@ base-name functions follow #1376, taking `exec: &mut dyn ExecutionEngine` last.
 Do not add context wrappers, `_in`/`_on_session` twins or direct downstream
 tenferro dependencies to bypass a missing high-level operation.
 
-## Execution ownership and thread competition
+### Execution ownership and thread competition
 
 Complete engine propagation through the consumed construction, application,
 projection, addition, truncation, canonicalization and residual/norm paths.
@@ -534,7 +636,7 @@ canonicalization copies remain at their owner. A new driver cache or one
 deep operator copy per lane would multiply storage and traffic. Even shared
 reads can saturate bandwidth or cross NUMA domains; more lanes need evidence.
 
-## Windows, memory and failures
+### Windows, memory and failures
 
 Propose an execution-only `max_batch_items: Option<NonZeroUsize>`:
 `None` resolves to the supplied lane count; `Some(K)` bounds pending outcomes.
@@ -574,7 +676,7 @@ Speculative later jobs have private mutations and publish no partial result.
 Executor start/join failure has its own typed error. Reuse the adapter's
 unwind/join behavior without high-level `catch_unwind`.
 
-## Values, allocation domains and AD
+### Values, allocation domains and AD
 
 Every stage output must be readable by every engine that can receive it.
 CPU placement alone does not prove this: validate input runtime/domain
@@ -590,7 +692,7 @@ Gradient correctness or bitwise gradient accumulation requires separate AD
 oracle coverage; forward preservation is not a new AD claim. Shared runtime
 locks also need contention evidence before any scaling claim.
 
-## Further merge parallelism: a separate decision
+### Further merge parallelism: a separate decision
 
 The measured width-one regions still contain numerical work. Candidate axes,
 child probes and input-parent groups are possible finer units, with different
@@ -615,7 +717,7 @@ Profile these finer units under a new declared protocol before choosing that
 architecture. Do not require a general event recorder, task graph, persistent
 lane service or aggregate allocator if the leaf-only option is selected.
 
-## Acceptance and rollout
+### Earlier rollout for the leaf-only option
 
 This design/baseline step sets no numerical speedup or aggregate-memory
 acceptance gate. CLEAN means an uncontaminated observation, not a performance
