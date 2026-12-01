@@ -36,9 +36,12 @@ where
     /// [`SubDomainTreeTN::new_on_session`], with no `lanes.len() == 1` special
     /// case.
     ///
-    /// Results are bit-identical across lane counts (`1`, `2`, `4`, ...) and
-    /// serial [`Self::scale`] for `f64`, `Complex64`, `f32`, and `Complex32`
-    /// (including promoting a real partition with a complex scalar).
+    /// Results are bit-identical across lane counts (`1`, `2`, `4`, ...) for
+    /// all four scalar types (`f64`, `Complex64`, `f32`, and `Complex32`),
+    /// bit-identical to serial [`Self::scale`] for `f64`, `Complex64`, and
+    /// `f32` (including promoting a single-node real partition with a complex
+    /// scalar), and within `1` ULP of serial [`Self::scale`] for `Complex32`
+    /// with a complex scalar.
     ///
     /// # Arguments
     ///
@@ -49,8 +52,13 @@ where
     ///
     /// Returns the validation errors of [`Self::norm_squared`] when the
     /// partition is inconsistent, [`PartitionedTreeTNError::LaneFanOut`] when
-    /// the lane executor fails, or [`PartitionedTreeTNError::TreeTN`] when
-    /// scaling a patch fails (reported in canonical logical patch order).
+    /// the lane executor fails, [`PartitionedTreeTNError::TreeTN`] when
+    /// scaling a patch fails, or [`SubDomainTreeTN::new_on_session`] errors
+    /// (including [`PartitionedTreeTNError::DTypeMismatch`] when scaling a
+    /// multi-node real partition by a complex scalar,
+    /// [`PartitionedTreeTNError::TensorConstruction`], and
+    /// [`PartitionedTreeTNError::TensorStorage`]), reported in canonical
+    /// logical patch order.
     ///
     /// # Examples
     ///

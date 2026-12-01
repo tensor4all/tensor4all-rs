@@ -1118,3 +1118,106 @@ fn scale_and_axpby_truncated_on_lanes_never_enter_global_backend() {
     assert_eq!(match_len, 3);
     assert_eq!(refine_len, 1);
 }
+
+#[test]
+fn scale_and_axpby_truncated_on_lanes_canonical_first_error_order() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+
+    let p00 = Projector::from_pairs([(k.clone(), 0), (s.clone(), 0)]).unwrap();
+    let p10 = Projector::from_pairs([(k.clone(), 1), (s.clone(), 0)]).unwrap();
+
+    // AD-tracked 3-node f64 chain: SubDomainTreeTN::new accepts it, but
+    // scale_on_session rejects AD-tracked tensors with TreeTN error.
+    let make_ad_chain = |seed: f64| {
+        let mut chain = make_f64_chain(&k, &s, &x, 2, seed);
+        let n0 = chain.node_index(&0).unwrap();
+        let t0 = chain.tensor(n0).unwrap().clone().enable_grad().unwrap();
+        chain.replace_tensor(n0, t0).unwrap();
+        chain
+    };
+
+    // Case 1: p00 -> TreeTN (AD-tracked), p10 -> DTypeMismatch (3-node f64 * complex).
+    let ad_first = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(make_ad_chain(1.0), p00.clone()).unwrap(),
+        SubDomainTreeTN::new(make_f64_chain(&k, &s, &x, 2, 2.0), p10.clone()).unwrap(),
+    ])
+    .unwrap();
+
+    // Case 2: swapped — p00 -> DTypeMismatch, p10 -> TreeTN (AD-tracked).
+    let dtype_first = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(make_f64_chain(&k, &s, &x, 2, 1.0), p00.clone()).unwrap(),
+        SubDomainTreeTN::new(make_ad_chain(2.0), p10.clone()).unwrap(),
+    ])
+    .unwrap();
+
+    // Plain partner for axpby_truncated_on_lanes.
+    let partner = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(make_f64_chain(&k, &s, &x, 2, 3.0), p00).unwrap(),
+        SubDomainTreeTN::new(make_f64_chain(&k, &s, &x, 2, 4.0), p10).unwrap(),
+    ])
+    .unwrap();
+
+    let complex_scalar = AnyScalar::new_complex(1.5, -0.5);
+    let real_scalar = AnyScalar::new_real(1.0);
+    let trunc_opts = TruncationOptions::default().with_max_bond_dim(2);
+
+    for lane_count in [1usize, 2, 4] {
+        let mut lanes = make_lanes(lane_count);
+
+        let err_scale_ad = ad_first
+            .scale_on_lanes(complex_scalar.clone(), &mut lanes)
+            .unwrap_err();
+        assert!(
+            matches!(err_scale_ad, PartitionedTreeTNError::TreeTN { .. }),
+            "expected TreeTN from p00 on {lane_count} lanes, got {err_scale_ad:?}"
+        );
+
+        let err_scale_dtype = dtype_first
+            .scale_on_lanes(complex_scalar.clone(), &mut lanes)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_scale_dtype,
+                PartitionedTreeTNError::DTypeMismatch { .. }
+            ),
+            "expected DTypeMismatch from p00 on {lane_count} lanes, got {err_scale_dtype:?}"
+        );
+
+        let err_axpby_ad = ad_first
+            .axpby_truncated_on_lanes(
+                complex_scalar.clone(),
+                &partner,
+                real_scalar.clone(),
+                &0,
+                trunc_opts,
+                None,
+                &mut lanes,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_axpby_ad, PartitionedTreeTNError::TreeTN { .. }),
+            "expected TreeTN from p00 on {lane_count} lanes, got {err_axpby_ad:?}"
+        );
+
+        let err_axpby_dtype = dtype_first
+            .axpby_truncated_on_lanes(
+                complex_scalar.clone(),
+                &partner,
+                real_scalar.clone(),
+                &0,
+                trunc_opts,
+                None,
+                &mut lanes,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_axpby_dtype,
+                PartitionedTreeTNError::DTypeMismatch { .. }
+            ),
+            "expected DTypeMismatch from p00 on {lane_count} lanes, got {err_axpby_dtype:?}"
+        );
+    }
+}
