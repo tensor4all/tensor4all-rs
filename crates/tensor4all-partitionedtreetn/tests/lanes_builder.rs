@@ -534,13 +534,13 @@ fn try_from_projectors_on_lanes_preserves_canonical_first_error_order() {
     // Entry 1 returns SiteIndexMismatch, entry 3 returns Empty.
     // On >= 2 lanes, entry 1 waits until entry 3 has already failed chronologically,
     // verifying that layout-order entry 1 still wins.
-    let serial_err = PartitionedTreeTN::<usize>::try_from_projectors(&layout, |p| match p.get(&site)
-    {
-        Some(1) => Err(PartitionedTreeTNError::SiteIndexMismatch),
-        Some(3) => Err(PartitionedTreeTNError::Empty),
-        _ => Ok(None),
-    })
-    .unwrap_err();
+    let serial_err =
+        PartitionedTreeTN::<usize>::try_from_projectors(&layout, |p| match p.get(&site) {
+            Some(1) => Err(PartitionedTreeTNError::SiteIndexMismatch),
+            Some(3) => Err(PartitionedTreeTNError::Empty),
+            _ => Ok(None),
+        })
+        .unwrap_err();
     assert!(matches!(
         serial_err,
         PartitionedTreeTNError::SiteIndexMismatch
@@ -676,7 +676,13 @@ fn try_from_projectors_on_lanes_never_enters_global_backend() {
         if ik == 0 && is == 1 {
             Ok(None)
         } else {
-            Ok(Some(make_c64_chain(&k, &s, &x, 2 + ik, (ik * 3 + is) as f64)))
+            Ok(Some(make_c64_chain(
+                &k,
+                &s,
+                &x,
+                2 + ik,
+                (ik * 3 + is) as f64,
+            )))
         }
     })
     .unwrap();
@@ -695,7 +701,13 @@ fn try_from_projectors_on_lanes_never_enters_global_backend() {
                     if ik == 0 && is == 1 {
                         Ok(None)
                     } else {
-                        Ok(Some(make_c64_chain(&k, &s, &x, 2 + ik, (ik * 3 + is) as f64)))
+                        Ok(Some(make_c64_chain(
+                            &k,
+                            &s,
+                            &x,
+                            2 + ik,
+                            (ik * 3 + is) as f64,
+                        )))
                     }
                 },
                 &mut lanes,
