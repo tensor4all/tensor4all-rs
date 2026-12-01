@@ -159,6 +159,20 @@ pub struct TCI2Options {
     /// `abs_tolerance` are added instead. Residuals below the margin still
     /// enter the recorded error.
     pub tol_margin_global_search: f64,
+    /// Whether to re-measure the error after the final one-site cleanup sweep
+    /// (default: `false`).
+    ///
+    /// The cleanup sweep can drop pivots after the last entry of
+    /// [`TCI2OptimizationResult::errors`], so the returned interpolation may be
+    /// more or less accurate than that entry. Enabling this runs one extra
+    /// global pivot search on the returned tensor train and stores the result
+    /// in [`TCI2OptimizationResult::cleanup_error`]. The search costs the same
+    /// kind of function evaluations as one iteration's global search, so the
+    /// re-measurement is opt-in; `cleanup_error` is `None` when it is off. The
+    /// search uses a stream derived from [`seed`](Self::seed) (OS entropy when
+    /// `seed` is `None`), so it does not advance a caller-owned stream passed
+    /// to [`crossinterpolate2_with_rng`](crate::crossinterpolate2_with_rng).
+    pub compute_cleanup_error: bool,
     /// Random seed for reproducibility (default: `None` = OS entropy).
     ///
     /// Set to `Some(seed)` for deterministic results.
@@ -207,6 +221,7 @@ impl Default for TCI2Options {
             ncheck_history: 3,
             strictly_nested: false,
             tol_margin_global_search: 10.0,
+            compute_cleanup_error: false,
             seed: None,
         }
     }
@@ -293,8 +308,22 @@ pub struct TCI2OptimizationResult<T: Scalar + TTScalar> {
     /// Each value is the larger of the maximum local bond error and the
     /// largest residual the global pivot search measured on the swept
     /// approximation. Both are sampled, so these are diagnostics, not bounds
-    /// on the full-tensor error.
+    /// on the full-tensor error. The last entry is taken before the final
+    /// one-site cleanup sweep, so the returned interpolation may be more or
+    /// less accurate than it suggests; see
+    /// [`cleanup_error`](Self::cleanup_error).
     pub errors: Vec<f64>,
+    /// Error of the returned interpolation after the final one-site cleanup
+    /// sweep, or `None` when it was not re-measured.
+    ///
+    /// When [`TCI2Options::compute_cleanup_error`] is enabled, this is the
+    /// larger of the maximum local bond error after the cleanup and the
+    /// largest residual a fresh global pivot search measured on the returned
+    /// tensor train, normalized like [`errors`](Self::errors). It describes
+    /// the tensor in [`tci`](Self::tci); unlike the last `errors` entry, it is
+    /// taken after the cleanup sweep. `None` means the extra search did not
+    /// run, not that the cleanup changed nothing.
+    pub cleanup_error: Option<f64>,
     /// Reason why optimization stopped.
     pub termination: TCI2Termination,
 }
@@ -2245,10 +2274,33 @@ where
         linalg,
     )?;
 
+    // The last `errors` entry predates the cleanup sweep. Re-measure the
+    // returned tensor when the caller asked for it (#1259). The search uses
+    // its own stream so the diagnostic does not move the caller's RNG.
+    let cleanup_error = if options.compute_cleanup_error {
+        let (error_normalization, cleanup_abs_tol) =
+            options.sweep_tolerance(tci.max_sample_value)?;
+        let input = GlobalPivotSearchInput {
+            local_dims: tci.local_dims.clone(),
+            current_tt: tci.to_tensor_train()?,
+            max_sample_value: tci.max_sample_value,
+            i_set: tci.i_set.clone(),
+            j_set: tci.j_set.clone(),
+        };
+        let mut cleanup_rng = seeded_rng(options.seed);
+        let search = finder.find_global_pivots(&input, &f, cleanup_abs_tol, &mut cleanup_rng)?;
+        validate_nonnegative_finite("max_sampled_error", search.max_sampled_error)?;
+        let error = tci.max_bond_error().max(search.max_sampled_error);
+        Some(error / error_normalization)
+    } else {
+        None
+    };
+
     Ok(TCI2OptimizationResult {
         tci,
         ranks,
         errors,
+        cleanup_error,
         termination,
     })
 }

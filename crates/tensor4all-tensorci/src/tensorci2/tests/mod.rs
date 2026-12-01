@@ -1346,6 +1346,7 @@ fn test_optimize_with_finder_invokes_custom_finder() {
         tci,
         ranks,
         errors,
+        cleanup_error,
         termination,
     } = optimize_with_finder::<f64, _, fn(&[MultiIndex]) -> Vec<f64>, _>(
         tci,
@@ -1362,6 +1363,7 @@ fn test_optimize_with_finder_invokes_custom_finder() {
 
     assert_eq!(ranks.len(), 3);
     assert_eq!(errors.len(), 3);
+    assert_eq!(cleanup_error, None);
     assert!(tci.rank() >= 1);
     assert_eq!(calls.get(), 3);
     assert_eq!(termination, TCI2Termination::MaxIterations);
@@ -1589,4 +1591,102 @@ fn test_tci2_full_verdict_matches_true_error_1482() {
             }
         }
     }
+}
+
+/// #1259: the last `errors` entry predates the final 1-site cleanup sweep.
+/// With `compute_cleanup_error`, the recorded cleanup error must describe the
+/// returned TCI, and it must be recomputable from that TCI.
+#[test]
+fn cleanup_error_describes_the_returned_tci_issue1259() {
+    // Fixed pseudo-random coefficients from an LCG seeded with 12; the run
+    // below uses seed 12 for its own search too. Three sites keep the dense
+    // re-measurement below small and deterministic.
+    const COEFFS: [f64; 8] = [
+        -0.4468164954250824,
+        -0.9254568546042115,
+        -0.9032780043764679,
+        0.7060345663758056,
+        -0.3543946235307409,
+        0.1144461100040941,
+        -0.20810537459611256,
+        0.7782638543585787,
+    ];
+    let dims = vec![12, 12, 12];
+    let f = |idx: &MultiIndex| {
+        let x = idx[0] as f64 / 12.0;
+        let y = idx[1] as f64 / 12.0;
+        let z = idx[2] as f64 / 12.0;
+        COEFFS[0] * (x + y + z)
+            + COEFFS[1] * (x * y).cos()
+            + COEFFS[2] * (y * z).sin()
+            + COEFFS[3] * (-(x - z) * (x - z) * 5.0).exp()
+            + COEFFS[4] * x * y * z
+            + COEFFS[5] * (z * 3.0).cos()
+            + COEFFS[6] * (x + 2.0 * y - z).sin()
+            + COEFFS[7] * (x * 2.0).cos()
+    };
+    let seed = 12u64;
+    let options = TCI2Options {
+        tolerance: 1e-8,
+        max_iter: 20,
+        pivot_search: PivotSearchStrategy::Full,
+        max_nglobal_pivot: 5,
+        nsearch: 5,
+        ncheck_history: 3,
+        compute_cleanup_error: true,
+        seed: Some(seed),
+        ..TCI2Options::default()
+    };
+    let result = crossinterpolate2::<f64, _, fn(&[MultiIndex]) -> Vec<f64>>(
+        |idx: &MultiIndex| f(idx),
+        None,
+        dims.clone(),
+        vec![vec![0, 0, 0]],
+        options.clone(),
+    )
+    .unwrap();
+
+    let recorded = result
+        .cleanup_error
+        .expect("compute_cleanup_error requested a value");
+    let reported = *result.errors.last().unwrap();
+
+    // Recompute the same quantity from the returned state. The cleanup search
+    // uses its own stream derived from `options.seed`, so a fresh stream with
+    // the same seed reproduces it exactly.
+    let (normalization, abs_tol) = options
+        .sweep_tolerance(result.tci.max_sample_value())
+        .unwrap();
+    let input = GlobalPivotSearchInput {
+        local_dims: dims.clone(),
+        current_tt: result.tci.to_tensor_train().unwrap(),
+        max_sample_value: result.tci.max_sample_value(),
+        i_set: (0..dims.len())
+            .map(|site| result.tci.i_set(site).to_vec())
+            .collect(),
+        j_set: (0..dims.len())
+            .map(|site| result.tci.j_set(site).to_vec())
+            .collect(),
+    };
+    let finder = DefaultGlobalPivotFinder::new(
+        options.nsearch,
+        options.max_nglobal_pivot,
+        options.tol_margin_global_search,
+    );
+    let mut rng = <rand_chacha::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(seed);
+    let search = finder
+        .find_global_pivots(&input, &f, abs_tol, &mut rng)
+        .unwrap();
+    let recomputed = result.tci.max_bond_error().max(search.max_sampled_error) / normalization;
+    assert_eq!(
+        recorded, recomputed,
+        "cleanup_error must equal the error recomputed from the returned TCI"
+    );
+
+    // On this input the cleanup sweep changed the error: the pre-cleanup last
+    // entry is not the error of the returned tensor.
+    assert!(
+        recorded > reported,
+        "cleanup sweep left the error unchanged; recorded {recorded:e}, last errors {reported:e}"
+    );
 }
