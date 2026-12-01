@@ -11,11 +11,11 @@ use std::sync::Mutex;
 use hataori_tenferro::TenferroLanes;
 use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
-use tensor4all_core::{DynIndex, IdxTensor, TensorContractionLike, TensorIndex};
+use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorContractionLike, TensorIndex};
 use tensor4all_partitionedtreetn::{
     PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
-use tensor4all_tensorbackend::explicit::Session;
+use tensor4all_tensorbackend::{explicit::Session, with_default_backend};
 use tensor4all_treetn::{TreeTN, TruncationOptions};
 
 fn make_lanes(count: usize) -> TenferroLanes {
@@ -1126,4 +1126,258 @@ fn try_map_patch_groups_on_lanes_first_fault_in_group_order_one_lane() {
 #[test]
 fn try_map_patch_groups_on_lanes_first_fault_in_group_order_four_lanes() {
     assert_first_fault_in_group_order_matches_serial(4);
+}
+
+// ============================================================================
+// SubDomainTreeTN::new_on_session and SubDomainTreeTN::project_on_session
+// ============================================================================
+
+#[test]
+fn subdomain_new_and_project_on_session_parity_and_errors() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(3);
+    let x = DynIndex::new_dyn(2);
+    let absent = DynIndex::new_dyn(2);
+
+    // 1. f64 parity: new_on_session + project_on_session + conflicting projector -> Ok(None)
+    let f64_tensor = IdxTensor::from_dense(
+        vec![k.clone(), s.clone()],
+        vec![1.0_f64, -2.5, 3.25, 4.0, -5.5, 6.75],
+    )
+    .unwrap();
+    let f64_tree = TreeTN::from_tensors(vec![f64_tensor], vec![0usize]).unwrap();
+    let proj_k0 = Projector::from_pairs([(k.clone(), 0)]).unwrap();
+    let proj_s2 = Projector::from_pairs([(s.clone(), 2)]).unwrap();
+    let proj_k1 = Projector::from_pairs([(k.clone(), 1)]).unwrap();
+
+    let expected_new_f64 = SubDomainTreeTN::new(f64_tree.clone(), proj_k0.clone()).unwrap();
+    let expected_proj_f64 = expected_new_f64.project(&proj_s2).unwrap().unwrap();
+    assert!(expected_new_f64.project(&proj_k1).unwrap().is_none());
+
+    // 2. Complex64 3-node chain parity
+    let c64_tree = make_complex_chain(&k, &s, &x, 3, 1.5);
+    let expected_new_c64 = SubDomainTreeTN::new(c64_tree.clone(), proj_k0.clone()).unwrap();
+    let expected_proj_c64 = expected_new_c64.project(&proj_s2).unwrap().unwrap();
+
+    // Run all on_session paths while holding the process-global default backend.
+    with_default_backend(|_global| {
+        let mut engine = CpuEngine::serial();
+        let mut session = Session::new(&mut engine);
+
+        let actual_new_f64 =
+            SubDomainTreeTN::new_on_session(f64_tree.clone(), proj_k0.clone(), &mut session)
+                .unwrap();
+        assert_eq!(actual_new_f64.projector(), expected_new_f64.projector());
+        let actual_f64_vals = actual_new_f64
+            .data()
+            .tensor(actual_new_f64.data().node_index(&0).unwrap())
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        let expected_f64_vals = expected_new_f64
+            .data()
+            .tensor(expected_new_f64.data().node_index(&0).unwrap())
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        assert_eq!(
+            actual_f64_vals
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            expected_f64_vals
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+        );
+
+        let actual_proj_f64 = actual_new_f64
+            .project_on_session(&proj_s2, &mut session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual_proj_f64.projector(), expected_proj_f64.projector());
+        let actual_proj_f64_vals = actual_proj_f64
+            .data()
+            .tensor(actual_proj_f64.data().node_index(&0).unwrap())
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        let expected_proj_f64_vals = expected_proj_f64
+            .data()
+            .tensor(expected_proj_f64.data().node_index(&0).unwrap())
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        assert_eq!(
+            actual_proj_f64_vals
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            expected_proj_f64_vals
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+        );
+
+        // Conflicting projector returns Ok(None).
+        assert!(actual_new_f64
+            .project_on_session(&proj_k1, &mut session)
+            .unwrap()
+            .is_none());
+
+        // Complex64 multi-node parity.
+        let actual_new_c64 =
+            SubDomainTreeTN::new_on_session(c64_tree.clone(), proj_k0.clone(), &mut session)
+                .unwrap();
+        let actual_proj_c64 = actual_new_c64
+            .project_on_session(&proj_s2, &mut session)
+            .unwrap()
+            .unwrap();
+        assert_partitions_bit_identical(
+            &PartitionedTreeTN::from_subdomains(vec![actual_new_c64]).unwrap(),
+            &PartitionedTreeTN::from_subdomains(vec![expected_new_c64]).unwrap(),
+        );
+        assert_partitions_bit_identical(
+            &PartitionedTreeTN::from_subdomains(vec![actual_proj_c64]).unwrap(),
+            &PartitionedTreeTN::from_subdomains(vec![expected_proj_c64]).unwrap(),
+        );
+
+        // Error paths on session: Empty tree, ProjectorIndexNotFound, ProjectorCoordinateOutOfBounds.
+        let empty_tree: TreeTN<IdxTensor, usize> = TreeTN::new();
+        let empty_err = SubDomainTreeTN::new_on_session(empty_tree, Projector::new(), &mut session)
+            .unwrap_err();
+        assert!(matches!(empty_err, PartitionedTreeTNError::Empty));
+
+        let absent_proj = Projector::from_pairs([(absent.clone(), 0)]).unwrap();
+        let missing_new_err =
+            SubDomainTreeTN::new_on_session(f64_tree.clone(), absent_proj.clone(), &mut session)
+                .unwrap_err();
+        assert!(matches!(
+            missing_new_err,
+            PartitionedTreeTNError::ProjectorIndexNotFound { .. }
+        ));
+        let missing_proj_err = actual_new_f64
+            .project_on_session(&absent_proj, &mut session)
+            .unwrap_err();
+        assert!(matches!(
+            missing_proj_err,
+            PartitionedTreeTNError::ProjectorIndexNotFound { .. }
+        ));
+
+        let oob_proj = Projector::from_pairs([(k.clone(), 2)]).unwrap();
+        let oob_new_err =
+            SubDomainTreeTN::new_on_session(f64_tree.clone(), oob_proj.clone(), &mut session)
+                .unwrap_err();
+        assert!(matches!(
+            oob_new_err,
+            PartitionedTreeTNError::ProjectorCoordinateOutOfBounds { .. }
+        ));
+        let oob_proj_err = actual_new_f64
+            .project_on_session(&oob_proj, &mut session)
+            .unwrap_err();
+        assert!(matches!(
+            oob_proj_err,
+            PartitionedTreeTNError::ProjectorCoordinateOutOfBounds { .. }
+        ));
+    });
+}
+
+#[test]
+fn try_map_patches_and_groups_on_lanes_never_enter_default_backend() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(3);
+    let x = DynIndex::new_dyn(2);
+    let specs = [
+        (0, 0, 2, 1.0),
+        (0, 1, 3, 2.0),
+        (1, 0, 2, 3.0),
+        (1, 1, 3, 4.0),
+    ];
+    let partition = make_uneven_grouped_partition(&k, &s, &x, &specs);
+    let proj_x0 = Projector::from_pairs([(x.clone(), 0)]).unwrap();
+    let scale = AnyScalar::new_complex(1.5, -0.25);
+
+    let serial_patches = partition
+        .try_map_patches(|patch| {
+            let mut engine = CpuEngine::serial();
+            let mut session = Session::new(&mut engine);
+            let mut scaled = patch.data().clone();
+            scaled
+                .scale_mut_on_session(scale, &mut session)
+                .map_err(PartitionedTreeTNError::from)?;
+            let rebuilt = SubDomainTreeTN::new(scaled, patch.projector().clone())?;
+            Ok(rebuilt.project(&proj_x0)?.expect("compatible projector"))
+        })
+        .unwrap();
+
+    let serial_groups = partition
+        .try_map_patch_groups(std::slice::from_ref(&k), |group_proj, group| {
+            let mut engine = CpuEngine::serial();
+            let mut session = Session::new(&mut engine);
+            let mut sum = group[0].data().clone();
+            for patch in &group[1..] {
+                sum = sum
+                    .add(patch.data())
+                    .map_err(PartitionedTreeTNError::from)?;
+            }
+            sum.scale_mut_on_session(scale, &mut session)
+                .map_err(PartitionedTreeTNError::from)?;
+            let rebuilt = SubDomainTreeTN::new(sum, group_proj.clone())?;
+            Ok(vec![rebuilt
+                .project(&proj_x0)?
+                .expect("compatible projector")])
+        })
+        .unwrap();
+
+    // Hold the process-global default backend lock across both lane dispatches:
+    // any accidental global-backend entry would deadlock immediately.
+    let (lanes_patches, lanes_groups) = with_default_backend(|_global| {
+        let mut lanes = make_lanes(2);
+        let mapped_patches = partition
+            .try_map_patches_on_lanes(
+                |patch, session| {
+                    let mut scaled = patch.data().clone();
+                    scaled
+                        .scale_mut_on_session(scale, session)
+                        .map_err(PartitionedTreeTNError::from)?;
+                    let rebuilt = SubDomainTreeTN::new_on_session(
+                        scaled,
+                        patch.projector().clone(),
+                        session,
+                    )?;
+                    Ok(rebuilt
+                        .project_on_session(&proj_x0, session)?
+                        .expect("compatible projector"))
+                },
+                &mut lanes,
+            )
+            .unwrap();
+
+        let mapped_groups = partition
+            .try_map_patch_groups_on_lanes(
+                std::slice::from_ref(&k),
+                |group_proj, group, session| {
+                    let mut sum = group[0].data().clone();
+                    for patch in &group[1..] {
+                        sum = sum
+                            .add(patch.data())
+                            .map_err(PartitionedTreeTNError::from)?;
+                    }
+                    sum.scale_mut_on_session(scale, session)
+                        .map_err(PartitionedTreeTNError::from)?;
+                    let rebuilt =
+                        SubDomainTreeTN::new_on_session(sum, group_proj.clone(), session)?;
+                    Ok(vec![rebuilt
+                        .project_on_session(&proj_x0, session)?
+                        .expect("compatible projector")])
+                },
+                &mut lanes,
+            )
+            .unwrap();
+
+        (mapped_patches, mapped_groups)
+    });
+
+    assert_partitions_bit_identical(&lanes_patches, &serial_patches);
+    assert_partitions_bit_identical(&lanes_groups, &serial_groups);
 }
