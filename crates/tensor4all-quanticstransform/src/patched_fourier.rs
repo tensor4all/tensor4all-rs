@@ -10,10 +10,11 @@ use std::{
 use tensor4all_core::{DynIndex, IndexLike};
 use tensor4all_partitionedtreetn::{
     reconstruction::{
-        schedule_merge_refine, CoordinateGroup, MergeRefineOptions, MergeRefineResult,
-        ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
+        schedule_merge_refine, schedule_merge_refine_uniform_on_lanes, CoordinateGroup,
+        MergeRefineOptions, MergeRefineResult, ReconstructionTarget, ReconstructionTolerance,
+        SubsetOperatorOptions, UniformMergeRefineOptions,
     },
-    PartitionedTreeTN,
+    PartitionedTreeTN, TenferroLanes,
 };
 use tensor4all_treetn::SiteIndexNetwork;
 
@@ -190,6 +191,183 @@ where
             unitary: options.normalize,
         },
         patched.tolerance,
+        &schedule,
+    )?)
+}
+
+/// Transform selected quantics axes using the fixed-output-layout uniform
+/// butterfly schedule (serial path).
+///
+/// Mirrors [`patched_fourier_transform`] for axis validation and multi-axis
+/// operator construction, delegating to
+/// [`patched_fourier_transform_uniform_on_lanes`] on a single serial lane.
+/// Every level deterministically drops one input bit and fixes one output bit
+/// per active axis (filtered by `uniform.merge_refine.output_regions` when
+/// set), so no adaptive split probes or unsplit baselines are constructed
+/// (`stopped_regions == 0`). The returned `report().error_bound` is the
+/// accumulated truncation error (`0.0` when `uniform.truncation` is exact).
+///
+/// Leave `uniform.merge_refine.coordinate_groups` unset: the front end derives
+/// one [`CoordinateGroup`] per element of `axes`. For parallel lane execution,
+/// use [`patched_fourier_transform_uniform_on_lanes`].
+///
+/// # Errors
+///
+/// Returns [`QuanticsTransformError::InvalidConfiguration`] for empty/short
+/// axes, duplicate/unknown/nonbinary indices, a missing center, an empty state,
+/// branching selections, or caller-supplied `coordinate_groups`. Operator
+/// construction failures retain their operation source, and scheduler
+/// validation, coverage, resource, group-sum-limit, and backend failures are
+/// preserved by [`QuanticsTransformError::Reconstruction`].
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{PartitionedTreeTN, SubDomainTreeTN};
+/// use tensor4all_quanticstransform::{
+///     patched_fourier_transform_uniform, FourierOptions, UniformMergeRefineOptions,
+/// };
+/// use tensor4all_treetn::TreeTN;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let bits = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
+/// let tree = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(bits.clone(), vec![1.0; 4])?],
+///     vec!["site"],
+/// )?;
+/// let state = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
+/// let result = patched_fourier_transform_uniform(
+///     &state,
+///     &"site",
+///     &[bits],
+///     FourierOptions::forward(),
+///     &UniformMergeRefineOptions::default(),
+/// )?;
+/// assert_eq!(result.report().stopped_regions, 0);
+/// assert!((result.into_partition()?.norm()? - 2.0).abs() < 1e-10);
+/// # Ok(())
+/// # }
+/// ```
+pub fn patched_fourier_transform_uniform<V>(
+    state: &PartitionedTreeTN<V>,
+    center: &V,
+    axes: &[Vec<DynIndex>],
+    options: FourierOptions,
+    uniform: &UniformMergeRefineOptions<V>,
+) -> Result<MergeRefineResult<V>, QuanticsTransformError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut lanes = TenferroLanes::new(vec![tensor4all_tensorbackend::CpuEngine::serial()])
+        .map_err(|err| QuanticsTransformError::Operation {
+            source: anyhow::Error::from(err),
+        })?;
+    patched_fourier_transform_uniform_on_lanes(&mut lanes, state, center, axes, options, uniform)
+}
+
+/// Transform selected quantics axes using the fixed-output-layout uniform
+/// butterfly schedule in parallel on caller-owned scheduler `lanes`.
+///
+/// Mirrors [`patched_fourier_transform_uniform`], computing preimage norms via
+/// [`ReconstructionTarget::from_partition_on_lanes`] and running Stage 0 and
+/// all butterfly levels on `lanes` via
+/// [`schedule_merge_refine_uniform_on_lanes`]. Results are bit-for-bit
+/// invariant across lane counts when every lane runs a deterministic serial
+/// engine (such as `CpuEngine::serial()`), and the returned
+/// `report().error_bound` is the accumulated truncation error (`0.0` when
+/// `uniform.truncation` is exact).
+///
+/// # Errors
+///
+/// Returns [`QuanticsTransformError::InvalidConfiguration`] for empty/short
+/// axes, duplicate/unknown/nonbinary indices, a missing center, an empty state,
+/// branching selections, or caller-supplied `coordinate_groups`, and
+/// [`QuanticsTransformError::Reconstruction`] for scheduler validation,
+/// coverage, resource, group-sum-limit, lane-executor, or backend failures;
+/// operator construction failures retain their operation source.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{PartitionedTreeTN, SubDomainTreeTN};
+/// use tensor4all_quanticstransform::{
+///     patched_fourier_transform_uniform_on_lanes, FourierOptions, TenferroLanes,
+///     UniformMergeRefineOptions,
+/// };
+/// use tensor4all_tensorbackend::CpuEngine;
+/// use tensor4all_treetn::TreeTN;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let bits = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
+/// let tree = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(bits.clone(), vec![1.0; 4])?],
+///     vec!["site"],
+/// )?;
+/// let state = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
+/// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+/// let result = patched_fourier_transform_uniform_on_lanes(
+///     &mut lanes,
+///     &state,
+///     &"site",
+///     &[bits],
+///     FourierOptions::forward(),
+///     &UniformMergeRefineOptions::default(),
+/// )?;
+/// assert_eq!(result.report().stopped_regions, 0);
+/// assert!((result.into_partition()?.norm()? - 2.0).abs() < 1e-10);
+/// # Ok(())
+/// # }
+/// ```
+pub fn patched_fourier_transform_uniform_on_lanes<V>(
+    lanes: &mut TenferroLanes,
+    state: &PartitionedTreeTN<V>,
+    center: &V,
+    axes: &[Vec<DynIndex>],
+    options: FourierOptions,
+    uniform: &UniformMergeRefineOptions<V>,
+) -> Result<MergeRefineResult<V>, QuanticsTransformError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if uniform.merge_refine.coordinate_groups.is_some() {
+        return Err(invalid(
+            "coordinate_groups is derived from Fourier axes; leave it unset",
+        ));
+    }
+    let patch = state.values().next().ok_or_else(|| {
+        invalid(
+            "patched Fourier transform needs a state with site indices; provide a nonempty partition",
+        )
+    })?;
+    let network = patch.data().site_index_network();
+    if !network.has_node(center) {
+        return Err(invalid(
+            "Fourier center is absent from the state; choose an existing node",
+        ));
+    }
+    let (selection, layout) = path_layout(network, axes)?;
+    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+    let operator = crate::multiaxis_fourier::quantics_fourier_operator_multiaxis_on_session(
+        &layout,
+        options.clone(),
+        &mut session,
+    )?;
+    let preimage = ReconstructionTarget::from_partition_on_lanes(lanes, state)?;
+    let mut schedule = uniform.clone();
+    schedule.merge_refine.coordinate_groups =
+        Some(axes.iter().cloned().map(CoordinateGroup::new).collect());
+    Ok(schedule_merge_refine_uniform_on_lanes(
+        lanes,
+        &preimage,
+        center,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions {
+            unitary: options.normalize,
+        },
         &schedule,
     )?)
 }

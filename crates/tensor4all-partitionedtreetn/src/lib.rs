@@ -61,5 +61,6 @@ pub use patching::{
 pub use projector::Projector;
 pub use subdomain_tree_tn::SubDomainTreeTN;
 
+pub use hataori_tenferro::TenferroLanes;
 pub use tensor4all_core::{DynIndex, IdxTensor};
 pub use tensor4all_treetn::{ExactSum, SiteIndexNetwork, SumEngine, TreeTN};

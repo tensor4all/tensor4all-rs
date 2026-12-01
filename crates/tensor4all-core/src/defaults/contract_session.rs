@@ -1158,6 +1158,223 @@ pub fn axpby_on_session(
     IdxTensor::from_storage(lhs.indices().to_vec(), Arc::new(combined))
 }
 
+/// Build a structured Kronecker-delta identity tensor on `(inputs, outputs)`
+/// without entering the process-global execution backend or allocating dense
+/// `side_dim^2` storage.
+///
+/// When `complex` is `true`, the payload is `Complex64` ones; otherwise `f64`
+/// ones.
+///
+/// # Errors
+///
+/// Returns [`IdxTensorError`] when `inputs` and `outputs` have different
+/// lengths or mismatched dimensions, when the payload size overflows `usize`,
+/// or when structured storage construction fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{structured_identity_tensor, DynIndex};
+/// use tensor4all_tensorbackend::StorageKind;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let (i, o) = (DynIndex::new_dyn(3), DynIndex::new_dyn(3));
+/// let id = structured_identity_tensor(&[i], &[o], false)?;
+/// assert_ne!(id.storage_kind(), StorageKind::Dense);
+/// # Ok(())
+/// # }
+/// ```
+pub fn structured_identity_tensor(
+    inputs: &[crate::DynIndex],
+    outputs: &[crate::DynIndex],
+    complex: bool,
+) -> Result<IdxTensor, IdxTensorError> {
+    const OP: &str = "structured_identity_tensor";
+    if inputs.len() != outputs.len() {
+        return Err(IdxTensorError::operation(
+            OP,
+            anyhow::anyhow!(
+                "mismatched input ({}) and output ({}) index counts",
+                inputs.len(),
+                outputs.len()
+            ),
+        ));
+    }
+    let mut payload_dims = Vec::with_capacity(inputs.len());
+    let mut strides = Vec::with_capacity(inputs.len());
+    let mut side_dim = 1usize;
+    for (i, o) in inputs.iter().zip(outputs.iter()) {
+        if i.dim() != o.dim() {
+            return Err(IdxTensorError::operation(
+                OP,
+                anyhow::anyhow!("index dimension mismatch ({} vs {})", i.dim(), o.dim()),
+            ));
+        }
+        strides.push(isize::try_from(side_dim).map_err(|_| {
+            IdxTensorError::operation(OP, anyhow::anyhow!("structured stride overflow"))
+        })?);
+        payload_dims.push(i.dim());
+        side_dim = side_dim.checked_mul(i.dim()).ok_or_else(|| {
+            IdxTensorError::operation(OP, anyhow::anyhow!("structured dimension overflow"))
+        })?;
+    }
+    let mut indices = Vec::with_capacity(inputs.len() + outputs.len());
+    indices.extend(inputs.iter().cloned());
+    indices.extend(outputs.iter().cloned());
+    let mut axis_classes = Vec::with_capacity(indices.len());
+    axis_classes.extend(0..inputs.len());
+    axis_classes.extend(0..outputs.len());
+    let storage = if complex {
+        tensor4all_tensorbackend::Storage::new_structured(
+            vec![num_complex::Complex64::new(1.0, 0.0); side_dim],
+            payload_dims,
+            strides,
+            axis_classes,
+        )
+    } else {
+        tensor4all_tensorbackend::Storage::new_structured(
+            vec![1.0_f64; side_dim],
+            payload_dims,
+            strides,
+            axis_classes,
+        )
+    }
+    .map_err(|err| IdxTensorError::operation(OP, err))?;
+    IdxTensor::from_structured_storage(indices, Arc::new(storage))
+}
+
+/// Combine two all-ones structured identity/bridge or dimension-one tensors
+/// into a single structured tensor without densifying or entering the
+/// process-global execution backend.
+///
+/// # Errors
+///
+/// Returns [`IdxTensorError`] when reading structured metadata fails, when any
+/// payload entry of `lhs` or `rhs` is not equal to `1`, when the combined
+/// payload size overflows `usize`, or when structured storage construction
+/// fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{structured_identity_tensor, structured_outer_product_ones, DynIndex};
+/// use tensor4all_tensorbackend::StorageKind;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let (a, b) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+/// let (c, d) = (DynIndex::new_dyn(3), DynIndex::new_dyn(3));
+/// let id1 = structured_identity_tensor(&[a], &[b], false)?;
+/// let id2 = structured_identity_tensor(&[c], &[d], false)?;
+/// let prod = structured_outer_product_ones(&id1, &id2)?;
+/// assert_ne!(prod.storage_kind(), StorageKind::Dense);
+/// # Ok(())
+/// # }
+/// ```
+pub fn structured_outer_product_ones(
+    lhs: &IdxTensor,
+    rhs: &IdxTensor,
+) -> Result<IdxTensor, IdxTensorError> {
+    const OP: &str = "structured_outer_product_ones";
+    let check_all_ones = |tensor: &IdxTensor, side: &str| -> Result<(), IdxTensorError> {
+        let storage = tensor.existing_compact_storage().ok_or_else(|| {
+            IdxTensorError::operation(
+                OP,
+                anyhow::anyhow!("{side} operand must hold compact host storage"),
+            )
+        })?;
+        let is_ones = if let Ok(Some(slice)) = storage.payload_f64_col_major_view_if_contiguous() {
+            slice.iter().all(|&v| v == 1.0_f64)
+        } else if let Ok(Some(slice)) = storage.payload_c64_col_major_view_if_contiguous() {
+            slice
+                .iter()
+                .all(|&v| v == num_complex::Complex64::new(1.0, 0.0))
+        } else if let Ok(Some(slice)) = storage.payload_f32_col_major_view_if_contiguous() {
+            slice.iter().all(|&v| v == 1.0_f32)
+        } else if let Ok(Some(slice)) = storage.payload_c32_col_major_view_if_contiguous() {
+            slice
+                .iter()
+                .all(|&v| v == num_complex::Complex32::new(1.0, 0.0))
+        } else {
+            false
+        };
+        if !is_ones {
+            return Err(IdxTensorError::operation(
+                OP,
+                anyhow::anyhow!("{side} operand payload must be all ones"),
+            ));
+        }
+        Ok(())
+    };
+    check_all_ones(lhs, "lhs")?;
+    check_all_ones(rhs, "rhs")?;
+    let lhs_inds = lhs.indices().to_vec();
+    let rhs_inds = rhs.indices().to_vec();
+    let (lhs_dims, lhs_classes) =
+        if lhs.storage_kind() != tensor4all_tensorbackend::StorageKind::Dense {
+            let s = lhs.existing_compact_storage().ok_or_else(|| {
+                IdxTensorError::operation(
+                    OP,
+                    anyhow::anyhow!("lhs operand must hold compact host storage"),
+                )
+            })?;
+            (s.payload_dims().to_vec(), s.axis_classes().to_vec())
+        } else {
+            let dims: Vec<usize> = lhs_inds.iter().map(IndexLike::dim).collect();
+            let classes: Vec<usize> = (0..dims.len()).collect();
+            (dims, classes)
+        };
+    let (rhs_dims, rhs_classes) =
+        if rhs.storage_kind() != tensor4all_tensorbackend::StorageKind::Dense {
+            let s = rhs.existing_compact_storage().ok_or_else(|| {
+                IdxTensorError::operation(
+                    OP,
+                    anyhow::anyhow!("rhs operand must hold compact host storage"),
+                )
+            })?;
+            (s.payload_dims().to_vec(), s.axis_classes().to_vec())
+        } else {
+            let dims: Vec<usize> = rhs_inds.iter().map(IndexLike::dim).collect();
+            let classes: Vec<usize> = (0..dims.len()).collect();
+            (dims, classes)
+        };
+    let offset = lhs_dims.len();
+    let mut payload_dims = lhs_dims;
+    payload_dims.extend(rhs_dims);
+    let mut strides = Vec::with_capacity(payload_dims.len());
+    let mut total = 1usize;
+    for &d in &payload_dims {
+        strides.push(isize::try_from(total).map_err(|_| {
+            IdxTensorError::operation(OP, anyhow::anyhow!("structured stride overflow"))
+        })?);
+        total = total.checked_mul(d).ok_or_else(|| {
+            IdxTensorError::operation(OP, anyhow::anyhow!("structured payload size overflow"))
+        })?;
+    }
+    let mut axis_classes = lhs_classes;
+    axis_classes.extend(rhs_classes.into_iter().map(|c| c + offset));
+    let mut indices = Vec::with_capacity(lhs_inds.len() + rhs_inds.len());
+    indices.extend(lhs_inds);
+    indices.extend(rhs_inds);
+    let complex = lhs.is_complex() || rhs.is_complex();
+    let storage = if complex {
+        tensor4all_tensorbackend::Storage::new_structured(
+            vec![num_complex::Complex64::new(1.0, 0.0); total],
+            payload_dims,
+            strides,
+            axis_classes,
+        )
+    } else {
+        tensor4all_tensorbackend::Storage::new_structured(
+            vec![1.0_f64; total],
+            payload_dims,
+            strides,
+            axis_classes,
+        )
+    }
+    .map_err(|err| IdxTensorError::operation(OP, err))?;
+    IdxTensor::from_structured_storage(indices, Arc::new(storage))
+}
+
 /// Elementwise complex conjugate of a dense host tensor on a caller-held explicit session.
 ///
 /// The runtime-free counterpart of [`IdxTensor::conj`]: conjugates the payload

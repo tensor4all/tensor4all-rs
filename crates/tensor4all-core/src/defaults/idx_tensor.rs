@@ -10065,6 +10065,14 @@ pub(crate) fn validate_permutation(rank: usize, perm: &[usize]) -> std::result::
 }
 
 impl IdxTensor {
+    /// Return already-materialized compact host storage without materializing.
+    pub(crate) fn existing_compact_storage(&self) -> Option<Arc<Storage>> {
+        match &self.storage {
+            IdxTensorStorage::Materialized(storage) => Some(Arc::clone(storage)),
+            _ => None,
+        }
+    }
+
     /// Prepare this tensor as a dense host operand for the explicit-session contraction route.
     ///
     /// Every representation and dtype this slice does not serve is refused with a typed error naming

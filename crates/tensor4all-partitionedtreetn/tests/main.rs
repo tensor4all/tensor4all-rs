@@ -45,3 +45,4 @@ mod subset_operator_certified;
 mod subset_operator_exact;
 mod sum_engine;
 mod summaries;
+mod uniform_merge_refine;

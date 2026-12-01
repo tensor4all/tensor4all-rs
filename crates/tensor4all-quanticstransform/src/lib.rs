@@ -114,9 +114,17 @@ pub use shift::{shift_operator, shift_operator_multivar};
 
 pub use multiaxis_fourier::{quantics_fourier_operator_multiaxis, AxisBit};
 #[cfg(feature = "partitioned")]
-pub use patched_fourier::{patched_fourier_transform, PatchedFourierOptions};
+pub use patched_fourier::{
+    patched_fourier_transform, patched_fourier_transform_uniform,
+    patched_fourier_transform_uniform_on_lanes, PatchedFourierOptions,
+};
 #[cfg(feature = "partitioned")]
 pub use tensor4all_partitionedtreetn::reconstruction::{
     CoordinateGroup, CoverageContract, MergePolicy, MergeRefineLevelReport, MergeRefineOptions,
     MergeRefineReport, MergeRefineResult, OutputRegion, ReconstructionTolerance,
+    UniformMergeRefineOptions,
 };
+#[cfg(feature = "partitioned")]
+pub use tensor4all_partitionedtreetn::{PartitionedContractionOptions, SumEngine, TenferroLanes};
+#[cfg(feature = "partitioned")]
+pub use tensor4all_treetn::TruncationOptions;
