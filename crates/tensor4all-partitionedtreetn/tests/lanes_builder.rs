@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use hataori_tenferro::TenferroLanes;
 use num_complex::{Complex32, Complex64};
 use tenferro_cpu::CpuEngine;
-use tensor4all_core::{DynIndex, IdxTensor};
+use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
 use tensor4all_partitionedtreetn::{PartitionedTreeTN, PartitionedTreeTNError, Projector};
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::TreeTN;
@@ -670,50 +670,82 @@ fn try_from_projectors_on_lanes_never_enters_global_backend() {
         Projector::from_pairs([(k.clone(), 1), (s.clone(), 2)]).unwrap(),
     ];
 
+    let scale = AnyScalar::new_real(1.5);
     let serial = PartitionedTreeTN::try_from_projectors(&layout, |p| {
         let ik = p.get(&k).unwrap();
         let is = p.get(&s).unwrap();
         if ik == 0 && is == 1 {
             Ok(None)
         } else {
-            Ok(Some(make_c64_chain(
-                &k,
-                &s,
-                &x,
-                2 + ik,
-                (ik * 3 + is) as f64,
-            )))
+            let mut tree = make_c64_chain(&k, &s, &x, 2 + ik, (ik * 3 + is) as f64);
+            tree.scale_mut(scale.clone())
+                .map_err(PartitionedTreeTNError::from)?;
+            Ok(Some(tree))
         }
     })
     .unwrap();
 
-    // Hold the process-global default backend lock across the entire
-    // `try_from_projectors_on_lanes` call; any hidden global-backend entry
-    // inside lanes would deadlock.
+    // Hold the process-global default backend lock on a background thread across
+    // the entire `try_from_projectors_on_lanes` call on a worker thread bounded
+    // by a 5s watchdog; any hidden global-backend entry inside lanes fails fast
+    // instead of hanging.
     for lane_count in [1usize, 2, 4] {
-        let actual = with_default_backend(|_global| {
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            with_default_backend(|_global| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            });
+        });
+
+        locked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out acquiring process-global default backend lock");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker_layout = layout.clone();
+        let worker_k = k.clone();
+        let worker_s = s.clone();
+        let worker_x = x.clone();
+        let worker_scale = scale.clone();
+        let worker = std::thread::spawn(move || {
             let mut lanes = make_lanes(lane_count);
-            PartitionedTreeTN::try_from_projectors_on_lanes(
-                &layout,
-                |p, _session| {
-                    let ik = p.get(&k).unwrap();
-                    let is = p.get(&s).unwrap();
+            let actual = PartitionedTreeTN::try_from_projectors_on_lanes(
+                &worker_layout,
+                |p, session| {
+                    let ik = p.get(&worker_k).unwrap();
+                    let is = p.get(&worker_s).unwrap();
                     if ik == 0 && is == 1 {
                         Ok(None)
                     } else {
-                        Ok(Some(make_c64_chain(
-                            &k,
-                            &s,
-                            &x,
+                        let mut tree = make_c64_chain(
+                            &worker_k,
+                            &worker_s,
+                            &worker_x,
                             2 + ik,
                             (ik * 3 + is) as f64,
-                        )))
+                        );
+                        tree.scale_mut_on_session(worker_scale.clone(), session)
+                            .map_err(PartitionedTreeTNError::from)?;
+                        Ok(Some(tree))
                     }
                 },
                 &mut lanes,
             )
-            .unwrap()
+            .unwrap();
+            let _ = done_tx.send(actual);
         });
+
+        let recv_result = done_rx.recv_timeout(Duration::from_secs(5));
+        let _ = release_tx.send(());
+        holder
+            .join()
+            .expect("default-backend holder thread panicked");
+        let actual = recv_result.expect(
+            "timed out waiting for try_from_projectors_on_lanes while process-global default backend was held",
+        );
+        worker.join().expect("lane worker thread panicked");
         assert_partitions_bit_identical_c64(&actual, &serial);
     }
 }
