@@ -209,14 +209,17 @@ thread stacks and other process memory.
 
 ### Review and verification
 
-- First extract the serial trial and accounting seam. Compare the old and
-  extracted paths before adding worker dispatch. The
-  `merge_refine_multi_node_uses_only_supplied_engines` routing test holds
-  the global backend while a branching TreeTN fixture exercises multi-node
-  addition, truncation, remasking, norm and residual on the explicit serial
-  and lane paths. Include a tracked-input refusal test before numerical
-  work. The earlier leaf-application branch can supply parts of the
-  explicit application migration.
+First extract the serial trial and accounting seam. Compare the old and
+extracted paths before adding worker dispatch. The earlier leaf-application
+branch can supply parts of the explicit application migration.
+
+The implementation must add the following acceptance tests. The test names
+listed here are planned.
+
+- Add `merge_refine_multi_node_uses_only_supplied_engines`. Hold the global
+  backend while a branching TreeTN fixture exercises multi-node addition,
+  truncation, remasking, norm and residual on the explicit serial and lane
+  paths. Include a tracked-input refusal test before numerical work.
 - Compare the explicit serial reference with 1, 2 and 4 lanes. Check stored
   tensor bits under consistent internal bond renaming, selected children,
   counters, error-ledger fields and coverage metadata. Include one spectator
@@ -225,34 +228,37 @@ thread stacks and other process memory.
   `ZeroForMissingLeaves` coverage. Exercise `f64`, `Complex64` and supported
   32-bit profiles under the same kernel path, including a forced serial
   retry near a truncation decision boundary.
-- `tolerance_prefix_changes_admission_only` varies the incoming prefix with
-  both limits slack and compares shapes, shares, child limits, candidate
-  order and selected output. With each limit binding in turn,
-  `tolerance_retries_losing_probe_peak` makes a losing probe exceed the
-  remaining cap and checks the early stop, joint eligibility and accounting
-  against serial. Compare an exact-zero drop's counter and unchanged
+- In `tolerance_prefix_changes_admission_only`, vary the incoming prefix with
+  both limits slack and compare shapes, shares, child limits, candidate
+  order and selected output. In `tolerance_retries_losing_probe_peak`, make
+  a losing probe exceed the remaining cap with each limit binding in turn.
+  Check the early stop, joint eligibility and accounting against serial.
+  Compare an exact-zero drop's counter and unchanged
   `dropped_error` bits. Check two nonzero `2^-53` drops with a prior
   `dropped_error` of `1.0` to distinguish the ordered fold from a subtotal.
-- `tolerance_keeps_first_region_fault` delays a canonical earlier mandatory
-  `ResourceLimit` while a later setup or numerical fault returns first.
-  At 1, 2 and 4 lanes, assert the earlier variant and payload with the actual
+- In `tolerance_keeps_first_region_fault`, trigger a mandatory `ResourceLimit`
+  in an earlier region and a setup or numerical fault in a later region.
+  In parallel runs, make the later fault finish first. At 1, 2 and 4 lanes,
+  assert the earlier variant and payload with the actual
   prefix, pre-fault counters in the trial fixture, a complete join, and no
   subsequent dispatch. In `tolerance_prunes_unreachable_worker_error`, make
   the actual prefix stop an optional single-axis probe partway through its
-  children. A speculative error in the now-unreachable joint probe is
-  discarded, and the final reply and attempted-work counters match serial.
+  children. Assert that the speculative error in the now-unreachable joint
+  probe is discarded and that the final reply and attempted-work counters
+  match serial.
   Test executor failure and peer-panic cancellation separately.
-- `tolerance_batch_cap_preserves_serial_result` instruments reservations
+- In `tolerance_batch_cap_preserves_serial_result`, instrument reservations
   before allocation. Include skewed job sizes, resident and completed
   outputs that reduce the available bytes, a workspace check that defers a
   job, and an unavailable or overflowing bound. A region whose bound fits
   alone must succeed identically at 1, 2 and 4 lanes even when it cannot
   overlap another job, with no scheduler heap allocation per region slot.
-- Measure the one-lane overhead, four-lane elapsed time, retry frequency and
-  peak RSS on a representative four-cell workload. Keep a single-region
-  case as a non-regression control. Use a reviewed protocol and the
-  repository's measurement gate. The downstream observations are serial
-  baselines.
+
+After implementation, measure the one-lane overhead, four-lane elapsed time,
+retry frequency and peak RSS on a representative four-cell workload. Keep
+a single-region case as a non-regression control. Use a reviewed protocol
+and the repository's measurement gate. The downstream observations are
+serial baselines.
 
 ## Earlier proposal and decisions
 
