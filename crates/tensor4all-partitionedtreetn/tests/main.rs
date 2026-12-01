@@ -29,6 +29,7 @@ mod lanes_conj_norms;
 mod lanes_contract;
 mod lanes_linsolve;
 mod lanes_map;
+mod lanes_refine_restrict;
 mod lanes_truncate;
 mod map;
 mod materialize;
