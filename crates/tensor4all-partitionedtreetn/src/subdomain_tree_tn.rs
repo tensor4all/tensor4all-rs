@@ -74,11 +74,15 @@ pub(crate) type PatchOrderKey<V> = (
 );
 
 #[cfg(test)]
-pub(crate) static SCALAR_PREFACTOR_FAST_PATHS: std::sync::atomic::AtomicUsize =
+pub(crate) static LANE_SCALAR_PREFACTOR_FAST_PATHS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 thread_local! {
+    /// Scalar-prefactor fast-path hits on serial `contract_pair`, thread-isolated
+    /// so parallel test execution never races on exact-count assertions.
+    pub(crate) static SCALAR_PREFACTOR_FAST_PATHS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     /// Content digests computed for ordering, so a test can assert that an input
     /// without metadata ties computes none.
     pub(crate) static CONTENT_DIGEST_CALLS: std::cell::Cell<usize> =
@@ -1096,7 +1100,7 @@ where
                 self.try_scalar_prefactor_pair(other, &options, true)
             {
                 #[cfg(test)]
-                SCALAR_PREFACTOR_FAST_PATHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                LANE_SCALAR_PREFACTOR_FAST_PATHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 apply_scalar_prefactor_on_session(&target.data, scalar, &replacements, session)?
             } else {
                 let topology = if options.method == ContractionMethod::Zipup {
@@ -1133,7 +1137,7 @@ where
                 self.try_scalar_prefactor_pair(other, &options, false)
             {
                 #[cfg(test)]
-                SCALAR_PREFACTOR_FAST_PATHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                SCALAR_PREFACTOR_FAST_PATHS.with(|count| count.set(count.get() + 1));
                 apply_scalar_prefactor(&target.data, scalar, &replacements)?
             } else {
                 let topology = if options.method == ContractionMethod::Zipup {

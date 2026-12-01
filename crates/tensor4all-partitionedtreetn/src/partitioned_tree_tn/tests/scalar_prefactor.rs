@@ -15,7 +15,11 @@ use tensor4all_treetn::contraction::{self, ContractionMethod, ContractionOptions
 use tensor4all_treetn::{SumEngine, TreeTN};
 
 use super::*;
-use crate::subdomain_tree_tn::SCALAR_PREFACTOR_FAST_PATHS;
+use crate::subdomain_tree_tn::{LANE_SCALAR_PREFACTOR_FAST_PATHS, SCALAR_PREFACTOR_FAST_PATHS};
+
+fn serial_fast_paths() -> usize {
+    SCALAR_PREFACTOR_FAST_PATHS.with(std::cell::Cell::get)
+}
 
 fn partition(data: TreeTN<IdxTensor, usize>) -> PartitionedTreeTN {
     PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(data).unwrap()).unwrap()
@@ -126,14 +130,14 @@ fn check_scalar_prefactor_contract<T: TensorElement>(
     ] {
         for (a, b) in [(&left, &right), (&right, &left)] {
             for selected in [false, true] {
-                let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+                let before = serial_fast_paths();
                 let result = if selected {
                     a.contract_selected(b, &0, truncating(method), &[Projector::new()])
                 } else {
                     a.contract(b, &0, truncating(method))
                 }
                 .unwrap();
-                let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+                let after = serial_fast_paths();
                 assert!(
                     after > before,
                     "expected scalar-prefactor fast path to execute for {method:?} (selected={selected})"
@@ -239,11 +243,11 @@ fn scalar_prefactor_two_prefactors_yield_prefactor() {
         )
         .unwrap();
 
-    let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let before = serial_fast_paths();
     let p12 = p1
         .contract(&p2, &0, truncating(ContractionMethod::Zipup))
         .unwrap();
-    let mid = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let mid = serial_fast_paths();
     assert!(
         mid > before,
         "two prefactors must use scalar-prefactor path"
@@ -266,7 +270,7 @@ fn scalar_prefactor_two_prefactors_yield_prefactor() {
     let full_out = state
         .contract(&p12, &0, truncating(ContractionMethod::Zipup))
         .unwrap();
-    let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let after = serial_fast_paths();
     assert!(
         after > mid,
         "product of two prefactors must remain a scalar prefactor"
@@ -289,11 +293,11 @@ fn scalar_prefactor_non_identity_unit_bond_falls_back_and_nonunit_is_bit_identic
         )
         .unwrap(),
     );
-    let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let before = serial_fast_paths();
     let _ = state
         .contract(&non_id, &0, truncating(ContractionMethod::Zipup))
         .unwrap();
-    let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let after = serial_fast_paths();
     assert_eq!(
         after, before,
         "non-identity unit-bond patch must not take scalar-prefactor fast path"
@@ -373,11 +377,11 @@ fn scalar_prefactor_on_lanes_matches_serial_and_avoids_global_backend() {
                 ready_rx.recv().unwrap();
                 let mut lanes =
                     TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
-                let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+                let before = LANE_SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
                 let on_lanes = state_w
                     .contract_on_lanes(&prefactor_w, &0, options_w.clone(), None, &mut lanes)
                     .unwrap();
-                let mid = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+                let mid = LANE_SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
                 let selected_on_lanes = state_w
                     .contract_selected_on_lanes(
                         &prefactor_w,
@@ -388,7 +392,7 @@ fn scalar_prefactor_on_lanes_matches_serial_and_avoids_global_backend() {
                         &mut lanes,
                     )
                     .unwrap();
-                let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+                let after = LANE_SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
                 done_tx
                     .send((on_lanes, selected_on_lanes, mid - before, after - mid))
                     .unwrap();
@@ -435,11 +439,11 @@ fn scalar_prefactor_ad_fallback_and_session_admission_parity() {
     assert!(tracked.tracks_grad());
     let ad_prefactor = partition(TreeTN::from_tensors(vec![tracked], vec![0]).unwrap());
 
-    let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let before = serial_fast_paths();
     let out = state
         .contract(&ad_prefactor, &0, truncating(ContractionMethod::Zipup))
         .unwrap();
-    let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let after = serial_fast_paths();
     assert_eq!(
         after, before,
         "AD-tracked prefactor must fall back to contract_local_exact, not drop grad tape"
@@ -518,11 +522,11 @@ fn scalar_prefactor_preserves_eager_masking_and_reversed_active_in_leg_order() {
     )
     .unwrap();
 
-    let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let before = serial_fast_paths();
     let out = target
         .contract(&prefactor, &0, truncating(ContractionMethod::Zipup))
         .unwrap();
-    let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let after = serial_fast_paths();
     assert_eq!(
         after, before,
         "must not take scalar-prefactor fast path when self.projector fixes s_out without target fixing s_in"
@@ -579,11 +583,11 @@ fn scalar_prefactor_preserves_eager_masking_and_reversed_active_in_leg_order() {
                 .unwrap(),
         )
         .unwrap();
-    let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let before = serial_fast_paths();
     let res = t_state
         .contract(&asym, &0, truncating(ContractionMethod::Zipup))
         .unwrap();
-    let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let after = serial_fast_paths();
     assert!(
         after > before,
         "reversed leg order [s_out, s_in] with active_in=Some(0) must take fast path"
@@ -706,7 +710,7 @@ fn scalar_prefactor_add_and_mixed_sum_behavior() {
         .truncate(&0, truncation_options_from_contraction(&options))
         .unwrap();
 
-    let before = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let before = serial_fast_paths();
     let result = left
         .contract(
             &right,
@@ -717,7 +721,7 @@ fn scalar_prefactor_add_and_mixed_sum_behavior() {
             },
         )
         .unwrap();
-    let after = SCALAR_PREFACTOR_FAST_PATHS.load(Ordering::Relaxed);
+    let after = serial_fast_paths();
     assert_eq!(
         after - before,
         1,
