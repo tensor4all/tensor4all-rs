@@ -2,9 +2,19 @@ name: CI_rs
 
 on:
   push:
-    branches: [ main, develop ]
+    # A push to main repeats checks the pull request already ran, and the
+    # scheduled run below is the rolling safety net for the current tree
+    # (#1486). develop keeps a push run because it has no pull-request lane.
+    branches: [ develop ]
   pull_request:
     branches: [ main, develop ]
+  schedule:
+    # 22:00 UTC = 07:00 JST, after the other nightlies (18:00-21:23 UTC).
+    # This is main's safety net: it re-checks the tree when a merge commit
+    # differs from the tested pull-request head, and it refreshes main's kache
+    # snapshot once a day. Dispatch it manually to check main on demand.
+    - cron: "0 22 * * *"
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -100,21 +110,40 @@ jobs:
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # Pull requests run the doctests. A push to main only warms the cache this
-      # job restores: the merged head already passed them as a pull request, and
+      # Reuse the Test job's kache store (#1486). The doctest target directory is
+      # separate, but kache is content-addressed, so shared libraries and
+      # dependencies hit instead of rebuilding from main's older Cargo cache.
+      # This job only restores: Test owns the save, and a main run would
+      # otherwise race it for the same key.
+      - name: Restore the kache store
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/kache
+          key: kache-t4a-ci-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            kache-t4a-ci-${{ hashFiles('**/Cargo.lock') }}-
+            kache-t4a-ci-
+
+      - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
+        with:
+          github-cache: "false"
+          cache-dir: ${{ runner.temp }}/kache
+
+      # Pull requests, the nightly main run and a manual dispatch run the
+      # doctests. A push to develop only warms the cache this job restores:
       # `cargo test --doc` cannot compile without running them (`--no-run` is
       # refused for doctests), so the lib build that populates `target/` is
       # done directly.
-      - name: Warm the Doctests cache (push to main)
-        if: ${{ github.event_name != 'pull_request' }}
+      - name: Warm the Doctests cache (push to develop)
+        if: ${{ github.event_name == 'push' }}
         run: cargo build --locked --profile ci --workspace --lib -j 8
 
       - name: Run rustdoc tests
-        if: ${{ github.event_name == 'pull_request' }}
+        if: ${{ github.event_name != 'push' }}
         run: python3 scripts/ci-build-diagnostics.py rustdoc -- cargo test --locked --doc --profile ci --workspace -j 8 --timings -vv
 
       - name: Run mdBook tests
-        if: ${{ github.event_name == 'pull_request' }}
+        if: ${{ github.event_name != 'push' }}
         env:
           TENSOR4ALL_CARGO_PROFILE: ci
           TENSOR4ALL_RUSTDOC_LOG: target/ci-build-diagnostics/rustdoc.log
@@ -203,10 +232,11 @@ jobs:
         run: python3 scripts/ci-build-diagnostics.py --budget-seconds 300 nextest -- cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests --timings -v
 
       - name: Save the kache store
-        # Main only (#1486). A pull request's snapshot was ~1.7 GB that nothing
-        # but its own next push restored, and it evicted main's snapshots from the
-        # 10 GB repository cache. Compiled artifacts are valid whatever the tests
-        # did, so save on failure too.
+        # Main only (#1486): the nightly safety-net run, not every merge, since
+        # a push to main no longer builds. A pull request's snapshot was ~1.7 GB
+        # that nothing but its own next push restored, and it evicted main's
+        # snapshots from the 10 GB repository cache. Compiled artifacts are valid
+        # whatever the tests did, so save on failure too.
         id: kache-save
         if: ${{ always() && github.ref == 'refs/heads/main' && steps.kache-restore.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
