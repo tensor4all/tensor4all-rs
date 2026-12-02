@@ -29,6 +29,12 @@ fn hash_values(values: impl Iterator<Item = usize>) -> u64 {
 }
 
 /// Hasher for keys that are already hashed `u64`s: passes the key through.
+///
+/// The lookup tables insert and probe `u64` keys only, so every hash takes
+/// the [`Hasher::write_u64`] fast path and the state is the key itself. The
+/// byte path folds the bytes with the mix of `hash_values` instead of
+/// panicking, which keeps the hasher a total implementation of [`Hasher`]
+/// without changing a single `u64` hash.
 #[derive(Default)]
 struct PassThroughHasher(u64);
 
@@ -37,8 +43,10 @@ impl Hasher for PassThroughHasher {
         self.0
     }
 
-    fn write(&mut self, _bytes: &[u8]) {
-        unreachable!("PassThroughHasher only hashes u64 keys");
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
     }
 
     fn write_u64(&mut self, value: u64) {
@@ -622,5 +630,31 @@ where
             }
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PassThroughHasher;
+    use std::hash::Hasher;
+
+    /// The byte path of [`PassThroughHasher`] is a total hash (no panic) and
+    /// depends on every byte and on their order; `write_u64` still passes the
+    /// key through, so the lookup stays bit-identical.
+    #[test]
+    fn pass_through_hasher_hashes_bytes_and_passes_u64_through() {
+        let hash = |bytes: &[u8]| {
+            let mut hasher = PassThroughHasher::default();
+            hasher.write(bytes);
+            hasher.finish()
+        };
+        assert_eq!(hash(b"abc"), hash(b"abc"));
+        assert_ne!(hash(b"abc"), hash(b"abd"));
+        assert_ne!(hash(b"abc"), hash(b"cba"));
+        assert_ne!(hash(b"ab"), hash(b"abc"));
+
+        let mut hasher = PassThroughHasher::default();
+        hasher.write_u64(0x0f1e_2d3c_4b5a_6978);
+        assert_eq!(hasher.finish(), 0x0f1e_2d3c_4b5a_6978);
     }
 }
