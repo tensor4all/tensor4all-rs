@@ -5,8 +5,9 @@
   when a unit-bond `SubDomainTreeTN` operand in `contract`, `contract_selected`,
   `contract_on_lanes`, or `contract_selected_on_lanes` acts as a scalar multiple of
   the identity on the other operand, its per-node scalar factors are multiplied into
-  one scalar and applied to a single tensor of the other operand via `TreeTN::scale`
-  (or `TreeTN::scale_on_session` on lanes) after metadata-only site-index replacement.
+  one scalar and applied to a single tensor of the other operand via `TreeTN::scale_mut`
+  (or `TreeTN::scale_mut_on_session` on lanes) after site-index replacement matching
+  the surviving-leg axis order of `contract_local_exact`.
 - Contracting two scalar-prefactor operands scales one by the other's scalar,
   producing a unit-bond scalar-prefactor patch whose scalar is their product.
 - Pairs where both operands have `max_bond_dim() > 1` bypass this path completely

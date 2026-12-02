@@ -1096,12 +1096,18 @@ where
             return Ok(None);
         };
         let data = if self.max_bond_dim() == 1 || other.max_bond_dim() == 1 {
-            if let Some((target, scalar, replacements)) =
+            if let Some((target, scalar, replacements, prefactor_is_left)) =
                 self.try_scalar_prefactor_pair(other, &options, true)
             {
                 #[cfg(test)]
                 LANE_SCALAR_PREFACTOR_FAST_PATHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                apply_scalar_prefactor_on_session(&target.data, scalar, &replacements, session)?
+                apply_scalar_prefactor_on_session(
+                    &target.data,
+                    scalar,
+                    &replacements,
+                    prefactor_is_left,
+                    session,
+                )?
             } else {
                 let topology = if options.method == ContractionMethod::Zipup {
                     ContractionTopology::PruneScalarSubtrees
@@ -1133,12 +1139,12 @@ where
             return Ok(None);
         };
         let data = if exact_unit_bonds && (self.max_bond_dim() == 1 || other.max_bond_dim() == 1) {
-            if let Some((target, scalar, replacements)) =
+            if let Some((target, scalar, replacements, prefactor_is_left)) =
                 self.try_scalar_prefactor_pair(other, &options, false)
             {
                 #[cfg(test)]
                 SCALAR_PREFACTOR_FAST_PATHS.with(|count| count.set(count.get() + 1));
-                apply_scalar_prefactor(&target.data, scalar, &replacements)?
+                apply_scalar_prefactor(&target.data, scalar, &replacements, prefactor_is_left)?
             } else {
                 let topology = if options.method == ContractionMethod::Zipup {
                     ContractionTopology::PruneScalarSubtrees
@@ -1154,25 +1160,25 @@ where
     }
 
     /// Detect whether either unit-bond operand acts as a scalar multiple of the
-    /// identity on the other operand, returning `(target, scalar, replacements)`.
+    /// identity on the other operand, returning `(target, scalar, replacements, prefactor_is_left)`.
     fn try_scalar_prefactor_pair<'a>(
         &'a self,
         other: &'a Self,
         options: &ContractionOptions,
         on_session: bool,
-    ) -> Option<(&'a Self, AnyScalar, IndexReplacements)> {
+    ) -> Option<(&'a Self, AnyScalar, IndexReplacements, bool)> {
         if self.max_bond_dim() == 1 {
             if let Some((scalar, replacements)) =
                 self.try_extract_scalar_prefactor(other, options, on_session)
             {
-                return Some((other, scalar, replacements));
+                return Some((other, scalar, replacements, true));
             }
         }
         if other.max_bond_dim() == 1 {
             if let Some((scalar, replacements)) =
                 other.try_extract_scalar_prefactor(self, options, on_session)
             {
-                return Some((self, scalar, replacements));
+                return Some((self, scalar, replacements, false));
             }
         }
         None
@@ -1533,6 +1539,8 @@ fn extract_matrix_scalar_identity<T: Copy + PartialEq>(
 fn replace_target_site_indices<V>(
     data: &TreeTN<IdxTensor, V>,
     replacements: &[(DynIndex, DynIndex)],
+    prefactor_is_left: bool,
+    mut session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
 ) -> Result<TreeTN<IdxTensor, V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -1541,6 +1549,36 @@ where
     for (old, new) in replacements {
         result =
             TensorIndex::replaceind(&result, old, new).map_err(PartitionedTreeTNError::from)?;
+        let Some(node_name) = result.site_index_network().find_node_by_index(new).cloned() else {
+            continue;
+        };
+        let Some(node_idx) = result.node_index(&node_name) else {
+            continue;
+        };
+        let Some(tensor) = result.tensor(node_idx) else {
+            continue;
+        };
+        let current = tensor.indices();
+        let mut desired: Vec<DynIndex> = Vec::with_capacity(current.len());
+        if prefactor_is_left {
+            desired.push(new.clone());
+            desired.extend(current.iter().filter(|idx| *idx != new).cloned());
+        } else {
+            desired.extend(current.iter().filter(|idx| *idx != new).cloned());
+            desired.push(new.clone());
+        }
+        if desired != current {
+            let permuted = match session.as_deref_mut() {
+                Some(sess) => tensor4all_core::permute_indices_on_session(sess, tensor, &desired)
+                    .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?,
+                None => tensor
+                    .permute_indices(&desired)
+                    .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?,
+            };
+            result
+                .replace_tensor(node_idx, permuted)
+                .map_err(PartitionedTreeTNError::from)?;
+        }
     }
     Ok(result)
 }
@@ -1549,11 +1587,12 @@ fn apply_scalar_prefactor<V>(
     target: &TreeTN<IdxTensor, V>,
     scalar: AnyScalar,
     replacements: &[(DynIndex, DynIndex)],
+    prefactor_is_left: bool,
 ) -> Result<TreeTN<IdxTensor, V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let mut result = replace_target_site_indices(target, replacements)?;
+    let mut result = replace_target_site_indices(target, replacements, prefactor_is_left, None)?;
     result.scale_mut(scalar)?;
     Ok(result)
 }
@@ -1562,12 +1601,14 @@ fn apply_scalar_prefactor_on_session<V>(
     target: &TreeTN<IdxTensor, V>,
     scalar: AnyScalar,
     replacements: &[(DynIndex, DynIndex)],
+    prefactor_is_left: bool,
     session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
 ) -> Result<TreeTN<IdxTensor, V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let mut result = replace_target_site_indices(target, replacements)?;
+    let mut result =
+        replace_target_site_indices(target, replacements, prefactor_is_left, Some(session))?;
     result.scale_mut_on_session(scalar, session)?;
     Ok(result)
 }

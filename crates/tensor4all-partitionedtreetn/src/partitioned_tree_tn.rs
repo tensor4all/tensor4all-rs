@@ -71,15 +71,18 @@ use tensor4all_treetn::{
 /// [`PartitionedTreeTN::contract_selected`], [`PartitionedTreeTN::contract_on_lanes`],
 /// and [`PartitionedTreeTN::contract_selected_on_lanes`] multiply the product of
 /// the per-node scalars into a single tensor of the other operand via
-/// [`TreeTN::scale`] / [`TreeTN::scale_on_session`] after reindexing `s_in` to
-/// `s_out`. This preserves the other operand's link dimensions without
-/// contracting the full network, and contracting two such prefactor operands
-/// yields a scalar-prefactor patch with the product of their scalars.
+/// [`TreeTN::scale_mut`] / [`TreeTN::scale_mut_on_session`] after reindexing
+/// `s_in` to `s_out` (preserving the surviving-leg axis order of
+/// `contract_local_exact`). This preserves the other operand's link dimensions
+/// without contracting the full network, matches the dense reference to
+/// rounding (while pairs where both operands have `max_bond_dim() > 1` stay
+/// bit-identical), and contracting two such prefactor operands yields a
+/// scalar-prefactor patch with the product of their scalars.
 ///
 /// Because scalar-prefactor patches use the existing [`SubDomainTreeTN`]
 /// representation with no separate patch kind, non-contraction operations such
 /// as [`PartitionedTreeTN::add`], [`PartitionedTreeTN::add_truncated`],
-/// [`PartitionedTreeTN::truncate`], and [`PartitionedTreeTN::refine_to`] handle
+/// [`SubDomainTreeTN::truncate`], and [`PartitionedTreeTN::refine_to`] handle
 /// them through standard [`TreeTN`] operations whenever their site spaces and
 /// dtypes match. Adding an operator prefactor patch `(s_in, s_out)` to a state
 /// patch `(s_in)` is refused with [`PartitionedTreeTNError::SiteIndexMismatch`].
