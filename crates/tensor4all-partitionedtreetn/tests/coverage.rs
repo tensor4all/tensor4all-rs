@@ -410,34 +410,19 @@ fn coverage_axpby_refined_layouts_keep_operand_intersection(
     let z = DynIndex::new_dyn(2);
 
     // Column-major over [x, y, z]: entry (ix, iy, iz) at ix + 2 * iy + 4 * iz.
-    let grid = |f: &dyn Fn(usize, usize, usize) -> f64|
-     -> Result<TreeTN<IdxTensor, usize>, Box<dyn std::error::Error>> {
-        let mut data = Vec::with_capacity(8);
-        for iz in 0..2 {
-            for iy in 0..2 {
-                for ix in 0..2 {
-                    data.push(f(ix, iy, iz));
-                }
-            }
-        }
+    fn grid(
+        sites: &[DynIndex],
+        data: Vec<f64>,
+    ) -> Result<TreeTN<IdxTensor, usize>, Box<dyn std::error::Error>> {
         Ok(TreeTN::from_tensors(
-            vec![IdxTensor::from_dense(
-                vec![x.clone(), y.clone(), z.clone()],
-                data,
-            )?],
+            vec![IdxTensor::from_dense(sites.to_vec(), data)?],
             vec![0usize],
         )?)
-    };
-    // f is supported on y = 0 and g on z = 0, so their stored patches below
-    // already vanish outside their projectors.
-    let f = grid(&|ix, iy, iz| match iy {
-        0 => 1.0 + ix as f64 + 2.0 * iz as f64,
-        _ => 0.0,
-    })?;
-    let g = grid(&|ix, iy, iz| match iz {
-        0 => 10.0 - ix as f64 + 3.0 * iy as f64,
-        _ => 0.0,
-    })?;
+    }
+    let sites = [x.clone(), y.clone(), z.clone()];
+    // f = 1 + x + 2z is supported on y = 0, g = 10 - x + 3y on z = 0.
+    let f = grid(&sites, vec![1.0, 2.0, 0.0, 0.0, 3.0, 4.0, 0.0, 0.0])?;
+    let g = grid(&sites, vec![10.0, 9.0, 13.0, 12.0, 0.0, 0.0, 0.0, 0.0])?;
 
     let x0 = Projector::from_pairs([(x.clone(), 0)])?;
     let left = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(
