@@ -1374,6 +1374,9 @@ where
     /// absent on one side is treated as zero and scaled by the other side's
     /// coefficient. When the operands have differing layouts, both are refined
     /// onto their common refinement up to [`AUTOMATIC_REFINEMENT_LIMIT`] atoms.
+    /// When either operand carries a [`Self::coverage`], the result carries the
+    /// intersection of the operands' coverages (`None` acts as the whole domain),
+    /// as [`Self::add`] does.
     ///
     /// # Default truncation policy
     ///
@@ -1462,7 +1465,12 @@ where
         ensure_refinement_within(atoms.len(), limit)?;
         let left = self.refine_to(&atoms)?;
         let right = other.refine_to(&atoms)?;
-        left.axpby_patchwise(a, &right, b, truncation)
+        let mut combined = left.axpby_patchwise(a, &right, b, truncation)?;
+        // `refine_to` narrows each coverage to the atoms, which would drop
+        // known-zero cells that lie in no patch; keep the documented
+        // intersection of the operands' coverages instead.
+        combined.coverage = intersect_coverages(self.coverage(), other.coverage());
+        Ok(combined)
     }
 
     fn axpby_patchwise(
