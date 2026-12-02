@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::hash::Hash;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use hataori_tenferro::TenferroLanes;
 use num_complex::{Complex32, Complex64};
@@ -17,8 +17,38 @@ use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::{ScalarKind, SubDomainTreeTN};
 
-/// Patch ids of one group, keyed by the values the group's rows are fixed to.
-type PatchLookup = HashMap<Vec<usize>, usize>;
+/// Hash of the values a point takes on `rows`, computed straight from the
+/// point with a fixed multiplicative mix (no allocation, no per-call seed).
+fn hash_values(values: impl Iterator<Item = usize>) -> u64 {
+    let mut hash = 0x9e37_79b9_7f4a_7c15_u64;
+    for value in values {
+        hash = (hash.rotate_left(5) ^ value as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    // Spread the high bits down: the table indexes by the low bits.
+    hash ^ (hash >> 32)
+}
+
+/// Hasher for keys that are already hashed `u64`s: passes the key through.
+#[derive(Default)]
+struct PassThroughHasher(u64);
+
+impl Hasher for PassThroughHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _bytes: &[u8]) {
+        unreachable!("PassThroughHasher only hashes u64 keys");
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+/// Patches of one group by the hash of their fixed values. A bucket holds the
+/// patches whose values collide; a lookup confirms the values element-wise.
+type PatchLookup = HashMap<u64, Vec<(Box<[usize]>, usize)>, BuildHasherDefault<PassThroughHasher>>;
 
 /// Finds the patch of a partition that covers a point, by hashing.
 ///
@@ -74,10 +104,13 @@ where
                 .collect::<Result<_>>()?;
             entries.sort_unstable();
             let (rows_fixed, fixed_values): (Vec<usize>, Vec<usize>) = entries.into_iter().unzip();
+            let hash = hash_values(fixed_values.iter().copied());
             groups
                 .entry(rows_fixed)
                 .or_default()
-                .insert(fixed_values, patch_id);
+                .entry(hash)
+                .or_default()
+                .push((fixed_values.into_boxed_slice(), patch_id));
         }
         let mut groups: Vec<(Vec<usize>, PatchLookup)> = groups.into_iter().collect();
         groups.sort_by(|left, right| left.0.cmp(&right.0));
@@ -87,11 +120,18 @@ where
     /// The id of the patch covering the point `column` (one value per row),
     /// or `None` when no patch covers it.
     pub(crate) fn owner(&self, column: &[usize]) -> Option<usize> {
-        let mut key = Vec::new();
         self.groups.iter().find_map(|(rows_fixed, lookup)| {
-            key.clear();
-            key.extend(rows_fixed.iter().map(|&row| column[row]));
-            lookup.get(&key).copied()
+            let hash = hash_values(rows_fixed.iter().map(|&row| column[row]));
+            lookup
+                .get(&hash)?
+                .iter()
+                .find(|(fixed_values, _)| {
+                    rows_fixed
+                        .iter()
+                        .zip(fixed_values.iter())
+                        .all(|(&row, &value)| column[row] == value)
+                })
+                .map(|&(_, patch_id)| patch_id)
         })
     }
 
