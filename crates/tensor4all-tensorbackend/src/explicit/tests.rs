@@ -361,10 +361,10 @@ fn triangular_solve_solves_and_reports_a_shape_mismatch() {
     );
 }
 
-/// `full_piv_lu` factors a matrix on the session, and reports a non-square input
-/// typed.
+/// `full_piv_lu` factors square and tall matrices on the session, and reports a
+/// non-matrix input.
 #[test]
-fn full_piv_lu_factors_and_reports_a_non_square_input() {
+fn full_piv_lu_factors_square_and_tall_inputs_and_reports_a_vector() {
     let context = context(1);
     let a = matrix();
     let (p, l, u, q, _parity) = context
@@ -379,14 +379,59 @@ fn full_piv_lu_factors_and_reports_a_non_square_input() {
     assert_eq!(l[2], 0.0, "L is lower triangular");
     assert_eq!(u[1], 0.0, "U is upper triangular");
 
-    let tall = Tensor::from_vec_col_major(vec![3, 2], vec![1.0_f64; 6]).expect("tall");
+    // A tall `3 x 2` input (tenferro-rs#2725): `P` is `3 x 3`, `L` is `3 x 2`,
+    // `U` and `Q` are `2 x 2`.
+    let tall = Tensor::from_vec_col_major(vec![3, 2], vec![1.0_f64, 4.0, 2.0, 5.0, 3.0, 7.0])
+        .expect("tall");
+    let tall_matrix =
+        crate::Matrix::from_col_major_vec(3, 2, vec![1.0_f64, 4.0, 2.0, 5.0, 3.0, 7.0]);
+    let ((p, l, u, q, _parity), matrix_factors) = context
+        .with_concrete_session(|session| {
+            let tensor_factors = session
+                .full_piv_lu(&tall)
+                .expect("full-pivoting LU of a tall matrix");
+            let matrix_factors = session
+                .full_piv_lu_matrix(&tall_matrix)
+                .expect("full-pivoting LU of the same tall Matrix");
+            (tensor_factors, matrix_factors)
+        })
+        .expect("session entry");
+    assert_eq!(p.shape(), &[3, 3]);
+    assert_eq!(l.shape(), &[3, 2]);
+    assert_eq!(u.shape(), &[2, 2]);
+    assert_eq!(q.shape(), &[2, 2]);
+    // The Matrix route, whose `P A Qᵀ = L U` reconstruction the backend tests
+    // check, returns the same factors.
+    for (name, factor, expected) in [
+        ("P", &p, &matrix_factors.p),
+        ("L", &l, &matrix_factors.l),
+        ("U", &u, &matrix_factors.u),
+        ("Q", &q, &matrix_factors.q),
+    ] {
+        assert_eq!(
+            factor.as_slice::<f64>().expect("f64 payload"),
+            expected.as_col_major_slice(),
+            "{name}"
+        );
+    }
+    // Column-major `3 x 2` L: index 3 is (0, 1); unit diagonal at 0 and 4.
+    let l = l.as_slice::<f64>().expect("f64 payload");
+    assert_eq!(
+        [l[0], l[3], l[4]],
+        [1.0, 0.0, 1.0],
+        "L is unit lower triangular"
+    );
+    let u = u.as_slice::<f64>().expect("f64 payload");
+    assert_eq!(u[1], 0.0, "U is upper triangular");
+
+    let vector = Tensor::from_vec_col_major(vec![3], vec![1.0_f64; 3]).expect("vector");
     let error = context
-        .with_concrete_session(|session| session.full_piv_lu(&tall))
+        .with_concrete_session(|session| session.full_piv_lu(&vector))
         .expect("session entry")
-        .expect_err("a non-square input must be rejected");
+        .expect_err("a rank-1 input must be rejected");
     assert!(
-        !error.to_string().is_empty(),
-        "the rejection must carry a diagnostic: {error}"
+        error.to_string().contains("rank"),
+        "the rejection must name the rank: {error}"
     );
 }
 
