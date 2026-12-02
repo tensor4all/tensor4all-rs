@@ -110,6 +110,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when `self` carries derived regions.
+    ///
     /// Returns the first error raised by `f`,
     /// [`PartitionedTreeTNError::ProjectorMismatch`] if a returned patch's
     /// projector disagrees with its group's projector on any index in
@@ -176,6 +178,7 @@ where
     where
         F: Fn(&Projector, &[&SubDomainTreeTN<V>]) -> Result<Vec<SubDomainTreeTN<V>>> + Sync,
     {
+        super::ensure_no_derived_regions(self.derived_regions())?;
         let mut groups: HashMap<Projector, Vec<&SubDomainTreeTN<V>>> = HashMap::new();
         for (projector, patch) in self.iter() {
             let group_key = projector.filter_indices(group_by);

@@ -50,8 +50,9 @@ pub use linsolve::{
     partitioned_linsolve, partitioned_linsolve_on_lanes, LinsolveRoute, PartitionedLinsolveResult,
 };
 pub use partitioned_tree_tn::{
-    truncate_adaptive_on_lanes, PartitionedContractionOptions, PartitionedTreeTN,
-    AUTOMATIC_REFINEMENT_LIMIT, DEFAULT_GROUP_SUM_LIMIT_BYTES,
+    truncate_adaptive_on_lanes, DerivationKind, DerivedRegion, DerivedTag,
+    PartitionedContractionOptions, PartitionedTreeTN, AUTOMATIC_REFINEMENT_LIMIT,
+    DEFAULT_GROUP_SUM_LIMIT_BYTES,
 };
 pub use patching::{
     add_with_patching, add_with_patching_with_report, contract_adaptive,

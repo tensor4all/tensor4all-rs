@@ -3,6 +3,7 @@
 use std::fmt::Debug;
 use std::hash::Hash;
 
+use super::ensure_no_derived_regions;
 use crate::error::Result;
 use crate::partitioned_tree_tn::PartitionedTreeTN;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
@@ -36,6 +37,8 @@ where
     /// bound without changing callers. On any error, `self` is left untouched.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`](crate::PartitionedTreeTNError::DerivedRegion) when a derived region cannot be preserved after mapping.
     ///
     /// Returns the first error raised by `f`,
     /// [`PartitionedTreeTNError::OutsideCoverage`](crate::PartitionedTreeTNError::OutsideCoverage)
@@ -90,10 +93,20 @@ where
         F: Fn(&SubDomainTreeTN<V>) -> Result<SubDomainTreeTN<V>> + Sync,
     {
         let mut mapped = Vec::with_capacity(self.len());
-        for (_projector, patch) in self.iter() {
-            mapped.push(f(patch)?);
+        let mut projectors_preserved = true;
+        for (projector, patch) in self.iter() {
+            let out = f(patch)?;
+            if out.projector() != projector {
+                projectors_preserved = false;
+            }
+            mapped.push(out);
         }
-        Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())
+        if !projectors_preserved {
+            ensure_no_derived_regions(self.derived_regions())?;
+        }
+        let result =
+            Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())?;
+        super::derived::preserve_derived_regions_after_map(result, self.derived_regions())
     }
 
     /// Return the elementwise complex conjugate of every patch in the

@@ -12,9 +12,9 @@ use tensor4all_core::{DynIndex, IdxTensor};
 use tensor4all_treetn::{TreeTN, TruncationOptions};
 
 use super::{
-    disjoint_cover, ensure_center, ensure_refinement_within, ensure_same_dtype,
-    ensure_same_tree_structure, ensure_union_disjoint, intersect_coverages, nonempty_templates,
-    projector_covered_by, validate_truncation_options, PartitionedTreeTN,
+    disjoint_cover, ensure_center, ensure_no_derived_regions, ensure_refinement_within,
+    ensure_same_dtype, ensure_same_tree_structure, ensure_union_disjoint, intersect_coverages,
+    nonempty_templates, projector_covered_by, validate_truncation_options, PartitionedTreeTN,
     AUTOMATIC_REFINEMENT_LIMIT,
 };
 use crate::error::{PartitionedTreeTNError, Result};
@@ -191,6 +191,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
+    ///
     /// Returns [`PartitionedTreeTNError::Empty`] for an empty operand,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`] (including when an
@@ -296,6 +298,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
+    ///
     /// Returns [`PartitionedTreeTNError::InvalidOptions`] for an invalid
     /// truncation option before any other check, the errors documented by
     /// [`Self::add_on_lanes`], [`PartitionedTreeTNError::InvalidCenter`] for a
@@ -364,6 +368,8 @@ where
     ) -> Result<Self> {
         self.validate_contents()?;
         other.validate_contents()?;
+        ensure_no_derived_regions(self.derived_regions())?;
+        ensure_no_derived_regions(other.derived_regions())?;
         let (left_template, right_template) = nonempty_templates(self, other)?;
         ensure_same_tree_structure(left_template.data(), right_template.data())?;
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
@@ -527,6 +533,7 @@ where
         Ok(Self {
             data,
             coverage: result_coverage,
+            derived_regions: Vec::new(),
         })
     }
 }

@@ -123,6 +123,8 @@ fn extract_lane_error<T>(
 ///
 /// # Errors
 ///
+/// Returns [`PartitionedTreeTNError::DerivedRegion`] when `partitioned` carries derived regions.
+///
 /// Returns [`PartitionedTreeTNError::InvalidOptions`] for a negative or
 /// non-finite `cutoff`, `max_bond_dim == Some(0)`, or a zero-dimension site
 /// index, [`PartitionedTreeTNError::OverlappingProjectors`],
@@ -200,6 +202,7 @@ where
 {
     validate_adaptive_truncation_options(cutoff, max_bond_dim)?;
     partitioned.validate_contents()?;
+    super::ensure_no_derived_regions(partitioned.derived_regions())?;
     let coverage = partitioned.coverage().map(|cov| cov.to_vec());
     if partitioned.is_empty() {
         return Ok(PartitionedTreeTN::new().with_canonical_coverage(coverage));
@@ -367,6 +370,7 @@ where
     Ok(PartitionedTreeTN {
         data,
         coverage: None,
+        derived_regions: Vec::new(),
     })
 }
 
@@ -430,5 +434,6 @@ where
     Ok(PartitionedTreeTN {
         data,
         coverage: None,
+        derived_regions: Vec::new(),
     })
 }

@@ -1,5 +1,6 @@
 //! Errors returned by partitioned TreeTN operations.
 
+use crate::partitioned_tree_tn::{DerivationKind, DerivedTag};
 use crate::projector::Projector;
 use tensor4all_core::{DynIndex, IdxTensorError, TensorStorageError};
 use tensor4all_treetn::TreeTNOperationError;
@@ -255,6 +256,29 @@ pub enum PartitionedTreeTNError {
     OutsideCoverage {
         /// First offending projector that lies outside the defined coverage.
         projector: Projector,
+    },
+
+    /// An operation read a region recorded as derived rather than stored.
+    ///
+    /// A derived region is not stored as a patch and must not be silently read
+    /// as zero. Store or recompute the patch data for the region before
+    /// retrying; removing its tag with
+    /// [`PartitionedTreeTN::without_derived_tag`](crate::PartitionedTreeTN::without_derived_tag)
+    /// without storing patch data drops the mark and makes the region read as
+    /// zero.
+    #[error(
+        "region {projector:?} is a derived region (tag {tag_name:?}, {tag:?}, {kind:?}); \
+         store or recompute the patch data before reading (without_derived_tag drops the mark and reads zero)"
+    )]
+    DerivedRegion {
+        /// First offending derived-region target projector in canonical order.
+        projector: Projector,
+        /// Opaque tag of the conflicting derived region.
+        tag: DerivedTag,
+        /// Human-readable tag name of the conflicting derived region.
+        tag_name: String,
+        /// Caller metadata classifying the derivation rule as exact or approximate.
+        kind: DerivationKind,
     },
 
     /// A projector refers to a site index absent by full identity.

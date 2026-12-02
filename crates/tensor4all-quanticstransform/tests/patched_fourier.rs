@@ -1233,3 +1233,74 @@ fn patched_fourier_transform_uniform_on_lanes_zero_global_engine_entry() {
         ROUND_OFF,
     );
 }
+
+#[test]
+fn patched_fourier_refuses_derived_regions() {
+    use tensor4all_partitionedtreetn::{
+        DerivationKind, DerivedRegion, DerivedTag, PartitionedTreeTNError,
+    };
+
+    let sites = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
+    let tree = TreeTN::from_tensors(
+        vec![IdxTensor::from_dense(sites.clone(), vec![1.0_f64; 4]).unwrap()],
+        vec![0usize],
+    )
+    .unwrap();
+    let axes = vec![sites.clone()];
+    let p0 = Projector::from_pairs([(sites[0].clone(), 0)]).unwrap();
+    let p1 = Projector::from_pairs([(sites[0].clone(), 1)]).unwrap();
+    let state = partition(&tree, &[vec![(sites[0].clone(), 0)]])
+        .with_derived_regions(vec![DerivedRegion {
+            target: p1.clone(),
+            sources: vec![p0],
+            tag: DerivedTag(17),
+            tag_name: "fourier_sym".to_string(),
+            kind: DerivationKind::Exact,
+        }])
+        .unwrap();
+
+    let assert_refused = |res: Result<_, QuanticsTransformError>| {
+        let err = res.expect_err("expected DerivedRegion refusal");
+        match err {
+            QuanticsTransformError::Reconstruction {
+                source:
+                    PartitionedTreeTNError::DerivedRegion {
+                        projector,
+                        tag,
+                        tag_name,
+                        kind,
+                    },
+            } => {
+                assert_eq!(projector, p1);
+                assert_eq!(tag, DerivedTag(17));
+                assert_eq!(tag_name, "fourier_sym");
+                assert_eq!(kind, DerivationKind::Exact);
+            }
+            other => panic!("expected Reconstruction(DerivedRegion), got {other:?}"),
+        }
+    };
+
+    assert_refused(patched_fourier_transform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &PatchedFourierOptions::default(),
+    ));
+    assert_refused(patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions::default(),
+    ));
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    assert_refused(patched_fourier_transform_uniform_on_lanes(
+        &mut lanes,
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions::default(),
+    ));
+}

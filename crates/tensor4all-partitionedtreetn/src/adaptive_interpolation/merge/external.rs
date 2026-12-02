@@ -220,6 +220,8 @@ where
 ///
 /// # Errors
 ///
+/// Returns [`PartitionedTreeTNError::DerivedRegion`] (wrapped in [`PatchedInterpolationError::Partition`]) when `partition` carries derived regions.
+///
 /// Returns [`PatchedInterpolationError::InvalidInput`] for a negative or
 /// non-finite `tau` or `rms`, a zero cap, a `leaf_slack_share` outside
 /// `[0, 1]`, an empty `patch_errors`, an all-zero input (no network fixes the
@@ -305,6 +307,7 @@ where
     if patch_errors.is_empty() {
         return Err(invalid("patch_errors must contain at least one patch"));
     }
+    crate::partitioned_tree_tn::ensure_no_derived_regions(partition.derived_regions())?;
     let template = partition.values().next().ok_or_else(|| {
         invalid("the partition has no network to fix the domain size; an all-zero input has nothing to merge")
     })?;
