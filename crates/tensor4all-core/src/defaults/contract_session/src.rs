@@ -18,8 +18,14 @@ use crate::{DynIndex, FactorizeError, FactorizeResult, IdxTensor, IdxTensorError
 /// the result and its dimension is the sum of the input axis dimensions.
 ///
 /// # Errors
-/// Returns a typed error for incompatible index lists or dimensions, refused
-/// host operands, or session operations that fail.
+/// Returns [`IdxTensorError::Operation`] if the tensor list is empty, the
+/// source count differs from the tensor count, or a source index is absent.
+/// The same variant covers source axes at different positions, mismatched
+/// indices on other axes, and an output index that duplicates a retained index
+/// or has the wrong dimension. It also covers a source dimension sum that
+/// overflows, tracked or non-dense host operands, device-resident operands,
+/// and session concatenation failures. [`IdxTensorError::Storage`] preserves
+/// an existing deferred storage error or a failure to construct output storage.
 ///
 /// # Examples
 /// ```
@@ -68,8 +74,13 @@ pub fn concatenate_along_index_on_session(
 /// probe-column order.
 ///
 /// # Errors
-/// Returns a typed error for incompatible sketch axes or dimensions, unsupported
-/// host storage or dtype, a decreasing numerical rank, or numerical failures.
+/// Returns [`FactorizeError::UnsupportedStorage`] if `sketch` has a scalar type
+/// other than `f64` or `Complex64`. [`FactorizeError::ComputationError`]
+/// carries the cause if `batch` has zero columns, the sketch axes or previous
+/// factors do not match the requested layout, the row dimension overflows,
+/// or an operand cannot be read as a dense host tensor. It also covers session
+/// or QR failures and a computed rank below `previous.rank` or above the
+/// smaller dimension of the combined sketch.
 ///
 /// # Examples
 /// ```
