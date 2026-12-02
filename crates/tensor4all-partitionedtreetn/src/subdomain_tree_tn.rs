@@ -1208,6 +1208,7 @@ where
         options: &ContractionOptions,
         on_session: bool,
     ) -> Option<(AnyScalar, Vec<(DynIndex, DynIndex)>)> {
+        // Fall back to the existing contraction path, which reports any dtype error.
         let kind = self.scalar_kind().ok()??;
         match kind {
             ScalarKind::F64 => {
@@ -1259,14 +1260,21 @@ where
             if tensor.tracks_grad() {
                 return None;
             }
-            // On explicit-session paths, defer non-dense or unmaterialized payloads to
-            // `contract_local_exact_on_session` so `Session` admission rules stay uniform
-            // and `with_dense_host_slice` never falls back to the process-global backend.
-            if on_session
-                && (tensor.storage_kind() != tensor4all_tensorbackend::StorageKind::Dense
-                    || tensor.content_digest().is_none())
-            {
-                return None;
+            // On explicit-session paths, defer non-dense, AD-tracked, or unmaterialized
+            // payloads on *either* operand to `contract_local_exact_on_session` so
+            // `Session` admission rules stay uniform for identity and non-identity
+            // prefactors and `with_dense_host_slice` never enters the global backend.
+            if on_session {
+                let target_idx = target.data.node_index(&name)?;
+                let target_tensor = target.data.tensor(target_idx)?;
+                if tensor.storage_kind() != tensor4all_tensorbackend::StorageKind::Dense
+                    || tensor.content_digest().is_none()
+                    || target_tensor.tracks_grad()
+                    || target_tensor.storage_kind() != tensor4all_tensorbackend::StorageKind::Dense
+                    || target_tensor.content_digest().is_none()
+                {
+                    return None;
+                }
             }
             let p_sites = self.data.node_site_indices(&name).unwrap_or_default();
             let t_sites = target.data.node_site_indices(&name).unwrap_or_default();
@@ -1287,6 +1295,7 @@ where
                     {
                         return None;
                     }
+                    // Fall back to the existing contraction path, which reports any read error.
                     let factor = tensor
                         .with_dense_host_slice::<T, _>(|values| {
                             (values.len() == 1).then_some(values[0])
@@ -1315,6 +1324,7 @@ where
                     let pos_in = tensor.indices().iter().position(|idx| idx == s_in)?;
                     let pos_out = tensor.indices().iter().position(|idx| idx == s_out)?;
                     let in_first = pos_in < pos_out;
+                    // Fall back to the existing contraction path, which reports any read error.
                     let factor = tensor
                         .with_dense_host_slice::<T, _>(|values| {
                             extract_matrix_scalar_identity(values, d, in_first, active_in, zero)
