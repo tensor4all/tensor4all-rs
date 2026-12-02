@@ -4,8 +4,14 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 
+use hataori_tenferro::TenferroLanes;
+use num_complex::{Complex32, Complex64};
 use tensor4all_core::{AnyScalar, ColMajorArrayRef, DynIndex};
+use tensor4all_treetn::{
+    CachedEvaluatorOptions, CachedEvaluatorPlan, EvaluationHint, TreeTNCachedEvaluator,
+};
 
+use super::lanes_map::run_in_lanes;
 use super::PartitionedTreeTN;
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
@@ -98,6 +104,13 @@ where
 fn invalid(reason: &'static str) -> PartitionedTreeTNError {
     PartitionedTreeTNError::InvalidOptions {
         operation: "PartitionedTreeTN::evaluate_batched",
+        reason,
+    }
+}
+
+fn invalid_on_lanes(reason: &'static str) -> PartitionedTreeTNError {
+    PartitionedTreeTNError::InvalidOptions {
+        operation: "PartitionedTreeTN::evaluate_batched_on_lanes",
         reason,
     }
 }
@@ -271,6 +284,246 @@ where
             })?;
             let patch_values = patch.data().evaluator(indices)?.evaluate_batched(batch)?;
             for (&point, value) in points.iter().zip(patch_values) {
+                result[point] = value;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Evaluate the partition at many points on caller-owned scheduler lanes.
+    ///
+    /// This is the lanes counterpart of [`Self::evaluate_batched`]: points are
+    /// validated and binned to their owning patches in canonical order, and
+    /// non-empty patch batches are evaluated in parallel over `lanes` through
+    /// [`TreeTNCachedEvaluator::evaluate_batched_typed_on_session`] with one
+    /// explicit [`Session`](tensor4all_tensorbackend::explicit::Session) per
+    /// lane item, never entering the process-global backend. Results are
+    /// reassembled in point order so output values are deterministic across
+    /// lane counts.
+    ///
+    /// # Arguments
+    ///
+    /// * `indices` - Every site index of the partition exactly once, in the
+    ///   order of the rows of `values`; the dimension must match the
+    ///   partition's.
+    /// * `values` - Column-major array of shape `[indices.len(), n_points]`;
+    ///   `values.get(&[i, p])` is the value of `indices[i]` at point `p`, below
+    ///   that index's dimension.
+    /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
+    ///
+    /// # Returns
+    ///
+    /// One value per point, in point order: real ([`AnyScalar::new_real`]
+    /// representation) for a real partition, complex for a complex one. An
+    /// empty partition has no dtype and no site space: it checks `values`
+    /// against `indices` (shape, repeated indices, bounds), not against a site
+    /// space, and returns real zeros.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::InvalidOptions`] when `values` is not
+    /// two-dimensional, its row count differs from `indices.len()`, `indices`
+    /// repeats an index, or a value is out of bounds (checked for every point,
+    /// covered or not); [`PartitionedTreeTNError::SiteIndexMismatch`] when
+    /// `indices` is not the partition's site space or a dimension differs;
+    /// [`PartitionedTreeTNError::OutsideCoverage`] when the partition carries a
+    /// [`Self::coverage`] and any requested point lies outside it (leaving the
+    /// partition untouched); [`PartitionedTreeTNError::LaneFanOut`] when the
+    /// lane executor fails; [`PartitionedTreeTNError::TensorConstruction`] when
+    /// constructing a per-patch batch view fails; and
+    /// [`PartitionedTreeTNError::TreeTN`] (first error in canonical patch
+    /// order) when a patch evaluation fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hataori_tenferro::TenferroLanes;
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{ColMajorArrayRef, DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// // f(x, y) = 10 x + y on a 2 x 3 grid, stored only on the patch x = 1.
+    /// let (x, y) = (DynIndex::new_dyn(2), DynIndex::new_dyn(3));
+    /// let values: Vec<f64> = (0..6).map(|i| (10 * (i % 2) + i / 2) as f64).collect();
+    /// let tensor = IdxTensor::from_dense(vec![x.clone(), y.clone()], values)?;
+    /// let tree = TreeTN::from_tensors(vec![tensor], vec![0usize])?;
+    /// let patch = SubDomainTreeTN::new(tree, Projector::from_pairs([(x.clone(), 1)])?)?;
+    /// let partition = PartitionedTreeTN::from_subdomain(patch)?;
+    /// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+    ///
+    /// // Rows follow `indices` (here y before x); the point x = 0 is not
+    /// // covered by any patch and evaluates to zero.
+    /// let points = [2usize, 1, 0, 0];
+    /// let shape = [2usize, 2];
+    /// let result = partition.evaluate_batched_on_lanes(
+    ///     &[y, x],
+    ///     ColMajorArrayRef::new(&points, &shape)?,
+    ///     &mut lanes,
+    /// )?;
+    /// assert_eq!(result[0].real(), 12.0);
+    /// assert_eq!(result[1].real(), 0.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn evaluate_batched_on_lanes(
+        &self,
+        indices: &[DynIndex],
+        values: ColMajorArrayRef<'_, usize>,
+        lanes: &mut TenferroLanes,
+    ) -> Result<Vec<AnyScalar>> {
+        let &[rows, n_points] = values.shape() else {
+            return Err(invalid_on_lanes("values must be a two-dimensional array"));
+        };
+        if rows != indices.len() {
+            return Err(invalid_on_lanes(
+                "values must have one row per index (shape [indices.len(), n_points])",
+            ));
+        }
+        let mut positions: HashMap<&DynIndex, usize> = HashMap::with_capacity(rows);
+        for (row, index) in indices.iter().enumerate() {
+            if positions.insert(index, row).is_some() {
+                return Err(invalid_on_lanes(
+                    "indices must list every site index exactly once",
+                ));
+            }
+        }
+        let data = values.data();
+        for (row, index) in indices.iter().enumerate() {
+            if (0..n_points).any(|point| data[row + point * rows] >= index.dim) {
+                return Err(invalid_on_lanes(
+                    "a point value is out of bounds for its site index",
+                ));
+            }
+        }
+
+        let patches: Vec<&SubDomainTreeTN<V>> = self.ordered_patches();
+        if let Some(template) = patches.first() {
+            let (sites, _) = template.data().all_site_indices()?;
+            if sites.len() != rows {
+                return Err(PartitionedTreeTNError::SiteIndexMismatch);
+            }
+            for site in &sites {
+                match positions.get(site) {
+                    Some(&row) if indices[row].dim == site.dim => {}
+                    _ => return Err(PartitionedTreeTNError::SiteIndexMismatch),
+                }
+            }
+        }
+
+        if let Some(cov) = self.coverage() {
+            for point in 0..n_points {
+                let col = &data[point * rows..(point + 1) * rows];
+                let covered = cov.iter().any(|projector| {
+                    projector
+                        .iter()
+                        .all(|(idx, &val)| positions.get(idx).is_some_and(|&row| col[row] == val))
+                });
+                if !covered {
+                    let offending = Projector::from_entries(
+                        indices
+                            .iter()
+                            .enumerate()
+                            .map(|(row, idx)| (idx.clone(), col[row])),
+                    );
+                    return Err(PartitionedTreeTNError::OutsideCoverage {
+                        projector: offending,
+                    });
+                }
+            }
+        }
+
+        let Some(&template) = patches.first() else {
+            return Ok(vec![AnyScalar::new_real(0.0); n_points]);
+        };
+
+        let locator = PatchLocator::from_patches(patches.clone(), &positions)?;
+        let mut owned: Vec<Vec<usize>> = vec![Vec::new(); patches.len()];
+        for point in 0..n_points {
+            if let Some(patch_id) = locator.owner(&data[point * rows..(point + 1) * rows]) {
+                owned[patch_id].push(point);
+            }
+        }
+
+        let scalar_kind = template.scalar_kind()?;
+        let zero = match scalar_kind {
+            Some(ScalarKind::C32 | ScalarKind::C64) => AnyScalar::new_complex(0.0, 0.0),
+            _ => AnyScalar::new_real(0.0),
+        };
+        let mut result = vec![zero; n_points];
+
+        let mut work_items: Vec<(&SubDomainTreeTN<V>, Vec<usize>, Vec<usize>)> = Vec::new();
+        for (patch, points) in patches.into_iter().zip(owned) {
+            if points.is_empty() {
+                continue;
+            }
+            let mut columns = Vec::with_capacity(rows * points.len());
+            for &point in &points {
+                columns.extend_from_slice(&data[point * rows..(point + 1) * rows]);
+            }
+            work_items.push((patch, points, columns));
+        }
+
+        if work_items.is_empty() {
+            return Ok(result);
+        }
+
+        let plan = CachedEvaluatorPlan::new(template.data(), indices)?;
+        let lane_results = run_in_lanes(lanes, work_items, |(patch, points, columns), session| {
+            let shape = [rows, points.len()];
+            let batch = ColMajorArrayRef::new(&columns, &shape).map_err(|source| {
+                PartitionedTreeTNError::TensorConstruction {
+                    source: anyhow::Error::new(source),
+                }
+            })?;
+            let mut evaluator = TreeTNCachedEvaluator::with_plan(
+                patch.data(),
+                &plan,
+                CachedEvaluatorOptions::default(),
+            )?;
+            let patch_values: Vec<AnyScalar> = match scalar_kind {
+                Some(ScalarKind::F32) => evaluator
+                    .evaluate_batched_typed_on_session::<f32>(
+                        session,
+                        batch,
+                        EvaluationHint::default(),
+                    )?
+                    .into_iter()
+                    .map(AnyScalar::from_value)
+                    .collect(),
+                Some(ScalarKind::F64) | None => evaluator
+                    .evaluate_batched_typed_on_session::<f64>(
+                        session,
+                        batch,
+                        EvaluationHint::default(),
+                    )?
+                    .into_iter()
+                    .map(AnyScalar::from_value)
+                    .collect(),
+                Some(ScalarKind::C32) => evaluator
+                    .evaluate_batched_typed_on_session::<Complex32>(
+                        session,
+                        batch,
+                        EvaluationHint::default(),
+                    )?
+                    .into_iter()
+                    .map(AnyScalar::from_value)
+                    .collect(),
+                Some(ScalarKind::C64) => evaluator
+                    .evaluate_batched_typed_on_session::<Complex64>(
+                        session,
+                        batch,
+                        EvaluationHint::default(),
+                    )?
+                    .into_iter()
+                    .map(AnyScalar::from_value)
+                    .collect(),
+            };
+            Ok((points, patch_values))
+        })?;
+
+        for item_result in lane_results {
+            let (points, patch_values) = item_result?;
+            for (point, value) in points.into_iter().zip(patch_values) {
                 result[point] = value;
             }
         }
