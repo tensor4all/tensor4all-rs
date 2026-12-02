@@ -4,6 +4,8 @@ use std::{
     hash::Hash,
 };
 
+use hataori::{map_in_lanes, MapInError};
+use hataori_tenferro::TenferroLanes;
 use tensor4all_core::{IdxTensor, IndexLike, SvdTruncationPolicy};
 use tensor4all_treetn::{
     apply_linear_operator_certified_to_indices, apply_linear_operator_to_indices,
@@ -136,6 +138,94 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         let mut stored = Vec::with_capacity(patches.len());
         for patch in patches {
             scale = finite(scale.hypot(finite(patch.norm()?)?))?;
+            stored.push((
+                patch.projector().clone(),
+                Patch::Stored(Box::new(patch.clone())),
+            ));
+        }
+        Ok(Self {
+            patches: stored,
+            network,
+            scale,
+        })
+    }
+
+    /// Snapshot `partition` and compute its L2 norm from disjoint patch norms
+    /// on caller-owned scheduler `lanes`, without entering the process-global
+    /// execution backend.
+    ///
+    /// Mirrors [`Self::from_partition`] using [`TreeTN::norm_on_session`] across
+    /// `lanes`, accumulating patch norms in canonical patch order for
+    /// lane-count invariance.
+    ///
+    /// # Errors
+    /// Propagates invalid topology, site identity, dtype, projector, lane
+    /// executor, and backend errors. Returns
+    /// [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when a norm is
+    /// non-finite.
+    ///
+    /// # Examples
+    /// ```
+    /// use hataori_tenferro::TenferroLanes;
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, reconstruction::ReconstructionTarget};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()])?;
+    /// let target = ReconstructionTarget::from_partition_on_lanes(
+    ///     &mut lanes,
+    ///     &PartitionedTreeTN::<usize>::new(),
+    /// )?;
+    /// assert_eq!(target.reference_scale(), 0.0);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn from_partition_on_lanes(
+        lanes: &mut TenferroLanes,
+        partition: &PartitionedTreeTN<V>,
+    ) -> Result<Self> {
+        partition.validate_contents()?;
+        let mut patches: Vec<&SubDomainTreeTN<V>> = partition.values().collect();
+        sort_by_patch_order(
+            &mut patches,
+            |a, b| a.patch_order_key().cmp(b.patch_order_key()),
+            |patch| patch.content_digest(),
+        );
+        let network = patches.first().map(|p| p.site_index_network().clone());
+        if patches.is_empty() {
+            return Ok(Self {
+                patches: Vec::new(),
+                network,
+                scale: 0.0,
+            });
+        }
+        let outcome = map_in_lanes(lanes, patches.clone(), |patch, lane| {
+            let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
+            let mut data = patch.data().clone();
+            Ok::<_, String>(
+                data.norm_on_session(&mut session)
+                    .map_err(PartitionedTreeTNError::from)
+                    .and_then(finite),
+            )
+        });
+        let norms: Vec<Result<f64>> = match outcome {
+            Ok(results) => results,
+            Err(MapInError::Callback(error)) => {
+                return Err(PartitionedTreeTNError::LaneFanOut {
+                    message: format!("a lane callback failed unexpectedly: {error}"),
+                });
+            }
+            Err(error) => {
+                return Err(PartitionedTreeTNError::LaneFanOut {
+                    message: format!("the lane executor failed: {error}"),
+                });
+            }
+        };
+        let mut scale = 0.0_f64;
+        let mut stored = Vec::with_capacity(patches.len());
+        for (patch, norm_result) in patches.into_iter().zip(norms) {
+            let norm = norm_result?;
+            scale = finite(scale.hypot(norm))?;
             stored.push((
                 patch.projector().clone(),
                 Patch::Stored(Box::new(patch.clone())),
@@ -425,27 +515,13 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         })
     }
 
-    /// Apply `operator` to `selection` on every patch of `preimage`.
-    ///
-    /// This is the preparation seam shared by [`Self::from_subset_operator`] and
-    /// [`super::schedule_merge_refine`]. Every result keeps the preimage patch
-    /// support it came from, so a caller that schedules the transform over dyadic
-    /// input leaves can recover that leaf geometry instead of inferring it from
-    /// the spectator-only image projector. `application` selects how each patch
-    /// is transformed and what error its image carries; the exact application
-    /// leaves only backend roundoff.
-    ///
-    /// # Errors
-    /// Propagates the selection, operator-mapping, node-merging, and application
-    /// errors documented on [`Self::from_subset_operator`].
-    pub(super) fn prepare_subset_images<OperatorV>(
+    /// Validate `operator` and `selection` against `preimage`'s site topology
+    /// and return the quotient target topology and true-index binding pairs.
+    pub(super) fn plan_subset_operator<OperatorV>(
         preimage: &Self,
-        center: &V,
         operator: &LinearOperator<IdxTensor, OperatorV>,
         selection: &[DynIndex],
-        options: &SubsetOperatorOptions,
-        application: LeafApplication<'_, V>,
-    ) -> Result<PreparedImages<V>>
+    ) -> Result<SubsetOperatorPlan<V>>
     where
         OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     {
@@ -467,12 +543,6 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             .network
             .as_ref()
             .ok_or_else(|| invalid("preimage target has no site topology"))?;
-        // Several selected indices may share one tree node. The operator MPO
-        // nodes carrying them are then fused into one multi-site node, so the
-        // operator and the state agree on the node grouping. Fusion is exact:
-        // `LinearOperator::restructure_to` contracts the group locally without
-        // truncation and moves every mapping to the node owning its internal
-        // index. Singleton groups make this a pure node rename.
         let mpo_network = operator.mpo().site_index_network();
         let mut target = SiteIndexNetwork::<V, DynIndex>::new();
         let mut owners: HashMap<OperatorV, V> = HashMap::with_capacity(operator_nodes.len());
@@ -545,6 +615,77 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
                 target.add_edge(&pair.0, &pair.1).map_err(merging)?;
             }
         }
+        Ok(SubsetOperatorPlan {
+            target,
+            input_pairs,
+            output_pairs,
+        })
+    }
+
+    /// Compute balanced zip-up centers for every materialized term and enforce
+    /// the exact tree block limit on non-chain topologies.
+    pub(super) fn validate_exact_zipup_centers(
+        terms: &[SubDomainTreeTN<V>],
+        operator: &LinearOperator<IdxTensor, V>,
+    ) -> Result<Vec<Option<V>>> {
+        let operator_nodes: HashSet<V> = operator.mpo().node_names().into_iter().collect();
+        let operator_bond = operator.mpo().link_dims().into_iter().max().unwrap_or(1);
+        let operator_center = balanced_center(operator.mpo().site_index_network());
+        let mut centers = Vec::with_capacity(terms.len());
+        for term in terms {
+            let state = term.data();
+            let term_center = operator_center
+                .clone()
+                .or_else(|| balanced_center(state.site_index_network()));
+            if let Some(term_center) = &term_center {
+                let peak = tree_zipup_peak(
+                    state.site_index_network(),
+                    |left, right| {
+                        state
+                            .edge_between(left, right)
+                            .and_then(|edge| state.bond_index(edge))
+                            .map_or(1, IndexLike::dim)
+                    },
+                    &operator_nodes,
+                    operator_bond,
+                    term_center,
+                );
+                refuse_large_tree_block(peak, EXACT_TREE_BLOCK_LIMIT)?;
+            }
+            centers.push(term_center);
+        }
+        Ok(centers)
+    }
+
+    /// Apply `operator` to `selection` on every patch of `preimage`.
+    ///
+    /// This is the preparation seam shared by [`Self::from_subset_operator`] and
+    /// [`super::schedule_merge_refine`]. Every result keeps the preimage patch
+    /// support it came from, so a caller that schedules the transform over dyadic
+    /// input leaves can recover that leaf geometry instead of inferring it from
+    /// the spectator-only image projector. `application` selects how each patch
+    /// is transformed and what error its image carries; the exact application
+    /// leaves only backend roundoff.
+    ///
+    /// # Errors
+    /// Propagates the selection, operator-mapping, node-merging, and application
+    /// errors documented on [`Self::from_subset_operator`].
+    pub(super) fn prepare_subset_images<OperatorV>(
+        preimage: &Self,
+        center: &V,
+        operator: &LinearOperator<IdxTensor, OperatorV>,
+        selection: &[DynIndex],
+        options: &SubsetOperatorOptions,
+        application: LeafApplication<'_, V>,
+    ) -> Result<PreparedImages<V>>
+    where
+        OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    {
+        let SubsetOperatorPlan {
+            target,
+            input_pairs,
+            output_pairs,
+        } = Self::plan_subset_operator(preimage, operator, selection)?;
         let operator = operator
             .restructure_to(&target, &RestructureOptions::default())
             .map_err(merging)?;
@@ -760,10 +901,60 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         }
         Ok(terms)
     }
+
+    /// Materialize terms for uniform scheduling on a caller-owned explicit
+    /// `Session`, without re-masking already validated `Patch::Stored`
+    /// subdomains and without entering the process-global execution backend.
+    pub(super) fn materialize_terms_for_uniform_on_session(
+        &self,
+        center: &V,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<Vec<SubDomainTreeTN<V>>> {
+        let mut terms = Vec::with_capacity(self.patches.len());
+        for (projector, patch) in &self.patches {
+            match patch {
+                Patch::Stored(patch) => {
+                    ensure_center(patch.data(), center)?;
+                    terms.push(patch.as_ref().clone());
+                }
+                Patch::Product(pair) => {
+                    let (left, right) = pair.as_ref();
+                    ensure_center(left.data(), center)?;
+                    let options = ContractionOptions::default()
+                        .with_svd_policy(SvdTruncationPolicy::new(0.0))
+                        .with_qr_rtol(0.0);
+                    let data = tensor4all_treetn::contraction::contract_on_session(
+                        left.data(),
+                        right.data(),
+                        center,
+                        options,
+                        session,
+                    )
+                    .map_err(PartitionedTreeTNError::from)?;
+                    terms.push(SubDomainTreeTN::new_on_session(
+                        data,
+                        projector.clone(),
+                        session,
+                    )?);
+                }
+            }
+        }
+        Ok(terms)
+    }
+}
+
+/// Validated quotient topology and external index bindings for a subset operator.
+pub(super) struct SubsetOperatorPlan<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    pub(super) target: SiteIndexNetwork<V, DynIndex>,
+    pub(super) input_pairs: Vec<(DynIndex, DynIndex)>,
+    pub(super) output_pairs: Vec<(DynIndex, DynIndex)>,
 }
 
 /// Wrap a node-merging failure with the operation that raised it.
-fn merging(error: tensor4all_treetn::TreeTNOperationError) -> PartitionedTreeTNError {
+pub(super) fn merging(error: tensor4all_treetn::TreeTNOperationError) -> PartitionedTreeTNError {
     PartitionedTreeTNError::tree(format!("subset operator node merging: {error}"))
 }
 

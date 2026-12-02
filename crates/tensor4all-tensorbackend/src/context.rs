@@ -8,9 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Weak;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tenferro::{
-    CompiledGraph, ExecutionEngine, GraphCompiler, Runtime, Tensor, TensorRead, TracedGraph,
-};
+use tenferro::{CompiledGraph, ExecutionEngine, GraphCompiler, Tensor, TensorRead, TracedGraph};
 use tenferro_ad::ContextId;
 use tenferro_ad::{AdContext, EagerRuntime};
 use tenferro_cpu::{BufferPoolStats, CpuEngine, Pool, PoolBuilder};
@@ -289,11 +287,14 @@ static DEFAULT_CPU_THREADS: OnceLock<usize> = OnceLock::new();
 
 /// Fix the worker count [`CpuBackend::new`] uses for the rest of the process.
 ///
-/// The value is read once, by the first [`CpuBackend::new`] call that resolves a
-/// count; a backend built later keeps whatever policy it was built with. A
-/// first [`CpuBackend::new`] that cannot build its pool falls back to serial for
-/// that backend only and does not fix the default, so a later call tries again.
-/// Call this before any other thread can construct a default backend.
+/// Without a call and without the Rayon environment, [`CpuBackend::new`] is
+/// serial and starts no worker threads; this setter is the explicit opt-in to a
+/// process-wide default pool. The value is read once, by the first
+/// [`CpuBackend::new`] call that resolves a count; a backend built later keeps
+/// whatever policy it was built with. A first [`CpuBackend::new`] that cannot
+/// build its pool falls back to serial for that backend only and does not fix the
+/// default, so a later call tries again. Call this before any other thread can
+/// construct a default backend.
 ///
 /// # Errors
 ///
@@ -411,7 +412,10 @@ static DEFAULT_CPU_WAIT_POLICY: OnceLock<CpuWaitPolicy> = OnceLock::new();
 ///
 /// # Examples
 ///
-/// ```
+/// The example sets the process-wide default, so it runs in its own process
+/// (`standalone_crate`) instead of sharing one with the other doctests.
+///
+/// ```standalone_crate
 /// use tensor4all_tensorbackend::{
 ///     default_cpu_wait_policy, set_default_cpu_wait_policy, CpuWaitPolicy,
 ///     WaitPolicyAlreadyInitialized,
@@ -463,8 +467,8 @@ fn current_worker_cpus() -> Vec<usize> {
     Vec::new()
 }
 
-/// Build one worker pool with `threads` (or the environment's count when
-/// `None`), recording the CPU set each worker starts on.
+/// Build one pool of `threads` workers, recording the CPU set each worker
+/// starts on.
 ///
 /// On Linux the build runs on a short-lived construction thread whose mask is
 /// first set to the main thread's mask snapshot, so a pool built from a singly
@@ -473,10 +477,7 @@ fn current_worker_cpus() -> Vec<usize> {
 ///
 /// Off Linux the pool is built on the calling thread and no affinity call is
 /// made.
-fn build_pool(
-    threads: Option<usize>,
-    wait: CpuWaitPolicy,
-) -> Result<(Pool, WorkerCpus), CpuThreadError> {
+fn build_pool(threads: usize, wait: CpuWaitPolicy) -> Result<(Pool, WorkerCpus), CpuThreadError> {
     #[cfg(target_os = "linux")]
     {
         let mask = affinity::main_thread_mask()?;
@@ -496,23 +497,24 @@ fn build_pool(
     }
 }
 
-/// The worker count Rayon itself resolves from the environment, in Rayon's
-/// order: `RAYON_NUM_THREADS`, the deprecated `RAYON_RS_NUM_CPUS`, then
-/// [`std::thread::available_parallelism`] (which already accounts for the
-/// process affinity mask and cgroup quotas). `RAYON_NUM_THREADS=0` or a
-/// malformed value means "use the platform default", as in Rayon.
+/// The worker count [`CpuBackend::new`] resolves from the environment, in
+/// Rayon's order: `RAYON_NUM_THREADS`, the deprecated `RAYON_RS_NUM_CPUS`, then
+/// one. One is the serial default: an implicit backend starts no pool because
+/// the caller owns the threads. An explicit `RAYON_NUM_THREADS` (or the
+/// deprecated variable) is the caller's opt-in to a pool. `RAYON_NUM_THREADS=0`
+/// or a malformed value means "use the platform default", as in Rayon, and the
+/// platform default here is one.
 ///
 /// The pool builder this type uses does not read the environment, so the
-/// precedence of [`set_default_cpu_threads`] → `RAYON_NUM_THREADS` → affinity
-/// is resolved here (R-performance-61).
+/// precedence of [`set_default_cpu_threads`] → `RAYON_NUM_THREADS` → serial is
+/// resolved here (R-performance-61).
 fn rayon_env_worker_count() -> usize {
-    let platform_default = || std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     match std::env::var("RAYON_NUM_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
     {
         Some(count) if count >= 1 => return count,
-        Some(_) => return platform_default(),
+        Some(_) => return 1,
         None => {}
     }
     match std::env::var("RAYON_RS_NUM_CPUS")
@@ -520,7 +522,7 @@ fn rayon_env_worker_count() -> usize {
         .and_then(|value| value.parse::<usize>().ok())
     {
         Some(count) if count >= 1 => count,
-        _ => platform_default(),
+        _ => 1,
     }
 }
 
@@ -534,10 +536,9 @@ fn with_wait_policy(builder: PoolBuilder, wait: CpuWaitPolicy) -> PoolBuilder {
 
 /// Build one worker pool on the calling thread.
 fn build_pool_here(
-    threads: Option<usize>,
+    threads: usize,
     wait: CpuWaitPolicy,
 ) -> Result<(Pool, WorkerCpus), CpuThreadError> {
-    let threads = threads.unwrap_or_else(rayon_env_worker_count);
     let (sender, receiver) = std::sync::mpsc::channel();
     let builder = Pool::builder().threads(threads).on_start(move |worker| {
         let _ = sender.send((worker, current_worker_cpus()));
@@ -580,14 +581,13 @@ fn build_pool_here(
 /// caller owns it outright, and a second execution domain needs a second
 /// backend.
 ///
-/// [`CpuBackend::new`] resolves its worker count in this order: the value
-/// [`set_default_cpu_threads`] fixed, else the Rayon environment
-/// (`RAYON_NUM_THREADS`, then the deprecated `RAYON_RS_NUM_CPUS`), else the
-/// platform's parallelism, which is evaluated under the main thread's mask and
-/// may be lower than that mask's CPU count because of cgroup quotas. A
-/// resolved count of one uses [`CpuEngine::serial`] and owns no pool. The count
-/// is fixed by the first successful [`CpuBackend::new`] of the process, or by the
-/// setter. If the pool or the Linux mask snapshot cannot be used,
+/// [`CpuBackend::new`] is serial by default: it resolves one worker, uses
+/// [`CpuEngine::serial`], and starts no pool, so the caller keeps ownership of
+/// the threads. A caller opts in to a pool with [`set_default_cpu_threads`], the
+/// Rayon environment (`RAYON_NUM_THREADS`, then the deprecated
+/// `RAYON_RS_NUM_CPUS`), or [`CpuBackend::with_threads`] for one backend. The
+/// count is fixed by the first successful [`CpuBackend::new`] of the process, or
+/// by the setter. If the pool or the Linux mask snapshot cannot be used,
 /// [`CpuBackend::new`] falls back to [`CpuEngine::serial`] for that backend only
 /// instead of panicking, and a later call retries.
 ///
@@ -638,23 +638,25 @@ impl std::fmt::Debug for CpuBackend {
 impl CpuBackend {
     /// Build a backend with the default thread policy.
     ///
-    /// The worker count is [`set_default_cpu_threads`] if it was called; else
-    /// `RAYON_NUM_THREADS` (then the deprecated `RAYON_RS_NUM_CPUS`); else the
-    /// platform's parallelism, evaluated under the main thread's mask, which may
-    /// be lower than that mask's CPU count because of cgroup quotas. The pool's
-    /// default 16 MiB worker stack, which the CPU providers need, is kept. The
-    /// count is fixed by the first successful call, or by the setter.
+    /// The default is serial: no pool is built and no worker thread starts, so
+    /// the caller keeps ownership of the threads. The worker count is
+    /// [`set_default_cpu_threads`] if it was called; else `RAYON_NUM_THREADS`
+    /// (then the deprecated `RAYON_RS_NUM_CPUS`); else one. A count above one
+    /// builds a pool of that many workers with the default 16 MiB worker stack,
+    /// which the CPU providers need. The count is fixed by the first successful
+    /// call, or by the setter; [`CpuBackend::with_threads`] is the per-backend
+    /// opt-in that does not change the process default.
     ///
-    /// On Linux the pool is built on a short-lived construction thread whose
+    /// On Linux a pool is built on a short-lived construction thread whose
     /// mask is first set to the main thread's mask snapshot, so building from a
     /// worker of a pinned pool does not inherit that worker's single CPU. The
     /// pool's workers inherit the snapshot; inline operations of the caller are
     /// not moved.
     ///
-    /// The pool build and the Linux affinity snapshot are the fallible steps,
-    /// and this constructor does not report them: if either cannot be used,
-    /// this backend is [`CpuEngine::serial`] instead, which is correct but uses
-    /// no worker threads, and the failure is not stored as the default. A later
+    /// A pool build and the Linux affinity snapshot are the fallible steps, and
+    /// this constructor does not report them: if either cannot be used, this
+    /// backend is [`CpuEngine::serial`] instead, which is correct but uses no
+    /// worker threads, and the failure is not stored as the default. A later
     /// call retries the construction. Use [`CpuBackend::with_threads`] or
     /// [`CpuBackend::pinned`] when that difference matters.
     ///
@@ -663,35 +665,38 @@ impl CpuBackend {
     /// ```
     /// use tensor4all_tensorbackend::CpuBackend;
     ///
+    /// // The implicit default starts no worker threads; the caller owns them.
     /// let backend = CpuBackend::new();
-    /// assert!(backend.num_threads() >= 1);
+    /// assert_eq!(backend.num_threads(), 1);
+    /// assert!(backend.worker_cpus().is_empty());
     /// ```
     pub fn new() -> Self {
         if let Some(&threads) = DEFAULT_CPU_THREADS.get() {
             return Self::with_threads_or_serial(threads);
         }
-        match build_pool(None, default_cpu_wait_policy()) {
+        let resolved = rayon_env_worker_count();
+        if resolved == 1 {
+            // Serial: no pool is built, so no worker thread starts. The
+            // resolved count still fixes the process-wide default.
+            let fixed = match DEFAULT_CPU_THREADS.set(1) {
+                Ok(()) => 1,
+                Err(_) => *DEFAULT_CPU_THREADS.get().unwrap_or(&1),
+            };
+            return Self::with_threads_or_serial(fixed);
+        }
+        match build_pool(resolved, default_cpu_wait_policy()) {
             Ok((pool, worker_cpus)) => {
-                let resolved = pool.width().get();
-                let fixed = match DEFAULT_CPU_THREADS.set(resolved) {
-                    Ok(()) => resolved,
-                    Err(_) => *DEFAULT_CPU_THREADS.get().unwrap_or(&resolved),
+                let built = pool.width().get();
+                let fixed = match DEFAULT_CPU_THREADS.set(built) {
+                    Ok(()) => built,
+                    Err(_) => *DEFAULT_CPU_THREADS.get().unwrap_or(&built),
                 };
-                if fixed != resolved {
+                if fixed != built {
                     return Self::with_threads_or_serial(fixed);
                 }
-                if resolved == 1 {
-                    // The pool is dropped with this branch: the backend is serial
-                    // and owns no workers, so it records none.
-                    Self {
-                        engine: CpuEngine::serial(),
-                        worker_cpus: WorkerCpus::default(),
-                    }
-                } else {
-                    Self {
-                        engine: CpuEngine::new(pool),
-                        worker_cpus,
-                    }
+                Self {
+                    engine: CpuEngine::new(pool),
+                    worker_cpus,
                 }
             }
             Err(_) => Self {
@@ -775,7 +780,7 @@ impl CpuBackend {
                 worker_cpus: WorkerCpus::default(),
             });
         }
-        let (pool, worker_cpus) = build_pool(Some(threads), wait)?;
+        let (pool, worker_cpus) = build_pool(threads, wait)?;
         Ok(Self {
             engine: CpuEngine::new(pool),
             worker_cpus,
@@ -1181,24 +1186,22 @@ impl Drop for CanonicalSessionGuard {
     }
 }
 
-impl CpuExecutionContextError {
-    fn initialization(
-        component: &'static str,
-        source: impl std::error::Error + Send + Sync + 'static,
-    ) -> Self {
-        Self::Initialization {
-            component,
-            source: Arc::new(source),
-        }
-    }
-
-    fn graph(
-        operation: &'static str,
-        source: impl std::error::Error + Send + Sync + 'static,
-    ) -> Self {
-        Self::Graph {
-            operation,
-            source: Arc::new(source),
+impl From<crate::RuntimeError> for CpuExecutionContextError {
+    /// Keep the component or stage name, so a context reports the same message
+    /// it reported before it was built on a [`Runtime`](crate::Runtime).
+    fn from(error: crate::RuntimeError) -> Self {
+        match error {
+            crate::RuntimeError::Initialization { component, source } => {
+                Self::Initialization { component, source }
+            }
+            crate::RuntimeError::Graph { stage, source } => Self::Graph {
+                operation: stage,
+                source,
+            },
+            unsupported @ crate::RuntimeError::UnsupportedEngine { .. } => Self::Graph {
+                operation: "engine check",
+                source: Arc::new(unsupported),
+            },
         }
     }
 }
@@ -1242,51 +1245,40 @@ pub enum ExecutionContextEntryError {
          its operand; pass an explicit execution context or enable the `global-defaults` feature"
     )]
     NoContext,
+    /// No live context owns the operand's eager runtime, and the caller asked
+    /// for the owning engine only.
+    ///
+    /// [`with_runtime_engine`] reports this in every build instead of
+    /// substituting the process-global context (tensor4all-rs#1378): the context
+    /// that published the value has been dropped, or the value was never
+    /// published in one. Pass an [`ExecutionContext`] to the operation's
+    /// context-taking form. Code that has no engine yet and must keep the legacy
+    /// process-global route calls the explicitly named, doc-hidden bridge
+    /// `with_runtime_engine_or_global` instead. Transitional: it is removed
+    /// with the owner-resolving route in stage D2 of tensor4all-rs#1376.
+    #[error(
+        "no live owner: no live execution context owns the operand's eager runtime; pass an \
+         explicit execution context"
+    )]
+    NoLiveOwner,
     /// The owning CUDA context rejected the session entry.
     #[cfg(feature = "tenferro-cuda")]
     #[error(transparent)]
     Cuda(#[from] crate::cuda::CudaExecutionContextError),
 }
 
-/// The engine a context owns, plus the graph runtime derived from it.
+/// The engine a context owns.
 ///
-/// The registration the graph runtime holds is derived from the engine, and
-/// `Runtime::run` needs `&mut engine`, so both live under one lock. The
-/// [`GraphCompiler`] is not here: it never touches the engine, so it has its own
-/// lock and a compile never waits for a running graph.
+/// The graph and eager runtimes are not here: they live in the context's
+/// engine-free [`Runtime`](crate::Runtime), which never needs the engine lock.
 struct EngineState {
     backend: CpuBackend,
-    runtime: Option<Runtime>,
 }
 
 impl EngineState {
     fn new(backend: CpuBackend) -> Self {
-        Self {
-            backend,
-            runtime: None,
-        }
+        Self { backend }
     }
-
-    /// The graph runtime of this context, built from the engine on first use.
-    fn runtime(&mut self) -> Result<&mut Runtime, CpuExecutionContextError> {
-        let Self { backend, runtime } = self;
-        match runtime {
-            Some(runtime) => Ok(runtime),
-            None => {
-                let built = build_graph_runtime(backend)?;
-                Ok(runtime.insert(built))
-            }
-        }
-    }
-}
-
-/// The runtime engine id `engine` is registered under.
-///
-/// An engine built by [`CpuEngine::with_runtime_engine_id`] runs under its own
-/// id, so every registration and extension module installed on its behalf must
-/// use that id rather than the canonical [`tenferro_cpu::runtime_engine_id`].
-fn engine_runtime_id(engine: &CpuEngine) -> tenferro::EngineId {
-    ExecutionEngine::target(engine).engine_id().clone()
 }
 
 /// The engine state one context owns, behind a handle that can also be reached
@@ -1297,12 +1289,6 @@ fn engine_runtime_id(engine: &CpuEngine) -> tenferro::EngineId {
 /// dropped instead of keeping the engine alive.
 pub(crate) struct EngineOwner {
     id: u64,
-    /// The engine's registered runtime id, captured once at construction.
-    ///
-    /// The eager runtime installs its extension modules under this id, and it is
-    /// read without taking the engine lock so building the eager runtime can
-    /// never wait for a running session.
-    engine_id: tenferro::EngineId,
     /// The engine's prepared-plan cache, captured once at construction.
     ///
     /// A session entered from a Rayon worker runs inline on a fresh serial
@@ -1310,6 +1296,9 @@ pub(crate) struct EngineOwner {
     /// here keeps that entry off the engine lock: the worker never waits for an
     /// engine its own pool may be holding.
     plans: tenferro_cpu::CpuPlanCache,
+    /// The engine's runtime id and allocation domain, captured once at
+    /// construction so the context's runtime is built without the engine lock.
+    cpu_target: crate::runtime::CpuTarget,
     engine: Mutex<EngineState>,
 }
 
@@ -1317,8 +1306,8 @@ impl EngineOwner {
     fn new(backend: CpuBackend) -> Self {
         Self {
             id: next_context_id(),
-            engine_id: engine_runtime_id(backend.engine()),
             plans: backend.engine().plan_cache().clone(),
+            cpu_target: crate::runtime::CpuTarget::of(backend.engine()),
             engine: Mutex::new(EngineState::new(backend)),
         }
     }
@@ -1444,15 +1433,16 @@ impl DerefMut for EngineEntry<'_> {
 /// ```
 pub struct CpuExecutionContext {
     owner: Arc<EngineOwner>,
-    compiler: Mutex<GraphCompiler>,
-    eager: OnceLock<Result<Arc<EagerRuntime>, CpuExecutionContextError>>,
+    /// This context's private engine-free runtime, built on first use.
+    runtime: OnceLock<Result<crate::Runtime, CpuExecutionContextError>>,
 }
 
 impl std::fmt::Debug for CpuExecutionContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let initialized = self.runtime.get().is_some();
         f.debug_struct("CpuExecutionContext")
-            .field("graph_initialized", &self.engine_initialized())
-            .field("eager_initialized", &self.eager.get().is_some())
+            .field("graph_initialized", &initialized)
+            .field("eager_initialized", &initialized)
             .finish_non_exhaustive()
     }
 }
@@ -1465,34 +1455,39 @@ impl CpuExecutionContext {
     pub fn from_backend(backend: CpuBackend) -> Self {
         Self {
             owner: Arc::new(EngineOwner::new(backend)),
-            compiler: Mutex::new(GraphCompiler::new()),
-            eager: OnceLock::new(),
+            runtime: OnceLock::new(),
         }
     }
 
-    fn engine_initialized(&self) -> bool {
-        self.owner
-            .engine
-            .try_lock()
-            .is_ok_and(|state| state.runtime.is_some())
-    }
-
-    /// Lock the compiler, discarding one a panic left behind.
+    /// This context's private runtime, built on first use.
     ///
-    /// A `GraphCompiler` holds planning state that a panic may have left half
-    /// written; rebuilding it costs nothing a compile would not pay for the next
-    /// graph anyway. The poison is cleared after the rebuild so later compiles
-    /// reuse the fresh compiler instead of rebuilding it on every access.
-    pub(crate) fn lock_compiler(&self) -> std::sync::MutexGuard<'_, GraphCompiler> {
-        match self.compiler.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                *guard = GraphCompiler::new();
-                self.compiler.clear_poison();
-                guard
-            }
-        }
+    /// The runtime is built for the context engine's own runtime id and
+    /// registers its eager runtime with the eager-runtime owner table once, when
+    /// it is built.
+    pub(crate) fn runtime(&self) -> Result<&crate::Runtime, CpuExecutionContextError> {
+        self.runtime
+            .get_or_init(|| {
+                let runtime = crate::Runtime::for_cpu_engine(&self.owner.cpu_target)?;
+                register_eager_runtime_owner(
+                    runtime.eager_runtime(),
+                    RuntimeOwner::Cpu(Arc::downgrade(&self.owner)),
+                );
+                Ok(runtime)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// Lock this context's graph compiler.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CpuExecutionContextError::Initialization`] when the context's
+    /// runtime cannot be built.
+    pub(crate) fn lock_compiler(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, GraphCompiler>, CpuExecutionContextError> {
+        Ok(self.runtime()?.lock_compiler())
     }
 
     /// Run a plain tensor operation with this context's engine.
@@ -1555,9 +1550,7 @@ impl CpuExecutionContext {
         &self,
         graph: &TracedGraph,
     ) -> Result<CompiledGraph, CpuExecutionContextError> {
-        self.lock_compiler()
-            .compile_traced_graph(graph)
-            .map_err(|source| CpuExecutionContextError::graph("compilation", source))
+        Ok(self.runtime()?.compile_graph(graph)?)
     }
 
     /// Execute a compiled graph in this context's runtime and prepared-plan cache.
@@ -1600,29 +1593,8 @@ impl CpuExecutionContext {
         inputs: &[TensorRead<'_>],
     ) -> Result<Vec<Tensor>, CpuExecutionContextError> {
         let mut state = self.owner.begin_session()?;
-        let EngineState { backend, runtime } = &mut *state;
-        let runtime = match runtime {
-            Some(runtime) => &*runtime,
-            None => &*runtime.insert(build_graph_runtime(backend)?),
-        };
-        let target = backend.engine().target();
-        let prepared = runtime
-            .prepare(graph, inputs, std::slice::from_ref(&target))
-            .map_err(|source| CpuExecutionContextError::graph("preparation", source))?;
-        let outputs = {
-            let mut engines: [&mut dyn ExecutionEngine; 1] = [backend.engine_mut()];
-            runtime
-                .run(&mut engines, &prepared, inputs)
-                .map_err(|source| CpuExecutionContextError::graph("execution", source))?
-        };
-        outputs
-            .into_iter()
-            .map(|output| {
-                output
-                    .into_tensor(backend.engine_mut())
-                    .map_err(|source| CpuExecutionContextError::graph("output", source))
-            })
-            .collect()
+        let runtime = self.runtime()?;
+        Ok(runtime.run_graph_reads(graph, inputs, state.backend.engine_mut())?)
     }
 
     /// Return this context's eager reverse-AD runtime.
@@ -1640,18 +1612,8 @@ impl CpuExecutionContext {
     /// Returns [`CpuExecutionContextError`] when linalg AD-rule or eager-runtime
     /// registration fails.
     pub fn eager_runtime(&self) -> Result<Arc<EagerRuntime>, CpuExecutionContextError> {
-        self.eager
-            .get_or_init(|| {
-                let runtime = build_eager_runtime(&self.owner.engine_id)?;
-                register_eager_runtime_owner(
-                    &runtime,
-                    RuntimeOwner::Cpu(Arc::downgrade(&self.owner)),
-                );
-                Ok(runtime)
-            })
-            .as_ref()
-            .map(Arc::clone)
-            .map_err(Clone::clone)
+        self.runtime()
+            .map(|runtime| Arc::clone(runtime.eager_runtime()))
     }
 
     /// Return statistics for this context's runtime-owned graph caches.
@@ -1665,11 +1627,10 @@ impl CpuExecutionContext {
     pub fn graph_cache_stats(
         &self,
     ) -> Result<tenferro::RuntimeCacheStats, CpuExecutionContextError> {
-        let mut state = self.owner.begin_session()?;
-        let runtime = state.runtime()?;
-        runtime
-            .cache_stats()
-            .map_err(|source| CpuExecutionContextError::graph("cache statistics", source))
+        // The statistics do not need the engine; the entry stays a session
+        // entry so a call from inside a session keeps reporting `Reentered`.
+        let _state = self.owner.begin_session()?;
+        Ok(self.runtime()?.graph_cache_stats()?)
     }
 
     /// Return retained-buffer statistics for this context's engine.
@@ -1763,40 +1724,13 @@ impl CpuExecutionContext {
     /// Returns [`CpuExecutionContextError::Reentered`] when this thread is
     /// already inside a session of this context.
     pub fn reset_graph_runtime(&self) -> Result<(), CpuExecutionContextError> {
-        {
-            let mut state = self.owner.begin_session()?;
-            state.runtime = None;
-            state.backend.engine_mut().reset_buffer_pool();
+        let mut state = self.owner.begin_session()?;
+        state.backend.engine_mut().reset_buffer_pool();
+        if let Some(runtime) = self.runtime.get() {
+            runtime.as_ref().map_err(Clone::clone)?.reset_graph()?;
         }
-        *self.lock_compiler() = GraphCompiler::new();
         Ok(())
     }
-}
-
-fn build_graph_runtime(backend: &CpuBackend) -> Result<Runtime, CpuExecutionContextError> {
-    // Register and extend the runtime under the engine's *own* runtime id: an
-    // engine built with `CpuEngine::with_runtime_engine_id` would not be found
-    // by a preparation targeting the canonical CPU id.
-    let engine_id = engine_runtime_id(backend.engine());
-    let mut builder = Runtime::builder();
-    builder
-        .register_engine(
-            tenferro_cpu::runtime_engine_registration_with_id(backend.engine(), engine_id.clone())
-                .map_err(|source| {
-                    CpuExecutionContextError::initialization("graph CPU engine", source)
-                })?,
-        )
-        .map_err(|source| CpuExecutionContextError::initialization("graph CPU engine", source))?;
-    builder
-        .install_extension_module(
-            tenferro_einsum::extension_module::<CpuEngine>(engine_id).map_err(|source| {
-                CpuExecutionContextError::initialization("einsum extension", source)
-            })?,
-        )
-        .map_err(|source| CpuExecutionContextError::initialization("einsum extension", source))?;
-    builder
-        .build()
-        .map_err(|source| CpuExecutionContextError::initialization("graph runtime", source))
 }
 
 /// Build an AD context with the built-in linalg semantic rules installed.
@@ -1812,34 +1746,6 @@ pub(crate) fn build_ad_context(
         Ok(context) => context,
         Err(never) => match never {},
     })
-}
-
-fn build_eager_runtime(
-    engine_id: &tenferro::EngineId,
-) -> Result<Arc<EagerRuntime>, CpuExecutionContextError> {
-    let ad_context = build_ad_context()
-        .map_err(|source| CpuExecutionContextError::initialization("linalg AD rules", source))?;
-    let runtime = EagerRuntime::with_ad_context(&ad_context)
-        .map_err(|source| CpuExecutionContextError::initialization("eager runtime", source))?;
-    // [AI Supplied] Install the built-in extension modules before publishing
-    // the shared context. Lazy first use reconfigures the runtime and advances
-    // its epoch; doing that after tensors have prepared AD derivatives can
-    // invalidate those prepared programs under parallel first use.
-    //
-    // The modules are installed under the *engine's own* runtime id: an engine
-    // built with `CpuEngine::with_runtime_engine_id` would otherwise not find
-    // its einsum/linalg extensions.
-    let einsum_module = tenferro_einsum::extension_module::<CpuEngine>(engine_id.clone())
-        .map_err(|source| CpuExecutionContextError::initialization("einsum extension", source))?;
-    runtime
-        .install_extension_module(einsum_module)
-        .map_err(|source| CpuExecutionContextError::initialization("einsum runtime", source))?;
-    let linalg_module = tenferro_linalg::extension_module::<CpuEngine>(engine_id.clone())
-        .map_err(|source| CpuExecutionContextError::initialization("linalg extension", source))?;
-    runtime
-        .install_extension_module(linalg_module)
-        .map_err(|source| CpuExecutionContextError::initialization("linalg runtime", source))?;
-    Ok(runtime)
 }
 
 /// A context that owns an eager runtime, held weakly by the process-wide table.
@@ -1879,8 +1785,9 @@ enum LiveRuntimeOwner {
 /// The entry holds a [`Weak`] handle: a context registers its runtime when it
 /// builds it, and the entry dangles when the context (the only strong owner) is
 /// dropped. Lookups prune the dead entry, so no background cleanup is needed.
-/// Only a `global-defaults` build falls back to the process-global context for a
-/// runtime without a live owner.
+/// A runtime without a live owner has no engine: [`with_runtime_engine`] refuses
+/// it, and only the explicitly named bridge [`with_runtime_engine_or_global`]
+/// falls back to the process-global context (`global-defaults` builds only).
 static EAGER_RUNTIME_OWNERS: OnceLock<Mutex<HashMap<ContextId, RuntimeOwner>>> = OnceLock::new();
 
 fn eager_runtime_owners() -> std::sync::MutexGuard<'static, HashMap<ContextId, RuntimeOwner>> {
@@ -1914,22 +1821,26 @@ pub(crate) fn register_eager_runtime_owner(runtime: &EagerRuntime, owner: Runtim
 /// variant instead of waiting for the engine. An entry from a Rayon worker runs
 /// inline on a serial CPU engine that shares the context's prepared-plan cache;
 /// a CUDA context keeps its single engine and never opens a second one.
-/// When no live context owns `runtime` (for example after the context was
-/// dropped), a `global-defaults` build falls back to the process-global CPU
-/// context (the global context's own runtime resolves to itself). An
-/// explicit-only build has no such context and refuses the entry instead of
-/// choosing an engine.
+///
+/// This function never chooses an engine on the caller's behalf: when no live
+/// context owns `runtime` (for example after the context was dropped) it
+/// refuses with [`ExecutionContextEntryError::NoLiveOwner`] in every build,
+/// including `global-defaults` (tensor4all-rs#1378). Code that has no engine yet
+/// and must keep the legacy process-global route calls the doc-hidden bridge
+/// `with_runtime_engine_or_global`, whose name makes that choice visible.
 ///
 /// # Errors
 ///
 /// Returns [`ExecutionContextEntryError`] when the owning context's session
-/// entry is rejected, and [`ExecutionContextEntryError::NoContext`] when no live
-/// context owns `runtime` in a build without `global-defaults`.
+/// entry is rejected, and [`ExecutionContextEntryError::NoLiveOwner`] when no
+/// live context owns `runtime`.
 ///
 /// # Examples
 ///
 /// ```
-/// use tensor4all_tensorbackend::{with_runtime_engine, CpuBackend, CpuExecutionContext};
+/// use tensor4all_tensorbackend::{
+///     with_runtime_engine, CpuBackend, CpuExecutionContext, ExecutionContextEntryError,
+/// };
 /// use tenferro_cpu::CpuEngine;
 ///
 /// let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(1)?);
@@ -1941,29 +1852,93 @@ pub(crate) fn register_eager_runtime_owner(runtime: &EagerRuntime, owner: Runtim
 ///         .map(|engine| engine.num_threads())
 /// })?;
 /// assert_eq!(threads, Some(1));
+///
+/// // Once the owning context is gone there is no engine to run on.
+/// drop(context);
+/// let refused = with_runtime_engine(&runtime, |_engine| ());
+/// assert!(matches!(refused, Err(ExecutionContextEntryError::NoLiveOwner)));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn with_runtime_engine<R>(
     runtime: &EagerRuntime,
     f: impl FnOnce(&mut dyn ExecutionEngine) -> R,
 ) -> Result<R, ExecutionContextEntryError> {
-    let owner = {
-        let mut owners = eager_runtime_owners();
-        match owners.get(&runtime.id()).and_then(RuntimeOwner::upgrade) {
-            Some(owner) => owner,
-            None => {
-                owners.remove(&runtime.id());
-                #[cfg(feature = "global-defaults")]
-                {
-                    LiveRuntimeOwner::Cpu(Arc::clone(&defaults::default_context().owner))
-                }
-                #[cfg(not(feature = "global-defaults"))]
-                {
-                    return Err(ExecutionContextEntryError::NoContext);
-                }
-            }
-        }
-    };
+    match live_runtime_owner(runtime) {
+        Some(owner) => enter_runtime_owner(owner, f),
+        None => Err(ExecutionContextEntryError::NoLiveOwner),
+    }
+}
+
+/// Run `f` on the engine owning `runtime`, or on the process-global CPU context
+/// when no live context owns it.
+///
+/// Migration bridge for tensor4all-rs#1376 (design doc section 7.0), not API:
+/// this is the legacy fallback [`with_runtime_engine`] used to apply silently
+/// (tensor4all-rs#1378). It is a separate, explicitly named entry so that every
+/// caller that still depends on the process-global context says so in its code,
+/// where review and `grep with_runtime_engine_or_global` see it. It is deleted
+/// with the implicit route in stage D2.
+///
+/// With `global-defaults` an owner-less runtime runs on the process-global CPU
+/// context's engine, as before #1378. Without it there is no process-global
+/// context and the entry refuses with [`ExecutionContextEntryError::NoContext`].
+///
+/// # Errors
+///
+/// Returns [`ExecutionContextEntryError`] when the selected context's session
+/// entry is rejected, and [`ExecutionContextEntryError::NoContext`] when no live
+/// context owns `runtime` in a build without `global-defaults`.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_tensorbackend::{
+///     with_runtime_engine_or_global, CpuBackend, CpuExecutionContext,
+/// };
+///
+/// let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(1)?);
+/// let runtime = context.eager_runtime()?;
+/// drop(context);
+/// // Unlike `with_runtime_engine`, the bridge may pick the process-global
+/// // context; a build without `global-defaults` refuses instead.
+/// let entered = with_runtime_engine_or_global(&runtime, |_engine| ());
+/// if let Err(error) = entered {
+///     assert!(error.to_string().contains("no execution context"));
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[doc(hidden)]
+pub fn with_runtime_engine_or_global<R>(
+    runtime: &EagerRuntime,
+    f: impl FnOnce(&mut dyn ExecutionEngine) -> R,
+) -> Result<R, ExecutionContextEntryError> {
+    match live_runtime_owner(runtime) {
+        Some(owner) => enter_runtime_owner(owner, f),
+        #[cfg(feature = "global-defaults")]
+        None => enter_runtime_owner(
+            LiveRuntimeOwner::Cpu(Arc::clone(&defaults::default_context().owner)),
+            f,
+        ),
+        #[cfg(not(feature = "global-defaults"))]
+        None => Err(ExecutionContextEntryError::NoContext),
+    }
+}
+
+/// The live context that owns `runtime`, pruning a dead registry entry.
+fn live_runtime_owner(runtime: &EagerRuntime) -> Option<LiveRuntimeOwner> {
+    let mut owners = eager_runtime_owners();
+    let owner = owners.get(&runtime.id()).and_then(RuntimeOwner::upgrade);
+    if owner.is_none() {
+        owners.remove(&runtime.id());
+    }
+    owner
+}
+
+/// Run `f` through `owner`'s normal session entry.
+fn enter_runtime_owner<R>(
+    owner: LiveRuntimeOwner,
+    f: impl FnOnce(&mut dyn ExecutionEngine) -> R,
+) -> Result<R, ExecutionContextEntryError> {
     match owner {
         LiveRuntimeOwner::Cpu(owner) => owner
             .with_session(|engine| f(engine))

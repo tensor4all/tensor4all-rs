@@ -1347,6 +1347,7 @@ fn test_optimize_with_finder_invokes_custom_finder() {
         ranks,
         errors,
         termination,
+        cleanup_error,
     } = optimize_with_finder::<f64, _, fn(&[MultiIndex]) -> Vec<f64>, _>(
         tci,
         f,
@@ -1363,8 +1364,61 @@ fn test_optimize_with_finder_invokes_custom_finder() {
     assert_eq!(ranks.len(), 3);
     assert_eq!(errors.len(), 3);
     assert!(tci.rank() >= 1);
-    assert_eq!(calls.get(), 3);
+    // One search per iteration plus the one that measures the returned state
+    // after the cleanup sweep, which discards the pivots it finds (#1259).
+    assert_eq!(calls.get(), 4);
+    assert_eq!(cleanup_error, Some(0.0));
     assert_eq!(termination, TCI2Termination::MaxIterations);
+}
+
+#[test]
+fn test_report_cleanup_error_false_keeps_the_search_count() {
+    use crate::globalpivot::{GlobalPivotFinder, GlobalPivotSearchInput};
+
+    struct CountingFinder {
+        calls: Rc<Cell<usize>>,
+    }
+
+    impl GlobalPivotFinder for CountingFinder {
+        fn find_global_pivots<T, F>(
+            &self,
+            _input: &GlobalPivotSearchInput<T>,
+            _f: &F,
+            _abs_tol: f64,
+            _rng: &mut dyn rand::RngCore,
+        ) -> Result<crate::GlobalPivotSearchResult>
+        where
+            T: tensor4all_core::Scalar + tensor4all_simplett::TTScalar,
+            F: Fn(&MultiIndex) -> T,
+        {
+            self.calls.set(self.calls.get() + 1);
+            Ok(crate::GlobalPivotSearchResult::default())
+        }
+    }
+
+    let f = |idx: &MultiIndex| ((idx[0] + 1) * (idx[1] + 2)) as f64;
+    let mut tci = TensorCI2::<f64>::new(vec![4, 4]).unwrap();
+    tci.add_global_pivots(&[vec![0, 0]]).unwrap();
+
+    let calls = Rc::new(Cell::new(0));
+    let result = optimize_with_finder::<f64, _, fn(&[MultiIndex]) -> Vec<f64>, _>(
+        tci,
+        f,
+        None,
+        TCI2Options {
+            max_iter: 3,
+            report_cleanup_error: false,
+            ..TCI2Options::default()
+        },
+        CountingFinder {
+            calls: Rc::clone(&calls),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(calls.get(), 3);
+    // Not measured, which is not the same as a zero error.
+    assert_eq!(result.cleanup_error, None);
 }
 
 #[test]
@@ -1486,4 +1540,240 @@ fn seed_positions_pair_previous_pivots_by_position_in_the_combined_lists() {
         super::seed_positions(&previous_rows[..1], &[], &combined_rows, &combined_cols),
         Vec::<(usize, usize)>::new()
     );
+}
+
+#[test]
+fn rook_batch_requests_follow_block_order_and_skip_cached_entries() {
+    let prefixes = [vec![1, 2], vec![3, 4]];
+    let suffixes = [vec![5], vec![6], vec![7]];
+    let calls = Cell::new(0);
+    let batch = |indices: &[MultiIndex]| {
+        let call = calls.get();
+        calls.set(call + 1);
+        let expected = match call {
+            0 => vec![vec![3, 4, 7], vec![1, 2, 7], vec![3, 4, 5], vec![1, 2, 5]],
+            1 => vec![vec![1, 2, 6], vec![3, 4, 6]],
+            _ => panic!("unexpected batch {call}"),
+        };
+        assert_eq!(indices, expected);
+        let pointers: HashSet<_> = indices.iter().map(|index| index.as_ptr()).collect();
+        assert_eq!(pointers.len(), indices.len());
+        indices
+            .iter()
+            .map(|index| (100 * index[0] + 10 * index[1] + index[2]) as f64)
+            .collect()
+    };
+    let batch = Some(batch);
+    let evaluator = LazyPiEvaluator::new(
+        &prefixes,
+        &suffixes,
+        &|_| panic!("expected a batch request"),
+        &batch,
+        0.0,
+    );
+    let mut out = [0.0; 4];
+    evaluator.fill_block(&[1, 0], &[2, 0], &mut out);
+    assert_eq!(out, [347.0, 127.0, 345.0, 125.0]);
+    evaluator.fill_block(&[0, 1], &[0, 1], &mut out);
+    assert_eq!(out, [125.0, 345.0, 126.0, 346.0]);
+    evaluator.fill_block(&[1, 0], &[1, 2], &mut out);
+    assert_eq!(out, [346.0, 126.0, 347.0, 127.0]);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(evaluator.sampled_max(), 347.0);
+}
+
+/// #1482: a smooth chain target at `Full` pivoting with an absolute tolerance
+/// must either report `Converged` with a true error within the tolerance, or
+/// not report `Converged`. It must not exhaust the iteration budget while the
+/// true error sits just above the tolerance.
+#[test]
+fn test_tci2_full_verdict_matches_true_error_1482() {
+    let l = 12usize;
+    let n = 1usize << l;
+    type Target = (&'static str, fn(f64) -> f64);
+    let targets: [Target; 2] = [
+        ("gaussian_cos", |t| {
+            (-((t - 0.3) / 0.2).powi(2)).exp() * (2.0 * std::f64::consts::PI * 20.0 * t).cos()
+        }),
+        ("lorentz_sin", |t| {
+            (7.0 * t).sin() / (1.0 + 25.0 * (t - 0.6) * (t - 0.6))
+        }),
+    ];
+    for (name, g) in targets {
+        let target = move |i: usize| g((i as f64 + 0.5) / n as f64);
+        let i0 = (0..n)
+            .max_by(|&a, &b| target(a).abs().total_cmp(&target(b).abs()))
+            .unwrap();
+        let p0: Vec<usize> = (0..l).map(|k| (i0 >> (l - 1 - k)) & 1).collect();
+        for tolerance in [1e-6, 1e-8, 1e-10] {
+            for seed in [1463u64, 1, 2, 3, 4, 5] {
+                let r = crossinterpolate2::<f64, _, fn(&[MultiIndex]) -> Vec<f64>>(
+                    |x: &MultiIndex| target(x.iter().fold(0, |a, &b| 2 * a + b)),
+                    None,
+                    vec![2; l],
+                    vec![p0.clone()],
+                    TCI2Options {
+                        tolerance,
+                        normalize_error: false,
+                        max_iter: 20,
+                        seed: Some(seed),
+                        ..TCI2Options::default()
+                    },
+                )
+                .unwrap();
+                let tt = r.tci.to_tensor_train().unwrap();
+                let true_error = (0..n)
+                    .map(|i| {
+                        let idx: Vec<usize> = (0..l).map(|s| (i >> (l - 1 - s)) & 1).collect();
+                        (tt.evaluate(&idx).unwrap() - target(i)).abs()
+                    })
+                    .fold(0.0, f64::max);
+                let ctx = format!(
+                    "{name} tol={tolerance:e} seed={seed}: {:?}, true error {true_error:e}, errors {:?}",
+                    r.termination, r.errors
+                );
+                if r.termination == TCI2Termination::Converged {
+                    assert!(true_error <= tolerance, "false Converged: {ctx}");
+                } else {
+                    assert!(
+                        true_error > 2.0 * tolerance,
+                        "stalled just above tolerance: {ctx}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Finder that measures the exact maximum residual over the whole grid.
+///
+/// The default finder samples `nsearch` walks, so the residual it reports is
+/// itself sampled. Measuring the entire grid keeps this test's two error
+/// numbers, the one the optimizer records and the one it recomputes, exactly
+/// comparable: the only difference between them is the final cleanup sweep.
+struct ExactGridMaxFinder;
+
+impl crate::globalpivot::GlobalPivotFinder for ExactGridMaxFinder {
+    fn find_global_pivots<T, F>(
+        &self,
+        input: &crate::globalpivot::GlobalPivotSearchInput<T>,
+        f: &F,
+        _abs_tol: f64,
+        _rng: &mut dyn rand::RngCore,
+    ) -> Result<crate::GlobalPivotSearchResult>
+    where
+        T: Scalar + TTScalar,
+        F: Fn(&MultiIndex) -> T,
+    {
+        Ok(crate::GlobalPivotSearchResult {
+            // No pivots: the sweep alone has to move the interpolation here.
+            pivots: Vec::new(),
+            max_sampled_error: grid_max_residual(&input.current_tt, f, &input.local_dims),
+        })
+    }
+}
+
+fn grid_max_residual<T, F>(
+    tt: &tensor4all_simplett::SimpleTensorTrain<T>,
+    f: &F,
+    dims: &[usize],
+) -> f64
+where
+    T: Scalar + TTScalar,
+    F: Fn(&MultiIndex) -> T,
+{
+    let mut index = vec![0usize; dims.len()];
+    let mut max = 0.0f64;
+    loop {
+        let residual = Scalar::abs_val(f(&index) - tt.evaluate(&index).unwrap());
+        if residual > max {
+            max = residual;
+        }
+        let mut site = dims.len();
+        let mut carry = true;
+        while site > 0 && carry {
+            site -= 1;
+            index[site] += 1;
+            if index[site] < dims[site] {
+                carry = false;
+            } else {
+                index[site] = 0;
+            }
+        }
+        if carry {
+            return max;
+        }
+    }
+}
+
+/// The error reported for a run must describe the tensor the run returns.
+///
+/// A run ends with a one-site cleanup sweep that rebuilds the index sets, and
+/// the sweep history is recorded before it. On this input the cleanup drops a
+/// pivot that `Rook` had kept, so the last history entry understates the
+/// returned tensor by a factor 3.26 and the difference is invisible to a
+/// caller that reads `errors.last()`. `cleanup_error` is measured on the
+/// returned state and reproduces the exact grid residual to the last bit.
+#[test]
+fn test_cleanup_error_describes_returned_tensor_1259() {
+    let dim = 24usize;
+    let dims = vec![dim, dim];
+    let f = |index: &MultiIndex| -> f64 {
+        let n = dim as f64;
+        let x = index[0] as f64 / n;
+        let y = (index[1] as f64 + 0.5) / n;
+        (-(x - y) * (x - y) / 0.02).exp() + 0.3 * (3.0 * x * y).cos()
+    };
+
+    let result =
+        crate::optimize_with_finder_with_rng::<f64, _, fn(&[MultiIndex]) -> Vec<f64>, _, _>(
+            {
+                let mut tci = TensorCI2::<f64>::new(dims.clone()).unwrap();
+                tci.add_global_pivots(&[vec![0, 0]]).unwrap();
+                tci
+            },
+            f,
+            None,
+            TCI2Options {
+                tolerance: 1e-3,
+                max_iter: 20,
+                pivot_search: PivotSearchStrategy::Rook,
+                seed: Some(0),
+                ..TCI2Options::default()
+            },
+            ExactGridMaxFinder,
+            &mut rand_chacha::ChaCha8Rng::seed_from_u64(0),
+        )
+        .unwrap();
+
+    // Recompute the error of the returned tensor, independently of the run.
+    let tt = result.tci.to_tensor_train().unwrap();
+    let recomputed = grid_max_residual(&tt, &f, &dims);
+    let normalization = result.tci.max_sample_value();
+    let expected = recomputed / normalization;
+
+    // No tolerance: the optimizer measures the same grid with the same
+    // arithmetic, so the two numbers are identical, not merely close.
+    let measured = result
+        .cleanup_error
+        .expect("report_cleanup_error defaults to true");
+    assert_eq!(
+        measured, expected,
+        "cleanup_error {measured:e} vs {expected:e}"
+    );
+    assert_eq!(measured, 4.8751158988591603e-4);
+
+    // The pre-cleanup history entry is not that number: on this input the
+    // cleanup made the returned tensor 3.26 times worse than the last entry
+    // claims.
+    let recorded = *result.errors.last().expect("at least one sweep ran");
+    assert_eq!(recorded, 1.4964546676451843e-4);
+    assert!(
+        recorded * 3.0 < measured,
+        "regression input no longer shows the gap: recorded {recorded:e}, returned {measured:e}"
+    );
+
+    // The history keeps one entry per iteration, so recording the cleanup
+    // result does not shift `errors` against `ranks`.
+    assert_eq!(result.errors.len(), result.ranks.len());
 }

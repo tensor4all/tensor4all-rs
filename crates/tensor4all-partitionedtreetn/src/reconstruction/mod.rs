@@ -31,8 +31,10 @@ mod target;
 pub use engine::reconstruct;
 pub(crate) use engine::truncate_toward_allowance;
 pub use schedule::{
-    schedule_merge_refine, CoordinateGroup, CoverageContract, MergeRefineOptions,
-    MergeRefineReport, MergeRefineResult, OperatorApplication,
+    schedule_merge_refine, schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes,
+    CoordinateGroup, CoverageContract, MergePolicy, MergeRefineLevelReport, MergeRefineOptions,
+    MergeRefineReport, MergeRefineResult, OperatorApplication, OutputRegion,
+    UniformMergeRefineOptions,
 };
 pub use target::ReconstructionTarget;
 

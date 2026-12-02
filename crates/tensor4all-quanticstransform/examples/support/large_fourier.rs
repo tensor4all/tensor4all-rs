@@ -15,7 +15,7 @@ use tensor4all_partitionedtreetn::{
 };
 use tensor4all_quanticstransform::{
     patched_fourier_transform, quantics_fourier_operator_multiaxis, AxisBit, FourierOptions,
-    PatchedFourierOptions,
+    MergePolicy, PatchedFourierOptions,
 };
 use tensor4all_treetn::{
     CachedEvaluatorOptions, EvaluationHint, RestructureOptions, SiteIndexNetwork, SwapOptions,
@@ -153,14 +153,21 @@ pub(crate) fn run_case(
     let mut axes = Vec::with_capacity(dimensions);
     let mut tensors = Vec::with_capacity(bits * dimensions);
     for (axis, &shift) in shifts.iter().take(dimensions).enumerate() {
-        let (factor, sites) = interpolate_single_scale(
-            |x| gaussian(x, shift) / (n as f64).sqrt(),
-            0.0,
-            1.0,
-            bits,
-            48,
-            &InterpolativeQttOptions::default(),
-        )?;
+        // The example binary owns its context and lends the engine to the builder.
+        let context = tensor4all_tensorbackend::CpuExecutionContext::from_backend(
+            tensor4all_tensorbackend::CpuBackend::with_threads(1)?,
+        );
+        let (factor, sites) = context.with_session(|exec| {
+            interpolate_single_scale(
+                exec,
+                |x| gaussian(x, shift) / (n as f64).sqrt(),
+                0.0,
+                1.0,
+                bits,
+                48,
+                &InterpolativeQttOptions::default(),
+            )
+        })??;
         for bit in 0..sites.len() {
             let node = factor.node_index(&bit).ok_or("missing Gaussian node")?;
             let mut tensor = factor
@@ -285,7 +292,7 @@ pub(crate) fn run_case(
     eprintln!("operator ready: bond={operator_bond}, seconds={operator_seconds}");
     let mut options = PatchedFourierOptions::default();
     options.tolerance.rtol = 1e-6;
-    options.merge_refine.target_bond_dim = Some(8);
+    options.merge_refine.merge_policy = MergePolicy::RankGoal(8_usize.try_into()?);
     options.merge_refine.output_depth = Some(1);
     options.merge_refine.max_terms = 256;
     if let Some(share) = certified_share {

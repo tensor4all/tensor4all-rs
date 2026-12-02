@@ -234,7 +234,7 @@ fn payload_storage_error_retains_typed_source() {
 #[test]
 fn materialization_error_retains_backend_source() {
     let native = NativeTensor::from_vec_col_major(vec![2, 3], vec![1.0_f64; 6]).unwrap();
-    let inner = EagerTensor::from_tensor_in(native, default_eager_ctx().unwrap()).unwrap();
+    let inner = default_eager_ctx().unwrap().constant_from(native).unwrap();
     let storage = IdxTensorStorage::Eager {
         inner: Arc::new(inner),
         axis_classes: vec![0, 0],
@@ -284,7 +284,7 @@ fn assert_unwrapped_conjugation_error(
 fn authoritative_storage_conjugation_failure_is_deferred_without_detaching() {
     let i = DynIndex::new_dyn(2);
     let native = NativeTensor::from_vec_col_major(vec![2], vec![1.0_f64, 2.0]).unwrap();
-    let inner = EagerTensor::requires_grad_in(native, default_eager_ctx().unwrap()).unwrap();
+    let inner = default_eager_ctx().unwrap().variable_from(native).unwrap();
     let tensor = IdxTensor::from_inner(vec![i], inner).unwrap();
     let source = match &tensor.storage {
         IdxTensorStorage::Eager { inner, .. } => Arc::clone(inner),
@@ -562,20 +562,18 @@ fn factorize_probe_batch_incremental_matches_the_column_based_path() {
 #[test]
 fn promote_eager_operands_casts_in_the_owner_runtime_and_keeps_grad() {
     let runtime = default_eager_ctx().unwrap();
-    let real_leaf = EagerTensor::requires_grad_in(
-        NativeTensor::from_vec_col_major(vec![2], vec![1.0_f64, 2.0]).unwrap(),
-        runtime.clone(),
-    )
-    .unwrap();
-    let complex_leaf = EagerTensor::requires_grad_in(
-        NativeTensor::from_vec_col_major(
-            vec![2],
-            vec![Complex64::new(3.0, 0.0), Complex64::new(4.0, 0.0)],
+    let real_leaf = runtime
+        .variable_from(NativeTensor::from_vec_col_major(vec![2], vec![1.0_f64, 2.0]).unwrap())
+        .unwrap();
+    let complex_leaf = runtime
+        .variable_from(
+            NativeTensor::from_vec_col_major(
+                vec![2],
+                vec![Complex64::new(3.0, 0.0), Complex64::new(4.0, 0.0)],
+            )
+            .unwrap(),
         )
-        .unwrap(),
-        runtime.clone(),
-    )
-    .unwrap();
+        .unwrap();
 
     let (real_cast, complex_cast) =
         IdxTensor::promote_eager_operands(&real_leaf, &complex_leaf).unwrap();
@@ -613,11 +611,9 @@ fn dims_of(indices: &[DynIndex]) -> Vec<usize> {
 }
 
 fn tracked_real_leaf(runtime: &Arc<EagerRuntime>, indices: &[DynIndex], data: &[f64]) -> IdxTensor {
-    let inner = EagerTensor::requires_grad_in(
-        NativeTensor::from_vec_col_major(dims_of(indices), data.to_vec()).unwrap(),
-        Arc::clone(runtime),
-    )
-    .unwrap();
+    let inner = runtime
+        .variable_from(NativeTensor::from_vec_col_major(dims_of(indices), data.to_vec()).unwrap())
+        .unwrap();
     IdxTensor::from_inner(indices.to_vec(), inner).unwrap()
 }
 
@@ -626,11 +622,9 @@ fn tracked_complex_leaf(
     indices: &[DynIndex],
     data: &[Complex64],
 ) -> IdxTensor {
-    let inner = EagerTensor::requires_grad_in(
-        NativeTensor::from_vec_col_major(dims_of(indices), data.to_vec()).unwrap(),
-        Arc::clone(runtime),
-    )
-    .unwrap();
+    let inner = runtime
+        .variable_from(NativeTensor::from_vec_col_major(dims_of(indices), data.to_vec()).unwrap())
+        .unwrap();
     IdxTensor::from_inner(indices.to_vec(), inner).unwrap()
 }
 
@@ -639,11 +633,9 @@ fn untracked_real_leaf(
     indices: &[DynIndex],
     data: &[f64],
 ) -> IdxTensor {
-    let inner = EagerTensor::from_tensor_in(
-        NativeTensor::from_vec_col_major(dims_of(indices), data.to_vec()).unwrap(),
-        Arc::clone(runtime),
-    )
-    .unwrap();
+    let inner = runtime
+        .constant_from(NativeTensor::from_vec_col_major(dims_of(indices), data.to_vec()).unwrap())
+        .unwrap();
     IdxTensor::from_inner(indices.to_vec(), inner).unwrap()
 }
 
@@ -652,11 +644,9 @@ fn untracked_complex_leaf(
     indices: &[DynIndex],
     data: &[Complex64],
 ) -> IdxTensor {
-    let inner = EagerTensor::from_tensor_in(
-        NativeTensor::from_vec_col_major(dims_of(indices), data.to_vec()).unwrap(),
-        Arc::clone(runtime),
-    )
-    .unwrap();
+    let inner = runtime
+        .constant_from(NativeTensor::from_vec_col_major(dims_of(indices), data.to_vec()).unwrap())
+        .unwrap();
     IdxTensor::from_inner(indices.to_vec(), inner).unwrap()
 }
 
@@ -711,12 +701,12 @@ fn check_mixed_dtype_gradient(
     let weight_data = gradient_weight(result.to_vec::<Complex64>().unwrap().len());
     let weight = IdxTensor::from_inner(
         result.indices().to_vec(),
-        EagerTensor::from_tensor_in(
-            NativeTensor::from_vec_col_major(dims_of(result.indices()), weight_data.clone())
-                .unwrap(),
-            Arc::clone(&runtime),
-        )
-        .unwrap(),
+        runtime
+            .constant_from(
+                NativeTensor::from_vec_col_major(dims_of(result.indices()), weight_data.clone())
+                    .unwrap(),
+            )
+            .unwrap(),
     )
     .unwrap();
 
@@ -1256,4 +1246,211 @@ fn structured_host_contraction_in_context_stays_in_that_context() {
         scoped.to_vec::<f64>().unwrap(),
         implicit.to_vec::<f64>().unwrap()
     );
+}
+
+mod scalar_context;
+
+/// Bit-identity of the strided `permute_host_col_major` against the
+/// per-element implementation it replaced (#1538).
+mod permute_host_col_major_strided {
+    use super::*;
+
+    /// The previous per-element implementation, kept verbatim as the oracle.
+    fn permute_host_col_major_reference<T: Copy>(
+        data: &[T],
+        dims: &[usize],
+        perm: &[usize],
+    ) -> anyhow::Result<Vec<T>> {
+        let new_dims: Vec<usize> = perm.iter().map(|&axis| dims[axis]).collect();
+        let len = checked_product(&new_dims)?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let strides = IdxTensor::col_major_strides(dims)?;
+        let mut output = Vec::with_capacity(len);
+        for linear in 0..len {
+            let coordinates = IdxTensor::col_major_coordinates(linear, &new_dims);
+            let mut source_coordinates = vec![0usize; dims.len()];
+            for (new_axis, &old_axis) in perm.iter().enumerate() {
+                source_coordinates[old_axis] = coordinates[new_axis];
+            }
+            let offset = IdxTensor::col_major_offset(&source_coordinates, &strides)?;
+            output.push(*data.get(offset).ok_or_else(|| {
+                anyhow::anyhow!("column-major permutation read offset {offset} is out of bounds")
+            })?);
+        }
+        Ok(output)
+    }
+
+    fn permutations(n: usize) -> Vec<Vec<usize>> {
+        fn go(prefix: &mut Vec<usize>, used: &mut [bool], out: &mut Vec<Vec<usize>>) {
+            if prefix.len() == used.len() {
+                out.push(prefix.clone());
+                return;
+            }
+            for axis in 0..used.len() {
+                if !used[axis] {
+                    used[axis] = true;
+                    prefix.push(axis);
+                    go(prefix, used, out);
+                    prefix.pop();
+                    used[axis] = false;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        go(&mut Vec::new(), &mut vec![false; n], &mut out);
+        out
+    }
+
+    /// Tiny xorshift so the random permutations are seeded and dependency-free.
+    struct XorShift(u64);
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn shuffled(&mut self, n: usize) -> Vec<usize> {
+            let mut perm: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                perm.swap(i, (self.next() % (i as u64 + 1)) as usize);
+            }
+            perm
+        }
+    }
+
+    /// Element `i` is a distinct f64 bit pattern; some are -0.0 or subnormal.
+    fn f64_value(i: usize) -> f64 {
+        match i % 7 {
+            0 => -0.0,
+            1 => f64::from_bits(i as u64 + 1), // subnormal
+            _ => i as f64 * 0.5 - 3.25,
+        }
+    }
+
+    fn f64_data(len: usize) -> Vec<f64> {
+        (0..len).map(f64_value).collect()
+    }
+
+    fn c64_data(len: usize) -> Vec<Complex64> {
+        (0..len)
+            .map(|i| Complex64::new(f64_value(i), f64_value(len - i)))
+            .collect()
+    }
+
+    fn i64_data(len: usize) -> Vec<i64> {
+        (0..len).map(|i| i as i64 * 31 - 7).collect()
+    }
+
+    /// Compare new and reference bit for bit on all dtypes; returns comparisons made.
+    fn check(dims: &[usize], perm: &[usize]) -> usize {
+        let len: usize = dims.iter().product();
+
+        let data = f64_data(len);
+        let new = IdxTensor::permute_host_col_major(&data, dims, perm).unwrap();
+        let old = permute_host_col_major_reference(&data, dims, perm).unwrap();
+        assert_eq!(new.len(), old.len(), "dims {dims:?} perm {perm:?}");
+        for (a, b) in new.iter().zip(&old) {
+            assert_eq!(a.to_bits(), b.to_bits(), "f64 dims {dims:?} perm {perm:?}");
+        }
+
+        let data = c64_data(len);
+        let new = IdxTensor::permute_host_col_major(&data, dims, perm).unwrap();
+        let old = permute_host_col_major_reference(&data, dims, perm).unwrap();
+        assert_eq!(new.len(), old.len(), "dims {dims:?} perm {perm:?}");
+        for (a, b) in new.iter().zip(&old) {
+            assert_eq!(a.re.to_bits(), b.re.to_bits(), "c64 {dims:?} {perm:?}");
+            assert_eq!(a.im.to_bits(), b.im.to_bits(), "c64 {dims:?} {perm:?}");
+        }
+
+        let data = i64_data(len);
+        let new = IdxTensor::permute_host_col_major(&data, dims, perm).unwrap();
+        let old = permute_host_col_major_reference(&data, dims, perm).unwrap();
+        assert_eq!(new, old, "i64 dims {dims:?} perm {perm:?}");
+        3
+    }
+
+    #[test]
+    fn matches_reference_for_every_permutation_up_to_rank_four() {
+        let full = [2usize, 3, 4, 5];
+        let mut dim_sets: Vec<Vec<usize>> = (1..=4).map(|r| full[..r].to_vec()).collect();
+        dim_sets.extend([
+            vec![1, 3, 1, 5],
+            vec![4, 1, 2, 1],
+            vec![1, 1, 1, 1],
+            vec![3, 1],
+            vec![5, 0, 2, 3],
+            vec![0, 4],
+            vec![2, 3, 0],
+        ]);
+        let mut comparisons = 0;
+        for dims in &dim_sets {
+            for perm in permutations(dims.len()) {
+                comparisons += check(dims, &perm);
+            }
+        }
+        // 4 prefixes (1+2+6+24 perms) + 3x24 + 2 + 24 + 2 + 6 = 33+72+34 perms, 3 dtypes each.
+        assert_eq!(comparisons, 3 * (33 + 72 + 2 + 24 + 2 + 6));
+    }
+
+    #[test]
+    fn matches_reference_for_seeded_random_permutations_at_rank_five_and_six() {
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let mut comparisons = 0;
+        for dims in [
+            vec![2usize, 3, 2, 4, 3],
+            vec![3, 1, 2, 2, 4],
+            vec![2, 3, 2, 1, 3, 2],
+            vec![2, 2, 3, 2, 2, 3],
+        ] {
+            for _ in 0..40 {
+                let perm = rng.shuffled(dims.len());
+                comparisons += check(&dims, &perm);
+            }
+        }
+        assert_eq!(comparisons, 4 * 40 * 3);
+    }
+
+    #[test]
+    fn identity_and_rank_zero_are_copies() {
+        let data = f64_data(24);
+        let out = IdxTensor::permute_host_col_major(&data, &[2, 3, 4], &[0, 1, 2]).unwrap();
+        assert_eq!(out, data);
+        let out = IdxTensor::permute_host_col_major(&[7.5_f64], &[], &[]).unwrap();
+        assert_eq!(out, vec![7.5]);
+    }
+
+    #[test]
+    fn rejects_invalid_input() {
+        let data = f64_data(6);
+        // wrong data length (short and long)
+        assert!(IdxTensor::permute_host_col_major(&data[..5], &[2, 3], &[1, 0]).is_err());
+        assert!(IdxTensor::permute_host_col_major(&data, &[2, 2], &[1, 0]).is_err());
+        // not a permutation: duplicate, out of range, wrong length
+        assert!(IdxTensor::permute_host_col_major(&data, &[2, 3], &[0, 0]).is_err());
+        assert!(IdxTensor::permute_host_col_major(&data, &[2, 3], &[0, 2]).is_err());
+        assert!(IdxTensor::permute_host_col_major(&data, &[2, 3], &[0]).is_err());
+        // the old implementation also rejects a short buffer
+        assert!(permute_host_col_major_reference(&data[..5], &[2, 3], &[1, 0]).is_err());
+    }
+
+    #[test]
+    fn host_dense_permuted_matches_permute_indices_then_to_vec() {
+        let dims = [3usize, 2, 4];
+        let indices: Vec<DynIndex> = dims.iter().map(|&d| DynIndex::new_dyn(d)).collect();
+        let tensor = IdxTensor::from_dense(indices.clone(), f64_data(24)).unwrap();
+        let new_order = vec![indices[2].clone(), indices[0].clone(), indices[1].clone()];
+
+        let (new_dims, values) = tensor.host_dense_permuted::<f64>(&new_order).unwrap();
+        let reference = tensor.permute_indices(&new_order).unwrap();
+        assert_eq!(new_dims, vec![4, 3, 2]);
+        assert_eq!(new_dims, reference.dims());
+        let expected = reference.to_vec::<f64>().unwrap();
+        assert_eq!(values.len(), expected.len());
+        for (a, b) in values.iter().zip(&expected) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
 }

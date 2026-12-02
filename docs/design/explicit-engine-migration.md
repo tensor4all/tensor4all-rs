@@ -112,7 +112,9 @@ therefore has its own command.
 ### 3.2 F1 — a literal `None` context argument
 
 `crates/tensor4all-core/src/defaults/eager_session.rs` defines three helpers that take
-`context: Option<&ExecutionContext>` and route `None` to `with_runtime_engine`
+`context: Option<&ExecutionContext>` and route `None` to `with_runtime_engine` (since #1378
+they take `EngineRoute`, the 53 sites spell `EngineRoute::Legacy`, and that route enters the
+bridge `with_runtime_engine_or_global`; the ratchet counts them under the same pattern)
 (`:63`, `:97`, `:131`). Production code passes the literal `None` at **53 sites**. The count uses a multi-line-safe
 query, because a single-line `grep` misses calls whose arguments wrap. Both give 53 at
 `20b42b0d`, but only the `rg -U` form stays correct after `rustfmt` reflows a call:
@@ -195,20 +197,39 @@ context-free, so fixing that site needs the public builders themselves to take `
 Verdict: **fails E2.** These are the sites that make `global-defaults` unremovable
 without an API change.
 
+**Status (tensor4all-rs#1379).** `interpolativeqtt` is converted: `compress_train` and the
+eight public QTT builders (`interpolate_single_scale`, `_nd`, `interpolate_multi_scale`, `_nd`,
+`interpolate_adaptive`, `_nd`, `interpolate_single_scale_sparse`, `_nd`) take
+`exec: &mut dyn ExecutionEngine` as their first parameter, and the crate no longer names the
+global context. The other algorithm-crate sites stay in the baseline on purpose, each for a
+stated reason, because converting them is an API change this crate set did not promise:
+
+| Baseline entry (`global-accessor`) | Why it stays |
+| --- | --- |
+| `treetn` `contract`, `contract_src_with_rng` | context-free generic-`T` twins of `contract_in` / `contract_src_with_rng_in`; no engine in hand; removed with the implicit route in stage D2 |
+| `treersi` `hadamard_many` | `global-defaults`-gated wrapper over `hadamard_many_in`; an intended implicit twin |
+| `itensorlike` `norm_squared_from_packed_sites` | fallback only for host-only chains with no CPU-owned site; `norm_squared` has no context parameter |
+| `aci` `default_context`, `elementwise_batched_erased` | the context-free entries' `ProcessGlobal` arm; each has an `*_in` twin |
+
 ### 3.5 F3c — the global context reached from inside an explicit path
 
-One site, and it is a removal blocker rather than an inventory row:
+One site, and it is a removal blocker rather than an inventory row. *Resolved in
+tensor4all-rs#1491 (Refs #1379): `Exec::Cuda` now carries a run-owned
+single-thread CPU context built by `run_in`, so the arm no longer reads the
+global. The library, not the caller, picks that context's thread count; a caller
+-supplied CPU context would need a companion parameter on the `_in` entries. The
+snippet below is the pre-fix code.*
 
 ```rust
 // crates/tensor4all-treersi/src/engine.rs:110-120
 match exec {
     Exec::Session(session) => matrix_luci_row_interpolation_owned_on_session(matrix, Some(options), session),
     #[cfg(feature = "tenferro-cuda")]
-    Exec::Cuda(_) => tensor4all_core::matrix_luci_row_interpolation_owned_in(
-        matrix,
-        Some(options),
-        &tensor4all_tensorbackend::default_cpu_execution_context(),   // <-- :118
-    ),
+    Exec::Cuda(_) => {
+        let context = tensor4all_core::legacy::default_cpu_execution_context()   // <-- :118
+            .map_err(TreeRsiError::numerical)?;
+        tensor4all_core::matrix_luci_row_interpolation_owned_in(matrix, Some(options), &context)
+    }
 }
 ```
 
@@ -305,6 +326,15 @@ A runtime whose creating context was dropped does not produce a typed error; it 
 the global engine. This is issue #1375's finding 2, verbatim, and it is the single
 behavioural change with the widest blast radius (§8).
 
+**Status (#1378).** The silent substitution is gone. `with_runtime_engine` now refuses an
+owner-less runtime with the typed, transitional `ExecutionContextEntryError::NoLiveOwner`
+in every build. The fallback survives only as the `#[doc(hidden)]` bridge
+`with_runtime_engine_or_global` (re-exported as `tensor4all_core::legacy::with_runtime_engine_or_global`),
+and core's eager entries take `EngineRoute::{Context, Legacy}` instead of
+`Option<&ExecutionContext>`: each former literal-`None` site now spells `EngineRoute::Legacy`,
+and a forwarded optional context spells `EngineRoute::context_or_legacy(..)`. Deleting the
+route, the bridge and `NoLiveOwner` stays stage D2.
+
 ### 3.9 F7 — the `global-defaults` modules in `tensor4all-tensorbackend`
 
 Nine modules are compiled only on the legacy route (`crates/tensor4all-tensorbackend/src/lib.rs:13-57`); the first column gives the file under `crates/tensor4all-tensorbackend/src/`:
@@ -383,8 +413,9 @@ un-gated modules. It understates the dependency, though. Core also **calls a
 helpers call it at `:63`, `:97`, `:131`. Core has no `global-defaults` cfg of its own.
 
 Dropping the requirement therefore needs two things. Stage B2 moves the re-exports
-and switches `mat_mul` in place (deleting `mat_mul_in`). Stage D2 deletes the `None` route,
-and with it core's only use of `with_runtime_engine`. Only after both does stage D4 drop
+and switches `mat_mul` in place (deleting `mat_mul_in`). Stage D2 deletes the `None` route
+(since #1378 the `EngineRoute::Legacy` route and its bridge `with_runtime_engine_or_global`),
+and with it core's only use of the owner-resolving entry. Only after both does stage D4 drop
 the requirement.
 
 **Status (#1377 stage 1).** The `explicit-context` feature of `tensor4all-tensorbackend` now
@@ -832,9 +863,9 @@ surface it changes.
   (today the graph runtime is "derived from the engine" and lives under its lock,
   `context.rs:1241-1246`). Also verify whether one runtime can serve CPU and CUDA
   (§6.7-2).
-- **A3 — `treersi/src/engine.rs:118`** (#1379). The CUDA LUCI arm uses
-  `default_cpu_execution_context()`. Take a CPU engine from the caller, or return a typed
-  refusal.
+- **A3 — `treersi/src/engine.rs:118`** (#1379). The CUDA LUCI arm used
+  `default_cpu_execution_context()`. Done in #1491: the arm uses a run-owned CPU context
+  from `run_in` (neither of the two options above; a caller-supplied engine stays open).
 
 ### Phase B — switch in place, small PRs, leaf-first
 
@@ -878,8 +909,9 @@ Order:
 
 1. **Delete the bridges** (`tensor4all_tensorbackend::legacy`) once phase C leaves no
    call site.
-2. **Delete the `None` route** (#1378): `with_runtime_engine`, the owner registry
-   (`context.rs:1881-1893`) and the `None` arms in `eager_session.rs`.
+2. **Delete the `None` route** (#1378 did the first step): `with_runtime_engine`, the
+   bridge `with_runtime_engine_or_global`, `ExecutionContextEntryError::NoLiveOwner`, the
+   owner registry and `EngineRoute::Legacy` in `eager_session.rs`.
 3. **Delete the contexts**: `CpuExecutionContext`, `CudaExecutionContext`,
    `ExecutionContext`, `EngineOwner`, the re-entry guard and `explicit::Session` (if
    nothing still needs it).
@@ -905,7 +937,7 @@ Order:
 | A1 | #1392 |
 | A2 | #1393 |
 | A3, and the phase B switch of `treetn` contraction and `interpolativeqtt` builders | #1379 |
-| D2 and the phase B switch of the F1 sites in `core` | #1378 (delete the route; no `NoLiveOwner`) |
+| D2 and the phase B switch of the F1 sites in `core` | #1378 (first step: no silent substitution, explicit `legacy` bridge, transitional `NoLiveOwner`; D2 deletes the route and the variant) |
 | B2 re-exports and D4 | #1377 |
 | phase C for `aci` | #1382 |
 | B1 bridge visibility | #1380 |
@@ -940,9 +972,10 @@ Concretely:
   `859-f7-consumer-inventory.md` §6 records SRC exact parity, Zip-up tolerance parity, and
   the `itensorlike` plain-vs-context timings.
 - **Thread count is part of the numeric contract.** The global context is built with
-  `CpuBackend::new()`, so its thread count comes from placement resolution; a caller-built
-  context pins it (`CpuBackend::with_threads`). Reduction order can change with thread
-  count, so parity evidence must be taken at *matching* thread counts and state them.
+  `CpuBackend::new()`, which is serial by default (tensor4all-rs#1563): its thread count is
+  one unless the caller opts in with `set_default_cpu_threads`, `RAYON_NUM_THREADS`, or a
+  caller-built `CpuBackend::with_threads(n)`. Reduction order can change with thread count,
+  so parity evidence must be taken at *matching* thread counts and state them.
 - **RNG streams must not shift.** `treetn/src/treetn/contraction.rs:3151` and `:3227`
   construct the global context *before* RNG advancement, and the SRC contract says
   "Mixed host/CUDA inputs and foreign CUDA contexts fail validation **before RNG

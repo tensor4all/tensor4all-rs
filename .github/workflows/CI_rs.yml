@@ -2,9 +2,19 @@ name: CI_rs
 
 on:
   push:
-    branches: [ main, develop ]
+    # A push to main repeats checks the pull request already ran, and the
+    # scheduled run below is the rolling safety net for the current tree
+    # (#1486). develop keeps a push run because it has no pull-request lane.
+    branches: [ develop ]
   pull_request:
     branches: [ main, develop ]
+  schedule:
+    # 22:00 UTC = 07:00 JST, after the other nightlies (18:00-21:23 UTC).
+    # This is main's safety net: it re-checks the tree when a merge commit
+    # differs from the tested pull-request head, and it refreshes main's kache
+    # snapshot once a day. Dispatch it manually to check main on demand.
+    - cron: "0 22 * * *"
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -38,9 +48,9 @@ jobs:
 
       - name: Check explicit-context-only build
         run: |
-          cargo check --locked -p tensor4all-tensorbackend --no-default-features --features explicit-context,tenferro-cpu-faer
-          cargo doc --locked -p tensor4all-tensorbackend --no-deps --no-default-features --features explicit-context,tenferro-cpu-faer
-          cargo test --locked -p tensor4all-tensorbackend --no-default-features --features explicit-context,tenferro-cpu-faer --test explicit_context_surface
+          cargo check --locked -p tensor4all-tensorbackend --no-default-features --features explicit-context
+          cargo doc --locked -p tensor4all-tensorbackend --no-deps --no-default-features --features explicit-context
+          cargo test --locked -p tensor4all-tensorbackend --no-default-features --features explicit-context --test explicit_context_surface
 
       - name: Check explicit-only library crates (#1403)
         # Library builds are explicit by default; only test/bench builds and the
@@ -100,10 +110,40 @@ jobs:
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # Reuse the Test job's kache store (#1486). The doctest target directory is
+      # separate, but kache is content-addressed, so shared libraries and
+      # dependencies hit instead of rebuilding from main's older Cargo cache.
+      # This job only restores: Test owns the save, and a main run would
+      # otherwise race it for the same key.
+      - name: Restore the kache store
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/kache
+          key: kache-t4a-ci-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            kache-t4a-ci-${{ hashFiles('**/Cargo.lock') }}-
+            kache-t4a-ci-
+
+      - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
+        with:
+          github-cache: "false"
+          cache-dir: ${{ runner.temp }}/kache
+
+      # Pull requests, the nightly main run and a manual dispatch run the
+      # doctests. A push to develop only warms the cache this job restores:
+      # `cargo test --doc` cannot compile without running them (`--no-run` is
+      # refused for doctests), so the lib build that populates `target/` is
+      # done directly.
+      - name: Warm the Doctests cache (push to develop)
+        if: ${{ github.event_name == 'push' }}
+        run: cargo build --locked --profile ci --workspace --lib -j 8
+
       - name: Run rustdoc tests
+        if: ${{ github.event_name != 'push' }}
         run: python3 scripts/ci-build-diagnostics.py rustdoc -- cargo test --locked --doc --profile ci --workspace -j 8 --timings -vv
 
       - name: Run mdBook tests
+        if: ${{ github.event_name != 'push' }}
         env:
           TENSOR4ALL_CARGO_PROFILE: ci
           TENSOR4ALL_RUSTDOC_LOG: target/ci-build-diagnostics/rustdoc.log
@@ -134,7 +174,7 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: read
-      # Deletes this PR's superseded kache snapshots (see below).
+      # Deletes main's superseded kache snapshots (see below).
       actions: write
     steps:
       - uses: actions/checkout@v4
@@ -168,7 +208,12 @@ jobs:
         with:
           path: ${{ runner.temp }}/kache
           key: kache-t4a-ci-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: kache-t4a-ci-${{ hashFiles('**/Cargo.lock') }}-
+          # A pull request restores main's newest snapshot. The second prefix
+          # survives a lockfile change: kache entries are content-addressed, so
+          # a snapshot from another lockfile only misses units that changed.
+          restore-keys: |
+            kache-t4a-ci-${{ hashFiles('**/Cargo.lock') }}-
+            kache-t4a-ci-
 
       - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
         with:
@@ -187,25 +232,22 @@ jobs:
         run: python3 scripts/ci-build-diagnostics.py --budget-seconds 300 nextest -- cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests --timings -v
 
       - name: Save the kache store
-        # Compiled artifacts are valid whatever the tests did, so save on failure too. Pull
-        # requests save as well: a snapshot is scoped to the PR's merge ref, where the next
-        # push to the same PR restores it ahead of main's, so a re-push only recompiles
-        # what it changed. Main never reads PR snapshots.
+        # Main only (#1486): the nightly safety-net run, not every merge, since
+        # a push to main no longer builds. A pull request's snapshot was ~1.7 GB
+        # that nothing but its own next push restored, and it evicted main's
+        # snapshots from the 10 GB repository cache. Compiled artifacts are valid
+        # whatever the tests did, so save on failure too.
         id: kache-save
-        if: ${{ always() && steps.kache-restore.outputs.cache-hit != 'true' }}
+        if: ${{ always() && github.ref == 'refs/heads/main' && steps.kache-restore.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/kache
           key: kache-t4a-ci-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
 
-      - name: Prune this pull request's older kache snapshots
-        # Only a PR's newest snapshot is ever restored. Older ones (~1.7 GB each) would
-        # only push main's snapshots out of the 10 GB repository cache. Fork PRs get a
-        # read-only token and keep LRU eviction instead.
-        if: >-
-          ${{ always() && steps.kache-save.outcome == 'success'
-          && github.event_name == 'pull_request'
-          && github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Prune main's older kache snapshots
+        # Only the newest snapshot is ever restored. Older ones (~1.7 GB each)
+        # would push other caches out of the 10 GB repository cache.
+        if: ${{ always() && steps.kache-save.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
           KEEP: kache-t4a-ci-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
@@ -236,53 +278,6 @@ jobs:
           else
             echo "target directory was not created"
           fi
-
-  macos:
-    name: macOS (Accelerate)
-    # macOS is a supported host. Its default CPU backend is Apple Accelerate
-    # (`tensor4all-cpu-platform`), so this job runs the workspace tests and
-    # doctests on that backend. Its result is independent of the Linux jobs.
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install HDF5
-        # hdf5-metno-sys finds the Homebrew bottle on its own.
-        run: brew install hdf5
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: taiki-e/install-action@nextest
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-workspace-crates: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Check that the default backend is Accelerate
-        run: |
-          set -euo pipefail
-          tree=$(cargo tree --locked -p tensor4all-core -e features -i tenferro-cpu)
-          grep -q 'tenferro-cpu feature "blas-accelerate"' <<< "$tree"
-
-      - name: Run workspace tests
-        # The same suite budget as the Linux test job (CONTRIBUTING.md, CI time
-        # budget). `--no-fail-fast` reports every macOS-only failure in one run.
-        run: python3 scripts/ci-build-diagnostics.py --budget-seconds 300 nextest -- cargo nextest run --locked --cargo-profile ci --workspace --lib --bins --tests --no-fail-fast --timings -v
-
-      - name: Run rustdoc tests
-        run: cargo test --locked --doc --profile ci --workspace
-
-      - name: Upload build diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-diagnostics-${{ github.job }}
-          path: |
-            target/ci-build-diagnostics
-            target/cargo-timings
-          retention-days: 7
 
   scripts:
     name: Maintenance scripts
@@ -329,6 +324,14 @@ jobs:
       - name: Test the repository-rules review script
         run: python3 scripts/test-repository-rules-review.py
 
+      - name: Test the implicit-engine-site ratchet
+        run: python3 scripts/test-check-implicit-engine-sites.py
+
+      - name: Check no new implicit-engine sites (#1376 ratchet)
+        # Whole-tree source scan against scripts/implicit-engine-sites-baseline.json;
+        # a few seconds. See REPOSITORY_RULES.md "Explicit Execution Engine Ratchet".
+        run: python3 scripts/check-implicit-engine-sites.py
+
       - name: Test the review waiver verifier
         run: node --test scripts/test-review-waiver.js
 
@@ -360,6 +363,20 @@ jobs:
       - name: Check crate boundaries and dev cycles
         run: python3 scripts/check-crate-boundaries.py
 
+      - name: Test changelog-fragment checker
+        run: python3 scripts/test-changelog-fragments.py
+
+      - name: Check changelog fragments (CONTRIBUTING.md, "Changelog entries")
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -n "$PR_NUMBER" ]; then
+            python3 scripts/changelog_fragments.py check --base "origin/$BASE_REF" --pr "$PR_NUMBER"
+          else
+            python3 scripts/changelog_fragments.py check
+          fi
+
       - name: Test test-target checker
         run: python3 scripts/test-check-test-targets.py
 
@@ -386,7 +403,6 @@ jobs:
       - lint
       - test
       - doctest
-      - macos
       - scripts
     if: always()
     permissions:

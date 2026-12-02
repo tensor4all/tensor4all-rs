@@ -1,4 +1,6 @@
-use super::{optimize_default, TreeTciOptimizationResult, TreeTciOptions, TreeTciTermination};
+use super::{
+    optimize_default, StopRule, TreeTciOptimizationResult, TreeTciOptions, TreeTciTermination,
+};
 use crate::test_support::assert_scalar_close;
 use crate::{
     AllEdges, DefaultProposer, EdgeVisitor, GlobalIndexBatch, PivotCandidateProposer, TreeTCI2,
@@ -7,6 +9,25 @@ use crate::{
 use anyhow::Result;
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
 
+/// A proposer that offers only the all-zero cross on each side, so local
+/// updates can never grow a bond past rank 1.
+struct InitialCrossOnly;
+
+impl crate::PivotCandidateProposer for InitialCrossOnly {
+    fn candidates_with_rng<T, R: rand::Rng + ?Sized>(
+        &self,
+        state: &TreeTCI2<T>,
+        edge: TreeTciEdge,
+        _rng: &mut R,
+    ) -> crate::TreeTciResult<(Vec<Vec<usize>>, Vec<Vec<usize>>)> {
+        let (left, right) = state.graph.subregion_vertices(edge)?;
+        Ok((
+            vec![vec![0; left.as_slice().len()]],
+            vec![vec![0; right.as_slice().len()]],
+        ))
+    }
+}
+
 #[test]
 fn accepted_global_pivots_prevent_sampled_convergence() {
     // Deliberately restrict local updates to the initial cross. Its local
@@ -14,19 +35,9 @@ fn accepted_global_pivots_prevent_sampled_convergence() {
     // rank-1 approximation (1+i)(1+j). Global search must keep the run open.
     // Without it, the zero error comes from a 1 x 1 candidate matrix and is
     // not a measurement, so the run must not report `Converged` (#1153).
-    struct InitialCrossOnly;
-
-    impl crate::PivotCandidateProposer for InitialCrossOnly {
-        fn candidates_with_rng<T, R: rand::Rng + ?Sized>(
-            &self,
-            _state: &TreeTCI2<T>,
-            _edge: TreeTciEdge,
-            _rng: &mut R,
-        ) -> crate::TreeTciResult<(Vec<Vec<usize>>, Vec<Vec<usize>>)> {
-            Ok((vec![vec![0]], vec![vec![0]]))
-        }
-    }
-
+    // Under `Sampled` the recorded error includes the residual the search
+    // measured (#1352); under `PerBond` it is the bond error alone, and the
+    // accepted pivots keep the run open (#1405).
     #[derive(Default)]
     struct Observed(Vec<(f64, crate::TreeTciEvaluationStats)>);
     impl crate::TreeTciObserver for Observed {
@@ -35,7 +46,12 @@ fn accepted_global_pivots_prevent_sampled_convergence() {
         }
     }
 
-    for enable_global_pivots in [false, true] {
+    for (stop_rule, enable_global_pivots) in [
+        (StopRule::Sampled, false),
+        (StopRule::Sampled, true),
+        (StopRule::PerBond, false),
+        (StopRule::PerBond, true),
+    ] {
         let mut state = TreeTCI2::<f64>::new(vec![2, 2], two_site_graph()).unwrap();
         state.add_global_pivots(&[vec![0, 0]]).unwrap();
         state.max_sample_value = 1.0;
@@ -54,7 +70,9 @@ fn accepted_global_pivots_prevent_sampled_convergence() {
         };
         let options = TreeTciOptions {
             tolerance: 1e-12,
+            stop_rule,
             max_iter: 4,
+            rank_slack: 0.03,
             enable_global_pivots,
             nsearch: 20,
             seed: Some(7),
@@ -79,14 +97,23 @@ fn accepted_global_pivots_prevent_sampled_convergence() {
         };
         assert_eq!(result.termination, reason);
         assert_eq!(result.ranks, vec![1; iterations]);
-        let expected_errors = if enable_global_pivots {
+        let expected_errors = if enable_global_pivots && stop_rule == StopRule::Sampled {
             // The global search actually measured residual one. The final
             // iteration skips search, so only its local zero is available.
             vec![1.0, 1.0, 1.0, 0.0]
         } else {
             vec![0.0; iterations]
         };
-        assert_eq!(result.errors, expected_errors);
+        assert_eq!(result.errors, expected_errors, "{stop_rule:?}");
+        assert_eq!(result.nglobal_pivots.len(), iterations);
+        if enable_global_pivots {
+            assert!(result.nglobal_pivots[..iterations - 1]
+                .iter()
+                .all(|&n| n > 0));
+            assert_eq!(result.nglobal_pivots[iterations - 1], 0);
+        } else {
+            assert_eq!(result.nglobal_pivots, vec![0; iterations]);
+        }
         assert_eq!(
             observed
                 .0
@@ -133,6 +160,26 @@ fn optimize_rejects_invalid_options_before_callback() {
 
     for options in [
         TreeTciOptions {
+            ncheck_history: 0,
+            ..TreeTciOptions::default()
+        },
+        TreeTciOptions {
+            rank_slack: -0.01,
+            ..TreeTciOptions::default()
+        },
+        TreeTciOptions {
+            rank_slack: f64::NAN,
+            ..TreeTciOptions::default()
+        },
+        TreeTciOptions {
+            rank_slack: f64::INFINITY,
+            ..TreeTciOptions::default()
+        },
+        TreeTciOptions {
+            rank_slack: f64::NEG_INFINITY,
+            ..TreeTciOptions::default()
+        },
+        TreeTciOptions {
             max_iter: 0,
             ..TreeTciOptions::default()
         },
@@ -159,11 +206,21 @@ fn optimize_rejects_invalid_options_before_callback() {
     ] {
         let mut tci = TreeTCI2::<f64>::new(vec![2, 2], two_site_graph()).unwrap();
         tci.add_global_pivots(&[vec![0, 0]]).unwrap();
-        let error = optimize_default(&mut tci, |_| Ok(vec![1.0]), &options).unwrap_err();
+        let calls = std::cell::Cell::new(0);
+        let error = optimize_default(
+            &mut tci,
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok(vec![1.0])
+            },
+            &options,
+        )
+        .unwrap_err();
         assert!(matches!(
             error,
             crate::TreeTciError::InvalidConfiguration { .. }
         ));
+        assert_eq!(calls.get(), 0);
     }
 }
 
@@ -918,5 +975,409 @@ fn optimize_rejects_invalid_global_search_starts_before_callback() {
             crate::TreeTciError::InvalidConfiguration { .. }
         ));
         assert_eq!(calls.get(), 0);
+    }
+}
+
+/// Seeded capped run with default options otherwise; returns ranks, errors,
+/// termination and evaluated points.
+fn capped_run<F>(
+    local_dims: Vec<usize>,
+    graph: TreeTciGraph,
+    initial_pivots: &[Vec<usize>],
+    evaluate: F,
+    options: &TreeTciOptions,
+) -> (Vec<usize>, Vec<f64>, TreeTciTermination, usize)
+where
+    F: Fn(GlobalIndexBatch<'_>) -> Result<Vec<f64>>,
+{
+    let mut tci = TreeTCI2::<f64>::new(local_dims, graph).unwrap();
+    tci.add_global_pivots(initial_pivots).unwrap();
+    let n_sites = tci.local_dims.len();
+    let flat: Vec<usize> = initial_pivots.iter().flatten().copied().collect();
+    let batch = GlobalIndexBatch::new(&flat, n_sites, initial_pivots.len()).unwrap();
+    tci.max_sample_value = evaluate(batch)
+        .unwrap()
+        .iter()
+        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    let result = optimize_default(&mut tci, &evaluate, options).unwrap();
+    (
+        result.ranks,
+        result.errors,
+        result.termination,
+        result.evaluation.evaluated_points,
+    )
+}
+
+/// The sparse chain of #692 (seed 1, cap 8) and the star tree (seed 0, cap 2)
+/// under default options.
+fn capped_fixture_runs() -> [(Vec<usize>, Vec<f64>, TreeTciTermination, usize); 2] {
+    const N_SITES: usize = 5;
+    let pivots: Vec<Vec<usize>> = std::iter::successors(Some(1u64), |&key| Some(mix64(key).max(1)))
+        .skip(1)
+        .map(|key| {
+            (0..N_SITES)
+                .map(|site| ((key >> (2 * site)) % 4) as usize)
+                .collect::<Vec<_>>()
+        })
+        .filter(|point| sparse_value(point) != 0.0)
+        .take(16)
+        .collect();
+    let sparse = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
+        Ok(batch
+            .data()
+            .chunks_exact(batch.n_sites())
+            .map(sparse_value)
+            .collect())
+    };
+    let chain = capped_run(
+        vec![4; N_SITES],
+        TreeTciGraph::linear_chain(N_SITES).unwrap(),
+        &pivots,
+        sparse,
+        &TreeTciOptions {
+            tolerance: 1e-12,
+            max_iter: 10,
+            max_bond_dim: Some(8),
+            nsearch: 10,
+            max_nglobal_pivot: 10,
+            seed: Some(1),
+            ..Default::default()
+        },
+    );
+    let star_graph = TreeTciGraph::new(
+        4,
+        &[
+            TreeTciEdge::new(0, 1),
+            TreeTciEdge::new(1, 2),
+            TreeTciEdge::new(1, 3),
+        ],
+    )
+    .unwrap();
+    let star_value = |point: &[usize]| {
+        let phase: f64 = [0.3, 0.5, 0.7, 0.9]
+            .iter()
+            .zip(point)
+            .map(|(weight, &coordinate)| weight * coordinate as f64)
+            .sum();
+        phase.cos() + 0.1
+    };
+    let star = capped_run(
+        vec![2, 4, 4, 4],
+        star_graph,
+        &[vec![0, 0, 0, 0]],
+        |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
+            Ok(batch
+                .data()
+                .chunks_exact(batch.n_sites())
+                .map(star_value)
+                .collect())
+        },
+        &TreeTciOptions {
+            tolerance: 1e-10,
+            max_bond_dim: Some(2),
+            seed: Some(0),
+            ..Default::default()
+        },
+    );
+    [chain, star]
+}
+
+// Capped runs under the default `PerBond` (#1405): the recorded error is the
+// bond error, which stays above `tolerance` while the cap binds, so the
+// saturation stop ends both runs. Recorded on the first implementation; the
+// worklog compares them with 501ebb4a.
+#[test]
+fn capped_runs_per_bond_reproduce_recorded_values() {
+    let recorded = [
+        (
+            vec![8, 8, 8],
+            [0.9979861412184439, 0.9979861412184439, 0.9975496837919332],
+            10299,
+        ),
+        (
+            vec![2, 2, 2],
+            [
+                0.25932399324609984,
+                0.25932399324609984,
+                0.25932399324609984,
+            ],
+            1374,
+        ),
+    ];
+    for (
+        (ranks, errors, termination, points),
+        (expected_ranks, expected_errors, expected_points),
+    ) in capped_fixture_runs().into_iter().zip(recorded)
+    {
+        assert_eq!(termination, TreeTciTermination::MaxBondDimension);
+        assert_eq!(ranks, expected_ranks);
+        assert_eq!(points, expected_points);
+        assert_eq!(errors.len(), expected_errors.len());
+        for (error, expected) in errors.iter().zip(expected_errors) {
+            assert!(
+                (error - expected).abs() <= 1e-9 * expected,
+                "errors {errors:?}, recorded {expected_errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn local_threshold_floor_ends_a_run_the_local_updates_cannot_fix() {
+    // Four sites, so E = 3 and the floor is 1/3. f = 1 + i + j + k + l has
+    // rank 2 across every bond, but the proposer keeps every bond at the
+    // rank-1 initial cross, so the global search measures the same residual
+    // in every iteration and no local threshold can remove it (#1371).
+    for window in [1, 2, 3, 4] {
+        let mut state =
+            TreeTCI2::<f64>::new(vec![2; 4], TreeTciGraph::linear_chain(4).unwrap()).unwrap();
+        state.add_global_pivots(&[vec![0; 4]]).unwrap();
+        state.max_sample_value = 1.0;
+        let evaluate = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
+            Ok(batch
+                .data()
+                .chunks_exact(batch.n_sites())
+                .map(|point| (1 + point.iter().sum::<usize>()) as f64)
+                .collect())
+        };
+        let options = TreeTciOptions {
+            tolerance: 1e-12,
+            max_iter: 20,
+            ncheck_history: window,
+            nsearch: 20,
+            seed: Some(7),
+            stop_rule: StopRule::Sampled,
+            ..Default::default()
+        };
+        let result = crate::optimize_with_proposer(
+            &mut state,
+            evaluate,
+            &options,
+            &InitialCrossOnly,
+            &crate::AllEdges,
+            &mut (),
+        )
+        .unwrap();
+        assert_eq!(result.termination, TreeTciTermination::LocalThresholdFloor);
+        // Two tightening sweeps followed by the configured window at the floor.
+        assert_eq!(result.ranks, vec![1; 2 + window]);
+        assert_eq!(result.nglobal_pivots.len(), 2 + window);
+        assert!(result.nglobal_pivots.iter().all(|&count| count > 0));
+        assert_eq!(result.local_threshold_factor, 1.0 / 3.0);
+        assert!(result
+            .errors
+            .iter()
+            .all(|&error| error >= options.tolerance));
+        // The floor stop does not inject that iteration's pivots: the state is
+        // swept and materializes.
+        assert_swept_pivot_sets(&state, usize::MAX);
+        let network = crate::to_treetn(&state, evaluate, None).unwrap();
+        assert_eq!(network.node_count(), 4);
+    }
+}
+
+#[test]
+fn single_edge_sampled_run_keeps_injecting_until_max_iter() {
+    // The run of `accepted_global_pivots_prevent_sampled_convergence` under
+    // `Sampled`, with a longer `max_iter`. One edge puts the floor of the
+    // local threshold at 1.0, so the threshold cannot descend and the floor
+    // stop is not armed (#1371): three failing iterations must not end the
+    // run. It runs to `max_iter`, and every iteration but the last injects
+    // the residual pivot its search found, which the next sweep sees.
+    struct RecordingCross(std::cell::RefCell<Vec<usize>>);
+    impl PivotCandidateProposer for RecordingCross {
+        fn candidates_with_rng<T, R: rand::Rng + ?Sized>(
+            &self,
+            state: &TreeTCI2<T>,
+            edge: TreeTciEdge,
+            rng: &mut R,
+        ) -> crate::TreeTciResult<(Vec<Vec<usize>>, Vec<Vec<usize>>)> {
+            let (left, _) = state.graph.subregion_vertices(edge)?;
+            let pivots = crate::ncols_2d(&state.ijset[&left]).unwrap();
+            self.0.borrow_mut().push(pivots);
+            InitialCrossOnly.candidates_with_rng(state, edge, rng)
+        }
+    }
+
+    const MAX_ITER: usize = 8;
+    let mut state = TreeTCI2::<f64>::new(vec![2, 2], two_site_graph()).unwrap();
+    state.add_global_pivots(&[vec![0, 0]]).unwrap();
+    state.max_sample_value = 1.0;
+    let evaluate = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
+        Ok(batch
+            .data()
+            .chunks_exact(batch.n_sites())
+            .map(|point| (1 + point[0] + point[1]) as f64)
+            .collect())
+    };
+    let options = TreeTciOptions {
+        tolerance: 1e-12,
+        stop_rule: StopRule::Sampled,
+        max_iter: MAX_ITER,
+        nsearch: 20,
+        seed: Some(7),
+        ..Default::default()
+    };
+    let proposer = RecordingCross(Default::default());
+    let result = crate::optimize_with_proposer(
+        &mut state,
+        evaluate,
+        &options,
+        &proposer,
+        &crate::AllEdges,
+        &mut (),
+    )
+    .unwrap();
+    assert_eq!(result.termination, TreeTciTermination::MaxIterations);
+    assert_eq!(result.ranks, vec![1; MAX_ITER]);
+    // The search measures residual one in every iteration but the last,
+    // which skips it.
+    let mut expected_errors = vec![1.0; MAX_ITER - 1];
+    expected_errors.push(0.0);
+    assert_eq!(result.errors, expected_errors);
+    assert_eq!(result.local_threshold_factor.to_bits(), 1.0_f64.to_bits());
+    // Two passes over the one edge per iteration. The first pass of every
+    // iteration after the first sees the initial pivot plus the injected one.
+    let seen = proposer.0.into_inner();
+    assert_eq!(seen.len(), 2 * MAX_ITER);
+    let first_pass: Vec<usize> = seen.iter().step_by(2).copied().collect();
+    let mut expected_first_pass = vec![2; MAX_ITER];
+    expected_first_pass[0] = 1;
+    assert_eq!(first_pass, expected_first_pass);
+}
+
+#[test]
+fn bond_cap_takes_precedence_over_the_local_threshold_floor() {
+    // A three-site chain (E = 2, floor 1/2) with a generic rank-3 target,
+    // capped at 2. The first iteration offers only the initial cross, so the
+    // ranks are [1, 2, 2, 2]: the cap window and the floor window (iteration
+    // 0 at factor 1, iterations 1 to 3 at the floor) both complete at
+    // iteration 3, and the cap is reported (#1371).
+    use rand::{Rng, SeedableRng};
+
+    struct CrossFirst(std::cell::Cell<usize>);
+    impl PivotCandidateProposer for CrossFirst {
+        fn candidates_with_rng<T, R: rand::Rng + ?Sized>(
+            &self,
+            state: &TreeTCI2<T>,
+            edge: TreeTciEdge,
+            rng: &mut R,
+        ) -> crate::TreeTciResult<(Vec<Vec<usize>>, Vec<Vec<usize>>)> {
+            // Two passes over two edges make the first iteration.
+            let calls = self.0.get();
+            self.0.set(calls + 1);
+            if calls < 4 {
+                InitialCrossOnly.candidates_with_rng(state, edge, rng)
+            } else {
+                DefaultProposer.candidates_with_rng(state, edge, rng)
+            }
+        }
+    }
+
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(3);
+    let table: Vec<f64> = (0..27).map(|_| rng.random_range(1.0..2.0)).collect();
+    let evaluate = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
+        Ok(batch
+            .data()
+            .chunks_exact(batch.n_sites())
+            .map(|point| table[point[0] + 3 * point[1] + 9 * point[2]])
+            .collect())
+    };
+    let mut state =
+        TreeTCI2::<f64>::new(vec![3; 3], TreeTciGraph::linear_chain(3).unwrap()).unwrap();
+    state.add_global_pivots(&[vec![0; 3]]).unwrap();
+    state.max_sample_value = 1.0;
+    let options = TreeTciOptions {
+        tolerance: 1e-8,
+        stop_rule: StopRule::Sampled,
+        max_iter: 30,
+        max_bond_dim: Some(2),
+        seed: Some(1),
+        ..Default::default()
+    };
+    let result = crate::optimize_with_proposer(
+        &mut state,
+        evaluate,
+        &options,
+        &CrossFirst(Default::default()),
+        &crate::AllEdges,
+        &mut (),
+    )
+    .unwrap();
+    assert_eq!(result.termination, TreeTciTermination::MaxBondDimension);
+    assert_eq!(result.ranks, vec![1, 2, 2, 2]);
+    assert!(result
+        .errors
+        .iter()
+        .all(|&error| error >= options.tolerance));
+    // The last three sweeps ran at the floor, so the floor window was
+    // complete too.
+    assert_eq!(result.local_threshold_factor, 0.5);
+    assert_swept_pivot_sets(&state, 2);
+}
+
+#[test]
+fn rank_slack_preserves_every_zero_slack_verdict() {
+    for a in 0..8 {
+        for b in 0..8 {
+            for c in 0..8 {
+                let history = [a, b, c];
+                assert_eq!(super::ranks_stable(&history, 0.0), c == a.min(b).min(c));
+            }
+        }
+    }
+    assert!(super::ranks_stable(&[220, 218, 217], 0.0));
+    assert!(!super::ranks_stable(&[217, 218, 220], 0.0));
+    // Avoid changing exact zero-slack semantics through f64 rounding.
+    assert!(!super::ranks_stable(&[usize::MAX - 1, usize::MAX], 0.0));
+    assert!(!super::ranks_stable(&[], 0.03));
+}
+
+#[test]
+fn rank_slack_accepts_noise_but_not_unbounded_growth() {
+    assert!(super::ranks_stable(&[216, 213, 219], 0.03));
+    assert!(!super::ranks_stable(&[216, 212, 219], 0.03));
+    assert!(super::ranks_stable(&[3, 5], 0.4)); // equality is accepted
+    assert!(!super::ranks_stable(&[3, 5], 0.39));
+    assert!(super::ranks_stable(&[0, 0, 0], 0.03));
+    assert!(super::ranks_stable(&[7], 0.0));
+}
+
+#[test]
+fn history_window_controls_convergence_cap_and_short_calls() {
+    for (window, max_iter, cap, expected_len, expected_reason) in [
+        (1, 5, None, 1, TreeTciTermination::Converged),
+        (1, 1, None, 1, TreeTciTermination::Converged),
+        (usize::MAX, 5, None, 5, TreeTciTermination::MaxIterations),
+        (2, 5, None, 2, TreeTciTermination::Converged),
+        (4, 5, None, 4, TreeTciTermination::Converged),
+        (6, 5, None, 5, TreeTciTermination::MaxIterations),
+        (3, 1, None, 1, TreeTciTermination::MaxIterations),
+        (1, 5, Some(1), 1, TreeTciTermination::MaxBondDimension),
+        (2, 5, Some(1), 2, TreeTciTermination::MaxBondDimension),
+        (6, 5, Some(1), 5, TreeTciTermination::MaxIterations),
+    ] {
+        for (enabled, limit) in [(false, 5), (true, 0), (true, 5)] {
+            let mut state = TreeTCI2::<f64>::new(vec![2, 2], two_site_graph()).unwrap();
+            state.add_global_pivots(&[vec![0, 0]]).unwrap();
+            let result = optimize_default(
+                &mut state,
+                |batch| Ok(vec![2.0; batch.n_points()]),
+                &TreeTciOptions {
+                    ncheck_history: window,
+                    max_iter,
+                    max_bond_dim: cap,
+                    enable_global_pivots: enabled,
+                    max_nglobal_pivot: limit,
+                    seed: Some(0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(result.termination, expected_reason);
+            assert_eq!(result.ranks, vec![1; expected_len]);
+            assert_eq!(result.errors, vec![0.0; expected_len]);
+            assert_eq!(result.nglobal_pivots, vec![0; expected_len]);
+        }
     }
 }

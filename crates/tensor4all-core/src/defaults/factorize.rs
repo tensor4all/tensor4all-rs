@@ -32,7 +32,7 @@
 //! # }
 //! ```
 
-use super::eager_session::with_eager_session;
+use super::eager_session::{with_eager_session, EngineRoute};
 use crate::defaults::idx_tensor::unfold_split_inner;
 use crate::defaults::DynIndex;
 use crate::{contract_pair, unfold_split, AnyScalar, IdxTensor, IdxTensorError};
@@ -46,7 +46,7 @@ use tensor4all_tensorbackend::{Matrix, TensorElement};
 
 use crate::defaults::svd::{
     compute_retained_rank, svd_for_factorize, svd_for_factorize_in, svd_for_factorize_on_session,
-    SvdFactorizeResult,
+    svd_for_factorize_with_rank_on_session, SvdFactorizeResult,
 };
 use crate::qr::{qr_with, qr_with_in, QrOptions};
 use crate::svd::SvdOptions;
@@ -413,9 +413,11 @@ fn factorize_gram(
         .eigenvectors
         .as_inner()
         .map_err(FactorizeError::ComputationError)?;
-    let basis_inner = with_eager_session(eigenvectors_inner.runtime(), None, |session| {
-        session.take_cols(eigenvectors_inner, &retained_columns)
-    })
+    let basis_inner = with_eager_session(
+        eigenvectors_inner.runtime(),
+        EngineRoute::Legacy,
+        |session| session.take_cols(eigenvectors_inner, &retained_columns),
+    )
     .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?;
     let bond_index = DynIndex::new_bond(rank)
         .map_err(|error| FactorizeError::ComputationError(anyhow::anyhow!(error)))?;
@@ -511,7 +513,7 @@ fn reshape_factor(tensor: IdxTensor, indices: Vec<DynIndex>) -> Result<IdxTensor
     let inner = tensor
         .as_inner()
         .map_err(FactorizeError::ComputationError)?;
-    let inner = with_eager_session(inner.runtime(), None, |session| {
+    let inner = with_eager_session(inner.runtime(), EngineRoute::Legacy, |session| {
         session.reshape(inner, &dims)
     })
     .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?;
@@ -1088,6 +1090,96 @@ pub fn factorize_full_rank_on_session(
             "LU factorization has no explicit-session path",
         )),
     }
+}
+
+/// SVD factorization on a caller-held explicit session whose retained rank is chosen from the
+/// singular values before the factors are materialized.
+///
+/// The decomposition is the one [`factorize_full_rank_on_session`] runs for
+/// [`FactorizeAlg::SVD`]; `rank_of` then receives the descending singular values of that full
+/// decomposition and returns how many leading singular directions to keep. Only those directions
+/// are copied into the factors, so the result equals the full-rank factorization followed by a
+/// selection of the first `rank` bond positions, without building the discarded part. The bond
+/// index is a fresh index of dimension `rank`; `singular_values` holds the retained values.
+///
+/// This is a crate-boundary seam for `tensor4all-treetn` chain compression, not a stable
+/// interface: the truncation rule belongs to the caller, and the function is hidden from the
+/// rendered documentation.
+///
+/// # Errors
+///
+/// Returns [`FactorizeError`] for a diagonal, structured or tracked operand, a non-floating-point
+/// dtype, a rank outside `1..=min(m, n)` returned by `rank_of`, or a rejection by the supplied
+/// session.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{
+///     factorize_svd_with_rank_on_session, Canonical, DynIndex, IdxTensor, TensorContractionLike,
+/// };
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let i = DynIndex::new_dyn(2);
+/// let j = DynIndex::new_dyn(2);
+/// let tensor = IdxTensor::from_dense(vec![i.clone(), j.clone()], vec![3.0_f64, 0.0, 0.0, 1.0])?;
+///
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let result = factorize_svd_with_rank_on_session(
+///     &mut session,
+///     &tensor,
+///     std::slice::from_ref(&i),
+///     Canonical::Left,
+///     |values| values.iter().filter(|&&value| value >= 0.5 * values[0]).count(),
+/// )?;
+/// assert_eq!(result.rank, 1);
+/// let values = result.singular_values.as_deref().unwrap_or_default();
+/// assert_eq!(values.len(), 1);
+/// assert!((values[0] - 3.0).abs() < 1e-12);
+/// let reconstructed = result.left.contract_pair(&result.right)?;
+/// let expected = IdxTensor::from_dense(vec![i, j], vec![3.0_f64, 0.0, 0.0, 0.0])?;
+/// assert!(expected.sub(&reconstructed)?.maxabs()? < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[doc(hidden)]
+pub fn factorize_svd_with_rank_on_session(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    t: &IdxTensor,
+    left_inds: &[DynIndex],
+    canonical: Canonical,
+    rank_of: impl FnOnce(&[f64]) -> usize,
+) -> Result<FactorizeResult<IdxTensor>, FactorizeError> {
+    if t.is_diag() {
+        return Err(FactorizeError::UnsupportedStorage(
+            "Diagonal storage not supported for factorize",
+        ));
+    }
+    if t.tracks_grad() {
+        return Err(FactorizeError::UnsupportedStorage(
+            "a tracked value cannot enter the plain explicit-session route; detach it explicitly before the region",
+        ));
+    }
+    let rank_of = |values: &[f64], _k: usize| Ok(rank_of(values));
+    let result = if t.is_f32() {
+        svd_for_factorize_with_rank_on_session::<f32>(session, t, left_inds, rank_of)
+    } else if t.is_f64() {
+        svd_for_factorize_with_rank_on_session::<f64>(session, t, left_inds, rank_of)
+    } else if t.is_c32() {
+        svd_for_factorize_with_rank_on_session::<Complex32>(session, t, left_inds, rank_of)
+    } else if t.is_c64() {
+        svd_for_factorize_with_rank_on_session::<Complex64>(session, t, left_inds, rank_of)
+    } else {
+        Err(crate::svd::SvdError::ComputationError(anyhow::anyhow!(
+            "the explicit-session SVD route serves floating-point tensors"
+        )))
+    }
+    .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?;
+    let mut contract = |lhs: &IdxTensor, rhs: &IdxTensor| {
+        crate::contract_pair_on_session(session, lhs, rhs, crate::PairwiseContractionOptions::new())
+            .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))
+    };
+    assemble_svd_factors(result, canonical, &mut contract)
 }
 
 /// Full-rank CI factors on the caller's session.

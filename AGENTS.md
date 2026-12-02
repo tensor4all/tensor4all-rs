@@ -195,7 +195,7 @@ See the [local validation table](CONTRIBUTING.md#validate-locally).
 
 CI carries one total time budget and one suite-execution budget; see
 [CONTRIBUTING.md](CONTRIBUTING.md#ci-time-budget-and-heavy-tests) for the current
-numbers, the `crates/*/tests/heavy_*.rs` plus `#[ignore]` convention, and the local
+numbers, the `heavy_*` test-module plus `#[ignore]` convention, and the local
 heavy-test command. Do not add a per-test or per-job timeout instead of moving a slow
 test to the scheduled heavy-tests workflow.
 
@@ -371,7 +371,14 @@ checks run before and independently of the LLM:
 | Added inline `#[cfg(test)] mod tests { ... }` block | Unit Test Organization (shared rules) | Empty: #1105 moved the last inline block into `src/<module>/tests.rs` |
 
 The rule checks are delta-scoped: new violations fail, the recorded backlog
-does not. The tenferro check parses Cargo.toml table context, so `tenferro-*`
+does not.
+
+The #1376 implicit-engine ratchet is a CI check, not a rules-review check:
+`python3 scripts/check-implicit-engine-sites.py` scans `crates/*/src` against
+`scripts/implicit-engine-sites-baseline.json` and fails on a new
+default-context, literal-`None`, `Option<&..Context>`, `&..Context` or session
+site. A PR that removes sites shrinks the baseline with `--update-baseline`.
+See [Explicit Execution Engine Ratchet](REPOSITORY_RULES.md#explicit-execution-engine-ratchet). The tenferro check parses Cargo.toml table context, so `tenferro-*`
 **feature** names are not mistaken for dependencies and `dev-dependencies` are
 out of scope.
 

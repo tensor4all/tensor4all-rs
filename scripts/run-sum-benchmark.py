@@ -11,10 +11,11 @@ container namespace). Inaccessible audits invalidate the experiment. Inherited L
 LD_LIBRARY_PATH overrides are unsupported and rejected.
 
 The launch affinity must include measured and observer CPUs. Ancestors/agents
-stay on observers; explicitly widen only this launch, then it confines itself:
-  taskset -c 0-2,4-7 python3 scripts/run-sum-benchmark.py --cpu 2
-      --observer-cpus 0-1,4-7 --output /absolute/new-output
-Exclude CPU2's SMT siblings from observers (actual topology varies).
+stay on observers; explicitly widen only this launch, then it confines itself.
+Choose both sets from this host's thread_siblings_list; the setup instructions
+in benchmarks/README.md ("ACI summation gate (#1127)") explain how to exclude
+the measured CPU and every SMT sibling from observers. Do not copy CPU numbers
+from another host.
 --smoke checks plumbing only. --prepare-only records build/preflight without
 measurements. Neither can PASS. --analyze DIR checks saved records without
 building, host preflight, or Linux; it never changes the frozen protocol/raw data.

@@ -4,9 +4,8 @@ use std::time::Duration;
 
 use super::*;
 use tenferro::program::{CoreSemanticOp, ProgramInputSpec};
-use tenferro::{DType, TensorSessionOpsExt, TraceContext};
-use tenferro_ad::EagerTensor;
-use tenferro_einsum::{EagerSessionEinsumExt, EinsumSubscripts};
+use tenferro::{CoreOps, DType, TraceContext};
+use tenferro_einsum::{EagerEinsumOps, EinsumSubscripts};
 
 fn context() -> CpuExecutionContext {
     CpuExecutionContext::from_backend(CpuBackend::with_threads(1).unwrap())
@@ -169,16 +168,12 @@ fn explicit_plain_graph_and_eager_paths_share_only_the_supplied_backend() {
 fn separate_eager_contexts_reject_cross_context_operations() {
     let first = context().eager_runtime().unwrap();
     let second = context().eager_runtime().unwrap();
-    let a = EagerTensor::from_tensor_in(
-        Tensor::from_vec_col_major(vec![1], vec![1.0_f64]).unwrap(),
-        first.clone(),
-    )
-    .unwrap();
-    let b = EagerTensor::from_tensor_in(
-        Tensor::from_vec_col_major(vec![1], vec![2.0_f64]).unwrap(),
-        second,
-    )
-    .unwrap();
+    let a = first
+        .constant_from(Tensor::from_vec_col_major(vec![1], vec![1.0_f64]).unwrap())
+        .unwrap();
+    let b = second
+        .constant_from(Tensor::from_vec_col_major(vec![1], vec![2.0_f64]).unwrap())
+        .unwrap();
     let mut engine = CpuEngine::serial();
     let error = first
         .with_eager_session(&mut engine, |session| session.add(&a, &b))
@@ -434,21 +429,19 @@ fn a_custom_runtime_engine_id_runs_graphs_and_eager_operations() {
     // The eager route installs its einsum/linalg extension modules under the
     // same id, so an extension operation also finds this engine.
     let runtime = context.eager_runtime().expect("custom-id eager runtime");
-    let lhs = EagerTensor::from_tensor_in(
-        Tensor::from_vec_col_major(vec![2, 2], vec![1.0_f64, 2.0, 3.0, 4.0]).unwrap(),
-        Arc::clone(&runtime),
-    )
-    .unwrap();
-    let rhs = EagerTensor::from_tensor_in(
-        Tensor::from_vec_col_major(vec![2, 1], vec![5.0_f64, 6.0]).unwrap(),
-        Arc::clone(&runtime),
-    )
-    .unwrap();
+    let lhs = runtime
+        .constant_from(
+            Tensor::from_vec_col_major(vec![2, 2], vec![1.0_f64, 2.0, 3.0, 4.0]).unwrap(),
+        )
+        .unwrap();
+    let rhs = runtime
+        .constant_from(Tensor::from_vec_col_major(vec![2, 1], vec![5.0_f64, 6.0]).unwrap())
+        .unwrap();
     let subscripts = EinsumSubscripts::new(&[&[0, 1], &[1, 2]], &[0, 2]);
     let mut engine = CpuEngine::serial().with_runtime_engine_id(custom);
     let product = runtime
         .with_eager_session(&mut engine, |session| {
-            session.einsum_subscripts(&[&lhs, &rhs], &subscripts)
+            session.einsum(&[&lhs, &rhs], &subscripts)
         })
         .expect("the custom-id engine finds its einsum extension");
     assert_eq!(
@@ -475,11 +468,12 @@ fn explicit_paths_stay_independent_of_the_default_context() {
 }
 
 /// An implicit entry on a context-owned runtime runs on that context's engine, not
-/// on the process-global one, and falls back to the global context once the owner
-/// is gone.
+/// on the process-global one. Once the owner is gone the entry refuses with
+/// `NoLiveOwner` instead of substituting the global context (#1378); only the
+/// explicitly named bridge still reaches it.
 #[cfg(feature = "global-defaults")]
 #[test]
-fn runtime_engine_follows_the_owning_context_and_falls_back_after_drop() {
+fn runtime_engine_follows_the_owning_context_and_refuses_after_drop() {
     let default_threads = default_context().with_backend(|backend| backend.num_threads());
     let context_threads = if default_threads == 1 { 2 } else { 1 };
     let context = CpuExecutionContext::from_backend(
@@ -526,21 +520,88 @@ fn runtime_engine_follows_the_owning_context_and_falls_back_after_drop() {
         "the owning context's engine is used"
     );
 
-    // Keep the runtime but drop its owner: the dead entry falls back to the
-    // process-global context's engine.
+    // Keep the runtime but drop its owner: the strict entry refuses instead of
+    // substituting the process-global context (#1378).
     drop(context);
-    let fallback = with_runtime_engine(&runtime, |engine| {
+    let mut ran = false;
+    let refused = with_runtime_engine(&runtime, |_engine| ran = true);
+    assert!(
+        matches!(refused, Err(ExecutionContextEntryError::NoLiveOwner)),
+        "an owner-less runtime must not run on the process-global engine: {refused:?}"
+    );
+    assert!(!ran, "the closure must not run without an owning engine");
+
+    // The explicitly named legacy bridge is the only route to the global engine.
+    let fallback = with_runtime_engine_or_global(&runtime, |engine| {
         engine
             .as_any_mut()
             .downcast_mut::<CpuEngine>()
             .map(|engine| engine.num_threads())
     })
-    .expect("the process-global fallback session entry");
+    .expect("the process-global bridge session entry");
     assert_eq!(fallback, Some(default_threads));
 }
 
-/// A default pool built from a thread narrowed to one CPU is still sized and
-/// masked from the main thread's snapshot.
+/// The address of the engine `f`'s session entry hands out, as an identity.
+fn engine_address(engine: &mut dyn ExecutionEngine) -> usize {
+    std::ptr::from_mut(engine).cast::<()>() as usize
+}
+
+/// `with_runtime_engine` runs on exactly the owning context's engine instance,
+/// for each of two live contexts, and never on the process-global engine.
+#[test]
+fn runtime_engine_uses_that_exact_owning_engine() {
+    let first = context();
+    let second = context();
+    let first_engine = first
+        .with_session(|engine| engine_address(engine))
+        .expect("first context entry");
+    let second_engine = second
+        .with_session(|engine| engine_address(engine))
+        .expect("second context entry");
+    assert_ne!(first_engine, second_engine);
+
+    let first_runtime = first.eager_runtime().unwrap();
+    let second_runtime = second.eager_runtime().unwrap();
+    assert_eq!(
+        with_runtime_engine(&first_runtime, engine_address).unwrap(),
+        first_engine
+    );
+    assert_eq!(
+        with_runtime_engine(&second_runtime, engine_address).unwrap(),
+        second_engine
+    );
+    // The bridge takes the same owner while it is live.
+    assert_eq!(
+        with_runtime_engine_or_global(&first_runtime, engine_address).unwrap(),
+        first_engine
+    );
+
+    drop(first);
+    assert!(matches!(
+        with_runtime_engine(&first_runtime, engine_address),
+        Err(ExecutionContextEntryError::NoLiveOwner)
+    ));
+    #[cfg(feature = "global-defaults")]
+    {
+        let global_engine = default_context()
+            .with_session(|engine| engine_address(engine))
+            .expect("global context entry");
+        assert_eq!(
+            with_runtime_engine_or_global(&first_runtime, engine_address).unwrap(),
+            global_engine,
+            "the bridge, and only the bridge, takes the process-global engine"
+        );
+    }
+    #[cfg(not(feature = "global-defaults"))]
+    assert!(matches!(
+        with_runtime_engine_or_global(&first_runtime, engine_address),
+        Err(ExecutionContextEntryError::NoContext)
+    ));
+}
+
+/// A default pool opted in with `RAYON_NUM_THREADS` and built from a thread
+/// narrowed to one CPU still uses the main thread's mask snapshot.
 ///
 /// Its own test process: the first [`CpuBackend::new`] fixes the process-wide
 /// default, so another test in the same binary could legitimately resolve it
@@ -557,7 +618,7 @@ fn default_pool_from_a_narrowed_thread_uses_the_main_mask() {
             !main_cpus.is_empty(),
             "a running process has at least one CPU"
         );
-        let expected = std::thread::available_parallelism().unwrap().get();
+        let expected = 2;
         let first = main_cpus[0];
         let second = *main_cpus.get(1).unwrap_or(&first);
 
@@ -571,7 +632,7 @@ fn default_pool_from_a_narrowed_thread_uses_the_main_mask() {
         .unwrap();
         assert_eq!(
             threads, expected,
-            "the construction thread's one-CPU mask must not size the pool"
+            "the opted-in count applies from a narrowed construction thread"
         );
 
         // A second construction from another mask keeps the fixed count.
@@ -592,7 +653,7 @@ fn default_pool_from_a_narrowed_thread_uses_the_main_mask() {
             assert_eq!(
                 worker_cpus.len(),
                 expected,
-                "a resolved count above one starts that many workers"
+                "the opted-in count starts that many workers"
             );
             for (index, own) in worker_cpus.iter().enumerate() {
                 assert_eq!(
@@ -611,7 +672,7 @@ fn default_pool_from_a_narrowed_thread_uses_the_main_mask() {
             "--nocapture",
         ])
         .env(CHILD, "1")
-        .env_remove("RAYON_NUM_THREADS")
+        .env("RAYON_NUM_THREADS", "2")
         .env_remove("RAYON_RS_NUM_CPUS")
         .output()
         .unwrap();
@@ -724,7 +785,7 @@ fn wait_policy_sets_the_pools_spin_budget() {
         (CpuWaitPolicy::SpinPolls(0), 0),
         (CpuWaitPolicy::SpinPolls(7), 7),
     ] {
-        let (pool, _) = build_pool(Some(2), policy).expect("pool");
+        let (pool, _) = build_pool(2, policy).expect("pool");
         assert_eq!(pool.spin_polls(), expected, "{policy:?}");
     }
 }
@@ -751,4 +812,19 @@ fn backend_with_a_wait_policy_keeps_its_thread_count() {
         CpuBackend::with_threads_and_wait_policy(0, CpuWaitPolicy::Passive),
         Err(CpuThreadError::ZeroThreads)
     ));
+}
+
+/// The implicit process-global backend is serial: the caller owns the threads
+/// and no pool worker starts until the caller opts in.
+#[cfg(feature = "global-defaults")]
+#[test]
+fn global_default_backend_is_serial() {
+    let (threads, worker_cpus) =
+        with_default_backend(|backend| (backend.num_threads(), backend.worker_cpus()));
+    assert_eq!(threads, 1, "the implicit global backend is serial");
+    assert!(
+        worker_cpus.is_empty(),
+        "the implicit global backend starts no worker threads"
+    );
+    assert_eq!(CpuBackend::new().num_threads(), 1);
 }

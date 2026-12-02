@@ -328,13 +328,17 @@ where
         <T::Index as IndexLike>::Id:
             Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     {
-        Self::direct_sum_networks(&[self, other], |tensors, groups| {
-            let pairs: Vec<_> = groups
-                .iter()
-                .map(|group| (group[0].clone(), group[1].clone()))
-                .collect();
-            tensors[0].direct_sum(tensors[1], &pairs)
-        })
+        Self::direct_sum_networks(
+            &[self, other],
+            |lhs, rhs| lhs.axpby(AnyScalar::new_real(1.0), rhs, AnyScalar::new_real(1.0)),
+            |tensors, groups| {
+                let pairs: Vec<_> = groups
+                    .iter()
+                    .map(|group| (group[0].clone(), group[1].clone()))
+                    .collect();
+                tensors[0].direct_sum(tensors[1], &pairs)
+            },
+        )
     }
 
     /// Sum any number of TreeTNs exactly, in one N-ary direct-sum pass.
@@ -355,7 +359,9 @@ where
     ///
     /// # Arguments
     /// * `terms` - The networks to sum; at least one. All must share the
-    ///   topology **and** the site index IDs of `terms[0]`, and one scalar type.
+    ///   topology **and** the site index IDs of `terms[0]`. Node tensors of
+    ///   different scalar types are promoted to their common type, as
+    ///   contraction does.
     ///
     /// # Returns
     /// The exact sum. Each node keeps `terms[0]`'s site legs in their order,
@@ -367,8 +373,8 @@ where
     ///
     /// Returns [`TreeTNOperationError`] when `terms` is empty, when a term has
     /// a different topology or site space than `terms[0]`, or when the
-    /// direct-sum construction of a node tensor (for example mixed scalar
-    /// types) or the resulting [`TreeTN`] fails.
+    /// direct-sum construction of a node tensor (for example a payload that is
+    /// not a supported dense scalar type) or the resulting [`TreeTN`] fails.
     ///
     /// # Examples
     ///
@@ -406,7 +412,11 @@ where
         if let [only] = terms {
             return Ok((*only).clone());
         }
-        Self::direct_sum_networks(terms, |tensors, groups| T::direct_sum_many(tensors, groups))
+        Self::direct_sum_networks(
+            terms,
+            |lhs, rhs| lhs.axpby(AnyScalar::new_real(1.0), rhs, AnyScalar::new_real(1.0)),
+            |tensors, groups| T::direct_sum_many(tensors, groups),
+        )
     }
 
     /// Direct-sum `terms` node by node with `node_sum`, which receives the
@@ -414,7 +424,11 @@ where
     /// name), each listing one bond index per term.
     fn direct_sum_networks(
         terms: &[&Self],
-        node_sum: impl Fn(&[&T], &[Vec<T::Index>]) -> std::result::Result<DirectSumResult<T>, T::Error>,
+        mut single_node_add: impl FnMut(&T, &T) -> std::result::Result<T, T::Error>,
+        mut node_sum: impl FnMut(
+            &[&T],
+            &[Vec<T::Index>],
+        ) -> std::result::Result<DirectSumResult<T>, T::Error>,
     ) -> std::result::Result<Self, TreeTNOperationError>
     where
         V: Ord,
@@ -485,8 +499,7 @@ where
             if groups.is_empty() {
                 let mut sum = tensors[0].clone();
                 for tensor in &tensors[1..] {
-                    sum = sum
-                        .axpby(AnyScalar::new_real(1.0), tensor, AnyScalar::new_real(1.0))
+                    sum = single_node_add(&sum, tensor)
                         .map_err(|e| TreeTNOperationError::from(anyhow::Error::new(e)))?;
                 }
                 result_tensors.push(sum);
@@ -535,7 +548,8 @@ where
     /// Compute a strict linear combination `a * self + b * other`.
     ///
     /// This scales two TreeTNs and adds them with [`add`](Self::add), so the two
-    /// operands must already have the same topology and the same site index IDs.
+    /// operands must already have the same topology and full site indices,
+    /// including prime levels and tags.
     /// No site reindexing or truncation is performed.
     ///
     /// # Arguments
@@ -640,6 +654,89 @@ where
             }
         }
         Ok(())
+    }
+}
+
+impl<V> TreeTN<tensor4all_core::IdxTensor, V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    pub(crate) fn add_on_session(
+        &self,
+        other: &Self,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<Self, TreeTNOperationError> {
+        let session = std::cell::RefCell::new(session);
+        Self::direct_sum_networks(
+            &[self, other],
+            |lhs, rhs| {
+                tensor4all_core::axpby_on_session(
+                    &mut session.borrow_mut(),
+                    lhs,
+                    AnyScalar::new_real(1.0),
+                    rhs,
+                    AnyScalar::new_real(1.0),
+                )
+            },
+            |tensors, groups| {
+                let pairs: Vec<_> = groups
+                    .iter()
+                    .map(|group| (group[0].clone(), group[1].clone()))
+                    .collect();
+                let (tensor, new_indices) = tensor4all_core::direct_sum_on_session(
+                    &mut session.borrow_mut(),
+                    tensors[0],
+                    tensors[1],
+                    &pairs,
+                )?;
+                Ok(DirectSumResult {
+                    tensor,
+                    new_indices,
+                })
+            },
+        )
+    }
+
+    pub(crate) fn add_reindexed_like_self_on_session(
+        &self,
+        other: &Self,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<Self, TreeTNOperationError> {
+        let other_aligned = other.reindex_site_space_like(self)?;
+        self.add_on_session(&other_aligned, session)
+    }
+
+    pub(crate) fn add_many_on_session(
+        terms: &[&Self],
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<Self, TreeTNOperationError> {
+        if let [only] = terms {
+            return Ok((*only).clone());
+        }
+        let session = std::cell::RefCell::new(session);
+        Self::direct_sum_networks(
+            terms,
+            |lhs, rhs| {
+                tensor4all_core::axpby_on_session(
+                    &mut session.borrow_mut(),
+                    lhs,
+                    AnyScalar::new_real(1.0),
+                    rhs,
+                    AnyScalar::new_real(1.0),
+                )
+            },
+            |tensors, groups| {
+                let (tensor, new_indices) = tensor4all_core::direct_sum_many_on_session(
+                    &mut session.borrow_mut(),
+                    tensors,
+                    groups,
+                )?;
+                Ok(DirectSumResult {
+                    tensor,
+                    new_indices,
+                })
+            },
+        )
     }
 }
 

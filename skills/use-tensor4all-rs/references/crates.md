@@ -86,6 +86,7 @@ Direct cross interpolation on integer indices. TCI2 is the primary algorithm; TC
   - `tolerance` default 1e-8; 1e-6 explore, 1e-12 high accuracy.
   - `max_bond_dim` cap to prevent runaway on expensive functions.
   - `seed: Some(42)` for reproducibility.
+- `crossinterpolate2_matrix::<T, F>(source, MatrixShape, local_dims, initial_pivots, TCI2Options)` — chain TCI2 for a genuinely matrix-valued function with shared structure (`F(x) = sum_k a_k(x) U_k V_k^T`); `source` returns whole column-major matrices per point. `crossinterpolate2_matrix_with_rng` takes a caller-owned RNG; the result is `MatrixTCI2Result` (with `MatrixSamplingStats`). All of these, plus `MatrixShape`, are in `tensor4all_tensorci::prelude`. The cache limit is the 256 MiB default and not tunable yet. For unrelated entries prefer separate `crossinterpolate2` fits.
 - `opt_first_pivot::<T, F>(&f, &local_dims, &start, n_iters) -> MultiIndex` — local search for a large-`|f|` pivot.
 - `TensorCI2::to_tensor_train() -> Result<SimpleTensorTrain>`. Convergence: check `result.termination == TCI2Termination::Converged` (bond-error, global-pivot history, and rank stability all met). `MaxBondDimension` / `MaxIterations` are stops, **not** convergence — treat them as "not done".
 
@@ -110,8 +111,17 @@ Shared interpolation plumbing includes `CachedFunction`, `MultiIndex`, packed as
   retained points; unresolved points keep their slots before new discoveries.
   `global_pivots_found` includes still-failing retained points and does not count
   actual injections. Revalidation contributes to `diagnostics.evaluated_points`.
+- On a tree with a vertex of local dimension 1, a guard search whose
+  revalidation and walks found nothing also enumerates every configuration of
+  each small edge side (at most 32 configurations) around its own random starts
+  (#1466); those points count in `diagnostics.evaluated_points` too. The guard
+  stays a randomized search: `Converged` is not a dense-error certificate.
 - Local errors use the configured peak-relative or absolute policy. They are
   sampled estimates, not independent full-network Frobenius error bounds.
+- Candidate expansion also covers branching nodes of degree at least 3 when
+  at least two committed pivots share their local coordinate (#1435), under
+  the existing incoming-rank slack. It keeps every local value in the grid;
+  pivot agreement is a heuristic and does not certify a delta site.
 
 ## tensor4all-quanticstci — high-level quantics TCI
 
@@ -133,9 +143,8 @@ Quantics encoding (binary bits across sites) often yields far lower bond dims. P
 Every constructor returns a `LinearOperator` (from `tensor4all-treetn`). All use **big-endian** bits; `r` = bits per variable (`2^r` grid points).
 
 - Fourier constructors and `FTCore` build TreeTN operators directly. For a
-  Fourier-only build, disable defaults and select a CPU provider such as
-  `tenferro-cpu-platform`. TreeTN defaults leave `simplett-bridge` off; disable
-  defaults on direct compute dependencies when selecting another provider. Add `partitioned`
+  Fourier-only build, disable the transform crate's defaults. TreeTN defaults
+  leave `simplett-bridge` off. Add `partitioned`
   for patched Fourier. The default `simplett-transforms` feature provides the
   other transforms and SimpleTT conversions.
 - `flip_operator(r, BoundaryCondition)`, `shift_operator(r, offset, BoundaryCondition)`, `phase_rotation_operator(r, theta)`, `cumsum_operator(r)`, `quantics_fourier_operator(r, FourierOptions)`, `affine_operator(r, &AffineParams, &bc)`.
@@ -184,20 +193,24 @@ Ports TreeTCI.jl. Cross interpolation on tree-structured graphs → TreeTN.
 
 - `crossinterpolate2()` (tree entry), `TreeTCI2`, `TreeTciGraph`.
 - Tree entry points return `TreeTciRunResult`: access `result.treetn`,
-  `result.ranks`, `result.errors`, and `result.termination`. Optimizers return
+  `result.ranks`, `result.errors`, `result.nglobal_pivots`, and `result.termination`. Optimizers return
   `TreeTciOptimizationResult` with the same diagnostics. `TreeTciTermination`
-  distinguishes `Converged`, `MaxBondDimension`, `MaxIterations`, and
-  `DegenerateCandidateSet` (a bond error could not be measured); convergence
+  distinguishes `Converged`, `MaxBondDimension`, `MaxIterations`,
+  `DegenerateCandidateSet` (a bond error could not be measured), and
+  `LocalThresholdFloor` (`StopRule::Sampled` only, trees with at least two
+  edges: the local truncation threshold was tightened to `1 / E` and `ncheck_history`
+  sweeps there left the sampled error at or above `tolerance`); convergence
   describes sampled errors, not a full-network residual bound.
+- `TreeTciOptions::ncheck_history` defaults to 3 and must be positive; all stopping checks use it. `rank_slack` defaults to 0, preserving `last == min(window)`. Opt-in `0.03` allows rank noise via `last <= min(window) + rank_slack * max(window)`; validate accuracy independently.
 - `tensor4all_treetci::materialize::to_treetn(tci_state, batch_eval, Some(root))` — materialize as TreeTN with a batched evaluator.
-- `optimize_with_proposer` / `optimize_default` return `TreeTciOptimizationResult { ranks, errors, termination, evaluation }`; only `TreeTciTermination::Converged` is convergence (`MaxBondDimension` / `MaxIterations` / `DegenerateCandidateSet` are stops).
+- `optimize_with_proposer` / `optimize_default` return `TreeTciOptimizationResult { ranks, errors, nglobal_pivots, termination, local_threshold_factor, evaluation }`; only `TreeTciTermination::Converged` is convergence (`MaxBondDimension` / `MaxIterations` / `DegenerateCandidateSet` / `LocalThresholdFloor` are stops).
 - `TreeTciInterpolator` — implements `tensor4all_treetn::interpolation::TreeInterpolator` (validated `InterpolationProblem` with named nodes, several or zero active sites per node, absolute tolerance, bond cap, seed). Accept a result only on `InterpolationTermination::Converged`.
 
 ## tensor4all-interpolativeqtt — interpolative QTT
 
 Builds `TreeTN<IdxTensor, usize>` chains for real (`f64`) or complex (`Complex64`) functions.
 
-- `interpolate_single_scale(f, x_min, x_max, num_bits, polynomial_degree, &InterpolativeQttOptions::default())`, the multiscale constructors, and the adaptive constructors return `(tree, site_indices)`. Node names start at `0` and site indices run from the most-significant to least-significant bit level. At a fused level, axis zero varies fastest.
+- `interpolate_single_scale(exec, f, x_min, x_max, num_bits, polynomial_degree, &InterpolativeQttOptions::default())`, the multiscale constructors, and the adaptive constructors return `(tree, site_indices)`. Node names start at `0` and site indices run from the most-significant to least-significant bit level. At a fused level, axis zero varies fastest.
 - Evaluate at one point with `tree.evaluate_point(&site_indices, &bits)` or use `TreeTNCachedEvaluator` for batches.
 - `interpolate_patched_nd` takes a caller-owned CPU execution context. Each `InterpolativePatch` carries its `tree`, ordered `site_indices`, fixed dyadic `prefix`, and absolute per-value `error_estimate` from sampling.
 - Use `invert_qtt::<T>(&tree, &site_indices, &basis, q)` for one-dimensional inverse reconstruction.
@@ -264,8 +277,8 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   host storage. Two fan-out entries run the same driver:
   `patched_interpolate_on_lanes(&mut lanes, ...)` takes a
   `hataori_tenferro::TenferroLanes` and an `Fn + Sync` evaluator (each patch runs
-  in the lane's child session; the root wave and waves smaller than the lane
-  count run one patch at a time), and `patched_interpolate_mpi(&world, &mut
+  on its lane's engine; each lane runs one patch at a time and may claim
+  several patches per wave, while a small wave leaves lanes idle), and `patched_interpolate_mpi(&world, &mut
   lanes, root, ...)` (features `hataori-mpi` / `hataori-mpi-rsmpi-rt`)
   distributes waves over ranks through `hataori::pmap_lanes`, returning
   `Option<result>` (`Some` on the root only). `evaluate` receives a column-major `[n_sites, n_points]`
@@ -366,8 +379,8 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   bit `r_t`, restricting to the child region before adding, so no sum over the
   whole output domain is assembled and each object is reused by its descendants.
   `MergeRefineOptions::output_depth` stops early; `None` refines every selected
-  bit. `target_bond_dim` is a soft rank goal: `None` keeps the trajectory uniform
-  and exact, and `Some(goal)` makes it adaptive — a region is merged without
+  bit. `merge_policy: MergePolicy::Exact` keeps the trajectory uniform and
+  exact; `MergePolicy::RankGoal(NonZeroUsize)` makes it adaptive — a region is merged without
   splitting first and stops as soon as that candidate fits the goal, and a candidate
   above the goal is refined only when the children store no more parameters in total
   than the candidate they replace. A region that stops refining keeps its output
@@ -384,7 +397,12 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   four input children and produce four output children), and the transform is never
   padded. `error_bound` records every measured
   component once, at the level and region where it was measured, so it does not grow
-  with the number of refined regions. `MergeRefineOptions::application` opts into a truncating operator
+  with the number of refined regions. `MergePolicy::Tolerance` compresses without
+  a rank goal, serially comparing unsplit, single-axis and joint candidates by
+  storage. `report().levels` exposes absolute allocations and retained errors;
+  unused allowance carries between potentially merging levels. The original
+  application charge is `application_error_bound`.
+  `MergeRefineOptions::application` opts into a truncating operator
   application: `OperatorApplication::Measured` applies both exactly and with the
   caller's options, measures each leaf's deviation, and charges the sum before any
   compression, rejecting an application error above the allowance;
@@ -392,7 +410,8 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   image and charges proved bounds within `share` of the allowance. All other entry points apply exactly. The `MergeRefineReport` reports `level_count`,
   `applied_operator_count`, `additions`, `projections`, `compression_attempts`,
   `compressions`, `work_items_per_level`, `peak_work_items`, `refined_regions`,
-  `stopped_regions`, region/term counts, `max_bond_dim`,
+  `stopped_regions`, `pruned_regions` (the coverage count under an `output_regions`
+  selection, separate from `error_bound`), region/term counts, `max_bond_dim`,
   `max_transient_bond_dim`, stored parameters, the pinned reference scale, the
   allowance, and the measured bound.
 

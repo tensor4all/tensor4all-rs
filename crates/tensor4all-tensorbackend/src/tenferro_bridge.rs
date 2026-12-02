@@ -3,30 +3,23 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure, Result};
 use num_complex::{Complex32, Complex64};
 use omeco::ScoreFunction;
-#[cfg(feature = "global-defaults")]
-use tenferro::TensorSessionOpsExt;
 use tenferro::{
     program::CoreSemanticOp, CompiledGraph, DType, GraphCompiler, Tensor as NativeTensor,
     TensorRead, TensorScalar, TraceContext,
 };
 use tenferro_einsum::{
-    ConcreteEinsumPlan, ContractionOptimizerOptions, ContractionTree, EinsumSubscripts, Subscripts,
-    TraceContextEinsumExt,
+    ConcreteEinsumPlan, ContractionOptimizerOptions, ContractionTree, EinsumOptions,
+    EinsumSubscripts, Subscripts, TracedEinsumOps,
 };
 #[cfg(feature = "global-defaults")]
-use tenferro_linalg::TensorLinalgExt;
+use tenferro_linalg::LinalgOps;
 
-#[cfg(feature = "global-defaults")]
-use crate::any_scalar::promote_scalar_native;
-#[cfg(feature = "global-defaults")]
-pub(crate) use crate::einsum_ids::build_binary_einsum_ids;
 pub(crate) use crate::einsum_ids::{
     checked_native_einsum_labels, common_dtype, convert_native_tensor_in,
 };
@@ -66,11 +59,9 @@ fn native_tensor_from_vec<T: TensorScalar>(
 use crate::context::CpuExecutionContext;
 #[cfg(feature = "global-defaults")]
 use crate::context::{default_context, with_default_session};
-use crate::memory::release_process_allocator_cached_memory;
+use crate::diagnostics::native_einsum_diagnostics;
 use crate::storage::{storage_dtype_dispatch, Storage, StorageScalar};
 use crate::tensor_element::TensorElement;
-#[cfg(feature = "global-defaults")]
-use crate::BackendScalar;
 use tenferro_cpu::BufferPoolStats;
 
 /// Read-only native tensor input that can either borrow external payload data
@@ -179,55 +170,7 @@ fn native_einsum_profile_enabled() -> bool {
     if FORCE_NATIVE_EINSUM_PROFILE.with(Cell::get) {
         return true;
     }
-    env::var("T4A_PROFILE_NATIVE_EINSUM").is_ok()
-}
-
-fn native_einsum_path_trace_enabled() -> bool {
-    env::var("T4A_TRACE_NATIVE_EINSUM_PATHS").is_ok()
-}
-
-fn native_einsum_path_trace_min_bytes() -> usize {
-    env::var("T4A_TRACE_NATIVE_EINSUM_MIN_BYTES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0)
-}
-
-fn native_einsum_path_trace_max_signatures() -> usize {
-    env::var("T4A_TRACE_NATIVE_EINSUM_MAX_SIGNATURES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(64)
-}
-
-fn native_einsum_pool_trace_enabled() -> bool {
-    env::var("T4A_TRACE_NATIVE_EINSUM_POOL").is_ok()
-}
-
-fn native_einsum_pool_trace_min_output_bytes() -> usize {
-    env::var("T4A_TRACE_NATIVE_EINSUM_POOL_MIN_OUTPUT_BYTES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0)
-}
-
-fn native_einsum_pool_trace_min_retained_bytes() -> usize {
-    env::var("T4A_TRACE_NATIVE_EINSUM_POOL_MIN_RETAINED_BYTES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0)
-}
-
-fn reset_native_einsum_engine_after_call() -> bool {
-    env::var("T4A_RESET_NATIVE_EINSUM_ENGINE_AFTER_CALL").is_ok()
-}
-
-fn reset_native_einsum_buffer_pool_after_call() -> bool {
-    env::var("T4A_RESET_NATIVE_EINSUM_BUFFER_POOL_AFTER_CALL").is_ok()
-}
-
-fn release_allocator_after_native_einsum_call() -> bool {
-    env::var("T4A_RELEASE_ALLOCATOR_AFTER_NATIVE_EINSUM_CALL").is_ok()
+    native_einsum_diagnostics().profile
 }
 
 #[cfg(all(test, feature = "global-defaults"))]
@@ -315,7 +258,7 @@ fn cached_concrete_einsum_plan(
     }
 
     let plan = Arc::new(
-        ConcreteEinsumPlan::prepare_read_subscripts(inputs, einsum_subscripts)
+        ConcreteEinsumPlan::prepare(inputs, einsum_subscripts, &EinsumOptions::default())
             .map_err(|error| anyhow!("native einsum session plan preparation failed: {error}"))?,
     );
     CONCRETE_EINSUM_PLAN_CACHE.with(|cache| {
@@ -566,14 +509,13 @@ fn maybe_trace_native_einsum_path(
     operands: &[(&NativeTensor, &[u32])],
     output_ids: &[u32],
 ) {
-    if !native_einsum_path_trace_enabled() {
+    let diagnostics = native_einsum_diagnostics();
+    if !diagnostics.trace_paths {
         return;
     }
     let signature = native_einsum_signature(path, operands, output_ids);
     let report = match native_einsum_time_optimized_plan_report(&signature) {
-        Ok(report) if report.peak_intermediate_bytes >= native_einsum_path_trace_min_bytes() => {
-            report
-        }
+        Ok(report) if report.peak_intermediate_bytes >= diagnostics.path_min_bytes => report,
         Ok(_) => return,
         Err(err) => {
             eprintln!("native_einsum path trace failed: {err:#}");
@@ -581,7 +523,7 @@ fn maybe_trace_native_einsum_path(
         }
     };
 
-    let max_signatures = native_einsum_path_trace_max_signatures();
+    let max_signatures = diagnostics.path_max_signatures;
     let should_trace = NATIVE_EINSUM_TRACE_STATE.with(|state| {
         let mut state = state.borrow_mut();
         if state.len() >= max_signatures || state.contains(&signature) {
@@ -609,7 +551,7 @@ fn maybe_trace_native_einsum_path(
     for line in report.lines {
         eprintln!("{line}");
     }
-    if env::var("T4A_TRACE_NATIVE_EINSUM_COMPARE_BALANCED").is_ok() {
+    if diagnostics.compare_balanced {
         match native_einsum_balanced_plan_report(&signature) {
             Ok(balanced) => {
                 for line in balanced.lines {
@@ -727,7 +669,7 @@ fn compile_native_einsum_program(
             .collect::<Vec<_>>()
             .as_slice(),
     );
-    let mut trace = TraceContext::new();
+    let trace = TraceContext::new();
     let trace_inputs = input_specs
         .into_iter()
         .map(|spec| {
@@ -752,11 +694,17 @@ fn compile_native_einsum_program(
                 .ok_or_else(|| anyhow!("native einsum promotion returned no output"))
         })
         .collect::<Result<Vec<_>>>()?;
+    let trace_inputs = trace_inputs
+        .into_iter()
+        .map(|value| trace.derive_tensor(value))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| anyhow!("native einsum input tracing failed: {e}"))?;
+    let trace_input_refs = trace_inputs.iter().collect::<Vec<_>>();
     let output = trace
-        .einsum_subscripts(&trace_inputs, subscripts)
+        .einsum(&trace_input_refs, subscripts)
         .map_err(|e| anyhow!("native einsum tracing failed: {e}"))?;
     let graph = trace
-        .finish(&[output])
+        .finish(&[output.trace_value()])
         .map_err(|e| anyhow!("native einsum graph finalization failed: {e}"))?;
     compiler
         .compile_traced_graph(&graph)
@@ -773,20 +721,21 @@ fn run_cached_native_einsum(
     build: impl FnOnce(&mut GraphCompiler) -> Result<CompiledGraph>,
     execute: impl FnOnce(&CpuExecutionContext, &CompiledGraph) -> Result<NativeTensor>,
 ) -> Result<NativeTensor> {
-    let trace_pool = native_einsum_pool_trace_enabled();
+    let diagnostics = native_einsum_diagnostics();
+    let trace_pool = diagnostics.trace_pool;
     let pool_before = trace_pool.then(|| pool_stats(ctx)).transpose()?;
     // Compile under the compiler lock only; the graph then runs under the
     // context's engine lock. Holding both would make a compile wait for a graph
     // that is running.
-    let program = build(&mut ctx.lock_compiler())?;
+    let program = build(&mut *ctx.lock_compiler().map_err(anyhow::Error::new)?)?;
     let result = execute(ctx, &program)?;
     if trace_pool {
         let pool_after = pool_stats(ctx)?;
         let output_bytes = native_tensor_bytes(&result);
-        let retained_threshold = native_einsum_pool_trace_min_retained_bytes();
+        let retained_threshold = diagnostics.pool_min_retained_bytes;
         if pool_after != pool_before.unwrap_or_default()
             && pool_after.capacity_bytes >= retained_threshold
-            || output_bytes >= native_einsum_pool_trace_min_output_bytes()
+            || output_bytes >= diagnostics.pool_min_output_bytes
         {
             let before = pool_before.unwrap_or_default();
             eprintln!(
@@ -797,52 +746,6 @@ fn run_cached_native_einsum(
                 pool_after.capacity_bytes as f64 / (1024.0 * 1024.0),
                 result.shape(),
                 output_bytes as f64 / (1024.0 * 1024.0),
-            );
-        }
-    }
-    if reset_native_einsum_engine_after_call() {
-        let before_reset = trace_pool.then(|| pool_stats(ctx)).transpose()?;
-        ctx.reset_graph_runtime().map_err(anyhow::Error::new)?;
-        if trace_pool
-            && before_reset.unwrap_or_default().capacity_bytes
-                >= native_einsum_pool_trace_min_retained_bytes()
-        {
-            let before = before_reset.unwrap_or_default();
-            let after = pool_stats(ctx)?;
-            eprintln!(
-                "native_einsum engine_reset before_buffers={} before_capacity={:.3} MiB after_buffers={} after_capacity={:.3} MiB",
-                before.buffers,
-                before.capacity_bytes as f64 / (1024.0 * 1024.0),
-                after.buffers,
-                after.capacity_bytes as f64 / (1024.0 * 1024.0),
-            );
-        }
-    } else if reset_native_einsum_buffer_pool_after_call() {
-        let before_clear = trace_pool.then(|| pool_stats(ctx)).transpose()?;
-        ctx.reset_graph_buffer_pool().map_err(anyhow::Error::new)?;
-        if trace_pool
-            && before_clear.unwrap_or_default().capacity_bytes
-                >= native_einsum_pool_trace_min_retained_bytes()
-        {
-            let before = before_clear.unwrap_or_default();
-            let after = pool_stats(ctx)?;
-            eprintln!(
-                "native_einsum pool_reset before_buffers={} before_capacity={:.3} MiB after_buffers={} after_capacity={:.3} MiB",
-                before.buffers,
-                before.capacity_bytes as f64 / (1024.0 * 1024.0),
-                after.buffers,
-                after.capacity_bytes as f64 / (1024.0 * 1024.0),
-            );
-        }
-    }
-    if release_allocator_after_native_einsum_call() {
-        let report = release_process_allocator_cached_memory();
-        if trace_pool && (report.released_bytes.unwrap_or(0) > 0 || report.success == Some(true)) {
-            eprintln!(
-                "native_einsum allocator_pressure_relief supported={} released_bytes={:?} success={:?}",
-                report.supported,
-                report.released_bytes,
-                report.success,
             );
         }
     }
@@ -897,7 +800,7 @@ fn execute_native_einsum_reads(
         // rejection is mapped here rather than through the tenferro-tensor-typed
         // session helper.
         return ctx
-            .with_session(|engine| plan.execute_read(inputs, engine))
+            .with_session(|engine| plan.execute(inputs, engine))
             .map_err(|entry| {
                 anyhow::Error::new(entry).context("native einsum session entry failed")
             })?
@@ -1163,97 +1066,6 @@ pub fn storage_payload_native_read_input(
     else Err(anyhow!("unsupported storage scalar type").into()))
 }
 
-/// Materialize a native tensor into dense storage.
-/// # Errors
-///
-/// Returns a [`BridgeError`] when the tensor has an external scalar kind, when
-/// reading its host slice fails, or when the dense storage materialization
-/// fails.
-pub fn native_tensor_primal_to_storage(
-    tensor: &NativeTensor,
-) -> std::result::Result<Storage, BridgeError> {
-    match tensor.dtype() {
-        DType::F32 => Storage::from_dense_col_major(
-            native_slice::<f32>(tensor, "failed to read f32 native tensor")?.to_vec(),
-            tensor.shape(),
-        )
-        .map_err(|e| {
-            BridgeError::from(anyhow!(
-                "native tensor snapshot materialization failed: {e}"
-            ))
-        }),
-        DType::F64 => Storage::from_dense_col_major(
-            native_slice::<f64>(tensor, "failed to read f64 native tensor")?.to_vec(),
-            tensor.shape(),
-        )
-        .map_err(|e| {
-            BridgeError::from(anyhow!(
-                "native tensor snapshot materialization failed: {e}"
-            ))
-        }),
-        DType::I32 => Storage::from_dense_col_major(
-            native_slice::<i32>(tensor, "failed to read i32 native tensor")?
-                .iter()
-                .map(|&value| value as f64)
-                .collect::<Vec<_>>(),
-            tensor.shape(),
-        )
-        .map_err(|e| {
-            BridgeError::from(anyhow!(
-                "native tensor snapshot materialization failed: {e}"
-            ))
-        }),
-        DType::I64 => Storage::from_dense_col_major(
-            native_slice::<i64>(tensor, "failed to read i64 native tensor")?
-                .iter()
-                .map(|&value| value as f64)
-                .collect::<Vec<_>>(),
-            tensor.shape(),
-        )
-        .map_err(|e| {
-            BridgeError::from(anyhow!(
-                "native tensor snapshot materialization failed: {e}"
-            ))
-        }),
-        DType::Bool => Storage::from_dense_col_major(
-            native_slice::<bool>(tensor, "failed to read bool native tensor")?
-                .iter()
-                .map(|&value| if value { 1.0 } else { 0.0 })
-                .collect::<Vec<_>>(),
-            tensor.shape(),
-        )
-        .map_err(|e| {
-            BridgeError::from(anyhow!(
-                "native tensor snapshot materialization failed: {e}"
-            ))
-        }),
-        DType::C32 => Storage::from_dense_col_major(
-            native_slice::<Complex32>(tensor, "failed to read c32 native tensor")?.to_vec(),
-            tensor.shape(),
-        )
-        .map_err(|e| {
-            BridgeError::from(anyhow!(
-                "native tensor snapshot materialization failed: {e}"
-            ))
-        }),
-        DType::C64 => Storage::from_dense_col_major(
-            native_slice::<Complex64>(tensor, "failed to read c64 native tensor")?.to_vec(),
-            tensor.shape(),
-        )
-        .map_err(|e| {
-            BridgeError::from(anyhow!(
-                "native tensor snapshot materialization failed: {e}"
-            ))
-        }),
-        DType::External(_) => Err(BridgeError::from(anyhow::Error::new(
-            tenferro_tensor::Error::unsupported(
-                "dense storage",
-                "external scalar kinds cannot be materialized into dense storage",
-            ),
-        ))),
-    }
-}
-
 /// Materialize dense column-major values from a native tensor.
 /// # Errors
 ///
@@ -1330,21 +1142,6 @@ pub fn native_tensor_primal_to_diag<T: TensorElement>(
     <T as TensorElement>::diag_values_from_native_temp(&promoted).map_err(BridgeError::from)
 }
 
-/// Reshape a native tensor without changing its column-major linearization.
-/// # Errors
-///
-/// Fails with a `CpuExecutionContextError` when the default context's engine is
-/// already borrowed on this thread, or when the shape `logical_dims` and the
-/// element count of `tensor` do not match.
-#[cfg(feature = "global-defaults")]
-pub fn reshape_col_major_native_tensor(
-    tensor: &NativeTensor,
-    logical_dims: &[usize],
-) -> Result<NativeTensor> {
-    with_default_session(|session| tensor.reshape(logical_dims, session))
-        .map_err(|e| anyhow!("native reshape failed: {e}"))
-}
-
 /// Compute a QR decomposition on a native tensor.
 /// # Errors
 ///
@@ -1354,241 +1151,9 @@ pub fn reshape_col_major_native_tensor(
 pub fn qr_native_tensor(
     tensor: &NativeTensor,
 ) -> std::result::Result<(NativeTensor, NativeTensor), BridgeError> {
-    let (q, r) = with_default_session(|session| tensor.qr(session))
+    let tenferro_linalg::Qr { q, r } = with_default_session(|session| tensor.qr(session))
         .map_err(|e| anyhow!("native QR failed: {e}"))?;
     Ok((q, r))
-}
-
-/// Compute an SVD on a native tensor.
-/// # Errors
-///
-/// Fails with a `CpuExecutionContextError` when the default context's engine is
-/// already borrowed on this thread, or when the backend SVD reports a
-/// non-convergence failure.
-#[cfg(feature = "global-defaults")]
-pub fn svd_native_tensor(
-    tensor: &NativeTensor,
-) -> Result<(NativeTensor, NativeTensor, NativeTensor)> {
-    let (u, s, vt) = with_default_session(|session| tensor.svd(session))
-        .map_err(|e| anyhow!("native SVD failed: {e}"))?;
-    Ok((u, s, vt))
-}
-
-/// Sum all elements of a native tensor, returning a dynamic scalar.
-/// # Errors
-///
-/// Returns a [`BridgeError`] when the backend reduction fails, when the
-/// reduced result cannot read back its host slice, or when the scalar cannot
-/// be wrapped as a [`BackendScalar`].
-#[cfg(feature = "global-defaults")]
-pub fn sum_native_tensor(tensor: &NativeTensor) -> std::result::Result<BackendScalar, BridgeError> {
-    let reduced = if tensor.shape().is_empty() {
-        tensor
-            .duplicate()
-            .map_err(|e| anyhow!("native scalar duplication failed: {e}"))?
-    } else {
-        let axes: Vec<usize> = (0..tensor.shape().len()).collect();
-        with_default_session(|session| tensor.reduce_sum(Some(&axes), session))
-            .map_err(|e| anyhow!("native sum failed: {e}"))?
-    };
-    Ok(BackendScalar::from_native(reduced)?)
-}
-
-/// Return the tangent tensor when present.
-///
-/// Plain `Tensor` values do not carry tangent storage, so this bridge returns
-/// `None`.
-pub fn tangent_native_tensor(_tensor: &NativeTensor) -> Option<NativeTensor> {
-    None
-}
-
-/// Multiply a native tensor by a dynamic scalar.
-/// # Errors
-///
-/// Returns a [`BridgeError`] when `tensor` or `scalar` cannot be promoted to a
-/// common dtype, when the dtype is integer, bool, or external, or when the
-/// backend rejects the scaled tensor.
-#[cfg(feature = "global-defaults")]
-pub fn scale_native_tensor(
-    tensor: &NativeTensor,
-    scalar: &BackendScalar,
-) -> std::result::Result<NativeTensor, BridgeError> {
-    let target = common_dtype(&[tensor.dtype(), scalar.as_native().dtype()]);
-    let tensor = convert_tensor(tensor, target)?;
-    let scalar = promote_scalar_native(scalar.as_native(), target)?;
-
-    match target {
-        DType::F32 => {
-            let factor = native_slice::<f32>(&scalar, "failed to read promoted f32 scalar")?
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("failed to read promoted f32 scalar"))?;
-            let values = native_slice::<f32>(&tensor, "failed to read promoted f32 tensor")?
-                .iter()
-                .map(|&value| value * factor)
-                .collect::<Vec<_>>();
-            native_tensor_from_vec(tensor.shape().to_vec(), values)
-        }
-        DType::F64 => {
-            let factor = native_slice::<f64>(&scalar, "failed to read promoted f64 scalar")?
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("failed to read promoted f64 scalar"))?;
-            let values = native_slice::<f64>(&tensor, "failed to read promoted f64 tensor")?
-                .iter()
-                .map(|&value| value * factor)
-                .collect::<Vec<_>>();
-            native_tensor_from_vec(tensor.shape().to_vec(), values)
-        }
-        DType::C32 => {
-            let factor = native_slice::<Complex32>(&scalar, "failed to read promoted c32 scalar")?
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("failed to read promoted c32 scalar"))?;
-            let values = native_slice::<Complex32>(&tensor, "failed to read promoted c32 tensor")?
-                .iter()
-                .map(|&value| value * factor)
-                .collect::<Vec<_>>();
-            native_tensor_from_vec(tensor.shape().to_vec(), values)
-        }
-        DType::C64 => {
-            let factor = native_slice::<Complex64>(&scalar, "failed to read promoted c64 scalar")?
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("failed to read promoted c64 scalar"))?;
-            let values = native_slice::<Complex64>(&tensor, "failed to read promoted c64 tensor")?
-                .iter()
-                .map(|&value| value * factor)
-                .collect::<Vec<_>>();
-            native_tensor_from_vec(tensor.shape().to_vec(), values)
-        }
-        DType::I32 | DType::I64 | DType::Bool => {
-            Err(anyhow!("scale_native_tensor does not support integer/bool tensors").into())
-        }
-        DType::External(_) => Err(BridgeError::from(anyhow::Error::new(
-            tenferro_tensor::Error::unsupported(
-                "scaling",
-                "external scalar kinds are not scalable dtypes",
-            ),
-        ))),
-    }
-}
-
-/// Compute `a * lhs + b * rhs`.
-/// # Errors
-///
-/// Returns a [`BridgeError`] when `lhs` and `rhs` have different shapes, when
-/// the operands cannot be promoted to a common dtype, when the dtype is
-/// integer, bool, or external, or when the backend rejects the result.
-#[cfg(feature = "global-defaults")]
-pub fn axpby_native_tensor(
-    lhs: &NativeTensor,
-    a: &BackendScalar,
-    rhs: &NativeTensor,
-    b: &BackendScalar,
-) -> std::result::Result<NativeTensor, BridgeError> {
-    if lhs.shape() != rhs.shape() {
-        return Err(BridgeError::from(anyhow!(
-            "axpby requires matching tensor shapes, got lhs {:?} and rhs {:?}",
-            lhs.shape(),
-            rhs.shape()
-        )));
-    }
-
-    let target = common_dtype(&[
-        lhs.dtype(),
-        rhs.dtype(),
-        a.as_native().dtype(),
-        b.as_native().dtype(),
-    ]);
-    let lhs = convert_tensor(lhs, target)?;
-    let rhs = convert_tensor(rhs, target)?;
-    let a = promote_scalar_native(a.as_native(), target)?;
-    let b = promote_scalar_native(b.as_native(), target)?;
-
-    match target {
-        DType::F32 => {
-            let a = native_slice::<f32>(&a, "failed to read promoted f32 scalar a")?
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("failed to read promoted f32 scalar a"))?;
-            let b = native_slice::<f32>(&b, "failed to read promoted f32 scalar b")?
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("failed to read promoted f32 scalar b"))?;
-            let lhs_values = native_slice::<f32>(&lhs, "failed to read promoted f32 lhs")?;
-            let rhs_values = native_slice::<f32>(&rhs, "failed to read promoted f32 rhs")?;
-            let values = lhs_values
-                .iter()
-                .zip(rhs_values.iter())
-                .map(|(&x, &y)| a * x + b * y)
-                .collect::<Vec<_>>();
-            native_tensor_from_vec(lhs.shape().to_vec(), values)
-        }
-        DType::F64 => {
-            let a = native_slice::<f64>(&a, "failed to read promoted f64 scalar a")?
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("failed to read promoted f64 scalar a"))?;
-            let b = native_slice::<f64>(&b, "failed to read promoted f64 scalar b")?
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("failed to read promoted f64 scalar b"))?;
-            let lhs_values = native_slice::<f64>(&lhs, "failed to read promoted f64 lhs")?;
-            let rhs_values = native_slice::<f64>(&rhs, "failed to read promoted f64 rhs")?;
-            let values = lhs_values
-                .iter()
-                .zip(rhs_values.iter())
-                .map(|(&x, &y)| a * x + b * y)
-                .collect::<Vec<_>>();
-            native_tensor_from_vec(lhs.shape().to_vec(), values)
-        }
-        DType::C32 => {
-            let a = native_slice::<Complex32>(&a, "failed to read promoted c32 scalar a")?
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("failed to read promoted c32 scalar a"))?;
-            let b = native_slice::<Complex32>(&b, "failed to read promoted c32 scalar b")?
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("failed to read promoted c32 scalar b"))?;
-            let lhs_values = native_slice::<Complex32>(&lhs, "failed to read promoted c32 lhs")?;
-            let rhs_values = native_slice::<Complex32>(&rhs, "failed to read promoted c32 rhs")?;
-            let values = lhs_values
-                .iter()
-                .zip(rhs_values.iter())
-                .map(|(&x, &y)| a * x + b * y)
-                .collect::<Vec<_>>();
-            native_tensor_from_vec(lhs.shape().to_vec(), values)
-        }
-        DType::C64 => {
-            let a = native_slice::<Complex64>(&a, "failed to read promoted c64 scalar a")?
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("failed to read promoted c64 scalar a"))?;
-            let b = native_slice::<Complex64>(&b, "failed to read promoted c64 scalar b")?
-                .first()
-                .copied()
-                .ok_or_else(|| anyhow!("failed to read promoted c64 scalar b"))?;
-            let lhs_values = native_slice::<Complex64>(&lhs, "failed to read promoted c64 lhs")?;
-            let rhs_values = native_slice::<Complex64>(&rhs, "failed to read promoted c64 rhs")?;
-            let values = lhs_values
-                .iter()
-                .zip(rhs_values.iter())
-                .map(|(&x, &y)| a * x + b * y)
-                .collect::<Vec<_>>();
-            native_tensor_from_vec(lhs.shape().to_vec(), values)
-        }
-        DType::I32 | DType::I64 | DType::Bool => {
-            Err(anyhow!("axpby_native_tensor does not support integer/bool tensors").into())
-        }
-        DType::External(_) => Err(BridgeError::from(anyhow::Error::new(
-            tenferro_tensor::Error::unsupported(
-                "axpby",
-                "external scalar kinds are not axpby dtypes",
-            ),
-        ))),
-    }
 }
 
 /// Execute a cached einsum over owned native tensors.
@@ -2151,58 +1716,6 @@ pub fn einsum_native_tensor_reads_in(
     cached_einsum_native_reads(ctx, &read_inputs, &subscripts)
 }
 
-/// Permute axes of a native tensor.
-/// # Errors
-///
-/// Returns a [`BridgeError`] when `perm` is not a permutation of `tensor`'s
-/// axes or when the backend transpose fails.
-#[cfg(feature = "global-defaults")]
-pub fn permute_native_tensor(
-    tensor: &NativeTensor,
-    perm: &[usize],
-) -> std::result::Result<NativeTensor, BridgeError> {
-    with_default_session(|session| tensor.transpose(perm, session))
-        .map_err(|e| anyhow!("native permute failed: {e}"))
-        .map_err(BridgeError::from)
-}
-
-/// Contract two native tensors along matching axes.
-/// # Errors
-///
-/// Returns an error when `axes_a`/`axes_b` are out of bounds or have differing
-/// lengths, when the contracted dimensions do not match, or when the backend
-/// einsum fails.
-#[cfg(feature = "global-defaults")]
-pub fn contract_native_tensor(
-    lhs: &NativeTensor,
-    axes_a: &[usize],
-    rhs: &NativeTensor,
-    axes_b: &[usize],
-) -> Result<NativeTensor> {
-    let (lhs_ids, rhs_ids, output_ids) =
-        build_binary_einsum_ids(lhs.shape().len(), axes_a, rhs.shape().len(), axes_b)?;
-    let lhs_ids_usize = lhs_ids.iter().map(|&id| id as usize).collect::<Vec<_>>();
-    let rhs_ids_usize = rhs_ids.iter().map(|&id| id as usize).collect::<Vec<_>>();
-    let output_ids_usize = output_ids.iter().map(|&id| id as usize).collect::<Vec<_>>();
-    let operands = [
-        (lhs, lhs_ids_usize.as_slice()),
-        (rhs, rhs_ids_usize.as_slice()),
-    ];
-    einsum_native_tensors(&operands, &output_ids_usize)
-}
-
-/// Compute the outer product of two native tensors.
-/// # Errors
-///
-/// Returns a [`BridgeError`] when the underlying einsum contraction fails.
-#[cfg(feature = "global-defaults")]
-pub fn outer_product_native_tensor(
-    lhs: &NativeTensor,
-    rhs: &NativeTensor,
-) -> std::result::Result<NativeTensor, BridgeError> {
-    contract_native_tensor(lhs, &[], rhs, &[]).map_err(BridgeError::from)
-}
-
 /// Conjugate a native tensor.
 /// # Errors
 ///
@@ -2236,98 +1749,6 @@ pub fn conj_native_tensor(tensor: &NativeTensor) -> std::result::Result<NativeTe
                 .collect::<Vec<_>>(),
         ),
     }
-}
-
-/// Permute storage by round-tripping through native tensors.
-/// # Errors
-///
-/// Returns a [`BridgeError`] when the storage-to-native conversion, the
-/// permutation, or the native-to-storage conversion fails.
-#[cfg(feature = "global-defaults")]
-pub fn permute_storage_native(
-    storage: &Storage,
-    logical_dims: &[usize],
-    perm: &[usize],
-) -> std::result::Result<Storage, BridgeError> {
-    let native = storage_to_native_tensor(storage, logical_dims)?;
-    let permuted = permute_native_tensor(&native, perm)?;
-    native_tensor_primal_to_storage(&permuted)
-}
-
-/// Contract storages via native tensors.
-/// # Errors
-///
-/// Returns a [`BridgeError`] when either storage-to-native conversion, the
-/// contraction, or the native-to-storage conversion fails.
-#[cfg(feature = "global-defaults")]
-pub fn contract_storage_native(
-    storage_a: &Storage,
-    dims_a: &[usize],
-    axes_a: &[usize],
-    storage_b: &Storage,
-    dims_b: &[usize],
-    axes_b: &[usize],
-    _result_dims: &[usize],
-) -> std::result::Result<Storage, BridgeError> {
-    let lhs = storage_to_native_tensor(storage_a, dims_a)?;
-    let rhs = storage_to_native_tensor(storage_b, dims_b)?;
-    let result = contract_native_tensor(&lhs, axes_a, &rhs, axes_b)?;
-    native_tensor_primal_to_storage(&result)
-}
-
-/// Outer-product storages via native tensors.
-/// # Errors
-///
-/// Returns a [`BridgeError`] when either storage-to-native conversion, the
-/// outer product, or the native-to-storage conversion fails.
-#[cfg(feature = "global-defaults")]
-pub fn outer_product_storage_native(
-    lhs: &Storage,
-    lhs_dims: &[usize],
-    rhs: &Storage,
-    rhs_dims: &[usize],
-    _result_dims: &[usize],
-) -> std::result::Result<Storage, BridgeError> {
-    let lhs = storage_to_native_tensor(lhs, lhs_dims)?;
-    let rhs = storage_to_native_tensor(rhs, rhs_dims)?;
-    let result = outer_product_native_tensor(&lhs, &rhs)?;
-    native_tensor_primal_to_storage(&result)
-}
-
-/// Scale storage by a scalar via native tensors.
-/// # Errors
-///
-/// Returns a [`BridgeError`] when the storage-to-native conversion, the
-/// scaling, or the native-to-storage conversion fails.
-#[cfg(feature = "global-defaults")]
-pub fn scale_storage_native(
-    storage: &Storage,
-    logical_dims: &[usize],
-    scalar: &BackendScalar,
-) -> std::result::Result<Storage, BridgeError> {
-    let native = storage_to_native_tensor(storage, logical_dims)?;
-    let scaled = scale_native_tensor(&native, scalar)?;
-    native_tensor_primal_to_storage(&scaled)
-}
-
-/// Compute `a * lhs + b * rhs` over storages via native tensors.
-/// # Errors
-///
-/// Returns a [`BridgeError`] when either storage-to-native conversion, the
-/// axpby, or the native-to-storage conversion fails.
-#[cfg(feature = "global-defaults")]
-pub fn axpby_storage_native(
-    lhs: &Storage,
-    lhs_dims: &[usize],
-    a: &BackendScalar,
-    rhs: &Storage,
-    rhs_dims: &[usize],
-    b: &BackendScalar,
-) -> std::result::Result<Storage, BridgeError> {
-    let lhs = storage_to_native_tensor(lhs, lhs_dims)?;
-    let rhs = storage_to_native_tensor(rhs, rhs_dims)?;
-    let combined = axpby_native_tensor(&lhs, a, &rhs, b)?;
-    native_tensor_primal_to_storage(&combined)
 }
 
 #[cfg(all(test, feature = "global-defaults"))]

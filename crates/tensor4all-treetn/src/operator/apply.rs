@@ -73,8 +73,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use tensor4all_core::{
-    DynIndex, IdxTensor, IndexLike, LinearizationOrder, SvdTruncationPolicy, TensorIndex,
-    TensorLike,
+    DynIndex, IdxTensor, IndexLike, SvdTruncationPolicy, TensorIndex, TensorLike,
 };
 
 use super::index_mapping::IndexMapping;
@@ -85,12 +84,15 @@ use crate::error::{
     format_anyhow_error, LinearOperatorIndexApplyError, LinearOperatorIndexBindingError,
     LinearOperatorTaggedApplyError,
 };
+#[cfg(test)]
+use crate::operator::compose::compose_exclusive_linear_operators;
 use crate::operator::compose::{
-    any_complex_operator, compose_exclusive_linear_operators,
-    compose_exclusive_linear_operators_unchecked, identity_factor, in_common_dtype,
+    any_complex_operator, compose_exclusive_linear_operators_unchecked_with,
+    compose_exclusive_linear_operators_with, ComposeOps, GlobalComposeOps, SessionComposeOps,
 };
 use crate::treetn::contraction::{
-    contract, ContractionMethod, ContractionOptions, IdentityNodes, SrcOptions,
+    contract, contract_local_exact, ContractionMethod, ContractionOptions, ContractionTopology,
+    IdentityNodes, SrcOptions,
 };
 use crate::treetn::TreeTN;
 
@@ -104,6 +106,8 @@ use crate::treetn::TreeTN;
 /// state/operator link pair into one product link. It does not materialize the
 /// full state or operator tensor. Truncation fields such as `max_bond_dim`,
 /// `svd_policy`, and `qr_rtol` are ignored by the naive path.
+/// No orthogonal gauge is established: the result has no canonical region or
+/// form. Canonicalize it explicitly when a certified center is needed.
 ///
 /// # Defaults
 ///
@@ -174,8 +178,10 @@ pub struct ApplyOptions<V> {
     /// `None` keeps the default centre: the smaller-named
     /// chain endpoint on a chain, otherwise the smallest node name. Set it to an
     /// interior node (for example the one with the largest bonds) to keep the
-    /// result canonical there and to start zip-up from that side. A centre that
-    /// is not a node of the state is rejected before any contraction work.
+    /// result canonical there and to start zip-up from that side. Naive local
+    /// apply only validates the center and returns an uncertified gauge; it
+    /// does not factorize tensors. A centre that is not a node of the state is
+    /// rejected before any contraction work.
     pub center: Option<V>,
 }
 
@@ -292,7 +298,8 @@ impl<V> ApplyOptions<V> {
 /// With [`ApplyOptions::naive`], this function uses a dedicated local exact
 /// apply path instead of the generic dense [`ContractionMethod::Naive`] TreeTN
 /// contraction. No full state/operator tensor is materialized; bonds may grow
-/// as state/operator product links.
+/// as state/operator product links. Local contraction does not establish an
+/// orthogonal gauge, so the result has no canonical region or form.
 ///
 /// # Partial operators
 ///
@@ -328,10 +335,12 @@ impl<V> ApplyOptions<V> {
 ///
 /// Consequently the untouched region is left at its input bond dimensions, which
 /// is what "exact" means here; compress the result afterwards if that region
-/// should be smaller. Only the general tree schedule passes nodes through; a
-/// chain-shaped state keeps the chain schedule, which conditions both operands up
-/// front and shrinks at the centre afterwards, and factorizes every node. The
-/// `Fit`, `Src` and `Naive` methods contract every filled-in node too.
+/// should be smaller. On a chain-shaped state, exact zip-up with spectator
+/// identity nodes falls through to the general tree schedule so untouched
+/// spectator subtrees pass through; truncated chain zip-up keeps the chain
+/// schedule, which conditions both operands up front and shrinks at the centre
+/// afterwards, and factorizes every node. The `Fit`, `Src` and `Naive` methods
+/// contract every filled-in node too.
 ///
 /// # Arguments
 ///
@@ -486,8 +495,13 @@ where
     };
 
     let contracted = if options.method == ContractionMethod::Naive {
-        apply_linear_operator_naive_local(&full_operator, &transformed_state, &center)
-            .context("Failed to locally apply state with operator")?
+        contract_local_exact(
+            &transformed_state,
+            full_operator.mpo(),
+            &center,
+            ContractionTopology::PreserveInputTopology,
+        )
+        .context("Failed to locally apply state with operator")?
     } else if options.method == ContractionMethod::Zipup {
         transformed_state
             .contract_zipup_skipping_identity_nodes(
@@ -511,6 +525,86 @@ where
     // 4. Transform operator's output indices to true output indices
     let result = transform_output_to_true(&full_operator, contracted)?;
 
+    Ok(result)
+}
+
+pub(crate) fn apply_linear_operator_on_session<V>(
+    operator: &LinearOperator<IdxTensor, V>,
+    state: &TreeTN<IdxTensor, V>,
+    options: ApplyOptions<V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let center: V = match options.center.as_ref() {
+        Some(center) => {
+            if state.node_index(center).is_none() {
+                return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
+                    "apply_linear_operator_on_session: contraction center {center:?} is not a node of the state"
+                )));
+            }
+            center.clone()
+        }
+        None => state.preferred_contraction_center().ok_or_else(|| {
+            TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
+                "apply_linear_operator_on_session: empty state"
+            ))
+        })?,
+    };
+
+    let state_nodes: HashSet<V> = state.node_names().into_iter().collect();
+    let op_nodes: HashSet<V> = operator.node_names();
+
+    let (full_operator, identity_nodes) = if op_nodes == state_nodes {
+        let operator = if options.method == ContractionMethod::Naive {
+            embed_full_operator_on_state_topology_for_naive(operator, state)?
+        } else {
+            operator.clone()
+        };
+        (operator, IdentityNodes::new())
+    } else if op_nodes.is_subset(&state_nodes) {
+        extend_operator_to_full_space_on_session(operator, state, session)?
+    } else {
+        return Err(anyhow::anyhow!(
+            "Operator nodes {:?} are not a subset of state nodes {:?}",
+            op_nodes,
+            state_nodes
+        )
+        .into());
+    };
+
+    let transformed_state = transform_state_to_input(&full_operator, state)?;
+
+    let contracted = match options.method {
+        ContractionMethod::Naive => crate::treetn::contraction::contract_local_exact_on_session(
+            &transformed_state,
+            full_operator.mpo(),
+            &center,
+            ContractionTopology::PreserveInputTopology,
+            session,
+        )
+        .context("Failed to locally apply state with operator on session")?,
+        ContractionMethod::Zipup => transformed_state
+            .contract_zipup_on_session(
+                full_operator.mpo(),
+                &center,
+                crate::CanonicalForm::Unitary,
+                options.svd_policy,
+                options.max_bond_dim,
+                ContractionTopology::PruneScalarSubtrees,
+                &identity_nodes,
+                session,
+            )
+            .context("Failed to contract state with operator on session")?,
+        other => {
+            return Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
+                "apply_linear_operator_on_session supports ApplyOptions::naive() and ApplyOptions::zipup(), got {other:?}; use ApplyOptions::naive() for an exact residual"
+            )));
+        }
+    };
+
+    let result = transform_output_to_true(&full_operator, contracted)?;
     Ok(result)
 }
 
@@ -662,6 +756,93 @@ where
 {
     let rebound = bind_linear_operator_indices(operator, input_pairs, output_pairs)?;
     apply_linear_operator(&rebound, state, options).map_err(|error| {
+        LinearOperatorIndexApplyError::ApplyFailed {
+            message: format_anyhow_error(anyhow::Error::new(error)),
+        }
+    })
+}
+
+/// Apply `operator` to `state` with explicit external index bindings on a
+/// caller-owned explicit [`Session`](tensor4all_tensorbackend::explicit::Session).
+///
+/// Mirrors [`apply_linear_operator_to_indices`] without entering the
+/// process-global execution backend. Supports `ApplyOptions::naive()` and
+/// `ApplyOptions::zipup()`.
+///
+/// # Arguments
+/// * `operator` - Operator to rebind and apply.
+/// * `state` - State network to apply the operator to.
+/// * `input_pairs` - `(operator_true_input, state_input)` replacements.
+/// * `output_pairs` - `(operator_true_output, desired_output)` replacements.
+/// * `options` - Apply algorithm and truncation options (`Naive` or `Zipup`).
+/// * `session` - Caller-owned explicit execution session.
+///
+/// # Errors
+///
+/// Returns [`LinearOperatorIndexApplyError::BindIndices`] when rebinding the
+/// true indices fails (see [`bind_linear_operator_indices`]), and
+/// [`LinearOperatorIndexApplyError::ApplyFailed`] when the rebound operator
+/// cannot be applied to `state` on `session`.
+///
+/// # Examples
+/// ```
+/// use std::collections::HashMap;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
+/// use tensor4all_treetn::{
+///     apply_linear_operator_to_indices_on_session, ApplyOptions, IndexMapping, LinearOperator,
+///     TreeTN,
+/// };
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut engine = CpuEngine::serial();
+/// let mut session = Session::new(&mut engine);
+/// let state_index = DynIndex::new_dyn(2);
+/// let state_tensor = IdxTensor::from_dense_compact(vec![state_index.clone()], vec![3.0, 5.0])?;
+/// let state = TreeTN::<IdxTensor, usize>::from_tensors(vec![state_tensor], vec![0])?;
+///
+/// let op_input = DynIndex::new_dyn(2);
+/// let op_output = DynIndex::new_dyn(2);
+/// let input_internal = DynIndex::new_dyn(2);
+/// let output_internal = DynIndex::new_dyn(2);
+/// let mpo_tensor = IdxTensor::from_dense_compact(
+///     vec![input_internal.clone(), output_internal.clone()],
+///     vec![1.0, 0.0, 0.0, 1.0],
+/// )?;
+/// let mpo = TreeTN::<IdxTensor, usize>::from_tensors(vec![mpo_tensor], vec![0])?;
+///
+/// let mut input_mapping = HashMap::new();
+/// input_mapping.insert(0usize, IndexMapping { true_index: op_input.clone(), internal_index: input_internal });
+/// let mut output_mapping = HashMap::new();
+/// output_mapping.insert(0usize, IndexMapping { true_index: op_output.clone(), internal_index: output_internal });
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+///
+/// let result = apply_linear_operator_to_indices_on_session(
+///     &operator,
+///     &state,
+///     &[(op_input, state_index.clone())],
+///     &[(op_output, state_index)],
+///     ApplyOptions::zipup(),
+///     &mut session,
+/// )?;
+/// let node = result.node_index(&0).ok_or("missing node")?;
+/// assert_eq!(result.tensor(node).ok_or("missing tensor")?.dense_host_values::<f64>()?, vec![3.0, 5.0]);
+/// # Ok(())
+/// # }
+/// ```
+pub fn apply_linear_operator_to_indices_on_session<V>(
+    operator: &LinearOperator<IdxTensor, V>,
+    state: &TreeTN<IdxTensor, V>,
+    input_pairs: &[(DynIndex, DynIndex)],
+    output_pairs: &[(DynIndex, DynIndex)],
+    options: ApplyOptions<V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<IdxTensor, V>, LinearOperatorIndexApplyError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let rebound = bind_linear_operator_indices(operator, input_pairs, output_pairs)?;
+    apply_linear_operator_on_session(&rebound, state, options, session).map_err(|error| {
         LinearOperatorIndexApplyError::ApplyFailed {
             message: format_anyhow_error(anyhow::Error::new(error)),
         }
@@ -994,160 +1175,6 @@ where
     Ok(normalized)
 }
 
-fn apply_linear_operator_naive_local<T, V>(
-    operator: &LinearOperator<T, V>,
-    transformed_state: &TreeTN<T, V>,
-    center: &V,
-) -> Result<TreeTN<T, V>>
-where
-    T: TensorLike,
-    T::Index: IndexLike + Clone + Hash + Eq + std::fmt::Debug,
-    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
-    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
-{
-    let mpo = operator.mpo();
-    if !transformed_state.same_topology(mpo) {
-        return Err(anyhow::anyhow!(
-            "apply_linear_operator_naive_local: state and operator topologies differ (state: {} nodes, {} edges; operator: {} nodes, {} edges)",
-            transformed_state.node_count(),
-            transformed_state.edge_count(),
-            mpo.node_count(),
-            mpo.edge_count()
-        ));
-    }
-
-    let state = transformed_state.sim_internal_inds();
-    let mpo = mpo.sim_internal_inds();
-
-    let mut node_names = state.node_names();
-    node_names.sort();
-
-    let mut tensors_by_node: HashMap<V, T> = HashMap::with_capacity(node_names.len());
-    for node in &node_names {
-        let state_node = state.node_index(node).ok_or_else(|| {
-            anyhow::anyhow!(
-                "apply_linear_operator_naive_local: missing state node {:?}",
-                node
-            )
-        })?;
-        let mpo_node = mpo.node_index(node).ok_or_else(|| {
-            anyhow::anyhow!(
-                "apply_linear_operator_naive_local: missing operator node {:?}",
-                node
-            )
-        })?;
-        let state_tensor = state.tensor(state_node).ok_or_else(|| {
-            anyhow::anyhow!(
-                "apply_linear_operator_naive_local: missing state tensor at {:?}",
-                node
-            )
-        })?;
-        let mpo_tensor = mpo.tensor(mpo_node).ok_or_else(|| {
-            anyhow::anyhow!(
-                "apply_linear_operator_naive_local: missing operator tensor at {:?}",
-                node
-            )
-        })?;
-
-        let contracted = if mpo
-            .site_space(node)
-            .is_some_and(|site_space| site_space.is_empty())
-        {
-            state_tensor.contract_pair(mpo_tensor).with_context(|| {
-                format!(
-                    "apply_linear_operator_naive_local: failed spectator product at {:?}",
-                    node
-                )
-            })?
-        } else {
-            T::contract(&[state_tensor, mpo_tensor]).with_context(|| {
-                format!("apply_linear_operator_naive_local: failed at {:?}", node)
-            })?
-        };
-        tensors_by_node.insert(node.clone(), contracted);
-    }
-
-    let mut edges: Vec<(V, V)> = state.site_index_network().edges().collect();
-    edges.sort();
-    for (node_a, node_b) in edges {
-        let state_edge = state.edge_between(&node_a, &node_b).ok_or_else(|| {
-            anyhow::anyhow!(
-                "apply_linear_operator_naive_local: missing state edge {:?}-{:?}",
-                node_a,
-                node_b
-            )
-        })?;
-        let mpo_edge = mpo.edge_between(&node_a, &node_b).ok_or_else(|| {
-            anyhow::anyhow!(
-                "apply_linear_operator_naive_local: missing operator edge {:?}-{:?}",
-                node_a,
-                node_b
-            )
-        })?;
-        let state_bond = state.bond_index(state_edge).ok_or_else(|| {
-            anyhow::anyhow!(
-                "apply_linear_operator_naive_local: missing state bond {:?}-{:?}",
-                node_a,
-                node_b
-            )
-        })?;
-        let mpo_bond = mpo.bond_index(mpo_edge).ok_or_else(|| {
-            anyhow::anyhow!(
-                "apply_linear_operator_naive_local: missing operator bond {:?}-{:?}",
-                node_a,
-                node_b
-            )
-        })?;
-        let old_indices = [state_bond.clone(), mpo_bond.clone()];
-        let product_link = T::Index::product_link(&old_indices).with_context(|| {
-            format!(
-                "apply_linear_operator_naive_local: failed to create product link for {:?}-{:?}",
-                node_a, node_b
-            )
-        })?;
-
-        for node in [&node_a, &node_b] {
-            let tensor = tensors_by_node.get_mut(node).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "apply_linear_operator_naive_local: missing contracted tensor at {:?}",
-                    node
-                )
-            })?;
-            *tensor = tensor
-                .fuse_indices(
-                    &old_indices,
-                    product_link.clone(),
-                    LinearizationOrder::ColumnMajor,
-                )
-                .with_context(|| {
-                    format!(
-                        "apply_linear_operator_naive_local: failed to fuse product link at {:?}",
-                        node
-                    )
-                })?;
-        }
-    }
-
-    let tensors = node_names
-        .iter()
-        .map(|node| {
-            tensors_by_node.remove(node).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "apply_linear_operator_naive_local: missing result tensor for {:?}",
-                    node
-                )
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut result = TreeTN::from_tensors(tensors, node_names)
-        .context("apply_linear_operator_naive_local: failed to build result TreeTN")?;
-    result
-        .set_canonical_region(std::iter::once(center.clone()))
-        .context("apply_linear_operator_naive_local: failed to set canonical center")?;
-
-    Ok(result)
-}
-
 /// Extend a partial operator to cover the full state space.
 ///
 /// Uses the operator support's Steiner tree to detect disconnected regions and
@@ -1169,9 +1196,34 @@ where
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
-    extend_operator_on_network(operator, state.site_index_network(), &|name: &V| {
-        state.node_site_indices(name)
-    })
+    extend_operator_on_network_with(
+        operator,
+        state.site_index_network(),
+        &|name: &V| state.node_site_indices(name),
+        &mut GlobalComposeOps,
+    )
+}
+
+// INVARIANT: matches `extend_operator_to_full_space`'s return tuple `(LinearOperator, IdentityNodes)`.
+#[allow(clippy::type_complexity)]
+fn extend_operator_to_full_space_on_session<V>(
+    operator: &LinearOperator<tensor4all_core::IdxTensor, V>,
+    state: &TreeTN<tensor4all_core::IdxTensor, V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> Result<(
+    LinearOperator<tensor4all_core::IdxTensor, V>,
+    IdentityNodes<tensor4all_core::DynIndex, V>,
+)>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let mut ops = SessionComposeOps::new(session);
+    extend_operator_on_network_with(
+        operator,
+        state.site_index_network(),
+        &|name: &V| state.node_site_indices(name),
+        &mut ops,
+    )
 }
 
 /// [`extend_operator_to_full_space`] on a site index network.
@@ -1184,6 +1236,23 @@ pub(crate) fn extend_operator_on_network<T, V>(
     operator: &LinearOperator<T, V>,
     state_network: &crate::site_index_network::SiteIndexNetwork<V, T::Index>,
     site_order: &dyn Fn(&V) -> Option<Vec<T::Index>>,
+) -> Result<(LinearOperator<T, V>, IdentityNodes<T::Index, V>)>
+where
+    T: TensorLike,
+    T::Index: IndexLike + Clone + Hash + Eq + std::fmt::Debug,
+    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    extend_operator_on_network_with(operator, state_network, site_order, &mut GlobalComposeOps)
+}
+
+// INVARIANT: matches `extend_operator_on_network`'s return tuple `(LinearOperator, IdentityNodes)`.
+#[allow(clippy::type_complexity)]
+fn extend_operator_on_network_with<T, V>(
+    operator: &LinearOperator<T, V>,
+    state_network: &crate::site_index_network::SiteIndexNetwork<V, T::Index>,
+    site_order: &dyn Fn(&V) -> Option<Vec<T::Index>>,
+    ops: &mut impl ComposeOps<T>,
 ) -> Result<(LinearOperator<T, V>, IdentityNodes<T::Index, V>)>
 where
     T: TensorLike,
@@ -1255,22 +1324,28 @@ where
     }
 
     let mut composed = if operator.mpo.edge_count() == 0 {
-        compose_exclusive_linear_operators_unchecked(state_network, &[operator], &gap_site_indices)
-            .context("Failed to compose operator with identity gaps")?
+        compose_exclusive_linear_operators_unchecked_with(
+            state_network,
+            &[operator],
+            &gap_site_indices,
+            ops,
+        )
+        .context("Failed to compose operator with identity gaps")?
     } else if steiner_gap_nodes.is_empty() {
-        compose_exclusive_linear_operators(state_network, &[operator], &gap_site_indices)
+        compose_exclusive_linear_operators_with(state_network, &[operator], &gap_site_indices, ops)
             .context("Failed to compose operator with identity gaps")?
     } else {
         let mut input_mappings = operator.input_mapping.clone();
         input_mappings.extend(gap_input_mappings.clone());
         let mut output_mappings = operator.output_mapping.clone();
         output_mappings.extend(gap_output_mappings.clone());
-        compose_operator_along_state_paths(
+        compose_operator_along_state_paths_with(
             operator,
             state_network,
             &gap_site_indices,
             input_mappings,
             output_mappings,
+            ops,
         )
         .context("Failed to compose operator along state paths")?
     };
@@ -1291,12 +1366,39 @@ where
 }
 
 #[allow(clippy::type_complexity)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn compose_operator_along_state_paths<T, V>(
     operator: &LinearOperator<T, V>,
     state_network: &crate::site_index_network::SiteIndexNetwork<V, T::Index>,
     gap_site_indices: &HashMap<V, Vec<(T::Index, T::Index)>>,
     input_mappings: HashMap<V, Vec<IndexMapping<T::Index>>>,
     output_mappings: HashMap<V, Vec<IndexMapping<T::Index>>>,
+) -> Result<LinearOperator<T, V>>
+where
+    T: TensorLike,
+    T::Index: IndexLike + Clone + Hash + Eq + std::fmt::Debug,
+    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    compose_operator_along_state_paths_with(
+        operator,
+        state_network,
+        gap_site_indices,
+        input_mappings,
+        output_mappings,
+        &mut GlobalComposeOps,
+    )
+}
+
+// INVARIANT: matches `compose_operator_along_state_paths`'s `gap_site_indices` map signature.
+#[allow(clippy::type_complexity)]
+fn compose_operator_along_state_paths_with<T, V>(
+    operator: &LinearOperator<T, V>,
+    state_network: &crate::site_index_network::SiteIndexNetwork<V, T::Index>,
+    gap_site_indices: &HashMap<V, Vec<(T::Index, T::Index)>>,
+    input_mappings: HashMap<V, Vec<IndexMapping<T::Index>>>,
+    output_mappings: HashMap<V, Vec<IndexMapping<T::Index>>>,
+    ops: &mut impl ComposeOps<T>,
 ) -> Result<LinearOperator<T, V>>
 where
     T: TensorLike,
@@ -1326,7 +1428,7 @@ where
                     node
                 )
             })?;
-            tensors_by_node.insert(node.clone(), in_common_dtype(tensor.clone(), complex)?);
+            tensors_by_node.insert(node.clone(), ops.in_common_dtype(tensor.clone(), complex)?);
         } else {
             let index_pairs = gap_site_indices.get(node).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -1337,7 +1439,8 @@ where
             let input_indices: Vec<T::Index> = index_pairs.iter().map(|(i, _)| i.clone()).collect();
             let output_indices: Vec<T::Index> =
                 index_pairs.iter().map(|(_, o)| o.clone()).collect();
-            let tensor = identity_factor::<T>(&input_indices, &output_indices, complex)
+            let tensor = ops
+                .identity_factor(&input_indices, &output_indices, complex)
                 .with_context(|| {
                     format!(
                         "compose_operator_along_state_paths: failed to build identity for gap {:?}",
@@ -1442,24 +1545,25 @@ where
                 .node_name(path[i])
                 .ok_or_else(|| anyhow::anyhow!("compose_operator_along_state_paths: missing mid"))?
                 .clone();
-            let delta = identity_factor::<T>(
-                std::slice::from_ref(&chain_bonds[i - 1]),
-                std::slice::from_ref(&chain_bonds[i]),
-                complex,
-            )
-            .with_context(|| {
-                format!(
-                    "compose_operator_along_state_paths: failed to build bridge at {:?}",
-                    mid_name
+            let delta = ops
+                .identity_factor(
+                    std::slice::from_ref(&chain_bonds[i - 1]),
+                    std::slice::from_ref(&chain_bonds[i]),
+                    complex,
                 )
-            })?;
+                .with_context(|| {
+                    format!(
+                        "compose_operator_along_state_paths: failed to build bridge at {:?}",
+                        mid_name
+                    )
+                })?;
             let tensor = tensors_by_node.get_mut(&mid_name).ok_or_else(|| {
                 anyhow::anyhow!(
                     "compose_operator_along_state_paths: missing tensor for {:?}",
                     mid_name
                 )
             })?;
-            *tensor = tensor.outer_product(&delta).with_context(|| {
+            *tensor = ops.outer_product(tensor, &delta).with_context(|| {
                 format!(
                     "compose_operator_along_state_paths: failed to attach bridge at {:?}",
                     mid_name
@@ -1497,13 +1601,13 @@ where
             continue;
         }
         let (link_a, link_b) = T::Index::create_dummy_link_pair();
-        let ones_a = T::ones(std::slice::from_ref(&link_a)).with_context(|| {
+        let ones_a = ops.ones(std::slice::from_ref(&link_a)).with_context(|| {
             format!(
                 "compose_operator_along_state_paths: failed to create dummy link tensor for {:?}",
                 node_a
             )
         })?;
-        let ones_b = T::ones(std::slice::from_ref(&link_b)).with_context(|| {
+        let ones_b = ops.ones(std::slice::from_ref(&link_b)).with_context(|| {
             format!(
                 "compose_operator_along_state_paths: failed to create dummy link tensor for {:?}",
                 node_b
@@ -1516,7 +1620,7 @@ where
                 node_a
             )
         })?;
-        *tensor_a = tensor_a.outer_product(&ones_a).with_context(|| {
+        *tensor_a = ops.outer_product(tensor_a, &ones_a).with_context(|| {
             format!(
                 "compose_operator_along_state_paths: failed to attach dummy link at {:?}",
                 node_a
@@ -1529,7 +1633,7 @@ where
                 node_b
             )
         })?;
-        *tensor_b = tensor_b.outer_product(&ones_b).with_context(|| {
+        *tensor_b = ops.outer_product(tensor_b, &ones_b).with_context(|| {
             format!(
                 "compose_operator_along_state_paths: failed to attach dummy link at {:?}",
                 node_b

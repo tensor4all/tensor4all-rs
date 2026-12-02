@@ -607,7 +607,7 @@ where
             .collect::<std::result::Result<Vec<_>, TreeTNOperationError>>()?;
 
         let target_tensor = tensor_at_node(target, from, "sum target")?;
-        let psi_conj = tensor_at_node(psi, from, "fit state")?.conj();
+        let psi_conj = leaves.conj(tensor_at_node(psi, from, "fit state")?)?;
         let mut tensor_refs = vec![target_tensor, &psi_conj];
         tensor_refs.extend(child_envs.iter());
         let env = contract_fit_tensor_refs(&tensor_refs, leaves)
@@ -873,7 +873,7 @@ where
     let tensor_c = tensor_at_node(tn_c, node, "tn_c")?;
 
     // A, B, and C must form one connected local environment.
-    let c_conj = tensor_c.conj();
+    let c_conj = leaves.conj(tensor_c)?;
     let env = contract_fit_tensor_refs(&[tensor_a, tensor_b, &c_conj], leaves)?;
 
     if let Some(started) = started {
@@ -917,7 +917,7 @@ where
 
     // Non-leaf: all local tensors and child environments must form one
     // connected contraction graph.
-    let c_conj = tensor_c.conj();
+    let c_conj = leaves.conj(tensor_c)?;
     let mut tensor_refs: Vec<&T> = vec![tensor_a, tensor_b, &c_conj];
     tensor_refs.extend(child_envs.iter());
     let result = contract_fit_tensor_refs(&tensor_refs, leaves)?;
@@ -1181,13 +1181,32 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     U: LocalUpdater<T, V>,
 {
+    run_fit_sweeps_with_log_norm(treetn, plan, updater, nfullsweeps, convergence_tol, |tn| {
+        tn.log_norm().map_err(anyhow::Error::from)
+    })
+}
+
+fn run_fit_sweeps_with_log_norm<T, V, U>(
+    treetn: &mut TreeTN<T, V>,
+    plan: &LocalUpdateSweepPlan<V>,
+    updater: &mut U,
+    nfullsweeps: usize,
+    convergence_tol: Option<f64>,
+    mut log_norm_fn: impl FnMut(&mut TreeTN<T, V>) -> Result<f64>,
+) -> Result<()>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    U: LocalUpdater<T, V>,
+{
     use super::localupdate::apply_local_update_sweep;
 
     for _sweep in 0..nfullsweeps {
         with_fit_profile(|profile| {
             profile.sweep_count += 1;
         });
-        let log_norm_before = convergence_tol.map(|_| treetn.log_norm()).transpose()?;
+        let log_norm_before = convergence_tol.map(|_| log_norm_fn(treetn)).transpose()?;
         let sweep_started = fit_profile_enabled().then(Instant::now);
         apply_local_update_sweep(treetn, plan, updater)?;
         if let Some(sweep_started) = sweep_started {
@@ -1197,7 +1216,7 @@ where
         }
 
         if let (Some(log_norm_before), Some(tol)) = (log_norm_before, convergence_tol) {
-            let log_norm_after = treetn.log_norm()?;
+            let log_norm_after = log_norm_fn(treetn)?;
             let relative_change = (f64::exp(log_norm_after - log_norm_before) - 1.0).abs();
             if relative_change < tol {
                 break;
@@ -2043,6 +2062,114 @@ where
         options,
         Box::new(SessionLeaves(context.clone())),
     )
+}
+
+pub(super) fn contract_fit_on_session<V>(
+    tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
+    tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
+    center: &V,
+    options: FitContractionOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<tensor4all_core::IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let session_cell = std::cell::RefCell::new(session);
+    let shared = super::contraction::SharedSessionLeaves::new(&session_cell);
+    contract_fit_on_session_with_leaves(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        Box::new(shared),
+        &shared,
+        &session_cell,
+    )
+}
+
+pub(super) fn contract_fit_on_session_with_leaves<'a, 'b, 'session, V>(
+    tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
+    tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
+    center: &V,
+    options: FitContractionOptions,
+    leaves: Box<dyn LeafOps<tensor4all_core::IdxTensor> + 'a>,
+    center_ops: &dyn super::contraction::ZipupCenterOps<tensor4all_core::IdxTensor, V>,
+    session_cell: &'a std::cell::RefCell<
+        &'b mut tensor4all_tensorbackend::explicit::Session<'session>,
+    >,
+) -> std::result::Result<TreeTN<tensor4all_core::IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    use crate::CanonicalForm;
+    let profile_enabled = fit_profile_enabled();
+    if profile_enabled {
+        fit_profile_reset();
+    }
+    reset_contract_profile();
+    reset_native_einsum_profile();
+
+    if !tn_a.same_topology(tn_b) {
+        return Err(
+            anyhow::anyhow!("TreeTNs must have the same topology for fit contraction").into(),
+        );
+    }
+
+    if options.initial_max_bond_dim == Some(0) {
+        return Err(anyhow::anyhow!("fit: initial_max_bond_dim must be at least 1").into());
+    }
+
+    let zipup_started = profile_enabled.then(Instant::now);
+    let mut tn_c = tn_a.contract_zipup_impl_with_center_ops(
+        tn_b,
+        center,
+        CanonicalForm::Unitary,
+        options.svd_policy,
+        options.start_max_bond_dim(),
+        super::contraction::ContractionTopology::PreserveInputTopology,
+        &super::contraction::IdentityNodes::new(),
+        leaves.as_ref(),
+        center_ops,
+    )?;
+    if let Some(zipup_started) = zipup_started {
+        with_fit_profile(|profile| {
+            profile.zipup_init_time += zipup_started.elapsed();
+        });
+    }
+
+    tn_c.set_canonical_region([center.clone()])?;
+    if options.nfullsweeps == 0 {
+        finish_fit_profile("contract_fit");
+        return Ok(tn_c);
+    }
+
+    let mut updater = FitUpdater::new(
+        tn_a.clone(),
+        tn_b.clone(),
+        options.max_bond_dim,
+        options.svd_policy,
+    )
+    .with_leaves(leaves)
+    .with_qr_rtol(options.qr_rtol)
+    .with_factorize_alg(options.factorize_alg);
+    updater.randomized = options.randomized;
+
+    let plan = LocalUpdateSweepPlan::from_treetn(&tn_c, center, 2)
+        .ok_or_else(|| anyhow::anyhow!("Failed to create sweep plan"))?;
+
+    run_fit_sweeps_with_log_norm(
+        &mut tn_c,
+        &plan,
+        &mut updater,
+        options.nfullsweeps,
+        options.convergence_tol,
+        |tn| {
+            tn.log_norm_on_session(&mut session_cell.borrow_mut())
+                .map_err(anyhow::Error::from)
+        },
+    )?;
+    finish_fit_profile("contract_fit");
+    Ok(tn_c)
 }
 
 #[allow(clippy::too_many_arguments)]

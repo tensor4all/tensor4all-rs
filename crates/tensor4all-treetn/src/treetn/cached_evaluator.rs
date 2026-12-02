@@ -199,6 +199,9 @@ use super::TreeTN;
 use crate::interpolation::Parallelism;
 use rayon::prelude::*;
 
+mod candidates;
+pub use candidates::{CandidateEntries, CandidateInputError, CandidateSide};
+
 type KeyId = usize;
 type EnvironmentCache<V> = HashMap<V, StackedMessage>;
 type CacheBuildResult<V> = (Vec<ComponentBatch<V>>, EnvironmentCache<V>);
@@ -251,11 +254,65 @@ impl<'route, 'session> CachedEvaluationRoute<'route, 'session> {
         operands: &[&IdxTensor],
         options: ContractionOptions<'_>,
     ) -> Result<IdxTensor> {
+        #[cfg(test)]
+        {
+            GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
+                let mut counts = cell.get();
+                counts.max_contract_nary_arity = counts.max_contract_nary_arity.max(operands.len());
+                cell.set(counts);
+            });
+            if operands.len() == 2 {
+                GENERIC_CONTRACTION_TEST_STEPS.with(|steps| {
+                    steps.borrow_mut().push((
+                        operands[0].indices().to_vec(),
+                        operands[1].indices().to_vec(),
+                    ));
+                });
+            }
+        }
         match self.session.as_mut() {
             None => contract_with_options(operands, options).map_err(anyhow::Error::from),
-            Some(session) => contract_with_options_on_session(session, operands, options)
-                .map_err(anyhow::Error::from),
+            Some(session) => {
+                #[cfg(test)]
+                GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
+                    let mut counts = cell.get();
+                    counts.pairwise_session_steps += 1;
+                    cell.set(counts);
+                });
+                contract_with_options_on_session(session, operands, options)
+                    .map_err(anyhow::Error::from)
+            }
         }
+    }
+
+    /// Folds `operands` left-to-right pairwise in their assembled positional
+    /// order so the generic evaluator path never invokes an N-ary contraction
+    /// planner, while keeping every pairwise step on the same `route` / session.
+    fn contract_pairwise(
+        &mut self,
+        operands: Vec<IdxTensor>,
+        options: ContractionOptions<'_>,
+    ) -> Result<IdxTensor> {
+        let mut iter = operands.into_iter();
+        let mut acc = iter
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("contract_pairwise requires at least one operand"))?;
+        #[cfg(test)]
+        GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
+            let mut counts = cell.get();
+            counts.pairwise_fold_calls += 1;
+            cell.set(counts);
+        });
+        for operand in iter {
+            acc = self.contract_nary(&[&acc, &operand], options)?;
+            #[cfg(test)]
+            GENERIC_CONTRACTION_TEST_COUNTS.with(|cell| {
+                let mut counts = cell.get();
+                counts.pairwise_steps += 1;
+                cell.set(counts);
+            });
+        }
+        Ok(acc)
     }
 
     fn select_indices(
@@ -374,11 +431,57 @@ const BRANCH_BLAS_WORK_THRESHOLD: usize = 4096;
 /// nothing. At 4 Mi scalars this is 32 MiB of `f64` or 64 MiB of `Complex64`.
 const MULTI_BRANCH_MAX_PREPARED_ELEMENTS: usize = 1 << 22;
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct GenericContractionTestCounts {
+    pairwise_fold_calls: usize,
+    pairwise_steps: usize,
+    pairwise_session_steps: usize,
+    max_contract_nary_arity: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static GENERIC_CONTRACTION_TEST_COUNTS: std::cell::Cell<GenericContractionTestCounts> =
+        const {
+            std::cell::Cell::new(GenericContractionTestCounts {
+                pairwise_fold_calls: 0,
+                pairwise_steps: 0,
+                pairwise_session_steps: 0,
+                max_contract_nary_arity: 0,
+            })
+        };
+    static GENERIC_CONTRACTION_TEST_STEPS: std::cell::RefCell<Vec<(Vec<DynIndex>, Vec<DynIndex>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn reset_generic_contraction_test_counts() {
+    GENERIC_CONTRACTION_TEST_COUNTS.set(GenericContractionTestCounts::default());
+    GENERIC_CONTRACTION_TEST_STEPS.with(|steps| steps.borrow_mut().clear());
+}
+
+#[cfg(test)]
+fn generic_contraction_test_counts() -> GenericContractionTestCounts {
+    GENERIC_CONTRACTION_TEST_COUNTS.get()
+}
+
+#[cfg(test)]
+fn generic_contraction_test_steps() -> Vec<(Vec<DynIndex>, Vec<DynIndex>)> {
+    GENERIC_CONTRACTION_TEST_STEPS.with(|steps| steps.borrow().clone())
+}
+
 // [AI Supplied] Test-only A/B seam for independently checking whether the
 // existing generic `contract_with_options` path can replace the specialized
 // raw message kernels without relying on historical worklog claims.
 #[cfg(test)]
 fn raw_message_kernels_disabled_for_test() -> bool {
+    if tests::OWNS_RAW_MESSAGES_ENV_LOCK.get() {
+        return std::env::var_os("T4A_TREETN_DISABLE_RAW_MESSAGES").is_some();
+    }
+    let _guard = tests::RAW_MESSAGES_ENV_LOCK
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     std::env::var_os("T4A_TREETN_DISABLE_RAW_MESSAGES").is_some()
 }
 
@@ -702,6 +805,18 @@ enum ScalarKind {
     F64,
     C32,
     C64,
+}
+
+impl ScalarKind {
+    /// The short dtype name [`requested_dtype_name`] gives the same type.
+    fn dtype_name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+            Self::C32 => "c32",
+            Self::C64 => "c64",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -3049,7 +3164,13 @@ where
     }
 
     fn can_use_raw_messages(&self, center: &V) -> Result<bool> {
-        if !self.plan.inner.neighbors.contains_key(center) {
+        if self
+            .plan
+            .inner
+            .neighbors
+            .get(center)
+            .is_none_or(Vec::is_empty)
+        {
             return Ok(false);
         }
         raw_centre_route_available(self.tree, &self.plan.inner)
@@ -3058,22 +3179,105 @@ where
     /// Computes a leaf node's message directly from the tree tensor's raw
     /// data, bypassing `contract_with_options`/`IdxTensor` entirely.
     ///
-    /// Root cause (see `docs/worklogs/2026-08-18-treeaci-message-cache-prototype.md`):
-    /// a contraction result is backend-resident/non-contiguous, so reading it
-    /// back out via `IdxTensor::to_vec` falls through to an expensive
-    /// session-based materialization (measured at 71.3% of miss-path time,
-    /// 3x the contraction itself). A leaf node has no contraction to do at
-    /// all -- its message is just its own tensor with the physical index
-    /// fixed -- so this reads the tensor's already-host-resident data once
-    /// and slices it directly, producing a plain `Vec<f64>` with no backend
-    /// round-trip.
+    /// Covers both one-site leaves (`[site, parent]` or `[parent, site]`) and
+    /// site-free leaves (`[parent]` only, emitting one copy per requested point
+    /// in the same column-major `[parent, points]` stacked layout).
     ///
-    /// Returns `Ok(None)` when `node` is not eligible for this fast path
-    /// (more than one physical index, a complex-valued tensor, or a tensor
-    /// shape other than the expected 2 axes for a leaf), so the caller can
-    /// fall back to [`Self::compute_stacked_message`]. Ineligibility is not
-    /// an error: most of this crate's existing tests exercise multi-physical
-    /// or branched nodes this first slice does not yet cover.
+    /// Returns `Ok(None)` when `node` is not eligible (more than one physical
+    /// index, a foreign scalar kind, or an unexpected tensor rank), so the
+    /// caller can fall back to [`Self::compute_stacked_message`].
+    fn try_compute_leaf_message_raw_typed<T>(
+        &self,
+        node: &V,
+        values: ColMajorArrayRef<'_, usize>,
+        points: &[usize],
+        kind: ScalarKind,
+        context: &str,
+    ) -> Result<Option<Vec<T>>>
+    where
+        T: TensorElement + StorageScalar + Copy,
+    {
+        #[cfg(test)]
+        if raw_message_kernels_disabled_for_test() {
+            return Ok(None);
+        }
+        let entries = self
+            .layout()
+            .entries_by_node
+            .get(node)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if entries.len() > 1 {
+            return Ok(None);
+        }
+
+        let tensor = tensor_for_node(self.tree, node)?;
+        if tensor_scalar_kind(tensor)? != kind {
+            return Ok(None);
+        }
+        let tensor_indices = tensor.indices();
+        let dims = tensor.dims();
+
+        match entries {
+            [] => {
+                if tensor_indices.len() != 1 {
+                    return Ok(None);
+                }
+                let parent_dim = dims[0];
+                let output_len = parent_dim.checked_mul(points.len()).ok_or_else(|| {
+                    anyhow::anyhow!("{context}: leaf message length overflows usize")
+                })?;
+                let out = with_host_values::<T, _>(tensor, |raw| {
+                    ensure!(
+                        raw.len() == parent_dim,
+                        "{context}: site-free leaf length {} does not match parent dimension {parent_dim}",
+                        raw.len()
+                    );
+                    let mut out = Vec::with_capacity(output_len);
+                    for _ in 0..points.len() {
+                        out.extend_from_slice(raw);
+                    }
+                    Ok(out)
+                })?;
+                Ok(Some(out))
+            }
+            [entry] => {
+                if tensor_indices.len() != 2 {
+                    return Ok(None);
+                }
+                let Some(physical_axis) = tensor_indices.iter().position(|idx| idx == &entry.index)
+                else {
+                    return Ok(None);
+                };
+                let parent_axis = 1 - physical_axis;
+                let parent_dim = dims[parent_axis];
+                // Column-major: stride of axis k is the product of the dims before it.
+                let strides = [1usize, dims[0]];
+                let output_len = parent_dim.checked_mul(points.len()).ok_or_else(|| {
+                    anyhow::anyhow!("{context}: leaf message length overflows usize")
+                })?;
+
+                let out = with_host_values::<T, _>(tensor, |raw| {
+                    let mut out = Vec::with_capacity(output_len);
+                    for &point in points {
+                        let physical_value =
+                            value_at(values, entry.input_position, point, context)?;
+                        for parent_value in 0..parent_dim {
+                            let mut axis_values = [0usize; 2];
+                            axis_values[physical_axis] = physical_value;
+                            axis_values[parent_axis] = parent_value;
+                            let flat = axis_values[0] * strides[0] + axis_values[1] * strides[1];
+                            out.push(raw[flat]);
+                        }
+                    }
+                    Ok(out)
+                })?;
+                Ok(Some(out))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn try_compute_leaf_message_raw(
         &self,
         node: &V,
@@ -3081,65 +3285,16 @@ where
         points: &[usize],
         _route: &mut CachedEvaluationRoute<'_, '_>,
     ) -> Result<Option<Vec<f64>>> {
-        #[cfg(test)]
-        if raw_message_kernels_disabled_for_test() {
-            return Ok(None);
-        }
-        let entries = self
-            .layout()
-            .entries_by_node
-            .get(node)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let [entry] = entries else {
-            return Ok(None);
-        };
-
-        let tensor = tensor_for_node(self.tree, node)?;
-        if tensor.is_complex() {
-            return Ok(None);
-        }
-        let tensor_indices = tensor.indices();
-        if tensor_indices.len() != 2 {
-            return Ok(None);
-        }
-        let Some(physical_axis) = tensor_indices.iter().position(|idx| idx == &entry.index) else {
-            return Ok(None);
-        };
-        let parent_axis = 1 - physical_axis;
-
-        let dims = tensor.dims();
-        let parent_dim = dims[parent_axis];
-        // Column-major: stride of axis k is the product of the dims before it.
-        let strides = [1usize, dims[0]];
-
-        let out = with_host_values::<f64, _>(tensor, |raw| {
-            let mut out = Vec::with_capacity(parent_dim * points.len());
-            for &point in points {
-                let physical_value = value_at(
-                    values,
-                    entry.input_position,
-                    point,
-                    "TreeTNCachedEvaluator::try_compute_leaf_message_raw",
-                )?;
-                for parent_value in 0..parent_dim {
-                    let mut axis_values = [0usize; 2];
-                    axis_values[physical_axis] = physical_value;
-                    axis_values[parent_axis] = parent_value;
-                    let flat = axis_values[0] * strides[0] + axis_values[1] * strides[1];
-                    out.push(raw[flat]);
-                }
-            }
-            Ok(out)
-        })?;
-        Ok(Some(out))
+        self.try_compute_leaf_message_raw_typed(
+            node,
+            values,
+            points,
+            ScalarKind::F64,
+            "TreeTNCachedEvaluator::try_compute_leaf_message_raw",
+        )
     }
 
     /// Complex-valued counterpart of [`Self::try_compute_leaf_message_raw`].
-    ///
-    /// Keeping this path separate from the real-valued helper avoids changing
-    /// the established f64 path while allowing SGW's complex tensors to skip
-    /// the generic contraction/materialization fallback as well.
     fn try_compute_leaf_message_complex_raw(
         &self,
         node: &V,
@@ -3147,56 +3302,13 @@ where
         points: &[usize],
         _route: &mut CachedEvaluationRoute<'_, '_>,
     ) -> Result<Option<Vec<Complex64>>> {
-        #[cfg(test)]
-        if raw_message_kernels_disabled_for_test() {
-            return Ok(None);
-        }
-        let entries = self
-            .layout()
-            .entries_by_node
-            .get(node)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let [entry] = entries else {
-            return Ok(None);
-        };
-
-        let tensor = tensor_for_node(self.tree, node)?;
-        if !tensor.is_complex() {
-            return Ok(None);
-        }
-        let tensor_indices = tensor.indices();
-        if tensor_indices.len() != 2 {
-            return Ok(None);
-        }
-        let Some(physical_axis) = tensor_indices.iter().position(|idx| idx == &entry.index) else {
-            return Ok(None);
-        };
-        let parent_axis = 1 - physical_axis;
-
-        let dims = tensor.dims();
-        let parent_dim = dims[parent_axis];
-        let strides = [1usize, dims[0]];
-        let out = with_host_values::<Complex64, _>(tensor, |raw| {
-            let mut out = Vec::with_capacity(parent_dim * points.len());
-            for &point in points {
-                let physical_value = value_at(
-                    values,
-                    entry.input_position,
-                    point,
-                    "TreeTNCachedEvaluator::try_compute_leaf_message_complex_raw",
-                )?;
-                for parent_value in 0..parent_dim {
-                    let mut axis_values = [0usize; 2];
-                    axis_values[physical_axis] = physical_value;
-                    axis_values[parent_axis] = parent_value;
-                    let flat = axis_values[0] * strides[0] + axis_values[1] * strides[1];
-                    out.push(raw[flat]);
-                }
-            }
-            Ok(out)
-        })?;
-        Ok(Some(out))
+        self.try_compute_leaf_message_raw_typed(
+            node,
+            values,
+            points,
+            ScalarKind::C64,
+            "TreeTNCachedEvaluator::try_compute_leaf_message_complex_raw",
+        )
     }
 
     /// Contracts the parent-message matrices for one chain node in groups of
@@ -3967,25 +4079,168 @@ where
         )
     }
 
+    /// Shared typed implementation of [`Self::try_compute_chain_message_raw`]
+    /// and [`Self::try_compute_chain_message_complex_raw`], covering both
+    /// one-site and site-free interior chain nodes (exactly one child).
+    // INVARIANT: private helper mirroring `try_compute_chain_message_raw`'s arguments plus scalar dispatch.
+    #[allow(clippy::too_many_arguments)]
+    fn try_compute_chain_message_raw_typed<T>(
+        &self,
+        node: &V,
+        values: ColMajorArrayRef<'_, usize>,
+        points: &[usize],
+        plan: &RootedMessagePlan<V>,
+        assignment_batches: &HashMap<V, AssignmentBatch>,
+        messages: &HashMap<V, StackedMessage>,
+        kind: ScalarKind,
+        decode: impl Fn(&CachedScalar) -> Option<T> + Copy,
+        context: &str,
+        route: &mut CachedEvaluationRoute<'_, '_>,
+    ) -> Result<Option<Vec<T>>>
+    where
+        T: TensorElement
+            + StorageScalar
+            + BlasMul
+            + Copy
+            + Default
+            + std::ops::AddAssign
+            + std::ops::Mul<Output = T>,
+    {
+        #[cfg(test)]
+        if raw_message_kernels_disabled_for_test() {
+            return Ok(None);
+        }
+        let entries = self
+            .layout()
+            .entries_by_node
+            .get(node)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if entries.len() > 1 {
+            return Ok(None);
+        }
+        let children = plan.children.get(node).map(Vec::as_slice).unwrap_or(&[]);
+        let [child] = children else {
+            return Ok(None);
+        };
+
+        let tensor = tensor_for_node(self.tree, node)?;
+        if tensor_scalar_kind(tensor)? != kind {
+            return Ok(None);
+        }
+        let tensor_indices = tensor.indices();
+        let expected_rank = 2 + entries.len();
+        if tensor_indices.len() != expected_rank {
+            return Ok(None);
+        }
+        let Some(child_edge) = self.tree.edge_between(node, child) else {
+            return Ok(None);
+        };
+        let Some(child_bond_index) = self.tree.bond_index(child_edge) else {
+            return Ok(None);
+        };
+        let Some(child_axis) = tensor_indices
+            .iter()
+            .position(|idx| idx == child_bond_index)
+        else {
+            return Ok(None);
+        };
+
+        let dims = tensor.dims();
+        let (physical_axis, parent_axis, strides, physical_values) = match entries {
+            [entry] => {
+                let Some(physical_axis) = tensor_indices.iter().position(|idx| idx == &entry.index)
+                else {
+                    return Ok(None);
+                };
+                if physical_axis == child_axis {
+                    return Ok(None);
+                }
+                let Some(parent_axis) =
+                    (0..3).find(|&axis| axis != physical_axis && axis != child_axis)
+                else {
+                    return Ok(None);
+                };
+                let strides = [
+                    1usize,
+                    dims[0],
+                    dims[0]
+                        .checked_mul(dims[1])
+                        .ok_or_else(|| anyhow::anyhow!("chain tensor strides overflow usize"))?,
+                ];
+                let mut physical_values = Vec::with_capacity(points.len());
+                for &point in points {
+                    physical_values.push(value_at(values, entry.input_position, point, context)?);
+                }
+                (physical_axis, parent_axis, strides, physical_values)
+            }
+            [] => {
+                // Site-free chain node: represent the absent physical leg as a
+                // trailing virtual axis of stride 0 with all coordinates 0.
+                let parent_axis = 1 - child_axis;
+                let strides = [1usize, dims[0], 0usize];
+                (2usize, parent_axis, strides, vec![0usize; points.len()])
+            }
+            _ => return Ok(None),
+        };
+        if let Some(Some(parent)) = plan.parent.get(node) {
+            let Some(parent_edge) = self.tree.edge_between(node, parent) else {
+                return Ok(None);
+            };
+            let Some(parent_bond_index) = self.tree.bond_index(parent_edge) else {
+                return Ok(None);
+            };
+            if &tensor_indices[parent_axis] != parent_bond_index {
+                return Ok(None);
+            }
+        }
+
+        let child_dim = dims[child_axis];
+        let child_message = messages
+            .get(child)
+            .ok_or_else(|| anyhow::anyhow!("{context}: missing message for child {:?}", child))?;
+        let child_assignment_batch = assignment_batches.get(child).ok_or_else(|| {
+            anyhow::anyhow!("{context}: missing assignment batch for child {:?}", child)
+        })?;
+        let Some(child_values) = gather_message_columns(
+            child_message,
+            child_dim,
+            points,
+            child_assignment_batch,
+            decode,
+            context,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let parent_dim = dims[parent_axis];
+        let spec = ChainContractionSpec {
+            strides,
+            physical_axis,
+            parent_axis,
+            child_axis,
+            parent_dim,
+            child_dim,
+        };
+        let result = with_host_values::<T, _>(tensor, |raw| {
+            Self::grouped_chain_message_contraction(
+                route,
+                spec,
+                raw,
+                &physical_values,
+                &child_values,
+            )
+        })?;
+        Ok(Some(result))
+    }
+
     /// Computes an interior chain node's (exactly one child) message directly
-    /// from raw data, generalizing [`Self::try_compute_leaf_message_raw`] the
-    /// way `row_vector_times_matrix`
-    /// (`crates/tensor4all-simplett/src/einsum_helper.rs`) generalizes a bare
-    /// slice: contract the node's own raw tensor data against the child's
-    /// already-computed message column without constructing an `IdxTensor`.
+    /// from raw data, covering both one-site and site-free chain nodes.
     ///
-    /// The child's message must already be present in `messages` (true for
-    /// any node reached in postorder) and must itself be real-valued and
-    /// `IdxTensor`-backed by already-host-resident data -- true for every
-    /// `StackedMessage` this evaluator produces, since both
-    /// `IdxTensor::from_dense_any` (the cache-hit path) and a leaf's own
-    /// slice-only tensor are host-resident by construction, unlike a
-    /// `contract_with_options` result.
-    ///
-    /// Returns `Ok(None)` when `node` is not eligible (not exactly one
-    /// physical index and one child, a complex-valued tensor, or an
-    /// unexpected axis count), so the caller falls back to
-    /// [`Self::compute_stacked_message`].
+    /// Returns `Ok(None)` when `node` is not eligible (more than one physical
+    /// index, not one child, a non-`f64` tensor, or an unexpected axis count),
+    /// so the caller falls back to [`Self::compute_stacked_message`].
     #[allow(clippy::too_many_arguments)]
     fn try_compute_chain_message_raw(
         &self,
@@ -3997,125 +4252,24 @@ where
         messages: &HashMap<V, StackedMessage>,
         route: &mut CachedEvaluationRoute<'_, '_>,
     ) -> Result<Option<Vec<f64>>> {
-        #[cfg(test)]
-        if raw_message_kernels_disabled_for_test() {
-            return Ok(None);
-        }
-        let entries = self
-            .layout()
-            .entries_by_node
-            .get(node)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let [entry] = entries else {
-            return Ok(None);
-        };
-        let children = plan.children.get(node).map(Vec::as_slice).unwrap_or(&[]);
-        let [child] = children else {
-            return Ok(None);
-        };
-
-        let tensor = tensor_for_node(self.tree, node)?;
-        if tensor.is_complex() {
-            return Ok(None);
-        }
-        let tensor_indices = tensor.indices();
-        if tensor_indices.len() != 3 {
-            return Ok(None);
-        }
-        let Some(physical_axis) = tensor_indices.iter().position(|idx| idx == &entry.index) else {
-            return Ok(None);
-        };
-        let Some(child_edge) = self.tree.edge_between(node, child) else {
-            return Ok(None);
-        };
-        let Some(child_bond_index) = self.tree.bond_index(child_edge) else {
-            return Ok(None);
-        };
-        let Some(child_axis) = tensor_indices
-            .iter()
-            .position(|idx| idx == child_bond_index)
-        else {
-            return Ok(None);
-        };
-        let Some(parent_axis) = (0..3).find(|&axis| axis != physical_axis && axis != child_axis)
-        else {
-            return Ok(None);
-        };
-
-        let dims = tensor.dims();
-        let child_dim = dims[child_axis];
-        let child_message = messages.get(child).ok_or_else(|| {
-            anyhow::anyhow!(
-                "TreeTNCachedEvaluator::try_compute_chain_message_raw: missing message for child {:?}",
-                child
-            )
-        })?;
-        let child_assignment_batch = assignment_batches.get(child).ok_or_else(|| {
-            anyhow::anyhow!(
-                "TreeTNCachedEvaluator::try_compute_chain_message_raw: missing assignment batch for child {:?}",
-                child
-            )
-        })?;
-        let Some(child_values) = gather_message_columns(
-            child_message,
-            child_dim,
+        self.try_compute_chain_message_raw_typed(
+            node,
+            values,
             points,
-            child_assignment_batch,
+            plan,
+            assignment_batches,
+            messages,
+            ScalarKind::F64,
             |value| match value {
                 CachedScalar::F64(value) => Some(*value),
                 _ => None,
             },
             "TreeTNCachedEvaluator::try_compute_chain_message_raw",
-        )?
-        else {
-            return Ok(None);
-        };
-
-        let parent_dim = dims[parent_axis];
-        let strides = [
-            1usize,
-            dims[0],
-            dims[0]
-                .checked_mul(dims[1])
-                .ok_or_else(|| anyhow::anyhow!("chain tensor strides overflow usize"))?,
-        ];
-        let spec = ChainContractionSpec {
-            strides,
-            physical_axis,
-            parent_axis,
-            child_axis,
-            parent_dim,
-            child_dim,
-        };
-        let mut physical_values = Vec::with_capacity(points.len());
-        for &point in points {
-            let physical_value = value_at(
-                values,
-                entry.input_position,
-                point,
-                "TreeTNCachedEvaluator::try_compute_chain_message_raw",
-            )?;
-            physical_values.push(physical_value);
-        }
-        let child_columns = child_values;
-        let result = with_host_values::<f64, _>(tensor, |raw| {
-            Self::grouped_chain_message_contraction(
-                route,
-                spec,
-                raw,
-                &physical_values,
-                &child_columns,
-            )
-        })?;
-        Ok(Some(result))
+            route,
+        )
     }
 
     /// Complex-valued counterpart of [`Self::try_compute_chain_message_raw`].
-    ///
-    /// This preserves the same postorder message and assignment-batch
-    /// semantics as the real-valued helper, but performs the contraction with
-    /// `Complex64` values directly in host memory.
     #[allow(clippy::too_many_arguments)]
     fn try_compute_chain_message_complex_raw(
         &self,
@@ -4127,128 +4281,264 @@ where
         messages: &HashMap<V, StackedMessage>,
         route: &mut CachedEvaluationRoute<'_, '_>,
     ) -> Result<Option<Vec<Complex64>>> {
-        #[cfg(test)]
-        if raw_message_kernels_disabled_for_test() {
-            return Ok(None);
-        }
-        let entries = self
-            .layout()
-            .entries_by_node
-            .get(node)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let [entry] = entries else {
-            return Ok(None);
-        };
-        let children = plan.children.get(node).map(Vec::as_slice).unwrap_or(&[]);
-        let [child] = children else {
-            return Ok(None);
-        };
-
-        let tensor = tensor_for_node(self.tree, node)?;
-        if !tensor.is_complex() {
-            return Ok(None);
-        }
-        let tensor_indices = tensor.indices();
-        if tensor_indices.len() != 3 {
-            return Ok(None);
-        }
-        let Some(physical_axis) = tensor_indices.iter().position(|idx| idx == &entry.index) else {
-            return Ok(None);
-        };
-        let Some(child_edge) = self.tree.edge_between(node, child) else {
-            return Ok(None);
-        };
-        let Some(child_bond_index) = self.tree.bond_index(child_edge) else {
-            return Ok(None);
-        };
-        let Some(child_axis) = tensor_indices
-            .iter()
-            .position(|idx| idx == child_bond_index)
-        else {
-            return Ok(None);
-        };
-        let Some(parent_axis) = (0..3).find(|&axis| axis != physical_axis && axis != child_axis)
-        else {
-            return Ok(None);
-        };
-
-        let child_message = messages.get(child).ok_or_else(|| {
-            anyhow::anyhow!(
-                "TreeTNCachedEvaluator::try_compute_chain_message_complex_raw: missing message for child {:?}",
-                child
-            )
-        })?;
-        let child_assignment_batch = assignment_batches.get(child).ok_or_else(|| {
-            anyhow::anyhow!(
-                "TreeTNCachedEvaluator::try_compute_chain_message_complex_raw: missing assignment batch for child {:?}",
-                child
-            )
-        })?;
-        let dims = tensor.dims();
-        let child_dim = dims[child_axis];
-        let Some(child_values) = gather_message_columns(
-            child_message,
-            child_dim,
+        self.try_compute_chain_message_raw_typed(
+            node,
+            values,
             points,
-            child_assignment_batch,
+            plan,
+            assignment_batches,
+            messages,
+            ScalarKind::C64,
             |value| match value {
                 CachedScalar::C64(value) => Some(*value),
                 _ => None,
             },
             "TreeTNCachedEvaluator::try_compute_chain_message_complex_raw",
+            route,
+        )
+    }
+
+    /// Shared typed implementation of [`Self::try_compute_branch_message_raw`]
+    /// and [`Self::try_compute_branch_message_complex_raw`], covering both
+    /// one-site and site-free branch nodes (exactly two children).
+    // INVARIANT: private helper taking disjoint `self` fields plus scalar dispatch to avoid borrowing `self` twice.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_branch_message_raw_typed<T>(
+        tree: &TreeTN<IdxTensor, V>,
+        layout: &EvaluatorLayout<V>,
+        cache: &mut PreparedBranchSliceCache<V, T>,
+        node: &V,
+        values: ColMajorArrayRef<'_, usize>,
+        points: &[usize],
+        plan: &RootedMessagePlan<V>,
+        assignment_batches: &HashMap<V, AssignmentBatch>,
+        messages: &HashMap<V, StackedMessage>,
+        kind: ScalarKind,
+        decode: impl Fn(&CachedScalar) -> Option<T> + Copy,
+        context: &str,
+        route: &mut CachedEvaluationRoute<'_, '_>,
+    ) -> Result<Option<Vec<T>>>
+    where
+        T: TensorElement
+            + StorageScalar
+            + BlasMul
+            + Copy
+            + Default
+            + std::ops::AddAssign
+            + std::ops::Mul<Output = T>,
+    {
+        #[cfg(test)]
+        if raw_message_kernels_disabled_for_test() {
+            return Ok(None);
+        }
+        let entries = layout
+            .entries_by_node
+            .get(node)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if entries.len() > 1 {
+            return Ok(None);
+        }
+        let children = plan.children.get(node).map(Vec::as_slice).unwrap_or(&[]);
+        let [child_1, child_2] = children else {
+            return Ok(None);
+        };
+        let Some(parent) = plan.parent.get(node).and_then(Clone::clone) else {
+            return Ok(None);
+        };
+
+        let tensor = tensor_for_node(tree, node)?;
+        if tensor_scalar_kind(tensor)? != kind {
+            return Ok(None);
+        }
+        let tensor_indices = tensor.indices();
+        let expected_rank = 3 + entries.len();
+        if tensor_indices.len() != expected_rank {
+            return Ok(None);
+        }
+        let Some(child_1_edge) = tree.edge_between(node, child_1) else {
+            return Ok(None);
+        };
+        let Some(child_1_bond_index) = tree.bond_index(child_1_edge) else {
+            return Ok(None);
+        };
+        let Some(child_axis_1) = tensor_indices
+            .iter()
+            .position(|idx| idx == child_1_bond_index)
+        else {
+            return Ok(None);
+        };
+        let Some(child_2_edge) = tree.edge_between(node, child_2) else {
+            return Ok(None);
+        };
+        let Some(child_2_bond_index) = tree.bond_index(child_2_edge) else {
+            return Ok(None);
+        };
+        let Some(child_axis_2) = tensor_indices
+            .iter()
+            .position(|idx| idx == child_2_bond_index)
+        else {
+            return Ok(None);
+        };
+        if child_axis_1 == child_axis_2 {
+            return Ok(None);
+        }
+
+        let dims = tensor.dims();
+        let (physical_axis, parent_axis, strides, physical_values) = match entries {
+            [entry] => {
+                let Some(physical_axis) = tensor_indices.iter().position(|idx| idx == &entry.index)
+                else {
+                    return Ok(None);
+                };
+                if physical_axis == child_axis_1 || physical_axis == child_axis_2 {
+                    return Ok(None);
+                }
+                let Some(parent_axis) = (0..4).find(|&axis| {
+                    axis != physical_axis && axis != child_axis_1 && axis != child_axis_2
+                }) else {
+                    return Ok(None);
+                };
+                let strides = [
+                    1usize,
+                    dims[0],
+                    dims[0]
+                        .checked_mul(dims[1])
+                        .ok_or_else(|| anyhow::anyhow!("branch tensor strides overflow usize"))?,
+                    dims[0]
+                        .checked_mul(dims[1])
+                        .and_then(|value| value.checked_mul(dims[2]))
+                        .ok_or_else(|| anyhow::anyhow!("branch tensor strides overflow usize"))?,
+                ];
+                let mut physical_values = Vec::with_capacity(points.len());
+                for &point in points {
+                    physical_values.push(value_at(values, entry.input_position, point, context)?);
+                }
+                (physical_axis, parent_axis, strides, physical_values)
+            }
+            [] => {
+                // Site-free branch node: trailing virtual physical axis of
+                // stride 0 with all coordinates 0; prepared slice is cached
+                // once under physical_value = 0.
+                let Some(parent_axis) =
+                    (0..3).find(|&axis| axis != child_axis_1 && axis != child_axis_2)
+                else {
+                    return Ok(None);
+                };
+                let strides = [
+                    1usize,
+                    dims[0],
+                    dims[0]
+                        .checked_mul(dims[1])
+                        .ok_or_else(|| anyhow::anyhow!("branch tensor strides overflow usize"))?,
+                    0usize,
+                ];
+                (3usize, parent_axis, strides, vec![0usize; points.len()])
+            }
+            _ => return Ok(None),
+        };
+        let Some(parent_edge) = tree.edge_between(node, &parent) else {
+            return Ok(None);
+        };
+        let Some(parent_bond_index) = tree.bond_index(parent_edge) else {
+            return Ok(None);
+        };
+        if &tensor_indices[parent_axis] != parent_bond_index {
+            return Ok(None);
+        }
+
+        let child_1_message = messages
+            .get(child_1)
+            .ok_or_else(|| anyhow::anyhow!("{context}: missing message for child {:?}", child_1))?;
+        let child_2_message = messages
+            .get(child_2)
+            .ok_or_else(|| anyhow::anyhow!("{context}: missing message for child {:?}", child_2))?;
+        let child_1_assignment_batch = assignment_batches.get(child_1).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{context}: missing assignment batch for child {:?}",
+                child_1
+            )
+        })?;
+        let child_2_assignment_batch = assignment_batches.get(child_2).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{context}: missing assignment batch for child {:?}",
+                child_2
+            )
+        })?;
+
+        let parent_dim = dims[parent_axis];
+        let child_dim_1 = dims[child_axis_1];
+        let child_dim_2 = dims[child_axis_2];
+        let spec = BranchContractionSpec {
+            strides,
+            physical_axis,
+            parent_axis,
+            child_axis_1,
+            child_axis_2,
+            parent_dim,
+            child_dim_1,
+            child_dim_2,
+        };
+        #[cfg(feature = "diagnostics")]
+        let child_gather_started = std::time::Instant::now();
+        let Some(child_1_values) = gather_message_columns(
+            child_1_message,
+            child_dim_1,
+            points,
+            child_1_assignment_batch,
+            decode,
+            context,
         )?
         else {
             return Ok(None);
         };
-
-        let parent_dim = dims[parent_axis];
-        let strides = [
-            1usize,
-            dims[0],
-            dims[0]
-                .checked_mul(dims[1])
-                .ok_or_else(|| anyhow::anyhow!("chain tensor strides overflow usize"))?,
-        ];
-        let spec = ChainContractionSpec {
-            strides,
-            physical_axis,
-            parent_axis,
-            child_axis,
-            parent_dim,
-            child_dim,
+        let Some(child_2_values) = gather_message_columns(
+            child_2_message,
+            child_dim_2,
+            points,
+            child_2_assignment_batch,
+            decode,
+            context,
+        )?
+        else {
+            return Ok(None);
         };
-        let mut physical_values = Vec::with_capacity(points.len());
-        for &point in points {
-            let physical_value = value_at(
-                values,
-                entry.input_position,
-                point,
-                "TreeTNCachedEvaluator::try_compute_chain_message_complex_raw",
-            )?;
-            physical_values.push(physical_value);
+        #[cfg(feature = "diagnostics")]
+        {
+            contraction_diagnostics::add(
+                &contraction_diagnostics::BRANCH_CHILD_GATHER_NS,
+                child_gather_started.elapsed(),
+            );
+            contraction_diagnostics::inc(
+                &contraction_diagnostics::BRANCH_CHILD_GATHER_VALUES,
+                child_1_values.len() + child_2_values.len(),
+            );
         }
-        let child_columns = child_values;
-        let result = with_host_values::<Complex64, _>(tensor, |raw| {
-            Self::grouped_chain_message_contraction(
+        let result = with_host_values::<T, _>(tensor, |raw| {
+            Self::grouped_branch_message_contraction_cached(
                 route,
-                spec,
-                raw,
-                &physical_values,
-                &child_columns,
+                cache,
+                node,
+                &parent,
+                kind,
+                BranchMessageBatch {
+                    spec,
+                    raw,
+                    physical_values: &physical_values,
+                    child1_columns: &child_1_values,
+                    child2_columns: &child_2_values,
+                },
             )
         })?;
         Ok(Some(result))
     }
 
     /// Computes a branch node's (exactly two children) message directly from
-    /// raw data, generalizing [`Self::try_compute_chain_message_raw`] from
-    /// one child to two via [`Self::grouped_branch_message_contraction`].
+    /// raw data, covering both one-site and site-free branch nodes.
     ///
-    /// Returns `Ok(None)` when `node` is not eligible (not exactly one
-    /// physical index and exactly two children, a complex-valued tensor, or
-    /// an unexpected axis count), so the caller falls back to
-    /// [`Self::compute_stacked_message`].
+    /// Returns `Ok(None)` when `node` is not eligible (more than one physical
+    /// index, not two children, a non-`f64` tensor, or an unexpected axis
+    /// count), so the caller falls back to [`Self::compute_stacked_message`].
     #[allow(clippy::too_many_arguments)]
     fn try_compute_branch_message_raw(
         &mut self,
@@ -4260,189 +4550,24 @@ where
         messages: &HashMap<V, StackedMessage>,
         route: &mut CachedEvaluationRoute<'_, '_>,
     ) -> Result<Option<Vec<f64>>> {
-        #[cfg(test)]
-        if raw_message_kernels_disabled_for_test() {
-            return Ok(None);
-        }
-        let entries = self
-            .layout()
-            .entries_by_node
-            .get(node)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let [entry] = entries else {
-            return Ok(None);
-        };
-        let children = plan.children.get(node).map(Vec::as_slice).unwrap_or(&[]);
-        let [child_1, child_2] = children else {
-            return Ok(None);
-        };
-        let Some(parent) = plan.parent.get(node).and_then(Clone::clone) else {
-            return Ok(None);
-        };
-
-        let tensor = tensor_for_node(self.tree, node)?;
-        if tensor.is_complex() {
-            return Ok(None);
-        }
-        let tensor_indices = tensor.indices();
-        if tensor_indices.len() != 4 {
-            return Ok(None);
-        }
-        let Some(physical_axis) = tensor_indices.iter().position(|idx| idx == &entry.index) else {
-            return Ok(None);
-        };
-        let Some(child_1_edge) = self.tree.edge_between(node, child_1) else {
-            return Ok(None);
-        };
-        let Some(child_1_bond_index) = self.tree.bond_index(child_1_edge) else {
-            return Ok(None);
-        };
-        let Some(child_axis_1) = tensor_indices
-            .iter()
-            .position(|idx| idx == child_1_bond_index)
-        else {
-            return Ok(None);
-        };
-        let Some(child_2_edge) = self.tree.edge_between(node, child_2) else {
-            return Ok(None);
-        };
-        let Some(child_2_bond_index) = self.tree.bond_index(child_2_edge) else {
-            return Ok(None);
-        };
-        let Some(child_axis_2) = tensor_indices
-            .iter()
-            .position(|idx| idx == child_2_bond_index)
-        else {
-            return Ok(None);
-        };
-        let Some(parent_axis) = (0..4)
-            .find(|&axis| axis != physical_axis && axis != child_axis_1 && axis != child_axis_2)
-        else {
-            return Ok(None);
-        };
-
-        let child_1_message = messages.get(child_1).ok_or_else(|| {
-            anyhow::anyhow!(
-                "TreeTNCachedEvaluator::try_compute_branch_message_raw: missing message for child {:?}",
-                child_1
-            )
-        })?;
-        let child_2_message = messages.get(child_2).ok_or_else(|| {
-            anyhow::anyhow!(
-                "TreeTNCachedEvaluator::try_compute_branch_message_raw: missing message for child {:?}",
-                child_2
-            )
-        })?;
-        let child_1_assignment_batch = assignment_batches.get(child_1).ok_or_else(|| {
-            anyhow::anyhow!(
-                "TreeTNCachedEvaluator::try_compute_branch_message_raw: missing assignment batch for child {:?}",
-                child_1
-            )
-        })?;
-        let child_2_assignment_batch = assignment_batches.get(child_2).ok_or_else(|| {
-            anyhow::anyhow!(
-                "TreeTNCachedEvaluator::try_compute_branch_message_raw: missing assignment batch for child {:?}",
-                child_2
-            )
-        })?;
-
-        let dims = tensor.dims();
-        let parent_dim = dims[parent_axis];
-        let child_dim_1 = dims[child_axis_1];
-        let child_dim_2 = dims[child_axis_2];
-        let strides = [
-            1usize,
-            dims[0],
-            dims[0]
-                .checked_mul(dims[1])
-                .ok_or_else(|| anyhow::anyhow!("branch tensor strides overflow usize"))?,
-            dims[0]
-                .checked_mul(dims[1])
-                .and_then(|value| value.checked_mul(dims[2]))
-                .ok_or_else(|| anyhow::anyhow!("branch tensor strides overflow usize"))?,
-        ];
-        let spec = BranchContractionSpec {
-            strides,
-            physical_axis,
-            parent_axis,
-            child_axis_1,
-            child_axis_2,
-            parent_dim,
-            child_dim_1,
-            child_dim_2,
-        };
-        let Some(child_1_values) = gather_message_columns(
-            child_1_message,
-            child_dim_1,
+        Self::compute_branch_message_raw_typed(
+            self.tree,
+            &self.plan.inner.layout,
+            &mut self.prepared_branch_slices_f64,
+            node,
+            values,
             points,
-            child_1_assignment_batch,
+            plan,
+            assignment_batches,
+            messages,
+            ScalarKind::F64,
             |value| match value {
                 CachedScalar::F64(value) => Some(*value),
                 _ => None,
             },
-            "TreeTNCachedEvaluator::try_compute_branch_message_raw child 1",
-        )?
-        else {
-            return Ok(None);
-        };
-        let Some(child_2_values) = gather_message_columns(
-            child_2_message,
-            child_dim_2,
-            points,
-            child_2_assignment_batch,
-            |value| match value {
-                CachedScalar::F64(value) => Some(*value),
-                _ => None,
-            },
-            "TreeTNCachedEvaluator::try_compute_branch_message_raw child 2",
-        )?
-        else {
-            return Ok(None);
-        };
-        #[cfg(feature = "diagnostics")]
-        let child_gather_started = std::time::Instant::now();
-        let mut physical_values = Vec::with_capacity(points.len());
-        for &point in points {
-            let physical_value = value_at(
-                values,
-                entry.input_position,
-                point,
-                "TreeTNCachedEvaluator::try_compute_branch_message_raw",
-            )?;
-            physical_values.push(physical_value);
-        }
-        let child_1_columns = child_1_values;
-        let child_2_columns = child_2_values;
-        #[cfg(feature = "diagnostics")]
-        {
-            contraction_diagnostics::add(
-                &contraction_diagnostics::BRANCH_CHILD_GATHER_NS,
-                child_gather_started.elapsed(),
-            );
-            contraction_diagnostics::inc(
-                &contraction_diagnostics::BRANCH_CHILD_GATHER_VALUES,
-                child_1_columns.len() + child_2_columns.len(),
-            );
-        }
-        let cache = &mut self.prepared_branch_slices_f64;
-        let result = with_host_values::<f64, _>(tensor, |raw| {
-            Self::grouped_branch_message_contraction_cached(
-                route,
-                cache,
-                node,
-                &parent,
-                ScalarKind::F64,
-                BranchMessageBatch {
-                    spec,
-                    raw,
-                    physical_values: &physical_values,
-                    child1_columns: &child_1_columns,
-                    child2_columns: &child_2_columns,
-                },
-            )
-        })?;
-        Ok(Some(result))
+            "TreeTNCachedEvaluator::try_compute_branch_message_raw",
+            route,
+        )
     }
 
     /// Complex-valued counterpart of [`Self::try_compute_branch_message_raw`].
@@ -4457,189 +4582,24 @@ where
         messages: &HashMap<V, StackedMessage>,
         route: &mut CachedEvaluationRoute<'_, '_>,
     ) -> Result<Option<Vec<Complex64>>> {
-        #[cfg(test)]
-        if raw_message_kernels_disabled_for_test() {
-            return Ok(None);
-        }
-        let entries = self
-            .layout()
-            .entries_by_node
-            .get(node)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let [entry] = entries else {
-            return Ok(None);
-        };
-        let children = plan.children.get(node).map(Vec::as_slice).unwrap_or(&[]);
-        let [child_1, child_2] = children else {
-            return Ok(None);
-        };
-        let Some(parent) = plan.parent.get(node).and_then(Clone::clone) else {
-            return Ok(None);
-        };
-
-        let tensor = tensor_for_node(self.tree, node)?;
-        if !tensor.is_complex() {
-            return Ok(None);
-        }
-        let tensor_indices = tensor.indices();
-        if tensor_indices.len() != 4 {
-            return Ok(None);
-        }
-        let Some(physical_axis) = tensor_indices.iter().position(|idx| idx == &entry.index) else {
-            return Ok(None);
-        };
-        let Some(child_1_edge) = self.tree.edge_between(node, child_1) else {
-            return Ok(None);
-        };
-        let Some(child_1_bond_index) = self.tree.bond_index(child_1_edge) else {
-            return Ok(None);
-        };
-        let Some(child_axis_1) = tensor_indices
-            .iter()
-            .position(|idx| idx == child_1_bond_index)
-        else {
-            return Ok(None);
-        };
-        let Some(child_2_edge) = self.tree.edge_between(node, child_2) else {
-            return Ok(None);
-        };
-        let Some(child_2_bond_index) = self.tree.bond_index(child_2_edge) else {
-            return Ok(None);
-        };
-        let Some(child_axis_2) = tensor_indices
-            .iter()
-            .position(|idx| idx == child_2_bond_index)
-        else {
-            return Ok(None);
-        };
-        let Some(parent_axis) = (0..4)
-            .find(|&axis| axis != physical_axis && axis != child_axis_1 && axis != child_axis_2)
-        else {
-            return Ok(None);
-        };
-
-        let child_1_message = messages.get(child_1).ok_or_else(|| {
-            anyhow::anyhow!(
-                "TreeTNCachedEvaluator::try_compute_branch_message_complex_raw: missing message for child {:?}",
-                child_1
-            )
-        })?;
-        let child_2_message = messages.get(child_2).ok_or_else(|| {
-            anyhow::anyhow!(
-                "TreeTNCachedEvaluator::try_compute_branch_message_complex_raw: missing message for child {:?}",
-                child_2
-            )
-        })?;
-        let child_1_assignment_batch = assignment_batches.get(child_1).ok_or_else(|| {
-            anyhow::anyhow!(
-                "TreeTNCachedEvaluator::try_compute_branch_message_complex_raw: missing assignment batch for child {:?}",
-                child_1
-            )
-        })?;
-        let child_2_assignment_batch = assignment_batches.get(child_2).ok_or_else(|| {
-            anyhow::anyhow!(
-                "TreeTNCachedEvaluator::try_compute_branch_message_complex_raw: missing assignment batch for child {:?}",
-                child_2
-            )
-        })?;
-
-        let dims = tensor.dims();
-        let parent_dim = dims[parent_axis];
-        let child_dim_1 = dims[child_axis_1];
-        let child_dim_2 = dims[child_axis_2];
-        let strides = [
-            1usize,
-            dims[0],
-            dims[0]
-                .checked_mul(dims[1])
-                .ok_or_else(|| anyhow::anyhow!("branch tensor strides overflow usize"))?,
-            dims[0]
-                .checked_mul(dims[1])
-                .and_then(|value| value.checked_mul(dims[2]))
-                .ok_or_else(|| anyhow::anyhow!("branch tensor strides overflow usize"))?,
-        ];
-        let spec = BranchContractionSpec {
-            strides,
-            physical_axis,
-            parent_axis,
-            child_axis_1,
-            child_axis_2,
-            parent_dim,
-            child_dim_1,
-            child_dim_2,
-        };
-        let Some(child_1_values) = gather_message_columns(
-            child_1_message,
-            child_dim_1,
+        Self::compute_branch_message_raw_typed(
+            self.tree,
+            &self.plan.inner.layout,
+            &mut self.prepared_branch_slices_c64,
+            node,
+            values,
             points,
-            child_1_assignment_batch,
+            plan,
+            assignment_batches,
+            messages,
+            ScalarKind::C64,
             |value| match value {
                 CachedScalar::C64(value) => Some(*value),
                 _ => None,
             },
-            "TreeTNCachedEvaluator::try_compute_branch_message_complex_raw child 1",
-        )?
-        else {
-            return Ok(None);
-        };
-        let Some(child_2_values) = gather_message_columns(
-            child_2_message,
-            child_dim_2,
-            points,
-            child_2_assignment_batch,
-            |value| match value {
-                CachedScalar::C64(value) => Some(*value),
-                _ => None,
-            },
-            "TreeTNCachedEvaluator::try_compute_branch_message_complex_raw child 2",
-        )?
-        else {
-            return Ok(None);
-        };
-        #[cfg(feature = "diagnostics")]
-        let child_gather_started = std::time::Instant::now();
-        let mut physical_values = Vec::with_capacity(points.len());
-        for &point in points {
-            let physical_value = value_at(
-                values,
-                entry.input_position,
-                point,
-                "TreeTNCachedEvaluator::try_compute_branch_message_complex_raw",
-            )?;
-            physical_values.push(physical_value);
-        }
-        let child_1_columns = child_1_values;
-        let child_2_columns = child_2_values;
-        #[cfg(feature = "diagnostics")]
-        {
-            contraction_diagnostics::add(
-                &contraction_diagnostics::BRANCH_CHILD_GATHER_NS,
-                child_gather_started.elapsed(),
-            );
-            contraction_diagnostics::inc(
-                &contraction_diagnostics::BRANCH_CHILD_GATHER_VALUES,
-                child_1_columns.len() + child_2_columns.len(),
-            );
-        }
-        let cache = &mut self.prepared_branch_slices_c64;
-        let result = with_host_values::<Complex64, _>(tensor, |raw| {
-            Self::grouped_branch_message_contraction_cached(
-                route,
-                cache,
-                node,
-                &parent,
-                ScalarKind::C64,
-                BranchMessageBatch {
-                    spec,
-                    raw,
-                    physical_values: &physical_values,
-                    child1_columns: &child_1_columns,
-                    child2_columns: &child_2_columns,
-                },
-            )
-        })?;
-        Ok(Some(result))
+            "TreeTNCachedEvaluator::try_compute_branch_message_complex_raw",
+            route,
+        )
     }
 
     /// Computes a rooted message for a node with three or more children,
@@ -4702,28 +4662,26 @@ where
             .get(node)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let [entry] = entries else {
+        if entries.len() > 1 {
             return Ok(None);
-        };
+        }
         let children = plan.children.get(node).map(Vec::as_slice).unwrap_or(&[]);
         if children.len() < 3 {
             return Ok(None);
         }
-        if plan.parent.get(node).and_then(Clone::clone).is_none() {
+        let Some(parent) = plan.parent.get(node).and_then(Clone::clone) else {
             return Ok(None);
-        }
+        };
 
         let tensor = tensor_for_node(self.tree, node)?;
         if tensor_scalar_kind(tensor)? != kind {
             return Ok(None);
         }
         let tensor_indices = tensor.indices();
-        if tensor_indices.len() != children.len() + 2 {
+        let expected_rank = children.len() + 1 + entries.len();
+        if tensor_indices.len() != expected_rank {
             return Ok(None);
         }
-        let Some(physical_axis) = tensor_indices.iter().position(|idx| idx == &entry.index) else {
-            return Ok(None);
-        };
         let mut child_axes = Vec::with_capacity(children.len());
         for child in children {
             let Some(edge) = self.tree.edge_between(node, child) else {
@@ -4735,16 +4693,14 @@ where
             let Some(axis) = tensor_indices.iter().position(|idx| idx == bond) else {
                 return Ok(None);
             };
+            if child_axes.contains(&axis) {
+                return Ok(None);
+            }
             child_axes.push(axis);
         }
-        let Some(parent_axis) = (0..tensor_indices.len())
-            .find(|axis| *axis != physical_axis && !child_axes.contains(axis))
-        else {
-            return Ok(None);
-        };
 
         let dims = tensor.dims();
-        let mut strides = Vec::with_capacity(dims.len());
+        let mut strides = Vec::with_capacity(dims.len() + usize::from(entries.is_empty()));
         let mut stride = 1usize;
         for &dim in &dims {
             strides.push(stride);
@@ -4752,6 +4708,54 @@ where
                 .checked_mul(dim)
                 .ok_or_else(|| anyhow::anyhow!("multi-branch tensor strides overflow usize"))?;
         }
+        let (physical_axis, parent_axis, physical_values) = match entries {
+            [entry] => {
+                let Some(physical_axis) = tensor_indices.iter().position(|idx| idx == &entry.index)
+                else {
+                    return Ok(None);
+                };
+                if child_axes.contains(&physical_axis) {
+                    return Ok(None);
+                }
+                let Some(parent_axis) = (0..tensor_indices.len())
+                    .find(|axis| *axis != physical_axis && !child_axes.contains(axis))
+                else {
+                    return Ok(None);
+                };
+                let mut physical_values = Vec::with_capacity(points.len());
+                for &point in points {
+                    physical_values.push(value_at(
+                        values,
+                        entry.input_position,
+                        point,
+                        "TreeTNCachedEvaluator::try_compute_multi_branch_message_raw",
+                    )?);
+                }
+                (physical_axis, parent_axis, physical_values)
+            }
+            [] => {
+                let Some(parent_axis) =
+                    (0..tensor_indices.len()).find(|axis| !child_axes.contains(axis))
+                else {
+                    return Ok(None);
+                };
+                // Site-free multi-branch node: trailing virtual physical axis
+                // of stride 0 with all coordinates 0.
+                strides.push(0usize);
+                (dims.len(), parent_axis, vec![0usize; points.len()])
+            }
+            _ => return Ok(None),
+        };
+        let Some(parent_edge) = self.tree.edge_between(node, &parent) else {
+            return Ok(None);
+        };
+        let Some(parent_bond) = self.tree.bond_index(parent_edge) else {
+            return Ok(None);
+        };
+        if &tensor_indices[parent_axis] != parent_bond {
+            return Ok(None);
+        }
+
         let spec = MultiBranchContractionSpec {
             strides,
             physical_axis,
@@ -4787,16 +4791,6 @@ where
                 return Ok(None);
             };
             child_columns.push(columns);
-        }
-
-        let mut physical_values = Vec::with_capacity(points.len());
-        for &point in points {
-            physical_values.push(value_at(
-                values,
-                entry.input_position,
-                point,
-                "TreeTNCachedEvaluator::try_compute_multi_branch_message_raw",
-            )?);
         }
 
         let result = with_host_values::<T, _>(tensor, |raw| {
@@ -5389,8 +5383,7 @@ where
 
         let retain = [assignment_index.clone()];
         let options = ContractionOptions::new().with_retain_indices(&retain);
-        let operand_refs = operands.iter().collect::<Vec<_>>();
-        let tensor = route.contract_nary(&operand_refs, options).context(
+        let tensor = route.contract_pairwise(operands, options).context(
             "TreeTNCachedEvaluator::evaluate_batched: failed to contract batched directed message",
         )?;
         let tensor = ensure_assignment_axis_last(tensor, &assignment_index, route)?;
@@ -5399,6 +5392,61 @@ where
             tensor: Some(tensor),
             raw_values: None,
         })
+    }
+
+    /// Resolves bond and optional physical-axis geometry for a one-component
+    /// (leaf) center tensor, accepting both one-site and site-free centers.
+    fn leaf_center_geometry(
+        &self,
+        center: &V,
+        neighbor: &V,
+        center_tensor: &IdxTensor,
+    ) -> Option<(DynIndex, LeafCenterGeometry)> {
+        let entries = self
+            .layout()
+            .entries_by_node
+            .get(center)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if entries.len() > 1 {
+            return None;
+        }
+        let center_indices = center_tensor.indices();
+        if center_indices.len() != 1 + entries.len() {
+            return None;
+        }
+        let edge = self.tree.edge_between(center, neighbor)?;
+        let bond_index = self.tree.bond_index(edge)?;
+        let bond_axis = center_indices
+            .iter()
+            .position(|index| index == bond_index)?;
+        let center_dims = center_tensor.dims();
+        let bond_dim = center_dims[bond_axis];
+        let (bond_stride, physical_spec) = match entries {
+            [entry] => {
+                let physical_axis = center_indices
+                    .iter()
+                    .position(|index| index == &entry.index)?;
+                if physical_axis == bond_axis {
+                    return None;
+                }
+                let center_strides = [1usize, center_dims[0]];
+                (
+                    center_strides[bond_axis],
+                    Some((entry.input_position, center_strides[physical_axis])),
+                )
+            }
+            [] => (1usize, None),
+            _ => return None,
+        };
+        Some((
+            bond_index.clone(),
+            LeafCenterGeometry {
+                bond_dim,
+                bond_stride,
+                physical_spec,
+            },
+        ))
     }
 
     fn try_contract_leaf_center_from_raw(
@@ -5411,121 +5459,57 @@ where
         let Some(raw_values) = environment.raw_values.as_ref() else {
             return Ok(None);
         };
-        let entries = self
-            .layout()
-            .entries_by_node
-            .get(center)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let [entry] = entries else {
-            return Ok(None);
-        };
         let center_tensor = tensor_for_node(self.tree, center)?;
-        let center_indices = center_tensor.indices();
-        if center_indices.len() != 2 {
-            return Ok(None);
-        }
-        let Some(physical_axis) = center_indices
-            .iter()
-            .position(|index| index == &entry.index)
+        let Some((_, geom)) = self.leaf_center_geometry(center, &component.neighbor, center_tensor)
         else {
             return Ok(None);
         };
-        let bond_axis = 1 - physical_axis;
-        let bond_dim = center_tensor.dims()[bond_axis];
-        if bond_dim == 0 || raw_values.len() % bond_dim != 0 {
+        if geom.bond_dim == 0 || raw_values.len() % geom.bond_dim != 0 {
             return Ok(None);
         }
-        let assignment_dim = raw_values.len() / bond_dim;
-        let center_dims = center_tensor.dims();
-        let center_strides = [1usize, center_dims[0]];
-        let n_points = values.shape()[1];
+        let assignment_dim = raw_values.len() / geom.bond_dim;
 
         match tensor_scalar_kind(center_tensor)? {
-            ScalarKind::F32 | ScalarKind::C32 => return Ok(None),
-            ScalarKind::F64 => {}
-            ScalarKind::C64 => {
-                return with_host_values::<Complex64, _>(center_tensor, |center_raw| {
-                    let mut result = Vec::with_capacity(n_points);
-                    for point in 0..n_points {
-                        let physical_value = value_at(
-                            values,
-                            entry.input_position,
-                            point,
-                            "TreeTNCachedEvaluator::try_contract_leaf_center_from_raw",
-                        )?;
-                        let assignment = component
-                            .point_to_assignment
-                            .get(point)
-                            .copied()
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("missing centre assignment for point {point}")
-                            })?;
-                        ensure!(
-                        assignment < assignment_dim,
-                        "centre assignment {assignment} is out of bounds for dimension {assignment_dim}"
-                    );
-                        let mut sum = Complex64::new(0.0, 0.0);
-                        for bond in 0..bond_dim {
-                            let center_offset = physical_value * center_strides[physical_axis]
-                                + bond * center_strides[bond_axis];
-                            let environment_offset = assignment * bond_dim + bond;
-                            let CachedScalar::C64(environment_value) =
-                                raw_values[environment_offset]
-                            else {
-                                return Ok(None);
-                            };
-                            sum += center_raw[center_offset] * environment_value;
-                        }
-                        result.push(CachedScalar::C64(sum));
-                    }
-                    Ok(Some(result))
-                });
-            }
-        }
-
-        with_host_values::<f64, _>(center_tensor, |center_raw| {
-            let mut result = Vec::with_capacity(n_points);
-            for point in 0..n_points {
-                let physical_value = value_at(
+            ScalarKind::F32 | ScalarKind::C32 => Ok(None),
+            ScalarKind::F64 => with_host_values::<f64, _>(center_tensor, |center_raw| {
+                contract_leaf_center_from_raw_typed(
+                    center_raw,
+                    geom,
                     values,
-                    entry.input_position,
-                    point,
-                    "TreeTNCachedEvaluator::try_contract_leaf_center_from_raw",
-                )?;
-                let assignment = component
-                    .point_to_assignment
-                    .get(point)
-                    .copied()
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("missing centre assignment for point {point}")
-                    })?;
-                ensure!(
-                assignment < assignment_dim,
-                "centre assignment {assignment} is out of bounds for dimension {assignment_dim}"
-            );
-                let mut sum = 0.0;
-                for bond in 0..bond_dim {
-                    let center_offset = physical_value * center_strides[physical_axis]
-                        + bond * center_strides[bond_axis];
-                    let environment_offset = assignment * bond_dim + bond;
-                    let CachedScalar::F64(environment_value) = raw_values[environment_offset]
-                    else {
-                        return Ok(None);
-                    };
-                    sum += center_raw[center_offset] * environment_value;
-                }
-                result.push(CachedScalar::F64(sum));
-            }
-            Ok(Some(result))
-        })
+                    &component.point_to_assignment,
+                    raw_values,
+                    assignment_dim,
+                    |value| match value {
+                        CachedScalar::F64(value) => Some(*value),
+                        _ => None,
+                    },
+                    CachedScalar::F64,
+                )
+            }),
+            ScalarKind::C64 => with_host_values::<Complex64, _>(center_tensor, |center_raw| {
+                contract_leaf_center_from_raw_typed(
+                    center_raw,
+                    geom,
+                    values,
+                    &component.point_to_assignment,
+                    raw_values,
+                    assignment_dim,
+                    |value| match value {
+                        CachedScalar::C64(value) => Some(*value),
+                        _ => None,
+                    },
+                    CachedScalar::C64,
+                )
+            }),
+        }
     }
 
     /// Evaluates a one-component centre on a path without constructing a
-    /// backend contraction. A leaf centre has one physical axis and one bond
-    /// axis, so each point is just a dot product of the sliced centre row with
-    /// the cached incoming message column. Branching centres and nonstandard
-    /// tensor layouts return `None` and retain the generic contraction path.
+    /// backend contraction. Covers both one-site leaf centres (one physical
+    /// axis and one bond axis) and site-free leaf centres (one bond axis only),
+    /// so each point is a dot product of the centre vector with the cached
+    /// incoming message column. Branching centres and nonstandard tensor
+    /// layouts return `None` and retain the generic contraction path.
     fn try_contract_leaf_center_raw(
         &self,
         center: &V,
@@ -5533,16 +5517,11 @@ where
         component_batches: &[ComponentBatch<V>],
         environment_cache: &EnvironmentCache<V>,
     ) -> Result<Option<Vec<CachedScalar>>> {
-        let [component] = component_batches else {
+        #[cfg(test)]
+        if raw_message_kernels_disabled_for_test() {
             return Ok(None);
-        };
-        let entries = self
-            .layout()
-            .entries_by_node
-            .get(center)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let [entry] = entries else {
+        }
+        let [component] = component_batches else {
             return Ok(None);
         };
         let center_tensor = tensor_for_node(self.tree, center)?;
@@ -5552,126 +5531,73 @@ where
         if environment.tensor.is_none() {
             return self.try_contract_leaf_center_from_raw(center, values, component, environment);
         }
-        let center_indices = center_tensor.indices();
+        let Some((bond_index, geom)) =
+            self.leaf_center_geometry(center, &component.neighbor, center_tensor)
+        else {
+            return Ok(None);
+        };
         let Some(environment_tensor) = environment.tensor.as_ref() else {
             return Ok(None);
         };
         let environment_indices = environment_tensor.indices();
-        if center_indices.len() != 2 || environment_indices.len() != 2 {
+        if environment_indices.len() != 2 {
             return Ok(None);
         }
-        let Some(physical_axis) = center_indices
-            .iter()
-            .position(|index| index == &entry.index)
-        else {
-            return Ok(None);
-        };
-        let bond_axis = 1 - physical_axis;
-        let bond_index = &center_indices[bond_axis];
         let Some(environment_bond_axis) = environment_indices
             .iter()
-            .position(|index| index == bond_index)
+            .position(|index| index == &bond_index)
         else {
             return Ok(None);
         };
         let assignment_axis = 1 - environment_bond_axis;
-        let center_dims = center_tensor.dims();
         let environment_dims = environment_tensor.dims();
-        let bond_dim = center_dims[bond_axis];
-        if environment_dims[environment_bond_axis] != bond_dim {
+        if environment_dims[environment_bond_axis] != geom.bond_dim {
             return Ok(None);
         }
-        let assignment_dim = environment_dims[assignment_axis];
-        let n_points = values.shape()[1];
-        let center_strides = [1usize, center_dims[0]];
-        let environment_strides = [1usize, environment_dims[0]];
-        let physical_position = entry.input_position;
+        let env_strides = [1usize, environment_dims[0]];
+        let env_geom = LeafEnvTensorGeometry {
+            bond_stride: env_strides[environment_bond_axis],
+            assignment_stride: env_strides[assignment_axis],
+            assignment_dim: environment_dims[assignment_axis],
+        };
 
         let center_kind = tensor_scalar_kind(center_tensor)?;
         if center_kind != tensor_scalar_kind(environment_tensor)? {
             return Ok(None);
         }
         match center_kind {
-            ScalarKind::F32 | ScalarKind::C32 => return Ok(None),
-            ScalarKind::F64 => {}
-            ScalarKind::C64 => {
-                return with_host_values::<Complex64, _>(center_tensor, |center_raw| {
-                    with_host_values::<Complex64, _>(environment_tensor, |environment_raw| {
-                        let mut result = Vec::with_capacity(n_points);
-                        for point in 0..n_points {
-                            let physical_value = value_at(
-                                values,
-                                physical_position,
-                                point,
-                                "TreeTNCachedEvaluator::try_contract_leaf_center_raw",
-                            )?;
-                            let assignment = component
-                                .point_to_assignment
-                                .get(point)
-                                .copied()
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!("missing centre assignment for point {point}")
-                                })?;
-                            ensure!(
-                        assignment < assignment_dim,
-                        "centre assignment {assignment} is out of bounds for dimension {assignment_dim}"
-                    );
-                            let mut sum = Complex64::new(0.0, 0.0);
-                            for bond in 0..bond_dim {
-                                let center_offset = physical_value * center_strides[physical_axis]
-                                    + bond * center_strides[bond_axis];
-                                let environment_offset = bond
-                                    * environment_strides[environment_bond_axis]
-                                    + assignment * environment_strides[assignment_axis];
-                                sum +=
-                                    center_raw[center_offset] * environment_raw[environment_offset];
-                            }
-                            result.push(CachedScalar::C64(sum));
-                        }
-                        Ok(Some(result))
-                    })
-                });
-            }
-        }
-
-        with_host_values::<f64, _>(center_tensor, |center_raw| {
-            with_host_values::<f64, _>(environment_tensor, |environment_raw| {
-                let mut result = Vec::with_capacity(n_points);
-                for point in 0..n_points {
-                    let physical_value = value_at(
+            ScalarKind::F32 | ScalarKind::C32 => Ok(None),
+            ScalarKind::F64 => with_host_values::<f64, _>(center_tensor, |center_raw| {
+                with_host_values::<f64, _>(environment_tensor, |environment_raw| {
+                    contract_leaf_center_from_tensor_typed(
+                        center_raw,
+                        environment_raw,
+                        geom,
+                        env_geom,
                         values,
-                        physical_position,
-                        point,
-                        "TreeTNCachedEvaluator::try_contract_leaf_center_raw",
-                    )?;
-                    let assignment = component
-                        .point_to_assignment
-                        .get(point)
-                        .copied()
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("missing centre assignment for point {point}")
-                        })?;
-                    ensure!(
-                assignment < assignment_dim,
-                "centre assignment {assignment} is out of bounds for dimension {assignment_dim}"
-            );
-                    let mut sum = 0.0;
-                    for bond in 0..bond_dim {
-                        let center_offset = physical_value * center_strides[physical_axis]
-                            + bond * center_strides[bond_axis];
-                        let environment_offset = bond * environment_strides[environment_bond_axis]
-                            + assignment * environment_strides[assignment_axis];
-                        sum += center_raw[center_offset] * environment_raw[environment_offset];
-                    }
-                    result.push(CachedScalar::F64(sum));
-                }
-                Ok(Some(result))
-            })
-        })
+                        &component.point_to_assignment,
+                        CachedScalar::F64,
+                    )
+                })
+            }),
+            ScalarKind::C64 => with_host_values::<Complex64, _>(center_tensor, |center_raw| {
+                with_host_values::<Complex64, _>(environment_tensor, |environment_raw| {
+                    contract_leaf_center_from_tensor_typed(
+                        center_raw,
+                        environment_raw,
+                        geom,
+                        env_geom,
+                        values,
+                        &component.point_to_assignment,
+                        CachedScalar::C64,
+                    )
+                })
+            }),
+        }
     }
 
-    /// Contracts a degree-2 or degree-3 center directly from raw core and
-    /// directed-message buffers.
+    /// Contracts an internal (degree >= 2) center directly from raw core and
+    /// directed-message buffers, covering both one-site and site-free centers.
     ///
     /// Moving a floating-zone scan's center to its varying node makes every
     /// incoming component invariant across that batch. The message evaluator
@@ -5686,6 +5612,10 @@ where
         environment_cache: &EnvironmentCache<V>,
         parallelism: Parallelism<'_>,
     ) -> Result<Option<Vec<CachedScalar>>> {
+        #[cfg(test)]
+        if raw_message_kernels_disabled_for_test() {
+            return Ok(None);
+        }
         if component_batches.len() < 2 {
             return Ok(None);
         }
@@ -5695,30 +5625,41 @@ where
             .get(center)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let [entry] = entries else {
-            return Ok(None);
-        };
-        let center_tensor = tensor_for_node(self.tree, center)?;
-        if center_tensor.indices().len() != component_batches.len() + 1 {
+        if entries.len() > 1 {
             return Ok(None);
         }
-        let Some(physical_axis) = center_tensor
-            .indices()
-            .iter()
-            .position(|index| index == &entry.index)
-        else {
+        let center_tensor = tensor_for_node(self.tree, center)?;
+        if center_tensor.indices().len() != component_batches.len() + entries.len() {
             return Ok(None);
+        }
+        let n_points = values.shape()[1];
+        let physical = match entries {
+            [entry] => {
+                let Some(physical_axis) = center_tensor
+                    .indices()
+                    .iter()
+                    .position(|index| index == &entry.index)
+                else {
+                    return Ok(None);
+                };
+                let physical_values = (0..n_points)
+                    .map(|point| {
+                        value_at(
+                            values,
+                            entry.input_position,
+                            point,
+                            "TreeTNCachedEvaluator::try_contract_internal_center_raw",
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Some((physical_axis, physical_values))
+            }
+            [] => None,
+            _ => return Ok(None),
         };
-        let physical_values = (0..values.shape()[1])
-            .map(|point| {
-                value_at(
-                    values,
-                    entry.input_position,
-                    point,
-                    "TreeTNCachedEvaluator::try_contract_internal_center_raw",
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let physical_ref = physical
+            .as_ref()
+            .map(|(axis, vals)| (*axis, vals.as_slice()));
 
         match tensor_scalar_kind(center_tensor)? {
             ScalarKind::F32 | ScalarKind::C32 => return Ok(None),
@@ -5737,11 +5678,11 @@ where
                     return Ok(None);
                 };
                 let result = with_host_values::<Complex64, _>(center_tensor, |core| {
-                    contract_raw_center(
+                    contract_raw_center_inner(
                         core,
                         &center_tensor.dims(),
-                        physical_axis,
-                        &physical_values,
+                        physical_ref,
+                        n_points,
                         &components,
                         parallelism,
                     )
@@ -5763,11 +5704,11 @@ where
             return Ok(None);
         };
         let result = with_host_values::<f64, _>(center_tensor, |core| {
-            contract_raw_center(
+            contract_raw_center_inner(
                 core,
                 &center_tensor.dims(),
-                physical_axis,
-                &physical_values,
+                physical_ref,
+                n_points,
                 &components,
                 parallelism,
             )
@@ -6193,8 +6134,7 @@ where
         } else {
             let retain = [point_index.clone()];
             let options = ContractionOptions::new().with_retain_indices(&retain);
-            let operand_refs = operands.iter().collect::<Vec<_>>();
-            route.contract_nary(&operand_refs, options).context(
+            route.contract_pairwise(operands, options).context(
                 "TreeTNCachedEvaluator::evaluate_batched: failed to contract center batch",
             )?
         };
@@ -6408,6 +6348,150 @@ fn raw_center_core_visits_for_test() -> usize {
     RAW_CENTER_CORE_VISITS.get()
 }
 
+#[derive(Clone, Copy)]
+struct LeafCenterGeometry {
+    bond_dim: usize,
+    bond_stride: usize,
+    physical_spec: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct LeafEnvTensorGeometry {
+    bond_stride: usize,
+    assignment_stride: usize,
+    assignment_dim: usize,
+}
+
+fn checked_center_assignment(
+    point_to_assignment: &[usize],
+    point: usize,
+    assignment_dim: usize,
+) -> Result<usize> {
+    let assignment = point_to_assignment
+        .get(point)
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("missing centre assignment for point {point}"))?;
+    ensure!(
+        assignment < assignment_dim,
+        "centre assignment {assignment} is out of bounds for dimension {assignment_dim}"
+    );
+    Ok(assignment)
+}
+
+// INVARIANT: private helper bundling scalar codec closures alongside the pre-validated leaf-center geometry.
+#[allow(clippy::too_many_arguments)]
+fn contract_leaf_center_from_raw_typed<T>(
+    center_raw: &[T],
+    geom: LeafCenterGeometry,
+    values: ColMajorArrayRef<'_, usize>,
+    point_to_assignment: &[usize],
+    raw_values: &[CachedScalar],
+    assignment_dim: usize,
+    decode: impl Fn(&CachedScalar) -> Option<T>,
+    encode: impl Fn(T) -> CachedScalar,
+) -> Result<Option<Vec<CachedScalar>>>
+where
+    T: Copy + Default + std::ops::AddAssign + std::ops::Mul<Output = T>,
+{
+    let n_points = values.shape()[1];
+    let mut result = Vec::with_capacity(n_points);
+    match geom.physical_spec {
+        Some((physical_position, physical_stride)) => {
+            for point in 0..n_points {
+                let physical_value = value_at(
+                    values,
+                    physical_position,
+                    point,
+                    "TreeTNCachedEvaluator::try_contract_leaf_center_from_raw",
+                )?;
+                let assignment =
+                    checked_center_assignment(point_to_assignment, point, assignment_dim)?;
+                let base = physical_value * physical_stride;
+                let env_slice =
+                    &raw_values[assignment * geom.bond_dim..(assignment + 1) * geom.bond_dim];
+                let mut sum = T::default();
+                for (bond, env_scalar) in env_slice.iter().enumerate() {
+                    let Some(environment_value) = decode(env_scalar) else {
+                        return Ok(None);
+                    };
+                    sum += center_raw[base + bond * geom.bond_stride] * environment_value;
+                }
+                result.push(encode(sum));
+            }
+        }
+        None => {
+            let center_vec = &center_raw[..geom.bond_dim];
+            for point in 0..n_points {
+                let assignment =
+                    checked_center_assignment(point_to_assignment, point, assignment_dim)?;
+                let env_slice =
+                    &raw_values[assignment * geom.bond_dim..(assignment + 1) * geom.bond_dim];
+                let mut sum = T::default();
+                for (&center_value, env_scalar) in center_vec.iter().zip(env_slice) {
+                    let Some(environment_value) = decode(env_scalar) else {
+                        return Ok(None);
+                    };
+                    sum += center_value * environment_value;
+                }
+                result.push(encode(sum));
+            }
+        }
+    }
+    Ok(Some(result))
+}
+
+fn contract_leaf_center_from_tensor_typed<T>(
+    center_raw: &[T],
+    environment_raw: &[T],
+    geom: LeafCenterGeometry,
+    env: LeafEnvTensorGeometry,
+    values: ColMajorArrayRef<'_, usize>,
+    point_to_assignment: &[usize],
+    encode: impl Fn(T) -> CachedScalar,
+) -> Result<Option<Vec<CachedScalar>>>
+where
+    T: Copy + Default + std::ops::AddAssign + std::ops::Mul<Output = T>,
+{
+    let n_points = values.shape()[1];
+    let mut result = Vec::with_capacity(n_points);
+    match geom.physical_spec {
+        Some((physical_position, physical_stride)) => {
+            for point in 0..n_points {
+                let physical_value = value_at(
+                    values,
+                    physical_position,
+                    point,
+                    "TreeTNCachedEvaluator::try_contract_leaf_center_raw",
+                )?;
+                let assignment =
+                    checked_center_assignment(point_to_assignment, point, env.assignment_dim)?;
+                let center_base = physical_value * physical_stride;
+                let env_base = assignment * env.assignment_stride;
+                let mut sum = T::default();
+                for bond in 0..geom.bond_dim {
+                    sum += center_raw[center_base + bond * geom.bond_stride]
+                        * environment_raw[env_base + bond * env.bond_stride];
+                }
+                result.push(encode(sum));
+            }
+        }
+        None => {
+            let center_vec = &center_raw[..geom.bond_dim];
+            for point in 0..n_points {
+                let assignment =
+                    checked_center_assignment(point_to_assignment, point, env.assignment_dim)?;
+                let env_base = assignment * env.assignment_stride;
+                let mut sum = T::default();
+                for (bond, &center_value) in center_vec.iter().enumerate() {
+                    sum += center_value * environment_raw[env_base + bond * env.bond_stride];
+                }
+                result.push(encode(sum));
+            }
+        }
+    }
+    Ok(Some(result))
+}
+
 fn contract_raw_center<T>(
     core: &[T],
     dims: &[usize],
@@ -6419,14 +6503,46 @@ fn contract_raw_center<T>(
 where
     T: Copy + Default + std::ops::AddAssign + std::ops::Mul<Output = T> + Send + Sync,
 {
+    contract_raw_center_inner(
+        core,
+        dims,
+        Some((physical_axis, physical_values)),
+        physical_values.len(),
+        components,
+        parallelism,
+    )
+}
+
+fn contract_raw_center_inner<T>(
+    core: &[T],
+    dims: &[usize],
+    physical: Option<(usize, &[usize])>,
+    point_count: usize,
+    components: &[RawCenterComponent<T>],
+    parallelism: Parallelism<'_>,
+) -> Result<Vec<T>>
+where
+    T: Copy + Default + std::ops::AddAssign + std::ops::Mul<Output = T> + Send + Sync,
+{
     ensure!(
         components.len() >= 2,
         "raw internal center needs at least two components"
     );
-    ensure!(
-        physical_axis < dims.len(),
-        "raw center physical axis is out of bounds"
-    );
+    if let Some((physical_axis, physical_values)) = physical {
+        ensure!(
+            physical_axis < dims.len(),
+            "raw center physical axis is out of bounds"
+        );
+        ensure!(
+            physical_values.len() == point_count,
+            "raw center physical value count does not match point count"
+        );
+    } else {
+        ensure!(
+            components.len() == dims.len(),
+            "site-free raw internal center component count does not match core rank"
+        );
+    }
     let mut strides = Vec::with_capacity(dims.len());
     let mut stride = 1usize;
     for &dim in dims {
@@ -6444,12 +6560,14 @@ where
             component.axis < dims.len() && dims[component.axis] == component.dim,
             "raw center component shape does not match its core axis"
         );
+        if let Some((physical_axis, _)) = physical {
+            ensure!(
+                component.axis != physical_axis,
+                "raw center component axis overlaps its physical axis"
+            );
+        }
         ensure!(
-            component.axis != physical_axis,
-            "raw center component axis overlaps its physical axis"
-        );
-        ensure!(
-            component.point_to_assignment.len() == physical_values.len(),
+            component.point_to_assignment.len() == point_count,
             "raw center component assignment count does not match point count"
         );
         ensure!(
@@ -6476,30 +6594,30 @@ where
 
     #[cfg(test)]
     let reads_before = STRIDED_DOT_READS.get();
-    ensure!(
-        physical_values
-            .iter()
-            .all(|&physical| physical < dims[physical_axis]),
-        "raw center physical value is out of bounds"
-    );
-    let physical_stride = strides[physical_axis];
+    let physical_stride = if let Some((physical_axis, physical_values)) = physical {
+        ensure!(
+            physical_values
+                .iter()
+                .all(|&physical| physical < dims[physical_axis]),
+            "raw center physical value is out of bounds"
+        );
+        Some((physical_values, strides[physical_axis]))
+    } else {
+        None
+    };
     // Shards are ranges of whole STRIDED_DOT_LANES blocks, so every point is
     // folded in the same lane block, in the same order, as in the serial walk.
-    let output = run_point_shards(
-        physical_values.len(),
-        STRIDED_DOT_LANES,
-        parallelism,
-        |first, end| {
-            Ok(fold_raw_center_range(
-                core,
-                &strides,
-                components,
-                first,
-                &physical_values[first..end],
-                physical_stride,
-            ))
-        },
-    )?;
+    let output = run_point_shards(point_count, STRIDED_DOT_LANES, parallelism, |first, end| {
+        let shard_physical = physical_stride.map(|(vals, stride)| (&vals[first..end], stride));
+        Ok(fold_raw_center_range(
+            core,
+            &strides,
+            components,
+            first,
+            end - first,
+            shard_physical,
+        ))
+    })?;
     // The core entries the dot helpers actually read during this call (test builds only).
     #[cfg(test)]
     RAW_CENTER_CORE_VISITS
@@ -6553,7 +6671,7 @@ fn run_point_shards<T: Send>(
     Ok(parts.into_iter().flatten().collect())
 }
 
-/// Folds the points `first_point..first_point + physicals.len()` of a raw
+/// Folds the points `first_point..first_point + point_count` of a raw
 /// center. `first_point` is a multiple of [`STRIDED_DOT_LANES`] unless this is
 /// the whole batch, so lane blocks are identical to those of a serial walk.
 fn fold_raw_center_range<T>(
@@ -6561,36 +6679,62 @@ fn fold_raw_center_range<T>(
     strides: &[usize],
     components: &[RawCenterComponent<T>],
     first_point: usize,
-    physical_values: &[usize],
-    physical_stride: usize,
+    point_count: usize,
+    physical: Option<(&[usize], usize)>,
 ) -> Vec<T>
 where
     T: Copy + Default + std::ops::AddAssign + std::ops::Mul<Output = T>,
 {
-    let mut output = Vec::with_capacity(physical_values.len());
+    let mut output = Vec::with_capacity(point_count);
     // Points STRIDED_DOT_LANES at a time share each pass over the core; the rest one at a time.
-    let (blocks, rest) = physical_values.as_chunks::<STRIDED_DOT_LANES>();
-    for (block, physicals) in blocks.iter().enumerate() {
-        let points = std::array::from_fn(|lane| first_point + block * STRIDED_DOT_LANES + lane);
-        output.extend(fold_raw_center_points(
-            core,
-            strides,
-            components,
-            points,
-            0,
-            physicals.map(|physical| physical * physical_stride),
-        ));
-    }
-    let done = blocks.len() * STRIDED_DOT_LANES;
-    for (point, &physical) in (first_point + done..).zip(rest) {
-        output.push(fold_raw_center_components(
-            core,
-            strides,
-            components,
-            point,
-            0,
-            physical * physical_stride,
-        ));
+    match physical {
+        Some((physical_values, physical_stride)) => {
+            let (blocks, rest) = physical_values.as_chunks::<STRIDED_DOT_LANES>();
+            for (block, physicals) in blocks.iter().enumerate() {
+                let points =
+                    std::array::from_fn(|lane| first_point + block * STRIDED_DOT_LANES + lane);
+                output.extend(fold_raw_center_points(
+                    core,
+                    strides,
+                    components,
+                    points,
+                    0,
+                    physicals.map(|physical| physical * physical_stride),
+                ));
+            }
+            let done = blocks.len() * STRIDED_DOT_LANES;
+            for (point, &physical) in (first_point + done..).zip(rest) {
+                output.push(fold_raw_center_components(
+                    core,
+                    strides,
+                    components,
+                    point,
+                    0,
+                    physical * physical_stride,
+                ));
+            }
+        }
+        None => {
+            let full_blocks = point_count / STRIDED_DOT_LANES;
+            for block in 0..full_blocks {
+                let points =
+                    std::array::from_fn(|lane| first_point + block * STRIDED_DOT_LANES + lane);
+                output.extend(fold_raw_center_points(
+                    core,
+                    strides,
+                    components,
+                    points,
+                    0,
+                    [0usize; STRIDED_DOT_LANES],
+                ));
+            }
+            let done = full_blocks * STRIDED_DOT_LANES;
+            for point in first_point + done..first_point + point_count {
+                output.push(fold_raw_center_components(
+                    core, strides, components, point, 0, 0,
+                ));
+            }
+        }
     }
     output
 }
@@ -7652,7 +7796,8 @@ where
 
 /// Whether the plan's messages and centre contract from raw host buffers, which
 /// is what [`automatic_batch_point_limit`] needs to know: a property of the
-/// plan's degrees, single-entry layouts and scalar kind, not of one centre.
+/// plan's degrees, at-most-one-site layouts (including site-free nodes) and
+/// scalar kind, not of one centre.
 ///
 /// Coordination is not a condition: a non-center node with three or more
 /// children is covered by `try_compute_multi_branch_message_raw` and the center
@@ -7682,14 +7827,18 @@ where
         .layout
         .entries_by_node
         .values()
-        .any(|entries| entries.len() != 1)
+        .any(|entries| entries.len() > 1)
     {
         return Ok(false);
     }
     let mut scalar_kind = None;
     for (node, node_neighbors) in &plan.neighbors {
+        let site_count = plan.layout.entries_by_node.get(node).map_or(0, Vec::len);
+        if site_count > 1 {
+            return Ok(false);
+        }
         let tensor = tensor_for_node(tree, node)?;
-        if tensor.indices().len() != node_neighbors.len() + 1 {
+        if tensor.indices().len() != node_neighbors.len() + site_count {
             return Ok(false);
         }
         let kind = tensor_scalar_kind(tensor)?;
@@ -7988,6 +8137,13 @@ where
     let Some(tensor) = message.tensor.as_ref() else {
         return Ok(None);
     };
+    // The kernel family is chosen from the node's own dtype; a child message
+    // may have been materialized in a wider kind (#1501). Decline so the
+    // caller falls through to `compute_generic_cached_message_values`, which
+    // promotes.
+    if tensor_scalar_kind(tensor)?.dtype_name() != requested_dtype_name::<T>() {
+        return Ok(None);
+    }
     with_host_values::<T, _>(tensor, |raw_values| {
         let mut columns = Vec::with_capacity(child_dim * points.len());
         for &point in points {

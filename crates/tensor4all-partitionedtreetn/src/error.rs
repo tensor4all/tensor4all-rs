@@ -1,5 +1,6 @@
 //! Errors returned by partitioned TreeTN operations.
 
+use crate::projector::Projector;
 use tensor4all_core::{DynIndex, IdxTensorError, TensorStorageError};
 use tensor4all_treetn::TreeTNOperationError;
 use thiserror::Error;
@@ -63,9 +64,39 @@ pub enum PartitionedTreeTNError {
     #[error("strict subdomain addition requires identical projector keys")]
     ProjectorMismatch,
 
+    /// Two partitions do not have the same set of projector keys.
+    #[error(
+        "patch layouts differ at projector {projector:?}; refine both partitions onto a common layout first"
+    )]
+    LayoutMismatch {
+        /// The first projector key in canonical order present in one partition
+        /// and absent from the other.
+        projector: Projector,
+    },
+
     /// An explicit TreeTN center is absent from the network.
     #[error("the requested TreeTN center is absent; choose an existing node name")]
     InvalidCenter,
+
+    /// An `item_sites` entry is not projected by every patch in a lanes operation.
+    ///
+    /// Every site named in `item_sites` must belong to the layout and be
+    /// projected by every patch that the operation runs on.
+    #[error(
+        "item_sites index {index:?} is not projected by every patch; \
+         choose a subset of the projected sites carried by all patches or pass None"
+    )]
+    InvalidItemSites {
+        /// First offending site index in `item_sites`.
+        index: DynIndex,
+    },
+
+    /// The lane executor failed to run, join, or clean up a lane.
+    #[error("lane executor failed: {message}; check the lane pool configuration")]
+    LaneFanOut {
+        /// Diagnostic message reported by the lane executor.
+        message: String,
+    },
 
     /// The supplied operation options are invalid or select a forbidden path.
     #[error("invalid {operation} options: {reason}")]
@@ -211,6 +242,20 @@ pub enum PartitionedTreeTNError {
     /// The partition has no patches.
     #[error("partitioned TreeTN is empty; add at least one patch")]
     Empty,
+
+    /// An operation required a region outside a partition's defined coverage.
+    ///
+    /// Inside a partition's coverage, an absent patch is an exact zero; outside
+    /// it, the value is unknown (uncomputed). Operations that read or depend on
+    /// an uncovered region fail with this error and leave all inputs untouched.
+    #[error(
+        "region {projector:?} lies outside the partition's defined coverage; \
+         restrict the operation to the covered region or compute the missing patches first"
+    )]
+    OutsideCoverage {
+        /// First offending projector that lies outside the defined coverage.
+        projector: Projector,
+    },
 
     /// A projector refers to a site index absent by full identity.
     #[error("projector index {index:?} is absent from the TreeTN site space")]

@@ -6,6 +6,7 @@ use crate::{
     local_update::{materialize_and_factor_edge, LocalUpdateResult},
     problem::DirectedEdgeId,
     state::TreeAciState,
+    unit_vertex::expand_unit_vertices,
     Result, TreeAciError, TreeAciNode, TreeAciOptions, TreeAciScalar, TreeElementwiseBatch,
 };
 
@@ -47,7 +48,10 @@ where
     } else {
         None
     };
-    let proposal = materialize_and_factor_edge(
+    // Across a unit vertex or locally fixed junction, the commit reads an
+    // expanded candidate set for this proposal (#1435), then cuts it back.
+    let expansion = expand_unit_vertices(state, forward, options, exec)?;
+    let committed = materialize_and_factor_edge(
         state.inputs,
         &state.problem,
         &state.candidates,
@@ -58,12 +62,22 @@ where
         previous_rank,
         operator,
         exec,
-    )?;
-    #[cfg(test)]
-    crate::state::profile_debug_stats::record(|stats| {
-        stats.proposals += proposal_started.elapsed();
+    )
+    .and_then(|proposal| {
+        #[cfg(test)]
+        crate::state::profile_debug_stats::record(|stats| {
+            stats.proposals += proposal_started.elapsed();
+        });
+        commit_edge_proposal(state, forward, proposal, exec)
     });
-    commit_edge_proposal(state, forward, proposal, exec)
+    match (committed, expansion) {
+        (Ok(report), Some(expansion)) => {
+            expansion.finish(state);
+            Ok(report)
+        }
+        (Err(error), Some(expansion)) => Err(error.after_rollback(expansion.abandon(state))),
+        (committed, None) => committed,
+    }
 }
 
 fn commit_edge_proposal<T: TreeAciScalar, V: TreeAciNode>(
@@ -108,6 +122,7 @@ fn commit_edge_proposal<T: TreeAciScalar, V: TreeAciNode>(
         || state.algebraic_edge_bounds.get(edge_number).is_none()
         || state.edge_errors.get(edge_number).is_none()
         || state.edge_scales.get(edge_number).is_none()
+        || state.residual_revisions.get(edge_number).is_none()
         || state.pivots.per_edge.get(edge_number).is_none()
         || state.candidates.ids.get(forward).is_none()
         || state.candidates.ids.get(reverse).is_none()
@@ -123,6 +138,13 @@ fn commit_edge_proposal<T: TreeAciScalar, V: TreeAciNode>(
         .ok_or(TreeAciError::SizeOverflow {
             context: "tree ACI state generation",
         })?;
+    let next_output_revision =
+        state
+            .output_revision
+            .checked_add(1)
+            .ok_or(TreeAciError::SizeOverflow {
+                context: "tree ACI output revision",
+            })?;
     #[cfg(test)]
     let output_started = std::time::Instant::now();
     #[cfg(test)]
@@ -149,7 +171,7 @@ fn commit_edge_proposal<T: TreeAciScalar, V: TreeAciNode>(
         stats.output_staging += output_started.elapsed();
     });
     let checkpoint = state.sample_arena.checkpoint();
-    let staged = (|| {
+    let staged = (|| -> Result<_> {
         #[cfg(test)]
         let samples_started = std::time::Instant::now();
         let left_ids = row_samples
@@ -186,10 +208,7 @@ fn commit_edge_proposal<T: TreeAciScalar, V: TreeAciNode>(
     })();
     let (left_ids, right_ids, proposed_frames) = match staged {
         Ok(staged) => staged,
-        Err(error) => {
-            state.sample_arena.rollback(checkpoint)?;
-            return Err(error);
-        }
+        Err(error) => return Err(error.after_rollback(state.sample_arena.rollback(checkpoint))),
     };
 
     // The commit rule: pivot pairs set the bond rank and own `P_e`, while the
@@ -222,6 +241,10 @@ fn commit_edge_proposal<T: TreeAciScalar, V: TreeAciNode>(
     state.edge_ranks[edge_number] = state.pivots.rank(edge_number);
     state.edge_errors[edge_number] = pivot_error;
     state.edge_scales[edge_number] = proposal.sampled_scale;
+    // This residual describes the output this commit leaves; every earlier
+    // residual now describes an output whose cores have since changed.
+    state.output_revision = next_output_revision;
+    state.residual_revisions[edge_number] = Some(next_output_revision);
     state.max_sample_magnitude = state.max_sample_magnitude.max(proposal.sampled_scale);
     state.generation = next_generation;
     #[cfg(test)]

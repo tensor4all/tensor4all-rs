@@ -279,14 +279,18 @@ generations of the patch queue. `patched_interpolate` runs every patch on the
 caller's session, one after another.
 `adaptive_interpolation::patched_interpolate_on_lanes` fans each wave out over
 the lanes of a caller-owned `hataori_tenferro::TenferroLanes`, so every patch
-runs in the child session of the lane that pulled it; the root wave and waves
-smaller than the lane count run one patch at a time, so a single item keeps
-the backend's whole team.
+runs on the engine of the lane that pulled it. A lane runs one patch at a
+time and may claim several patches of the same wave; a wave smaller than the
+lane count leaves lanes idle. The caller sizes each lane's engine.
 `adaptive_interpolation::patched_interpolate_mpi` (feature `hataori-mpi` or
 `hataori-mpi-rsmpi-rt`) distributes each wave over MPI ranks through
 `hataori::pmap_lanes`, with the root owning the queue and the result. The
 schedule does not change the report: seeds come from the seed and the patch
 path, counters are per patch, and the wave merge is in canonical path order.
+The two adaptive-driver lane entries also follow the separate
+[lane-count identity contract](https://github.com/tensor4all/tensor4all-rs/blob/main/docs/design/tree-patching-error-contract.md#lane-count-identity).
+It requires the same serial engine profile per lane and carries the norm-field
+exclusions; that section records the tests and remaining coverage gaps.
 
 The accuracy requirement is an `ErrorNorm` with an
 `ErrorTolerance { rtol, atol }`. The default, `ErrorNorm::L2`, bounds the L2
@@ -506,24 +510,19 @@ samples are all exactly zero is first screened (and under L2 measured); zero
 patches are reported in `report.zero_patches` and left out of the partition,
 which treats an absent patch as zero.
 
-Execution is sequential. For a fixed `seed`, a deterministic evaluator, and a
-deterministic engine, the report and every stored node tensor (values and
-positional axis order) are identical across runs on fresh threads within one
-process as long as the measured network values are reproducible. This is
-tested for `f64` on trees with exactly one site per node. On trees with a
-site-free node or a node with several sites, or with `f32`/`c32` data, the
-cached evaluator can round differently between threads and processes, an
-open limitation tracked in
-[tenferro-rs#1963](https://github.com/tensor4all/tenferro-rs/issues/1963).
-Issue #795 closed the tracking/test gap through #816; it did not fix the
-planner. The intended scope is bitwise identical results on the same machine
-and build across threads, thread counts, and processes, with no cross-machine
-promise. Generic-path measurements still need deterministic contraction paths;
-reproducibility across processes is not claimed until a two-process test passes.
-Issue #791 was fixed by #793: TreeTN site/edge construction and dense-axis order
-no longer inherit that hash-iteration nondeterminism. `site_space` is still a set
-with unspecified iteration order; cached generic evaluation retains the
-separate planner limitation above.
+For a fixed seed, deterministic evaluator and deterministic engine at a
+fixed thread count, fresh-thread tests cover raw-kernel and generic-path
+`f64` fixtures, including site-free and multi-site nodes. The old planner
+cause ([tenferro-rs#1963](https://github.com/tensor4all/tenferro-rs/issues/1963))
+was closed by [#2014](https://github.com/tensor4all/tenferro-rs/pull/2014);
+the generic-path regressions pass at the current pin and are enabled again.
+This does not establish every generic layout, dtype or pooled call history.
+The local raw-message and positional-contraction M7 work remains accepted.
+Cross-process identity awaits a two-process test; identity across thread
+counts and machines is not promised. See "Randomness and determinism" in
+`adaptive_interpolation` for the norm-field exclusions. #795 closed the
+tracking/test gap through #816, not the planner fix; #793 fixed TreeTN
+site/edge ordering. `site_space` remains a set with unspecified iteration order.
 
 ## Reconstruction with a fixed global L2 tolerance
 
@@ -631,14 +630,15 @@ whole output domain is ever assembled and each computed object is reused by its
 descendants.
 
 `MergeRefineOptions::output_depth` stops after that many levels; `None` (the
-default) refines every selected bit. `MergeRefineOptions::coordinate_groups` supplies
+default) executes the full depth, with uniform refinement in exact mode. `MergeRefineOptions::coordinate_groups` supplies
 several coordinate axes explicitly: each `CoordinateGroup` gives that axis' selected
 indices in input order and, separately, in output order, and one level advances every
 refining, non-exhausted axis by one bit, so a two-axis level combines four input
-children and, without a rank goal, produces four output children. The default `None`
+children and, in exact mode, produces four output children. The default `None`
 treats `selection` as one axis with the documented reversed placement.
-`MergeRefineOptions::target_bond_dim` is a soft rank goal: `None` keeps the
-trajectory uniform and exact, while `Some(goal)` makes it adaptive and decides each
+`MergeRefineOptions::merge_policy` selects `MergePolicy::Exact` (default),
+`RankGoal(NonZeroUsize)`, or `Tolerance`. Exact merging is uniform;
+rank-goal merging is adaptive and decides each
 axis of a region on its own. An output region is then merged without splitting first
 and stops on every axis as soon as that candidate fits the goal; for a candidate above
 the goal, an axis is refined only when that axis' children store no more parameters in
@@ -655,6 +655,23 @@ item's share of the global allowance. An unaffordable or gainless candidate is r
 than violating the accuracy contract, and exceeding `MergeRefineOptions::max_terms`
 returns a resource-limit error.
 
+`MergePolicy::Tolerance` chooses ranks from absolute shares of the pinned
+allowance. At each level it probes every eligible axis and chooses minimum
+stored parameters over unsplit, passing single-axis and passing joint splits.
+Ties prefer joint, then single-axis order, then unsplit. Candidates are processed
+serially, retaining only the incumbent and one probe. Disjoint regions share the
+level's allocation in L2; only the kept candidate's measured components consume
+allowance. Unspent allocation carries to later potentially merging levels,
+without being re-spent inside the current level.
+
+`report().merge_policy`, `application_error_bound`, and `levels` expose the
+selected policy, original application charge, and per-level allocations, kept
+errors and before/after allowance. Rank-goal mode preserves its conservative
+charge for discarded probes: `levels[*].budget_spent` may exceed its retained
+`error_bound`. The forecast `merging_levels_left` is `Some` only in tolerance
+mode. At full input-merge depth tolerance mode has one term per nonempty region;
+an explicitly smaller output depth can still retain several terms.
+
 `MergeRefineOptions::application` opts into a truncating operator application,
 and the choice is explicit because the charged error means different things.
 With `OperatorApplication::Measured(options)` the schedule applies the operator
@@ -668,8 +685,10 @@ allowance, and the proved bounds are charged instead. Every other entry point
 applies exactly. `MergeRefineReport` records the schedule shape
 (`level_count`, `applied_operator_count`, `additions`, `projections`,
 `compression_attempts`, `compressions`, `work_items_per_level`, `peak_work_items`,
-`refined_regions`, `stopped_regions`) next to the pinned reference scale, the
-allowance, and the measured `error_bound`. Every measured component — an application
+`refined_regions`, `stopped_regions`, `pruned_regions`) next to the pinned reference
+scale, the allowance, and the measured `error_bound`. `pruned_regions` is a coverage
+count kept apart from `error_bound`: under an `output_regions` selection it counts the
+child regions the selection cut, so `0` means the selection skipped nothing. Every measured component — an application
 error, a truncation residual, or a dropped norm — is recorded once, at the level and
 region where it was measured: components of one level live in disjoint regions and
 combine by the Euclidean norm, while components of different levels can be nested and

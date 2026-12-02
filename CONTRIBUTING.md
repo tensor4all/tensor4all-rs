@@ -36,12 +36,24 @@ budget instead of per-test or per-job caps:
 Do not raise either number to accommodate a slow test. A test that needs more is a
 heavy test:
 
-- keep it in `crates/*/tests/heavy_*.rs`, declared as a module in that package's
-  `tests/main.rs` integration target, and mark it
+- keep it in `tests/heavy_*.rs`, declared as a module in that package's
+  `tests/main.rs` integration target, or in a private `heavy_*` unit-test module
+  when it needs internal helpers, and mark it
   `#[ignore = "heavy: runs in the scheduled heavy-tests workflow (see CONTRIBUTING.md)"]`;
 - [`.github/workflows/heavy-tests.yml`](.github/workflows/heavy-tests.yml) runs those
-  files nightly (`-E 'test(/^heavy_/)' --run-ignored ignored-only`), builds every
+  tests nightly (`-E 'test(/(^|::)heavy_/)' --run-ignored ignored-only`), builds every
   target for the compile check, and opens or updates a `ci-nightly` issue when it fails.
+
+What runs where (#1486): the full `CI_rs` pipeline runs on pull requests. A push to
+`main` does not run it again: the pull request that produced the commit already ran
+the checks, and branches are not required to be up to date, so a scheduled `CI_rs`
+run on `main` (22:00 UTC) is the rolling safety net that re-checks the current tree
+and refreshes the kache snapshot. That scheduled run and a manual dispatch also run
+the rustdoc and mdBook examples; a push to `develop` only builds the libraries that
+keep the `Doctests` cache warm. `Deploy Documentation` runs only when a push to
+`main` touches a path the published site is built from, and it does not re-run the
+examples. Only `main` saves the kache and Cargo caches; pull requests and both
+`CI_rs` jobs restore from `main`'s newest kache snapshot.
 
 Non-default feature configurations (system BLAS, provider injection, MPI,
 diagnostics, HDF5 runtime loading, CUDA) cannot share the default build, so they
@@ -55,7 +67,7 @@ Run the heavy suite locally with:
 ```bash
 cargo build --locked --profile ci --workspace --all-targets
 cargo nextest run --locked --cargo-profile ci --workspace \
-    --run-ignored ignored-only -E 'test(/^heavy_/)'
+    --run-ignored ignored-only -E 'test(/(^|::)heavy_/)'
 ```
 
 Example and bench targets stay out of the default suite for the same reason: they add
@@ -76,6 +88,47 @@ Follow the repository vocabulary documented in the [architecture guide](docs/boo
 - `_owned` only when input ownership enables a distinct optimization.
 
 Use `max_bond_dim: Option<usize>` for bond caps and `SvdTruncationPolicy` for SVD truncation. Dense flat buffers are column-major. Do not add scalar-specific Rust entry points when a generic API works; scalar-specific names belong at the C FFI boundary.
+
+## Changelog entries
+
+`CHANGELOG.md` is what a user reads before upgrading, so a pull request that changes
+user-visible behavior, public API, diagnostics, or performance adds an entry. Do not edit
+`CHANGELOG.md` for it: every PR inserting at the same place made the file conflict on
+nearly every merge. Add one fragment file instead (#1503):
+
+```text
+changelog.d/<PR-number>-<kind>.md
+```
+
+- **`<PR-number>`** is this pull request's number. Open the PR first, then add the file.
+  A second entry for the same PR and kind is `<PR-number>-<kind>-2.md` (`-3`, ...; never `-1`).
+- **`<kind>`** picks the section: `behavior` (Behavior changes), `added` (Added),
+  `breaking` (Breaking Rust API changes), `diagnostics` (Diagnostics), `performance`
+  (Performance), or `fixed` (Fixed). A new heading is a separate decision, not a new kind —
+  and a heading that already exists in `CHANGELOG.md` is not new, so add it to `KINDS` and to
+  this list rather than inventing a section.
+- **The body is one entry**, in the prose style of `CHANGELOG.md`: a single `- ` bullet,
+  continuation lines indented two spaces, no headings. It describes the change for a *user*
+  upgrading (what now behaves differently, what to do about it), not the diff.
+
+```markdown
+- `tensor4all-treeaci`: `TreeAciError::RollbackFailed { error, rollback }` (#1464).
+  When a step fails and undoing its partial state fails too, the step's own error
+  is returned in `error`; before, the rollback error replaced it.
+```
+
+`python3 scripts/changelog_fragments.py check --base origin/main --pr <N>` runs what CI
+runs: it fails an unknown kind, a missing or mismatched PR number, an empty body, more than
+one entry in a file, any `## Unreleased` section in `CHANGELOG.md`, and any other direct edit of
+`CHANGELOG.md` (only a release, which consumes fragments, changes it).
+
+At release, `python3 scripts/changelog_fragments.py release <version>` concatenates the
+fragments into a `## <version>` section (grouped by kind, newest PR first) and deletes them.
+`changelog.d/legacy-order.txt` pins the order of the entries migrated from the old
+`## Unreleased` section for that first release and is deleted with them; it may only lose
+entries. Migrated fragments keep the number cited in their original commit subject (often the
+issue), so the PR-number match does not apply to them. A fragment ending in
+a blank line keeps it; only migrated entries need that.
 
 ## Validate locally
 
@@ -120,8 +173,8 @@ They require `cargo-nextest`, mdBook 0.5.2, the HDF5 development library, and
 
 ```bash
 cargo fmt --all -- --check
-cargo check -p tensor4all-tensorbackend --no-default-features --features explicit-context,tenferro-cpu-faer
-cargo doc -p tensor4all-tensorbackend --no-deps --no-default-features --features explicit-context,tenferro-cpu-faer
+cargo check -p tensor4all-tensorbackend --no-default-features --features explicit-context
+cargo doc -p tensor4all-tensorbackend --no-deps --no-default-features --features explicit-context
 cargo clippy --workspace --all-targets -- -D warnings -D clippy::missing_errors_doc -D clippy::missing_panics_doc
 cargo nextest run --cargo-profile ci --workspace --exclude tensor4all-hdf5
 cargo test --profile ci -p tensor4all-hdf5
@@ -138,8 +191,15 @@ Also run maintenance checks relevant to changed public APIs or crate boundaries:
 python3 scripts/audit-library-panics.py
 python3 scripts/check-public-error-docs.py
 python3 scripts/check-crate-boundaries.py
+python3 scripts/check-implicit-engine-sites.py
 ./scripts/check-single-versions.sh
 ```
+
+`check-implicit-engine-sites.py` is the #1376 ratchet. It takes a few
+seconds and fails on a new implicit execution-engine site under `crates/*/src`.
+A PR that removes sites shrinks `scripts/implicit-engine-sites-baseline.json`
+with `--update-baseline`. See
+[Explicit Execution Engine Ratchet](REPOSITORY_RULES.md#explicit-execution-engine-ratchet).
 
 `check-single-versions.sh` fails when a crate whose types cross a boundary (the
 CPU provider stack, the one faer identity, tenferro and hataori) resolves to two
@@ -148,14 +208,16 @@ pins so a dependency's patch fix can be locked with `cargo update` instead of a
 pin bump through the whole chain; this check is the guard that keeps a range
 from silently splitting an identity. It also fails when a committed lock under
 `tests/feature-configurations/` resolves a registry or git package to anything
-not in the root `Cargo.lock`, so a pin bump must regenerate those locks too.
+not in the root `Cargo.lock`, or when `crates/tensor4all-py/Cargo.lock` (its own
+workspace root) resolves one of those identities differently, so a pin bump
+must regenerate those locks too.
 
 ### Supported feature configurations
 
-Cargo features here are not additive: `tenferro-cpu-platform` (the default:
-Apple Accelerate on macOS, faer elsewhere), `tenferro-cpu-faer` and
-`tenferro-system-blas` are mutually exclusive CPU backends (tenferro-rs #2004),
-so `--all-features` is not a valid build target. The repository declares the
+tenferro has one CPU backend (the faer-backed `tlinalg`/`cpueinsum`/`tcontract`
+stack; tenferro-rs#2609 removed the vendor BLAS/LAPACK providers), so no crate
+here has a backend feature. `--all-features` is still not a valid build target:
+`hataori-mpi` and `hataori-mpi-rsmpi-rt` select mutually exclusive MPI backends. The repository declares the
 configurations below and builds or audits exactly these. A configuration selects
 its packages explicitly; `--workspace --no-default-features` is never used,
 because the guide, tutorial, and benchmark packages are documented and built
@@ -163,17 +225,16 @@ with their default features.
 
 | Configuration | Cargo selection | Verified by |
 |---|---|---|
-| default | Each crate's default features (faer on Linux) | PR CI Test, Doctests, and Lint (`cargo clippy --workspace --all-targets`); PR CI panic audit; nightly heavy-tests |
-| default on macOS | Each crate's default features (Apple Accelerate) | PR CI `macOS (Accelerate)`: workspace tests and doctests |
-| explicit-context | `-p tensor4all-tensorbackend --no-default-features --features explicit-context,tenferro-cpu-faer` | PR CI Lint (`Check explicit-context-only build`) |
-| system-blas | Every compute crate with `--no-default-features --features tenferro-system-blas`. Enable `partitioned` and `simplett-transforms` on quanticstransform, `simplett-bridge` on treetn, and `global-defaults` on treersi for their test targets. HDF5 uses `link,tenferro-system-blas`. | Nightly `.github/workflows/feature-matrix.yml`, including a panic audit |
-| provider-inject | Same test features as system-blas with `tenferro-provider-inject` as the provider. HDF5 uses `link,tenferro-provider-inject`. | Nightly feature matrix, including a panic audit |
-| fourier-without-simplett | An isolated downstream build of `tensor4all-quanticstransform` with defaults disabled and `tenferro-cpu-platform,partitioned` enabled | PR CI Maintenance scripts checks the dependency graph, including the fixture's test dependencies. Nightly CI runs the Fourier layout and partitioned regression suites and the small patched example via `./scripts/check-fourier-dependencies.sh --run`, then `cargo test --locked -p tensor4all-quanticstransform --no-default-features --features tenferro-cpu-platform,partitioned` for the crate's own tests with `simplett-transforms` off. |
-| m6-without-simplett | Default direct TreeTN and isolated partitionedtreetn/treeaci/treetci/treersi consumers; combined consumers for each CPU provider; benchmark default/diagnostics/Fourier configurations | PR CI Maintenance scripts runs `python3 scripts/check-m6-dependencies.py` against resolved normal/build package and feature graphs (also dev edges for benchmarks), including positive checks for explicit bridge and legacy comparison features. Lint separately checks opt-in benchmark targets. See [benchmark features](benchmarks/README.md#cargo-feature-isolation). |
+| default | Each crate's default features | PR CI Test, Doctests, and Lint (`cargo clippy --workspace --all-targets`); PR CI panic audit; nightly heavy-tests |
+| default on macOS | Each crate's default features | Nightly `.github/workflows/macos-nightly.yml`: workspace tests and doctests (dispatch it on a branch to check before merging) |
+| explicit-context | `-p tensor4all-tensorbackend --no-default-features --features explicit-context` | PR CI Lint (`Check explicit-context-only build`) |
+| opt-in-features | Every compute crate with `--no-default-features`, plus `partitioned` and `simplett-transforms` on quanticstransform, `simplett-bridge` on treetn, and `global-defaults` on treersi for their test targets. HDF5 uses `link`. | Nightly `.github/workflows/feature-matrix.yml`, including a panic audit |
+| fourier-without-simplett | An isolated downstream build of `tensor4all-quanticstransform` with defaults disabled and `partitioned` enabled | PR CI Maintenance scripts checks the dependency graph, including the fixture's test dependencies. Nightly CI runs the Fourier layout and partitioned regression suites and the small patched example via `./scripts/check-fourier-dependencies.sh --run`, then `cargo test --locked -p tensor4all-quanticstransform --no-default-features --features partitioned` for the crate's own tests with `simplett-transforms` off. |
+| m6-without-simplett | Default direct TreeTN and isolated partitionedtreetn/treeaci/treetci/treersi consumers; combined consumers with defaults on and off; benchmark default/diagnostics/Fourier configurations | PR CI Maintenance scripts runs `python3 scripts/check-m6-dependencies.py` against resolved normal/build package and feature graphs (also dev edges for benchmarks), including positive checks for explicit bridge and legacy comparison features. Lint separately checks opt-in benchmark targets. See [benchmark features](benchmarks/README.md#cargo-feature-isolation). |
 | mpi | `-p tensor4all-partitionedtreetn --features hataori-mpi` (the system-MPI backend of the adaptive patch driver; the `hataori-mpi-rsmpi-rt` runtime backend is covered by `scripts/check-mpi-smoke.sh`) | Nightly feature matrix, including a panic audit |
-| interpolativeqtt-parallel | `-p tensor4all-interpolativeqtt --features parallel` (default provider) and `--no-default-features --features parallel,tenferro-system-blas` | Nightly feature matrix, lane tests on the default provider, and a panic audit of both |
+| interpolativeqtt-parallel | `-p tensor4all-interpolativeqtt --features parallel` | Nightly feature matrix, lane tests, and a panic audit |
 | diagnostics | `-p tensor4all-treetn -p tensor4all-treeaci --features diagnostics` | Nightly feature matrix, including a panic audit |
-| hdf5-runtime-loading | `-p tensor4all-hdf5 --no-default-features --features runtime-loading,tenferro-cpu-faer` | Nightly feature matrix, including a panic audit |
+| hdf5-runtime-loading | `-p tensor4all-hdf5 --no-default-features --features runtime-loading` | Nightly feature matrix, including a panic audit |
 | cuda | `-p tensor4all-core -p tensor4all-treetn -p tensor4all-treersi --features tenferro-cuda` | Nightly feature matrix, compile only; CUDA execution is verified locally on a GPU only |
 
 The fourier-without-simplett nightly job also runs the tests of the #1127 ACI

@@ -444,3 +444,55 @@ fn svd_for_factorize_on_session_orders_an_unsorted_spectrum() {
         assert_sorted_factorization(&result, &tensor, rank);
     }
 }
+
+/// The caller-chosen rank keeps the leading directions and rejects an impossible rank.
+#[test]
+fn svd_for_factorize_with_rank_on_session_keeps_the_prefix_and_validates_the_rank() {
+    use tensor4all_tensorbackend::CpuExecutionContext;
+
+    let context = CpuExecutionContext::from_backend(
+        tensor4all_tensorbackend::CpuBackend::with_threads(1).expect("1T CPU backend"),
+    );
+    let (rows, _, tensor) = unsorted_spectrum_matrix();
+    let left = std::slice::from_ref(&rows);
+    let full = context
+        .with_concrete_session(|session| {
+            svd_for_factorize_on_session::<Complex64>(
+                session,
+                &tensor,
+                left,
+                &SvdOptions::full_rank(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let kept = 1;
+    let truncated = context
+        .with_concrete_session(|session| {
+            svd_for_factorize_with_rank_on_session::<Complex64>(session, &tensor, left, |s, k| {
+                assert_eq!(s, full.singular_values.as_slice());
+                assert_eq!(k, full.rank);
+                Ok(kept)
+            })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(truncated.rank, kept);
+    assert_eq!(truncated.singular_values, full.singular_values[..kept]);
+
+    for bad in [0, full.rank + 1] {
+        let error = context
+            .with_concrete_session(|session| {
+                svd_for_factorize_with_rank_on_session::<Complex64>(
+                    session,
+                    &tensor,
+                    left,
+                    |_, _| Ok(bad),
+                )
+            })
+            .unwrap()
+            .err()
+            .expect("an out-of-range rank is refused");
+        assert!(matches!(error, SvdError::ComputationError(_)));
+    }
+}

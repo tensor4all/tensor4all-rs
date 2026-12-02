@@ -33,13 +33,16 @@ mod randomized_factorization;
 mod repro_swap_truncation;
 mod session_cached_evaluator;
 mod session_factorization;
+mod session_linsolve;
 #[cfg(feature = "simplett-bridge")]
 mod simplett_bridge;
 mod site_free_nodes;
 mod src_context_seam;
+mod src_one_sided_outputs;
 mod swap_test;
 mod tdvp;
 mod tensor_like;
 mod treetn_operation_error;
 mod truncate_validation;
 mod unfuse;
+mod vector_space;

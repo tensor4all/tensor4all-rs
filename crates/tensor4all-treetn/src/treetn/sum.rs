@@ -258,7 +258,93 @@ where
             estimated_nary_bytes,
         })
     }
+}
 
+impl<V> TreeTN<tensor4all_core::IdxTensor, V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    /// Sum `terms` exactly on a caller-owned explicit
+    /// [`Session`](tensor4all_tensorbackend::explicit::Session), building the
+    /// sum with the method chosen by `engine`.
+    ///
+    /// Identical to [`Self::exact_sum`] except that every node addition and
+    /// direct sum runs on `session` instead of entering the process-global
+    /// execution backend.
+    ///
+    /// # Arguments
+    ///
+    /// * `terms` - The networks to sum; at least one. All must share the
+    ///   topology, site indices, and scalar type of `terms[0]`.
+    /// * `engine` - How the sum is built ([`SumEngine`]).
+    /// * `session` - Caller-owned explicit execution session.
+    ///
+    /// # Returns
+    ///
+    /// The exact sum, whether the N-ary method ran, and the estimated byte size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] when `terms` is empty, when a term
+    /// differs from `terms[0]` in topology, site space, or scalar type, or when
+    /// building a node tensor or the resulting network on `session` fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+    /// use tensor4all_treetn::{SumEngine, TreeTN};
+    ///
+    /// let (s0, s1) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// let bond = DynIndex::new_dyn(1);
+    /// let t0 = IdxTensor::from_dense(vec![s0.clone(), bond.clone()], vec![1.0_f64, 2.0])?;
+    /// let t1 = IdxTensor::from_dense(vec![bond, s1.clone()], vec![3.0_f64, 4.0])?;
+    /// let term = TreeTN::<IdxTensor, usize>::from_tensors(vec![t0, t1], vec![0, 1])?;
+    /// let mut backend = CpuBackend::with_threads(1)?;
+    /// let mut session = Session::new(backend.engine_mut());
+    /// let sum = TreeTN::exact_sum_on_session(&[&term, &term], SumEngine::Nary, &mut session)?;
+    /// assert!(sum.used_nary);
+    /// assert_eq!(sum.network.link_dims(), vec![2]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn exact_sum_on_session(
+        terms: &[&Self],
+        engine: SumEngine,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<ExactSum<tensor4all_core::IdxTensor, V>, TreeTNOperationError> {
+        let estimated_nary_bytes = Self::estimate_exact_sum_bytes(terms)?;
+        let used_nary = match engine {
+            SumEngine::Binary | SumEngine::Balanced => false,
+            SumEngine::Nary => true,
+            SumEngine::NaryWithin { limit_bytes } => estimated_nary_bytes <= limit_bytes,
+        };
+        let network = if used_nary {
+            Self::add_many_on_session(terms, session)?
+        } else {
+            let order = match engine {
+                SumEngine::Balanced => PairwiseSumOrder::Balanced,
+                _ => PairwiseSumOrder::Sequential,
+            };
+            reduce_in_order(terms, order, |left, right| {
+                left.add_on_session(right, session)
+            })?
+        };
+        Ok(ExactSum {
+            network,
+            used_nary,
+            estimated_nary_bytes,
+        })
+    }
+}
+
+impl<T, V> TreeTN<T, V>
+where
+    T: TensorLike,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    T::Index: Eq + Hash,
+    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+{
     /// Sum `terms` pairwise in `order`, with an optional truncation after
     /// every add.
     ///
@@ -532,7 +618,7 @@ impl<V> PerAddCutoff<'_, V> {
 fn reduce_in_order<T, V>(
     terms: &[&TreeTN<T, V>],
     order: PairwiseSumOrder,
-    combine: impl Fn(
+    mut combine: impl FnMut(
         &TreeTN<T, V>,
         &TreeTN<T, V>,
     ) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>,

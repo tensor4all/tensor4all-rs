@@ -6,6 +6,14 @@
 //! [`direct_sum`] combines two tensors; [`direct_sum_many`] combines any
 //! number in one pass.
 //!
+//! Operands of different dense scalar types are promoted to their common type
+//! before the block copy, with the same lattice the eager arithmetic uses:
+//! `f32 -> f64`, `f32 -> Complex32`, `f64 -> Complex64` and
+//! `Complex32 -> Complex64`.
+//!
+//! Host block copies are published in the first operand's owning runtime.
+//! This existing host-copy path does not record derivatives of the direct sum.
+//!
 //! This module works with concrete types (`DynIndex`, `IdxTensor`) only.
 
 use crate::defaults::DynIndex;
@@ -42,9 +50,12 @@ use tensor4all_tensorbackend::TensorElement;
 /// operand is not a non-paired index of the other one (an index present on one
 /// side only, or matching only in id but not in prime level or tags), and
 /// [`IdxTensorError::Operation`] when `pairs` is empty, when a paired index is
-/// missing or a common index differs in dimension, when the operands do not
-/// share one dense scalar type (`f32`, `f64`, `Complex32` or `Complex64`), or
-/// when the backend construction fails.
+/// missing or a common index differs in dimension, when a payload is not one
+/// of `f32`, `f64`, `Complex32` or `Complex64`, or when the backend
+/// construction fails. Operands of different dense types among those four are
+/// promoted to their common type (`f32 + f64 -> f64`, `f32 + Complex32 ->
+/// Complex32`, `f64 + Complex64 -> Complex64`, `f64 + Complex32 -> Complex64`);
+/// the result has that promoted type.
 ///
 /// # Example
 ///
@@ -69,11 +80,11 @@ pub fn direct_sum(
     b: &IdxTensor,
     pairs: &[(DynIndex, DynIndex)],
 ) -> std::result::Result<(IdxTensor, Vec<DynIndex>), IdxTensorError> {
-    let Some(kind) = DenseKind::common(&[a, b]) else {
+    let Some(kind) = DenseKind::promoted(&[a, b]) else {
         return Err(IdxTensorError::Operation {
             operation: "direct_sum",
             source: std::sync::Arc::new(std::io::Error::other(
-                "direct_sum requires both tensors to have the same dense scalar type (f32, f64, Complex32 or Complex64)",
+                "direct_sum supports only f32, f64, Complex32 and Complex64 dense payloads",
             )),
         });
     };
@@ -83,6 +94,58 @@ pub fn direct_sum(
         )));
     }
     direct_sum_dispatch(kind, &[a, b], Groups::Pairs(pairs))
+}
+
+/// Compute the direct sum of two dense host tensors on a caller-held explicit session.
+///
+/// The runtime-free counterpart of [`direct_sum`]: both operands are published
+/// as compact host storage on `session`, then combined by the shared host
+/// block-copy kernel without entering the process-global context or any eager
+/// runtime. Operands of differing floating dtypes among `f32`, `f64`,
+/// `Complex32`, and `Complex64` are promoted to their common type.
+///
+/// # Errors
+///
+/// Returns [`IdxTensorError::ShapeMismatch`] when non-paired indices do not
+/// match between `a` and `b`, and [`IdxTensorError::Operation`] when `pairs` is
+/// empty, when either operand is refused by session admission (tracked,
+/// device-resident, diagonal/structured, non-floating dtype, or deferred
+/// storage error), when a paired index is missing, when a common index differs
+/// in dimension, or when result publication fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{direct_sum_on_session, DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let j = DynIndex::new_dyn(2);
+/// let k = DynIndex::new_dyn(3);
+/// let a = IdxTensor::from_dense(vec![j.clone()], vec![1.0_f64, 2.0])?;
+/// let b = IdxTensor::from_dense(vec![k.clone()], vec![3.0_f64, 4.0, 5.0])?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let (result, new_indices) = direct_sum_on_session(&mut session, &a, &b, &[(j, k)])?;
+/// assert_eq!(new_indices.len(), 1);
+/// assert_eq!(result.dense_host_values::<f64>()?, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn direct_sum_on_session(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    a: &IdxTensor,
+    b: &IdxTensor,
+    pairs: &[(DynIndex, DynIndex)],
+) -> std::result::Result<(IdxTensor, Vec<DynIndex>), IdxTensorError> {
+    const OP: &str = "direct_sum_on_session";
+    if pairs.is_empty() {
+        return Err(IdxTensorError::operation(
+            OP,
+            anyhow::anyhow!("direct_sum requires at least one index pair"),
+        ));
+    }
+    let a_compact = crate::defaults::contract_session::compact_on_session(OP, session, a)?;
+    let b_compact = crate::defaults::contract_session::compact_on_session(OP, session, b)?;
+    direct_sum(&a_compact, &b_compact, pairs)
 }
 
 /// Compute the direct sum of any number of tensors in one pass.
@@ -100,8 +163,9 @@ pub fn direct_sum(
 ///
 /// # Arguments
 ///
-/// * `operands` - The tensors to combine; at least one. They must share one
-///   dense scalar type: `f32`, `f64`, `Complex32` or `Complex64`.
+/// * `operands` - The tensors to combine; at least one. Each payload must be
+///   `f32`, `f64`, `Complex32` or `Complex64`; differing types among those are
+///   promoted to their common type as in [`direct_sum`].
 /// * `groups` - The grouped indices; at least one group, each with exactly
 ///   `operands.len()` entries, entry `i` an index of operand `i`. An index of
 ///   an operand may appear in at most one group.
@@ -120,8 +184,8 @@ pub fn direct_sum(
 /// [`IdxTensorError::Operation`] when `operands` or `groups` is empty, when a
 /// group does not have one index per operand, when a grouped index is missing
 /// from its operand or appears in two groups, when a common index differs in
-/// dimension, when the operands do not share one dense scalar type, when an
-/// operand tracks gradients, or when the backend construction fails.
+/// dimension, when a payload is not `f32`, `f64`, `Complex32` or `Complex64`,
+/// when an operand tracks gradients, or when the backend construction fails.
 ///
 /// # Example
 ///
@@ -153,9 +217,9 @@ pub fn direct_sum_many(
             "direct_sum requires at least one operand"
         )));
     }
-    let Some(kind) = DenseKind::common(operands) else {
+    let Some(kind) = DenseKind::promoted(operands) else {
         return Err(IdxTensorError::from(anyhow::anyhow!(
-            "direct_sum requires every operand to have the same dense scalar type (f32, f64, Complex32 or Complex64)"
+            "direct_sum supports only f32, f64, Complex32 and Complex64 dense payloads"
         )));
     };
     if groups.is_empty() {
@@ -164,6 +228,81 @@ pub fn direct_sum_many(
         )));
     }
     direct_sum_dispatch(kind, operands, Groups::Lists(groups))
+}
+
+/// Compute the direct sum of any number of tensors in one pass on a
+/// caller-owned explicit [`Session`](tensor4all_tensorbackend::explicit::Session).
+///
+/// Identical to [`direct_sum_many`] except that each operand is compacted onto
+/// host storage through `session` first so no call enters the process-global
+/// execution backend.
+///
+/// # Arguments
+///
+/// * `session` - Caller-owned explicit execution session.
+/// * `operands` - The tensors to combine; at least one.
+/// * `groups` - The grouped indices; at least one group, each with one index
+///   per operand in operand order.
+///
+/// # Returns
+///
+/// A tuple of the direct-sum tensor and the new indices (one per group, in
+/// `groups` order).
+///
+/// # Errors
+///
+/// Returns [`IdxTensorError::ShapeMismatch`] or [`IdxTensorError::Operation`]
+/// for the same validation and backend conditions as [`direct_sum_many`], or
+/// [`IdxTensorError::Operation`] when compacting an operand on `session` fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{direct_sum_many_on_session, DynIndex, IdxTensor, IndexLike};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let site = DynIndex::new_dyn(2);
+/// let (b0, b1, b2) = (DynIndex::new_dyn(1), DynIndex::new_dyn(2), DynIndex::new_dyn(1));
+/// let t0 = IdxTensor::from_dense(vec![site.clone(), b0.clone()], vec![1.0_f64, 2.0])?;
+/// let t1 = IdxTensor::from_dense(vec![site.clone(), b1.clone()], vec![3.0_f64, 4.0, 5.0, 6.0])?;
+/// let t2 = IdxTensor::from_dense(vec![b2.clone(), site.clone()], vec![7.0_f64, 8.0])?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let (result, new_indices) =
+///     direct_sum_many_on_session(&mut session, &[&t0, &t1, &t2], &[vec![b0, b1, b2]])?;
+/// assert_eq!(new_indices[0].dim(), 4);
+/// assert_eq!(
+///     result.dense_host_values::<f64>()?,
+///     vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+/// );
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn direct_sum_many_on_session(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    operands: &[&IdxTensor],
+    groups: &[Vec<DynIndex>],
+) -> std::result::Result<(IdxTensor, Vec<DynIndex>), IdxTensorError> {
+    const OP: &str = "direct_sum_many_on_session";
+    if operands.is_empty() {
+        return Err(IdxTensorError::operation(
+            OP,
+            anyhow::anyhow!("direct_sum requires at least one operand"),
+        ));
+    }
+    if groups.is_empty() {
+        return Err(IdxTensorError::operation(
+            OP,
+            anyhow::anyhow!("direct_sum requires at least one index group"),
+        ));
+    }
+    let mut compacted = Vec::with_capacity(operands.len());
+    for operand in operands {
+        compacted.push(crate::defaults::contract_session::compact_on_session(
+            OP, session, operand,
+        )?);
+    }
+    let compact_refs: Vec<&IdxTensor> = compacted.iter().collect();
+    direct_sum_many(&compact_refs, groups)
 }
 
 /// The dense scalar types `direct_sum` supports.
@@ -190,15 +329,143 @@ impl DenseKind {
         }
     }
 
-    /// The type every operand shares, or `None` when they differ (or one is
-    /// not a supported dense type). `operands` is non-empty.
-    fn common(operands: &[&IdxTensor]) -> Option<Self> {
-        let kind = Self::of(operands[0])?;
-        operands[1..]
-            .iter()
-            .all(|operand| Self::of(operand) == Some(kind))
-            .then_some(kind)
+    fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+            Self::C32 => "Complex32",
+            Self::C64 => "Complex64",
+        }
     }
+
+    fn index(self) -> usize {
+        match self {
+            Self::F32 => 0,
+            Self::C32 => 1,
+            Self::F64 => 2,
+            Self::C64 => 3,
+        }
+    }
+
+    /// The type two operands promote to, the same lattice the eager
+    /// arithmetic uses: `f32 -> f64`, `f32 -> Complex32`, `f64 -> Complex64`
+    /// and `Complex32 -> Complex64`.
+    fn promote(self, other: Self) -> Self {
+        const LATTICE: [[DenseKind; 4]; 4] = [
+            [
+                DenseKind::F32,
+                DenseKind::C32,
+                DenseKind::F64,
+                DenseKind::C64,
+            ],
+            [
+                DenseKind::C32,
+                DenseKind::C32,
+                DenseKind::C64,
+                DenseKind::C64,
+            ],
+            [
+                DenseKind::F64,
+                DenseKind::C64,
+                DenseKind::F64,
+                DenseKind::C64,
+            ],
+            [
+                DenseKind::C64,
+                DenseKind::C64,
+                DenseKind::C64,
+                DenseKind::C64,
+            ],
+        ];
+        LATTICE[self.index()][other.index()]
+    }
+
+    /// The common type of every operand, or `None` when one of them is not a
+    /// supported dense type. `operands` is non-empty.
+    fn promoted(operands: &[&IdxTensor]) -> Option<Self> {
+        operands
+            .iter()
+            .try_fold(Self::of(operands[0])?, |kind, operand| {
+                Some(kind.promote(Self::of(operand)?))
+            })
+    }
+}
+
+/// The promoted form of `operand`, or `None` when it already has `target`.
+///
+/// Promotion is applied before the block copy, so each operand is read once in
+/// its own type and every copied value is exact in the target type. An operand
+/// that already holds `target` is borrowed in place; no payload is cloned.
+fn promoted_operand(operand: &IdxTensor, target: DenseKind) -> Result<Option<IdxTensor>> {
+    use num_complex::{Complex32, Complex64};
+
+    let source = DenseKind::of(operand).ok_or_else(|| {
+        anyhow::anyhow!("direct_sum supports only f32, f64, Complex32 and Complex64 dense payloads")
+    })?;
+    if source == target {
+        return Ok(None);
+    }
+    let indices = operand.indices().to_vec();
+    let promoted = match (source, target) {
+        (DenseKind::F32, DenseKind::F64) => IdxTensor::from_dense_like(
+            operand,
+            indices,
+            operand.with_dense_slice::<f32, _>(|values| {
+                values
+                    .iter()
+                    .map(|&value| value as f64)
+                    .collect::<Vec<f64>>()
+            })?,
+        )?,
+        (DenseKind::F32, DenseKind::C32) => IdxTensor::from_dense_like(
+            operand,
+            indices,
+            operand.with_dense_slice::<f32, _>(|values| {
+                values
+                    .iter()
+                    .map(|&value| Complex32::new(value, 0.0))
+                    .collect::<Vec<Complex32>>()
+            })?,
+        )?,
+        (DenseKind::F32, DenseKind::C64) => IdxTensor::from_dense_like(
+            operand,
+            indices,
+            operand.with_dense_slice::<f32, _>(|values| {
+                values
+                    .iter()
+                    .map(|&value| Complex64::new(value as f64, 0.0))
+                    .collect::<Vec<Complex64>>()
+            })?,
+        )?,
+        (DenseKind::F64, DenseKind::C64) => IdxTensor::from_dense_like(
+            operand,
+            indices,
+            operand.with_dense_slice::<f64, _>(|values| {
+                values
+                    .iter()
+                    .map(|&value| Complex64::new(value, 0.0))
+                    .collect::<Vec<Complex64>>()
+            })?,
+        )?,
+        (DenseKind::C32, DenseKind::C64) => IdxTensor::from_dense_like(
+            operand,
+            indices,
+            operand.with_dense_slice::<Complex32, _>(|values| {
+                values
+                    .iter()
+                    .map(|&value| Complex64::new(value.re as f64, value.im as f64))
+                    .collect::<Vec<Complex64>>()
+            })?,
+        )?,
+        (source, target) => {
+            return Err(anyhow::anyhow!(
+                "direct_sum cannot promote {} to {}",
+                source.name(),
+                target.name()
+            ));
+        }
+    };
+    Ok(Some(promoted))
 }
 
 /// Run the typed kernel for operands that share the dense type `kind`, with
@@ -208,11 +475,27 @@ fn direct_sum_dispatch(
     operands: &[&IdxTensor],
     groups: Groups<'_>,
 ) -> std::result::Result<(IdxTensor, Vec<DynIndex>), IdxTensorError> {
+    if operands.iter().any(|operand| operand.tracks_grad()) {
+        return Err(IdxTensorError::from(anyhow::anyhow!(
+            "direct_sum does not support tracked tensors until an AD-preserving block path is available"
+        )));
+    }
+    // Promote before the copy, and only the operands that need it: the common
+    // same-type call borrows every operand and allocates nothing extra.
+    let promoted = operands
+        .iter()
+        .map(|operand| promoted_operand(operand, kind))
+        .collect::<Result<Vec<_>>>()?;
+    let operands: Vec<&IdxTensor> = operands
+        .iter()
+        .zip(&promoted)
+        .map(|(operand, promoted)| promoted.as_ref().unwrap_or(operand))
+        .collect();
     match kind {
-        DenseKind::F32 => direct_sum_typed::<f32>(operands, groups),
-        DenseKind::F64 => direct_sum_typed::<f64>(operands, groups),
-        DenseKind::C32 => direct_sum_typed::<num_complex::Complex32>(operands, groups),
-        DenseKind::C64 => direct_sum_typed::<num_complex::Complex64>(operands, groups),
+        DenseKind::F32 => direct_sum_typed::<f32>(&operands, groups),
+        DenseKind::F64 => direct_sum_typed::<f64>(&operands, groups),
+        DenseKind::C32 => direct_sum_typed::<num_complex::Complex32>(&operands, groups),
+        DenseKind::C64 => direct_sum_typed::<num_complex::Complex64>(&operands, groups),
     }
     .map_err(IdxTensorError::from)
 }
@@ -447,11 +730,6 @@ fn direct_sum_typed<T: TensorElement + Zero>(
     operands: &[&IdxTensor],
     groups: Groups<'_>,
 ) -> Result<(IdxTensor, Vec<DynIndex>)> {
-    if operands.iter().any(|operand| operand.tracks_grad()) {
-        return Err(anyhow::anyhow!(
-            "direct_sum does not support tracked tensors until an AD-preserving block path is available"
-        ));
-    }
     let setup = setup_direct_sum(operands, groups)?;
     let result_strides = checked_strides(&setup.result_dims, "direct_sum result")?;
     // INVARIANT: the zero fill is semantic: every entry outside the diagonal
@@ -486,7 +764,7 @@ fn direct_sum_typed<T: TensorElement + Zero>(
         }
     }
 
-    let result = IdxTensor::from_dense(setup.result_indices, result_data)?;
+    let result = IdxTensor::from_dense_like(operands[0], setup.result_indices, result_data)?;
     Ok((result, setup.new_indices))
 }
 

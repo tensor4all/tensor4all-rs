@@ -7,7 +7,7 @@
 //!
 //! This module works with concrete types (`DynIndex`, `IdxTensor`) only.
 
-use super::eager_session::with_eager_session;
+use super::eager_session::{with_eager_session, EngineRoute};
 use crate::defaults::idx_tensor::{unfold_index_sets, unfold_split_inner, unfold_split_inner_in};
 use crate::defaults::DynIndex;
 use crate::index_like::IndexLike;
@@ -20,7 +20,7 @@ use num_complex::{Complex32, Complex64, ComplexFloat};
 use std::sync::Mutex;
 use tenferro::{DType, TensorScalar};
 use tenferro_ad::EagerTensor;
-use tenferro_linalg::EagerSessionLinalgExt;
+use tenferro_linalg::EagerLinalgOps;
 #[cfg(test)]
 use tensor4all_tensorbackend::native_tensor_primal_to_dense_col_major;
 use thiserror::Error;
@@ -355,11 +355,16 @@ fn svd_truncated_inner_scoped(
     .map_err(SvdError::ComputationError)?;
     let k = m.min(n);
 
-    let (mut u_inner, mut s_inner, mut vt_inner) =
-        with_eager_session(matrix_inner.runtime(), context, |session| {
-            session.svd(&matrix_inner)
-        })
-        .map_err(|e| SvdError::ComputationError(anyhow::anyhow!("{e}")))?;
+    let tenferro_linalg::Svd {
+        u: mut u_inner,
+        s: mut s_inner,
+        vh: mut vt_inner,
+    } = with_eager_session(
+        matrix_inner.runtime(),
+        EngineRoute::context_or_legacy(context),
+        |session| session.svd(&matrix_inner),
+    )
+    .map_err(|e| SvdError::ComputationError(anyhow::anyhow!("{e}")))?;
     #[cfg(feature = "tenferro-cuda")]
     let s_full = if let Some(context) = context {
         if matches!(context, ExecutionContext::Cuda(_)) {
@@ -387,17 +392,23 @@ fn svd_truncated_inner_scoped(
             Some(order) => order[..r].to_vec(),
             None => (0..r).collect(),
         };
-        u_inner = with_eager_session(u_inner.runtime(), context, |session| {
-            session.take_axis(&u_inner, 1, &keep)
-        })
+        u_inner = with_eager_session(
+            u_inner.runtime(),
+            EngineRoute::context_or_legacy(context),
+            |session| session.take_axis(&u_inner, 1, &keep),
+        )
         .map_err(|e| SvdError::ComputationError(anyhow::anyhow!("{e}")))?;
-        s_inner = with_eager_session(s_inner.runtime(), context, |session| {
-            session.take_axis(&s_inner, 0, &keep)
-        })
+        s_inner = with_eager_session(
+            s_inner.runtime(),
+            EngineRoute::context_or_legacy(context),
+            |session| session.take_axis(&s_inner, 0, &keep),
+        )
         .map_err(|e| SvdError::ComputationError(anyhow::anyhow!("{e}")))?;
-        vt_inner = with_eager_session(vt_inner.runtime(), context, |session| {
-            session.take_axis(&vt_inner, 0, &keep)
-        })
+        vt_inner = with_eager_session(
+            vt_inner.runtime(),
+            EngineRoute::context_or_legacy(context),
+            |session| session.take_axis(&vt_inner, 0, &keep),
+        )
         .map_err(|e| SvdError::ComputationError(anyhow::anyhow!("{e}")))?;
     }
 
@@ -588,9 +599,11 @@ fn svd_assemble(
     let mut u_indices = left_indices;
     u_indices.push(bond_index.clone());
     let u_dims: Vec<usize> = u_indices.iter().map(|idx| idx.dim).collect();
-    let u_reshaped = with_eager_session(u_inner.runtime(), context, |session| {
-        session.reshape(&u_inner, &u_dims)
-    })
+    let u_reshaped = with_eager_session(
+        u_inner.runtime(),
+        EngineRoute::context_or_legacy(context),
+        |session| session.reshape(&u_inner, &u_dims),
+    )
     .map_err(|e| SvdError::ComputationError(anyhow::anyhow!("eager SVD U reshape failed: {e}")))?;
     let u = IdxTensor::from_inner(u_indices, u_reshaped).map_err(SvdError::ComputationError)?;
 
@@ -605,9 +618,11 @@ fn svd_assemble(
     let mut vh_indices = vec![sim_bond_index];
     vh_indices.extend(right_indices);
     let vh_dims: Vec<usize> = vh_indices.iter().map(|idx| idx.dim).collect();
-    let vt_reshaped = with_eager_session(vt_inner.runtime(), context, |session| {
-        session.reshape(&vt_inner, &vh_dims)
-    })
+    let vt_reshaped = with_eager_session(
+        vt_inner.runtime(),
+        EngineRoute::context_or_legacy(context),
+        |session| session.reshape(&vt_inner, &vh_dims),
+    )
     .map_err(|e| {
         SvdError::ComputationError(anyhow::anyhow!("eager SVD V^T reshape failed: {e}"))
     })?;
@@ -705,6 +720,35 @@ where
     <T as TensorScalar>::Real: Into<f64>,
     T: num_traits::NumCast,
 {
+    svd_for_factorize_with_rank_on_session::<T>(session, t, left_inds, |singular_values, k| {
+        retained_svd_rank(singular_values, k, options)
+    })
+}
+
+/// [`svd_for_factorize_on_session`] with the retained rank chosen by `rank_of`.
+///
+/// `rank_of` receives the descending singular values of the full decomposition and the full
+/// width `k = min(m, n)`, and returns the number of leading singular directions to keep. The
+/// decomposition is computed exactly as in [`svd_for_factorize_on_session`]; only the first
+/// `rank` columns of `U` and rows of `V^H` are copied into the published factors, so a rank
+/// below `k` never materializes the discarded directions.
+///
+/// # Errors
+///
+/// Returns the error of `rank_of`, [`SvdError::ComputationError`] when it returns a rank outside
+/// `1..=k` (for a non-empty spectrum), and the errors of [`svd_for_factorize_on_session`].
+pub(crate) fn svd_for_factorize_with_rank_on_session<T>(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    t: &IdxTensor,
+    left_inds: &[DynIndex],
+    rank_of: impl FnOnce(&[f64], usize) -> Result<usize, SvdError>,
+) -> Result<SvdFactorizeResult, SvdError>
+where
+    T: TensorElement + ComplexFloat + tensor4all_tensorbackend::StorageScalar,
+    <T as ComplexFloat>::Real: Into<f64>,
+    <T as TensorScalar>::Real: Into<f64>,
+    T: num_traits::NumCast,
+{
     if t.tracks_grad() {
         return Err(SvdError::UnsupportedStorage(
             crate::defaults::idx_tensor::TRACKED_SESSION_OPERAND_REFUSAL,
@@ -745,7 +789,12 @@ where
     };
     // Source column of `U` (and row of `V^H`) for each kept bond position.
     let source = |position: usize| order.as_ref().map_or(position, |order| order[position]);
-    let rank = retained_svd_rank(&s_full, k, options)?;
+    let rank = rank_of(&s_full, k)?;
+    if rank > k || (rank == 0 && k > 0) {
+        return Err(SvdError::ComputationError(anyhow::anyhow!(
+            "retained SVD rank {rank} is outside 1..={k}"
+        )));
+    }
     let u_payload = u_value
         .as_slice::<T>()
         .map_err(|error| SvdError::ComputationError(anyhow::Error::new(error)))?;
@@ -897,9 +946,11 @@ fn svd_factorize_assemble(
     let mut u_indices = left_indices;
     u_indices.push(bond_index.clone());
     let u_dims: Vec<usize> = u_indices.iter().map(|idx| idx.dim).collect();
-    let u_reshaped = with_eager_session(u_inner.runtime(), context, |session| {
-        session.reshape(&u_inner, &u_dims)
-    })
+    let u_reshaped = with_eager_session(
+        u_inner.runtime(),
+        EngineRoute::context_or_legacy(context),
+        |session| session.reshape(&u_inner, &u_dims),
+    )
     .map_err(|e| SvdError::ComputationError(anyhow::anyhow!("eager SVD U reshape failed: {e}")))?;
     let u = IdxTensor::from_inner(u_indices, u_reshaped).map_err(SvdError::ComputationError)?;
 
@@ -908,9 +959,11 @@ fn svd_factorize_assemble(
     // which traces and compiles a program on every call; giving `S` the
     // factors' dtype keeps that contraction on the cached path.
     let s_inner = if s_inner.dtype() != vt_inner.dtype() {
-        with_eager_session(s_inner.runtime(), context, |session| {
-            session.convert(&s_inner, vt_inner.dtype())
-        })
+        with_eager_session(
+            s_inner.runtime(),
+            EngineRoute::context_or_legacy(context),
+            |session| session.convert(&s_inner, vt_inner.dtype()),
+        )
         .map_err(|e| {
             SvdError::ComputationError(anyhow::anyhow!("eager SVD S dtype conversion failed: {e}"))
         })?
@@ -928,9 +981,11 @@ fn svd_factorize_assemble(
     let mut vh_indices = vec![bond_index.clone()];
     vh_indices.extend(right_indices);
     let vh_dims: Vec<usize> = vh_indices.iter().map(|idx| idx.dim).collect();
-    let vt_reshaped = with_eager_session(vt_inner.runtime(), context, |session| {
-        session.reshape(&vt_inner, &vh_dims)
-    })
+    let vt_reshaped = with_eager_session(
+        vt_inner.runtime(),
+        EngineRoute::context_or_legacy(context),
+        |session| session.reshape(&vt_inner, &vh_dims),
+    )
     .map_err(|e| {
         SvdError::ComputationError(anyhow::anyhow!("eager SVD V^T reshape failed: {e}"))
     })?;

@@ -1,7 +1,7 @@
 //! Options for Quantics TCI interpolation.
 
 use quanticsgrids::UnfoldingScheme;
-use tensor4all_treetci::TreeTciOptions;
+use tensor4all_treetci::{StopRule, TreeTciOptions};
 
 /// Options for Quantics TCI interpolation.
 ///
@@ -18,6 +18,7 @@ use tensor4all_treetci::TreeTciOptions;
 /// | `n_random_init_pivot` | `5` | `3` .. `20` | Random initial pivots added |
 /// | `unfolding_scheme` | `Interleaved` | — | How quantics bits are arranged |
 /// | `scale_tolerance` | `true` | — | Scale convergence tolerance by running max \|f\| |
+/// | `stop_rule` | `PerBond` | — | Which error is compared with `tolerance` |
 /// | `verbosity` | `0` | `0` .. `2` | Logging verbosity |
 ///
 /// # Examples
@@ -123,6 +124,18 @@ pub struct QtciOptions {
     /// Default: `true`.
     pub scale_tolerance: bool,
 
+    /// Which error the TreeTCI loop records and compares with `tolerance`.
+    ///
+    /// Forwarded to [`TreeTciOptions::stop_rule`]. The quantics path runs
+    /// without the global pivot search, so both rules record the bond pivot
+    /// error there. They give the same run while that error stays below
+    /// `tolerance`; when it does not (for example under a `max_bond_dim`
+    /// cap), [`StopRule::Sampled`] also tightens the local truncation
+    /// threshold (#1371) and the runs can differ.
+    ///
+    /// Default: [`StopRule::PerBond`].
+    pub stop_rule: StopRule,
+
     /// Verbosity level. `0` = silent, `1` = progress summary,
     /// `2` = per-sweep details.
     ///
@@ -140,6 +153,7 @@ impl Default for QtciOptions {
             rng_seed: None,
             unfolding_scheme: UnfoldingScheme::Interleaved,
             scale_tolerance: true,
+            stop_rule: StopRule::PerBond,
             verbosity: 0,
         }
     }
@@ -236,6 +250,21 @@ impl QtciOptions {
         self
     }
 
+    /// Set the stop rule forwarded to TreeTCI.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_quanticstci::{QtciOptions, StopRule};
+    /// let opts = QtciOptions::default().with_stop_rule(StopRule::Sampled);
+    /// assert_eq!(opts.stop_rule, StopRule::Sampled);
+    /// assert_eq!(opts.to_treetci_options().stop_rule, StopRule::Sampled);
+    /// ```
+    pub fn with_stop_rule(mut self, stop_rule: StopRule) -> Self {
+        self.stop_rule = stop_rule;
+        self
+    }
+
     /// Set the verbosity level.
     ///
     /// # Examples
@@ -252,6 +281,9 @@ impl QtciOptions {
 
     /// Convert to [`TreeTciOptions`] for the underlying algorithm.
     ///
+    /// The history window and rank slack keep the TreeTCI defaults (`3` and
+    /// `0.0`); this wrapper does not opt into relaxed rank convergence.
+    ///
     /// # Examples
     ///
     /// ```
@@ -264,10 +296,13 @@ impl QtciOptions {
     /// assert!((tree_opts.tolerance - 1e-10).abs() < 1e-18);
     /// assert_eq!(tree_opts.max_bond_dim, Some(64));
     /// assert_eq!(tree_opts.max_iter, 100);
+    /// assert_eq!(tree_opts.ncheck_history, 3);
+    /// assert_eq!(tree_opts.rank_slack, 0.0);
     /// ```
     pub fn to_treetci_options(&self) -> TreeTciOptions {
         TreeTciOptions {
             tolerance: self.tolerance,
+            stop_rule: self.stop_rule,
             max_iter: self.max_iter,
             max_bond_dim: self.max_bond_dim,
             scale_tolerance: self.scale_tolerance,
@@ -279,6 +314,7 @@ impl QtciOptions {
             seed: self.rng_seed,
             // The quantics evaluator owns its cache; avoid a second memo layer.
             evaluation_cache_bytes: None,
+            ..TreeTciOptions::default()
         }
     }
 }

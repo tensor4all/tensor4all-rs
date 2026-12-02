@@ -40,6 +40,7 @@ pub use col_major_array::{ColMajorArray, ColMajorArrayMut, ColMajorArrayRef};
 // Common (tags, utilities, scalar)
 /// Dynamic scalar compatibility wrapper built on rank-0 `IdxTensor`.
 pub mod any_scalar;
+mod diagnostics;
 pub mod global_default;
 mod implicit_route;
 /// Bit-packed integer keys for multi-index maps.
@@ -172,19 +173,20 @@ pub use tensor_like::{
 };
 
 pub use defaults::contract::{
-    contract, contract_owned, contract_owned_with_options, contract_pair,
-    contract_pair_with_operand_options, contract_pair_with_options, contract_with_options,
-    outer_product, print_and_reset_contract_profile, reset_contract_profile, tensordot,
-    ContractionOptions, PairwiseContractionOptions, PreparedContraction,
+    contract, contract_pair, contract_pair_with_operand_options, contract_pair_with_options,
+    contract_with_options, outer_product, print_and_reset_contract_profile, reset_contract_profile,
+    tensordot, ContractionOptions, PairwiseContractionOptions, PreparedContraction,
 };
 pub use defaults::idx_tensor::{
     print_and_reset_pairwise_contract_profile, reset_pairwise_contract_profile,
 };
 pub use defaults::{
-    contract_pair_on_session, contract_with_options_on_session, dense_values_on_session,
-    index_select_on_session, inner_product_on_session, norm_on_session, norm_squared_on_session,
-    permute_indices_on_session, permute_on_session, select_indices_on_session,
-    stack_along_new_index_on_session, sum_on_session,
+    axpby_on_session, conj_on_session, contract_pair_on_session, contract_with_options_on_session,
+    dense_values_on_session, fuse_indices_on_session, index_select_on_session,
+    inner_product_on_session, norm_on_session, norm_squared_on_session, permute_indices_on_session,
+    permute_on_session, scale_on_session, select_indices_on_session,
+    stack_along_new_index_on_session, structured_identity_tensor, structured_outer_product_ones,
+    sum_on_session,
 };
 
 // Re-export linear algebra modules from defaults for backwards compatibility
@@ -210,7 +212,11 @@ pub mod svd {
 }
 
 // Re-export linear algebra items for top-level access
-pub use defaults::direct_sum::{direct_sum, direct_sum_many};
+pub use defaults::direct_sum::{
+    direct_sum, direct_sum_many, direct_sum_many_on_session, direct_sum_on_session,
+};
+#[doc(hidden)]
+pub use defaults::factorize::factorize_svd_with_rank_on_session;
 pub use defaults::factorize::{
     factorize, factorize_full_rank, factorize_full_rank_in, factorize_full_rank_on_session,
     factorize_in, factorize_on_session, factorize_with_rng, factorize_with_rng_in,

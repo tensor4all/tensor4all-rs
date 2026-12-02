@@ -14,11 +14,99 @@ use std::hash::Hash;
 
 use anyhow::Result;
 
-use tensor4all_core::{IndexLike, TensorLike};
+use tensor4all_core::{
+    conj_on_session, contract_pair_on_session, contract_with_options_on_session,
+    permute_indices_on_session, ContractionOptions as CoreContractionOptions, IdxTensor, IndexLike,
+    PairwiseContractionOptions, TensorLike,
+};
+use tensor4all_tensorbackend::explicit::Session;
 
 use super::environment::{EnvironmentCache, NetworkTopology};
 use crate::operator::IndexMapping;
 use crate::treetn::TreeTN;
+
+/// Execution strategy for projected environment and local operator tensor ops.
+pub(crate) trait ProjectedTensorOps<T: TensorLike> {
+    fn contract_refs(&mut self, tensors: &[&T]) -> Result<T>;
+    fn contract_pair(&mut self, lhs: &T, rhs: &T) -> Result<T>;
+    fn contract_or_outer_product(&mut self, lhs: &T, rhs: &T) -> Result<T>;
+    fn conj(&mut self, tensor: &T) -> Result<T>;
+    fn permuteinds(&mut self, tensor: &T, new_indices: &[T::Index]) -> Result<T>;
+}
+
+pub(crate) struct GlobalProjectedOps;
+
+impl<T: TensorLike> ProjectedTensorOps<T> for GlobalProjectedOps {
+    fn contract_refs(&mut self, tensors: &[&T]) -> Result<T> {
+        T::contract(tensors).map_err(anyhow::Error::new)
+    }
+
+    fn contract_pair(&mut self, lhs: &T, rhs: &T) -> Result<T> {
+        lhs.contract_pair(rhs).map_err(anyhow::Error::new)
+    }
+
+    fn contract_or_outer_product(&mut self, lhs: &T, rhs: &T) -> Result<T> {
+        crate::treetn::contract_or_outer_product(lhs, rhs)
+    }
+
+    fn conj(&mut self, tensor: &T) -> Result<T> {
+        Ok(tensor.conj())
+    }
+
+    fn permuteinds(&mut self, tensor: &T, new_indices: &[T::Index]) -> Result<T> {
+        tensor.permuteinds(new_indices).map_err(anyhow::Error::new)
+    }
+}
+
+pub(crate) struct SessionProjectedOps<'a, 'session> {
+    session: &'a mut Session<'session>,
+}
+
+impl<'a, 'session> SessionProjectedOps<'a, 'session> {
+    pub(crate) fn new(session: &'a mut Session<'session>) -> Self {
+        Self { session }
+    }
+}
+
+impl ProjectedTensorOps<IdxTensor> for SessionProjectedOps<'_, '_> {
+    fn contract_refs(&mut self, tensors: &[&IdxTensor]) -> Result<IdxTensor> {
+        match tensors {
+            [only] => Ok((*only).clone()),
+            [lhs, rhs] => {
+                contract_pair_on_session(self.session, lhs, rhs, PairwiseContractionOptions::new())
+                    .map_err(anyhow::Error::from)
+            }
+            _ => contract_with_options_on_session(
+                self.session,
+                tensors,
+                CoreContractionOptions::new(),
+            )
+            .map_err(anyhow::Error::from),
+        }
+    }
+
+    fn contract_pair(&mut self, lhs: &IdxTensor, rhs: &IdxTensor) -> Result<IdxTensor> {
+        contract_pair_on_session(self.session, lhs, rhs, PairwiseContractionOptions::new())
+            .map_err(anyhow::Error::from)
+    }
+
+    fn contract_or_outer_product(&mut self, lhs: &IdxTensor, rhs: &IdxTensor) -> Result<IdxTensor> {
+        contract_pair_on_session(self.session, lhs, rhs, PairwiseContractionOptions::new())
+            .map_err(anyhow::Error::from)
+    }
+
+    fn conj(&mut self, tensor: &IdxTensor) -> Result<IdxTensor> {
+        conj_on_session(self.session, tensor).map_err(anyhow::Error::from)
+    }
+
+    fn permuteinds(
+        &mut self,
+        tensor: &IdxTensor,
+        new_indices: &[tensor4all_core::DynIndex],
+    ) -> Result<IdxTensor> {
+        permute_indices_on_session(self.session, tensor, new_indices).map_err(anyhow::Error::from)
+    }
+}
 
 /// ProjectedOperator: Manages 3-chain environments for operator application.
 ///
@@ -236,7 +324,26 @@ where
         bra_state: &TreeTN<T, V>,
         topology: &NT,
     ) -> std::result::Result<T, TreeTNOperationError> {
-        self.ensure_environments(region, ket_state, bra_state, topology)?;
+        self.apply_with_ops(
+            v,
+            region,
+            ket_state,
+            bra_state,
+            topology,
+            &mut GlobalProjectedOps,
+        )
+    }
+
+    pub(crate) fn apply_with_ops<NT: NetworkTopology<V>, Ops: ProjectedTensorOps<T>>(
+        &mut self,
+        v: &T,
+        region: &[V],
+        ket_state: &TreeTN<T, V>,
+        bra_state: &TreeTN<T, V>,
+        topology: &NT,
+        ops: &mut Ops,
+    ) -> std::result::Result<T, TreeTNOperationError> {
+        self.ensure_environments_with_ops(region, ket_state, bra_state, topology, ops)?;
 
         let mut all_tensors = Vec::with_capacity(1 + region.len() + region.len().saturating_mul(2));
         let mut temp_out_to_true: Vec<(T::Index, T::Index)> = Vec::with_capacity(region.len());
@@ -358,8 +465,9 @@ where
         }
 
         let tensor_refs: Vec<&T> = all_tensors.iter().map(ContractOperand::as_ref).collect();
-        let mut contracted = T::contract(&tensor_refs)
-            .map_err(|e| TreeTNOperationError::from(anyhow::Error::new(e)))?;
+        let mut contracted = ops
+            .contract_refs(&tensor_refs)
+            .map_err(TreeTNOperationError::from)?;
 
         // Replace temp_out -> true_index
         for (temp_out, true_idx) in &temp_out_to_true {
@@ -402,9 +510,9 @@ where
         let v_inds = v.external_indices();
         let res_inds = contracted.external_indices();
         if same_index_set(&v_inds, &res_inds) {
-            contracted = contracted
-                .permuteinds(&v_inds)
-                .map_err(|e| TreeTNOperationError::from(anyhow::Error::new(e)))?;
+            contracted = ops
+                .permuteinds(&contracted, &v_inds)
+                .map_err(TreeTNOperationError::from)?;
         }
 
         Ok(contracted)
@@ -426,19 +534,23 @@ where
         states: (&TreeTN<T, V>, &TreeTN<T, V>),
         topology: &NT,
     ) -> Result<T> {
+        let mut ops = GlobalProjectedOps;
         let (left, right) = edge;
         let (left_ket_tensor, left_bra_tensor) = left_tensors;
         let (ket_state, bra_state) = states;
         if !self.envs.contains(right, left) {
-            let env = self.compute_environment(right, left, ket_state, bra_state, topology)?;
+            let env = self.compute_environment_with_ops(
+                right, left, ket_state, bra_state, topology, &mut ops,
+            )?;
             self.envs.insert(right.clone(), left.clone(), env);
         }
 
-        let left_env = self.compute_environment_from_node_tensors(
+        let left_env = self.compute_environment_from_node_tensors_with_ops(
             (left, right),
             (left_ket_tensor, left_bra_tensor),
             (ket_state, bra_state),
             topology,
+            &mut ops,
         )?;
         let right_env = self
             .envs
@@ -466,18 +578,20 @@ where
     }
 
     /// Ensure environments are computed for neighbors of the region.
-    fn ensure_environments<NT: NetworkTopology<V>>(
+    fn ensure_environments_with_ops<NT: NetworkTopology<V>, Ops: ProjectedTensorOps<T>>(
         &mut self,
         region: &[V],
         ket_state: &TreeTN<T, V>,
         bra_state: &TreeTN<T, V>,
         topology: &NT,
+        ops: &mut Ops,
     ) -> Result<()> {
         for node in region {
             for neighbor in topology.neighbors(node) {
                 if !region.contains(&neighbor) && !self.envs.contains(&neighbor, node) {
-                    let env =
-                        self.compute_environment(&neighbor, node, ket_state, bra_state, topology)?;
+                    let env = self.compute_environment_with_ops(
+                        &neighbor, node, ket_state, bra_state, topology, ops,
+                    )?;
                     self.envs.insert(neighbor.clone(), node.clone(), env);
                 }
             }
@@ -486,22 +600,15 @@ where
     }
 
     /// Recursively compute environment for edge (from, to).
-    ///
-    /// # Arguments
-    /// * `from` - Source node of the edge
-    /// * `to` - Destination node of the edge
-    /// * `ket_state` - State for ket tensors (input space, V_in)
-    /// * `bra_state` - State for bra tensors (output space, V_out)
-    /// * `topology` - Network topology
-    fn compute_environment<NT: NetworkTopology<V>>(
+    fn compute_environment_with_ops<NT: NetworkTopology<V>, Ops: ProjectedTensorOps<T>>(
         &mut self,
         from: &V,
         to: &V,
         ket_state: &TreeTN<T, V>,
         bra_state: &TreeTN<T, V>,
         topology: &NT,
+        ops: &mut Ops,
     ) -> Result<T> {
-        // Get tensors from bra (V_out), operator, and ket (V_in) at this node
         let node_idx_bra = bra_state
             .node_index(from)
             .ok_or_else(|| anyhow::anyhow!("Node {:?} not found in bra_state", from))?;
@@ -516,20 +623,25 @@ where
             .tensor(node_idx_ket)
             .ok_or_else(|| anyhow::anyhow!("Tensor not found in ket_state"))?;
 
-        self.compute_environment_from_node_tensors(
+        self.compute_environment_from_node_tensors_with_ops(
             (from, to),
             (tensor_ket, tensor_bra),
             (ket_state, bra_state),
             topology,
+            ops,
         )
     }
 
-    fn compute_environment_from_node_tensors<NT: NetworkTopology<V>>(
+    fn compute_environment_from_node_tensors_with_ops<
+        NT: NetworkTopology<V>,
+        Ops: ProjectedTensorOps<T>,
+    >(
         &mut self,
         edge: (&V, &V),
         tensors: (&T, &T),
         states: (&TreeTN<T, V>, &TreeTN<T, V>),
         topology: &NT,
+        ops: &mut Ops,
     ) -> Result<T> {
         let (from, to) = edge;
         let (tensor_ket, tensor_bra) = tensors;
@@ -538,8 +650,9 @@ where
 
         for child in &child_neighbors {
             if !self.envs.contains(child, from) {
-                let child_env =
-                    self.compute_environment(child, from, ket_state, bra_state, topology)?;
+                let child_env = self.compute_environment_with_ops(
+                    child, from, ket_state, bra_state, topology, ops,
+                )?;
                 self.envs.insert(child.clone(), from.clone(), child_env);
             }
         }
@@ -559,15 +672,7 @@ where
             .tensor(node_idx_op)
             .ok_or_else(|| anyhow::anyhow!("Tensor not found in operator"))?;
 
-        // Environment contraction for 3-chain: <bra| H |ket>
-        //
-        // When using index mappings (from LinearOperator):
-        // - ket's site index (s) needs to be replaced with MPO's input index (s_in_tmp) for contraction
-        // - bra's site index (s) needs to be replaced with MPO's output index (s_out_tmp) for contraction
-        //
-        // Without mappings: indices are assumed to match directly (same ID).
-
-        let bra_conj = tensor_bra.conj();
+        let bra_conj = ops.conj(tensor_bra)?;
 
         let input_unmapped = self
             .input_mapping
@@ -585,7 +690,6 @@ where
 
         let mut tensor_refs = Vec::with_capacity(3 + child_envs.len());
 
-        // Transform ket tensor for contraction with operator
         if let Some(ref input_mapping) = self.input_mapping {
             if let Some(mapping) = input_mapping.get(from) {
                 tensor_refs.push(ContractOperand::Owned(
@@ -602,7 +706,6 @@ where
             tensor_refs.push(ContractOperand::Borrowed(tensor_op));
         }
 
-        // Transform bra_conj tensor for contraction with operator
         if let Some(ref output_mapping) = self.output_mapping {
             if let Some(mapping) = output_mapping.get(from) {
                 tensor_refs.push(ContractOperand::Owned(
@@ -615,24 +718,18 @@ where
             tensor_refs.push(ContractOperand::Owned(bra_conj));
         }
 
-        // Contract ket, op, bra, and child environments together.
-        // A site-free spectator leaf has a ket and a bra that share no index
-        // and no child environment to connect them, so the pair is
-        // outer-producted before the spectator operator leg is folded in.
         tensor_refs.extend(child_envs.into_iter().map(ContractOperand::Borrowed));
         let tensor_refs = tensor_refs
             .iter()
             .map(ContractOperand::as_ref)
             .collect::<Vec<_>>();
         let contracted = if no_site_spectator && child_envs_is_empty {
-            crate::treetn::contract_or_outer_product(tensor_refs[0], tensor_refs[1])?
+            ops.contract_or_outer_product(tensor_refs[0], tensor_refs[1])?
         } else {
-            T::contract(&tensor_refs).map_err(anyhow::Error::new)?
+            ops.contract_refs(&tensor_refs)?
         };
         if no_site_spectator {
-            contracted
-                .contract_pair(tensor_op)
-                .map_err(anyhow::Error::new)
+            ops.contract_pair(&contracted, tensor_op)
         } else {
             Ok(contracted)
         }

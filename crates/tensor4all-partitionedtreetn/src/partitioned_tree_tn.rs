@@ -1,7 +1,27 @@
 //! Collections of eagerly projected [`SubDomainTreeTN`] patches.
 
+mod builder;
+pub(crate) mod coverage;
 mod evaluate;
+mod groups;
+mod lanes_add;
+mod lanes_contract;
+mod lanes_map;
+mod lanes_refine_restrict;
+mod lanes_scale_axpby;
+mod lanes_summaries;
+mod lanes_truncate;
+mod map;
+mod materialize;
+mod restrict;
+mod summaries;
 
+pub use lanes_truncate::truncate_adaptive_on_lanes;
+
+pub(crate) use coverage::{
+    canonicalize_coverage, derive_contraction_coverage, disjoint_cover, ensure_covered,
+    intersect_coverages, projector_covered_by, refine_coverage, validate_coverage,
+};
 pub(crate) use evaluate::PatchLocator;
 
 use std::collections::{HashMap, HashSet};
@@ -16,7 +36,9 @@ use crate::subdomain_tree_tn::{
     ensure_same_tree_structure, sort_by_patch_order, validate_contraction_options,
     validate_contraction_site_assignment, validate_truncation_options, SubDomainTreeTN,
 };
-use tensor4all_core::DynIndex;
+use tensor4all_core::{
+    AnyScalar, DynIndex, TensorIndex, TensorVectorSpace, TensorVectorSpaceError,
+};
 use tensor4all_treetn::{
     contraction::ContractionOptions, ExactSum, SumEngine, TreeTN, TruncationOptions,
 };
@@ -27,6 +49,25 @@ use tensor4all_treetn::{
 ///
 /// A plain [`ContractionOptions`] converts into this type with
 /// [`SumEngine::Binary`] and [`DEFAULT_GROUP_SUM_LIMIT_BYTES`].
+///
+/// # Exact patch pairs
+///
+/// When every link of either operand of a patch pair has dimension one, that
+/// pair is contracted locally and exactly, without factorization or truncation,
+/// regardless of `contraction`'s rank cap or truncation policy. This includes
+/// trees without links. The site tensors are arbitrary: signs, phases, dense
+/// local matrices, singular projectors, and copy tensors need no identity,
+/// unitarity, or invertibility assumption. The pair inherits the other
+/// operand's dimensions on every retained link. With Zipup, site-free subtrees
+/// are absorbed by exact local contractions following the same topology plan
+/// as compressed Zipup; Fit and SRC retain the input topology. Exact and
+/// compressed contributions therefore share one output tree in a mixed call.
+/// Pairs where both operands have a link dimension
+/// above one use the requested contraction method as usual.
+///
+/// A single contribution is returned without further truncation. Multiple
+/// contributions to one output projector are still summed exactly and
+/// truncated once with `contraction`'s policy, including exact patch pairs.
 ///
 /// # Summing contributions
 ///
@@ -72,8 +113,8 @@ use tensor4all_treetn::{
 /// ```
 #[derive(Debug, Clone)]
 pub struct PartitionedContractionOptions {
-    /// How each compatible patch pair is contracted, and the truncation of
-    /// every summed output projector.
+    /// How pairs without an all-dimension-one operand are contracted, and the
+    /// truncation of every output projector with multiple contributions.
     pub contraction: ContractionOptions,
     /// How the contributions to one output projector are summed. Default:
     /// [`SumEngine::Binary`].
@@ -297,6 +338,7 @@ where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
     data: HashMap<Projector, SubDomainTreeTN<V>>,
+    coverage: Option<Vec<Projector>>,
 }
 
 impl<V> PartitionedTreeTN<V>
@@ -316,7 +358,42 @@ where
     pub fn new() -> Self {
         Self {
             data: HashMap::new(),
+            coverage: None,
         }
+    }
+
+    /// Return the region on which this partition is defined, or `None` when it
+    /// is defined everywhere.
+    ///
+    /// Inside the returned coverage, an absent patch is an exact zero; outside
+    /// it, the value is unknown (uncomputed). When `None`, every absent patch
+    /// is an exact zero. The returned slice is in deterministic canonical order
+    /// with no duplicates. Coverage is preserved by `Clone`; `PartitionedTreeTN`
+    /// does not implement `PartialEq`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::DynIndex;
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector};
+    ///
+    /// let x = DynIndex::new_dyn(2);
+    /// let p0 = Projector::from_pairs([(x, 0)])?;
+    /// let empty = PartitionedTreeTN::<usize>::new();
+    /// assert_eq!(empty.coverage(), None);
+    ///
+    /// let covered = empty.with_coverage(vec![p0.clone()])?;
+    /// assert_eq!(covered.coverage(), Some(&[p0][..]));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn coverage(&self) -> Option<&[Projector]> {
+        self.coverage.as_deref()
+    }
+
+    /// Attach a canonicalized coverage list without re-validating.
+    pub(crate) fn with_canonical_coverage(mut self, coverage: Option<Vec<Projector>>) -> Self {
+        self.coverage = coverage.map(canonicalize_coverage);
+        self
     }
 
     /// Return the number of stored patches.
@@ -344,6 +421,58 @@ impl<V> PartitionedTreeTN<V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    /// Set the region on which this partition is defined.
+    ///
+    /// Inside `coverage`, an absent patch is an exact zero; outside it, the
+    /// value is unknown (uncomputed). The stored list is canonicalized in
+    /// deterministic order with duplicates removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ProjectorIndexNotFound`] when a
+    /// coverage projector fixes an index absent from a non-empty partition's
+    /// site space, [`PartitionedTreeTNError::SiteIndexMismatch`] when a
+    /// coverage index dimension differs from the partition's site space,
+    /// [`PartitionedTreeTNError::ProjectorCoordinateOutOfBounds`] when a
+    /// coordinate is out of bounds, [`PartitionedTreeTNError::OutsideCoverage`]
+    /// when an existing stored patch lies outside `coverage`, or a typed
+    /// TreeTN/validation error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let x = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![x.clone()], vec![1.0_f64, 0.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let p0 = Projector::from_pairs([(x, 0)])?;
+    /// let partition = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(tree, p0.clone())?)?
+    ///     .with_coverage(vec![p0.clone(), p0.clone()])?;
+    /// assert_eq!(partition.coverage(), Some(&[p0][..]));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn with_coverage(mut self, coverage: Vec<Projector>) -> Result<Self> {
+        self.validate_contents()?;
+        let canonical = canonicalize_coverage(coverage);
+        let site_indices = if let Some(template) = self.data.values().next() {
+            let (sites, _) = template
+                .data()
+                .all_site_indices()
+                .map_err(PartitionedTreeTNError::from)?;
+            Some(sites)
+        } else {
+            None
+        };
+        validate_coverage(&canonical, site_indices.as_deref(), self.data.keys())?;
+        self.coverage = Some(canonical);
+        Ok(self)
+    }
+
     /// Iterate over the projector keys in canonical patch order.
     ///
     /// The order is the one [`Self::iter`] documents: it depends only on the
@@ -503,7 +632,10 @@ where
             data.remove(&projector);
             data.insert(projector, subdomain);
         }
-        Ok(Self { data })
+        Ok(Self {
+            data,
+            coverage: None,
+        })
     }
 
     /// Construct a partition from patches whose projectors are pairwise
@@ -536,7 +668,10 @@ where
             .into_iter()
             .map(|subdomain| (subdomain.projector().clone(), subdomain))
             .collect();
-        Ok(Self { data })
+        Ok(Self {
+            data,
+            coverage: None,
+        })
     }
 
     /// Construct a partition containing one patch.
@@ -672,7 +807,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`PartitionedTreeTNError::OverlappingProjectors`],
+    /// Returns [`PartitionedTreeTNError::OutsideCoverage`] when the partition
+    /// has a partial coverage that does not cover the whole domain,
+    /// [`PartitionedTreeTNError::OverlappingProjectors`],
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`], or
     /// [`PartitionedTreeTNError::DTypeMismatch`] when stored partition metadata
@@ -681,6 +818,7 @@ where
     /// patch norm cannot be evaluated.
     pub fn norm_squared(&self) -> Result<f64> {
         self.validate_contents()?;
+        ensure_covered(&Projector::new(), self.coverage())?;
         self.ordered_patches()
             .into_iter()
             .try_fold(0.0, |sum, subdomain| Ok(sum + subdomain.norm_squared()?))
@@ -697,6 +835,7 @@ where
     ///
     /// Returns the concrete validation variants documented by
     /// [`Self::norm_squared`], including
+    /// [`PartitionedTreeTNError::OutsideCoverage`],
     /// [`PartitionedTreeTNError::OverlappingProjectors`],
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`],
@@ -704,6 +843,7 @@ where
     /// [`PartitionedTreeTNError::TreeTN`].
     pub fn norm(&self) -> Result<f64> {
         self.validate_contents()?;
+        ensure_covered(&Projector::new(), self.coverage())?;
         self.ordered_patches()
             .into_iter()
             .try_fold(0.0_f64, |norm, patch| Ok(norm.hypot(patch.norm()?)))
@@ -744,7 +884,8 @@ where
     /// restrictions of the patch they were projected from. A layout projector that
     /// conflicts with every patch contributes nothing, a patch region that no
     /// layout projector covers is dropped, and an empty `layout` returns an empty
-    /// partition.
+    /// partition. When `self` carries a coverage, the result carries that coverage
+    /// intersected with `layout`.
     ///
     /// # Errors
     ///
@@ -803,7 +944,8 @@ where
                 patches.push(projected);
             }
         }
-        Self::from_subdomains(patches)
+        let result = Self::from_subdomains(patches)?;
+        Ok(result.with_canonical_coverage(refine_coverage(self.coverage(), layout)))
     }
 
     /// Return the common refinement of the operands' patch layouts.
@@ -960,6 +1102,11 @@ where
     /// zero contribution. To truncate the summed keys in the same call, use
     /// [`Self::add_truncated`].
     ///
+    /// When either operand carries a [`Self::coverage`], the result carries the
+    /// intersection of the operands' coverages (`None` acts as the whole domain),
+    /// and any patch extending outside that intersection is projected onto the
+    /// covered region (patches completely outside it are dropped).
+    ///
     /// Every sum here has exactly two terms, one per operand, so this method
     /// takes no [`SumEngine`]: for two terms the binary add and the N-ary
     /// direct sum do the same work. To sum many partitions at once, collect
@@ -1028,7 +1175,9 @@ where
     ///
     /// Each key present in both operands is added exactly, as in [`Self::add`],
     /// and the sum is then truncated towards `center` with `options`. A key
-    /// present on only one side is copied without truncation.
+    /// present on only one side is copied without truncation. Coverage is
+    /// intersected and patches are restricted to the intersected coverage as in
+    /// [`Self::add`].
     ///
     /// The resulting error is not bounded by the cutoff in `options`: that
     /// threshold bounds the discarded weight of one local factorization, and
@@ -1098,6 +1247,287 @@ where
         self.add_with(other, Some((center, options)), AUTOMATIC_REFINEMENT_LIMIT)
     }
 
+    /// Scale every patch in the partition by `scalar`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the validation errors of [`Self::norm_squared`] when the
+    /// partition is inconsistent, or [`PartitionedTreeTNError::TreeTN`] when
+    /// scaling a patch fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0_f64, 4.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let p = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(
+    ///     tree,
+    ///     Projector::from_pairs([(site, 0)])?,
+    /// )?)?;
+    /// let scaled = p.scale(AnyScalar::new_real(2.0))?;
+    /// assert!((scaled.norm()? - 6.0).abs() < 1.0e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn scale(&self, scalar: AnyScalar) -> Result<Self> {
+        self.validate_contents()?;
+        let mut data = HashMap::with_capacity(self.data.len());
+        for (projector, patch) in &self.data {
+            let scaled = patch
+                .data()
+                .scale(scalar.clone())
+                .map_err(PartitionedTreeTNError::from)?;
+            data.insert(
+                projector.clone(),
+                SubDomainTreeTN::new(scaled, projector.clone())?,
+            );
+        }
+        Ok(Self {
+            data,
+            coverage: self.coverage.clone(),
+        })
+    }
+
+    /// Compute the exact inner product `⟨self, other⟩ = Σ conj(self)_i * other_i`.
+    ///
+    /// Patches with equal projectors pair; a patch absent on one side is zero.
+    /// When the two operands have different patch layouts, both are refined onto
+    /// their common refinement (bounded by [`AUTOMATIC_REFINEMENT_LIMIT`]) before
+    /// pairing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::Empty`] if either operand is empty,
+    /// [`PartitionedTreeTNError::TopologyMismatch`],
+    /// [`PartitionedTreeTNError::SiteIndexMismatch`],
+    /// [`PartitionedTreeTNError::DTypeMismatch`],
+    /// [`PartitionedTreeTNError::RefinementTooLarge`], or
+    /// [`PartitionedTreeTNError::TreeTN`] when a patch inner product fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0_f64, 4.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let p = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(
+    ///     tree,
+    ///     Projector::from_pairs([(site, 0)])?,
+    /// )?)?;
+    /// assert!((p.inner(&p)?.real() - 9.0).abs() < 1.0e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn inner(&self, other: &Self) -> Result<AnyScalar> {
+        self.validate_contents()?;
+        other.validate_contents()?;
+        let (left_template, right_template) = nonempty_templates(self, other)?;
+        ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
+
+        if ensure_union_disjoint(&self.data, &other.data).is_ok() {
+            return self.inner_patchwise(other);
+        }
+        let atoms = Self::common_refinement(&[self, other])?;
+        ensure_refinement_within(atoms.len(), AUTOMATIC_REFINEMENT_LIMIT)?;
+        let left = self.refine_to(&atoms)?;
+        let right = other.refine_to(&atoms)?;
+        left.inner_patchwise(&right)
+    }
+
+    fn inner_patchwise(&self, other: &Self) -> Result<AnyScalar> {
+        let mut total: Option<AnyScalar> = None;
+        for left in self.ordered_patches() {
+            if let Some(right) = other.data.get(left.projector()) {
+                let term = left.inner(right)?;
+                total = Some(match total {
+                    Some(acc) => acc + term,
+                    None => term,
+                });
+            }
+        }
+        Ok(total.unwrap_or_else(|| {
+            if TensorVectorSpace::is_complex(self) {
+                AnyScalar::new_complex(0.0, 0.0)
+            } else {
+                AnyScalar::new_real(0.0)
+            }
+        }))
+    }
+
+    /// Compute the truncated linear combination `a * self + b * other` on the
+    /// common refinement of both partitions, truncating each output patch once
+    /// at `center`.
+    ///
+    /// Patches with equal projectors are combined via [`TreeTN::axpby`]; a patch
+    /// absent on one side is treated as zero and scaled by the other side's
+    /// coefficient. When the operands have differing layouts, both are refined
+    /// onto their common refinement up to [`AUTOMATIC_REFINEMENT_LIMIT`] atoms.
+    ///
+    /// # Default truncation policy
+    ///
+    /// Pass [`TruncationOptions::default()`] for the default policy: no maximum
+    /// bond dimension cap and the default SVD truncation policy of
+    /// `tensor4all-treetn`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::Empty`] for an empty operand,
+    /// [`PartitionedTreeTNError::TopologyMismatch`],
+    /// [`PartitionedTreeTNError::SiteIndexMismatch`],
+    /// [`PartitionedTreeTNError::DTypeMismatch`],
+    /// [`PartitionedTreeTNError::InvalidCenter`],
+    /// [`PartitionedTreeTNError::InvalidOptions`],
+    /// [`PartitionedTreeTNError::RefinementTooLarge`], or
+    /// [`PartitionedTreeTNError::TreeTN`] when patch combination or truncation
+    /// fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_treetn::{TreeTN, TruncationOptions};
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0_f64, 4.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let p = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(
+    ///     tree,
+    ///     Projector::from_pairs([(site, 0)])?,
+    /// )?)?;
+    /// let comb = p.axpby_truncated(
+    ///     AnyScalar::new_real(2.0),
+    ///     &p,
+    ///     AnyScalar::new_real(-1.0),
+    ///     &0usize,
+    ///     TruncationOptions::default(),
+    /// )?;
+    /// assert!((comb.norm()? - 3.0).abs() < 1.0e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn axpby_truncated(
+        &self,
+        a: AnyScalar,
+        other: &Self,
+        b: AnyScalar,
+        center: &V,
+        options: TruncationOptions,
+    ) -> Result<Self> {
+        validate_truncation_options(&options)?;
+        self.axpby_with(
+            a,
+            other,
+            b,
+            Some((center, options)),
+            AUTOMATIC_REFINEMENT_LIMIT,
+        )
+    }
+
+    fn axpby_with(
+        &self,
+        a: AnyScalar,
+        other: &Self,
+        b: AnyScalar,
+        truncation: Option<(&V, TruncationOptions)>,
+        limit: usize,
+    ) -> Result<Self> {
+        self.validate_contents()?;
+        other.validate_contents()?;
+        let (left_template, right_template) = nonempty_templates(self, other)?;
+        ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
+        if let Some((center, _)) = truncation {
+            ensure_center(left_template.data(), center)?;
+            ensure_center(right_template.data(), center)?;
+        }
+
+        if ensure_union_disjoint(&self.data, &other.data).is_ok() {
+            return self.axpby_patchwise(a, other, b, truncation);
+        }
+        let atoms = Self::common_refinement(&[self, other])?;
+        ensure_refinement_within(atoms.len(), limit)?;
+        let left = self.refine_to(&atoms)?;
+        let right = other.refine_to(&atoms)?;
+        left.axpby_patchwise(a, &right, b, truncation)
+    }
+
+    fn axpby_patchwise(
+        &self,
+        a: AnyScalar,
+        other: &Self,
+        b: AnyScalar,
+        truncation: Option<(&V, TruncationOptions)>,
+    ) -> Result<Self> {
+        ensure_union_disjoint(&self.data, &other.data)?;
+
+        let result_coverage = intersect_coverages(self.coverage(), other.coverage());
+        if let Some(ref cov) = result_coverage {
+            let needs_clip = self
+                .data
+                .keys()
+                .chain(other.data.keys())
+                .any(|projector| !projector_covered_by(projector, cov));
+            if needs_clip {
+                let cells = disjoint_cover(cov);
+                let left = self.refine_to(&cells)?;
+                let right = other.refine_to(&cells)?;
+                let mut combined = left.axpby_patchwise(a, &right, b, truncation)?;
+                combined.coverage = result_coverage;
+                return Ok(combined);
+            }
+        }
+
+        let mut data = HashMap::with_capacity(self.data.len() + other.data.len());
+        for (projector, left) in &self.data {
+            let mut combined = if let Some(right) = other.data.get(projector) {
+                let tree = TreeTN::axpby(left.data(), a.clone(), right.data(), b.clone())
+                    .map_err(PartitionedTreeTNError::from)?;
+                SubDomainTreeTN::new(tree, projector.clone())?
+            } else {
+                let tree = left
+                    .data()
+                    .scale(a.clone())
+                    .map_err(PartitionedTreeTNError::from)?;
+                SubDomainTreeTN::new(tree, projector.clone())?
+            };
+            if let Some((center, options)) = truncation {
+                combined.truncate(center, options)?;
+            }
+            data.insert(projector.clone(), combined);
+        }
+        for (projector, right) in &other.data {
+            if !self.data.contains_key(projector) {
+                let tree = right
+                    .data()
+                    .scale(b.clone())
+                    .map_err(PartitionedTreeTNError::from)?;
+                let mut scaled = SubDomainTreeTN::new(tree, projector.clone())?;
+                if let Some((center, options)) = truncation {
+                    scaled.truncate(center, options)?;
+                }
+                data.insert(projector.clone(), scaled);
+            }
+        }
+        Ok(Self {
+            data,
+            coverage: result_coverage,
+        })
+    }
+
     /// Shared body of [`Self::add`] and [`Self::add_truncated`]: validate the
     /// operands, refine differing layouts onto at most `limit` atoms, and sum
     /// patch-wise, truncating the keys present in both operands when
@@ -1125,7 +1555,12 @@ where
         ensure_refinement_within(atoms.len(), limit)?;
         let left = self.refine_to(&atoms)?;
         let right = other.refine_to(&atoms)?;
-        left.add_patchwise(&right, truncation)
+        let mut summed = left.add_patchwise(&right, truncation)?;
+        // `refine_to` narrows each coverage to the atoms, which would drop
+        // known-zero cells that lie in no patch; keep the documented
+        // intersection of the operands' coverages instead.
+        summed.coverage = intersect_coverages(self.coverage(), other.coverage());
+        Ok(summed)
     }
 
     fn add_patchwise(
@@ -1136,6 +1571,23 @@ where
         // The union is disjoint up to equal keys, which are summed into one
         // patch, so the result needs no per-insert overlap scan.
         ensure_union_disjoint(&self.data, &other.data)?;
+
+        let result_coverage = intersect_coverages(self.coverage(), other.coverage());
+        if let Some(ref cov) = result_coverage {
+            let needs_clip = self
+                .data
+                .keys()
+                .chain(other.data.keys())
+                .any(|projector| !projector_covered_by(projector, cov));
+            if needs_clip {
+                let cells = disjoint_cover(cov);
+                let left = self.refine_to(&cells)?;
+                let right = other.refine_to(&cells)?;
+                let mut summed = left.add_patchwise(&right, truncation)?;
+                summed.coverage = result_coverage;
+                return Ok(summed);
+            }
+        }
 
         let mut data = HashMap::with_capacity(self.data.len() + other.data.len());
         for (projector, left) in &self.data {
@@ -1154,7 +1606,10 @@ where
                 data.insert(projector.clone(), right.clone());
             }
         }
-        Ok(Self { data })
+        Ok(Self {
+            data,
+            coverage: result_coverage,
+        })
     }
 
     /// Contract two partitions at an explicit center.
@@ -1197,7 +1652,17 @@ where
     /// stored layout is invalid, [`PartitionedTreeTNError::RefinementTooLarge`]
     /// when the refinement grid has more than [`AUTOMATIC_REFINEMENT_LIMIT`]
     /// atoms, [`PartitionedTreeTNError::GroupSumLimit`] when an exact group sum
-    /// would exceed the configured limit, or a typed TreeTN/backend error.
+    /// would exceed the configured limit,
+    /// [`PartitionedTreeTNError::OutsideCoverage`] under the conservative
+    /// contraction coverage rule when either operand's coverage constrains a
+    /// contracted index (leaving both inputs untouched), or a typed
+    /// TreeTN/backend error. When neither operand's coverage constrains a
+    /// contracted index, the result carries the intersection of the operands'
+    /// coverages on the output indices.
+    /// Method-specific initialization, RSVD, and SRC option failures are
+    /// [`PartitionedTreeTNError::TreeTN`] with a
+    /// `TreeTNOperationError::InvalidConfiguration` source; the other invalid
+    /// options listed above use [`PartitionedTreeTNError::InvalidOptions`].
     /// The operation returns a new partition, so failure cannot mutate either input.
     pub fn contract(
         &self,
@@ -1324,9 +1789,17 @@ where
     /// [`PartitionedTreeTNError::InvalidOptions`],
     /// [`PartitionedTreeTNError::OverlappingProjectors`] for overlapping wanted
     /// output layouts, [`PartitionedTreeTNError::GroupSumLimit`] when a wanted
-    /// output's exact sum would exceed the configured limit, or a typed
-    /// TreeTN/backend error. Operand validation runs even when no pair is
-    /// selected. Neither input is mutated.
+    /// output's exact sum would exceed the configured limit,
+    /// [`PartitionedTreeTNError::OutsideCoverage`] when either operand's
+    /// coverage constrains a contracted index (conservative rule) or when any
+    /// projector in `wanted` lies outside the operands' derived output
+    /// coverage, or a typed TreeTN/backend error. When all checks succeed, the
+    /// result's coverage is set to the canonicalized `wanted` projectors. Operand validation runs even when no pair is
+    /// selected. Method-specific invalid initialization, RSVD, or SRC options
+    /// use [`PartitionedTreeTNError::TreeTN`] with an
+    /// `TreeTNOperationError::InvalidConfiguration` source; other invalid
+    /// options use [`PartitionedTreeTNError::InvalidOptions`]. Neither input
+    /// is mutated.
     ///
     /// # Examples
     ///
@@ -1388,6 +1861,21 @@ where
         self.validate_contents()?;
         other.validate_contents()?;
         nonempty_templates(self, other)?;
+        let Some((_, _, output_sites)) = prepare_contraction(self, other, center)? else {
+            return Err(PartitionedTreeTNError::Empty);
+        };
+        let derived_coverage =
+            derive_contraction_coverage(self.coverage(), other.coverage(), &output_sites)?;
+        let result_coverage = if let Some(wanted_set) = wanted {
+            let mut canonical_wanted: Vec<Projector> = wanted_set.iter().cloned().collect();
+            canonical_wanted.sort_by(Projector::canonical_cmp);
+            for projector in &canonical_wanted {
+                ensure_covered(projector, derived_coverage.as_deref())?;
+            }
+            Some(canonical_wanted)
+        } else {
+            derived_coverage
+        };
 
         // Group the pairwise contributions by output projector. Pairs come in
         // logical patch-key order, with content digests breaking metadata ties,
@@ -1446,7 +1934,8 @@ where
         // overlapping non-identical output projector is rejected here;
         // `contract` avoids that by refining its operands first, and
         // `contract_selected` reports it.
-        PartitionedTreeTN::from_subdomains(subdomains)
+        let result = PartitionedTreeTN::from_subdomains(subdomains)?;
+        Ok(result.with_canonical_coverage(result_coverage))
     }
 
     /// Contract the compatible patch pairs of `self` and `other` whose output
@@ -1471,7 +1960,9 @@ where
         self.for_each_planned_pair(other, center, wanted, |(left, right, output)| {
             #[cfg(test)]
             CONTRACTED_PAIRS.with(|count| count.set(count.get() + 1));
-            let Some(contribution) = left.contract(right, center, options.clone())? else {
+            let Some(contribution) =
+                left.contract_partition_pair(right, center, options.clone())?
+            else {
                 return Ok(());
             };
             debug_assert_eq!(
@@ -1532,7 +2023,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`PartitionedTreeTNError::Empty`] when there are no patches,
+    /// Returns [`PartitionedTreeTNError::OutsideCoverage`] when the partition
+    /// has a partial coverage that does not cover the whole domain,
+    /// [`PartitionedTreeTNError::Empty`] when there are no patches,
     /// typed invariant errors for invalid metadata, or [`PartitionedTreeTNError::TreeTN`]
     /// when strict TreeTN addition fails.
     pub fn to_treetn(&self) -> Result<TreeTN<tensor4all_core::IdxTensor, V>> {
@@ -1568,7 +2061,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`PartitionedTreeTNError::Empty`] when there are no patches,
+    /// Returns [`PartitionedTreeTNError::OutsideCoverage`] when the partition
+    /// has a partial coverage that does not cover the whole domain,
+    /// [`PartitionedTreeTNError::Empty`] when there are no patches,
     /// typed invariant errors for invalid metadata, or [`PartitionedTreeTNError::TreeTN`]
     /// when building the sum fails.
     ///
@@ -1602,6 +2097,7 @@ where
         engine: SumEngine,
     ) -> Result<ExactSum<tensor4all_core::IdxTensor, V>> {
         self.validate_contents()?;
+        ensure_covered(&Projector::new(), self.coverage())?;
         if self.is_empty() {
             return Err(PartitionedTreeTNError::Empty);
         }
@@ -1824,6 +2320,185 @@ where
 
     fn into_iter(self) -> Self::IntoIter {
         self.ordered_entries().into_iter()
+    }
+}
+
+impl<V> TensorIndex for PartitionedTreeTN<V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    type Index = DynIndex;
+    type Error = TensorVectorSpaceError;
+
+    fn external_indices(&self) -> Vec<Self::Index> {
+        self.ordered_patches()
+            .first()
+            .map(|patch| patch.data().external_indices())
+            .unwrap_or_default()
+    }
+
+    fn replaceind(
+        &self,
+        old_index: &Self::Index,
+        new_index: &Self::Index,
+    ) -> std::result::Result<Self, Self::Error> {
+        self.validate_contents().map_err(anyhow::Error::new)?;
+        let mut data = HashMap::with_capacity(self.data.len());
+        for (projector, patch) in &self.data {
+            let new_tree = patch
+                .data()
+                .replaceind(old_index, new_index)
+                .map_err(PartitionedTreeTNError::from)
+                .map_err(anyhow::Error::new)?;
+            let mut new_proj = projector.clone();
+            if let Some(coord) = new_proj.remove(old_index) {
+                new_proj
+                    .insert(new_index.clone(), coord)
+                    .map_err(anyhow::Error::new)?;
+            }
+            data.insert(
+                new_proj.clone(),
+                SubDomainTreeTN::new(new_tree, new_proj).map_err(anyhow::Error::new)?,
+            );
+        }
+        let coverage = match &self.coverage {
+            None => None,
+            Some(cov) => {
+                let mut renamed = Vec::with_capacity(cov.len());
+                for projector in cov {
+                    let mut new_proj = projector.clone();
+                    if let Some(coord) = new_proj.remove(old_index) {
+                        new_proj
+                            .insert(new_index.clone(), coord)
+                            .map_err(anyhow::Error::new)?;
+                    }
+                    renamed.push(new_proj);
+                }
+                Some(canonicalize_coverage(renamed))
+            }
+        };
+        Ok(Self { data, coverage })
+    }
+
+    fn replace_indices(
+        &self,
+        old_indices: &[Self::Index],
+        new_indices: &[Self::Index],
+    ) -> std::result::Result<Self, Self::Error> {
+        if old_indices.len() != new_indices.len() {
+            return Err(anyhow::Error::new(PartitionedTreeTNError::InvalidOptions {
+                operation: "PartitionedTreeTN::replace_indices",
+                reason: "old_indices and new_indices must have equal length",
+            })
+            .into());
+        }
+        let mut current = self.clone();
+        for (old_idx, new_idx) in old_indices.iter().zip(new_indices.iter()) {
+            if old_idx != new_idx {
+                current = current.replaceind(old_idx, new_idx)?;
+            }
+        }
+        Ok(current)
+    }
+}
+
+/// Vector-space operations on nonempty partitioned TreeTNs.
+///
+/// Patches with equal projectors pair; a patch absent on one side is treated as
+/// zero. Linear combinations (`axpby`) are exact on the common refinement;
+/// compression belongs in [`PartitionedTreeTN::axpby_truncated`] or in a Krylov
+/// solver's truncation callback.
+impl<V> TensorVectorSpace for PartitionedTreeTN<V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    fn norm_squared(&self) -> std::result::Result<f64, Self::Error> {
+        PartitionedTreeTN::norm_squared(self)
+            .map_err(anyhow::Error::new)
+            .map_err(Into::into)
+    }
+
+    fn norm(&self) -> std::result::Result<f64, Self::Error> {
+        PartitionedTreeTN::norm(self)
+            .map_err(anyhow::Error::new)
+            .map_err(Into::into)
+    }
+
+    fn axpby(
+        &self,
+        a: AnyScalar,
+        other: &Self,
+        b: AnyScalar,
+    ) -> std::result::Result<Self, Self::Error> {
+        self.axpby_with(a, other, b, None, AUTOMATIC_REFINEMENT_LIMIT)
+            .map_err(anyhow::Error::new)
+            .map_err(Into::into)
+    }
+
+    fn scale(&self, scalar: AnyScalar) -> std::result::Result<Self, Self::Error> {
+        PartitionedTreeTN::scale(self, scalar)
+            .map_err(anyhow::Error::new)
+            .map_err(Into::into)
+    }
+
+    fn inner_product(&self, other: &Self) -> std::result::Result<AnyScalar, Self::Error> {
+        PartitionedTreeTN::inner(self, other)
+            .map_err(anyhow::Error::new)
+            .map_err(Into::into)
+    }
+
+    fn is_single_precision(&self) -> bool {
+        self.data
+            .values()
+            .any(|patch| TensorVectorSpace::is_single_precision(patch.data()))
+    }
+
+    fn is_complex(&self) -> bool {
+        self.data
+            .values()
+            .any(|patch| TensorVectorSpace::is_complex(patch.data()))
+    }
+
+    fn maxabs(&self) -> std::result::Result<f64, Self::Error> {
+        Err(anyhow::Error::new(PartitionedTreeTNError::InvalidOptions {
+            operation: "PartitionedTreeTN::maxabs",
+            reason: "maxabs requires explicit dense materialization; use a norm-based residual",
+        })
+        .into())
+    }
+
+    fn min_nonzero_abs(&self) -> std::result::Result<Option<f64>, Self::Error> {
+        Err(anyhow::Error::new(PartitionedTreeTNError::InvalidOptions {
+            operation: "PartitionedTreeTN::min_nonzero_abs",
+            reason: "min_nonzero_abs requires explicit dense materialization",
+        })
+        .into())
+    }
+
+    fn is_all_finite(&self) -> std::result::Result<bool, Self::Error> {
+        self.validate_contents().map_err(anyhow::Error::new)?;
+        for patch in self.ordered_patches() {
+            if !TensorVectorSpace::is_all_finite(patch.data())
+                .map_err(PartitionedTreeTNError::from)
+                .map_err(anyhow::Error::new)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn validate(&self) -> std::result::Result<(), Self::Error> {
+        self.validate_contents().map_err(anyhow::Error::new)?;
+        if self.is_empty() {
+            return Err(anyhow::Error::new(PartitionedTreeTNError::Empty).into());
+        }
+        for patch in self.ordered_patches() {
+            TensorVectorSpace::validate(patch.data())
+                .map_err(PartitionedTreeTNError::from)
+                .map_err(anyhow::Error::new)?;
+        }
+        Ok(())
     }
 }
 

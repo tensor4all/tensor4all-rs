@@ -14,9 +14,12 @@ use std::hash::Hash;
 
 use anyhow::Result;
 
-use tensor4all_core::{IndexLike, TensorLike};
+use tensor4all_core::{IdxTensor, IndexLike, TensorLike};
+use tensor4all_tensorbackend::explicit::Session;
 
-use crate::linsolve::common::{EnvironmentCache, NetworkTopology};
+use crate::linsolve::common::{
+    EnvironmentCache, GlobalProjectedOps, NetworkTopology, ProjectedTensorOps, SessionProjectedOps,
+};
 use crate::treetn::TreeTN;
 
 /// ProjectedState: Manages 2-chain environments for RHS computation.
@@ -92,11 +95,26 @@ where
         reference_state: &TreeTN<T, V>,
         topology: &NT,
     ) -> std::result::Result<T, TreeTNOperationError> {
+        self.local_constant_term_with_ops(
+            region,
+            reference_state,
+            topology,
+            &mut GlobalProjectedOps,
+        )
+    }
+
+    pub(crate) fn local_constant_term_with_ops<
+        NT: NetworkTopology<V>,
+        Ops: ProjectedTensorOps<T>,
+    >(
+        &mut self,
+        region: &[V],
+        reference_state: &TreeTN<T, V>,
+        topology: &NT,
+        ops: &mut Ops,
+    ) -> std::result::Result<T, TreeTNOperationError> {
         let reference_storage;
         let reference_state = if self.has_link_collision_with_rhs(reference_state, topology)? {
-            // A bra/ket overlap needs two independent copies of every open link:
-            // the RHS-side link is contracted with the local RHS tensor, while
-            // the reference-side link remains as the output local vector space.
             self.envs.clear();
             reference_storage = Some(reference_state.sim_link_indices()?);
             reference_storage
@@ -106,13 +124,9 @@ where
             reference_state
         };
 
-        // Ensure environments are computed
-        self.ensure_environments(region, reference_state, topology)?;
+        self.ensure_environments_with_ops(region, reference_state, topology, ops)?;
 
-        // Collect all tensors to contract: local RHS tensors + environments
         let mut all_tensors: Vec<T> = Vec::new();
-
-        // Collect local RHS tensors (ket side; do NOT conjugate)
         for node in region {
             let node_idx = self
                 .rhs
@@ -126,7 +140,6 @@ where
             all_tensors.push(tensor);
         }
 
-        // Collect environments from neighbors outside the region
         for node in region {
             for neighbor in topology.neighbors(node) {
                 if !region.contains(&neighbor) {
@@ -137,9 +150,9 @@ where
             }
         }
 
-        // Use T::contract for optimal contraction ordering
         let tensor_refs: Vec<&T> = all_tensors.iter().collect();
-        T::contract(&tensor_refs).map_err(|e| TreeTNOperationError::from(anyhow::Error::new(e)))
+        ops.contract_refs(&tensor_refs)
+            .map_err(TreeTNOperationError::from)
     }
 
     fn has_link_collision_with_rhs<NT: NetworkTopology<V>>(
@@ -183,17 +196,23 @@ where
     }
 
     /// Ensure environments are computed for neighbors of the region.
-    fn ensure_environments<NT: NetworkTopology<V>>(
+    fn ensure_environments_with_ops<NT: NetworkTopology<V>, Ops: ProjectedTensorOps<T>>(
         &mut self,
         region: &[V],
         reference_state: &TreeTN<T, V>,
         topology: &NT,
+        ops: &mut Ops,
     ) -> Result<()> {
         for node in region {
             for neighbor in topology.neighbors(node) {
                 if !region.contains(&neighbor) && !self.envs.contains(&neighbor, node) {
-                    let env =
-                        self.compute_environment(&neighbor, node, reference_state, topology)?;
+                    let env = self.compute_environment_with_ops(
+                        &neighbor,
+                        node,
+                        reference_state,
+                        topology,
+                        ops,
+                    )?;
                     self.envs.insert(neighbor.clone(), node.clone(), env);
                 }
             }
@@ -204,30 +223,29 @@ where
     /// Recursively compute environment for edge (from, to).
     ///
     /// Computes `<ref|b>` partial contraction at node `from`.
-    fn compute_environment<NT: NetworkTopology<V>>(
+    fn compute_environment_with_ops<NT: NetworkTopology<V>, Ops: ProjectedTensorOps<T>>(
         &mut self,
         from: &V,
         to: &V,
         reference_state: &TreeTN<T, V>,
         topology: &NT,
+        ops: &mut Ops,
     ) -> Result<T> {
-        // First, ensure child environments are computed
         let child_neighbors: Vec<V> = topology.neighbors(from).filter(|n| n != to).collect();
 
         for child in &child_neighbors {
             if !self.envs.contains(child, from) {
-                let child_env = self.compute_environment(child, from, reference_state, topology)?;
+                let child_env =
+                    self.compute_environment_with_ops(child, from, reference_state, topology, ops)?;
                 self.envs.insert(child.clone(), from.clone(), child_env);
             }
         }
 
-        // Collect child environments
         let child_envs: Vec<&T> = child_neighbors
             .iter()
             .filter_map(|child| self.envs.get(child, from))
             .collect();
 
-        // Contract bra (reference_state) with ket (RHS) at this node
         let node_idx_ref = reference_state
             .node_index(from)
             .ok_or_else(|| anyhow::anyhow!("Node {:?} not found in reference_state", from))?;
@@ -244,26 +262,37 @@ where
             .tensor(node_idx_b)
             .ok_or_else(|| anyhow::anyhow!("Tensor not found in RHS"))?;
 
-        let bra_conj = tensor_ref.conj();
+        let bra_conj = ops.conj(tensor_ref)?;
 
-        // At a site-free node the conjugated reference and the RHS tensor share
-        // no index. The incoming child environments connect the bra and ket
-        // sides, so contract the bra, the ket and those children together;
-        // only a genuinely disconnected leaf pair (no children) needs an
-        // explicit outer product.
         if child_envs.is_empty() {
-            crate::treetn::contract_or_outer_product(&bra_conj, tensor_b)
+            ops.contract_or_outer_product(&bra_conj, tensor_b)
         } else {
             let mut all_tensors: Vec<&T> = Vec::with_capacity(2 + child_envs.len());
             all_tensors.push(&bra_conj);
             all_tensors.push(tensor_b);
             all_tensors.extend(child_envs);
-            T::contract(&all_tensors).map_err(anyhow::Error::new)
+            ops.contract_refs(&all_tensors)
         }
     }
 
     /// Invalidate caches affected by updates to the given region.
     pub fn invalidate<NT: NetworkTopology<V>>(&mut self, region: &[V], topology: &NT) {
         self.envs.invalidate(region, topology);
+    }
+}
+
+impl<V> ProjectedState<IdxTensor, V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    pub(crate) fn local_constant_term_on_session<NT: NetworkTopology<V>>(
+        &mut self,
+        region: &[V],
+        reference_state: &TreeTN<IdxTensor, V>,
+        topology: &NT,
+        session: &mut Session<'_>,
+    ) -> std::result::Result<IdxTensor, TreeTNOperationError> {
+        let mut ops = SessionProjectedOps::new(session);
+        self.local_constant_term_with_ops(region, reference_state, topology, &mut ops)
     }
 }

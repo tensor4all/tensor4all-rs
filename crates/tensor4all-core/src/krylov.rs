@@ -33,20 +33,22 @@
 //! ```
 
 use crate::any_scalar::AnyScalar;
-use crate::TensorVectorSpace;
+use crate::{IdxTensor, TensorVectorSpace};
 use anyhow::Result;
 use num_complex::Complex64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_tensorbackend::Matrix;
 
 use crate::implicit_route::{hermitian_exponential_first_column, lowest_hermitian_eigenpair};
 
 mod cg;
 mod vector_ops;
-pub use cg::{cg, CgOptions, CgResult};
+pub use cg::{cg, cg_on_session, CgOptions, CgResult};
 mod bicgstab;
-pub use bicgstab::{bicgstab, BiCgStabOptions, BiCgStabResult};
+pub use bicgstab::{bicgstab, bicgstab_on_session, BiCgStabOptions, BiCgStabResult};
+use vector_ops::{DefaultKrylovOps, KrylovOps, SessionKrylovOps};
 
 /// Error returned by the matrix-free Krylov solvers.
 #[derive(Debug, thiserror::Error)]
@@ -1014,8 +1016,73 @@ where
     T: TensorVectorSpace,
     F: Fn(&T) -> Result<T>,
 {
+    let mut ops = DefaultKrylovOps;
     gmres_impl(
-        apply_a,
+        &mut ops,
+        |_, x| apply_a(x),
+        b,
+        x0,
+        options,
+        GmresTolerance::Relative(options.rtol),
+        None,
+    )
+    .map_err(KrylovError::from_anyhow_with_classification)
+}
+
+/// Solve `A x = b` using GMRES on a caller-held explicit session.
+///
+/// The runtime-free counterpart of [`gmres`] for dense host [`IdxTensor`]
+/// operands: every norm, inner product, scaling, and linear combination
+/// executes on `session` without entering the process-global execution backend.
+///
+/// # Errors
+///
+/// Returns [`KrylovError::InvalidOptions`] when `max_iter` needs a Krylov
+/// workspace whose capacity overflows or cannot be allocated,
+/// [`KrylovError::NumericalBreakdown`] when the right-hand-side norm is not
+/// finite, and [`KrylovError::Operation`] when the operator callback or an
+/// explicit-session tensor operation fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{
+///     krylov::{gmres_on_session, GmresOptions},
+///     scale_on_session, AnyScalar, DynIndex, IdxTensor,
+/// };
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let i = DynIndex::new_dyn(2);
+/// let b = IdxTensor::from_dense(vec![i.clone()], vec![4.0_f64, -6.0])?;
+/// let x0 = IdxTensor::zeros::<f64>(vec![i])?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let result = gmres_on_session(
+///     &mut session,
+///     |s, x| Ok(scale_on_session(s, x, AnyScalar::new_real(2.0))?),
+///     &b,
+///     &x0,
+///     &GmresOptions::default(),
+/// )?;
+/// assert!(result.converged);
+/// let vals = result.solution.dense_host_values::<f64>()?;
+/// assert!((vals[0] - 2.0).abs() < 1e-12 && (vals[1] + 3.0).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn gmres_on_session<F>(
+    session: &mut Session<'_>,
+    mut apply_a: F,
+    b: &IdxTensor,
+    x0: &IdxTensor,
+    options: &GmresOptions,
+) -> std::result::Result<GmresResult<IdxTensor>, KrylovError>
+where
+    F: FnMut(&mut Session<'_>, &IdxTensor) -> Result<IdxTensor>,
+{
+    let mut ops = SessionKrylovOps::new(session);
+    gmres_impl(
+        &mut ops,
+        |ops, x| apply_a(ops.session(), x),
         b,
         x0,
         options,
@@ -1051,8 +1118,10 @@ where
     T: TensorVectorSpace,
     F: Fn(&T) -> Result<T>,
 {
+    let mut ops = DefaultKrylovOps;
     gmres_impl(
-        apply_a,
+        &mut ops,
+        |_, x| apply_a(x),
         b,
         x0,
         options,
@@ -1114,8 +1183,81 @@ where
     T: TensorVectorSpace,
     F: Fn(&T) -> Result<T>,
 {
+    let mut ops = DefaultKrylovOps;
     gmres_affine_impl(
-        apply_a,
+        &mut ops,
+        |_, x| apply_a(x),
+        b,
+        x0,
+        a0,
+        a1,
+        options,
+        GmresTolerance::Relative(options.rtol),
+    )
+    .map_err(KrylovError::from_anyhow_with_classification)
+}
+
+/// Solve `(a0 I + a1 A) x = b` using GMRES with relative residual tolerance on
+/// a caller-held explicit session.
+///
+/// The runtime-free counterpart of [`gmres_affine`] for dense host
+/// [`IdxTensor`] operands: every norm, inner product, scaling, and linear
+/// combination runs on `session` without entering the process-global backend.
+///
+/// # Errors
+///
+/// Returns [`KrylovError::InvalidOptions`] when an option or affine coefficient
+/// is invalid, [`KrylovError::NoAffineCoefficient`] when both `a0` and `a1` are
+/// zero, [`KrylovError::NumericalBreakdown`] when the right-hand-side norm is
+/// not finite, and [`KrylovError::Operation`] when the operator callback or a
+/// session tensor operation fails (including gradient-tracked scalars or
+/// tensors).
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{
+///     krylov::{gmres_affine_on_session, GmresOptions},
+///     scale_on_session, AnyScalar, DynIndex, IdxTensor,
+/// };
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let i = DynIndex::new_dyn(2);
+/// let b = IdxTensor::from_dense(vec![i.clone()], vec![6.0_f64, 9.0])?;
+/// let x0 = IdxTensor::zeros::<f64>(vec![i])?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// // (1 + 2 * 1) x = 3 x = [6, 9] => x = [2, 3].
+/// let result = gmres_affine_on_session(
+///     &mut session,
+///     |s, x| Ok(scale_on_session(s, x, AnyScalar::new_real(1.0))?),
+///     &b,
+///     &x0,
+///     AnyScalar::new_real(1.0),
+///     AnyScalar::new_real(2.0),
+///     &GmresOptions::default(),
+/// )?;
+/// assert!(result.converged);
+/// let vals = result.solution.dense_host_values::<f64>()?;
+/// assert!((vals[0] - 2.0).abs() < 1e-12 && (vals[1] - 3.0).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn gmres_affine_on_session<F>(
+    session: &mut Session<'_>,
+    mut apply_a: F,
+    b: &IdxTensor,
+    x0: &IdxTensor,
+    a0: AnyScalar,
+    a1: AnyScalar,
+    options: &GmresOptions,
+) -> std::result::Result<GmresResult<IdxTensor>, KrylovError>
+where
+    F: FnMut(&mut Session<'_>, &IdxTensor) -> Result<IdxTensor>,
+{
+    let mut ops = SessionKrylovOps::new(session);
+    gmres_affine_impl(
+        &mut ops,
+        |ops, x| apply_a(ops.session(), x),
         b,
         x0,
         a0,
@@ -1159,8 +1301,10 @@ where
     T: TensorVectorSpace,
     F: Fn(&T) -> Result<T>,
 {
+    let mut ops = DefaultKrylovOps;
     gmres_affine_impl(
-        apply_a,
+        &mut ops,
+        |_, x| apply_a(x),
         b,
         x0,
         a0,
@@ -1171,8 +1315,78 @@ where
     .map_err(KrylovError::from_anyhow_with_classification)
 }
 
-fn gmres_affine_impl<T, F>(
-    apply_a: F,
+/// Solve `(a0 I + a1 A) x = b` using GMRES with an absolute residual tolerance
+/// on a caller-held explicit session.
+///
+/// The runtime-free counterpart of [`gmres_affine_with_absolute_tolerance`] for
+/// dense host [`IdxTensor`] operands.
+///
+/// # Errors
+///
+/// Returns the same [`KrylovError`] variants as [`gmres_affine_on_session`].
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{
+///     krylov::{gmres_affine_with_absolute_tolerance_on_session, GmresOptions},
+///     scale_on_session, AnyScalar, DynIndex, IdxTensor,
+/// };
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+///
+/// let i = DynIndex::new_dyn(2);
+/// let b = IdxTensor::from_dense(vec![i.clone()], vec![6.0_f64, 9.0])?;
+/// let x0 = IdxTensor::zeros::<f64>(vec![i])?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let result = gmres_affine_with_absolute_tolerance_on_session(
+///     &mut session,
+///     |s, x| Ok(scale_on_session(s, x, AnyScalar::new_real(1.0))?),
+///     &b,
+///     &x0,
+///     AnyScalar::new_real(1.0),
+///     AnyScalar::new_real(2.0),
+///     &GmresOptions::default(),
+///     1e-12,
+/// )?;
+/// assert!(result.converged);
+/// let vals = result.solution.dense_host_values::<f64>()?;
+/// assert!((vals[0] - 2.0).abs() < 1e-12 && (vals[1] - 3.0).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[allow(clippy::too_many_arguments)] // INVARIANT: mirrors gmres_affine_with_absolute_tolerance with session prepended.
+pub fn gmres_affine_with_absolute_tolerance_on_session<F>(
+    session: &mut Session<'_>,
+    mut apply_a: F,
+    b: &IdxTensor,
+    x0: &IdxTensor,
+    a0: AnyScalar,
+    a1: AnyScalar,
+    options: &GmresOptions,
+    atol: f64,
+) -> std::result::Result<GmresResult<IdxTensor>, KrylovError>
+where
+    F: FnMut(&mut Session<'_>, &IdxTensor) -> Result<IdxTensor>,
+{
+    let mut ops = SessionKrylovOps::new(session);
+    gmres_affine_impl(
+        &mut ops,
+        |ops, x| apply_a(ops.session(), x),
+        b,
+        x0,
+        a0,
+        a1,
+        options,
+        GmresTolerance::Absolute(atol),
+    )
+    .map_err(KrylovError::from_anyhow_with_classification)
+}
+
+#[allow(clippy::too_many_arguments)]
+// INVARIANT: shared internal driver for default and explicit-session affine GMRES.
+fn gmres_affine_impl<T, Ops, F>(
+    ops: &mut Ops,
+    mut apply_a: F,
     b: &T,
     x0: &T,
     a0: AnyScalar,
@@ -1181,13 +1395,14 @@ fn gmres_affine_impl<T, F>(
     tolerance: GmresTolerance,
 ) -> Result<GmresResult<T>>
 where
-    T: TensorVectorSpace,
-    F: Fn(&T) -> Result<T>,
+    T: Clone,
+    Ops: KrylovOps<T>,
+    F: FnMut(&mut Ops, &T) -> Result<T>,
 {
-    b.validate()?;
-    x0.validate()?;
+    ops.validate(b)?;
+    ops.validate(x0)?;
 
-    let profile_enabled = std::env::var_os("T4A_GMRES_OP_PROFILE").is_some();
+    let profile_enabled = crate::diagnostics::core_diagnostics().gmres_profile;
     let profile_id = if profile_enabled {
         GMRES_OP_PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed)
     } else {
@@ -1226,7 +1441,7 @@ where
     }
     // `scale` and `axpby` convert a coefficient to the storage precision, so
     // single-precision vectors need both coefficients in the `f32` range.
-    if b.is_single_precision() || x0.is_single_precision() {
+    if ops.is_single_precision(b) || ops.is_single_precision(x0) {
         for (name, value) in [("a0", &a0), ("a1", &a1)] {
             if !value.is_in_single_precision_range() {
                 return Err(anyhow::Error::new(KrylovError::InvalidOptions {
@@ -1242,13 +1457,13 @@ where
 
     let started = Instant::now();
     // A norm that overflows would make every relative residual zero.
-    let b_norm = vector_ops::finite_norm(b, "gmres", 0, "right-hand-side norm")?;
+    let b_norm = vector_ops::finite_norm(ops, b, "gmres", 0, "right-hand-side norm")?;
     if profile_enabled {
         profile.b_norm += started.elapsed();
     }
     if b_norm == 0.0 {
         finish!(GmresResult {
-            solution: b.scale(AnyScalar::new_real(0.0))?,
+            solution: ops.scale(b, AnyScalar::new_real(0.0))?,
             iterations: 0,
             residual_norm: 0.0,
             converged: true,
@@ -1259,7 +1474,7 @@ where
         // `a0 x = b` in closed form; the factors keep `b / a0` in range when
         // `1 / a0` itself is not.
         let factors = a0.reciprocal_factors()?;
-        if b.is_single_precision() {
+        if ops.is_single_precision(b) {
             if let Some(factor) = factors.iter().find(|f| !f.is_in_single_precision_range()) {
                 return Err(anyhow::Error::new(KrylovError::InvalidOptions {
                     solver: "gmres",
@@ -1271,46 +1486,14 @@ where
             }
         }
         let scale_calls = factors.len();
-        let divide = |value: T| {
-            factors
-                .iter()
-                .try_fold(value, |value, factor| value.scale(factor.clone()))
-        };
-        let mut solution = divide(b.clone())?;
+        let mut solution = factors
+            .iter()
+            .try_fold(b.clone(), |value, factor| ops.scale(&value, factor.clone()))?;
         if profile_enabled {
             profile.scale += started.elapsed();
             profile.scale_calls += scale_calls;
         }
         if a1.tracks_grad() {
-            // `x = b / a0 - a1 (A(b / a0) / a0)` equals `b / a0` at `a1 = 0`,
-            // and its first derivatives are those of `(a0 I + a1 A)^-1 b`
-            // there, which the Krylov iterates would only approximate. `a1`
-            // multiplies the finished quotient, so its cotangent is
-            // `<A(x) / a0, g>` and never passes through `1 / a0`.
-            //
-            // `A` is applied to `x` itself, so no component of `x` is scaled
-            // away before `A` sees it. When the image has a NaN or infinite
-            // component, `A` is applied to `x 2^-s` for the smallest `s` that
-            // keeps it finite (`A` linear, exact powers of two), and `2^s`
-            // goes into the quotient. If `x 2^-s` rounds some components of
-            // `x` away (no single power of two keeps both a huge and a tiny
-            // component, as for `x = (2^500, 2^-1000)`, `A = 2^600 I`), the
-            // part it kept, `(x 2^-s) 2^s`, is exact, the rest
-            // `x - (x 2^-s) 2^s` is exact too, and `A` is applied to that rest
-            // in the same way: `A(x) / a0` is the sum of the parts' quotients.
-            //
-            // Nothing is given up early. The search for `s` covers every
-            // exponent for which `x 2^-s` keeps a nonzero component, found on
-            // the scaled vector itself, so it follows the storage precision
-            // (`2^-1074` for `f64`, `2^-149` for `f32`) and the mantissa of
-            // the largest component, and parts are taken
-            // until nothing of `x` is left: each part keeps its largest
-            // component, so the largest component of the rest drops by at least
-            // one binade per part and the parts end within about 2100 steps.
-            // When no exponent in that range makes the image finite, the input
-            // is outside the range this closed form supports, and the solve
-            // returns `KrylovError::OutOfRange` naming the operator image,
-            // never NaN and never a silently dropped component.
             let out_of_range = |quantity: &'static str| {
                 anyhow::Error::new(KrylovError::OutOfRange {
                     solver: "gmres",
@@ -1325,33 +1508,31 @@ where
             let mut remaining = Some(solution.clone());
             while let Some(part) = remaining.take() {
                 apply_calls += 1;
-                let applied = apply_a(&part)?;
-                let (image, exponent) = if applied.is_all_finite()? {
+                let applied = apply_a(ops, &part)?;
+                let (image, exponent) = if ops.is_all_finite(&applied)? {
                     (applied, 0)
                 } else {
-                    let Some(limit) = vector_ops::largest_informative_exponent(&part)? else {
+                    let Some(limit) = vector_ops::largest_informative_exponent(ops, &part)? else {
                         // A(0) is not finite: no scaling helps.
                         return Err(out_of_range(IMAGE));
                     };
                     let (found, calls) =
-                        vector_ops::smallest_finite_scaling(&apply_a, &part, limit)?;
+                        vector_ops::smallest_finite_scaling(ops, &mut apply_a, &part, limit)?;
                     apply_calls += calls;
                     let Some((exponent, image)) = found else {
                         return Err(out_of_range(IMAGE));
                     };
-                    let kept = vector_ops::scale_pow2(
-                        vector_ops::scale_pow2(part.clone(), -exponent)?,
-                        exponent,
+                    let down = vector_ops::scale_pow2(ops, part.clone(), -exponent)?;
+                    let kept = vector_ops::scale_pow2(ops, down, exponent)?;
+                    let lost = ops.axpby(
+                        &part,
+                        AnyScalar::new_real(1.0),
+                        &kept,
+                        AnyScalar::new_real(-1.0),
                     )?;
-                    let lost =
-                        part.axpby(AnyScalar::new_real(1.0), &kept, AnyScalar::new_real(-1.0))?;
-                    let lost_largest = lost.maxabs()?;
+                    let lost_largest = ops.maxabs(&lost)?;
                     if lost_largest > 0.0 {
-                        // Exact arithmetic halves the largest component at
-                        // least; a vector type whose `axpby` is not exact
-                        // (truncating) could fail to shrink and loop.
-                        // `maxabs` errors on NaN, so both values are ordered.
-                        if lost_largest >= part.maxabs()? {
+                        if lost_largest >= ops.maxabs(&part)? {
                             return Err(anyhow::Error::new(KrylovError::NumericalBreakdown {
                                 solver: "gmres",
                                 iteration: 0,
@@ -1363,11 +1544,12 @@ where
                     (image, exponent)
                 };
                 let (part_quotient, calls) =
-                    vector_ops::scaled_quotient(image, exponent, &a0, "gmres")?;
+                    vector_ops::scaled_quotient(ops, image, exponent, &a0, "gmres")?;
                 quotient_scale_calls += calls;
                 quotient = Some(match quotient {
                     None => part_quotient,
-                    Some(sum) => sum.axpby(
+                    Some(sum) => ops.axpby(
+                        &sum,
                         AnyScalar::new_real(1.0),
                         &part_quotient,
                         AnyScalar::new_real(1.0),
@@ -1382,20 +1564,17 @@ where
                 profile.apply_calls += apply_calls;
             }
             let started = Instant::now();
-            // `dx/da1 = -A(b / a0) / a0` can itself exceed the `f64` range
-            // (`A = f64::MAX I`, `b = 1`, `a0 = 1/2` gives `-4 f64::MAX`). No
-            // rescaling makes it representable, and `a1 = 0` times an
-            // infinite entry would be NaN, so that is reported here.
-            if !quotient.is_all_finite()? {
+            if !ops.is_all_finite(&quotient)? {
                 return Err(out_of_range("a1 derivative A(x) / a0"));
             }
-            let correction = quotient.scale(AnyScalar::new_real(0.0) - a1.clone())?;
+            let correction = ops.scale(&quotient, AnyScalar::new_real(0.0) - a1.clone())?;
             if profile_enabled {
                 profile.scale += started.elapsed();
                 profile.scale_calls += quotient_scale_calls + 1;
             }
             let started = Instant::now();
-            solution = solution.axpby(
+            solution = ops.axpby(
+                &solution,
                 AnyScalar::new_real(1.0),
                 &correction,
                 AnyScalar::new_real(1.0),
@@ -1408,13 +1587,14 @@ where
         // The closed form can lose a subnormal quotient component, so the
         // residual is measured rather than assumed to be zero.
         let started = Instant::now();
-        let affine_x = solution.scale(a0.clone())?;
+        let affine_x = ops.scale(&solution, a0.clone())?;
         if profile_enabled {
             profile.scale += started.elapsed();
             profile.scale_calls += 1;
         }
         let started = Instant::now();
-        let residual = b.axpby(
+        let residual = ops.axpby(
+            b,
             AnyScalar::new_real(1.0),
             &affine_x,
             AnyScalar::new_real(-1.0),
@@ -1424,7 +1604,7 @@ where
             profile.axpby_calls += 1;
         }
         let started = Instant::now();
-        let residual_norm = residual.norm()?;
+        let residual_norm = ops.norm(&residual)?;
         if profile_enabled {
             profile.norm += started.elapsed();
             profile.norm_calls += 1;
@@ -1443,22 +1623,23 @@ where
 
     for restart in 0..options.max_restarts {
         let started = Instant::now();
-        let ax = apply_a(&x)?;
+        let ax = apply_a(ops, &x)?;
         if profile_enabled {
             profile.apply += started.elapsed();
             profile.apply_calls += 1;
         }
         if restart == 0 {
-            ax.validate()?;
+            ops.validate(&ax)?;
         }
         let started = Instant::now();
-        let affine_x = x.axpby(a0.clone(), &ax, a1.clone())?;
+        let affine_x = ops.axpby(&x, a0.clone(), &ax, a1.clone())?;
         if profile_enabled {
             profile.axpby += started.elapsed();
             profile.axpby_calls += 1;
         }
         let started = Instant::now();
-        let r = b.axpby(
+        let r = ops.axpby(
+            b,
             AnyScalar::new_real(1.0),
             &affine_x,
             AnyScalar::new_real(-1.0),
@@ -1468,7 +1649,7 @@ where
             profile.axpby_calls += 1;
         }
         let started = Instant::now();
-        let r_norm = r.norm()?;
+        let r_norm = ops.norm(&r)?;
         if profile_enabled {
             profile.norm += started.elapsed();
             profile.norm_calls += 1;
@@ -1495,7 +1676,7 @@ where
         let mut v_basis: Vec<T> =
             krylov_workspace(checked_krylov_capacity(cycle_max_iter, "gmres")?, "gmres")?;
         let started = Instant::now();
-        let (v0, scale_calls) = vector_ops::divide_by_norm(&r, r_norm)?;
+        let (v0, scale_calls) = vector_ops::divide_by_norm_with(ops, &r, r_norm)?;
         v_basis.push(v0);
         if profile_enabled {
             profile.scale += started.elapsed();
@@ -1514,7 +1695,7 @@ where
             total_iters += 1;
 
             let started = Instant::now();
-            let w = apply_a(&v_basis[j])?;
+            let w = apply_a(ops, &v_basis[j])?;
             if profile_enabled {
                 profile.apply += started.elapsed();
                 profile.apply_calls += 1;
@@ -1524,7 +1705,7 @@ where
 
             for v_i in v_basis.iter().take(j + 1) {
                 let started = Instant::now();
-                let h_ij = v_i.inner_product(&w_orth)?;
+                let h_ij = ops.inner_product(v_i, &w_orth)?;
                 if profile_enabled {
                     profile.inner_product += started.elapsed();
                     profile.inner_product_calls += 1;
@@ -1532,7 +1713,7 @@ where
                 h_a_col.push(h_ij.clone());
                 let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
                 let started = Instant::now();
-                w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
+                w_orth = ops.axpby(&w_orth, AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
                 if profile_enabled {
                     profile.axpby += started.elapsed();
                     profile.axpby_calls += 1;
@@ -1540,7 +1721,7 @@ where
             }
             for (i, v_i) in v_basis.iter().take(j + 1).enumerate() {
                 let started = Instant::now();
-                let correction = v_i.inner_product(&w_orth)?;
+                let correction = ops.inner_product(v_i, &w_orth)?;
                 if profile_enabled {
                     profile.inner_product += started.elapsed();
                     profile.inner_product_calls += 1;
@@ -1548,7 +1729,7 @@ where
                 h_a_col[i] = h_a_col[i].clone() + correction.clone();
                 let neg_correction = AnyScalar::new_real(0.0) - correction;
                 let started = Instant::now();
-                w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_correction)?;
+                w_orth = ops.axpby(&w_orth, AnyScalar::new_real(1.0), v_i, neg_correction)?;
                 if profile_enabled {
                     profile.axpby += started.elapsed();
                     profile.axpby_calls += 1;
@@ -1556,7 +1737,7 @@ where
             }
 
             let started = Instant::now();
-            let h_jp1_j_real = w_orth.norm()?;
+            let h_jp1_j_real = ops.norm(&w_orth)?;
             if profile_enabled {
                 profile.norm += started.elapsed();
                 profile.norm_calls += 1;
@@ -1608,26 +1789,27 @@ where
                     profile.triangular_solve_calls += 1;
                 }
                 let started = Instant::now();
-                x = update_solution(&x, &v_basis[..=j], &y)?;
+                x = update_solution_with(ops, &x, &v_basis[..=j], &y)?;
                 if profile_enabled {
                     profile.solution_update += started.elapsed();
                     profile.solution_update_calls += 1;
                 }
                 if options.check_true_residual {
                     let started = Instant::now();
-                    let ax_check = apply_a(&x)?;
+                    let ax_check = apply_a(ops, &x)?;
                     if profile_enabled {
                         profile.apply += started.elapsed();
                         profile.apply_calls += 1;
                     }
                     let started = Instant::now();
-                    let affine_check = x.axpby(a0.clone(), &ax_check, a1.clone())?;
+                    let affine_check = ops.axpby(&x, a0.clone(), &ax_check, a1.clone())?;
                     if profile_enabled {
                         profile.axpby += started.elapsed();
                         profile.axpby_calls += 1;
                     }
                     let started = Instant::now();
-                    let r_check = b.axpby(
+                    let r_check = ops.axpby(
+                        b,
                         AnyScalar::new_real(1.0),
                         &affine_check,
                         AnyScalar::new_real(-1.0),
@@ -1637,7 +1819,7 @@ where
                         profile.axpby_calls += 1;
                     }
                     let started = Instant::now();
-                    let true_abs_res = r_check.norm()?;
+                    let true_abs_res = ops.norm(&r_check)?;
                     if profile_enabled {
                         profile.norm += started.elapsed();
                         profile.norm_calls += 1;
@@ -1671,7 +1853,8 @@ where
 
             if h_jp1_j_real > 1e-14 {
                 let started = Instant::now();
-                let (v_next, scale_calls) = vector_ops::divide_by_norm(&w_orth, h_jp1_j_real)?;
+                let (v_next, scale_calls) =
+                    vector_ops::divide_by_norm_with(ops, &w_orth, h_jp1_j_real)?;
                 v_basis.push(v_next);
                 if profile_enabled {
                     profile.scale += started.elapsed();
@@ -1685,25 +1868,26 @@ where
                     profile.triangular_solve_calls += 1;
                 }
                 let started = Instant::now();
-                x = update_solution(&x, &v_basis[..=j], &y)?;
+                x = update_solution_with(ops, &x, &v_basis[..=j], &y)?;
                 if profile_enabled {
                     profile.solution_update += started.elapsed();
                     profile.solution_update_calls += 1;
                 }
                 let started = Instant::now();
-                let ax_final = apply_a(&x)?;
+                let ax_final = apply_a(ops, &x)?;
                 if profile_enabled {
                     profile.apply += started.elapsed();
                     profile.apply_calls += 1;
                 }
                 let started = Instant::now();
-                let affine_final = x.axpby(a0.clone(), &ax_final, a1.clone())?;
+                let affine_final = ops.axpby(&x, a0.clone(), &ax_final, a1.clone())?;
                 if profile_enabled {
                     profile.axpby += started.elapsed();
                     profile.axpby_calls += 1;
                 }
                 let started = Instant::now();
-                let r_final = b.axpby(
+                let r_final = ops.axpby(
+                    b,
                     AnyScalar::new_real(1.0),
                     &affine_final,
                     AnyScalar::new_real(-1.0),
@@ -1713,7 +1897,7 @@ where
                     profile.axpby_calls += 1;
                 }
                 let started = Instant::now();
-                let final_abs_res = r_final.norm()?;
+                let final_abs_res = ops.norm(&r_final)?;
                 if profile_enabled {
                     profile.norm += started.elapsed();
                     profile.norm_calls += 1;
@@ -1737,7 +1921,7 @@ where
                 profile.triangular_solve_calls += 1;
             }
             let started = Instant::now();
-            x = update_solution(&x, &v_basis[..actual_iters], &y)?;
+            x = update_solution_with(ops, &x, &v_basis[..actual_iters], &y)?;
             if profile_enabled {
                 profile.solution_update += started.elapsed();
                 profile.solution_update_calls += 1;
@@ -1746,19 +1930,20 @@ where
     }
 
     let started = Instant::now();
-    let ax_final = apply_a(&x)?;
+    let ax_final = apply_a(ops, &x)?;
     if profile_enabled {
         profile.apply += started.elapsed();
         profile.apply_calls += 1;
     }
     let started = Instant::now();
-    let affine_final = x.axpby(a0, &ax_final, a1)?;
+    let affine_final = ops.axpby(&x, a0, &ax_final, a1)?;
     if profile_enabled {
         profile.axpby += started.elapsed();
         profile.axpby_calls += 1;
     }
     let started = Instant::now();
-    let r_final = b.axpby(
+    let r_final = ops.axpby(
+        b,
         AnyScalar::new_real(1.0),
         &affine_final,
         AnyScalar::new_real(-1.0),
@@ -1768,7 +1953,7 @@ where
         profile.axpby_calls += 1;
     }
     let started = Instant::now();
-    let final_abs_res = r_final.norm()?;
+    let final_abs_res = ops.norm(&r_final)?;
     if profile_enabled {
         profile.norm += started.elapsed();
         profile.norm_calls += 1;
@@ -1810,8 +1995,10 @@ where
     T: TensorVectorSpace,
     F: Fn(&T) -> Result<T>,
 {
+    let mut ops = DefaultKrylovOps;
     gmres_impl(
-        apply_a,
+        &mut ops,
+        |_, x| apply_a(x),
         b,
         x0,
         options,
@@ -1821,8 +2008,9 @@ where
     .map_err(KrylovError::from_anyhow_with_classification)
 }
 
-fn gmres_impl<T, F>(
-    apply_a: F,
+fn gmres_impl<T, Ops, F>(
+    ops: &mut Ops,
+    mut apply_a: F,
     b: &T,
     x0: &T,
     options: &GmresOptions,
@@ -1830,21 +2018,22 @@ fn gmres_impl<T, F>(
     max_total_iter: Option<usize>,
 ) -> Result<GmresResult<T>>
 where
-    T: TensorVectorSpace,
-    F: Fn(&T) -> Result<T>,
+    T: Clone,
+    Ops: KrylovOps<T>,
+    F: FnMut(&mut Ops, &T) -> Result<T>,
 {
     checked_krylov_capacity(options.max_iter, "gmres")?;
 
     // Validate structural consistency of inputs
-    b.validate()?;
-    x0.validate()?;
+    ops.validate(b)?;
+    ops.validate(x0)?;
 
     // A norm that overflows would make every relative residual zero.
-    let b_norm = vector_ops::finite_norm(b, "gmres", 0, "right-hand-side norm")?;
+    let b_norm = vector_ops::finite_norm(ops, b, "gmres", 0, "right-hand-side norm")?;
     if b_norm == 0.0 {
         // The zero vector solves every homogeneous linear system.
         return Ok(GmresResult {
-            solution: b.scale(AnyScalar::new_real(0.0))?,
+            solution: ops.scale(b, AnyScalar::new_real(0.0))?,
             iterations: 0,
             residual_norm: 0.0,
             converged: true,
@@ -1870,14 +2059,14 @@ where
         }
 
         // Compute initial residual: r = b - A*x
-        let ax = apply_a(&x)?;
+        let ax = apply_a(ops, &x)?;
         // Validate operator output on first restart
         if _restart == 0 {
-            ax.validate()?;
+            ops.validate(&ax)?;
         }
         // r = 1.0 * b + (-1.0) * ax
-        let r = b.axpby(AnyScalar::new_real(1.0), &ax, AnyScalar::new_real(-1.0))?;
-        let r_norm = r.norm()?;
+        let r = ops.axpby(b, AnyScalar::new_real(1.0), &ax, AnyScalar::new_real(-1.0))?;
+        let r_norm = ops.norm(&r)?;
         let residual_value = tolerance.residual_value(r_norm, b_norm);
 
         if options.verbose {
@@ -1904,7 +2093,7 @@ where
         let mut h_matrix: Vec<Vec<AnyScalar>> = krylov_workspace(cycle_max_iter, "gmres")?;
 
         // v_0 = r / ||r||
-        let v0 = vector_ops::divide_by_norm(&r, r_norm)?.0;
+        let v0 = vector_ops::divide_by_norm_with(ops, &r, r_norm)?.0;
         v_basis.push(v0);
 
         // Initialize Givens rotation storage
@@ -1919,31 +2108,31 @@ where
             total_iters += 1;
 
             // w = A * v_j
-            let w = apply_a(&v_basis[j])?;
+            let w = apply_a(ops, &v_basis[j])?;
 
             // Modified Gram-Schmidt orthogonalization
             let mut h_col: Vec<AnyScalar> = krylov_workspace(j + 2, "gmres")?;
             let mut w_orth = w;
 
             for v_i in v_basis.iter().take(j + 1) {
-                let h_ij = v_i.inner_product(&w_orth)?;
+                let h_ij = ops.inner_product(v_i, &w_orth)?;
                 h_col.push(h_ij.clone());
                 // w_orth = w_orth - h_ij * v_i = 1.0 * w_orth + (-h_ij) * v_i
                 let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
-                w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
+                w_orth = ops.axpby(&w_orth, AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
             }
 
             // KrylovKit's default orthogonalizer is ModifiedGramSchmidt2.
             // The second pass is important for long Krylov bases and complex
             // non-Hermitian local problems.
             for (i, v_i) in v_basis.iter().take(j + 1).enumerate() {
-                let correction = v_i.inner_product(&w_orth)?;
+                let correction = ops.inner_product(v_i, &w_orth)?;
                 h_col[i] = h_col[i].clone() + correction.clone();
                 let neg_correction = AnyScalar::new_real(0.0) - correction;
-                w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_correction)?;
+                w_orth = ops.axpby(&w_orth, AnyScalar::new_real(1.0), v_i, neg_correction)?;
             }
 
-            let h_jp1_j_real = w_orth.norm()?;
+            let h_jp1_j_real = ops.norm(&w_orth)?;
             let h_jp1_j = AnyScalar::new_real(h_jp1_j_real);
             h_col.push(h_jp1_j);
 
@@ -1987,15 +2176,16 @@ where
             if tolerance.is_converged(res_norm, b_norm) {
                 // Solve upper triangular system and update x
                 let y = solve_upper_triangular(&h_matrix, &g[..=j], "gmres")?;
-                x = update_solution(&x, &v_basis[..=j], &y)?;
+                x = update_solution_with(ops, &x, &v_basis[..=j], &y)?;
                 if options.check_true_residual {
-                    let ax_check = apply_a(&x)?;
-                    let r_check = b.axpby(
+                    let ax_check = apply_a(ops, &x)?;
+                    let r_check = ops.axpby(
+                        b,
                         AnyScalar::new_real(1.0),
                         &ax_check,
                         AnyScalar::new_real(-1.0),
                     )?;
-                    let true_abs_res = r_check.norm()?;
+                    let true_abs_res = ops.norm(&r_check)?;
                     let true_residual_value = tolerance.residual_value(true_abs_res, b_norm);
 
                     if options.verbose {
@@ -2027,19 +2217,20 @@ where
 
             // Add new basis vector (if not converged and h_jp1_j is not too small)
             if h_jp1_j_real > 1e-14 {
-                let v_jp1 = vector_ops::divide_by_norm(&w_orth, h_jp1_j_real)?.0;
+                let v_jp1 = vector_ops::divide_by_norm_with(ops, &w_orth, h_jp1_j_real)?.0;
                 v_basis.push(v_jp1);
             } else {
                 // Lucky breakdown - we've found the exact solution in the Krylov subspace
                 let y = solve_upper_triangular(&h_matrix, &g[..=j], "gmres")?;
-                x = update_solution(&x, &v_basis[..=j], &y)?;
-                let ax_final = apply_a(&x)?;
-                let r_final = b.axpby(
+                x = update_solution_with(ops, &x, &v_basis[..=j], &y)?;
+                let ax_final = apply_a(ops, &x)?;
+                let r_final = ops.axpby(
+                    b,
                     AnyScalar::new_real(1.0),
                     &ax_final,
                     AnyScalar::new_real(-1.0),
                 )?;
-                let final_abs_res = r_final.norm()?;
+                let final_abs_res = ops.norm(&r_final)?;
                 let final_res = tolerance.residual_value(final_abs_res, b_norm);
                 return Ok(GmresResult {
                     solution: x,
@@ -2054,18 +2245,19 @@ where
         if !solution_already_updated {
             let actual_iters = h_matrix.len();
             let y = solve_upper_triangular(&h_matrix, &g[..actual_iters], "gmres")?;
-            x = update_solution(&x, &v_basis[..actual_iters], &y)?;
+            x = update_solution_with(ops, &x, &v_basis[..actual_iters], &y)?;
         }
     }
 
     // Compute final residual
-    let ax_final = apply_a(&x)?;
-    let r_final = b.axpby(
+    let ax_final = apply_a(ops, &x)?;
+    let r_final = ops.axpby(
+        b,
         AnyScalar::new_real(1.0),
         &ax_final,
         AnyScalar::new_real(-1.0),
     )?;
-    let final_abs_res = r_final.norm()?;
+    let final_abs_res = ops.norm(&r_final)?;
     let final_res = tolerance.residual_value(final_abs_res, b_norm);
 
     Ok(GmresResult {
@@ -2158,7 +2350,8 @@ where
     x0.validate()?;
 
     // A norm that overflows would make every relative residual zero.
-    let b_norm = vector_ops::finite_norm(b, "gmres", 0, "right-hand-side norm")?;
+    let mut default_ops = DefaultKrylovOps;
+    let b_norm = vector_ops::finite_norm(&mut default_ops, b, "gmres", 0, "right-hand-side norm")?;
     if b_norm == 0.0 {
         return Ok(GmresResult {
             solution: b.scale(AnyScalar::new_real(0.0))?,
@@ -2206,7 +2399,7 @@ where
         let mut h_matrix: Vec<Vec<AnyScalar>> =
             krylov_workspace(options.max_iter, "gmres_with_truncation")?;
 
-        let mut v0 = vector_ops::divide_by_norm(&r, r_norm)?.0;
+        let mut v0 = vector_ops::divide_by_norm_with(&mut default_ops, &r, r_norm)?.0;
         truncate(&mut v0)?;
         // After truncation, v0 might not be unit norm and might point in a different direction.
         // We need to:
@@ -2214,7 +2407,7 @@ where
         // 2. Recompute g[0] = <r, v0> to maintain the correct relationship
         let v0_norm = v0.norm()?;
         let effective_g0 = if v0_norm > 1e-15 {
-            v0 = vector_ops::divide_by_norm(&v0, v0_norm)?.0;
+            v0 = vector_ops::divide_by_norm_with(&mut default_ops, &v0, v0_norm)?.0;
             // g[0] should be the component of r in the direction of v0
             // Since r was truncated and v0 = truncate(r/||r||)/||truncate(r/||r||)||,
             // g[0] = <r, v0> ≈ ||r|| * ||truncate(r/||r||)|| = r_norm * v0_norm
@@ -2378,7 +2571,8 @@ where
                 // Create v_{j+1} = w_orth / ||w_orth||
                 // w_orth has already been truncated twice (after orthogonalization and after reorthogonalization)
                 // so we don't need to truncate again. Scale doesn't increase bond dimensions.
-                let v_jp1 = vector_ops::divide_by_norm(&w_orth, h_jp1_j_real)?.0;
+                let v_jp1 =
+                    vector_ops::divide_by_norm_with(&mut default_ops, &w_orth, h_jp1_j_real)?.0;
                 // v_jp1 should have norm ~1.0 by construction
                 // The Arnoldi relation h_{j+1,j} * v_{j+1} = w_orth is maintained exactly
                 v_basis.push(v_jp1);
@@ -2669,7 +2863,9 @@ where
     }
 
     // A norm that overflows would make every relative residual zero.
+    let mut default_ops = DefaultKrylovOps;
     let b_norm = vector_ops::finite_norm(
+        &mut default_ops,
         b,
         "restart_gmres_with_truncation",
         0,
@@ -3114,13 +3310,25 @@ fn solve_upper_triangular(
 }
 
 /// Update solution: x_new = x + sum_i y_i * v_i
+#[cfg(test)]
 fn update_solution<T: TensorVectorSpace>(x: &T, v_basis: &[T], y: &[AnyScalar]) -> Result<T> {
+    update_solution_with(&mut DefaultKrylovOps, x, v_basis, y)
+}
+
+/// Update solution: x_new = x + sum_i y_i * v_i
+fn update_solution_with<T: Clone, Ops: KrylovOps<T>>(
+    ops: &mut Ops,
+    x: &T,
+    v_basis: &[T],
+    y: &[AnyScalar],
+) -> Result<T> {
     let mut result = x.clone();
 
     for (vi, yi) in v_basis.iter().zip(y.iter()) {
-        let scaled_vi = vi.scale(yi.clone())?;
+        let scaled_vi = ops.scale(vi, yi.clone())?;
         // result = result + scaled_vi = 1.0 * result + 1.0 * scaled_vi
-        result = result.axpby(
+        result = ops.axpby(
+            &result,
             AnyScalar::new_real(1.0),
             &scaled_vi,
             AnyScalar::new_real(1.0),

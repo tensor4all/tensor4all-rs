@@ -2,7 +2,7 @@
 //!
 //! [`TreeTciInterpolator`] implements
 //! [`TreeInterpolator`](tensor4all_treetn::interpolation::TreeInterpolator)
-//! on top of [`TreeTCI2`] and [`optimize_with_proposer`].
+//! on top of [`TreeTCI2`] and [`crate::optimize_with_proposer`].
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -27,8 +27,8 @@ use crate::globalpivot::ScalarParts;
 use crate::materialize::to_named_treetn_chunked;
 use crate::optimize::{optimize_with_streams, with_seeded_streams};
 use crate::{
-    column_2d, ncols_2d, AllEdges, DefaultProposer, GlobalIndexBatch, MultiIndex, TreeTCI2,
-    TreeTciEdge, TreeTciError, TreeTciGraph, TreeTciOptions, TreeTciTermination,
+    column_2d, ncols_2d, AllEdges, DefaultProposer, GlobalIndexBatch, MultiIndex, StopRule,
+    TreeTCI2, TreeTciEdge, TreeTciError, TreeTciGraph, TreeTciOptions, TreeTciTermination,
 };
 
 /// Tree interpolation engine backed by TreeTCI.
@@ -52,6 +52,14 @@ use crate::{
 /// - `seed` (the problem's seed, the only source of randomness), and
 /// - `global_search_starts` (the problem's extra global pivot search starts,
 ///   replacing the engine's).
+///
+/// The stop rule is always [`StopRule::Sampled`](crate::StopRule::Sampled),
+/// whatever the engine's options say: the adaptive drivers accept a patch on
+/// the reported `error_estimate` (the last recorded error), which they read as
+/// a pointwise estimate. Only `Sampled` folds the residuals the global search
+/// measured into that error; under `PerBond` it would be the bond pivot error
+/// alone, and a run could report a small estimate next to a larger measured
+/// residual (#1405).
 ///
 /// The remaining options (`max_iter`, the global pivot search budget settings,
 /// and `evaluation_cache_bytes`) come from the engine. The optional target memo
@@ -108,9 +116,6 @@ pub struct TreeTciInterpolator {
 }
 
 impl TreeTciInterpolator {
-    /// Minimum `max_iter`: convergence needs three sweeps of history.
-    pub const MIN_MAX_ITER: usize = 3;
-
     /// Build an engine from TreeTCI options.
     ///
     /// `tolerance`, `max_bond_dim`, `scale_tolerance`, and `seed` are replaced
@@ -120,8 +125,8 @@ impl TreeTciInterpolator {
     /// # Errors
     ///
     /// Returns [`TreeTciError::InvalidConfiguration`] when the options fail
-    /// the checks of [`optimize_with_proposer`] or when `max_iter` is below
-    /// [`Self::MIN_MAX_ITER`].
+    /// the checks of [`crate::optimize_with_proposer`] or when `max_iter` is below
+    /// `ncheck_history`, leaving no complete convergence window.
     ///
     /// # Examples
     ///
@@ -138,12 +143,11 @@ impl TreeTciInterpolator {
     /// ```
     pub fn new(options: TreeTciOptions) -> TreeTciResult<Self> {
         options.validate()?;
-        if options.max_iter < Self::MIN_MAX_ITER {
+        if options.max_iter < options.ncheck_history {
             return Err(TreeTciError::InvalidConfiguration {
                 message: format!(
                     "max_iter must be at least {} for the interpolation engine, got {}",
-                    Self::MIN_MAX_ITER,
-                    options.max_iter
+                    options.ncheck_history, options.max_iter
                 ),
             });
         }
@@ -165,7 +169,8 @@ impl TreeTciInterpolator {
     }
 
     /// The options of one run: the engine's options with the problem's
-    /// tolerance, cap, and seed, and `scale_tolerance` disabled.
+    /// tolerance, cap, and seed, `scale_tolerance` disabled, and the
+    /// [`StopRule::Sampled`] stop rule.
     fn run_options(
         &self,
         absolute_tolerance: f64,
@@ -177,6 +182,8 @@ impl TreeTciInterpolator {
             max_bond_dim: cap.map(NonZeroUsize::get),
             scale_tolerance: false,
             seed: Some(seed),
+            // The drivers accept on this run's error estimate; see the type docs.
+            stop_rule: StopRule::Sampled,
             ..self.options.clone()
         }
     }
@@ -373,7 +380,9 @@ fn map_termination(
         }
         TreeTciTermination::Converged => InterpolationTermination::Converged,
         TreeTciTermination::MaxBondDimension => InterpolationTermination::BondCapReached,
-        TreeTciTermination::MaxIterations => InterpolationTermination::IterationLimit,
+        TreeTciTermination::MaxIterations | TreeTciTermination::LocalThresholdFloor => {
+            InterpolationTermination::IterationLimit
+        }
         TreeTciTermination::DegenerateCandidateSet => InterpolationTermination::ErrorNotMeasured,
     }
 }

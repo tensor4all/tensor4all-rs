@@ -166,6 +166,121 @@ pub(crate) fn in_common_dtype<T: TensorLike>(tensor: T, complex: bool) -> Result
     }
 }
 
+/// Tensor construction and outer-product leaves for operator composition.
+pub(crate) trait ComposeOps<T: TensorLike> {
+    fn in_common_dtype(&mut self, tensor: T, complex: bool) -> Result<T>;
+    fn identity_factor(
+        &mut self,
+        inputs: &[T::Index],
+        outputs: &[T::Index],
+        complex: bool,
+    ) -> Result<T>;
+    fn ones(&mut self, indices: &[T::Index]) -> Result<T>;
+    fn outer_product(&mut self, lhs: &T, rhs: &T) -> Result<T>;
+}
+
+/// Process-global operator composition leaves.
+pub(crate) struct GlobalComposeOps;
+
+impl<T: TensorLike> ComposeOps<T> for GlobalComposeOps {
+    fn in_common_dtype(&mut self, tensor: T, complex: bool) -> Result<T> {
+        in_common_dtype(tensor, complex)
+    }
+
+    fn identity_factor(
+        &mut self,
+        inputs: &[T::Index],
+        outputs: &[T::Index],
+        complex: bool,
+    ) -> Result<T> {
+        identity_factor(inputs, outputs, complex)
+    }
+
+    fn ones(&mut self, indices: &[T::Index]) -> Result<T> {
+        T::ones(indices).map_err(anyhow::Error::from)
+    }
+
+    fn outer_product(&mut self, lhs: &T, rhs: &T) -> Result<T> {
+        lhs.outer_product(rhs).map_err(anyhow::Error::from)
+    }
+}
+
+/// Session-explicit operator composition leaves that build dense-compact
+/// identity/ones tensors and run scaling and outer products on `session`,
+/// never entering the process-global backend or emitting `Compact(Diag)`
+/// payloads that `contract_pair_on_session` rejects.
+pub(crate) struct SessionComposeOps<'a, 'session> {
+    session: &'a mut tensor4all_tensorbackend::explicit::Session<'session>,
+}
+
+impl<'a, 'session> SessionComposeOps<'a, 'session> {
+    pub(crate) fn new(
+        session: &'a mut tensor4all_tensorbackend::explicit::Session<'session>,
+    ) -> Self {
+        Self { session }
+    }
+}
+
+impl ComposeOps<tensor4all_core::IdxTensor> for SessionComposeOps<'_, '_> {
+    fn in_common_dtype(
+        &mut self,
+        tensor: tensor4all_core::IdxTensor,
+        complex: bool,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        if complex && !tensor.is_complex() {
+            tensor4all_core::scale_on_session(
+                self.session,
+                &tensor,
+                AnyScalar::new_complex(1.0, 0.0),
+            )
+            .map_err(anyhow::Error::from)
+        } else {
+            Ok(tensor)
+        }
+    }
+
+    fn identity_factor(
+        &mut self,
+        inputs: &[tensor4all_core::DynIndex],
+        outputs: &[tensor4all_core::DynIndex],
+        complex: bool,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        tensor4all_core::structured_identity_tensor(inputs, outputs, complex)
+            .map_err(anyhow::Error::from)
+    }
+
+    fn ones(
+        &mut self,
+        indices: &[tensor4all_core::DynIndex],
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let len = indices.iter().try_fold(1usize, |acc, idx| {
+            acc.checked_mul(idx.dim())
+                .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
+        })?;
+        tensor4all_core::IdxTensor::from_dense_compact(indices.to_vec(), vec![1.0_f64; len])
+            .map_err(anyhow::Error::from)
+    }
+
+    fn outer_product(
+        &mut self,
+        lhs: &tensor4all_core::IdxTensor,
+        rhs: &tensor4all_core::IdxTensor,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        use tensor4all_tensorbackend::StorageKind;
+        if lhs.storage_kind() != StorageKind::Dense || rhs.storage_kind() != StorageKind::Dense {
+            return tensor4all_core::structured_outer_product_ones(lhs, rhs)
+                .map_err(anyhow::Error::from);
+        }
+        tensor4all_core::contract_pair_on_session(
+            self.session,
+            lhs,
+            rhs,
+            tensor4all_core::PairwiseContractionOptions::new(),
+        )
+        .map_err(anyhow::Error::from)
+    }
+}
+
 /// The identity `T::delta(inputs, outputs)`, made complex when `complex`.
 ///
 /// `T::delta` builds a real tensor; an operator completed by real identities
@@ -210,15 +325,91 @@ where
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    compose_exclusive_linear_operators_inner(target, operators, gap_site_indices, true)
+    compose_exclusive_linear_operators_inner(
+        target,
+        operators,
+        gap_site_indices,
+        true,
+        &mut GlobalComposeOps,
+    )
+    .map_err(TreeTNOperationError::from)
+}
+
+/// Compose exclusive [`LinearOperator`]s on a caller-owned explicit
+/// [`Session`](tensor4all_tensorbackend::explicit::Session) without entering
+/// the process-global execution backend.
+///
+/// Mirrors [`compose_exclusive_linear_operators`] using structured
+/// diagonal/copy gap identities (never dense `side_dim^2` materialization) and
+/// session-explicit scaling and outer products.
+///
+/// # Errors
+///
+/// Returns [`TreeTNOperationError`] when `operators` are not exclusive (they
+/// overlap or do not form connected subtrees), when a target node has no
+/// operator and `gap_site_indices` does not provide it, when a structured
+/// identity/ones tensor or an outer product fails on `session`, or when
+/// building the composed [`TreeTN`] fails.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::{HashMap, HashSet};
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuEngine, StorageKind};
+/// use tensor4all_treetn::{
+///     compose_exclusive_linear_operators_on_session, IndexMapping, LinearOperator,
+///     SiteIndexNetwork, TreeTN,
+/// };
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut engine = CpuEngine::serial();
+/// let mut session = Session::new(&mut engine);
+/// let (s0_in, s0_out) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+/// let (s1_in, s1_out) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+/// let op_tensor = IdxTensor::from_dense_compact(
+///     vec![s0_in.clone(), s0_out.clone()],
+///     vec![1.0, 0.0, 0.0, 2.0],
+/// )?;
+/// let op = LinearOperator::new(
+///     TreeTN::from_tensors(vec![op_tensor], vec![0usize])?,
+///     HashMap::from([(0, IndexMapping { true_index: s0_in.clone(), internal_index: s0_in.clone() })]),
+///     HashMap::from([(0, IndexMapping { true_index: s0_out.clone(), internal_index: s0_out.clone() })]),
+/// );
+/// let mut target = SiteIndexNetwork::new();
+/// target.add_node(0usize, HashSet::from([s0_in.clone(), s0_out.clone()]))?;
+/// target.add_node(1usize, HashSet::from([s1_in.clone(), s1_out.clone()]))?;
+/// target.add_edge(&0, &1)?;
+/// let gaps = HashMap::from([(1usize, vec![(s1_in, s1_out)])]);
+/// let composed = compose_exclusive_linear_operators_on_session(&target, &[&op], &gaps, &mut session)?;
+/// assert_eq!(composed.mpo().node_count(), 2);
+/// let gap_idx = composed.mpo().node_index(&1).unwrap();
+/// assert_ne!(composed.mpo().tensor(gap_idx).unwrap().storage_kind(), StorageKind::Dense);
+/// # Ok(())
+/// # }
+/// ```
+#[allow(clippy::type_complexity)] // INVARIANT: matches `compose_exclusive_linear_operators`'s `gap_site_indices` map signature.
+pub fn compose_exclusive_linear_operators_on_session<V>(
+    target: &SiteIndexNetwork<V, tensor4all_core::DynIndex>,
+    operators: &[&LinearOperator<tensor4all_core::IdxTensor, V>],
+    gap_site_indices: &HashMap<V, Vec<(tensor4all_core::DynIndex, tensor4all_core::DynIndex)>>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<LinearOperator<tensor4all_core::IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut ops = SessionComposeOps::new(session);
+    compose_exclusive_linear_operators_inner(target, operators, gap_site_indices, true, &mut ops)
         .map_err(TreeTNOperationError::from)
 }
 
+// INVARIANT: matches `compose_exclusive_linear_operators`'s `gap_site_indices` map signature.
 #[allow(clippy::type_complexity)]
-pub(crate) fn compose_exclusive_linear_operators_unchecked<T, V>(
+pub(crate) fn compose_exclusive_linear_operators_unchecked_with<T, V>(
     target: &SiteIndexNetwork<V, T::Index>,
     operators: &[&LinearOperator<T, V>],
     gap_site_indices: &HashMap<V, Vec<(T::Index, T::Index)>>,
+    ops: &mut impl ComposeOps<T>,
 ) -> Result<LinearOperator<T, V>>
 where
     T: TensorLike,
@@ -226,7 +417,24 @@ where
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    compose_exclusive_linear_operators_inner(target, operators, gap_site_indices, false)
+    compose_exclusive_linear_operators_inner(target, operators, gap_site_indices, false, ops)
+}
+
+// INVARIANT: matches `compose_exclusive_linear_operators`'s `gap_site_indices` map signature.
+#[allow(clippy::type_complexity)]
+pub(crate) fn compose_exclusive_linear_operators_with<T, V>(
+    target: &SiteIndexNetwork<V, T::Index>,
+    operators: &[&LinearOperator<T, V>],
+    gap_site_indices: &HashMap<V, Vec<(T::Index, T::Index)>>,
+    ops: &mut impl ComposeOps<T>,
+) -> Result<LinearOperator<T, V>>
+where
+    T: TensorLike,
+    T::Index: IndexLike + Clone + Hash + Eq + Debug,
+    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    compose_exclusive_linear_operators_inner(target, operators, gap_site_indices, true, ops)
 }
 
 #[allow(clippy::type_complexity)]
@@ -235,6 +443,7 @@ fn compose_exclusive_linear_operators_inner<T, V>(
     operators: &[&LinearOperator<T, V>],
     gap_site_indices: &HashMap<V, Vec<(T::Index, T::Index)>>,
     validate_exclusivity: bool,
+    ops: &mut impl ComposeOps<T>,
 ) -> Result<LinearOperator<T, V>>
 where
     T: TensorLike,
@@ -314,7 +523,7 @@ where
                 .mpo()
                 .node_index(&name)
                 .ok_or_else(|| anyhow::anyhow!("Node {:?} not found in operator", name))?;
-            let mut tensor = in_common_dtype(
+            let mut tensor = ops.in_common_dtype(
                 op.mpo()
                     .tensor(node_idx)
                     .ok_or_else(|| anyhow::anyhow!("Tensor not found for node {:?}", name))?
@@ -325,10 +534,10 @@ where
             // Add dummy links via outer product with ones tensor
             if let Some(links) = dummy_links_for_node.get(&name) {
                 for link in links {
-                    let ones = T::ones(std::slice::from_ref(link)).with_context(|| {
+                    let ones = ops.ones(std::slice::from_ref(link)).with_context(|| {
                         format!("Failed to create ones tensor for dummy link at {:?}", name)
                     })?;
-                    tensor = tensor.outer_product(&ones).with_context(|| {
+                    tensor = ops.outer_product(&tensor, &ones).with_context(|| {
                         format!("Failed to add dummy link to tensor at {:?}", name)
                     })?;
                 }
@@ -375,21 +584,24 @@ where
         }
 
         // Create delta tensor for site indices
-        let mut identity_tensor = identity_factor::<T>(&input_indices, &output_indices, complex)
+        let mut identity_tensor = ops
+            .identity_factor(&input_indices, &output_indices, complex)
             .with_context(|| format!("Failed to build identity tensor for gap {:?}", gap_name))?;
 
         // Add dummy links via outer product (bond indices, not site indices)
         if let Some(links) = dummy_links_for_node.get(&gap_name) {
             for link in links {
-                let ones = T::ones(std::slice::from_ref(link)).with_context(|| {
+                let ones = ops.ones(std::slice::from_ref(link)).with_context(|| {
                     format!(
                         "Failed to create ones tensor for dummy link at gap {:?}",
                         gap_name
                     )
                 })?;
-                identity_tensor = identity_tensor.outer_product(&ones).with_context(|| {
-                    format!("Failed to add dummy link to gap tensor {:?}", gap_name)
-                })?;
+                identity_tensor =
+                    ops.outer_product(&identity_tensor, &ones)
+                        .with_context(|| {
+                            format!("Failed to add dummy link to gap tensor {:?}", gap_name)
+                        })?;
             }
         }
 

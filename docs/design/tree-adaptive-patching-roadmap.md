@@ -323,7 +323,8 @@ commit:
   `skills/audit-performance/`;
 - one list of the recorded but unresolved issues, each with its owner
   milestone, distinguishing closed tracking history (#795, #791) from
-  remaining work (#797, #670, upstream tenferro-rs#1963).
+  remaining work (#797, #670); upstream tenferro-rs#1963 was closed by
+  tenferro-rs#2014.
 
 Process: independent review, a fix round if needed, and a re-review; if the
 re-review finds new problems, stop and report instead of starting another
@@ -495,6 +496,11 @@ on a workload chosen under the M9 rules.
 
 ### M7. Shared-memory parallel execution (L)
 
+Patched Fourier's level-coupled scheduler has a separate
+[parallel merge-refine proposal](./merge-refine-parallel-execution.md) (#1497).
+It records the prerequisite, arithmetic-order and resource decisions for
+maintainer review before an `_on_lanes` implementation.
+
 Outcome: interpolation and contraction run patch-parallel on one node with
 reproducible results.
 
@@ -510,14 +516,31 @@ Scope:
   execution order;
 - a documented outer/inner parallelism policy.
 
-Prerequisite: deterministic cached-evaluator contraction paths, in the order
-decided under M3 open question 8: (c) raw kernels of `TreeTNCachedEvaluator`
-for site-free nodes, then (a) pairwise positional contraction on the generic
-path; (b), upstream tie-breaking in omeco or tenferro, is long term and tracked by
-[tenferro-rs#1963](https://github.com/tensor4all/tenferro-rs/issues/1963).
-Issue #795 closed the tracking/test gap through #816, not this prerequisite. Until
-then, L2 measurements on trees with a site-free or multi-site node, or with
-`f32`/`c32` data, are not reproducible across threads.
+Accepted generic-path prerequisite (M3 open question 8):
+(c) raw kernels of `TreeTNCachedEvaluator` for site-free nodes (`f64`/`Complex64`)
+is **done** ([#1559](https://github.com/tensor4all/tensor4all-rs/issues/1559));
+(a) pairwise positional generic contractions in `TreeTNCachedEvaluator`
+(multi-site nodes and `f32`/`c32`) is **done**
+([#1561](https://github.com/tensor4all/tensor4all-rs/issues/1561)). Together
+these remove generic-message overhead for site-free nodes and make
+`TreeTNCachedEvaluator`'s generic path independent of N-ary planner choices;
+both were kept as local M7 work by the 2026-11-27 decision in
+[#1497](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7229306374).
+They are not evidence of a continuing default-planner defect.
+
+Completed upstream step (b): [tenferro-rs#2014](https://github.com/tensor4all/tenferro-rs/pull/2014)
+closed [tenferro-rs#1963](https://github.com/tensor4all/tenferro-rs/issues/1963).
+The pinned `5df83672` plans default non-annealing N-ary calls with a
+deterministic greedy. The restored generic-path fresh-thread regressions pass
+on their `f64` fixtures; other layouts/dtypes and two-process execution remain
+unverified. #795 closed the tracking/test gap through #816, not the planner fix.
+
+The planner tie is no longer a live prerequisite for the patched Fourier
+transform's level-zero stored-patch applications, which use zip-up's N-ary
+`T::contract`, not `TreeTNCachedEvaluator`. General merge-refine product terms
+use `partial_contract` instead. The Fourier argument remains labelled
+code-reading until #1497's Fourier cross-lane and operand-sequence test runs;
+#1528's interpolation tests do not discharge it.
 
 Exit: parallel and sequential runs produce identical partitions for fixed
 seeds and deterministic callbacks; scaling is measured on M9 workloads.

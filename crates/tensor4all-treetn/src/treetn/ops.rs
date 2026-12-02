@@ -273,13 +273,15 @@ where
 
     /// Scale the tensor network by a complex scalar.
     ///
-    /// This multiplies a single node tensor, chosen deterministically as the
-    /// minimum-named node, so the represented state is scaled once rather than
-    /// applying `scalar^n` across all nodes.
+    /// When the network is canonicalized with a single-node orthogonalization
+    /// region, this multiplies the tensor at that centre and leaves the cached
+    /// canonical region, canonical form and orthogonality directions intact:
+    /// the other tensors remain isometries towards the same centre, so a
+    /// following `canonicalize`, `truncate` or `norm` does not re-sweep.
     ///
-    /// Scaling a non-center tensor generally invalidates any existing
-    /// canonicalization metadata, so this method clears the cached canonical
-    /// region and orthogonality directions after updating the tensor.
+    /// Otherwise it multiplies the minimum-named node (deterministically) and
+    /// clears the cached canonical region and orthogonality directions, because
+    /// scaling a non-centre tensor generally invalidates them.
     ///
     /// # Arguments
     /// * `scalar` - Scalar multiplier applied to the represented tensor network
@@ -314,38 +316,58 @@ where
         &mut self,
         scalar: AnyScalar,
     ) -> std::result::Result<(), TreeTNOperationError> {
-        let min_node = self
-            .node_names()
-            .into_iter()
-            .min()
-            .ok_or_else(|| anyhow::anyhow!("Cannot scale empty TreeTN"))
-            .context("scale: network must have at least one node")?;
+        self.scale_mut_with(|tensor| tensor.scale(scalar).context("scale: tensor scaling failed"))
+    }
+
+    pub(crate) fn scale_mut_with(
+        &mut self,
+        scale_tensor: impl FnOnce(&T) -> anyhow::Result<T>,
+    ) -> std::result::Result<(), TreeTNOperationError> {
+        // Scaling the single-site canonical centre keeps every other tensor an
+        // isometry towards that centre, so the cached gauge state stays valid.
+        // A multi-site region has no single centre to scale, so fall back to the
+        // old behaviour there and for networks that are not canonicalized.
+        let canonical_centre = if self.canonical_region().len() == 1 {
+            self.canonical_region().iter().next().cloned()
+        } else {
+            None
+        };
+        let scale_node = match &canonical_centre {
+            Some(node) => node.clone(),
+            None => self
+                .node_names()
+                .into_iter()
+                .min()
+                .ok_or_else(|| anyhow::anyhow!("Cannot scale empty TreeTN"))
+                .context("scale: network must have at least one node")?,
+        };
         let node_idx = self
-            .node_index(&min_node)
-            .ok_or_else(|| anyhow::anyhow!("Node {:?} not found", min_node))
+            .node_index(&scale_node)
+            .ok_or_else(|| anyhow::anyhow!("Node {:?} not found", scale_node))
             .context("scale: selected node must exist")?;
         let tensor = self
             .tensor(node_idx)
-            .ok_or_else(|| anyhow::anyhow!("Node tensor not found for {:?}", min_node))
+            .ok_or_else(|| anyhow::anyhow!("Node tensor not found for {:?}", scale_node))
             .context("scale: selected node tensor must exist")?
             .clone();
-        let scaled = tensor
-            .scale(scalar)
-            .context("scale: tensor scaling failed")?;
+        let scaled = scale_tensor(&tensor)?;
         self.replace_tensor(node_idx, scaled)?
-            .ok_or_else(|| anyhow::anyhow!("Node {:?} not found", min_node))
+            .ok_or_else(|| anyhow::anyhow!("Node {:?} not found", scale_node))
             .context("scale: failed to replace scaled tensor")?;
 
-        self.clear_canonical_region();
-        self.ortho_towards.clear();
+        if canonical_centre.is_none() {
+            self.clear_canonical_region();
+            self.ortho_towards.clear();
+        }
 
         Ok(())
     }
 
     /// Return a scaled copy of this `TreeTN`.
     ///
-    /// The represented tensor network is multiplied by `scalar`; the
-    /// canonical region and orthogonality directions of the copy are reset.
+    /// The represented tensor network is multiplied by `scalar`; a copy that was
+    /// canonicalized keeps its canonical region and orthogonality directions
+    /// (see [`Self::scale_mut`]).
     ///
     /// # Arguments
     /// * `scalar` - Scalar multiplier applied to the represented tensor network
@@ -385,8 +407,12 @@ where
     ///
     /// Computes `<self | other>` = sum over all indices of `conj(self) * other`.
     ///
-    /// Both TreeTNs must have the same site indices (same IDs).
+    /// Both TreeTNs must have the same full site indices, including prime levels
+    /// and tags.
     /// Link indices may differ between the two TreeTNs.
+    ///
+    /// Two empty networks have inner product `1.0`, following the empty-product
+    /// convention.
     ///
     /// # Algorithm
     /// 1. Replace link indices in `other` with fresh IDs to avoid collision.
@@ -414,6 +440,11 @@ where
     /// // <v|v> = 3^2 + 4^2 = 25
     /// let ip = tn.inner(&tn).unwrap();
     /// assert!((ip.real() - 25.0).abs() < 1e-10);
+    ///
+    /// let empty = TreeTN::<IdxTensor, usize>::new();
+    /// let empty_ip = empty.inner(&empty).unwrap();
+    /// assert_eq!(empty_ip.real(), 1.0);
+    /// assert_eq!(empty_ip.imag(), 0.0);
     /// ```
     pub fn inner(&self, other: &Self) -> std::result::Result<AnyScalar, TreeTNOperationError>
     where
@@ -421,7 +452,7 @@ where
             Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     {
         if self.node_count() == 0 && other.node_count() == 0 {
-            return Ok(AnyScalar::new_real(0.0));
+            return Ok(AnyScalar::new_real(1.0));
         }
         if !self.share_equivalent_site_index_network(other) {
             return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
@@ -521,9 +552,8 @@ where
             )));
         }
 
-        let scalar_one = T::scalar_one().context("inner: failed to create scalar_one")?;
-        scalar_one
-            .inner_product(&result_tensor)
+        result_tensor
+            .to_scalar()
             .context("inner: failed to extract scalar value")
             .map_err(TreeTNOperationError::from)
     }
@@ -947,8 +977,7 @@ where
             .ok_or_else(|| anyhow::anyhow!("Center tensor not found"))
             .context("log_norm_on_session: center tensor must exist")?;
 
-        let norm = center_tensor
-            .norm()
+        let norm = tensor4all_core::norm_on_session(session, center_tensor)
             .map_err(|e| TreeTNOperationError::from(anyhow::Error::new(e)))?;
         Ok(norm.ln())
     }
@@ -1006,5 +1035,83 @@ where
             .norm_on_session(session)
             .context("norm_squared_on_session: failed to compute norm_on_session")?;
         Ok(n * n)
+    }
+
+    /// Scale the TreeTN in place by `scalar` on a caller-owned explicit `Session`.
+    ///
+    /// Mirrors [`TreeTN::scale_mut`] without entering the process-global backend:
+    /// when canonicalized to a single center, only that center tensor is scaled
+    /// (preserving canonical form and `ortho_towards`); otherwise the
+    /// minimum-named vertex is scaled and the cached canonical region and
+    /// orthogonality directions are cleared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] when the network is empty, when `scalar`
+    /// tracks gradients, when the target tensor is refused by session admission,
+    /// or when scaling or tensor replacement fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tensor = IdxTensor::from_dense(vec![site], vec![1.0_f64, -2.0])?;
+    /// let mut tree = TreeTN::<_, usize>::from_tensors(vec![tensor], vec![0])?;
+    ///
+    /// let mut backend = CpuBackend::with_threads(1)?;
+    /// let mut session = Session::new(backend.engine_mut());
+    /// tree.scale_mut_on_session(AnyScalar::new_real(3.0), &mut session)?;
+    /// assert_eq!(tree.to_dense()?.to_vec::<f64>()?, vec![3.0, -6.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn scale_mut_on_session(
+        &mut self,
+        scalar: AnyScalar,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<(), TreeTNOperationError> {
+        self.scale_mut_with(|tensor| {
+            tensor4all_core::scale_on_session(session, tensor, scalar)
+                .context("scale_mut_on_session: tensor scaling failed")
+        })
+    }
+
+    /// Return a scaled copy of this TreeTN on a caller-owned explicit `Session`.
+    ///
+    /// Clones the network and delegates to [`Self::scale_mut_on_session`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] under the same conditions as
+    /// [`Self::scale_mut_on_session`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tensor = IdxTensor::from_dense(vec![site], vec![2.0_f64, 5.0])?;
+    /// let tree = TreeTN::<_, usize>::from_tensors(vec![tensor], vec![0])?;
+    ///
+    /// let mut backend = CpuBackend::with_threads(1)?;
+    /// let mut session = Session::new(backend.engine_mut());
+    /// let scaled = tree.scale_on_session(AnyScalar::new_real(-2.0), &mut session)?;
+    /// assert_eq!(scaled.to_dense()?.to_vec::<f64>()?, vec![-4.0, -10.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn scale_on_session(
+        &self,
+        scalar: AnyScalar,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<Self, TreeTNOperationError> {
+        let mut cloned = self.clone();
+        cloned.scale_mut_on_session(scalar, session)?;
+        Ok(cloned)
     }
 }

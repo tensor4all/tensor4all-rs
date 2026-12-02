@@ -26,7 +26,6 @@ pub(crate) mod profile_debug_stats {
         pub(crate) frames: Duration,
         pub(crate) proposals: Duration,
         pub(crate) schedule_acquire: Duration,
-        pub(crate) deferred_canonicalization: Duration,
         pub(crate) local_preparation: Duration,
         pub(crate) local_input_frames: Duration,
         // [AI Supplied] Diagnostic-only decomposition of `local_input_frames`.
@@ -63,7 +62,9 @@ pub(crate) mod profile_debug_stats {
         pub(crate) global_injection: Duration,
         pub(crate) guard_candidate_clone: Duration,
         pub(crate) guard_projection: Duration,
-        pub(crate) guard_frame_extension: Duration,
+        // Frame extension of a staged candidate growth: Guard injection and
+        // the unit-vertex expansion (`TreeAciState::grow_candidate_sets`).
+        pub(crate) candidate_growth_frame_extension: Duration,
         pub(crate) guard_input_evaluation: Duration,
         pub(crate) guard_output_evaluation: Duration,
         pub(crate) guard_input_points: usize,
@@ -148,6 +149,20 @@ pub(crate) struct TreeAciState<'a, T: TreeAciScalar, V: TreeAciNode> {
     /// Running maximum of the committed `edge_scales`.
     pub(crate) max_sample_magnitude: f64,
     pub(crate) generation: u64,
+    /// Number of commits that rewrote output cores so far.
+    ///
+    /// Every commit rewrites the two cores of its edge, and every output value
+    /// contracts every core, so any commit can change the output on any
+    /// edge's local matrix. Guard injection changes candidate sets only and
+    /// does not count.
+    pub(crate) output_revision: u64,
+    /// The [`output_revision`](Self::output_revision) each edge's
+    /// `edge_errors`/`edge_scales` entry was measured on, or `None` before
+    /// the first measurement.
+    ///
+    /// An entry that differs from the current revision is *stale*: it
+    /// describes an output that later commits have since rewritten (#1451).
+    pub(crate) residual_revisions: Vec<Option<u64>>,
 }
 
 impl<'a, T: TreeAciScalar, V: TreeAciNode> TreeAciState<'a, T, V> {
@@ -190,13 +205,17 @@ impl<'a, T: TreeAciScalar, V: TreeAciNode> TreeAciState<'a, T, V> {
         } else {
             build_random_output::<T, V>(&inputs[0], &problem, &initial_edge_ranks, rng, exec)?
         };
-        // A complete first directional pass replaces every core with CI
-        // factors before `finalize_deferred_canonicalization` establishes the
-        // numerical form. Doing a full-rank CI canonicalization here is both
-        // redundant and pathological for a high-rank explicit guess. The
-        // generated-output path has always deferred this work; explicit
-        // guesses follow the same state transition because bootstrap depends
-        // only on their validated bond dimensions, not on their gauge.
+        // The output is never canonicalized numerically. The first
+        // directional pass replaces every core with interpolative factors
+        // whose bond axes denote the retained candidates (the pivot basis);
+        // a full-rank CI canonicalization here would be redundant and
+        // pathological for a high-rank explicit guess, and one between
+        // passes would break the pivot basis later commits rely on (#1449).
+        // Bootstrap depends only on the guess's validated bond dimensions, not
+        // on its gauge. A guess may carry a canonical form from an earlier
+        // computation; the run does not establish that form, so it is
+        // cleared and the result reports none. Commits move the region.
+        output.set_canonical_form(None);
         output.set_canonical_region([problem.root.clone()])?;
         #[cfg(test)]
         profile_debug_stats::record(|stats| stats.output = stage_started.elapsed());
@@ -246,7 +265,130 @@ impl<'a, T: TreeAciScalar, V: TreeAciNode> TreeAciState<'a, T, V> {
             edge_scales: vec![0.0; edge_count],
             max_sample_magnitude: 0.0,
             generation,
+            output_revision: 0,
+            residual_revisions: vec![None; edge_count],
         })
+    }
+
+    /// Whether the recorded residual of `edge_number` was measured on an
+    /// output that a later commit has rewritten, or was never measured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::TreeAciError::InternalInvariant`] for an unknown edge.
+    pub(crate) fn residual_is_stale(&self, edge_number: usize) -> Result<bool> {
+        self.residual_revisions
+            .get(edge_number)
+            .map(|revision| *revision != Some(self.output_revision))
+            .ok_or(crate::TreeAciError::InternalInvariant {
+                message: "residual staleness check references an unknown edge",
+            })
+    }
+
+    /// Whether the candidate set of `directed` holds candidates outside its
+    /// bond basis.
+    ///
+    /// A commit replaces both candidate sets of its edge by exactly the
+    /// selected pivots, one per bond axis. After the edge's first commit a
+    /// longer set therefore holds candidates the global Guard appended
+    /// (`inject_global_pivots`) since the last commit. A commit that reads
+    /// such a set as rows may select an appended candidate, which its factor
+    /// then drops (the prefix projection of `replace_edge_cores`), so the bond
+    /// must be re-committed first (#1450).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::TreeAciError::InternalInvariant`] for an unknown edge.
+    pub(crate) fn candidate_set_outgrew_basis(
+        &self,
+        directed: crate::problem::DirectedEdgeId,
+    ) -> Result<bool> {
+        let ids = self.candidates.ids.get(directed);
+        let rank = self.edge_ranks.get(directed / 2);
+        match (ids, rank) {
+            (Some(ids), Some(&rank)) => Ok(ids.len() > rank),
+            _ => Err(crate::TreeAciError::InternalInvariant {
+                message: "candidate basis check references an unknown edge",
+            }),
+        }
+    }
+
+    /// Grows candidate sets by samples that `grow` interns, and extends the
+    /// input frames over those samples, as one staged step.
+    ///
+    /// `grow` receives the sample arena, the prepared problem and the current
+    /// candidate sets. It interns the samples it needs and returns the grown
+    /// candidate sets with a value for the caller, or `None` when nothing
+    /// grew. The input frames are then extended over every record interned
+    /// since the call began. The grown sets and the extended frames are
+    /// published only when both steps succeed and something grew; otherwise
+    /// the arena is rolled back and the state is unchanged. Bond ranks,
+    /// selected pivots and the output are never touched.
+    ///
+    /// Returns `grow`'s value with the input frames the published ones
+    /// replaced, for a caller that may undo the growth later (the unit-vertex
+    /// expansion); `None` when nothing grew.
+    ///
+    /// Guard injection (`inject_global_pivots`) and the unit-vertex expansion
+    /// (`crate::unit_vertex`) both grow candidate sets this way.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the errors of `grow` and of the frame extension, and returns
+    /// [`crate::TreeAciError::InternalInvariant`] when the arena cannot be
+    /// rolled back; a rollback that fails after an error is attached to that
+    /// error as [`crate::TreeAciError::RollbackFailed`].
+    pub(crate) fn grow_candidate_sets<R>(
+        &mut self,
+        exec: &mut crate::exec::Exec<'_, '_>,
+        grow: impl FnOnce(
+            &mut SampleArena,
+            &PreparedTreeProblem<V>,
+            &CandidateSets,
+        ) -> Result<Option<(CandidateSets, R)>>,
+    ) -> Result<Option<(R, InputFrameStore<T>)>> {
+        let checkpoint = self.sample_arena.checkpoint();
+        match self.stage_candidate_growth(exec, grow) {
+            Ok(Some((candidates, frames, value))) => {
+                self.candidates = candidates;
+                let replaced = std::mem::replace(&mut self.input_frames, frames);
+                self.generation = self.candidates.generation;
+                Ok(Some((value, replaced)))
+            }
+            Ok(None) => {
+                self.sample_arena.rollback(checkpoint)?;
+                Ok(None)
+            }
+            Err(error) => Err(error.after_rollback(self.sample_arena.rollback(checkpoint))),
+        }
+    }
+
+    /// The fallible part of [`Self::grow_candidate_sets`]; publishes nothing.
+    #[allow(clippy::type_complexity)]
+    fn stage_candidate_growth<R>(
+        &mut self,
+        exec: &mut crate::exec::Exec<'_, '_>,
+        grow: impl FnOnce(
+            &mut SampleArena,
+            &PreparedTreeProblem<V>,
+            &CandidateSets,
+        ) -> Result<Option<(CandidateSets, R)>>,
+    ) -> Result<Option<(CandidateSets, InputFrameStore<T>, R)>> {
+        let Some((candidates, value)) =
+            grow(&mut self.sample_arena, &self.problem, &self.candidates)?
+        else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        let frames_started = std::time::Instant::now();
+        let frames =
+            self.input_frames
+                .extend(self.inputs, &self.problem, &self.sample_arena, exec)?;
+        #[cfg(test)]
+        profile_debug_stats::record(|stats| {
+            stats.candidate_growth_frame_extension += frames_started.elapsed();
+        });
+        Ok(Some((candidates, frames, value)))
     }
 }
 

@@ -37,6 +37,7 @@
 pub mod adaptive_interpolation;
 mod error;
 mod error_norm;
+mod linsolve;
 mod partitioned_tree_tn;
 mod patching;
 mod projector;
@@ -45,9 +46,12 @@ mod subdomain_tree_tn;
 
 pub use error::{PartitionedTreeTNError, Result};
 pub use error_norm::{ErrorNorm, ErrorTolerance, L2Reference};
+pub use linsolve::{
+    partitioned_linsolve, partitioned_linsolve_on_lanes, LinsolveRoute, PartitionedLinsolveResult,
+};
 pub use partitioned_tree_tn::{
-    PartitionedContractionOptions, PartitionedTreeTN, AUTOMATIC_REFINEMENT_LIMIT,
-    DEFAULT_GROUP_SUM_LIMIT_BYTES,
+    truncate_adaptive_on_lanes, PartitionedContractionOptions, PartitionedTreeTN,
+    AUTOMATIC_REFINEMENT_LIMIT, DEFAULT_GROUP_SUM_LIMIT_BYTES,
 };
 pub use patching::{
     add_with_patching, add_with_patching_with_report, contract_adaptive,
@@ -57,5 +61,6 @@ pub use patching::{
 pub use projector::Projector;
 pub use subdomain_tree_tn::SubDomainTreeTN;
 
+pub use hataori_tenferro::TenferroLanes;
 pub use tensor4all_core::{DynIndex, IdxTensor};
 pub use tensor4all_treetn::{ExactSum, SiteIndexNetwork, SumEngine, TreeTN};

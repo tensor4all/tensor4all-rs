@@ -7,8 +7,10 @@
 use crate::error::{validate_nonnegative_finite, validate_positive, Result, TCIError};
 use crate::globalpivot::{DefaultGlobalPivotFinder, GlobalPivotFinder, GlobalPivotSearchInput};
 use rand::SeedableRng;
+use rustc_hash::FxHasher;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use tensor4all_core::legacy::solve_matrix;
 use tensor4all_core::{
     matrix_luci_factors_from_blocks_seeded, matrix_luci_factors_from_matrix_owned,
@@ -84,6 +86,13 @@ pub struct TCI2Options {
     /// With `normalize_error = false`, this is an absolute threshold.
     /// Each half-sweep fixes its absolute threshold before updating any bond;
     /// local LU updates retain their separate numerical relative cutoff.
+    ///
+    /// The local LU updates and the final one-site sweep truncate at half of
+    /// this threshold, while the global search and the stop test use it as is.
+    /// If they shared one threshold, a bond whose residual sits just above
+    /// `tolerance` would be accepted by the search and cut again by the LU, so
+    /// the recorded error would alternate around `tolerance` and the run would
+    /// end in `MaxIterations` with the true error just above it (#1482).
     pub tolerance: f64,
     /// Maximum number of half-sweep iterations (default: `20`).
     ///
@@ -154,6 +163,22 @@ pub struct TCI2Options {
     ///
     /// Set to `Some(seed)` for deterministic results.
     pub seed: Option<u64>,
+    /// Whether to measure the error of the returned tensor after the final
+    /// one-site cleanup sweep (default: `true`).
+    ///
+    /// The per-sweep history in [`TCI2OptimizationResult::errors`] is recorded
+    /// before that sweep, so on its own it can describe a tensor the caller
+    /// never receives. When enabled, the [global pivot
+    /// search](GlobalPivotFinder::find_global_pivots) runs once more, on the
+    /// returned state, and its largest sampled residual is folded into
+    /// [`TCI2OptimizationResult::cleanup_error`] together with the bond errors
+    /// the cleanup sweep measured.
+    ///
+    /// This costs one extra search: the pivots it finds are discarded, the
+    /// sweeps are not repeated, and it consumes `nsearch` draws from the
+    /// random stream. Disable it to keep a run's evaluation count and random
+    /// draw count unchanged; `cleanup_error` is then `None`, not zero.
+    pub report_cleanup_error: bool,
 }
 
 impl TCI2Options {
@@ -199,6 +224,7 @@ impl Default for TCI2Options {
             strictly_nested: false,
             tol_margin_global_search: 10.0,
             seed: None,
+            report_cleanup_error: true,
         }
     }
 }
@@ -285,9 +311,34 @@ pub struct TCI2OptimizationResult<T: Scalar + TTScalar> {
     /// largest residual the global pivot search measured on the swept
     /// approximation. Both are sampled, so these are diagnostics, not bounds
     /// on the full-tensor error.
+    ///
+    /// The last entry is recorded before the final one-site cleanup sweep, so
+    /// it describes the state the last two-site sweep produced, not
+    /// necessarily [`Self::tci`]: the cleanup resets the index sets, and the
+    /// error of the returned tensor can be smaller or larger than the last
+    /// entry. [`Self::cleanup_error`] measures the returned tensor.
     pub errors: Vec<f64>,
     /// Reason why optimization stopped.
     pub termination: TCI2Termination,
+    /// Error estimate of [`Self::tci`], measured after the final one-site
+    /// cleanup sweep and reported in the same normalization as
+    /// [`Self::errors`] (`None` when it was not measured).
+    ///
+    /// It answers the question [`Self::errors`] cannot: how large is the
+    /// error of the tensor that is actually returned? `Some(error)` is the
+    /// largest of the last entry of [`Self::errors`], the bond errors the
+    /// cleanup sweep left on the returned state, and the largest residual one
+    /// more [global pivot search](GlobalPivotFinder::find_global_pivots)
+    /// measured on it, divided by the maximum sample value. A search samples
+    /// `nsearch` walks and can miss a residual an earlier search found, so the
+    /// field keeps the largest measurement of the run rather than the last
+    /// sample. It is a sampled diagnostic, not a bound, and it can exceed the
+    /// true error of the returned tensor when the cleanup improves it.
+    ///
+    /// It is `None` when [`TCI2Options::report_cleanup_error`] is `false`,
+    /// because the measurement costs one extra global pivot search. A missing
+    /// measurement is not a zero error.
+    pub cleanup_error: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -338,6 +389,13 @@ pub enum PivotSearchStrategy {
     Full,
     /// Heuristic lazy block-rook pivoting over partial matrix blocks.
     ///
+    /// `Rook` is a fast, inexact option by design: the final interpolation
+    /// error may exceed `tolerance` even when the run reports
+    /// [`TCI2Termination::Converged`]. It is not certified, and no
+    /// certification is planned, since that would cost the evaluation savings
+    /// that are the reason to choose it. Use [`Full`](Self::Full) when the
+    /// tolerance must hold.
+    ///
     /// Each pivot is found by an O(d)-sized rook walk that alternates residual
     /// column and row maxima until they agree, so the full candidate matrix is
     /// never materialized. A rook pivot is the largest entry of its own
@@ -347,8 +405,8 @@ pub enum PivotSearchStrategy {
     /// two more walks start from columns spread over the remaining block, and
     /// the bond update stops only if neither finds a pivot above tolerance.
     /// This catches a walk that stopped on one small local maximum, but it
-    /// does **not** certify that the remaining residual is below tolerance. The bond error recorded in `pivot_errors`
-    /// and the sweep `errors` is that last rook pivot, not an upper bound, and
+    /// does **not** certify that the remaining residual is below tolerance.
+    /// The bond error recorded in `pivot_errors` and the sweep `errors` is that last rook pivot, not an upper bound, and
     /// [`TCI2Termination::Converged`] under `Rook` is not a proof that the
     /// tolerance holds. Use [`Full`](Self::Full) when a certified bound is
     /// required.
@@ -1139,10 +1197,12 @@ where
         let mut pi = Matrix::try_zeros(ni, nj).map_err(|error| TCIError::InvalidOperation {
             message: format!("two-site candidate matrix construction failed: {error}"),
         })?;
+        let mut full_idx = Vec::new();
         for (i, i_multi) in is.iter().enumerate() {
             for (j, j_multi) in js.iter().enumerate() {
-                let mut full_idx = i_multi.clone();
-                full_idx.extend(j_multi.iter().cloned());
+                full_idx.clear();
+                full_idx.extend_from_slice(i_multi);
+                full_idx.extend_from_slice(j_multi);
                 let val = f(&full_idx);
                 pi[[i, j]] = val;
                 let abs_val = f64::sqrt(Scalar::abs_sq(val));
@@ -1318,10 +1378,12 @@ where
                 Matrix::try_zeros(ni, nj).map_err(|error| TCIError::InvalidOperation {
                     message: format!("one-site candidate matrix construction failed: {error}"),
                 })?;
+            let mut full_idx = Vec::new();
             for (i, i_multi) in i_kron.iter().enumerate() {
                 for (j, j_multi) in j_set_b.iter().enumerate() {
-                    let mut full_idx = i_multi.clone();
-                    full_idx.extend(j_multi.iter().cloned());
+                    full_idx.clear();
+                    full_idx.extend_from_slice(i_multi);
+                    full_idx.extend_from_slice(j_multi);
                     pi1[[i, j]] = f(&full_idx);
                 }
             }
@@ -1356,10 +1418,12 @@ where
                     Matrix::try_zeros(np, nj).map_err(|error| TCIError::InvalidOperation {
                         message: format!("one-site pivot matrix construction failed: {error}"),
                     })?;
+                let mut full_idx = Vec::new();
                 for (i, i_multi) in i_set_bp1.iter().enumerate() {
                     for (j, j_multi) in j_set_b.iter().enumerate() {
-                        let mut full_idx = i_multi.clone();
-                        full_idx.extend(j_multi.iter().cloned());
+                        full_idx.clear();
+                        full_idx.extend_from_slice(i_multi);
+                        full_idx.extend_from_slice(j_multi);
                         p_mat[[i, j]] = f(&full_idx);
                     }
                 }
@@ -1647,6 +1711,18 @@ where
     }
     max_sample
 }
+
+/// Fraction of the tolerance used as the LU truncation threshold of the local
+/// two-site updates and the final one-site sweep.
+///
+/// This must stay strictly below 1. The global search and the stop test judge
+/// a residual against `tolerance`; if the LU truncated at the same value, a
+/// direction accepted as a global pivot (residual just above `tolerance`)
+/// would be cut again by the next LU, and the run would discard and re-acquire
+/// it forever. That alternation ends in `MaxIterations`, or in a `Converged`
+/// verdict whose sampled error is below `tolerance` while the true error is
+/// above it (#1482). Do not "simplify" this back to `tolerance`.
+const LOCAL_TOLERANCE_FRACTION: f64 = 0.5;
 
 /// Check convergence based on history of ranks, errors, and global pivots.
 ///
@@ -2073,6 +2149,7 @@ where
 
     for iter in 0..options.max_iter {
         let (error_normalization, abs_tol) = options.sweep_tolerance(tci.max_sample_value)?;
+        let lu_abs_tol = abs_tol * LOCAL_TOLERANCE_FRACTION;
 
         // Determine sweep direction
         let is_forward = match options.sweep_strategy {
@@ -2112,7 +2189,7 @@ where
                         batched_f: &batched_f,
                         left_orthogonal: true,
                         options: &options,
-                        abs_tol,
+                        abs_tol: lu_abs_tol,
                         extra_i_set: &extra_i_set[b + 1],
                         extra_j_set: &extra_j_set[b],
                     },
@@ -2129,7 +2206,7 @@ where
                         batched_f: &batched_f,
                         left_orthogonal: false,
                         options: &options,
-                        abs_tol,
+                        abs_tol: lu_abs_tol,
                         extra_i_set: &extra_i_set[b + 1],
                         extra_j_set: &extra_j_set[b],
                     },
@@ -2204,17 +2281,45 @@ where
         &f,
         true,
         1e-14,
-        abs_tol,
+        abs_tol * LOCAL_TOLERANCE_FRACTION,
         options.max_bond_dim.unwrap_or(usize::MAX),
         true,
         linalg,
     )?;
+
+    // The sweep history stops before that cleanup, so its last entry can
+    // describe a state that no longer exists. Measure the returned state
+    // itself; the extra search costs one search, not one sweep, and its
+    // pivots are discarded (#1259).
+    let cleanup_error = if options.report_cleanup_error {
+        let (normalization, abs_tol) = options.sweep_tolerance(tci.max_sample_value)?;
+        let input = GlobalPivotSearchInput {
+            local_dims: tci.local_dims.clone(),
+            current_tt: tci.to_tensor_train()?,
+            max_sample_value: tci.max_sample_value,
+            i_set: tci.i_set.clone(),
+            j_set: tci.j_set.clone(),
+        };
+        let mut stream: &mut R = &mut *rng;
+        let search = finder.find_global_pivots(&input, &f, abs_tol, &mut stream)?;
+        validate_nonnegative_finite("max_sampled_error", search.max_sampled_error)?;
+        let measured = errors
+            .last()
+            .copied()
+            .unwrap_or(0.0)
+            .max(tci.max_bond_error() / normalization)
+            .max(search.max_sampled_error / normalization);
+        Some(measured)
+    } else {
+        None
+    };
 
     Ok(TCI2OptimizationResult {
         tci,
         ranks,
         errors,
         termination,
+        cleanup_error,
     })
 }
 
@@ -2299,10 +2404,12 @@ where
                 }
             }
         } else {
+            let mut full_idx = Vec::new();
             for (i, i_multi) in i_combined.iter().enumerate() {
                 for (j, j_multi) in j_combined.iter().enumerate() {
-                    let mut full_idx = i_multi.clone();
-                    full_idx.extend(j_multi.iter().cloned());
+                    full_idx.clear();
+                    full_idx.extend_from_slice(i_multi);
+                    full_idx.extend_from_slice(j_multi);
                     let value = f(&full_idx);
                     pi[[i, j]] = value;
                     update_max_sample_value(tci, value);
@@ -2497,6 +2604,8 @@ fn callback_length_mismatch(actual: usize, expected: usize) -> TCIError {
     }
 }
 
+type PanelCache<T> = HashMap<(usize, usize), T, BuildHasherDefault<FxHasher>>;
+
 struct LazyPiEvaluator<'a, T, F, B>
 where
     T: Scalar + TTScalar + Default + MatrixLuciScalar,
@@ -2507,7 +2616,9 @@ where
     j_combined: &'a [MultiIndex],
     f: &'a F,
     batched_f: &'a Option<B>,
-    cache: RefCell<HashMap<(usize, usize), T>>,
+    // Keys are internal panel positions. The cache is only used for lookup and insertion.
+    // Block traversal and sampled maxima follow request order, independent of hash order.
+    cache: RefCell<PanelCache<T>>,
     pending_error: RefCell<Option<TCIError>>,
     sampled_max: Cell<f64>,
 }
@@ -2530,7 +2641,7 @@ where
             j_combined,
             f,
             batched_f,
-            cache: RefCell::new(HashMap::new()),
+            cache: RefCell::new(HashMap::default()),
             pending_error: RefCell::new(None),
             sampled_max: Cell::new(initial_max),
         }
@@ -2605,6 +2716,12 @@ where
         self.pending_error.borrow_mut().take()
     }
 }
+
+mod matrix;
+pub use matrix::{
+    crossinterpolate2_matrix, crossinterpolate2_matrix_with_rng, FoldedMatrixTT,
+    MatrixSamplingStats, MatrixShape, MatrixTCI2Result,
+};
 
 #[cfg(test)]
 mod tests;

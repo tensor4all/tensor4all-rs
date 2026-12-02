@@ -45,6 +45,11 @@
 //! benchmark when that distinction matters. This crate is the native choice
 //! for genuinely branched trees.
 
+// Lets unit tests include the integration tests' G0 fixture
+// (`tests/support/g0.rs`), which names this crate by its public path.
+#[cfg(test)]
+extern crate self as tensor4all_treeaci;
+
 mod basis_projection;
 mod batch;
 #[cfg(feature = "diagnostics")]
@@ -63,6 +68,7 @@ mod path_cover;
 pub mod prelude;
 mod problem;
 mod rank_hysteresis;
+mod residual_refresh;
 mod result;
 mod samples;
 mod scalar;
@@ -73,6 +79,7 @@ mod state;
 mod test_support;
 mod transaction;
 mod traversal;
+mod unit_vertex;
 
 #[cfg(test)]
 mod order_experiment;

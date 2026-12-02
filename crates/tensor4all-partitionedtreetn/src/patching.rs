@@ -1313,8 +1313,9 @@ where
 {
     validate_adaptive_truncation_options(cutoff, max_bond_dim)?;
     partitioned.validate_contents()?;
+    let coverage = partitioned.coverage().map(|cov| cov.to_vec());
     if partitioned.is_empty() {
-        return Ok(PartitionedTreeTN::new());
+        return Ok(PartitionedTreeTN::new().with_canonical_coverage(coverage));
     }
 
     let template = partitioned
@@ -1323,14 +1324,15 @@ where
         .ok_or(PartitionedTreeTNError::Empty)?;
     ensure_center(template.data(), center)?;
 
-    match allocation {
+    let truncated = match allocation {
         BudgetAllocation::Volume => {
-            truncate_adaptive_volume(partitioned, center, cutoff, max_bond_dim, records)
+            truncate_adaptive_volume(partitioned, center, cutoff, max_bond_dim, records)?
         }
         BudgetAllocation::Norm => {
-            truncate_adaptive_norm(partitioned, center, cutoff, max_bond_dim, records)
+            truncate_adaptive_norm(partitioned, center, cutoff, max_bond_dim, records)?
         }
-    }
+    };
+    Ok(truncated.with_canonical_coverage(coverage))
 }
 
 /// Volume allocation: absolute, volume-proportional squared-tail budgets.
@@ -1515,7 +1517,10 @@ fn validate_patching_options(options: &PatchingOptions) -> Result<()> {
     Ok(())
 }
 
-fn validate_adaptive_truncation_options(cutoff: f64, max_bond_dim: Option<usize>) -> Result<()> {
+pub(crate) fn validate_adaptive_truncation_options(
+    cutoff: f64,
+    max_bond_dim: Option<usize>,
+) -> Result<()> {
     if !cutoff.is_finite() || cutoff < 0.0 {
         return Err(PartitionedTreeTNError::InvalidOptions {
             operation: "patching",
@@ -1679,7 +1684,7 @@ where
     Ok((stats, total_volume, total_norm_squared))
 }
 
-fn subdomain_volume<V>(subdomain: &SubDomainTreeTN<V>) -> Result<usize>
+pub(crate) fn subdomain_volume<V>(subdomain: &SubDomainTreeTN<V>) -> Result<usize>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
@@ -1710,7 +1715,7 @@ fn checked_product(
     })
 }
 
-fn checked_finite_sum(values: impl IntoIterator<Item = f64>) -> Result<f64> {
+pub(crate) fn checked_finite_sum(values: impl IntoIterator<Item = f64>) -> Result<f64> {
     values.into_iter().try_fold(0.0, |sum, value| {
         if !value.is_finite() {
             return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);

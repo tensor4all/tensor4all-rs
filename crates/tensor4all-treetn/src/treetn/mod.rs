@@ -30,6 +30,7 @@ mod swap;
 mod tensor_like;
 mod transform;
 mod truncate;
+mod vector_space;
 
 use crate::error::TreeTNOperationError;
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
@@ -54,8 +55,9 @@ pub use decompose::{
 
 // Re-export cached evaluator types
 pub use cached_evaluator::{
-    CachedEvaluatorOptions, CachedEvaluatorPlan, CenterSearchResult, EvaluatedScalarKindMismatch,
-    EvaluationHint, GreedyCenterSearch, TreeTNCachedEvaluator,
+    CachedEvaluatorOptions, CachedEvaluatorPlan, CandidateEntries, CandidateInputError,
+    CandidateSide, CenterSearchResult, EvaluatedScalarKindMismatch, EvaluationHint,
+    GreedyCenterSearch, TreeTNCachedEvaluator,
 };
 
 // Re-export evaluator types
@@ -259,7 +261,25 @@ where
 /// - `V`: Node name type for named nodes (default: NodeIndex for backward compatibility)
 /// # Construction
 /// - `TreeTN::new()`: Create an empty network, then use `add_tensor()` and `connect()` to build.
-/// - `TreeTN::from_tensors(tensors, node_names)`: Create from tensors with auto-connection by matching index IDs.
+/// - `TreeTN::from_tensors(tensors, node_names)`: Create from tensors with auto-connection by matching full bond indices.
+///
+/// # Krylov vectors
+///
+/// Nonempty networks implement [`tensor4all_core::TensorVectorSpace`], so the
+/// core's `gmres_with_truncation` and `restart_gmres_with_truncation` accept
+/// branched trees directly. Linear combinations are exact; pass compression
+/// explicitly through the solver callback. Operands must share topology and
+/// full site indices, including prime levels and tags. Use
+/// [`Self::reindex_site_space_like`] explicitly when node-by-node matching is
+/// intended after an operator creates fresh site indices.
+///
+/// Trait norms, such as `TensorVectorSpace::norm(&tree)`, canonicalize a copy.
+/// Call `TreeTN::norm(&mut tree)` explicitly to canonicalize the input in place.
+/// The core's existing factorization restrictions apply: f64/Complex64 support
+/// unitary QR, while f32/Complex32 cores that need QR return an error.
+/// Elementwise `maxabs` and `min_nonzero_abs` return errors instead of silently
+/// materializing the full tensor; `is_all_finite` inspects stored core
+/// components and does not certify representability of contracted values.
 /// # Examples
 /// Build a 2-node chain manually and verify node count:
 /// ```
@@ -916,8 +936,7 @@ where
         let bond_on_src = self
             .bond_index(edge)
             .ok_or_else(|| anyhow::anyhow!("Bond index not found for edge"))
-            .with_context(|| format!("{}: failed to get bond index on src", context_name))?
-            .clone();
+            .with_context(|| format!("{}: failed to get bond index on src", context_name))?;
 
         // Get tensor at src node
         let tensor_src = self
@@ -926,14 +945,13 @@ where
             .with_context(|| format!("{}: tensor not found", context_name))?;
 
         // Build left_inds = all indices except dst bond
-        let left_inds: Vec<T::Index> = tensor_src
-            .external_indices()
+        let tensor_external_indices = tensor_src.external_indices();
+        let left_inds: Vec<T::Index> = tensor_external_indices
             .iter()
-            .filter(|idx| *idx != &bond_on_src)
+            .filter(|idx| *idx != bond_on_src)
             .cloned()
             .collect();
 
-        let tensor_external_indices = tensor_src.external_indices();
         if left_inds.len() == tensor_external_indices.len() {
             return Err(anyhow::anyhow!(
                 "Cannot process node {:?}: its tensor does not carry the bond to {:?}",
@@ -982,9 +1000,14 @@ where
             )
         })?;
 
-        // Update bond index FIRST, so replace_tensor validation matches
+        // Update bond index FIRST, so the connection check below matches.
+        // `src` and `dst` are the endpoints of `edge`, found above through
+        // `edges_connecting`, so the old bond is the one registered on `edge`
+        // (`rebind_edge_bond` still rejects a mismatch) and the endpoint
+        // site spaces are rewritten by the two tensor replacements below.
         let new_bond_index = factorize_result.bond_index;
-        self.replace_edge_bond(edge, new_bond_index.clone())
+        let old_bond_index = bond_on_src.clone();
+        self.rebind_edge_bond(edge, &old_bond_index, new_bond_index.clone())
             .with_context(|| format!("{}: failed to update edge bond index", context_name))?;
 
         // Update tensors
@@ -993,14 +1016,15 @@ where
         self.replace_tensor(dst, updated_dst_tensor)
             .with_context(|| format!("{}: failed to replace tensor at dst node", context_name))?;
 
-        // Set ortho_towards to point towards dst (canonical_region direction)
+        // Point ortho_towards at dst (canonical_region direction). `dst` is an
+        // endpoint of `edge` by construction, which is all that
+        // `set_edge_ortho_towards` would validate.
         let dst_name = self
             .graph
             .node_name(dst)
             .ok_or_else(|| anyhow::anyhow!("Dst node name not found"))?
             .clone();
-        self.set_edge_ortho_towards(edge, Some(dst_name))
-            .with_context(|| format!("{}: failed to set ortho_towards", context_name))?;
+        self.set_ortho_towards(&new_bond_index, Some(dst_name));
 
         Ok(())
     }
@@ -1045,43 +1069,9 @@ where
             return Ok(None);
         }
 
-        // Validate that all connection indices exist in the new tensor
-        let edges = self.edges_for_node(node);
-        let connection_indices: Vec<T::Index> = edges
-            .iter()
-            .filter_map(|(edge_idx, _neighbor)| self.bond_index(*edge_idx).cloned())
-            .collect();
-
-        // Check if all connection indices are present in the new tensor
+        // Validate the connection indices and work out the new site space
         let new_tensor_indices = new_tensor.external_indices();
-        let common = common_inds(&connection_indices, &new_tensor_indices);
-        if common.len() != connection_indices.len() {
-            return Err(TreeTNOperationError::invalid_graph(
-                anyhow::anyhow!(
-                    "New tensor is missing {} connection index(es): found {} out of {} required indices",
-                    connection_indices.len() - common.len(),
-                    common.len(),
-                    connection_indices.len()
-                )
-                .context("replace_tensor: new tensor must contain all indices used in connections"),
-            ));
-        }
-
-        // Get node name for site_index_network update
-        let node_name = self
-            .graph
-            .node_name(node)
-            .ok_or_else(|| anyhow::anyhow!("Node name not found"))?
-            .clone();
-
-        // Calculate new physical indices: all indices minus connection indices
-        let connection_indices_set: HashSet<T::Index> =
-            connection_indices.iter().cloned().collect();
-        let new_physical_indices: HashSet<T::Index> = new_tensor_indices
-            .iter()
-            .filter(|idx| !connection_indices_set.contains(idx))
-            .cloned()
-            .collect();
+        let new_physical_indices = self.checked_site_space_update(node, &new_tensor_indices)?;
 
         // All validations passed, replace the tensor
         let old_tensor = self
@@ -1092,10 +1082,85 @@ where
 
         // Update site_index_network with new physical indices
         // This properly updates both the site_space and the index_to_node mapping
-        self.site_index_network
-            .set_site_space(&node_name, new_physical_indices)?;
+        if let Some(new_physical_indices) = new_physical_indices {
+            let node_name = self
+                .graph
+                .node_name(node)
+                .ok_or_else(|| anyhow::anyhow!("Node name not found"))?
+                .clone();
+            self.site_index_network
+                .set_site_space(&node_name, new_physical_indices)?;
+        }
 
         Ok(old_tensor)
+    }
+
+    /// Check that `new_indices` carry every connection index of `node`, and
+    /// return the site space the node must have afterwards, or `None` when it
+    /// is unchanged.
+    ///
+    /// Shared by [`Self::replace_tensor`] and every sweep, so the error text
+    /// and the site-space rule have one definition. The connection indices are
+    /// found by scanning the node's edges, without collecting them. The site
+    /// space counts as unchanged only when the non-connection indices of
+    /// `new_indices` and the current site space have equal counts and contain
+    /// each other, so a duplicated index falls through to the rewrite; skipping
+    /// the rewrite is then a no-op for `set_site_space`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-graph error when a connection index is missing, or
+    /// when the node name cannot be resolved.
+    fn checked_site_space_update(
+        &self,
+        node: NodeIndex,
+        new_indices: &[T::Index],
+    ) -> std::result::Result<Option<HashSet<T::Index>>, TreeTNOperationError> {
+        let connections = || {
+            self.graph
+                .graph()
+                .edges(node)
+                .filter_map(|edge| self.bond_index(edge.id()))
+        };
+        let required = connections().count();
+        let found = connections()
+            .filter(|bond| new_indices.contains(bond))
+            .count();
+        if found != required {
+            return Err(TreeTNOperationError::invalid_graph(
+                anyhow::anyhow!(
+                    "New tensor is missing {} connection index(es): found {} out of {} required indices",
+                    required - found,
+                    found,
+                    required
+                )
+                .context("replace_tensor: new tensor must contain all indices used in connections"),
+            ));
+        }
+
+        // Get node name for site_index_network update
+        let node_name = self
+            .graph
+            .node_name(node)
+            .ok_or_else(|| anyhow::anyhow!("Node name not found"))?;
+        let is_physical = |index: &&T::Index| !connections().any(|bond| bond == *index);
+        let unchanged = self
+            .site_index_network
+            .site_space(node_name)
+            .is_some_and(|site| {
+                new_indices.iter().filter(is_physical).count() == site.len()
+                    && new_indices
+                        .iter()
+                        .filter(is_physical)
+                        .all(|index| site.contains(index))
+                    && site.iter().all(|index| new_indices.contains(index))
+            });
+        if unchanged {
+            return Ok(None);
+        }
+        // Calculate new physical indices: all indices minus connection indices
+        let new_physical_indices = new_indices.iter().filter(is_physical).cloned().collect();
+        Ok(Some(new_physical_indices))
     }
 
     /// Get the bond index for a given edge.
@@ -1118,6 +1183,33 @@ where
                 (edge.id(), target)
             })
             .collect()
+    }
+
+    /// Swap `edge`'s bond index and its link and orthogonality registrations.
+    ///
+    /// This is the part of [`Self::replace_edge_bond`] that does not touch the
+    /// site spaces; the caller owns the site-space update.
+    fn rebind_edge_bond(
+        &mut self,
+        edge: EdgeIndex,
+        old_bond_index: &T::Index,
+        new_bond_index: T::Index,
+    ) -> std::result::Result<(), TreeTNOperationError> {
+        // Update the bond index
+        *self
+            .bond_index_mut(edge)
+            .ok_or_else(|| anyhow::anyhow!("Bond index not found"))? = new_bond_index.clone();
+
+        // Update link_index_network: old id -> new id
+        self.link_index_network
+            .replace_index(old_bond_index, &new_bond_index, edge)
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+        // Update ortho_towards key if present
+        if let Some(dir) = self.ortho_towards.remove(old_bond_index) {
+            self.ortho_towards.insert(new_bond_index, dir);
+        }
+        Ok(())
     }
 
     /// Replace the bond index for an edge (e.g., after SVD creates a new bond index).
@@ -1159,20 +1251,7 @@ where
             .ok_or_else(|| anyhow::anyhow!("Node name for target not found"))?
             .clone();
 
-        // Update the bond index
-        *self
-            .bond_index_mut(edge)
-            .ok_or_else(|| anyhow::anyhow!("Bond index not found"))? = new_bond_index.clone();
-
-        // Update link_index_network: old id -> new id
-        self.link_index_network
-            .replace_index(&old_bond_index, &new_bond_index, edge)
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-        // Update ortho_towards key if present
-        if let Some(dir) = self.ortho_towards.remove(&old_bond_index) {
-            self.ortho_towards.insert(new_bond_index.clone(), dir);
-        }
+        self.rebind_edge_bond(edge, &old_bond_index, new_bond_index.clone())?;
 
         // Update site_index_network:
         // - Old bond index becomes physical again
@@ -2467,19 +2546,6 @@ where
 
         Ok(())
     }
-}
-
-// ============================================================================
-// Helper functions
-// ============================================================================
-
-/// Find common indices between two slices of indices.
-pub(crate) fn common_inds<I: IndexLike>(inds_a: &[I], inds_b: &[I]) -> Vec<I> {
-    inds_a
-        .iter()
-        .filter(|idx| inds_b.iter().any(|other| other == *idx))
-        .cloned()
-        .collect()
 }
 
 #[cfg(test)]

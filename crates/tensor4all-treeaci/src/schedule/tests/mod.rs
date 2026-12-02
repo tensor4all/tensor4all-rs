@@ -1,13 +1,15 @@
 use std::{cell::Cell, collections::HashSet};
 
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
-use tensor4all_treetn::{CanonicalForm, TreeTN};
+use tensor4all_treetn::TreeTN;
 
 use super::{
     convergence_criterion, current_state_is_rank_limited, global_injection_capacities,
     run_directional_pass, run_local_sweeps, track_rank_stability, PassDirection,
 };
 use crate::global_guard::input_evaluator_debug_stats;
+use crate::residual_refresh::refresh_stale_residuals;
+use crate::test_support::{branched_product_inputs, product_of_two};
 use crate::transaction::update_edge_transaction;
 use crate::{state::TreeAciState, TreeAciError, TreeAciOptions, TreeAciTermination};
 
@@ -120,7 +122,7 @@ fn path_pass_matches_train_endpoint_order_and_exact_reverse() {
     assert_eq!(forward.update_count(), 3);
     assert_eq!(reverse.update_count(), 3);
     assert_eq!(state.output.canonical_region(), &HashSet::from([3]));
-    assert_eq!(state.output.canonical_form(), Some(CanonicalForm::CI));
+    assert_eq!(state.output.canonical_form(), None);
 }
 
 #[test]
@@ -189,7 +191,7 @@ fn failed_update_preserves_all_commits_before_the_failing_edge() {
     assert!(matches!(result, Err(TreeAciError::Callback { .. })));
     assert_eq!(state.generation, generation_before + 1);
     assert_eq!(state.output.canonical_region(), &HashSet::from([2]));
-    assert_eq!(state.output.canonical_form(), Some(CanonicalForm::CI));
+    assert_eq!(state.output.canonical_form(), None);
     state.output.verify_internal_consistency().unwrap();
 }
 
@@ -478,4 +480,361 @@ fn rank_limit_and_capacity_policy_preserve_mixed_cut_and_tolerance_semantics() {
     assert!(current_state_is_rank_limited(&state, &saturated));
     state.edge_errors.fill(0.0);
     assert!(!current_state_is_rank_limited(&state, &saturated));
+}
+
+/// Directed edge `from -> to` of a prepared problem with `usize` node names.
+fn directed_between(state: &TreeAciState<'_, f64, usize>, from: usize, to: usize) -> usize {
+    state
+        .problem
+        .directed_edges
+        .iter()
+        .position(|edge| edge.from == from && edge.to == to)
+        .unwrap()
+}
+
+#[test]
+fn return_pass_recommits_off_spine_bonds_the_guard_enlarged() {
+    // Spine 0-1-2-3 from root 0, with the branch 1-4-{5, 6} and the leaf 2-7.
+    let edges = [(0, 1), (1, 2), (2, 3), (1, 4), (4, 5), (4, 6), (2, 7)];
+    let physical = (0..8).map(|_| DynIndex::new_dyn(2)).collect::<Vec<_>>();
+    let inputs = vec![crate::test_support::random_decaying_tree::<f64>(
+        &edges,
+        &physical,
+        2,
+        0.5,
+        &mut crate::test_support::SplitMix(5),
+    )];
+    let options = TreeAciOptions {
+        root: Some(0),
+        tolerance: 0.3,
+        ..TreeAciOptions::default()
+    };
+    let mut state = TreeAciState::<f64, usize>::initialize(&inputs, &options).unwrap();
+    run_directional_pass(
+        &mut state,
+        &options,
+        PassDirection::Forward,
+        false,
+        &mut identity,
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+    assert_eq!(crate::test_support::pivot_basis_deviation(&state), 0.0);
+    // The junction rule (#1435) already spans binary leaf 5 after the
+    // forward pass. Guard injection can still enlarge 4 -> 1, but cannot
+    // add a third independent coordinate to 5 -> 4.
+    let leaf = directed_between(&state, 5, 4);
+    assert_eq!(state.edge_ranks[leaf / 2], 2);
+    assert_eq!(state.candidates.ids[leaf].len(), 2);
+    let capacities = global_injection_capacities(&state, &options);
+    let injected = crate::global_guard::inject_global_pivots(
+        &mut state,
+        &[vec![0, 1, 0, 1, 1, 1, 0, 1]],
+        &capacities,
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+    assert_eq!(injected, 1);
+    let step = |from, to| directed_between(&state, from, to);
+    let grown = |state: &TreeAciState<'_, f64, usize>, from, to| {
+        state
+            .candidate_set_outgrew_basis(directed_between(state, from, to))
+            .unwrap()
+    };
+    // Only the off-spine bond 4 -> 1 outgrows its basis.
+    assert!(grown(&state, 4, 1));
+    assert!(!grown(&state, 5, 4));
+    assert!(!grown(&state, 6, 4) && !grown(&state, 7, 2));
+    let expected = vec![step(3, 2), step(2, 1), step(1, 4), step(4, 1), step(1, 0)];
+
+    // The stored spine-only walk (`main` before #1450) breaks the pivot basis.
+    let mut spine_only = state.clone();
+    for phase in spine_only.problem.schedule.reverse.clone().iter() {
+        super::run_phase_serial(
+            &mut spine_only,
+            &options,
+            phase,
+            false,
+            &mut identity,
+            &mut Vec::new(),
+            &mut 0,
+            &mut crate::exec::Exec::Global,
+        )
+        .unwrap();
+    }
+    let broken = crate::test_support::pivot_basis_deviation(&spine_only);
+    assert!(broken > 0.5, "spine-only max|M - I| = {broken:e}");
+
+    let reverse = run_directional_pass(
+        &mut state,
+        &options,
+        PassDirection::Reverse,
+        false,
+        &mut identity,
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+    assert_eq!(reverse.updated_edges, expected);
+    let deviation = crate::test_support::pivot_basis_deviation(&state);
+    assert!(deviation <= 1e-12, "max|M - I| = {deviation:e}");
+    assert!(!grown(&state, 4, 1) && !grown(&state, 5, 4));
+    assert_eq!(state.output.canonical_region(), &HashSet::from([0]));
+}
+
+/// A return-pass re-commit (#1450) is an ordinary commit, so it expands
+/// across a unit vertex like any other (#1435). The expanded set is cut back
+/// before the next step, so the walk is the one without the expansion and the
+/// pivot basis holds after the pass.
+#[test]
+fn return_pass_recommits_expand_across_a_unit_vertex() {
+    // The tree of the test above, with the spine node 1 a unit vertex.
+    let edges = [(0, 1), (1, 2), (2, 3), (1, 4), (4, 5), (4, 6), (2, 7)];
+    let physical = (0..8)
+        .map(|node| DynIndex::new_dyn(if node == 1 { 1 } else { 2 }))
+        .collect::<Vec<_>>();
+    let inputs = vec![crate::test_support::random_decaying_tree::<f64>(
+        &edges,
+        &physical,
+        2,
+        0.5,
+        &mut crate::test_support::SplitMix(5),
+    )];
+    let options = TreeAciOptions {
+        root: Some(0),
+        tolerance: 0.3,
+        ..TreeAciOptions::default()
+    };
+    let mut state = TreeAciState::<f64, usize>::initialize(&inputs, &options).unwrap();
+    run_directional_pass(
+        &mut state,
+        &options,
+        PassDirection::Forward,
+        false,
+        &mut identity,
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+    let capacities = global_injection_capacities(&state, &options);
+    let injected = crate::global_guard::inject_global_pivots(
+        &mut state,
+        &[vec![1, 0, 0, 0, 1, 1, 0, 0]],
+        &capacities,
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+    assert_eq!(injected, 1);
+    let step = |from, to| directed_between(&state, from, to);
+    let grown = |state: &TreeAciState<'_, f64, usize>, from, to| {
+        state
+            .candidate_set_outgrew_basis(directed_between(state, from, to))
+            .unwrap()
+    };
+    // The injection enlarged the off-spine bond 4 -> 1 only.
+    assert!(grown(&state, 4, 1));
+    assert!(!grown(&state, 7, 2) && !grown(&state, 5, 4) && !grown(&state, 6, 4));
+    let neighbour = step(0, 1);
+    let neighbour_len = state.candidates.ids[neighbour].len();
+    let (down, up) = (step(1, 4), step(4, 1));
+    let expected_walk = vec![step(3, 2), step(2, 1), down, up, step(1, 0)];
+    crate::unit_vertex::expansion_debug_log::take();
+
+    let reverse = run_directional_pass(
+        &mut state,
+        &options,
+        PassDirection::Reverse,
+        false,
+        &mut identity,
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+
+    // The excursion 1 -> 4, 4 -> 1 re-commits the enlarged bond before the
+    // spine step 1 -> 0, as without the expansion.
+    assert_eq!(reverse.updated_edges, expected_walk);
+    // Both re-commits read the unit vertex 1 (rows of 1 -> 4, columns of
+    // 4 -> 1) and expand its rank-1 bond 0 -> 1 by leaf 0's other
+    // coordinate.
+    let log = crate::unit_vertex::expansion_debug_log::take();
+    let recommit_expansions = log
+        .iter()
+        .filter(|(forward, _)| [down, up].contains(forward))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        recommit_expansions,
+        vec![
+            (down, vec![(neighbour, neighbour_len)]),
+            (up, vec![(neighbour, neighbour_len)]),
+        ]
+    );
+    assert_eq!(state.candidates.ids[neighbour].len(), neighbour_len);
+    assert!(!grown(&state, 4, 1));
+    let deviation = crate::test_support::pivot_basis_deviation(&state);
+    assert!(deviation <= 1e-12, "max|M - I| = {deviation:e}");
+}
+
+fn branched_product_options(max_bond_dim: Option<usize>) -> TreeAciOptions<usize> {
+    TreeAciOptions {
+        enable_global_guard: false,
+        tolerance: 1.0e-3,
+        scale_tolerance: false,
+        min_sweeps: 1,
+        max_sweeps: 12,
+        max_bond_dim,
+        ..TreeAciOptions::default()
+    }
+}
+
+/// The first pass of a fresh run, replayed on its own state.
+fn replay_first_pass<'a>(
+    inputs: &'a [TreeTN<IdxTensor, usize>],
+    options: &TreeAciOptions<usize>,
+) -> (TreeAciState<'a, f64, usize>, super::PassReport) {
+    let mut state = TreeAciState::<f64, usize>::initialize(inputs, options).unwrap();
+    let report = run_directional_pass(
+        &mut state,
+        options,
+        PassDirection::Forward,
+        false,
+        &mut product_of_two,
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+    (state, report)
+}
+
+#[test]
+fn stale_residuals_that_hide_an_error_do_not_certify_a_stop() {
+    let (_, inputs) = branched_product_inputs();
+    let options = branched_product_options(None);
+    // Every recorded residual of pass 1 is within tolerance, and the Guard is
+    // off, so the old stop rule would stop here.
+    let (mut replay, first) = replay_first_pass(&inputs, &options);
+    assert!(first.max_error <= options.tolerance);
+    let refresh = refresh_stale_residuals(
+        &mut replay,
+        &options,
+        &mut product_of_two,
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+    assert_eq!(refresh.refreshed_edges, replay.edge_ranks.len() - 1);
+    let refreshed = super::recorded_max_error(&replay, &options);
+    assert!(refreshed > options.tolerance, "refreshed {refreshed:e}");
+
+    let mut state = TreeAciState::<f64, usize>::initialize(&inputs, &options).unwrap();
+    let history = run_local_sweeps(
+        &mut state,
+        &options,
+        &mut product_of_two,
+        &mut seeded_rng(),
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+
+    // Pass 1 records the refreshed maximum and does not stop; pass 2 stops
+    // on residuals that were re-measured on the output it returns.
+    assert_eq!(history.max_errors[0], refreshed);
+    assert_eq!(history.termination, TreeAciTermination::Converged);
+    assert_eq!(history.max_errors.len(), 2);
+    assert!(history.max_errors[1] <= options.tolerance);
+    assert_eq!(history.global_pivots_found, vec![0, 0]);
+    assert!(!history.needs_cleanup);
+    for edge in 0..state.edge_ranks.len() {
+        assert!(!state.residual_is_stale(edge).unwrap());
+    }
+    // Both stop attempts paid for a refresh on top of the two passes.
+    assert!(history.evaluated_points > first.evaluated_points + refresh.evaluated_points);
+}
+
+#[test]
+fn a_stop_that_survives_the_refresh_counts_its_points() {
+    let edges = [(0, 1), (1, 2), (1, 3)];
+    let inputs = vec![product_tree(&edges, 4)];
+    let options = TreeAciOptions {
+        enable_global_guard: false,
+        min_sweeps: 1,
+        ..TreeAciOptions::default()
+    };
+    let mut replay = TreeAciState::<f64, usize>::initialize(&inputs, &options).unwrap();
+    let first = run_directional_pass(
+        &mut replay,
+        &options,
+        PassDirection::Forward,
+        false,
+        &mut identity,
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+    let refresh = refresh_stale_residuals(
+        &mut replay,
+        &options,
+        &mut identity,
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+    assert_eq!(refresh.refreshed_edges, edges.len() - 1);
+    assert!(refresh.evaluated_points > 0);
+
+    let mut state = TreeAciState::<f64, usize>::initialize(&inputs, &options).unwrap();
+    let history = run_local_sweeps(
+        &mut state,
+        &options,
+        &mut identity,
+        &mut seeded_rng(),
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+
+    // The rank-1 input is reproduced exactly, so the refreshed residuals are
+    // within tolerance and pass 1 stops.
+    assert_eq!(history.termination, TreeAciTermination::Converged);
+    assert_eq!(history.max_errors.len(), 1);
+    assert!(history.max_errors[0] <= options.tolerance);
+    assert_eq!(
+        history.evaluated_points,
+        first.evaluated_points + refresh.evaluated_points
+    );
+}
+
+#[test]
+fn stop_rules_that_fail_on_recorded_residuals_skip_the_refresh() {
+    let (_, inputs) = branched_product_inputs();
+    // Rank-limited: the cap of 3 leaves a recorded residual above tolerance.
+    let limited = branched_product_options(Some(3));
+    let (_, first) = replay_first_pass(&inputs, &limited);
+    assert!(first.max_error > limited.tolerance);
+    let mut state = TreeAciState::<f64, usize>::initialize(&inputs, &limited).unwrap();
+    let history = run_local_sweeps(
+        &mut state,
+        &limited,
+        &mut product_of_two,
+        &mut seeded_rng(),
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+    assert_eq!(history.termination, TreeAciTermination::RankLimited);
+    assert_eq!(history.max_errors, vec![first.max_error]);
+    assert_eq!(history.evaluated_points, first.evaluated_points);
+
+    // Within tolerance but short of the dwell: pass 1 cannot stop, so its
+    // residuals stay as recorded (a refresh would raise them above the
+    // tolerance; see the test above).
+    let dwell = TreeAciOptions {
+        min_sweeps: 2,
+        ..branched_product_options(None)
+    };
+    let (_, first) = replay_first_pass(&inputs, &dwell);
+    assert!(first.max_error <= dwell.tolerance);
+    let mut state = TreeAciState::<f64, usize>::initialize(&inputs, &dwell).unwrap();
+    let history = run_local_sweeps(
+        &mut state,
+        &dwell,
+        &mut product_of_two,
+        &mut seeded_rng(),
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+    assert_eq!(history.max_errors[0], first.max_error);
+    assert!(history.max_errors.len() > 1);
 }
