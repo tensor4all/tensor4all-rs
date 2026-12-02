@@ -98,3 +98,19 @@ small. The retry rate on drop-heavy inputs, the coverage of owner-supplied
 allocation bounds and the dispatch costs remain open. The proposal needs
 serial-equivalence tests before numerical or performance claims about
 lane execution.
+
+## Serial region trial
+
+The shape pass and pair count remain level-wide. A private region entry
+groups the fallible budget and child-limit checks with candidate selection
+in canonical order. Candidate evaluation receives the retained prefix
+separately from its immutable inputs so allocation and candidate costs
+stay independent of admission.
+
+The same small serial fixtures pass before and after the extraction. They
+pin split keys, stored values, kept error bits, and attempted-work counters.
+Moving child-limit validation ahead of the ordered region trial loses the
+earlier typed error. Resetting the retained item prefix admits a split
+that should fail at its second child. The corresponding tests fail with
+those temporary changes. Engine migration, byte reservations and
+parallel equivalence remain separate implementation work.

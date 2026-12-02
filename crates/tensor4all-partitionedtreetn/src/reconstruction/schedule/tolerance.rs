@@ -173,6 +173,49 @@ where
     Ok((context.options.max_work_items, "max_work_items"))
 }
 
+/// Inputs shared by every region trial in a prepared level.
+struct LevelTrial<'a, 'ctx, V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    context: &'a ProbeContext<'ctx, V>,
+    level_index: usize,
+    wanted: Option<&'a [InputKey]>,
+    allowance: f64,
+    total_pairs: usize,
+}
+
+impl<V> LevelTrial<'_, '_, V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    /// Keep fallible region setup and candidate selection in one ordered trial.
+    fn run_region(
+        &self,
+        region: &OutputKey,
+        items: &BTreeMap<InputKey, Item<V>>,
+        shape: MergeShape,
+        retained: RetainedWork,
+        counters: &mut MergeCounters,
+    ) -> Result<Candidate<V>> {
+        let budget = if self.total_pairs == 0 {
+            0.0
+        } else {
+            finite(self.allowance * (shape.pairs as f64 / self.total_pairs as f64).sqrt())?
+        };
+        let trial = RegionTrial {
+            context: self.context,
+            region,
+            items,
+            wanted: self.wanted,
+            budget,
+            shape,
+            max_children: child_limit(self.context, shape)?,
+        };
+        trial.choose(self.level_index, retained, counters)
+    }
+}
+
 /// Immutable inputs and allocation shared by alternative probes of one region.
 struct RegionTrial<'a, 'ctx, V>
 where
@@ -185,7 +228,6 @@ where
     budget: f64,
     shape: MergeShape,
     max_children: (usize, &'static str),
-    retained: RetainedWork,
 }
 
 impl<V> RegionTrial<'_, '_, V>
@@ -196,6 +238,7 @@ where
         &self,
         axes: &[usize],
         kind: Kind,
+        mut retained: RetainedWork,
         counters: &mut MergeCounters,
     ) -> Result<Candidate<V>> {
         let context = self.context;
@@ -218,13 +261,14 @@ where
         let child_context = ProbeContext { share, ..*context };
         let mut regions = Vec::with_capacity(keys.len());
         let mut parameters = 0usize;
-        let mut retained = self.retained;
         for key in keys {
             let projector = context.geometry.output_projector(&key)?;
             let mut incurred = 0.0;
             let mut merged =
                 restrict_and_merge(&child_context, items, &projector, counters, &mut incurred)?;
             merged.retain(|_, item| !item.terms.is_empty());
+            // INVARIANT: the incoming prefix only affects these per-child
+            // admission checks. Shares and candidate costs use local inputs.
             retained.include(&merged, context.options)?;
             parameters = checked_add(parameters, region_parameters(&merged)?)?;
             regions.push((key, merged, incurred));
@@ -243,25 +287,31 @@ where
         &self,
         axes: &[usize],
         kind: Kind,
+        retained: RetainedWork,
         counters: &mut MergeCounters,
     ) -> Result<Option<Candidate<V>>> {
-        match self.candidate(axes, kind, counters) {
+        match self.candidate(axes, kind, retained, counters) {
             Ok(candidate) => Ok(Some(candidate)),
             Err(PartitionedTreeTNError::ResourceLimit { .. }) => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    fn choose(&self, level_index: usize, counters: &mut MergeCounters) -> Result<Candidate<V>> {
+    fn choose(
+        &self,
+        level_index: usize,
+        retained: RetainedWork,
+        counters: &mut MergeCounters,
+    ) -> Result<Candidate<V>> {
         let context = self.context;
         let region = self.region;
 
-        let mut incumbent = self.candidate(&[], Kind::Unsplit, counters)?;
+        let mut incumbent = self.candidate(&[], Kind::Unsplit, retained, counters)?;
         let unsplit_parameters = incumbent.parameters;
         let axes = context.geometry.refining_axes(region, level_index);
         let mut passing = Vec::new();
         for &axis in &axes {
-            let Some(probe) = self.probe(&[axis], Kind::Single(axis), counters)? else {
+            let Some(probe) = self.probe(&[axis], Kind::Single(axis), retained, counters)? else {
                 continue;
             };
             if split_pays(unsplit_parameters, probe.parameters) {
@@ -279,7 +329,7 @@ where
             // incumbent and a single probe own candidate tensors at any instant.
         }
         if let Some(probe) = if passing.len() > 1 {
-            self.probe(&passing, Kind::Joint, counters)?
+            self.probe(&passing, Kind::Joint, retained, counters)?
         } else {
             None
         } {
@@ -326,27 +376,19 @@ where
     let total_pairs = shapes
         .iter()
         .try_fold(0usize, |total, shape| checked_add(total, shape.pairs))?;
+    let trial = LevelTrial {
+        context,
+        level_index,
+        wanted,
+        allowance,
+        total_pairs,
+    };
     let mut next = BTreeMap::new();
     let mut components = BTreeMap::new();
     let mut retained = RetainedWork::default();
     // INVARIANT: shapes and level entries use the same deterministic BTree order.
     for ((region, items), shape) in level.into_iter().zip(shapes) {
-        let budget = if total_pairs == 0 {
-            0.0
-        } else {
-            finite(allowance * (shape.pairs as f64 / total_pairs as f64).sqrt())?
-        };
-        let trial = RegionTrial {
-            context,
-            region: &region,
-            items: &items,
-            wanted,
-            budget,
-            shape,
-            max_children: child_limit(context, shape)?,
-            retained,
-        };
-        let chosen = trial.choose(level_index, counters)?;
+        let chosen = trial.run_region(&region, &items, shape, retained, counters)?;
         retained = chosen.retained;
         for (key, items, incurred) in chosen.regions {
             if incurred > 0.0 {
