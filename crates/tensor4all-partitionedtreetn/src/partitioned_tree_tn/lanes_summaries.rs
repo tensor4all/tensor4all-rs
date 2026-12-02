@@ -1,18 +1,210 @@
 //! Per-patch norms, global norms, and patch distances on caller-owned
 //! scheduler lanes (#1575, #1495).
 
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 
+use anyhow::Context as _;
 use hataori_tenferro::TenferroLanes;
-use tensor4all_core::AnyScalar;
-use tensor4all_treetn::{SumEngine, TreeTN};
+use num_complex::{Complex32, Complex64};
+use tensor4all_core::{
+    conj_on_session, contract_pair_on_session, dense_values_on_session, AnyScalar, IdxTensor,
+    PairwiseContractionOptions, TensorVectorSpace,
+};
+use tensor4all_treetn::{SumEngine, TreeTN, TreeTNOperationError};
 
 use super::lanes_map::run_in_lanes;
-use super::{ensure_covered, ensure_no_derived_regions, PartitionedTreeTN};
+use super::{
+    ensure_covered, ensure_no_derived_regions, ensure_refinement_within, ensure_union_disjoint,
+    nonempty_templates, PartitionedTreeTN, AUTOMATIC_REFINEMENT_LIMIT,
+};
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
-use crate::subdomain_tree_tn::{ensure_same_dtype, ensure_same_tree_structure, SubDomainTreeTN};
+use crate::subdomain_tree_tn::{
+    ensure_same_dtype, ensure_same_tree_structure, ScalarKind, SubDomainTreeTN,
+};
+
+enum LaneScalar {
+    F32(f32),
+    F64(f64),
+    C32(Complex32),
+    C64(Complex64),
+}
+
+fn treetn_inner_scalar_on_session<V>(
+    left: &TreeTN<IdxTensor, V>,
+    right: &TreeTN<IdxTensor, V>,
+    scalar_kind: Option<ScalarKind>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> Result<LaneScalar>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if left.node_count() == 0 && right.node_count() == 0 {
+        return Ok(LaneScalar::F64(1.0));
+    }
+    if !left.share_equivalent_site_index_network(right) {
+        return Err(PartitionedTreeTNError::from(TreeTNOperationError::from(
+            anyhow::anyhow!("inner_on_lanes: TreeTNs must have the same topology and site indices"),
+        )));
+    }
+
+    let root_name = left
+        .node_names()
+        .into_iter()
+        .min()
+        .ok_or_else(|| anyhow::anyhow!("Cannot compute inner product of empty TreeTN"))
+        .context("inner_on_lanes: network must have at least one node")
+        .map_err(TreeTNOperationError::from)?;
+    let right_sim = right.sim_internal_inds();
+
+    let post_order = left
+        .site_index_network()
+        .post_order_dfs(&root_name)
+        .ok_or_else(|| anyhow::anyhow!("Root node {:?} not found", root_name))
+        .context("inner_on_lanes: failed to build post-order traversal")
+        .map_err(TreeTNOperationError::from)?;
+
+    let mut parent_of: HashMap<V, Option<V>> = HashMap::new();
+    parent_of.insert(root_name.clone(), None);
+    let mut stack = vec![root_name.clone()];
+    while let Some(node_name) = stack.pop() {
+        let mut neighbors: Vec<V> = left.site_index_network().neighbors(&node_name).collect();
+        neighbors.sort();
+        for neighbor in neighbors {
+            if parent_of.contains_key(&neighbor) {
+                continue;
+            }
+            parent_of.insert(neighbor.clone(), Some(node_name.clone()));
+            stack.push(neighbor);
+        }
+    }
+
+    let mut envs: HashMap<V, IdxTensor> = HashMap::new();
+
+    for node_name in post_order {
+        let node_idx_left = left
+            .node_index(&node_name)
+            .ok_or_else(|| anyhow::anyhow!("Node {:?} not found in self", node_name))
+            .context("inner_on_lanes: self node must exist")
+            .map_err(TreeTNOperationError::from)?;
+        let node_idx_right = right_sim
+            .node_index(&node_name)
+            .ok_or_else(|| anyhow::anyhow!("Node {:?} not found in other", node_name))
+            .context("inner_on_lanes: other node must exist")
+            .map_err(TreeTNOperationError::from)?;
+
+        let left_tensor = left
+            .tensor(node_idx_left)
+            .ok_or_else(|| anyhow::anyhow!("Tensor not found for node {:?}", node_name))
+            .context("inner_on_lanes: self tensor must exist")
+            .map_err(TreeTNOperationError::from)?;
+        let mut env = conj_on_session(session, left_tensor)
+            .map_err(|err| TreeTNOperationError::from(anyhow::Error::new(err)))?;
+
+        let mut children: Vec<V> = parent_of
+            .iter()
+            .filter_map(|(child, parent)| {
+                if parent.as_ref() == Some(&node_name) {
+                    Some(child.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        children.sort();
+
+        for child_name in children {
+            let child_env = envs
+                .remove(&child_name)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Missing child environment for child {:?} of node {:?}",
+                        child_name,
+                        node_name
+                    )
+                })
+                .map_err(TreeTNOperationError::from)?;
+            env = contract_pair_on_session(
+                session,
+                &env,
+                &child_env,
+                PairwiseContractionOptions::new(),
+            )
+            .map_err(|err| TreeTNOperationError::from(anyhow::Error::new(err)))?;
+        }
+
+        let right_tensor = right_sim
+            .tensor(node_idx_right)
+            .ok_or_else(|| anyhow::anyhow!("Tensor not found for node {:?}", node_name))
+            .context("inner_on_lanes: other tensor must exist")
+            .map_err(TreeTNOperationError::from)?;
+        env = contract_pair_on_session(
+            session,
+            &env,
+            right_tensor,
+            PairwiseContractionOptions::new(),
+        )
+        .map_err(|err| TreeTNOperationError::from(anyhow::Error::new(err)))?;
+
+        envs.insert(node_name, env);
+    }
+
+    let result_tensor = envs
+        .remove(&root_name)
+        .ok_or_else(|| anyhow::anyhow!("Root environment was not produced"))
+        .context("inner_on_lanes: root contraction failed")
+        .map_err(TreeTNOperationError::from)?;
+    if !envs.is_empty() {
+        return Err(PartitionedTreeTNError::from(TreeTNOperationError::from(
+            anyhow::anyhow!(
+                "inner_on_lanes: contraction left {} dangling environments",
+                envs.len()
+            ),
+        )));
+    }
+
+    let scalar = match scalar_kind {
+        Some(ScalarKind::F32) => {
+            let values = dense_values_on_session::<f32>(session, &result_tensor, &[])
+                .map_err(|err| TreeTNOperationError::from(anyhow::Error::new(err)))?;
+            let &value = values
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("inner_on_lanes: rank-0 f32 tensor is empty"))
+                .map_err(TreeTNOperationError::from)?;
+            LaneScalar::F32(value)
+        }
+        Some(ScalarKind::F64) | None => {
+            let values = dense_values_on_session::<f64>(session, &result_tensor, &[])
+                .map_err(|err| TreeTNOperationError::from(anyhow::Error::new(err)))?;
+            let &value = values
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("inner_on_lanes: rank-0 f64 tensor is empty"))
+                .map_err(TreeTNOperationError::from)?;
+            LaneScalar::F64(value)
+        }
+        Some(ScalarKind::C32) => {
+            let values = dense_values_on_session::<Complex32>(session, &result_tensor, &[])
+                .map_err(|err| TreeTNOperationError::from(anyhow::Error::new(err)))?;
+            let &value = values
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("inner_on_lanes: rank-0 c32 tensor is empty"))
+                .map_err(TreeTNOperationError::from)?;
+            LaneScalar::C32(value)
+        }
+        Some(ScalarKind::C64) => {
+            let values = dense_values_on_session::<Complex64>(session, &result_tensor, &[])
+                .map_err(|err| TreeTNOperationError::from(anyhow::Error::new(err)))?;
+            let &value = values
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("inner_on_lanes: rank-0 c64 tensor is empty"))
+                .map_err(TreeTNOperationError::from)?;
+            LaneScalar::C64(value)
+        }
+    };
+    Ok(scalar)
+}
 
 impl<V> PartitionedTreeTN<V>
 where
@@ -361,5 +553,129 @@ where
             },
         )?;
         results.into_iter().collect()
+    }
+
+    /// Compute the exact inner product `⟨self, other⟩ = Σ conj(self)_i * other_i`
+    /// on caller-owned scheduler lanes.
+    ///
+    /// This is the lanes counterpart of [`Self::inner`]: matching patch pairs are
+    /// contracted in canonical [`Self::iter`] order on each lane's explicit
+    /// `Session` without entering the process-global default backend, and the
+    /// per-pair scalar contributions are accumulated on the caller thread in
+    /// canonical patch-pair order. Results and first-error ordering are
+    /// bit-identical across lane counts (`1`, `2`, `4`, …) and match
+    /// [`Self::inner`] up to floating-point contraction rounding.
+    ///
+    /// Patches with equal projectors pair; a patch absent on one side is zero.
+    /// When the two operands have different patch layouts, both are refined onto
+    /// their common refinement via [`Self::refine_to_on_lanes`] (bounded by
+    /// [`AUTOMATIC_REFINEMENT_LIMIT`]) before pairing.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - Right-hand partition with the same tree structure and scalar dtype.
+    /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries
+    /// derived regions, [`PartitionedTreeTNError::Empty`] if either operand is empty,
+    /// [`PartitionedTreeTNError::OutsideCoverage`] if refinement encounters a region
+    /// outside coverage, [`PartitionedTreeTNError::OverlappingProjectors`],
+    /// [`PartitionedTreeTNError::TopologyMismatch`],
+    /// [`PartitionedTreeTNError::SiteIndexMismatch`],
+    /// [`PartitionedTreeTNError::DTypeMismatch`],
+    /// [`PartitionedTreeTNError::RefinementTooLarge`],
+    /// [`PartitionedTreeTNError::LaneFanOut`] when the lane executor fails, or the
+    /// first [`PartitionedTreeTNError::TreeTN`] error in canonical patch-pair order
+    /// when a patch inner product or explicit-`Session` admission fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hataori_tenferro::TenferroLanes;
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0_f64, 4.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let p = PartitionedTreeTN::from_subdomains(vec![
+    ///     SubDomainTreeTN::new(tree.clone(), Projector::from_pairs([(site.clone(), 0)])?)?,
+    ///     SubDomainTreeTN::new(tree, Projector::from_pairs([(site, 1)])?)?,
+    /// ])?;
+    /// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+    ///
+    /// let value = p.inner_on_lanes(&p, &mut lanes)?;
+    /// assert!((value.real() - 25.0).abs() < 1.0e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn inner_on_lanes(&self, other: &Self, lanes: &mut TenferroLanes) -> Result<AnyScalar> {
+        self.validate_contents()?;
+        other.validate_contents()?;
+        ensure_no_derived_regions(self.derived_regions())?;
+        ensure_no_derived_regions(other.derived_regions())?;
+        let (left_template, right_template) = nonempty_templates(self, other)?;
+        ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        let scalar_kind = left_template.scalar_kind()?;
+        ensure_same_dtype(scalar_kind, right_template.scalar_kind()?)?;
+
+        if ensure_union_disjoint(&self.data, &other.data).is_ok() {
+            return self.inner_patchwise_on_lanes(other, scalar_kind, lanes);
+        }
+        let atoms = Self::common_refinement(&[self, other])?;
+        ensure_refinement_within(atoms.len(), AUTOMATIC_REFINEMENT_LIMIT)?;
+        let left = self.refine_to_on_lanes(&atoms, lanes)?;
+        let right = other.refine_to_on_lanes(&atoms, lanes)?;
+        left.inner_patchwise_on_lanes(&right, scalar_kind, lanes)
+    }
+
+    fn inner_patchwise_on_lanes(
+        &self,
+        other: &Self,
+        scalar_kind: Option<ScalarKind>,
+        lanes: &mut TenferroLanes,
+    ) -> Result<AnyScalar> {
+        let pairs: Vec<(&SubDomainTreeTN<V>, &SubDomainTreeTN<V>)> = self
+            .ordered_patches()
+            .into_iter()
+            .filter_map(|left| other.data.get(left.projector()).map(|right| (left, right)))
+            .collect();
+        if pairs.is_empty() {
+            return Ok(if TensorVectorSpace::is_complex(self) {
+                AnyScalar::new_complex(0.0, 0.0)
+            } else {
+                AnyScalar::new_real(0.0)
+            });
+        }
+
+        let results = run_in_lanes(lanes, pairs, |(left, right), session| {
+            treetn_inner_scalar_on_session(left.data(), right.data(), scalar_kind, session)
+        })?;
+
+        let mut total: Option<AnyScalar> = None;
+        for result in results {
+            let term = match result? {
+                LaneScalar::F32(v) => AnyScalar::from_value(v),
+                LaneScalar::F64(v) => AnyScalar::from_value(v),
+                LaneScalar::C32(v) => AnyScalar::from_value(v),
+                LaneScalar::C64(v) => AnyScalar::from_value(v),
+            };
+            total = Some(match total {
+                Some(acc) => acc + term,
+                None => term,
+            });
+        }
+        Ok(total.unwrap_or_else(|| {
+            if TensorVectorSpace::is_complex(self) {
+                AnyScalar::new_complex(0.0, 0.0)
+            } else {
+                AnyScalar::new_real(0.0)
+            }
+        }))
     }
 }
