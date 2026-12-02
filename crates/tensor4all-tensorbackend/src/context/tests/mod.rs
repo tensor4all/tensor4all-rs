@@ -600,8 +600,8 @@ fn runtime_engine_uses_that_exact_owning_engine() {
     ));
 }
 
-/// A default pool built from a thread narrowed to one CPU is still sized and
-/// masked from the main thread's snapshot.
+/// A default pool opted in with `RAYON_NUM_THREADS` and built from a thread
+/// narrowed to one CPU still uses the main thread's mask snapshot.
 ///
 /// Its own test process: the first [`CpuBackend::new`] fixes the process-wide
 /// default, so another test in the same binary could legitimately resolve it
@@ -618,7 +618,7 @@ fn default_pool_from_a_narrowed_thread_uses_the_main_mask() {
             !main_cpus.is_empty(),
             "a running process has at least one CPU"
         );
-        let expected = std::thread::available_parallelism().unwrap().get();
+        let expected = 2;
         let first = main_cpus[0];
         let second = *main_cpus.get(1).unwrap_or(&first);
 
@@ -632,7 +632,7 @@ fn default_pool_from_a_narrowed_thread_uses_the_main_mask() {
         .unwrap();
         assert_eq!(
             threads, expected,
-            "the construction thread's one-CPU mask must not size the pool"
+            "the opted-in count applies from a narrowed construction thread"
         );
 
         // A second construction from another mask keeps the fixed count.
@@ -653,7 +653,7 @@ fn default_pool_from_a_narrowed_thread_uses_the_main_mask() {
             assert_eq!(
                 worker_cpus.len(),
                 expected,
-                "a resolved count above one starts that many workers"
+                "the opted-in count starts that many workers"
             );
             for (index, own) in worker_cpus.iter().enumerate() {
                 assert_eq!(
@@ -672,7 +672,7 @@ fn default_pool_from_a_narrowed_thread_uses_the_main_mask() {
             "--nocapture",
         ])
         .env(CHILD, "1")
-        .env_remove("RAYON_NUM_THREADS")
+        .env("RAYON_NUM_THREADS", "2")
         .env_remove("RAYON_RS_NUM_CPUS")
         .output()
         .unwrap();
@@ -785,7 +785,7 @@ fn wait_policy_sets_the_pools_spin_budget() {
         (CpuWaitPolicy::SpinPolls(0), 0),
         (CpuWaitPolicy::SpinPolls(7), 7),
     ] {
-        let (pool, _) = build_pool(Some(2), policy).expect("pool");
+        let (pool, _) = build_pool(2, policy).expect("pool");
         assert_eq!(pool.spin_polls(), expected, "{policy:?}");
     }
 }
@@ -812,4 +812,19 @@ fn backend_with_a_wait_policy_keeps_its_thread_count() {
         CpuBackend::with_threads_and_wait_policy(0, CpuWaitPolicy::Passive),
         Err(CpuThreadError::ZeroThreads)
     ));
+}
+
+/// The implicit process-global backend is serial: the caller owns the threads
+/// and no pool worker starts until the caller opts in.
+#[cfg(feature = "global-defaults")]
+#[test]
+fn global_default_backend_is_serial() {
+    let (threads, worker_cpus) =
+        with_default_backend(|backend| (backend.num_threads(), backend.worker_cpus()));
+    assert_eq!(threads, 1, "the implicit global backend is serial");
+    assert!(
+        worker_cpus.is_empty(),
+        "the implicit global backend starts no worker threads"
+    );
+    assert_eq!(CpuBackend::new().num_threads(), 1);
 }
