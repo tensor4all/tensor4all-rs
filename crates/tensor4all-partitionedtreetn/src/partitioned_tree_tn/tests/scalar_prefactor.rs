@@ -731,3 +731,139 @@ fn scalar_prefactor_add_and_mixed_sum_behavior() {
     assert_eq!(out.max_bond_dim(), 1);
     assert_dense_tol(out.data(), &expected.data().to_dense().unwrap(), 1e-11);
 }
+
+#[test]
+fn scalar_prefactor_axis_order_and_patch_order_key_parity_with_contract_local_exact() {
+    // Node 0 has two site indices [s0_in, s0_keep] plus bond; node 1 has [s1_in] plus bond.
+    // Replacing s0_in -> s0_out in place would leave [s0_out, s0_keep] for both operand orders,
+    // whereas contract_local_exact produces [s0_keep, s0_out] when target is left and
+    // [s0_out, s0_keep] when prefactor is left, changing PatchOrderKey.
+    let s0_in = DynIndex::new_dyn(2);
+    let s0_keep = DynIndex::new_dyn(2);
+    let s1_in = DynIndex::new_dyn(2);
+    let s0_out = s0_in.prime();
+    let s1_out = s1_in.prime();
+    let bond = DynIndex::new_dyn(2);
+    let unit = DynIndex::new_dyn(1);
+
+    let t0 = IdxTensor::from_dense(
+        vec![s0_in.clone(), s0_keep.clone(), bond.clone()],
+        (0..8).map(|i| (i as f64 + 1.0) / 5.0).collect(),
+    )
+    .unwrap();
+    let t1 =
+        IdxTensor::from_dense(vec![s1_in.clone(), bond], vec![1.0_f64, -0.5, 0.25, 2.0]).unwrap();
+    let target = partition(TreeTN::from_tensors(vec![t0, t1], vec![0, 1]).unwrap());
+
+    let p0 = IdxTensor::from_dense(
+        vec![s0_in, s0_out, unit.clone()],
+        vec![2.0_f64, 0.0, 0.0, 2.0],
+    )
+    .unwrap();
+    let p1 =
+        IdxTensor::from_dense(vec![s1_in, s1_out, unit], vec![-1.5_f64, 0.0, 0.0, -1.5]).unwrap();
+    let prefactor = partition(TreeTN::from_tensors(vec![p0, p1], vec![0, 1]).unwrap());
+
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
+    for (a, b, label) in [
+        (&target, &prefactor, "target * prefactor"),
+        (&prefactor, &target, "prefactor * target"),
+    ] {
+        let a_data = a.get(&Projector::new()).unwrap().data();
+        let b_data = b.get(&Projector::new()).unwrap().data();
+        let ref_tree = contraction::contract_local_exact(
+            a_data,
+            b_data,
+            &0,
+            contraction::ContractionTopology::PruneScalarSubtrees,
+        )
+        .unwrap();
+        let ref_patch = SubDomainTreeTN::from_treetn(ref_tree).unwrap();
+
+        let serial = a
+            .contract(b, &0, truncating(ContractionMethod::Zipup))
+            .unwrap();
+        let serial_patch = serial.get(&Projector::new()).unwrap();
+        assert_eq!(
+            serial_patch.data().node_site_indices(&0),
+            ref_patch.data().node_site_indices(&0),
+            "serial site axis order mismatch for {label}"
+        );
+        assert_eq!(
+            serial_patch.patch_order_key(),
+            ref_patch.patch_order_key(),
+            "serial patch_order_key mismatch for {label}"
+        );
+
+        let on_lanes = a
+            .contract_on_lanes(
+                b,
+                &0,
+                truncating(ContractionMethod::Zipup),
+                None,
+                &mut lanes,
+            )
+            .unwrap();
+        let lanes_patch = on_lanes.get(&Projector::new()).unwrap();
+        assert_eq!(
+            lanes_patch.data().node_site_indices(&0),
+            ref_patch.data().node_site_indices(&0),
+            "lanes site axis order mismatch for {label}"
+        );
+        assert_eq!(
+            lanes_patch.patch_order_key(),
+            ref_patch.patch_order_key(),
+            "lanes patch_order_key mismatch for {label}"
+        );
+    }
+}
+
+#[test]
+fn scalar_prefactor_non_contract_ops_truncate_refine_to_add_truncated() {
+    let s0: Vec<_> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let s1: Vec<_> = s0.iter().map(DynIndex::prime).collect();
+    let prefactor = partition(build_scalar_identity_tree(
+        &s0,
+        &s1,
+        &[2.0_f64, -1.5],
+        0.0,
+        false,
+    ));
+    let expected_dense = prefactor
+        .get(&Projector::new())
+        .unwrap()
+        .data()
+        .to_dense()
+        .unwrap();
+
+    // 1. truncate on a (s_in, s_out) prefactor patch
+    let mut truncated = prefactor.get(&Projector::new()).unwrap().clone();
+    truncated
+        .truncate(&0, tensor4all_treetn::TruncationOptions::default())
+        .unwrap();
+    assert_dense_tol(truncated.data(), &expected_dense, 1e-11);
+
+    // 2. refine_to on a (s_in, s_out) prefactor patch
+    let layout = vec![
+        Projector::from_pairs([(s0[0].clone(), 0)]).unwrap(),
+        Projector::from_pairs([(s0[0].clone(), 1)]).unwrap(),
+    ];
+    let refined = prefactor.refine_to(&layout).unwrap();
+    assert_eq!(refined.len(), 2);
+    assert_dense_tol(&refined.to_treetn().unwrap(), &expected_dense, 1e-11);
+
+    // 3. add_truncated of a prefactor patch with itself
+    let doubled = prefactor
+        .add_truncated(
+            &prefactor,
+            &0,
+            tensor4all_treetn::TruncationOptions::default(),
+        )
+        .unwrap();
+    let expected_doubled = expected_dense.add(&expected_dense).unwrap();
+    assert_dense_tol(
+        doubled.get(&Projector::new()).unwrap().data(),
+        &expected_doubled,
+        1e-11,
+    );
+}
