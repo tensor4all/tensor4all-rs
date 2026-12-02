@@ -597,9 +597,23 @@ where
                 session,
             )
             .context("Failed to contract state with operator on session")?,
+        ContractionMethod::Src => crate::treetn::contraction::contract_on_session(
+            &transformed_state,
+            full_operator.mpo(),
+            &center,
+            ContractionOptions {
+                method: options.method,
+                max_bond_dim: options.max_bond_dim,
+                svd_policy: options.svd_policy,
+                qr_rtol: options.qr_rtol,
+                src_options: options.src_options,
+                ..ContractionOptions::default()
+            },
+            session,
+        )?,
         other => {
             return Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
-                "apply_linear_operator_on_session supports ApplyOptions::naive() and ApplyOptions::zipup(), got {other:?}; use ApplyOptions::naive() for an exact residual"
+                "apply_linear_operator_on_session supports ApplyOptions::naive(), ApplyOptions::zipup(), and chain ApplyOptions::src(); got {other:?}"
             )));
         }
     };
@@ -766,8 +780,8 @@ where
 /// caller-owned explicit [`Session`](tensor4all_tensorbackend::explicit::Session).
 ///
 /// Mirrors [`apply_linear_operator_to_indices`] without entering the
-/// process-global execution backend. Supports `ApplyOptions::naive()` and
-/// `ApplyOptions::zipup()`.
+/// process-global execution backend. Supports `ApplyOptions::naive()`,
+/// `ApplyOptions::zipup()`, and `ApplyOptions::src()` for chains centered at an endpoint.
 ///
 /// # Arguments
 /// * `operator` - Operator to rebind and apply.
@@ -822,7 +836,7 @@ where
 ///     &state,
 ///     &[(op_input, state_index.clone())],
 ///     &[(op_output, state_index)],
-///     ApplyOptions::zipup(),
+///     ApplyOptions::src().with_max_bond_dim(1),
 ///     &mut session,
 /// )?;
 /// let node = result.node_index(&0).ok_or("missing node")?;

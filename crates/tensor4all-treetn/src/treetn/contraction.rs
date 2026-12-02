@@ -3755,9 +3755,9 @@ where
 /// `session`, so no stage enters the process-global execution backend.
 ///
 /// Supports [`ContractionMethod::Zipup`] and [`ContractionMethod::Fit`]
-/// (including [`FactorizeAlg::RSVD`]). [`ContractionMethod::Src`] and
-/// [`ContractionMethod::Naive`] are not supported on an explicit session and
-/// return [`TreeTNOperationError::InvalidConfiguration`].
+/// (including [`FactorizeAlg::RSVD`]), and [`ContractionMethod::Src`] on chains
+/// of untracked dense host tensors with an endpoint as the center. For SRC on a
+/// rooted tree, use [`contract_in`].
 ///
 /// # Arguments
 ///
@@ -3769,10 +3769,10 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`TreeTNOperationError::InvalidConfiguration`] when `options` fails
-/// validation or selects [`ContractionMethod::Src`] or
-/// [`ContractionMethod::Naive`], or a [`TreeTNOperationError`] when topology
-/// validation, contraction, or factorization on `session` fails.
+/// Returns [`TreeTNOperationError::InvalidConfiguration`] for
+/// [`ContractionMethod::Naive`] or an SRC topology or center that requires the
+/// rooted-tree path. Propagates option validation and errors in topology,
+/// operand admission, contraction, or factorization on the supplied session.
 ///
 /// # Examples
 ///
@@ -3837,9 +3837,20 @@ where
             fit_options_from(&options),
             session,
         ),
-        ContractionMethod::Src => Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
-            "contract_on_session does not support ContractionMethod::Src; use ContractionMethod::Zipup or ContractionMethod::Fit"
-        ))),
+        ContractionMethod::Src => {
+            if !tn_a.chain_order(center).is_some_and(|chain| chain.last() == Some(center)) {
+                return Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
+                    "contract_on_session supports SRC on chains centered at an endpoint; use contract_in for rooted-tree SRC"
+                )));
+            }
+            let rank = options.max_bond_dim.or(options.src_options.max_rank)
+                .ok_or_else(|| anyhow::anyhow!("contract: SRC requires a finite output rank"))?;
+            let rng = ChaCha8Rng::seed_from_u64(options.src_options.seed);
+            src_chain::contract_using(
+                tn_a, tn_b, center, options.svd_policy, rank, &options.src_options, rng,
+                &SessionViewLeaves::new(session),
+            ).map_err(TreeTNOperationError::from)
+        }
         ContractionMethod::Naive => Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
             "contract_on_session does not support ContractionMethod::Naive; use ContractionMethod::Zipup or ContractionMethod::Fit"
         ))),

@@ -14,19 +14,17 @@ use anyhow::Result;
 use rand::Rng;
 use std::hash::Hash;
 
-use tensor4all_core::{
-    Canonical as FactorizeCanonical, FactorizeAlg, IndexLike, SvdTruncationPolicy, TensorLike,
-};
+use tensor4all_core::{IndexLike, SvdTruncationPolicy, TensorLike};
 use tensor4all_tensorbackend::ExecutionContext;
 
 use super::src_probe::{
-    connect_result_edge, contract_prefix_with_probed_site_pair_batch_range, contract_retaining,
-    contract_site_pair, factorize_probe_batches, initial_width, local_output_indices,
-    local_site_pairs, mark_result_canonical, maximum_site_width, probed_site_pair_batch_range,
-    product_dim, ProbeBank,
+    connect_result_edge, contract_prefix_with_probed_site_pair_batch_range_using,
+    contract_retaining_using, contract_site_pair_using, factorize_probe_batches_using,
+    initial_width, local_output_indices, local_site_pairs, mark_result_canonical,
+    maximum_site_width, probed_site_pair_batch_range_using, product_dim, ContextSrcOps, ProbeBank,
+    SrcCenterOps, SrcOps,
 };
 use super::{SrcOptions, TreeTN};
-use crate::algorithm::CanonicalForm;
 
 #[allow(clippy::too_many_arguments)]
 /// Execute the paper's successive randomized compression schedule on a chain.
@@ -39,6 +37,37 @@ pub(super) fn contract<T, V, R>(
     src_options: &SrcOptions,
     rng: R,
     context: &ExecutionContext,
+) -> Result<TreeTN<T, V>>
+where
+    T: TensorLike,
+    T::Index: IndexLike + Clone + Hash + Eq,
+    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    R: Rng,
+{
+    contract_using(
+        tn_a,
+        tn_b,
+        center,
+        svd_policy,
+        max_bond_dim,
+        src_options,
+        rng,
+        &ContextSrcOps(context),
+    )
+}
+
+// INVARIANT: all modes share the same chain recurrence and ordered probe stream.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn contract_using<T, V, R>(
+    tn_a: &TreeTN<T, V>,
+    tn_b: &TreeTN<T, V>,
+    center: &V,
+    svd_policy: Option<SvdTruncationPolicy>,
+    max_bond_dim: usize,
+    src_options: &SrcOptions,
+    rng: R,
+    ops: &impl SrcCenterOps<T, V>,
 ) -> Result<TreeTN<T, V>>
 where
     T: TensorLike,
@@ -62,14 +91,9 @@ where
     let local = local_site_pairs(&tn_a, &tn_b, &chain)?;
     if chain.len() == 1 {
         let mut result = TreeTN::new();
-        let tensor = contract_site_pair(local[0].0, local[0].1, &[])?;
+        let tensor = contract_site_pair_using(local[0].0, local[0].1, &[], ops)?;
         result.add_tensor(chain[0].clone(), tensor)?;
-        result.canonicalize_impl_in(
-            [center.clone()],
-            CanonicalForm::Unitary,
-            "contract_src: single-site canonicalization",
-            context,
-        )?;
+        ops.canonicalize(&mut result, center)?;
         return Ok(result);
     }
 
@@ -107,7 +131,7 @@ where
             cut_dimensions: &cut_dimensions,
             probes: &mut probes,
             final_svd: src_options.final_svd,
-            context,
+            ops,
         });
     }
     let sketch_options = src_options.sketch_options(svd_policy.is_some());
@@ -116,7 +140,7 @@ where
         &outputs,
         &mut probes,
         sketch_options.rank_increment,
-        context,
+        ops,
     );
 
     let last = chain.len() - 1;
@@ -130,11 +154,11 @@ where
     };
     let (last_factor, last_cap, mut cap_environment) = if outputs[last].is_empty() {
         let cap = T::Index::new_link(1)?;
-        let factor = T::ones_in(context, std::slice::from_ref(&cap)).map_err(|error| {
+        let factor = ops.ones(std::slice::from_ref(&cap)).map_err(|error| {
             anyhow::anyhow!("contract_src: scalar last-site cap construction failed: {error}")
         })?;
-        let local_product = contract_site_pair(local[last].0, local[last].1, &[])?;
-        let environment = local_product.outer_product(&factor).map_err(|error| {
+        let local_product = contract_site_pair_using(local[last].0, local[last].1, &[], ops)?;
+        let environment = ops.outer(&local_product, &factor).map_err(|error| {
             anyhow::anyhow!(
                 "contract_src: scalar last-site environment construction failed: {error}"
             )
@@ -151,18 +175,18 @@ where
                 maximum_width: last_maximum_width,
                 src_options: &sketch_options,
                 label: "last-site",
-                context,
+                ops,
             },
             |start, width| {
                 let (prefix, batch_index) = prefixes.request(last - 1, start, width)?;
-                let after_a = contract_retaining(&[&prefix, local[last].0], &batch_index).map_err(
-                    |error| {
-                        anyhow::anyhow!(
-                            "contract_src: last-site prefix-A contraction failed: {error}"
-                        )
-                    },
-                )?;
-                contract_retaining(&[&after_a, local[last].1], &batch_index)
+                let after_a =
+                    contract_retaining_using(&[&prefix, local[last].0], &batch_index, ops)
+                        .map_err(|error| {
+                            anyhow::anyhow!(
+                                "contract_src: last-site prefix-A contraction failed: {error}"
+                            )
+                        })?;
+                contract_retaining_using(&[&after_a, local[last].1], &batch_index, ops)
                     .map(|tensor| (tensor, batch_index))
                     .map_err(|error| {
                         anyhow::anyhow!("contract_src: last-site sketch failed: {error}")
@@ -205,23 +229,25 @@ where
                 maximum_width: site_max_width,
                 src_options: &sketch_options,
                 label: &label,
-                context,
+                ops,
             },
             |start, width| {
                 let (stacked, batch_index) = prefixes.request(site - 1, start, width)?;
-                let after_a = contract_retaining(&[&stacked, local[site].0], &batch_index)
-                    .map_err(|error| {
-                        anyhow::anyhow!(
-                            "contract_src: site {site} prefix-A contraction failed: {error}"
-                        )
-                    })?;
-                let after_b = contract_retaining(&[&after_a, local[site].1], &batch_index)
-                    .map_err(|error| {
-                        anyhow::anyhow!(
-                            "contract_src: site {site} prefix-B contraction failed: {error}"
-                        )
-                    })?;
-                contract_retaining(&[&after_b, &right_environment], &batch_index)
+                let after_a =
+                    contract_retaining_using(&[&stacked, local[site].0], &batch_index, ops)
+                        .map_err(|error| {
+                            anyhow::anyhow!(
+                                "contract_src: site {site} prefix-A contraction failed: {error}"
+                            )
+                        })?;
+                let after_b =
+                    contract_retaining_using(&[&after_a, local[site].1], &batch_index, ops)
+                        .map_err(|error| {
+                            anyhow::anyhow!(
+                                "contract_src: site {site} prefix-B contraction failed: {error}"
+                            )
+                        })?;
+                contract_retaining_using(&[&after_b, &right_environment], &batch_index, ops)
                     .map(|tensor| (tensor, batch_index))
                     .map_err(|error| {
                         anyhow::anyhow!("contract_src: site {site} sketch failed: {error}")
@@ -233,7 +259,7 @@ where
         cap_environment = next_environment;
     }
 
-    let first = contract_site_pair(local[0].0, local[0].1, &[&cap_environment])
+    let first = contract_site_pair_using(local[0].0, local[0].1, &[&cap_environment], ops)
         .map_err(|error| anyhow::anyhow!("contract_src: first-site contraction failed: {error}"))?;
     factors[0] = Some(first);
 
@@ -249,13 +275,7 @@ where
     }
 
     if src_options.final_svd {
-        result.truncate_impl_in(
-            [center.clone()],
-            svd_policy,
-            Some(max_bond_dim),
-            "contract_src: final truncate",
-            context,
-        )?;
+        ops.truncate(&mut result, center, svd_policy, max_bond_dim)?;
     } else {
         let rooted_edges = chain
             .windows(2)
@@ -266,7 +286,7 @@ where
     Ok(result)
 }
 
-struct FixedContractionRequest<'a, T, V, R>
+struct FixedContractionRequest<'a, T, V, R, Ops>
 where
     T: TensorLike,
 {
@@ -279,10 +299,12 @@ where
     cut_dimensions: &'a [usize],
     probes: &'a mut ProbeBank<T::Index, R>,
     final_svd: bool,
-    context: &'a ExecutionContext,
+    ops: &'a Ops,
 }
 
-fn contract_fixed<T, V, R>(request: FixedContractionRequest<'_, T, V, R>) -> Result<TreeTN<T, V>>
+fn contract_fixed<T, V, R>(
+    request: FixedContractionRequest<'_, T, V, R, impl SrcCenterOps<T, V>>,
+) -> Result<TreeTN<T, V>>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
@@ -300,7 +322,7 @@ where
         cut_dimensions,
         probes,
         final_svd,
-        context,
+        ops,
     } = request;
     let last = chain.len() - 1;
     let fixed_options = SrcOptions::fixed().with_final_svd(final_svd);
@@ -315,17 +337,17 @@ where
     if last_maximum_width == 0 {
         anyhow::bail!("contract_src: last-site output space has zero dimension");
     }
-    let mut prefixes = BatchedPrefixCache::new(local, outputs, probes, context);
+    let mut prefixes = BatchedPrefixCache::new(local, outputs, probes, ops);
     let mut factors: Vec<Option<T>> = (0..chain.len()).map(|_| None).collect();
     let mut caps: Vec<Option<T::Index>> = (0..chain.len()).map(|_| None).collect();
 
     let (last_factor, last_cap, mut cap_environment) = if outputs[last].is_empty() {
         let cap = T::Index::new_link(1)?;
-        let factor = T::ones_in(context, std::slice::from_ref(&cap)).map_err(|error| {
+        let factor = ops.ones(std::slice::from_ref(&cap)).map_err(|error| {
             anyhow::anyhow!("contract_src: scalar last-site cap construction failed: {error}")
         })?;
-        let local_product = contract_site_pair(local[last].0, local[last].1, &[])?;
-        let environment = local_product.outer_product(&factor).map_err(|error| {
+        let local_product = contract_site_pair_using(local[last].0, local[last].1, &[], ops)?;
+        let environment = ops.outer(&local_product, &factor).map_err(|error| {
             anyhow::anyhow!(
                 "contract_src: scalar last-site environment construction failed: {error}"
             )
@@ -333,7 +355,7 @@ where
         (factor, cap, environment)
     } else {
         let (prefix, batch) = prefixes.batch(last - 1, last_maximum_width)?;
-        let sketch = contract_prefix_with_probed_site_pair_batch_range(
+        let sketch = contract_prefix_with_probed_site_pair_batch_range_using(
             &prefix,
             local[last].0,
             local[last].1,
@@ -342,15 +364,15 @@ where
             0,
             last_maximum_width,
             &batch,
-            context,
+            ops,
         )
         .map_err(|error| anyhow::anyhow!("contract_src: last-site sketch failed: {error}"))?;
-        let (factor, cap) = factorize_fixed_batch(&sketch, &outputs[last], "last-site", context)?;
-        let factor_conj = factor.conj();
-        let environment = contract_site_pair(local[last].0, local[last].1, &[&factor_conj])
-            .map_err(|error| {
-                anyhow::anyhow!("contract_src: last-site environment failed: {error}")
-            })?;
+        let (factor, cap) = factorize_fixed_batch(&sketch, &outputs[last], "last-site", ops)?;
+        let factor_conj = ops.conjugate(&factor)?;
+        let environment =
+            contract_site_pair_using(local[last].0, local[last].1, &[&factor_conj], ops).map_err(
+                |error| anyhow::anyhow!("contract_src: last-site environment failed: {error}"),
+            )?;
         (factor, cap, environment)
     };
     caps[last] = Some(last_cap);
@@ -375,7 +397,7 @@ where
         let mut left_indices = outputs[site].clone();
         left_indices.push(right_cap.clone());
         let (prefix, batch) = prefixes.batch(site - 1, site_max_width)?;
-        let prefix_local = contract_prefix_with_probed_site_pair_batch_range(
+        let prefix_local = contract_prefix_with_probed_site_pair_batch_range_using(
             &prefix,
             local[site].0,
             local[site].1,
@@ -384,20 +406,22 @@ where
             0,
             site_max_width,
             &batch,
-            context,
+            ops,
         )
         .map_err(|error| {
             anyhow::anyhow!("contract_src: site {site} prefix contraction failed: {error}")
         })?;
-        let sketch = T::contract(&[&prefix_local, &right_environment])
+        let sketch = ops
+            .contract(&[&prefix_local, &right_environment])
             .map_err(|error| anyhow::anyhow!("contract_src: site {site} sketch failed: {error}"))?;
         let (factor, cap) =
-            factorize_fixed_batch(&sketch, &left_indices, &format!("site {site}"), context)?;
-        let factor_conj = factor.conj();
-        let next_environment = contract_site_pair(
+            factorize_fixed_batch(&sketch, &left_indices, &format!("site {site}"), ops)?;
+        let factor_conj = ops.conjugate(&factor)?;
+        let next_environment = contract_site_pair_using(
             local[site].0,
             local[site].1,
             &[&factor_conj, &right_environment],
+            ops,
         )
         .map_err(|error| {
             anyhow::anyhow!("contract_src: site {site} environment failed: {error}")
@@ -407,7 +431,7 @@ where
         cap_environment = next_environment;
     }
 
-    let first = contract_site_pair(local[0].0, local[0].1, &[&cap_environment])
+    let first = contract_site_pair_using(local[0].0, local[0].1, &[&cap_environment], ops)
         .map_err(|error| anyhow::anyhow!("contract_src: first-site contraction failed: {error}"))?;
     factors[0] = Some(first);
 
@@ -422,13 +446,7 @@ where
         connect_result_edge(&mut result, &chain[site - 1], &chain[site])?;
     }
     if final_svd {
-        result.truncate_impl_in(
-            [center.clone()],
-            svd_policy,
-            Some(max_bond_dim),
-            "contract_src: final truncate",
-            context,
-        )?;
+        ops.truncate(&mut result, center, svd_policy, max_bond_dim)?;
     } else {
         let rooted_edges = chain
             .windows(2)
@@ -479,26 +497,19 @@ fn factorize_fixed_batch<T>(
     sketch: &T,
     left_indices: &[T::Index],
     label: &str,
-    context: &ExecutionContext,
+    ops: &dyn SrcOps<T>,
 ) -> Result<(T, T::Index)>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
 {
-    let factorized = sketch
-        .factorize_full_rank_in(
-            left_indices,
-            FactorizeAlg::QR,
-            FactorizeCanonical::Left,
-            context,
+    let factorized = ops.factorize(sketch, left_indices).map_err(|error| {
+        anyhow::anyhow!(
+            "contract_src: {label} QR failed: {error}; sketch indices={:?}, left indices={:?}",
+            sketch.external_indices(),
+            left_indices
         )
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "contract_src: {label} QR failed: {error}; sketch indices={:?}, left indices={:?}",
-                sketch.external_indices(),
-                left_indices
-            )
-        })?;
+    })?;
     Ok((factorized.left, factorized.bond_index))
 }
 
@@ -509,7 +520,7 @@ where
     local: &'a [(&'a T, &'a T)],
     outputs: &'a [Vec<T::Index>],
     probes: &'a mut ProbeBank<T::Index, R>,
-    context: &'a ExecutionContext,
+    ops: &'a dyn SrcOps<T>,
     batch_size: usize,
     // Per-site list of (batch tensor, batch index, width) segments, storing
     // whatever chunk each `grow_segment` call actually produced. The first
@@ -544,7 +555,7 @@ where
     combined: Vec<T>,
     combined_batch: Option<T::Index>,
     generated_width: usize,
-    context: &'a ExecutionContext,
+    ops: &'a dyn SrcOps<T>,
 }
 
 impl<'a, T, R> BatchedPrefixCache<'a, T, R>
@@ -557,13 +568,13 @@ where
         local: &'a [(&'a T, &'a T)],
         outputs: &'a [Vec<T::Index>],
         probes: &'a mut ProbeBank<T::Index, R>,
-        context: &'a ExecutionContext,
+        ops: &'a dyn SrcOps<T>,
     ) -> Self {
         Self {
             local,
             outputs,
             probes,
-            context,
+            ops,
             combined: Vec::new(),
             combined_batch: None,
             generated_width: 0,
@@ -585,7 +596,7 @@ where
             let start = self.generated_width;
             let segment_width = width - start;
             let segment_batch = T::Index::new_link(segment_width)?;
-            let mut prefix = probed_site_pair_batch_range(
+            let mut prefix = probed_site_pair_batch_range_using(
                 self.local[0].0,
                 self.local[0].1,
                 &self.outputs[0],
@@ -593,11 +604,11 @@ where
                 start,
                 segment_width,
                 &segment_batch,
-                self.context,
+                self.ops,
             )?;
             let mut segment_prefixes = vec![prefix.clone()];
             for prefix_site in 1..self.local.len() - 1 {
-                prefix = contract_prefix_with_probed_site_pair_batch_range(
+                prefix = contract_prefix_with_probed_site_pair_batch_range_using(
                     &prefix,
                     self.local[prefix_site].0,
                     self.local[prefix_site].1,
@@ -606,7 +617,7 @@ where
                     start,
                     segment_width,
                     &segment_batch,
-                    self.context,
+                    self.ops,
                 )?;
                 segment_prefixes.push(prefix.clone());
             }
@@ -616,7 +627,7 @@ where
                 // the combined batch index, not a fresh one (the tensors in
                 // `segment_prefixes` don't carry any other batch index, so
                 // claiming a different one here would make every downstream
-                // `contract_retaining` call fail to find it).
+                // `contract_retaining_using` call fail to find it).
                 self.combined = segment_prefixes;
                 self.combined_batch = Some(segment_batch);
             } else {
@@ -626,7 +637,7 @@ where
                     .ok_or_else(|| anyhow::anyhow!("contract_src: prefix batch is missing"))?;
                 let combined_batch = T::Index::new_link(width)?;
                 for (prefix_site, segment) in segment_prefixes.into_iter().enumerate() {
-                    self.combined[prefix_site] = T::concatenate_along_new_index(
+                    self.combined[prefix_site] = self.ops.concatenate(
                         &[&self.combined[prefix_site], &segment],
                         &[previous_batch.clone(), segment_batch.clone()],
                         combined_batch.clone(),
@@ -660,13 +671,13 @@ where
         outputs: &'a [Vec<T::Index>],
         probes: &'a mut ProbeBank<T::Index, R>,
         batch_size: usize,
-        context: &'a ExecutionContext,
+        ops: &'a dyn SrcOps<T>,
     ) -> Self {
         Self {
             local,
             outputs,
             probes,
-            context,
+            ops,
             batch_size: batch_size.max(1),
             segments: (0..local.len() - 1).map(|_| Vec::new()).collect(),
             segment_total_width: 0,
@@ -677,7 +688,7 @@ where
     /// [`Self::extend_segments_to`] propagates it farther only when requested.
     fn grow_segment(&mut self, start: usize, width: usize) -> Result<()> {
         let batch = T::Index::new_link(width)?;
-        let prefix = probed_site_pair_batch_range(
+        let prefix = probed_site_pair_batch_range_using(
             self.local[0].0,
             self.local[0].1,
             &self.outputs[0],
@@ -685,7 +696,7 @@ where
             start,
             width,
             &batch,
-            self.context,
+            self.ops,
         )?;
         self.segments[0].push((prefix, batch, width));
         self.segment_total_width += width;
@@ -705,7 +716,7 @@ where
                     .find(|&candidate| self.segments[candidate].len() <= segment)
                     .ok_or_else(|| anyhow::anyhow!("contract_src: missing prefix segment"))?;
                 let (prefix, batch, _) = self.segments[next_site - 1][segment].clone();
-                let extended = contract_prefix_with_probed_site_pair_batch_range(
+                let extended = contract_prefix_with_probed_site_pair_batch_range_using(
                     &prefix,
                     self.local[next_site].0,
                     self.local[next_site].1,
@@ -714,7 +725,7 @@ where
                     covered,
                     width,
                     &batch,
-                    self.context,
+                    self.ops,
                 )?;
                 debug_assert_eq!(self.segments[next_site].len(), segment);
                 self.segments[next_site].push((extended, batch, width));
@@ -781,7 +792,7 @@ where
                 continue;
             }
             for position in (overlap_start - segment_start)..(overlap_end - segment_start) {
-                collected.push(tensor.select_indices(std::slice::from_ref(batch_index), &[position]).map_err(
+                collected.push(self.ops.select(tensor, batch_index, position).map_err(
                     |error| {
                         anyhow::anyhow!(
                             "contract_src: site {site} misaligned segment split at position {position} failed: {error}"
@@ -799,7 +810,7 @@ where
         );
         let collected_refs = collected.iter().collect::<Vec<_>>();
         let batch_index = T::Index::new_link(width)?;
-        let stacked = T::stack_along_new_index(&collected_refs, batch_index.clone(), -1).map_err(|error| {
+        let stacked = self.ops.stack(&collected_refs, batch_index.clone()).map_err(|error| {
             anyhow::anyhow!(
                 "contract_src: site {site} misaligned segment request [{start}, {}) failed: {error}",
                 start + width
@@ -821,7 +832,7 @@ where
     maximum_width: usize,
     src_options: &'a SrcOptions,
     label: &'a str,
-    context: &'a ExecutionContext,
+    ops: &'a dyn SrcOps<T>,
 }
 
 fn factorize_site_adaptive<T, F>(
@@ -842,26 +853,31 @@ where
         maximum_width,
         src_options,
         label,
-        context,
+        ops,
     } = request;
     let mut left = outputs.to_vec();
     if let Some(right_cap) = right_cap {
         left.push(right_cap.clone());
     }
-    let (factor, cap) = factorize_probe_batches(
+    let (factor, cap) = factorize_probe_batches_using(
         &left,
         initial_width,
         maximum_width,
         src_options,
         label,
         make_batch,
-        context,
+        ops,
     )?;
-    let factor_conj = factor.conj();
+    let factor_conj = ops.conjugate(&factor)?;
     let environment = if let Some(right_environment) = right_environment {
-        contract_site_pair(operands.0, operands.1, &[&factor_conj, right_environment])
+        contract_site_pair_using(
+            operands.0,
+            operands.1,
+            &[&factor_conj, right_environment],
+            ops,
+        )
     } else {
-        contract_site_pair(operands.0, operands.1, &[&factor_conj])
+        contract_site_pair_using(operands.0, operands.1, &[&factor_conj], ops)
     }
     .map_err(|error| anyhow::anyhow!("contract_src: {label} environment failed: {error}"))?;
     Ok((factor, cap, environment))

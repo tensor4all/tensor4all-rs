@@ -24,6 +24,9 @@ use std::hash::Hash;
 use tensor4all_core::{IndexLike, TensorLike};
 use tensor4all_tensorbackend::ExecutionContext;
 
+mod execution;
+pub(super) use execution::{ContextSrcOps, SrcCenterOps, SrcOps};
+
 use super::{SrcOptions, TreeTN};
 use crate::algorithm::CanonicalForm;
 
@@ -168,14 +171,36 @@ where
         .map_err(|error| anyhow::anyhow!("contract_src: probe construction failed: {error}"))
 }
 
-/// Context-scoped probe batch: the result belongs to `context`.
+pub(super) fn probe_batch_tensors<T, R>(
+    outputs: &[T::Index],
+    probes: &ProbeBank<T::Index, R>,
+    first_column: usize,
+    width: usize,
+    batch: &T::Index,
+    context: &ExecutionContext,
+) -> Result<Vec<T>>
+where
+    T: TensorLike,
+    R: Rng,
+{
+    probe_batch_tensors_using(
+        outputs,
+        probes,
+        first_column,
+        width,
+        batch,
+        &ContextSrcOps(context),
+    )
+}
+
+/// Build one probe batch with the supplied numerical operations.
 fn single_probe_batch<T, R>(
     index: &T::Index,
     probes: &ProbeBank<T::Index, R>,
     first_column: usize,
     width: usize,
     batch: &T::Index,
-    context: &ExecutionContext,
+    ops: &dyn SrcOps<T>,
 ) -> Result<T>
 where
     T: TensorLike,
@@ -192,18 +217,18 @@ where
     for column in first_column..end_column {
         data.extend_from_slice(probes.column(index, column)?);
     }
-    T::from_dense_in(context, vec![index.clone(), batch.clone()], data)
+    ops.dense(vec![index.clone(), batch.clone()], data)
         .map_err(|error| anyhow::anyhow!("contract_src: probe batch construction failed: {error}"))
 }
 
-/// Context-scoped probe batch tensors: every result belongs to `context`.
-pub(super) fn probe_batch_tensors<T, R>(
+/// Build probe batches in the storage selected by `ops`.
+pub(super) fn probe_batch_tensors_using<T, R>(
     outputs: &[T::Index],
     probes: &ProbeBank<T::Index, R>,
     first_column: usize,
     width: usize,
     batch: &T::Index,
-    context: &ExecutionContext,
+    ops: &dyn SrcOps<T>,
 ) -> Result<Vec<T>>
 where
     T: TensorLike,
@@ -218,7 +243,7 @@ where
     }
     outputs
         .iter()
-        .map(|index| single_probe_batch::<T, R>(index, probes, first_column, width, batch, context))
+        .map(|index| single_probe_batch::<T, R>(index, probes, first_column, width, batch, ops))
         .collect()
 }
 
@@ -251,15 +276,17 @@ where
         .map(|index| single_probe::<T, R>(index, probes, column))
         .collect::<Result<Vec<_>>>()?;
     let (a_probes, b_probes) = partition_probes(tensor_a, tensor_b, outputs, &probe_tensors)?;
-    let probed_a = contract_operand_with_probes(tensor_a, &a_probes, None)?;
-    let probed_b = contract_operand_with_probes(tensor_b, &b_probes, None)?;
+    let probed_a = contract_operand_with_probes(tensor_a, &a_probes)?;
+    let probed_b = contract_operand_with_probes(tensor_b, &b_probes)?;
     crate::treetn::contract_or_outer_product(&probed_a, &probed_b).map_err(|error| {
         anyhow::anyhow!("contract_src: factorized probe contraction failed: {error}")
     })
 }
 
 /// Context-scoped batched probed site pair.
+// INVARIANT: this test helper forwards the same probe window and retained batch axis.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn probed_site_pair_batch_range<T, R>(
     tensor_a: &T,
     tensor_b: &T,
@@ -269,6 +296,34 @@ pub(super) fn probed_site_pair_batch_range<T, R>(
     width: usize,
     batch: &T::Index,
     context: &ExecutionContext,
+) -> Result<T>
+where
+    T: TensorLike,
+    R: Rng,
+{
+    probed_site_pair_batch_range_using(
+        tensor_a,
+        tensor_b,
+        outputs,
+        probes,
+        first_column,
+        width,
+        batch,
+        &ContextSrcOps(context),
+    )
+}
+
+// INVARIANT: the probe window and retained batch axis are passed unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn probed_site_pair_batch_range_using<T, R>(
+    tensor_a: &T,
+    tensor_b: &T,
+    outputs: &[T::Index],
+    probes: &ProbeBank<T::Index, R>,
+    first_column: usize,
+    width: usize,
+    batch: &T::Index,
+    ops: &dyn SrcOps<T>,
 ) -> Result<T>
 where
     T: TensorLike,
@@ -282,22 +337,22 @@ where
         );
     }
     if outputs.is_empty() {
-        let local =
-            crate::treetn::contract_or_outer_product(tensor_a, tensor_b).map_err(|error| {
-                anyhow::anyhow!("contract_src: scalar local pair contraction failed: {error}")
-            })?;
-        let batch_values = T::ones_in(context, std::slice::from_ref(batch)).map_err(|error| {
+        let local = ops.pair(tensor_a, tensor_b).map_err(|error| {
+            anyhow::anyhow!("contract_src: scalar local pair contraction failed: {error}")
+        })?;
+        let batch_values = ops.ones(std::slice::from_ref(batch)).map_err(|error| {
             anyhow::anyhow!("contract_src: scalar probe batch construction failed: {error}")
         })?;
-        return local.outer_product(&batch_values).map_err(|error| {
+        return ops.outer(&local, &batch_values).map_err(|error| {
             anyhow::anyhow!("contract_src: scalar probe batch broadcast failed: {error}")
         });
     }
-    let probe_tensors = probe_batch_tensors(outputs, probes, first_column, width, batch, context)?;
+    let probe_tensors =
+        probe_batch_tensors_using(outputs, probes, first_column, width, batch, ops)?;
     let (a_probes, b_probes) = partition_probes(tensor_a, tensor_b, outputs, &probe_tensors)?;
-    let probed_a = contract_operand_with_probes(tensor_a, &a_probes, Some(batch))?;
-    let probed_b = contract_operand_with_probes(tensor_b, &b_probes, Some(batch))?;
-    contract_retaining(&[&probed_a, &probed_b], batch)
+    let probed_a = contract_operand_batched(tensor_a, &a_probes, batch, ops)?;
+    let probed_b = contract_operand_batched(tensor_b, &b_probes, batch, ops)?;
+    contract_retaining_using(&[&probed_a, &probed_b], batch, ops)
 }
 
 /// Contract a left environment into an MPO-MPO site pair before joining the
@@ -341,14 +396,16 @@ where
     let (a_probes, b_probes) = partition_probes(tensor_a, tensor_b, outputs, &probe_tensors)?;
     let mut result = T::contract(&[prefix, tensor_a])
         .map_err(|error| anyhow::anyhow!("contract_src: prefix-A contraction failed: {error}"))?;
-    result = contract_operand_with_probes(&result, &a_probes, None)?;
+    result = contract_operand_with_probes(&result, &a_probes)?;
     result = T::contract(&[&result, tensor_b])
         .map_err(|error| anyhow::anyhow!("contract_src: prefix-B contraction failed: {error}"))?;
-    contract_operand_with_probes(&result, &b_probes, None)
+    contract_operand_with_probes(&result, &b_probes)
 }
 
 /// Context-scoped batched probed prefix contraction.
+// INVARIANT: this test helper forwards the same probe window and retained batch axis.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn contract_prefix_with_probed_site_pair_batch_range<T, R>(
     prefix: &T,
     tensor_a: &T,
@@ -362,6 +419,36 @@ pub(super) fn contract_prefix_with_probed_site_pair_batch_range<T, R>(
 ) -> Result<T>
 where
     T: TensorLike,
+    R: Rng,
+{
+    contract_prefix_with_probed_site_pair_batch_range_using(
+        prefix,
+        tensor_a,
+        tensor_b,
+        outputs,
+        probes,
+        first_column,
+        width,
+        batch,
+        &ContextSrcOps(context),
+    )
+}
+
+// INVARIANT: the probe window and retained batch axis are passed unchanged.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn contract_prefix_with_probed_site_pair_batch_range_using<T, R>(
+    prefix: &T,
+    tensor_a: &T,
+    tensor_b: &T,
+    outputs: &[T::Index],
+    probes: &ProbeBank<T::Index, R>,
+    first_column: usize,
+    width: usize,
+    batch: &T::Index,
+    ops: &dyn SrcOps<T>,
+) -> Result<T>
+where
+    T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
 {
     if width == 0 || batch.dim() != width {
@@ -371,21 +458,22 @@ where
             width
         );
     }
-    let probe_tensors = probe_batch_tensors(outputs, probes, first_column, width, batch, context)?;
+    let probe_tensors =
+        probe_batch_tensors_using(outputs, probes, first_column, width, batch, ops)?;
     let (a_probes, b_probes) = partition_probes(tensor_a, tensor_b, outputs, &probe_tensors)?;
 
     let mut a_factors = Vec::with_capacity(a_probes.len() + 2);
     a_factors.push(tensor_a);
     a_factors.push(prefix);
     a_factors.extend(a_probes.iter().copied());
-    let result = contract_retaining(&a_factors, batch)
+    let result = contract_retaining_using(&a_factors, batch, ops)
         .map_err(|error| anyhow::anyhow!("contract_src: prefix-A contraction failed: {error}"))?;
 
     let mut b_factors = Vec::with_capacity(b_probes.len() + 2);
     b_factors.push(tensor_b);
     b_factors.push(&result);
     b_factors.extend(b_probes.iter().copied());
-    contract_retaining(&b_factors, batch)
+    contract_retaining_using(&b_factors, batch, ops)
         .map_err(|error| anyhow::anyhow!("contract_src: prefix-B contraction failed: {error}"))
 }
 
@@ -435,32 +523,30 @@ where
     Ok((a_probes, b_probes))
 }
 
-/// Contract one MPO operand with its probes while retaining a shared batch
-/// index when batched probes are used.
-fn contract_operand_with_probes<T>(
-    operand: &T,
-    probes: &[&T],
-    batch: Option<&T::Index>,
-) -> Result<T>
+/// Contract one MPO operand with its unbatched probes.
+fn contract_operand_with_probes<T>(operand: &T, probes: &[&T]) -> Result<T>
 where
     T: TensorLike,
-    T::Index: IndexLike + Clone + Hash + Eq,
 {
-    let Some(batch) = batch else {
-        if probes.is_empty() {
-            return Ok(operand.clone());
-        }
-        let mut factors = Vec::with_capacity(probes.len() + 1);
-        factors.push(operand);
-        factors.extend(probes.iter().copied());
-        return T::contract(&factors).map_err(|error| {
-            anyhow::anyhow!("contract_src: operand probe contraction failed: {error}")
-        });
-    };
+    if probes.is_empty() {
+        return Ok(operand.clone());
+    }
+    let mut factors = Vec::with_capacity(probes.len() + 1);
+    factors.push(operand);
+    factors.extend(probes.iter().copied());
+    T::contract(&factors)
+        .map_err(|error| anyhow::anyhow!("contract_src: operand probe contraction failed: {error}"))
+}
 
+fn contract_operand_batched<T: TensorLike>(
+    operand: &T,
+    probes: &[&T],
+    batch: &T::Index,
+    ops: &dyn SrcOps<T>,
+) -> Result<T> {
     let mut result = operand.clone();
     for probe in probes {
-        result = contract_retaining(&[&result, *probe], batch)?;
+        result = contract_retaining_using(&[&result, *probe], batch, ops)?;
     }
     Ok(result)
 }
@@ -473,12 +559,25 @@ where
 /// [`contract_or_outer_product`](crate::treetn::contract_or_outer_product) is
 /// used. An environment or projection may touch only one operand; independent
 /// components are joined explicitly after each connected contraction.
-pub(super) fn contract_site_pair<T>(tensor_a: &T, tensor_b: &T, extra: &[&T]) -> Result<T>
+pub(super) fn contract_site_pair<T: TensorLike>(
+    tensor_a: &T,
+    tensor_b: &T,
+    extra: &[&T],
+) -> Result<T> {
+    contract_site_pair_using(tensor_a, tensor_b, extra, &execution::GlobalSrcOps)
+}
+
+pub(super) fn contract_site_pair_using<T>(
+    tensor_a: &T,
+    tensor_b: &T,
+    extra: &[&T],
+    ops: &dyn SrcOps<T>,
+) -> Result<T>
 where
     T: TensorLike,
 {
     if extra.is_empty() {
-        return crate::treetn::contract_or_outer_product(tensor_a, tensor_b).map_err(|error| {
+        return ops.pair(tensor_a, tensor_b).map_err(|error| {
             anyhow::anyhow!("contract_src: local pair contraction failed: {error}")
         });
     }
@@ -486,7 +585,7 @@ where
     factors.push(tensor_a);
     factors.push(tensor_b);
     factors.extend(extra.iter().copied());
-    contract_components(&factors, None)
+    contract_components_using(&factors, None, ops)
         .map_err(|error| anyhow::anyhow!("contract_src: local pair contraction failed: {error}"))
 }
 
@@ -498,7 +597,18 @@ where
 /// factors carrying `batch` belong to one component, so their columns are
 /// matched elementwise, never cross-multiplied. Component planning scans local
 /// index metadata; tensor arithmetic stays in the owning backend.
-pub(super) fn contract_components<T>(tensors: &[&T], batch: Option<&T::Index>) -> Result<T>
+pub(super) fn contract_components<T: TensorLike>(
+    tensors: &[&T],
+    batch: Option<&T::Index>,
+) -> Result<T> {
+    contract_components_using(tensors, batch, &execution::GlobalSrcOps)
+}
+
+pub(super) fn contract_components_using<T>(
+    tensors: &[&T],
+    batch: Option<&T::Index>,
+    ops: &dyn SrcOps<T>,
+) -> Result<T>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
@@ -537,31 +647,38 @@ where
         groups[components.find(position)].push(*tensor);
     }
     let retained = batch.map(std::slice::from_ref).unwrap_or(&[]);
-    let mut result = T::contract_retaining_indices(&groups[initial_component], retained)
-        .map_err(anyhow::Error::from)
+    let mut result = ops
+        .retaining(&groups[initial_component], retained)
         .context("contract_src: component contraction failed")?;
     for (component, factors) in groups.into_iter().enumerate() {
         if component == initial_component || factors.is_empty() {
             continue;
         }
-        let contracted = T::contract(&factors)
-            .map_err(anyhow::Error::from)
+        let contracted = ops
+            .contract(&factors)
             .context("contract_src: component contraction failed")?;
-        result = result
-            .outer_product(&contracted)
-            .map_err(anyhow::Error::from)
+        result = ops
+            .outer(&result, &contracted)
             .context("contract_src: component outer product failed")?;
     }
     Ok(result)
 }
 
 /// Contract SRC factors while retaining the batch index as the final axis.
-pub(super) fn contract_retaining<T>(tensors: &[&T], batch: &T::Index) -> Result<T>
+pub(super) fn contract_retaining<T: TensorLike>(tensors: &[&T], batch: &T::Index) -> Result<T> {
+    contract_retaining_using(tensors, batch, &execution::GlobalSrcOps)
+}
+
+pub(super) fn contract_retaining_using<T>(
+    tensors: &[&T],
+    batch: &T::Index,
+    ops: &dyn SrcOps<T>,
+) -> Result<T>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
 {
-    let result = contract_components(tensors, Some(batch))?;
+    let result = contract_components_using(tensors, Some(batch), ops)?;
     let indices = result.external_indices();
     if indices.last() == Some(batch) {
         return Ok(result);
@@ -571,8 +688,7 @@ where
         .filter(|index| index != batch)
         .collect::<Vec<_>>();
     trailing.push(batch.clone());
-    result
-        .permuteinds(&trailing)
+    ops.permute(&result, &trailing)
         .map_err(|error| anyhow::anyhow!("contract_src: batch-axis permutation failed: {error}"))
 }
 
@@ -725,14 +841,37 @@ pub(super) fn initial_width(maximum_width: usize, src_options: &SrcOptions) -> u
 /// The batch tensors produced by `make_batch` must already belong to
 /// `context` (callers build them with the scoped probe constructors);
 /// factorization and estimation run through the scoped entries.
-pub(super) fn factorize_probe_batches<T, F>(
+pub(super) fn factorize_probe_batches<
+    T: TensorLike,
+    F: FnMut(usize, usize) -> Result<(T, T::Index)>,
+>(
+    left_indices: &[T::Index],
+    initial_width: usize,
+    maximum_width: usize,
+    src_options: &SrcOptions,
+    label: &str,
+    make_batch: F,
+    context: &ExecutionContext,
+) -> Result<(T, T::Index)> {
+    factorize_probe_batches_using(
+        left_indices,
+        initial_width,
+        maximum_width,
+        src_options,
+        label,
+        make_batch,
+        &ContextSrcOps(context),
+    )
+}
+
+pub(super) fn factorize_probe_batches_using<T, F>(
     left_indices: &[T::Index],
     initial_width: usize,
     maximum_width: usize,
     src_options: &SrcOptions,
     label: &str,
     mut make_batch: F,
-    context: &ExecutionContext,
+    ops: &dyn SrcOps<T>,
 ) -> Result<(T, T::Index)>
 where
     T: TensorLike,
@@ -747,19 +886,14 @@ where
     let mut previous = None;
     loop {
         let (batch_tensor, batch_index) = make_batch(previous_width, width - previous_width)?;
-        let factorized = T::factorize_probe_batch_incremental_in(
-            previous.as_ref(),
-            &batch_tensor,
-            &batch_index,
-            left_indices,
-            context,
-        )
-        .map_err(|error| anyhow::anyhow!("contract_src: {label} QR failed: {error}"))?;
+        let factorized = ops
+            .factorize_batch(previous.as_ref(), &batch_tensor, &batch_index, left_indices)
+            .map_err(|error| anyhow::anyhow!("contract_src: {label} QR failed: {error}"))?;
         let saturated = factorized.rank < width || width == maximum_width;
         let stop = if src_options.rtol.is_none() || saturated {
             true
         } else {
-            match factorized.right.src_error_estimate_in(context) {
+            match ops.estimate(&factorized.right) {
                 Ok(estimate) => {
                     estimate.error
                         <= src_options.atol + src_options.rtol.unwrap_or(0.0) * estimate.norm

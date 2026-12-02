@@ -1,4 +1,4 @@
-use super::PrefixCache;
+use super::{ContextSrcOps, PrefixCache};
 use crate::treetn::contraction::src_probe::ProbeBank;
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
 
@@ -28,7 +28,8 @@ fn request_grows_a_fresh_segment_and_reuses_a_previously_cached_one() {
         42,
     )
     .unwrap();
-    let mut cache = PrefixCache::new(&local, &outputs, &mut probes, 3, &context);
+    let ops = ContextSrcOps(&context);
+    let mut cache = PrefixCache::new(&local, &outputs, &mut probes, 3, &ops);
 
     let (first, first_batch) = cache.request(0, 0, 3).unwrap();
     assert_eq!(first_batch.dim(), 3);
@@ -68,7 +69,8 @@ fn request_overgenerates_a_full_post_initial_segment_for_reuse() {
     .unwrap();
     // batch_size 3, first caller only needs width 4. The cache computes
     // a full second increment so a later width-3 request can reuse it.
-    let mut cache = PrefixCache::new(&local, &outputs, &mut probes, 3, &context);
+    let ops = ContextSrcOps(&context);
+    let mut cache = PrefixCache::new(&local, &outputs, &mut probes, 3, &ops);
     let (_first, _) = cache.request(0, 0, 4).unwrap();
     assert_eq!(cache.segments[0].len(), 2, "expected two width-3 segments");
     assert_eq!(
@@ -112,7 +114,8 @@ fn request_extends_only_needed_segments_to_requested_site() {
         .map(|output| vec![output])
         .collect::<Vec<_>>();
     let mut probes = ProbeBank::from_seed(outputs.clone(), 1, 42).unwrap();
-    let mut cache = PrefixCache::new(&local, &site_outputs, &mut probes, 2, &context);
+    let ops = ContextSrcOps(&context);
+    let mut cache = PrefixCache::new(&local, &site_outputs, &mut probes, 2, &ops);
 
     cache.request(0, 0, 2).unwrap();
     cache.request(0, 2, 2).unwrap();
@@ -130,7 +133,8 @@ fn request_extends_only_needed_segments_to_requested_site() {
     );
 
     let mut direct_probes = ProbeBank::from_seed(outputs, 1, 42).unwrap();
-    let mut direct = PrefixCache::new(&local, &site_outputs, &mut direct_probes, 2, &context);
+    let ops = ContextSrcOps(&context);
+    let mut direct = PrefixCache::new(&local, &site_outputs, &mut direct_probes, 2, &ops);
     let (expected, _) = direct.request(1, 0, 2).unwrap();
     assert_eq!(
         lazy.to_vec::<f64>().unwrap(),
@@ -177,7 +181,8 @@ fn request_misaligned_range_spanning_a_segment_boundary_matches_a_direct_referen
     // fallback (unlike the ragged-reuse test above, whose second
     // request re-reads an existing segment exactly and so never
     // exercises this branch).
-    let mut cache = PrefixCache::new(&local, &outputs, &mut probes, 2, &context);
+    let ops = ContextSrcOps(&context);
+    let mut cache = PrefixCache::new(&local, &outputs, &mut probes, 2, &ops);
     let (_first, _) = cache.request(0, 0, 2).unwrap();
     assert_eq!(
         cache.segments[0].len(),

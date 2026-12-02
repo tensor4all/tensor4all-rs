@@ -7472,7 +7472,7 @@ impl IdxTensor {
                 "resident sketch factor is not rank-2"
             ))
         })?;
-        let rank_tolerance = 32.0 * f64::EPSILON * m.max(total_width) as f64;
+        let rank_tolerance = super::contract_session::src_rank_tolerance(m, total_width);
         let decomposition = with_eager_session(
             full_inner.runtime(),
             EngineRoute::Context(context),
@@ -8157,6 +8157,71 @@ impl TensorContractionLike for IdxTensor {
     }
 }
 
+pub(crate) fn concatenation_layout(
+    tensors: &[&IdxTensor],
+    source_indices: &[DynIndex],
+    new_index: DynIndex,
+) -> std::result::Result<(usize, Vec<DynIndex>), IdxTensorError> {
+    let first = tensors
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("concatenate requires at least one tensor"))?;
+    if tensors.len() != source_indices.len() {
+        return Err(anyhow::anyhow!(
+            "concatenate tensor count {} does not match source-index count {}",
+            tensors.len(),
+            source_indices.len()
+        )
+        .into());
+    }
+    let first_axis = first
+        .indices
+        .iter()
+        .position(|index| index == &source_indices[0])
+        .ok_or_else(|| anyhow::anyhow!("concatenate source index is not present"))?;
+    let mut total_dim = 0usize;
+    let first_indices = first.indices();
+    for (tensor, source) in tensors.iter().zip(source_indices) {
+        let axis = tensor
+            .indices
+            .iter()
+            .position(|index| index == source)
+            .ok_or_else(|| anyhow::anyhow!("concatenate source index is not present"))?;
+        if axis != first_axis {
+            return Err(
+                anyhow::anyhow!("concatenate source axes must have the same position").into(),
+            );
+        }
+        if tensor.indices().len() != first_indices.len()
+            || tensor
+                .indices()
+                .iter()
+                .zip(first_indices)
+                .enumerate()
+                .any(|(position, (actual, expected))| position != first_axis && actual != expected)
+        {
+            return Err(anyhow::anyhow!(
+                "concatenate tensors must match away from the source axis"
+            )
+            .into());
+        }
+        total_dim = total_dim
+            .checked_add(source.dim())
+            .ok_or_else(|| anyhow::anyhow!("concatenate dimension overflow"))?;
+    }
+    if new_index.dim() != total_dim {
+        return Err(anyhow::anyhow!(
+            "concatenate output dimension {} does not match source dimension sum {}",
+            new_index.dim(),
+            total_dim
+        )
+        .into());
+    }
+    let mut indices = first_indices.to_vec();
+    indices[first_axis] = new_index;
+    crate::check_unique_indices(&indices).map_err(anyhow::Error::new)?;
+    Ok((first_axis, indices))
+}
+
 impl TensorConstructionLike for IdxTensor {
     fn select_indices(
         &self,
@@ -8266,61 +8331,11 @@ impl TensorConstructionLike for IdxTensor {
         source_indices: &[DynIndex],
         new_index: DynIndex,
     ) -> std::result::Result<Self, Self::Error> {
-        let first = tensors
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("concatenate requires at least one tensor"))?;
-        if tensors.len() != source_indices.len() {
-            return Err(anyhow::anyhow!(
-                "concatenate tensor count {} does not match source-index count {}",
-                tensors.len(),
-                source_indices.len()
-            )
-            .into());
-        }
-        let first_axis = first
-            .indices
-            .iter()
-            .position(|index| index == &source_indices[0])
-            .ok_or_else(|| anyhow::anyhow!("concatenate source index is not present"))?;
-        let mut total_dim = 0usize;
-        let first_indices = first.indices();
+        let (first_axis, indices) = concatenation_layout(tensors, source_indices, new_index)?;
         let mut inners = Vec::with_capacity(tensors.len());
-        for (tensor, source) in tensors.iter().zip(source_indices) {
-            let axis = tensor
-                .indices
-                .iter()
-                .position(|index| index == source)
-                .ok_or_else(|| anyhow::anyhow!("concatenate source index is not present"))?;
-            if axis != first_axis {
-                return Err(
-                    anyhow::anyhow!("concatenate source axes must have the same position").into(),
-                );
-            }
-            if tensor
-                .indices()
-                .iter()
-                .zip(first_indices)
-                .enumerate()
-                .any(|(position, (actual, expected))| position != first_axis && actual != expected)
-            {
-                return Err(anyhow::anyhow!(
-                    "concatenate tensors must match away from the source axis"
-                )
-                .into());
-            }
-            total_dim = total_dim
-                .checked_add(source.dim())
-                .ok_or_else(|| anyhow::anyhow!("concatenate dimension overflow"))?;
+        for tensor in tensors {
             tensor.ensure_shape_packing_preserves_ad("concatenate_along_new_index")?;
             inners.push(tensor.try_materialized_inner()?);
-        }
-        if new_index.dim() != total_dim {
-            return Err(anyhow::anyhow!(
-                "concatenate output dimension {} does not match source dimension sum {}",
-                new_index.dim(),
-                total_dim
-            )
-            .into());
         }
         let runtime = inners
             .first()
@@ -8330,8 +8345,6 @@ impl TensorConstructionLike for IdxTensor {
         let concatenated = with_eager_session(runtime, EngineRoute::Legacy, |session| {
             session.concatenate(&inners, signed_first_axis)
         })?;
-        let mut indices = first_indices.to_vec();
-        indices[first_axis] = new_index;
         Self::from_inner(indices, concatenated).map_err(IdxTensorError::from)
     }
 
