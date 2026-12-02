@@ -1481,3 +1481,570 @@ fn admits_on_session_refuses_diagonal_target_on_lanes() {
         )
         .is_err());
 }
+
+#[test]
+fn admission_refuses_ad_and_diag_on_add_axpby_scale_conj() {
+    let s_in = DynIndex::new_dyn(2);
+    let s_out = DynIndex::new_dyn(2);
+    let bond = DynIndex::new_dyn(1);
+
+    // Build an implicit-identity patch whose explicit node 0 has requires_grad = true.
+    let grad_t0 = IdxTensor::from_dense(
+        vec![s_out.clone(), s_in.clone(), bond.clone()],
+        vec![1.0_f64, 0.0, 0.0, 2.0],
+    )
+    .unwrap()
+    .enable_grad()
+    .unwrap();
+    let imp_grad = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::with_implicit_identity_nodes(
+            TreeTN::from_tensors(
+                vec![grad_t0, implicit_one_f64(vec![bond.clone()])],
+                vec![0, 1],
+            )
+            .unwrap(),
+            Projector::new(),
+            [1],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Build an implicit-identity patch whose explicit node 0 is diagonal (StorageKind::Diag) and node 1 is implicit.
+    let b_diag = DynIndex::new_dyn(1);
+    let diag_t0 = IdxTensor::from_diag(
+        vec![DynIndex::new_dyn(1), DynIndex::new_dyn(1), b_diag.clone()],
+        vec![2.0_f64],
+    )
+    .unwrap();
+    assert_ne!(
+        diag_t0.storage_kind(),
+        tensor4all_tensorbackend::StorageKind::Dense
+    );
+    let imp_diag = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::with_implicit_identity_nodes(
+            TreeTN::from_tensors(vec![diag_t0, implicit_one_f64(vec![b_diag])], vec![0, 1])
+                .unwrap(),
+            Projector::new(),
+            [1],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Build an implicit-identity patch whose explicit node 0 is digest-less (strided transposed view).
+    let b_strided = DynIndex::new_dyn(1);
+    let digestless_t0 = IdxTensor::from_dense(
+        vec![s_in.clone(), s_out.clone(), b_strided.clone()],
+        vec![1.0_f64, 2.0, 3.0, 4.0],
+    )
+    .unwrap()
+    .permute_indices(&[s_out.clone(), s_in.clone(), b_strided.clone()])
+    .unwrap();
+    assert_eq!(digestless_t0.content_digest(), None);
+    let imp_digestless = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::with_implicit_identity_nodes(
+            TreeTN::from_tensors(
+                vec![digestless_t0, implicit_one_f64(vec![b_strided])],
+                vec![0, 1],
+            )
+            .unwrap(),
+            Projector::new(),
+            [1],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
+
+    // All three non-admitted explicit operands (AD, diagonal, digest-less) must be refused
+    // with ImplicitIdentityUnsupported and the exact operation label across all operations.
+    for bad in [&imp_grad, &imp_diag, &imp_digestless] {
+        assert!(matches!(
+            bad.add(bad),
+            Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "add",
+                ..
+            })
+        ));
+        assert!(matches!(
+            bad.add_on_lanes(bad, None, &mut lanes),
+            Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "add_on_lanes",
+                ..
+            })
+        ));
+        let tvs_err = tensor4all_core::TensorVectorSpace::axpby(
+            bad,
+            AnyScalar::new_real(2.0),
+            bad,
+            AnyScalar::new_real(-1.0),
+        )
+        .unwrap_err();
+        assert!(
+            tvs_err
+                .to_string()
+                .contains("axpby does not support implicit-identity patches"),
+            "expected ImplicitIdentityUnsupported(axpby), got {tvs_err:?}"
+        );
+        assert!(matches!(
+            bad.axpby_truncated(
+                AnyScalar::new_real(2.0),
+                bad,
+                AnyScalar::new_real(-1.0),
+                &0,
+                TruncationOptions::default(),
+            ),
+            Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "axpby_truncated",
+                ..
+            })
+        ));
+        assert!(matches!(
+            bad.axpby_truncated_on_lanes(
+                AnyScalar::new_real(2.0),
+                bad,
+                AnyScalar::new_real(-1.0),
+                &0,
+                TruncationOptions::default(),
+                None,
+                &mut lanes,
+            ),
+            Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "axpby_truncated_on_lanes",
+                ..
+            })
+        ));
+        assert!(matches!(
+            bad.scale(AnyScalar::new_real(3.0)),
+            Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "scale",
+                ..
+            })
+        ));
+        assert!(matches!(
+            bad.scale_on_lanes(AnyScalar::new_real(3.0), &mut lanes),
+            Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "scale_on_lanes",
+                ..
+            })
+        ));
+        assert!(matches!(
+            bad.conj(),
+            Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "conj",
+                ..
+            })
+        ));
+        assert!(matches!(
+            bad.conj_on_lanes(&mut lanes),
+            Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "conj_on_lanes",
+                ..
+            })
+        ));
+        let mut bad_patch = bad.get(&Projector::new()).unwrap().clone();
+        assert!(matches!(
+            bad_patch.truncate(&0, TruncationOptions::default()),
+            Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "truncate",
+                ..
+            })
+        ));
+        let mut engine = CpuEngine::serial();
+        let mut sess = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+        assert!(matches!(
+            bad_patch.truncate_on_session(&0, TruncationOptions::default(), &mut sess),
+            Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "truncate_on_session",
+                ..
+            })
+        ));
+    }
+
+    // Valid dense implicit-identity patch preserves content_digest().is_some() after all total ops.
+    let b_ok = DynIndex::new_dyn(1);
+    let ok_patch = SubDomainTreeTN::with_implicit_identity_nodes(
+        TreeTN::from_tensors(
+            vec![
+                IdxTensor::from_dense(
+                    vec![s_out.clone(), s_in.clone(), b_ok.clone()],
+                    vec![1.0_f64, 2.0, 3.0, 4.0],
+                )
+                .unwrap(),
+                implicit_one_f64(vec![b_ok]),
+            ],
+            vec![0, 1],
+        )
+        .unwrap(),
+        Projector::new(),
+        [1],
+    )
+    .unwrap();
+    let ok_part = PartitionedTreeTN::from_subdomain(ok_patch.clone()).unwrap();
+    assert!(ok_part
+        .add(&ok_part)
+        .unwrap()
+        .get(&Projector::new())
+        .unwrap()
+        .content_digest()
+        .is_some());
+    assert!(ok_part
+        .axpby_truncated(
+            AnyScalar::new_real(2.0),
+            &ok_part,
+            AnyScalar::new_real(-1.0),
+            &0,
+            TruncationOptions::default(),
+        )
+        .unwrap()
+        .get(&Projector::new())
+        .unwrap()
+        .content_digest()
+        .is_some());
+    assert!(ok_part
+        .scale(AnyScalar::new_real(3.0))
+        .unwrap()
+        .get(&Projector::new())
+        .unwrap()
+        .content_digest()
+        .is_some());
+    assert!(ok_part
+        .conj()
+        .unwrap()
+        .get(&Projector::new())
+        .unwrap()
+        .content_digest()
+        .is_some());
+    let mut trunc_ok = ok_patch;
+    trunc_ok.truncate(&0, TruncationOptions::default()).unwrap();
+    assert!(trunc_ok.content_digest().is_some());
+}
+
+#[test]
+fn axpby_non_identity_scales_parity_and_mixed_operation_label() {
+    let n = 4;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let target = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::from_treetn(build_chain_state(&s_in, 2, 0x1410_0040)).unwrap(),
+    )
+    .unwrap();
+
+    let op1 = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(0, [1.0, 2.0, -1.0, 0.5])],
+        Projector::new(),
+    ))
+    .unwrap();
+    let op2 = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(2, [0.5, -1.5, 2.0, 1.0])],
+        Projector::new(),
+    ))
+    .unwrap();
+    let full = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::from_treetn(build_full_chain_operator(
+            &s_out,
+            &s_in,
+            &[(0, [1.0, 0.0, 0.0, 1.0])],
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Non-identity scales a = 2.5, b = -1.5: numerical parity vs dense reference.
+    let a = AnyScalar::new_real(2.5);
+    let b = AnyScalar::new_real(-1.5);
+    let comb = op1
+        .axpby_truncated(a.clone(), &op2, b.clone(), &0, TruncationOptions::default())
+        .unwrap();
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let comb_lanes = op1
+        .axpby_truncated_on_lanes(
+            a.clone(),
+            &op2,
+            b.clone(),
+            &0,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        )
+        .unwrap();
+
+    let opts = ContractionOptions::default();
+    let out_order = [
+        s_out[0].clone(),
+        s_in[1].clone(),
+        s_out[2].clone(),
+        s_in[3].clone(),
+    ];
+    let got = comb
+        .contract(&target, &0, opts.clone())
+        .unwrap()
+        .to_dense::<f64>()
+        .unwrap()
+        .permute_indices(&out_order)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let got_lanes = comb_lanes
+        .contract_on_lanes(&target, &0, opts.clone(), None, &mut lanes)
+        .unwrap()
+        .to_dense::<f64>()
+        .unwrap()
+        .permute_indices(&out_order)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let r1 = op1
+        .contract(&target, &0, opts.clone())
+        .unwrap()
+        .to_dense::<f64>()
+        .unwrap()
+        .replaceind(&s_in[2], &s_out[2])
+        .unwrap()
+        .permute_indices(&out_order)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let r2 = op2
+        .contract(&target, &0, opts)
+        .unwrap()
+        .to_dense::<f64>()
+        .unwrap()
+        .replaceind(&s_in[0], &s_out[0])
+        .unwrap()
+        .permute_indices(&out_order)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    for i in 0..got.len() {
+        let expected = 2.5 * r1[i] - 1.5 * r2[i];
+        assert!((got[i] - expected).abs() < 1e-12);
+        assert!((got_lanes[i] - expected).abs() < 1e-12);
+    }
+
+    // Mixed implicit + full axpby refusal must report exact operation label (not "add").
+    assert!(matches!(
+        op1.axpby_truncated(
+            a.clone(),
+            &full,
+            b.clone(),
+            &0,
+            TruncationOptions::default()
+        ),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "axpby_truncated",
+            ..
+        })
+    ));
+    assert!(matches!(
+        op1.axpby_truncated_on_lanes(
+            a.clone(),
+            &full,
+            b.clone(),
+            &0,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        ),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "axpby_truncated_on_lanes",
+            ..
+        })
+    ));
+
+    // 1-site explicit node (not 2 sites) in implicit+implicit union must report exact axpby label.
+    let s_a = DynIndex::new_dyn(2);
+    let s_b = DynIndex::new_dyn(2);
+    let b01_a = DynIndex::new_dyn(1);
+    let b01_b = DynIndex::new_dyn(1);
+    let one_site_l = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::with_implicit_identity_nodes(
+            TreeTN::from_tensors(
+                vec![
+                    IdxTensor::from_dense(vec![s_a, b01_a.clone()], vec![1.0_f64, 2.0]).unwrap(),
+                    implicit_one_f64(vec![b01_a]),
+                ],
+                vec![0, 1],
+            )
+            .unwrap(),
+            Projector::new(),
+            [1],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let one_site_r = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::with_implicit_identity_nodes(
+            TreeTN::from_tensors(
+                vec![
+                    implicit_one_f64(vec![b01_b.clone()]),
+                    IdxTensor::from_dense(vec![b01_b, s_b], vec![3.0_f64, 4.0]).unwrap(),
+                ],
+                vec![0, 1],
+            )
+            .unwrap(),
+            Projector::new(),
+            [0],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        one_site_l.axpby_truncated(
+            a.clone(),
+            &one_site_r,
+            b.clone(),
+            &0,
+            TruncationOptions::default(),
+        ),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "axpby_truncated",
+            ..
+        })
+    ));
+    assert!(matches!(
+        one_site_l.axpby_truncated_on_lanes(
+            a.clone(),
+            &one_site_r,
+            b.clone(),
+            &0,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        ),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "axpby_truncated_on_lanes",
+            ..
+        })
+    ));
+
+    // Mixed-partition vs mixed-partition refusal: both have has_implicit_identity_patches() == true,
+    // but projector k=0 pairs imp with full and k=1 pairs full with imp.
+    let k0 = Projector::from_pairs([(s_out[0].clone(), 0)]).unwrap();
+    let k1 = Projector::from_pairs([(s_out[0].clone(), 1)]).unwrap();
+    let imp_k0 =
+        build_implicit_chain_operator(&s_out, &s_in, &[(0, [1.0, 0.0, 0.0, 1.0])], k0.clone());
+    let imp_k1 =
+        build_implicit_chain_operator(&s_out, &s_in, &[(0, [1.0, 0.0, 0.0, 1.0])], k1.clone());
+    let full_k0 = SubDomainTreeTN::new(
+        build_full_chain_operator(&s_out, &s_in, &[(0, [1.0, 0.0, 0.0, 1.0])]),
+        k0,
+    )
+    .unwrap();
+    let full_k1 = SubDomainTreeTN::new(
+        build_full_chain_operator(&s_out, &s_in, &[(0, [1.0, 0.0, 0.0, 1.0])]),
+        k1,
+    )
+    .unwrap();
+    let part_a = PartitionedTreeTN::from_subdomains(vec![imp_k0, full_k1]).unwrap();
+    let part_b = PartitionedTreeTN::from_subdomains(vec![full_k0, imp_k1]).unwrap();
+    assert!(matches!(
+        part_a.add(&part_b),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "add",
+            ..
+        })
+    ));
+    assert!(matches!(
+        part_a.add_on_lanes(&part_b, None, &mut lanes),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "add_on_lanes",
+            ..
+        })
+    ));
+    assert!(matches!(
+        part_a.axpby_truncated(
+            a.clone(),
+            &part_b,
+            b.clone(),
+            &0,
+            TruncationOptions::default()
+        ),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "axpby_truncated",
+            ..
+        })
+    ));
+    assert!(matches!(
+        part_a.axpby_truncated_on_lanes(
+            a,
+            &part_b,
+            b,
+            &0,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        ),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "axpby_truncated_on_lanes",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn output_sites_union_matches_per_pair_contraction_output_indices() {
+    use tensor4all_core::IndexLike;
+    let n = 3;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+
+    // Build `op` with unsorted node insertion order [2, 0, 1] so tree order != node-name order.
+    let b01 = DynIndex::new_dyn(1);
+    let b12 = DynIndex::new_dyn(1);
+    let op_tree = TreeTN::from_tensors(
+        vec![
+            mat_tensor_f64(&s_out[2], &s_in[2], vec![b12.clone()], [2.0, 0.0, 0.0, 2.0]),
+            mat_tensor_f64(&s_out[0], &s_in[0], vec![b01.clone()], [1.0, 0.0, 0.0, 1.0]),
+            implicit_one_f64(vec![b01, b12]),
+        ],
+        vec![2, 0, 1],
+    )
+    .unwrap();
+    let op = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::with_implicit_identity_nodes(op_tree, Projector::new(), [1]).unwrap(),
+    )
+    .unwrap();
+    let target = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::from_treetn(build_chain_state(&s_in, 2, 0x1410_0050)).unwrap(),
+    )
+    .unwrap();
+
+    let (_, _, partition_out) = prepare_contraction(&op, &target, &0).unwrap().unwrap();
+    let pair_out = crate::subdomain_tree_tn::contraction_output_site_indices(
+        op.get(&Projector::new()).unwrap().data(),
+        target.get(&Projector::new()).unwrap().data(),
+    )
+    .unwrap();
+    let part_set: std::collections::HashSet<_> = partition_out.iter().cloned().collect();
+    let pair_set: std::collections::HashSet<_> = pair_out.iter().cloned().collect();
+    assert_eq!(
+        part_set.len(),
+        partition_out.len(),
+        "no duplicate partition output_sites"
+    );
+    assert_eq!(
+        pair_set.len(),
+        pair_out.len(),
+        "no duplicate pair output_sites"
+    );
+    assert_eq!(part_set, pair_set);
+
+    // No-drop and is_contractable exclusion check across all site indices of both operands.
+    let op_sites: Vec<DynIndex> = op.union_node_sites().into_values().flatten().collect();
+    let tgt_sites: Vec<DynIndex> = target.union_node_sites().into_values().flatten().collect();
+    for s in &op_sites {
+        let contracted = tgt_sites.iter().any(|t| s.is_contractable(t));
+        assert_eq!(part_set.contains(s), !contracted);
+    }
+    for t in &tgt_sites {
+        let contracted = op_sites.iter().any(|s| t.is_contractable(s));
+        assert_eq!(part_set.contains(t), !contracted);
+    }
+}
