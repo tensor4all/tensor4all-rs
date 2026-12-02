@@ -287,11 +287,14 @@ static DEFAULT_CPU_THREADS: OnceLock<usize> = OnceLock::new();
 
 /// Fix the worker count [`CpuBackend::new`] uses for the rest of the process.
 ///
-/// The value is read once, by the first [`CpuBackend::new`] call that resolves a
-/// count; a backend built later keeps whatever policy it was built with. A
-/// first [`CpuBackend::new`] that cannot build its pool falls back to serial for
-/// that backend only and does not fix the default, so a later call tries again.
-/// Call this before any other thread can construct a default backend.
+/// Without a call and without the Rayon environment, [`CpuBackend::new`] is
+/// serial and starts no worker threads; this setter is the explicit opt-in to a
+/// process-wide default pool. The value is read once, by the first
+/// [`CpuBackend::new`] call that resolves a count; a backend built later keeps
+/// whatever policy it was built with. A first [`CpuBackend::new`] that cannot
+/// build its pool falls back to serial for that backend only and does not fix the
+/// default, so a later call tries again. Call this before any other thread can
+/// construct a default backend.
 ///
 /// # Errors
 ///
@@ -464,8 +467,8 @@ fn current_worker_cpus() -> Vec<usize> {
     Vec::new()
 }
 
-/// Build one worker pool with `threads` (or the environment's count when
-/// `None`), recording the CPU set each worker starts on.
+/// Build one pool of `threads` workers, recording the CPU set each worker
+/// starts on.
 ///
 /// On Linux the build runs on a short-lived construction thread whose mask is
 /// first set to the main thread's mask snapshot, so a pool built from a singly
@@ -474,10 +477,7 @@ fn current_worker_cpus() -> Vec<usize> {
 ///
 /// Off Linux the pool is built on the calling thread and no affinity call is
 /// made.
-fn build_pool(
-    threads: Option<usize>,
-    wait: CpuWaitPolicy,
-) -> Result<(Pool, WorkerCpus), CpuThreadError> {
+fn build_pool(threads: usize, wait: CpuWaitPolicy) -> Result<(Pool, WorkerCpus), CpuThreadError> {
     #[cfg(target_os = "linux")]
     {
         let mask = affinity::main_thread_mask()?;
@@ -497,23 +497,24 @@ fn build_pool(
     }
 }
 
-/// The worker count Rayon itself resolves from the environment, in Rayon's
-/// order: `RAYON_NUM_THREADS`, the deprecated `RAYON_RS_NUM_CPUS`, then
-/// [`std::thread::available_parallelism`] (which already accounts for the
-/// process affinity mask and cgroup quotas). `RAYON_NUM_THREADS=0` or a
-/// malformed value means "use the platform default", as in Rayon.
+/// The worker count [`CpuBackend::new`] resolves from the environment, in
+/// Rayon's order: `RAYON_NUM_THREADS`, the deprecated `RAYON_RS_NUM_CPUS`, then
+/// one. One is the serial default: an implicit backend starts no pool because
+/// the caller owns the threads. An explicit `RAYON_NUM_THREADS` (or the
+/// deprecated variable) is the caller's opt-in to a pool. `RAYON_NUM_THREADS=0`
+/// or a malformed value means "use the platform default", as in Rayon, and the
+/// platform default here is one.
 ///
 /// The pool builder this type uses does not read the environment, so the
-/// precedence of [`set_default_cpu_threads`] → `RAYON_NUM_THREADS` → affinity
-/// is resolved here (R-performance-61).
+/// precedence of [`set_default_cpu_threads`] → `RAYON_NUM_THREADS` → serial is
+/// resolved here (R-performance-61).
 fn rayon_env_worker_count() -> usize {
-    let platform_default = || std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
     match std::env::var("RAYON_NUM_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
     {
         Some(count) if count >= 1 => return count,
-        Some(_) => return platform_default(),
+        Some(_) => return 1,
         None => {}
     }
     match std::env::var("RAYON_RS_NUM_CPUS")
@@ -521,7 +522,7 @@ fn rayon_env_worker_count() -> usize {
         .and_then(|value| value.parse::<usize>().ok())
     {
         Some(count) if count >= 1 => count,
-        _ => platform_default(),
+        _ => 1,
     }
 }
 
@@ -535,10 +536,9 @@ fn with_wait_policy(builder: PoolBuilder, wait: CpuWaitPolicy) -> PoolBuilder {
 
 /// Build one worker pool on the calling thread.
 fn build_pool_here(
-    threads: Option<usize>,
+    threads: usize,
     wait: CpuWaitPolicy,
 ) -> Result<(Pool, WorkerCpus), CpuThreadError> {
-    let threads = threads.unwrap_or_else(rayon_env_worker_count);
     let (sender, receiver) = std::sync::mpsc::channel();
     let builder = Pool::builder().threads(threads).on_start(move |worker| {
         let _ = sender.send((worker, current_worker_cpus()));
@@ -581,14 +581,13 @@ fn build_pool_here(
 /// caller owns it outright, and a second execution domain needs a second
 /// backend.
 ///
-/// [`CpuBackend::new`] resolves its worker count in this order: the value
-/// [`set_default_cpu_threads`] fixed, else the Rayon environment
-/// (`RAYON_NUM_THREADS`, then the deprecated `RAYON_RS_NUM_CPUS`), else the
-/// platform's parallelism, which is evaluated under the main thread's mask and
-/// may be lower than that mask's CPU count because of cgroup quotas. A
-/// resolved count of one uses [`CpuEngine::serial`] and owns no pool. The count
-/// is fixed by the first successful [`CpuBackend::new`] of the process, or by the
-/// setter. If the pool or the Linux mask snapshot cannot be used,
+/// [`CpuBackend::new`] is serial by default: it resolves one worker, uses
+/// [`CpuEngine::serial`], and starts no pool, so the caller keeps ownership of
+/// the threads. A caller opts in to a pool with [`set_default_cpu_threads`], the
+/// Rayon environment (`RAYON_NUM_THREADS`, then the deprecated
+/// `RAYON_RS_NUM_CPUS`), or [`CpuBackend::with_threads`] for one backend. The
+/// count is fixed by the first successful [`CpuBackend::new`] of the process, or
+/// by the setter. If the pool or the Linux mask snapshot cannot be used,
 /// [`CpuBackend::new`] falls back to [`CpuEngine::serial`] for that backend only
 /// instead of panicking, and a later call retries.
 ///
@@ -639,23 +638,25 @@ impl std::fmt::Debug for CpuBackend {
 impl CpuBackend {
     /// Build a backend with the default thread policy.
     ///
-    /// The worker count is [`set_default_cpu_threads`] if it was called; else
-    /// `RAYON_NUM_THREADS` (then the deprecated `RAYON_RS_NUM_CPUS`); else the
-    /// platform's parallelism, evaluated under the main thread's mask, which may
-    /// be lower than that mask's CPU count because of cgroup quotas. The pool's
-    /// default 16 MiB worker stack, which the CPU providers need, is kept. The
-    /// count is fixed by the first successful call, or by the setter.
+    /// The default is serial: no pool is built and no worker thread starts, so
+    /// the caller keeps ownership of the threads. The worker count is
+    /// [`set_default_cpu_threads`] if it was called; else `RAYON_NUM_THREADS`
+    /// (then the deprecated `RAYON_RS_NUM_CPUS`); else one. A count above one
+    /// builds a pool of that many workers with the default 16 MiB worker stack,
+    /// which the CPU providers need. The count is fixed by the first successful
+    /// call, or by the setter; [`CpuBackend::with_threads`] is the per-backend
+    /// opt-in that does not change the process default.
     ///
-    /// On Linux the pool is built on a short-lived construction thread whose
+    /// On Linux a pool is built on a short-lived construction thread whose
     /// mask is first set to the main thread's mask snapshot, so building from a
     /// worker of a pinned pool does not inherit that worker's single CPU. The
     /// pool's workers inherit the snapshot; inline operations of the caller are
     /// not moved.
     ///
-    /// The pool build and the Linux affinity snapshot are the fallible steps,
-    /// and this constructor does not report them: if either cannot be used,
-    /// this backend is [`CpuEngine::serial`] instead, which is correct but uses
-    /// no worker threads, and the failure is not stored as the default. A later
+    /// A pool build and the Linux affinity snapshot are the fallible steps, and
+    /// this constructor does not report them: if either cannot be used, this
+    /// backend is [`CpuEngine::serial`] instead, which is correct but uses no
+    /// worker threads, and the failure is not stored as the default. A later
     /// call retries the construction. Use [`CpuBackend::with_threads`] or
     /// [`CpuBackend::pinned`] when that difference matters.
     ///
@@ -664,35 +665,38 @@ impl CpuBackend {
     /// ```
     /// use tensor4all_tensorbackend::CpuBackend;
     ///
+    /// // The implicit default starts no worker threads; the caller owns them.
     /// let backend = CpuBackend::new();
-    /// assert!(backend.num_threads() >= 1);
+    /// assert_eq!(backend.num_threads(), 1);
+    /// assert!(backend.worker_cpus().is_empty());
     /// ```
     pub fn new() -> Self {
         if let Some(&threads) = DEFAULT_CPU_THREADS.get() {
             return Self::with_threads_or_serial(threads);
         }
-        match build_pool(None, default_cpu_wait_policy()) {
+        let resolved = rayon_env_worker_count();
+        if resolved == 1 {
+            // Serial: no pool is built, so no worker thread starts. The
+            // resolved count still fixes the process-wide default.
+            let fixed = match DEFAULT_CPU_THREADS.set(1) {
+                Ok(()) => 1,
+                Err(_) => *DEFAULT_CPU_THREADS.get().unwrap_or(&1),
+            };
+            return Self::with_threads_or_serial(fixed);
+        }
+        match build_pool(resolved, default_cpu_wait_policy()) {
             Ok((pool, worker_cpus)) => {
-                let resolved = pool.width().get();
-                let fixed = match DEFAULT_CPU_THREADS.set(resolved) {
-                    Ok(()) => resolved,
-                    Err(_) => *DEFAULT_CPU_THREADS.get().unwrap_or(&resolved),
+                let built = pool.width().get();
+                let fixed = match DEFAULT_CPU_THREADS.set(built) {
+                    Ok(()) => built,
+                    Err(_) => *DEFAULT_CPU_THREADS.get().unwrap_or(&built),
                 };
-                if fixed != resolved {
+                if fixed != built {
                     return Self::with_threads_or_serial(fixed);
                 }
-                if resolved == 1 {
-                    // The pool is dropped with this branch: the backend is serial
-                    // and owns no workers, so it records none.
-                    Self {
-                        engine: CpuEngine::serial(),
-                        worker_cpus: WorkerCpus::default(),
-                    }
-                } else {
-                    Self {
-                        engine: CpuEngine::new(pool),
-                        worker_cpus,
-                    }
+                Self {
+                    engine: CpuEngine::new(pool),
+                    worker_cpus,
                 }
             }
             Err(_) => Self {
@@ -776,7 +780,7 @@ impl CpuBackend {
                 worker_cpus: WorkerCpus::default(),
             });
         }
-        let (pool, worker_cpus) = build_pool(Some(threads), wait)?;
+        let (pool, worker_cpus) = build_pool(threads, wait)?;
         Ok(Self {
             engine: CpuEngine::new(pool),
             worker_cpus,
