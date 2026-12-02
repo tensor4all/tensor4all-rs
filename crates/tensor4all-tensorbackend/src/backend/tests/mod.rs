@@ -518,14 +518,75 @@ fn full_piv_lu_matrix_owned_matches_borrowed_factors() {
     );
 }
 
+/// A wide `2 x 3` input factors as `P A Qᵀ = L U` with `m x m`, `m x k`, `k x n`
+/// and `n x n` factors (tenferro-rs#2725), so the column-major conversion of
+/// every non-square factor is checked. The owned entry returns the borrowed
+/// entry's factors.
 #[test]
-fn full_piv_lu_matrix_owned_preserves_shape_error() {
-    let input = crate::Matrix::from_col_major_vec(2, 3, vec![1.0_f64; 6]);
-    let borrowed_error = full_piv_lu_matrix(&input).unwrap_err().to_string();
-    let owned_error = full_piv_lu_matrix_owned(input).unwrap_err().to_string();
+fn full_piv_lu_matrix_owned_factors_a_rectangular_input() {
+    let input = crate::Matrix::from_col_major_vec(2, 3, vec![1.0_f64, 4.0, 2.0, 5.0, 3.0, 7.0]);
+    let borrowed = full_piv_lu_matrix(&input).unwrap();
+    let owned = full_piv_lu_matrix_owned(input.clone()).unwrap();
 
-    assert_eq!(owned_error, borrowed_error);
-    assert!(owned_error.contains("incompatible shapes"), "{owned_error}");
+    for (name, owned_factor, borrowed_factor) in [
+        ("P", &owned.p, &borrowed.p),
+        ("L", &owned.l, &borrowed.l),
+        ("U", &owned.u, &borrowed.u),
+        ("Q", &owned.q, &borrowed.q),
+    ] {
+        assert_eq!(
+            owned_factor.as_col_major_slice(),
+            borrowed_factor.as_col_major_slice(),
+            "{name}"
+        );
+    }
+    assert_eq!((owned.p.nrows(), owned.p.ncols()), (2, 2));
+    assert_eq!((owned.l.nrows(), owned.l.ncols()), (2, 2));
+    assert_eq!((owned.u.nrows(), owned.u.ncols()), (2, 3));
+    assert_eq!((owned.q.nrows(), owned.q.ncols()), (3, 3));
+    assert_eq!(owned.l[[0, 0]], 1.0, "L is unit lower triangular");
+    assert_eq!(owned.l[[1, 1]], 1.0, "L is unit lower triangular");
+    assert_eq!(owned.l[[0, 1]], 0.0, "L is unit lower triangular");
+    assert_eq!(owned.u[[1, 0]], 0.0, "U is upper triangular");
+
+    let lhs = crate::mat_mul(
+        &crate::mat_mul(&owned.p, &input).unwrap(),
+        &crate::transpose(&owned.q),
+    )
+    .unwrap();
+    let rhs = crate::mat_mul(&owned.l, &owned.u).unwrap();
+    for col in 0..3 {
+        for row in 0..2 {
+            assert!(
+                (lhs[[row, col]] - rhs[[row, col]]).abs() < 1.0e-12,
+                "P A Qᵀ differs from L U at ({row}, {col})"
+            );
+        }
+    }
+}
+
+/// A rank-1 tensor is not a matrix: the process-global and the caller-held
+/// entries both return tenferro's rank rejection wrapped as a
+/// `BackendLinalgError`.
+#[test]
+fn full_piv_lu_backend_reports_a_rank_one_input() {
+    let vector =
+        TypedTensor::from_vec_col_major(vec![3], vec![1.0_f64, 2.0, 3.0]).expect("rank-1 input");
+    let Err(global) = full_piv_lu_backend(&vector) else {
+        panic!("the process-global entry must reject a rank-1 input");
+    };
+    let Err(scoped) = one_worker_context()
+        .with_session(|engine| full_piv_lu_backend_in(engine, &vector))
+        .expect("session entry")
+    else {
+        panic!("the caller-held entry must reject a rank-1 input");
+    };
+    for message in [global.to_string(), scoped.to_string()] {
+        assert!(
+            message.contains("complete-pivoting LU failed") && message.contains("rank"),
+            "{message}"
+        );
+    }
 }
 
 // --- A caller-owned execution context for the full-pivot LU solve ---
