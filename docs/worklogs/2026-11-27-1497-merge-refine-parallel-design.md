@@ -114,3 +114,21 @@ earlier typed error. Resetting the retained item prefix admits a split
 that should fail at its second child. The corresponding tests fail with
 those temporary changes. Engine migration, byte reservations and
 parallel equivalence remain separate implementation work.
+
+## Explicit numerical operations for a region
+
+The region trial borrows a single numerical route for restriction, pair
+addition, norm evaluation, truncation and residual measurement. Multi-node
+session addition uses TreeTN's explicit binary sum. Session truncation
+restores the original support, and the adaptive and uniform paths share
+the explicit difference-norm implementation. The caller's session stays
+borrowed throughout each trial, including rejected probes.
+
+The branching fixture exercises both real and complex values while another
+thread reserves the global backend. It verifies the dense result, actual
+compression, and the zero contribution dropped in one child. A temporary
+global norm fallback fails the routing test.
+
+This boundary covers the level runner. A public explicit adaptive entry
+also needs caller-owned preparation and operator application, including
+engine and tracked-input validation at that entry.

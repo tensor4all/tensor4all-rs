@@ -28,14 +28,13 @@ use std::{
 
 use hataori::{map_in_lanes, MapInError};
 use hataori_tenferro::TenferroLanes;
-use tensor4all_core::{AnyScalar, IdxTensor, SvdTruncationPolicy};
+use tensor4all_core::{IdxTensor, SvdTruncationPolicy};
 use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
 use tensor4all_treetn::{
-    apply_linear_operator_to_indices_on_session, ApplyOptions, LinearOperator, SumEngine, TreeTN,
-    TruncationOptions,
+    apply_linear_operator_to_indices_on_session, ApplyOptions, LinearOperator, TruncationOptions,
 };
 
-use super::super::engine::checked_add;
+use super::super::engine::{checked_add, MergeExecution};
 use super::super::target::{merging, SubsetOperatorPlan};
 use super::super::{finite, invalid, ReconstructionTarget, SubsetOperatorOptions};
 use super::{
@@ -580,13 +579,7 @@ where
         // Measure the exact local truncation residual `‖before − value‖_F` on
         // the lane's explicit session so `report().error_bound` reports a
         // genuine finite L2 bound whenever truncation ran.
-        let neg = value
-            .data()
-            .scale_on_session(AnyScalar::new_real(-1.0), session)?;
-        let mut diff =
-            TreeTN::exact_sum_on_session(&[before.data(), &neg], SumEngine::Binary, session)?
-                .network;
-        residual = finite(diff.norm_on_session(session)?)?;
+        residual = MergeExecution::Session(session).difference_norm(before.data(), value.data())?;
     }
     Ok(ButterflyOutcome {
         child_key: job.child_key,

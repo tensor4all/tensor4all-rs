@@ -197,6 +197,7 @@ where
         shape: MergeShape,
         retained: RetainedWork,
         counters: &mut MergeCounters,
+        execution: &mut MergeExecution<'_, '_>,
     ) -> Result<Candidate<V>> {
         let budget = if self.total_pairs == 0 {
             0.0
@@ -212,7 +213,7 @@ where
             shape,
             max_children: child_limit(self.context, shape)?,
         };
-        trial.choose(self.level_index, retained, counters)
+        trial.choose(self.level_index, retained, counters, execution)
     }
 }
 
@@ -240,6 +241,7 @@ where
         kind: Kind,
         mut retained: RetainedWork,
         counters: &mut MergeCounters,
+        execution: &mut MergeExecution<'_, '_>,
     ) -> Result<Candidate<V>> {
         let context = self.context;
         let region = self.region;
@@ -264,8 +266,14 @@ where
         for key in keys {
             let projector = context.geometry.output_projector(&key)?;
             let mut incurred = 0.0;
-            let mut merged =
-                restrict_and_merge(&child_context, items, &projector, counters, &mut incurred)?;
+            let mut merged = restrict_and_merge(
+                &child_context,
+                items,
+                &projector,
+                counters,
+                &mut incurred,
+                execution,
+            )?;
             merged.retain(|_, item| !item.terms.is_empty());
             // INVARIANT: the incoming prefix only affects these per-child
             // admission checks. Shares and candidate costs use local inputs.
@@ -289,8 +297,9 @@ where
         kind: Kind,
         retained: RetainedWork,
         counters: &mut MergeCounters,
+        execution: &mut MergeExecution<'_, '_>,
     ) -> Result<Option<Candidate<V>>> {
-        match self.candidate(axes, kind, retained, counters) {
+        match self.candidate(axes, kind, retained, counters, execution) {
             Ok(candidate) => Ok(Some(candidate)),
             Err(PartitionedTreeTNError::ResourceLimit { .. }) => Ok(None),
             Err(error) => Err(error),
@@ -302,16 +311,19 @@ where
         level_index: usize,
         retained: RetainedWork,
         counters: &mut MergeCounters,
+        execution: &mut MergeExecution<'_, '_>,
     ) -> Result<Candidate<V>> {
         let context = self.context;
         let region = self.region;
 
-        let mut incumbent = self.candidate(&[], Kind::Unsplit, retained, counters)?;
+        let mut incumbent = self.candidate(&[], Kind::Unsplit, retained, counters, execution)?;
         let unsplit_parameters = incumbent.parameters;
         let axes = context.geometry.refining_axes(region, level_index);
         let mut passing = Vec::new();
         for &axis in &axes {
-            let Some(probe) = self.probe(&[axis], Kind::Single(axis), retained, counters)? else {
+            let Some(probe) =
+                self.probe(&[axis], Kind::Single(axis), retained, counters, execution)?
+            else {
                 continue;
             };
             if split_pays(unsplit_parameters, probe.parameters) {
@@ -329,7 +341,7 @@ where
             // incumbent and a single probe own candidate tensors at any instant.
         }
         if let Some(probe) = if passing.len() > 1 {
-            self.probe(&passing, Kind::Joint, retained, counters)?
+            self.probe(&passing, Kind::Joint, retained, counters, execution)?
         } else {
             None
         } {
@@ -365,6 +377,7 @@ pub(super) fn advance<V>(
     wanted: Option<&[InputKey]>,
     allowance: f64,
     counters: &mut MergeCounters,
+    execution: &mut MergeExecution<'_, '_>,
 ) -> Result<(Level<V>, BTreeMap<OutputKey, f64>)>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -388,7 +401,7 @@ where
     let mut retained = RetainedWork::default();
     // INVARIANT: shapes and level entries use the same deterministic BTree order.
     for ((region, items), shape) in level.into_iter().zip(shapes) {
-        let chosen = trial.run_region(&region, &items, shape, retained, counters)?;
+        let chosen = trial.run_region(&region, &items, shape, retained, counters, execution)?;
         retained = chosen.retained;
         for (key, items, incurred) in chosen.regions {
             if incurred > 0.0 {
