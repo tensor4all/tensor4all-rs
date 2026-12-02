@@ -72,12 +72,15 @@ use tensor4all_treetn::{
 /// and [`PartitionedTreeTN::contract_selected_on_lanes`] multiply the product of
 /// the per-node scalars into a single tensor of the other operand via
 /// [`TreeTN::scale_mut`] / [`TreeTN::scale_mut_on_session`] after reindexing
-/// `s_in` to `s_out` (preserving the surviving-leg axis order of
-/// `contract_local_exact`). This preserves the other operand's link dimensions
-/// without contracting the full network, matches the dense reference to
-/// rounding (while pairs where both operands have `max_bond_dim() > 1` stay
-/// bit-identical), and contracting two such prefactor operands yields a
-/// scalar-prefactor patch with the product of their scalars.
+/// `s_in` to `s_out`. On single-site nodes `s_in` is renamed to `s_out` in
+/// place (avoiding per-node bond transposes so only the single scaled tensor
+/// is touched); on multi-site nodes `s_out` is placed in `contract_local_exact`'s
+/// surviving-site order so `node_site_indices` and `PatchOrderKey` match
+/// `contract_local_exact` for both operand orders. This preserves the other
+/// operand's link dimensions without contracting the full network, matches the
+/// dense reference to rounding (while pairs where both operands have
+/// `max_bond_dim() > 1` stay bit-identical), and contracting two such prefactor
+/// operands yields a scalar-prefactor patch with the product of their scalars.
 ///
 /// Because scalar-prefactor patches use the existing [`SubDomainTreeTN`]
 /// representation with no separate patch kind, non-contraction operations such

@@ -1552,6 +1552,16 @@ where
         let Some(node_name) = result.site_index_network().find_node_by_index(new).cloned() else {
             continue;
         };
+        // On single-site nodes, `node_site_indices` is `[new]` regardless of bond
+        // positions, so renaming in place avoids per-node bond transposes while
+        // preserving `PatchOrderKey` parity with `contract_local_exact`.
+        if result
+            .site_index_network()
+            .site_space(&node_name)
+            .is_none_or(|sites| sites.len() <= 1)
+        {
+            continue;
+        }
         let Some(node_idx) = result.node_index(&node_name) else {
             continue;
         };
