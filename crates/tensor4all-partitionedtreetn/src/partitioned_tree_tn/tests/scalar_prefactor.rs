@@ -170,7 +170,7 @@ fn scalar_prefactor_f64_f32_c64_c32_and_complex_real_combinations() {
         false,
         |x| Complex64::new(x, 0.2 * x),
     );
-    // Complex64: complex scalar x real-valued patch
+    // Complex64: complex scalar x zero-imaginary-part Complex64 patch
     check_scalar_prefactor_contract(
         &[
             Complex64::new(0.0, 2.0),
@@ -182,6 +182,23 @@ fn scalar_prefactor_f64_f32_c64_c32_and_complex_real_combinations() {
         false,
         |x| Complex64::new(x, 0.0),
     );
+    // Mixed dtype (Complex64 prefactor x f64 patch) is rejected by ensure_same_dtype.
+    {
+        let s0 = DynIndex::new_dyn(2);
+        let s1 = s0.prime();
+        let real_state = partition(build_state_tree(std::slice::from_ref(&s0), 1, |x| x));
+        let complex_pref = partition(build_scalar_identity_tree(
+            std::slice::from_ref(&s0),
+            std::slice::from_ref(&s1),
+            &[Complex64::new(0.0, 2.0)],
+            Complex64::new(0.0, 0.0),
+            false,
+        ));
+        assert!(matches!(
+            real_state.contract(&complex_pref, &0, truncating(ContractionMethod::Zipup)),
+            Err(PartitionedTreeTNError::DTypeMismatch { .. })
+        ));
+    }
     // Complex64: real scalar x complex-valued patch
     check_scalar_prefactor_contract(
         &[
@@ -294,13 +311,33 @@ fn scalar_prefactor_non_identity_unit_bond_falls_back_and_nonunit_is_bit_identic
         .unwrap(),
     );
     let before = serial_fast_paths();
-    let _ = state
+    let fallback = state
         .contract(&non_id, &0, truncating(ContractionMethod::Zipup))
         .unwrap();
     let after = serial_fast_paths();
     assert_eq!(
         after, before,
         "non-identity unit-bond patch must not take scalar-prefactor fast path"
+    );
+    let expected_fallback = state
+        .get(&Projector::new())
+        .unwrap()
+        .data()
+        .to_dense()
+        .unwrap()
+        .contract_pair(
+            &non_id
+                .get(&Projector::new())
+                .unwrap()
+                .data()
+                .to_dense()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_dense_tol(
+        fallback.get(&Projector::new()).unwrap().data(),
+        &expected_fallback,
+        1e-11,
     );
 
     // Nonunit (D > 1) pairs must stay bit-identical to direct TreeTN contraction.
@@ -481,7 +518,7 @@ fn scalar_prefactor_ad_fallback_and_session_admission_parity() {
             .is_err(),
         "contract_on_lanes must refuse AD-tracked prefactor"
     );
-    let diag = IdxTensor::from_diag(vec![s0, s1], vec![2.0_f64, 2.0]).unwrap();
+    let diag = IdxTensor::from_diag(vec![s0.clone(), s1.clone()], vec![2.0_f64, 2.0]).unwrap();
     assert!(diag.is_diag());
     let diag_prefactor = partition(TreeTN::from_tensors(vec![diag], vec![0]).unwrap());
     assert!(
@@ -496,6 +533,86 @@ fn scalar_prefactor_ad_fallback_and_session_admission_parity() {
             .is_err(),
         "contract_on_lanes must refuse Diagonal-storage prefactor"
     );
+
+    // 3. On contract_on_lanes, Session admission must also refuse Diagonal-storage and
+    //    AD-tracked *target* operands uniformly for both identity and non-identity prefactors,
+    //    even when the non-dense / AD-tracked tensor sits on an unscaled node (node 1).
+    let t_s0 = DynIndex::new_dyn(2);
+    let t_s0_out = t_s0.prime();
+    let t_s1 = DynIndex::new_dyn(2);
+    let t_s1_out = t_s1.prime();
+    let t_bond = DynIndex::new_dyn(1);
+    let p_unit = DynIndex::new_dyn(1);
+
+    let id_pref = partition(
+        TreeTN::from_tensors(
+            vec![
+                IdxTensor::from_dense(
+                    vec![t_s0.clone(), t_s0_out.clone(), p_unit.clone()],
+                    vec![2.0_f64, 0.0, 0.0, 2.0],
+                )
+                .unwrap(),
+                IdxTensor::from_dense(
+                    vec![t_s1.clone(), t_s1_out.clone(), p_unit.clone()],
+                    vec![1.5_f64, 0.0, 0.0, 1.5],
+                )
+                .unwrap(),
+            ],
+            vec![0, 1],
+        )
+        .unwrap(),
+    );
+    let non_id_pref = partition(
+        TreeTN::from_tensors(
+            vec![
+                IdxTensor::from_dense(
+                    vec![t_s0.clone(), t_s0_out, p_unit.clone()],
+                    vec![1.0_f64, 0.0, 0.0, -1.0],
+                )
+                .unwrap(),
+                IdxTensor::from_dense(
+                    vec![t_s1.clone(), t_s1_out, p_unit],
+                    vec![1.0_f64, 0.0, 0.0, 1.0],
+                )
+                .unwrap(),
+            ],
+            vec![0, 1],
+        )
+        .unwrap(),
+    );
+    let t_node0 =
+        IdxTensor::from_dense(vec![t_s0.clone(), t_bond.clone()], vec![1.0_f64, 2.0]).unwrap();
+    let t_bond2 = DynIndex::new_dyn(2);
+    let t_node0_b2 =
+        IdxTensor::from_dense(vec![t_s0, t_bond2.clone()], vec![1.0_f64, 2.0, 3.0, 4.0]).unwrap();
+    let diag_node1 = IdxTensor::from_diag(vec![t_s1.clone(), t_bond2], vec![3.0_f64, 5.0]).unwrap();
+    assert!(diag_node1.is_diag());
+    let diag_target =
+        partition(TreeTN::from_tensors(vec![t_node0_b2, diag_node1], vec![0, 1]).unwrap());
+
+    let ad_node1 = IdxTensor::from_dense(vec![t_s1, t_bond], vec![3.0_f64, 5.0])
+        .unwrap()
+        .enable_grad()
+        .unwrap();
+    assert!(ad_node1.tracks_grad());
+    let ad_target = partition(TreeTN::from_tensors(vec![t_node0, ad_node1], vec![0, 1]).unwrap());
+
+    for (target_label, target_part) in [("diagonal", &diag_target), ("AD-tracked", &ad_target)] {
+        for (pref_label, pref_part) in [("identity", &id_pref), ("non-identity", &non_id_pref)] {
+            assert!(
+                target_part
+                    .contract_on_lanes(
+                        pref_part,
+                        &0,
+                        truncating(ContractionMethod::Zipup),
+                        None,
+                        &mut lanes,
+                    )
+                    .is_err(),
+                "contract_on_lanes must refuse {target_label} target with {pref_label} prefactor"
+            );
+        }
+    }
 }
 
 #[test]
