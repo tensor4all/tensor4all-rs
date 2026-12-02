@@ -1,0 +1,143 @@
+//! `replace_tensor`, the per-bond step of every sweep: connection-index check,
+//! site-space update (rewritten only when it changes), and sweep consistency.
+
+use super::super::TreeTN;
+use crate::TreeTNOperationError;
+use std::collections::HashSet;
+use tensor4all_core::{ColMajorArray, DynIndex, FactorizeAlg, IdxTensor, IndexLike, TensorIndex};
+use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+
+fn chain(length: usize) -> (TreeTN<IdxTensor, usize>, Vec<DynIndex>) {
+    let cores: Vec<_> = (0..length)
+        .map(|position| {
+            let left = if position == 0 { 1 } else { 2 };
+            let right = if position + 1 == length { 1 } else { 2 };
+            let data: Vec<f64> = (0..left * 3 * right)
+                .map(|k| 0.25 * (k as f64 + 1.0) + position as f64)
+                .collect();
+            ColMajorArray::new(data, vec![left, 3, right]).unwrap()
+        })
+        .collect();
+    TreeTN::from_chain_cores(cores).unwrap()
+}
+
+/// The site space of `name` and the node that owns each of its indices.
+fn assert_site_space(tree: &TreeTN<IdxTensor, usize>, name: usize, expected: &[&DynIndex]) {
+    let expected: HashSet<DynIndex> = expected.iter().map(|index| (*index).clone()).collect();
+    assert_eq!(tree.site_space(&name).unwrap(), &expected);
+    for index in &expected {
+        assert_eq!(
+            tree.site_index_network().find_node_by_index(index),
+            Some(&name)
+        );
+    }
+    tree.verify_internal_consistency().unwrap();
+}
+
+#[test]
+fn unchanged_site_space_is_kept() {
+    let (mut tree, sites) = chain(3);
+    let node = tree.node_index(&1).unwrap();
+    let tensor = tree.tensor(node).unwrap().clone();
+
+    let old = tree.replace_tensor(node, tensor.clone()).unwrap().unwrap();
+
+    assert_eq!(old.external_indices(), tensor.external_indices());
+    assert_site_space(&tree, 1, &[&sites[1]]);
+}
+
+#[test]
+fn changed_site_space_is_rewritten() {
+    let (mut tree, sites) = chain(3);
+    let node = tree.node_index(&1).unwrap();
+    let fresh_site = DynIndex::new_dyn(3);
+    let tensor = tree
+        .tensor(node)
+        .unwrap()
+        .replaceind(&sites[1], &fresh_site)
+        .unwrap();
+
+    tree.replace_tensor(node, tensor).unwrap();
+
+    assert_site_space(&tree, 1, &[&fresh_site]);
+    assert_eq!(
+        tree.site_index_network().find_node_by_index(&sites[1]),
+        None
+    );
+}
+
+#[test]
+fn missing_connection_index_is_rejected_without_changes() {
+    let (mut tree, sites) = chain(3);
+    let node = tree.node_index(&1).unwrap();
+    let right = tree
+        .bond_index(tree.edge_between(&1, &2).unwrap())
+        .unwrap()
+        .clone();
+    let tensor = tree
+        .tensor(node)
+        .unwrap()
+        .replaceind(&right, &DynIndex::new_dyn(right.dim()))
+        .unwrap();
+    let before = tree.tensor(node).unwrap().external_indices();
+
+    let error = tree.replace_tensor(node, tensor).unwrap_err();
+
+    assert!(matches!(error, TreeTNOperationError::InvalidGraph { .. }));
+    let message = format!("{error:?}");
+    assert!(
+        message.contains(
+            "New tensor is missing 1 connection index(es): found 1 out of 2 required indices"
+        ),
+        "{message}"
+    );
+    assert_eq!(tree.tensor(node).unwrap().external_indices(), before);
+    assert_site_space(&tree, 1, &[&sites[1]]);
+}
+
+#[test]
+fn swept_network_keeps_its_bookkeeping_consistent() {
+    let (tree, sites) = chain(5);
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let compressed = {
+        let mut session = Session::new(backend.engine_mut());
+        tree.clone()
+            .compress_chain_on_session(1e-3, Some(2), &mut session)
+            .unwrap()
+    };
+
+    compressed.verify_internal_consistency().unwrap();
+    for (position, site) in sites.iter().enumerate() {
+        assert_eq!(
+            compressed.site_space(&position).unwrap(),
+            &HashSet::from([site.clone()])
+        );
+    }
+    for position in 0..4 {
+        let edge = compressed.edge_between(&position, &(position + 1)).unwrap();
+        let bond = compressed.bond_index(edge).unwrap();
+        assert!(bond.dim() <= 2);
+        assert_eq!(compressed.ortho_towards_for_index(bond), Some(&position));
+    }
+    // The same bookkeeping serves the canonicalization entry point.
+    let mut canonical = tree;
+    let (src, dst) = (
+        canonical.node_index(&0).unwrap(),
+        canonical.node_index(&1).unwrap(),
+    );
+    let mut session = Session::new(backend.engine_mut());
+    canonical
+        .sweep_edge_full_rank_on_session(
+            src,
+            dst,
+            FactorizeAlg::QR,
+            tensor4all_core::Canonical::Left,
+            "test",
+            &mut session,
+        )
+        .unwrap();
+    canonical.verify_internal_consistency().unwrap();
+    let edge = canonical.edge_between(&0, &1).unwrap();
+    let bond = canonical.bond_index(edge).unwrap();
+    assert_eq!(canonical.ortho_towards_for_index(bond), Some(&1));
+}

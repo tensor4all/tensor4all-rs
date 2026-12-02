@@ -45,13 +45,15 @@ heavy test:
   target for the compile check, and opens or updates a `ci-nightly` issue when it fails.
 
 What runs where (#1486): the full `CI_rs` pipeline runs on pull requests. A push to
-`main` runs only what depends on `main` itself: `Lint`, `Test` (the merge commit can
-differ from the tested PR head, because branches are not required to be up to date),
-`Maintenance scripts`, and a build-only `Doctests` step that populates the cache pull
-requests restore. Rustdoc and mdBook examples are verified on the pull request head,
-not again on `main`, and `Deploy Documentation` rebuilds the site without re-running
-them. Only `main` saves the kache and Cargo caches; pull requests restore from `main`'s
-newest snapshot.
+`main` does not run it again: the pull request that produced the commit already ran
+the checks, and branches are not required to be up to date, so a scheduled `CI_rs`
+run on `main` (22:00 UTC) is the rolling safety net that re-checks the current tree
+and refreshes the kache snapshot. That scheduled run and a manual dispatch also run
+the rustdoc and mdBook examples; a push to `develop` only builds the libraries that
+keep the `Doctests` cache warm. `Deploy Documentation` runs only when a push to
+`main` touches a path the published site is built from, and it does not re-run the
+examples. Only `main` saves the kache and Cargo caches; pull requests and both
+`CI_rs` jobs restore from `main`'s newest kache snapshot.
 
 Non-default feature configurations (system BLAS, provider injection, MPI,
 diagnostics, HDF5 runtime loading, CUDA) cannot share the default build, so they

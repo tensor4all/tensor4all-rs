@@ -22,6 +22,13 @@ use tensor4all_treetn::{
 /// tensors also clears canonical and orthogonality metadata; a subdomain does
 /// not store a canonical center.
 ///
+/// Operations that rewrite the stored tensors numerically keep that invariant:
+/// construction masks exactly, strict addition and the exact sum place the
+/// masked blocks of their terms unchanged, and the operations that
+/// canonicalize or truncate (`truncate`, `truncate_on_session`, and the pair
+/// contraction) mask every projected site again before they store the result,
+/// because rounding residue would otherwise reach the off-projector entries.
+///
 /// `V` names TreeTN nodes. The tensor storage is intentionally fixed to
 /// [`IdxTensor`] because projection uses its differentiable `mask_index` API.
 ///
@@ -425,6 +432,63 @@ where
         Self::from_masked_data(data, projector, None)
     }
 
+    /// Construct an eagerly masked subdomain on a caller-held explicit `Session`,
+    /// without entering the process-global execution backend.
+    ///
+    /// Constructs a `SubDomainTreeTN` on an explicit `session`, matching
+    /// [`Self::new`] on dense host tensors without gradient tracking (a strict
+    /// subset: structured/diagonal, AD-tracked, and device-resident operands
+    /// are refused on `session`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::Empty`] for a zero-node input or
+    /// [`PartitionedTreeTNError::InvalidTopology`] for a non-tree input,
+    /// [`PartitionedTreeTNError::DTypeMismatch`] or
+    /// [`PartitionedTreeTNError::UnsupportedDType`] for invalid node dtypes,
+    /// [`PartitionedTreeTNError::ProjectorIndexNotFound`] for an absent full
+    /// site identity, [`PartitionedTreeTNError::ProjectorCoordinateOutOfBounds`]
+    /// for an invalid coordinate, [`PartitionedTreeTNError::TensorStorage`] or
+    /// [`PartitionedTreeTNError::TensorConstruction`] when local masking fails
+    /// (including when a projected tensor is refused by `Session` admission,
+    /// such as structured/diagonal, AD-tracked, or device-resident operands),
+    /// or [`PartitionedTreeTNError::TreeTN`] when rebuilding the TreeTN fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{Projector, SubDomainTreeTN};
+    /// use tensor4all_tensorbackend::explicit::Session;
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![site.clone()], vec![1.0_f64, 2.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    /// let subdomain = SubDomainTreeTN::new_on_session(
+    ///     tree,
+    ///     Projector::from_pairs([(site.clone(), 0)])?,
+    ///     &mut session,
+    /// )?;
+    /// assert_eq!(subdomain.projector().get(&site), Some(0));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn new_on_session(
+        data: TreeTN<IdxTensor, V>,
+        projector: Projector,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<Self> {
+        let _ = validate_data(&data)?;
+        validate_projector_against_data(&data, &projector)?;
+        let data = rebuild_masked_tree_on_session(&data, &projector, session)?;
+        Self::from_masked_data(data, projector, None)
+    }
+
     /// Construct an eagerly rebuilt subdomain with an empty projector.
     ///
     /// Rebuilding also clears canonical and orthogonality metadata present on
@@ -518,9 +582,58 @@ where
 
     /// Project this subdomain onto `projector` on a caller-owned explicit `Session`.
     ///
-    /// Identical to [`Self::project`] except that every index mask contraction
-    /// runs on `session` instead of the process-global execution backend.
-    pub(crate) fn project_on_session(
+    /// Projects a `SubDomainTreeTN` on an explicit `session`, matching
+    /// [`Self::project`] on dense host tensors without gradient tracking (a
+    /// strict subset: structured/diagonal, AD-tracked, and device-resident
+    /// operands are refused on `session`). A conflicting projector returns
+    /// `Ok(None)` without changing `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ProjectorIndexNotFound`] or
+    /// [`PartitionedTreeTNError::ProjectorCoordinateOutOfBounds`] for invalid
+    /// restrictions, [`PartitionedTreeTNError::TensorStorage`] or
+    /// [`PartitionedTreeTNError::TensorConstruction`] when local masking fails
+    /// (including when a projected tensor is refused by `Session` admission,
+    /// such as structured/diagonal, AD-tracked, or device-resident operands),
+    /// and [`PartitionedTreeTNError::TreeTN`] when site-space validation or
+    /// rebuilding the TreeTN fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{Projector, SubDomainTreeTN};
+    /// use tensor4all_tensorbackend::explicit::Session;
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let left = DynIndex::new_dyn(2);
+    /// let right = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(
+    ///         vec![left.clone(), right.clone()],
+    ///         vec![1.0_f64, 2.0, 3.0, 4.0],
+    ///     )?],
+    ///     vec![0usize],
+    /// )?;
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    /// let source = SubDomainTreeTN::new_on_session(
+    ///     tree,
+    ///     Projector::from_pairs([(left.clone(), 0)])?,
+    ///     &mut session,
+    /// )?;
+    /// let result = source.project_on_session(
+    ///     &Projector::from_pairs([(right.clone(), 1)])?,
+    ///     &mut session,
+    /// )?;
+    /// let result = result.ok_or("conflicting projector")?;
+    /// assert_eq!(result.projector().get(&left), Some(0));
+    /// assert_eq!(result.projector().get(&right), Some(1));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn project_on_session(
         &self,
         projector: &Projector,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
@@ -713,6 +826,25 @@ where
         Self::build_exact_sum(first, terms, engine)
     }
 
+    /// [`exact_sum_checked`](Self::exact_sum_checked) executed on a caller-owned
+    /// explicit [`Session`](tensor4all_tensorbackend::explicit::Session) so no
+    /// node addition or direct sum enters the process-global backend.
+    pub(crate) fn exact_sum_checked_on_session(
+        terms: &[&Self],
+        engine: SumEngine,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<Self> {
+        let first = terms.first().ok_or(PartitionedTreeTNError::Empty)?;
+        #[cfg(test)]
+        EXACT_SUMS_BUILT.with(|count| count.set(count.get() + 1));
+        let data: Vec<_> = terms.iter().map(|term| &term.data).collect();
+        let network = TreeTN::exact_sum_on_session(&data, engine, session)
+            .map_err(PartitionedTreeTNError::from)?
+            .network;
+        ensure_same_tree_structure(&first.data, &network)?;
+        Self::from_masked_data(network, first.projector.clone(), first.budget_squared)
+    }
+
     /// Compare the estimated size of the exact sum of validated `terms` with
     /// `limit_bytes`.
     fn check_sum_size(terms: &[&Self], limit_bytes: usize, operation: &'static str) -> Result<()> {
@@ -763,6 +895,10 @@ where
     /// The operation works on a clone and commits only after TreeTN truncation
     /// and invariant validation succeed. It preserves all site axes, the
     /// projector, and the internal squared budget; the center is not stored.
+    /// Canonicalization and the SVD sweep leave rounding residue outside the
+    /// projected slice of the stored tensors, so the result is masked again on
+    /// every projected site before it is stored; the represented tensor changes
+    /// only by that residue, and the fresh canonical form is not retained.
     ///
     /// # Errors
     ///
@@ -802,7 +938,7 @@ where
         ensure_same_tree_structure(&original, &data)?;
         validate_data(&data)?;
         validate_projector_against_data(&data, &self.projector)?;
-        self.data = data;
+        self.data = rebuild_masked_tree(&data, &self.projector)?;
         Ok(())
     }
 
@@ -812,7 +948,9 @@ where
     /// Mirrors [`Self::truncate`] while routing pre-canonicalization,
     /// conditioning QR, two-site SVD, and internal contractions through
     /// `session` via [`TreeTN::truncate_mut_on_session`], so no stage enters
-    /// the process-global execution backend.
+    /// the process-global execution backend. As in [`Self::truncate`], the
+    /// stored tensors are masked again on every projected site through
+    /// `session` before they are stored.
     ///
     /// Results are bit-identical across repeated session runs and, for
     /// `f64`/`Complex64` operands, agree with eager [`Self::truncate`] up to
@@ -879,7 +1017,7 @@ where
         ensure_same_tree_structure(&original, &data)?;
         validate_data(&data)?;
         validate_projector_against_data(&data, &self.projector)?;
-        self.data = data;
+        self.data = rebuild_masked_tree_on_session(&data, &self.projector, session)?;
         Ok(())
     }
 
@@ -889,6 +1027,10 @@ where
     /// Compatible projectors are merged, then entries for site indices absent
     /// from the contracted output are removed. The returned subdomain retains
     /// the left budget metadata and never stores `center`.
+    /// Contraction canonicalizes both operands first, which leaves rounding
+    /// residue outside the projected slice of the stored tensors; the returned
+    /// subdomain is masked again on every projected site before it is stored,
+    /// so its represented tensor changes only by that residue.
     /// This standalone operation always uses the requested contraction method
     /// and truncation policy, including dimension-one operands. By contrast,
     /// [`crate::PartitionedTreeTN::contract`] and `contract_selected` contract
@@ -948,6 +1090,40 @@ where
         self.contract_pair(other, center, options, true)
     }
 
+    /// [`contract_partition_pair`](Self::contract_partition_pair) executed on a
+    /// caller-owned explicit [`Session`](tensor4all_tensorbackend::explicit::Session)
+    /// so no stage enters the process-global backend.
+    pub(crate) fn contract_partition_pair_on_session(
+        &self,
+        other: &Self,
+        center: &V,
+        options: ContractionOptions,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<Option<Self>> {
+        validate_session_contraction_options(&options)?;
+        let Some(merged) = self.prepare_pair_contraction(other, center, &options)? else {
+            return Ok(None);
+        };
+        let data = if self.max_bond_dim() == 1 || other.max_bond_dim() == 1 {
+            let topology = if options.method == ContractionMethod::Zipup {
+                ContractionTopology::PruneScalarSubtrees
+            } else {
+                ContractionTopology::PreserveInputTopology
+            };
+            contraction::contract_local_exact_on_session(
+                &self.data,
+                &other.data,
+                center,
+                topology,
+                session,
+            )?
+        } else {
+            contraction::contract_on_session(&self.data, &other.data, center, options, session)?
+        };
+        self.finish_pair_contraction(data, merged, Some(session))
+            .map(Some)
+    }
+
     fn contract_pair(
         &self,
         other: &Self,
@@ -968,7 +1144,7 @@ where
         } else {
             contraction::contract(&self.data, &other.data, center, options)?
         };
-        self.finish_pair_contraction(data, merged).map(Some)
+        self.finish_pair_contraction(data, merged, None).map(Some)
     }
 
     /// Probe a pair through the TreeTN outcome owner, retaining the ordinary
@@ -991,7 +1167,7 @@ where
             Some(threshold),
         )? {
             contraction::ContractionOutcome::Completed { network, .. } => self
-                .finish_pair_contraction(network, merged)
+                .finish_pair_contraction(network, merged, None)
                 .map(SubDomainContractionOutcome::Completed)
                 .map(Some),
             contraction::ContractionOutcome::Saturated { .. } => {
@@ -1032,11 +1208,19 @@ where
         &self,
         data: TreeTN<IdxTensor, V>,
         merged_projector: Projector,
+        session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
     ) -> Result<Self> {
         let (site_indices, _) = data
             .all_site_indices()
             .map_err(PartitionedTreeTNError::from)?;
         let projector = merged_projector.filter_indices(&site_indices);
+        // Canonicalization before the contraction leaves rounding residue
+        // outside the projected slice of the stored tensors even though the
+        // represented tensor stays projected; mask again before storing.
+        let data = match session {
+            Some(session) => rebuild_masked_tree_on_session(&data, &projector, session)?,
+            None => rebuild_masked_tree(&data, &projector)?,
+        };
         Self::from_masked_data(data, projector, self.budget_squared)
     }
 
@@ -1313,6 +1497,26 @@ pub(crate) fn validate_contraction_options(options: &ContractionOptions) -> Resu
     Ok(())
 }
 
+/// Validate contraction options for explicit-session / lane execution.
+///
+/// Enforces [`validate_contraction_options`] and additionally rejects
+/// [`ContractionMethod::Src`] up front — before unit-bond shortcuts, empty
+/// `wanted` selections, or automatic refinement — because SRC has no
+/// explicit-session route.
+pub(crate) fn validate_session_contraction_options(options: &ContractionOptions) -> Result<()> {
+    validate_contraction_options(options)?;
+    if matches!(options.method, ContractionMethod::Src) {
+        return Err(PartitionedTreeTNError::from(
+            tensor4all_treetn::TreeTNOperationError::InvalidConfiguration {
+                source: anyhow::anyhow!(
+                    "contract_on_lanes does not support ContractionMethod::Src; use ContractionMethod::Zipup or ContractionMethod::Fit"
+                ),
+            },
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_contraction_site_assignment<V>(
     left: &TreeTN<IdxTensor, V>,
     right: &TreeTN<IdxTensor, V>,
@@ -1552,29 +1756,41 @@ where
             {
                 let dim = canonical.dim();
                 let mask = match scalar_kind(&tensor)? {
-                    ScalarKind::F32 | ScalarKind::C32 => {
+                    ScalarKind::F32 => {
                         let mut indicator = vec![0.0_f32; dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f32;
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
                     }
-                    ScalarKind::F64 | ScalarKind::C64 => {
+                    ScalarKind::F64 => {
                         let mut indicator = vec![0.0_f64; dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f64;
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
                     }
-                }
-                .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
+                    ScalarKind::C32 => {
+                        let mut indicator = vec![num_complex::Complex32::new(0.0, 0.0); dim];
+                        if let Some(slot) = indicator.get_mut(value) {
+                            *slot = num_complex::Complex32::new(1.0, 0.0);
+                        }
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                    }
+                    ScalarKind::C64 => {
+                        let mut indicator = vec![num_complex::Complex64::new(0.0, 0.0); dim];
+                        if let Some(slot) = indicator.get_mut(value) {
+                            *slot = num_complex::Complex64::new(1.0, 0.0);
+                        }
+                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                    }
+                };
                 tensor = tensor4all_core::contract_with_options_on_session(
                     session,
                     &[&tensor, &mask],
                     tensor4all_core::ContractionOptions::new()
                         .with_retain_indices(std::slice::from_ref(&canonical)),
-                )
-                .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
+                )?;
             }
         }
         tensors.push(tensor);

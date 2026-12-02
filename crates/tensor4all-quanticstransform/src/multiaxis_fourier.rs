@@ -7,6 +7,8 @@ use tensor4all_treetn::{compose_exclusive_linear_operators, RestructureOptions, 
 
 use crate::common::{binary_cores_to_operator, try_vec_with_capacity};
 use crate::fourier::{fourier_cores, zero_fourier_core};
+#[cfg(feature = "partitioned")]
+use crate::fourier::{fourier_cores_on_session, quantics_fourier_operator_on_session};
 use crate::{quantics_fourier_operator, FourierOptions, QuanticsOperator, QuanticsTransformError};
 
 /// One logical axis bit at an abstract operator node.
@@ -134,7 +136,7 @@ pub fn quantics_fourier_operator_multiaxis(
     options.validate()?;
     let axes = axis_positions(layout)?;
     if axes.iter().all(|positions| is_monotone(positions)) {
-        return interleaved_fourier_operator(layout, &axes, &options);
+        return interleaved_fourier_operator(layout, &axes, &options, None);
     }
     let mut product: Option<QuanticsOperator> = None;
     let mut separated = SiteIndexNetwork::<usize, DynIndex>::new();
@@ -178,6 +180,168 @@ pub fn quantics_fourier_operator_multiaxis(
     Ok(product.restructure_to(&requested, &RestructureOptions::default())?)
 }
 
+/// [`quantics_fourier_operator_multiaxis`] executed on a caller-owned explicit
+/// [`Session`](tensor4all_tensorbackend::explicit::Session) without entering
+/// the process-global execution backend.
+#[cfg(feature = "partitioned")]
+pub(crate) fn quantics_fourier_operator_multiaxis_on_session(
+    layout: &[AxisBit],
+    options: FourierOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> Result<QuanticsOperator, QuanticsTransformError> {
+    options.validate()?;
+    let axes = axis_positions(layout)?;
+    if axes.iter().all(|positions| is_monotone(positions)) {
+        return interleaved_fourier_operator(layout, &axes, &options, Some(session));
+    }
+    let mut product: Option<QuanticsOperator> = None;
+    let mut separated = SiteIndexNetwork::<usize, DynIndex>::new();
+    let mut target_positions = Vec::with_capacity(layout.len());
+    let mut offset = 0;
+    for positions in axes {
+        let operator =
+            quantics_fourier_operator_on_session(positions.len(), options.clone(), session)?;
+        let renames: Vec<_> = (0..positions.len()).map(|j| (j, offset + j)).collect();
+        let operator = operator.rename_nodes(&renames)?;
+        for (bit, position) in positions.into_iter().enumerate() {
+            let node = offset + bit;
+            let space = operator
+                .mpo()
+                .site_index_network()
+                .site_space(&node)
+                .ok_or_else(|| invalid("Fourier operator is missing its internal site space"))?;
+            separated.add_node(node, space.clone())?;
+            target_positions.push(position);
+        }
+        let next_offset = offset + operator.mpo().node_count();
+        for j in offset.max(1)..next_offset {
+            separated.add_edge(&(j - 1), &j)?;
+        }
+        product = Some(match product {
+            None => operator,
+            Some(prefix) => tensor4all_treetn::compose_exclusive_linear_operators_on_session(
+                &separated,
+                &[&prefix, &operator],
+                &HashMap::new(),
+                session,
+            )?,
+        });
+        offset = next_offset;
+    }
+    let product = product.ok_or_else(|| invalid("Fourier layout must contain an axis"))?;
+    restructure_chain_on_session(product, &target_positions, session)
+}
+
+/// Reorder a 1D chain `QuanticsOperator` on nodes `0..n` so each node `k`
+/// moves to `target_positions[k]`, using exact adjacent-site SVD swaps on
+/// `session` without entering the process-global backend.
+#[cfg(feature = "partitioned")]
+fn restructure_chain_on_session(
+    operator: QuanticsOperator,
+    target_positions: &[usize],
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> Result<QuanticsOperator, QuanticsTransformError> {
+    let n = target_positions.len();
+    let mut pos = target_positions.to_vec();
+    let mut tensors = Vec::with_capacity(n);
+    let mut input_maps = Vec::with_capacity(n);
+    let mut output_maps = Vec::with_capacity(n);
+    for node in 0..n {
+        let idx = operator
+            .mpo()
+            .node_index(&node)
+            .ok_or_else(|| invalid("Fourier chain is missing a node"))?;
+        let tensor = operator
+            .mpo()
+            .tensor(idx)
+            .ok_or_else(|| invalid("Fourier chain is missing a tensor"))?
+            .clone();
+        tensors.push(tensor);
+        input_maps.push(
+            operator
+                .get_input_mappings(&node)
+                .map(|m| m.to_vec())
+                .unwrap_or_default(),
+        );
+        output_maps.push(
+            operator
+                .get_output_mappings(&node)
+                .map(|m| m.to_vec())
+                .unwrap_or_default(),
+        );
+    }
+    let mut bonds: Vec<DynIndex> = Vec::with_capacity(n.saturating_sub(1));
+    for j in 0..n.saturating_sub(1) {
+        let edge = operator
+            .mpo()
+            .edge_between(&j, &(j + 1))
+            .ok_or_else(|| invalid("Fourier chain is missing an adjacent bond"))?;
+        let bond = operator
+            .mpo()
+            .bond_index(edge)
+            .ok_or_else(|| invalid("Fourier chain is missing a bond index"))?
+            .clone();
+        bonds.push(bond);
+    }
+
+    let factorize_options = tensor4all_core::FactorizeOptions::svd()
+        .with_svd_policy(tensor4all_core::SvdTruncationPolicy::new(0.0));
+
+    for _ in 0..n {
+        let mut swapped = false;
+        for j in 0..n.saturating_sub(1) {
+            if pos[j] > pos[j + 1] {
+                let merged = tensor4all_core::contract_pair_on_session(
+                    session,
+                    &tensors[j],
+                    &tensors[j + 1],
+                    tensor4all_core::PairwiseContractionOptions::new(),
+                )
+                .map_err(anyhow::Error::from)?;
+                // Left side after swap carries left bond (if j > 0) + site indices of node j+1.
+                let mut left_inds = Vec::new();
+                if j > 0 {
+                    left_inds.push(bonds[j - 1].clone());
+                }
+                for m in &input_maps[j + 1] {
+                    left_inds.push(m.internal_index.clone());
+                }
+                for m in &output_maps[j + 1] {
+                    left_inds.push(m.internal_index.clone());
+                }
+                let fact = tensor4all_core::factorize_on_session(
+                    session,
+                    &merged,
+                    &left_inds,
+                    &factorize_options,
+                )
+                .map_err(anyhow::Error::from)?;
+                tensors[j] = fact.left;
+                tensors[j + 1] = fact.right;
+                bonds[j] = fact.bond_index;
+                pos.swap(j, j + 1);
+                input_maps.swap(j, j + 1);
+                output_maps.swap(j, j + 1);
+                swapped = true;
+            }
+        }
+        if !swapped {
+            break;
+        }
+    }
+
+    let node_names: Vec<usize> = (0..n).collect();
+    let mpo = tensor4all_treetn::TreeTN::from_tensors(tensors, node_names)
+        .map_err(anyhow::Error::from)?;
+    let input_mapping = input_maps.into_iter().enumerate().collect();
+    let output_mapping = output_maps.into_iter().enumerate().collect();
+    Ok(tensor4all_treetn::LinearOperator::new_multi(
+        mpo,
+        input_mapping,
+        output_mapping,
+    ))
+}
+
 /// Whether an axis's bits appear in strictly increasing or decreasing order.
 fn is_monotone(positions: &[usize]) -> bool {
     positions.windows(2).all(|w| w[0] < w[1]) || positions.windows(2).all(|w| w[0] > w[1])
@@ -193,10 +357,21 @@ fn interleaved_fourier_operator(
     layout: &[AxisBit],
     axes: &[Vec<usize>],
     options: &FourierOptions,
+    mut session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
 ) -> Result<QuanticsOperator, QuanticsTransformError> {
     let mut trains = try_vec_with_capacity("Fourier axis trains", axes.len())?;
     for positions in axes {
-        trains.push(fourier_cores(positions.len(), options)?);
+        #[cfg(feature = "partitioned")]
+        let cores = match session.as_deref_mut() {
+            Some(session) => fourier_cores_on_session(positions.len(), options, session)?,
+            None => fourier_cores(positions.len(), options)?,
+        };
+        #[cfg(not(feature = "partitioned"))]
+        let cores = {
+            let _ = &mut session;
+            fourier_cores(positions.len(), options)?
+        };
+        trains.push(cores);
     }
     let mut bonds = vec![1usize; axes.len()];
     let mut cores = try_vec_with_capacity("Fourier product cores", layout.len())?;

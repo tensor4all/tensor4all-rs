@@ -1,11 +1,15 @@
 //! Collections of eagerly projected [`SubDomainTreeTN`] patches.
 
 mod builder;
-mod coverage;
+pub(crate) mod coverage;
 mod evaluate;
 mod groups;
 mod lanes_add;
+mod lanes_contract;
 mod lanes_map;
+mod lanes_refine_restrict;
+mod lanes_scale_axpby;
+mod lanes_summaries;
 mod lanes_truncate;
 mod map;
 mod materialize;

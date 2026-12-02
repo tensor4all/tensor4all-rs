@@ -2647,30 +2647,81 @@ impl IdxTensor {
     }
 
     /// Reorder a column-major dense host buffer under `perm[new_axis] = old_axis`.
+    ///
+    /// Pure data movement: the source stride of each output axis is computed
+    /// once, and the output is walked in column-major order with a single
+    /// reusable coordinate counter, so no allocation happens per element. When
+    /// the first output axis is the first source axis, whole contiguous runs are
+    /// copied at once.
+    ///
+    /// Returns an error when `perm` is not a permutation of `0..dims.len()` or
+    /// when `data.len()` differs from the product of `dims`.
     fn permute_host_col_major<T: Copy>(
         data: &[T],
         dims: &[usize],
         perm: &[usize],
     ) -> Result<Vec<T>> {
-        let new_dims: Vec<usize> = perm.iter().map(|&axis| dims[axis]).collect();
-        let len = checked_product(&new_dims)?;
-        if len == 0 {
-            return Ok(Vec::new());
+        let rank = dims.len();
+        if perm.len() != rank {
+            return Err(anyhow::anyhow!(
+                "permutation length {} does not match tensor rank {rank}",
+                perm.len()
+            ));
+        }
+        let mut seen = vec![false; rank];
+        for &axis in perm {
+            if axis >= rank || std::mem::replace(&mut seen[axis], true) {
+                return Err(anyhow::anyhow!(
+                    "{perm:?} is not a permutation of 0..{rank}"
+                ));
+            }
+        }
+        let total = checked_product(dims)?;
+        if data.len() != total {
+            return Err(anyhow::anyhow!(
+                "dense buffer length {} does not match dimension product {total}",
+                data.len()
+            ));
         }
         let strides = Self::col_major_strides(dims)?;
-        let mut output = Vec::with_capacity(len);
-        for linear in 0..len {
-            let coordinates = Self::col_major_coordinates(linear, &new_dims);
-            let mut source_coordinates = vec![0usize; dims.len()];
-            for (new_axis, &old_axis) in perm.iter().enumerate() {
-                source_coordinates[old_axis] = coordinates[new_axis];
-            }
-            let offset = Self::col_major_offset(&source_coordinates, &strides)?;
-            output.push(*data.get(offset).ok_or_else(|| {
-                anyhow::anyhow!("column-major permutation read offset {offset} is out of bounds")
-            })?);
+        let new_dims: Vec<usize> = perm.iter().map(|&axis| dims[axis]).collect();
+        if total == 0 {
+            return Ok(Vec::new());
         }
-        Ok(output)
+        if rank == 0 {
+            return Ok(data.to_vec());
+        }
+        // Validated above: every stride is non-negative and fits `usize`.
+        let new_strides: Vec<usize> = perm.iter().map(|&axis| strides[axis] as usize).collect();
+
+        let inner_len = new_dims[0];
+        let inner_stride = new_strides[0];
+        let mut output = Vec::with_capacity(total);
+        // Odometer over output axes 1..rank; `offset` is the source offset of
+        // the current run's first element.
+        let mut coordinates = vec![0usize; rank];
+        let mut offset = 0usize;
+        loop {
+            if inner_stride == 1 {
+                output.extend_from_slice(&data[offset..offset + inner_len]);
+            } else {
+                output.extend((0..inner_len).map(|i| data[offset + i * inner_stride]));
+            }
+            let mut axis = 1;
+            loop {
+                if axis == rank {
+                    return Ok(output);
+                }
+                coordinates[axis] += 1;
+                offset += new_strides[axis];
+                if coordinates[axis] < new_dims[axis] {
+                    break;
+                }
+                offset -= new_strides[axis] * new_dims[axis];
+                coordinates[axis] = 0;
+                axis += 1;
+            }
+        }
     }
 
     /// Read the logical dense values of this tensor without entering a runtime.
@@ -10014,6 +10065,14 @@ pub(crate) fn validate_permutation(rank: usize, perm: &[usize]) -> std::result::
 }
 
 impl IdxTensor {
+    /// Return already-materialized compact host storage without materializing.
+    pub(crate) fn existing_compact_storage(&self) -> Option<Arc<Storage>> {
+        match &self.storage {
+            IdxTensorStorage::Materialized(storage) => Some(Arc::clone(storage)),
+            _ => None,
+        }
+    }
+
     /// Prepare this tensor as a dense host operand for the explicit-session contraction route.
     ///
     /// Every representation and dtype this slice does not serve is refused with a typed error naming

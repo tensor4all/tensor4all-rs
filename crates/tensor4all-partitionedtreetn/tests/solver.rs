@@ -386,9 +386,9 @@ fn routes_and_global_residual() {
         &b_coupled,
         init,
         &0usize,
-        options,
-        Some(input_mapping),
-        Some(output_mapping),
+        options.clone(),
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
     )
     .unwrap();
     assert_eq!(coupled_res.route, LinsolveRoute::GlobalKrylov);
@@ -409,4 +409,72 @@ fn routes_and_global_residual() {
         .norm()
         .unwrap();
     assert!(coupled_err <= 10.0 * tolerance);
+
+    // 4. Coverage parity across both routes: full-domain coverage is preserved on
+    // `solution`, and partial coverage is rejected with `OutsideCoverage`.
+    let full_cov = vec![p0.clone(), p1.clone(), p2.clone()];
+    let partial_cov = vec![p0.clone(), p1.clone()];
+
+    let b_diag_full = b_diag.clone().with_coverage(full_cov.clone()).unwrap();
+    let local_full_res = partitioned_linsolve(
+        &op_diag,
+        &b_diag_full,
+        b_diag_full.scale(AnyScalar::new_real(0.0)).unwrap(),
+        &0usize,
+        options.clone(),
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    assert_eq!(local_full_res.route, LinsolveRoute::PatchLocal);
+    assert_eq!(local_full_res.solution.coverage(), b_diag_full.coverage());
+
+    let b_coupled_full = b_coupled.clone().with_coverage(full_cov).unwrap();
+    let coupled_full_res = partitioned_linsolve(
+        &op_coupled,
+        &b_coupled_full,
+        b_coupled_full.scale(AnyScalar::new_real(0.0)).unwrap(),
+        &0usize,
+        options.clone(),
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    assert_eq!(coupled_full_res.route, LinsolveRoute::GlobalKrylov);
+    assert_eq!(
+        coupled_full_res.solution.coverage(),
+        b_coupled_full.coverage()
+    );
+
+    let b_diag_partial = b_diag.with_coverage(partial_cov.clone()).unwrap();
+    let err_local = partitioned_linsolve(
+        &op_diag,
+        &b_diag_partial,
+        b_diag_partial.clone(),
+        &0usize,
+        options.clone(),
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err_local,
+        tensor4all_partitionedtreetn::PartitionedTreeTNError::OutsideCoverage { .. }
+    ));
+
+    let b_coupled_partial = b_coupled.with_coverage(partial_cov).unwrap();
+    let err_coupled = partitioned_linsolve(
+        &op_coupled,
+        &b_coupled_partial,
+        b_coupled_partial.clone(),
+        &0usize,
+        options,
+        Some(input_mapping),
+        Some(output_mapping),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err_coupled,
+        tensor4all_partitionedtreetn::PartitionedTreeTNError::OutsideCoverage { .. }
+    ));
 }

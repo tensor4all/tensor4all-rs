@@ -6,9 +6,11 @@ use rand_chacha::ChaCha8Rng;
 use tensor4all_core::{
     tensor::RandomScalar, DynIndex, ExecutionContext, FactorizeAlg, IdxTensor, SvdTruncationPolicy,
 };
-use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
+use tensor4all_tensorbackend::{explicit::Session, CpuBackend, CpuExecutionContext};
 use tensor4all_treetn::{
-    contraction::{contract, contract_with_rng, contract_with_rng_in, ContractionOptions},
+    contraction::{
+        contract, contract_on_session, contract_with_rng, contract_with_rng_in, ContractionOptions,
+    },
     TreeTN,
 };
 
@@ -219,5 +221,30 @@ fn context_refuses_tracked_networks_before_rng_consumption() {
             Some(tensor4all_core::FactorizeError::UnsupportedStorage(_))
         ));
         assert_eq!(rng.get_word_pos(), 0);
+    }
+}
+
+#[test]
+fn session_route_matches_the_dense_exact_result() {
+    let (a, b) = fixture::<f64>();
+    let exact = a.contract_naive(&b).unwrap();
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+    for options in [
+        ContractionOptions::zipup(),
+        ContractionOptions::fit().with_nfullsweeps(2),
+    ] {
+        let options = options
+            .with_max_bond_dim(64)
+            .with_factorize_alg(FactorizeAlg::RSVD);
+        let result = contract_on_session(&a, &b, &0, options, &mut session)
+            .unwrap()
+            .to_dense()
+            .unwrap();
+        let residual = result.sub(&exact).unwrap().norm().unwrap() / exact.norm().unwrap();
+        assert!(
+            residual < 1e-11,
+            "session RSVD contraction residual {residual}"
+        );
     }
 }

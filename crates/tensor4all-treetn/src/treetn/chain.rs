@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context};
 use petgraph::stable_graph::NodeIndex;
 use tensor4all_core::{
-    factorize_full_rank_on_session, index_select_on_session,
+    factorize_full_rank_on_session, factorize_svd_with_rank_on_session,
     tensor::compute_permutation_from_indices, validate_svd_truncation_options, Canonical,
     ColMajorArray, DynIndex, FactorizeAlg, IdxTensor, IndexLike, SvdTruncationPolicy,
     TensorElement,
@@ -234,50 +234,25 @@ impl TreeTN<IdxTensor, usize> {
                 operation,
                 session,
                 |session, tensor, left| {
-                    let mut factors = factorize_full_rank_on_session(
+                    if tolerance == 0.0 && max_bond_dim.is_none() {
+                        return Ok(factorize_full_rank_on_session(
+                            session,
+                            tensor,
+                            left,
+                            FactorizeAlg::SVD,
+                            Canonical::Left,
+                        )?);
+                    }
+                    // The rank is decided from the singular values of the full
+                    // decomposition, before any factor is materialized, so the
+                    // discarded directions are never copied into the cores.
+                    Ok(factorize_svd_with_rank_on_session(
                         session,
                         tensor,
                         left,
-                        FactorizeAlg::SVD,
                         Canonical::Left,
-                    )?;
-                    if tolerance == 0.0 && max_bond_dim.is_none() {
-                        return Ok(factors);
-                    }
-                    let values = factors
-                        .singular_values
-                        .as_mut()
-                        .context("missing SVD spectrum")?;
-                    let largest = values.first().copied().context("empty SVD spectrum")?;
-                    let threshold = tolerance * largest;
-                    let rank = values
-                        .iter()
-                        .take(max_bond_dim.unwrap_or(values.len()))
-                        .take_while(|&&value| value >= threshold)
-                        .count()
-                        .max(1);
-                    if rank < factors.rank {
-                        let bond = DynIndex::new_bond(rank)?;
-                        let kept: Vec<_> = (0..rank).collect();
-                        factors.left = index_select_on_session(
-                            session,
-                            &factors.left,
-                            &factors.bond_index,
-                            bond.clone(),
-                            &kept,
-                        )?;
-                        factors.right = index_select_on_session(
-                            session,
-                            &factors.right,
-                            &factors.bond_index,
-                            bond.clone(),
-                            &kept,
-                        )?;
-                        factors.bond_index = bond;
-                        factors.rank = rank;
-                        values.truncate(rank);
-                    }
-                    Ok(factors)
+                        |values| retained_chain_rank(values, tolerance, max_bond_dim),
+                    )?)
                 },
             )?;
         }
@@ -364,6 +339,24 @@ impl TreeTN<IdxTensor, usize> {
         }
         Ok(layout)
     }
+}
+
+/// Retained rank of one chain bond from its descending singular values.
+///
+/// Keeps the leading values that are at least `tolerance` times the largest one,
+/// at most `max_bond_dim` of them, and at least one. An empty spectrum yields 1,
+/// which the factorization rejects as outside the empty width.
+fn retained_chain_rank(values: &[f64], tolerance: f64, max_bond_dim: Option<usize>) -> usize {
+    let Some(&largest) = values.first() else {
+        return 1;
+    };
+    let threshold = tolerance * largest;
+    values
+        .iter()
+        .take(max_bond_dim.unwrap_or(values.len()))
+        .take_while(|&&value| value >= threshold)
+        .count()
+        .max(1)
 }
 
 struct ChainCore<'a> {

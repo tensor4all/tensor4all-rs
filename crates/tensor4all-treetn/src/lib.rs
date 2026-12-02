@@ -82,10 +82,11 @@ pub use node_name_network::{CanonicalizeEdges, NodeNameNetwork};
 pub use operator::{
     apply_linear_operator, apply_linear_operator_certified,
     apply_linear_operator_certified_to_indices, apply_linear_operator_to_indices,
-    apply_linear_operator_to_numbered_tags, are_exclusive_operators, bind_linear_operator_indices,
-    build_identity_operator_tensor, compose_exclusive_linear_operators, ApplyOptions,
-    ArcLinearOperator, CertifiedApplication, CertifiedApplyOptions, IndexMapping, LinearOperator,
-    Operator, StateOperatorNetwork,
+    apply_linear_operator_to_indices_on_session, apply_linear_operator_to_numbered_tags,
+    are_exclusive_operators, bind_linear_operator_indices, build_identity_operator_tensor,
+    compose_exclusive_linear_operators, compose_exclusive_linear_operators_on_session,
+    ApplyOptions, ArcLinearOperator, CertifiedApplication, CertifiedApplyOptions, IndexMapping,
+    LinearOperator, Operator, StateOperatorNetwork,
 };
 pub use options::{CanonicalizationOptions, RestructureOptions, SplitOptions, TruncationOptions};
 pub use random::{random_treetn, LinkSpace};
@@ -155,10 +156,11 @@ pub use treetn::{
 
 // Re-export linsolve types from new location
 pub use linsolve::{
-    relative_linear_system_residual, square_linsolve, EnvironmentCache, GmresToleranceMode,
-    LinsolveOptions, LinsolveVerifyReport, LocalSolver, NetworkTopology, NodeVerifyDetail,
-    ProjectedOperator, ProjectedState, ResidualEnrichment, ResidualEnrichmentRangeError,
-    SquareLinsolveResult, SquareLinsolveUpdater,
+    relative_linear_system_residual, relative_linear_system_residual_on_session, square_linsolve,
+    square_linsolve_on_session, EnvironmentCache, GmresToleranceMode, LinsolveOptions,
+    LinsolveVerifyReport, LocalSolver, NetworkTopology, NodeVerifyDetail, ProjectedOperator,
+    ProjectedState, ResidualEnrichment, ResidualEnrichmentRangeError, SquareLinsolveResult,
+    SquareLinsolveUpdater,
 };
 
 use petgraph::graph::NodeIndex;

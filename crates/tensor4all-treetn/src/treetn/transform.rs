@@ -156,6 +156,19 @@ where
     where
         TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     {
+        self.fuse_to_with(target, |a, b| {
+            T::contract(&[a, b]).map_err(|e| anyhow::anyhow!("Failed to contract tensors: {}", e))
+        })
+    }
+
+    fn fuse_to_with<TargetV>(
+        &self,
+        target: &SiteIndexNetwork<TargetV, T::Index>,
+        mut contract_pair: impl FnMut(&T, &T) -> Result<T>,
+    ) -> std::result::Result<TreeTN<T, TargetV>, TreeTNOperationError>
+    where
+        TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    {
         // Step 1: Build a mapping from site index to current node name
         let mut site_to_current_node: HashMap<T::Index, V> = HashMap::new();
         for current_node_name in self.node_names() {
@@ -310,12 +323,14 @@ where
         let mut result_tensors: HashMap<TargetV, T> = HashMap::new();
 
         for (target_name, current_nodes) in &target_to_current {
-            let contracted = self.contract_node_group(current_nodes).with_context(|| {
-                format!(
-                    "fuse_to: failed to contract nodes for target {:?}",
-                    target_name
-                )
-            })?;
+            let contracted = self
+                .contract_node_group(current_nodes, &mut contract_pair)
+                .with_context(|| {
+                    format!(
+                        "fuse_to: failed to contract nodes for target {:?}",
+                        target_name
+                    )
+                })?;
             result_tensors.insert(target_name.clone(), contracted);
         }
 
@@ -344,7 +359,11 @@ where
     /// The nodes must form a connected subtree in the current TreeTN.
     /// Contracts all internal bonds (bonds between nodes in the group),
     /// keeping external bonds and site indices.
-    fn contract_node_group(&self, nodes: &HashSet<V>) -> Result<T>
+    fn contract_node_group(
+        &self,
+        nodes: &HashSet<V>,
+        contract_pair: &mut impl FnMut(&T, &T) -> Result<T>,
+    ) -> Result<T>
     where
         V: Ord,
     {
@@ -431,10 +450,9 @@ where
                 .remove(&to)
                 .ok_or_else(|| anyhow::anyhow!("Tensor not found for node {:?}", to))?;
 
-            // Contract using TensorContractionLike::contract
+            // Contract using the caller-provided contraction step
             // (bond indices are auto-detected via is_contractable)
-            let contracted = T::contract(&[&to_tensor, &from_tensor])
-                .map_err(|e| anyhow::anyhow!("Failed to contract tensors: {}", e))?;
+            let contracted = contract_pair(&to_tensor, &from_tensor)?;
 
             tensors.insert(to, contracted);
         }
@@ -1037,3 +1055,66 @@ where
 // Tests are disabled until random module is refactored
 #[cfg(test)]
 mod tests;
+
+impl<V> TreeTN<tensor4all_core::IdxTensor, V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    /// Fuse nodes to match `target` on a caller-owned explicit
+    /// [`Session`](tensor4all_tensorbackend::explicit::Session).
+    ///
+    /// Mirrors [`Self::fuse_to`] without entering the process-global execution
+    /// backend.
+    ///
+    /// # Arguments
+    /// * `target` - Target [`SiteIndexNetwork`] whose nodes coarsen `self`.
+    /// * `session` - Caller-owned explicit execution session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] when `target` is incompatible with
+    /// `self` (missing/ambiguous site assignments or disconnected node groups),
+    /// or when contracting a node group on `session` fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashSet;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
+    /// use tensor4all_treetn::{SiteIndexNetwork, TreeTN};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    /// let (s0, s1) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// let bond = DynIndex::new_dyn(1);
+    /// let t0 = IdxTensor::from_dense_compact(vec![s0.clone(), bond.clone()], vec![1.0, 2.0])?;
+    /// let t1 = IdxTensor::from_dense_compact(vec![bond, s1.clone()], vec![3.0, 4.0])?;
+    /// let tn = TreeTN::<IdxTensor, usize>::from_tensors(vec![t0, t1], vec![0, 1])?;
+    /// let mut target = SiteIndexNetwork::new();
+    /// target.add_node("fused".to_string(), HashSet::from([s0, s1]))?;
+    /// let fused = tn.fuse_to_on_session(&target, &mut session)?;
+    /// assert_eq!(fused.node_count(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn fuse_to_on_session<TargetV>(
+        &self,
+        target: &SiteIndexNetwork<TargetV, tensor4all_core::DynIndex>,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<TreeTN<tensor4all_core::IdxTensor, TargetV>, TreeTNOperationError>
+    where
+        TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    {
+        self.fuse_to_with(target, |a, b| {
+            tensor4all_core::contract_pair_on_session(
+                session,
+                a,
+                b,
+                tensor4all_core::PairwiseContractionOptions::default(),
+            )
+            .map_err(|e| anyhow::anyhow!("Failed to contract tensors on session: {e}"))
+        })
+    }
+}

@@ -12,6 +12,7 @@ mod chunking;
 mod components;
 mod edge_cut;
 mod evaluation;
+mod generic_pairwise_fold;
 mod grouped_contraction;
 mod heavy_measurements;
 mod measurements;
@@ -22,6 +23,20 @@ mod raw_center_kernel;
 mod raw_messages;
 mod scalar_chain_kernel;
 mod scalar_kinds;
+mod site_free_raw_messages;
+
+/// Process-wide reader/writer lock guarding `T4A_TREETN_DISABLE_RAW_MESSAGES`
+/// mutations in unit tests so tests that temporarily disable raw messages
+/// cannot race with parallel unit tests asserting raw-path execution.
+pub(super) static RAW_MESSAGES_ENV_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+thread_local! {
+    /// Set on the thread that holds the write lock of [`RAW_MESSAGES_ENV_LOCK`],
+    /// so `raw_message_kernels_disabled_for_test` does not re-acquire the lock
+    /// on the same thread.
+    pub(super) static OWNS_RAW_MESSAGES_ENV_LOCK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
 
 trait CachedEvaluatorTestScalar: TensorElement + PartialEq + Debug {
     const DEBUG_DTYPE: &'static str;

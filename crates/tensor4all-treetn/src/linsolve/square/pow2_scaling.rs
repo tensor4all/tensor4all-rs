@@ -6,7 +6,8 @@
 //! normal `f64` (see `ResidualEnrichment::MAX_RESIDUAL_SPREAD`).
 
 use anyhow::Result;
-use tensor4all_core::{AnyScalar, TensorLike};
+use tensor4all_core::{scale_on_session, AnyScalar, IdxTensor, TensorLike};
+use tensor4all_tensorbackend::explicit::Session;
 
 /// Largest step of one multiplication, so that every factor `2^k` is a
 /// normal `f64`.
@@ -114,6 +115,53 @@ pub(super) fn scaled_product(coefficient: f64, norm: f64, k: i32) -> f64 {
     let coefficient_exp = exponent(coefficient);
     let mantissa = ldexp(coefficient, -coefficient_exp);
     ldexp(mantissa * norm, coefficient_exp.saturating_add(k))
+}
+
+pub(super) fn scale_pow2_on_session(
+    session: &mut Session<'_>,
+    t: &IdxTensor,
+    mut k: i32,
+) -> Result<IdxTensor> {
+    let mut t = t.clone();
+    while k != 0 {
+        let step = k.clamp(-MAX_STEP, MAX_STEP);
+        t = scale_on_session(session, &t, AnyScalar::new_real(pow2(step)))?;
+        k -= step;
+    }
+    Ok(t)
+}
+
+pub(super) fn largest_exponent_on_session(session: &mut Session<'_>, t: &IdxTensor) -> Result<i32> {
+    let largest = t.maxabs()?;
+    if largest.is_finite() {
+        anyhow::ensure!(largest > 0.0, "largest_exponent of a zero tensor");
+        return Ok(exponent(largest));
+    }
+    let half = scale_pow2_on_session(session, t, -1)?.maxabs()?;
+    anyhow::ensure!(
+        half.is_finite(),
+        "residual enrichment: the local RHS or residual has a non-finite entry"
+    );
+    Ok(exponent(half) + 1)
+}
+
+pub(super) fn smallest_exponent_on_session(
+    session: &mut Session<'_>,
+    t: &IdxTensor,
+) -> Result<Option<(i32, f64)>> {
+    let Some(smallest) = t.min_nonzero_abs()? else {
+        return Ok(None);
+    };
+    if smallest.is_finite() {
+        return Ok(Some((exponent(smallest), smallest)));
+    }
+    let half = scale_pow2_on_session(session, t, -1)?
+        .min_nonzero_abs()?
+        .filter(|value| value.is_finite());
+    let half = half.ok_or_else(|| {
+        anyhow::anyhow!("residual enrichment: the local RHS or residual has a non-finite entry")
+    })?;
+    Ok(Some((exponent(half) + 1, smallest)))
 }
 
 #[cfg(test)]

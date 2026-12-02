@@ -22,7 +22,6 @@ hataori-mpi-rsmpi-rt = ["hataori-mpi-core", "hataori/rsmpi-rt", "dep:mpi-rt"]
 # What both MPI backends share: the wire format and hataori's scheduler features.
 hataori-mpi-core = [
     "dep:serde",
-    "dep:num-complex",
     "num-complex/serde",
     "hataori/rayon",
 ]
@@ -35,7 +34,7 @@ hataori.workspace = true
 hataori-tenferro.workspace = true
 # Wire types of the MPI fan-out (`hataori-mpi*` features).
 serde = { workspace = true, optional = true }
-num-complex = { workspace = true, optional = true }
+num-complex.workspace = true
 # The MPI communicator of the `hataori-mpi` backend; `mpi-rt` is the same crate
 # built by hataori's runtime backend (`hataori-mpi-rsmpi-rt`).
 mpi = { workspace = true, optional = true }

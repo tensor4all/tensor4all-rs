@@ -2,10 +2,14 @@
 
 use anyhow::Result;
 use tensor4all_core::krylov::{
-    bicgstab, cg, gmres_affine, gmres_affine_with_absolute_tolerance, BiCgStabOptions, CgOptions,
-    GmresOptions,
+    bicgstab, bicgstab_on_session, cg, cg_on_session, gmres_affine, gmres_affine_on_session,
+    gmres_affine_with_absolute_tolerance, gmres_affine_with_absolute_tolerance_on_session,
+    BiCgStabOptions, CgOptions, GmresOptions,
 };
-use tensor4all_core::{AnyScalar, TensorVectorSpace};
+use tensor4all_core::{
+    axpby_on_session, scale_on_session, AnyScalar, IdxTensor, TensorVectorSpace,
+};
+use tensor4all_tensorbackend::explicit::Session;
 
 use super::options::{DEFAULT_GMRES_MAX_RESTARTS, DEFAULT_GMRES_RESTART_DIM, DEFAULT_GMRES_TOL};
 use super::{GmresToleranceMode, LinsolveOptions};
@@ -279,6 +283,97 @@ where
         }
         LocalSolver::BiCgStab(native) => {
             let result = bicgstab(apply_affine, b, init, native)?;
+            Ok(LocalSolveResult {
+                solution: result.solution,
+                iterations: result.iterations,
+                residual_norm: result.residual_norm,
+                converged: result.converged,
+                residual_is_relative: false,
+            })
+        }
+    }
+}
+
+pub(crate) fn solve_local_system_on_session<F>(
+    options: &LinsolveOptions,
+    mut apply_a: F,
+    b: &IdxTensor,
+    init: &IdxTensor,
+    verbose_gmres: bool,
+    session: &mut Session<'_>,
+) -> Result<LocalSolveResult<IdxTensor>>
+where
+    F: FnMut(&mut Session<'_>, &IdxTensor) -> Result<IdxTensor>,
+{
+    validate_local_options(options)?;
+    let drops =
+        |value: &AnyScalar, test: fn(&AnyScalar) -> bool| test(value) && !value.tracks_grad();
+    let apply_affine = |session: &mut Session<'_>, x: &IdxTensor| -> Result<IdxTensor> {
+        if drops(&options.a1, AnyScalar::is_zero) {
+            return Ok(scale_on_session(session, x, options.a0.clone())?);
+        }
+        let ax = apply_a(session, x)?;
+        if drops(&options.a0, AnyScalar::is_zero) {
+            if drops(&options.a1, is_exactly_one) {
+                Ok(ax)
+            } else {
+                Ok(scale_on_session(session, &ax, options.a1.clone())?)
+            }
+        } else {
+            Ok(axpby_on_session(
+                session,
+                x,
+                options.a0.clone(),
+                &ax,
+                options.a1.clone(),
+            )?)
+        }
+    };
+    match &options.local_solver {
+        LocalSolver::Gmres => {
+            let mut native = local_gmres_options(options)?;
+            native.verbose = verbose_gmres;
+            let result = match options.gmres_tolerance_mode {
+                GmresToleranceMode::Relative => gmres_affine_on_session(
+                    session,
+                    apply_a,
+                    b,
+                    init,
+                    options.a0.clone(),
+                    options.a1.clone(),
+                    &native,
+                )?,
+                GmresToleranceMode::Absolute => gmres_affine_with_absolute_tolerance_on_session(
+                    session,
+                    apply_a,
+                    b,
+                    init,
+                    options.a0.clone(),
+                    options.a1.clone(),
+                    &native,
+                    options.gmres_tol,
+                )?,
+            };
+            Ok(LocalSolveResult {
+                solution: result.solution,
+                iterations: result.iterations,
+                residual_norm: result.residual_norm,
+                converged: result.converged,
+                residual_is_relative: options.gmres_tolerance_mode == GmresToleranceMode::Relative,
+            })
+        }
+        LocalSolver::Cg(native) => {
+            let result = cg_on_session(session, apply_affine, b, init, native)?;
+            Ok(LocalSolveResult {
+                solution: result.solution,
+                iterations: result.iterations,
+                residual_norm: result.residual_norm,
+                converged: result.converged,
+                residual_is_relative: false,
+            })
+        }
+        LocalSolver::BiCgStab(native) => {
+            let result = bicgstab_on_session(session, apply_affine, b, init, native)?;
             Ok(LocalSolveResult {
                 solution: result.solution,
                 iterations: result.iterations,

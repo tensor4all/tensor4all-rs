@@ -29,6 +29,7 @@ mod updater;
 
 use crate::error::TreeTNOperationError;
 pub use projected_state::ProjectedState;
+use updater::SessionSquareLinsolveUpdater;
 pub use updater::{LinsolveVerifyReport, NodeVerifyDetail, SquareLinsolveUpdater};
 
 use std::collections::HashMap;
@@ -36,10 +37,14 @@ use std::hash::Hash;
 
 use anyhow::{bail, Context, Result};
 
-use tensor4all_core::{AnyScalar, IndexLike, TensorLike, TensorVectorSpace};
+use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, IndexLike, TensorLike, TensorVectorSpace};
+use tensor4all_tensorbackend::explicit::Session;
 
 use crate::linsolve::common::LinsolveOptions;
-use crate::operator::{apply_linear_operator, ApplyOptions, IndexMapping, LinearOperator};
+use crate::operator::{
+    apply_linear_operator, apply_linear_operator_on_session, ApplyOptions, IndexMapping,
+    LinearOperator,
+};
 use crate::{
     apply_local_update_sweep, CanonicalizationOptions, LocalUpdateStep, LocalUpdateSweepPlan,
     TreeTN,
@@ -99,6 +104,46 @@ where
         ));
     }
 
+    Ok(())
+}
+
+fn validate_square_linsolve_call<T, V>(
+    operator: &TreeTN<T, V>,
+    rhs: &TreeTN<T, V>,
+    init: &TreeTN<T, V>,
+    options: &LinsolveOptions,
+    input_mapping: &Option<HashMap<V, IndexMapping<T::Index>>>,
+    output_mapping: &Option<HashMap<V, IndexMapping<T::Index>>>,
+) -> std::result::Result<(), TreeTNOperationError>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    options
+        .validate_update_mode()
+        .map_err(TreeTNOperationError::invalid_configuration)?;
+    options
+        .validate_convergence_tol()
+        .map_err(TreeTNOperationError::invalid_configuration)?;
+    tensor4all_core::validate_svd_truncation_options(
+        options.truncation.max_bond_dim(),
+        options.truncation.svd_policy(),
+    )
+    .map_err(|error| TreeTNOperationError::invalid_configuration(anyhow::Error::new(error)))?;
+    options.validate_local_solver()?;
+    if input_mapping.is_some() != output_mapping.is_some() {
+        return Err(TreeTNOperationError::invalid_configuration(
+            anyhow::anyhow!("input_mapping and output_mapping must both be Some or both be None"),
+        ));
+    }
+    validate_linsolve_inputs(operator, rhs, init)?;
+    validate_single_precision_coefficients(&[operator, rhs, init], &options.a0, &options.a1)?;
+    if options.nsite == 2 && rhs.node_count() < 2 {
+        return Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
+            "square_linsolve requires at least two sites with nsite=2; use nsite=1 for a single-node solve"
+        )));
+    }
     Ok(())
 }
 
@@ -295,30 +340,14 @@ where
         Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync + 'static,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug + 'static,
 {
-    options
-        .validate_update_mode()
-        .map_err(TreeTNOperationError::invalid_configuration)?;
-    options
-        .validate_convergence_tol()
-        .map_err(TreeTNOperationError::invalid_configuration)?;
-    tensor4all_core::validate_svd_truncation_options(
-        options.truncation.max_bond_dim(),
-        options.truncation.svd_policy(),
-    )
-    .map_err(|error| TreeTNOperationError::invalid_configuration(anyhow::Error::new(error)))?;
-    options.validate_local_solver()?;
-    if input_mapping.is_some() != output_mapping.is_some() {
-        return Err(TreeTNOperationError::invalid_configuration(
-            anyhow::anyhow!("input_mapping and output_mapping must both be Some or both be None"),
-        ));
-    }
-    validate_linsolve_inputs(operator, rhs, &init)?;
-    validate_single_precision_coefficients(&[operator, rhs, &init], &options.a0, &options.a1)?;
-    if options.nsite == 2 && rhs.node_count() < 2 {
-        return Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
-            "square_linsolve requires at least two sites with nsite=2; use nsite=1 for a single-node solve"
-        )));
-    }
+    validate_square_linsolve_call(
+        operator,
+        rhs,
+        &init,
+        &options,
+        &input_mapping,
+        &output_mapping,
+    )?;
 
     // A gradient-tracked `a1 = 0` must stay in the graph, so it sweeps.
     let identity_only =
@@ -701,6 +730,462 @@ where
     let log_residual_norm = residual.log_norm()?;
     if log_rhs_norm == f64::NEG_INFINITY {
         // An exactly zero rhs: report the absolute residual.
+        return Ok(log_residual_norm.exp());
+    }
+    Ok((log_residual_norm - log_rhs_norm).exp())
+}
+
+/// Solve the linear system `(a₀ + a₁ * H) |x⟩ = |b⟩` for a `TreeTN<IdxTensor, V>`
+/// on a caller-held explicit [`Session`].
+///
+/// This is the explicit-session counterpart of [`square_linsolve`]. Every tensor
+/// contraction, canonicalization, local Krylov solve, factorization, bond
+/// enrichment, and outer residual evaluation executes on `session` without
+/// entering the process-global backend.
+///
+/// # Arguments
+///
+/// * `operator` - The operator `H` as a TreeTN.
+/// * `rhs` - The right-hand side `|b⟩` as a TreeTN.
+/// * `init` - Initial guess for `|x⟩`.
+/// * `center` - Node to use as sweep center.
+/// * `options` - Solver options.
+/// * `input_mapping` - Optional per-node mapping from state site index to operator input index.
+/// * `output_mapping` - Optional per-node mapping from state site index to operator output index.
+/// * `session` - Caller-held explicit execution session.
+///
+/// # Errors
+///
+/// Returns [`TreeTNOperationError::InvalidConfiguration`] for invalid solver
+/// options, mismatched `input_mapping`/`output_mapping` presence, single-node
+/// `nsite = 2`, or single-precision networks with `a0` or `a1` outside the
+/// `f32` range. Returns [`TreeTNOperationError`] when the network is empty or
+/// incompatible, when `a0` and the operator term are both zero, when any tensor
+/// operand is gradient-tracked or unsupported by the explicit session, or when
+/// canonicalization, sweep planning, local Krylov solving, factorization, or
+/// residual evaluation fails.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::HashMap;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+/// use tensor4all_treetn::{
+///     square_linsolve_on_session, IndexMapping, LinsolveOptions, TreeTN,
+/// };
+///
+/// # fn main() -> anyhow::Result<()> {
+/// let phys_dim = 2usize;
+/// let s0 = DynIndex::new_dyn(phys_dim);
+/// let s1 = DynIndex::new_dyn(phys_dim);
+/// let b01 = DynIndex::new_dyn(phys_dim);
+///
+/// let mut rhs = TreeTN::<IdxTensor, usize>::new();
+/// let a = IdxTensor::from_dense(
+///     vec![s0.clone(), b01.clone()],
+///     vec![1.0_f64, 0.0, 0.0, 2.0],
+/// )?;
+/// let b = IdxTensor::from_dense(
+///     vec![b01.clone(), s1.clone()],
+///     vec![3.0_f64, 0.0, 0.0, 4.0],
+/// )?;
+/// let n0 = rhs.add_tensor(0, a)?;
+/// let n1 = rhs.add_tensor(1, b)?;
+/// rhs.connect(n0, &b01, n1, &b01)?;
+///
+/// let s0_in = DynIndex::new_dyn(phys_dim);
+/// let s1_in = DynIndex::new_dyn(phys_dim);
+/// let s0_out = DynIndex::new_dyn(phys_dim);
+/// let s1_out = DynIndex::new_dyn(phys_dim);
+/// let m_bond = DynIndex::new_dyn(1);
+/// let id = vec![1.0_f64, 0.0, 0.0, 1.0];
+/// let mut operator = TreeTN::<IdxTensor, usize>::new();
+/// let t0 = IdxTensor::from_dense(
+///     vec![s0_out.clone(), s0_in.clone(), m_bond.clone()],
+///     id.clone(),
+/// )?;
+/// let t1 = IdxTensor::from_dense(
+///     vec![m_bond.clone(), s1_out.clone(), s1_in.clone()],
+///     id,
+/// )?;
+/// let m0 = operator.add_tensor(0, t0)?;
+/// let m1 = operator.add_tensor(1, t1)?;
+/// operator.connect(m0, &m_bond, m1, &m_bond)?;
+///
+/// let mut input_mapping = HashMap::new();
+/// input_mapping.insert(0usize, IndexMapping { true_index: s0.clone(), internal_index: s0_in });
+/// input_mapping.insert(1usize, IndexMapping { true_index: s1.clone(), internal_index: s1_in });
+/// let mut output_mapping = HashMap::new();
+/// output_mapping.insert(0usize, IndexMapping { true_index: s0.clone(), internal_index: s0_out });
+/// output_mapping.insert(1usize, IndexMapping { true_index: s1.clone(), internal_index: s1_out });
+///
+/// let mut init = TreeTN::<IdxTensor, usize>::new();
+/// let iz0 = IdxTensor::from_dense(vec![s0, b01.clone()], vec![0.0_f64; 4])?;
+/// let iz1 = IdxTensor::from_dense(vec![b01.clone(), s1], vec![0.0_f64; 4])?;
+/// let in0 = init.add_tensor(0, iz0)?;
+/// let in1 = init.add_tensor(1, iz1)?;
+/// init.connect(in0, &b01, in1, &b01)?;
+///
+/// let options = LinsolveOptions::default()
+///     .with_nfullsweeps(5)
+///     .with_gmres_tol(1.0e-10)
+///     .with_max_bond_dim(4)
+///     .with_convergence_tol(1.0e-8);
+///
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let result = square_linsolve_on_session(
+///     &operator,
+///     &rhs,
+///     init,
+///     &0usize,
+///     options,
+///     Some(input_mapping),
+///     Some(output_mapping),
+///     &mut session,
+/// )?;
+/// assert!(result.converged);
+/// assert!(result.residual.is_some_and(|r| r < 1.0e-8));
+/// # Ok(())
+/// # }
+/// ```
+#[allow(clippy::too_many_arguments)] // INVARIANT: mirrors square_linsolve plus session.
+pub fn square_linsolve_on_session<V>(
+    operator: &TreeTN<IdxTensor, V>,
+    rhs: &TreeTN<IdxTensor, V>,
+    init: TreeTN<IdxTensor, V>,
+    center: &V,
+    options: LinsolveOptions,
+    input_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
+    output_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
+    session: &mut Session<'_>,
+) -> std::result::Result<SquareLinsolveResult<IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug + 'static,
+{
+    validate_square_linsolve_call(
+        operator,
+        rhs,
+        &init,
+        &options,
+        &input_mapping,
+        &output_mapping,
+    )?;
+
+    let identity_only = (options.a1.is_zero() && !options.a1.tracks_grad())
+        || operator_is_zero_on_session(operator, session)?;
+    if identity_only && (options.nsite == 2 || options.a0.is_zero()) {
+        return solve_identity_term_only_on_session(
+            operator,
+            rhs,
+            &init,
+            options,
+            input_mapping,
+            output_mapping,
+            session,
+        )
+        .map_err(TreeTNOperationError::from);
+    }
+
+    let mut x = init.canonicalize_on_session(
+        [center.clone()],
+        CanonicalizationOptions::default(),
+        session,
+    )?;
+
+    let needs_residual_operator = options.check_residual || options.convergence_tol.is_some();
+    let residual_operator = if needs_residual_operator {
+        Some(linear_operator_for_residual(
+            operator,
+            &x,
+            input_mapping.clone(),
+            output_mapping.clone(),
+        )?)
+    } else {
+        None
+    };
+
+    let mut updater = match (input_mapping, output_mapping) {
+        (Some(input), Some(output)) => SquareLinsolveUpdater::with_index_mappings(
+            operator.clone(),
+            input,
+            output,
+            rhs.clone(),
+            options.clone(),
+        ),
+        (None, None) => SquareLinsolveUpdater::new(operator.clone(), rhs.clone(), options.clone()),
+        _ => {
+            return Err(anyhow::anyhow!(
+                "input_mapping and output_mapping must both be Some or both be None"
+            )
+            .into());
+        }
+    };
+
+    let plan = if x.node_count() == 1 {
+        LocalUpdateSweepPlan {
+            nsite: 1,
+            steps: vec![LocalUpdateStep {
+                nodes: vec![center.clone()],
+                new_center: center.clone(),
+            }],
+        }
+    } else {
+        LocalUpdateSweepPlan::from_treetn(&x, center, 2)
+            .ok_or_else(|| anyhow::anyhow!("Failed to create sweep plan"))?
+    };
+
+    let mut final_sweeps = 0;
+    let mut residual = None;
+    let mut converged = false;
+
+    for sweep in 0..options.nfullsweeps {
+        final_sweeps = sweep + 1;
+        {
+            let mut session_updater = SessionSquareLinsolveUpdater::new(&mut updater, session);
+            apply_local_update_sweep(&mut x, &plan, &mut session_updater)?;
+        }
+        if let Some(tol) = options.convergence_tol {
+            let current_residual = relative_linear_system_residual_on_session(
+                residual_operator
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing residual operator"))?,
+                &x,
+                rhs,
+                options.a0.clone(),
+                options.a1.clone(),
+                ApplyOptions::naive(),
+                session,
+            )?;
+            residual = Some(current_residual);
+            if current_residual < tol {
+                converged = true;
+                break;
+            }
+        }
+    }
+
+    if residual.is_none() && options.check_residual {
+        let final_residual = relative_linear_system_residual_on_session(
+            residual_operator
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing residual operator"))?,
+            &x,
+            rhs,
+            options.a0.clone(),
+            options.a1.clone(),
+            ApplyOptions::naive(),
+            session,
+        )?;
+        converged = options
+            .convergence_tol
+            .is_some_and(|tol| final_residual < tol);
+        residual = Some(final_residual);
+    }
+
+    Ok(SquareLinsolveResult {
+        solution: x,
+        sweeps: final_sweeps,
+        residual,
+        converged,
+    })
+}
+
+fn operator_is_zero_on_session<V>(
+    operator: &TreeTN<IdxTensor, V>,
+    session: &mut Session<'_>,
+) -> Result<bool>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let mut operator = operator.clone();
+    Ok(operator.norm_on_session(session)? == 0.0)
+}
+
+fn divide_by_scalar_on_session<V>(
+    tn: &mut TreeTN<IdxTensor, V>,
+    divisor: &AnyScalar,
+    session: &mut Session<'_>,
+) -> Result<()>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let factors = divisor
+        .reciprocal_factors()
+        .map_err(anyhow::Error::new)
+        .context("square_linsolve_on_session: identity-only closed form")?;
+    if has_single_precision_node(tn) {
+        if let Some(factor) = factors.iter().find(|f| !f.is_in_single_precision_range()) {
+            bail!(
+                "square_linsolve_on_session: identity-only closed form: dividing single-precision \
+                 tensors by a0 = {divisor:?} needs the factor {factor:?}, outside the f32 range"
+            );
+        }
+    }
+    for factor in factors {
+        tn.scale_mut_on_session(factor, session)?;
+    }
+    Ok(())
+}
+
+fn solve_identity_term_only_on_session<V>(
+    operator: &TreeTN<IdxTensor, V>,
+    rhs: &TreeTN<IdxTensor, V>,
+    init: &TreeTN<IdxTensor, V>,
+    options: LinsolveOptions,
+    input_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
+    output_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
+    session: &mut Session<'_>,
+) -> Result<SquareLinsolveResult<IdxTensor, V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    if options.a0.is_zero() {
+        bail!("square_linsolve_on_session: a0 and effective operator term are both zero");
+    }
+
+    let mut solution = rhs.clone();
+    divide_by_scalar_on_session(&mut solution, &options.a0, session)?;
+    let residual = if options.check_residual || options.convergence_tol.is_some() {
+        let residual_operator =
+            linear_operator_for_residual(operator, init, input_mapping, output_mapping)?;
+        Some(relative_linear_system_residual_on_session(
+            &residual_operator,
+            &solution,
+            rhs,
+            options.a0.clone(),
+            options.a1.clone(),
+            ApplyOptions::naive(),
+            session,
+        )?)
+    } else {
+        None
+    };
+    let converged = options
+        .convergence_tol
+        .zip(residual)
+        .is_some_and(|(tol, residual)| residual < tol);
+
+    Ok(SquareLinsolveResult {
+        solution,
+        sweeps: 0,
+        residual,
+        converged,
+    })
+}
+
+/// Compute the true relative residual of a `TreeTN<IdxTensor, V>` linear system
+/// on a caller-held explicit [`Session`].
+///
+/// This is the explicit-session counterpart of [`relative_linear_system_residual`].
+/// It evaluates `||(a0 I + a1 A)x - b|| / ||b||` (or the absolute residual norm
+/// when `||b|| == 0`) without entering the process-global backend.
+///
+/// # Arguments
+///
+/// * `operator` - Linear operator `A` including any input/output index mappings.
+/// * `solution` - Candidate solution `x`.
+/// * `rhs` - Right-hand side `b`.
+/// * `a0` - Identity coefficient.
+/// * `a1` - Operator coefficient.
+/// * `apply_options` - Options for applying `A`; [`ApplyOptions::naive`] and
+///   [`ApplyOptions::zipup`] are supported on explicit sessions.
+/// * `session` - Caller-held explicit execution session.
+///
+/// # Errors
+///
+/// Returns [`TreeTNOperationError::InvalidConfiguration`] when a node of
+/// `operator`, `solution`, or `rhs` is single precision and `a0` or `a1` is
+/// outside the `f32` range, or when `apply_options` selects a contraction
+/// method (`Fit` or `Src`) that has no explicit-session path. Returns
+/// [`TreeTNOperationError::Operation`] when the norm of `rhs` is not finite,
+/// and [`TreeTNOperationError`] when scaling, applying `operator`, combining
+/// terms, or evaluating log-norms on `session` fails.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::HashMap;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+/// use tensor4all_treetn::{
+///     relative_linear_system_residual_on_session, ApplyOptions, IndexMapping, LinearOperator,
+///     TreeTN,
+/// };
+///
+/// # fn main() -> anyhow::Result<()> {
+/// let site = DynIndex::new_dyn(2);
+/// let s_in = DynIndex::new_dyn(2);
+/// let s_out = DynIndex::new_dyn(2);
+/// let state_tensor = IdxTensor::from_dense(vec![site.clone()], vec![3.0_f64, 5.0])?;
+/// let state = TreeTN::<IdxTensor, usize>::from_tensors(vec![state_tensor], vec![0])?;
+/// let mpo_tensor = IdxTensor::from_dense(
+///     vec![s_out.clone(), s_in.clone()],
+///     vec![1.0_f64, 0.0, 0.0, 1.0],
+/// )?;
+/// let mpo = TreeTN::<IdxTensor, usize>::from_tensors(vec![mpo_tensor], vec![0])?;
+/// let mut input_mapping = HashMap::new();
+/// input_mapping.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: s_in });
+/// let mut output_mapping = HashMap::new();
+/// output_mapping.insert(0usize, IndexMapping { true_index: site, internal_index: s_out });
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+///
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let residual = relative_linear_system_residual_on_session(
+///     &operator,
+///     &state,
+///     &state,
+///     0.0,
+///     1.0,
+///     ApplyOptions::naive(),
+///     &mut session,
+/// )?;
+/// assert!(residual < 1.0e-12);
+/// # Ok(())
+/// # }
+/// ```
+pub fn relative_linear_system_residual_on_session<V, A0, A1>(
+    operator: &LinearOperator<IdxTensor, V>,
+    solution: &TreeTN<IdxTensor, V>,
+    rhs: &TreeTN<IdxTensor, V>,
+    a0: A0,
+    a1: A1,
+    apply_options: ApplyOptions<V>,
+    session: &mut Session<'_>,
+) -> std::result::Result<f64, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    A0: Into<AnyScalar>,
+    A1: Into<AnyScalar>,
+{
+    let a0 = a0.into();
+    let a1 = a1.into();
+    validate_single_precision_coefficients(&[&operator.mpo, solution, rhs], &a0, &a1)?;
+    let mut lhs = solution.clone();
+    lhs.scale_mut_on_session(a0, session)?;
+
+    if !a1.is_zero() {
+        let mut ax = apply_linear_operator_on_session(operator, solution, apply_options, session)?;
+        ax.scale_mut_on_session(a1, session)?;
+        lhs = lhs.add_reindexed_like_self_on_session(&ax, session)?;
+    }
+
+    let mut negative_rhs = rhs.clone();
+    negative_rhs.scale_mut_on_session(AnyScalar::new_real(-1.0), session)?;
+    let mut residual = lhs.add_reindexed_like_self_on_session(&negative_rhs, session)?;
+
+    let log_rhs_norm = rhs.clone().log_norm_on_session(session)?;
+    if log_rhs_norm.is_nan() || log_rhs_norm == f64::INFINITY {
+        return Err(TreeTNOperationError::Operation {
+            source: anyhow::anyhow!(
+                "relative_linear_system_residual_on_session: the rhs norm is not finite (log norm {log_rhs_norm})"
+            ),
+        });
+    }
+    let log_residual_norm = residual.log_norm_on_session(session)?;
+    if log_rhs_norm == f64::NEG_INFINITY {
         return Ok(log_residual_norm.exp());
     }
     Ok((log_residual_norm - log_rhs_norm).exp())

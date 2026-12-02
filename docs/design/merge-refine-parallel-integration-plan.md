@@ -4,8 +4,25 @@
 
 This accompanies the [design proposal](./merge-refine-parallel-execution.md)
 and the [whole-region](../experiments/1497-baseline/README.md) and
-[finer merge](../experiments/1497-merge-granularity/README.md) diagnostics. It is a plan
-for maintainer review, not authorization to implement the lanes variant.
+[finer merge](../experiments/1497-merge-granularity/README.md) diagnostics.
+The [adaptive scope decision](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7275542014)
+selected incoming region jobs for the next adaptive implementation.
+The [sequencing decision](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7284576670)
+puts the fixed-output-layout butterfly (#1566) first in merge order and
+continues [region design](./merge-refine-parallel-execution.md#parallel-incoming-regions)
+review in parallel.
+
+First extract the shared serial trial and pin its prefix invariant and
+first-fault order. The explicit engine migration follows only the operations
+the adaptive scheduler consumes. Enable dispatch after the owners can
+bound allocating operations and the same numerical path passes explicit
+serial and lane equivalence checks. The
+[memory contract](./merge-refine-parallel-execution.md#aggregate-in-flight-memory)
+governs batch admission and serial fallback.
+
+The plan below records the earlier input-parent option for future review.
+
+## Earlier input-parent plan
 
 The original inspected baseline is `8ce72e4e`; the finer diagnostic uses
 `5fbd73e5`, merged by #1407 as `9ddffd17`, including #1511.
@@ -24,7 +41,7 @@ No CLEAN run can substitute for those missing performance criteria.
 
 | Order | Owner / seam | Required change or decision | Evidence before advancing |
 | --- | --- | --- | --- |
-| 0 | Maintainers, #1497 / #1407 | Review input-parent job design as the next scope; keep leaf-only execution optional; settle numerical profiles and memory semantics while preserving the merged policy admission rules | Explicit design review; merged #1407 source/ledger at `9ddffd17` plus review of this new seam |
+| 0 | Maintainers, #1497 / #1407 | Review the input-parent option and its numerical profiles, memory semantics and policy admission rules | Explicit design review; merged #1407 source/ledger at `9ddffd17` plus review of that seam |
 | 1 | Benchmark owner | Use the repeated M6a parent-work screen for further design; obtain repeated IR evidence before claiming an IR need; recheck affected costs if the consumed policy changes | Declared valid inputs, complete CLEAN samples, the 20% need screen and useful independent width; a feasibility observation alone cannot pass the median gate |
 | 2 | tensorbackend / core, #1376 | Carry a borrowed engine and compatible runtime/placement through the canonical tensor operations used here | Routing tests with global defaults unavailable; typed mismatch errors; no new implicit-engine site |
 | 3 | TreeTN numerical owners | Propagate that engine through exact/certified/measured application, restructuring, projection, canonicalization, sums, truncation and residual/norm operations | High-level operation tests on the consumed paths; no downstream storage access or duplicated algorithm |
@@ -39,7 +56,7 @@ Each owner keeps its existing algorithm, typed errors and public abstraction.
 No new public crate, matrix container, scalar-specific Rust entry point or
 direct downstream tenferro dependency is needed.
 
-## Existing seams and gaps
+### Existing seams and gaps
 
 - **Frontend/preparation:** `patched_fourier_transform` constructs the Fourier
   operator, calls `ReconstructionTarget::from_partition`, then schedules it.
@@ -72,7 +89,7 @@ direct downstream tenferro dependency is needed.
   `CertifiedApplication::estimated_bytes` is returned after work; it is not an
   existing preflight reservation API for a patch scheduler.
 
-## Contract inherited from the merged tolerance policy
+### Contract inherited from the merged tolerance policy
 
 The optional-candidate resource failure at the earlier inspected `ddc0c617`
 head is fixed in #1407 and covered by the nonuniform two-bit reproduction,
@@ -104,7 +121,7 @@ must preserve the selected policy's own ledger, not transplant one policy's
 accounting into the other. The leaf-only design keeps that whole tail serial
 and avoids prematurely fixing a public merge-job contract.
 
-## What a finer merge investigation must decide
+### What a finer merge investigation must decide
 
 Whole output regions have width one in every completed baseline. This rejects
 that scheduling unit for these cases, not every possible parallel merge.
@@ -136,7 +153,7 @@ It dispatches from outside engine callbacks, joins before dependent steps,
 and never tries to borrow idle peer engines. A width-one or dominant sibling
 fold can remain the critical path; a new task graph does not remove it.
 
-## Proposed input-parent seam: review before extraction
+### Proposed input-parent seam: review before extraction
 
 1. At entry to one child probe, traverse the ordered input map once. Assign
    each source its original ordinal and group references by `input_parent`;
@@ -179,17 +196,14 @@ First review the ordering/admission contract, then extract a serial seam with
 known-value and trajectory tests, then evaluate a parallel implementation only
 with agreed numerical, runtime and resource acceptance thresholds.
 
-## Review requests and limits
+### Earlier review requests and limits
 
-- Review input-parent work within one child probe as the next design scope,
-  given its repeated cost and width. Leaf-only execution stays optional.
-- Confirm whether the ordered-event seam preserves policy-specific reports
-  and canonical errors, including discarded probes and resource early exits.
-- Confirm engine profiles, lane/window CPU budgets and the memory contract;
-  bounded windows alone provide no aggregate byte limit.
-- Preserve #1407's merged integration point `9ddffd17` when reviewing new
-  signatures or report semantics. Whole-region lanes remain deferred until a
-  relevant repeated workload actually has both region cost and width.
+The earlier proposal prioritized input-parent work within one child probe
+based on repeated cost and width. It asked reviewers to check ordered-event
+replay, resource exits and engine ownership against #1407's merged semantics
+at `9ddffd17`. It deferred whole-region lanes pending a repeated workload
+with both cost and width. The accepted downstream baseline supplies that
+evidence for the current region design.
 
 The original R=10 process cap and invalid R=6 IR inputs limit the evidence.
 The IR R=8 observation is not repeated or a full DFT error check. The new

@@ -46,6 +46,9 @@ impl<T: TensorLike, R: Rng + ?Sized> LeafOps<T> for RandomizedLeaves<'_, T, R> {
     fn outer_product(&self, a: &T, b: &T) -> Result<T> {
         self.base.outer_product(a, b)
     }
+    fn conj(&self, t: &T) -> Result<T> {
+        self.base.conj(t)
+    }
 
     fn factorize(
         &self,
@@ -218,6 +221,54 @@ where
         rng,
     );
     dispatch(a, b, center, options, leaves)
+}
+
+pub(super) fn contract_with_rng_on_session<V, R>(
+    a: &TreeTN<tensor4all_core::IdxTensor, V>,
+    b: &TreeTN<tensor4all_core::IdxTensor, V>,
+    center: &V,
+    options: ContractionOptions,
+    rng: &mut R,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> Result<TreeTN<tensor4all_core::IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    R: Rng + ?Sized,
+{
+    super::validate_contract_options(&options)?;
+    if options.factorize_alg != FactorizeAlg::RSVD {
+        return Err(
+            anyhow::anyhow!("contract_with_rng_on_session requires FactorizeAlg::RSVD").into(),
+        );
+    }
+    let session_cell = RefCell::new(session);
+    let shared = super::SharedSessionLeaves::new(&session_cell);
+    let rsvd_leaves = leaves(Box::new(shared), options.randomized, rng);
+    match options.method {
+        ContractionMethod::Fit => super::super::fit::contract_fit_on_session_with_leaves(
+            a,
+            b,
+            center,
+            super::fit_options_from(&options),
+            rsvd_leaves,
+            &shared,
+            &session_cell,
+        ),
+        ContractionMethod::Zipup => a
+            .contract_zipup_impl_with_center_ops(
+                b,
+                center,
+                CanonicalForm::Unitary,
+                options.svd_policy,
+                options.max_bond_dim,
+                ContractionTopology::PruneScalarSubtrees,
+                &IdentityNodes::new(),
+                rsvd_leaves.as_ref(),
+                &shared,
+            )
+            .map_err(TreeTNOperationError::from),
+        _ => Err(anyhow::anyhow!("caller-RNG RSVD contraction requires Fit or Zipup").into()),
+    }
 }
 
 pub(crate) fn validate_untracked_context_inputs<V>(

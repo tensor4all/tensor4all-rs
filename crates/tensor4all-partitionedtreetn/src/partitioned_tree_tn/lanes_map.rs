@@ -23,7 +23,7 @@ use crate::subdomain_tree_tn::SubDomainTreeTN;
 /// apply the shared "first fault in group order wins" rule (see
 /// `GroupOutputCollector`) over callback results and output validation
 /// together. Only an executor failure is an `Err` here.
-fn run_in_lanes<Item, Out, F>(
+pub(crate) fn run_in_lanes<Item, Out, F>(
     lanes: &mut TenferroLanes,
     items: Vec<Item>,
     f: F,
@@ -149,6 +149,78 @@ where
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
         Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())
+    }
+
+    /// Conjugate every patch tensor on caller-owned scheduler lanes, preserving
+    /// projectors and compatible coverage.
+    ///
+    /// This is the lanes counterpart of [`Self::conj`]: patches are distributed
+    /// over `lanes` via [`Self::try_map_patches_on_lanes`] in canonical
+    /// [`Self::iter`] order, conjugating each tensor with
+    /// [`tensor4all_core::conj_on_session`] and rebuilding each patch with
+    /// [`SubDomainTreeTN::new_on_session`] without entering the process-global
+    /// backend. Results are bit-identical across lane counts and match
+    /// [`Self::conj`].
+    ///
+    /// An empty partition returns an empty partition with [`Self::coverage`]
+    /// preserved identically to [`Self::conj`].
+    ///
+    /// # Arguments
+    ///
+    /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error in canonical [`Self::iter`] order when
+    /// conjugating a tensor or rebuilding a patch fails,
+    /// [`PartitionedTreeTNError::LaneFanOut`] when the lane executor fails, or
+    /// the validation errors documented by [`Self::try_map_patches_on_lanes`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hataori_tenferro::TenferroLanes;
+    /// use num_complex::Complex64;
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(
+    ///         vec![site.clone()],
+    ///         vec![Complex64::new(1.0, 2.0), Complex64::new(3.0, -4.0)],
+    ///     )?],
+    ///     vec![0usize],
+    /// )?;
+    /// let partition = PartitionedTreeTN::from_subdomains(vec![
+    ///     SubDomainTreeTN::new(tree.clone(), Projector::from_pairs([(site.clone(), 0)])?)?,
+    ///     SubDomainTreeTN::new(tree, Projector::from_pairs([(site.clone(), 1)])?)?,
+    /// ])?;
+    /// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+    ///
+    /// let conj = partition.conj_on_lanes(&mut lanes)?;
+    /// let dense = conj.to_treetn()?.to_dense()?;
+    /// assert_eq!(
+    ///     dense.to_vec::<Complex64>()?,
+    ///     vec![Complex64::new(1.0, -2.0), Complex64::new(3.0, 4.0)]
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn conj_on_lanes(&self, lanes: &mut TenferroLanes) -> Result<Self> {
+        self.try_map_patches_on_lanes(
+            |patch, session| {
+                let mut data = patch.data().clone();
+                for node in data.node_indices() {
+                    if let Some(tensor) = data.tensor_mut(node) {
+                        *tensor = tensor4all_core::conj_on_session(session, tensor)?;
+                    }
+                }
+                SubDomainTreeTN::new_on_session(data, patch.projector().clone(), session)
+            },
+            lanes,
+        )
     }
 
     /// Group patches that agree on the projected values of `group_by`, apply

@@ -271,9 +271,35 @@ pub fn quantics_fourier_operator(
     binary_cores_to_operator(&fourier_cores(r, &options)?)
 }
 
+#[cfg(feature = "partitioned")]
+pub(crate) fn quantics_fourier_operator_on_session(
+    r: usize,
+    options: FourierOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<QuanticsOperator, QuanticsTransformError> {
+    binary_cores_to_operator(&fourier_cores_on_session(r, &options, session)?)
+}
+
 pub(crate) fn fourier_cores(
     r: usize,
     options: &FourierOptions,
+) -> std::result::Result<Vec<ColMajorArray<Complex64>>, QuanticsTransformError> {
+    fourier_cores_with(r, options, None)
+}
+
+#[cfg(feature = "partitioned")]
+pub(crate) fn fourier_cores_on_session(
+    r: usize,
+    options: &FourierOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<Vec<ColMajorArray<Complex64>>, QuanticsTransformError> {
+    fourier_cores_with(r, options, Some(session))
+}
+
+fn fourier_cores_with(
+    r: usize,
+    options: &FourierOptions,
+    session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
 ) -> std::result::Result<Vec<ColMajorArray<Complex64>>, QuanticsTransformError> {
     options.validate()?;
     if r < 2 {
@@ -315,8 +341,16 @@ pub(crate) fn fourier_cores(
         normalize_error: true,
         ..ChainLuOptions::default()
     };
-    compress_chain_lu_mut(&mut cores, &compression)
-        .map_err(|err| anyhow::Error::new(err).context("Fourier MPO compression failed"))?;
+    match session {
+        Some(session) => {
+            tensor4all_core::compress_chain_lu_on_session(session, &mut cores, &compression)
+                .map_err(|err| anyhow::Error::new(err).context("Fourier MPO compression failed"))?;
+        }
+        None => {
+            compress_chain_lu_mut(&mut cores, &compression)
+                .map_err(|err| anyhow::Error::new(err).context("Fourier MPO compression failed"))?;
+        }
+    }
 
     if options.normalize {
         let factor = Complex64::new(1.0 / 2.0_f64.sqrt(), 0.0);

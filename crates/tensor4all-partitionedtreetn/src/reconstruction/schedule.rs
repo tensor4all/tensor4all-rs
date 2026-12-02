@@ -2634,6 +2634,12 @@ where
 
 mod spectators;
 mod tolerance;
+mod uniform;
+
+pub use uniform::{
+    schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes,
+    UniformMergeRefineOptions,
+};
 
 #[cfg(test)]
 mod tests;

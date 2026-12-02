@@ -14,9 +14,9 @@ side (M3b) is scoped here and is not implemented
 ([Patched algebra](#patched-algebra-m3b)).
 
 The two prerequisites: the frozen M2 golden outputs were committed before the
-refactor ([Tests](#tests)); the evaluator fix of
-[Determinism](#determinism) is still open, with its order decided (open
-question 8). Issue [#795](https://github.com/tensor4all/tensor4all-rs/issues/795)
+refactor ([Tests](#tests)); the accepted evaluator steps of
+[Determinism](#determinism) (open question 8: `(c)`, `(a)`, and upstream `(b)`)
+are done, while the two-process CI test remains unimplemented. Issue [#795](https://github.com/tensor4all/tensor4all-rs/issues/795)
 closed the tracking and test gap through PR #816, and the upstream planner fix
 ([tenferro-rs#1963](https://github.com/tensor4all/tenferro-rs/issues/1963)) was
 closed by [tenferro-rs#2014](https://github.com/tensor4all/tenferro-rs/pull/2014),
@@ -29,8 +29,9 @@ are enabled again. The DenseEngine variant uses rank-one patches that also
 passed before the fix, so it is a restored regression, not evidence that the
 planner tie was fixed. The measurement and TreeTCI cases exercise the
 historical failures. These `f64` fixtures do not prove every tree, dtype,
-call history or process boundary. The local steps (c) and (a)
-remain the accepted generic-path M7 work; see [Determinism](#determinism).
+call history or process boundary. Local step (c) (site-free raw kernels in `TreeTNCachedEvaluator`, #1559) and
+step (a) (pairwise positional folding on `TreeTNCachedEvaluator`'s generic
+path, #1561) are both done; see [Determinism](#determinism).
 
 Every proposal was implemented as the default, and the evidence that bears on
 each open question is recorded below. Open questions 1, 2, 4, 5, 8, and 9 were
@@ -1248,12 +1249,17 @@ planner choices and versions, including multi-site and `f32`/`c32` layouts.
 Passing the present `f64` regressions does not cancel that accepted work or
 prove those other cases.
 
-- (c) first: extend `TreeTNCachedEvaluator`'s raw kernels to site-free nodes.
-  Driver patches keep at most one site per node, but a site-free junction
-  currently routes the tree to generic messages.
-- (a) next: fold generic message and center contractions pairwise in
-  positional order, with children in sorted name order. This removes the
-  planner from these calls, at the cost of its cost optimization.
+- (c), done ([#1559](https://github.com/tensor4all/tensor4all-rs/issues/1559)):
+  `TreeTNCachedEvaluator`'s raw message and center kernels (`f64`/`Complex64`)
+  now accept site-free nodes (`0` site entries and `indices().len() == neighbours.len()`),
+  so driver trees with site-free junctions (such as `quantics_tree`) stay on
+  the raw route when every node keeps at most one site.
+- (a), done ([#1561](https://github.com/tensor4all/tensor4all-rs/issues/1561)):
+  `TreeTNCachedEvaluator`'s generic message and center contractions now fold
+  operands left-to-right pairwise in positional order (with children in sorted
+  name order) on the same execution route/session, removing the N-ary planner
+  from those `TreeTNCachedEvaluator` calls for multi-site nodes and `f32`/`c32`
+  layouts.
 
 **Completed upstream work (b).** Deterministic default planner tie-breaking
 was tracked by [tenferro-rs#1963](https://github.com/tensor4all/tenferro-rs/issues/1963)
@@ -1950,15 +1956,13 @@ defaults reproduce M3 exactly.
    [tenferro-rs#1963](https://github.com/tensor4all/tenferro-rs/issues/1963),
    which [tenferro-rs#2014](https://github.com/tensor4all/tenferro-rs/pull/2014)
    closed.
-   - (c), new and first: extend the raw kernels of `TreeTNCachedEvaluator`
-     to site-free nodes. Driver patches keep at most one site per node, but
-     the trees in use have site-free nodes (the site-free root, the junction
-     of `quantics_tree`), and `can_use_raw_messages`
-     (`cached_evaluator.rs`, lines 2530-2543) sends every tree with a
-     site-free node to the generic path. (c) covers the driver's trees, is
-     deterministic, and removes the generic-path overhead.
-   - (a) next: pairwise positional contraction on the generic path, for
-     trees with a multi-site node and for `f32`/`c32` data.
+   - (c), done ([#1559](https://github.com/tensor4all/tensor4all-rs/issues/1559)):
+     `TreeTNCachedEvaluator`'s raw kernels (`f64`/`Complex64`) now cover
+     site-free nodes alongside one-site nodes, keeping driver trees with
+     site-free roots/junctions (such as `quantics_tree`) on the raw route.
+   - (a), done ([#1561](https://github.com/tensor4all/tensor4all-rs/issues/1561)):
+     pairwise positional contraction on `TreeTNCachedEvaluator`'s generic path,
+     for trees with a multi-site node and for `f32`/`c32` data.
    - (b), completed for default options by tenferro-rs#2014: deterministic
      tie-breaking in tenferro; annealing remains a separate caveat.
 
@@ -1983,8 +1987,8 @@ defaults reproduce M3 exactly.
    state is recorded in [Determinism](#determinism): fresh threads within one
    process on raw-kernel and generic-path `f64` fixtures. The generic-path
    regressions now pass at the pinned planner and are enabled; this does not
-   establish every generic layout or dtype. The local steps (c) and (a)
-   remain accepted M7 work, and the two-process CI test does not exist yet.
+   establish every generic layout or dtype. Local steps (c) (#1559) and (a)
+   (#1561) are done; the two-process CI test does not exist yet.
 
    **Narrowed to Tier 1, 2026-11-08 (after #1162) and to Tier 1 only,
    2026-11-09 (owner decision, after #1202).** What CI enforces, and the whole of

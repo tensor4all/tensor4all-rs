@@ -8,9 +8,12 @@ use std::hash::Hash;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
-use tensor4all_core::{IndexLike, TensorLike};
+use tensor4all_core::{IdxTensor, IndexLike, TensorLike};
+use tensor4all_tensorbackend::explicit::Session;
 
-use crate::linsolve::common::{NetworkTopology, ProjectedOperator};
+use crate::linsolve::common::{
+    GlobalProjectedOps, NetworkTopology, ProjectedOperator, ProjectedTensorOps, SessionProjectedOps,
+};
 use crate::treetn::TreeTN;
 
 /// LocalLinOp: Wraps the projected operator for local GMRES solving.
@@ -84,6 +87,19 @@ where
         proj_op: &mut ProjectedOperator<T, V>,
         topology: &NT,
     ) -> Result<T> {
+        self.apply_projected_with_operator_and_ops(x, proj_op, topology, &mut GlobalProjectedOps)
+    }
+
+    pub(crate) fn apply_projected_with_operator_and_ops<
+        NT: NetworkTopology<V>,
+        Ops: ProjectedTensorOps<T>,
+    >(
+        &self,
+        x: &T,
+        proj_op: &mut ProjectedOperator<T, V>,
+        topology: &NT,
+        ops: &mut Ops,
+    ) -> Result<T> {
         let x_indices = x.external_indices();
         if !Self::same_index_set(&x_indices, &self.expected_input_indices) {
             return Err(anyhow::anyhow!(
@@ -95,7 +111,14 @@ where
             ));
         }
 
-        let hx = proj_op.apply(x, &self.region, self.state, self.reference_state, topology)?;
+        let hx = proj_op.apply_with_ops(
+            x,
+            &self.region,
+            self.state,
+            self.reference_state,
+            topology,
+            ops,
+        )?;
 
         let hx_indices = hx.external_indices();
         let indices_match = x_indices.len() == hx_indices.len()
@@ -134,6 +157,33 @@ where
 
         self.apply_projected_with_operator(x, &mut proj_op, self.state.site_index_network())
             .map_err(TreeTNOperationError::from)
+    }
+}
+
+impl<V> LocalLinOp<'_, IdxTensor, V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug + 'static,
+{
+    pub(crate) fn apply_projected_on_session(
+        &self,
+        x: &IdxTensor,
+        session: &mut Session<'_>,
+    ) -> std::result::Result<IdxTensor, TreeTNOperationError> {
+        let mut proj_op = self
+            .projected_operator
+            .write()
+            .map_err(|e| {
+                anyhow::anyhow!("Failed to acquire write lock on projected_operator: {}", e)
+            })
+            .context("LocalLinOp::apply_projected_on_session: lock poisoned")?;
+        let mut ops = SessionProjectedOps::new(session);
+        self.apply_projected_with_operator_and_ops(
+            x,
+            &mut proj_op,
+            self.state.site_index_network(),
+            &mut ops,
+        )
+        .map_err(TreeTNOperationError::from)
     }
 }
 

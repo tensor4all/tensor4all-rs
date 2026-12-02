@@ -1,0 +1,1 @@
+- Exposed `SubDomainTreeTN::new_on_session` and `SubDomainTreeTN::project_on_session` as public APIs in `tensor4all-partitionedtreetn` so callers can construct and project subdomains on a caller-held explicit `Session` without entering the process-global execution backend.

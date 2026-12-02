@@ -35,6 +35,7 @@ mod runtime_free_indexed_ops;
 mod send_sync;
 mod session_ci_factorize;
 mod session_tracked_refusals;
+mod session_vector_krylov;
 mod small_pivots;
 mod tensor_any_scalar;
 mod tensor_api_correction;

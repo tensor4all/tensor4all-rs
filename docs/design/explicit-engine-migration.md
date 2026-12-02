@@ -972,9 +972,10 @@ Concretely:
   `859-f7-consumer-inventory.md` §6 records SRC exact parity, Zip-up tolerance parity, and
   the `itensorlike` plain-vs-context timings.
 - **Thread count is part of the numeric contract.** The global context is built with
-  `CpuBackend::new()`, so its thread count comes from placement resolution; a caller-built
-  context pins it (`CpuBackend::with_threads`). Reduction order can change with thread
-  count, so parity evidence must be taken at *matching* thread counts and state them.
+  `CpuBackend::new()`, which is serial by default (tensor4all-rs#1563): its thread count is
+  one unless the caller opts in with `set_default_cpu_threads`, `RAYON_NUM_THREADS`, or a
+  caller-built `CpuBackend::with_threads(n)`. Reduction order can change with thread count,
+  so parity evidence must be taken at *matching* thread counts and state them.
 - **RNG streams must not shift.** `treetn/src/treetn/contraction.rs:3151` and `:3227`
   construct the global context *before* RNG advancement, and the SRC contract says
   "Mixed host/CUDA inputs and foreign CUDA contexts fail validation **before RNG
