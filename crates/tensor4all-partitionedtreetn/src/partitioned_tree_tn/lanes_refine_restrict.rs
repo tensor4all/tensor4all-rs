@@ -112,6 +112,10 @@ where
     /// # Errors
     ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when any layout projector overlaps a derived region.
+    /// When `self.coverage()` is `None`, disjoint derived-region records are carried
+    /// unchanged; when `self.coverage()` is `Some`, narrowing coverage to `layout`
+    /// drops disjoint derived-region records so later reads outside `layout` report
+    /// [`PartitionedTreeTNError::OutsideCoverage`].
     ///
     /// Returns [`PartitionedTreeTNError::OverlappingProjectors`] when `layout`
     /// is not pairwise disjoint (duplicate projectors included),

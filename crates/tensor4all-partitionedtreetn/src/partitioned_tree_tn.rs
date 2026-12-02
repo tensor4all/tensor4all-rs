@@ -421,7 +421,9 @@ where
     /// Return a partition with all derived-region records matching `tag` removed.
     ///
     /// Stored patches, [`Self::coverage`], and derived regions with other tags
-    /// are preserved unchanged.
+    /// are preserved unchanged. Dropping a derived tag without first storing or
+    /// recomputing the patch data for those regions causes subsequent reads to
+    /// treat them as exact zeros (inside coverage).
     ///
     /// # Examples
     ///
@@ -502,11 +504,17 @@ where
     }
 
     /// Get the patch stored under an exact projector key.
+    ///
+    /// Inspects only stored patches; see [`Self::derived_regions`] for unstored
+    /// derived subdomains.
     pub fn get(&self, projector: &Projector) -> Option<&SubDomainTreeTN<V>> {
         self.data.get(projector)
     }
 
     /// Return whether an exact projector key is present.
+    ///
+    /// Inspects only stored patches; see [`Self::derived_regions`] for unstored
+    /// derived subdomains.
     pub fn contains(&self, projector: &Projector) -> bool {
         self.data.contains_key(projector)
     }
@@ -675,6 +683,9 @@ where
     }
 
     /// Iterate over immutable `(projector, patch)` pairs in canonical patch order.
+    ///
+    /// Inspects only stored patches; see [`Self::derived_regions`] for unstored
+    /// derived subdomains.
     ///
     /// Patches are ordered by their site layout (node name, axis, tags,
     /// dimension and prime level of every site leg), then by their projector
@@ -894,16 +905,27 @@ where
     pub fn insert(&mut self, subdomain: SubDomainTreeTN<V>) -> Result<()> {
         self.validate_contents()?;
         subdomain.validate_invariants()?;
+        if let Some(template) = self.data.values().next() {
+            ensure_same_tree_structure(template.data(), subdomain.data())?;
+            ensure_same_dtype(template.scalar_kind()?, subdomain.scalar_kind()?)?;
+        } else if !self.derived_regions.is_empty() {
+            let (sites, _) = subdomain
+                .data()
+                .all_site_indices()
+                .map_err(PartitionedTreeTNError::from)?;
+            validate_derived_regions(
+                &self.derived_regions,
+                Some(&sites),
+                self.coverage.as_deref(),
+                std::iter::once(subdomain.projector()),
+            )?;
+        }
         if self
             .derived_regions
             .iter()
             .any(|region| subdomain.projector().intersection(&region.target).is_some())
         {
             return Err(PartitionedTreeTNError::OverlappingProjectors);
-        }
-        if let Some(template) = self.data.values().next() {
-            ensure_same_tree_structure(template.data(), subdomain.data())?;
-            ensure_same_dtype(template.scalar_kind()?, subdomain.scalar_kind()?)?;
         }
         self.insert_prevalidated(subdomain)
     }
@@ -946,6 +968,26 @@ where
         self.validate_contents()?;
         other.validate_contents()?;
         ensure_no_derived_regions(other.derived_regions())?;
+
+        if let (Some(left), Some(right)) = (self.data.values().next(), other.data.values().next()) {
+            ensure_same_tree_structure(left.data(), right.data())?;
+            ensure_same_dtype(left.scalar_kind()?, right.scalar_kind()?)?;
+        } else if self.data.is_empty()
+            && !self.derived_regions.is_empty()
+            && let Some(right) = other.data.values().next()
+        {
+            let (sites, _) = right
+                .data()
+                .all_site_indices()
+                .map_err(PartitionedTreeTNError::from)?;
+            validate_derived_regions(
+                &self.derived_regions,
+                Some(&sites),
+                self.coverage.as_deref(),
+                other.data.keys(),
+            )?;
+        }
+
         for projector in other.data.keys() {
             if self
                 .derived_regions
@@ -954,11 +996,6 @@ where
             {
                 return Err(PartitionedTreeTNError::OverlappingProjectors);
             }
-        }
-
-        if let (Some(left), Some(right)) = (self.data.values().next(), other.data.values().next()) {
-            ensure_same_tree_structure(left.data(), right.data())?;
-            ensure_same_dtype(left.scalar_kind()?, right.scalar_kind()?)?;
         }
 
         ensure_union_disjoint(&self.data, &other.data)?;
@@ -1081,7 +1118,10 @@ where
     /// conflicts with every patch contributes nothing, a patch region that no
     /// layout projector covers is dropped, and an empty `layout` returns an empty
     /// partition. When `self` carries a coverage, the result carries that coverage
-    /// intersected with `layout`.
+    /// intersected with `layout` (dropping any disjoint derived-region records so
+    /// later reads outside `layout` report [`PartitionedTreeTNError::OutsideCoverage`]);
+    /// when `self.coverage()` is `None`, disjoint derived-region records are carried
+    /// unchanged so they do not silently read as zero.
     ///
     /// # Errors
     ///

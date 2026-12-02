@@ -261,12 +261,14 @@ pub enum PartitionedTreeTNError {
     /// An operation read a region recorded as derived rather than stored.
     ///
     /// A derived region is not stored as a patch and must not be silently read
-    /// as zero. Materialize the derived region or strip its tag with
+    /// as zero. Store or recompute the patch data for the region before
+    /// retrying; removing its tag with
     /// [`PartitionedTreeTN::without_derived_tag`](crate::PartitionedTreeTN::without_derived_tag)
-    /// before retrying.
+    /// without storing patch data drops the mark and makes the region read as
+    /// zero.
     #[error(
         "region {projector:?} is a derived region (tag {tag_name:?}, {tag:?}, {kind:?}); \
-         materialize it or remove its derived tag before reading"
+         store or recompute the patch data before reading (without_derived_tag drops the mark and reads zero)"
     )]
     DerivedRegion {
         /// First offending derived-region target projector in canonical order.

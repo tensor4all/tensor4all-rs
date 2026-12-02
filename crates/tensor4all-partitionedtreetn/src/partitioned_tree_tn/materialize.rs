@@ -36,8 +36,6 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
-    ///
     /// Returns [`PartitionedTreeTNError::DTypeMismatch`] when the patch's scalar
     /// dtype differs from `T`, [`PartitionedTreeTNError::Empty`] or topology /
     /// projector invariant errors when the patch is invalid, or
