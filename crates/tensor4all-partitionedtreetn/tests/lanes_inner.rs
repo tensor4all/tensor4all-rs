@@ -6,7 +6,7 @@ use std::time::Duration;
 use hataori_tenferro::TenferroLanes;
 use num_complex::{Complex32, Complex64};
 use tenferro_cpu::CpuEngine;
-use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
+use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, IdxTensorError};
 use tensor4all_partitionedtreetn::{
     DerivationKind, DerivedRegion, DerivedTag, PartitionedTreeTN, PartitionedTreeTNError,
     Projector, SubDomainTreeTN,
@@ -983,5 +983,398 @@ fn inner_on_lanes_in_lane_multi_patch_canonical_first_error_order() {
             got, err0,
             "lane count {count}: canonical patch 0 error must win over patch 1"
         );
+    }
+}
+
+fn assert_explicit_session_operation_refusal(err: PartitionedTreeTNError, expected_ops: &[&str]) {
+    let PartitionedTreeTNError::TreeTN { source: tree_err } = err else {
+        panic!("expected PartitionedTreeTNError::TreeTN, got {err:?}");
+    };
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&tree_err);
+    let mut matched_op: Option<&'static str> = None;
+    while let Some(source) = cur {
+        if let Some(IdxTensorError::Operation { operation, .. }) =
+            source.downcast_ref::<IdxTensorError>()
+        {
+            matched_op = Some(*operation);
+            break;
+        }
+        cur = source.source();
+    }
+    let op = matched_op.unwrap_or_else(|| {
+        panic!("expected IdxTensorError::Operation in source chain, got {tree_err:?}")
+    });
+    assert!(
+        expected_ops.contains(&op),
+        "expected operation in {expected_ops:?}, got {op:?}"
+    );
+}
+
+#[test]
+fn inner_on_lanes_refuses_grad_tracking_storage() {
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let b01 = DynIndex::new_dyn(2);
+    let b01_dense = DynIndex::new_dyn(2);
+    let grad_leaf = IdxTensor::from_dense(vec![b01.clone(), s1.clone()], vec![1.0_f64; 4])
+        .unwrap()
+        .enable_grad()
+        .unwrap();
+    let tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0.clone(), b01], vec![1.0_f64, 0.0, 2.0, 0.0]).unwrap(),
+            grad_leaf,
+        ],
+        vec![0usize, 1],
+    )
+    .unwrap();
+    let dense_tree =
+        make_chain_tree_f64(&s0, &s1, &b01_dense, vec![1.0, 0.0, 2.0, 0.0], vec![1.0; 4]);
+    let part = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::new(tree, Projector::from_pairs([(s0.clone(), 0)]).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let dense_part = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::new(dense_tree, Projector::from_pairs([(s0, 0)]).unwrap()).unwrap(),
+    )
+    .unwrap();
+
+    let mut lanes = make_lanes(2);
+    // Left operand grad-tracking -> refused at conj_on_session
+    let err_left = part.inner_on_lanes(&dense_part, &mut lanes).unwrap_err();
+    assert_explicit_session_operation_refusal(err_left, &["conj_on_session"]);
+    // Right operand grad-tracking -> refused at contract_pair_on_session
+    let err_right = dense_part.inner_on_lanes(&part, &mut lanes).unwrap_err();
+    assert_explicit_session_operation_refusal(err_right, &["contract_pair_on_session"]);
+}
+
+#[test]
+fn inner_on_lanes_refuses_diagonal_storage() {
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let b01 = DynIndex::new_dyn(2);
+    let b01_dense = DynIndex::new_dyn(2);
+    let diag_leaf = IdxTensor::from_diag(vec![b01.clone(), s1.clone()], vec![1.0_f64, 2.0])
+        .expect("diag leaf tensor");
+    let tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0.clone(), b01], vec![1.0_f64, 0.0, 2.0, 0.0]).unwrap(),
+            diag_leaf,
+        ],
+        vec![0usize, 1],
+    )
+    .unwrap();
+    let dense_tree =
+        make_chain_tree_f64(&s0, &s1, &b01_dense, vec![1.0, 0.0, 2.0, 0.0], vec![1.0; 4]);
+    let part = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::new(tree, Projector::from_pairs([(s0.clone(), 0)]).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let dense_part = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::new(dense_tree, Projector::from_pairs([(s0, 0)]).unwrap()).unwrap(),
+    )
+    .unwrap();
+
+    let mut lanes = make_lanes(2);
+    // Left operand diagonal -> refused at conj_on_session
+    let err_left = part.inner_on_lanes(&dense_part, &mut lanes).unwrap_err();
+    assert_explicit_session_operation_refusal(err_left, &["conj_on_session"]);
+    // Right operand diagonal -> refused at contract_pair_on_session
+    let err_right = dense_part.inner_on_lanes(&part, &mut lanes).unwrap_err();
+    assert_explicit_session_operation_refusal(err_right, &["contract_pair_on_session"]);
+}
+
+#[test]
+fn inner_on_lanes_mixed_coarse_fine_prefactor_parity() {
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let b_l = DynIndex::new_dyn(2);
+    let b_r = DynIndex::new_dyn(2);
+
+    let base_l = make_chain_tree_f64(
+        &s0,
+        &s1,
+        &b_l,
+        vec![1.25, -0.5, 0.75, 2.0],
+        vec![0.5, 1.5, -1.0, 0.25],
+    );
+    let base_r0 = make_chain_tree_f64(
+        &s0,
+        &s1,
+        &b_r,
+        vec![0.5, 1.25, -1.5, 0.75],
+        vec![2.0, -0.25, 0.5, 1.0],
+    );
+    let base_r1 = make_chain_tree_f64(
+        &s0,
+        &s1,
+        &b_r,
+        vec![1.75, -0.25, 0.5, 1.0],
+        vec![-0.5, 1.25, 0.75, -1.5],
+    );
+
+    // Identity prefactor (1.0): unprojected coarse left vs projected fine right.
+    let left_id = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::new(
+            base_l.scale(AnyScalar::new_real(1.0)).unwrap(),
+            Projector::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let right_id = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(
+            base_r0.scale(AnyScalar::new_real(1.0)).unwrap(),
+            Projector::from_pairs([(s0.clone(), 0)]).unwrap(),
+        )
+        .unwrap(),
+        SubDomainTreeTN::new(
+            base_r1.scale(AnyScalar::new_real(1.0)).unwrap(),
+            Projector::from_pairs([(s0.clone(), 1)]).unwrap(),
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+
+    // Non-identity prefactors (2.5 and -1.5) on the same mixed coarse/fine layout.
+    let left_scaled = left_id.scale(AnyScalar::new_real(2.5)).unwrap();
+    let right_scaled = right_id.scale(AnyScalar::new_real(-1.5)).unwrap();
+
+    let mut lanes = make_lanes(2);
+    let got_id = left_id.inner_on_lanes(&right_id, &mut lanes).unwrap();
+    let exp_id = left_id.inner(&right_id).unwrap();
+    assert_scalar_close(&exp_id, &got_id, 1.0e-12);
+
+    let got_scaled = left_scaled
+        .inner_on_lanes(&right_scaled, &mut lanes)
+        .unwrap();
+    let exp_scaled = left_scaled.inner(&right_scaled).unwrap();
+    assert_scalar_close(&exp_scaled, &got_scaled, 1.0e-12);
+    assert!(
+        (got_scaled.real() - (2.5 * -1.5 * got_id.real())).abs() < 1.0e-12,
+        "prefactor scaling mismatch: got {:?}, expected {}",
+        got_scaled,
+        2.5 * -1.5 * got_id.real()
+    );
+}
+
+#[test]
+fn inner_on_lanes_outer_product_node_without_site_indices() {
+    let s0 = DynIndex::new_dyn(2);
+    let b_l = DynIndex::new_dyn(2);
+    let b_r = DynIndex::new_dyn(2);
+
+    // Leaf node 1 has zero site indices (only the bond index), so at node 1
+    // `env` and `other_tensor` share zero indices and must outer-product.
+    let left_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0.clone(), b_l.clone()], vec![1.0_f64, -2.0, 0.5, 1.5])
+                .unwrap(),
+            IdxTensor::from_dense(vec![b_l], vec![2.0_f64, -0.75]).unwrap(),
+        ],
+        vec![0usize, 1usize],
+    )
+    .unwrap();
+    let right_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(
+                vec![s0.clone(), b_r.clone()],
+                vec![0.25_f64, 1.0, -1.5, 0.5],
+            )
+            .unwrap(),
+            IdxTensor::from_dense(vec![b_r], vec![-1.0_f64, 3.0]).unwrap(),
+        ],
+        vec![0usize, 1usize],
+    )
+    .unwrap();
+
+    let left = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::new(left_tree, Projector::from_pairs([(s0.clone(), 0)]).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let right = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::new(right_tree, Projector::from_pairs([(s0, 0)]).unwrap()).unwrap(),
+    )
+    .unwrap();
+
+    let mut lanes = make_lanes(2);
+    let got = left.inner_on_lanes(&right, &mut lanes).unwrap();
+    let expected = left.inner(&right).unwrap();
+    assert_scalar_close(&expected, &got, 1.0e-12);
+}
+
+#[test]
+fn inner_on_lanes_unit_bond_scalar_prefactor_operator_parity() {
+    let s_in0 = DynIndex::new_dyn(2);
+    let s_out0 = DynIndex::new_dyn(2);
+    let s_in1 = DynIndex::new_dyn(2);
+    let s_out1 = DynIndex::new_dyn(2);
+
+    // Helper: unit-bond (bond_dim == 1) scalar-prefactor operator c_v * delta(s_in, s_out).
+    let make_prefactor_op_f64 = |c0: f64, c1: f64| -> PartitionedTreeTN<usize> {
+        let b = DynIndex::new_dyn(1);
+        let t0 = IdxTensor::from_dense(
+            vec![s_in0.clone(), s_out0.clone(), b.clone()],
+            vec![c0, 0.0, 0.0, c0],
+        )
+        .unwrap();
+        let t1 = IdxTensor::from_dense(
+            vec![b, s_in1.clone(), s_out1.clone()],
+            vec![c1, 0.0, 0.0, c1],
+        )
+        .unwrap();
+        let tree = TreeTN::from_tensors(vec![t0, t1], vec![0usize, 1]).unwrap();
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(tree, Projector::new()).unwrap())
+            .unwrap()
+    };
+
+    // Multi-patch explicit (bond_dim == 2) operator partition split on s_in0.
+    let make_explicit_op_f64 = || -> PartitionedTreeTN<usize> {
+        let b0 = DynIndex::new_dyn(2);
+        let b1 = DynIndex::new_dyn(2);
+        let tree0 = TreeTN::from_tensors(
+            vec![
+                IdxTensor::from_dense(
+                    vec![s_in0.clone(), s_out0.clone(), b0.clone()],
+                    vec![1.0, -0.5, 0.25, 1.5, 0.75, 0.5, -1.0, 0.25],
+                )
+                .unwrap(),
+                IdxTensor::from_dense(
+                    vec![b0, s_in1.clone(), s_out1.clone()],
+                    vec![0.5, 1.0, -0.25, 0.75, 1.25, -0.5, 0.25, 2.0],
+                )
+                .unwrap(),
+            ],
+            vec![0usize, 1],
+        )
+        .unwrap();
+        let tree1 = TreeTN::from_tensors(
+            vec![
+                IdxTensor::from_dense(
+                    vec![s_in0.clone(), s_out0.clone(), b1.clone()],
+                    vec![-0.25, 1.25, 0.5, -0.75, 1.5, -0.5, 0.25, 1.0],
+                )
+                .unwrap(),
+                IdxTensor::from_dense(
+                    vec![b1, s_in1.clone(), s_out1.clone()],
+                    vec![1.0, -0.75, 0.5, 1.25, -0.25, 1.5, 0.75, -0.5],
+                )
+                .unwrap(),
+            ],
+            vec![0usize, 1],
+        )
+        .unwrap();
+        PartitionedTreeTN::from_subdomains(vec![
+            SubDomainTreeTN::new(tree0, Projector::from_pairs([(s_in0.clone(), 0)]).unwrap())
+                .unwrap(),
+            SubDomainTreeTN::new(tree1, Projector::from_pairs([(s_in0.clone(), 1)]).unwrap())
+                .unwrap(),
+        ])
+        .unwrap()
+    };
+
+    let explicit_f64 = make_explicit_op_f64();
+    let id_pref_f64 = make_prefactor_op_f64(1.0, 1.0);
+    let nonid_pref_f64 = make_prefactor_op_f64(2.5, -1.5);
+
+    for (pref, label) in [
+        (&id_pref_f64, "identity"),
+        (&nonid_pref_f64, "non-identity"),
+    ] {
+        let exp_lr = pref.inner(&explicit_f64).unwrap();
+        let exp_rl = explicit_f64.inner(pref).unwrap();
+        let mut r_lr = Vec::new();
+        let mut r_rl = Vec::new();
+        for count in [1usize, 2, 4] {
+            let mut lanes = make_lanes(count);
+            let got_lr = pref.inner_on_lanes(&explicit_f64, &mut lanes).unwrap();
+            let got_rl = explicit_f64.inner_on_lanes(pref, &mut lanes).unwrap();
+            assert_scalar_close(&exp_lr, &got_lr, 1.0e-12);
+            assert_scalar_close(&exp_rl, &got_rl, 1.0e-12);
+            r_lr.push(got_lr);
+            r_rl.push(got_rl);
+        }
+        assert_scalar_bit_identical(&r_lr[0], &r_lr[1]);
+        assert_scalar_bit_identical(&r_lr[0], &r_lr[2]);
+        assert_scalar_bit_identical(&r_rl[0], &r_rl[1]);
+        assert_scalar_bit_identical(&r_rl[0], &r_rl[2]);
+        let _ = label;
+    }
+
+    // Complex64 unit-bond scalar-prefactor operator [2.5 + 1.25i, 1.0 - 0.5i] vs explicit.
+    let c64 = Complex64::new;
+    let b_c = DynIndex::new_dyn(1);
+    let pref_c64 = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::new(
+            TreeTN::from_tensors(
+                vec![
+                    IdxTensor::from_dense(
+                        vec![s_in0.clone(), s_out0.clone(), b_c.clone()],
+                        vec![c64(2.5, 1.25), c64(0.0, 0.0), c64(0.0, 0.0), c64(2.5, 1.25)],
+                    )
+                    .unwrap(),
+                    IdxTensor::from_dense(
+                        vec![b_c, s_in1.clone(), s_out1.clone()],
+                        vec![c64(1.0, -0.5), c64(0.0, 0.0), c64(0.0, 0.0), c64(1.0, -0.5)],
+                    )
+                    .unwrap(),
+                ],
+                vec![0usize, 1],
+            )
+            .unwrap(),
+            Projector::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let bc0 = DynIndex::new_dyn(2);
+    let explicit_c64 = PartitionedTreeTN::from_subdomains(vec![SubDomainTreeTN::new(
+        TreeTN::from_tensors(
+            vec![
+                IdxTensor::from_dense(
+                    vec![s_in0.clone(), s_out0.clone(), bc0.clone()],
+                    vec![
+                        c64(1.0, 0.5),
+                        c64(-0.5, 0.25),
+                        c64(0.25, -0.75),
+                        c64(1.5, 0.5),
+                        c64(0.75, -0.25),
+                        c64(0.5, 1.0),
+                        c64(-1.0, 0.25),
+                        c64(0.25, -0.5),
+                    ],
+                )
+                .unwrap(),
+                IdxTensor::from_dense(
+                    vec![bc0, s_in1.clone(), s_out1.clone()],
+                    vec![
+                        c64(0.5, -0.25),
+                        c64(1.0, 0.5),
+                        c64(-0.25, 0.75),
+                        c64(0.75, -0.5),
+                        c64(1.25, 0.25),
+                        c64(-0.5, 1.0),
+                        c64(0.25, -0.75),
+                        c64(2.0, 0.5),
+                    ],
+                )
+                .unwrap(),
+            ],
+            vec![0usize, 1],
+        )
+        .unwrap(),
+        Projector::from_pairs([(s_in0.clone(), 0)]).unwrap(),
+    )
+    .unwrap()])
+    .unwrap();
+
+    let exp_c_lr = pref_c64.inner(&explicit_c64).unwrap();
+    let exp_c_rl = explicit_c64.inner(&pref_c64).unwrap();
+    for count in [1usize, 2, 4] {
+        let mut lanes = make_lanes(count);
+        let got_c_lr = pref_c64.inner_on_lanes(&explicit_c64, &mut lanes).unwrap();
+        let got_c_rl = explicit_c64.inner_on_lanes(&pref_c64, &mut lanes).unwrap();
+        assert_scalar_close(&exp_c_lr, &got_c_lr, 1.0e-12);
+        assert_scalar_close(&exp_c_rl, &got_c_rl, 1.0e-12);
     }
 }
