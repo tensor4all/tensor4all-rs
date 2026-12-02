@@ -4,9 +4,7 @@ use hataori_tenferro::TenferroLanes;
 use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
 use tensor4all_core::{AnyScalar, ColMajorArrayRef, DynIndex, IdxTensor, TensorIndex};
-use tensor4all_partitionedtreetn::reconstruction::{
-    schedule_merge_refine, MergeRefineOptions, ReconstructionTarget, SubsetOperatorOptions,
-};
+use tensor4all_partitionedtreetn::reconstruction::ReconstructionTarget;
 use tensor4all_partitionedtreetn::{
     DerivationKind, DerivedRegion, DerivedTag, PartitionedContractionOptions, PartitionedTreeTN,
     PartitionedTreeTNError, Projector, SubDomainTreeTN,
@@ -579,11 +577,6 @@ fn refuses_reconstruction_target_for_schedule_merge_refine() {
         "fourier_derived",
         DerivationKind::Exact,
     );
-    let _ = (
-        schedule_merge_refine::<usize, usize>,
-        MergeRefineOptions::<usize>::default,
-        SubsetOperatorOptions::default,
-    );
 }
 
 #[test]
@@ -1038,4 +1031,140 @@ fn refuses_inner_adaptive_groups_map_rename_and_linsolve() {
             }
         }
     ));
+}
+
+#[test]
+fn validates_site_space_empty_attach_replaceind_and_remaining_refusals() {
+    use tensor4all_partitionedtreetn::{contract_adaptive_with_report, PatchingOptions};
+    use tensor4all_treetn::contraction::ContractionOptions;
+
+    let x = DynIndex::new_dyn(2);
+    let y = DynIndex::new_dyn(2);
+    let px0 = Projector::from_pairs([(x.clone(), 0)]).unwrap();
+    let px1 = Projector::from_pairs([(x.clone(), 1)]).unwrap();
+    let py0 = Projector::from_pairs([(y.clone(), 0)]).unwrap();
+    let py1 = Projector::from_pairs([(y.clone(), 1)]).unwrap();
+
+    // 1. Empty-partition attach + mismatching insert/append/append_subdomains -> ProjectorIndexNotFound
+    let empty_with_x = PartitionedTreeTN::<usize>::new()
+        .with_derived_regions(vec![DerivedRegion {
+            target: px1.clone(),
+            sources: vec![px0.clone()],
+            tag: DerivedTag(1),
+            tag_name: "empty_x".to_string(),
+            kind: DerivationKind::Exact,
+        }])
+        .unwrap();
+    let y_part = make_single_site_partition(&y, vec![1.0, 2.0], 0);
+    let y_patch = y_part.get(&py0).unwrap().clone();
+
+    assert!(matches!(
+        empty_with_x.clone().insert(y_patch.clone()),
+        Err(PartitionedTreeTNError::ProjectorIndexNotFound { .. })
+    ));
+    assert!(matches!(
+        empty_with_x.clone().append(y_part),
+        Err(PartitionedTreeTNError::ProjectorIndexNotFound { .. })
+    ));
+    assert!(matches!(
+        empty_with_x.clone().append_subdomains(vec![y_patch]),
+        Err(PartitionedTreeTNError::ProjectorIndexNotFound { .. })
+    ));
+
+    // Matching insert succeeds and preserves derived_regions
+    let x_part = make_single_site_partition(&x, vec![3.0, 4.0], 0);
+    let x_patch = x_part.get(&px0).unwrap().clone();
+    let mut matched = empty_with_x;
+    matched.insert(x_patch).unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched.derived_regions().len(), 1);
+
+    // 2. Site-space validation errors on target and sources
+    let err_missing_target = x_part
+        .clone()
+        .with_derived_regions(vec![DerivedRegion {
+            target: py1.clone(),
+            sources: vec![px0.clone()],
+            tag: DerivedTag(2),
+            tag_name: "bad_target".to_string(),
+            kind: DerivationKind::Exact,
+        }])
+        .unwrap_err();
+    assert!(matches!(
+        err_missing_target,
+        PartitionedTreeTNError::ProjectorIndexNotFound { .. }
+    ));
+
+    let err_missing_source = x_part
+        .clone()
+        .with_derived_regions(vec![DerivedRegion {
+            target: px1.clone(),
+            sources: vec![py0],
+            tag: DerivedTag(3),
+            tag_name: "bad_source".to_string(),
+            kind: DerivationKind::Exact,
+        }])
+        .unwrap_err();
+    assert!(matches!(
+        err_missing_source,
+        PartitionedTreeTNError::ProjectorIndexNotFound { .. }
+    ));
+
+    // Out-of-bounds coordinate is rejected at Projector construction
+    assert!(matches!(
+        Projector::from_pairs([(x.clone(), 2)]),
+        Err(PartitionedTreeTNError::ProjectorCoordinateOutOfBounds {
+            value: 2,
+            dim: 2,
+            ..
+        })
+    ));
+
+    // Appending a partition that carries derived regions is rejected
+    let mut target_part = x_part.clone();
+    assert_derived_err(
+        target_part.append(matched.clone()),
+        &px1,
+        DerivedTag(1),
+        "empty_x",
+        DerivationKind::Exact,
+    );
+
+    // 3. replaceind carries and renames derived regions
+    let z = DynIndex::new_dyn(2);
+    let replaced = matched.replaceind(&x, &z).unwrap();
+    assert_eq!(replaced.derived_regions().len(), 1);
+    assert_eq!(
+        replaced.derived_regions()[0].target,
+        Projector::from_pairs([(z.clone(), 1)]).unwrap()
+    );
+    assert_eq!(
+        replaced.derived_regions()[0].sources,
+        vec![Projector::from_pairs([(z, 0)]).unwrap()]
+    );
+
+    // 4. refine_to_on_lanes refusal
+    let mut l = lanes();
+    assert_derived_err(
+        matched.refine_to_on_lanes(&[px0.clone(), px1.clone()], &mut l),
+        &px1,
+        DerivedTag(1),
+        "empty_x",
+        DerivationKind::Exact,
+    );
+
+    // 5. contract_adaptive_with_report refusal
+    assert_derived_err(
+        contract_adaptive_with_report(
+            &matched,
+            &x_part,
+            &0usize,
+            &ContractionOptions::default(),
+            &PatchingOptions::default(),
+        ),
+        &px1,
+        DerivedTag(1),
+        "empty_x",
+        DerivationKind::Exact,
+    );
 }
