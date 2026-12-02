@@ -65,6 +65,36 @@ use tensor4all_treetn::{
 /// Pairs where both operands have a link dimension
 /// above one use the requested contraction method as usual.
 ///
+/// # Scalar-prefactor patches
+///
+/// When a unit-bond operand acts as a scalar multiple of the identity on the
+/// other operand (every node tensor is either a scalar on empty site legs or
+/// `c_v * delta(s_in, s_out)` on a contracted/output site pair), [`PartitionedTreeTN::contract`],
+/// [`PartitionedTreeTN::contract_selected`], [`PartitionedTreeTN::contract_on_lanes`],
+/// and [`PartitionedTreeTN::contract_selected_on_lanes`] multiply the product of
+/// the per-node scalars into a single tensor of the other operand via
+/// [`TreeTN::scale_mut`] / [`TreeTN::scale_mut_on_session`] after reindexing
+/// `s_in` to `s_out`. On single-site nodes `s_in` is renamed to `s_out` in
+/// place (avoiding per-node bond transposes so only the single scaled tensor
+/// is touched); on multi-site nodes `s_out` is placed in `contract_local_exact`'s
+/// surviving-site order so `node_site_indices` and `PatchOrderKey` match
+/// `contract_local_exact` for both operand orders. This preserves the other
+/// operand's link dimensions without contracting the full network, matches the
+/// dense reference to rounding (while pairs where both operands have
+/// `max_bond_dim() > 1` stay bit-identical), and contracting two such prefactor
+/// operands yields a scalar-prefactor patch with the product of their scalars.
+///
+/// Because scalar-prefactor patches use the existing [`SubDomainTreeTN`]
+/// representation with no separate patch kind, non-contraction operations such
+/// as [`PartitionedTreeTN::add`], [`PartitionedTreeTN::add_truncated`],
+/// [`SubDomainTreeTN::truncate`], and [`PartitionedTreeTN::refine_to`] handle
+/// them through standard [`TreeTN`] operations whenever their site spaces and
+/// dtypes match. Adding an operator prefactor patch `(s_in, s_out)` to a state
+/// patch `(s_in)` is refused with [`PartitionedTreeTNError::SiteIndexMismatch`].
+/// Standalone [`SubDomainTreeTN::contract`] and adaptive contraction probes
+/// (`contract_adaptive*`) keep their compressed-pair policy rather than taking
+/// this partition fast path.
+///
 /// A single contribution is returned without further truncation. Multiple
 /// contributions to one output projector are still summed exactly and
 /// truncated once with `contraction`'s policy, including exact patch pairs.
@@ -1672,6 +1702,8 @@ where
     /// `TreeTNOperationError::InvalidConfiguration` source; the other invalid
     /// options listed above use [`PartitionedTreeTNError::InvalidOptions`].
     /// The operation returns a new partition, so failure cannot mutate either input.
+    /// See [`PartitionedContractionOptions`] (`# Scalar-prefactor patches`) for
+    /// the scalar-times-identity fast path and its acceptance/refusal contract.
     pub fn contract(
         &self,
         other: &Self,
@@ -1770,7 +1802,8 @@ where
     /// under the same key when both operate on the same patch pairs: the same
     /// pairs are summed in the same order. Unlike [`Self::contract`], this method
     /// never refines the operands, so for different patch layouts its keys are the
-    /// unrefined pair output keys.
+    /// unrefined pair output keys. See [`PartitionedContractionOptions`]
+    /// (`# Scalar-prefactor patches`) for the scalar-times-identity fast path.
     ///
     /// # Arguments
     ///
