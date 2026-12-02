@@ -129,6 +129,24 @@ thread reserves the global backend. It verifies the dense result, actual
 compression, and the zero contribution dropped in one child. A temporary
 global norm fallback fails the routing test.
 
-This boundary covers the level runner. A public explicit adaptive entry
-also needs caller-owned preparation and operator application, including
-engine and tracked-input validation at that entry.
+## Exact leaf application on a caller-owned engine
+
+The explicit serial entry takes a host engine. The Fourier front end uses it
+to pin the preimage scale and construct the operator. The adaptive scheduler
+then uses it for operator fusion, the amplification norm, exact leaf zip-up,
+spectator normalization, and the level trials. The uniform and adaptive
+schedulers share the explicit exact leaf kernel and the balanced tree-block
+guard from #1572. Canonical patch order feeds the same adaptive driver and
+error ledger used by the existing entry.
+
+The Exact-only entry points use the `_with_engine` suffix for this stage.
+The existing base names still serve Measured and Certified applications
+while their numerical calls are migrated. The explicit path rejects tracked
+inputs before numerical preparation.
+
+The Fourier routing fixture holds the global backend while running with
+real and complex inputs. It includes a non-monotone axis, an overlapping
+spectator grid, a nonunitary amplification norm, output selection, and
+tolerance probes. It checks ordered projectors, work counts, and the retained
+result against a small dense DFT. Bitwise serial/lane comparisons and the
+aggregate memory admission contract belong to the region dispatch stage.

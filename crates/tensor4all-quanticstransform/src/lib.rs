@@ -116,7 +116,8 @@ pub use multiaxis_fourier::{quantics_fourier_operator_multiaxis, AxisBit};
 #[cfg(feature = "partitioned")]
 pub use patched_fourier::{
     patched_fourier_transform, patched_fourier_transform_uniform,
-    patched_fourier_transform_uniform_on_lanes, PatchedFourierOptions,
+    patched_fourier_transform_uniform_on_lanes, patched_fourier_transform_with_engine,
+    PatchedFourierOptions,
 };
 #[cfg(feature = "partitioned")]
 pub use tensor4all_partitionedtreetn::reconstruction::{

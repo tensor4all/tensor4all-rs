@@ -1,7 +1,7 @@
 use std::{collections::HashSet, fmt::Debug, hash::Hash};
 
 use tensor4all_core::{AnyScalar, IdxTensor, SvdTruncationPolicy};
-use tensor4all_tensorbackend::explicit::Session;
+use tensor4all_tensorbackend::{explicit::Session, ExecutionEngine};
 use tensor4all_treetn::{SumEngine, TreeTN, TruncationOptions};
 
 use super::{
@@ -359,6 +359,29 @@ pub(crate) fn truncate_toward_allowance<V: Clone + Hash + Eq + Ord + Send + Sync
 pub(super) enum MergeExecution<'a, 'engine> {
     Legacy,
     Session(&'a mut Session<'engine>),
+}
+
+pub(super) fn host_session(exec: &mut dyn ExecutionEngine) -> Result<Session<'_>> {
+    if exec.target().allocation_domain().is_some() {
+        return Err(invalid(
+            "explicit merge-refine requires a host execution engine",
+        ));
+    }
+    Ok(Session::new(exec))
+}
+
+pub(super) fn ensure_untracked_tree<V>(tree: &TreeTN<IdxTensor, V>) -> Result<()>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    if tree
+        .node_indices()
+        .into_iter()
+        .any(|node| tree.tensor(node).is_some_and(IdxTensor::tracks_grad))
+    {
+        return Err(invalid("explicit merge-refine requires untracked tensors"));
+    }
+    Ok(())
 }
 
 impl MergeExecution<'_, '_> {

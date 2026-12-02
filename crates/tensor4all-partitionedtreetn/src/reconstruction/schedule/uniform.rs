@@ -28,14 +28,14 @@ use std::{
 
 use hataori::{map_in_lanes, MapInError};
 use hataori_tenferro::TenferroLanes;
-use tensor4all_core::{IdxTensor, SvdTruncationPolicy};
+use tensor4all_core::IdxTensor;
 use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
-use tensor4all_treetn::{
-    apply_linear_operator_to_indices_on_session, ApplyOptions, LinearOperator, TruncationOptions,
-};
+use tensor4all_treetn::{LinearOperator, TruncationOptions};
 
 use super::super::engine::{checked_add, MergeExecution};
-use super::super::target::{merging, SubsetOperatorPlan};
+use super::super::target::{
+    apply_exact_subset_term_on_session, PreparedExactOperator, SubsetOperatorPlan,
+};
 use super::super::{finite, invalid, ReconstructionTarget, SubsetOperatorOptions};
 use super::{
     spectators, InputKey, MergeCounters, MergePolicy, MergeRefineLevelReport, MergeRefineOptions,
@@ -421,27 +421,15 @@ fn execute_stage0_job_on_session<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let exact_options = ApplyOptions {
-        svd_policy: Some(SvdTruncationPolicy::new(0.0)),
-        max_bond_dim: None,
-        center: job.term_center,
-        ..ApplyOptions::zipup()
-    };
-    let data = apply_linear_operator_to_indices_on_session(
+    let image = apply_exact_subset_term_on_session(
+        &job.term,
+        job.term_center,
         operator,
-        job.term.data(),
         input_pairs,
         output_pairs,
-        exact_options,
+        selection,
         session,
-    )
-    .map_err(|error| PartitionedTreeTNError::tree(format!("subset operator apply: {error}")))?;
-
-    let mut projector = job.term.projector().clone();
-    for index in selection {
-        projector.remove(index);
-    }
-    let image = SubDomainTreeTN::new_on_session(data, projector, session)?;
+    )?;
 
     let mut entries = Vec::with_capacity(job.spectator_groups.len());
     let mut normalization_projections = 0usize;
@@ -995,18 +983,20 @@ where
     // lane 0's explicit session so no call ever enters the process-global
     // backend.
     let mut prep_outcomes = run_jobs_on_lanes(lanes, vec![()], |(), session| {
-        let terms = preimage.materialize_terms_for_uniform_on_session(center, session)?;
-        let fused = operator
-            .fuse_to_on_session(&target, session)
-            .map_err(merging)?;
-        let amplification = if operator_options.unitary {
-            1.0
-        } else {
-            finite(fused.mpo().clone().norm_on_session(session)?)?
-        };
-        Ok((terms, fused, amplification))
+        preimage.prepare_exact_operator_on_session(
+            center,
+            operator,
+            &target,
+            operator_options,
+            session,
+        )
     })?;
-    let Some((terms, fused_operator, amplification)) = prep_outcomes.pop() else {
+    let Some(PreparedExactOperator {
+        terms,
+        operator: fused_operator,
+        amplification,
+    }) = prep_outcomes.pop()
+    else {
         return Err(PartitionedTreeTNError::LaneFanOut {
             message: "operator preparation on lane 0 produced no result".to_string(),
         });

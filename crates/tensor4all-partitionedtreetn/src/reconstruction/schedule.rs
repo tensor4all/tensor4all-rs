@@ -78,10 +78,13 @@ use std::{
 };
 
 use tensor4all_core::IdxTensor;
+use tensor4all_tensorbackend::ExecutionEngine;
 use tensor4all_treetn::{ApplyOptions, CertifiedApplyOptions, LinearOperator};
 
 use super::application::LeafApplication;
-use super::engine::{checked_add, parameter_count, MergeExecution};
+use super::engine::{
+    checked_add, ensure_untracked_tree, host_session, parameter_count, MergeExecution,
+};
 use super::{
     absolute_allowance, finite, invalid, single_term_partition, validate_tolerance,
     ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
@@ -1682,6 +1685,110 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    schedule_merge_refine_using(
+        preimage,
+        center,
+        operator,
+        selection,
+        subset,
+        tolerance,
+        options,
+        &mut MergeExecution::Legacy,
+    )
+}
+
+/// Run the serial merge-refine schedule with exact leaf applications on `exec`.
+///
+/// The arguments and output have the same meaning as in [`schedule_merge_refine`].
+/// All merge policies are supported. Set `options.application` to
+/// [`OperatorApplication::Exact`]. `exec` must be a host engine and the preimage
+/// and operator must contain untracked tensors. Use
+/// [`ReconstructionTarget::from_partition_with_engine`] to pin a partition's
+/// reference scale on the same engine.
+///
+/// # Errors
+///
+/// Returns [`PartitionedTreeTNError::InvalidOptions`] for an unsupported application,
+/// device engine, or tracked tensors, and propagates validation and numerical
+/// errors from the schedule and exact operator application.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{reconstruction::*, PartitionedTreeTN, SubDomainTreeTN};
+/// use tensor4all_tensorbackend::CpuEngine;
+/// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+/// let site = DynIndex::new_dyn(2);
+/// let tree = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0])?], vec![0usize])?;
+/// let state = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
+/// let input = DynIndex::new_dyn(2);
+/// let output = DynIndex::new_dyn(2);
+/// let mpo = TreeTN::from_tensors(vec![IdxTensor::from_dense(
+///     vec![input.clone(), output.clone()], vec![1.0, 0.0, 0.0, 1.0])?], vec![0usize])?;
+/// let operator = LinearOperator::new(mpo,
+///     [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
+///     [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into());
+/// let mut engine = CpuEngine::serial();
+/// let target = ReconstructionTarget::from_partition_with_engine(&state, &mut engine)?;
+/// let result = schedule_merge_refine_with_engine(
+///     &target, &0, &operator, &[site], &SubsetOperatorOptions { unitary: true },
+///     ReconstructionTolerance::default(), &MergeRefineOptions::default(), &mut engine)?;
+/// assert_eq!(result.report().application_error_bound, 0.0);
+/// assert!((result.into_partition()?.norm()? - 5.0).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[allow(clippy::too_many_arguments)] // The explicit engine follows the existing schedule arguments.
+pub fn schedule_merge_refine_with_engine<V, OperatorV>(
+    preimage: &ReconstructionTarget<V>,
+    center: &V,
+    operator: &LinearOperator<IdxTensor, OperatorV>,
+    selection: &[DynIndex],
+    subset: &SubsetOperatorOptions,
+    tolerance: ReconstructionTolerance,
+    options: &MergeRefineOptions<V>,
+    exec: &mut dyn ExecutionEngine,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if !matches!(options.application, OperatorApplication::Exact) {
+        return Err(invalid(
+            "explicit merge-refine requires an exact operator application",
+        ));
+    }
+    let mut session = host_session(exec)?;
+    preimage.ensure_untracked()?;
+    ensure_untracked_tree(operator.mpo())?;
+    schedule_merge_refine_using(
+        preimage,
+        center,
+        operator,
+        selection,
+        subset,
+        tolerance,
+        options,
+        &mut MergeExecution::Session(&mut session),
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Shares the driver between the two execution routes.
+fn schedule_merge_refine_using<V, OperatorV>(
+    preimage: &ReconstructionTarget<V>,
+    center: &V,
+    operator: &LinearOperator<IdxTensor, OperatorV>,
+    selection: &[DynIndex],
+    subset: &SubsetOperatorOptions,
+    tolerance: ReconstructionTolerance,
+    options: &MergeRefineOptions<V>,
+    execution: &mut MergeExecution<'_, '_>,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
     validate_tolerance(tolerance)?;
     if let OperatorApplication::Certified { share, .. } = options.application {
         if !(share > 0.0 && share <= 1.0) {
@@ -1771,25 +1878,29 @@ where
         None
     };
 
-    let prepared = ReconstructionTarget::prepare_subset_images(
-        preimage,
-        center,
-        operator,
-        selection,
-        subset,
-        match &options.application {
-            OperatorApplication::Exact => LeafApplication::Exact,
-            OperatorApplication::Measured(requested) => LeafApplication::Measured(requested),
-            OperatorApplication::Certified {
-                share,
-                memory_limit,
-            } => LeafApplication::Certified {
-                share: *share,
-                memory_limit: *memory_limit,
-                tolerance,
+    let prepared = match execution {
+        MergeExecution::Legacy => ReconstructionTarget::prepare_subset_images(
+            preimage,
+            center,
+            operator,
+            selection,
+            subset,
+            match &options.application {
+                OperatorApplication::Exact => LeafApplication::Exact,
+                OperatorApplication::Measured(requested) => LeafApplication::Measured(requested),
+                OperatorApplication::Certified {
+                    share,
+                    memory_limit,
+                } => LeafApplication::Certified {
+                    share: *share,
+                    memory_limit: *memory_limit,
+                    tolerance,
+                },
             },
-        },
-    )?;
+        )?,
+        MergeExecution::Session(session) => preimage
+            .prepare_exact_subset_images_on_session(center, operator, selection, subset, session)?,
+    };
     let super::target::PreparedImages { images, scale } = prepared;
     let allowance = absolute_allowance(tolerance, scale)?;
     // Live output regions, keyed by their prefix value, each holding one item per
@@ -1818,9 +1929,8 @@ where
                 prepared.image.clone()
             } else {
                 normalization_projections = checked_add(normalization_projections, 1)?;
-                prepared
-                    .image
-                    .project(cell)?
+                execution
+                    .project(&prepared.image, cell)?
                     .ok_or_else(|| invalid("spectator cell must intersect its source image"))?
             };
             level
@@ -1867,7 +1977,6 @@ where
     work_items_per_level.push(leaf_count);
     check_term_budget(&level, options.max_terms)?;
     let mut level_reports = Vec::with_capacity(output_depth);
-    let mut execution = MergeExecution::Legacy;
     for level_index in 1..=output_depth {
         let before = (
             counters.additions,
@@ -1927,7 +2036,7 @@ where
                 wanted.as_deref(),
                 allocated_error,
                 &mut counters,
-                &mut execution,
+                execution,
             )?;
         } else {
             for (region, items) in std::mem::take(&mut level) {
@@ -1944,7 +2053,7 @@ where
                     // level: it consolidates its input siblings there for the remaining
                     // levels instead of freezing one term per leaf.
                     let (merged, incurred) =
-                        merge_own_region(&context, &region, &items, &mut counters, &mut execution)?;
+                        merge_own_region(&context, &region, &items, &mut counters, execution)?;
                     spent = finite(spent + incurred)?;
                     if incurred > 0.0 {
                         level_components.insert(region.clone(), incurred);
@@ -1965,7 +2074,7 @@ where
                     // exactly what a region that stops keeps, so it is the baseline the
                     // decision and every axis' split guard compare against.
                     let (merged, incurred) =
-                        merge_own_region(&context, &region, &items, &mut counters, &mut execution)?;
+                        merge_own_region(&context, &region, &items, &mut counters, execution)?;
                     spent = finite(spent + incurred)?;
                     if max_rank(&merged) <= goal {
                         // The merge this region would keep already fits the goal, so no
@@ -1997,7 +2106,7 @@ where
                                 &projector,
                                 &mut counters,
                                 &mut child_incurred,
-                                &mut execution,
+                                execution,
                             )?;
                             // The probe costs its measured components even when this
                             // axis stops, but only a kept child is reported as a
@@ -2058,7 +2167,7 @@ where
                             &projector,
                             &mut counters,
                             &mut incurred,
-                            &mut execution,
+                            execution,
                         )?;
                         spent = finite(spent + incurred)?;
                         children.push((child, child_items, incurred));

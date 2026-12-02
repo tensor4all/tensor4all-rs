@@ -1,6 +1,6 @@
 //! Fourier-specific preparation for the lazy merge-refine scheduler.
 
-use crate::multiaxis_fourier::invalid;
+use crate::multiaxis_fourier::{invalid, quantics_fourier_operator_multiaxis_on_session};
 use crate::{quantics_fourier_operator_multiaxis, AxisBit, FourierOptions, QuanticsTransformError};
 use std::{
     collections::{HashMap, HashSet},
@@ -10,12 +10,14 @@ use std::{
 use tensor4all_core::{DynIndex, IndexLike};
 use tensor4all_partitionedtreetn::{
     reconstruction::{
-        schedule_merge_refine, schedule_merge_refine_uniform_on_lanes, CoordinateGroup,
-        MergeRefineOptions, MergeRefineResult, ReconstructionTarget, ReconstructionTolerance,
-        SubsetOperatorOptions, UniformMergeRefineOptions,
+        schedule_merge_refine, schedule_merge_refine_uniform_on_lanes,
+        schedule_merge_refine_with_engine, CoordinateGroup, MergeRefineOptions, MergeRefineResult,
+        OperatorApplication, ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
+        UniformMergeRefineOptions,
     },
     PartitionedTreeTN, TenferroLanes,
 };
+use tensor4all_tensorbackend::{explicit::Session, ExecutionEngine};
 use tensor4all_treetn::SiteIndexNetwork;
 
 /// Reconstruction accuracy and schedule policy for [`patched_fourier_transform`].
@@ -162,22 +164,7 @@ pub fn patched_fourier_transform<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    if patched.merge_refine.coordinate_groups.is_some() {
-        return Err(invalid(
-            "coordinate_groups is derived from Fourier axes; leave it unset",
-        ));
-    }
-    let patch = state.values().next().ok_or_else(|| {
-        invalid(
-        "patched Fourier transform needs a state with site indices; provide a nonempty partition")
-    })?;
-    let network = patch.data().site_index_network();
-    if !network.has_node(center) {
-        return Err(invalid(
-            "Fourier center is absent from the state; choose an existing node",
-        ));
-    }
-    let (selection, layout) = path_layout(network, axes)?;
+    let (selection, layout) = patched_path_layout(state, center, axes, &patched.merge_refine)?;
     let operator = quantics_fourier_operator_multiaxis(&layout, options.clone())?;
     let preimage = ReconstructionTarget::from_partition(state)?;
     let mut schedule = patched.merge_refine.clone();
@@ -192,6 +179,81 @@ where
         },
         patched.tolerance,
         &schedule,
+    )?)
+}
+
+/// Transform selected quantics axes with the serial scheduler on a caller's host engine.
+///
+/// The axes, center, output layout, and error report follow
+/// [`patched_fourier_transform`]. Set `patched.merge_refine.application`
+/// to [`OperatorApplication::Exact`]. All merge policies are supported.
+/// The state must contain untracked tensors. The caller's `exec` computes
+/// the input scale, constructs the operator, and drives the entire schedule.
+///
+/// # Errors
+///
+/// Returns [`QuanticsTransformError::InvalidConfiguration`] for unsupported
+/// applications or invalid Fourier geometry and
+/// [`QuanticsTransformError::Reconstruction`] for device engines, tracked tensors,
+/// or schedule failures. Operator construction errors retain their source.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{PartitionedTreeTN, SubDomainTreeTN, TreeTN};
+/// use tensor4all_quanticstransform::{
+///     patched_fourier_transform_with_engine, FourierOptions, PatchedFourierOptions,
+/// };
+/// use tensor4all_tensorbackend::CpuEngine;
+/// let bits = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
+/// let tree = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(bits.clone(), vec![1.0; 4])?], vec![0usize])?;
+/// let state = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
+/// let mut engine = CpuEngine::serial();
+/// let result = patched_fourier_transform_with_engine(
+///     &state, &0, &[bits], FourierOptions::forward(),
+///     &PatchedFourierOptions::default(), &mut engine)?;
+/// assert_eq!(result.report().application_error_bound, 0.0);
+/// assert!((result.into_partition()?.norm()? - 2.0).abs() < 1e-10);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn patched_fourier_transform_with_engine<V>(
+    state: &PartitionedTreeTN<V>,
+    center: &V,
+    axes: &[Vec<DynIndex>],
+    options: FourierOptions,
+    patched: &PatchedFourierOptions<V>,
+    exec: &mut dyn ExecutionEngine,
+) -> Result<MergeRefineResult<V>, QuanticsTransformError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if !matches!(patched.merge_refine.application, OperatorApplication::Exact) {
+        return Err(invalid(
+            "explicit patched Fourier requires an exact operator application",
+        ));
+    }
+    let (selection, layout) = patched_path_layout(state, center, axes, &patched.merge_refine)?;
+    let preimage = ReconstructionTarget::from_partition_with_engine(state, exec)?;
+    let operator = quantics_fourier_operator_multiaxis_on_session(
+        &layout,
+        options.clone(),
+        &mut Session::new(exec),
+    )?;
+    let mut schedule = patched.merge_refine.clone();
+    schedule.coordinate_groups = Some(axes.iter().cloned().map(CoordinateGroup::new).collect());
+    Ok(schedule_merge_refine_with_engine(
+        &preimage,
+        center,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions {
+            unitary: options.normalize,
+        },
+        patched.tolerance,
+        &schedule,
+        exec,
     )?)
 }
 
@@ -331,30 +393,11 @@ pub fn patched_fourier_transform_uniform_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    if uniform.merge_refine.coordinate_groups.is_some() {
-        return Err(invalid(
-            "coordinate_groups is derived from Fourier axes; leave it unset",
-        ));
-    }
-    let patch = state.values().next().ok_or_else(|| {
-        invalid(
-            "patched Fourier transform needs a state with site indices; provide a nonempty partition",
-        )
-    })?;
-    let network = patch.data().site_index_network();
-    if !network.has_node(center) {
-        return Err(invalid(
-            "Fourier center is absent from the state; choose an existing node",
-        ));
-    }
-    let (selection, layout) = path_layout(network, axes)?;
+    let (selection, layout) = patched_path_layout(state, center, axes, &uniform.merge_refine)?;
     let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
-    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
-    let operator = crate::multiaxis_fourier::quantics_fourier_operator_multiaxis_on_session(
-        &layout,
-        options.clone(),
-        &mut session,
-    )?;
+    let mut session = Session::new(&mut engine);
+    let operator =
+        quantics_fourier_operator_multiaxis_on_session(&layout, options.clone(), &mut session)?;
     let preimage = ReconstructionTarget::from_partition_on_lanes(lanes, state)?;
     let mut schedule = uniform.clone();
     schedule.merge_refine.coordinate_groups =
@@ -370,6 +413,34 @@ where
         },
         &schedule,
     )?)
+}
+
+fn patched_path_layout<V>(
+    state: &PartitionedTreeTN<V>,
+    center: &V,
+    axes: &[Vec<DynIndex>],
+    options: &MergeRefineOptions<V>,
+) -> Result<(Vec<DynIndex>, Vec<AxisBit>), QuanticsTransformError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if options.coordinate_groups.is_some() {
+        return Err(invalid(
+            "coordinate_groups is derived from Fourier axes; leave it unset",
+        ));
+    }
+    let patch = state.values().next().ok_or_else(|| {
+        invalid(
+            "patched Fourier transform needs a state with site indices; provide a nonempty partition",
+        )
+    })?;
+    let network = patch.data().site_index_network();
+    if !network.has_node(center) {
+        return Err(invalid(
+            "Fourier center is absent from the state; choose an existing node",
+        ));
+    }
+    path_layout(network, axes)
 }
 
 fn path_layout<V>(
