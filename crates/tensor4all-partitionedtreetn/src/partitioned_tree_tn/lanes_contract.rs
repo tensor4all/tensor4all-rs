@@ -13,7 +13,7 @@ use tensor4all_treetn::TreeTN;
 
 use super::{
     derive_contraction_coverage, ensure_covered, ensure_refinement_within, fixed_projector_indices,
-    grid_len, has_overlapping_pair, nonempty_templates, prepare_contraction, refine_coverage,
+    grid_len, has_overlapping_pair, nonempty_templates, prepare_contraction,
     truncation_options_from_contraction, value_grid, PartitionedContractionOptions,
     PartitionedTreeTN, ProjectorIndex, AUTOMATIC_REFINEMENT_LIMIT,
 };
@@ -445,68 +445,6 @@ where
         let left_refined = self.refine_to_on_lanes(&value_grid(&left_fixed), lanes)?;
         let right_refined = other.refine_to_on_lanes(&value_grid(&right_fixed), lanes)?;
         Ok(Some((left_refined, right_refined)))
-    }
-
-    /// Refine `self` onto `layout` using `project_on_session` across `lanes`.
-    fn refine_to_on_lanes(&self, layout: &[Projector], lanes: &mut TenferroLanes) -> Result<Self> {
-        self.validate_contents()?;
-        if !Projector::are_disjoint(layout) {
-            return Err(PartitionedTreeTNError::OverlappingProjectors);
-        }
-        let mut tasks: Vec<(&SubDomainTreeTN<V>, Projector)> = Vec::new();
-        for patch in self.ordered_patches() {
-            for projector in layout {
-                if patch.projector().intersection(projector).is_some() {
-                    tasks.push((patch, projector.clone()));
-                }
-            }
-        }
-        let indexed: Vec<(usize, (&SubDomainTreeTN<V>, Projector))> =
-            tasks.into_iter().enumerate().collect();
-        let first_error_idx = AtomicUsize::new(usize::MAX);
-
-        let outcome = map_in_lanes(
-            lanes,
-            indexed,
-            |(item_idx, (patch, projector)), lane| -> std::result::Result<Option<Result<Option<SubDomainTreeTN<V>>>>, String> {
-                if item_idx > first_error_idx.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                let mut session = Session::new(lane);
-                match patch.project_on_session(&projector, &mut session) {
-                    Ok(projected) => Ok(Some(Ok(projected))),
-                    Err(err) => {
-                        first_error_idx.fetch_min(item_idx, Ordering::AcqRel);
-                        Ok(Some(Err(err)))
-                    }
-                }
-            },
-        );
-
-        let per_task = match outcome {
-            Ok(results) => results,
-            Err(error) => {
-                return Err(PartitionedTreeTNError::LaneFanOut {
-                    message: format!("the lane executor failed: {error}"),
-                });
-            }
-        };
-
-        let mut patches = Vec::with_capacity(per_task.len());
-        for (item_idx, slot) in per_task.into_iter().enumerate() {
-            let Some(result) = slot else {
-                return Err(PartitionedTreeTNError::LaneFanOut {
-                    message: format!(
-                        "refinement item {item_idx} was skipped without an earlier recorded error"
-                    ),
-                });
-            };
-            if let Some(projected) = result? {
-                patches.push(projected);
-            }
-        }
-        let result = Self::from_subdomains(patches)?;
-        Ok(result.with_canonical_coverage(refine_coverage(self.coverage(), layout)))
     }
 
     fn contract_with_selection_on_lanes(

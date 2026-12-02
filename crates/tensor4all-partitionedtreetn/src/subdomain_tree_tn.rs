@@ -22,6 +22,13 @@ use tensor4all_treetn::{
 /// tensors also clears canonical and orthogonality metadata; a subdomain does
 /// not store a canonical center.
 ///
+/// Operations that rewrite the stored tensors numerically keep that invariant:
+/// construction masks exactly, strict addition and the exact sum place the
+/// masked blocks of their terms unchanged, and the operations that
+/// canonicalize or truncate (`truncate`, `truncate_on_session`, and the pair
+/// contraction) mask every projected site again before they store the result,
+/// because rounding residue would otherwise reach the off-projector entries.
+///
 /// `V` names TreeTN nodes. The tensor storage is intentionally fixed to
 /// [`IdxTensor`] because projection uses its differentiable `mask_index` API.
 ///
@@ -896,6 +903,10 @@ where
     /// The operation works on a clone and commits only after TreeTN truncation
     /// and invariant validation succeed. It preserves all site axes, the
     /// projector, and the internal squared budget; the center is not stored.
+    /// Canonicalization and the SVD sweep leave rounding residue outside the
+    /// projected slice of the stored tensors, so the result is masked again on
+    /// every projected site before it is stored; the represented tensor changes
+    /// only by that residue, and the fresh canonical form is not retained.
     ///
     /// # Errors
     ///
@@ -935,7 +946,7 @@ where
         ensure_same_tree_structure(&original, &data)?;
         validate_data(&data)?;
         validate_projector_against_data(&data, &self.projector)?;
-        self.data = data;
+        self.data = rebuild_masked_tree(&data, &self.projector)?;
         Ok(())
     }
 
@@ -945,7 +956,9 @@ where
     /// Mirrors [`Self::truncate`] while routing pre-canonicalization,
     /// conditioning QR, two-site SVD, and internal contractions through
     /// `session` via [`TreeTN::truncate_mut_on_session`], so no stage enters
-    /// the process-global execution backend.
+    /// the process-global execution backend. As in [`Self::truncate`], the
+    /// stored tensors are masked again on every projected site through
+    /// `session` before they are stored.
     ///
     /// Results are bit-identical across repeated session runs and, for
     /// `f64`/`Complex64` operands, agree with eager [`Self::truncate`] up to
@@ -1012,7 +1025,7 @@ where
         ensure_same_tree_structure(&original, &data)?;
         validate_data(&data)?;
         validate_projector_against_data(&data, &self.projector)?;
-        self.data = data;
+        self.data = rebuild_masked_tree_on_session(&data, &self.projector, session)?;
         Ok(())
     }
 
@@ -1022,6 +1035,10 @@ where
     /// Compatible projectors are merged, then entries for site indices absent
     /// from the contracted output are removed. The returned subdomain retains
     /// the left budget metadata and never stores `center`.
+    /// Contraction canonicalizes both operands first, which leaves rounding
+    /// residue outside the projected slice of the stored tensors; the returned
+    /// subdomain is masked again on every projected site before it is stored,
+    /// so its represented tensor changes only by that residue.
     /// This standalone operation always uses the requested contraction method
     /// and truncation policy, including dimension-one operands. By contrast,
     /// [`crate::PartitionedTreeTN::contract`] and `contract_selected` contract
@@ -1125,7 +1142,8 @@ where
         } else {
             contraction::contract_on_session(&self.data, &other.data, center, options, session)?
         };
-        self.finish_pair_contraction(data, merged).map(Some)
+        self.finish_pair_contraction(data, merged, Some(session))
+            .map(Some)
     }
 
     fn contract_pair(
@@ -1156,7 +1174,7 @@ where
         } else {
             contraction::contract(&self.data, &other.data, center, options)?
         };
-        self.finish_pair_contraction(data, merged).map(Some)
+        self.finish_pair_contraction(data, merged, None).map(Some)
     }
 
     /// Detect whether either unit-bond operand acts as a scalar multiple of the
@@ -1331,7 +1349,7 @@ where
             Some(threshold),
         )? {
             contraction::ContractionOutcome::Completed { network, .. } => self
-                .finish_pair_contraction(network, merged)
+                .finish_pair_contraction(network, merged, None)
                 .map(SubDomainContractionOutcome::Completed)
                 .map(Some),
             contraction::ContractionOutcome::Saturated { .. } => {
@@ -1372,11 +1390,19 @@ where
         &self,
         data: TreeTN<IdxTensor, V>,
         merged_projector: Projector,
+        session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
     ) -> Result<Self> {
         let (site_indices, _) = data
             .all_site_indices()
             .map_err(PartitionedTreeTNError::from)?;
         let projector = merged_projector.filter_indices(&site_indices);
+        // Canonicalization before the contraction leaves rounding residue
+        // outside the projected slice of the stored tensors even though the
+        // represented tensor stays projected; mask again before storing.
+        let data = match session {
+            Some(session) => rebuild_masked_tree_on_session(&data, &projector, session)?,
+            None => rebuild_masked_tree(&data, &projector)?,
+        };
         Self::from_masked_data(data, projector, self.budget_squared)
     }
 

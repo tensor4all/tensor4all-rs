@@ -26,7 +26,7 @@ type LogicalKey<V> = Vec<(V, usize, usize)>;
 
 /// Map every site index in `template` to its logical `(node_name, axis, dim)`
 /// position, independent of `DynIndex` allocation IDs.
-fn template_site_positions<V>(template: &TreeTN<IdxTensor, V>) -> SitePositions<V>
+pub(super) fn template_site_positions<V>(template: &TreeTN<IdxTensor, V>) -> SitePositions<V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
@@ -49,7 +49,7 @@ where
 /// Validate `item_sites` against the shared template site space and return the
 /// deduplicated `(node_name, axis, index)` entries in logical `(node_name, axis)`
 /// order.
-fn resolve_item_sites<V>(
+pub(super) fn resolve_item_sites<V>(
     site_positions: &SitePositions<V>,
     item_sites: &[DynIndex],
 ) -> Result<Vec<(V, usize, DynIndex)>>
@@ -75,7 +75,10 @@ where
 
 /// Logical ordering key for a patch projector: sorted `(node_name, axis, coord)`
 /// tuples in the shared template topology, independent of `DynIndex` allocation IDs.
-fn patch_logical_key<V>(projector: &Projector, site_positions: &SitePositions<V>) -> LogicalKey<V>
+pub(super) fn patch_logical_key<V>(
+    projector: &Projector,
+    site_positions: &SitePositions<V>,
+) -> LogicalKey<V>
 where
     V: Clone + Ord,
 {
@@ -103,7 +106,7 @@ where
 ///   key (independent of `sites` order and `DynIndex` allocation IDs), and
 ///   patches within each group keep their logical `(node_name, axis, coord)`
 ///   order.
-fn group_patch_keys<V>(
+pub(super) fn group_patch_keys<V>(
     site_positions: &SitePositions<V>,
     mut keys: Vec<Projector>,
     item_sites: Option<&[DynIndex]>,
