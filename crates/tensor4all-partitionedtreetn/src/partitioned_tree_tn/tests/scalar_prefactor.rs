@@ -760,8 +760,11 @@ fn scalar_prefactor_axis_order_and_patch_order_key_parity_with_contract_local_ex
         vec![2.0_f64, 0.0, 0.0, 2.0],
     )
     .unwrap();
-    let p1 =
-        IdxTensor::from_dense(vec![s1_in, s1_out, unit], vec![-1.5_f64, 0.0, 0.0, -1.5]).unwrap();
+    let p1 = IdxTensor::from_dense(
+        vec![s1_in, s1_out.clone(), unit],
+        vec![-1.5_f64, 0.0, 0.0, -1.5],
+    )
+    .unwrap();
     let prefactor = partition(TreeTN::from_tensors(vec![p0, p1], vec![0, 1]).unwrap());
 
     let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
@@ -788,6 +791,19 @@ fn scalar_prefactor_axis_order_and_patch_order_key_parity_with_contract_local_ex
             serial_patch.data().node_site_indices(&0),
             ref_patch.data().node_site_indices(&0),
             "serial site axis order mismatch for {label}"
+        );
+        assert_eq!(
+            serial_patch.data().node_site_indices(&1),
+            ref_patch.data().node_site_indices(&1),
+            "serial node 1 site axis order mismatch for {label}"
+        );
+        // Single-site node 1 ([s1_in, bond]) must rename s1_in -> s1_out in place
+        // without transposing [s1_out, bond] -> [bond, s1_out].
+        let node1_idx = serial_patch.data().node_index(&1).unwrap();
+        assert_eq!(
+            serial_patch.data().tensor(node1_idx).unwrap().indices()[0],
+            s1_out,
+            "single-site node 1 must keep s1_out at axis 0 without bond transpose for {label}"
         );
         assert_eq!(
             serial_patch.patch_order_key(),
