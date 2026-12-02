@@ -298,8 +298,13 @@ where
     /// [`TreeTNCachedEvaluator::evaluate_batched_typed_on_session`] with one
     /// explicit [`Session`](tensor4all_tensorbackend::explicit::Session) per
     /// lane item, never entering the process-global backend. Results are
-    /// reassembled in point order so output values are deterministic across
-    /// lane counts.
+    /// reassembled in point order on the caller thread so outputs are
+    /// bit-identical across lane counts (`1`, `2`, `4`, ...) for `f64`,
+    /// `Complex64`, `f32`, and `Complex32` (with exact `0.0` on absent
+    /// patches), while multi-node contractions agree with
+    /// [`Self::evaluate_batched`] up to floating-point contraction order
+    /// (`TreeTNCachedEvaluator` batched contractions versus `TreeTNEvaluator`
+    /// per-point contractions).
     ///
     /// # Arguments
     ///
@@ -332,7 +337,9 @@ where
     /// lane executor fails; [`PartitionedTreeTNError::TensorConstruction`] when
     /// constructing a per-patch batch view fails; and
     /// [`PartitionedTreeTNError::TreeTN`] (first error in canonical patch
-    /// order) when a patch evaluation fails.
+    /// order) when a patch evaluation fails, including explicit-`Session`
+    /// operand refusals (structured/diagonal, gradient-tracking, or
+    /// device-resident patch tensors).
     ///
     /// # Examples
     ///
@@ -467,6 +474,11 @@ where
             return Ok(result);
         }
 
+        enum LanePatchValues {
+            Real(Vec<f64>),
+            Complex(Vec<Complex64>),
+        }
+
         let plan = CachedEvaluatorPlan::new(template.data(), indices)?;
         let lane_results = run_in_lanes(lanes, work_items, |(patch, points, columns), session| {
             let shape = [rows, points.len()];
@@ -480,51 +492,60 @@ where
                 &plan,
                 CachedEvaluatorOptions::default(),
             )?;
-            let patch_values: Vec<AnyScalar> = match scalar_kind {
-                Some(ScalarKind::F32) => evaluator
-                    .evaluate_batched_typed_on_session::<f32>(
+            let patch_values = match scalar_kind {
+                Some(ScalarKind::F32) => LanePatchValues::Real(
+                    evaluator
+                        .evaluate_batched_typed_on_session::<f32>(
+                            session,
+                            batch,
+                            EvaluationHint::default(),
+                        )?
+                        .into_iter()
+                        .map(f64::from)
+                        .collect(),
+                ),
+                Some(ScalarKind::F64) | None => {
+                    LanePatchValues::Real(evaluator.evaluate_batched_typed_on_session::<f64>(
                         session,
                         batch,
                         EvaluationHint::default(),
-                    )?
-                    .into_iter()
-                    .map(AnyScalar::from_value)
-                    .collect(),
-                Some(ScalarKind::F64) | None => evaluator
-                    .evaluate_batched_typed_on_session::<f64>(
+                    )?)
+                }
+                Some(ScalarKind::C32) => LanePatchValues::Complex(
+                    evaluator
+                        .evaluate_batched_typed_on_session::<Complex32>(
+                            session,
+                            batch,
+                            EvaluationHint::default(),
+                        )?
+                        .into_iter()
+                        .map(|z| Complex64::new(f64::from(z.re), f64::from(z.im)))
+                        .collect(),
+                ),
+                Some(ScalarKind::C64) => LanePatchValues::Complex(
+                    evaluator.evaluate_batched_typed_on_session::<Complex64>(
                         session,
                         batch,
                         EvaluationHint::default(),
-                    )?
-                    .into_iter()
-                    .map(AnyScalar::from_value)
-                    .collect(),
-                Some(ScalarKind::C32) => evaluator
-                    .evaluate_batched_typed_on_session::<Complex32>(
-                        session,
-                        batch,
-                        EvaluationHint::default(),
-                    )?
-                    .into_iter()
-                    .map(AnyScalar::from_value)
-                    .collect(),
-                Some(ScalarKind::C64) => evaluator
-                    .evaluate_batched_typed_on_session::<Complex64>(
-                        session,
-                        batch,
-                        EvaluationHint::default(),
-                    )?
-                    .into_iter()
-                    .map(AnyScalar::from_value)
-                    .collect(),
+                    )?,
+                ),
             };
             Ok((points, patch_values))
         })?;
 
         for item_result in lane_results {
             let (points, patch_values) = item_result?;
-            for (point, value) in points.into_iter().zip(patch_values) {
-                result[point] = value;
+            match patch_values {
+                LanePatchValues::Real(values) => {
+                    for (point, value) in points.into_iter().zip(values) {
+                        result[point] = AnyScalar::new_real(value);
+                    }
+                }
+                LanePatchValues::Complex(values) => {
+                    for (point, value) in points.into_iter().zip(values) {
+                        result[point] = AnyScalar::new_complex(value.re, value.im);
+                    }
+                }
             }
         }
         Ok(result)
