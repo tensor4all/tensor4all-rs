@@ -10,7 +10,7 @@ use hataori_tenferro::TenferroLanes;
 use num_complex::{Complex32, Complex64};
 use tensor4all_core::{
     conj_on_session, contract_pair_on_session, dense_values_on_session, AnyScalar, IdxTensor,
-    PairwiseContractionOptions, TensorVectorSpace,
+    PairwiseContractionOptions, TensorElement, TensorVectorSpace,
 };
 use tensor4all_treetn::{SumEngine, TreeTN, TreeTNOperationError};
 
@@ -25,14 +25,38 @@ use crate::subdomain_tree_tn::{
     ensure_same_dtype, ensure_same_tree_structure, ScalarKind, SubDomainTreeTN,
 };
 
-enum LaneScalar {
+#[derive(Debug)]
+pub(super) enum LaneScalar {
     F32(f32),
     F64(f64),
     C32(Complex32),
     C64(Complex64),
 }
 
-fn treetn_inner_scalar_on_session<V>(
+fn invalid_graph(source: anyhow::Error) -> PartitionedTreeTNError {
+    PartitionedTreeTNError::from(TreeTNOperationError::InvalidGraph { source })
+}
+
+fn extract_rank0_scalar_on_session<T: TensorElement + Copy>(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    result_tensor: &IdxTensor,
+    dtype_label: &'static str,
+) -> Result<T> {
+    let values = dense_values_on_session::<T>(session, result_tensor, &[])
+        .map_err(|err| TreeTNOperationError::from(anyhow::Error::new(err)))?;
+    values.first().copied().ok_or_else(|| {
+        invalid_graph(anyhow::anyhow!(
+            "inner_on_lanes: rank-0 {dtype_label} tensor is empty"
+        ))
+    })
+}
+
+/// Contract `<left, right>` on an explicit `Session`, returning a plain host
+/// scalar without constructing `AnyScalar` or touching the global backend.
+///
+/// NOTE: Keep this post-order DFS traversal and contraction order in sync with
+/// `TreeTN::inner` in `crates/tensor4all-treetn/src/treetn/ops.rs`.
+pub(super) fn treetn_inner_scalar_on_session<V>(
     left: &TreeTN<IdxTensor, V>,
     right: &TreeTN<IdxTensor, V>,
     scalar_kind: Option<ScalarKind>,
@@ -45,8 +69,8 @@ where
         return Ok(LaneScalar::F64(1.0));
     }
     if !left.share_equivalent_site_index_network(right) {
-        return Err(PartitionedTreeTNError::from(TreeTNOperationError::from(
-            anyhow::anyhow!("inner_on_lanes: TreeTNs must have the same topology and site indices"),
+        return Err(invalid_graph(anyhow::anyhow!(
+            "inner_on_lanes: TreeTNs must have the same topology and site indices"
         )));
     }
 
@@ -56,7 +80,7 @@ where
         .min()
         .ok_or_else(|| anyhow::anyhow!("Cannot compute inner product of empty TreeTN"))
         .context("inner_on_lanes: network must have at least one node")
-        .map_err(TreeTNOperationError::from)?;
+        .map_err(invalid_graph)?;
     let right_sim = right.sim_internal_inds();
 
     let post_order = left
@@ -64,7 +88,7 @@ where
         .post_order_dfs(&root_name)
         .ok_or_else(|| anyhow::anyhow!("Root node {:?} not found", root_name))
         .context("inner_on_lanes: failed to build post-order traversal")
-        .map_err(TreeTNOperationError::from)?;
+        .map_err(invalid_graph)?;
 
     let mut parent_of: HashMap<V, Option<V>> = HashMap::new();
     parent_of.insert(root_name.clone(), None);
@@ -88,18 +112,18 @@ where
             .node_index(&node_name)
             .ok_or_else(|| anyhow::anyhow!("Node {:?} not found in self", node_name))
             .context("inner_on_lanes: self node must exist")
-            .map_err(TreeTNOperationError::from)?;
+            .map_err(invalid_graph)?;
         let node_idx_right = right_sim
             .node_index(&node_name)
             .ok_or_else(|| anyhow::anyhow!("Node {:?} not found in other", node_name))
             .context("inner_on_lanes: other node must exist")
-            .map_err(TreeTNOperationError::from)?;
+            .map_err(invalid_graph)?;
 
         let left_tensor = left
             .tensor(node_idx_left)
             .ok_or_else(|| anyhow::anyhow!("Tensor not found for node {:?}", node_name))
             .context("inner_on_lanes: self tensor must exist")
-            .map_err(TreeTNOperationError::from)?;
+            .map_err(invalid_graph)?;
         let mut env = conj_on_session(session, left_tensor)
             .map_err(|err| TreeTNOperationError::from(anyhow::Error::new(err)))?;
 
@@ -125,7 +149,7 @@ where
                         node_name
                     )
                 })
-                .map_err(TreeTNOperationError::from)?;
+                .map_err(invalid_graph)?;
             env = contract_pair_on_session(
                 session,
                 &env,
@@ -139,7 +163,7 @@ where
             .tensor(node_idx_right)
             .ok_or_else(|| anyhow::anyhow!("Tensor not found for node {:?}", node_name))
             .context("inner_on_lanes: other tensor must exist")
-            .map_err(TreeTNOperationError::from)?;
+            .map_err(invalid_graph)?;
         env = contract_pair_on_session(
             session,
             &env,
@@ -155,54 +179,35 @@ where
         .remove(&root_name)
         .ok_or_else(|| anyhow::anyhow!("Root environment was not produced"))
         .context("inner_on_lanes: root contraction failed")
-        .map_err(TreeTNOperationError::from)?;
+        .map_err(invalid_graph)?;
     if !envs.is_empty() {
-        return Err(PartitionedTreeTNError::from(TreeTNOperationError::from(
-            anyhow::anyhow!(
-                "inner_on_lanes: contraction left {} dangling environments",
-                envs.len()
-            ),
+        return Err(invalid_graph(anyhow::anyhow!(
+            "inner_on_lanes: contraction left {} dangling environments",
+            envs.len()
         )));
     }
 
-    let scalar = match scalar_kind {
-        Some(ScalarKind::F32) => {
-            let values = dense_values_on_session::<f32>(session, &result_tensor, &[])
-                .map_err(|err| TreeTNOperationError::from(anyhow::Error::new(err)))?;
-            let &value = values
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("inner_on_lanes: rank-0 f32 tensor is empty"))
-                .map_err(TreeTNOperationError::from)?;
-            LaneScalar::F32(value)
-        }
-        Some(ScalarKind::F64) | None => {
-            let values = dense_values_on_session::<f64>(session, &result_tensor, &[])
-                .map_err(|err| TreeTNOperationError::from(anyhow::Error::new(err)))?;
-            let &value = values
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("inner_on_lanes: rank-0 f64 tensor is empty"))
-                .map_err(TreeTNOperationError::from)?;
-            LaneScalar::F64(value)
-        }
-        Some(ScalarKind::C32) => {
-            let values = dense_values_on_session::<Complex32>(session, &result_tensor, &[])
-                .map_err(|err| TreeTNOperationError::from(anyhow::Error::new(err)))?;
-            let &value = values
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("inner_on_lanes: rank-0 c32 tensor is empty"))
-                .map_err(TreeTNOperationError::from)?;
-            LaneScalar::C32(value)
-        }
-        Some(ScalarKind::C64) => {
-            let values = dense_values_on_session::<Complex64>(session, &result_tensor, &[])
-                .map_err(|err| TreeTNOperationError::from(anyhow::Error::new(err)))?;
-            let &value = values
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("inner_on_lanes: rank-0 c64 tensor is empty"))
-                .map_err(TreeTNOperationError::from)?;
-            LaneScalar::C64(value)
-        }
-    };
+    let scalar =
+        match scalar_kind {
+            Some(ScalarKind::F32) => LaneScalar::F32(extract_rank0_scalar_on_session::<f32>(
+                session,
+                &result_tensor,
+                "f32",
+            )?),
+            Some(ScalarKind::F64) | None => LaneScalar::F64(
+                extract_rank0_scalar_on_session::<f64>(session, &result_tensor, "f64")?,
+            ),
+            Some(ScalarKind::C32) => LaneScalar::C32(extract_rank0_scalar_on_session::<Complex32>(
+                session,
+                &result_tensor,
+                "c32",
+            )?),
+            Some(ScalarKind::C64) => LaneScalar::C64(extract_rank0_scalar_on_session::<Complex64>(
+                session,
+                &result_tensor,
+                "c64",
+            )?),
+        };
     Ok(scalar)
 }
 
@@ -567,6 +572,8 @@ where
     /// [`Self::inner`] up to floating-point contraction rounding.
     ///
     /// Patches with equal projectors pair; a patch absent on one side is zero.
+    /// When no patch pairs match (`pairs.is_empty()`), zero is returned before
+    /// touching any tensor, matching [`Self::inner`].
     /// When the two operands have different patch layouts, both are refined onto
     /// their common refinement via [`Self::refine_to_on_lanes`] (bounded by
     /// [`AUTOMATIC_REFINEMENT_LIMIT`]) before pairing.
@@ -589,6 +596,12 @@ where
     /// [`PartitionedTreeTNError::LaneFanOut`] when the lane executor fails, or the
     /// first [`PartitionedTreeTNError::TreeTN`] error in canonical patch-pair order
     /// when a patch inner product or explicit-`Session` admission fails.
+    ///
+    /// Because explicit-`Session` operations (`conj_on_session`,
+    /// `contract_pair_on_session`, `dense_values_on_session`) only admit plain
+    /// dense host tensors, `inner_on_lanes` is stricter than serial [`Self::inner`]:
+    /// AD-tracked (grad-enabled), device-resident, diagonal, and structured
+    /// storages are refused with [`PartitionedTreeTNError::TreeTN`].
     ///
     /// # Examples
     ///
