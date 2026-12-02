@@ -50,6 +50,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when an
+    /// implicit-identity patch carries a non-admitted explicit tensor.
+    ///
     /// Returns the validation errors of [`Self::norm_squared`] when the
     /// partition is inconsistent, [`PartitionedTreeTNError::LaneFanOut`] when
     /// the lane executor fails, [`PartitionedTreeTNError::TreeTN`] when
@@ -124,6 +127,7 @@ where
                     patch,
                     scalar.clone(),
                     Some(&mut session),
+                    "scale_on_lanes",
                 ) {
                     Ok(sub) => sub,
                     Err(err) => return Err(record_err(err)),
@@ -297,19 +301,13 @@ where
         let (left_template, right_template) = nonempty_templates(self, other)?;
         let left_imp = self.has_implicit_identity_patches();
         let right_imp = other.has_implicit_identity_patches();
-        if left_imp != right_imp {
-            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
-                operation: "axpby",
-                reason: "cannot combine an implicit-identity partition with a full partition",
-            });
-        }
-        if left_imp {
-            crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
-                left_template,
-                right_template,
-            )?;
-        } else {
+        if !left_imp && !right_imp {
             ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        } else {
+            crate::subdomain_tree_tn::ensure_same_topology(
+                left_template.data(),
+                right_template.data(),
+            )?;
         }
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
         ensure_center(left_template.data(), center)?;
@@ -430,18 +428,37 @@ where
                 };
                 let mut combined = match (left_patch, right_patch) {
                     (Some(left), Some(right)) => {
-                        if left.has_implicit_identity_nodes() || right.has_implicit_identity_nodes()
+                        if left.has_implicit_identity_nodes() != right.has_implicit_identity_nodes()
                         {
-                            match crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
-                                &left,
-                                &right,
-                                Some((a.clone(), b.clone())),
-                                Some(&mut session),
-                            ) {
+                            return Err(record_err(
+                                PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                                    operation: "axpby_truncated_on_lanes",
+                                    reason:
+                                        "cannot combine an implicit-identity patch with a full patch",
+                                },
+                            ));
+                        }
+                        if left.has_implicit_identity_nodes() {
+                            match crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                                &left, &right,
+                            )
+                            .and_then(|()| {
+                                crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
+                                    &left,
+                                    &right,
+                                    Some((a.clone(), b.clone())),
+                                    Some(&mut session),
+                                    "axpby_truncated_on_lanes",
+                                )
+                            }) {
                                 Ok(sub) => sub,
                                 Err(err) => return Err(record_err(err)),
                             }
                         } else {
+                            if let Err(err) = ensure_same_tree_structure(left.data(), right.data())
+                            {
+                                return Err(record_err(err));
+                            }
                             let lhs = match left
                                 .data()
                                 .scale_on_session(a.clone(), &mut session)
@@ -484,6 +501,7 @@ where
                                 &left,
                                 a.clone(),
                                 Some(&mut session),
+                                "axpby_truncated_on_lanes",
                             ) {
                                 Ok(sub) => sub,
                                 Err(err) => return Err(record_err(err)),
@@ -513,6 +531,7 @@ where
                                 &right,
                                 b.clone(),
                                 Some(&mut session),
+                                "axpby_truncated_on_lanes",
                             ) {
                                 Ok(sub) => sub,
                                 Err(err) => return Err(record_err(err)),

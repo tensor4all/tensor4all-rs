@@ -1057,6 +1057,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
+    ///
     /// Returns [`PartitionedTreeTNError::OutsideCoverage`] when the partition
     /// has a partial coverage that does not cover the whole domain,
     /// [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions,
@@ -1084,6 +1087,9 @@ where
     /// immutably and no full dense tensor is materialized.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
     ///
     /// Returns the concrete validation variants documented by
     /// [`Self::norm_squared`], including
@@ -1393,11 +1399,13 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when a
+    /// projector pair mixes implicit-identity and full patches or an explicit
+    /// tensor is non-admitted.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] for an empty operand,
-    /// [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when one operand
-    /// carries implicit-identity nodes and the other is a full partition,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`], or
     /// [`PartitionedTreeTNError::DTypeMismatch`] before patch shortcuts,
@@ -1468,6 +1476,10 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when a
+    /// projector pair mixes implicit-identity and full patches or an explicit
+    /// tensor is non-admitted.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::InvalidOptions`] for an invalid
@@ -1523,6 +1535,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when an
+    /// implicit-identity patch carries a non-admitted explicit tensor.
+    ///
     /// Returns the validation errors of [`Self::norm_squared`] when the
     /// partition is inconsistent, or [`PartitionedTreeTNError::TreeTN`] when
     /// scaling a patch fails.
@@ -1556,6 +1571,7 @@ where
                     patch,
                     scalar.clone(),
                     None,
+                    "scale",
                 )?
             } else {
                 let scaled = patch
@@ -1581,6 +1597,9 @@ where
     /// pairing.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] if either operand is empty,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
@@ -1670,11 +1689,13 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when a
+    /// projector pair mixes implicit-identity and full patches or an explicit
+    /// tensor is non-admitted.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] for an empty operand,
-    /// [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when one operand
-    /// carries implicit-identity nodes and the other is a full partition,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`],
     /// [`PartitionedTreeTNError::DTypeMismatch`],
@@ -1743,19 +1764,10 @@ where
         let (left_template, right_template) = nonempty_templates(self, other)?;
         let left_imp = self.has_implicit_identity_patches();
         let right_imp = other.has_implicit_identity_patches();
-        if left_imp != right_imp {
-            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
-                operation: "axpby",
-                reason: "cannot combine an implicit-identity partition with a full partition",
-            });
-        }
-        if left_imp {
-            crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
-                left_template,
-                right_template,
-            )?;
-        } else {
+        if !left_imp && !right_imp {
             ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        } else {
+            ensure_same_topology(left_template.data(), right_template.data())?;
         }
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
         if let Some((center, _)) = truncation {
@@ -1805,58 +1817,80 @@ where
         }
 
         let mut data = HashMap::with_capacity(self.data.len() + other.data.len());
-        for (projector, left) in &self.data {
-            let mut combined = if let Some(right) = other.data.get(projector) {
-                if left.has_implicit_identity_nodes() || right.has_implicit_identity_nodes() {
-                    crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
-                        left,
-                        right,
-                        Some((a.clone(), b.clone())),
-                        None,
-                    )?
-                } else {
-                    let tree = TreeTN::axpby(left.data(), a.clone(), right.data(), b.clone())
-                        .map_err(PartitionedTreeTNError::from)?;
-                    SubDomainTreeTN::new(tree, projector.clone())?
+        let op_name = if truncation.is_some() {
+            "axpby_truncated"
+        } else {
+            "axpby"
+        };
+        let mut projectors: Vec<Projector> =
+            self.data.keys().chain(other.data.keys()).cloned().collect();
+        projectors.sort_by(Projector::canonical_cmp);
+        projectors.dedup();
+        for projector in projectors {
+            let mut combined = match (self.data.get(&projector), other.data.get(&projector)) {
+                (Some(left), Some(right)) => {
+                    if left.has_implicit_identity_nodes() != right.has_implicit_identity_nodes() {
+                        return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                            operation: op_name,
+                            reason: "cannot combine an implicit-identity patch with a full patch",
+                        });
+                    }
+                    if left.has_implicit_identity_nodes() {
+                        crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                            left, right,
+                        )?;
+                        crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
+                            left,
+                            right,
+                            Some((a.clone(), b.clone())),
+                            None,
+                            op_name,
+                        )?
+                    } else {
+                        ensure_same_tree_structure(left.data(), right.data())?;
+                        let tree = TreeTN::axpby(left.data(), a.clone(), right.data(), b.clone())
+                            .map_err(PartitionedTreeTNError::from)?;
+                        SubDomainTreeTN::new(tree, projector.clone())?
+                    }
                 }
-            } else if left.has_implicit_identity_nodes() {
-                crate::subdomain_tree_tn::implicit_identity::scale_implicit_identity_patch(
-                    left,
-                    a.clone(),
-                    None,
-                )?
-            } else {
-                let tree = left
-                    .data()
-                    .scale(a.clone())
-                    .map_err(PartitionedTreeTNError::from)?;
-                SubDomainTreeTN::new(tree, projector.clone())?
+                (Some(left), None) => {
+                    if left.has_implicit_identity_nodes() {
+                        crate::subdomain_tree_tn::implicit_identity::scale_implicit_identity_patch(
+                            left,
+                            a.clone(),
+                            None,
+                            op_name,
+                        )?
+                    } else {
+                        let tree = left
+                            .data()
+                            .scale(a.clone())
+                            .map_err(PartitionedTreeTNError::from)?;
+                        SubDomainTreeTN::new(tree, projector.clone())?
+                    }
+                }
+                (None, Some(right)) => {
+                    if right.has_implicit_identity_nodes() {
+                        crate::subdomain_tree_tn::implicit_identity::scale_implicit_identity_patch(
+                            right,
+                            b.clone(),
+                            None,
+                            op_name,
+                        )?
+                    } else {
+                        let tree = right
+                            .data()
+                            .scale(b.clone())
+                            .map_err(PartitionedTreeTNError::from)?;
+                        SubDomainTreeTN::new(tree, projector.clone())?
+                    }
+                }
+                (None, None) => continue,
             };
             if let Some((center, options)) = truncation {
                 combined.truncate(center, options)?;
             }
-            data.insert(projector.clone(), combined);
-        }
-        for (projector, right) in &other.data {
-            if !self.data.contains_key(projector) {
-                let mut scaled = if right.has_implicit_identity_nodes() {
-                    crate::subdomain_tree_tn::implicit_identity::scale_implicit_identity_patch(
-                        right,
-                        b.clone(),
-                        None,
-                    )?
-                } else {
-                    let tree = right
-                        .data()
-                        .scale(b.clone())
-                        .map_err(PartitionedTreeTNError::from)?;
-                    SubDomainTreeTN::new(tree, projector.clone())?
-                };
-                if let Some((center, options)) = truncation {
-                    scaled.truncate(center, options)?;
-                }
-                data.insert(projector.clone(), scaled);
-            }
+            data.insert(projector, combined);
         }
         Ok(Self {
             data,
@@ -1882,19 +1916,10 @@ where
         let (left_template, right_template) = nonempty_templates(self, other)?;
         let left_imp = self.has_implicit_identity_patches();
         let right_imp = other.has_implicit_identity_patches();
-        if left_imp != right_imp {
-            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
-                operation: "add",
-                reason: "cannot add an implicit-identity partition with a full partition",
-            });
-        }
-        if left_imp {
-            crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
-                left_template,
-                right_template,
-            )?;
-        } else {
+        if !left_imp && !right_imp {
             ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        } else {
+            ensure_same_topology(left_template.data(), right_template.data())?;
         }
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
         if let Some((center, _)) = truncation {
@@ -1944,28 +1969,57 @@ where
         }
 
         let mut data = HashMap::with_capacity(self.data.len() + other.data.len());
-        for (projector, left) in &self.data {
-            if let Some(right) = other.data.get(projector) {
-                let mut sum = if left.has_implicit_identity_nodes()
-                    || right.has_implicit_identity_nodes()
-                {
-                    crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
-                        left, right, None, None,
-                    )?
-                } else {
-                    left.add(right)?
-                };
-                if let Some((center, options)) = truncation {
-                    sum.truncate(center, options)?;
+        let op_name = if truncation.is_some() {
+            "add_truncated"
+        } else {
+            "add"
+        };
+        let mut projectors: Vec<Projector> =
+            self.data.keys().chain(other.data.keys()).cloned().collect();
+        projectors.sort_by(Projector::canonical_cmp);
+        projectors.dedup();
+        for projector in projectors {
+            match (self.data.get(&projector), other.data.get(&projector)) {
+                (Some(left), Some(right)) => {
+                    if left.has_implicit_identity_nodes() != right.has_implicit_identity_nodes() {
+                        return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                            operation: op_name,
+                            reason: "cannot add an implicit-identity patch with a full patch",
+                        });
+                    }
+                    let mut sum = if left.has_implicit_identity_nodes() {
+                        crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                            left, right,
+                        )?;
+                        crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
+                            left, right, None, None, op_name,
+                        )?
+                    } else {
+                        ensure_same_tree_structure(left.data(), right.data())?;
+                        left.add(right)?
+                    };
+                    if let Some((center, options)) = truncation {
+                        sum.truncate(center, options)?;
+                    }
+                    data.insert(projector, sum);
                 }
-                data.insert(projector.clone(), sum);
-            } else {
-                data.insert(projector.clone(), left.clone());
-            }
-        }
-        for (projector, right) in &other.data {
-            if !self.data.contains_key(projector) {
-                data.insert(projector.clone(), right.clone());
+                (Some(left), None) => {
+                    if left.has_implicit_identity_nodes() {
+                        crate::subdomain_tree_tn::implicit_identity::ensure_explicit_tensors_admitted(
+                            left, op_name,
+                        )?;
+                    }
+                    data.insert(projector, left.clone());
+                }
+                (None, Some(right)) => {
+                    if right.has_implicit_identity_nodes() {
+                        crate::subdomain_tree_tn::implicit_identity::ensure_explicit_tensors_admitted(
+                            right, op_name,
+                        )?;
+                    }
+                    data.insert(projector, right.clone());
+                }
+                (None, None) => {}
             }
         }
         Ok(Self {
@@ -2005,11 +2059,12 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when an
+    /// implicit-identity contraction encounters a non-admitted explicit tensor.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] for an empty operand,
-    /// [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when one operand
-    /// carries implicit-identity nodes and the other is a full partition,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`], or
     /// [`PartitionedTreeTNError::DTypeMismatch`] before pair iteration,
@@ -2432,6 +2487,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::OutsideCoverage`] when the partition
@@ -2471,6 +2529,9 @@ where
     /// `NaryWithin` limit is compared with ([`ExactSum::estimated_nary_bytes`]).
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
     ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
     ///

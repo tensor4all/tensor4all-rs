@@ -766,7 +766,9 @@ where
             if self.projector != other.projector {
                 return Err(PartitionedTreeTNError::ProjectorMismatch);
             }
-            return implicit_identity::axpby_implicit_identity_patches(self, other, None, None);
+            return implicit_identity::axpby_implicit_identity_patches(
+                self, other, None, None, "add",
+            );
         }
         Self::exact_sum(&[self, other], SumEngine::Binary)
     }
@@ -801,6 +803,7 @@ where
                 other,
                 None,
                 Some(session),
+                "exact_sum",
             );
         }
         if self.node_count() != 1 {
@@ -1013,6 +1016,13 @@ where
         first.validate_invariants()?;
         let first_kind = first.scalar_kind()?;
         let any_implicit = terms.iter().any(|t| t.has_implicit_identity_nodes());
+        let all_implicit = terms.iter().all(|t| t.has_implicit_identity_nodes());
+        if any_implicit && !all_implicit {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "exact_sum",
+                reason: "cannot sum an implicit-identity patch with a full patch",
+            });
+        }
         for term in rest {
             term.validate_invariants()?;
             if any_implicit {
@@ -1052,6 +1062,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when an
+    /// implicit-identity patch carries a non-admitted explicit tensor.
+    ///
     /// Returns [`PartitionedTreeTNError::InvalidCenter`] when `center` is absent,
     /// [`PartitionedTreeTNError::InvalidOptions`] when `options` requests an
     /// invalid bond dimension, [`PartitionedTreeTNError::TopologyMismatch`] or
@@ -1082,7 +1095,7 @@ where
         ensure_center(&self.data, center)?;
         if self.has_implicit_identity_nodes() {
             return implicit_identity::truncate_implicit_identity_patch(
-                self, center, options, None,
+                self, center, options, None, "truncate",
             );
         }
 
@@ -1119,6 +1132,9 @@ where
     /// `Complex32` while preserving the operand dtype.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when an
+    /// implicit-identity patch carries a non-admitted explicit tensor.
     ///
     /// Returns [`PartitionedTreeTNError::InvalidCenter`] when `center` is absent,
     /// [`PartitionedTreeTNError::InvalidOptions`] when `options` requests an
@@ -1170,6 +1186,7 @@ where
                 center,
                 options,
                 Some(session),
+                "truncate_on_session",
             );
         }
 
@@ -1200,6 +1217,9 @@ where
     /// dimension-one patch pairs exactly before any output-group truncation.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when an
+    /// implicit-identity contraction encounters a non-admitted explicit tensor.
     ///
     /// Returns [`PartitionedTreeTNError::TopologyMismatch`] when named node
     /// topologies differ, [`PartitionedTreeTNError::SiteIndexMismatch`] when a

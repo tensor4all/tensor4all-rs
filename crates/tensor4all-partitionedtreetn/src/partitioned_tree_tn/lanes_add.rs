@@ -194,6 +194,8 @@ where
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] for an empty operand,
+    /// [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when one operand
+    /// carries implicit-identity nodes and the other is a full partition,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`] (including when an
     /// `item_sites` index has a dimension different from the partition's site
@@ -298,6 +300,10 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when a
+    /// projector pair mixes implicit-identity and full patches or an explicit
+    /// tensor is non-admitted.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::InvalidOptions`] for an invalid
@@ -373,19 +379,13 @@ where
         let (left_template, right_template) = nonempty_templates(self, other)?;
         let left_imp = self.has_implicit_identity_patches();
         let right_imp = other.has_implicit_identity_patches();
-        if left_imp != right_imp {
-            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
-                operation: "add",
-                reason: "cannot add an implicit-identity partition with a full partition",
-            });
-        }
-        if left_imp {
-            crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
-                left_template,
-                right_template,
-            )?;
-        } else {
+        if !left_imp && !right_imp {
             ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        } else {
+            crate::subdomain_tree_tn::ensure_same_topology(
+                left_template.data(),
+                right_template.data(),
+            )?;
         }
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
         if let Some((center, _)) = truncation {
@@ -511,19 +511,39 @@ where
                     Ok(patch) => patch,
                     Err(err) => return Err(record_err(err)),
                 };
+                let op_name = if truncation.is_some() {
+                    "add_truncated_on_lanes"
+                } else {
+                    "add_on_lanes"
+                };
                 let patch = match (left_patch, right_patch) {
                     (Some(left), Some(right)) => {
-                        let sum_res = if left.has_implicit_identity_nodes()
-                            || right.has_implicit_identity_nodes()
+                        if left.has_implicit_identity_nodes() != right.has_implicit_identity_nodes()
                         {
-                            crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
-                                &left,
-                                &right,
-                                None,
-                                Some(&mut session),
+                            return Err(record_err(
+                                PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                                    operation: op_name,
+                                    reason:
+                                        "cannot add an implicit-identity patch with a full patch",
+                                },
+                            ));
+                        }
+                        let sum_res = if left.has_implicit_identity_nodes() {
+                            crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                                &left, &right,
                             )
+                            .and_then(|()| {
+                                crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
+                                    &left,
+                                    &right,
+                                    None,
+                                    Some(&mut session),
+                                    op_name,
+                                )
+                            })
                         } else {
-                            left.add_on_session(&right, &mut session)
+                            ensure_same_tree_structure(left.data(), right.data())
+                                .and_then(|()| left.add_on_session(&right, &mut session))
                         };
                         let mut sum = match sum_res {
                             Ok(sum) => sum,
@@ -536,8 +556,28 @@ where
                         }
                         sum
                     }
-                    (Some(left), None) => left,
-                    (None, Some(right)) => right,
+                    (Some(left), None) => {
+                        if left.has_implicit_identity_nodes()
+                            && let Err(err) =
+                                crate::subdomain_tree_tn::implicit_identity::ensure_explicit_tensors_admitted(
+                                    &left, op_name,
+                                )
+                        {
+                            return Err(record_err(err));
+                        }
+                        left
+                    }
+                    (None, Some(right)) => {
+                        if right.has_implicit_identity_nodes()
+                            && let Err(err) =
+                                crate::subdomain_tree_tn::implicit_identity::ensure_explicit_tensors_admitted(
+                                    &right, op_name,
+                                )
+                        {
+                            return Err(record_err(err));
+                        }
+                        right
+                    }
                     (None, None) => continue,
                 };
                 results.push((projector, patch));

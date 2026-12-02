@@ -153,6 +153,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when any evaluation point falls in a derived region.
     ///
     /// Returns [`PartitionedTreeTNError::InvalidOptions`] when `values` is not
@@ -343,6 +346,9 @@ where
     /// space, and returns real zeros.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
     ///
     /// Returns [`PartitionedTreeTNError::InvalidOptions`] when `values` is not
     /// two-dimensional, its row count differs from `indices.len()`, `indices`

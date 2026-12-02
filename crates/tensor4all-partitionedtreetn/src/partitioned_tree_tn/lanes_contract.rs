@@ -205,6 +205,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when an
+    /// implicit-identity contraction encounters a non-admitted explicit tensor.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns the errors of [`Self::contract`] —

@@ -114,6 +114,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`](crate::PartitionedTreeTNError::ImplicitIdentityUnsupported)
+    /// when an implicit-identity patch carries a non-admitted explicit tensor.
+    ///
     /// Returns [`PartitionedTreeTNError::InvalidTopology`](crate::PartitionedTreeTNError::InvalidTopology),
     /// [`PartitionedTreeTNError::DTypeMismatch`](crate::PartitionedTreeTNError::DTypeMismatch),
     /// [`PartitionedTreeTNError::UnsupportedDType`](crate::PartitionedTreeTNError::UnsupportedDType),
@@ -155,7 +158,7 @@ where
         self.try_map_patches(|patch| {
             if patch.has_implicit_identity_nodes() {
                 return crate::subdomain_tree_tn::implicit_identity::conj_implicit_identity_patch(
-                    patch, None,
+                    patch, None, "conj",
                 );
             }
             let mut data = patch.data().clone();

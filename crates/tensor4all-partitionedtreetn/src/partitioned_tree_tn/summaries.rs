@@ -54,6 +54,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
     ///
     /// Returns the validation errors documented by [`Self::norm_squared`],
@@ -117,7 +120,9 @@ where
     ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either partition carries derived regions.
     ///
-    /// Returns [`PartitionedTreeTNError::LayoutMismatch`] when the two
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes,
+    /// [`PartitionedTreeTNError::LayoutMismatch`] when the two
     /// partitions do not have identical [`Projector`] key sets,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`], or

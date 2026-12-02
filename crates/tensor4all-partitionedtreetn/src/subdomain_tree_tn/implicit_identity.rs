@@ -255,12 +255,51 @@ where
     Ok(())
 }
 
+/// Verify that every explicit (non-implicit) node tensor in `patch` satisfies
+/// [`admits_on_session`], refusing AD-tracked, non-dense, or digest-less tensors
+/// with [`PartitionedTreeTNError::ImplicitIdentityUnsupported`].
+pub(crate) fn ensure_explicit_tensors_admitted<V>(
+    patch: &SubDomainTreeTN<V>,
+    operation: &'static str,
+) -> Result<()>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    for name in patch.data().node_names() {
+        if patch.is_implicit_identity(&name) {
+            continue;
+        }
+        let idx = patch
+            .data()
+            .node_index(&name)
+            .ok_or_else(|| PartitionedTreeTNError::tree("TreeTN node name has no node index"))?;
+        let tensor = patch
+            .data()
+            .tensor(idx)
+            .ok_or_else(|| PartitionedTreeTNError::tree("TreeTN node has no tensor"))?;
+        if !admits_on_session(tensor) {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation,
+                reason: "explicit tensors in implicit-identity operations must be non-AD dense host tensors with a content digest",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Drop `drop_indices` (all of dimension 1) from `tensor` by selecting index 0.
 fn squeeze_dim1_indices(
     tensor: &IdxTensor,
     drop_indices: &[DynIndex],
     session: Option<&mut Session<'_>>,
+    operation: &'static str,
 ) -> Result<IdxTensor> {
+    if !admits_on_session(tensor) {
+        return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation,
+            reason: "explicit tensors in implicit-identity operations must be non-AD dense host tensors with a content digest",
+        });
+    }
     if drop_indices.is_empty() {
         return Ok(tensor.clone());
     }
@@ -336,7 +375,14 @@ fn attach_dim1_bonds(
     attach_bonds: Vec<DynIndex>,
     kind: ScalarKind,
     session: Option<&mut Session<'_>>,
+    operation: &'static str,
 ) -> Result<IdxTensor> {
+    if !admits_on_session(tensor) {
+        return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation,
+            reason: "cannot rebuild AD-tracked, non-dense, or digest-less tensor in implicit-identity path",
+        });
+    }
     if attach_bonds.is_empty() {
         return Ok(tensor.clone());
     }
@@ -613,8 +659,10 @@ where
                     }
                 }
 
-                let l_squeezed = squeeze_dim1_indices(l_tensor, &l_drop, session.as_deref_mut())?;
-                let r_squeezed = squeeze_dim1_indices(&r_tensor, &r_drop, session.as_deref_mut())?;
+                let l_squeezed =
+                    squeeze_dim1_indices(l_tensor, &l_drop, session.as_deref_mut(), "contract")?;
+                let r_squeezed =
+                    squeeze_dim1_indices(&r_tensor, &r_drop, session.as_deref_mut(), "contract")?;
                 let mut contracted =
                     contract_local_pair(&l_squeezed, &r_squeezed, session.as_deref_mut())?;
 
@@ -648,7 +696,9 @@ where
     {
         let trunc_opts = truncation_options_from_contraction(options);
         if let Some(ref imp_set) = out_implicit_opt {
-            tree = truncate_explicit_components(&tree, imp_set, center, trunc_opts, session)?;
+            tree = truncate_explicit_components(
+                &tree, imp_set, center, trunc_opts, session, "contract",
+            )?;
         } else {
             match session {
                 Some(sess) => tree.truncate_mut_on_session([center.clone()], trunc_opts, sess)?,
@@ -747,10 +797,12 @@ pub(crate) fn scale_implicit_identity_patch<V>(
     patch: &SubDomainTreeTN<V>,
     scalar: AnyScalar,
     session: Option<&mut Session<'_>>,
+    operation: &'static str,
 ) -> Result<SubDomainTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    ensure_explicit_tensors_admitted(patch, operation)?;
     let mut node_names = patch.data().node_names();
     node_names.sort();
     let explicit_target = node_names.iter().find(|n| !patch.is_implicit_identity(n));
@@ -824,10 +876,12 @@ where
 pub(crate) fn conj_implicit_identity_patch<V>(
     patch: &SubDomainTreeTN<V>,
     mut session: Option<&mut Session<'_>>,
+    operation: &'static str,
 ) -> Result<SubDomainTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    ensure_explicit_tensors_admitted(patch, operation)?;
     let mut data = patch.data().clone();
     let mut node_names = data.node_names();
     node_names.sort();
@@ -903,10 +957,13 @@ pub(crate) fn axpby_implicit_identity_patches<V>(
     right: &SubDomainTreeTN<V>,
     scales: Option<(AnyScalar, AnyScalar)>,
     mut session: Option<&mut Session<'_>>,
+    operation: &'static str,
 ) -> Result<SubDomainTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    ensure_explicit_tensors_admitted(left, operation)?;
+    ensure_explicit_tensors_admitted(right, operation)?;
     let on_session = session.is_some();
     let mut node_names = left.data().node_names();
     node_names.sort();
@@ -1025,7 +1082,7 @@ where
                     )?
                 } else {
                     return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
-                        operation: "add",
+                        operation,
                         reason:
                             "implicit-identity union requires 0 or 2 site indices per explicit node",
                     });
@@ -1038,7 +1095,7 @@ where
                     .data()
                     .tensor(idx)
                     .ok_or_else(|| PartitionedTreeTNError::tree("TreeTN node has no tensor"))?;
-                squeeze_dim1_indices(t, &drop_bonds, sess.as_deref_mut())?
+                squeeze_dim1_indices(t, &drop_bonds, sess.as_deref_mut(), operation)?
             };
             sub_tensors.push(tensor);
         }
@@ -1114,6 +1171,7 @@ where
                 attach_bonds,
                 out_kind,
                 session.as_deref_mut(),
+                operation,
             )?);
         }
     }
@@ -1173,6 +1231,7 @@ fn truncate_explicit_components<V>(
     center: &V,
     options: TruncationOptions,
     mut session: Option<&mut Session<'_>>,
+    operation: &'static str,
 ) -> Result<TreeTN<IdxTensor, V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -1240,7 +1299,12 @@ where
             let t = data
                 .tensor(idx)
                 .ok_or_else(|| PartitionedTreeTNError::tree("TreeTN node has no tensor"))?;
-            sub_tensors.push(squeeze_dim1_indices(t, &drop, session.as_deref_mut())?);
+            sub_tensors.push(squeeze_dim1_indices(
+                t,
+                &drop,
+                session.as_deref_mut(),
+                operation,
+            )?);
             boundary_bonds.insert(u.clone(), drop);
         }
 
@@ -1268,7 +1332,7 @@ where
                 ScalarKind::F64
             };
             let drop = boundary_bonds.remove(u).unwrap_or_default();
-            let restored = attach_dim1_bonds(t, drop, kind, session.as_deref_mut())?;
+            let restored = attach_dim1_bonds(t, drop, kind, session.as_deref_mut(), operation)?;
             updated_tensors.insert(u.clone(), restored);
         }
     }
@@ -1303,10 +1367,12 @@ pub(crate) fn truncate_implicit_identity_patch<V>(
     center: &V,
     options: TruncationOptions,
     mut session: Option<&mut Session<'_>>,
+    operation: &'static str,
 ) -> Result<()>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    ensure_explicit_tensors_admitted(patch, operation)?;
     if patch.max_bond_dim() <= 1 {
         return Ok(());
     }
@@ -1319,6 +1385,7 @@ where
         center,
         options,
         session.as_deref_mut(),
+        operation,
     )?;
     let masked = match session {
         Some(sess) => rebuild_masked_tree_on_session(&data, patch.projector(), sess)?,

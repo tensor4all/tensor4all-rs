@@ -184,6 +184,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when an
+    /// implicit-identity patch carries a non-admitted explicit tensor.
+    ///
     /// Returns the first error in canonical [`Self::iter`] order when
     /// conjugating a tensor or rebuilding a patch fails,
     /// [`PartitionedTreeTNError::LaneFanOut`] when the lane executor fails, or
@@ -228,6 +231,7 @@ where
                     return crate::subdomain_tree_tn::implicit_identity::conj_implicit_identity_patch(
                         patch,
                         Some(session),
+                        "conj_on_lanes",
                     );
                 }
                 let mut data = patch.data().clone();

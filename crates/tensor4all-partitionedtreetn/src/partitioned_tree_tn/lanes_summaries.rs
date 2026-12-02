@@ -36,6 +36,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::OutsideCoverage`] when the partition
@@ -107,6 +110,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
     ///
     /// Returns the concrete validation and lane errors documented by
@@ -175,6 +181,9 @@ where
     /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
     ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
     ///
@@ -246,6 +255,9 @@ where
     /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
     ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either partition carries derived regions.
     ///
