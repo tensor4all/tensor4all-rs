@@ -1,5 +1,5 @@
-use super::{ContextSrcOps, PrefixCache};
-use crate::treetn::contraction::src_probe::ProbeBank;
+use super::PrefixCache;
+use crate::treetn::contraction::src_probe::{ContextSrcOps, ProbeBank};
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
 
 fn two_site_local(dim: usize) -> (IdxTensor, IdxTensor, IdxTensor, IdxTensor) {

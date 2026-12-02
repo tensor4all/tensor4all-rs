@@ -17,10 +17,13 @@ use std::hash::Hash;
 use tensor4all_core::{IndexLike, SvdTruncationPolicy, TensorLike};
 use tensor4all_tensorbackend::ExecutionContext;
 
+#[cfg(test)]
+use super::src_probe::contract_retaining;
 use super::src_probe::{
-    connect_result_edge, contract_components, contract_retaining, factorize_probe_batches,
-    initial_width, local_output_indices, local_site_pairs, mark_result_canonical,
-    maximum_site_width, probe_batch_tensors, product_dim, ProbeBank,
+    connect_result_edge, contract_components_using, contract_retaining_using,
+    factorize_probe_batches_using, initial_width, local_output_indices, local_site_pairs,
+    mark_result_canonical, maximum_site_width, probe_batch_tensors_using, product_dim,
+    ContextSrcOps, ProbeBank, SrcCenterOps, SrcOps,
 };
 use super::{SrcOptions, TreeTN};
 
@@ -54,12 +57,42 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     R: Rng,
 {
+    contract_using(
+        tn_a,
+        tn_b,
+        center,
+        svd_policy,
+        max_bond_dim,
+        src_options,
+        rng,
+        &ContextSrcOps(context),
+    )
+}
+
+// INVARIANT: both execution routes use the same topology dispatch and ordered probe stream.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn contract_using<T, V, R>(
+    tn_a: &TreeTN<T, V>,
+    tn_b: &TreeTN<T, V>,
+    center: &V,
+    svd_policy: Option<SvdTruncationPolicy>,
+    max_bond_dim: usize,
+    src_options: &SrcOptions,
+    rng: R,
+    ops: &impl SrcCenterOps<T, V>,
+) -> Result<TreeTN<T, V>>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    R: Rng,
+{
     if let Some(chain) = tn_a.chain_order(center) {
         // The chain recurrence produces a left-canonical sweep whose center
         // is the final site. An interior requested center needs the rooted
         // tree recurrence so both sides are compressed towards that center.
         if chain.last() == Some(center) {
-            return super::src_chain::contract(
+            return super::src_chain::contract_using(
                 tn_a,
                 tn_b,
                 center,
@@ -67,7 +100,7 @@ where
                 max_bond_dim,
                 src_options,
                 rng,
-                context,
+                ops,
             );
         }
     }
@@ -149,7 +182,7 @@ where
         &outputs,
         &mut probes,
         sketch_options.rank_increment,
-        context,
+        ops,
     );
 
     let mut result_tensors = HashMap::with_capacity(nodes.len());
@@ -179,7 +212,7 @@ where
             // A scalar-only subtree still needs a structural bridge. Its
             // scalar value stays in the projected source absorbed by parent.
             let cap = T::Index::new_link(1)?;
-            let factor = T::ones_in(context, std::slice::from_ref(&cap)).map_err(|error| {
+            let factor = ops.ones(std::slice::from_ref(&cap)).map_err(|error| {
                 anyhow::anyhow!("contract_src: scalar tree cap construction failed: {error}")
             })?;
             let source = merge_local_pair(
@@ -190,8 +223,9 @@ where
                     .map(Vec::as_slice)
                     .unwrap_or(&[]),
                 "contract_src: scalar tree source",
+                ops,
             )?;
-            let projected = source.outer_product(&factor).map_err(|error| {
+            let projected = ops.outer(&source, &factor).map_err(|error| {
                 anyhow::anyhow!("contract_src: scalar tree projection failed: {error}")
             })?;
             (factor, projected)
@@ -213,20 +247,15 @@ where
                     environment_cache.batch(parent, child, site_max_width)?;
                 let mut sketch_factors = source_factors.clone();
                 sketch_factors.push(&environment);
-                let sketch = contract_retaining(&sketch_factors, &batch).map_err(|error| {
-                    anyhow::anyhow!(
-                        "contract_src: tree batched sketch for {:?}->{:?} failed: {error}",
-                        child,
-                        parent
-                    )
-                })?;
-                let factorized = sketch
-                    .factorize_full_rank_in(
-                        &left_indices,
-                        tensor4all_core::FactorizeAlg::QR,
-                        tensor4all_core::Canonical::Left,
-                        context,
-                    )
+                let sketch =
+                    contract_retaining_using(&sketch_factors, &batch, ops).map_err(|error| {
+                        anyhow::anyhow!(
+                            "contract_src: tree batched sketch for {:?}->{:?} failed: {error}",
+                            child,
+                            parent
+                        )
+                    })?;
+                let factorized = ops.factorize(&sketch, &left_indices)
                     .map_err(|error| {
                         anyhow::anyhow!(
                             "contract_src: {label} QR failed: {error}; sketch indices={:?}, left indices={left_indices:?}",
@@ -235,7 +264,7 @@ where
                     })?;
                 (factorized.left, factorized.bond_index)
             } else {
-                factorize_probe_batches(
+                factorize_probe_batches_using(
                     &left_indices,
                     site_initial_width,
                     site_max_width,
@@ -246,7 +275,7 @@ where
                             environment_cache.request(parent, child, start, width)?;
                         let mut factors = source_factors.clone();
                         factors.push(&environment);
-                        contract_retaining(&factors, &batch_index)
+                        contract_retaining_using(&factors, &batch_index, ops)
                             .map(|tensor| (tensor, batch_index))
                             .map_err(|error| {
                                 anyhow::anyhow!(
@@ -256,20 +285,21 @@ where
                                 )
                             })
                     },
-                    context,
+                    ops,
                 )?
             };
-            let factor_conj = factor.conj();
+            let factor_conj = ops.conjugate(&factor)?;
             let mut projection_factors = Vec::with_capacity(source_factors.len() + 1);
             projection_factors.push(&factor_conj);
             projection_factors.extend(source_factors.iter().copied());
-            let projected = contract_components(&projection_factors, None).map_err(|error| {
-                anyhow::anyhow!(
-                    "contract_src: tree projection for {:?}->{:?} failed: {error}",
-                    child,
-                    parent
-                )
-            })?;
+            let projected =
+                contract_components_using(&projection_factors, None, ops).map_err(|error| {
+                    anyhow::anyhow!(
+                        "contract_src: tree projection for {:?}->{:?} failed: {error}",
+                        child,
+                        parent
+                    )
+                })?;
             (factor, projected)
         };
 
@@ -288,6 +318,7 @@ where
         root_a,
         root_b,
         projected_children.get(center).map(Vec::as_slice),
+        ops,
     )?;
     result_tensors.insert(center.clone(), root_tensor);
 
@@ -303,12 +334,12 @@ where
     }
 
     if src_options.final_svd {
-        result.truncate_impl_in(
-            [center.clone()],
+        ops.truncate(
+            &mut result,
+            center,
             svd_policy,
-            Some(max_bond_dim),
+            max_bond_dim,
             "contract_src: tree final truncate",
-            context,
         )?;
     } else {
         mark_result_canonical(&mut result, center, &edges)?;
@@ -335,7 +366,7 @@ where
     /// growth test; production builds carry no counter.
     #[cfg(test)]
     columns_computed: usize,
-    context: &'a ExecutionContext,
+    ops: &'a dyn SrcOps<T>,
 }
 
 impl<'a, T, V, R> EnvironmentCache<'a, T, V, R>
@@ -354,7 +385,7 @@ where
         outputs: &'a HashMap<V, Vec<T::Index>>,
         probes: &'a mut ProbeBank<T::Index, R>,
         batch_size: usize,
-        context: &'a ExecutionContext,
+        ops: &'a dyn SrcOps<T>,
     ) -> Self {
         Self {
             tn,
@@ -363,7 +394,7 @@ where
             local,
             outputs,
             probes,
-            context,
+            ops,
             batched_environments: HashMap::new(),
             batch_size: batch_size.max(1),
             segments: Vec::new(),
@@ -428,19 +459,19 @@ where
                     .ok_or_else(|| anyhow::anyhow!("contract_src: output list is missing"))?;
                 Ok((
                     node.clone(),
-                    probe_batch_tensors::<T, R>(
+                    probe_batch_tensors_using::<T, R>(
                         site_outputs,
                         self.probes,
                         start,
                         width,
                         &batch,
-                        self.context,
+                        self.ops,
                     )?,
                 ))
             })
             .collect::<Result<HashMap<_, _>>>()?;
         // `directed_messages_batched` contracts every message via
-        // `contract_retaining(&factors, batch)`, which explicitly keeps
+        // `contract_retaining_using(&factors, batch, ops)`, which explicitly keeps
         // `batch` in the result -- every tensor in `directed` carries this
         // exact `batch` index, so it is safe to store and hand back later
         // without re-deriving it from any one tensor's own index list.
@@ -450,7 +481,7 @@ where
             self.local,
             &probe_batches,
             &batch,
-            self.context,
+            self.ops,
         )?;
         self.segments.push((start, width, batch, directed));
         self.segment_total_width = next_total_width;
@@ -544,8 +575,8 @@ where
             let mut columns = Vec::with_capacity(overlap_end - overlap_start);
             for position in (overlap_start - segment_start)..(overlap_end - segment_start) {
                 columns.push(
-                    environment
-                        .select_indices(std::slice::from_ref(batch_index), &[position])
+                    self.ops
+                        .select(environment, batch_index, position)
                         .map_err(|error| {
                             anyhow::anyhow!(
                                 "contract_src: {:?}->{:?} misaligned segment split at position {position} failed: {error}",
@@ -557,15 +588,16 @@ where
             }
             let column_refs = columns.iter().collect::<Vec<_>>();
             let piece_batch = T::Index::new_link(columns.len())?;
-            let stacked = T::stack_along_new_index(&column_refs, piece_batch.clone(), -1).map_err(
-                |error| {
+            let stacked = self
+                .ops
+                .stack(&column_refs, piece_batch.clone())
+                .map_err(|error| {
                     anyhow::anyhow!(
                         "contract_src: {:?}->{:?} misaligned segment split failed: {error}",
                         parent,
                         child
                     )
-                },
-            )?;
+                })?;
             pieces.push((stacked, piece_batch));
         }
         let found = pieces
@@ -585,7 +617,7 @@ where
             .collect::<Vec<_>>();
         let batch_index = T::Index::new_link(width)?;
         let assembled =
-            T::concatenate_along_new_index(&piece_tensors, &piece_batches, batch_index.clone())
+            self.ops.concatenate(&piece_tensors, &piece_batches, batch_index.clone())
                 .map_err(|error| {
                     anyhow::anyhow!(
                         "contract_src: {:?}->{:?} misaligned segment request [{start}, {requested_end}) failed: {error}",
@@ -597,7 +629,12 @@ where
     }
 }
 
-fn merge_projected<T>(tensor_a: &T, tensor_b: &T, projected: Option<&[T]>) -> Result<T>
+fn merge_projected<T>(
+    tensor_a: &T,
+    tensor_b: &T,
+    projected: Option<&[T]>,
+    ops: &dyn SrcOps<T>,
+) -> Result<T>
 where
     T: TensorLike,
 {
@@ -606,6 +643,7 @@ where
         tensor_b,
         projected.unwrap_or(&[]),
         "contract_src: projected local merge",
+        ops,
     )
 }
 
@@ -614,11 +652,17 @@ where
 ///
 /// A bridge or projection can touch only one operand. Independent components
 /// are joined explicitly by outer product after their local contractions.
-fn merge_local_pair<T>(tensor_a: &T, tensor_b: &T, rest: &[T], context: &str) -> Result<T>
+fn merge_local_pair<T>(
+    tensor_a: &T,
+    tensor_b: &T,
+    rest: &[T],
+    context: &str,
+    ops: &dyn SrcOps<T>,
+) -> Result<T>
 where
     T: TensorLike,
 {
-    contract_components(&site_factors(tensor_a, tensor_b, Some(rest)), None)
+    contract_components_using(&site_factors(tensor_a, tensor_b, Some(rest)), None, ops)
         .map_err(|error| anyhow::anyhow!("{context}: {error}"))
 }
 
@@ -710,18 +754,18 @@ fn leaf_batched_local_pair<T>(
     tensor_a: &T,
     tensor_b: &T,
     batch: &T::Index,
-    context: &ExecutionContext,
+    ops: &dyn SrcOps<T>,
 ) -> Result<T>
 where
     T: TensorLike,
 {
-    let pair = crate::treetn::contract_or_outer_product(tensor_a, tensor_b).map_err(|error| {
+    let pair = ops.pair(tensor_a, tensor_b).map_err(|error| {
         anyhow::anyhow!("contract_src: site-free local pair merge failed: {error}")
     })?;
-    let ones = T::ones_in(context, std::slice::from_ref(batch)).map_err(|error| {
+    let ones = ops.ones(std::slice::from_ref(batch)).map_err(|error| {
         anyhow::anyhow!("contract_src: site-free batch construction failed: {error}")
     })?;
-    pair.outer_product(&ones)
+    ops.outer(&pair, &ones)
         .map_err(|error| anyhow::anyhow!("contract_src: site-free batch broadcast failed: {error}"))
 }
 
@@ -731,7 +775,7 @@ fn directed_messages_batched_from_factors<T, V>(
     local: &HashMap<V, (&T, &T)>,
     probe_batches: &HashMap<V, Vec<T>>,
     batch: &T::Index,
-    context: &ExecutionContext,
+    ops: &dyn SrcOps<T>,
 ) -> Result<HashMap<(V, V), T>>
 where
     T: TensorLike,
@@ -755,7 +799,7 @@ where
             // the retained batch axis, so combine its two (small) local
             // operands and broadcast the batch into the message. An internal
             // node gets the batch axis from its incoming messages.
-            local_pair = leaf_batched_local_pair(tensor_a, tensor_b, batch, context)?;
+            local_pair = leaf_batched_local_pair(tensor_a, tensor_b, batch, ops)?;
             factors.push(&local_pair);
         } else {
             factors.push(tensor_a);
@@ -777,7 +821,7 @@ where
                 })?;
             factors.push(message);
         }
-        let message = contract_retaining(&factors, batch)?;
+        let message = contract_retaining_using(&factors, batch, ops)?;
         messages.insert((child.clone(), parent.clone()), message);
     }
 
@@ -792,7 +836,7 @@ where
         let mut factors = Vec::with_capacity(2 + probes.len() + 4);
         let local_pair;
         if probes.is_empty() && tn.site_index_network().neighbors(parent).count() == 1 {
-            local_pair = leaf_batched_local_pair(tensor_a, tensor_b, batch, context)?;
+            local_pair = leaf_batched_local_pair(tensor_a, tensor_b, batch, ops)?;
             factors.push(&local_pair);
         } else {
             factors.push(tensor_a);
@@ -814,7 +858,7 @@ where
                 })?;
             factors.push(message);
         }
-        let message = contract_retaining(&factors, batch)?;
+        let message = contract_retaining_using(&factors, batch, ops)?;
         messages.insert((parent.clone(), child.clone()), message);
     }
 

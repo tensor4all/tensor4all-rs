@@ -96,6 +96,7 @@ where
         center: &V,
         policy: Option<SvdTruncationPolicy>,
         cap: usize,
+        operation: &str,
     ) -> Result<()>;
 }
 
@@ -157,14 +158,9 @@ where
         center: &V,
         policy: Option<SvdTruncationPolicy>,
         cap: usize,
+        operation: &str,
     ) -> Result<()> {
-        tree.truncate_impl_in(
-            [center.clone()],
-            policy,
-            Some(cap),
-            "contract_src: final truncate",
-            self.0,
-        )
+        tree.truncate_impl_in([center.clone()], policy, Some(cap), operation, self.0)
     }
 }
 
@@ -304,12 +300,13 @@ where
         center: &V,
         policy: Option<SvdTruncationPolicy>,
         cap: usize,
+        operation: &str,
     ) -> Result<()> {
         tree.truncate_impl_on_session(
             [center.clone()],
             policy,
             Some(cap),
-            "contract_src: final truncate",
+            operation,
             &mut self.session.borrow_mut(),
         )
     }

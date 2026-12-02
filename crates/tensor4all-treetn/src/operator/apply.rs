@@ -613,7 +613,7 @@ where
         )?,
         other => {
             return Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
-                "apply_linear_operator_on_session supports ApplyOptions::naive(), ApplyOptions::zipup(), and chain ApplyOptions::src(); got {other:?}"
+                "apply_linear_operator_on_session supports ApplyOptions::naive(), ApplyOptions::zipup(), and ApplyOptions::src(); got {other:?}"
             )));
         }
     };
@@ -781,7 +781,8 @@ where
 ///
 /// Mirrors [`apply_linear_operator_to_indices`] without entering the
 /// process-global execution backend. Supports `ApplyOptions::naive()`,
-/// `ApplyOptions::zipup()`, and `ApplyOptions::src()` for chains centered at an endpoint.
+/// `ApplyOptions::zipup()`, and `ApplyOptions::src()`. SRC uses the dense host
+/// operand contract of [`contract_on_session`](crate::contraction::contract_on_session).
 ///
 /// # Arguments
 /// * `operator` - Operator to rebind and apply.

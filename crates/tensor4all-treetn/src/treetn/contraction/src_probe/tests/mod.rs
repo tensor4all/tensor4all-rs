@@ -357,7 +357,7 @@ fn adaptive_src_defaults_to_the_requested_tolerance_without_final_round() {
 
 #[test]
 fn factorize_probe_batches_grows_by_rank_increment_and_stops_on_error_estimate() {
-    use super::factorize_probe_batches;
+    use super::{factorize_probe_batches_using, ContextSrcOps};
 
     let row = DynIndex::new_dyn(4);
     // A 4x4 identity-ish sketch (well-conditioned, rank 4) split into two
@@ -389,7 +389,7 @@ fn factorize_probe_batches_grows_by_rank_increment_and_stops_on_error_estimate()
     let context = tensor4all_tensorbackend::ExecutionContext::Cpu(
         tensor4all_tensorbackend::default_cpu_execution_context(),
     );
-    let (result, result_batch) = factorize_probe_batches::<IdxTensor, _>(
+    let (result, result_batch) = factorize_probe_batches_using::<IdxTensor, _>(
         &[row],
         2,
         4,
@@ -403,7 +403,7 @@ fn factorize_probe_batches_grows_by_rank_increment_and_stops_on_error_estimate()
                 Ok((last_two.clone(), batch1.clone()))
             }
         },
-        &context,
+        &ContextSrcOps(&context),
     )
     .unwrap();
 
