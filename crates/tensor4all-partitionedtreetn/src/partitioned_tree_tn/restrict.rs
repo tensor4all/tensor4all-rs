@@ -4,7 +4,8 @@ use std::fmt::Debug;
 use std::hash::Hash;
 
 use super::{
-    ensure_covered, intersect_coverages, projector_covered_by, validate_coverage, PartitionedTreeTN,
+    ensure_covered, ensure_disjoint_from_derived, intersect_coverages, projector_covered_by,
+    validate_coverage, PartitionedTreeTN,
 };
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
@@ -62,6 +63,8 @@ where
     /// intersections, leaving `self` unchanged.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when any selected projector overlaps a derived region.
     ///
     /// Returns:
     /// - [`PartitionedTreeTNError::OverlappingProjectors`] when `selection`
@@ -132,6 +135,7 @@ where
         }
         for selected in selection {
             ensure_covered(selected, self.coverage())?;
+            ensure_disjoint_from_derived(selected, self.derived_regions())?;
         }
 
         let mut projected_patches = Vec::new();

@@ -238,6 +238,8 @@ where
 ///
 /// # Errors
 ///
+/// Returns [`PartitionedTreeTNError::DerivedRegion`] (wrapped in [`PatchedInterpolationError::Partition`]) when `result.partition` carries derived regions.
+///
 /// Returns [`PatchedInterpolationError::InvalidInput`] for a `SampledMax`
 /// result (it makes no L2 claim), a cap of zero or above the run's cap, or a
 /// result whose patches are not a prefix tree over its `patch_order`;
@@ -330,6 +332,7 @@ where
     V: Clone + Hash + Eq + Ord + Debug + Send + Sync,
 {
     let PatchedInterpolationResult { partition, report } = result;
+    crate::partitioned_tree_tn::ensure_no_derived_regions(partition.derived_regions())?;
     let NormReport::L2 { tau, error, .. } = &report.norm else {
         return Err(invalid(
             "sibling merging needs an ErrorNorm::L2 result; a SampledMax run makes no L2 claim \

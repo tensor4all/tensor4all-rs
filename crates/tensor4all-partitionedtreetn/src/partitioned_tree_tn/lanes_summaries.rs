@@ -9,7 +9,7 @@ use tensor4all_core::AnyScalar;
 use tensor4all_treetn::{SumEngine, TreeTN};
 
 use super::lanes_map::run_in_lanes;
-use super::{ensure_covered, PartitionedTreeTN};
+use super::{ensure_covered, ensure_no_derived_regions, PartitionedTreeTN};
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::{ensure_same_dtype, ensure_same_tree_structure, SubDomainTreeTN};
@@ -35,6 +35,8 @@ where
     /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::OutsideCoverage`] when the partition
     /// has a partial coverage that does not cover the whole domain,
@@ -74,6 +76,7 @@ where
     pub fn norm_squared_on_lanes(&self, lanes: &mut TenferroLanes) -> Result<f64> {
         self.validate_contents()?;
         ensure_covered(&Projector::new(), self.coverage())?;
+        ensure_no_derived_regions(self.derived_regions())?;
         let patches = self.ordered_patches();
         let squared_norms = run_in_lanes(lanes, patches, |patch, session| {
             let mut data = patch.data().clone();
@@ -102,6 +105,8 @@ where
     /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
     ///
     /// Returns the concrete validation and lane errors documented by
     /// [`Self::norm_squared_on_lanes`], including
@@ -142,6 +147,7 @@ where
     pub fn norm_on_lanes(&self, lanes: &mut TenferroLanes) -> Result<f64> {
         self.validate_contents()?;
         ensure_covered(&Projector::new(), self.coverage())?;
+        ensure_no_derived_regions(self.derived_regions())?;
         let patches = self.ordered_patches();
         let norms = run_in_lanes(lanes, patches, |patch, session| {
             let mut data = patch.data().clone();
@@ -167,6 +173,8 @@ where
     /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
     ///
     /// Returns the validation errors documented by [`Self::norm_squared`],
     /// [`PartitionedTreeTNError::LaneFanOut`] when the lane executor fails, or
@@ -205,6 +213,7 @@ where
     /// ```
     pub fn patch_norms_on_lanes(&self, lanes: &mut TenferroLanes) -> Result<Vec<(Projector, f64)>> {
         self.validate_contents()?;
+        ensure_no_derived_regions(self.derived_regions())?;
         let items: Vec<(&Projector, &SubDomainTreeTN<V>)> = self.iter().collect();
         let results = run_in_lanes(lanes, items, |(projector, patch), session| {
             let mut data = patch.data().clone();
@@ -234,6 +243,8 @@ where
     /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either partition carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::LayoutMismatch`] when the two
     /// partitions do not have identical [`Projector`] key sets (naming the
@@ -288,6 +299,8 @@ where
     ) -> Result<Vec<(Projector, f64)>> {
         self.validate_contents()?;
         other.validate_contents()?;
+        ensure_no_derived_regions(self.derived_regions())?;
+        ensure_no_derived_regions(other.derived_regions())?;
 
         let first_left_only = self
             .iter()

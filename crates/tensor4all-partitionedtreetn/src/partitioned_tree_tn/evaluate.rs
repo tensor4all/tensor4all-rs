@@ -12,7 +12,7 @@ use tensor4all_treetn::{
 };
 
 use super::lanes_map::run_in_lanes;
-use super::PartitionedTreeTN;
+use super::{derived_region_error, PartitionedTreeTN};
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::{ScalarKind, SubDomainTreeTN};
@@ -153,6 +153,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when any evaluation point falls in a derived region.
+    ///
     /// Returns [`PartitionedTreeTNError::InvalidOptions`] when `values` is not
     /// two-dimensional, its row count differs from `indices.len()`, `indices`
     /// repeats an index, or a value is out of bounds (checked for every point,
@@ -250,6 +252,21 @@ where
             }
         }
 
+        if !self.derived_regions().is_empty() {
+            for point in 0..n_points {
+                let col = &data[point * rows..(point + 1) * rows];
+                for region in self.derived_regions() {
+                    let matches = region
+                        .target
+                        .iter()
+                        .all(|(idx, &val)| positions.get(idx).is_some_and(|&row| col[row] == val));
+                    if matches {
+                        return Err(derived_region_error(region));
+                    }
+                }
+            }
+        }
+
         let Some(template) = patches.first() else {
             return Ok(vec![AnyScalar::new_real(0.0); n_points]);
         };
@@ -333,7 +350,8 @@ where
     /// `indices` is not the partition's site space or a dimension differs;
     /// [`PartitionedTreeTNError::OutsideCoverage`] when the partition carries a
     /// [`Self::coverage`] and any requested point lies outside it (leaving the
-    /// partition untouched); [`PartitionedTreeTNError::LaneFanOut`] when the
+    /// partition untouched); [`PartitionedTreeTNError::DerivedRegion`] when any
+    /// requested point falls in a derived region; [`PartitionedTreeTNError::LaneFanOut`] when the
     /// lane executor fails; [`PartitionedTreeTNError::TensorConstruction`] when
     /// constructing a per-patch batch view fails; and
     /// [`PartitionedTreeTNError::TreeTN`] (first error in canonical patch
@@ -435,6 +453,21 @@ where
                     return Err(PartitionedTreeTNError::OutsideCoverage {
                         projector: offending,
                     });
+                }
+            }
+        }
+
+        if !self.derived_regions().is_empty() {
+            for point in 0..n_points {
+                let col = &data[point * rows..(point + 1) * rows];
+                for region in self.derived_regions() {
+                    let matches = region
+                        .target
+                        .iter()
+                        .all(|(idx, &val)| positions.get(idx).is_some_and(|&row| col[row] == val));
+                    if matches {
+                        return Err(derived_region_error(region));
+                    }
                 }
             }
         }

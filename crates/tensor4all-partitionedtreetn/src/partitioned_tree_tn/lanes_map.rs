@@ -12,7 +12,7 @@ use tensor4all_tensorbackend::explicit::Session;
 
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::partitioned_tree_tn::groups::GroupOutputCollector;
-use crate::partitioned_tree_tn::PartitionedTreeTN;
+use crate::partitioned_tree_tn::{ensure_no_derived_regions, PartitionedTreeTN};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
 
@@ -86,6 +86,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when a derived region cannot be preserved after mapping.
+    ///
     /// Returns the first error raised by `f` in canonical [`Self::iter`]
     /// order, [`PartitionedTreeTNError::LaneFanOut`] when the lane executor
     /// fails, [`PartitionedTreeTNError::OutsideCoverage`] if `self.coverage()`
@@ -145,10 +147,21 @@ where
         F: Fn(&SubDomainTreeTN<V>, &mut Session<'_>) -> Result<SubDomainTreeTN<V>> + Sync,
     {
         let patches: Vec<&SubDomainTreeTN<V>> = self.iter().map(|(_, patch)| patch).collect();
+        let input_projectors: Vec<Projector> =
+            patches.iter().map(|p| p.projector().clone()).collect();
         let mapped = run_in_lanes(lanes, patches, |patch, session| f(patch, session))?
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
-        Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())
+        let projectors_preserved = input_projectors
+            .iter()
+            .zip(&mapped)
+            .all(|(orig, out)| out.projector() == orig);
+        if !projectors_preserved {
+            ensure_no_derived_regions(self.derived_regions())?;
+        }
+        let result =
+            Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())?;
+        super::derived::preserve_derived_regions_after_map(result, self.derived_regions())
     }
 
     /// Conjugate every patch tensor on caller-owned scheduler lanes, preserving
@@ -270,6 +283,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when `self` carries derived regions.
+    ///
     /// Returns the first error raised by `f` in canonical group order,
     /// [`PartitionedTreeTNError::LaneFanOut`] when the lane executor fails,
     /// [`PartitionedTreeTNError::ProjectorMismatch`] if a returned patch's
@@ -357,6 +372,7 @@ where
             ) -> Result<Vec<SubDomainTreeTN<V>>>
             + Sync,
     {
+        ensure_no_derived_regions(self.derived_regions())?;
         let mut groups: HashMap<Projector, Vec<&SubDomainTreeTN<V>>> = HashMap::new();
         for (projector, patch) in self.iter() {
             let group_key = projector.filter_indices(group_by);

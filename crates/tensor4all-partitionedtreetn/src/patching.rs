@@ -595,6 +595,8 @@ where
 ///
 /// # Errors
 ///
+/// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
+///
 /// Returns [`PartitionedTreeTNError::InvalidOptions`] for invalid contraction
 /// or patching options or a forbidden contraction method,
 /// [`PartitionedTreeTNError::TopologyMismatch`] or
@@ -683,6 +685,8 @@ where
 /// exactly at the cap; the plain function pays nothing.
 ///
 /// # Errors
+///
+/// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
 ///
 /// Returns the errors of [`contract_adaptive`]; the report adds none.
 ///
@@ -794,6 +798,8 @@ where
 ///
 /// # Errors
 ///
+/// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
+///
 /// Returns the errors of [`contract_adaptive`]:
 /// [`PartitionedTreeTNError::InvalidOptions`] for invalid contraction or
 /// patching options or a forbidden contraction method,
@@ -891,6 +897,8 @@ where
     // a bad policy or `max_bond_dim == 0` cannot pass through a no-op path.
     validate_contraction_options(contract_options)?;
     validate_patching_options(patching_options)?;
+    crate::partitioned_tree_tn::ensure_no_derived_regions(left.derived_regions())?;
+    crate::partitioned_tree_tn::ensure_no_derived_regions(right.derived_regions())?;
 
     let groups = contraction_plan::plan_groups(
         left,
@@ -1229,6 +1237,8 @@ fn truncation_options_from_contract(options: &ContractionOptions) -> TruncationO
 ///
 /// # Errors
 ///
+/// Returns [`PartitionedTreeTNError::DerivedRegion`] when `partitioned` carries derived regions.
+///
 /// Returns [`PartitionedTreeTNError::InvalidOptions`] for invalid tolerance or
 /// rank cap, [`PartitionedTreeTNError::InvalidCenter`] for an absent center,
 /// [`PartitionedTreeTNError::VolumeOverflow`] for checked volume arithmetic,
@@ -1290,6 +1300,7 @@ pub fn truncate_adaptive<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    crate::partitioned_tree_tn::ensure_no_derived_regions(partitioned.derived_regions())?;
     truncate_adaptive_reporting(partitioned, center, cutoff, allocation, max_bond_dim, None)
 }
 

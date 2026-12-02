@@ -111,6 +111,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when any layout projector overlaps a derived region.
+    ///
     /// Returns [`PartitionedTreeTNError::OverlappingProjectors`] when `layout`
     /// is not pairwise disjoint (duplicate projectors included),
     /// [`PartitionedTreeTNError::ProjectorIndexNotFound`] when a layout
@@ -164,9 +166,17 @@ where
         if !Projector::are_disjoint(layout) {
             return Err(PartitionedTreeTNError::OverlappingProjectors);
         }
+        for projector in layout {
+            super::ensure_disjoint_from_derived(projector, self.derived_regions())?;
+        }
         let patches = self.project_pairs_on_lanes(layout, lanes)?;
         let result = Self::from_subdomains(patches)?;
-        Ok(result.with_canonical_coverage(refine_coverage(self.coverage(), layout)))
+        let result = result.with_canonical_coverage(refine_coverage(self.coverage(), layout));
+        if self.coverage().is_none() && !self.derived_regions().is_empty() {
+            Ok(result.with_canonical_derived_regions(self.derived_regions().to_vec()))
+        } else {
+            Ok(result)
+        }
     }
 
     /// Restrict this partition to the region selected by `selection`, without
@@ -193,6 +203,8 @@ where
     /// intersections, leaving `self` unchanged.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when any selected projector overlaps a derived region.
     ///
     /// Returns:
     /// - [`PartitionedTreeTNError::OverlappingProjectors`] when `selection`
@@ -267,6 +279,7 @@ where
         }
         for selected in selection {
             ensure_covered(selected, self.coverage())?;
+            super::ensure_disjoint_from_derived(selected, self.derived_regions())?;
         }
 
         let projected_patches = self.project_pairs_on_lanes(selection, lanes)?;

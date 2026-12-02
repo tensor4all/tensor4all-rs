@@ -5,7 +5,7 @@ use std::hash::Hash;
 
 use tensor4all_core::AnyScalar;
 
-use super::PartitionedTreeTN;
+use super::{ensure_no_derived_regions, PartitionedTreeTN};
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::{ensure_same_dtype, ensure_same_tree_structure};
@@ -54,6 +54,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
+    ///
     /// Returns the validation errors documented by [`Self::norm_squared`],
     /// including [`PartitionedTreeTNError::OverlappingProjectors`],
     /// [`PartitionedTreeTNError::TopologyMismatch`],
@@ -90,6 +92,7 @@ where
     /// ```
     pub fn patch_norms(&self) -> Result<Vec<(Projector, f64)>> {
         self.validate_contents()?;
+        ensure_no_derived_regions(self.derived_regions())?;
         self.iter()
             .map(|(projector, patch)| Ok((projector.clone(), patch.norm()?)))
             .collect()
@@ -111,6 +114,8 @@ where
     /// projector key.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either partition carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::LayoutMismatch`] when the two
     /// partitions do not have identical [`Projector`] key sets,
@@ -154,6 +159,8 @@ where
     pub fn patch_distances(&self, other: &Self) -> Result<Vec<(Projector, f64)>> {
         self.validate_contents()?;
         other.validate_contents()?;
+        ensure_no_derived_regions(self.derived_regions())?;
+        ensure_no_derived_regions(other.derived_regions())?;
 
         let first_left_only = self
             .iter()

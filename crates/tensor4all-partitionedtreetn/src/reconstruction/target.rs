@@ -115,6 +115,8 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     /// No full dense tensor or global direct sum is constructed.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when `partition` carries derived regions.
     /// Propagates invalid topology, site identity, dtype, projector, and backend
     /// errors. Returns [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when a norm is non-finite.
     ///
@@ -127,6 +129,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     /// ```
     pub fn from_partition(partition: &PartitionedTreeTN<V>) -> Result<Self> {
         partition.validate_contents()?;
+        crate::partitioned_tree_tn::ensure_no_derived_regions(partition.derived_regions())?;
         let mut patches: Vec<_> = partition.values().collect();
         sort_by_patch_order(
             &mut patches,
@@ -159,6 +162,8 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     /// lane-count invariance.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when `partition` carries derived regions.
     /// Propagates invalid topology, site identity, dtype, projector, lane
     /// executor, and backend errors. Returns
     /// [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when a norm is
@@ -185,6 +190,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         partition: &PartitionedTreeTN<V>,
     ) -> Result<Self> {
         partition.validate_contents()?;
+        crate::partitioned_tree_tn::ensure_no_derived_regions(partition.derived_regions())?;
         let mut patches: Vec<&SubDomainTreeTN<V>> = partition.values().collect();
         sort_by_patch_order(
             &mut patches,
