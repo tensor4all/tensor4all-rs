@@ -7,9 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hataori::map_in_lanes;
 use hataori_tenferro::TenferroLanes;
-use tensor4all_core::{DynIndex, IdxTensor};
+use tensor4all_core::DynIndex;
 use tensor4all_tensorbackend::explicit::Session;
-use tensor4all_treetn::TreeTN;
 
 use super::{
     derive_contraction_coverage, ensure_covered, ensure_refinement_within, fixed_projector_indices,
@@ -33,37 +32,29 @@ type PairList<'a, V> = Vec<(&'a SubDomainTreeTN<V>, &'a SubDomainTreeTN<V>)>;
 type OutputGroup<'a, V> = (Projector, PairList<'a, V>);
 
 /// Map every uncontracted output site index to its logical `(node_name, side,
-/// axis, dim)` position across `left_template` and `right_template`.
+/// axis, dim)` position across all patches of `left` and `right`.
 fn output_site_positions<V>(
-    left_template: &TreeTN<IdxTensor, V>,
-    right_template: &TreeTN<IdxTensor, V>,
+    left: &PartitionedTreeTN<V>,
+    right: &PartitionedTreeTN<V>,
     output_sites: &[DynIndex],
 ) -> OutputSitePositions<V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let output_set: HashSet<&DynIndex> = output_sites.iter().collect();
-    let mut names = left_template.node_names();
-    names.sort();
+    let left_union = left.union_node_sites();
+    let right_union = right.union_node_sites();
     let mut positions = HashMap::with_capacity(output_sites.len());
-    for name in names {
-        for (axis, index) in left_template
-            .node_site_indices(&name)
-            .unwrap_or_default()
-            .into_iter()
-            .enumerate()
-        {
-            if output_set.contains(&index) {
+    for (name, sites) in &left_union {
+        for (axis, index) in sites.iter().enumerate() {
+            if output_set.contains(index) {
                 positions.insert(index.clone(), (name.clone(), 0u8, axis, index.dim));
             }
         }
-        for (axis, index) in right_template
-            .node_site_indices(&name)
-            .unwrap_or_default()
-            .into_iter()
-            .enumerate()
-        {
-            if output_set.contains(&index) {
+    }
+    for (name, sites) in &right_union {
+        for (axis, index) in sites.iter().enumerate() {
+            if output_set.contains(index) {
                 positions.insert(index.clone(), (name.clone(), 1u8, axis, index.dim));
             }
         }
@@ -414,12 +405,22 @@ where
             rights.iter().map(|right| right.projector()).collect();
         let right_index = ProjectorIndex::new(&right_projectors);
         let mut outputs: Vec<Projector> = Vec::new();
+        let any_implicit =
+            self.has_implicit_identity_patches() || other.has_implicit_identity_patches();
         for left in self.data.values() {
             for position in right_index.overlapping(left.projector()) {
                 let Some(merged) = left.projector().intersection(right_projectors[position]) else {
                     continue;
                 };
-                outputs.push(merged.filter_indices(&output_sites));
+                if any_implicit {
+                    let pair_out = crate::subdomain_tree_tn::contraction_output_site_indices(
+                        left.data(),
+                        rights[position].data(),
+                    )?;
+                    outputs.push(merged.filter_indices(&pair_out));
+                } else {
+                    outputs.push(merged.filter_indices(&output_sites));
+                }
             }
         }
         let output_references: Vec<&Projector> = outputs.iter().collect();
@@ -428,14 +429,24 @@ where
         }
 
         let fixed = fixed_projector_indices(&outputs);
-        let (left_sites, _) = left_template
-            .data()
-            .all_site_indices()
-            .map_err(PartitionedTreeTNError::from)?;
-        let (right_sites, _) = right_template
-            .data()
-            .all_site_indices()
-            .map_err(PartitionedTreeTNError::from)?;
+        let left_sites: Vec<DynIndex> = if any_implicit {
+            self.union_node_sites().into_values().flatten().collect()
+        } else {
+            left_template
+                .data()
+                .all_site_indices()
+                .map_err(PartitionedTreeTNError::from)?
+                .0
+        };
+        let right_sites: Vec<DynIndex> = if any_implicit {
+            other.union_node_sites().into_values().flatten().collect()
+        } else {
+            right_template
+                .data()
+                .all_site_indices()
+                .map_err(PartitionedTreeTNError::from)?
+                .0
+        };
         let on = |sites: &[DynIndex]| -> Vec<DynIndex> {
             fixed
                 .iter()
@@ -469,9 +480,7 @@ where
         self.validate_contents()?;
         other.validate_contents()?;
         nonempty_templates(self, other)?;
-        let Some((left_template, right_template, output_sites)) =
-            prepare_contraction(self, other, center)?
-        else {
+        let Some((_, _, output_sites)) = prepare_contraction(self, other, center)? else {
             return Err(PartitionedTreeTNError::Empty);
         };
         let derived_coverage =
@@ -499,8 +508,7 @@ where
             derived_coverage
         };
 
-        let site_positions =
-            output_site_positions(left_template.data(), right_template.data(), &output_sites);
+        let site_positions = output_site_positions(self, other, &output_sites);
         if let Some(sites) = item_sites {
             // Validate item_sites against the output site space up front so
             // invalid or contracted sites are rejected even when `wanted` is

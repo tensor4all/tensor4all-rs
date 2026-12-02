@@ -75,6 +75,7 @@ where
     /// ```
     pub fn norm_squared_on_lanes(&self, lanes: &mut TenferroLanes) -> Result<f64> {
         self.validate_contents()?;
+        self.ensure_no_implicit_identity("norm_squared_on_lanes")?;
         ensure_covered(&Projector::new(), self.coverage())?;
         ensure_no_derived_regions(self.derived_regions())?;
         let patches = self.ordered_patches();
@@ -146,6 +147,7 @@ where
     /// ```
     pub fn norm_on_lanes(&self, lanes: &mut TenferroLanes) -> Result<f64> {
         self.validate_contents()?;
+        self.ensure_no_implicit_identity("norm_on_lanes")?;
         ensure_covered(&Projector::new(), self.coverage())?;
         ensure_no_derived_regions(self.derived_regions())?;
         let patches = self.ordered_patches();
@@ -214,6 +216,7 @@ where
     pub fn patch_norms_on_lanes(&self, lanes: &mut TenferroLanes) -> Result<Vec<(Projector, f64)>> {
         self.validate_contents()?;
         ensure_no_derived_regions(self.derived_regions())?;
+        self.ensure_no_implicit_identity("patch_norms_on_lanes")?;
         let items: Vec<(&Projector, &SubDomainTreeTN<V>)> = self.iter().collect();
         let results = run_in_lanes(lanes, items, |(projector, patch), session| {
             let mut data = patch.data().clone();
@@ -301,6 +304,8 @@ where
         other.validate_contents()?;
         ensure_no_derived_regions(self.derived_regions())?;
         ensure_no_derived_regions(other.derived_regions())?;
+        self.ensure_no_implicit_identity("patch_distances_on_lanes")?;
+        other.ensure_no_implicit_identity("patch_distances_on_lanes")?;
 
         let first_left_only = self
             .iter()

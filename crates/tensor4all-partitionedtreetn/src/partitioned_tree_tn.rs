@@ -828,8 +828,17 @@ where
     pub(crate) fn from_disjoint_subdomains(subdomains: Vec<SubDomainTreeTN<V>>) -> Result<Self> {
         if let Some(template) = subdomains.first() {
             let dtype = template.scalar_kind()?;
+            let any_implicit = subdomains
+                .iter()
+                .any(SubDomainTreeTN::has_implicit_identity_nodes);
             for candidate in subdomains.iter().skip(1) {
-                ensure_same_tree_structure(template.data(), candidate.data())?;
+                if any_implicit {
+                    crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                        template, candidate,
+                    )?;
+                } else {
+                    ensure_same_tree_structure(template.data(), candidate.data())?;
+                }
                 ensure_same_dtype(dtype, candidate.scalar_kind()?)?;
             }
         }
@@ -906,7 +915,13 @@ where
         self.validate_contents()?;
         subdomain.validate_invariants()?;
         if let Some(template) = self.data.values().next() {
-            ensure_same_tree_structure(template.data(), subdomain.data())?;
+            if template.has_implicit_identity_nodes() || subdomain.has_implicit_identity_nodes() {
+                crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                    template, &subdomain,
+                )?;
+            } else {
+                ensure_same_tree_structure(template.data(), subdomain.data())?;
+            }
             ensure_same_dtype(template.scalar_kind()?, subdomain.scalar_kind()?)?;
         } else if !self.derived_regions.is_empty() {
             let (sites, _) = subdomain
@@ -970,7 +985,13 @@ where
         ensure_no_derived_regions(other.derived_regions())?;
 
         if let (Some(left), Some(right)) = (self.data.values().next(), other.data.values().next()) {
-            ensure_same_tree_structure(left.data(), right.data())?;
+            if left.has_implicit_identity_nodes() || right.has_implicit_identity_nodes() {
+                crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                    left, right,
+                )?;
+            } else {
+                ensure_same_tree_structure(left.data(), right.data())?;
+            }
             ensure_same_dtype(left.scalar_kind()?, right.scalar_kind()?)?;
         } else if self.data.is_empty()
             && !self.derived_regions.is_empty()
@@ -1375,6 +1396,8 @@ where
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] for an empty operand,
+    /// [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when one operand
+    /// carries implicit-identity nodes and the other is a full partition,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`], or
     /// [`PartitionedTreeTNError::DTypeMismatch`] before patch shortcuts,
@@ -1528,14 +1551,20 @@ where
         self.validate_contents()?;
         let mut data = HashMap::with_capacity(self.data.len());
         for (projector, patch) in &self.data {
-            let scaled = patch
-                .data()
-                .scale(scalar.clone())
-                .map_err(PartitionedTreeTNError::from)?;
-            data.insert(
-                projector.clone(),
-                SubDomainTreeTN::new(scaled, projector.clone())?,
-            );
+            let scaled_patch = if patch.has_implicit_identity_nodes() {
+                crate::subdomain_tree_tn::implicit_identity::scale_implicit_identity_patch(
+                    patch,
+                    scalar.clone(),
+                    None,
+                )?
+            } else {
+                let scaled = patch
+                    .data()
+                    .scale(scalar.clone())
+                    .map_err(PartitionedTreeTNError::from)?;
+                SubDomainTreeTN::new(scaled, projector.clone())?
+            };
+            data.insert(projector.clone(), scaled_patch);
         }
         Ok(Self {
             data,
@@ -1585,6 +1614,8 @@ where
         other.validate_contents()?;
         ensure_no_derived_regions(self.derived_regions())?;
         ensure_no_derived_regions(other.derived_regions())?;
+        self.ensure_no_implicit_identity("inner")?;
+        other.ensure_no_implicit_identity("inner")?;
         let (left_template, right_template) = nonempty_templates(self, other)?;
         ensure_same_tree_structure(left_template.data(), right_template.data())?;
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
@@ -1642,6 +1673,8 @@ where
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] for an empty operand,
+    /// [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when one operand
+    /// carries implicit-identity nodes and the other is a full partition,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`],
     /// [`PartitionedTreeTNError::DTypeMismatch`],
@@ -1708,7 +1741,22 @@ where
         ensure_no_derived_regions(self.derived_regions())?;
         ensure_no_derived_regions(other.derived_regions())?;
         let (left_template, right_template) = nonempty_templates(self, other)?;
-        ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        let left_imp = self.has_implicit_identity_patches();
+        let right_imp = other.has_implicit_identity_patches();
+        if left_imp != right_imp {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "axpby",
+                reason: "cannot combine an implicit-identity partition with a full partition",
+            });
+        }
+        if left_imp {
+            crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                left_template,
+                right_template,
+            )?;
+        } else {
+            ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        }
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
         if let Some((center, _)) = truncation {
             ensure_center(left_template.data(), center)?;
@@ -1759,9 +1807,24 @@ where
         let mut data = HashMap::with_capacity(self.data.len() + other.data.len());
         for (projector, left) in &self.data {
             let mut combined = if let Some(right) = other.data.get(projector) {
-                let tree = TreeTN::axpby(left.data(), a.clone(), right.data(), b.clone())
-                    .map_err(PartitionedTreeTNError::from)?;
-                SubDomainTreeTN::new(tree, projector.clone())?
+                if left.has_implicit_identity_nodes() || right.has_implicit_identity_nodes() {
+                    crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
+                        left,
+                        right,
+                        Some((a.clone(), b.clone())),
+                        None,
+                    )?
+                } else {
+                    let tree = TreeTN::axpby(left.data(), a.clone(), right.data(), b.clone())
+                        .map_err(PartitionedTreeTNError::from)?;
+                    SubDomainTreeTN::new(tree, projector.clone())?
+                }
+            } else if left.has_implicit_identity_nodes() {
+                crate::subdomain_tree_tn::implicit_identity::scale_implicit_identity_patch(
+                    left,
+                    a.clone(),
+                    None,
+                )?
             } else {
                 let tree = left
                     .data()
@@ -1776,11 +1839,19 @@ where
         }
         for (projector, right) in &other.data {
             if !self.data.contains_key(projector) {
-                let tree = right
-                    .data()
-                    .scale(b.clone())
-                    .map_err(PartitionedTreeTNError::from)?;
-                let mut scaled = SubDomainTreeTN::new(tree, projector.clone())?;
+                let mut scaled = if right.has_implicit_identity_nodes() {
+                    crate::subdomain_tree_tn::implicit_identity::scale_implicit_identity_patch(
+                        right,
+                        b.clone(),
+                        None,
+                    )?
+                } else {
+                    let tree = right
+                        .data()
+                        .scale(b.clone())
+                        .map_err(PartitionedTreeTNError::from)?;
+                    SubDomainTreeTN::new(tree, projector.clone())?
+                };
                 if let Some((center, options)) = truncation {
                     scaled.truncate(center, options)?;
                 }
@@ -1809,7 +1880,22 @@ where
         ensure_no_derived_regions(self.derived_regions())?;
         ensure_no_derived_regions(other.derived_regions())?;
         let (left_template, right_template) = nonempty_templates(self, other)?;
-        ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        let left_imp = self.has_implicit_identity_patches();
+        let right_imp = other.has_implicit_identity_patches();
+        if left_imp != right_imp {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "add",
+                reason: "cannot add an implicit-identity partition with a full partition",
+            });
+        }
+        if left_imp {
+            crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                left_template,
+                right_template,
+            )?;
+        } else {
+            ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        }
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
         if let Some((center, _)) = truncation {
             ensure_center(left_template.data(), center)?;
@@ -1860,7 +1946,15 @@ where
         let mut data = HashMap::with_capacity(self.data.len() + other.data.len());
         for (projector, left) in &self.data {
             if let Some(right) = other.data.get(projector) {
-                let mut sum = left.add(right)?;
+                let mut sum = if left.has_implicit_identity_nodes()
+                    || right.has_implicit_identity_nodes()
+                {
+                    crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
+                        left, right, None, None,
+                    )?
+                } else {
+                    left.add(right)?
+                };
                 if let Some((center, options)) = truncation {
                     sum.truncate(center, options)?;
                 }
@@ -1914,6 +2008,8 @@ where
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] for an empty operand,
+    /// [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when one operand
+    /// carries implicit-identity nodes and the other is a full partition,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`], or
     /// [`PartitionedTreeTNError::DTypeMismatch`] before pair iteration,
@@ -1985,12 +2081,20 @@ where
             rights.iter().map(|right| right.projector()).collect();
         let right_index = ProjectorIndex::new(&right_projectors);
         let mut outputs: Vec<Projector> = Vec::new();
+        let any_implicit =
+            self.has_implicit_identity_patches() || other.has_implicit_identity_patches();
         for left in self.data.values() {
             for position in right_index.overlapping(left.projector()) {
                 let Some(merged) = left.projector().intersection(right_projectors[position]) else {
                     continue;
                 };
-                outputs.push(merged.filter_indices(&output_sites));
+                if any_implicit {
+                    let pair_out =
+                        contraction_output_site_indices(left.data(), rights[position].data())?;
+                    outputs.push(merged.filter_indices(&pair_out));
+                } else {
+                    outputs.push(merged.filter_indices(&output_sites));
+                }
             }
         }
         let output_references: Vec<&Projector> = outputs.iter().collect();
@@ -1999,14 +2103,24 @@ where
         }
 
         let fixed = fixed_projector_indices(&outputs);
-        let (left_sites, _) = left_template
-            .data()
-            .all_site_indices()
-            .map_err(PartitionedTreeTNError::from)?;
-        let (right_sites, _) = right_template
-            .data()
-            .all_site_indices()
-            .map_err(PartitionedTreeTNError::from)?;
+        let left_sites: Vec<DynIndex> = if any_implicit {
+            self.union_node_sites().into_values().flatten().collect()
+        } else {
+            left_template
+                .data()
+                .all_site_indices()
+                .map_err(PartitionedTreeTNError::from)?
+                .0
+        };
+        let right_sites: Vec<DynIndex> = if any_implicit {
+            other.union_node_sites().into_values().flatten().collect()
+        } else {
+            right_template
+                .data()
+                .all_site_indices()
+                .map_err(PartitionedTreeTNError::from)?
+                .0
+        };
         let on = |sites: &[DynIndex]| -> Vec<DynIndex> {
             fixed
                 .iter()
@@ -2287,13 +2401,20 @@ where
             .map(|right| right.projector())
             .collect();
         let right_index = ProjectorIndex::new(&right_projectors);
+        let any_implicit =
+            self.has_implicit_identity_patches() || other.has_implicit_identity_patches();
         for left in left_patches {
             for position in right_index.overlapping(left.projector()) {
                 let right = right_patches[position];
                 let Some(merged) = left.projector().intersection(right.projector()) else {
                     continue;
                 };
-                let output = merged.filter_indices(&output_sites);
+                let output = if any_implicit {
+                    let pair_out = contraction_output_site_indices(left.data(), right.data())?;
+                    merged.filter_indices(&pair_out)
+                } else {
+                    merged.filter_indices(&output_sites)
+                };
                 if wanted.is_some_and(|wanted| !wanted.contains(&output)) {
                     continue;
                 }
@@ -2389,6 +2510,7 @@ where
         engine: SumEngine,
     ) -> Result<ExactSum<tensor4all_core::IdxTensor, V>> {
         self.validate_contents()?;
+        self.ensure_no_implicit_identity("to_treetn")?;
         ensure_covered(&Projector::new(), self.coverage())?;
         ensure_no_derived_regions(self.derived_regions())?;
         if self.is_empty() {
@@ -2401,6 +2523,42 @@ where
             .map(|(_, patch)| patch.data())
             .collect();
         TreeTN::exact_sum(&data, engine).map_err(PartitionedTreeTNError::from)
+    }
+
+    pub(crate) fn has_implicit_identity_patches(&self) -> bool {
+        self.data
+            .values()
+            .any(SubDomainTreeTN::has_implicit_identity_nodes)
+    }
+
+    pub(crate) fn union_node_sites(&self) -> std::collections::BTreeMap<V, Vec<DynIndex>> {
+        let mut union: std::collections::BTreeMap<V, Vec<DynIndex>> =
+            std::collections::BTreeMap::new();
+        for patch in self.ordered_patches() {
+            let mut names = patch.data().node_names();
+            names.sort();
+            for name in names {
+                let entry = union.entry(name.clone()).or_default();
+                if let Some(sites) = patch.data().node_site_indices(&name) {
+                    for site in sites {
+                        if !entry.contains(&site) {
+                            entry.push(site);
+                        }
+                    }
+                }
+            }
+        }
+        union
+    }
+
+    pub(crate) fn ensure_no_implicit_identity(&self, operation: &'static str) -> Result<()> {
+        if self.has_implicit_identity_patches() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation,
+                reason: "operation requires explicit site dimensions on all nodes",
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_contents(&self) -> Result<()> {
@@ -2418,9 +2576,49 @@ where
     }
 
     if let Some(template) = candidates.first() {
-        for candidate in candidates.iter().skip(1) {
-            ensure_same_tree_structure(template.data(), candidate.data())?;
-            ensure_same_dtype(template.scalar_kind()?, candidate.scalar_kind()?)?;
+        let any_implicit = candidates.iter().any(|c| c.has_implicit_identity_nodes());
+        if any_implicit {
+            let mut node_sites: std::collections::BTreeMap<V, Vec<DynIndex>> =
+                std::collections::BTreeMap::new();
+            let mut index_owner: HashMap<DynIndex, (V, usize)> = HashMap::new();
+            for candidate in candidates {
+                ensure_same_topology(template.data(), candidate.data())?;
+                ensure_same_dtype(template.scalar_kind()?, candidate.scalar_kind()?)?;
+                for name in candidate.data().node_names() {
+                    if candidate.is_implicit_identity(&name) {
+                        continue;
+                    }
+                    let sites = candidate
+                        .data()
+                        .node_site_indices(&name)
+                        .unwrap_or_default();
+                    if !sites.is_empty() {
+                        if let Some(existing) = node_sites.get(&name) {
+                            if existing.len() != sites.len()
+                                || sites.iter().any(|s| !existing.contains(s))
+                            {
+                                return Err(PartitionedTreeTNError::SiteIndexMismatch);
+                            }
+                        } else {
+                            node_sites.insert(name.clone(), sites.clone());
+                        }
+                    }
+                    for site in sites {
+                        if let Some((owner, dim)) = index_owner.get(&site) {
+                            if owner != &name || *dim != site.dim {
+                                return Err(PartitionedTreeTNError::SiteIndexMismatch);
+                            }
+                        } else {
+                            index_owner.insert(site.clone(), (name.clone(), site.dim));
+                        }
+                    }
+                }
+            }
+        } else {
+            for candidate in candidates.iter().skip(1) {
+                ensure_same_tree_structure(template.data(), candidate.data())?;
+                ensure_same_dtype(template.scalar_kind()?, candidate.scalar_kind()?)?;
+            }
         }
     }
 
@@ -2468,11 +2666,49 @@ where
     };
     ensure_same_topology(left_template.data(), right_template.data())?;
     ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
-    validate_contraction_site_assignment(left_template.data(), right_template.data())?;
+    let any_implicit =
+        left.has_implicit_identity_patches() || right.has_implicit_identity_patches();
+    if any_implicit {
+        use tensor4all_core::IndexLike;
+        let left_union = left.union_node_sites();
+        let right_union = right.union_node_sites();
+        for (l_node, l_sites) in &left_union {
+            for l_idx in l_sites {
+                for (r_node, r_sites) in &right_union {
+                    for r_idx in r_sites {
+                        if l_idx == r_idx && l_idx.dim != r_idx.dim {
+                            return Err(PartitionedTreeTNError::SiteIndexMismatch);
+                        }
+                        if l_idx.is_contractable(r_idx) && l_node != r_node {
+                            return Err(PartitionedTreeTNError::SiteIndexMismatch);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        validate_contraction_site_assignment(left_template.data(), right_template.data())?;
+    }
     ensure_center(left_template.data(), center)?;
     ensure_center(right_template.data(), center)?;
-    let output_sites =
-        contraction_output_site_indices(left_template.data(), right_template.data())?;
+    let output_sites = if any_implicit {
+        use tensor4all_core::IndexLike;
+        let left_all: Vec<DynIndex> = left.union_node_sites().into_values().flatten().collect();
+        let right_all: Vec<DynIndex> = right.union_node_sites().into_values().flatten().collect();
+        let mut out: Vec<DynIndex> = left_all
+            .iter()
+            .filter(|idx| !right_all.iter().any(|other| idx.is_contractable(other)))
+            .cloned()
+            .collect();
+        for idx in &right_all {
+            if !left_all.iter().any(|other| idx.is_contractable(other)) && !out.contains(idx) {
+                out.push(idx.clone());
+            }
+        }
+        out
+    } else {
+        contraction_output_site_indices(left_template.data(), right_template.data())?
+    };
     Ok(Some((left_template, right_template, output_sites)))
 }
 
@@ -2649,10 +2885,17 @@ where
                     .insert(new_index.clone(), coord)
                     .map_err(anyhow::Error::new)?;
             }
-            data.insert(
-                new_proj.clone(),
-                SubDomainTreeTN::new(new_tree, new_proj).map_err(anyhow::Error::new)?,
-            );
+            let rebuilt = if let Some(imp) = patch.implicit_identity_nodes() {
+                SubDomainTreeTN::with_implicit_identity_nodes(
+                    new_tree,
+                    new_proj.clone(),
+                    imp.iter().cloned(),
+                )
+            } else {
+                SubDomainTreeTN::new(new_tree, new_proj.clone())
+            }
+            .map_err(anyhow::Error::new)?;
+            data.insert(new_proj, rebuilt);
         }
         let coverage = match &self.coverage {
             None => None,

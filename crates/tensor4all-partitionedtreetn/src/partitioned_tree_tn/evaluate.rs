@@ -195,6 +195,7 @@ where
         indices: &[DynIndex],
         values: ColMajorArrayRef<'_, usize>,
     ) -> Result<Vec<AnyScalar>> {
+        self.ensure_no_implicit_identity("evaluate_batched")?;
         let &[rows, n_points] = values.shape() else {
             return Err(invalid("values must be a two-dimensional array"));
         };
@@ -396,6 +397,7 @@ where
         values: ColMajorArrayRef<'_, usize>,
         lanes: &mut TenferroLanes,
     ) -> Result<Vec<AnyScalar>> {
+        self.ensure_no_implicit_identity("evaluate_batched_on_lanes")?;
         let &[rows, n_points] = values.shape() else {
             return Err(invalid_on_lanes("values must be a two-dimensional array"));
         };

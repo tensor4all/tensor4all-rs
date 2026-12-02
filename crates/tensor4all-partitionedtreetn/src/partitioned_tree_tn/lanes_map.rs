@@ -224,6 +224,12 @@ where
     pub fn conj_on_lanes(&self, lanes: &mut TenferroLanes) -> Result<Self> {
         self.try_map_patches_on_lanes(
             |patch, session| {
+                if patch.has_implicit_identity_nodes() {
+                    return crate::subdomain_tree_tn::implicit_identity::conj_implicit_identity_patch(
+                        patch,
+                        Some(session),
+                    );
+                }
                 let mut data = patch.data().clone();
                 for node in data.node_indices() {
                     if let Some(tensor) = data.tensor_mut(node) {

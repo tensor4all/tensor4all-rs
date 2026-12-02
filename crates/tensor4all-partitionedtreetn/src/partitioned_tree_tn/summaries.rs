@@ -161,6 +161,8 @@ where
         other.validate_contents()?;
         ensure_no_derived_regions(self.derived_regions())?;
         ensure_no_derived_regions(other.derived_regions())?;
+        self.ensure_no_implicit_identity("patch_distances")?;
+        other.ensure_no_implicit_identity("patch_distances")?;
 
         let first_left_only = self
             .iter()

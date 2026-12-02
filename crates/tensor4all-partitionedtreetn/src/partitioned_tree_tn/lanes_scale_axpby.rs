@@ -119,19 +119,29 @@ where
                     message: "missing patch for scheduled projector".to_string(),
                 }));
             };
-            let scaled = match patch
-                .data()
-                .scale_on_session(scalar.clone(), &mut session)
-                .map_err(PartitionedTreeTNError::from)
-            {
-                Ok(tree) => tree,
-                Err(err) => return Err(record_err(err)),
-            };
-            let subdomain =
+            let subdomain = if patch.has_implicit_identity_nodes() {
+                match crate::subdomain_tree_tn::implicit_identity::scale_implicit_identity_patch(
+                    patch,
+                    scalar.clone(),
+                    Some(&mut session),
+                ) {
+                    Ok(sub) => sub,
+                    Err(err) => return Err(record_err(err)),
+                }
+            } else {
+                let scaled = match patch
+                    .data()
+                    .scale_on_session(scalar.clone(), &mut session)
+                    .map_err(PartitionedTreeTNError::from)
+                {
+                    Ok(tree) => tree,
+                    Err(err) => return Err(record_err(err)),
+                };
                 match SubDomainTreeTN::new_on_session(scaled, projector.clone(), &mut session) {
                     Ok(sub) => sub,
                     Err(err) => return Err(record_err(err)),
-                };
+                }
+            };
             Ok((projector, subdomain))
         });
 
@@ -222,6 +232,8 @@ where
     /// Returns [`PartitionedTreeTNError::InvalidOptions`] for an invalid
     /// truncation option before any other check,
     /// [`PartitionedTreeTNError::Empty`] for an empty operand,
+    /// [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when one operand
+    /// carries implicit-identity nodes and the other is a full partition,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`],
     /// [`PartitionedTreeTNError::DTypeMismatch`],
@@ -283,12 +295,46 @@ where
         ensure_no_derived_regions(self.derived_regions())?;
         ensure_no_derived_regions(other.derived_regions())?;
         let (left_template, right_template) = nonempty_templates(self, other)?;
-        ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        let left_imp = self.has_implicit_identity_patches();
+        let right_imp = other.has_implicit_identity_patches();
+        if left_imp != right_imp {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "axpby",
+                reason: "cannot combine an implicit-identity partition with a full partition",
+            });
+        }
+        if left_imp {
+            crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                left_template,
+                right_template,
+            )?;
+        } else {
+            ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        }
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
         ensure_center(left_template.data(), center)?;
         ensure_center(right_template.data(), center)?;
 
-        let site_positions = template_site_positions(left_template.data());
+        let site_positions = if left_imp || right_imp {
+            let mut merged = self.union_node_sites();
+            for (node, sites) in other.union_node_sites() {
+                let entry = merged.entry(node).or_default();
+                for s in sites {
+                    if !entry.contains(&s) {
+                        entry.push(s);
+                    }
+                }
+            }
+            let mut positions = HashMap::new();
+            for (name, sites) in merged {
+                for (axis, index) in sites.into_iter().enumerate() {
+                    positions.insert(index.clone(), (name.clone(), axis, index.dim));
+                }
+            }
+            positions
+        } else {
+            template_site_positions(left_template.data())
+        };
 
         let unclipped_keys: Vec<Projector> =
             if ensure_union_disjoint(&self.data, &other.data).is_ok() {
@@ -384,72 +430,110 @@ where
                 };
                 let mut combined = match (left_patch, right_patch) {
                     (Some(left), Some(right)) => {
-                        let lhs = match left
-                            .data()
-                            .scale_on_session(a.clone(), &mut session)
+                        if left.has_implicit_identity_nodes() || right.has_implicit_identity_nodes()
+                        {
+                            match crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
+                                &left,
+                                &right,
+                                Some((a.clone(), b.clone())),
+                                Some(&mut session),
+                            ) {
+                                Ok(sub) => sub,
+                                Err(err) => return Err(record_err(err)),
+                            }
+                        } else {
+                            let lhs = match left
+                                .data()
+                                .scale_on_session(a.clone(), &mut session)
+                                .map_err(PartitionedTreeTNError::from)
+                            {
+                                Ok(tree) => tree,
+                                Err(err) => return Err(record_err(err)),
+                            };
+                            let rhs = match right
+                                .data()
+                                .scale_on_session(b.clone(), &mut session)
+                                .map_err(PartitionedTreeTNError::from)
+                            {
+                                Ok(tree) => tree,
+                                Err(err) => return Err(record_err(err)),
+                            };
+                            let sum = match TreeTN::exact_sum_on_session(
+                                &[&lhs, &rhs],
+                                SumEngine::Binary,
+                                &mut session,
+                            )
                             .map_err(PartitionedTreeTNError::from)
-                        {
-                            Ok(tree) => tree,
-                            Err(err) => return Err(record_err(err)),
-                        };
-                        let rhs = match right
-                            .data()
-                            .scale_on_session(b.clone(), &mut session)
-                            .map_err(PartitionedTreeTNError::from)
-                        {
-                            Ok(tree) => tree,
-                            Err(err) => return Err(record_err(err)),
-                        };
-                        let sum = match TreeTN::exact_sum_on_session(
-                            &[&lhs, &rhs],
-                            SumEngine::Binary,
-                            &mut session,
-                        )
-                        .map_err(PartitionedTreeTNError::from)
-                        {
-                            Ok(exact) => exact.network,
-                            Err(err) => return Err(record_err(err)),
-                        };
-                        match SubDomainTreeTN::new_on_session(sum, projector.clone(), &mut session)
-                        {
-                            Ok(sub) => sub,
-                            Err(err) => return Err(record_err(err)),
+                            {
+                                Ok(exact) => exact.network,
+                                Err(err) => return Err(record_err(err)),
+                            };
+                            match SubDomainTreeTN::new_on_session(
+                                sum,
+                                projector.clone(),
+                                &mut session,
+                            ) {
+                                Ok(sub) => sub,
+                                Err(err) => return Err(record_err(err)),
+                            }
                         }
                     }
                     (Some(left), None) => {
-                        let scaled = match left
-                            .data()
-                            .scale_on_session(a.clone(), &mut session)
-                            .map_err(PartitionedTreeTNError::from)
-                        {
-                            Ok(tree) => tree,
-                            Err(err) => return Err(record_err(err)),
-                        };
-                        match SubDomainTreeTN::new_on_session(
-                            scaled,
-                            projector.clone(),
-                            &mut session,
-                        ) {
-                            Ok(sub) => sub,
-                            Err(err) => return Err(record_err(err)),
+                        if left.has_implicit_identity_nodes() {
+                            match crate::subdomain_tree_tn::implicit_identity::scale_implicit_identity_patch(
+                                &left,
+                                a.clone(),
+                                Some(&mut session),
+                            ) {
+                                Ok(sub) => sub,
+                                Err(err) => return Err(record_err(err)),
+                            }
+                        } else {
+                            let scaled = match left
+                                .data()
+                                .scale_on_session(a.clone(), &mut session)
+                                .map_err(PartitionedTreeTNError::from)
+                            {
+                                Ok(tree) => tree,
+                                Err(err) => return Err(record_err(err)),
+                            };
+                            match SubDomainTreeTN::new_on_session(
+                                scaled,
+                                projector.clone(),
+                                &mut session,
+                            ) {
+                                Ok(sub) => sub,
+                                Err(err) => return Err(record_err(err)),
+                            }
                         }
                     }
                     (None, Some(right)) => {
-                        let scaled = match right
-                            .data()
-                            .scale_on_session(b.clone(), &mut session)
-                            .map_err(PartitionedTreeTNError::from)
-                        {
-                            Ok(tree) => tree,
-                            Err(err) => return Err(record_err(err)),
-                        };
-                        match SubDomainTreeTN::new_on_session(
-                            scaled,
-                            projector.clone(),
-                            &mut session,
-                        ) {
-                            Ok(sub) => sub,
-                            Err(err) => return Err(record_err(err)),
+                        if right.has_implicit_identity_nodes() {
+                            match crate::subdomain_tree_tn::implicit_identity::scale_implicit_identity_patch(
+                                &right,
+                                b.clone(),
+                                Some(&mut session),
+                            ) {
+                                Ok(sub) => sub,
+                                Err(err) => return Err(record_err(err)),
+                            }
+                        } else {
+                            let scaled = match right
+                                .data()
+                                .scale_on_session(b.clone(), &mut session)
+                                .map_err(PartitionedTreeTNError::from)
+                            {
+                                Ok(tree) => tree,
+                                Err(err) => return Err(record_err(err)),
+                            };
+                            match SubDomainTreeTN::new_on_session(
+                                scaled,
+                                projector.clone(),
+                                &mut session,
+                            ) {
+                                Ok(sub) => sub,
+                                Err(err) => return Err(record_err(err)),
+                            }
                         }
                     }
                     (None, None) => continue,

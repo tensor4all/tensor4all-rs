@@ -36,7 +36,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`PartitionedTreeTNError::DTypeMismatch`] when the patch's scalar
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when the
+    /// patch carries implicit-identity nodes,
+    /// [`PartitionedTreeTNError::DTypeMismatch`] when the patch's scalar
     /// dtype differs from `T`, [`PartitionedTreeTNError::Empty`] or topology /
     /// projector invariant errors when the patch is invalid, or
     /// [`PartitionedTreeTNError::TensorStorage`] /
@@ -67,6 +69,12 @@ where
     /// ```
     pub fn to_dense<T: TensorElement + Default>(&self) -> Result<IdxTensor> {
         self.validate_invariants()?;
+        if self.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "to_dense",
+                reason: "cannot materialize an implicit-identity patch without explicit in/out site indices",
+            });
+        }
         let expected_kind = scalar_kind_of::<T>()?;
         let actual_kind = self.scalar_kind()?;
         ensure_same_dtype(Some(expected_kind), actual_kind)?;
@@ -144,7 +152,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`PartitionedTreeTNError::OutsideCoverage`] when the partition
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes,
+    /// [`PartitionedTreeTNError::OutsideCoverage`] when the partition
     /// carries a coverage that does not cover the whole dense domain,
     /// [`PartitionedTreeTNError::DTypeMismatch`] when any patch's scalar
     /// dtype differs from `T`, [`PartitionedTreeTNError::VolumeOverflow`] when
@@ -192,6 +202,12 @@ where
         let expected_kind = scalar_kind_of::<T>()?;
         let entries = self.ordered_entries();
         let first_patch = entries[0].1;
+        if entries.iter().any(|(_, p)| p.has_implicit_identity_nodes()) {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "to_dense",
+                reason: "cannot materialize an implicit-identity partition without explicit in/out site indices",
+            });
+        }
         ensure_same_dtype(Some(expected_kind), first_patch.scalar_kind()?)?;
 
         let mut node_names = first_patch.data().node_names();

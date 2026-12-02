@@ -371,14 +371,48 @@ where
         ensure_no_derived_regions(self.derived_regions())?;
         ensure_no_derived_regions(other.derived_regions())?;
         let (left_template, right_template) = nonempty_templates(self, other)?;
-        ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        let left_imp = self.has_implicit_identity_patches();
+        let right_imp = other.has_implicit_identity_patches();
+        if left_imp != right_imp {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "add",
+                reason: "cannot add an implicit-identity partition with a full partition",
+            });
+        }
+        if left_imp {
+            crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                left_template,
+                right_template,
+            )?;
+        } else {
+            ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        }
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
         if let Some((center, _)) = truncation {
             ensure_center(left_template.data(), center)?;
             ensure_center(right_template.data(), center)?;
         }
 
-        let site_positions = template_site_positions(left_template.data());
+        let site_positions = if left_imp || right_imp {
+            let mut merged = self.union_node_sites();
+            for (node, sites) in other.union_node_sites() {
+                let entry = merged.entry(node).or_default();
+                for s in sites {
+                    if !entry.contains(&s) {
+                        entry.push(s);
+                    }
+                }
+            }
+            let mut positions = HashMap::new();
+            for (name, sites) in merged {
+                for (axis, index) in sites.into_iter().enumerate() {
+                    positions.insert(index.clone(), (name.clone(), axis, index.dim));
+                }
+            }
+            positions
+        } else {
+            template_site_positions(left_template.data())
+        };
 
         // Compute the unclipped target projector set purely from projector
         // metadata on the caller thread; tensor projections run inside
@@ -479,7 +513,19 @@ where
                 };
                 let patch = match (left_patch, right_patch) {
                     (Some(left), Some(right)) => {
-                        let mut sum = match left.add_on_session(&right, &mut session) {
+                        let sum_res = if left.has_implicit_identity_nodes()
+                            || right.has_implicit_identity_nodes()
+                        {
+                            crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
+                                &left,
+                                &right,
+                                None,
+                                Some(&mut session),
+                            )
+                        } else {
+                            left.add_on_session(&right, &mut session)
+                        };
+                        let mut sum = match sum_res {
                             Ok(sum) => sum,
                             Err(err) => return Err(record_err(err)),
                         };

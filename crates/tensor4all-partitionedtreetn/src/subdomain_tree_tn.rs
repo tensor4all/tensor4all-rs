@@ -1,8 +1,11 @@
 //! Eagerly projected TreeTN subdomains.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::hash::Hash;
+
+pub(crate) mod implicit_identity;
 
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
@@ -61,6 +64,7 @@ where
     projector: Projector,
     budget_squared: Option<f64>,
     order_key: PatchOrderKey<V>,
+    implicit_identity_nodes: Option<BTreeSet<V>>,
 }
 
 /// A crate-internal probe result; reports remain owned by the TreeTN layer.
@@ -303,6 +307,9 @@ where
         if let Some(budget_squared) = self.budget_squared {
             validate_budget_squared(budget_squared)?;
         }
+        if let Some(ref implicit) = self.implicit_identity_nodes {
+            implicit_identity::validate_implicit_identity_nodes(&self.data, implicit)?;
+        }
         Ok(())
     }
 
@@ -368,11 +375,27 @@ where
         projector: Projector,
         budget_squared: Option<f64>,
     ) -> Result<Self> {
+        Self::from_masked_data_with_implicit(data, projector, budget_squared, None)
+    }
+
+    pub(crate) fn from_masked_data_with_implicit(
+        data: TreeTN<IdxTensor, V>,
+        projector: Projector,
+        budget_squared: Option<f64>,
+        implicit_identity_nodes: Option<BTreeSet<V>>,
+    ) -> Result<Self> {
         validate_data(&data)?;
         validate_projector_against_data(&data, &projector)?;
         if let Some(budget_squared) = budget_squared {
             validate_budget_squared(budget_squared)?;
         }
+        let implicit_identity_nodes = match implicit_identity_nodes {
+            Some(set) if !set.is_empty() => {
+                implicit_identity::validate_implicit_identity_nodes(&data, &set)?;
+                Some(set)
+            }
+            _ => None,
+        };
         let order_key = build_order_key(&data, &projector);
         debug_assert!(
             !std::any::type_name::<PatchOrderKey<()>>().contains(std::any::type_name::<DynIndex>())
@@ -387,7 +410,22 @@ where
             projector,
             budget_squared,
             order_key,
+            implicit_identity_nodes,
         })
+    }
+
+    pub(crate) fn replace_data_preserving_implicit(
+        &mut self,
+        data: TreeTN<IdxTensor, V>,
+    ) -> Result<()> {
+        validate_data(&data)?;
+        validate_projector_against_data(&data, &self.projector)?;
+        if let Some(ref implicit) = self.implicit_identity_nodes {
+            implicit_identity::validate_implicit_identity_nodes(&data, implicit)?;
+        }
+        self.order_key = build_order_key(&data, &self.projector);
+        self.data = data;
+        Ok(())
     }
 
     /// Construct an eagerly projected subdomain from a TreeTN and projector.
@@ -585,7 +623,13 @@ where
         }
 
         let data = rebuild_masked_tree(&self.data, &additions)?;
-        Self::from_masked_data(data, merged_projector, self.budget_squared).map(Some)
+        Self::from_masked_data_with_implicit(
+            data,
+            merged_projector,
+            self.budget_squared,
+            self.implicit_identity_nodes.clone(),
+        )
+        .map(Some)
     }
 
     /// Project this subdomain onto `projector` on a caller-owned explicit `Session`.
@@ -660,7 +704,13 @@ where
         }
 
         let data = rebuild_masked_tree_on_session(&self.data, &additions, session)?;
-        Self::from_masked_data(data, merged_projector, self.budget_squared).map(Some)
+        Self::from_masked_data_with_implicit(
+            data,
+            merged_projector,
+            self.budget_squared,
+            self.implicit_identity_nodes.clone(),
+        )
+        .map(Some)
     }
 
     /// Add two subdomains with the same projector using strict TreeTN addition.
@@ -672,7 +722,9 @@ where
     /// # Errors
     ///
     /// Returns [`PartitionedTreeTNError::ProjectorMismatch`] when the projector
-    /// keys differ, [`PartitionedTreeTNError::TopologyMismatch`] or
+    /// keys differ, [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when
+    /// one operand carries implicit-identity nodes and the other is a full patch,
+    /// [`PartitionedTreeTNError::TopologyMismatch`] or
     /// [`PartitionedTreeTNError::SiteIndexMismatch`] when the TreeTN structures
     /// differ, [`PartitionedTreeTNError::DTypeMismatch`] for mixed scalar dtypes,
     /// or [`PartitionedTreeTNError::TreeTN`] for strict addition failures.
@@ -700,6 +752,22 @@ where
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn add(&self, other: &Self) -> Result<Self> {
+        if self.has_implicit_identity_nodes() != other.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "add",
+                reason: "cannot add an implicit-identity patch with a full patch",
+            });
+        }
+        if self.has_implicit_identity_nodes() {
+            self.validate_invariants()?;
+            other.validate_invariants()?;
+            implicit_identity::ensure_compatible_implicit_structure(self, other)?;
+            ensure_same_dtype(self.scalar_kind()?, other.scalar_kind()?)?;
+            if self.projector != other.projector {
+                return Err(PartitionedTreeTNError::ProjectorMismatch);
+            }
+            return implicit_identity::axpby_implicit_identity_patches(self, other, None, None);
+        }
         Self::exact_sum(&[self, other], SumEngine::Binary)
     }
 
@@ -714,6 +782,27 @@ where
         other: &Self,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     ) -> Result<Self> {
+        if self.has_implicit_identity_nodes() != other.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "add",
+                reason: "cannot add an implicit-identity patch with a full patch",
+            });
+        }
+        if self.has_implicit_identity_nodes() {
+            self.validate_invariants()?;
+            other.validate_invariants()?;
+            implicit_identity::ensure_compatible_implicit_structure(self, other)?;
+            ensure_same_dtype(self.scalar_kind()?, other.scalar_kind()?)?;
+            if self.projector != other.projector {
+                return Err(PartitionedTreeTNError::ProjectorMismatch);
+            }
+            return implicit_identity::axpby_implicit_identity_patches(
+                self,
+                other,
+                None,
+                Some(session),
+            );
+        }
         if self.node_count() != 1 {
             return self.add(other);
         }
@@ -779,6 +868,9 @@ where
     /// routines that sum patches document that.
     pub(crate) fn exact_sum(terms: &[&Self], engine: SumEngine) -> Result<Self> {
         let first = Self::validate_sum_terms(terms)?;
+        if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
+            return Self::exact_sum_checked(terms, engine);
+        }
         Self::build_exact_sum(first, terms, engine)
     }
 
@@ -797,6 +889,9 @@ where
         let first = Self::validate_sum_terms(terms)?;
         if terms.len() > 1 {
             Self::check_sum_size(terms, limit_bytes, operation)?;
+        }
+        if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
+            return Self::exact_sum_checked(terms, engine);
         }
         Self::build_exact_sum(first, terms, engine)
     }
@@ -831,6 +926,13 @@ where
     /// error [`exact_sum`](Self::exact_sum) returns.
     pub(crate) fn exact_sum_checked(terms: &[&Self], engine: SumEngine) -> Result<Self> {
         let first = terms.first().ok_or(PartitionedTreeTNError::Empty)?;
+        if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
+            let mut acc = (*first).clone();
+            for term in &terms[1..] {
+                acc = acc.add(term)?;
+            }
+            return Ok(acc);
+        }
         Self::build_exact_sum(first, terms, engine)
     }
 
@@ -843,6 +945,13 @@ where
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     ) -> Result<Self> {
         let first = terms.first().ok_or(PartitionedTreeTNError::Empty)?;
+        if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
+            let mut acc = (*first).clone();
+            for term in &terms[1..] {
+                acc = acc.add_on_session(term, session)?;
+            }
+            return Ok(acc);
+        }
         #[cfg(test)]
         EXACT_SUMS_BUILT.with(|count| count.set(count.get() + 1));
         let data: Vec<_> = terms.iter().map(|term| &term.data).collect();
@@ -856,6 +965,34 @@ where
     /// Compare the estimated size of the exact sum of validated `terms` with
     /// `limit_bytes`.
     fn check_sum_size(terms: &[&Self], limit_bytes: usize, operation: &'static str) -> Result<()> {
+        if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
+            // Conservative estimate for implicit-identity sums whose explicit supports may differ.
+            let max_elems: usize = terms
+                .iter()
+                .map(|t| {
+                    t.data
+                        .node_names()
+                        .iter()
+                        .filter_map(|n| t.data.node_index(n).and_then(|i| t.data.tensor(i)))
+                        .map(|ten| ten.indices().iter().map(|idx| idx.dim).product::<usize>())
+                        .sum::<usize>()
+                })
+                .max()
+                .unwrap_or(0);
+            let estimated_bytes = max_elems
+                .saturating_mul(16)
+                .saturating_mul(terms.len())
+                .saturating_mul(terms.len());
+            if estimated_bytes > limit_bytes {
+                return Err(PartitionedTreeTNError::GroupSumLimit {
+                    operation,
+                    terms: terms.len(),
+                    estimated_bytes,
+                    limit_bytes,
+                });
+            }
+            return Ok(());
+        }
         let data: Vec<_> = terms.iter().map(|term| &term.data).collect();
         let estimated_bytes = TreeTN::estimate_exact_sum_bytes(&data)?;
         if estimated_bytes > limit_bytes {
@@ -875,9 +1012,14 @@ where
         let (first, rest) = terms.split_first().ok_or(PartitionedTreeTNError::Empty)?;
         first.validate_invariants()?;
         let first_kind = first.scalar_kind()?;
+        let any_implicit = terms.iter().any(|t| t.has_implicit_identity_nodes());
         for term in rest {
             term.validate_invariants()?;
-            ensure_same_tree_structure(&first.data, &term.data)?;
+            if any_implicit {
+                implicit_identity::ensure_compatible_implicit_structure(first, term)?;
+            } else {
+                ensure_same_tree_structure(&first.data, &term.data)?;
+            }
             ensure_same_dtype(first_kind, term.scalar_kind()?)?;
             if first.projector != term.projector {
                 return Err(PartitionedTreeTNError::ProjectorMismatch);
@@ -938,6 +1080,11 @@ where
         validate_truncation_options(&options)?;
         self.validate_invariants()?;
         ensure_center(&self.data, center)?;
+        if self.has_implicit_identity_nodes() {
+            return implicit_identity::truncate_implicit_identity_patch(
+                self, center, options, None,
+            );
+        }
 
         let original = self.data.clone();
         let mut data = original.clone();
@@ -1017,6 +1164,14 @@ where
         validate_truncation_options(&options)?;
         self.validate_invariants()?;
         ensure_center(&self.data, center)?;
+        if self.has_implicit_identity_nodes() {
+            return implicit_identity::truncate_implicit_identity_patch(
+                self,
+                center,
+                options,
+                Some(session),
+            );
+        }
 
         let original = self.data.clone();
         let mut data = original.clone();
@@ -1112,6 +1267,27 @@ where
         let Some(merged) = self.prepare_pair_contraction(other, center, &options)? else {
             return Ok(None);
         };
+        if self.has_implicit_identity_nodes() || other.has_implicit_identity_nodes() {
+            if let Some((data, out_implicit)) =
+                implicit_identity::try_contract_implicit_identity_pair(
+                    self,
+                    other,
+                    center,
+                    &options,
+                    true,
+                    Some(session),
+                )?
+            {
+                return self
+                    .finish_pair_contraction_with_implicit(
+                        data,
+                        merged,
+                        Some(session),
+                        out_implicit,
+                    )
+                    .map(Some);
+            }
+        }
         let data = if self.max_bond_dim() == 1 || other.max_bond_dim() == 1 {
             if let Some((target, scalar, replacements, prefactor_is_left)) =
                 self.try_scalar_prefactor_pair(other, &options, true)
@@ -1156,6 +1332,22 @@ where
         let Some(merged) = self.prepare_pair_contraction(other, center, &options)? else {
             return Ok(None);
         };
+        if self.has_implicit_identity_nodes() || other.has_implicit_identity_nodes() {
+            if let Some((data, out_implicit)) =
+                implicit_identity::try_contract_implicit_identity_pair(
+                    self,
+                    other,
+                    center,
+                    &options,
+                    exact_unit_bonds,
+                    None,
+                )?
+            {
+                return self
+                    .finish_pair_contraction_with_implicit(data, merged, None, out_implicit)
+                    .map(Some);
+            }
+        }
         let data = if exact_unit_bonds && (self.max_bond_dim() == 1 || other.max_bond_dim() == 1) {
             if let Some((target, scalar, replacements, prefactor_is_left)) =
                 self.try_scalar_prefactor_pair(other, &options, false)
@@ -1267,11 +1459,8 @@ where
             if on_session {
                 let target_idx = target.data.node_index(&name)?;
                 let target_tensor = target.data.tensor(target_idx)?;
-                if tensor.storage_kind() != tensor4all_tensorbackend::StorageKind::Dense
-                    || tensor.content_digest().is_none()
-                    || target_tensor.tracks_grad()
-                    || target_tensor.storage_kind() != tensor4all_tensorbackend::StorageKind::Dense
-                    || target_tensor.content_digest().is_none()
+                if !implicit_identity::admits_on_session(tensor)
+                    || !implicit_identity::admits_on_session(target_tensor)
                 {
                     return None;
                 }
@@ -1402,6 +1591,16 @@ where
         merged_projector: Projector,
         session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
     ) -> Result<Self> {
+        self.finish_pair_contraction_with_implicit(data, merged_projector, session, None)
+    }
+
+    fn finish_pair_contraction_with_implicit(
+        &self,
+        data: TreeTN<IdxTensor, V>,
+        merged_projector: Projector,
+        session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
+        implicit_identity_nodes: Option<BTreeSet<V>>,
+    ) -> Result<Self> {
         let (site_indices, _) = data
             .all_site_indices()
             .map_err(PartitionedTreeTNError::from)?;
@@ -1413,7 +1612,12 @@ where
             Some(session) => rebuild_masked_tree_on_session(&data, &projector, session)?,
             None => rebuild_masked_tree(&data, &projector)?,
         };
-        Self::from_masked_data(data, projector, self.budget_squared)
+        Self::from_masked_data_with_implicit(
+            data,
+            projector,
+            self.budget_squared,
+            implicit_identity_nodes,
+        )
     }
 
     /// Compute the Frobenius norm without mutating the stored TreeTN.
@@ -1425,7 +1629,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`PartitionedTreeTNError::TreeTN`] when TreeTN canonicalization
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when the
+    /// patch carries implicit-identity nodes, or
+    /// [`PartitionedTreeTNError::TreeTN`] when TreeTN canonicalization
     /// or norm evaluation fails.
     ///
     /// # Examples
@@ -1446,6 +1652,12 @@ where
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn norm(&self) -> Result<f64> {
+        if self.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "norm",
+                reason: "cannot compute norm of an implicit-identity patch without explicit site dimensions",
+            });
+        }
         let mut data = self.data.clone();
         data.norm().map_err(PartitionedTreeTNError::from)
     }
@@ -1458,7 +1670,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`PartitionedTreeTNError::TreeTN`] when TreeTN canonicalization
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when the
+    /// patch carries implicit-identity nodes, or
+    /// [`PartitionedTreeTNError::TreeTN`] when TreeTN canonicalization
     /// or norm evaluation fails.
     ///
     /// # Examples
@@ -1478,6 +1692,12 @@ where
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn norm_squared(&self) -> Result<f64> {
+        if self.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "norm_squared",
+                reason: "cannot compute norm_squared of an implicit-identity patch without explicit site dimensions",
+            });
+        }
         let mut data = self.data.clone();
         data.norm_squared().map_err(PartitionedTreeTNError::from)
     }
@@ -1488,7 +1708,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`PartitionedTreeTNError::TopologyMismatch`] or
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when
+    /// either patch carries implicit-identity nodes,
+    /// [`PartitionedTreeTNError::TopologyMismatch`] or
     /// [`PartitionedTreeTNError::SiteIndexMismatch`] when the stored trees
     /// differ, [`PartitionedTreeTNError::DTypeMismatch`] for mixed scalar
     /// dtypes, and [`PartitionedTreeTNError::TreeTN`] when the TreeTN inner
@@ -1514,6 +1736,12 @@ where
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn inner(&self, other: &Self) -> Result<tensor4all_core::AnyScalar> {
+        if self.has_implicit_identity_nodes() || other.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "inner",
+                reason: "cannot compute inner product of implicit-identity patches without explicit site dimensions",
+            });
+        }
         self.validate_invariants()?;
         other.validate_invariants()?;
         ensure_same_tree_structure(&self.data, &other.data)?;
