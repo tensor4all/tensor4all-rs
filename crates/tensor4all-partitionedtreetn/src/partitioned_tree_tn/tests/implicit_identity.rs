@@ -1,0 +1,1483 @@
+//! Tests for full-topology implicit-identity patches (#1410 Step 2).
+
+use super::*;
+use crate::error::PartitionedTreeTNError;
+use hataori_tenferro::TenferroLanes;
+use tenferro_cpu::CpuEngine;
+use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
+use tensor4all_tensorbackend::with_default_backend;
+use tensor4all_treetn::{contraction::ContractionOptions, TreeTN, TruncationOptions};
+
+/// Build a 5-site chain state `0 - 1 - 2 - 3 - 4` with bond dim `bond_dim`
+/// and physical dim `2` at every site.
+fn build_chain_state(sites: &[DynIndex], bond_dim: usize, seed: u64) -> TreeTN<IdxTensor, usize> {
+    let n = sites.len();
+    let mut rng = Lcg(seed);
+    let bonds: Vec<DynIndex> = (0..n - 1).map(|_| DynIndex::new_dyn(bond_dim)).collect();
+    let mut tensors = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut indices = Vec::new();
+        if i > 0 {
+            indices.push(bonds[i - 1].clone());
+        }
+        indices.push(sites[i].clone());
+        if i + 1 < n {
+            indices.push(bonds[i].clone());
+        }
+        let len: usize = indices.iter().map(|idx| idx.dim).product();
+        let vals: Vec<f64> = (0..len).map(|_| rng.next_value()).collect();
+        tensors.push(IdxTensor::from_dense(indices, vals).unwrap());
+    }
+    TreeTN::from_tensors(tensors, (0..n).collect()).unwrap()
+}
+
+/// Build a 1-element site-free scalar `1.0_f64` tensor with the given dim-1 bonds.
+fn implicit_one_f64(bonds: Vec<DynIndex>) -> IdxTensor {
+    IdxTensor::from_dense(bonds, vec![1.0_f64]).unwrap()
+}
+
+/// Build a 2x2 dense matrix tensor on `(s_out, s_in)` with the given bonds.
+fn mat_tensor_f64(
+    s_out: &DynIndex,
+    s_in: &DynIndex,
+    bonds: Vec<DynIndex>,
+    mat: [f64; 4],
+) -> IdxTensor {
+    let mut indices = vec![s_out.clone(), s_in.clone()];
+    indices.extend(bonds);
+    IdxTensor::from_dense(indices, mat.to_vec()).unwrap()
+}
+
+/// Build a full-topology dense reference operator where `explicit_mats` gives
+/// the 2x2 matrix at explicit sites and all other sites hold the 2x2 identity.
+fn build_full_chain_operator(
+    s_out: &[DynIndex],
+    s_in: &[DynIndex],
+    explicit_mats: &[(usize, [f64; 4])],
+) -> TreeTN<IdxTensor, usize> {
+    let n = s_out.len();
+    let bonds: Vec<DynIndex> = (0..n - 1).map(|_| DynIndex::new_dyn(1)).collect();
+    let eye = [1.0, 0.0, 0.0, 1.0];
+    let mut tensors = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut node_bonds = Vec::new();
+        if i > 0 {
+            node_bonds.push(bonds[i - 1].clone());
+        }
+        if i + 1 < n {
+            node_bonds.push(bonds[i].clone());
+        }
+        let mat = explicit_mats
+            .iter()
+            .find(|(idx, _)| *idx == i)
+            .map(|(_, m)| *m)
+            .unwrap_or(eye);
+        tensors.push(mat_tensor_f64(&s_out[i], &s_in[i], node_bonds, mat));
+    }
+    TreeTN::from_tensors(tensors, (0..n).collect()).unwrap()
+}
+
+/// Build an implicit-identity chain operator where `explicit_mats` gives the
+/// 2x2 matrix at explicit sites and all other sites are implicit identity.
+fn build_implicit_chain_operator(
+    s_out: &[DynIndex],
+    s_in: &[DynIndex],
+    explicit_mats: &[(usize, [f64; 4])],
+    projector: Projector,
+) -> SubDomainTreeTN<usize> {
+    let n = s_out.len();
+    let bonds: Vec<DynIndex> = (0..n - 1).map(|_| DynIndex::new_dyn(1)).collect();
+    let mut tensors = Vec::with_capacity(n);
+    let mut implicit = Vec::new();
+    for i in 0..n {
+        let mut node_bonds = Vec::new();
+        if i > 0 {
+            node_bonds.push(bonds[i - 1].clone());
+        }
+        if i + 1 < n {
+            node_bonds.push(bonds[i].clone());
+        }
+        if let Some((_, mat)) = explicit_mats.iter().find(|(idx, _)| *idx == i) {
+            tensors.push(mat_tensor_f64(&s_out[i], &s_in[i], node_bonds, *mat));
+        } else {
+            tensors.push(implicit_one_f64(node_bonds));
+            implicit.push(i);
+        }
+    }
+    let tree = TreeTN::from_tensors(tensors, (0..n).collect()).unwrap();
+    SubDomainTreeTN::with_implicit_identity_nodes(tree, projector, implicit).unwrap()
+}
+
+#[test]
+fn constructor_getters_and_invariants() {
+    let s_in: Vec<_> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let op = build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(0, [1.0, 2.0, 3.0, 4.0])],
+        Projector::new(),
+    );
+    assert!(op.has_implicit_identity_nodes());
+    assert!(!op.is_implicit_identity(&0));
+    assert!(op.is_implicit_identity(&1));
+    assert!(op.is_implicit_identity(&2));
+
+    // Empty implicit set canonicalizes to false.
+    let full_tree = build_full_chain_operator(&s_out, &s_in, &[(0, [1.0, 2.0, 3.0, 4.0])]);
+    let full =
+        SubDomainTreeTN::with_implicit_identity_nodes(full_tree.clone(), Projector::new(), [])
+            .unwrap();
+    assert!(!full.has_implicit_identity_nodes());
+    assert!(!full.is_implicit_identity(&0));
+
+    // Unknown node in implicit set is rejected.
+    let err = SubDomainTreeTN::with_implicit_identity_nodes(
+        full_tree.clone(),
+        Projector::new(),
+        [99usize],
+    )
+    .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+
+    // Node with site indices cannot be marked implicit identity.
+    let err = SubDomainTreeTN::with_implicit_identity_nodes(full_tree, Projector::new(), [0usize])
+        .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+}
+
+#[test]
+fn few_site_disconnected_support_matches_dense_reference() {
+    let n = 5;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let target_tree = build_chain_state(&s_in, 2, 0x1410_0001);
+    let target = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::from_treetn(target_tree.clone()).unwrap(),
+    )
+    .unwrap();
+
+    // Disconnected explicit support: sites 0 and 3 on a 5-site chain!
+    let mats = vec![(0, [1.5, -0.5, 0.25, 2.0]), (3, [0.0, 1.0, -1.0, 0.5])];
+    let op_patch = build_implicit_chain_operator(&s_out, &s_in, &mats, Projector::new());
+    let op = PartitionedTreeTN::from_subdomain(op_patch).unwrap();
+
+    let full_op_tree = build_full_chain_operator(&s_out, &s_in, &mats);
+    let full_op =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(full_op_tree).unwrap())
+            .unwrap();
+
+    let opts = ContractionOptions::default();
+    let res_lr = op.contract(&target, &0, opts.clone()).unwrap();
+    let res_rl = target.contract(&op, &0, opts.clone()).unwrap();
+    let ref_lr = full_op.contract(&target, &0, opts.clone()).unwrap();
+
+    // Output has s_out on sites 0, 3 and s_in on sites 1, 2, 4.
+    let expected_out = [
+        s_out[0].clone(),
+        s_in[1].clone(),
+        s_in[2].clone(),
+        s_out[3].clone(),
+        s_in[4].clone(),
+    ];
+    let ref_dense = ref_lr
+        .to_dense::<f64>()
+        .unwrap()
+        .replaceind(&s_out[1], &s_in[1])
+        .unwrap()
+        .replaceind(&s_out[2], &s_in[2])
+        .unwrap()
+        .replaceind(&s_out[4], &s_in[4])
+        .unwrap()
+        .permute_indices(&expected_out)
+        .unwrap();
+    let lr_dense = res_lr
+        .to_dense::<f64>()
+        .unwrap()
+        .permute_indices(&expected_out)
+        .unwrap();
+    let rl_dense = res_rl
+        .to_dense::<f64>()
+        .unwrap()
+        .permute_indices(&expected_out)
+        .unwrap();
+
+    for (a, b) in lr_dense
+        .to_vec::<f64>()
+        .unwrap()
+        .iter()
+        .zip(ref_dense.to_vec::<f64>().unwrap().iter())
+    {
+        assert!((a - b).abs() < 1e-12, "lr mismatch: {a} vs {b}");
+    }
+    for (a, b) in rl_dense
+        .to_vec::<f64>()
+        .unwrap()
+        .iter()
+        .zip(ref_dense.to_vec::<f64>().unwrap().iter())
+    {
+        assert!((a - b).abs() < 1e-12, "rl mismatch: {a} vs {b}");
+    }
+}
+
+#[test]
+fn explicit_subset_with_bond_dim_gt_1_matches_dense_reference() {
+    let n = 5;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let target_tree = build_chain_state(&s_in, 2, 0x1410_0002);
+    let target =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(target_tree).unwrap())
+            .unwrap();
+
+    // Two-site operator on sites 1 and 2 with bond dim 2 between them; sites 0, 3, 4 implicit.
+    let b01 = DynIndex::new_dyn(1);
+    let b12 = DynIndex::new_dyn(2);
+    let b23 = DynIndex::new_dyn(1);
+    let b34 = DynIndex::new_dyn(1);
+    let mut rng = Lcg(0x1410_0003);
+    let t1_vals: Vec<f64> = (0..8).map(|_| rng.next_value()).collect();
+    let t2_vals: Vec<f64> = (0..8).map(|_| rng.next_value()).collect();
+
+    let t1 = IdxTensor::from_dense(
+        vec![b01.clone(), s_out[1].clone(), s_in[1].clone(), b12.clone()],
+        t1_vals.clone(),
+    )
+    .unwrap();
+    let t2 = IdxTensor::from_dense(
+        vec![b12.clone(), s_out[2].clone(), s_in[2].clone(), b23.clone()],
+        t2_vals.clone(),
+    )
+    .unwrap();
+
+    let op_tree = TreeTN::from_tensors(
+        vec![
+            implicit_one_f64(vec![b01.clone()]),
+            t1.clone(),
+            t2.clone(),
+            implicit_one_f64(vec![b23.clone(), b34.clone()]),
+            implicit_one_f64(vec![b34.clone()]),
+        ],
+        vec![0, 1, 2, 3, 4],
+    )
+    .unwrap();
+    let op_patch =
+        SubDomainTreeTN::with_implicit_identity_nodes(op_tree, Projector::new(), [0, 3, 4])
+            .unwrap();
+    assert!(op_patch.max_bond_dim() == 2);
+    let op = PartitionedTreeTN::from_subdomain(op_patch).unwrap();
+
+    // Full reference operator with identity matrices on 0, 3, 4.
+    let eye = [1.0, 0.0, 0.0, 1.0];
+    let full_tree = TreeTN::from_tensors(
+        vec![
+            mat_tensor_f64(&s_out[0], &s_in[0], vec![b01.clone()], eye),
+            t1,
+            t2,
+            mat_tensor_f64(&s_out[3], &s_in[3], vec![b23.clone(), b34.clone()], eye),
+            mat_tensor_f64(&s_out[4], &s_in[4], vec![b34.clone()], eye),
+        ],
+        vec![0, 1, 2, 3, 4],
+    )
+    .unwrap();
+    let full_op =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(full_tree).unwrap())
+            .unwrap();
+
+    let opts = ContractionOptions::default();
+    let res = op.contract(&target, &0, opts.clone()).unwrap();
+    let ref_res = full_op.contract(&target, &0, opts).unwrap();
+
+    let expected_out = [
+        s_in[0].clone(),
+        s_out[1].clone(),
+        s_out[2].clone(),
+        s_in[3].clone(),
+        s_in[4].clone(),
+    ];
+    let ref_dense = ref_res
+        .to_dense::<f64>()
+        .unwrap()
+        .replaceind(&s_out[0], &s_in[0])
+        .unwrap()
+        .replaceind(&s_out[3], &s_in[3])
+        .unwrap()
+        .replaceind(&s_out[4], &s_in[4])
+        .unwrap()
+        .permute_indices(&expected_out)
+        .unwrap();
+    let res_dense = res
+        .to_dense::<f64>()
+        .unwrap()
+        .permute_indices(&expected_out)
+        .unwrap();
+    for (a, b) in res_dense
+        .to_vec::<f64>()
+        .unwrap()
+        .iter()
+        .zip(ref_dense.to_vec::<f64>().unwrap().iter())
+    {
+        assert!((a - b).abs() < 1e-12, "bond>1 mismatch: {a} vs {b}");
+    }
+}
+
+#[test]
+fn pure_relabeling_all_implicit_identity() {
+    let n = 4;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let target_tree = build_chain_state(&s_in, 2, 0x1410_0004);
+    let target =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(target_tree).unwrap())
+            .unwrap();
+
+    // All nodes implicit identity -> exact identity with no arithmetic.
+    let op_patch = build_implicit_chain_operator(&s_out, &s_in, &[], Projector::new());
+    assert!(op_patch.has_implicit_identity_nodes());
+    let op = PartitionedTreeTN::from_subdomain(op_patch).unwrap();
+
+    let res = op
+        .contract(&target, &0, ContractionOptions::default())
+        .unwrap();
+    assert_eq!(
+        res.to_dense::<f64>().unwrap().to_vec::<f64>().unwrap(),
+        target.to_dense::<f64>().unwrap().to_vec::<f64>().unwrap()
+    );
+}
+
+#[test]
+fn two_implicit_patches_compose_to_implicit_output() {
+    let n = 4;
+    let s0: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s1: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s2: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+
+    // op_a acts on site 0 (s2[0] <- s1[0]); op_b acts on site 2 (s1[2] <- s0[2]).
+    let op_a_patch =
+        build_implicit_chain_operator(&s2, &s1, &[(0, [2.0, 0.0, 0.0, 3.0])], Projector::new());
+    let op_b_patch =
+        build_implicit_chain_operator(&s1, &s0, &[(2, [0.0, 1.0, 1.0, 0.0])], Projector::new());
+    let op_a = PartitionedTreeTN::from_subdomain(op_a_patch).unwrap();
+    let op_b = PartitionedTreeTN::from_subdomain(op_b_patch).unwrap();
+
+    let composed = op_a
+        .contract(&op_b, &0, ContractionOptions::default())
+        .unwrap();
+    let patch = composed.get(&Projector::new()).unwrap();
+    assert!(patch.has_implicit_identity_nodes());
+    assert!(!patch.is_implicit_identity(&0));
+    assert!(patch.is_implicit_identity(&1));
+    assert!(!patch.is_implicit_identity(&2));
+    assert!(patch.is_implicit_identity(&3));
+}
+
+#[test]
+fn lanes_parity_and_global_backend_watchdog() {
+    let n = 4;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let target_tree = build_chain_state(&s_in, 2, 0x1410_0005);
+    let target = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(
+            target_tree.clone(),
+            Projector::from_pairs([(s_in[0].clone(), 0)]).unwrap(),
+        )
+        .unwrap(),
+        SubDomainTreeTN::new(
+            target_tree,
+            Projector::from_pairs([(s_in[0].clone(), 1)]).unwrap(),
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+
+    let op_patch = build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(2, [1.0, 2.0, -1.0, 0.5])],
+        Projector::new(),
+    );
+    let op = PartitionedTreeTN::from_subdomain(op_patch).unwrap();
+
+    let opts = ContractionOptions::default();
+    let serial = op.contract(&target, &0, opts.clone()).unwrap();
+    let wanted = vec![Projector::from_pairs([(s_in[0].clone(), 1)]).unwrap()];
+    let serial_sel = op
+        .contract_selected(&target, &0, opts.clone(), &wanted)
+        .unwrap();
+
+    for num_lanes in [1usize, 2, 4] {
+        let mut lanes =
+            TenferroLanes::new((0..num_lanes).map(|_| CpuEngine::serial()).collect()).unwrap();
+        // Watchdog: install a dummy/explicit backend guard if available, or run under CpuBackend.
+        let lane_res = op
+            .contract_on_lanes(&target, &0, opts.clone(), None, &mut lanes)
+            .unwrap();
+        let lane_sel = op
+            .contract_selected_on_lanes(&target, &0, opts.clone(), &wanted, None, &mut lanes)
+            .unwrap();
+        assert_eq!(
+            lane_res.to_dense::<f64>().unwrap().to_vec::<f64>().unwrap(),
+            serial.to_dense::<f64>().unwrap().to_vec::<f64>().unwrap()
+        );
+        assert_eq!(
+            lane_sel
+                .get(&wanted[0])
+                .unwrap()
+                .to_dense::<f64>()
+                .unwrap()
+                .to_vec::<f64>()
+                .unwrap(),
+            serial_sel
+                .get(&wanted[0])
+                .unwrap()
+                .to_dense::<f64>()
+                .unwrap()
+                .to_vec::<f64>()
+                .unwrap()
+        );
+    }
+
+    // 2-thread held with_default_backend watchdog: on_lanes must not touch the global backend.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        with_default_backend(|_| {
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+    });
+    locked_rx.recv().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let op_c = op.clone();
+    let target_c = target.clone();
+    let opts_c = opts.clone();
+    let worker = std::thread::spawn(move || {
+        let mut l = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+        let res = op_c.contract_on_lanes(&target_c, &0, opts_c, None, &mut l);
+        let _ = done_tx.send(res);
+    });
+    let watchdog = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+    let _ = release_tx.send(());
+    let _ = holder.join();
+    let _ = worker.join();
+    assert!(watchdog
+        .expect("contract_on_lanes deadlocked on global backend")
+        .is_ok());
+}
+
+#[test]
+fn total_operations_preserve_implicit_identity() {
+    let n = 4;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+
+    let op1_patch = build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(0, [1.0, 2.0, 3.0, 4.0])],
+        Projector::new(),
+    );
+    let op2_patch = build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(0, [0.5, -1.0, 0.0, 2.0])],
+        Projector::new(),
+    );
+    let op1 = PartitionedTreeTN::from_subdomain(op1_patch).unwrap();
+    let op2 = PartitionedTreeTN::from_subdomain(op2_patch).unwrap();
+
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+
+    // add & add_on_lanes
+    let sum = op1.add(&op2).unwrap();
+    assert!(sum
+        .get(&Projector::new())
+        .unwrap()
+        .has_implicit_identity_nodes());
+    let sum_lanes = op1.add_on_lanes(&op2, None, &mut lanes).unwrap();
+    assert!(sum_lanes
+        .get(&Projector::new())
+        .unwrap()
+        .has_implicit_identity_nodes());
+
+    // axpby_truncated & axpby_truncated_on_lanes
+    let axpby = op1
+        .axpby_truncated(
+            AnyScalar::new_real(2.0),
+            &op2,
+            AnyScalar::new_real(-1.0),
+            &0,
+            TruncationOptions::default(),
+        )
+        .unwrap();
+    assert!(axpby
+        .get(&Projector::new())
+        .unwrap()
+        .has_implicit_identity_nodes());
+    let axpby_lanes = op1
+        .axpby_truncated_on_lanes(
+            AnyScalar::new_real(2.0),
+            &op2,
+            AnyScalar::new_real(-1.0),
+            &0,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        )
+        .unwrap();
+    assert!(axpby_lanes
+        .get(&Projector::new())
+        .unwrap()
+        .has_implicit_identity_nodes());
+
+    // scale & scale_on_lanes
+    let scaled = op1.scale(AnyScalar::new_real(3.0)).unwrap();
+    assert!(scaled
+        .get(&Projector::new())
+        .unwrap()
+        .has_implicit_identity_nodes());
+    let scaled_lanes = op1
+        .scale_on_lanes(AnyScalar::new_real(3.0), &mut lanes)
+        .unwrap();
+    assert!(scaled_lanes
+        .get(&Projector::new())
+        .unwrap()
+        .has_implicit_identity_nodes());
+
+    // conj & conj_on_lanes
+    let conj = op1.conj().unwrap();
+    assert!(conj
+        .get(&Projector::new())
+        .unwrap()
+        .has_implicit_identity_nodes());
+    let conj_lanes = op1.conj_on_lanes(&mut lanes).unwrap();
+    assert!(conj_lanes
+        .get(&Projector::new())
+        .unwrap()
+        .has_implicit_identity_nodes());
+
+    // refine_to & refine_to_on_lanes
+    let layout = vec![
+        Projector::from_pairs([(s_in[0].clone(), 0)]).unwrap(),
+        Projector::from_pairs([(s_in[0].clone(), 1)]).unwrap(),
+    ];
+    let refined = op1.refine_to(&layout).unwrap();
+    assert_eq!(refined.len(), 2);
+    assert!(refined
+        .get(&layout[0])
+        .unwrap()
+        .has_implicit_identity_nodes());
+    let refined_lanes = op1.refine_to_on_lanes(&layout, &mut lanes).unwrap();
+    assert_eq!(refined_lanes.len(), 2);
+    assert!(refined_lanes
+        .get(&layout[0])
+        .unwrap()
+        .has_implicit_identity_nodes());
+
+    // restrict & restrict_on_lanes
+    let sel = vec![layout[0].clone()];
+    let restricted = refined.restrict(&sel).unwrap();
+    assert_eq!(restricted.len(), 1);
+    assert!(restricted
+        .get(&layout[0])
+        .unwrap()
+        .has_implicit_identity_nodes());
+    let restricted_lanes = refined.restrict_on_lanes(&sel, &mut lanes).unwrap();
+    assert_eq!(restricted_lanes.len(), 1);
+    assert!(restricted_lanes
+        .get(&layout[0])
+        .unwrap()
+        .has_implicit_identity_nodes());
+
+    // truncate & truncate_on_session
+    let mut trunc_patch = op1.get(&Projector::new()).unwrap().clone();
+    trunc_patch
+        .truncate(&0, TruncationOptions::default())
+        .unwrap();
+    assert!(trunc_patch.has_implicit_identity_nodes());
+}
+
+#[test]
+fn documented_refusals_return_typed_error() {
+    let n = 3;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+
+    let imp_patch = build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(0, [1.0, 0.0, 0.0, 1.0])],
+        Projector::new(),
+    );
+    let full_patch = SubDomainTreeTN::from_treetn(build_full_chain_operator(
+        &s_out,
+        &s_in,
+        &[(0, [1.0, 0.0, 0.0, 1.0])],
+    ))
+    .unwrap();
+
+    // to_dense on implicit SubDomainTreeTN and PartitionedTreeTN -> ImplicitIdentityUnsupported
+    assert!(matches!(
+        imp_patch.to_dense::<f64>(),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    let imp = PartitionedTreeTN::from_subdomain(imp_patch.clone()).unwrap();
+    let full = PartitionedTreeTN::from_subdomain(full_patch.clone()).unwrap();
+    assert!(matches!(
+        imp.to_dense::<f64>(),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+
+    // add / axpby of implicit + full (both orders) -> ImplicitIdentityUnsupported
+    assert!(matches!(
+        imp_patch.add(&full_patch),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp.add(&full),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        full.add(&imp),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp.axpby_truncated(
+            AnyScalar::new_real(1.0),
+            &full,
+            AnyScalar::new_real(1.0),
+            &0,
+            TruncationOptions::default(),
+        ),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
+    assert!(matches!(
+        imp.add_on_lanes(&full, None, &mut lanes),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp.axpby_truncated_on_lanes(
+            AnyScalar::new_real(1.0),
+            &full,
+            AnyScalar::new_real(1.0),
+            &0,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        ),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+
+    // Additional refusals: to_treetn, norm, norm_squared, inner, patch_norms, patch_distances, evaluate_batched*
+    assert!(matches!(
+        imp_patch.norm(),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp_patch.norm_squared(),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp_patch.inner(&imp_patch),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp.patch_norms(),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp.patch_distances(&imp),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp.to_treetn(),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp.norm(),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp.norm_squared(),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp.inner(&imp),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp.norm_on_lanes(&mut lanes),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp.patch_norms_on_lanes(&mut lanes),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp.patch_distances_on_lanes(&imp, &mut lanes),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    let pts = [0usize, 0];
+    let shape = [2usize, 1];
+    let arr = tensor4all_core::ColMajorArrayRef::new(&pts, &shape).unwrap();
+    assert!(matches!(
+        imp.evaluate_batched(&[s_out[0].clone(), s_in[0].clone()], arr),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+    assert!(matches!(
+        imp.evaluate_batched_on_lanes(&[s_out[0].clone(), s_in[0].clone()], arr, &mut lanes),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
+    ));
+}
+
+#[test]
+fn non_unit_placeholder_is_rejected_and_all_implicit_scale_preserves_factor() {
+    let s_in: Vec<_> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let b01 = DynIndex::new_dyn(1);
+    let b12 = DynIndex::new_dyn(1);
+    let bad_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![b01.clone()], vec![5.0_f64]).unwrap(),
+            IdxTensor::from_dense(vec![b01, b12.clone()], vec![1.0_f64]).unwrap(),
+            IdxTensor::from_dense(vec![b12], vec![1.0_f64]).unwrap(),
+        ],
+        vec![0, 1, 2],
+    )
+    .unwrap();
+    let err = SubDomainTreeTN::with_implicit_identity_nodes(bad_tree, Projector::new(), [0, 1, 2])
+        .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+
+    // Scaling an all-implicit patch by 3.0 must scale the target by 3.0 on contraction.
+    let target_tree = build_chain_state(&s_in, 2, 0x1410_0009);
+    let target =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(target_tree).unwrap())
+            .unwrap();
+    let all_imp = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[],
+        Projector::new(),
+    ))
+    .unwrap();
+    let scaled_imp = all_imp.scale(AnyScalar::new_real(3.0)).unwrap();
+    let res = scaled_imp
+        .contract(&target, &0, ContractionOptions::default())
+        .unwrap();
+    let expected: Vec<f64> = target
+        .to_dense::<f64>()
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap()
+        .into_iter()
+        .map(|v| v * 3.0)
+        .collect();
+    for (a, b) in res
+        .to_dense::<f64>()
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap()
+        .iter()
+        .zip(expected.iter())
+    {
+        assert!(
+            (a - b).abs() < 1e-12,
+            "all-implicit scale mismatch: {a} vs {b}"
+        );
+    }
+}
+
+#[test]
+fn real_relabeling_moves_projector_and_preserves_values() {
+    let n = 4;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let target_tree = build_chain_state(&s_in, 2, 0x1410_0010);
+    let target = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(
+            target_tree.clone(),
+            Projector::from_pairs([(s_in[0].clone(), 0)]).unwrap(),
+        )
+        .unwrap(),
+        SubDomainTreeTN::new(
+            target_tree,
+            Projector::from_pairs([(s_in[0].clone(), 1)]).unwrap(),
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+
+    // Relabeling operator on site 0: identity matrix projected to (s_out[0]=k, s_in[0]=k);
+    // sites 1, 2, 3 are implicit identity.
+    let eye = [1.0, 0.0, 0.0, 1.0];
+    let op = PartitionedTreeTN::from_subdomains(vec![
+        build_implicit_chain_operator(
+            &s_out,
+            &s_in,
+            &[(0, eye)],
+            Projector::from_pairs([(s_out[0].clone(), 0), (s_in[0].clone(), 0)]).unwrap(),
+        ),
+        build_implicit_chain_operator(
+            &s_out,
+            &s_in,
+            &[(0, eye)],
+            Projector::from_pairs([(s_out[0].clone(), 1), (s_in[0].clone(), 1)]).unwrap(),
+        ),
+    ])
+    .unwrap();
+
+    let res = op
+        .contract(&target, &0, ContractionOptions::default())
+        .unwrap();
+    assert_eq!(res.len(), 2);
+    assert!(res.contains(&Projector::from_pairs([(s_out[0].clone(), 0)]).unwrap()));
+    assert!(res.contains(&Projector::from_pairs([(s_out[0].clone(), 1)]).unwrap()));
+    let expected_out = [
+        s_out[0].clone(),
+        s_in[1].clone(),
+        s_in[2].clone(),
+        s_in[3].clone(),
+    ];
+    let res_vals = res
+        .to_dense::<f64>()
+        .unwrap()
+        .permute_indices(&expected_out)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let ref_vals = target
+        .to_dense::<f64>()
+        .unwrap()
+        .replaceind(&s_in[0], &s_out[0])
+        .unwrap()
+        .permute_indices(&expected_out)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    assert_eq!(res_vals, ref_vals);
+}
+
+#[test]
+fn add_and_axpby_on_disconnected_explicit_supports_and_lanes_watchdog() {
+    let n = 5;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let target_tree = build_chain_state(&s_in, 2, 0x1410_0011);
+    let target =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(target_tree).unwrap())
+            .unwrap();
+
+    // Disconnected supports: op1 on site 0, op2 on site 3 (bridge nodes 1, 2; node 4 stays implicit).
+    let op1 = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(0, [1.0, 2.0, -1.0, 0.5])],
+        Projector::new(),
+    ))
+    .unwrap();
+    let op2 = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(3, [0.5, -0.25, 1.5, 2.0])],
+        Projector::new(),
+    ))
+    .unwrap();
+
+    let sum = op1.add(&op2).unwrap();
+    let sum_patch = sum.get(&Projector::new()).unwrap();
+    assert!(sum_patch.has_implicit_identity_nodes());
+    assert!(sum_patch.is_implicit_identity(&4));
+
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let sum_lanes = op1.add_on_lanes(&op2, None, &mut lanes).unwrap();
+    assert!(sum_lanes
+        .get(&Projector::new())
+        .unwrap()
+        .is_implicit_identity(&4));
+
+    // Verify (op1 + op2) * target == op1 * target + op2 * target.
+    let opts = ContractionOptions::default();
+    let lhs = sum.contract(&target, &0, opts.clone()).unwrap();
+    let r1 = op1.contract(&target, &0, opts.clone()).unwrap();
+    let r2 = op2.contract(&target, &0, opts.clone()).unwrap();
+    let expected_out = [
+        s_out[0].clone(),
+        s_in[1].clone(),
+        s_in[2].clone(),
+        s_out[3].clone(),
+        s_in[4].clone(),
+    ];
+    let lhs_v = lhs
+        .to_dense::<f64>()
+        .unwrap()
+        .permute_indices(&expected_out)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let r1_v = r1
+        .to_dense::<f64>()
+        .unwrap()
+        .replaceind(&s_in[3], &s_out[3])
+        .unwrap()
+        .permute_indices(&expected_out)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let r2_v = r2
+        .to_dense::<f64>()
+        .unwrap()
+        .replaceind(&s_in[0], &s_out[0])
+        .unwrap()
+        .permute_indices(&expected_out)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    for i in 0..lhs_v.len() {
+        assert!(
+            (lhs_v[i] - (r1_v[i] + r2_v[i])).abs() < 1e-12,
+            "disconnected add mismatch at {i}: {} vs {}",
+            lhs_v[i],
+            r1_v[i] + r2_v[i]
+        );
+    }
+
+    // 2-thread 5s recv_timeout watchdog under held with_default_backend.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        with_default_backend(|_| {
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+    });
+    locked_rx.recv().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let op1_c = op1.clone();
+    let op2_c = op2.clone();
+    let target_c = target.clone();
+    let worker = std::thread::spawn(move || {
+        let mut l = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+        let res = (|| -> Result<()> {
+            let _ = op1_c.contract_on_lanes(&target_c, &0, opts.clone(), None, &mut l)?;
+            let _ = op1_c.add_on_lanes(&op2_c, None, &mut l)?;
+            let _ = op1_c.add_truncated_on_lanes(
+                &op2_c,
+                &0,
+                TruncationOptions::default(),
+                None,
+                &mut l,
+            )?;
+            let _ = op1_c.axpby_truncated_on_lanes(
+                AnyScalar::new_real(2.0),
+                &op2_c,
+                AnyScalar::new_real(-1.0),
+                &0,
+                TruncationOptions::default(),
+                None,
+                &mut l,
+            )?;
+            let _ = op1_c.scale_on_lanes(AnyScalar::new_real(2.0), &mut l)?;
+            let _ = op1_c.conj_on_lanes(&mut l)?;
+            Ok(())
+        })();
+        let _ = tx.send(res);
+    });
+    let watchdog = rx.recv_timeout(std::time::Duration::from_secs(5));
+    let _ = release_tx.send(());
+    let _ = holder.join();
+    let _ = worker.join();
+    assert!(watchdog
+        .expect("lane operations deadlocked on global backend")
+        .is_ok());
+}
+
+#[test]
+fn multi_contribution_contract_and_truncate_bond_dim_gt_1() {
+    let n = 4;
+    let s0: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s1: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s2: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+
+    // Two patches on s1[0] = 0 and s1[0] = 1 with DIFFERENT explicit supports ({0,1} vs {0,2})
+    // so contracting s1[0] produces 2 contributions with differing supports to the same output!
+    let s_mid = [s1[0].clone(), s0[1].clone(), s0[2].clone(), s0[3].clone()];
+    let op_a = PartitionedTreeTN::from_subdomains(vec![
+        build_implicit_chain_operator(
+            &s2,
+            &s_mid,
+            &[(0, [1.0, 2.0, 3.0, 4.0]), (1, [2.0, 0.0, 0.0, 0.5])],
+            Projector::from_pairs([(s1[0].clone(), 0)]).unwrap(),
+        ),
+        build_implicit_chain_operator(
+            &s2,
+            &s_mid,
+            &[(0, [0.5, -1.0, 2.0, 1.5]), (2, [0.0, 1.0, 1.0, 0.0])],
+            Projector::from_pairs([(s1[0].clone(), 1)]).unwrap(),
+        ),
+    ])
+    .unwrap();
+    let op_b = PartitionedTreeTN::from_subdomains(vec![
+        build_implicit_chain_operator(
+            &s1,
+            &s0,
+            &[(0, [2.0, 0.0, 0.0, 1.0])],
+            Projector::from_pairs([(s1[0].clone(), 0)]).unwrap(),
+        ),
+        build_implicit_chain_operator(
+            &s1,
+            &s0,
+            &[(0, [1.0, 1.0, 0.0, 2.0])],
+            Projector::from_pairs([(s1[0].clone(), 1)]).unwrap(),
+        ),
+    ])
+    .unwrap();
+
+    let opts = ContractionOptions::default();
+    let serial = op_a.contract(&op_b, &0, opts.clone()).unwrap();
+    assert!(serial
+        .get(&Projector::new())
+        .unwrap()
+        .has_implicit_identity_nodes());
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let on_lanes = op_a
+        .contract_on_lanes(&op_b, &0, opts.clone(), None, &mut lanes)
+        .unwrap();
+    assert!(on_lanes
+        .get(&Projector::new())
+        .unwrap()
+        .has_implicit_identity_nodes());
+
+    // Numerical parity of (serial * target) and (on_lanes * target) against sequential application.
+    let target = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::from_treetn(build_chain_state(&s0, 2, 0x1410_0025)).unwrap(),
+    )
+    .unwrap();
+    let ser_t = serial.contract(&target, &0, opts.clone()).unwrap();
+    let lane_t = on_lanes
+        .contract_on_lanes(&target, &0, opts.clone(), None, &mut lanes)
+        .unwrap();
+    let full_op_a = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(
+            build_full_chain_operator(
+                &s2,
+                &s_mid,
+                &[(0, [1.0, 2.0, 3.0, 4.0]), (1, [2.0, 0.0, 0.0, 0.5])],
+            ),
+            Projector::from_pairs([(s1[0].clone(), 0)]).unwrap(),
+        )
+        .unwrap(),
+        SubDomainTreeTN::new(
+            build_full_chain_operator(
+                &s2,
+                &s_mid,
+                &[(0, [0.5, -1.0, 2.0, 1.5]), (2, [0.0, 1.0, 1.0, 0.0])],
+            ),
+            Projector::from_pairs([(s1[0].clone(), 1)]).unwrap(),
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let ref_t = full_op_a
+        .contract(&op_b.contract(&target, &0, opts.clone()).unwrap(), &0, opts)
+        .unwrap();
+    let out_order = [s2[0].clone(), s2[1].clone(), s2[2].clone(), s0[3].clone()];
+    let ser_v = ser_t
+        .to_dense::<f64>()
+        .unwrap()
+        .permute_indices(&out_order)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let lane_v = lane_t
+        .to_dense::<f64>()
+        .unwrap()
+        .permute_indices(&out_order)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let ref_v = ref_t
+        .to_dense::<f64>()
+        .unwrap()
+        .replaceind(&s2[3], &s0[3])
+        .unwrap()
+        .permute_indices(&out_order)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    for i in 0..ref_v.len() {
+        assert!((ser_v[i] - ref_v[i]).abs() < 1e-12);
+        assert!((lane_v[i] - ref_v[i]).abs() < 1e-12);
+    }
+
+    // Self-contraction on a 2-site bond_dim > 1 implicit operator + truncate with implicit center = 0.
+    let b01 = DynIndex::new_dyn(1);
+    let b12 = DynIndex::new_dyn(2);
+    let b23 = DynIndex::new_dyn(1);
+    let mut rng = Lcg(0x1410_0020);
+    let t1 = IdxTensor::from_dense(
+        vec![b01.clone(), s1[1].clone(), s0[1].clone(), b12.clone()],
+        (0..8).map(|_| rng.next_value()).collect(),
+    )
+    .unwrap();
+    let t2 = IdxTensor::from_dense(
+        vec![b12.clone(), s1[2].clone(), s0[2].clone(), b23.clone()],
+        (0..8).map(|_| rng.next_value()).collect(),
+    )
+    .unwrap();
+    let tree = TreeTN::from_tensors(
+        vec![
+            implicit_one_f64(vec![b01]),
+            t1,
+            t2,
+            implicit_one_f64(vec![b23]),
+        ],
+        vec![0, 1, 2, 3],
+    )
+    .unwrap();
+    let mut patch = SubDomainTreeTN::with_implicit_identity_nodes(
+        tree,
+        Projector::from_pairs([(s0[1].clone(), 0)]).unwrap(),
+        [0, 3],
+    )
+    .unwrap();
+    assert_eq!(patch.max_bond_dim(), 2);
+
+    // Self-contraction of a bond_dim > 1 implicit-identity patch (same bond IDs on both sides).
+    let self_op = PartitionedTreeTN::from_subdomain(patch.clone()).unwrap();
+    let self_sq = self_op
+        .contract(&self_op, &0, ContractionOptions::default())
+        .unwrap();
+    assert!(self_sq
+        .get(&Projector::new())
+        .unwrap()
+        .has_implicit_identity_nodes());
+
+    // Truncate with implicit center = 0 and max_bond_dim = 1; must preserve implicit nodes and masking.
+    patch
+        .truncate(&0, TruncationOptions::default().with_max_bond_dim(1))
+        .unwrap();
+    assert_eq!(patch.max_bond_dim(), 1);
+    assert!(patch.is_implicit_identity(&0));
+    assert!(patch.is_implicit_identity(&3));
+    patch.validate_invariants().unwrap();
+
+    // Verify post-SVD re-masking: the unprojected slice s0[1] == 1 on node 1 must be exact 0.0.
+    let n1 = patch.data().node_index(&1).unwrap();
+    let t1_masked = patch
+        .data()
+        .tensor(n1)
+        .unwrap()
+        .select_indices(&[s0[1].clone()], &[1])
+        .unwrap();
+    for v in t1_masked.to_vec::<f64>().unwrap() {
+        assert_eq!(v, 0.0, "post-SVD unprojected slice must be exact 0.0");
+    }
+}
+
+#[test]
+fn heterogeneous_support_two_patch_contract_and_cross_edge_bond_aliasing() {
+    let n = 3;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+
+    // Heterogeneous-support 2-patch left:
+    // p0: {s_out[0]=0}, explicit {0}, implicit {1, 2}
+    // p1: {s_out[0]=1, s_out[1]=0}, explicit {0, 1}, implicit {2}
+    let p0 = build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(0, [1.0, 0.0, 0.0, 2.0])],
+        Projector::from_pairs([(s_out[0].clone(), 0)]).unwrap(),
+    );
+    let p1 = build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(0, [1.0, 0.0, 0.0, 2.0]), (1, [3.0, 0.0, 0.0, 4.0])],
+        Projector::from_pairs([(s_out[0].clone(), 1), (s_out[1].clone(), 0)]).unwrap(),
+    );
+    let left = PartitionedTreeTN::from_subdomains(vec![p0, p1]).unwrap();
+    let right = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_in,
+        &s_in,
+        &[],
+        Projector::new(),
+    ))
+    .unwrap();
+
+    // Must not panic or strip s_out[1]=0 regardless of HashMap iteration order (serial & lanes).
+    let contracted = left
+        .contract(&right, &0, ContractionOptions::default())
+        .unwrap();
+    assert_eq!(contracted.len(), 2);
+    assert!(contracted
+        .contains(&Projector::from_pairs([(s_out[0].clone(), 1), (s_out[1].clone(), 0)]).unwrap()));
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let contracted_lanes = left
+        .contract_on_lanes(
+            &right,
+            &0,
+            ContractionOptions::default(),
+            Some(&[s_out[0].clone()]),
+            &mut lanes,
+        )
+        .unwrap();
+    assert_eq!(contracted_lanes.len(), 2);
+
+    // Union-exhausted add_on_lanes closure: p_sum covers all 3 nodes on one patch while another
+    // stays implicit; adding another implicit partition must succeed on both serial and lanes.
+    let p_a = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(0, [1.0, 0.0, 0.0, 1.0]), (1, [2.0, 0.0, 0.0, 2.0])],
+        Projector::new(),
+    ))
+    .unwrap();
+    let p_b = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(2, [3.0, 0.0, 0.0, 3.0])],
+        Projector::new(),
+    ))
+    .unwrap();
+    let p_union = p_a.add(&p_b).unwrap();
+    let p_union_lanes = p_a.add_on_lanes(&p_b, None, &mut lanes).unwrap();
+    assert_eq!(p_union.len(), 1);
+    assert_eq!(p_union_lanes.len(), 1);
+
+    // Cross-edge bond-ID aliasing: left explicit on {0, 1} with bond b_shared on (0, 1),
+    // right explicit on {1, 2} with the SAME DynIndex b_shared on (1, 2)!
+    let s0: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s1: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s2: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let b_shared = DynIndex::new_dyn(2);
+    let b12_l = DynIndex::new_dyn(1);
+    let b01_r = DynIndex::new_dyn(1);
+    let mut rng = Lcg(0x1410_0030);
+    let l_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(
+                vec![s2[0].clone(), s1[0].clone(), b_shared.clone()],
+                (0..8).map(|_| rng.next_value()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![
+                    b_shared.clone(),
+                    s2[1].clone(),
+                    s1[1].clone(),
+                    b12_l.clone(),
+                ],
+                (0..8).map(|_| rng.next_value()).collect(),
+            )
+            .unwrap(),
+            implicit_one_f64(vec![b12_l]),
+        ],
+        vec![0, 1, 2],
+    )
+    .unwrap();
+    let r_tree = TreeTN::from_tensors(
+        vec![
+            implicit_one_f64(vec![b01_r.clone()]),
+            IdxTensor::from_dense(
+                vec![b01_r, s1[1].clone(), s0[1].clone(), b_shared.clone()],
+                (0..8).map(|_| rng.next_value()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b_shared, s1[2].clone(), s0[2].clone()],
+                (0..8).map(|_| rng.next_value()).collect(),
+            )
+            .unwrap(),
+        ],
+        vec![0, 1, 2],
+    )
+    .unwrap();
+    let op_l = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::with_implicit_identity_nodes(l_tree, Projector::new(), [2]).unwrap(),
+    )
+    .unwrap();
+    let op_r = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::with_implicit_identity_nodes(r_tree, Projector::new(), [0]).unwrap(),
+    )
+    .unwrap();
+    let prod = op_l
+        .contract(
+            &op_r,
+            &0,
+            ContractionOptions::default().with_max_bond_dim(1),
+        )
+        .unwrap();
+    assert_eq!(prod.get(&Projector::new()).unwrap().max_bond_dim(), 1);
+
+    // Exact contraction numerical parity with cross-edge bond aliasing against sequential apply.
+    let opts = ContractionOptions::default();
+    let prod_exact = op_l.contract(&op_r, &0, opts.clone()).unwrap();
+    let target = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::from_treetn(build_chain_state(
+            &[s1[0].clone(), s0[1].clone(), s0[2].clone()],
+            2,
+            0x1410_0031,
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let got = prod_exact
+        .contract(&target, &0, opts.clone())
+        .unwrap()
+        .to_dense::<f64>()
+        .unwrap();
+    let expected = op_l
+        .contract(&op_r.contract(&target, &0, opts.clone()).unwrap(), &0, opts)
+        .unwrap()
+        .to_dense::<f64>()
+        .unwrap()
+        .permute_indices(&got.external_indices())
+        .unwrap();
+    for (a, b) in got
+        .to_vec::<f64>()
+        .unwrap()
+        .iter()
+        .zip(expected.to_vec::<f64>().unwrap().iter())
+    {
+        assert!(
+            (a - b).abs() < 1e-12,
+            "cross-edge aliasing mismatch: {a} vs {b}"
+        );
+    }
+}
+
+#[test]
+fn full_patch_pairs_remain_bit_identical() {
+    let n = 3;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let target = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::from_treetn(build_chain_state(&s_in, 2, 0x1410_0012)).unwrap(),
+    )
+    .unwrap();
+
+    // Build full operator with max_bond_dim == 2 so BOTH full operands have D > 1.
+    let b01 = DynIndex::new_dyn(2);
+    let b12 = DynIndex::new_dyn(2);
+    let mut rng = Lcg(0x1410_0013);
+    let op_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(
+                vec![s_out[0].clone(), s_in[0].clone(), b01.clone()],
+                (0..8).map(|_| rng.next_value()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b01, s_out[1].clone(), s_in[1].clone(), b12.clone()],
+                (0..16).map(|_| rng.next_value()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b12, s_out[2].clone(), s_in[2].clone()],
+                (0..8).map(|_| rng.next_value()).collect(),
+            )
+            .unwrap(),
+        ],
+        vec![0, 1, 2],
+    )
+    .unwrap();
+    let op_patch = SubDomainTreeTN::from_treetn(op_tree).unwrap();
+    assert_eq!(op_patch.max_bond_dim(), 2);
+    let op = PartitionedTreeTN::from_subdomain(op_patch).unwrap();
+
+    let opts = ContractionOptions::default();
+    let serial = op.contract(&target, &0, opts.clone()).unwrap();
+    let direct = tensor4all_treetn::contraction::contract(
+        op.get(&Projector::new()).unwrap().data(),
+        target.get(&Projector::new()).unwrap().data(),
+        &0,
+        opts.clone(),
+    )
+    .unwrap();
+    let s_bits: Vec<u64> = serial
+        .to_dense::<f64>()
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap()
+        .into_iter()
+        .map(f64::to_bits)
+        .collect();
+    let d_bits: Vec<u64> = direct
+        .to_dense()
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap()
+        .into_iter()
+        .map(f64::to_bits)
+        .collect();
+    assert_eq!(s_bits, d_bits);
+
+    let mut lanes1 = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
+    let mut lanes2 = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let l1_bits: Vec<u64> = op
+        .contract_on_lanes(&target, &0, opts.clone(), None, &mut lanes1)
+        .unwrap()
+        .to_dense::<f64>()
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap()
+        .into_iter()
+        .map(f64::to_bits)
+        .collect();
+    let l2_bits: Vec<u64> = op
+        .contract_on_lanes(&target, &0, opts, None, &mut lanes2)
+        .unwrap()
+        .to_dense::<f64>()
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap()
+        .into_iter()
+        .map(f64::to_bits)
+        .collect();
+    assert_eq!(l1_bits, l2_bits);
+}
+
+#[test]
+fn admits_on_session_refuses_diagonal_target_on_lanes() {
+    // 1-node all-implicit operator contracted with diagonal target -> admits_on_session returns
+    // false, falling back cleanly to the exact session path which refuses diagonal storage.
+    let s_a = DynIndex::new_dyn(2);
+    let s_b = DynIndex::new_dyn(2);
+    let diag_target = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::from_treetn(
+            TreeTN::from_tensors(
+                vec![IdxTensor::from_diag(vec![s_a, s_b], vec![2.0_f64, 3.0]).unwrap()],
+                vec![0usize],
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let imp_op = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::with_implicit_identity_nodes(
+            TreeTN::from_tensors(
+                vec![IdxTensor::from_dense(vec![], vec![1.0_f64]).unwrap()],
+                vec![0usize],
+            )
+            .unwrap(),
+            Projector::new(),
+            [0usize],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
+    assert!(imp_op
+        .contract_on_lanes(
+            &diag_target,
+            &0,
+            ContractionOptions::default(),
+            None,
+            &mut lanes
+        )
+        .is_err());
+}
