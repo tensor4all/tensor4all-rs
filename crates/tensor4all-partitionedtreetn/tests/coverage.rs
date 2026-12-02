@@ -1,7 +1,9 @@
 //! Coverage metadata tests for `PartitionedTreeTN`.
 
 use num_complex::Complex64;
-use tensor4all_core::{AnyScalar, ColMajorArrayRef, DynIndex, IdxTensor, TensorIndex};
+use tensor4all_core::{
+    AnyScalar, ColMajorArrayRef, DynIndex, IdxTensor, TensorIndex, TensorVectorSpace,
+};
 use tensor4all_partitionedtreetn::{
     truncate_adaptive, BudgetAllocation, PartitionedTreeTN, PartitionedTreeTNError, Projector,
     SubDomainTreeTN,
@@ -391,6 +393,97 @@ fn coverage_axpby_patchwise_intersects_coverages() -> Result<(), Box<dyn std::er
         TruncationOptions::default(),
     )?;
     assert_eq!(combined.coverage(), Some(&[p1][..]));
+    Ok(())
+}
+
+/// Two operands that both claim `{x = 0}` but store patches leaving
+/// `{x = 0, y = 1, z = 1}` in no patch: an exact zero inside both coverages.
+/// Their layouts overlap (`{x=0,y=0}` vs `{x=0,z=0}`) without being equal, so
+/// `axpby` refines both onto the common refinement; the known-zero cell lies in
+/// no atom, and the result must still keep the documented intersection of the
+/// operand coverages, `{x = 0}` (#1550).
+#[test]
+fn coverage_axpby_refined_layouts_keep_operand_intersection(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let x = DynIndex::new_dyn(2);
+    let y = DynIndex::new_dyn(2);
+    let z = DynIndex::new_dyn(2);
+
+    // Column-major over [x, y, z]: entry (ix, iy, iz) at ix + 2 * iy + 4 * iz.
+    let grid = |f: &dyn Fn(usize, usize, usize) -> f64|
+     -> Result<TreeTN<IdxTensor, usize>, Box<dyn std::error::Error>> {
+        let mut data = Vec::with_capacity(8);
+        for iz in 0..2 {
+            for iy in 0..2 {
+                for ix in 0..2 {
+                    data.push(f(ix, iy, iz));
+                }
+            }
+        }
+        Ok(TreeTN::from_tensors(
+            vec![IdxTensor::from_dense(
+                vec![x.clone(), y.clone(), z.clone()],
+                data,
+            )?],
+            vec![0usize],
+        )?)
+    };
+    // f is supported on y = 0 and g on z = 0, so their stored patches below
+    // already vanish outside their projectors.
+    let f = grid(&|ix, iy, iz| match iy {
+        0 => 1.0 + ix as f64 + 2.0 * iz as f64,
+        _ => 0.0,
+    })?;
+    let g = grid(&|ix, iy, iz| match iz {
+        0 => 10.0 - ix as f64 + 3.0 * iy as f64,
+        _ => 0.0,
+    })?;
+
+    let x0 = Projector::from_pairs([(x.clone(), 0)])?;
+    let left = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(
+        f,
+        Projector::from_pairs([(x.clone(), 0), (y.clone(), 0)])?,
+    )?)?
+    .with_coverage(vec![x0.clone()])?;
+    let right = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(
+        g,
+        Projector::from_pairs([(x.clone(), 0), (z.clone(), 0)])?,
+    )?)?
+    .with_coverage(vec![x0.clone()])?;
+    // The layouts overlap without being equal, so the common-refinement path runs.
+    assert_eq!(
+        PartitionedTreeTN::common_refinement(&[&left, &right])?.len(),
+        3
+    );
+
+    let (a, b) = (AnyScalar::new_real(2.0), AnyScalar::new_real(-1.0));
+    let combined = left.axpby_truncated(
+        a.clone(),
+        &right,
+        b.clone(),
+        &0usize,
+        TruncationOptions::default(),
+    )?;
+    let combined_exact = TensorVectorSpace::axpby(&left, a, &right, b)?;
+
+    // 2f - g stays integral, so these comparisons are exact. The cell
+    // (0, 1, 1) is covered by both operands and stored by neither, so the
+    // exact combination is 0 there, not an OutsideCoverage error.
+    let pts = [0usize, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1];
+    let reference = [-8.0, 6.0, -13.0, 0.0];
+    for (combined, name) in [(&combined, "axpby_truncated"), (&combined_exact, "axpby")] {
+        assert_eq!(
+            combined.coverage(),
+            Some(&[x0.clone()][..]),
+            "{name} coverage"
+        );
+        let vals = combined.evaluate_batched(
+            &[x.clone(), y.clone(), z.clone()],
+            ColMajorArrayRef::new(&pts, &[3, 4])?,
+        )?;
+        let got: Vec<f64> = vals.iter().map(|v| v.real()).collect();
+        assert_eq!(got, reference, "{name} values on the covered region");
+    }
     Ok(())
 }
 
