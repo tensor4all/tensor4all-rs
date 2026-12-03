@@ -517,9 +517,12 @@ pub enum CompactPayload<'a> {
 ///
 /// Returns [`StructuredContractionError::Invalid`] when the payload count
 /// differs from the plan's operand count, or a payload's rank or shape differs
-/// from the payload shape its operand's layout implies, and [`StructuredContractionError::Backend`] when a
-/// payload cannot be read, a dtype is not `f32`/`f64`/`c32`/`c64`, or the
-/// engine fails.
+/// from the payload shape its operand's layout implies; these are checked for
+/// every payload before any is read or contracted. Returns
+/// [`StructuredContractionError::Backend`] when a [`CompactPayload::Storage`]
+/// holds an unsupported scalar type, when the common dtype of the payloads is
+/// not `f32`, `f64`, `c32` or `c64` (integer reads widen to `f64` and succeed;
+/// `bool` fails), or when the engine fails.
 ///
 /// # Examples
 ///

@@ -219,11 +219,13 @@ fn rejects_payloads_that_do_not_match_the_plan() {
 }
 
 #[test]
-fn rejects_a_later_malformed_payload_before_any_engine_work() {
+fn a_later_malformed_payload_is_reported_before_earlier_payload_work() {
     // Operand 0 ties both of its axes to one label, so it needs a diagonal
-    // extraction on the engine; as a bool tensor (which, unlike integers, is
-    // not widened to f64) that extraction would fail with a backend error. Operand 1 has the wrong extent. Checking every
-    // shape first reports operand 1 and never reaches the engine.
+    // extraction; as a bool tensor (which, unlike integers, is not widened to
+    // f64) that step fails with a backend error, raised before the engine is
+    // called. Operand 1 has the wrong extent. Checking every shape first
+    // reports operand 1, so this pins the error precedence of the preflight;
+    // it does not observe engine calls.
     let plan = StructuredContractionPlan::new(
         &[layout(&[2, 2], &[0, 1]), layout(&[2, 2], &[0, 0])],
         &[vec![0, 0], vec![0, 1]],
