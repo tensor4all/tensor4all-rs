@@ -62,8 +62,8 @@ fn geometry(lengths: &[usize]) -> ScheduleGeometry {
 }
 
 /// Two input siblings whose sum keeps one large term on each half of axis
-/// zero, both in the first half of axis one, and drops a small term whose
-/// merged norm is `2 * small`.
+/// zero, both in the first half of axis one, plus a small term of merged norm
+/// `2 * small` that a candidate keeps or drops depending on its share.
 fn split_probe_items(geometry: &ScheduleGeometry, small: f64) -> BTreeMap<InputKey, Item<usize>> {
     let sites: Vec<_> = geometry
         .axes

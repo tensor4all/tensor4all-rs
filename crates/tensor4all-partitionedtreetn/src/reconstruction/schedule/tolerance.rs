@@ -238,7 +238,7 @@ impl<V> RegionTrial<'_, '_, V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    /// Build one candidate: restrict and merge every child of `axes`.
+    /// Build one candidate: restrict and merge each planned child of `axes`.
     ///
     /// `retained` is the incoming prefix. It only feeds the per-child admission
     /// checks; child keys, shares and parameters depend on local inputs alone.
