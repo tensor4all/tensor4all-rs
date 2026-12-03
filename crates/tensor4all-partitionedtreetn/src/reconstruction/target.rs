@@ -717,6 +717,46 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         Ok(centers)
     }
 
+    /// The zip-up center of every exact term: the balanced node of the term's
+    /// own state, as the serial schedule chooses it.
+    ///
+    /// When `refuse_large_blocks` is set, a term whose largest exact block
+    /// exceeds `EXACT_TREE_BLOCK_LIMIT` is refused before any application. A
+    /// certified application forms no exact image and gates its own memory,
+    /// so it passes `false`.
+    pub(super) fn exact_term_centers(
+        terms: &[SubDomainTreeTN<V>],
+        operator: &LinearOperator<IdxTensor, V>,
+        refuse_large_blocks: bool,
+    ) -> Result<Vec<Option<V>>> {
+        let operator_nodes: HashSet<V> = operator.mpo().node_names().into_iter().collect();
+        let operator_bond = operator.mpo().link_dims().into_iter().max().unwrap_or(1);
+        let mut centers = Vec::with_capacity(terms.len());
+        for term in terms {
+            let state = term.data();
+            let term_center = balanced_center(state.site_index_network());
+            if let Some(term_center) = &term_center {
+                let peak = tree_zipup_peak(
+                    state.site_index_network(),
+                    |left, right| {
+                        state
+                            .edge_between(left, right)
+                            .and_then(|edge| state.bond_index(edge))
+                            .map_or(1, IndexLike::dim)
+                    },
+                    &operator_nodes,
+                    operator_bond,
+                    term_center,
+                );
+                if refuse_large_blocks {
+                    refuse_large_tree_block(peak, EXACT_TREE_BLOCK_LIMIT)?;
+                }
+            }
+            centers.push(term_center);
+        }
+        Ok(centers)
+    }
+
     pub(super) fn ensure_untracked(&self) -> Result<()> {
         for (_, patch) in &self.patches {
             match patch {
@@ -778,7 +818,9 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             operator,
             amplification,
         } = self.prepare_exact_operator_on_session(center, operator, &target, options, session)?;
-        let centers = Self::validate_exact_zipup_centers(&terms, &operator)?;
+        // The same centers as the serial schedule: a different zip-up center
+        // gives the same tensor with larger bonds.
+        let centers = Self::exact_term_centers(&terms, &operator, true)?;
         let scale = finite(amplification * self.scale)?;
         let mut images = Vec::with_capacity(terms.len());
         for (term, term_center) in terms.into_iter().zip(centers) {
@@ -874,33 +916,13 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         // block is estimated for every term before any application, and a term
         // above `EXACT_TREE_BLOCK_LIMIT` is refused instead of allocated.
         let terms = preimage.materialize_terms(center)?;
-        let operator_nodes: HashSet<V> = operator.mpo().node_names().into_iter().collect();
-        let operator_bond = operator.mpo().link_dims().into_iter().max().unwrap_or(1);
-        let mut centers = Vec::with_capacity(terms.len());
-        for term in &terms {
-            let state = term.data();
-            let term_center = balanced_center(state.site_index_network());
-            if let Some(term_center) = &term_center {
-                let peak = tree_zipup_peak(
-                    state.site_index_network(),
-                    |left, right| {
-                        state
-                            .edge_between(left, right)
-                            .and_then(|edge| state.bond_index(edge))
-                            .map_or(1, IndexLike::dim)
-                    },
-                    &operator_nodes,
-                    operator_bond,
-                    term_center,
-                );
-                // The certified application forms no exact image; it estimates
-                // and gates its own memory, and supports chains only.
-                if !matches!(application, LeafApplication::Certified { .. }) {
-                    refuse_large_tree_block(peak, EXACT_TREE_BLOCK_LIMIT)?;
-                }
-            }
-            centers.push(term_center);
-        }
+        // The certified application forms no exact image; it estimates and
+        // gates its own memory, and supports chains only.
+        let centers = Self::exact_term_centers(
+            &terms,
+            &operator,
+            !matches!(application, LeafApplication::Certified { .. }),
+        )?;
         // A certified application shares its part of the allowance equally
         // over the patches; their bounds add, because the images overlap.
         let certified_budget = match application {

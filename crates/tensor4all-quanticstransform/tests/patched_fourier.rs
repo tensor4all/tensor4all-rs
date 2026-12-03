@@ -278,6 +278,138 @@ fn adaptive_patched_fourier_uses_only_the_supplied_engine() {
 }
 
 #[test]
+fn exact_patched_fourier_on_an_engine_keeps_the_serial_bonds() {
+    // The same tensor zipped up at another center has larger bonds (32 instead
+    // of 16 at n = 6 when the engine route took the operator's center), so a
+    // dense comparison alone does not pin the engine route to the serial one.
+    for n in [6, 8] {
+        let sites: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+        let axes = vec![sites[..4].to_vec()];
+        let names: Vec<usize> = (0..n).collect();
+        let input = values(n);
+        let tree = chain(&sites, &input, &names);
+        let state = partition(
+            &tree,
+            &[
+                vec![(sites[0].clone(), 0)],
+                vec![(sites[0].clone(), 1), (sites[n - 1].clone(), 0)],
+                vec![(sites[0].clone(), 1), (sites[n - 1].clone(), 1)],
+            ],
+        );
+        let options = PatchedFourierOptions::default();
+        let serial =
+            patched_fourier_transform(&state, &0, &axes, FourierOptions::forward(), &options)
+                .unwrap();
+        let mut engine = CpuEngine::serial();
+        let explicit = patched_fourier_transform_with_engine(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &options,
+            &mut engine,
+        )
+        .unwrap();
+        let bonds = |result: &tensor4all_quanticstransform::MergeRefineResult<usize>| {
+            result
+                .regions()
+                .flat_map(|(_, terms)| terms.iter().map(|term| term.max_bond_dim()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bonds(&explicit), bonds(&serial), "n = {n}");
+        let (explicit_report, serial_report) = (explicit.report(), serial.report());
+        assert_eq!(
+            (
+                explicit_report.max_bond_dim,
+                explicit_report.logical_parameters
+            ),
+            (serial_report.max_bond_dim, serial_report.logical_parameters),
+            "n = {n}"
+        );
+        assert_dense(
+            &result_dense(&explicit),
+            &sites,
+            &dft(&input, &logical_layout(&sites, &axes), -1.0, true),
+            ROUND_OFF,
+        );
+    }
+}
+
+/// A chain whose nodes hold two sites each (the last may hold one), so a
+/// one-site-per-node operator must be fused onto it by contraction.
+fn grouped_chain(sites: &[DynIndex], values: &[Complex64]) -> TreeTN<IdxTensor, usize> {
+    let dense = IdxTensor::from_dense(sites.to_vec(), values.to_vec()).unwrap();
+    let tree = TreeTN::from_tensors(vec![dense], vec![0usize]).unwrap();
+    let mut target = SiteIndexNetwork::new();
+    let groups: Vec<_> = sites.chunks(2).collect();
+    for (name, group) in groups.iter().enumerate() {
+        target
+            .add_node(name, group.iter().cloned().collect::<HashSet<_>>())
+            .unwrap();
+    }
+    for name in 1..groups.len() {
+        target.add_edge(&(name - 1), &name).unwrap();
+    }
+    tree.restructure_to(&target, &RestructureOptions::default())
+        .unwrap()
+}
+
+#[test]
+fn exact_patched_fourier_fuses_the_operator_on_the_supplied_engine() {
+    use std::{sync::mpsc, thread, time::Duration};
+    use tensor4all_tensorbackend::with_default_backend;
+
+    let n = 5;
+    let sites: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let axes = vec![sites[..4].to_vec()];
+    let input = values(n);
+    let state = partition(
+        &grouped_chain(&sites, &input),
+        &[
+            vec![(sites[0].clone(), 0)],
+            vec![(sites[0].clone(), 1), (sites[n - 1].clone(), 0)],
+            vec![(sites[0].clone(), 1), (sites[n - 1].clone(), 1)],
+        ],
+    );
+    let options = PatchedFourierOptions::default();
+    let serial =
+        patched_fourier_transform(&state, &0, &axes, FourierOptions::forward(), &options).unwrap();
+
+    let (ready, held) = mpsc::channel();
+    let (release, stop) = mpsc::channel();
+    let holder = thread::spawn(move || {
+        with_default_backend(|_| {
+            ready.send(()).unwrap();
+            stop.recv_timeout(Duration::from_secs(8)).is_ok()
+        })
+    });
+    held.recv_timeout(Duration::from_secs(20)).unwrap();
+    let mut engine = CpuEngine::serial();
+    let explicit = patched_fourier_transform_with_engine(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &options,
+        &mut engine,
+    );
+    let _ = release.send(());
+    assert!(
+        holder.join().unwrap(),
+        "the transform waited for the global backend"
+    );
+
+    let explicit = explicit.unwrap();
+    assert_eq!(explicit.report().max_bond_dim, serial.report().max_bond_dim);
+    assert_dense(
+        &result_dense(&explicit),
+        &sites,
+        &dft(&input, &logical_layout(&sites, &axes), -1.0, true),
+        ROUND_OFF,
+    );
+}
+
+#[test]
 fn adaptive_patched_fourier_rejects_nonexact_application_and_tracked_input() {
     let bits = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
     let tensor = IdxTensor::from_dense(bits.clone(), vec![1.0; 4])
