@@ -9,15 +9,16 @@ use hataori_tenferro::TenferroLanes;
 use tensor4all_core::{IdxTensor, IndexLike, SvdTruncationPolicy};
 use tensor4all_tensorbackend::{explicit::Session, ExecutionEngine};
 use tensor4all_treetn::{
-    apply_linear_operator_certified_to_indices, apply_linear_operator_to_indices,
+    apply_linear_operator_certified_to_indices,
+    apply_linear_operator_certified_to_indices_on_session, apply_linear_operator_to_indices,
     apply_linear_operator_to_indices_on_session, contraction::ContractionOptions, partial_contract,
-    ApplyOptions, CertifiedApplyOptions, LinearOperator, PartialContractionSpec,
-    RestructureOptions, SiteIndexNetwork, TreeTN,
+    ApplyOptions, LinearOperator, PartialContractionSpec, RestructureOptions, SiteIndexNetwork,
+    TreeTN,
 };
 
-use super::application::{certified_failure, LeafApplication};
+use super::application::{certified_failure, LeafApplication, PreparedLeafApplication};
 use super::engine::{ensure_untracked_tree, host_session, MergeExecution};
-use super::{absolute_allowance, finite, invalid, SubsetOperatorOptions};
+use super::{finite, invalid, SubsetOperatorOptions};
 use crate::subdomain_tree_tn::{
     ensure_center, ensure_same_dtype, ensure_same_topology, ensure_same_tree_structure,
     sort_by_patch_order, PatchOrderKey,
@@ -772,14 +773,14 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         Ok(())
     }
 
-    pub(super) fn prepare_exact_operator_on_session<OperatorV>(
+    pub(super) fn prepare_subset_operator_on_session<OperatorV>(
         &self,
         center: &V,
         operator: &LinearOperator<IdxTensor, OperatorV>,
         target: &SiteIndexNetwork<V, DynIndex>,
         options: &SubsetOperatorOptions,
         session: &mut Session<'_>,
-    ) -> Result<PreparedExactOperator<V>>
+    ) -> Result<PreparedSubsetOperator<V>>
     where
         OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     {
@@ -792,19 +793,20 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         } else {
             finite(operator.mpo().clone().norm_on_session(session)?)?
         };
-        Ok(PreparedExactOperator {
+        Ok(PreparedSubsetOperator {
             terms,
             operator,
             amplification,
         })
     }
 
-    pub(super) fn prepare_exact_subset_images_on_session<OperatorV>(
+    pub(super) fn prepare_subset_images_on_session<OperatorV>(
         &self,
         center: &V,
         operator: &LinearOperator<IdxTensor, OperatorV>,
         selection: &[DynIndex],
         options: &SubsetOperatorOptions,
+        application: LeafApplication<'_, V>,
         session: &mut Session<'_>,
     ) -> Result<PreparedImages<V>>
     where
@@ -815,31 +817,67 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             input_pairs,
             output_pairs,
         } = Self::plan_subset_operator(self, operator, selection)?;
-        let PreparedExactOperator {
+        let PreparedSubsetOperator {
             terms,
             operator,
             amplification,
-        } = self.prepare_exact_operator_on_session(center, operator, &target, options, session)?;
+        } = self.prepare_subset_operator_on_session(center, operator, &target, options, session)?;
         // The same centers as the serial schedule: a different zip-up center
-        // gives the same tensor with larger bonds.
-        let centers = Self::exact_term_centers(&terms, &operator, true)?;
+        // gives the same tensor with larger bonds. A certified application
+        // forms no exact image and gates its own memory.
+        let centers = Self::exact_term_centers(
+            &terms,
+            &operator,
+            !matches!(application, LeafApplication::Certified { .. }),
+        )?;
         let scale = finite(amplification * self.scale)?;
+        let application = application.prepare(scale, terms.len())?;
         let mut images = Vec::with_capacity(terms.len());
         for (term, term_center) in terms.into_iter().zip(centers) {
             let source = term.projector().clone();
-            let image = apply_exact_subset_term_on_session(
-                &term,
-                term_center,
-                &operator,
-                &input_pairs,
-                &output_pairs,
-                selection,
-                session,
-            )?;
+            let apply_with = |options, session: &mut Session<'_>| {
+                apply_subset_term_on_session(
+                    term.data(),
+                    &operator,
+                    &input_pairs,
+                    &output_pairs,
+                    options,
+                    session,
+                )
+            };
+            let (data, error) = match application {
+                PreparedLeafApplication::Certified(options) => {
+                    let certified = apply_linear_operator_certified_to_indices_on_session(
+                        &operator,
+                        term.data(),
+                        &input_pairs,
+                        &output_pairs,
+                        options,
+                        session,
+                    )
+                    .map_err(certified_failure)?;
+                    let bound = certified.bound();
+                    (certified.into_network(), bound)
+                }
+                PreparedLeafApplication::Measured(requested) => {
+                    let exact = apply_with(exact_apply_options(term_center), session)?;
+                    let approximate = apply_with(requested.clone(), session)?;
+                    let error =
+                        MergeExecution::Session(session).difference_norm(&exact, &approximate)?;
+                    (approximate, error)
+                }
+                PreparedLeafApplication::Exact => {
+                    (apply_with(exact_apply_options(term_center), session)?, 0.0)
+                }
+            };
             images.push(PreparedImage {
+                image: SubDomainTreeTN::new_on_session(
+                    data,
+                    spectator_projector(&source, selection),
+                    session,
+                )?,
                 source,
-                image,
-                error: 0.0,
+                error,
             });
         }
         Ok(PreparedImages { images, scale })
@@ -925,25 +963,10 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             &operator,
             !matches!(application, LeafApplication::Certified { .. }),
         )?;
-        // A certified application shares its part of the allowance equally
-        // over the patches; their bounds add, because the images overlap.
-        let certified_budget = match application {
-            LeafApplication::Certified {
-                share, tolerance, ..
-            } => {
-                let allowance = absolute_allowance(tolerance, scale)?;
-                Some(finite(share * allowance / terms.len().max(1) as f64)?)
-            }
-            _ => None,
-        };
+        let application = application.prepare(scale, terms.len())?;
         let mut images = Vec::with_capacity(preimage.patches.len());
         for (term, term_center) in terms.into_iter().zip(centers) {
-            let exact_options = ApplyOptions {
-                svd_policy: Some(SvdTruncationPolicy::new(0.0)),
-                max_bond_dim: None,
-                center: term_center,
-                ..ApplyOptions::zipup()
-            };
+            let exact_options = exact_apply_options(term_center);
             let apply_with = |options: ApplyOptions<V>| -> Result<TreeTN<IdxTensor, V>> {
                 apply_linear_operator_to_indices(
                     &operator,
@@ -956,38 +979,34 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
                     PartitionedTreeTNError::tree(format!("subset operator apply: {error}"))
                 })
             };
-            let (data, error) = match (application, certified_budget) {
-                (LeafApplication::Certified { memory_limit, .. }, Some(budget)) => {
+            let (data, error) = match application {
+                PreparedLeafApplication::Certified(options) => {
                     let certified = apply_linear_operator_certified_to_indices(
                         &operator,
                         term.data(),
                         &input_pairs,
                         &output_pairs,
-                        CertifiedApplyOptions::new(budget).with_memory_limit(memory_limit),
+                        options,
                     )
                     .map_err(certified_failure)?;
                     let bound = certified.bound();
                     (certified.into_network(), bound)
                 }
-                (LeafApplication::Measured(requested), _) => {
+                PreparedLeafApplication::Measured(requested) => {
                     let exact = apply_with(exact_options)?;
                     let approximate = apply_with(requested.clone())?;
                     let mut difference = exact.axpby(1.0, &approximate, -1.0)?;
                     (approximate, finite(difference.norm()?)?)
                 }
-                _ => (apply_with(exact_options)?, 0.0),
+                PreparedLeafApplication::Exact => (apply_with(exact_options)?, 0.0),
             };
             // Images of disjoint patches generally overlap and the selected
             // constraints no longer hold, so keep only the spectator ones. The
             // original support stays as input provenance.
             let source = term.projector().clone();
-            let mut projector = source.clone();
-            for index in selection {
-                projector.remove(index);
-            }
             images.push(PreparedImage {
+                image: SubDomainTreeTN::new(data, spectator_projector(&source, selection))?,
                 source,
-                image: SubDomainTreeTN::new(data, projector)?,
                 error,
             });
         }
@@ -1111,7 +1130,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     }
 }
 
-pub(super) struct PreparedExactOperator<V>
+pub(super) struct PreparedSubsetOperator<V>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
@@ -1132,26 +1151,58 @@ pub(super) fn apply_exact_subset_term_on_session<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let exact_options = ApplyOptions {
+    let data = apply_subset_term_on_session(
+        term.data(),
+        operator,
+        input_pairs,
+        output_pairs,
+        exact_apply_options(center),
+        session,
+    )?;
+    SubDomainTreeTN::new_on_session(
+        data,
+        spectator_projector(term.projector(), selection),
+        session,
+    )
+}
+
+fn exact_apply_options<V>(center: Option<V>) -> ApplyOptions<V> {
+    ApplyOptions {
         svd_policy: Some(SvdTruncationPolicy::new(0.0)),
         max_bond_dim: None,
         center,
         ..ApplyOptions::zipup()
-    };
-    let data = apply_linear_operator_to_indices_on_session(
+    }
+}
+
+fn apply_subset_term_on_session<V>(
+    state: &TreeTN<IdxTensor, V>,
+    operator: &LinearOperator<IdxTensor, V>,
+    input_pairs: &[(DynIndex, DynIndex)],
+    output_pairs: &[(DynIndex, DynIndex)],
+    options: ApplyOptions<V>,
+    session: &mut Session<'_>,
+) -> Result<TreeTN<IdxTensor, V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    apply_linear_operator_to_indices_on_session(
         operator,
-        term.data(),
+        state,
         input_pairs,
         output_pairs,
-        exact_options,
+        options,
         session,
     )
-    .map_err(|error| PartitionedTreeTNError::tree(format!("subset operator apply: {error}")))?;
-    let mut projector = term.projector().clone();
+    .map_err(|error| PartitionedTreeTNError::tree(format!("subset operator apply: {error}")))
+}
+
+fn spectator_projector(source: &Projector, selection: &[DynIndex]) -> Projector {
+    let mut projector = source.clone();
     for index in selection {
         projector.remove(index);
     }
-    SubDomainTreeTN::new_on_session(data, projector, session)
+    projector
 }
 
 /// Validated quotient topology and external index bindings for a subset operator.

@@ -12,7 +12,7 @@ use tensor4all_partitionedtreetn::{
     reconstruction::{
         schedule_merge_refine, schedule_merge_refine_uniform_on_lanes,
         schedule_merge_refine_with_engine, CoordinateGroup, MergeRefineOptions, MergeRefineResult,
-        OperatorApplication, ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
+        ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
         UniformMergeRefineOptions,
     },
     PartitionedTreeTN, PartitionedTreeTNError, TenferroLanes,
@@ -185,17 +185,18 @@ where
 /// Transform selected quantics axes with the serial scheduler on a caller's host engine.
 ///
 /// The axes, center, output layout, and error report follow
-/// [`patched_fourier_transform`]. Set `patched.merge_refine.application`
-/// to [`OperatorApplication::Exact`]. All merge policies are supported.
+/// [`patched_fourier_transform`]. The scheduler's
+/// [`schedule_merge_refine_with_engine`] entry lists the supported application
+/// methods. All merge policies are supported.
 /// The state must contain untracked tensors. The caller's `exec` computes
 /// the input scale, constructs the operator, and drives the entire schedule.
 ///
 /// # Errors
 ///
-/// Returns [`QuanticsTransformError::InvalidConfiguration`] for unsupported
-/// applications or invalid Fourier geometry and
-/// [`QuanticsTransformError::Reconstruction`] for device engines, tracked tensors,
-/// or schedule failures. Operator construction errors retain their source.
+/// Returns [`QuanticsTransformError::InvalidConfiguration`] for invalid Fourier
+/// geometry and [`QuanticsTransformError::Reconstruction`] for unsupported
+/// applications, device engines, tracked tensors, or schedule failures.
+/// Operator construction errors retain their source.
 ///
 /// # Examples
 ///
@@ -229,11 +230,6 @@ pub fn patched_fourier_transform_with_engine<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    if !matches!(patched.merge_refine.application, OperatorApplication::Exact) {
-        return Err(invalid(
-            "explicit patched Fourier requires an exact operator application",
-        ));
-    }
     if exec.target().allocation_domain().is_some() {
         return Err(PartitionedTreeTNError::InvalidOptions {
             operation: "patched_fourier_transform_with_engine",

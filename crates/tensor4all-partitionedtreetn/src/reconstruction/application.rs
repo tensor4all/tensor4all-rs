@@ -1,9 +1,9 @@
 //! How the subset-operator preparation applies the operator to each patch.
 
-use tensor4all_treetn::{ApplyOptions, CertifiedApplyError};
+use tensor4all_treetn::{ApplyOptions, CertifiedApplyError, CertifiedApplyOptions};
 
-use super::ReconstructionTolerance;
-use crate::PartitionedTreeTNError;
+use super::{absolute_allowance, finite, ReconstructionTolerance};
+use crate::{PartitionedTreeTNError, Result};
 
 /// How [`ReconstructionTarget::prepare_subset_images`](super::ReconstructionTarget) applies the operator to
 /// each preimage patch.
@@ -33,6 +33,37 @@ impl<V> Clone for LeafApplication<'_, V> {
 
 impl<V> Copy for LeafApplication<'_, V> {}
 
+pub(super) enum PreparedLeafApplication<'a, V> {
+    Exact,
+    Measured(&'a ApplyOptions<V>),
+    Certified(CertifiedApplyOptions),
+}
+
+impl<'a, V> LeafApplication<'a, V> {
+    pub(super) fn prepare(
+        self,
+        scale: f64,
+        term_count: usize,
+    ) -> Result<PreparedLeafApplication<'a, V>> {
+        Ok(match self {
+            Self::Exact => PreparedLeafApplication::Exact,
+            Self::Measured(options) => PreparedLeafApplication::Measured(options),
+            Self::Certified {
+                share,
+                memory_limit,
+                tolerance,
+            } => {
+                let allowance = absolute_allowance(tolerance, scale)?;
+                // The images overlap. Their per-leaf certificates add.
+                let budget = finite(share * allowance / term_count.max(1) as f64)?;
+                PreparedLeafApplication::Certified(
+                    CertifiedApplyOptions::new(budget).with_memory_limit(memory_limit),
+                )
+            }
+        })
+    }
+}
+
 /// Map a certified-application failure to the scheduler's error kinds.
 pub(super) fn certified_failure(error: CertifiedApplyError) -> PartitionedTreeTNError {
     const OPERATION: &str = "certified operator application";
@@ -53,7 +84,9 @@ pub(super) fn certified_failure(error: CertifiedApplyError) -> PartitionedTreeTN
             operation: OPERATION,
             reason: "certified application supports chain-shaped states only; use the exact or measured application on other trees",
         },
-        other => PartitionedTreeTNError::tree(format!("certified operator application: {other}")),
+        other => tensor4all_treetn::TreeTNOperationError::from(
+            anyhow::Error::new(other).context(OPERATION),
+        ).into(),
     }
 }
 

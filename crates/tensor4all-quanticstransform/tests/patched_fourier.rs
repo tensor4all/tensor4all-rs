@@ -159,11 +159,30 @@ fn nonuniform_patches_match_constructed_operator_and_dft() {
     }
 }
 
-#[test]
-fn adaptive_patched_fourier_uses_only_the_supplied_engine() {
+fn with_global_backend_held<T>(run: impl FnOnce() -> T) -> T {
     use std::{sync::mpsc, thread, time::Duration};
     use tensor4all_tensorbackend::with_default_backend;
 
+    let (ready, held) = mpsc::channel();
+    let (release, stop) = mpsc::channel();
+    let holder = thread::spawn(move || {
+        with_default_backend(|_| {
+            ready.send(()).unwrap();
+            stop.recv_timeout(Duration::from_secs(8)).is_ok()
+        })
+    });
+    held.recv_timeout(Duration::from_secs(20)).unwrap();
+    let result = run();
+    let _ = release.send(());
+    assert!(
+        holder.join().unwrap(),
+        "the transform waited for the global backend"
+    );
+    result
+}
+
+#[test]
+fn adaptive_patched_fourier_uses_only_the_supplied_engine() {
     fn check<T: TensorElement + Into<Complex64>>(input: Vec<T>) {
         let sites: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
         let axes = vec![vec![sites[0].clone(), sites[2].clone(), sites[1].clone()]];
@@ -204,24 +223,21 @@ fn adaptive_patched_fourier_uses_only_the_supplied_engine() {
         });
         held.recv_timeout(Duration::from_secs(40)).unwrap();
         let mut engine = CpuEngine::serial();
-        let results: Vec<_> = requests
-            .iter()
-            .map(|(fourier, policy)| {
-                patched_fourier_transform_with_engine(
-                    &state,
-                    &0,
-                    &axes,
-                    fourier.clone(),
-                    policy,
-                    &mut engine,
-                )
-            })
-            .collect();
-        let _ = release.send(());
-        assert!(
-            holder.join().unwrap(),
-            "the transform waited for the global backend"
-        );
+        let results: Vec<_> = with_global_backend_held(|| {
+            requests
+                .iter()
+                .map(|(fourier, policy)| {
+                    patched_fourier_transform_with_engine(
+                        &state,
+                        &0,
+                        &axes,
+                        fourier.clone(),
+                        policy,
+                        &mut engine,
+                    )
+                })
+                .collect()
+        });
 
         let input: Vec<Complex64> = input.into_iter().map(Into::into).collect();
         for (((fourier, _), result), serial) in requests.iter().zip(results).zip(legacy) {
@@ -275,6 +291,123 @@ fn adaptive_patched_fourier_uses_only_the_supplied_engine() {
     let input = values(4);
     check(input.iter().map(|z| z.re).collect());
     check(input);
+}
+
+#[test]
+fn measured_patched_fourier_uses_the_supplied_engine_for_both_applications_and_residual() {
+    let sites: Vec<_> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let input = values(sites.len());
+    let axes = [sites.clone()];
+    let tree = chain(&sites, &input, &[0, 1, 2]);
+    let state = partition(
+        &tree,
+        &[vec![(sites[0].clone(), 0)], vec![(sites[0].clone(), 1)]],
+    );
+    let mut engine = CpuEngine::serial();
+    for application in [ApplyOptions::zipup(), ApplyOptions::fit()] {
+        let mut options = PatchedFourierOptions::default();
+        options.tolerance.rtol = 0.0;
+        options.tolerance.atol = 10.0;
+        options.merge_refine.application =
+            OperatorApplication::Measured(application.with_max_bond_dim(1));
+        let result = with_global_backend_held(|| {
+            patched_fourier_transform_with_engine(
+                &state,
+                &0,
+                &axes,
+                FourierOptions::forward(),
+                &options,
+                &mut engine,
+            )
+        })
+        .unwrap();
+        let expected = dft(&input, &logical_layout(&sites, &axes), -1.0, true);
+        let expected = IdxTensor::from_dense(sites.clone(), expected).unwrap();
+        let error = result_dense(&result)
+            .sub(&expected)
+            .unwrap()
+            .norm()
+            .unwrap();
+        let report = result.report();
+        assert_eq!(report.applied_operator_count, 2);
+        assert!(error > ROUND_OFF);
+        assert!(error <= report.application_error_bound + ROUND_OFF);
+        assert_eq!(report.error_bound, report.application_error_bound);
+        assert!(report.error_bound <= report.absolute_tolerance);
+    }
+
+    let mut invalid_options = PatchedFourierOptions::default();
+    invalid_options.merge_refine.application =
+        OperatorApplication::Measured(ApplyOptions::src().with_max_bond_dim(1));
+    assert!(matches!(
+        with_global_backend_held(|| patched_fourier_transform_with_engine(
+            &state, &0, &axes, FourierOptions::forward(), &invalid_options, &mut engine,
+        )),
+        Err(QuanticsTransformError::Reconstruction {
+            source: PartitionedTreeTNError::InvalidOptions { reason, .. },
+        }) if reason.contains("Naive, Zip-up, and Fit")
+    ));
+}
+
+#[test]
+fn certified_patched_fourier_uses_the_supplied_engine_and_reports_its_certificate() {
+    let sites: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let input = values(sites.len());
+    let tree = chain(&sites, &input, &[0, 1, 2, 3]);
+    let state = partition(
+        &tree,
+        &[vec![(sites[0].clone(), 0)], vec![(sites[0].clone(), 1)]],
+    );
+    let mut engine = CpuEngine::serial();
+    for selected in [
+        sites.clone(),
+        vec![sites[0].clone(), sites[2].clone(), sites[3].clone()],
+    ] {
+        let axes = [selected];
+        let mut options = PatchedFourierOptions::default();
+        options.tolerance.rtol = 0.0;
+        options.tolerance.atol = 10.0;
+        options.merge_refine.application = OperatorApplication::certified(0.5);
+        let result = with_global_backend_held(|| {
+            patched_fourier_transform_with_engine(
+                &state,
+                &0,
+                &axes,
+                FourierOptions::forward(),
+                &options,
+                &mut engine,
+            )
+        })
+        .unwrap();
+        let expected = dft(&input, &logical_layout(&sites, &axes), -1.0, true);
+        let expected = IdxTensor::from_dense(sites.clone(), expected).unwrap();
+        let error = result_dense(&result)
+            .sub(&expected)
+            .unwrap()
+            .norm()
+            .unwrap();
+        let report = result.report();
+        assert_eq!(report.applied_operator_count, 2);
+        assert!(error > ROUND_OFF);
+        assert!(error <= report.application_error_bound + ROUND_OFF);
+        assert_eq!(report.error_bound, report.application_error_bound);
+        assert!(report.application_error_bound <= 5.0);
+
+        options.merge_refine.application = OperatorApplication::Certified {
+            share: 0.5,
+            memory_limit: 1,
+        };
+        assert!(matches!(
+            with_global_backend_held(|| patched_fourier_transform_with_engine(
+                &state, &0, &axes, FourierOptions::forward(), &options, &mut engine,
+            )),
+            Err(QuanticsTransformError::Reconstruction {
+                source: PartitionedTreeTNError::CertifiedMemoryLimit {
+                    estimated_bytes, limit_bytes: 1, ..
+                }
+            }) if estimated_bytes > 1
+        ));
+    }
 }
 
 #[test]
@@ -356,9 +489,6 @@ fn grouped_chain(sites: &[DynIndex], values: &[Complex64]) -> TreeTN<IdxTensor, 
 
 #[test]
 fn exact_patched_fourier_fuses_the_operator_on_the_supplied_engine() {
-    use std::{sync::mpsc, thread, time::Duration};
-    use tensor4all_tensorbackend::with_default_backend;
-
     let n = 5;
     let sites: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
     let axes = vec![sites[..4].to_vec()];
@@ -385,21 +515,17 @@ fn exact_patched_fourier_fuses_the_operator_on_the_supplied_engine() {
     });
     held.recv_timeout(Duration::from_secs(40)).unwrap();
     let mut engine = CpuEngine::serial();
-    let explicit = patched_fourier_transform_with_engine(
-        &state,
-        &0,
-        &axes,
-        FourierOptions::forward(),
-        &options,
-        &mut engine,
-    );
-    let _ = release.send(());
-    assert!(
-        holder.join().unwrap(),
-        "the transform waited for the global backend"
-    );
-
-    let explicit = explicit.unwrap();
+    let explicit = with_global_backend_held(|| {
+        patched_fourier_transform_with_engine(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &options,
+            &mut engine,
+        )
+    })
+    .unwrap();
     assert_eq!(explicit.report().max_bond_dim, serial.report().max_bond_dim);
     assert_dense(
         &result_dense(&explicit),
@@ -410,7 +536,7 @@ fn exact_patched_fourier_fuses_the_operator_on_the_supplied_engine() {
 }
 
 #[test]
-fn adaptive_patched_fourier_rejects_nonexact_application_and_tracked_input() {
+fn adaptive_patched_fourier_rejects_tracked_input() {
     let bits = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
     let tensor = IdxTensor::from_dense(bits.clone(), vec![1.0; 4])
         .unwrap()
@@ -421,23 +547,6 @@ fn adaptive_patched_fourier_rejects_nonexact_application_and_tracked_input() {
         PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree).unwrap()).unwrap();
     let mut engine = CpuEngine::serial();
     let axes = [bits];
-    let mut options = PatchedFourierOptions::default();
-    for application in [
-        OperatorApplication::Measured(ApplyOptions::zipup()),
-        OperatorApplication::Certified {
-            share: 0.5,
-            memory_limit: usize::MAX,
-        },
-    ] {
-        options.merge_refine.application = application;
-        assert!(matches!(
-            patched_fourier_transform_with_engine(
-                &state, &0, &axes, FourierOptions::forward(), &options, &mut engine,
-            ),
-            Err(QuanticsTransformError::InvalidConfiguration { message, .. })
-                if message.contains("exact operator application")
-        ));
-    }
     assert!(matches!(
         patched_fourier_transform_with_engine(
             &state, &0, &axes, FourierOptions::forward(), &PatchedFourierOptions::default(),

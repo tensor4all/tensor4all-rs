@@ -1697,11 +1697,12 @@ where
     )
 }
 
-/// Run the serial merge-refine schedule with exact leaf applications on `exec`.
+/// Run the serial merge-refine schedule on `exec`.
 ///
 /// The arguments and output have the same meaning as in [`schedule_merge_refine`].
-/// All merge policies are supported. Set `options.application` to
-/// [`OperatorApplication::Exact`]. `exec` must be a host engine and the preimage
+/// All merge policies and application modes are supported.
+/// Measured application supports the Naive, Zip-up, and Fit methods.
+/// `exec` must be a host engine and the preimage
 /// and operator must contain untracked tensors. Use
 /// [`ReconstructionTarget::from_partition_with_engine`] to pin a partition's
 /// reference scale on the same engine.
@@ -1760,9 +1761,11 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    if !matches!(options.application, OperatorApplication::Exact) {
+    if matches!(&options.application, OperatorApplication::Measured(requested)
+        if requested.method == tensor4all_treetn::contraction::ContractionMethod::Src)
+    {
         return Err(invalid(
-            "explicit merge-refine requires an exact operator application",
+            "explicit measured application supports Naive, Zip-up, and Fit",
         ));
     }
     let mut session = host_session(exec)?;
@@ -1884,6 +1887,18 @@ where
         None
     };
 
+    let application = match &options.application {
+        OperatorApplication::Exact => LeafApplication::Exact,
+        OperatorApplication::Measured(requested) => LeafApplication::Measured(requested),
+        OperatorApplication::Certified {
+            share,
+            memory_limit,
+        } => LeafApplication::Certified {
+            share: *share,
+            memory_limit: *memory_limit,
+            tolerance,
+        },
+    };
     let prepared = match execution {
         MergeExecution::Legacy => ReconstructionTarget::prepare_subset_images(
             preimage,
@@ -1891,21 +1906,16 @@ where
             operator,
             selection,
             subset,
-            match &options.application {
-                OperatorApplication::Exact => LeafApplication::Exact,
-                OperatorApplication::Measured(requested) => LeafApplication::Measured(requested),
-                OperatorApplication::Certified {
-                    share,
-                    memory_limit,
-                } => LeafApplication::Certified {
-                    share: *share,
-                    memory_limit: *memory_limit,
-                    tolerance,
-                },
-            },
+            application,
         )?,
-        MergeExecution::Session(session) => preimage
-            .prepare_exact_subset_images_on_session(center, operator, selection, subset, session)?,
+        MergeExecution::Session(session) => preimage.prepare_subset_images_on_session(
+            center,
+            operator,
+            selection,
+            subset,
+            application,
+            session,
+        )?,
     };
     let super::target::PreparedImages { images, scale } = prepared;
     let allowance = absolute_allowance(tolerance, scale)?;

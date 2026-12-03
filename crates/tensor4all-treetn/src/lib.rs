@@ -81,7 +81,8 @@ pub use named_graph::NamedGraph;
 pub use node_name_network::{CanonicalizeEdges, NodeNameNetwork};
 pub use operator::{
     apply_linear_operator, apply_linear_operator_certified,
-    apply_linear_operator_certified_to_indices, apply_linear_operator_to_indices,
+    apply_linear_operator_certified_to_indices,
+    apply_linear_operator_certified_to_indices_on_session, apply_linear_operator_to_indices,
     apply_linear_operator_to_indices_on_session, apply_linear_operator_to_numbered_tags,
     are_exclusive_operators, bind_linear_operator_indices, build_identity_operator_tensor,
     compose_exclusive_linear_operators, compose_exclusive_linear_operators_on_session,

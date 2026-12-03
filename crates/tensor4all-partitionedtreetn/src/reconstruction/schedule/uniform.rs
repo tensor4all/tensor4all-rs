@@ -34,7 +34,7 @@ use tensor4all_treetn::{LinearOperator, TruncationOptions};
 
 use super::super::engine::{checked_add, MergeExecution};
 use super::super::target::{
-    apply_exact_subset_term_on_session, PreparedExactOperator, SubsetOperatorPlan,
+    apply_exact_subset_term_on_session, PreparedSubsetOperator, SubsetOperatorPlan,
 };
 use super::super::{finite, invalid, ReconstructionTarget, SubsetOperatorOptions};
 use super::{
@@ -983,7 +983,7 @@ where
     // lane 0's explicit session so no call ever enters the process-global
     // backend.
     let mut prep_outcomes = run_jobs_on_lanes(lanes, vec![()], |(), session| {
-        preimage.prepare_exact_operator_on_session(
+        preimage.prepare_subset_operator_on_session(
             center,
             operator,
             &target,
@@ -991,7 +991,7 @@ where
             session,
         )
     })?;
-    let Some(PreparedExactOperator {
+    let Some(PreparedSubsetOperator {
         terms,
         operator: fused_operator,
         amplification,

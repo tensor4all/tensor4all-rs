@@ -173,3 +173,24 @@ explicit-session addition path. The resolved implementation keeps the
 implicit-identity summation route and sends ordinary multi-node sums through
 TreeTN's explicit binary sum on the caller's session. This preserves the new
 main behavior without routing ordinary session sums through the global backend.
+
+## Measured and certified leaf applications
+
+The explicit serial entry measures a truncated image against the exact
+image using the same engine for both applications and the difference norm.
+Naive, Zip-up, and Fit use their explicit TreeTN kernels. TreeTN's borrowed
+session API also has an SRC route, while the measured application scheduler
+continues to reject SRC as an unsupported measured-application method.
+
+Certified application shares the chain sweep, rank decisions, error
+allocation, and allocation estimates with the existing route. The explicit
+sweep keeps three-operand contractions together and uses the caller's session
+for canonicalization, Gram factors, projections, and norms. For a partially
+covered chain, the compact identity factors pass through each local block by
+index substitution. The unswept-side QR factors use the MPO's input gauge
+when these identities are present. The weighted error identity uses the
+same gauge and does not require the preliminary MPO canonicalization.
+
+The scheduler pins the certified budget before applying leaves and uses the
+existing error ledger for both modes. The per-leaf certified memory estimate
+is a different contract from the aggregate budget needed for region dispatch.
