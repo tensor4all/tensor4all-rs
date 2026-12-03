@@ -328,6 +328,8 @@ where
 ///
 /// # Errors
 ///
+/// Returns [`PartitionedTreeTNError::DerivedRegion`](crate::PartitionedTreeTNError::DerivedRegion) (wrapped in [`PatchedInterpolationError::Partition`]) when any input partition carries derived regions.
+///
 /// Returns [`PatchedInterpolationError::InvalidInput`] for an empty input
 /// list, inputs without any patch, or a `patch_order` that omits a site an
 /// input projector fixes; [`PatchedInterpolationError::Partition`] for inputs
@@ -451,6 +453,8 @@ where
 ///
 /// # Errors
 ///
+/// Returns [`PartitionedTreeTNError::DerivedRegion`](crate::PartitionedTreeTNError::DerivedRegion) (wrapped in [`PatchedInterpolationError::Partition`]) when any input partition carries derived regions.
+///
 /// As for [`patched_elementwise`], plus
 /// [`PatchedInterpolationError::FanOut`] when the lane executor fails.
 ///
@@ -565,6 +569,9 @@ where
         return Err(invalid(
             "patched_elementwise needs at least one input partition",
         ));
+    }
+    for input in inputs {
+        crate::partitioned_tree_tn::ensure_no_derived_regions(input.derived_regions())?;
     }
     let ordered: Vec<Vec<&SubDomainTreeTN<V>>> =
         inputs.iter().map(|input| input.ordered_patches()).collect();

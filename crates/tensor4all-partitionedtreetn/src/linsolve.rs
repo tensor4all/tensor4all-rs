@@ -186,6 +186,8 @@ where
         return Err(PartitionedTreeTNError::Empty);
     }
     ensure_covered(&Projector::new(), rhs.coverage())?;
+    crate::partitioned_tree_tn::ensure_no_derived_regions(operator.derived_regions())?;
+    crate::partitioned_tree_tn::ensure_no_derived_regions(rhs.derived_regions())?;
 
     // Inspect operator incidence from projectors alone, before any numerics.
     let mut is_coupled = false;
@@ -246,6 +248,8 @@ where
 /// explicit coverage is carried onto the returned solution).
 ///
 /// # Errors
+///
+/// Returns [`PartitionedTreeTNError::DerivedRegion`] when `operator` or `rhs` carries derived regions.
 ///
 /// Returns [`PartitionedTreeTNError::Empty`] if `rhs` is empty,
 /// [`PartitionedTreeTNError::OutsideCoverage`] when `rhs` carries a partial
@@ -386,6 +390,8 @@ where
 /// * `output_mapping` - Optional per-node mapping from state site index to operator output index.
 ///
 /// # Errors
+///
+/// Returns [`PartitionedTreeTNError::DerivedRegion`] when `operator` or `rhs` carries derived regions.
 ///
 /// Returns [`PartitionedTreeTNError::Empty`] if `rhs` is empty,
 /// [`PartitionedTreeTNError::OutsideCoverage`] when `rhs` carries a partial

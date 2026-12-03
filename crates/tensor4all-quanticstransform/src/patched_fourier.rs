@@ -125,7 +125,7 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// axes, duplicate/unknown/nonbinary indices, a missing center, an empty state,
 /// branching selections, or caller-supplied coordinate groups. Construction and
 /// restructuring failures retain their operation source; scheduler validation,
-/// coverage, resource and backend failures are preserved by
+/// coverage, derived-region (`PartitionedTreeTNError::DerivedRegion`), resource and backend failures are preserved by
 /// [`QuanticsTransformError::Reconstruction`], including repair guidance and
 /// refusal of spectator refinement above the work/term limits.
 ///
@@ -217,7 +217,7 @@ where
 /// axes, duplicate/unknown/nonbinary indices, a missing center, an empty state,
 /// branching selections, or caller-supplied `coordinate_groups`. Operator
 /// construction failures retain their operation source, and scheduler
-/// validation, coverage, resource, group-sum-limit, and backend failures are
+/// validation, coverage, derived-region (`PartitionedTreeTNError::DerivedRegion`), resource, group-sum-limit, and backend failures are
 /// preserved by [`QuanticsTransformError::Reconstruction`].
 ///
 /// # Examples
@@ -284,7 +284,7 @@ where
 /// axes, duplicate/unknown/nonbinary indices, a missing center, an empty state,
 /// branching selections, or caller-supplied `coordinate_groups`, and
 /// [`QuanticsTransformError::Reconstruction`] for scheduler validation,
-/// coverage, resource, group-sum-limit, lane-executor, or backend failures;
+/// coverage, derived-region (`PartitionedTreeTNError::DerivedRegion`), resource, group-sum-limit, lane-executor, or backend failures;
 /// operator construction failures retain their operation source.
 ///
 /// # Examples

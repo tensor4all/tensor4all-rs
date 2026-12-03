@@ -1,0 +1,1 @@
+- **`tensor4all-partitionedtreetn`**: Add derived-region metadata (`DerivedTag`, `DerivationKind`, `DerivedRegion`), `PartitionedTreeTN::{with_derived_regions, derived_regions, without_derived_tag}`, and refusal-by-default (`PartitionedTreeTNError::DerivedRegion`) on read operations that would otherwise treat unstored derived regions as zero. (#1595)

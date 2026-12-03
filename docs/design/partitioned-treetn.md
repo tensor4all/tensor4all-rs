@@ -156,7 +156,9 @@ For each compatible projector pair, the ordinary partition operations
    of either operand has dimension one (including trees without links), using
    `tensor4all_treetn::contraction::contract_local_exact`; otherwise uses
    `tensor4all_treetn::contraction::contract` at the
-   explicit center;
+   explicit center. The one exception within the dimension-one case is the
+   scalar-prefactor fast path described below, which replaces that pair
+   contraction instead of contracting it;
 2. keeps projector entries only for surviving external full indices; and
 3. combines duplicate output projectors with strict TreeTN addition and the
    requested truncation policy.
@@ -185,6 +187,25 @@ Standalone `SubDomainTreeTN::contract` likewise retains its requested compressed
 pair policy. Invalid common partition options use `InvalidOptions`; owner
 initialization/RSVD/SRC validation errors retain their typed
 `TreeTNOperationError::InvalidConfiguration` source under `TreeTN`.
+
+### Scalar-prefactor fast path
+
+When one operand of a dimension-one pair is a scalar multiple of the identity on
+the other — every node tensor is either a scalar on empty site legs or
+`c_v * delta(s_in, s_out)` on a contracted/output site pair, as produced by an
+operator prefactor patch — the pair is not contracted. The per-node scalars are
+multiplied into one scalar and applied to a single tensor of the other operand
+through `TreeTN::scale_mut` after a metadata-only `s_in` to `s_out` rename, so the
+other operand's link dimensions are preserved without forming the full network.
+This covers `contract`, `contract_selected`, `contract_on_lanes`, and
+`contract_selected_on_lanes` alike; the lane variants run the scaling and the
+site-index replacement on the caller's explicit session instead
+(`TreeTN::scale_mut_on_session`). Pairs where both operands have
+`max_bond_dim() > 1` never take this path and stay bit-identical to the plain
+contraction path, while fast-path results match the dense reference to rounding.
+Because a scalar-prefactor patch is an ordinary `SubDomainTreeTN` with no
+separate patch kind, `add`, `add_truncated`, `truncate`, and `refine_to` handle
+it through standard `TreeTN` operations.
 
 ### Sum engine
 

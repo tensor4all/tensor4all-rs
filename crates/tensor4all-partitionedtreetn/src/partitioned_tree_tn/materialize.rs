@@ -7,7 +7,7 @@ use std::hash::Hash;
 use tensor4all_core::{DynIndex, IdxTensor, TensorElement, TensorIndex};
 use tensor4all_treetn::TreeTN;
 
-use super::{ensure_covered, PartitionedTreeTN};
+use super::{ensure_covered, ensure_no_derived_regions, PartitionedTreeTN};
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::{ensure_same_dtype, scalar_kind_of, SubDomainTreeTN};
@@ -183,6 +183,7 @@ where
     pub fn to_dense<T: TensorElement + Default>(&self) -> Result<IdxTensor> {
         self.validate_contents()?;
         ensure_covered(&Projector::new(), self.coverage())?;
+        ensure_no_derived_regions(self.derived_regions())?;
         if self.is_empty() {
             return IdxTensor::from_dense(Vec::new(), vec![T::default()])
                 .map_err(PartitionedTreeTNError::from);

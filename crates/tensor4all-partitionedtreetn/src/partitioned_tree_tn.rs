@@ -2,6 +2,7 @@
 
 mod builder;
 pub(crate) mod coverage;
+pub(crate) mod derived;
 mod evaluate;
 mod groups;
 mod lanes_add;
@@ -16,11 +17,16 @@ mod materialize;
 mod restrict;
 mod summaries;
 
+pub use derived::{DerivationKind, DerivedRegion, DerivedTag};
 pub use lanes_truncate::truncate_adaptive_on_lanes;
 
 pub(crate) use coverage::{
     canonicalize_coverage, derive_contraction_coverage, disjoint_cover, ensure_covered,
     intersect_coverages, projector_covered_by, refine_coverage, validate_coverage,
+};
+pub(crate) use derived::{
+    canonicalize_derived_regions, derived_region_error, ensure_contraction_derived_allowed,
+    ensure_disjoint_from_derived, ensure_no_derived_regions, validate_derived_regions,
 };
 pub(crate) use evaluate::PatchLocator;
 
@@ -369,6 +375,7 @@ where
 {
     data: HashMap<Projector, SubDomainTreeTN<V>>,
     coverage: Option<Vec<Projector>>,
+    derived_regions: Vec<DerivedRegion>,
 }
 
 impl<V> PartitionedTreeTN<V>
@@ -389,7 +396,67 @@ where
         Self {
             data: HashMap::new(),
             coverage: None,
+            derived_regions: Vec::new(),
         }
+    }
+
+    /// Return the canonicalized derived-region records attached to this partition.
+    ///
+    /// Entries are sorted deterministically by `target` using
+    /// `Projector::canonical_cmp`. When empty, every operation behaves
+    /// bit-for-bit identically to a partition with no derived-region metadata.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_partitionedtreetn::PartitionedTreeTN;
+    ///
+    /// let empty = PartitionedTreeTN::<usize>::new();
+    /// assert!(empty.derived_regions().is_empty());
+    /// ```
+    pub fn derived_regions(&self) -> &[DerivedRegion] {
+        &self.derived_regions
+    }
+
+    /// Return a partition with all derived-region records matching `tag` removed.
+    ///
+    /// Stored patches, [`Self::coverage`], and derived regions with other tags
+    /// are preserved unchanged. Dropping a derived tag without first storing or
+    /// recomputing the patch data for those regions causes subsequent reads to
+    /// treat them as exact zeros (inside coverage).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::DynIndex;
+    /// use tensor4all_partitionedtreetn::{
+    ///     DerivationKind, DerivedRegion, DerivedTag, PartitionedTreeTN, Projector,
+    /// };
+    ///
+    /// let x = DynIndex::new_dyn(2);
+    /// let p = PartitionedTreeTN::<usize>::new()
+    ///     .with_derived_regions(vec![DerivedRegion {
+    ///         target: Projector::from_pairs([(x.clone(), 1)])?,
+    ///         sources: vec![Projector::from_pairs([(x, 0)])?],
+    ///         tag: DerivedTag(7),
+    ///         tag_name: "mirror".to_string(),
+    ///         kind: DerivationKind::Exact,
+    ///     }])?;
+    /// assert!(p.without_derived_tag(DerivedTag(7)).derived_regions().is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn without_derived_tag(mut self, tag: DerivedTag) -> Self {
+        self.derived_regions.retain(|region| region.tag != tag);
+        self
+    }
+
+    /// Attach a canonicalized derived-region list without re-validating.
+    pub(crate) fn with_canonical_derived_regions(
+        mut self,
+        derived_regions: Vec<DerivedRegion>,
+    ) -> Self {
+        self.derived_regions = canonicalize_derived_regions(derived_regions);
+        self
     }
 
     /// Return the region on which this partition is defined, or `None` when it
@@ -437,11 +504,17 @@ where
     }
 
     /// Get the patch stored under an exact projector key.
+    ///
+    /// Inspects only stored patches; see [`Self::derived_regions`] for unstored
+    /// derived subdomains.
     pub fn get(&self, projector: &Projector) -> Option<&SubDomainTreeTN<V>> {
         self.data.get(projector)
     }
 
     /// Return whether an exact projector key is present.
+    ///
+    /// Inspects only stored patches; see [`Self::derived_regions`] for unstored
+    /// derived subdomains.
     pub fn contains(&self, projector: &Projector) -> bool {
         self.data.contains_key(projector)
     }
@@ -499,7 +572,79 @@ where
             None
         };
         validate_coverage(&canonical, site_indices.as_deref(), self.data.keys())?;
+        for region in &self.derived_regions {
+            ensure_covered(&region.target, Some(&canonical))?;
+        }
         self.coverage = Some(canonical);
+        Ok(self)
+    }
+
+    /// Attach derived-region metadata to this partition.
+    ///
+    /// Entries are canonicalized deterministically by `target`
+    /// (`Projector::canonical_cmp`) with each entry's `sources` canonicalized.
+    /// Every `target` must be disjoint from all stored patches, disjoint from
+    /// all other derived `target`s, and inside [`Self::coverage`] when coverage
+    /// is explicit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ProjectorIndexNotFound`] when a target
+    /// or source projector fixes an index absent from a non-empty partition's
+    /// site space, [`PartitionedTreeTNError::SiteIndexMismatch`] when an index
+    /// dimension differs, [`PartitionedTreeTNError::ProjectorCoordinateOutOfBounds`]
+    /// when a coordinate is out of bounds,
+    /// [`PartitionedTreeTNError::OverlappingProjectors`] when a derived target
+    /// overlaps a stored patch or another derived target,
+    /// [`PartitionedTreeTNError::OutsideCoverage`] when a derived target lies
+    /// outside an explicit [`Self::coverage`], or a typed TreeTN/validation error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{
+    ///     DerivationKind, DerivedRegion, DerivedTag, PartitionedTreeTN, Projector, SubDomainTreeTN,
+    /// };
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let x = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![x.clone()], vec![1.0_f64, 0.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let p0 = Projector::from_pairs([(x.clone(), 0)])?;
+    /// let p1 = Projector::from_pairs([(x, 1)])?;
+    /// let partition = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(tree, p0.clone())?)?
+    ///     .with_derived_regions(vec![DerivedRegion {
+    ///         target: p1,
+    ///         sources: vec![p0],
+    ///         tag: DerivedTag(1),
+    ///         tag_name: "mirror".to_string(),
+    ///         kind: DerivationKind::Exact,
+    ///     }])?;
+    /// assert_eq!(partition.derived_regions().len(), 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn with_derived_regions(mut self, regions: Vec<DerivedRegion>) -> Result<Self> {
+        self.validate_contents()?;
+        let canonical = canonicalize_derived_regions(regions);
+        let site_indices = if let Some(template) = self.data.values().next() {
+            let (sites, _) = template
+                .data()
+                .all_site_indices()
+                .map_err(PartitionedTreeTNError::from)?;
+            Some(sites)
+        } else {
+            None
+        };
+        validate_derived_regions(
+            &canonical,
+            site_indices.as_deref(),
+            self.coverage.as_deref(),
+            self.data.keys(),
+        )?;
+        self.derived_regions = canonical;
         Ok(self)
     }
 
@@ -538,6 +683,9 @@ where
     }
 
     /// Iterate over immutable `(projector, patch)` pairs in canonical patch order.
+    ///
+    /// Inspects only stored patches; see [`Self::derived_regions`] for unstored
+    /// derived subdomains.
     ///
     /// Patches are ordered by their site layout (node name, axis, tags,
     /// dimension and prime level of every site leg), then by their projector
@@ -665,6 +813,7 @@ where
         Ok(Self {
             data,
             coverage: None,
+            derived_regions: Vec::new(),
         })
     }
 
@@ -701,6 +850,7 @@ where
         Ok(Self {
             data,
             coverage: None,
+            derived_regions: Vec::new(),
         })
     }
 
@@ -745,6 +895,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::OverlappingProjectors`] when the patch overlaps an existing derived target.
+    ///
     /// Returns [`PartitionedTreeTNError::OverlappingProjectors`],
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`],
@@ -756,6 +908,24 @@ where
         if let Some(template) = self.data.values().next() {
             ensure_same_tree_structure(template.data(), subdomain.data())?;
             ensure_same_dtype(template.scalar_kind()?, subdomain.scalar_kind()?)?;
+        } else if !self.derived_regions.is_empty() {
+            let (sites, _) = subdomain
+                .data()
+                .all_site_indices()
+                .map_err(PartitionedTreeTNError::from)?;
+            validate_derived_regions(
+                &self.derived_regions,
+                Some(&sites),
+                self.coverage.as_deref(),
+                std::iter::once(subdomain.projector()),
+            )?;
+        }
+        if self
+            .derived_regions
+            .iter()
+            .any(|region| subdomain.projector().intersection(&region.target).is_some())
+        {
+            return Err(PartitionedTreeTNError::OverlappingProjectors);
         }
         self.insert_prevalidated(subdomain)
     }
@@ -789,16 +959,43 @@ where
     ///
     /// Returns [`PartitionedTreeTNError::OverlappingProjectors`] for an invalid
     /// layout, [`PartitionedTreeTNError::TopologyMismatch`],
+    /// [`PartitionedTreeTNError::OverlappingProjectors`] when an incoming patch overlaps an existing derived target,
+    /// [`PartitionedTreeTNError::DerivedRegion`] when `other` carries derived regions,
     /// [`PartitionedTreeTNError::SiteIndexMismatch`], or
     /// [`PartitionedTreeTNError::DTypeMismatch`] for incompatible patch
     /// metadata. On error, `self` is unchanged.
     pub fn append(&mut self, other: Self) -> Result<()> {
         self.validate_contents()?;
         other.validate_contents()?;
+        ensure_no_derived_regions(other.derived_regions())?;
 
         if let (Some(left), Some(right)) = (self.data.values().next(), other.data.values().next()) {
             ensure_same_tree_structure(left.data(), right.data())?;
             ensure_same_dtype(left.scalar_kind()?, right.scalar_kind()?)?;
+        } else if self.data.is_empty()
+            && !self.derived_regions.is_empty()
+            && let Some(right) = other.data.values().next()
+        {
+            let (sites, _) = right
+                .data()
+                .all_site_indices()
+                .map_err(PartitionedTreeTNError::from)?;
+            validate_derived_regions(
+                &self.derived_regions,
+                Some(&sites),
+                self.coverage.as_deref(),
+                other.data.keys(),
+            )?;
+        }
+
+        for projector in other.data.keys() {
+            if self
+                .derived_regions
+                .iter()
+                .any(|region| projector.intersection(&region.target).is_some())
+            {
+                return Err(PartitionedTreeTNError::OverlappingProjectors);
+            }
         }
 
         ensure_union_disjoint(&self.data, &other.data)?;
@@ -814,6 +1011,8 @@ where
     /// [`Self::append`].
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::OverlappingProjectors`] when an incoming patch overlaps an existing derived target.
     ///
     /// Returns [`PartitionedTreeTNError::OverlappingProjectors`],
     /// [`PartitionedTreeTNError::TopologyMismatch`],
@@ -839,6 +1038,7 @@ where
     ///
     /// Returns [`PartitionedTreeTNError::OutsideCoverage`] when the partition
     /// has a partial coverage that does not cover the whole domain,
+    /// [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions,
     /// [`PartitionedTreeTNError::OverlappingProjectors`],
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`], or
@@ -849,6 +1049,7 @@ where
     pub fn norm_squared(&self) -> Result<f64> {
         self.validate_contents()?;
         ensure_covered(&Projector::new(), self.coverage())?;
+        ensure_no_derived_regions(self.derived_regions())?;
         self.ordered_patches()
             .into_iter()
             .try_fold(0.0, |sum, subdomain| Ok(sum + subdomain.norm_squared()?))
@@ -866,6 +1067,7 @@ where
     /// Returns the concrete validation variants documented by
     /// [`Self::norm_squared`], including
     /// [`PartitionedTreeTNError::OutsideCoverage`],
+    /// [`PartitionedTreeTNError::DerivedRegion`],
     /// [`PartitionedTreeTNError::OverlappingProjectors`],
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`],
@@ -874,6 +1076,7 @@ where
     pub fn norm(&self) -> Result<f64> {
         self.validate_contents()?;
         ensure_covered(&Projector::new(), self.coverage())?;
+        ensure_no_derived_regions(self.derived_regions())?;
         self.ordered_patches()
             .into_iter()
             .try_fold(0.0_f64, |norm, patch| Ok(norm.hypot(patch.norm()?)))
@@ -915,12 +1118,16 @@ where
     /// conflicts with every patch contributes nothing, a patch region that no
     /// layout projector covers is dropped, and an empty `layout` returns an empty
     /// partition. When `self` carries a coverage, the result carries that coverage
-    /// intersected with `layout`.
+    /// intersected with `layout` (dropping any disjoint derived-region records so
+    /// later reads outside `layout` report [`PartitionedTreeTNError::OutsideCoverage`]);
+    /// when `self.coverage()` is `None`, disjoint derived-region records are carried
+    /// unchanged so they do not silently read as zero.
     ///
     /// # Errors
     ///
     /// Returns [`PartitionedTreeTNError::OverlappingProjectors`] when `layout` is
     /// not pairwise disjoint (duplicate projectors included),
+    /// [`PartitionedTreeTNError::DerivedRegion`] when any layout projector overlaps a derived region,
     /// [`PartitionedTreeTNError::ProjectorIndexNotFound`] when a layout projector
     /// fixes an index this partition's tree does not carry,
     /// [`PartitionedTreeTNError::SiteIndexMismatch`] when a layout index matches a
@@ -965,6 +1172,9 @@ where
         if !Projector::are_disjoint(layout) {
             return Err(PartitionedTreeTNError::OverlappingProjectors);
         }
+        for projector in layout {
+            ensure_disjoint_from_derived(projector, self.derived_regions())?;
+        }
         let mut patches = Vec::new();
         for patch in self.ordered_patches() {
             for projector in layout {
@@ -975,7 +1185,12 @@ where
             }
         }
         let result = Self::from_subdomains(patches)?;
-        Ok(result.with_canonical_coverage(refine_coverage(self.coverage(), layout)))
+        let result = result.with_canonical_coverage(refine_coverage(self.coverage(), layout));
+        if self.coverage().is_none() && !self.derived_regions().is_empty() {
+            Ok(result.with_canonical_derived_regions(self.derived_regions().to_vec()))
+        } else {
+            Ok(result)
+        }
     }
 
     /// Return the common refinement of the operands' patch layouts.
@@ -1157,6 +1372,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
+    ///
     /// Returns [`PartitionedTreeTNError::Empty`] for an empty operand,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`], or
@@ -1227,6 +1444,8 @@ where
     ///   `max_bond_dim` caps every truncated key's bonds.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::InvalidOptions`] for an invalid
     /// truncation option before any other check, the errors documented by
@@ -1321,6 +1540,7 @@ where
         Ok(Self {
             data,
             coverage: self.coverage.clone(),
+            derived_regions: self.derived_regions.clone(),
         })
     }
 
@@ -1335,6 +1555,7 @@ where
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] if either operand is empty,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
+    /// [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions,
     /// [`PartitionedTreeTNError::SiteIndexMismatch`],
     /// [`PartitionedTreeTNError::DTypeMismatch`],
     /// [`PartitionedTreeTNError::RefinementTooLarge`], or
@@ -1362,6 +1583,8 @@ where
     pub fn inner(&self, other: &Self) -> Result<AnyScalar> {
         self.validate_contents()?;
         other.validate_contents()?;
+        ensure_no_derived_regions(self.derived_regions())?;
+        ensure_no_derived_regions(other.derived_regions())?;
         let (left_template, right_template) = nonempty_templates(self, other)?;
         ensure_same_tree_structure(left_template.data(), right_template.data())?;
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
@@ -1415,6 +1638,8 @@ where
     /// `tensor4all-treetn`.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] for an empty operand,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
@@ -1480,6 +1705,8 @@ where
     ) -> Result<Self> {
         self.validate_contents()?;
         other.validate_contents()?;
+        ensure_no_derived_regions(self.derived_regions())?;
+        ensure_no_derived_regions(other.derived_regions())?;
         let (left_template, right_template) = nonempty_templates(self, other)?;
         ensure_same_tree_structure(left_template.data(), right_template.data())?;
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
@@ -1563,6 +1790,7 @@ where
         Ok(Self {
             data,
             coverage: result_coverage,
+            derived_regions: Vec::new(),
         })
     }
 
@@ -1578,6 +1806,8 @@ where
     ) -> Result<Self> {
         self.validate_contents()?;
         other.validate_contents()?;
+        ensure_no_derived_regions(self.derived_regions())?;
+        ensure_no_derived_regions(other.derived_regions())?;
         let (left_template, right_template) = nonempty_templates(self, other)?;
         ensure_same_tree_structure(left_template.data(), right_template.data())?;
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
@@ -1647,6 +1877,7 @@ where
         Ok(Self {
             data,
             coverage: result_coverage,
+            derived_regions: Vec::new(),
         })
     }
 
@@ -1679,6 +1910,8 @@ where
     /// is rejected before either operand is refined.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] for an empty operand,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
@@ -1821,6 +2054,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when a derived region constrains a contracted index or overlaps `wanted`.
+    ///
     /// Returns the errors of [`Self::contract`]:
     /// [`PartitionedTreeTNError::Empty`] for an empty operand,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
@@ -1913,8 +2148,20 @@ where
             for projector in &canonical_wanted {
                 ensure_covered(projector, derived_coverage.as_deref())?;
             }
+            ensure_contraction_derived_allowed(
+                self.derived_regions(),
+                other.derived_regions(),
+                &output_sites,
+                Some(&canonical_wanted),
+            )?;
             Some(canonical_wanted)
         } else {
+            ensure_contraction_derived_allowed(
+                self.derived_regions(),
+                other.derived_regions(),
+                &output_sites,
+                None,
+            )?;
             derived_coverage
         };
 
@@ -2064,6 +2311,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
+    ///
     /// Returns [`PartitionedTreeTNError::OutsideCoverage`] when the partition
     /// has a partial coverage that does not cover the whole domain,
     /// [`PartitionedTreeTNError::Empty`] when there are no patches,
@@ -2102,6 +2351,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
+    ///
     /// Returns [`PartitionedTreeTNError::OutsideCoverage`] when the partition
     /// has a partial coverage that does not cover the whole domain,
     /// [`PartitionedTreeTNError::Empty`] when there are no patches,
@@ -2139,6 +2390,7 @@ where
     ) -> Result<ExactSum<tensor4all_core::IdxTensor, V>> {
         self.validate_contents()?;
         ensure_covered(&Projector::new(), self.coverage())?;
+        ensure_no_derived_regions(self.derived_regions())?;
         if self.is_empty() {
             return Err(PartitionedTreeTNError::Empty);
         }
@@ -2418,7 +2670,38 @@ where
                 Some(canonicalize_coverage(renamed))
             }
         };
-        Ok(Self { data, coverage })
+        let mut derived_regions = Vec::with_capacity(self.derived_regions.len());
+        for region in &self.derived_regions {
+            let mut new_target = region.target.clone();
+            if let Some(coord) = new_target.remove(old_index) {
+                new_target
+                    .insert(new_index.clone(), coord)
+                    .map_err(anyhow::Error::new)?;
+            }
+            let mut new_sources = Vec::with_capacity(region.sources.len());
+            for src in &region.sources {
+                let mut new_src = src.clone();
+                if let Some(coord) = new_src.remove(old_index) {
+                    new_src
+                        .insert(new_index.clone(), coord)
+                        .map_err(anyhow::Error::new)?;
+                }
+                new_sources.push(new_src);
+            }
+            derived_regions.push(DerivedRegion {
+                target: new_target,
+                sources: new_sources,
+                tag: region.tag,
+                tag_name: region.tag_name.clone(),
+                kind: region.kind,
+            });
+        }
+        let derived_regions = canonicalize_derived_regions(derived_regions);
+        Ok(Self {
+            data,
+            coverage,
+            derived_regions,
+        })
     }
 
     fn replace_indices(

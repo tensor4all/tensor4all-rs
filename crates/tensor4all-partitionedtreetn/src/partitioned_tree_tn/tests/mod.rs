@@ -17,6 +17,7 @@ mod exact_unit_bond;
 mod group_sum_limit;
 mod iteration_order;
 mod lanes_contract;
+mod patch_locator;
 mod refinement_limit;
 mod scalar_prefactor;
 

@@ -214,6 +214,8 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
+    ///
     /// Returns the errors of [`Self::contract`] —
     /// [`PartitionedTreeTNError::Empty`],
     /// [`PartitionedTreeTNError::TopologyMismatch`],
@@ -323,6 +325,8 @@ where
     /// set to the canonicalized `wanted` projectors.
     ///
     /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when a derived region constrains a contracted index or overlaps `wanted`.
     ///
     /// Returns the errors of [`Self::contract_on_lanes`], including
     /// [`PartitionedTreeTNError::OutsideCoverage`] when any projector in
@@ -478,8 +482,20 @@ where
             for projector in &canonical_wanted {
                 ensure_covered(projector, derived_coverage.as_deref())?;
             }
+            super::ensure_contraction_derived_allowed(
+                self.derived_regions(),
+                other.derived_regions(),
+                &output_sites,
+                Some(&canonical_wanted),
+            )?;
             Some(canonical_wanted)
         } else {
+            super::ensure_contraction_derived_allowed(
+                self.derived_regions(),
+                other.derived_regions(),
+                &output_sites,
+                None,
+            )?;
             derived_coverage
         };
 
