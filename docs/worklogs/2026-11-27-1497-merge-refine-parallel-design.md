@@ -114,3 +114,12 @@ earlier typed error. Resetting the retained item prefix admits a split
 that should fail at its second child. The corresponding tests fail with
 those temporary changes. Engine migration, byte reservations and
 parallel equivalence remain separate implementation work.
+
+A post-merge review found that the prefix fixture did not pin shares: its
+only dropped norm sat far below every share, so a share that also divided
+by the retained item count passed every tolerance test. The fixture's small
+contribution now merges to 1.875, just under the joint share of 2, and that
+mutation fails `tolerance_prefix_changes_admission_only` at `previous = 1`.
+Starting later probes from the incumbent's ledger and not carrying the
+prefix to the next region also fail these tests. The first-fault test now
+uses the planned name `tolerance_keeps_first_region_fault`.

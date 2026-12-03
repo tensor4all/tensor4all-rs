@@ -62,8 +62,9 @@ fn geometry(lengths: &[usize]) -> ScheduleGeometry {
 }
 
 /// Two input siblings whose sum keeps one large term on each half of axis
-/// zero, both in the first half of axis one, and drops a small term.
-fn split_probe_items(geometry: &ScheduleGeometry) -> BTreeMap<InputKey, Item<usize>> {
+/// zero, both in the first half of axis one, and drops a small term whose
+/// merged norm is `2 * small`.
+fn split_probe_items(geometry: &ScheduleGeometry, small: f64) -> BTreeMap<InputKey, Item<usize>> {
     let sites: Vec<_> = geometry
         .axes
         .iter()
@@ -72,7 +73,7 @@ fn split_probe_items(geometry: &ScheduleGeometry) -> BTreeMap<InputKey, Item<usi
     let terms = [
         [4.0_f64, 0.0, 0.0, 0.0],
         [0.0, 8.0, 0.0, 0.0],
-        [0.5, 0.0, 0.0, 0.0],
+        [small, 0.0, 0.0, 0.0],
     ]
     .into_iter()
     .map(|values| {
@@ -97,7 +98,13 @@ fn tolerance_prefix_changes_admission_only() {
     let mut geom = geometry(&[1, 1]);
     geom.spectators = vec![Projector::new()];
     let root = geom.root_output(0);
-    let items = split_probe_items(&geom);
+    // Shares with allowance 4 and one pair: unsplit 4, single 4/sqrt(2),
+    // joint 4/sqrt(4) = 2. The small sibling terms merge to a norm of 1.875,
+    // dropped by every candidate, but kept if a share shrank by more than
+    // about 6%: e.g. a share that also divided by the prefix
+    // (4/sqrt(4 + 1) ~ 1.79 for the joint probe when `previous` is 1).
+    // Every value below is exact in binary.
+    let items = split_probe_items(&geom, 0.9375);
     let options = MergeRefineOptions {
         merge_policy: MergePolicy::Tolerance,
         max_work_items: 4,
@@ -135,29 +142,41 @@ fn tolerance_prefix_changes_admission_only() {
         let chosen = trial
             .run_region(&root, &items, shape, retained, &mut counters)
             .unwrap();
-        assert_eq!(chosen.kind, Kind::Joint);
+        assert_eq!(chosen.kind, Kind::Joint, "previous = {previous}");
         assert_eq!(
             (chosen.retained.items, chosen.retained.terms),
-            (previous + 2, previous + 2)
+            (previous + 2, previous + 2),
+            "previous = {previous}"
         );
-        assert_eq!(chosen.regions.len(), 4);
-        assert_eq!(chosen.regions[0].0, low);
-        assert_eq!(chosen.regions[2].0, high);
+        assert_eq!(chosen.regions.len(), 4, "previous = {previous}");
+        assert_eq!(chosen.regions[0].0, low, "previous = {previous}");
+        assert_eq!(chosen.regions[2].0, high, "previous = {previous}");
         assert_eq!(
             chosen
                 .regions
                 .iter()
                 .map(|(_, _, incurred)| incurred.to_bits())
                 .collect::<Vec<_>>(),
-            [1.0_f64, 0.0, 0.0, 0.0].map(f64::to_bits)
+            [1.875_f64, 0.0, 0.0, 0.0].map(f64::to_bits),
+            "previous = {previous}"
         );
-        assert_eq!((counters.additions, counters.projections), (9, 36));
+        assert_eq!(
+            (counters.additions, counters.projections),
+            (9, 36),
+            "previous = {previous}"
+        );
         assert_eq!(
             (counters.compression_attempts, counters.compressions),
-            (8, 0)
+            (8, 0),
+            "previous = {previous}"
         );
-        assert_eq!(counters.dropped_terms, 19);
-        assert_eq!(counters.dropped_error.to_bits(), 4.0_f64.to_bits());
+        assert_eq!(counters.dropped_terms, 19, "previous = {previous}");
+        // One 1.875 drop in each of the unsplit, two single and joint candidates.
+        assert_eq!(
+            counters.dropped_error.to_bits(),
+            7.5_f64.to_bits(),
+            "previous = {previous}"
+        );
     }
 
     let mut counters = MergeCounters::default();
@@ -171,7 +190,7 @@ fn tolerance_prefix_changes_admission_only() {
     )
     .unwrap();
     assert_eq!(components.len(), 1);
-    assert_eq!(components[&low].to_bits(), 1.0_f64.to_bits());
+    assert_eq!(components[&low].to_bits(), 1.875_f64.to_bits());
     assert_eq!(next.len(), 2);
     for (region, expected) in [
         (low, [8.0_f64, 0.0, 0.0, 0.0]),
@@ -196,7 +215,7 @@ fn tolerance_prefix_rejects_axis_before_joint_probe() {
     let mut geom = geometry(&[1, 1]);
     geom.spectators = vec![Projector::new()];
     let root = geom.root_output(0);
-    let items = split_probe_items(&geom);
+    let items = split_probe_items(&geom, 0.5);
     let options = MergeRefineOptions {
         merge_policy: MergePolicy::Tolerance,
         max_work_items: 4,
@@ -244,10 +263,10 @@ fn tolerance_prefix_rejects_axis_before_joint_probe() {
 }
 
 #[test]
-fn tolerance_advance_keeps_first_region_fault() {
+fn tolerance_keeps_first_region_fault() {
     let mut geom = geometry(&[1, 1]);
     geom.spectators = vec![Projector::new(); 3];
-    let items = split_probe_items(&geom);
+    let items = split_probe_items(&geom, 0.5);
     // A prior region keeps one term. The middle region's required candidate
     // fits in isolation and fails once the earlier region's term is included.
     let initial = BTreeMap::from([(
