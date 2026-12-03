@@ -1,0 +1,1 @@
+- `tensor4all-partitionedtreetn`: Add `PartitionedTreeTN::inner_on_lanes` to evaluate exact partitioned inner products on caller-owned scheduler lanes (`TenferroLanes`) without entering the process-global default backend.
