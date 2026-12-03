@@ -3,9 +3,8 @@ use std::cell::{Cell, RefCell};
 
 const SHAPE: MatrixShape = MatrixShape { rows: 2, cols: 3 };
 
-/// Accounted payload of one cached 2 x 3 `f64` point: the six entries and the
-/// two reference-count words of the shared allocation.
-const POINT_PAYLOAD: usize = 6 * std::mem::size_of::<f64>() + 2 * std::mem::size_of::<usize>();
+/// Accounted payload of one stored 2 x 3 `f64` point: its six entries.
+const POINT_PAYLOAD: usize = 6 * std::mem::size_of::<f64>();
 
 /// Entry `(i, j)` of the matrix at `x = (a, b)`; distinct for every slot.
 fn value(x: &[usize], i: usize, j: usize) -> f64 {
@@ -352,34 +351,7 @@ fn scrambled_requests_keep_every_component_in_its_own_slot() {
 }
 
 #[test]
-fn point_payload_is_the_arc_allocation_size() {
-    // f64 and Complex64 are at most word-aligned (on 64-bit), so the header
-    // is exactly the two counts and nothing is padded.
-    let header = 2 * std::mem::size_of::<usize>();
-    assert_eq!(point_payload_bytes::<f64>(6), POINT_PAYLOAD);
-    assert_eq!(point_payload_bytes::<f64>(6), header + 6 * 8);
-    assert_eq!(
-        point_payload_bytes::<num_complex::Complex64>(1),
-        header + 16
-    );
-    assert_eq!(
-        point_payload_bytes::<num_complex::Complex64>(5),
-        header + 5 * 16
-    );
-    assert_eq!(point_payload_bytes::<f64>(usize::MAX), usize::MAX);
-}
-
-#[test]
-fn point_payload_pads_the_header_for_over_aligned_values() {
-    #[repr(align(32))]
-    #[derive(Clone, Copy)]
-    struct Wide(#[allow(dead_code)] [u8; 32]);
-    // Counts (16 bytes) are padded to the 32-byte alignment of the slice.
-    assert_eq!(point_payload_bytes::<Wide>(3), 32 + 3 * 32);
-}
-
-#[test]
-fn wide_matrices_count_toward_the_limit_and_drive_eviction() {
+fn one_budget_covers_tables_and_arena_and_evicted_blocks_stay() {
     let calls = Cell::new(0);
     let seen = Cell::new(0);
     let mut state = SourceState::new(layout_source(&calls, &seen), SHAPE, &[3, 4]).unwrap();
@@ -390,44 +362,103 @@ fn wide_matrices_count_toward_the_limit_and_drive_eviction() {
         two_points.retained_bytes,
         two_points.table_bytes + two_points.payload_bytes
     );
-    // The table alone has room for a third entry (capacity 3); the limit below
-    // pays for two payloads only, so the payload is what forces the eviction.
-    state
-        .cache
-        .set_retained_byte_limit(two_points.retained_bytes);
-    state.entries(&[(&[2, 0], 0, 0)]);
-    assert_eq!(state.cache.evicted_entries(), 2);
-    assert_eq!(state.cache.dropped_inserts(), 0);
+    // Shrink the budget to what two points take: a third point cannot be
+    // admitted next to them without the lookup table evicting, and the
+    // evicted blocks stay in the arena and keep counting. The budget holds.
+    state.store.byte_limit = two_points.retained_bytes;
+    let third = state.entries(&[(&[2, 0], 1, 2)]);
+    assert_eq!(third, vec![value(&[2, 0], 1, 2)]);
+    // Both retained points were evicted and the third was not admitted.
+    assert_eq!(state.store.cache.evicted_entries(), 2);
+    assert_eq!(state.store.cache.dropped_inserts(), 1);
     let stats = state.finished_stats();
-    assert_eq!(stats.payload_bytes, POINT_PAYLOAD);
     assert!(stats.retained_bytes <= two_points.retained_bytes);
-    assert_eq!(stats.source_points, 3);
-
-    // An evicted point is evaluated again; a retained one is not.
-    let value_again = state.entries(&[(&[0, 0], 1, 2), (&[2, 0], 1, 2)]);
     assert_eq!(
-        value_again,
-        vec![value(&[0, 0], 1, 2), value(&[2, 0], 1, 2)]
+        stats.retained_bytes,
+        stats.table_bytes + stats.payload_bytes
     );
-    assert_eq!(state.finished_stats().source_points, 4);
+    assert_eq!(stats.source_points, 3);
+    // The arena is append-only: the two evicted blocks are still there and
+    // still counted, the third was not appended.
+    assert_eq!(stats.payload_bytes, 2 * POINT_PAYLOAD);
+
+    // Every point is still answered correctly, retained or not.
+    let again = state.entries(&[(&[0, 0], 1, 2), (&[1, 0], 0, 1), (&[2, 0], 0, 2)]);
+    assert_eq!(
+        again,
+        vec![
+            value(&[0, 0], 1, 2),
+            value(&[1, 0], 0, 1),
+            value(&[2, 0], 0, 2)
+        ]
+    );
+    assert!(state.finished_stats().retained_bytes <= two_points.retained_bytes);
 }
 
 #[test]
-fn a_matrix_larger_than_the_limit_is_never_retained_but_still_served() {
+fn a_block_over_the_remaining_budget_is_kept_for_the_call_only() {
     let calls = Cell::new(0);
     let seen = Cell::new(0);
     let mut state = SourceState::new(layout_source(&calls, &seen), SHAPE, &[3, 4]).unwrap();
-    state.cache.set_retained_byte_limit(POINT_PAYLOAD);
-    let values = state.entries(&[(&[1, 1], 1, 2)]);
-    assert_eq!(values, vec![value(&[1, 1], 1, 2)]);
-    assert_eq!(state.cache.dropped_inserts(), 1);
+    // Smaller than one block: nothing can be admitted.
+    state.store.byte_limit = POINT_PAYLOAD - 1;
+    let requests: Vec<(&[usize], usize, usize)> =
+        vec![(&[1, 1], 1, 2), (&[0, 2], 0, 1), (&[1, 1], 0, 0)];
+    let values = state.entries(&requests);
+    for (&(x, i, j), v) in requests.iter().zip(&values) {
+        assert_eq!(*v, value(x, i, j));
+    }
     let stats = state.finished_stats();
     assert_eq!((stats.retained_bytes, stats.payload_bytes), (0, 0));
-    // The point is evaluated again on the next request.
+    assert!(state.store.arena.is_empty());
+    // The points are evaluated again on the next call.
+    state.entries(&[(&[1, 1], 0, 0)]);
+    assert_eq!(state.finished_stats().source_points, 3);
+}
+
+#[test]
+fn a_block_that_fits_but_leaves_no_room_for_the_table_is_not_appended() {
+    let calls = Cell::new(0);
+    let seen = Cell::new(0);
+    let mut state = SourceState::new(layout_source(&calls, &seen), SHAPE, &[3, 4]).unwrap();
+    // The block fits, but the table needs bytes the budget no longer has: the
+    // insert is dropped and the arena stays empty.
+    state.store.byte_limit = POINT_PAYLOAD;
+    let values = state.entries(&[(&[1, 1], 1, 2)]);
+    assert_eq!(values, vec![value(&[1, 1], 1, 2)]);
+    assert_eq!(state.store.cache.dropped_inserts(), 1);
+    let stats = state.finished_stats();
+    assert_eq!((stats.retained_bytes, stats.payload_bytes), (0, 0));
     state.entries(&[(&[1, 1], 0, 0)]);
     assert_eq!(state.finished_stats().source_points, 2);
 }
 
+#[test]
+fn arena_and_call_only_blocks_mix_within_one_call() {
+    let calls = Cell::new(0);
+    let seen = Cell::new(0);
+    let mut state = SourceState::new(layout_source(&calls, &seen), SHAPE, &[3, 4]).unwrap();
+    state.entries(&[(&[0, 0], 0, 0)]);
+    let one_point = state.finished_stats();
+    // Room for the first block and the tables, but not for a second block.
+    state.store.byte_limit = one_point.retained_bytes + POINT_PAYLOAD - 1;
+    let requests: Vec<(&[usize], usize, usize)> = vec![
+        (&[0, 0], 1, 1),
+        (&[1, 1], 1, 2),
+        (&[2, 2], 0, 1),
+        (&[2, 3], 1, 0),
+        (&[1, 1], 0, 2),
+    ];
+    let values = state.entries(&requests);
+    for (&(x, i, j), v) in requests.iter().zip(&values) {
+        assert_eq!(*v, value(x, i, j));
+    }
+    let stats = state.finished_stats();
+    assert_eq!(stats.payload_bytes, POINT_PAYLOAD);
+    assert!(stats.retained_bytes <= state.store.byte_limit);
+    // Three distinct new points were evaluated, none of them retained.
+    assert_eq!(stats.source_points, 4);
+}
 /// Fit of `F(x)[i, j] = value(x, i, j)`-like data on `dims`, exactly low rank.
 fn fit_for_folding(dims: Vec<usize>) -> MatrixTCI2Result<f64> {
     crossinterpolate2_matrix::<f64, _>(
