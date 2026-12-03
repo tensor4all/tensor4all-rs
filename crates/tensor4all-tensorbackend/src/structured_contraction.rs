@@ -236,6 +236,8 @@ impl StructuredLayout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructuredContractionPlan {
     operand_class_roots: Vec<Vec<usize>>,
+    /// The compact payload shape each operand must have: one extent per class.
+    operand_payload_dims: Vec<Vec<usize>>,
     output_axis_classes: Vec<usize>,
     output_payload_roots: Vec<usize>,
     output_payload_dims: Vec<usize>,
@@ -325,12 +327,13 @@ impl StructuredContractionPlan {
         let root_dims = root_dimensions(operands, &offsets, &node_roots)?;
 
         let mut operand_class_roots = Vec::with_capacity(operands.len());
+        let mut operand_payload_dims = Vec::with_capacity(operands.len());
         for (operand_idx, operand) in operands.iter().enumerate() {
-            operand_class_roots.push(
-                (0..operand.payload_rank()?)
-                    .map(|class_id| node_roots[offsets[operand_idx] + class_id])
-                    .collect(),
-            );
+            let roots: Vec<usize> = (0..operand.payload_rank()?)
+                .map(|class_id| node_roots[offsets[operand_idx] + class_id])
+                .collect();
+            operand_payload_dims.push(roots.iter().map(|&root| root_dims[root]).collect());
+            operand_class_roots.push(roots);
         }
 
         let mut output_roots = Vec::with_capacity(output_labels.len());
@@ -352,6 +355,7 @@ impl StructuredContractionPlan {
 
         Ok(Self {
             operand_class_roots,
+            operand_payload_dims,
             output_axis_classes,
             output_payload_roots,
             output_payload_dims,
@@ -463,12 +467,26 @@ impl StructuredContractionPlan {
 /// # Examples
 ///
 /// ```
-/// use tensor4all_tensorbackend::{Storage, CompactPayload};
+/// use tensor4all_tensorbackend::{
+///     contract_structured, CompactPayload, CpuEngine, Storage, StructuredContractionPlan,
+///     StructuredLayout,
+/// };
 ///
+/// // diag(1, 2, 3) is stored as its 3 diagonal values, not as a 3 x 3 matrix.
 /// let diag = Storage::new_diag(vec![1.0_f64, 2.0, 3.0])?;
-/// let payload = CompactPayload::Storage(&diag);
-/// assert!(matches!(payload, CompactPayload::Storage(_)));
-/// # Ok::<(), tensor4all_tensorbackend::StorageError>(())
+/// // Its trace: both logical axes carry one label, which is summed.
+/// let plan = StructuredContractionPlan::new(
+///     &[StructuredLayout::new(vec![3, 3], vec![0, 0])?],
+///     &[vec![0, 0]],
+///     &[],
+/// )?;
+/// let trace = contract_structured(
+///     &[CompactPayload::Storage(&diag)],
+///     &plan,
+///     &mut CpuEngine::serial(),
+/// )?;
+/// assert_eq!(trace.as_slice::<f64>()?, &[6.0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 // A `TensorRead` is large; boxing it would add an allocation per operand on the
 // contraction path for little enum-size reduction (as for `NativeTensorReadInput`).
@@ -498,8 +516,8 @@ pub enum CompactPayload<'a> {
 /// # Errors
 ///
 /// Returns [`StructuredContractionError::Invalid`] when the payload count
-/// differs from the plan's operand count or a payload's rank differs from its
-/// operand's payload rank, and [`StructuredContractionError::Backend`] when a
+/// differs from the plan's operand count, or a payload's rank or shape differs
+/// from the payload shape its operand's layout implies, and [`StructuredContractionError::Backend`] when a
 /// payload cannot be read, a dtype is not `f32`/`f64`/`c32`/`c64`, or the
 /// engine fails.
 ///
@@ -548,9 +566,10 @@ pub fn contract_structured(
 
     let mut normalized = Vec::with_capacity(payloads.len());
     let mut labels = Vec::with_capacity(payloads.len());
-    for (operand, (payload, roots)) in payloads
+    for (operand, ((payload, roots), dims)) in payloads
         .iter()
         .zip(plan.operand_class_roots.iter())
+        .zip(plan.operand_payload_dims.iter())
         .enumerate()
     {
         let input = match payload {
@@ -565,6 +584,12 @@ pub fn contract_structured(
             "payload {operand} has rank {} but its layout has {} payload axes",
             input.shape().len(),
             roots.len()
+        );
+        ensure_valid!(
+            input.shape() == dims.as_slice(),
+            "payload {operand} has shape {:?} but its layout expects {:?}",
+            input.shape(),
+            dims
         );
         let (input, roots) = normalize_payload_roots(exec, input, roots)?;
         normalized.push(input);

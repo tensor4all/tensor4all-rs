@@ -169,6 +169,24 @@ fn rejects_payloads_that_do_not_match_the_plan() {
     let error = rank.unwrap_err();
     assert!(matches!(error, StructuredContractionError::Invalid { .. }));
     assert!(error.to_string().contains("payload 1 has rank 1"));
+
+    // Right rank, wrong extent: the plan was built for a length-2 diagonal.
+    // Without the shape check this returned `Ok` with a payload of shape [3].
+    let long_diag = Storage::new_diag(vec![1.0_f64, 2.0, 3.0]).unwrap();
+    let dense = Storage::from_dense_col_major(vec![1.0_f64, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
+    let shape = contract_structured(
+        &[
+            CompactPayload::Storage(&long_diag),
+            CompactPayload::Storage(&dense),
+        ],
+        &plan,
+        &mut exec,
+    );
+    let error = shape.unwrap_err();
+    assert!(matches!(error, StructuredContractionError::Invalid { .. }));
+    assert!(error
+        .to_string()
+        .contains("payload 0 has shape [3] but its layout expects [2]"));
 }
 
 #[test]

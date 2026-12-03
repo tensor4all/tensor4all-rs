@@ -28,7 +28,12 @@
   after / before.
 - **Gates.** Primary (correctness): every case prints the same result digest
   (FNV-1a over the bits of the dense column-major result) in all six
-  processes. Validity: the contamination check must pass; a failed check makes
+  processes. The digest covers values only. Each record also prints the
+  result dtype and dimensions, which match across all six processes too.
+  Output index identity and order are not in the digest; they are pinned by
+  `crates/tensor4all-core/tests/structured_contraction_regression.rs`, which
+  compares indices and values exactly against the densified contraction and
+  passes on both the baseline and the candidate commits. Validity: the contamination check must pass; a failed check makes
   the whole paired run inconclusive and it is repeated in full. Non-regression
   flag: a ratio above 1.05 is reported as a regression; nothing is dropped or
   re-run selectively.

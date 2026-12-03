@@ -2201,29 +2201,12 @@ impl IdxTensor {
                 payloads.push(CompactPayload::Read(inner.tensor_read()));
             }
         }
-        // A caller-supplied CPU context runs the payload einsum on its own
-        // engine. Every other route (no context, or a CUDA context whose
-        // operands are host-only) runs on the engine that owns the
-        // process-global eager runtime, as the context-free route always has.
-        let cpu_context = match context {
-            Some(context @ ExecutionContext::Cpu(_)) => Some(context),
-            _ => None,
-        };
-        let engine_runtime = match context {
-            Some(ExecutionContext::Cpu(cpu)) => cpu.eager_runtime()?,
-            _ => default_eager_ctx()?,
-        };
-        let payload = with_engine(
-            &engine_runtime,
-            EngineRoute::context_or_legacy(cpu_context),
-            |exec| contract_structured(&payloads, &plan, exec),
-        )?;
-        // Wrap the result in the operands' common eager runtime when they share
+        // The result joins the operands' common eager runtime when they share
         // one, so explicit-context tensors (e.g. SVD factors) stay in their
-        // context. Otherwise (mixed runtimes or host-only operands) the result
-        // joins the runtime of the engine that computed it: the caller's CPU
-        // context, or, on the context-free route, the implicit runtime;
-        // rejecting mixed runtimes is #623 scope, not this seam's.
+        // context. Otherwise (mixed runtimes or host-only operands) it joins
+        // the runtime of the engine that computed it: the caller's CPU context,
+        // or, on the context-free route, the implicit runtime; rejecting mixed
+        // runtimes is #623 scope, not this seam's.
         let mut common: Option<Arc<EagerRuntime>> = None;
         let mut mixed = false;
         for operand in operands {
@@ -2238,10 +2221,29 @@ impl IdxTensor {
                 }
             }
         }
-        let payload_inner = match (common, mixed) {
-            (Some(runtime), false) => IdxTensor::untracked_inner(payload, runtime)?,
-            _ => IdxTensor::untracked_inner(payload, engine_runtime)?,
+        let common = common.filter(|_| !mixed);
+        // A caller-supplied CPU context runs the payload einsum on its own
+        // engine. Every other route (no context, or a CUDA context whose
+        // operands are host-only) runs on the engine that owns the
+        // process-global eager runtime, as the context-free route always has.
+        let cpu_context = match context {
+            Some(context @ ExecutionContext::Cpu(_)) => Some(context),
+            _ => None,
         };
+        // `with_engine` reads `runtime` only on the legacy route. On the
+        // context route the context's own runtime is resolved only when the
+        // result needs it, as before this seam existed.
+        let runtime = match (&common, context) {
+            (Some(runtime), Some(ExecutionContext::Cpu(_))) => Arc::clone(runtime),
+            (_, Some(ExecutionContext::Cpu(cpu))) => cpu.eager_runtime()?,
+            _ => default_eager_ctx()?,
+        };
+        let payload = with_engine(
+            &runtime,
+            EngineRoute::context_or_legacy(cpu_context),
+            |exec| contract_structured(&payloads, &plan, exec),
+        )?;
+        let payload_inner = IdxTensor::untracked_inner(payload, common.unwrap_or(runtime))?;
         Self::from_structured_payload_inner(
             result_indices,
             payload_inner,
