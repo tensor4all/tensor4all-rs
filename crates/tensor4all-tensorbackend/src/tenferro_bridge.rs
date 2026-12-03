@@ -827,6 +827,60 @@ fn execute_native_einsum_reads(
     .map_err(|e| anyhow!("native read einsum failed: {e}"))
 }
 
+/// Run a native einsum over borrowed reads on the caller's engine.
+///
+/// Operands of one `f32`/`f64`/`c32`/`c64` dtype run the cached
+/// [`ConcreteEinsumPlan`] on `exec`: the same plan and kernel that
+/// [`execute_native_einsum_reads`] runs for them inside a context session.
+/// Operands of mixed dtypes are first widened to their common dtype on `exec`
+/// (an exact conversion), then run that same plan.
+pub(crate) fn einsum_native_reads_on(
+    exec: &mut dyn tenferro_tensor::Engine,
+    inputs: &[TensorRead<'_>],
+    subscripts: &Subscripts,
+) -> Result<NativeTensor> {
+    let dtypes = inputs.iter().map(TensorRead::dtype).collect::<Vec<_>>();
+    let target = common_dtype(&dtypes);
+    ensure!(
+        concrete_einsum_dtype_supported(target),
+        "native einsum on an engine supports f32, f64, c32 and c64 operands, got {dtypes:?}"
+    );
+    let einsum_subscripts = EinsumSubscripts::from(subscripts);
+    let execute = |exec: &mut dyn tenferro_tensor::Engine,
+                   reads: &[TensorRead<'_>]|
+     -> Result<NativeTensor> {
+        cached_concrete_einsum_plan(reads, subscripts, &einsum_subscripts)?
+            .execute(reads, exec)
+            .map_err(|error| anyhow!("native einsum execution failed: {error}"))
+    };
+    if dtypes.iter().all(|&dtype| dtype == target) {
+        return execute(exec, inputs);
+    }
+    let mut widened = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        widened.push(if input.dtype() == target {
+            None
+        } else {
+            Some(
+                tenferro_tensor::TensorStructural::convert_read(&mut *exec, input.clone(), target)
+                    .map_err(|error| {
+                        anyhow!("native einsum promotion to {target:?} failed: {error}")
+                    })?,
+            )
+        });
+    }
+    let reads = inputs
+        .iter()
+        .zip(widened.iter())
+        .map(|(input, widened)| {
+            widened
+                .as_ref()
+                .map_or_else(|| input.clone(), TensorRead::from_tensor)
+        })
+        .collect::<Vec<_>>();
+    execute(exec, &reads)
+}
+
 /// Reduce a graph's output list to the single tensor an einsum produces.
 fn single_output(
     outputs: std::result::Result<Vec<NativeTensor>, crate::context::CpuExecutionContextError>,

@@ -24,9 +24,10 @@ use tenferro_ad::{extension::adopt_untracked_eager_value, EagerRuntime, EagerTen
 use tenferro_einsum::{EagerEinsumOps, EinsumSubscripts};
 use tenferro_linalg::{EagerLinalgOps, RankRevealingQrOptions};
 use tensor4all_tensorbackend::{
-    dense_native_tensor_from_col_major, dense_native_tensor_from_col_major_owned,
-    diag_native_tensor_from_col_major, storage_payload_native_read_input, storage_to_native_tensor,
-    ExecutionContext, NativeTensorReadInput, TensorElement,
+    contract_structured, dense_native_tensor_from_col_major,
+    dense_native_tensor_from_col_major_owned, diag_native_tensor_from_col_major,
+    storage_from_payload_native, storage_payload_native, storage_to_native_tensor, CompactPayload,
+    ExecutionContext, StructuredContractionPlan, StructuredLayout, TensorElement,
 };
 use tensor4all_tensorbackend::{CpuExecutionContext, Matrix};
 #[cfg(feature = "global-defaults")]
@@ -37,10 +38,6 @@ use super::contract::{ContractionOptions, PairwiseContractionOptions};
 use super::eager_session::{
     dot_general_conj_options, signed_axes, signed_axis, with_eager_session, with_engine,
     EngineRoute,
-};
-use super::structured_contraction::{
-    normalize_payload_read_for_roots, storage_from_payload_native, storage_payload_native,
-    OperandLayout, StructuredContractionPlan, StructuredContractionSpec,
 };
 
 fn conjugate_eager(
@@ -2107,15 +2104,10 @@ impl IdxTensor {
         let layouts = operands
             .iter()
             .map(|operand| {
-                OperandLayout::new(operand.dims(), operand.storage.axis_classes().to_vec())
+                StructuredLayout::new(operand.dims(), operand.storage.axis_classes().to_vec())
             })
-            .collect::<Result<Vec<_>>>()?;
-        let spec = StructuredContractionSpec {
-            input_labels,
-            output_labels,
-            retained_labels: Default::default(),
-        };
-        let plan = StructuredContractionPlan::new(&layouts, &spec)?;
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let plan = StructuredContractionPlan::new(&layouts, &input_labels, &output_labels)?;
         let any_grad = operands.iter().any(|operand| operand.tracks_grad());
         // A context-scoped contraction runs the payload einsum on the context's
         // engine. It needs eager payloads to do that, which every operand of an
@@ -2152,20 +2144,18 @@ impl IdxTensor {
 
             let mut normalized = Vec::with_capacity(payloads.len());
             let mut labels = Vec::with_capacity(payloads.len());
-            for (operand_idx, (payload, operand_plan)) in
-                payloads.iter().zip(plan.operand_plans.iter()).enumerate()
-            {
-                let (payload, roots) = Self::normalize_eager_payload_for_roots(
-                    payload,
-                    &operand_plan.class_roots,
-                    context,
-                )?;
+            for (operand_idx, payload) in payloads.iter().enumerate() {
+                let class_roots = plan.operand_class_roots(operand_idx).ok_or_else(|| {
+                    anyhow::anyhow!("structured plan has no operand {operand_idx}")
+                })?;
+                let (payload, roots) =
+                    Self::normalize_eager_payload_for_roots(payload, class_roots, context)?;
                 normalized.push(payload.unwrap_or_else(|| payloads[operand_idx].clone()));
                 labels.push(roots);
             }
             let refs = normalized.iter().collect::<Vec<_>>();
             let subscripts =
-                Self::build_payload_einsum_subscripts(&labels, &plan.output_payload_roots)?;
+                Self::build_payload_einsum_subscripts(&labels, plan.output_payload_roots())?;
             let runtime = refs
                 .first()
                 .map(|payload| payload.runtime())
@@ -2180,8 +2170,8 @@ impl IdxTensor {
             return Self::from_structured_payload_inner(
                 result_indices,
                 payload,
-                plan.output_payload_dims,
-                plan.output_axis_classes,
+                plan.output_payload_dims().to_vec(),
+                plan.output_axis_classes().to_vec(),
             );
         }
 
@@ -2199,54 +2189,41 @@ impl IdxTensor {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let mut inputs = Vec::with_capacity(operands.len());
+        let mut payloads = Vec::with_capacity(operands.len());
         for (operand_idx, operand) in operands.iter().enumerate() {
             if let Some(storage) = storage_owners[operand_idx].as_ref() {
-                inputs.push(storage_payload_native_read_input(storage.as_ref())?);
+                payloads.push(CompactPayload::Storage(storage.as_ref()));
             } else {
                 let inner = operand
                     .storage
                     .eager()
                     .ok_or_else(|| anyhow::anyhow!("structured operand has no compact payload"))?;
-                inputs.push(NativeTensorReadInput::Borrowed(inner.tensor_read()));
+                payloads.push(CompactPayload::Read(inner.tensor_read()));
             }
         }
-        // A caller-supplied CPU context runs the native einsum on its own
-        // engine; only the context-free route takes the implicit one.
+        // A caller-supplied CPU context runs the payload einsum on its own
+        // engine. Every other route (no context, or a CUDA context whose
+        // operands are host-only) runs on the engine that owns the
+        // process-global eager runtime, as the context-free route always has.
         let cpu_context = match context {
-            Some(ExecutionContext::Cpu(cpu)) => Some(cpu.as_ref()),
+            Some(context @ ExecutionContext::Cpu(_)) => Some(context),
             _ => None,
         };
-        let mut normalized = Vec::with_capacity(inputs.len());
-        let mut labels = Vec::with_capacity(inputs.len());
-        for (input, operand_plan) in inputs.into_iter().zip(plan.operand_plans.iter()) {
-            let (input, roots) =
-                normalize_payload_read_for_roots(input, &operand_plan.class_roots, cpu_context)?;
-            normalized.push(input);
-            labels.push(roots);
-        }
-        let refs = normalized
-            .iter()
-            .zip(labels.iter())
-            .map(|(input, labels)| (input, labels.as_slice()))
-            .collect::<Vec<_>>();
-        let payload = match cpu_context {
-            Some(cpu) => tensor4all_tensorbackend::einsum_native_tensor_reads_in(
-                cpu,
-                &refs,
-                &plan.output_payload_roots,
-            )?,
-            None => crate::implicit_route::einsum_native_tensor_reads(
-                &refs,
-                &plan.output_payload_roots,
-            )?,
+        let engine_runtime = match context {
+            Some(ExecutionContext::Cpu(cpu)) => cpu.eager_runtime()?,
+            _ => default_eager_ctx()?,
         };
+        let payload = with_engine(
+            &engine_runtime,
+            EngineRoute::context_or_legacy(cpu_context),
+            |exec| contract_structured(&payloads, &plan, exec),
+        )?;
         // Wrap the result in the operands' common eager runtime when they share
         // one, so explicit-context tensors (e.g. SVD factors) stay in their
         // context. Otherwise (mixed runtimes or host-only operands) the result
-        // joins the caller's CPU context, or, on the context-free route, the
-        // implicit runtime; rejecting mixed runtimes is #623 scope, not this
-        // seam's.
+        // joins the runtime of the engine that computed it: the caller's CPU
+        // context, or, on the context-free route, the implicit runtime;
+        // rejecting mixed runtimes is #623 scope, not this seam's.
         let mut common: Option<Arc<EagerRuntime>> = None;
         let mut mixed = false;
         for operand in operands {
@@ -2261,16 +2238,15 @@ impl IdxTensor {
                 }
             }
         }
-        let payload_inner = match (common, mixed, cpu_context) {
-            (Some(runtime), false, _) => IdxTensor::untracked_inner(payload, runtime)?,
-            (_, _, Some(cpu)) => IdxTensor::untracked_inner(payload, cpu.eager_runtime()?)?,
-            _ => IdxTensor::untracked_inner(payload, default_eager_ctx()?)?,
+        let payload_inner = match (common, mixed) {
+            (Some(runtime), false) => IdxTensor::untracked_inner(payload, runtime)?,
+            _ => IdxTensor::untracked_inner(payload, engine_runtime)?,
         };
         Self::from_structured_payload_inner(
             result_indices,
             payload_inner,
-            plan.output_payload_dims,
-            plan.output_axis_classes,
+            plan.output_payload_dims().to_vec(),
+            plan.output_axis_classes().to_vec(),
         )
     }
 
@@ -2364,6 +2340,7 @@ impl IdxTensor {
             }
         } else {
             storage_from_payload_native(native.duplicate()?, native.shape(), axis_classes.to_vec())
+                .map_err(anyhow::Error::from)
         }
     }
 

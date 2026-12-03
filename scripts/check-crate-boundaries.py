@@ -115,6 +115,10 @@ BRIDGE_ITEMS: frozenset[str] = frozenset(
         "storage_payload_native",
         "storage_payload_native_read_input",
         "storage_to_native_tensor",
+        # the compact-payload contraction seam core's structured contraction
+        # runs on (#1380); its plan and layout types are metadata, not listed
+        "CompactPayload",
+        "contract_structured",
         # low-level storage layer
         "NonfiniteFlags",
         "Storage",
