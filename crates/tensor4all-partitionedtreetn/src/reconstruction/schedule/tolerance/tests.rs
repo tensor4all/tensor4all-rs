@@ -61,6 +61,246 @@ fn geometry(lengths: &[usize]) -> ScheduleGeometry {
     ScheduleGeometry::new(&indices, Some(&groups)).unwrap()
 }
 
+/// Two input siblings whose sum keeps one large term on each half of axis
+/// zero, both in the first half of axis one, and drops a small term.
+fn split_probe_items(geometry: &ScheduleGeometry) -> BTreeMap<InputKey, Item<usize>> {
+    let sites: Vec<_> = geometry
+        .axes
+        .iter()
+        .flat_map(|axis| axis.outputs.iter().cloned())
+        .collect();
+    let terms = [
+        [4.0_f64, 0.0, 0.0, 0.0],
+        [0.0, 8.0, 0.0, 0.0],
+        [0.5, 0.0, 0.0, 0.0],
+    ]
+    .into_iter()
+    .map(|values| {
+        let tensor = IdxTensor::from_dense(sites.clone(), values.to_vec()).unwrap();
+        let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
+        SubDomainTreeTN::from_treetn(tree).unwrap()
+    })
+    .collect::<Vec<_>>();
+    BTreeMap::from([
+        (
+            vec![(1, 0), (1, 0)],
+            Item {
+                terms: terms.clone(),
+            },
+        ),
+        (vec![(1, 1), (1, 0)], Item { terms }),
+    ])
+}
+
+#[test]
+fn tolerance_prefix_changes_admission_only() {
+    let mut geom = geometry(&[1, 1]);
+    geom.spectators = vec![Projector::new()];
+    let root = geom.root_output(0);
+    let items = split_probe_items(&geom);
+    let options = MergeRefineOptions {
+        merge_policy: MergePolicy::Tolerance,
+        max_work_items: 4,
+        ..Default::default()
+    };
+    let context = ProbeContext {
+        geometry: &geom,
+        center: &0,
+        options: &options,
+        share: 0.0,
+    };
+    let shape = merge_shape(&items).unwrap();
+    assert_eq!((shape.parents, shape.pairs), (1, 1));
+    let low = OutputKey {
+        spectator: 0,
+        prefix: vec![(1, 0), (1, 0)],
+    };
+    let high = OutputKey {
+        spectator: 0,
+        prefix: vec![(1, 1), (1, 0)],
+    };
+    let trial = LevelTrial {
+        context: &context,
+        level_index: 1,
+        wanted: None,
+        allowance: 4.0,
+        total_pairs: 1,
+    };
+    for previous in [0, 1] {
+        let retained = RetainedWork {
+            items: previous,
+            terms: previous,
+        };
+        let mut counters = MergeCounters::default();
+        let chosen = trial
+            .run_region(&root, &items, shape, retained, &mut counters)
+            .unwrap();
+        assert_eq!(chosen.kind, Kind::Joint);
+        assert_eq!(
+            (chosen.retained.items, chosen.retained.terms),
+            (previous + 2, previous + 2)
+        );
+        assert_eq!(chosen.regions.len(), 4);
+        assert_eq!(chosen.regions[0].0, low);
+        assert_eq!(chosen.regions[2].0, high);
+        assert_eq!(
+            chosen
+                .regions
+                .iter()
+                .map(|(_, _, incurred)| incurred.to_bits())
+                .collect::<Vec<_>>(),
+            [1.0_f64, 0.0, 0.0, 0.0].map(f64::to_bits)
+        );
+        assert_eq!((counters.additions, counters.projections), (9, 36));
+        assert_eq!(
+            (counters.compression_attempts, counters.compressions),
+            (8, 0)
+        );
+        assert_eq!(counters.dropped_terms, 19);
+        assert_eq!(counters.dropped_error.to_bits(), 4.0_f64.to_bits());
+    }
+
+    let mut counters = MergeCounters::default();
+    let (next, components) = advance(
+        &context,
+        BTreeMap::from([(root, items)]),
+        1,
+        None,
+        4.0,
+        &mut counters,
+    )
+    .unwrap();
+    assert_eq!(components.len(), 1);
+    assert_eq!(components[&low].to_bits(), 1.0_f64.to_bits());
+    assert_eq!(next.len(), 2);
+    for (region, expected) in [
+        (low, [8.0_f64, 0.0, 0.0, 0.0]),
+        (high, [0.0, 16.0, 0.0, 0.0]),
+    ] {
+        let parent = &next[&region][&vec![(0, 0), (0, 0)]];
+        assert_eq!(parent.terms.len(), 1);
+        let term = parent.terms[0].data().to_dense().unwrap();
+        assert_eq!(
+            term.to_vec::<f64>()
+                .unwrap()
+                .into_iter()
+                .map(f64::to_bits)
+                .collect::<Vec<_>>(),
+            expected.map(f64::to_bits)
+        );
+    }
+}
+
+#[test]
+fn tolerance_prefix_rejects_axis_before_joint_probe() {
+    let mut geom = geometry(&[1, 1]);
+    geom.spectators = vec![Projector::new()];
+    let root = geom.root_output(0);
+    let items = split_probe_items(&geom);
+    let options = MergeRefineOptions {
+        merge_policy: MergePolicy::Tolerance,
+        max_work_items: 4,
+        ..Default::default()
+    };
+    let context = ProbeContext {
+        geometry: &geom,
+        center: &0,
+        options: &options,
+        share: 0.0,
+    };
+    let shape = merge_shape(&items).unwrap();
+    let trial = RegionTrial {
+        context: &context,
+        region: &root,
+        items: &items,
+        wanted: None,
+        budget: 4.0,
+        shape,
+        max_children: child_limit(&context, shape).unwrap(),
+    };
+    let retained = RetainedWork { items: 3, terms: 3 };
+    let mut rejected = MergeCounters::default();
+    let outcome = trial.candidate(&[0], Kind::Single(0), retained, &mut rejected);
+    assert!(matches!(
+        outcome,
+        Err(PartitionedTreeTNError::ResourceLimit {
+            operation: "tolerance merge-refine retained candidate",
+            limit: "max_work_items",
+            value: 5,
+        })
+    ));
+    assert_eq!((rejected.additions, rejected.projections), (2, 8));
+
+    let mut counters = MergeCounters::default();
+    let chosen = trial.choose(1, retained, &mut counters).unwrap();
+    assert_eq!(chosen.kind, Kind::Single(1));
+    assert_eq!((chosen.retained.items, chosen.retained.terms), (4, 5));
+    assert_eq!(chosen.regions[0].2.to_bits(), 1.0_f64.to_bits());
+    // One unsplit, both children of the rejected axis, and both of the
+    // surviving axis. A joint probe would add four more merges.
+    assert_eq!((counters.additions, counters.projections), (5, 20));
+    assert_eq!((counters.refined_regions, counters.stopped_regions), (1, 1));
+    assert_eq!(counters.dropped_error.to_bits(), 3.0_f64.to_bits());
+}
+
+#[test]
+fn tolerance_advance_keeps_first_region_fault() {
+    let mut geom = geometry(&[1, 1]);
+    geom.spectators = vec![Projector::new(); 3];
+    let items = split_probe_items(&geom);
+    // A prior region keeps one term. The middle region's required candidate
+    // fits in isolation and fails once the earlier region's term is included.
+    let initial = BTreeMap::from([(
+        vec![(0, 0), (0, 0)],
+        Item::single(items.first_key_value().unwrap().1.terms[0].clone()),
+    )]);
+    let options = MergeRefineOptions {
+        merge_policy: MergePolicy::Tolerance,
+        max_terms: 2,
+        ..Default::default()
+    };
+    let context = ProbeContext {
+        geometry: &geom,
+        center: &0,
+        options: &options,
+        share: 0.0,
+    };
+    let later = BTreeMap::from([(geom.root_output(2), BTreeMap::new())]);
+    let error = advance(
+        &context,
+        later.clone(),
+        1,
+        None,
+        4.0,
+        &mut MergeCounters::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        PartitionedTreeTNError::InvalidOptions {
+            reason: "a tolerance candidate needs at least one input parent",
+            ..
+        }
+    ));
+
+    let mut counters = MergeCounters::default();
+    let mut level = later;
+    level.insert(geom.root_output(1), items);
+    level.insert(geom.root_output(0), initial);
+    let error = advance(&context, level, 1, None, 4.0, &mut counters).unwrap_err();
+    assert!(matches!(
+        error,
+        PartitionedTreeTNError::ResourceLimit {
+            operation: "tolerance merge-refine retained candidate",
+            limit: "max_terms",
+            value: 3,
+        }
+    ));
+    assert_eq!((counters.additions, counters.projections), (1, 14));
+    assert_eq!(counters.dropped_terms, 1);
+    assert_eq!(counters.dropped_error.to_bits(), 1.0_f64.to_bits());
+}
+
 #[test]
 fn child_planning_bounds_allocation_and_prunes_before_expansion() {
     let width = usize::BITS as usize - 1;
@@ -247,9 +487,10 @@ fn candidate_counts_only_children_retained_after_restriction() {
         budget: 0.0,
         shape,
         max_children: child_limit(&context, shape).unwrap(),
-        retained: RetainedWork::default(),
     };
-    let chosen = trial.choose(1, &mut MergeCounters::default()).unwrap();
+    let chosen = trial
+        .choose(1, RetainedWork::default(), &mut MergeCounters::default())
+        .unwrap();
     assert_eq!(chosen.kind, Kind::Single(0));
     assert_eq!((chosen.retained.items, chosen.retained.terms), (1, 1));
     assert_eq!(chosen.regions.len(), 2);
@@ -321,13 +562,18 @@ fn over_limit_split_preserves_feasible_nonuniform_unsplit_candidate() {
                 budget: 0.0,
                 shape,
                 max_children: child_limit(&context, shape).unwrap(),
-                retained: RetainedWork {
-                    items: previous,
-                    terms: previous,
-                },
+            };
+            let retained = RetainedWork {
+                items: previous,
+                terms: previous,
             };
             let error = trial
-                .candidate(&[0], Kind::Single(0), &mut MergeCounters::default())
+                .candidate(
+                    &[0],
+                    Kind::Single(0),
+                    retained,
+                    &mut MergeCounters::default(),
+                )
                 .err()
                 .unwrap();
             assert!(matches!(
@@ -335,7 +581,7 @@ fn over_limit_split_preserves_feasible_nonuniform_unsplit_candidate() {
                 PartitionedTreeTNError::ResourceLimit { .. }
             ));
             let mut counters = MergeCounters::default();
-            let chosen = trial.choose(1, &mut counters).unwrap();
+            let chosen = trial.choose(1, retained, &mut counters).unwrap();
             assert_eq!(chosen.kind, Kind::Unsplit);
             assert_eq!(chosen.regions.len(), 1);
             assert_eq!(chosen.regions[0].0, root);
@@ -393,9 +639,10 @@ fn serial_joint_probes_keep_the_chosen_partition_and_its_ledger() {
         budget: 1.0,
         shape,
         max_children: (4096, "max_work_items"),
-        retained: RetainedWork::default(),
     };
-    let selected = trial.choose(1, &mut counters).unwrap();
+    let selected = trial
+        .choose(1, RetainedWork::default(), &mut counters)
+        .unwrap();
     assert_eq!(selected.kind, Kind::Joint);
     assert_eq!(
         selected
@@ -413,7 +660,9 @@ fn serial_joint_probes_keep_the_chosen_partition_and_its_ledger() {
     assert_eq!(counters.stopped_regions, 0);
     assert_eq!(counters.pruned_regions, 0);
     let mut counters = MergeCounters::default();
-    let stopped = trial.choose(2, &mut counters).unwrap();
+    let stopped = trial
+        .choose(2, RetainedWork::default(), &mut counters)
+        .unwrap();
     assert_eq!(stopped.kind, Kind::Unsplit);
     assert_eq!(counters.additions, 3);
     let mut counters = MergeCounters::default();
@@ -437,7 +686,7 @@ fn serial_joint_probes_keep_the_chosen_partition_and_its_ledger() {
         max_children: (2, "max_work_items"),
         ..trial
     }
-    .choose(1, &mut counters)
+    .choose(1, RetainedWork::default(), &mut counters)
     .unwrap();
     assert_eq!(selected.kind, Kind::Single(0));
     assert_eq!(selected.regions.len(), 2);
@@ -455,7 +704,7 @@ fn serial_joint_probes_keep_the_chosen_partition_and_its_ledger() {
         wanted: Some(&wanted),
         ..trial
     }
-    .choose(1, &mut counters)
+    .choose(1, RetainedWork::default(), &mut counters)
     .unwrap();
     assert_eq!(selected.kind, Kind::Joint);
     assert_eq!(selected.regions.len(), 1);
@@ -502,11 +751,12 @@ fn fully_pruned_region_counts_its_selected_split_and_every_child() {
         budget: 1.0,
         shape,
         max_children: (4096, "max_work_items"),
-        retained: RetainedWork::default(),
     };
     assert_eq!(geom.refining_axes(&region, 2), vec![0, 1]);
     let mut counters = MergeCounters::default();
-    let selected = trial.choose(2, &mut counters).unwrap();
+    let selected = trial
+        .choose(2, RetainedWork::default(), &mut counters)
+        .unwrap();
     assert_eq!(selected.kind, Kind::Joint);
     assert!(selected.regions.is_empty());
     assert_eq!(selected.parameters, 0);
@@ -588,10 +838,15 @@ fn joint_retained_limits_reject_only_resource_failures() {
             budget: 0.0,
             shape,
             max_children: child_limit(&context, shape).unwrap(),
-            retained: RetainedWork::default(),
         };
+        let retained = RetainedWork::default();
         let error = trial
-            .candidate(&[0, 1], Kind::Joint, &mut MergeCounters::default())
+            .candidate(
+                &[0, 1],
+                Kind::Joint,
+                retained,
+                &mut MergeCounters::default(),
+            )
             .err()
             .unwrap();
         assert!(matches!(
@@ -599,10 +854,17 @@ fn joint_retained_limits_reject_only_resource_failures() {
             PartitionedTreeTNError::ResourceLimit { value: 6, .. }
         ));
         assert!(trial
-            .probe(&[0, 1], Kind::Joint, &mut MergeCounters::default())
+            .probe(
+                &[0, 1],
+                Kind::Joint,
+                retained,
+                &mut MergeCounters::default()
+            )
             .unwrap()
             .is_none());
-        let chosen = trial.choose(1, &mut MergeCounters::default()).unwrap();
+        let chosen = trial
+            .choose(1, retained, &mut MergeCounters::default())
+            .unwrap();
         // Dense single-node projections retain their full payload, so these
         // splits do not pay. Resource handling must not change that decision.
         assert_eq!(chosen.kind, Kind::Unsplit);
@@ -617,7 +879,12 @@ fn joint_retained_limits_reject_only_resource_failures() {
             region: &invalid_root,
             ..trial
         }
-        .probe(&[0], Kind::Single(0), &mut MergeCounters::default())
+        .probe(
+            &[0],
+            Kind::Single(0),
+            retained,
+            &mut MergeCounters::default(),
+        )
         .err()
         .unwrap();
         assert!(matches!(
