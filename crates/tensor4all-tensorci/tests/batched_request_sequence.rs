@@ -3,7 +3,7 @@
 //! result (#1609). The pinned fingerprint was recorded on `main` at
 //! `1f84070d`, before the panel indices were built with their final capacity.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use tensor4all_core::MultiIndex;
 use tensor4all_tensorci::{crossinterpolate2, PivotSearchStrategy, TCI2Options};
@@ -71,9 +71,16 @@ fn batched_panel_requests_match_unbatched_and_pinned_head() {
         batches.borrow_mut().push(indices.to_vec());
         indices.iter().map(oracle).collect::<Vec<_>>()
     };
+    // Scalar calls of the batched fit are counted too, so an extra evaluation
+    // outside the batch callback changes the total (#1609).
+    let scalar_calls = Cell::new(0_usize);
+    let scalar = |index: &MultiIndex| {
+        scalar_calls.set(scalar_calls.get() + 1);
+        oracle(index)
+    };
     let pivots = vec![vec![0; DIMS.len()], DIMS.iter().map(|d| d - 1).collect()];
     let result = crossinterpolate2(
-        oracle,
+        scalar,
         Some(batched),
         DIMS.to_vec(),
         pivots.clone(),
@@ -111,9 +118,15 @@ fn batched_panel_requests_match_unbatched_and_pinned_head() {
     }
 
     let (batch_count, entries, hash) = fingerprint(&batches.borrow());
+    // Total evaluations (scalar calls plus batch entries) equal the unbatched
+    // fit's evaluation count.
+    // The pinned 566 scalar calls and 780 batch entries (1346 in total) were
+    // also measured with the pre-change panel construction.
+    assert_eq!(scalar_calls.get() + entries, calls.len());
     assert_eq!(
         (
             batch_count,
+            scalar_calls.get(),
             entries,
             hash,
             result.ranks.clone(),
@@ -122,6 +135,7 @@ fn batched_panel_requests_match_unbatched_and_pinned_head() {
         ),
         (
             12,
+            566,
             780,
             6914495429499533765,
             vec![3, 3, 3],
