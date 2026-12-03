@@ -120,6 +120,12 @@ only dropped norm sat far below every share, so a share that also divided
 by the retained item count passed every tolerance test. The fixture's small
 contribution now merges to 1.875, just under the joint share of 2, and that
 mutation fails `tolerance_prefix_changes_admission_only` at `previous = 1`.
+`tolerance_candidates_ignore_the_prefix` evaluates every candidate directly
+with prefixes 0, 1 and 2 and requires identical children, incurred errors,
+parameters and charges. Its two fixtures merge to 1.875 and 2.125, 1/16
+below and above the joint share, so a share that shrinks or grows by more
+than 6.25% with the prefix fails it; multiplying the share by
+`sqrt(1 + retained.items)` does.
 Starting later probes from the incumbent's ledger and not carrying the
 prefix to the next region also fail these tests. The first-fault test now
 uses the planned name `tolerance_keeps_first_region_fault`.
