@@ -1,0 +1,24 @@
+{
+  "mode": "measure",
+  "cpus": "8-15",
+  "started": "2026-12-03T10:19:26+0100",
+  "pre_guard": {
+    "ok": true,
+    "mean_busy": 0.005,
+    "peak_busy": 0.03
+  },
+  "exit": 0,
+  "wall_sec": 2.62,
+  "verdict": "CLEAN",
+  "reasons": [],
+  "job_cpu_sec": 2.58,
+  "foreign_cpu_sec_on_measure_cpus": 0.07,
+  "foreign_frac": 0.0035,
+  "others_busy_cpus": 0.11,
+  "isolation_wrapper": "host-local exclusive-measurement wrapper (run alone on pinned measurement cores, contamination check over the run)",
+  "command": "RAYON_NUM_THREADS=1; for round in 1 2 3: before 15 > before-r{round}.jsonl; after 15 > after-r{round}.jsonl",
+  "binaries": {
+    "before": "730c85358ea551523ee02e9a7116f7aa10fd2bb1a048e85df4729ba5e1529469 (71c41b02)",
+    "after": "b084351f8f6642b697884270e03b3cce48a04d059b59531cd622b1d310323dba (0fabd283)"
+  }
+}
