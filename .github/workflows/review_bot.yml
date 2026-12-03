@@ -1,8 +1,13 @@
-# Touch: re-register this workflow with the Actions service.
-# Every run since 2026-11-09T16:18Z ends in startup_failure with zero jobs, while every
-# other workflow here runs: this file parses, the job ids match their `needs`, and both
-# local actions exist at this revision. Re-saving is how GitHub is made to re-read a
-# workflow whose registration went stale.
+# Re-registration touch, second occurrence (tensor4all/tensor4all-rs#1603).
+# First occurrence, 2026-11-09T16:18Z: every run ended in startup_failure with zero jobs
+# while every other workflow here ran, this file parsed, the job ids matched their `needs`,
+# and both local actions existed at that revision; the 2026-11-10 touch below cleared it.
+# It went stale again between run 46987665424 (2026-12-02T22:42:32Z, success) and run
+# 46991846463 (2026-12-02T23:08:45Z, startup_failure): this file had not changed since
+# 32fa3513 and the workflow was still `active`, so the registration, not the content, is
+# what broke again. A pull_request_target run executes the copy of this file on the base
+# branch, so a touch is only seen once it is on main: the pull request that carries it
+# still gets the stale run, and the next run after the merge is the first that can pass.
 name: review bot
 
 # Delta-scoped REPOSITORY_RULES review, ported from tenferro-rs by way of

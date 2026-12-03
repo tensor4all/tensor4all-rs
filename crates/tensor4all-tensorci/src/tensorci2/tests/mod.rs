@@ -1761,13 +1761,22 @@ fn test_cleanup_error_describes_returned_tensor_1259() {
         measured, expected,
         "cleanup_error {measured:e} vs {expected:e}"
     );
-    assert_eq!(measured, 4.8751158988591603e-4);
+    // The literal is a regression pin, not a bit-exact value: the last digits
+    // depend on the platform's floating-point kernels (they differ between
+    // Linux and macOS), so it is compared to a relative 1e-9.
+    assert!(
+        (measured - 4.8751158988591603e-4).abs() <= 1e-9 * 4.8751158988591603e-4,
+        "cleanup_error {measured:e} drifted from the pinned 4.8751158988591603e-4"
+    );
 
     // The pre-cleanup history entry is not that number: on this input the
     // cleanup made the returned tensor 3.26 times worse than the last entry
     // claims.
     let recorded = *result.errors.last().expect("at least one sweep ran");
-    assert_eq!(recorded, 1.4964546676451843e-4);
+    assert!(
+        (recorded - 1.4964546676451843e-4).abs() <= 1e-9 * 1.4964546676451843e-4,
+        "recorded error {recorded:e} drifted from the pinned 1.4964546676451843e-4"
+    );
     assert!(
         recorded * 3.0 < measured,
         "regression input no longer shows the gap: recorded {recorded:e}, returned {measured:e}"
