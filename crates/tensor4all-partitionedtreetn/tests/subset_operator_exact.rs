@@ -14,6 +14,8 @@
 //! that the two factorizations give the same images to roundoff.
 
 use std::collections::HashMap;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use num_complex::Complex64;
 use rand::{Rng, SeedableRng};
@@ -22,8 +24,10 @@ use tensor4all_core::{
     contract, AnyScalar, DynIndex, IdxTensor, IndexLike, SvdTruncationPolicy, TensorElement,
 };
 use tensor4all_partitionedtreetn::{
-    reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN, TreeTN,
+    reconstruction::*, PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
+    TreeTN,
 };
+use tensor4all_tensorbackend::{with_default_backend, CpuEngine};
 use tensor4all_treetn::{ApplyOptions, IndexMapping, LinearOperator};
 
 /// A tree tensor network with the given sites per node and edges, filled with
@@ -303,4 +307,118 @@ fn branched_tree_with_a_multi_site_node_matches_the_dense_reference_real() {
 #[test]
 fn branched_tree_with_a_multi_site_node_matches_the_dense_reference_complex() {
     branched_case(complex);
+}
+
+#[test]
+fn explicit_subset_application_materializes_products_on_the_engine() {
+    let sites = [DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
+    let factor = |site, values| {
+        let tensor = IdxTensor::from_dense(vec![site], values).unwrap();
+        let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
+        SubDomainTreeTN::from_treetn(tree).unwrap()
+    };
+    let left = factor(sites[0].clone(), vec![1.0, 3.0]);
+    let right = factor(sites[1].clone(), vec![2.0, 5.0]);
+    let target = ReconstructionTarget::from_tensor_products(vec![(left, right)]).unwrap();
+    let operator = random_operator(&sites, real, &mut ChaCha8Rng::seed_from_u64(0x1607));
+    let dense = IdxTensor::from_dense(sites.to_vec(), vec![2.0, 6.0, 5.0, 15.0]).unwrap();
+    let tree = TreeTN::from_tensors(vec![dense], vec![0usize]).unwrap();
+    let expected = dense_reference(&operator, &tree, &sites);
+
+    let (ready, held) = mpsc::channel();
+    let (release, done) = mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        with_default_backend(|_| {
+            ready.send(()).unwrap();
+            done.recv_timeout(Duration::from_secs(30)).is_ok()
+        })
+    });
+    held.recv().unwrap();
+    let result = schedule_merge_refine_with_engine(
+        &target,
+        &0,
+        &operator,
+        &sites,
+        &SubsetOperatorOptions::default(),
+        ReconstructionTolerance::default(),
+        &MergeRefineOptions::default(),
+        &mut CpuEngine::serial(),
+    );
+    let _ = release.send(());
+    assert!(
+        holder.join().unwrap(),
+        "the application waited for the global backend"
+    );
+
+    let result = result.unwrap();
+    assert_eq!(result.report().applied_operator_count, 1);
+    let actual = result.into_partition().unwrap().to_dense::<f64>().unwrap();
+    assert!(actual.sub(&expected).unwrap().maxabs().unwrap() < 1e-12);
+}
+
+#[test]
+fn explicit_subset_application_rejects_a_tracked_preimage_or_operator() {
+    let site = DynIndex::new_dyn(2);
+    let state_tensor = IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0]).unwrap();
+    let preimage = |tensor| {
+        let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
+        let patch = SubDomainTreeTN::from_treetn(tree).unwrap();
+        ReconstructionTarget::from_partition(&PartitionedTreeTN::from_subdomain(patch).unwrap())
+            .unwrap()
+    };
+    let input = DynIndex::new_dyn(2);
+    let output = DynIndex::new_dyn(2);
+    let identity = IdxTensor::from_dense(
+        vec![input.clone(), output.clone()],
+        vec![1.0, 0.0, 0.0, 1.0],
+    )
+    .unwrap();
+    let operator = |tensor| {
+        LinearOperator::new(
+            TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap(),
+            [(
+                0,
+                IndexMapping {
+                    true_index: site.clone(),
+                    internal_index: input.clone(),
+                },
+            )]
+            .into(),
+            [(
+                0,
+                IndexMapping {
+                    true_index: site.clone(),
+                    internal_index: output.clone(),
+                },
+            )]
+            .into(),
+        )
+    };
+    let mut engine = CpuEngine::serial();
+    for (preimage, operator) in [
+        (
+            preimage(state_tensor.clone().enable_grad().unwrap()),
+            operator(identity.clone()),
+        ),
+        (
+            preimage(state_tensor),
+            operator(identity.enable_grad().unwrap()),
+        ),
+    ] {
+        let result = schedule_merge_refine_with_engine(
+            &preimage,
+            &0,
+            &operator,
+            std::slice::from_ref(&site),
+            &SubsetOperatorOptions { unitary: true },
+            ReconstructionTolerance::default(),
+            &MergeRefineOptions::default(),
+            &mut engine,
+        );
+        assert!(matches!(
+            result,
+            Err(PartitionedTreeTNError::InvalidOptions { reason, .. })
+                if reason.contains("untracked tensors")
+        ));
+    }
 }

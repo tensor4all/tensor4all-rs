@@ -1706,11 +1706,17 @@ where
 /// [`ReconstructionTarget::from_partition_with_engine`] to pin a partition's
 /// reference scale on the same engine.
 ///
+/// The selected sites on each operator node must belong to one preimage node.
+/// The engine route can fuse connected operator nodes onto the preimage
+/// topology. An operator node carrying sites from several preimage nodes
+/// requires restructuring before this call.
+///
 /// # Errors
 ///
 /// Returns [`PartitionedTreeTNError::InvalidOptions`] for an unsupported application,
-/// device engine, or tracked tensors, and propagates validation and numerical
-/// errors from the schedule and exact operator application.
+/// device engine, or tracked tensors, and [`PartitionedTreeTNError::TreeTN`]
+/// when the operator cannot be fused to the preimage topology. Propagates
+/// other validation and numerical errors from the schedule and exact application.
 ///
 /// # Examples
 ///
