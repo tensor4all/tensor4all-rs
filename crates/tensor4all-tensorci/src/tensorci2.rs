@@ -2385,8 +2385,9 @@ where
             let mut all_indices: Vec<MultiIndex> = Vec::with_capacity(matrix_len);
             for i_multi in &i_combined {
                 for j_multi in &j_combined {
-                    let mut full_idx = i_multi.clone();
-                    full_idx.extend(j_multi.iter().cloned());
+                    let mut full_idx = Vec::with_capacity(i_multi.len() + j_multi.len());
+                    full_idx.extend_from_slice(i_multi);
+                    full_idx.extend_from_slice(j_multi);
                     all_indices.push(full_idx);
                 }
             }
