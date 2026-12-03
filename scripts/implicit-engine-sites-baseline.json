@@ -139,7 +139,6 @@
   {"path": "crates/tensor4all-core/src/defaults/qr.rs", "pattern": "none-context-arg", "scope": "qr_with", "site": "EngineRoute::Legacy", "count": 1},
   {"path": "crates/tensor4all-core/src/defaults/qr.rs", "pattern": "option-context-param", "scope": "qr_assemble", "site": "Option<&ExecutionContext", "count": 1},
   {"path": "crates/tensor4all-core/src/defaults/qr.rs", "pattern": "option-context-param", "scope": "qr_retained_rows", "site": "Option<&ExecutionContext", "count": 1},
-  {"path": "crates/tensor4all-core/src/defaults/structured_contraction.rs", "pattern": "option-context-param", "scope": "normalize_payload_read_for_roots", "site": "Option<&CpuExecutionContext", "count": 1},
   {"path": "crates/tensor4all-core/src/defaults/svd.rs", "pattern": "context-ref-param", "scope": "resident_singular_values", "site": "context:&ExecutionContext", "count": 1},
   {"path": "crates/tensor4all-core/src/defaults/svd.rs", "pattern": "context-ref-param", "scope": "svd_for_factorize_in", "site": "context:&ExecutionContext", "count": 1},
   {"path": "crates/tensor4all-core/src/defaults/svd.rs", "pattern": "context-ref-param", "scope": "svd_truncated_inner_in", "site": "context:&ExecutionContext", "count": 1},

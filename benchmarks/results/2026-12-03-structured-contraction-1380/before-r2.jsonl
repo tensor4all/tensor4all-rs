@@ -1,0 +1,10 @@
+{"case":"diag_relabel_f64_256x256","dtype":"f64","result_dims":[256, 256],"digest":"d8167d4bd6e49cae","calls_per_sample":79,"samples":15,"median_us":25.125,"min_us":24.343,"max_us":25.765}
+{"case":"delta_trace_f64_512","dtype":"f64","result_dims":[],"digest":"945d2560e112c409","calls_per_sample":5,"samples":15,"median_us":400.819,"min_us":388.000,"max_us":418.097}
+{"case":"delta_trace_f64_64","dtype":"f64","result_dims":[],"digest":"17d7feaeb40c922d","calls_per_sample":31,"samples":15,"median_us":64.988,"min_us":63.986,"max_us":67.382}
+{"case":"weighted_trace_c64xf64_512","dtype":"c64","result_dims":[],"digest":"31a931e9755142ab","calls_per_sample":5,"samples":15,"median_us":441.024,"min_us":414.482,"max_us":504.960}
+{"case":"copy3_site_f64_16x32x32","dtype":"f64","result_dims":[16, 16, 32, 32],"digest":"2e02692594a13f3b","calls_per_sample":90,"samples":15,"median_us":23.059,"min_us":22.492,"max_us":23.791}
+{"case":"usv_f64_128","dtype":"f64","result_dims":[128, 128],"digest":"bc9c179cd471c836","calls_per_sample":25,"samples":15,"median_us":80.479,"min_us":79.380,"max_us":82.203}
+{"case":"usv_c64xf64_128","dtype":"c64","result_dims":[128, 128],"digest":"008c60533fd29895","calls_per_sample":5,"samples":15,"median_us":414.817,"min_us":405.297,"max_us":429.849}
+{"case":"usv_f64_32","dtype":"f64","result_dims":[32, 32],"digest":"1f4dbded89a3e2b1","calls_per_sample":181,"samples":15,"median_us":10.955,"min_us":10.840,"max_us":11.278}
+{"case":"diag_diag_f64_1024","dtype":"f64","result_dims":[1024, 1024],"digest":"689538511ce4f7d7","calls_per_sample":300,"samples":15,"median_us":6.591,"min_us":6.397,"max_us":6.642}
+{"case":"prime_relabel_c64_256","dtype":"c64","result_dims":[256, 256],"digest":"6e233f0aa20591e8","calls_per_sample":21,"samples":15,"median_us":97.645,"min_us":95.603,"max_us":103.576}

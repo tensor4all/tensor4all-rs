@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use tenferro::{EngineTarget, ExecutionContextIdentity, ExecutionEngine};
 use tenferro_ad::{EagerRuntime, EagerSession};
-use tenferro_tensor::{Engine, MemoryKind, TensorRead};
+use tenferro_tensor::{MemoryKind, TensorRead};
 use tensor4all_tensorbackend::{CpuEngine, ExecutionContext, Runtime};
 
 use crate::implicit_route::with_runtime_engine_or_global;
@@ -239,13 +239,14 @@ where
 /// Run one engine operation on the engine selected by `context`.
 ///
 /// The contract is the same as [`with_eager_session`], for operations that take
-/// a [`tenferro_tensor::Engine`] directly instead of an eager session. `runtime`
-/// is the eager runtime of the operand the operation acts on, and decides the
-/// engine on the [`EngineRoute::Legacy`] route.
+/// the engine (`exec: &mut dyn ExecutionEngine`, or the [`tenferro_tensor::Engine`]
+/// it extends) directly instead of an eager session. `runtime` is the eager
+/// runtime of the operand the operation acts on, and decides the engine on the
+/// [`EngineRoute::Legacy`] route.
 pub(crate) fn with_engine<T, E>(
     runtime: &Arc<EagerRuntime>,
     route: EngineRoute<'_>,
-    f: impl FnOnce(&mut dyn Engine) -> std::result::Result<T, E>,
+    f: impl FnOnce(&mut dyn ExecutionEngine) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, IdxTensorError>
 where
     E: std::error::Error + Send + Sync + 'static,

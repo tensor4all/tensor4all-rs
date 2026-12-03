@@ -28,7 +28,6 @@ pub mod index;
 // Contraction
 pub mod contract;
 mod contract_session;
-pub(crate) mod structured_contraction;
 
 // Linear algebra modules
 pub mod direct_sum;
