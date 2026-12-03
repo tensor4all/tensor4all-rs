@@ -564,14 +564,33 @@ pub fn contract_structured(
     );
     let exec: &mut dyn tenferro_tensor::Engine = exec;
 
-    let mut normalized = Vec::with_capacity(payloads.len());
-    let mut labels = Vec::with_capacity(payloads.len());
+    // Check every payload's shape against the plan before reading, copying or
+    // contracting any of them, so a malformed operand fails with no engine work.
     for (operand, ((payload, roots), dims)) in payloads
         .iter()
         .zip(plan.operand_class_roots.iter())
         .zip(plan.operand_payload_dims.iter())
         .enumerate()
     {
+        let shape = match payload {
+            CompactPayload::Storage(storage) => storage.payload_dims(),
+            CompactPayload::Read(read) => read.shape(),
+        };
+        ensure_valid!(
+            shape.len() == roots.len(),
+            "payload {operand} has rank {} but its layout has {} payload axes",
+            shape.len(),
+            roots.len()
+        );
+        ensure_valid!(
+            shape == dims.as_slice(),
+            "payload {operand} has shape {shape:?} but its layout expects {dims:?}"
+        );
+    }
+
+    let mut normalized = Vec::with_capacity(payloads.len());
+    let mut labels = Vec::with_capacity(payloads.len());
+    for (payload, roots) in payloads.iter().zip(plan.operand_class_roots.iter()) {
         let input = match payload {
             CompactPayload::Storage(storage) => storage_payload_native_read_input(storage)
                 .map_err(|error| {
@@ -579,18 +598,6 @@ pub fn contract_structured(
                 })?,
             CompactPayload::Read(read) => NativeTensorReadInput::Borrowed(read.clone()),
         };
-        ensure_valid!(
-            input.shape().len() == roots.len(),
-            "payload {operand} has rank {} but its layout has {} payload axes",
-            input.shape().len(),
-            roots.len()
-        );
-        ensure_valid!(
-            input.shape() == dims.as_slice(),
-            "payload {operand} has shape {:?} but its layout expects {:?}",
-            input.shape(),
-            dims
-        );
         let (input, roots) = normalize_payload_roots(exec, input, roots)?;
         normalized.push(input);
         labels.push(roots);

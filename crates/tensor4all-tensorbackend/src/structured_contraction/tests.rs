@@ -171,7 +171,8 @@ fn rejects_payloads_that_do_not_match_the_plan() {
     assert!(error.to_string().contains("payload 1 has rank 1"));
 
     // Right rank, wrong extent: the plan was built for a length-2 diagonal.
-    // Without the shape check this returned `Ok` with a payload of shape [3].
+    // Here the dense operand's length-2 axis would make the einsum fail later
+    // with a backend error; the shape check reports `Invalid` up front.
     let long_diag = Storage::new_diag(vec![1.0_f64, 2.0, 3.0]).unwrap();
     let dense = Storage::from_dense_col_major(vec![1.0_f64, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
     let shape = contract_structured(
@@ -187,6 +188,67 @@ fn rejects_payloads_that_do_not_match_the_plan() {
     assert!(error
         .to_string()
         .contains("payload 0 has shape [3] but its layout expects [2]"));
+
+    // A single diagonal operand has no other axis to disagree with: without the
+    // shape check this returned `Ok` with a payload of shape [3].
+    let alone = StructuredContractionPlan::new(&[layout(&[2, 2], &[0, 0])], &[vec![0, 1]], &[0, 1])
+        .unwrap();
+    let error =
+        contract_structured(&[CompactPayload::Storage(&long_diag)], &alone, &mut exec).unwrap_err();
+    assert!(matches!(error, StructuredContractionError::Invalid { .. }));
+    assert!(error
+        .to_string()
+        .contains("payload 0 has shape [3] but its layout expects [2]"));
+
+    // A strided storage is checked from its metadata, before it is copied.
+    let strided =
+        Storage::new_structured(vec![1.0_f64; 6], vec![2, 3], vec![3, 1], vec![0, 1]).unwrap();
+    let error = contract_structured(
+        &[
+            CompactPayload::Storage(&diag),
+            CompactPayload::Storage(&strided),
+        ],
+        &plan,
+        &mut exec,
+    )
+    .unwrap_err();
+    assert!(matches!(error, StructuredContractionError::Invalid { .. }));
+    assert!(error
+        .to_string()
+        .contains("payload 1 has shape [2, 3] but its layout expects [2, 2]"));
+}
+
+#[test]
+fn rejects_a_later_malformed_payload_before_any_engine_work() {
+    // Operand 0 ties both of its axes to one label, so it needs a diagonal
+    // extraction on the engine; as a bool tensor (which, unlike integers, is
+    // not widened to f64) that extraction would fail with a backend error. Operand 1 has the wrong extent. Checking every
+    // shape first reports operand 1 and never reaches the engine.
+    let plan = StructuredContractionPlan::new(
+        &[layout(&[2, 2], &[0, 1]), layout(&[2, 2], &[0, 0])],
+        &[vec![0, 0], vec![0, 1]],
+        &[],
+    )
+    .unwrap();
+    let flags =
+        NativeTensor::from_vec_col_major(vec![2, 2], vec![true, false, false, true]).unwrap();
+    let long_diag = Storage::new_diag(vec![1.0_f64, 2.0, 3.0]).unwrap();
+    let error = contract_structured(
+        &[
+            CompactPayload::Read(TensorRead::from_tensor(&flags)),
+            CompactPayload::Storage(&long_diag),
+        ],
+        &plan,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, StructuredContractionError::Invalid { .. }),
+        "{error}"
+    );
+    assert!(error
+        .to_string()
+        .contains("payload 1 has shape [3] but its layout expects [2]"));
 }
 
 #[test]
