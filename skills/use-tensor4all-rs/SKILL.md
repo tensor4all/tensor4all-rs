@@ -63,7 +63,7 @@ Match the goal to the crate. This is the leading decision — the rest follows.
 | TT with ITensors.jl-style named indices, orthogonality center | `tensor4all-itensorlike` |
 | Tree tensor networks, arbitrary topology; DMRG/TDVP/GSE sweeps | `tensor4all-treetn` |
 | Quantics transform operators (shift, flip, Fourier, affine) | `tensor4all-quanticstransform` |
-| Interpolative QTT construction | `tensor4all-interpolativeqtt` |
+| Interpolative QTT construction (serial, caller-owned lanes, optional MPI patches) | `tensor4all-interpolativeqtt` |
 | Partitioned TreeTN subdomains and adaptive patching | `tensor4all-partitionedtreetn` |
 | Adaptive patched interpolation of a function on a named tree | `tensor4all-partitionedtreetn::adaptive_interpolation` + an engine (`tensor4all-treetci::TreeTciInterpolator`) |
 | Core Index / Tensor / contraction / SVD-QR-LU | `tensor4all-core` |
@@ -161,3 +161,11 @@ the MPS facade returns the swept state.
 - In a repository checkout, the developer entry point is `AGENTS.md`; durable repo rules are in `REPOSITORY_RULES.md`; shared agent rules live in the `tensor4all-agent-rules` repo.
 - Julia bindings: https://github.com/tensor4all/Tensor4all.jl (wraps `tensor4all-capi`).
 - Repository paths: design docs `docs/design/index.md`; plans `docs/plans/`; C API design `docs/CAPI_DESIGN.md`; provenance/citation `docs/PROVENANCE_AND_CITATION_POLICY.md`.
+
+For MPI interpolative patches, select one of `hataori-mpi` or
+`hataori-mpi-rsmpi-rt` and call `interpolate_patched_nd_mpi` with the
+communicator, caller-owned `TenferroLanes`, and `root: i32`. All ranks enter
+collectively with matching numerical arguments/lane counts on the initialization
+thread (FUNNELED or stronger). Root returns `Some(patches)`; peers return `None`.
+Use the crate's checked `examples/patched_mpi.rs` and
+`docs/design/interpolativeqtt-mpi.md` for execution and error contracts.

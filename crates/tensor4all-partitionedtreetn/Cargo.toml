@@ -38,7 +38,7 @@ num-complex.workspace = true
 # The MPI communicator of the `hataori-mpi` backend; `mpi-rt` is the same crate
 # built by hataori's runtime backend (`hataori-mpi-rsmpi-rt`).
 mpi = { workspace = true, optional = true }
-mpi-rt = { package = "mpi", git = "https://github.com/tensor4all/rsmpi-rt", rev = "6db6a2d6f96115b17c9a925e53ce719797c15dbb", default-features = false, features = ["mpi-rt-sys-backend"], optional = true }
+mpi-rt = { workspace = true, optional = true }
 thiserror.workspace = true
 tensor4all-core = { path = "../tensor4all-core", default-features = false }
 tensor4all-tensorbackend = { path = "../tensor4all-tensorbackend", default-features = false }

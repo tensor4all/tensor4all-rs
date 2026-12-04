@@ -6,16 +6,18 @@ use num_complex::Complex64;
 use std::convert::Infallible;
 use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
 
-fn patch_cores<T: InterpolativeScalar>(patch: &InterpolativePatch) -> Vec<ColMajorArray<T>> {
+pub(in crate::patched) fn patch_cores<T: InterpolativeScalar>(
+    patch: &InterpolativePatch,
+) -> Vec<ColMajorArray<T>> {
     patch.tree.chain_cores(&patch.site_indices).unwrap()
 }
 
-fn patch_rank(patch: &InterpolativePatch) -> usize {
+pub(in crate::patched) fn patch_rank(patch: &InterpolativePatch) -> usize {
     patch.tree.link_dims().into_iter().max().unwrap_or(1)
 }
 
 // Run the serial entry on a freshly configured one-thread context.
-fn serial<T, F, E>(
+pub(in crate::patched) fn serial<T, F, E>(
     evaluate: F,
     lower: &[f64],
     upper: &[f64],
@@ -32,7 +34,7 @@ where
     interpolate_patched_nd(&context, evaluate, lower, upper, num_bits, degree, options)
 }
 
-fn batch<T: InterpolativeScalar>(
+pub(in crate::patched) fn batch<T: InterpolativeScalar>(
     points: ColMajorArrayRef<'_, f64>,
     f: impl Fn(&[f64]) -> T,
 ) -> std::result::Result<Vec<T>, Infallible> {
@@ -40,7 +42,7 @@ fn batch<T: InterpolativeScalar>(
 }
 
 // Materialize each small patch once; compare all entries and exact grid ownership.
-fn check_partition<T: InterpolativeScalar>(
+pub(in crate::patched) fn check_partition<T: InterpolativeScalar>(
     patches: &[InterpolativePatch],
     ndims: usize,
     bits: usize,
