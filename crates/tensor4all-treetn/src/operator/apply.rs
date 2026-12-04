@@ -783,13 +783,15 @@ where
 /// process-global execution backend. Supports `ApplyOptions::naive()`,
 /// `ApplyOptions::zipup()`, and `ApplyOptions::src()`. SRC uses the dense host
 /// operand contract of [`contract_on_session`](crate::contraction::contract_on_session).
+/// A partial operator may introduce compact identities for uncovered state nodes,
+/// which the SRC session route cannot consume.
 ///
 /// # Arguments
 /// * `operator` - Operator to rebind and apply.
 /// * `state` - State network to apply the operator to.
 /// * `input_pairs` - `(operator_true_input, state_input)` replacements.
 /// * `output_pairs` - `(operator_true_output, desired_output)` replacements.
-/// * `options` - Apply algorithm and truncation options (`Naive` or `Zipup`).
+/// * `options` - Apply algorithm and truncation options.
 /// * `session` - Caller-owned explicit execution session.
 ///
 /// # Errors

@@ -270,3 +270,29 @@ fn chain_src_session_preserves_option_errors_and_naive_refusal() {
         .to_string()
         .contains("does not support ContractionMethod::Naive"));
 }
+
+#[test]
+fn rooted_src_session_preserves_missing_center_error() {
+    let context = cpu_context();
+    let (a, b) = make_random_chain_pair_with(3, 2, 13, &|indices, values| {
+        in_context(&context, false, indices, values)
+    });
+    let options = ContractionOptions::src().with_max_bond_dim(2);
+    let expected = contract_in(&a, &b, &99, options.clone(), &context).unwrap_err();
+    let actual = with_global_backend_held(|| {
+        contract_on_session(
+            &a,
+            &b,
+            &99,
+            options,
+            &mut Session::new(&mut CpuEngine::serial()),
+        )
+    })
+    .unwrap_err();
+    assert!(format!("{expected:#}").contains("contract_src: center node is missing"));
+    assert_eq!(
+        std::mem::discriminant(&actual),
+        std::mem::discriminant(&expected)
+    );
+    assert_eq!(format!("{actual:#}"), format!("{expected:#}"));
+}
