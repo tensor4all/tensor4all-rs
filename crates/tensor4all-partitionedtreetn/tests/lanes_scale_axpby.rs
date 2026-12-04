@@ -1242,7 +1242,7 @@ fn axpby_truncated_on_lanes_rejects_center_dtype_topology_and_unprojected_item_s
     let err = real
         .axpby_truncated_on_lanes(a.clone(), &real, a.clone(), &99, opts, None, &mut lanes)
         .unwrap_err();
-    assert!(matches!(err, PartitionedTreeTNError::InvalidCenter { .. }));
+    assert!(matches!(err, PartitionedTreeTNError::InvalidCenter));
 
     // Operand dtypes differ (f64 vs Complex64).
     let err = real
