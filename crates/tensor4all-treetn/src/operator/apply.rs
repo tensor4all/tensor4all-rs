@@ -783,8 +783,6 @@ where
 /// process-global execution backend. Supports `ApplyOptions::naive()`,
 /// `ApplyOptions::zipup()`, and `ApplyOptions::src()`. SRC uses the dense host
 /// operand contract of [`contract_on_session`](crate::contraction::contract_on_session).
-/// A partial operator may introduce compact identities for uncovered state nodes,
-/// which the SRC session route cannot consume.
 ///
 /// # Arguments
 /// * `operator` - Operator to rebind and apply.
@@ -799,7 +797,8 @@ where
 /// Returns [`LinearOperatorIndexApplyError::BindIndices`] when rebinding the
 /// true indices fails (see [`bind_linear_operator_indices`]), and
 /// [`LinearOperatorIndexApplyError::ApplyFailed`] when the rebound operator
-/// cannot be applied to `state` on `session`.
+/// cannot be applied to `state` on `session`, including when SRC encounters
+/// compact identities from an operator that covers only part of the state.
 ///
 /// # Examples
 /// ```

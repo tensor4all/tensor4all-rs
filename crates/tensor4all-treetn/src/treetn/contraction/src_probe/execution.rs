@@ -103,6 +103,8 @@ where
 pub(super) struct GlobalSrcOps;
 impl<T: TensorLike> SrcOps<T> for GlobalSrcOps {}
 
+/// The context route scopes probe construction, factorization, and estimation.
+/// Other operations retain the tensor type's default execution path.
 pub(in crate::treetn::contraction) struct ContextSrcOps<'a>(
     pub(in crate::treetn::contraction) &'a ExecutionContext,
 );

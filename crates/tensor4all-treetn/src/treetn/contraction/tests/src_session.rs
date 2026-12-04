@@ -4,6 +4,7 @@ use tensor4all_tensorbackend::{explicit::Session, with_default_backend, CpuEngin
 
 use super::*;
 
+// This guard detects operations that try to acquire the global backend lock.
 fn with_global_backend_held<T>(run: impl FnOnce() -> T) -> T {
     let (ready, held) = mpsc::channel();
     let (release, stop) = mpsc::channel();
@@ -77,6 +78,53 @@ fn rooted_src_session_agrees_with_context_for_the_same_seed() {
     }
 }
 
+#[test]
+fn rooted_adaptive_src_session_replays_misaligned_environment_segments() {
+    // Unequal site dimensions cap the sketches at different widths. The
+    // rooted sweep reuses a cached probe range that crosses segment boundaries.
+    let site_dims = [2, 3, 2, 4, 2, 3, 2];
+    let edges = [(0, 1), (1, 2), (2, 3), (2, 4), (4, 5), (4, 6)];
+    let context = cpu_context();
+    let mut rng = ChaCha8Rng::seed_from_u64(77);
+    let shared: Vec<_> = site_dims
+        .iter()
+        .map(|&dim| DynIndex::new_dyn(dim))
+        .collect();
+    let mut make_tree = || {
+        let bonds = edges.map(|_| DynIndex::new_dyn(3));
+        let tensors = shared
+            .iter()
+            .enumerate()
+            .map(|(node, site)| {
+                let mut indices = vec![site.clone(), site.sim()];
+                indices.extend(
+                    edges
+                        .iter()
+                        .zip(&bonds)
+                        .filter(|&(&(left, right), _)| node == left || node == right)
+                        .map(|(_, bond)| bond.clone()),
+                );
+                let len = indices.iter().map(IndexLike::dim).product();
+                let values = (0..len).map(|_| rng.random_range(-1.0..1.0)).collect();
+                in_context(&context, true, indices, values)
+            })
+            .collect();
+        TreeTN::from_tensors(tensors, (0..shared.len()).collect()).unwrap()
+    };
+    let (a, b) = (make_tree(), make_tree());
+    let scale = a.contract_naive(&b).unwrap().maxabs().unwrap();
+    let options = ContractionOptions::src()
+        .with_max_bond_dim(24)
+        .with_src_options(
+            SrcOptions::adaptive(1e-3, 24)
+                .with_min_rank(1)
+                .with_rank_increment(3)
+                .with_final_svd(true)
+                .with_seed(9),
+        );
+    assert_same_seed_src_session_result(&a, &b, 2, options, &context, scale);
+}
+
 /// The degree-three root has two ordinary leaves and one site-free leaf.
 /// The latter's independent bond operands exercise scalar bridges and batch
 /// broadcasting without any physical leg to receive a probe.
@@ -130,37 +178,8 @@ fn assert_src_parity(
         let options = ContractionOptions::src()
             .with_max_bond_dim(cap)
             .with_src_options(options.with_seed(seed));
-        let reference = contract_src_with_rng_in(
-            a,
-            b,
-            &center,
-            options.clone(),
-            &mut ChaCha8Rng::seed_from_u64(seed),
-            context,
-        )
-        .unwrap();
-        let result = with_global_backend_held(|| {
-            contract_on_session(
-                a,
-                b,
-                &center,
-                options,
-                &mut Session::new(&mut CpuEngine::serial()),
-            )
-        });
-        let result = result.unwrap();
-        assert_eq!(result.link_dims(), reference.link_dims());
-        assert!(all_bonds_at_most(&result, cap));
-        let actual = result.to_dense().unwrap();
-        let reference = reference.to_dense().unwrap();
         let scale = exact.maxabs().unwrap();
-        // Route parity is a numerical whole-result comparison, independent of
-        // the SRC approximation error. A change of gauge can alter site tensors.
-        let parity_error = max_difference(&actual, &reference) / scale;
-        assert!(
-            parity_error < 1e-11,
-            "same-seed session/context drift: {parity_error:e}"
-        );
+        let actual = assert_same_seed_src_session_result(a, b, center, options, context, scale);
         let approximation_error = max_difference(&actual, &exact) / scale;
         if exact_support {
             assert!(
@@ -174,6 +193,49 @@ fn assert_src_parity(
             );
         }
     }
+}
+
+fn assert_same_seed_src_session_result(
+    a: &TreeTN<IdxTensor, usize>,
+    b: &TreeTN<IdxTensor, usize>,
+    center: usize,
+    options: ContractionOptions,
+    context: &ExecutionContext,
+    scale: f64,
+) -> IdxTensor {
+    let cap = options.max_bond_dim.unwrap();
+    let seed = options.src_options.seed;
+    let reference = contract_src_with_rng_in(
+        a,
+        b,
+        &center,
+        options.clone(),
+        &mut ChaCha8Rng::seed_from_u64(seed),
+        context,
+    )
+    .unwrap();
+    let result = with_global_backend_held(|| {
+        contract_on_session(
+            a,
+            b,
+            &center,
+            options,
+            &mut Session::new(&mut CpuEngine::serial()),
+        )
+    });
+    let result = result.unwrap();
+    assert_eq!(result.link_dims(), reference.link_dims());
+    assert!(all_bonds_at_most(&result, cap));
+    let actual = result.to_dense().unwrap();
+    let reference = reference.to_dense().unwrap();
+    // Route parity is a numerical whole-result comparison, independent of
+    // the SRC approximation error. A change of gauge can alter site tensors.
+    let parity_error = max_difference(&actual, &reference) / scale;
+    assert!(
+        parity_error < 1e-11,
+        "same-seed session/context drift: {parity_error:e}"
+    );
+    actual
 }
 
 #[test]
@@ -272,27 +334,41 @@ fn chain_src_session_preserves_option_errors_and_naive_refusal() {
 }
 
 #[test]
-fn rooted_src_session_preserves_missing_center_error() {
+fn rooted_src_session_preserves_missing_center_error_precedence() {
     let context = cpu_context();
-    let (a, b) = make_random_chain_pair_with(3, 2, 13, &|indices, values| {
-        in_context(&context, false, indices, values)
-    });
-    let options = ContractionOptions::src().with_max_bond_dim(2);
-    let expected = contract_in(&a, &b, &99, options.clone(), &context).unwrap_err();
-    let actual = with_global_backend_held(|| {
-        contract_on_session(
-            &a,
-            &b,
-            &99,
-            options,
-            &mut Session::new(&mut CpuEngine::serial()),
-        )
-    })
-    .unwrap_err();
-    assert!(format!("{expected:#}").contains("contract_src: center node is missing"));
-    assert_eq!(
-        std::mem::discriminant(&actual),
-        std::mem::discriminant(&expected)
-    );
-    assert_eq!(format!("{actual:#}"), format!("{expected:#}"));
+    let dense = |indices, values| in_context(&context, false, indices, values);
+    let (a, b) = make_random_chain_pair_with(3, 2, 13, &dense);
+    let (_, short) = make_random_chain_pair_with(2, 2, 13, &dense);
+    let valid = ContractionOptions::src().with_max_bond_dim(2);
+
+    for (right, options, diagnostic) in [
+        (&b, valid.clone(), "contract_src: center node is missing"),
+        (
+            &short,
+            valid,
+            "contract_src: networks have incompatible topologies",
+        ),
+        (&b, ContractionOptions::src(), "invalid SRC options"),
+    ] {
+        let expected = contract_in(&a, right, &99, options.clone(), &context).unwrap_err();
+        let actual = with_global_backend_held(|| {
+            contract_on_session(
+                &a,
+                right,
+                &99,
+                options,
+                &mut Session::new(&mut CpuEngine::serial()),
+            )
+        })
+        .unwrap_err();
+        assert!(
+            format!("{expected:#}").contains(diagnostic),
+            "expected {diagnostic}, got {expected:#}"
+        );
+        assert_eq!(
+            std::mem::discriminant(&actual),
+            std::mem::discriminant(&expected)
+        );
+        assert_eq!(format!("{actual:#}"), format!("{expected:#}"));
+    }
 }

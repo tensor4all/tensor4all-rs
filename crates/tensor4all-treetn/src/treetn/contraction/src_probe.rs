@@ -840,11 +840,10 @@ pub(super) fn initial_width(maximum_width: usize, src_options: &SrcOptions) -> u
     src_options.min_rank.min(maximum_width).max(1)
 }
 
-/// Context-scoped batch-native adaptive sketch growth loop.
+/// Grow an adaptive sketch in batches using the supplied SRC operations.
 ///
-/// The batch tensors produced by `make_batch` must already belong to
-/// `context` (callers build them with the scoped probe constructors);
-/// factorization and estimation run through the scoped entries.
+/// `make_batch` must produce tensors accepted by `ops`, which factorizes the
+/// growing sketch and estimates its error.
 pub(super) fn factorize_probe_batches_using<T, F>(
     left_indices: &[T::Index],
     initial_width: usize,
