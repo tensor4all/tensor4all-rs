@@ -1,4 +1,4 @@
-# Scalar-prefactor patches in partitioned contraction
+# Scalar-prefactor and implicit-identity patches in partitioned contraction
 
 ## Decisions
 - Implemented Step 1 of #1410 with no new patch kind and no new public API surface:
@@ -12,23 +12,47 @@
   `PatchOrderKey` match `contract_local_exact` for both operand orders.
 - Contracting two scalar-prefactor operands scales one by the other's scalar,
   producing a unit-bond scalar-prefactor patch whose scalar is their product.
-- Pairs where both operands have `max_bond_dim() > 1` bypass this path completely
-  and remain bit-identical to the existing contraction path.
-- Because scalar-prefactor patches remain ordinary `SubDomainTreeTN` values,
-  `add`, `add_truncated`, `truncate`, and `refine_to` operate on them via standard
-  `TreeTN` operations; this contract is documented in rustdoc.
-- Rejected adding a dedicated prefactor patch enum variant or new public constructor
-  for Step 1, following the maintainer decision in #1410. Implicit-identity few-site
-  patches remain Step 2 in a separate follow-up PR.
+- Pairs where both operands are full patches with `max_bond_dim() > 1` bypass the
+  fast paths completely and remain bit-identical to the existing contraction path.
+- Implemented Step 2 of #1410 on `SubDomainTreeTN` with no new patch enum variant
+  and no dropped nodes: every node and edge stays in `data` so `TreeTN` remains
+  a connected tree and `ensure_same_topology` holds unchanged.
+- Implicit-identity nodes store a 1-element site-free scalar `1` tensor with bond
+  dimension 1, tracked via `Option<BTreeSet<V>>` on `SubDomainTreeTN` so fast
+  paths never re-read or materialize implicit tensors.
+- Public API surface is kept minimal: `SubDomainTreeTN::with_implicit_identity_nodes`,
+  `SubDomainTreeTN::has_implicit_identity_nodes`, and
+  `SubDomainTreeTN::is_implicit_identity`. `validate_invariants` verifies that
+  every implicit-identity node exists in `data` and holds a 1-element site-free
+  dense scalar `1` tensor with bond dimension 1.
+- Fast-path contraction in `contract`, `contract_selected`, `contract_on_lanes`,
+  and `contract_selected_on_lanes` dispatches on the presence of implicit-identity
+  nodes (not `max_bond_dim() == 1`, supporting explicit subsets with bond dim > 1
+  and disconnected explicit supports), freshening right-hand internal bond IDs
+  to avoid self-contraction collisions and applying `options` truncation whenever
+  both operands have `max_bond_dim() > 1`.
+- On explicit-session lanes, a single shared `admits_on_session` helper checks
+  all target node tensors and all explicit prefactor tensors, skipping implicit
+  nodes and falling back cleanly to the exact session path when admission returns
+  `false`.
+- Total operations (`add`/`axpby` of two implicit-identity patches over the minimal
+  connected Steiner subtree spanning the union of explicit supports, `truncate` on
+  explicit connected components only, `refine_to`, `restrict`, `conj`, `scale`,
+  and their `_on_lanes` variants) preserve implicit-identity metadata without
+  materializing implicit nodes on lanes.
+- Refused operations (`add`/`axpby` of an implicit-identity patch with a full
+  patch, `to_dense`, `to_treetn`, `norm`, `norm_squared`, `patch_norms`,
+  `patch_distances`, `inner`, `evaluate_batched`, and their `_on_lanes` variants)
+  return `PartitionedTreeTNError::ImplicitIdentityUnsupported` without fabricating
+  missing site dimensions.
+- Two implicit-identity operands compose to an implicit-identity output whose
+  implicit set is the intersection of the two operands' implicit sets.
 
 ## Verification conclusions and constraints
-- Unit tests verify `f64`, `f32`, `Complex64`, `Complex32` (including complex-scalar
-  with real-valued patch and real-scalar with complex-valued patch), both operand
-  orders, `contract`, `contract_selected`, `contract_on_lanes`, and
-  `contract_selected_on_lanes`, two-prefactor composition, non-identity unit-bond
-  fallback, bit-identical `D > 1` pairs, mixed-sum single truncation, `add`,
-  `add_truncated`, `truncate`, and `refine_to`.
-- Host-slice inspection via `IdxTensor::with_dense_host_slice` avoids entering the
-  process-global execution backend on explicit-session lane paths.
-- Step 1 covers all-site scalar-times-identity patches only; few-site operators that
-  are identity on most sites and non-identity on a subset are deferred to Step 2.
+- Host-slice inspection via `IdxTensor::with_dense_host_slice` and
+  `IdxTensor::from_dense_compact` avoid entering the process-global execution
+  backend on explicit-session lane paths.
+- Multi-node real partitions scaled by a complex scalar preserve the existing
+  `DTypeMismatch` contract; all-implicit patches scaled or summed to a scalar
+  `c != 1` promote node 0 to an explicit 0-site scalar `[c]` node so its factor
+  is never dropped on subsequent contractions.

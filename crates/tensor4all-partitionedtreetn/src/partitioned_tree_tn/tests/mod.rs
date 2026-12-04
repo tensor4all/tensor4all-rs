@@ -15,6 +15,7 @@ use tensor4all_treetn::TreeTN;
 
 mod exact_unit_bond;
 mod group_sum_limit;
+mod implicit_identity;
 mod iteration_order;
 mod lanes_contract;
 mod lanes_summaries;

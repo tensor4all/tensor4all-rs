@@ -194,6 +194,8 @@ where
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] for an empty operand,
+    /// [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when one operand
+    /// carries implicit-identity nodes and the other is a full partition,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`] (including when an
     /// `item_sites` index has a dimension different from the partition's site
@@ -298,6 +300,10 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when a
+    /// projector pair mixes implicit-identity and full patches or an explicit
+    /// tensor is non-admitted.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either operand carries derived regions.
     ///
     /// Returns [`PartitionedTreeTNError::InvalidOptions`] for an invalid
@@ -371,14 +377,42 @@ where
         ensure_no_derived_regions(self.derived_regions())?;
         ensure_no_derived_regions(other.derived_regions())?;
         let (left_template, right_template) = nonempty_templates(self, other)?;
-        ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        let left_imp = self.has_implicit_identity_patches();
+        let right_imp = other.has_implicit_identity_patches();
+        if !left_imp && !right_imp {
+            ensure_same_tree_structure(left_template.data(), right_template.data())?;
+        } else {
+            crate::subdomain_tree_tn::ensure_same_topology(
+                left_template.data(),
+                right_template.data(),
+            )?;
+        }
         ensure_same_dtype(left_template.scalar_kind()?, right_template.scalar_kind()?)?;
         if let Some((center, _)) = truncation {
             ensure_center(left_template.data(), center)?;
             ensure_center(right_template.data(), center)?;
         }
 
-        let site_positions = template_site_positions(left_template.data());
+        let site_positions = if left_imp || right_imp {
+            let mut merged = self.union_node_sites();
+            for (node, sites) in other.union_node_sites() {
+                let entry = merged.entry(node).or_default();
+                for s in sites {
+                    if !entry.contains(&s) {
+                        entry.push(s);
+                    }
+                }
+            }
+            let mut positions = HashMap::new();
+            for (name, sites) in merged {
+                for (axis, index) in sites.into_iter().enumerate() {
+                    positions.insert(index.clone(), (name.clone(), axis, index.dim));
+                }
+            }
+            positions
+        } else {
+            template_site_positions(left_template.data())
+        };
 
         // Compute the unclipped target projector set purely from projector
         // metadata on the caller thread; tensor projections run inside
@@ -477,9 +511,41 @@ where
                     Ok(patch) => patch,
                     Err(err) => return Err(record_err(err)),
                 };
+                let op_name = if truncation.is_some() {
+                    "add_truncated_on_lanes"
+                } else {
+                    "add_on_lanes"
+                };
                 let patch = match (left_patch, right_patch) {
                     (Some(left), Some(right)) => {
-                        let mut sum = match left.add_on_session(&right, &mut session) {
+                        if left.has_implicit_identity_nodes() != right.has_implicit_identity_nodes()
+                        {
+                            return Err(record_err(
+                                PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                                    operation: op_name,
+                                    reason:
+                                        "cannot add an implicit-identity patch with a full patch",
+                                },
+                            ));
+                        }
+                        let sum_res = if left.has_implicit_identity_nodes() {
+                            crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                                &left, &right,
+                            )
+                            .and_then(|()| {
+                                crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
+                                    &left,
+                                    &right,
+                                    None,
+                                    Some(&mut session),
+                                    op_name,
+                                )
+                            })
+                        } else {
+                            ensure_same_tree_structure(left.data(), right.data())
+                                .and_then(|()| left.add_on_session(&right, &mut session))
+                        };
+                        let mut sum = match sum_res {
                             Ok(sum) => sum,
                             Err(err) => return Err(record_err(err)),
                         };
@@ -490,8 +556,28 @@ where
                         }
                         sum
                     }
-                    (Some(left), None) => left,
-                    (None, Some(right)) => right,
+                    (Some(left), None) => {
+                        if left.has_implicit_identity_nodes()
+                            && let Err(err) =
+                                crate::subdomain_tree_tn::implicit_identity::ensure_explicit_tensors_admitted(
+                                    &left, op_name,
+                                )
+                        {
+                            return Err(record_err(err));
+                        }
+                        left
+                    }
+                    (None, Some(right)) => {
+                        if right.has_implicit_identity_nodes()
+                            && let Err(err) =
+                                crate::subdomain_tree_tn::implicit_identity::ensure_explicit_tensors_admitted(
+                                    &right, op_name,
+                                )
+                        {
+                            return Err(record_err(err));
+                        }
+                        right
+                    }
                     (None, None) => continue,
                 };
                 results.push((projector, patch));

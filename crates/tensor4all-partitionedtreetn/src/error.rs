@@ -108,6 +108,15 @@ pub enum PartitionedTreeTNError {
         reason: &'static str,
     },
 
+    /// An operation is not supported on a patch with implicit-identity nodes.
+    #[error("{operation} does not support implicit-identity patches: {reason}")]
+    ImplicitIdentityUnsupported {
+        /// Operation that refused the implicit-identity patch.
+        operation: &'static str,
+        /// Explanation and repair guidance.
+        reason: &'static str,
+    },
+
     /// A scheduling resource limit was reached before a valid result existed.
     #[error(
         "{operation} reached its {limit} limit of {value}; raise the limit or reduce the request"

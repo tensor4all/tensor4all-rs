@@ -201,6 +201,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when any evaluation point falls in a derived region.
     ///
     /// Returns [`PartitionedTreeTNError::InvalidOptions`] when `values` is not
@@ -243,6 +246,7 @@ where
         indices: &[DynIndex],
         values: ColMajorArrayRef<'_, usize>,
     ) -> Result<Vec<AnyScalar>> {
+        self.ensure_no_implicit_identity("evaluate_batched")?;
         let &[rows, n_points] = values.shape() else {
             return Err(invalid("values must be a two-dimensional array"));
         };
@@ -391,6 +395,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
+    ///
     /// Returns [`PartitionedTreeTNError::InvalidOptions`] when `values` is not
     /// two-dimensional, its row count differs from `indices.len()`, `indices`
     /// repeats an index, or a value is out of bounds (checked for every point,
@@ -444,6 +451,7 @@ where
         values: ColMajorArrayRef<'_, usize>,
         lanes: &mut TenferroLanes,
     ) -> Result<Vec<AnyScalar>> {
+        self.ensure_no_implicit_identity("evaluate_batched_on_lanes")?;
         let &[rows, n_points] = values.shape() else {
             return Err(invalid_on_lanes("values must be a two-dimensional array"));
         };

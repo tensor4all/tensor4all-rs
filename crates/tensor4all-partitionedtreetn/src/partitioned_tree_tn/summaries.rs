@@ -54,6 +54,9 @@ where
     ///
     /// # Errors
     ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes.
+    ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when the partition carries derived regions.
     ///
     /// Returns the validation errors documented by [`Self::norm_squared`],
@@ -117,7 +120,9 @@ where
     ///
     /// Returns [`PartitionedTreeTNError::DerivedRegion`] when either partition carries derived regions.
     ///
-    /// Returns [`PartitionedTreeTNError::LayoutMismatch`] when the two
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when any
+    /// patch carries implicit-identity nodes,
+    /// [`PartitionedTreeTNError::LayoutMismatch`] when the two
     /// partitions do not have identical [`Projector`] key sets,
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`], or
@@ -161,6 +166,8 @@ where
         other.validate_contents()?;
         ensure_no_derived_regions(self.derived_regions())?;
         ensure_no_derived_regions(other.derived_regions())?;
+        self.ensure_no_implicit_identity("patch_distances")?;
+        other.ensure_no_implicit_identity("patch_distances")?;
 
         let first_left_only = self
             .iter()

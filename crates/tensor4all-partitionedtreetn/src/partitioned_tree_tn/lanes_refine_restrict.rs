@@ -39,10 +39,21 @@ where
         // iteration would hit, while allowing lane dispatch to visit only
         // intersecting `(patch, projector)` pairs.
         let mut first_invalid: Option<(usize, PartitionedTreeTNError)> = None;
-        for (idx, projector) in projectors.iter().enumerate() {
-            if let Err(err) = validate_projector_against_data(first_patch.data(), projector) {
-                first_invalid = Some((idx, err));
-                break;
+        if self.has_implicit_identity_patches() {
+            'outer: for patch in &ordered {
+                for (idx, projector) in projectors.iter().enumerate() {
+                    if let Err(err) = validate_projector_against_data(patch.data(), projector) {
+                        first_invalid = Some((idx, err));
+                        break 'outer;
+                    }
+                }
+            }
+        } else {
+            for (idx, projector) in projectors.iter().enumerate() {
+                if let Err(err) = validate_projector_against_data(first_patch.data(), projector) {
+                    first_invalid = Some((idx, err));
+                    break;
+                }
             }
         }
 
