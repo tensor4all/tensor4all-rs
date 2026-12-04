@@ -89,7 +89,19 @@ pub enum InterpolativeQttError {
     /// The lane executor could not run the wave.
     #[cfg(feature = "parallel")]
     #[error("patch lane execution failed: {0}")]
-    FanOut(#[source] hataori::MapInError),
+    LaneExecution(#[source] hataori::MapInError),
+
+    /// A collective MPI failure, with an agreed diagnostic on every rank.
+    ///
+    /// Serialized patch failures lose their original Rust source identity,
+    /// including failures on root. Root driver limits retain their typed
+    /// variants there; peers receive this variant with the same diagnostic.
+    #[cfg(any(feature = "hataori-mpi", feature = "hataori-mpi-rsmpi-rt"))]
+    #[error("MPI interpolation failed: {message}")]
+    FanOut {
+        /// Phase, originating rank, patch identity and diagnostic when available.
+        message: String,
+    },
 
     /// Local core data did not match its column-major shape.
     #[error(transparent)]

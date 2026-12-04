@@ -59,7 +59,13 @@ jobs:
             apt: libopenmpi-dev openmpi-bin
             audit: true
             check: >
-              -p tensor4all-partitionedtreetn --features hataori-mpi
+              -p tensor4all-partitionedtreetn -p tensor4all-interpolativeqtt --features hataori-mpi
+          # The runtime backend needs no MPI at build time.
+          - name: interpolativeqtt-mpi-runtime
+            apt: ""
+            audit: true
+            check: >
+              -p tensor4all-interpolativeqtt --features hataori-mpi-rsmpi-rt
           # Lane fan-out over caller-owned engines.
           - name: interpolativeqtt-parallel
             apt: ""
@@ -131,6 +137,12 @@ jobs:
         # Unit tests, doctests and the integration tests whose required
         # features are met compile with the `simplett-transforms` cfg off.
         run: cargo test --locked -p tensor4all-quanticstransform --no-default-features --features partitioned
+
+      - name: Test interpolative QTT MPI
+        if: matrix.name == 'mpi'
+        run: |
+          python3 scripts/check-interpolativeqtt-features.py
+          scripts/check-interpolativeqtt-mpi.sh hataori-mpi
 
       - name: Audit panic paths for the configuration
         # A configuration selects a subset of the workspace, so the audit keeps

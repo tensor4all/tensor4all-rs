@@ -115,3 +115,6 @@ interleaved binary chain. Attach the prefix's one-hot sites with dimension-one
 bonds before creating `SubDomainTreeTN`, which requires all physical sites to
 be present. The executable tutorial demonstrates the embedding and checks a
 patched Fourier transform against a dense reference.
+
+The optional MPI adapter extends the same numerical driver; its collective,
+wire, scheduling and error contracts are in [Interpolative QTT MPI](interpolativeqtt-mpi.md).
