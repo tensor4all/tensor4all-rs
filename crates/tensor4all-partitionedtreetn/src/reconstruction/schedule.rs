@@ -1765,7 +1765,7 @@ where
         if requested.method == tensor4all_treetn::contraction::ContractionMethod::Src)
     {
         return Err(invalid(
-            "explicit measured application supports Naive, Zip-up, and Fit",
+            "explicit measured application supports Naive, Zip-up, and Fit; SRC engine support is tracked by #1592",
         ));
     }
     let mut session = host_session(exec)?;

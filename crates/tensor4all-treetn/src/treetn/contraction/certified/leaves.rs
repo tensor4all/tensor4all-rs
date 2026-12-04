@@ -1,3 +1,5 @@
+//! TreeTN leaf operations for certified contractions on global and explicit sessions.
+
 use std::{fmt::Debug, hash::Hash};
 
 use anyhow::Result;

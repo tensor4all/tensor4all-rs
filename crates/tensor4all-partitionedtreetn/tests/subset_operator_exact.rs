@@ -181,20 +181,17 @@ fn dense_images(target: &ReconstructionTarget, template: &TreeTN<IdxTensor, usiz
     sum.to_dense().unwrap()
 }
 
-fn dense_schedule_result(
-    result: &tensor4all_partitionedtreetn::reconstruction::MergeRefineResult<usize>,
+fn dense_result(
+    result: &MergeRefineResult<usize>,
+    template: &TreeTN<IdxTensor, usize>,
 ) -> IdxTensor {
-    let mut sum: Option<IdxTensor> = None;
+    let mut sum = template.scale(AnyScalar::new_real(0.0)).unwrap();
     for (_, terms) in result.regions() {
         for term in terms {
-            let dense = term.data().to_dense().unwrap();
-            sum = Some(match sum {
-                Some(previous) => previous.add(&dense).unwrap(),
-                None => dense,
-            });
+            sum = sum.add(term.data()).unwrap();
         }
     }
-    sum.expect("nonempty schedule result")
+    sum.to_dense().unwrap()
 }
 
 /// Apply a random operator to `selection` of a random state split into two
@@ -440,6 +437,104 @@ fn explicit_subset_application_materializes_products_on_the_engine() {
 }
 
 #[test]
+fn measured_partial_application_on_session_handles_spectator_identities() {
+    let mut random = ChaCha8Rng::seed_from_u64(0x1608);
+    let sites: Vec<Vec<DynIndex>> = (0..4).map(|_| vec![DynIndex::new_dyn(2)]).collect();
+    let edges = [(0, 1), (1, 2), (2, 3)];
+    let state = random_tree(&sites, &edges, real, &mut random);
+    let selection: Vec<_> = sites[..3].iter().map(|site| site[0].clone()).collect();
+    let operator = random_operator(&selection, real, &mut random);
+    let patch = |pairs: Vec<(DynIndex, usize)>| {
+        SubDomainTreeTN::new(state.clone(), Projector::from_pairs(pairs).unwrap()).unwrap()
+    };
+    let preimage = ReconstructionTarget::from_partition(
+        &PartitionedTreeTN::from_subdomains(vec![
+            patch(vec![(selection[0].clone(), 0)]),
+            patch(vec![(selection[0].clone(), 1), (sites[3][0].clone(), 0)]),
+            patch(vec![(selection[0].clone(), 1), (sites[3][0].clone(), 1)]),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    let expected = dense_reference(&operator, &state, &selection);
+    let scale = expected.norm().unwrap();
+    let tolerance = ReconstructionTolerance {
+        rtol: 0.0,
+        atol: 10.0,
+    };
+
+    for (name, apply_options) in [
+        ("naive", ApplyOptions::naive()),
+        ("zip-up", ApplyOptions::zipup().with_max_bond_dim(3)),
+        ("fit", ApplyOptions::fit().with_max_bond_dim(3)),
+    ] {
+        let options = MergeRefineOptions {
+            application: OperatorApplication::Measured(apply_options),
+            ..Default::default()
+        };
+        let serial = schedule_merge_refine(
+            &preimage,
+            &0,
+            &operator,
+            &selection,
+            &SubsetOperatorOptions::default(),
+            tolerance,
+            &options,
+        )
+        .unwrap_or_else(|error| panic!("serial {name} application failed: {error}"));
+        let explicit = schedule_merge_refine_with_engine(
+            &preimage,
+            &0,
+            &operator,
+            &selection,
+            &SubsetOperatorOptions::default(),
+            tolerance,
+            &options,
+            &mut CpuEngine::serial(),
+        )
+        .unwrap_or_else(|error| panic!("session {name} application failed: {error}"));
+
+        assert_eq!(
+            explicit.report().applied_operator_count,
+            serial.report().applied_operator_count,
+            "{name} applied operator count differs by route",
+        );
+        assert_eq!(
+            explicit.report().max_bond_dim,
+            serial.report().max_bond_dim,
+            "{name} maximum bond differs by route",
+        );
+        assert!(
+            (explicit.report().application_error_bound - serial.report().application_error_bound)
+                .abs()
+                <= 1e-12 * scale,
+            "{name} application bound differs by route",
+        );
+        assert!(
+            (explicit.report().error_bound - serial.report().error_bound).abs() <= 1e-12 * scale,
+            "{name} total bound differs by route",
+        );
+
+        for result in [&serial, &explicit] {
+            let actual = dense_result(result, &state);
+            let residual = actual.sub(&expected).unwrap().norm().unwrap();
+            assert!(
+                residual <= result.report().error_bound + 1e-11 * scale,
+                "{name} residual {residual:e} exceeds measured bound {:e}",
+                result.report().error_bound,
+            );
+        }
+        let serial_dense = dense_result(&serial, &state);
+        let explicit_dense = dense_result(&explicit, &state);
+        let route_difference = serial_dense.sub(&explicit_dense).unwrap().norm().unwrap();
+        assert!(
+            route_difference <= 1e-11 * scale,
+            "{name} serial/session difference {route_difference:e} exceeds scale {scale:e}",
+        );
+    }
+}
+
+#[test]
 fn explicit_subset_application_rejects_a_tracked_preimage_or_operator() {
     let site = DynIndex::new_dyn(2);
     let state_tensor = IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0]).unwrap();
@@ -605,7 +700,7 @@ fn explicit_rank_goal_handles_a_branched_multi_site_tree() {
         &options,
     )
     .unwrap();
-    let serial_dense = dense_schedule_result(&serial);
+    let serial_dense = dense_result(&serial, &state);
     let expected = dense_reference(&operator, &state, &selection);
 
     let (ready, held) = mpsc::channel();
@@ -636,7 +731,7 @@ fn explicit_rank_goal_handles_a_branched_multi_site_tree() {
     );
 
     let explicit = explicit.unwrap();
-    let actual = dense_schedule_result(&explicit);
+    let actual = dense_result(&explicit, &state);
     let scale = expected.maxabs().unwrap();
     assert!(
         actual.sub(&serial_dense).unwrap().maxabs().unwrap() <= 1e-11 * scale,

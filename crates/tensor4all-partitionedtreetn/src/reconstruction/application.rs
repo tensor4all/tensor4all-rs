@@ -84,9 +84,7 @@ pub(super) fn certified_failure(error: CertifiedApplyError) -> PartitionedTreeTN
             operation: OPERATION,
             reason: "certified application supports chain-shaped states only; use the exact or measured application on other trees",
         },
-        other => tensor4all_treetn::TreeTNOperationError::from(
-            anyhow::Error::new(other).context(OPERATION),
-        ).into(),
+        other => PartitionedTreeTNError::tree(format!("{OPERATION}: {other}")),
     }
 }
 

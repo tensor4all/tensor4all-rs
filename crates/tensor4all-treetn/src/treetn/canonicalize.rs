@@ -437,6 +437,63 @@ where
         Ok(())
     }
 
+    pub(crate) fn canonicalize_impl_on_session_skipping_nodes(
+        &mut self,
+        canonical_region: impl IntoIterator<Item = V>,
+        form: CanonicalForm,
+        context_name: &str,
+        skipped_nodes: &std::collections::HashSet<V>,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<()> {
+        let alg = match form {
+            CanonicalForm::Unitary => FactorizeAlg::QR,
+            CanonicalForm::CI => FactorizeAlg::CI,
+            CanonicalForm::LU => {
+                return Err(anyhow::anyhow!(
+                    "{}: unsupported canonical form (LU has no explicit-session path)",
+                    context_name
+                ))
+            }
+        };
+
+        let Some(sweep_ctx) = self.prepare_sweep_to_center(canonical_region, context_name)? else {
+            return Ok(());
+        };
+        for (src, dst) in &sweep_ctx.edges {
+            let skips_edge = [*src, *dst].into_iter().any(|node| {
+                self.graph
+                    .node_name(node)
+                    .is_some_and(|name| skipped_nodes.contains(name))
+            });
+            if skips_edge {
+                continue;
+            }
+            self.sweep_edge_with_on_session(
+                *src,
+                *dst,
+                alg,
+                context_name,
+                session,
+                |session, tensor, left| {
+                    tensor4all_core::factorize_full_rank_on_session(
+                        session,
+                        tensor,
+                        left,
+                        alg,
+                        Canonical::Left,
+                    )
+                    .map_err(anyhow::Error::from)
+                },
+            )?;
+        }
+
+        // The skipped tensors are compact identity factors, not unitary
+        // isometries of the factorization sweep. Do not claim a canonical form
+        // for the partially canonicalized operator.
+        self.canonical_form = None;
+        Ok(())
+    }
+
     pub(crate) fn sweep_edge_full_rank_on_session(
         &mut self,
         src: NodeIndex,
@@ -482,13 +539,11 @@ where
             context_name,
             |tensor, left| factorize(&mut session.borrow_mut(), tensor, left),
             |lhs, rhs| {
-                tensor4all_core::contract_pair_on_session(
+                super::contraction::contract_pair_on_session_with_structured_delta(
                     &mut session.borrow_mut(),
                     lhs,
                     rhs,
-                    tensor4all_core::PairwiseContractionOptions::new(),
                 )
-                .map_err(anyhow::Error::from)
             },
             |tensor, index, axis| {
                 tensor4all_core::stack_along_new_index_on_session(

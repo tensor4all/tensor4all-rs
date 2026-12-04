@@ -44,7 +44,7 @@ use tensor4all_core::{
 
 use num_complex::Complex64;
 
-use super::contraction::{GlobalLeaves, LeafOps, SessionLeaves};
+use super::contraction::{GlobalLeaves, IdentityNodes, LeafOps, SessionLeaves};
 use super::localupdate::{LocalUpdateStep, LocalUpdateSweepPlan, LocalUpdater};
 use super::TreeTN;
 
@@ -2074,6 +2074,27 @@ pub(super) fn contract_fit_on_session<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
+    contract_fit_on_session_with_identity_nodes(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        &IdentityNodes::new(),
+        session,
+    )
+}
+
+pub(super) fn contract_fit_on_session_with_identity_nodes<V>(
+    tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
+    tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
+    center: &V,
+    options: FitContractionOptions,
+    identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<tensor4all_core::IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
     let session_cell = std::cell::RefCell::new(session);
     let shared = super::contraction::SharedSessionLeaves::new(&session_cell);
     contract_fit_on_session_with_leaves(
@@ -2081,17 +2102,20 @@ where
         tn_b,
         center,
         options,
+        identity_nodes,
         Box::new(shared),
         &shared,
         &session_cell,
     )
 }
 
+#[allow(clippy::too_many_arguments)] // The identity-node set scopes the partial-operator path.
 pub(super) fn contract_fit_on_session_with_leaves<'a, 'b, 'session, V>(
     tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
     tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
     center: &V,
     options: FitContractionOptions,
+    identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
     leaves: Box<dyn LeafOps<tensor4all_core::IdxTensor> + 'a>,
     center_ops: &dyn super::contraction::ZipupCenterOps<tensor4all_core::IdxTensor, V>,
     session_cell: &'a std::cell::RefCell<
@@ -2127,7 +2151,7 @@ where
         options.svd_policy,
         options.start_max_bond_dim(),
         super::contraction::ContractionTopology::PreserveInputTopology,
-        &super::contraction::IdentityNodes::new(),
+        identity_nodes,
         leaves.as_ref(),
         center_ops,
     )?;

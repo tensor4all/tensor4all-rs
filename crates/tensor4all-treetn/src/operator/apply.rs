@@ -599,13 +599,16 @@ where
                 session,
             )
             .context("Failed to contract state with operator on session")?,
-        ContractionMethod::Fit => crate::treetn::contraction::contract_on_session(
-            &transformed_state,
-            full_operator.mpo(),
-            &center,
-            options.into_contraction_options(),
-            session,
-        )?,
+        ContractionMethod::Fit => {
+            crate::treetn::contraction::contract_fit_on_session_with_identity_nodes(
+                &transformed_state,
+                full_operator.mpo(),
+                &center,
+                options.into_contraction_options(),
+                &identity_nodes,
+                session,
+            )?
+        }
         ContractionMethod::Src => crate::treetn::contraction::contract_on_session(
             &transformed_state,
             full_operator.mpo(),
@@ -620,11 +623,6 @@ where
             },
             session,
         )?,
-        other => {
-            return Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
-                "apply_linear_operator_on_session supports ApplyOptions::naive(), ApplyOptions::zipup(), ApplyOptions::fit(), and chain ApplyOptions::src(); got {other:?}"
-            )));
-        }
     };
 
     let result = transform_output_to_true(&full_operator, contracted)?;

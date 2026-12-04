@@ -2,7 +2,12 @@
 use tensor4all_partitionedtreetn::reconstruction::MergePolicy;
 mod support;
 use num_complex::Complex64;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
 use support::*;
 use tensor4all_core::{DynIndex, IdxTensor, TensorElement};
 use tensor4all_partitionedtreetn::{
@@ -19,7 +24,7 @@ use tensor4all_quanticstransform::{
     FourierOptions, MergeRefineOptions, PartitionedContractionOptions, PatchedFourierOptions,
     QuanticsTransformError, SumEngine, TenferroLanes, UniformMergeRefineOptions,
 };
-use tensor4all_tensorbackend::CpuEngine;
+use tensor4all_tensorbackend::{with_default_backend, CpuEngine};
 use tensor4all_treetn::{
     apply_linear_operator_to_indices, contraction::ContractionOptions, ApplyOptions,
     RestructureOptions, SiteIndexNetwork, TreeTN,
@@ -160,9 +165,6 @@ fn nonuniform_patches_match_constructed_operator_and_dft() {
 }
 
 fn with_global_backend_held<T>(run: impl FnOnce() -> T) -> T {
-    use std::{sync::mpsc, thread, time::Duration};
-    use tensor4all_tensorbackend::with_default_backend;
-
     let (ready, held) = mpsc::channel();
     let (release, stop) = mpsc::channel();
     let holder = thread::spawn(move || {
@@ -213,15 +215,6 @@ fn adaptive_patched_fourier_uses_only_the_supplied_engine() {
             })
             .collect();
 
-        let (ready, held) = mpsc::channel();
-        let (release, stop) = mpsc::channel();
-        let holder = thread::spawn(move || {
-            with_default_backend(|_| {
-                ready.send(()).unwrap();
-                stop.recv_timeout(Duration::from_secs(30)).is_ok()
-            })
-        });
-        held.recv_timeout(Duration::from_secs(40)).unwrap();
         let mut engine = CpuEngine::serial();
         let results: Vec<_> = with_global_backend_held(|| {
             requests
@@ -294,6 +287,9 @@ fn adaptive_patched_fourier_uses_only_the_supplied_engine() {
 }
 
 #[test]
+// Holding the global backend catches tensor kernels that bypass the supplied
+// engine. Host-side norm reads do not enter that backend and are not covered by
+// this routing check; the dense residual and reported bounds are checked below.
 fn measured_patched_fourier_uses_the_supplied_engine_for_both_applications_and_residual() {
     let sites: Vec<_> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
     let input = values(sites.len());
@@ -505,15 +501,6 @@ fn exact_patched_fourier_fuses_the_operator_on_the_supplied_engine() {
     let serial =
         patched_fourier_transform(&state, &0, &axes, FourierOptions::forward(), &options).unwrap();
 
-    let (ready, held) = mpsc::channel();
-    let (release, stop) = mpsc::channel();
-    let holder = thread::spawn(move || {
-        with_default_backend(|_| {
-            ready.send(()).unwrap();
-            stop.recv_timeout(Duration::from_secs(30)).is_ok()
-        })
-    });
-    held.recv_timeout(Duration::from_secs(40)).unwrap();
     let mut engine = CpuEngine::serial();
     let explicit = with_global_backend_held(|| {
         patched_fourier_transform_with_engine(

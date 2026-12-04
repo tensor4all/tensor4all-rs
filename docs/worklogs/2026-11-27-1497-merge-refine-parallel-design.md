@@ -176,11 +176,16 @@ main behavior without routing ordinary session sums through the global backend.
 
 ## Measured and certified leaf applications
 
-The explicit serial entry measures a truncated image against the exact
+The explicit-engine scheduler measures a truncated image against the exact
 image using the same engine for both applications and the difference norm.
 Naive, Zip-up, and Fit use their explicit TreeTN kernels. TreeTN's borrowed
 session API also has an SRC route, while the measured application scheduler
 continues to reject SRC as an unsupported measured-application method.
+
+Measured application also supports partial operators with spectator sites.
+Session contractions apply uniform structured identity factors by index
+substitution; Zip-up and Fit skip QR edges incident to those identity nodes so
+the sweep never tries to absorb a structured identity into a dense factor.
 
 Certified application shares the chain sweep, rank decisions, error
 allocation, and allocation estimates with the existing route. The explicit

@@ -13,6 +13,8 @@ use tensor4all_partitionedtreetn::{
     reconstruction::*, PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
     TreeTN,
 };
+use tensor4all_tensorbackend::CpuEngine;
+use tensor4all_treetn::ApplyOptions;
 
 use crate::subset_operator_exact::{complex, dense_reference, random_operator, random_tree, real};
 
@@ -71,6 +73,27 @@ fn schedule(
     )
 }
 
+fn schedule_with_engine(
+    case: &Case,
+    rtol: f64,
+    application: OperatorApplication<usize>,
+    engine: &mut CpuEngine,
+) -> Result<MergeRefineResult<usize>, PartitionedTreeTNError> {
+    schedule_merge_refine_with_engine(
+        &case.preimage,
+        &0,
+        &case.operator,
+        &case.selection,
+        &SubsetOperatorOptions::default(),
+        ReconstructionTolerance { rtol, atol: 0.0 },
+        &MergeRefineOptions {
+            application,
+            ..Default::default()
+        },
+        engine,
+    )
+}
+
 /// The sum of every retained term, as one dense tensor.
 fn dense_result(
     result: &MergeRefineResult<usize>,
@@ -124,6 +147,57 @@ fn certified_matches_the_dense_reference<T: TensorElement>(entry: fn(&mut ChaCha
                 exact.report().max_bond_dim
             );
         }
+    }
+}
+
+#[test]
+fn measured_and_certified_engine_schedules_match_serial_reports() {
+    let case = case(real);
+    let tolerance = 0.3;
+    let applications = [
+        OperatorApplication::Measured(ApplyOptions::zipup().with_max_bond_dim(3)),
+        OperatorApplication::certified(0.5),
+    ];
+    for application in applications {
+        let serial = schedule(&case, tolerance, application.clone()).unwrap();
+        let mut engine = CpuEngine::serial();
+        let explicit = schedule_with_engine(&case, tolerance, application, &mut engine).unwrap();
+        let serial_report = serial.report();
+        let explicit_report = explicit.report();
+
+        assert_eq!(
+            explicit_report.applied_operator_count,
+            serial_report.applied_operator_count
+        );
+        assert_eq!(explicit_report.additions, serial_report.additions);
+        assert_eq!(explicit_report.projections, serial_report.projections);
+        assert_eq!(explicit_report.max_bond_dim, serial_report.max_bond_dim);
+        assert_eq!(
+            explicit_report.max_transient_bond_dim,
+            serial_report.max_transient_bond_dim
+        );
+        assert_eq!(explicit_report.compressions, serial_report.compressions);
+        assert_eq!(explicit_report.dropped_terms, serial_report.dropped_terms);
+        assert_eq!(
+            explicit_report.work_items_per_level,
+            serial_report.work_items_per_level
+        );
+        let scale = serial_report.reference_scale.max(1.0);
+        assert!(
+            (explicit_report.application_error_bound - serial_report.application_error_bound).abs()
+                <= 1e-12 * scale
+        );
+        assert!((explicit_report.error_bound - serial_report.error_bound).abs() <= 1e-12 * scale);
+
+        let dense_difference = dense_result(&explicit, &case.state)
+            .sub(&dense_result(&serial, &case.state))
+            .unwrap()
+            .norm()
+            .unwrap();
+        assert!(
+            dense_difference <= 1e-12 * scale,
+            "difference {dense_difference:e}"
+        );
     }
 }
 

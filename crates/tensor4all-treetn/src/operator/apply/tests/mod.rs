@@ -2683,6 +2683,57 @@ fn apply_zipup_leaves_a_chain_partial_apply_on_the_chain_schedule() {
     );
 }
 
+#[test]
+fn apply_linear_operator_to_indices_on_session_supports_fit_with_spectators() {
+    let (state, operator) = build_chain_state_and_operator();
+    let input_pairs: Vec<_> = operator
+        .input_mappings()
+        .values()
+        .flatten()
+        .map(|mapping| (mapping.true_index.clone(), mapping.true_index.clone()))
+        .collect();
+    let output_pairs: Vec<_> = operator
+        .output_mappings()
+        .values()
+        .flatten()
+        .map(|mapping| (mapping.true_index.clone(), mapping.true_index.clone()))
+        .collect();
+    let options = ApplyOptions::fit().with_max_bond_dim(6);
+    let serial = apply_linear_operator_to_indices(
+        &operator,
+        &state,
+        &input_pairs,
+        &output_pairs,
+        options.clone(),
+    )
+    .unwrap();
+
+    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+    let explicit = apply_linear_operator_to_indices_on_session(
+        &operator,
+        &state,
+        &input_pairs,
+        &output_pairs,
+        options,
+        &mut session,
+    )
+    .unwrap();
+
+    let difference = explicit
+        .to_dense()
+        .unwrap()
+        .sub(&serial.to_dense().unwrap())
+        .unwrap()
+        .norm()
+        .unwrap();
+    let scale = serial.to_dense().unwrap().norm().unwrap();
+    assert!(
+        difference <= 1e-10 * scale,
+        "Fit session difference {difference:e}"
+    );
+}
+
 /// The apply pipeline with the identity-node skip switched off: the reference
 /// for "the result must not change when the untouched nodes are skipped".
 fn apply_without_identity_skip(
