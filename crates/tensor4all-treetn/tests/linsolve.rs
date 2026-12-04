@@ -2758,7 +2758,7 @@ fn solve_coefficient_ad_system(a1: AnyScalar) -> IdxTensor {
         .with_max_bond_dim(4)
         // See the section header: the residual diagnostic adds TreeTNs, which
         // the tracked tensor path cannot do.
-        .with_residual_check(false)
+        .with_residual_check(tensor4all_treetn::ResidualCheck::Off)
         .with_coefficients(COEFF_AD_A0, a1);
 
     let init = rhs.clone();

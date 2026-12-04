@@ -67,13 +67,20 @@ where
     /// a right-hand-side block are omitted.
     pub solution: PartitionedTreeTN<V>,
     /// Whether the solver reported convergence within the requested tolerance.
+    ///
+    /// On [`LinsolveRoute::PatchLocal`] with `ResidualCheck::Off` and
+    /// `convergence_tol = None`, this is `false` (meaning "not checked",
+    /// matching `square_linsolve`).
     pub converged: bool,
     /// Relative residual `‖(a0 + a1 A) x - b‖ / ‖b‖` of the whole coupled
-    /// system (or `0.0` when `‖b‖ == 0`).
-    pub residual: f64,
+    /// system (or `Some(0.0)` when `‖b‖ == 0`), or `None` when residual
+    /// computation was skipped (for example on [`LinsolveRoute::PatchLocal`]
+    /// with `ResidualCheck::Off` and `convergence_tol = None`).
+    pub residual: Option<f64>,
     /// Per-patch relative residuals on [`LinsolveRoute::PatchLocal`] (empty on
-    /// [`LinsolveRoute::GlobalKrylov`]).
-    pub patch_residuals: Vec<(Projector, f64)>,
+    /// [`LinsolveRoute::GlobalKrylov`]). Each patch entry is `None` when that
+    /// patch skipped its residual check.
+    pub patch_residuals: Vec<(Projector, Option<f64>)>,
     /// Per-patch sweep counts on [`LinsolveRoute::PatchLocal`] (empty on
     /// [`LinsolveRoute::GlobalKrylov`]).
     pub sweeps: Vec<(Projector, usize)>,
@@ -309,7 +316,7 @@ where
 ///     .with_nfullsweeps(3);
 /// let res = partitioned_linsolve(&op, &rhs, init, &0usize, opts, Some(in_map), Some(out_map))?;
 /// assert_eq!(res.route, LinsolveRoute::PatchLocal);
-/// assert!(res.residual < 1.0e-8);
+/// assert!(res.residual.expect("residual computed") < 1.0e-8);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn partitioned_linsolve<V>(
@@ -468,7 +475,7 @@ where
 ///     Some(out_map),
 /// )?;
 /// assert_eq!(res.route, LinsolveRoute::PatchLocal);
-/// assert!(res.residual < 1.0e-8);
+/// assert!(res.residual.expect("residual computed") < 1.0e-8);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[allow(clippy::too_many_arguments)] // INVARIANT: mirrors partitioned_linsolve with lanes prepended.
@@ -524,7 +531,7 @@ where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
     bp_norm: f64,
-    patch_res: f64,
+    patch_res: Option<f64>,
     sweeps: usize,
     converged: bool,
     subdomain: SubDomainTreeTN<V>,
@@ -573,25 +580,22 @@ where
                             .scale_on_session(AnyScalar::new_real(0.0), &mut session)
                             .map_err(PartitionedTreeTNError::from)?,
                     };
-                    let mut patch_options = options.clone();
-                    patch_options.check_residual = true;
                     let res = square_linsolve_on_session(
                         op_patch.data(),
                         rhs_patch.data(),
                         init_tree,
                         center,
-                        patch_options,
+                        options.clone(),
                         input_mapping.clone(),
                         output_mapping.clone(),
                         &mut session,
                     )
                     .map_err(PartitionedTreeTNError::from)?;
-                    let patch_res = res.residual.unwrap_or(f64::NAN);
                     let subdomain =
                         SubDomainTreeTN::new_on_session(res.solution, proj.clone(), &mut session)?;
                     Ok(PatchSolveOutput {
                         bp_norm,
-                        patch_res,
+                        patch_res: res.residual,
                         sweeps: res.sweeps,
                         converged: res.converged,
                         subdomain,
@@ -613,7 +617,7 @@ where
                         SubDomainTreeTN::new_on_session(sol_tree, proj.clone(), &mut session)?;
                     Ok(PatchSolveOutput {
                         bp_norm,
-                        patch_res: 0.0,
+                        patch_res: Some(0.0),
                         sweeps: 0,
                         converged: true,
                         subdomain,
@@ -644,6 +648,7 @@ where
     let mut patch_residuals = Vec::with_capacity(patches.len());
     let mut sweeps = Vec::with_capacity(patches.len());
     let mut all_converged = true;
+    let mut all_residuals_computed = true;
     let mut b_norm = 0.0_f64;
     let mut residual_abs = 0.0_f64;
 
@@ -658,7 +663,11 @@ where
         let out = result?;
         let (proj, _) = patches[patch_idx];
         b_norm = b_norm.hypot(out.bp_norm);
-        residual_abs = residual_abs.hypot(out.patch_res * out.bp_norm);
+        if let Some(patch_res) = out.patch_res {
+            residual_abs = residual_abs.hypot(patch_res * out.bp_norm);
+        } else {
+            all_residuals_computed = false;
+        }
         all_converged &= out.converged;
         patch_residuals.push((proj.clone(), out.patch_res));
         sweeps.push((proj.clone(), out.sweeps));
@@ -667,10 +676,12 @@ where
 
     let solution = PartitionedTreeTN::from_subdomains(solution_patches)?
         .preserve_compatible_coverage(rhs.coverage())?;
-    let residual = if b_norm == 0.0 {
-        0.0
+    let residual = if !all_residuals_computed {
+        None
+    } else if b_norm == 0.0 {
+        Some(0.0)
     } else {
-        residual_abs / b_norm
+        Some(residual_abs / b_norm)
     };
 
     Ok(PartitionedLinsolveResult {
@@ -701,6 +712,7 @@ where
     let mut patch_residuals = Vec::new();
     let mut sweeps = Vec::new();
     let mut all_converged = true;
+    let mut all_residuals_computed = true;
     let mut residual_abs = 0.0_f64;
 
     for (proj, rhs_patch) in rhs {
@@ -714,22 +726,23 @@ where
                     .scale(AnyScalar::new_real(0.0))
                     .map_err(PartitionedTreeTNError::from)?,
             };
-            let mut patch_options = options.clone();
-            patch_options.check_residual = true;
             let res = square_linsolve(
                 op_patch.data(),
                 rhs_patch.data(),
                 init_tree,
                 center,
-                patch_options,
+                options.clone(),
                 input_mapping.clone(),
                 output_mapping.clone(),
             )
             .map_err(PartitionedTreeTNError::from)?;
-            let patch_res = res.residual.unwrap_or(f64::NAN);
-            residual_abs = residual_abs.hypot(patch_res * bp_norm);
+            if let Some(patch_res) = res.residual {
+                residual_abs = residual_abs.hypot(patch_res * bp_norm);
+            } else {
+                all_residuals_computed = false;
+            }
             all_converged &= res.converged;
-            patch_residuals.push((proj.clone(), patch_res));
+            patch_residuals.push((proj.clone(), res.residual));
             sweeps.push((proj.clone(), res.sweeps));
             solution_patches.push(SubDomainTreeTN::new(res.solution, proj.clone())?);
         } else {
@@ -745,7 +758,7 @@ where
                 .data()
                 .scale(inv_a0)
                 .map_err(PartitionedTreeTNError::from)?;
-            patch_residuals.push((proj.clone(), 0.0));
+            patch_residuals.push((proj.clone(), Some(0.0)));
             sweeps.push((proj.clone(), 0));
             solution_patches.push(SubDomainTreeTN::new(sol_tree, proj.clone())?);
         }
@@ -753,10 +766,12 @@ where
 
     let solution = PartitionedTreeTN::from_subdomains(solution_patches)?
         .preserve_compatible_coverage(rhs.coverage())?;
-    let residual = if b_norm == 0.0 {
-        0.0
+    let residual = if !all_residuals_computed {
+        None
+    } else if b_norm == 0.0 {
+        Some(0.0)
     } else {
-        residual_abs / b_norm
+        Some(residual_abs / b_norm)
     };
 
     Ok(PartitionedLinsolveResult {
@@ -891,7 +906,7 @@ where
     Ok(PartitionedLinsolveResult {
         solution,
         converged: gmres_res.converged,
-        residual,
+        residual: Some(residual),
         patch_residuals: Vec::new(),
         sweeps: Vec::new(),
         krylov_iterations: gmres_res.iterations,

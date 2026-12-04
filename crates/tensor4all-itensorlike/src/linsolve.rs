@@ -142,7 +142,11 @@ pub fn linsolve(
     } else {
         treetn_options
     };
-    let treetn_options = treetn_options.with_residual_check(options.check_residual());
+    let treetn_options = treetn_options.with_residual_check(if options.check_residual() {
+        tensor4all_treetn::ResidualCheck::default()
+    } else {
+        tensor4all_treetn::ResidualCheck::Off
+    });
     treetn_options
         .validate_local_solver()
         .map_err(|source| TensorTrainError::tree_tn("Invalid local solver options", source))?;

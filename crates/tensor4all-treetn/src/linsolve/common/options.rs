@@ -1,8 +1,70 @@
 //! Common options for linsolve algorithms.
 
 use super::LocalSolver;
-use crate::TruncationOptions;
+use crate::{ApplyOptions, TruncationOptions};
 use tensor4all_core::{AnyScalar, SvdTruncationPolicy};
+
+/// How `square_linsolve` evaluates the true residual `‖(a₀ + a₁ A) x - b‖ / ‖b‖`.
+///
+/// Defaults to [`ResidualCheck::Full`] with [`ApplyOptions::naive()`], which
+/// applies the operator without truncation. Use [`ResidualCheck::Off`] to skip
+/// post-sweep residual evaluation when `convergence_tol` is `None`, or
+/// [`ResidualCheck::Full`] with a truncated [`ApplyOptions`] (such as
+/// [`ApplyOptions::zipup()`]) to bound the transient bond dimension and memory
+/// of residual checks.
+///
+/// On session/lanes paths (`square_linsolve_on_session`,
+/// `partitioned_linsolve_on_lanes`), only methods supported by
+/// `apply_linear_operator_on_session` (`naive`, `zipup`, `src`) are accepted.
+/// The `center` field of `ApplyOptions<()>` is unused; residual evaluation uses
+/// the default contraction centre.
+///
+/// # Examples
+/// ```
+/// use tensor4all_treetn::{ApplyOptions, LinsolveOptions, ResidualCheck};
+///
+/// let off = LinsolveOptions::default().with_residual_check(ResidualCheck::Off);
+/// assert!(!off.residual_check.is_enabled());
+///
+/// let trunc = LinsolveOptions::default()
+///     .with_residual_check(ResidualCheck::full(ApplyOptions::zipup().with_max_bond_dim(16)));
+/// assert!(trunc.residual_check.is_enabled());
+/// ```
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub enum ResidualCheck {
+    /// Do not compute a post-sweep residual.
+    ///
+    /// If [`LinsolveOptions::convergence_tol`] is `Some`, per-sweep residuals
+    /// are still evaluated (using [`ApplyOptions::naive()`]) because early
+    /// stopping depends on them.
+    Off,
+    /// Compute the full true residual using the given operator application options.
+    Full {
+        /// Operator application options for forming `A x` during residual evaluation.
+        apply: ApplyOptions<()>,
+    },
+}
+
+impl Default for ResidualCheck {
+    fn default() -> Self {
+        Self::Full {
+            apply: ApplyOptions::naive(),
+        }
+    }
+}
+
+impl ResidualCheck {
+    /// Create a [`ResidualCheck::Full`] configuration with the given application options.
+    pub fn full(apply: ApplyOptions<()>) -> Self {
+        Self::Full { apply }
+    }
+
+    /// Return `true` when post-sweep residual evaluation is enabled.
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
 
 /// Residual tolerance convention for local GMRES solves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,11 +301,13 @@ pub struct LinsolveOptions {
     /// Convergence tolerance for early termination.
     /// If Some(tol), stop when relative residual < tol.
     pub convergence_tol: Option<f64>,
-    /// Whether to compute and return a final true residual after the sweep.
+    /// How to compute the true residual (per-sweep under `convergence_tol` and
+    /// after the final sweep).
     ///
-    /// Disabling this skips an extra operator application after the requested sweeps. A residual
-    /// is still computed when `convergence_tol` is set because early stopping depends on it.
-    pub check_residual: bool,
+    /// Defaults to [`ResidualCheck::Full`] with [`ApplyOptions::naive()`].
+    /// Setting [`ResidualCheck::Off`] skips the extra post-sweep operator
+    /// application when `convergence_tol` is `None`.
+    pub residual_check: ResidualCheck,
 }
 
 pub(crate) const DEFAULT_GMRES_TOL: f64 = 1e-10;
@@ -265,7 +329,7 @@ impl Default for LinsolveOptions {
             a0: AnyScalar::new_real(0.0),
             a1: AnyScalar::new_real(1.0),
             convergence_tol: None,
-            check_residual: true,
+            residual_check: ResidualCheck::default(),
         }
     }
 }
@@ -460,13 +524,15 @@ impl LinsolveOptions {
         self
     }
 
-    /// Set whether `square_linsolve` computes a final true residual.
+    /// Configure how `square_linsolve` evaluates the true residual.
     ///
-    /// Use `false` when the caller only needs the swept solution and wants to avoid the extra
-    /// post-solve operator application. The residual is still evaluated if `convergence_tol` is
-    /// enabled, because it is required for early stopping.
-    pub fn with_residual_check(mut self, check_residual: bool) -> Self {
-        self.check_residual = check_residual;
+    /// Use [`ResidualCheck::Off`] when the caller only needs the swept solution
+    /// and wants to avoid the extra post-solve operator application (a residual
+    /// is still evaluated if `convergence_tol` is enabled). Use
+    /// [`ResidualCheck::full`] with a truncated [`ApplyOptions`] to bound memory
+    /// during residual checks.
+    pub fn with_residual_check(mut self, residual_check: ResidualCheck) -> Self {
+        self.residual_check = residual_check;
         self
     }
 }

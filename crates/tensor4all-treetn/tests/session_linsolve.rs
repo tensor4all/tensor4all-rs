@@ -273,7 +273,7 @@ fn square_linsolve_on_session_matches_serial_and_never_enters_global_backend() {
     let mut id_only_opts = LinsolveOptions::default()
         .with_coefficients(AnyScalar::new_real(2.5), AnyScalar::new_real(0.0))
         .with_convergence_tol(tol);
-    id_only_opts.check_residual = true;
+    id_only_opts.residual_check = tensor4all_treetn::ResidualCheck::default();
 
     // Serial references before locking the global backend.
     let ref_mals = square_linsolve(
