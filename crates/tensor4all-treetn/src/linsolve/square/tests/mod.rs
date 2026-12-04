@@ -109,7 +109,7 @@ fn test_square_linsolve_can_skip_final_residual() {
         &rhs,
         init,
         &"site0".to_string(),
-        LinsolveOptions::new(0).with_residual_check(false),
+        LinsolveOptions::new(0).with_residual_check(crate::ResidualCheck::Off),
         None,
         None,
     )

@@ -132,7 +132,10 @@ fn assert_results_bit_identical(
 ) {
     assert_eq!(actual.route, expected.route);
     assert_eq!(actual.converged, expected.converged);
-    assert_eq!(actual.residual.to_bits(), expected.residual.to_bits());
+    assert_eq!(
+        actual.residual.map(f64::to_bits),
+        expected.residual.map(f64::to_bits)
+    );
     assert_eq!(actual.krylov_iterations, expected.krylov_iterations);
     assert_eq!(actual.sweeps, expected.sweeps);
     assert_eq!(actual.patch_residuals.len(), expected.patch_residuals.len());
@@ -142,7 +145,7 @@ fn assert_results_bit_identical(
         .zip(expected.patch_residuals.iter())
     {
         assert_eq!(ap, ep);
-        assert_eq!(ar.to_bits(), er.to_bits());
+        assert_eq!(ar.map(f64::to_bits), er.map(f64::to_bits));
     }
     assert_eq!(actual.solution.coverage(), expected.solution.coverage());
     assert_eq!(actual.solution.len(), expected.solution.len());
@@ -296,7 +299,7 @@ fn patch_local_lanes_match_serial_preserve_coverage_and_are_lane_count_invariant
     assert_eq!(ref_lane1.route, LinsolveRoute::PatchLocal);
     assert_eq!(ref_lane1.krylov_iterations, 0);
     assert!(ref_lane1.converged);
-    assert!(ref_lane1.residual <= 10.0 * tol);
+    assert!(ref_lane1.residual.expect("residual computed") <= 10.0 * tol);
     assert_eq!(ref_lane1.solution.coverage(), rhs.coverage());
     assert_eq!(serial_res.solution.coverage(), rhs.coverage());
     assert!(ref_lane1.solution.contains(&p0));
@@ -314,7 +317,7 @@ fn patch_local_lanes_match_serial_preserve_coverage_and_are_lane_count_invariant
         vec![p0.clone(), p1.clone(), p2.clone()]
     );
     assert_eq!(ref_lane1.sweeps[2], (p2.clone(), 0));
-    assert_eq!(ref_lane1.patch_residuals[2], (p2, 0.0));
+    assert_eq!(ref_lane1.patch_residuals[2], (p2, Some(0.0)));
 
     let diff_vs_exact = ref_lane1
         .solution
@@ -425,7 +428,10 @@ fn patch_local_lanes_match_serial_preserve_coverage_and_are_lane_count_invariant
     .unwrap();
     assert_eq!(ref_lane1_r.route, ref_lane1.route);
     assert_eq!(ref_lane1_r.converged, ref_lane1.converged);
-    assert_eq!(ref_lane1_r.residual.to_bits(), ref_lane1.residual.to_bits());
+    assert_eq!(
+        ref_lane1_r.residual.map(f64::to_bits),
+        ref_lane1.residual.map(f64::to_bits)
+    );
     assert_eq!(
         ref_lane1_r.patch_residuals.len(),
         ref_lane1.patch_residuals.len()
@@ -435,7 +441,7 @@ fn patch_local_lanes_match_serial_preserve_coverage_and_are_lane_count_invariant
         .iter()
         .zip(ref_lane1.patch_residuals.iter())
     {
-        assert_eq!(r_rev.to_bits(), r_fwd.to_bits());
+        assert_eq!(r_rev.map(f64::to_bits), r_fwd.map(f64::to_bits));
     }
     for ((_, s_rev), (_, s_fwd)) in ref_lane1_r.sweeps.iter().zip(ref_lane1.sweeps.iter()) {
         assert_eq!(s_rev, s_fwd);
@@ -587,10 +593,10 @@ fn patch_local_lanes_never_enter_global_backend() {
 
     assert_eq!(mals_res.route, LinsolveRoute::PatchLocal);
     assert!(mals_res.converged);
-    assert!(mals_res.residual < 1e-7);
+    assert!(mals_res.residual.expect("residual computed") < 1e-7);
     assert_eq!(als_res.route, LinsolveRoute::PatchLocal);
     assert!(als_res.converged);
-    assert!(als_res.residual < 1e-7);
+    assert!(als_res.residual.expect("residual computed") < 1e-7);
 }
 
 #[test]
@@ -1235,7 +1241,7 @@ fn patch_local_lanes_with_site_free_spectator_node() {
 
     assert_eq!(lanes1_res.route, LinsolveRoute::PatchLocal);
     assert!(lanes1_res.converged);
-    assert!(lanes1_res.residual <= 10.0 * tol);
+    assert!(lanes1_res.residual.expect("residual computed") <= 10.0 * tol);
     assert_results_bit_identical(&lanes2_res, &lanes1_res, 3);
 
     let err_vs_exact = lanes1_res

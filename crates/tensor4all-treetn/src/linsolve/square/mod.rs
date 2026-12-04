@@ -369,7 +369,8 @@ where
     // Canonicalize initial guess towards center
     let mut x = init.canonicalize([center.clone()], CanonicalizationOptions::default())?;
 
-    let needs_residual_operator = options.check_residual || options.convergence_tol.is_some();
+    let needs_residual_operator =
+        options.residual_check.is_enabled() || options.convergence_tol.is_some();
     let residual_operator = if needs_residual_operator {
         Some(linear_operator_for_residual(
             operator,
@@ -432,7 +433,7 @@ where
                 rhs,
                 options.a0.clone(),
                 options.a1.clone(),
-                ApplyOptions::naive(),
+                residual_apply_options_for(&options.residual_check),
             )?;
             residual = Some(current_residual);
             if current_residual < tol {
@@ -442,7 +443,7 @@ where
         }
     }
 
-    if residual.is_none() && options.check_residual {
+    if residual.is_none() && options.residual_check.is_enabled() {
         let final_residual = relative_linear_system_residual(
             residual_operator
                 .as_ref()
@@ -451,7 +452,7 @@ where
             rhs,
             options.a0.clone(),
             options.a1.clone(),
-            ApplyOptions::naive(),
+            residual_apply_options_for(&options.residual_check),
         )?;
         converged = options
             .convergence_tol
@@ -569,7 +570,7 @@ where
 
     let mut solution = rhs.clone();
     divide_by_scalar(&mut solution, &options.a0)?;
-    let residual = if options.check_residual || options.convergence_tol.is_some() {
+    let residual = if options.residual_check.is_enabled() || options.convergence_tol.is_some() {
         let residual_operator =
             linear_operator_for_residual(operator, init, input_mapping, output_mapping)?;
         Some(relative_linear_system_residual(
@@ -578,7 +579,7 @@ where
             rhs,
             options.a0.clone(),
             options.a1.clone(),
-            ApplyOptions::naive(),
+            residual_apply_options_for(&options.residual_check),
         )?)
     } else {
         None
@@ -594,6 +595,22 @@ where
         residual,
         converged,
     })
+}
+
+fn residual_apply_options_for<V>(check: &crate::ResidualCheck) -> ApplyOptions<V> {
+    match check {
+        crate::ResidualCheck::Full { apply } => ApplyOptions {
+            method: apply.method,
+            max_bond_dim: apply.max_bond_dim,
+            svd_policy: apply.svd_policy,
+            qr_rtol: apply.qr_rtol,
+            nfullsweeps: apply.nfullsweeps,
+            convergence_tol: apply.convergence_tol,
+            src_options: apply.src_options.clone(),
+            center: None,
+        },
+        crate::ResidualCheck::Off => ApplyOptions::naive(),
+    }
 }
 
 fn linear_operator_for_residual<T, V>(
@@ -894,7 +911,8 @@ where
         session,
     )?;
 
-    let needs_residual_operator = options.check_residual || options.convergence_tol.is_some();
+    let needs_residual_operator =
+        options.residual_check.is_enabled() || options.convergence_tol.is_some();
     let residual_operator = if needs_residual_operator {
         Some(linear_operator_for_residual(
             operator,
@@ -955,7 +973,7 @@ where
                 rhs,
                 options.a0.clone(),
                 options.a1.clone(),
-                ApplyOptions::naive(),
+                residual_apply_options_for(&options.residual_check),
                 session,
             )?;
             residual = Some(current_residual);
@@ -966,7 +984,7 @@ where
         }
     }
 
-    if residual.is_none() && options.check_residual {
+    if residual.is_none() && options.residual_check.is_enabled() {
         let final_residual = relative_linear_system_residual_on_session(
             residual_operator
                 .as_ref()
@@ -975,7 +993,7 @@ where
             rhs,
             options.a0.clone(),
             options.a1.clone(),
-            ApplyOptions::naive(),
+            residual_apply_options_for(&options.residual_check),
             session,
         )?;
         converged = options
@@ -1047,7 +1065,7 @@ where
 
     let mut solution = rhs.clone();
     divide_by_scalar_on_session(&mut solution, &options.a0, session)?;
-    let residual = if options.check_residual || options.convergence_tol.is_some() {
+    let residual = if options.residual_check.is_enabled() || options.convergence_tol.is_some() {
         let residual_operator =
             linear_operator_for_residual(operator, init, input_mapping, output_mapping)?;
         Some(relative_linear_system_residual_on_session(
@@ -1056,7 +1074,7 @@ where
             rhs,
             options.a0.clone(),
             options.a1.clone(),
-            ApplyOptions::naive(),
+            residual_apply_options_for(&options.residual_check),
             session,
         )?)
     } else {
