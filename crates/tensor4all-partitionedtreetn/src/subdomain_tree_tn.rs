@@ -775,8 +775,9 @@ where
 
     /// Add two subdomains with the same projector on a caller-owned explicit `Session`.
     ///
-    /// For multi-node trees this delegates to [`Self::add`] (block-diagonal
-    /// direct sum on host storage). For single-node trees it aligns axes via
+    /// Multi-node trees use the session's block-diagonal direct sum. Patches
+    /// with implicit-identity nodes keep their structured summation path.
+    /// For single-node trees it aligns axes via
     /// `permute_indices_on_session` and sums dense host `Storage` via `axpby`
     /// so no call enters the process-global execution backend.
     pub(crate) fn add_on_session(
@@ -806,10 +807,11 @@ where
                 "exact_sum",
             );
         }
-        if self.node_count() != 1 {
-            return self.add(other);
+        let terms = [self, other];
+        let first = Self::validate_sum_terms(&terms)?;
+        if first.node_count() != 1 {
+            return Self::exact_sum_checked_on_session(&terms, SumEngine::Binary, session);
         }
-        let first = Self::validate_sum_terms(&[self, other])?;
         let node_names = first.data.node_names();
         let name = &node_names[0];
         let lhs_idx = self

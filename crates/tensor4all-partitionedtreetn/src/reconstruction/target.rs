@@ -7,13 +7,16 @@ use std::{
 use hataori::{map_in_lanes, MapInError};
 use hataori_tenferro::TenferroLanes;
 use tensor4all_core::{IdxTensor, IndexLike, SvdTruncationPolicy};
+use tensor4all_tensorbackend::{explicit::Session, ExecutionEngine};
 use tensor4all_treetn::{
     apply_linear_operator_certified_to_indices, apply_linear_operator_to_indices,
-    contraction::ContractionOptions, partial_contract, ApplyOptions, CertifiedApplyOptions,
-    LinearOperator, PartialContractionSpec, RestructureOptions, SiteIndexNetwork, TreeTN,
+    apply_linear_operator_to_indices_on_session, contraction::ContractionOptions, partial_contract,
+    ApplyOptions, CertifiedApplyOptions, LinearOperator, PartialContractionSpec,
+    RestructureOptions, SiteIndexNetwork, TreeTN,
 };
 
 use super::application::{certified_failure, LeafApplication};
+use super::engine::{ensure_untracked_tree, host_session, MergeExecution};
 use super::{absolute_allowance, finite, invalid, SubsetOperatorOptions};
 use crate::subdomain_tree_tn::{
     ensure_center, ensure_same_dtype, ensure_same_topology, ensure_same_tree_structure,
@@ -128,9 +131,60 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn from_partition(partition: &PartitionedTreeTN<V>) -> Result<Self> {
+        Self::from_partition_using(partition, &mut MergeExecution::Legacy)
+    }
+
+    /// Snapshot a partition and pin its L2 scale on the caller's host engine.
+    ///
+    /// The parts must contain untracked tensors. The empty partition has scale
+    /// zero. The result can feed the explicit merge-refine scheduler.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::InvalidOptions`] when `exec` targets a
+    /// device allocation domain or a patch holds a tensor that tracks
+    /// gradients. Returns [`PartitionedTreeTNError::DerivedRegion`] when
+    /// `partition` carries derived regions. Propagates invalid topology, site
+    /// identity, dtype, projector, and backend errors. Returns
+    /// [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when a norm is
+    /// non-finite.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_partitionedtreetn::{
+    ///     reconstruction::ReconstructionTarget, DynIndex, IdxTensor, PartitionedTreeTN,
+    ///     SubDomainTreeTN, TreeTN,
+    /// };
+    /// use tensor4all_tensorbackend::CpuEngine;
+    /// let tensor = IdxTensor::from_dense(vec![DynIndex::new_dyn(2)], vec![3.0, 4.0])?;
+    /// let tree = TreeTN::from_tensors(vec![tensor], vec![0usize])?;
+    /// let partition = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
+    /// let mut engine = CpuEngine::serial();
+    /// let target = ReconstructionTarget::from_partition_with_engine(&partition, &mut engine)?;
+    /// assert!((target.reference_scale() - 5.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn from_partition_with_engine(
+        partition: &PartitionedTreeTN<V>,
+        exec: &mut dyn ExecutionEngine,
+    ) -> Result<Self> {
+        let mut session = host_session(exec)?;
+        Self::from_partition_using(partition, &mut MergeExecution::Session(&mut session))
+    }
+
+    fn from_partition_using(
+        partition: &PartitionedTreeTN<V>,
+        execution: &mut MergeExecution<'_, '_>,
+    ) -> Result<Self> {
         partition.validate_contents()?;
         crate::partitioned_tree_tn::ensure_no_derived_regions(partition.derived_regions())?;
         let mut patches: Vec<_> = partition.values().collect();
+        if matches!(execution, MergeExecution::Session(_)) {
+            for patch in &patches {
+                ensure_untracked_tree(patch.data())?;
+            }
+        }
         sort_by_patch_order(
             &mut patches,
             |a, b| a.patch_order_key().cmp(b.patch_order_key()),
@@ -140,7 +194,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         let mut scale = 0.0_f64;
         let mut stored = Vec::with_capacity(patches.len());
         for patch in patches {
-            scale = finite(scale.hypot(finite(patch.norm()?)?))?;
+            scale = finite(scale.hypot(finite(execution.norm(patch)?)?))?;
             stored.push((
                 patch.projector().clone(),
                 Patch::Stored(Box::new(patch.clone())),
@@ -663,6 +717,132 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         Ok(centers)
     }
 
+    /// The zip-up center of every exact term: the balanced node of the term's
+    /// own state, as the serial schedule chooses it.
+    ///
+    /// When `refuse_large_blocks` is set, a term whose largest exact block
+    /// exceeds `EXACT_TREE_BLOCK_LIMIT` is refused before any application. A
+    /// certified application forms no exact image and gates its own memory,
+    /// so it passes `false`.
+    pub(super) fn exact_term_centers(
+        terms: &[SubDomainTreeTN<V>],
+        operator: &LinearOperator<IdxTensor, V>,
+        refuse_large_blocks: bool,
+    ) -> Result<Vec<Option<V>>> {
+        let operator_nodes: HashSet<V> = operator.mpo().node_names().into_iter().collect();
+        let operator_bond = operator.mpo().link_dims().into_iter().max().unwrap_or(1);
+        let mut centers = Vec::with_capacity(terms.len());
+        for term in terms {
+            let state = term.data();
+            let term_center = balanced_center(state.site_index_network());
+            if let Some(term_center) = &term_center {
+                let peak = tree_zipup_peak(
+                    state.site_index_network(),
+                    |left, right| {
+                        state
+                            .edge_between(left, right)
+                            .and_then(|edge| state.bond_index(edge))
+                            .map_or(1, IndexLike::dim)
+                    },
+                    &operator_nodes,
+                    operator_bond,
+                    term_center,
+                );
+                if refuse_large_blocks {
+                    refuse_large_tree_block(peak, EXACT_TREE_BLOCK_LIMIT)?;
+                }
+            }
+            centers.push(term_center);
+        }
+        Ok(centers)
+    }
+
+    pub(super) fn ensure_untracked(&self) -> Result<()> {
+        for (_, patch) in &self.patches {
+            match patch {
+                Patch::Stored(patch) => ensure_untracked_tree(patch.data())?,
+                Patch::Product(pair) => {
+                    ensure_untracked_tree(pair.0.data())?;
+                    ensure_untracked_tree(pair.1.data())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_exact_operator_on_session<OperatorV>(
+        &self,
+        center: &V,
+        operator: &LinearOperator<IdxTensor, OperatorV>,
+        target: &SiteIndexNetwork<V, DynIndex>,
+        options: &SubsetOperatorOptions,
+        session: &mut Session<'_>,
+    ) -> Result<PreparedExactOperator<V>>
+    where
+        OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    {
+        let terms = self.materialize_terms_on_session(center, session)?;
+        let operator = operator
+            .fuse_to_on_session(target, session)
+            .map_err(merging)?;
+        let amplification = if options.unitary {
+            1.0
+        } else {
+            finite(operator.mpo().clone().norm_on_session(session)?)?
+        };
+        Ok(PreparedExactOperator {
+            terms,
+            operator,
+            amplification,
+        })
+    }
+
+    pub(super) fn prepare_exact_subset_images_on_session<OperatorV>(
+        &self,
+        center: &V,
+        operator: &LinearOperator<IdxTensor, OperatorV>,
+        selection: &[DynIndex],
+        options: &SubsetOperatorOptions,
+        session: &mut Session<'_>,
+    ) -> Result<PreparedImages<V>>
+    where
+        OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    {
+        let SubsetOperatorPlan {
+            target,
+            input_pairs,
+            output_pairs,
+        } = Self::plan_subset_operator(self, operator, selection)?;
+        let PreparedExactOperator {
+            terms,
+            operator,
+            amplification,
+        } = self.prepare_exact_operator_on_session(center, operator, &target, options, session)?;
+        // The same centers as the serial schedule: a different zip-up center
+        // gives the same tensor with larger bonds.
+        let centers = Self::exact_term_centers(&terms, &operator, true)?;
+        let scale = finite(amplification * self.scale)?;
+        let mut images = Vec::with_capacity(terms.len());
+        for (term, term_center) in terms.into_iter().zip(centers) {
+            let source = term.projector().clone();
+            let image = apply_exact_subset_term_on_session(
+                &term,
+                term_center,
+                &operator,
+                &input_pairs,
+                &output_pairs,
+                selection,
+                session,
+            )?;
+            images.push(PreparedImage {
+                source,
+                image,
+                error: 0.0,
+            });
+        }
+        Ok(PreparedImages { images, scale })
+    }
+
     /// Apply `operator` to `selection` on every patch of `preimage`.
     ///
     /// This is the preparation seam shared by [`Self::from_subset_operator`] and
@@ -736,33 +916,13 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         // block is estimated for every term before any application, and a term
         // above `EXACT_TREE_BLOCK_LIMIT` is refused instead of allocated.
         let terms = preimage.materialize_terms(center)?;
-        let operator_nodes: HashSet<V> = operator.mpo().node_names().into_iter().collect();
-        let operator_bond = operator.mpo().link_dims().into_iter().max().unwrap_or(1);
-        let mut centers = Vec::with_capacity(terms.len());
-        for term in &terms {
-            let state = term.data();
-            let term_center = balanced_center(state.site_index_network());
-            if let Some(term_center) = &term_center {
-                let peak = tree_zipup_peak(
-                    state.site_index_network(),
-                    |left, right| {
-                        state
-                            .edge_between(left, right)
-                            .and_then(|edge| state.bond_index(edge))
-                            .map_or(1, IndexLike::dim)
-                    },
-                    &operator_nodes,
-                    operator_bond,
-                    term_center,
-                );
-                // The certified application forms no exact image; it estimates
-                // and gates its own memory, and supports chains only.
-                if !matches!(application, LeafApplication::Certified { .. }) {
-                    refuse_large_tree_block(peak, EXACT_TREE_BLOCK_LIMIT)?;
-                }
-            }
-            centers.push(term_center);
-        }
+        // The certified application forms no exact image; it estimates and
+        // gates its own memory, and supports chains only.
+        let centers = Self::exact_term_centers(
+            &terms,
+            &operator,
+            !matches!(application, LeafApplication::Certified { .. }),
+        )?;
         // A certified application shares its part of the allowance equally
         // over the patches; their bounds add, because the images overlap.
         let certified_budget = match application {
@@ -908,13 +1068,13 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         Ok(terms)
     }
 
-    /// Materialize terms for uniform scheduling on a caller-owned explicit
+    /// Materialize terms for scheduling on a caller-owned explicit
     /// `Session`, without re-masking already validated `Patch::Stored`
     /// subdomains and without entering the process-global execution backend.
-    pub(super) fn materialize_terms_for_uniform_on_session(
+    fn materialize_terms_on_session(
         &self,
         center: &V,
-        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+        session: &mut Session<'_>,
     ) -> Result<Vec<SubDomainTreeTN<V>>> {
         let mut terms = Vec::with_capacity(self.patches.len());
         for (projector, patch) in &self.patches {
@@ -947,6 +1107,49 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         }
         Ok(terms)
     }
+}
+
+pub(super) struct PreparedExactOperator<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    pub(super) terms: Vec<SubDomainTreeTN<V>>,
+    pub(super) operator: LinearOperator<IdxTensor, V>,
+    pub(super) amplification: f64,
+}
+
+pub(super) fn apply_exact_subset_term_on_session<V>(
+    term: &SubDomainTreeTN<V>,
+    center: Option<V>,
+    operator: &LinearOperator<IdxTensor, V>,
+    input_pairs: &[(DynIndex, DynIndex)],
+    output_pairs: &[(DynIndex, DynIndex)],
+    selection: &[DynIndex],
+    session: &mut Session<'_>,
+) -> Result<SubDomainTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let exact_options = ApplyOptions {
+        svd_policy: Some(SvdTruncationPolicy::new(0.0)),
+        max_bond_dim: None,
+        center,
+        ..ApplyOptions::zipup()
+    };
+    let data = apply_linear_operator_to_indices_on_session(
+        operator,
+        term.data(),
+        input_pairs,
+        output_pairs,
+        exact_options,
+        session,
+    )
+    .map_err(|error| PartitionedTreeTNError::tree(format!("subset operator apply: {error}")))?;
+    let mut projector = term.projector().clone();
+    for index in selection {
+        projector.remove(index);
+    }
+    SubDomainTreeTN::new_on_session(data, projector, session)
 }
 
 /// Validated quotient topology and external index bindings for a subset operator.

@@ -129,3 +129,39 @@ than 6.25% with the prefix fails it; multiplying the share by
 Starting later probes from the incumbent's ledger and not carrying the
 prefix to the next region also fail these tests. The first-fault test now
 uses the planned name `tolerance_keeps_first_region_fault`.
+
+## Explicit numerical operations for a region
+
+The region trial borrows a single numerical route for restriction, pair
+addition, norm evaluation, truncation and residual measurement. Multi-node
+session addition uses TreeTN's explicit binary sum. Session truncation
+restores the original support, and the adaptive and uniform paths share
+the explicit difference-norm implementation. The caller's session stays
+borrowed throughout each trial, including rejected probes.
+
+The branching fixture exercises both real and complex values while another
+thread reserves the global backend. It verifies the dense result, actual
+compression, and the zero contribution dropped in one child. A temporary
+global norm fallback fails the routing test.
+
+## Exact leaf application on a caller-owned engine
+
+The explicit serial entry takes a host engine. The Fourier front end uses it
+to pin the preimage scale and construct the operator. The adaptive scheduler
+then uses it for operator fusion, the amplification norm, exact leaf zip-up,
+spectator normalization, and the level trials. The uniform and adaptive
+schedulers share the explicit exact leaf kernel and the balanced tree-block
+guard from #1572. Canonical patch order feeds the same adaptive driver and
+error ledger used by the existing entry.
+
+The Exact-only entry points use the `_with_engine` suffix for this stage.
+The existing base names still serve Measured and Certified applications
+while their numerical calls are migrated. The explicit path rejects tracked
+inputs before numerical preparation.
+
+The Fourier routing fixture holds the global backend while running with
+real and complex inputs. It includes a non-monotone axis, an overlapping
+spectator grid, a nonunitary amplification norm, output selection, and
+tolerance probes. It checks ordered projectors, work counts, and the retained
+result against a small dense DFT. Bitwise serial/lane comparisons and the
+aggregate memory admission contract belong to the region dispatch stage.

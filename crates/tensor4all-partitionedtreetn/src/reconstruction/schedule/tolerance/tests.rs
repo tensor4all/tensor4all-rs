@@ -142,7 +142,14 @@ fn tolerance_prefix_changes_admission_only() {
         };
         let mut counters = MergeCounters::default();
         let chosen = trial
-            .run_region(&root, &items, shape, retained, &mut counters)
+            .run_region(
+                &root,
+                &items,
+                shape,
+                retained,
+                &mut counters,
+                &mut MergeExecution::Legacy,
+            )
             .unwrap();
         assert_eq!(chosen.kind, Kind::Joint, "previous = {previous}");
         assert_eq!(
@@ -189,6 +196,7 @@ fn tolerance_prefix_changes_admission_only() {
         None,
         4.0,
         &mut counters,
+        &mut MergeExecution::Legacy,
     )
     .unwrap();
     assert_eq!(components.len(), 1);
@@ -235,7 +243,13 @@ fn candidate_summary(
         terms: previous,
     };
     let candidate = trial
-        .candidate(axes, kind, retained, &mut counters)
+        .candidate(
+            axes,
+            kind,
+            retained,
+            &mut counters,
+            &mut MergeExecution::Legacy,
+        )
         .unwrap();
     (
         candidate
@@ -356,7 +370,13 @@ fn tolerance_prefix_rejects_axis_before_joint_probe() {
     };
     let retained = RetainedWork { items: 3, terms: 3 };
     let mut rejected = MergeCounters::default();
-    let outcome = trial.candidate(&[0], Kind::Single(0), retained, &mut rejected);
+    let outcome = trial.candidate(
+        &[0],
+        Kind::Single(0),
+        retained,
+        &mut rejected,
+        &mut MergeExecution::Legacy,
+    );
     assert!(matches!(
         outcome,
         Err(PartitionedTreeTNError::ResourceLimit {
@@ -368,7 +388,9 @@ fn tolerance_prefix_rejects_axis_before_joint_probe() {
     assert_eq!((rejected.additions, rejected.projections), (2, 8));
 
     let mut counters = MergeCounters::default();
-    let chosen = trial.choose(1, retained, &mut counters).unwrap();
+    let chosen = trial
+        .choose(1, retained, &mut counters, &mut MergeExecution::Legacy)
+        .unwrap();
     assert_eq!(chosen.kind, Kind::Single(1));
     assert_eq!((chosen.retained.items, chosen.retained.terms), (4, 5));
     assert_eq!(chosen.regions[0].2.to_bits(), 1.0_f64.to_bits());
@@ -409,6 +431,7 @@ fn tolerance_keeps_first_region_fault() {
         None,
         4.0,
         &mut MergeCounters::default(),
+        &mut MergeExecution::Legacy,
     )
     .unwrap_err();
     assert!(matches!(
@@ -423,7 +446,16 @@ fn tolerance_keeps_first_region_fault() {
     let mut level = later;
     level.insert(geom.root_output(1), items);
     level.insert(geom.root_output(0), initial);
-    let error = advance(&context, level, 1, None, 4.0, &mut counters).unwrap_err();
+    let error = advance(
+        &context,
+        level,
+        1,
+        None,
+        4.0,
+        &mut counters,
+        &mut MergeExecution::Legacy,
+    )
+    .unwrap_err();
     assert!(matches!(
         error,
         PartitionedTreeTNError::ResourceLimit {
@@ -435,6 +467,103 @@ fn tolerance_keeps_first_region_fault() {
     assert_eq!((counters.additions, counters.projections), (1, 14));
     assert_eq!(counters.dropped_terms, 1);
     assert_eq!(counters.dropped_error.to_bits(), 1.0_f64.to_bits());
+}
+
+#[test]
+fn merge_refine_multi_node_uses_only_supplied_engines() {
+    use std::{sync::mpsc, thread, time::Duration};
+    use tensor4all_core::{AnyScalar, TensorElement};
+    use tensor4all_tensorbackend::{explicit::Session, with_default_backend, CpuEngine};
+
+    fn check<T: TensorElement + From<f64>>() {
+        let mut geom = geometry(&[1]);
+        geom.spectators = vec![Projector::new()];
+        let axis = geom.axes[0].outputs[0].clone();
+        let bonds: Vec<_> = (0..3).map(|_| DynIndex::new_dyn(1)).collect();
+        let mut center_indices = vec![axis];
+        center_indices.extend(bonds.iter().cloned());
+        let mut tensors =
+            vec![IdxTensor::from_dense(center_indices, vec![T::from(1.0), T::from(0.0)]).unwrap()];
+        for bond in bonds {
+            tensors.push(
+                IdxTensor::from_dense(
+                    vec![bond, DynIndex::new_dyn(2)],
+                    vec![T::from(1.0), T::from(2.0)],
+                )
+                .unwrap(),
+            );
+        }
+        let tree = TreeTN::from_tensors(tensors, vec![0usize, 1, 2, 3]).unwrap();
+        let expected = tree
+            .to_dense()
+            .unwrap()
+            .scale(AnyScalar::new_real(2.0))
+            .unwrap();
+        let term = SubDomainTreeTN::from_treetn(tree).unwrap();
+        let level = BTreeMap::from([(
+            geom.root_output(0),
+            BTreeMap::from([
+                (vec![(1, 0)], Item::single(term.clone())),
+                (vec![(1, 1)], Item::single(term)),
+            ]),
+        )]);
+        let options = MergeRefineOptions {
+            merge_policy: MergePolicy::Tolerance,
+            ..Default::default()
+        };
+        let context = ProbeContext {
+            geometry: &geom,
+            center: &0,
+            options: &options,
+            share: 0.0,
+        };
+
+        let (ready, held) = mpsc::channel();
+        let (release, stop) = mpsc::channel();
+        let holder = thread::spawn(move || {
+            with_default_backend(|_| {
+                ready.send(()).unwrap();
+                stop.recv_timeout(Duration::from_secs(8)).is_ok()
+            })
+        });
+        held.recv_timeout(Duration::from_secs(20)).unwrap();
+        let mut engine = CpuEngine::serial();
+        let mut session = Session::new(&mut engine);
+        let mut counters = MergeCounters::default();
+        let outcome = advance(
+            &context,
+            level,
+            1,
+            None,
+            1e-6,
+            &mut counters,
+            &mut MergeExecution::Session(&mut session),
+        );
+        let _ = release.send(());
+        assert!(
+            holder.join().unwrap(),
+            "the trial waited for the global backend"
+        );
+
+        let (next, components) = outcome.unwrap();
+        assert_eq!((counters.additions, counters.compressions), (3, 2));
+        assert_eq!(counters.max_transient_bond_dim, 2);
+        assert_eq!(counters.dropped_terms, 1);
+        let retained = OutputKey {
+            spectator: 0,
+            prefix: vec![(1, 0)],
+        };
+        assert_eq!(next.len(), 1);
+        let item = &next[&retained][&vec![(0, 0)]];
+        assert_eq!(item.terms.len(), 1);
+        assert_eq!(item.terms[0].max_bond_dim(), 1);
+        assert!(components.get(&retained).copied().unwrap_or(0.0) <= 1e-6);
+        let actual = item.terms[0].data().to_dense().unwrap();
+        assert!(actual.sub(&expected).unwrap().maxabs().unwrap() < 1e-10);
+    }
+
+    check::<f64>();
+    check::<num_complex::Complex64>();
 }
 
 #[test]
@@ -625,7 +754,12 @@ fn candidate_counts_only_children_retained_after_restriction() {
         max_children: child_limit(&context, shape).unwrap(),
     };
     let chosen = trial
-        .choose(1, RetainedWork::default(), &mut MergeCounters::default())
+        .choose(
+            1,
+            RetainedWork::default(),
+            &mut MergeCounters::default(),
+            &mut MergeExecution::Legacy,
+        )
         .unwrap();
     assert_eq!(chosen.kind, Kind::Single(0));
     assert_eq!((chosen.retained.items, chosen.retained.terms), (1, 1));
@@ -709,6 +843,7 @@ fn over_limit_split_preserves_feasible_nonuniform_unsplit_candidate() {
                     Kind::Single(0),
                     retained,
                     &mut MergeCounters::default(),
+                    &mut MergeExecution::Legacy,
                 )
                 .err()
                 .unwrap();
@@ -717,7 +852,9 @@ fn over_limit_split_preserves_feasible_nonuniform_unsplit_candidate() {
                 PartitionedTreeTNError::ResourceLimit { .. }
             ));
             let mut counters = MergeCounters::default();
-            let chosen = trial.choose(1, retained, &mut counters).unwrap();
+            let chosen = trial
+                .choose(1, retained, &mut counters, &mut MergeExecution::Legacy)
+                .unwrap();
             assert_eq!(chosen.kind, Kind::Unsplit);
             assert_eq!(chosen.regions.len(), 1);
             assert_eq!(chosen.regions[0].0, root);
@@ -777,7 +914,12 @@ fn serial_joint_probes_keep_the_chosen_partition_and_its_ledger() {
         max_children: (4096, "max_work_items"),
     };
     let selected = trial
-        .choose(1, RetainedWork::default(), &mut counters)
+        .choose(
+            1,
+            RetainedWork::default(),
+            &mut counters,
+            &mut MergeExecution::Legacy,
+        )
         .unwrap();
     assert_eq!(selected.kind, Kind::Joint);
     assert_eq!(
@@ -797,7 +939,12 @@ fn serial_joint_probes_keep_the_chosen_partition_and_its_ledger() {
     assert_eq!(counters.pruned_regions, 0);
     let mut counters = MergeCounters::default();
     let stopped = trial
-        .choose(2, RetainedWork::default(), &mut counters)
+        .choose(
+            2,
+            RetainedWork::default(),
+            &mut counters,
+            &mut MergeExecution::Legacy,
+        )
         .unwrap();
     assert_eq!(stopped.kind, Kind::Unsplit);
     assert_eq!(counters.additions, 3);
@@ -809,6 +956,7 @@ fn serial_joint_probes_keep_the_chosen_partition_and_its_ledger() {
         None,
         1.0,
         &mut counters,
+        &mut MergeExecution::Legacy,
     )
     .unwrap();
     assert!(next.is_empty());
@@ -822,7 +970,12 @@ fn serial_joint_probes_keep_the_chosen_partition_and_its_ledger() {
         max_children: (2, "max_work_items"),
         ..trial
     }
-    .choose(1, RetainedWork::default(), &mut counters)
+    .choose(
+        1,
+        RetainedWork::default(),
+        &mut counters,
+        &mut MergeExecution::Legacy,
+    )
     .unwrap();
     assert_eq!(selected.kind, Kind::Single(0));
     assert_eq!(selected.regions.len(), 2);
@@ -840,7 +993,12 @@ fn serial_joint_probes_keep_the_chosen_partition_and_its_ledger() {
         wanted: Some(&wanted),
         ..trial
     }
-    .choose(1, RetainedWork::default(), &mut counters)
+    .choose(
+        1,
+        RetainedWork::default(),
+        &mut counters,
+        &mut MergeExecution::Legacy,
+    )
     .unwrap();
     assert_eq!(selected.kind, Kind::Joint);
     assert_eq!(selected.regions.len(), 1);
@@ -891,7 +1049,12 @@ fn fully_pruned_region_counts_its_selected_split_and_every_child() {
     assert_eq!(geom.refining_axes(&region, 2), vec![0, 1]);
     let mut counters = MergeCounters::default();
     let selected = trial
-        .choose(2, RetainedWork::default(), &mut counters)
+        .choose(
+            2,
+            RetainedWork::default(),
+            &mut counters,
+            &mut MergeExecution::Legacy,
+        )
         .unwrap();
     assert_eq!(selected.kind, Kind::Joint);
     assert!(selected.regions.is_empty());
@@ -914,6 +1077,7 @@ fn fully_pruned_region_counts_its_selected_split_and_every_child() {
         Some(&wanted),
         1.0,
         &mut counters,
+        &mut MergeExecution::Legacy,
     )
     .unwrap();
     assert!(next.is_empty());
@@ -982,6 +1146,7 @@ fn joint_retained_limits_reject_only_resource_failures() {
                 Kind::Joint,
                 retained,
                 &mut MergeCounters::default(),
+                &mut MergeExecution::Legacy,
             )
             .err()
             .unwrap();
@@ -994,12 +1159,18 @@ fn joint_retained_limits_reject_only_resource_failures() {
                 &[0, 1],
                 Kind::Joint,
                 retained,
-                &mut MergeCounters::default()
+                &mut MergeCounters::default(),
+                &mut MergeExecution::Legacy
             )
             .unwrap()
             .is_none());
         let chosen = trial
-            .choose(1, retained, &mut MergeCounters::default())
+            .choose(
+                1,
+                retained,
+                &mut MergeCounters::default(),
+                &mut MergeExecution::Legacy,
+            )
             .unwrap();
         // Dense single-node projections retain their full payload, so these
         // splits do not pay. Resource handling must not change that decision.
@@ -1020,6 +1191,7 @@ fn joint_retained_limits_reject_only_resource_failures() {
             Kind::Single(0),
             retained,
             &mut MergeCounters::default(),
+            &mut MergeExecution::Legacy,
         )
         .err()
         .unwrap();
@@ -1064,7 +1236,15 @@ fn tolerance_compression_reduces_other_bonds_when_the_maximum_stays_fixed() {
         )
         .unwrap();
         let mut counters = MergeCounters::default();
-        let (candidate, residual) = compress_item(&source, &0, None, 1e-6, &mut counters).unwrap();
+        let (candidate, residual) = compress_item(
+            &source,
+            &0,
+            None,
+            1e-6,
+            &mut counters,
+            &mut MergeExecution::Legacy,
+        )
+        .unwrap();
         assert_eq!(candidate.max_bond_dim(), source.max_bond_dim());
         assert!(
             crate::patching::logical_parameter_count(&candidate).unwrap()

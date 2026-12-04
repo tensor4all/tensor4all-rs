@@ -78,10 +78,13 @@ use std::{
 };
 
 use tensor4all_core::IdxTensor;
+use tensor4all_tensorbackend::ExecutionEngine;
 use tensor4all_treetn::{ApplyOptions, CertifiedApplyOptions, LinearOperator};
 
 use super::application::LeafApplication;
-use super::engine::{checked_add, parameter_count, truncate_toward_allowance};
+use super::engine::{
+    checked_add, ensure_untracked_tree, host_session, parameter_count, MergeExecution,
+};
 use super::{
     absolute_allowance, finite, invalid, single_term_partition, validate_tolerance,
     ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
@@ -1682,6 +1685,116 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    schedule_merge_refine_using(
+        preimage,
+        center,
+        operator,
+        selection,
+        subset,
+        tolerance,
+        options,
+        &mut MergeExecution::Legacy,
+    )
+}
+
+/// Run the serial merge-refine schedule with exact leaf applications on `exec`.
+///
+/// The arguments and output have the same meaning as in [`schedule_merge_refine`].
+/// All merge policies are supported. Set `options.application` to
+/// [`OperatorApplication::Exact`]. `exec` must be a host engine and the preimage
+/// and operator must contain untracked tensors. Use
+/// [`ReconstructionTarget::from_partition_with_engine`] to pin a partition's
+/// reference scale on the same engine.
+///
+/// The selected sites on each operator node must belong to one preimage node.
+/// The engine route can fuse connected operator nodes onto the preimage
+/// topology. An operator node carrying sites from several preimage nodes
+/// requires restructuring before this call.
+///
+/// # Errors
+///
+/// Returns [`PartitionedTreeTNError::InvalidOptions`] for an unsupported application,
+/// device engine, or tracked tensors, and [`PartitionedTreeTNError::TreeTN`]
+/// when the operator cannot be fused to the preimage topology. Propagates
+/// other validation and numerical errors from the schedule and exact application.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{reconstruction::*, PartitionedTreeTN, SubDomainTreeTN};
+/// use tensor4all_tensorbackend::CpuEngine;
+/// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+/// let site = DynIndex::new_dyn(2);
+/// let tree = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0])?], vec![0usize])?;
+/// let state = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
+/// let input = DynIndex::new_dyn(2);
+/// let output = DynIndex::new_dyn(2);
+/// let mpo = TreeTN::from_tensors(vec![IdxTensor::from_dense(
+///     vec![input.clone(), output.clone()], vec![1.0, 0.0, 0.0, 1.0])?], vec![0usize])?;
+/// let operator = LinearOperator::new(mpo,
+///     [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
+///     [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into());
+/// let mut engine = CpuEngine::serial();
+/// let target = ReconstructionTarget::from_partition_with_engine(&state, &mut engine)?;
+/// let result = schedule_merge_refine_with_engine(
+///     &target, &0, &operator, &[site], &SubsetOperatorOptions { unitary: true },
+///     ReconstructionTolerance::default(), &MergeRefineOptions::default(), &mut engine)?;
+/// assert_eq!(result.report().application_error_bound, 0.0);
+/// assert!((result.into_partition()?.norm()? - 5.0).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[allow(clippy::too_many_arguments)] // The explicit engine follows the existing schedule arguments.
+pub fn schedule_merge_refine_with_engine<V, OperatorV>(
+    preimage: &ReconstructionTarget<V>,
+    center: &V,
+    operator: &LinearOperator<IdxTensor, OperatorV>,
+    selection: &[DynIndex],
+    subset: &SubsetOperatorOptions,
+    tolerance: ReconstructionTolerance,
+    options: &MergeRefineOptions<V>,
+    exec: &mut dyn ExecutionEngine,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if !matches!(options.application, OperatorApplication::Exact) {
+        return Err(invalid(
+            "explicit merge-refine requires an exact operator application",
+        ));
+    }
+    let mut session = host_session(exec)?;
+    preimage.ensure_untracked()?;
+    ensure_untracked_tree(operator.mpo())?;
+    schedule_merge_refine_using(
+        preimage,
+        center,
+        operator,
+        selection,
+        subset,
+        tolerance,
+        options,
+        &mut MergeExecution::Session(&mut session),
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Shares the driver between the two execution routes.
+fn schedule_merge_refine_using<V, OperatorV>(
+    preimage: &ReconstructionTarget<V>,
+    center: &V,
+    operator: &LinearOperator<IdxTensor, OperatorV>,
+    selection: &[DynIndex],
+    subset: &SubsetOperatorOptions,
+    tolerance: ReconstructionTolerance,
+    options: &MergeRefineOptions<V>,
+    execution: &mut MergeExecution<'_, '_>,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
     validate_tolerance(tolerance)?;
     if let OperatorApplication::Certified { share, .. } = options.application {
         if !(share > 0.0 && share <= 1.0) {
@@ -1771,25 +1884,29 @@ where
         None
     };
 
-    let prepared = ReconstructionTarget::prepare_subset_images(
-        preimage,
-        center,
-        operator,
-        selection,
-        subset,
-        match &options.application {
-            OperatorApplication::Exact => LeafApplication::Exact,
-            OperatorApplication::Measured(requested) => LeafApplication::Measured(requested),
-            OperatorApplication::Certified {
-                share,
-                memory_limit,
-            } => LeafApplication::Certified {
-                share: *share,
-                memory_limit: *memory_limit,
-                tolerance,
+    let prepared = match execution {
+        MergeExecution::Legacy => ReconstructionTarget::prepare_subset_images(
+            preimage,
+            center,
+            operator,
+            selection,
+            subset,
+            match &options.application {
+                OperatorApplication::Exact => LeafApplication::Exact,
+                OperatorApplication::Measured(requested) => LeafApplication::Measured(requested),
+                OperatorApplication::Certified {
+                    share,
+                    memory_limit,
+                } => LeafApplication::Certified {
+                    share: *share,
+                    memory_limit: *memory_limit,
+                    tolerance,
+                },
             },
-        },
-    )?;
+        )?,
+        MergeExecution::Session(session) => preimage
+            .prepare_exact_subset_images_on_session(center, operator, selection, subset, session)?,
+    };
     let super::target::PreparedImages { images, scale } = prepared;
     let allowance = absolute_allowance(tolerance, scale)?;
     // Live output regions, keyed by their prefix value, each holding one item per
@@ -1818,9 +1935,8 @@ where
                 prepared.image.clone()
             } else {
                 normalization_projections = checked_add(normalization_projections, 1)?;
-                prepared
-                    .image
-                    .project(cell)?
+                execution
+                    .project(&prepared.image, cell)?
                     .ok_or_else(|| invalid("spectator cell must intersect its source image"))?
             };
             level
@@ -1926,6 +2042,7 @@ where
                 wanted.as_deref(),
                 allocated_error,
                 &mut counters,
+                execution,
             )?;
         } else {
             for (region, items) in std::mem::take(&mut level) {
@@ -1942,7 +2059,7 @@ where
                     // level: it consolidates its input siblings there for the remaining
                     // levels instead of freezing one term per leaf.
                     let (merged, incurred) =
-                        merge_own_region(&context, &region, &items, &mut counters)?;
+                        merge_own_region(&context, &region, &items, &mut counters, execution)?;
                     spent = finite(spent + incurred)?;
                     if incurred > 0.0 {
                         level_components.insert(region.clone(), incurred);
@@ -1963,7 +2080,7 @@ where
                     // exactly what a region that stops keeps, so it is the baseline the
                     // decision and every axis' split guard compare against.
                     let (merged, incurred) =
-                        merge_own_region(&context, &region, &items, &mut counters)?;
+                        merge_own_region(&context, &region, &items, &mut counters, execution)?;
                     spent = finite(spent + incurred)?;
                     if max_rank(&merged) <= goal {
                         // The merge this region would keep already fits the goal, so no
@@ -1995,6 +2112,7 @@ where
                                 &projector,
                                 &mut counters,
                                 &mut child_incurred,
+                                execution,
                             )?;
                             // The probe costs its measured components even when this
                             // axis stops, but only a kept child is reported as a
@@ -2055,6 +2173,7 @@ where
                             &projector,
                             &mut counters,
                             &mut incurred,
+                            execution,
                         )?;
                         spent = finite(spent + incurred)?;
                         children.push((child, child_items, incurred));
@@ -2225,10 +2344,14 @@ where
     /// Restriction is nonexpansive and consumes no budget: a measured component is
     /// recorded once in the ledger of the region where it was measured, not copied
     /// into the children that restrict it.
-    fn restrict(&self, projector: &Projector) -> Result<Self> {
+    fn restrict(
+        &self,
+        projector: &Projector,
+        execution: &mut MergeExecution<'_, '_>,
+    ) -> Result<Self> {
         let mut terms = Vec::with_capacity(self.terms.len());
         for value in &self.terms {
-            if let Some(value) = value.project(projector)? {
+            if let Some(value) = execution.project(value, projector)? {
                 terms.push(value);
             }
         }
@@ -2387,13 +2510,14 @@ fn restrict_and_merge<V>(
     projector: &Projector,
     counters: &mut MergeCounters,
     incurred: &mut f64,
+    execution: &mut MergeExecution<'_, '_>,
 ) -> Result<BTreeMap<InputKey, Item<V>>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let mut children: BTreeMap<InputKey, Item<V>> = BTreeMap::new();
     for (input_key, item) in items {
-        let restricted = item.restrict(projector)?;
+        let restricted = item.restrict(projector, execution)?;
         // Every item ascends one selected bit per axis per level. Genuine siblings
         // are summed pairwise as they arrive; a leaf whose sibling is absent keeps
         // its own region, which is already the union of its subtree, so ascending
@@ -2405,7 +2529,14 @@ where
             Entry::Occupied(mut slot) => {
                 // Both siblings carry the same spectator constraints, so strict
                 // subdomain addition applies.
-                let combined = merge_items(slot.get(), &restricted, context, counters, incurred)?;
+                let combined = merge_items(
+                    slot.get(),
+                    &restricted,
+                    context,
+                    counters,
+                    incurred,
+                    execution,
+                )?;
                 counters.additions = checked_add(counters.additions, 1)?;
                 slot.insert(combined);
             }
@@ -2434,13 +2565,21 @@ fn merge_own_region<V>(
     region: &OutputKey,
     items: &BTreeMap<InputKey, Item<V>>,
     counters: &mut MergeCounters,
+    execution: &mut MergeExecution<'_, '_>,
 ) -> Result<(BTreeMap<InputKey, Item<V>>, f64)>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let projector = context.geometry.output_projector(region)?;
     let mut incurred = 0.0_f64;
-    let merged = restrict_and_merge(context, items, &projector, counters, &mut incurred)?;
+    let merged = restrict_and_merge(
+        context,
+        items,
+        &projector,
+        counters,
+        &mut incurred,
+        execution,
+    )?;
     Ok((merged, incurred))
 }
 
@@ -2458,6 +2597,7 @@ fn merge_items<V>(
     context: &ProbeContext<'_, V>,
     counters: &mut MergeCounters,
     incurred: &mut f64,
+    execution: &mut MergeExecution<'_, '_>,
 ) -> Result<Item<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -2466,18 +2606,24 @@ where
     for index in 0..left.terms.len().max(right.terms.len()) {
         match (left.terms.get(index), right.terms.get(index)) {
             (Some(left), Some(right)) => {
-                let sum = left.add(right)?;
+                let sum = execution.add(left, right)?;
                 counters.max_transient_bond_dim =
                     counters.max_transient_bond_dim.max(sum.max_bond_dim());
                 // A contribution whose measured norm fits its share of the
                 // allowance is dropped, charging that norm to this region.
-                if drop_negligible(&sum, context.share, counters, incurred)? {
+                if drop_negligible(&sum, context.share, counters, incurred, execution)? {
                     continue;
                 }
                 match context.options.merge_policy {
                     MergePolicy::Tolerance => {
-                        let (candidate, residual) =
-                            compress_item(&sum, context.center, None, context.share, counters)?;
+                        let (candidate, residual) = compress_item(
+                            &sum,
+                            context.center,
+                            None,
+                            context.share,
+                            counters,
+                            execution,
+                        )?;
                         *incurred = finite(*incurred + residual)?;
                         terms.push(candidate);
                     }
@@ -2490,6 +2636,7 @@ where
                             Some(goal),
                             context.share,
                             counters,
+                            execution,
                         )?;
                         let naive_rank = checked_add(left.max_bond_dim(), right.max_bond_dim())?;
                         let candidate_rank = candidate.max_bond_dim();
@@ -2510,7 +2657,7 @@ where
                 }
             }
             (Some(only), None) | (None, Some(only)) => {
-                if drop_negligible(only, context.share, counters, incurred)? {
+                if drop_negligible(only, context.share, counters, incurred, execution)? {
                     continue;
                 }
                 terms.push(only.clone());
@@ -2530,11 +2677,12 @@ fn drop_negligible<V>(
     share: f64,
     counters: &mut MergeCounters,
     incurred: &mut f64,
+    execution: &mut MergeExecution<'_, '_>,
 ) -> Result<bool>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let norm = finite(value.norm()?)?;
+    let norm = finite(execution.norm(value)?)?;
     if norm > share {
         return Ok(false);
     }
@@ -2610,6 +2758,7 @@ fn compress_item<V>(
     goal: Option<usize>,
     share: f64,
     counters: &mut MergeCounters,
+    execution: &mut MergeExecution<'_, '_>,
 ) -> Result<(SubDomainTreeTN<V>, f64)>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -2618,7 +2767,7 @@ where
         return Ok((sum.clone(), 0.0));
     }
     counters.compression_attempts = checked_add(counters.compression_attempts, 1)?;
-    let (candidate, residual) = truncate_toward_allowance(sum, center, share)?;
+    let (candidate, residual) = execution.truncate_toward_allowance(sum, center, share)?;
     let reduces_storage = if goal.is_some() {
         candidate.max_bond_dim() < sum.max_bond_dim()
     } else {
