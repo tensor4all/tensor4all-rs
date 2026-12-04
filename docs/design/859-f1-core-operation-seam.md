@@ -104,8 +104,8 @@ stays free of default-context access so that stage R can move or gate it without
    and `f32` operands, and a shape mismatch.
 5. **Boundary observation**: a direct-source guard over the whole session module, the entry-point body and
    the operand helper, against the default-entry symbols (`try_materialized_inner`, `default_eager_ctx`,
-   `default_cpu_execution_context`, `with_default_session`, `explicit::detach`, `.storage()`). It is a
-   text guard, not a transitive zero-entry proof; identity comparison (`is_global_default_cpu`) is *not*
+   `default_cpu_execution_context`, `with_default_session`, `explicit::detach`, `.to_storage()` and the
+   public compact wrappers that call it). It is a text guard, not a transitive zero-entry proof; identity comparison (`is_global_default_cpu`) is *not*
    used, because calling it initializes the default runtime itself.
 6. **Malformed and deferred input**: a repeated index (through `replace_indices`) refused before planning,
    and the existing injected-failure fixture's deferred conjugation error returned as the typed storage

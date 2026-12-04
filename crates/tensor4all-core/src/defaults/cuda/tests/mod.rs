@@ -10,7 +10,7 @@ fn structured_transfer_rejection_needs_no_cuda_context() {
     let i = DynIndex::new_dyn(2);
     let j = DynIndex::new_dyn(2);
     let storage = Arc::new(Storage::from_diag_col_major(vec![1.0_f64, 2.0], 2).unwrap());
-    let tensor = IdxTensor::from_structured_storage(vec![i, j], storage).unwrap();
+    let tensor = IdxTensor::from_storage(vec![i, j], storage).unwrap();
 
     assert!(matches!(
         precheck(&tensor, "upload"),

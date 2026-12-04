@@ -3,18 +3,12 @@ use tensor4all_core::{
     contract, contract_with_options, AnyScalar, ContractionOptions, IdxTensor, Index,
     TensorContractionLike,
 };
-use tensor4all_tensorbackend::{Storage, StorageKind};
+use tensor4all_tensorbackend::StorageKind;
 
 #[test]
 fn plain_dense_storage_auto_seeds_native_payload() {
     let i = Index::new_dyn(2);
-    let tensor = IdxTensor::from_storage(
-        vec![i],
-        Storage::from_dense_col_major(vec![1.0, 2.0], &[2])
-            .map(std::sync::Arc::new)
-            .unwrap(),
-    )
-    .unwrap();
+    let tensor = IdxTensor::from_dense_compact(vec![i], vec![1.0_f64, 2.0]).unwrap();
 
     assert_eq!(tensor.to_vec::<f64>().unwrap(), vec![1.0, 2.0]);
 }
@@ -23,11 +17,12 @@ fn plain_dense_storage_auto_seeds_native_payload() {
 fn plain_diag_storage_preserves_diag_metadata() {
     let i = Index::new_dyn(3);
     let j = Index::new_dyn(3);
-    let tensor = IdxTensor::from_storage(
+    let tensor = IdxTensor::from_structured(
         vec![i, j],
-        Storage::from_diag_col_major(vec![1.0, 2.0, 3.0], 2)
-            .map(std::sync::Arc::new)
-            .unwrap(),
+        vec![1.0_f64, 2.0, 3.0],
+        vec![3],
+        vec![1],
+        vec![0, 0],
     )
     .unwrap();
 
@@ -142,33 +137,25 @@ fn general_structured_grad_preserves_input_axis_classes() {
     let i = Index::new_dyn(2);
     let j = Index::new_dyn(3);
     let k = Index::new_dyn(2);
-    let storage = Storage::new_structured(
+    let x = IdxTensor::from_structured(
+        vec![i.clone(), j.clone(), k.clone()],
         vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
         vec![2, 3],
         vec![1, 2],
         vec![0, 1, 0],
     )
-    .map(std::sync::Arc::new)
+    .unwrap()
+    .enable_grad()
     .unwrap();
-    let x = IdxTensor::from_storage(vec![i.clone(), j.clone(), k.clone()], storage)
-        .unwrap()
-        .enable_grad()
-        .unwrap();
     let ones = IdxTensor::from_dense(vec![i, j, k], vec![1.0; 12]).unwrap();
 
     let loss = contract(&[&x, &ones]).unwrap();
     loss.backward().unwrap();
 
     let grad = x.grad().unwrap().unwrap();
-    assert_eq!(grad.storage().unwrap().axis_classes(), &[0, 1, 0]);
-    assert_eq!(
-        grad.storage().unwrap().storage_kind(),
-        StorageKind::Structured
-    );
-    assert_eq!(
-        grad.storage().unwrap().payload_f64_col_major_vec().unwrap(),
-        vec![1.0; 6]
-    );
+    assert_eq!(grad.compact_layout().unwrap().axis_classes(), &[0, 1, 0]);
+    assert_eq!(grad.storage_kind(), StorageKind::Structured);
+    assert_eq!(grad.payload_to_vec::<f64>().unwrap(), vec![1.0; 6]);
 }
 
 #[test]
@@ -268,14 +255,15 @@ fn mixed_nary_copy_selector_contraction_stays_compact() {
         ContractionOptions::new().with_retain_indices(&[a.indices()[1].clone()]),
     )
     .unwrap();
-    let storage = result.storage().unwrap();
+    let storage = result.compact_layout().unwrap();
     assert_eq!(result.storage_kind(), StorageKind::Structured);
     assert_eq!(storage.axis_classes(), &[0, 1, 0]);
     assert_eq!(storage.payload_dims(), &[bond, 3]);
     assert_eq!(storage.payload_len(), bond * 3);
+    // Payload coordinate (0, 1) in column-major payload order.
     assert_eq!(
-        storage.scalar_at(&[0, 1]).unwrap().as_c64(),
-        Some(Complex64::new(30.0, 0.0))
+        result.payload_to_vec::<Complex64>().unwrap()[bond],
+        Complex64::new(30.0, 0.0)
     );
 }
 
@@ -320,11 +308,11 @@ fn tracked_nary_copy_selector_contraction_preserves_compact_gradient() {
     contract(&[&result, &ones]).unwrap().backward().unwrap();
 
     let grad = a.grad().unwrap().unwrap();
-    let grad_storage = grad.storage().unwrap();
+    let grad_storage = grad.compact_layout().unwrap();
     assert_eq!(grad_storage.axis_classes(), &[0, 1, 0]);
     assert_eq!(grad_storage.payload_dims(), &[bond, 3]);
     assert_eq!(grad_storage.payload_len(), bond * 3);
-    assert_eq!(grad_storage.scalar_at(&[0, 1]).unwrap().real(), 15.0);
+    assert_eq!(grad.payload_to_vec::<f64>().unwrap()[bond], 15.0);
 }
 
 #[test]
@@ -333,18 +321,16 @@ fn structured_retained_multi_contraction_preserves_grad_path() {
     let i = Index::new_dyn(3);
     let k = Index::new_dyn(2);
     let j = Index::new_dyn(2);
-    let storage = Storage::new_structured(
+    let x = IdxTensor::from_structured(
+        vec![batch.clone(), i.clone(), k.clone()],
         vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
         vec![2, 3],
         vec![1, 2],
         vec![0, 1, 0],
     )
-    .map(std::sync::Arc::new)
+    .unwrap()
+    .enable_grad()
     .unwrap();
-    let x = IdxTensor::from_storage(vec![batch.clone(), i.clone(), k.clone()], storage)
-        .unwrap()
-        .enable_grad()
-        .unwrap();
     let y = IdxTensor::from_dense(vec![batch.clone(), k.clone(), j.clone()], vec![1.0; 8]).unwrap();
     let retain_indices = [batch.clone()];
     let options = ContractionOptions::new().with_retain_indices(&retain_indices);

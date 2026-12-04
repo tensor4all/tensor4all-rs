@@ -54,7 +54,7 @@ fn session_qr_and_svd_publish_narrow_compact_factors() {
         assert!(left.is_f32(), "f32 {algorithm}: left factor dtype");
         assert!(right.is_f32(), "f32 {algorithm}: right factor dtype");
         assert!(
-            left.storage().expect("compact f32 factor").is_f32(),
+            left.payload_to_vec::<f32>().is_ok(),
             "f32 {algorithm}: compact payload dtype"
         );
         let reconstructed = left.contract_pair(&right).expect("reconstruction");
@@ -70,7 +70,7 @@ fn session_qr_and_svd_publish_narrow_compact_factors() {
         assert!(left.is_c32(), "c32 {algorithm}: left factor dtype");
         assert!(right.is_c32(), "c32 {algorithm}: right factor dtype");
         assert!(
-            left.storage().expect("compact c32 factor").is_c32(),
+            left.payload_to_vec::<num_complex::Complex32>().is_ok(),
             "c32 {algorithm}: compact payload dtype"
         );
         let reconstructed = left.contract_pair(&right).expect("reconstruction");

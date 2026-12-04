@@ -391,10 +391,12 @@ fn c64_reader_rejects_interleaved_byte_length_overflow() {
 
 #[test]
 fn tensor_storage_materialization_failure_maps_to_internal_error_with_diagnostic() {
-    let error = TensorStorageError::Materialization {
-        source: Arc::new(std::io::Error::other(
-            "forced backend materialization failure",
-        )),
+    let error = IdxTensorError::Storage {
+        source: TensorStorageError::Materialization {
+            source: Arc::new(std::io::Error::other(
+                "forced backend materialization failure",
+            )),
+        },
     };
     let (status, message) = tensor_storage_error(error);
 

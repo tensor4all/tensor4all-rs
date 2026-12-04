@@ -89,20 +89,14 @@ fn truncating_svd_tree_zipup_certifies_every_center_on_both_leaf_routes() {
             assert_certificate(&result, center, CanonicalForm::Unitary);
             assert_eq!(result.link_dims(), vec![1; 3]);
             let dense = result.contract_to_tensor_with_leaves(leaves).unwrap();
-            let dense =
-                IdxTensor::from_storage(dense.indices().to_vec(), dense.to_storage().unwrap())
-                    .unwrap();
+            let dense = dense.to_compact().unwrap();
             let error = dense.sub(&expected).unwrap().maxabs().unwrap();
             assert!(
                 (error - 1.0).abs() < 1e-12,
                 "discarded GHZ amplitude: {error:e}"
             );
             let center_tensor = result.tensor(result.node_index(&center).unwrap()).unwrap();
-            let center_tensor = IdxTensor::from_storage(
-                center_tensor.indices().to_vec(),
-                center_tensor.to_storage().unwrap(),
-            )
-            .unwrap();
+            let center_tensor = center_tensor.to_compact().unwrap();
             let center_norm = center_tensor.norm().unwrap();
             assert!(
                 (center_norm - 8.0).abs() < 1e-12,
@@ -176,9 +170,7 @@ fn tree_zipup_certifies_only_surviving_edges_or_preserves_scalar_nodes() {
                     assert_eq!(result.bond_index(edge).unwrap().dim(), 1);
                 }
                 let dense = result.contract_to_tensor_with_leaves(leaves).unwrap();
-                let dense =
-                    IdxTensor::from_storage(dense.indices().to_vec(), dense.to_storage().unwrap())
-                        .unwrap();
+                let dense = dense.to_compact().unwrap();
                 let error = dense.sub(&expected).unwrap().maxabs().unwrap();
                 assert!(
                     error < 1e-12,

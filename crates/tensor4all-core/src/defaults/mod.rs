@@ -52,7 +52,8 @@ pub use contract_session::{
 pub use cuda::{IdxTensorCudaError, PendingCudaIdxDownload};
 pub use idx_tensor::{
     compute_permutation_from_indices, diag_idx_tensor, print_and_reset_pairwise_contract_profile,
-    reset_pairwise_contract_profile, unfold_split, IdxTensor, IdxTensorError, TensorStorageError,
+    reset_pairwise_contract_profile, unfold_split, CompactLayout, IdxTensor, IdxTensorError,
+    TensorStorageError,
 };
 pub use index::{DefaultIndex, DefaultTagSet, DynId, DynIndex, Index, TagSet};
 

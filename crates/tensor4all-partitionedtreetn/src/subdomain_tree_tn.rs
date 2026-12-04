@@ -776,9 +776,10 @@ where
     /// Add two subdomains with the same projector on a caller-owned explicit `Session`.
     ///
     /// For multi-node trees this delegates to [`Self::add`] (block-diagonal
-    /// direct sum on host storage). For single-node trees it aligns axes via
-    /// `permute_indices_on_session` and sums dense host `Storage` via `axpby`
-    /// so no call enters the process-global execution backend.
+    /// direct sum on host storage). For single-node trees it sums with
+    /// [`tensor4all_core::axpby_on_session`], which aligns the axes and sums the
+    /// compact host payloads, so no call enters the process-global execution
+    /// backend.
     pub(crate) fn add_on_session(
         &self,
         other: &Self,
@@ -829,33 +830,12 @@ where
             .tensor(rhs_idx)
             .ok_or_else(|| PartitionedTreeTNError::tree("TreeTN node has no tensor"))?;
 
-        // Publish both operands through `session` in `lhs`'s index order as
-        // compact host storage so `storage()` never enters the process-global
-        // backend (even when an input was created eagerly and `permute` is a no-op).
-        let lhs_compact = tensor4all_core::select_indices_on_session(session, lhs, &[], &[])
+        // `axpby_on_session` aligns `rhs` to `lhs`'s index order and publishes
+        // both operands as compact host storage on `session`, so the sum never
+        // enters the process-global backend.
+        let one = || tensor4all_core::AnyScalar::new_real(1.0);
+        let sum_tensor = tensor4all_core::axpby_on_session(session, lhs, one(), rhs, one())
             .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
-        let rhs_permuted = if rhs.indices() == lhs.indices() {
-            rhs.clone()
-        } else {
-            tensor4all_core::permute_indices_on_session(session, rhs, lhs.indices())
-                .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?
-        };
-        let rhs_compact =
-            tensor4all_core::select_indices_on_session(session, &rhs_permuted, &[], &[])
-                .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
-        let one = tensor4all_tensorbackend::BackendScalar::from(1.0);
-        let lhs_storage = lhs_compact
-            .storage()
-            .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
-        let rhs_storage = rhs_compact
-            .storage()
-            .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
-        let sum_storage = lhs_storage
-            .axpby(&one, rhs_storage.as_ref(), &one)
-            .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
-        let sum_tensor =
-            IdxTensor::from_storage(lhs.indices().to_vec(), std::sync::Arc::new(sum_storage))
-                .map_err(|err| PartitionedTreeTNError::tree(err.to_string()))?;
         let tree = TreeTN::from_tensors(vec![sum_tensor], node_names)?;
         Self::from_masked_data(tree, first.projector.clone(), first.budget_squared)
     }

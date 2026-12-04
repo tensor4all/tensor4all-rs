@@ -175,19 +175,14 @@ fn a_discriminating_fixture_shows_the_accumulator_is_shared() {
 
 #[test]
 fn representations_and_nonfinite_values_are_served_or_refused_as_documented() {
-    use std::sync::Arc;
-    use tensor4all_tensorbackend::Storage;
-
     let context = session_context();
     let i = Index::new_dyn(2);
     let k = Index::new_dyn(2);
 
     // A fresh materialized operand: the other admission/materialization branch.
-    let stored = IdxTensor::from_storage(
-        vec![i.clone(), k.clone()],
-        Arc::new(Storage::from_dense_col_major(vec![1.0_f64, 2.0, 3.0, 4.0], &[2, 2]).unwrap()),
-    )
-    .unwrap();
+    let stored =
+        IdxTensor::from_dense_compact(vec![i.clone(), k.clone()], vec![1.0_f64, 2.0, 3.0, 4.0])
+            .unwrap();
     assert_eq!(
         context
             .with_concrete_session(|session| norm_squared_on_session(session, &stored))
@@ -200,14 +195,21 @@ fn representations_and_nonfinite_values_are_served_or_refused_as_documented() {
     for tensor in [
         IdxTensor::from_dense(Vec::new(), vec![3.0_f64]).unwrap(),
         IdxTensor::from_dense(Vec::new(), vec![Complex64::new(0.0, 4.0)]).unwrap(),
-        IdxTensor::from_storage(
+        // `from_dense_compact` refuses a zero-length axis; one class per axis is a dense layout.
+        IdxTensor::from_structured(
             vec![Index::new_dyn(0)],
-            Arc::new(Storage::from_dense_col_major(Vec::<f64>::new(), &[0]).unwrap()),
+            Vec::<f64>::new(),
+            vec![0],
+            vec![1],
+            vec![0],
         )
         .unwrap(),
-        IdxTensor::from_storage(
+        IdxTensor::from_structured(
             vec![Index::new_dyn(0), Index::new_dyn(2)],
-            Arc::new(Storage::from_dense_col_major(Vec::<f64>::new(), &[0, 2]).unwrap()),
+            Vec::<f64>::new(),
+            vec![0, 2],
+            vec![1, 0],
+            vec![0, 1],
         )
         .unwrap(),
     ] {
