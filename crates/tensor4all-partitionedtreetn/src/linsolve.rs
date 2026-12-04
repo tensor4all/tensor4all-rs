@@ -54,10 +54,15 @@ pub enum LinsolveRoute {
 
 /// Result of [`partitioned_linsolve`].
 ///
-/// `residual` is always the relative residual of the whole coupled system, not
-/// the maximum of per-patch residuals. `patch_residuals` and `sweeps` are
-/// populated on [`LinsolveRoute::PatchLocal`]; `krylov_iterations` is populated
-/// on [`LinsolveRoute::GlobalKrylov`].
+/// `residual` is the relative residual of the whole coupled system, not the
+/// maximum of per-patch residuals, except on
+/// [`LinsolveRoute::PatchLocal`] under
+/// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe):
+/// then each patch reports its maximum probe ratio and the global `residual`
+/// is the maximum over patches (an estimator, not a bound).
+/// `patch_residuals` and `sweeps` are populated on
+/// [`LinsolveRoute::PatchLocal`]; `krylov_iterations` is populated on
+/// [`LinsolveRoute::GlobalKrylov`].
 #[derive(Clone, Debug)]
 pub struct PartitionedLinsolveResult<V = usize>
 where
@@ -72,14 +77,23 @@ where
     /// `convergence_tol = None`, this is `false` (meaning "not checked",
     /// matching `square_linsolve`).
     pub converged: bool,
-    /// Relative residual `‖(a0 + a1 A) x - b‖ / ‖b‖` of the whole coupled
-    /// system (or `Some(0.0)` when `‖b‖ == 0`), or `None` when residual
-    /// computation was skipped (for example on [`LinsolveRoute::PatchLocal`]
-    /// with `ResidualCheck::Off` and `convergence_tol = None`).
+    /// Residual of the whole coupled system.
+    ///
+    /// For [`ResidualCheck::Full`](tensor4all_treetn::ResidualCheck::Full) this
+    /// is the relative residual `‖(a0 + a1 A) x - b‖ / ‖b‖` (or `Some(0.0)`
+    /// when `‖b‖ == 0`). For
+    /// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+    /// on [`LinsolveRoute::PatchLocal`] it is the maximum per-patch probe ratio,
+    /// which is an estimator rather than a bound. It is `None` when residual
+    /// computation was skipped (for example on
+    /// [`LinsolveRoute::PatchLocal`] with `ResidualCheck::Off` and
+    /// `convergence_tol = None`).
     pub residual: Option<f64>,
-    /// Per-patch relative residuals on [`LinsolveRoute::PatchLocal`] (empty on
+    /// Per-patch residuals on [`LinsolveRoute::PatchLocal`] (empty on
     /// [`LinsolveRoute::GlobalKrylov`]). Each patch entry is `None` when that
-    /// patch skipped its residual check.
+    /// patch skipped its residual check. Under
+    /// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+    /// each `Some` is that patch's maximum probe ratio.
     pub patch_residuals: Vec<(Projector, Option<f64>)>,
     /// Per-patch sweep counts on [`LinsolveRoute::PatchLocal`] (empty on
     /// [`LinsolveRoute::GlobalKrylov`]).
@@ -247,8 +261,13 @@ where
 ///   costs: one truncated sum per Krylov vector, and convergence is not
 ///   certified.
 ///
-/// On both routes, [`PartitionedLinsolveResult::residual`] is the residual of
-/// the whole coupled system, not the maximum of per-patch residuals. No
+/// On [`LinsolveRoute::PatchLocal`], [`PartitionedLinsolveResult::residual`] is
+/// normally the residual of the whole coupled system, not the maximum of
+/// per-patch residuals. Under
+/// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+/// it is instead the maximum per-patch probe ratio (an estimator, not a bound).
+/// [`LinsolveRoute::GlobalKrylov`] always computes the full relative residual
+/// and ignores the random-probe variant. No
 /// solution patch is created where there is neither an operator block nor a
 /// right-hand-side block, and [`PartitionedLinsolveResult::solution`] preserves
 /// `rhs.coverage()` when compatible (`None` stays `None`, and full-domain
@@ -651,6 +670,8 @@ where
     let mut all_residuals_computed = true;
     let mut b_norm = 0.0_f64;
     let mut residual_abs = 0.0_f64;
+    let probe_mode = options.residual_check.is_random_probe();
+    let mut max_probe = 0.0_f64;
 
     for (patch_idx, slot) in per_patch.into_iter().enumerate() {
         let Some(result) = slot else {
@@ -664,7 +685,11 @@ where
         let (proj, _) = patches[patch_idx];
         b_norm = b_norm.hypot(out.bp_norm);
         if let Some(patch_res) = out.patch_res {
-            residual_abs = residual_abs.hypot(patch_res * out.bp_norm);
+            if probe_mode {
+                max_probe = max_probe.max(patch_res);
+            } else {
+                residual_abs = residual_abs.hypot(patch_res * out.bp_norm);
+            }
         } else {
             all_residuals_computed = false;
         }
@@ -678,6 +703,8 @@ where
         .preserve_compatible_coverage(rhs.coverage())?;
     let residual = if !all_residuals_computed {
         None
+    } else if probe_mode {
+        Some(max_probe)
     } else if b_norm == 0.0 {
         Some(0.0)
     } else {
@@ -714,6 +741,8 @@ where
     let mut all_converged = true;
     let mut all_residuals_computed = true;
     let mut residual_abs = 0.0_f64;
+    let probe_mode = options.residual_check.is_random_probe();
+    let mut max_probe = 0.0_f64;
 
     for (proj, rhs_patch) in rhs {
         let bp_norm = rhs_patch.norm()?;
@@ -737,7 +766,11 @@ where
             )
             .map_err(PartitionedTreeTNError::from)?;
             if let Some(patch_res) = res.residual {
-                residual_abs = residual_abs.hypot(patch_res * bp_norm);
+                if probe_mode {
+                    max_probe = max_probe.max(patch_res);
+                } else {
+                    residual_abs = residual_abs.hypot(patch_res * bp_norm);
+                }
             } else {
                 all_residuals_computed = false;
             }
@@ -768,6 +801,8 @@ where
         .preserve_compatible_coverage(rhs.coverage())?;
     let residual = if !all_residuals_computed {
         None
+    } else if probe_mode {
+        Some(max_probe)
     } else if b_norm == 0.0 {
         Some(0.0)
     } else {

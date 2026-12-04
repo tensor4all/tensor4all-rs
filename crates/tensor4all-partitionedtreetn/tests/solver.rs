@@ -717,6 +717,63 @@ fn patch_local_honours_check_residual_false_and_truncated_residual() {
         "lanes zipup residual {r_lanes_zipup:e} vs naive {r_naive:e} (bound {zipup_bound:e})"
     );
 
+    // 3. RandomProbe: an exact solution has a tiny probe ratio, the global
+    //    residual is the maximum patch ratio, and the lanes path matches the
+    //    serial path.
+    let opts_probe = LinsolveOptions::default()
+        .with_coefficients(AnyScalar::new_real(1.0), AnyScalar::new_real(-1.0))
+        .with_nfullsweeps(4)
+        .with_residual_check(ResidualCheck::random_probe(2, 8, 42, 1.0e-8));
+    let serial_probe = partitioned_linsolve(
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        opts_probe.clone(),
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    let serial_probe_residual = serial_probe.residual.expect("probe residual computed");
+    let expected_max = serial_probe
+        .patch_residuals
+        .iter()
+        .filter_map(|(_, residual)| *residual)
+        .fold(0.0_f64, f64::max);
+    assert_eq!(serial_probe_residual.to_bits(), expected_max.to_bits());
+    assert!(
+        serial_probe_residual < 1.0e-8,
+        "exact solution probe ratio = {serial_probe_residual:e}"
+    );
+    assert!(serial_probe.converged);
+    assert_eq!(serial_probe.patch_residuals.len(), 2);
+    assert!(serial_probe
+        .patch_residuals
+        .iter()
+        .all(|(_, residual)| residual.is_some()));
+
+    let lanes_probe = partitioned_linsolve_on_lanes(
+        &mut lanes,
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        opts_probe,
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    assert_eq!(lanes_probe.route, LinsolveRoute::PatchLocal);
+    assert_eq!(
+        lanes_probe
+            .residual
+            .expect("lanes probe residual")
+            .to_bits(),
+        serial_probe_residual.to_bits()
+    );
+    assert_eq!(lanes_probe.converged, serial_probe.converged);
+    assert_eq!(lanes_probe.patch_residuals, serial_probe.patch_residuals);
+
     // Fit also works on the serial path.
     let serial_fit = partitioned_linsolve(
         &op,

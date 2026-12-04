@@ -85,3 +85,31 @@ fn convergence_tol_must_be_finite_and_nonnegative() {
         );
     }
 }
+
+#[test]
+fn random_probe_builder_and_validation() {
+    let probe = ResidualCheck::random_probe(2, 8, 42, 1.0e-8);
+    assert!(probe.is_enabled());
+    assert!(probe.is_random_probe());
+    assert!(!probe.is_full());
+    assert!(matches!(
+        probe,
+        ResidualCheck::RandomProbe {
+            rank: 2,
+            samples: 8,
+            seed: 42,
+            tol,
+        } if tol == 1.0e-8
+    ));
+    probe.validate().unwrap();
+
+    for bad in [
+        ResidualCheck::random_probe(0, 1, 0, 1.0e-8),
+        ResidualCheck::random_probe(1, 0, 0, 1.0e-8),
+        ResidualCheck::random_probe(1, 1, 0, f64::NAN),
+        ResidualCheck::random_probe(1, 1, 0, f64::INFINITY),
+        ResidualCheck::random_probe(1, 1, 0, -1.0),
+    ] {
+        assert!(!bad.is_random_probe() || bad.validate().is_err());
+    }
+}

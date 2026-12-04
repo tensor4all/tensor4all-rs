@@ -4,7 +4,8 @@ use super::LocalSolver;
 use crate::{ApplyOptions, TruncationOptions};
 use tensor4all_core::{AnyScalar, SvdTruncationPolicy};
 
-/// How `square_linsolve` evaluates the true residual `‖(a₀ + a₁ A) x - b‖ / ‖b‖`.
+/// How `square_linsolve` and `partitioned_linsolve` check the linear system
+/// `(a₀ + a₁ A) x = b` after the sweeps.
 ///
 /// Defaults to [`ResidualCheck::Full`] with [`ApplyOptions::naive()`], which
 /// applies the operator without truncation. Use [`ResidualCheck::Off`] to skip
@@ -13,11 +14,29 @@ use tensor4all_core::{AnyScalar, SvdTruncationPolicy};
 /// [`ApplyOptions::zipup()`]) to bound the transient bond dimension and memory
 /// of residual checks.
 ///
+/// [`ResidualCheck::RandomProbe`] is a cheaper alternative that never forms
+/// `A x`: it draws a small-rank random tensor train `z` on the solution's site
+/// indices and estimates the residual through the scalar overlap
+/// `|⟨(a₀ + a₁ A)x, z⟩ - ⟨b, z⟩| / |⟨b, z⟩|`. Applications of the adjoint keep
+/// the largest intermediate at roughly `probe_rank × operator_bond`. The probe
+/// itself never forms `A x`; if
+/// [`LinsolveOptions::convergence_tol`] is also set, the per-sweep early-stop
+/// check still computes the full residual.
+///
+/// # Random probes are estimates, not bounds
+///
+/// A single random projection can miss a residual that is nearly orthogonal to
+/// `z`, and a tiny `|⟨b, z⟩|` amplifies roundoff. With probability one a few
+/// independent samples detect any fixed nonzero residual, but the reported
+/// value is not an upper bound on the true relative residual. Use
+/// [`ResidualCheck::Full`] when a certified norm is required.
+///
 /// On session/lanes paths (`square_linsolve_on_session`,
 /// `partitioned_linsolve_on_lanes`), only methods supported by
-/// `apply_linear_operator_on_session` (`naive`, `zipup`, `src`) are accepted.
-/// The `center` field of `ApplyOptions<()>` is unused; residual evaluation uses
-/// the default contraction centre.
+/// `apply_linear_operator_on_session` (`naive`, `zipup`, `src`) are accepted
+/// for [`ResidualCheck::Full`]. A random probe always applies the adjoint
+/// naively. The `center` field of `ApplyOptions<()>` is unused; residual
+/// evaluation uses the default contraction centre.
 ///
 /// # Examples
 /// ```
@@ -29,6 +48,9 @@ use tensor4all_core::{AnyScalar, SvdTruncationPolicy};
 /// let trunc = LinsolveOptions::default()
 ///     .with_residual_check(ResidualCheck::full(ApplyOptions::zipup().with_max_bond_dim(16)));
 /// assert!(trunc.residual_check.is_enabled());
+///
+/// let probe = ResidualCheck::random_probe(2, 8, 42, 1.0e-8);
+/// assert!(probe.is_enabled());
 /// ```
 #[non_exhaustive]
 #[derive(Debug, Clone)]
@@ -43,6 +65,34 @@ pub enum ResidualCheck {
     Full {
         /// Operator application options for forming `A x` during residual evaluation.
         apply: ApplyOptions<()>,
+    },
+    /// Estimate the residual with independent random low-rank tensor trains.
+    ///
+    /// For each sample a random tensor train `z` with bond dimension
+    /// [`rank`](Self::RandomProbe::rank) is drawn from a reproducible RNG
+    /// seeded with [`seed`](Self::RandomProbe::seed). The estimator is
+    ///
+    /// ```text
+    /// |⟨x, (a₀ + a₁ A)† z⟩ - ⟨b, z⟩| / |⟨b, z⟩|,
+    /// ```
+    ///
+    /// evaluated without forming `A x`. The largest intermediate bond is about
+    /// `rank × operator_bond`, independent of the solution bond dimension.
+    /// Samples are i.i.d.; the maximum over [`samples`](Self::RandomProbe::samples)
+    /// is reported as the residual, and a value at or above
+    /// [`tol`](Self::RandomProbe::tol) marks the solve as not converged.
+    ///
+    /// This is an estimator, not a bound: see the enum-level documentation.
+    RandomProbe {
+        /// Bond dimension of each random probe tensor train. Must be at least 1.
+        rank: usize,
+        /// Number of independent random probes. Must be at least 1.
+        samples: usize,
+        /// Seed of the ChaCha8 RNG used to draw the probes.
+        seed: u64,
+        /// A probe ratio at or above this value means "not converged".
+        /// Must be finite and nonnegative.
+        tol: f64,
     },
 }
 
@@ -60,9 +110,63 @@ impl ResidualCheck {
         Self::Full { apply }
     }
 
+    /// Create a [`ResidualCheck::RandomProbe`] configuration.
+    ///
+    /// # Arguments
+    /// * `rank` - Bond dimension of the random probe tensor trains (at least 1).
+    /// * `samples` - Number of independent probes (at least 1).
+    /// * `seed` - RNG seed; equal seeds reproduce the same probes.
+    /// * `tol` - Probe ratio at or above which the solve is not converged.
+    ///
+    /// # Examples
+    /// ```
+    /// use tensor4all_treetn::ResidualCheck;
+    /// let check = ResidualCheck::random_probe(2, 4, 7, 1.0e-8);
+    /// assert!(matches!(check, ResidualCheck::RandomProbe { samples: 4, .. }));
+    /// ```
+    pub fn random_probe(rank: usize, samples: usize, seed: u64, tol: f64) -> Self {
+        Self::RandomProbe {
+            rank,
+            samples,
+            seed,
+            tol,
+        }
+    }
+
     /// Return `true` when post-sweep residual evaluation is enabled.
     pub fn is_enabled(&self) -> bool {
         !matches!(self, Self::Off)
+    }
+
+    /// Return `true` when the full, certified residual is requested.
+    pub fn is_full(&self) -> bool {
+        matches!(self, Self::Full { .. })
+    }
+
+    /// Return `true` when the random-probe estimator is requested.
+    pub fn is_random_probe(&self) -> bool {
+        matches!(self, Self::RandomProbe { .. })
+    }
+
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        if let Self::RandomProbe {
+            rank, samples, tol, ..
+        } = self
+        {
+            anyhow::ensure!(
+                *rank >= 1,
+                "ResidualCheck::RandomProbe rank must be at least 1, got {rank}"
+            );
+            anyhow::ensure!(
+                *samples >= 1,
+                "ResidualCheck::RandomProbe samples must be at least 1, got {samples}"
+            );
+            anyhow::ensure!(
+                tol.is_finite() && *tol >= 0.0,
+                "ResidualCheck::RandomProbe tol must be finite and nonnegative, got {tol}"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -306,7 +410,9 @@ pub struct LinsolveOptions {
     ///
     /// Defaults to [`ResidualCheck::Full`] with [`ApplyOptions::naive()`].
     /// Setting [`ResidualCheck::Off`] skips the extra post-sweep operator
-    /// application when `convergence_tol` is `None`.
+    /// application when `convergence_tol` is `None`. Setting
+    /// [`ResidualCheck::RandomProbe`] replaces the post-sweep residual with a
+    /// randomized estimate that never forms `A x`.
     pub residual_check: ResidualCheck,
 }
 
@@ -530,7 +636,9 @@ impl LinsolveOptions {
     /// and wants to avoid the extra post-solve operator application (a residual
     /// is still evaluated if `convergence_tol` is enabled). Use
     /// [`ResidualCheck::full`] with a truncated [`ApplyOptions`] to bound memory
-    /// during residual checks.
+    /// during residual checks. Use [`ResidualCheck::random_probe`] when even a
+    /// truncated `A x` is too expensive; the resulting ratio is an estimate,
+    /// not a bound, and its tolerance marks the result as converged or not.
     pub fn with_residual_check(mut self, residual_check: ResidualCheck) -> Self {
         self.residual_check = residual_check;
         self

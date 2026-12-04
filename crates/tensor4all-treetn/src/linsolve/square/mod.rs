@@ -24,6 +24,7 @@
 
 pub(crate) mod local_linop;
 mod pow2_scaling;
+mod probe;
 mod projected_state;
 mod updater;
 
@@ -61,8 +62,14 @@ where
     pub solution: TreeTN<T, V>,
     /// Number of sweeps performed
     pub sweeps: usize,
-    /// Final relative residual norm `||(a0 I + a1 A)x - b|| / ||b||`.
-    /// For an RHS with zero norm, this is the absolute residual norm.
+    /// Final residual estimate.
+    ///
+    /// With [`ResidualCheck::Full`](crate::ResidualCheck::Full) this is the
+    /// relative residual norm `||(a0 I + a1 A)x - b|| / ||b||`; for an RHS with
+    /// zero norm it is the absolute residual norm. With
+    /// [`ResidualCheck::RandomProbe`](crate::ResidualCheck::RandomProbe) it is
+    /// the maximum random-probe ratio over the requested samples, which is an
+    /// estimator rather than a bound.
     pub residual: Option<f64>,
     /// Converged flag
     pub converged: bool,
@@ -125,6 +132,10 @@ where
         .map_err(TreeTNOperationError::invalid_configuration)?;
     options
         .validate_convergence_tol()
+        .map_err(TreeTNOperationError::invalid_configuration)?;
+    options
+        .residual_check
+        .validate()
         .map_err(TreeTNOperationError::invalid_configuration)?;
     tensor4all_core::validate_svd_truncation_options(
         options.truncation.max_bond_dim(),
@@ -369,6 +380,7 @@ where
     // Canonicalize initial guess towards center
     let mut x = init.canonicalize([center.clone()], CanonicalizationOptions::default())?;
 
+    // Every enabled residual check (full or random probe) needs the operator.
     let needs_residual_operator =
         options.residual_check.is_enabled() || options.convergence_tol.is_some();
     let residual_operator = if needs_residual_operator {
@@ -443,7 +455,22 @@ where
         }
     }
 
-    if residual.is_none() && options.residual_check.is_enabled() {
+    if let Some((spec, tol)) = probe::probe_spec(&options.residual_check) {
+        let operator = residual_operator
+            .as_ref()
+            .context("random probe requires a residual operator")?;
+        let samples = probe::random_probe(
+            operator,
+            &x,
+            rhs,
+            options.a0.clone(),
+            options.a1.clone(),
+            spec,
+        )?;
+        let probe_residual = probe::max_probe_ratio(&samples);
+        residual = Some(probe_residual);
+        converged = probe_residual < tol;
+    } else if residual.is_none() && options.residual_check.is_full() {
         let final_residual = relative_linear_system_residual(
             residual_operator
                 .as_ref()
@@ -570,24 +597,36 @@ where
 
     let mut solution = rhs.clone();
     divide_by_scalar(&mut solution, &options.a0)?;
-    let residual = if options.residual_check.is_enabled() || options.convergence_tol.is_some() {
-        let residual_operator =
-            linear_operator_for_residual(operator, init, input_mapping, output_mapping)?;
-        Some(relative_linear_system_residual(
-            &residual_operator,
-            &solution,
-            rhs,
-            options.a0.clone(),
-            options.a1.clone(),
-            residual_apply_options_for(&options.residual_check),
-        )?)
-    } else {
-        None
-    };
-    let converged = options
-        .convergence_tol
-        .zip(residual)
-        .is_some_and(|(tol, residual)| residual < tol);
+    let (residual, converged) =
+        if let Some((spec, tol)) = probe::probe_spec(&options.residual_check) {
+            let residual_operator =
+                linear_operator_for_residual(operator, init, input_mapping, output_mapping)?;
+            let samples = probe::random_probe(
+                &residual_operator,
+                &solution,
+                rhs,
+                options.a0.clone(),
+                options.a1.clone(),
+                spec,
+            )?;
+            let probe_residual = probe::max_probe_ratio(&samples);
+            (Some(probe_residual), probe_residual < tol)
+        } else if options.residual_check.is_full() || options.convergence_tol.is_some() {
+            let residual_operator =
+                linear_operator_for_residual(operator, init, input_mapping, output_mapping)?;
+            let residual = relative_linear_system_residual(
+                &residual_operator,
+                &solution,
+                rhs,
+                options.a0.clone(),
+                options.a1.clone(),
+                residual_apply_options_for(&options.residual_check),
+            )?;
+            let converged = options.convergence_tol.is_some_and(|tol| residual < tol);
+            (Some(residual), converged)
+        } else {
+            (None, false)
+        };
 
     Ok(SquareLinsolveResult {
         solution,
@@ -609,7 +648,9 @@ fn residual_apply_options_for<V>(check: &crate::ResidualCheck) -> ApplyOptions<V
             src_options: apply.src_options.clone(),
             center: None,
         },
-        crate::ResidualCheck::Off => ApplyOptions::naive(),
+        crate::ResidualCheck::Off | crate::ResidualCheck::RandomProbe { .. } => {
+            ApplyOptions::naive()
+        }
     }
 }
 
@@ -911,6 +952,7 @@ where
         session,
     )?;
 
+    // Every enabled residual check (full or random probe) needs the operator.
     let needs_residual_operator =
         options.residual_check.is_enabled() || options.convergence_tol.is_some();
     let residual_operator = if needs_residual_operator {
@@ -984,7 +1026,23 @@ where
         }
     }
 
-    if residual.is_none() && options.residual_check.is_enabled() {
+    if let Some((spec, tol)) = probe::probe_spec(&options.residual_check) {
+        let operator = residual_operator
+            .as_ref()
+            .context("random probe requires a residual operator")?;
+        let samples = probe::random_probe_on_session(
+            operator,
+            &x,
+            rhs,
+            options.a0.clone(),
+            options.a1.clone(),
+            spec,
+            session,
+        )?;
+        let probe_residual = probe::max_probe_ratio(&samples);
+        residual = Some(probe_residual);
+        converged = probe_residual < tol;
+    } else if residual.is_none() && options.residual_check.is_full() {
         let final_residual = relative_linear_system_residual_on_session(
             residual_operator
                 .as_ref()
@@ -1065,25 +1123,38 @@ where
 
     let mut solution = rhs.clone();
     divide_by_scalar_on_session(&mut solution, &options.a0, session)?;
-    let residual = if options.residual_check.is_enabled() || options.convergence_tol.is_some() {
-        let residual_operator =
-            linear_operator_for_residual(operator, init, input_mapping, output_mapping)?;
-        Some(relative_linear_system_residual_on_session(
-            &residual_operator,
-            &solution,
-            rhs,
-            options.a0.clone(),
-            options.a1.clone(),
-            residual_apply_options_for(&options.residual_check),
-            session,
-        )?)
-    } else {
-        None
-    };
-    let converged = options
-        .convergence_tol
-        .zip(residual)
-        .is_some_and(|(tol, residual)| residual < tol);
+    let (residual, converged) =
+        if let Some((spec, tol)) = probe::probe_spec(&options.residual_check) {
+            let residual_operator =
+                linear_operator_for_residual(operator, init, input_mapping, output_mapping)?;
+            let samples = probe::random_probe_on_session(
+                &residual_operator,
+                &solution,
+                rhs,
+                options.a0.clone(),
+                options.a1.clone(),
+                spec,
+                session,
+            )?;
+            let probe_residual = probe::max_probe_ratio(&samples);
+            (Some(probe_residual), probe_residual < tol)
+        } else if options.residual_check.is_full() || options.convergence_tol.is_some() {
+            let residual_operator =
+                linear_operator_for_residual(operator, init, input_mapping, output_mapping)?;
+            let residual = relative_linear_system_residual_on_session(
+                &residual_operator,
+                &solution,
+                rhs,
+                options.a0.clone(),
+                options.a1.clone(),
+                residual_apply_options_for(&options.residual_check),
+                session,
+            )?;
+            let converged = options.convergence_tol.is_some_and(|tol| residual < tol);
+            (Some(residual), converged)
+        } else {
+            (None, false)
+        };
 
     Ok(SquareLinsolveResult {
         solution,
