@@ -1379,7 +1379,9 @@ where
     /// differ, when the requested restructure pattern is unsupported, when any
     /// operand tensor touched by contraction, factorization, canonicalization,
     /// or truncation is not admitted by the explicit session (such as an
-    /// AD-tracked, device-resident, diagonal, or structured payload; 0-step or
+    /// AD-tracked or device-resident payload, or a diagonal or structured
+    /// payload whose values are not all equal; a uniform one is a scaled
+    /// Kronecker delta and is contracted as an exact identity; 0-step or
     /// single-node-group metadata paths do not enter `session`), when any
     /// internal split, swap, fuse, or truncation step fails on `session`, or
     /// when the resulting topology does not match `target`.

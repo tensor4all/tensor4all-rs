@@ -35,58 +35,51 @@ impl StructuredDeltaScale {
     }
 }
 
+/// The single value of a payload whose entries all equal it, or `None`.
+fn uniform_payload_value<T: Copy + PartialEq>(values: Vec<T>) -> Option<T> {
+    let value = *values.first()?;
+    values
+        .iter()
+        .all(|&candidate| candidate == value)
+        .then_some(value)
+}
+
+/// The axis-class groups and the uniform scale of a structured tensor that is
+/// a scaled product of Kronecker deltas, or `None`.
+///
+/// Dense, gradient-tracked and non-uniform payloads are not deltas: a tracked
+/// factor must be contracted so its gradient survives, as in
+/// [`IdxTensor::delta_index_groups`].
 fn idx_tensor_uniform_structured_delta(
     tensor: &IdxTensor,
 ) -> Option<(Vec<Vec<tensor4all_core::DynIndex>>, StructuredDeltaScale)> {
-    if tensor.storage_kind() == StorageKind::Dense {
+    if tensor.storage_kind() == StorageKind::Dense || tensor.tracks_grad() {
         return None;
     }
-    let storage = tensor.storage().ok()?;
-    let scale = if let Ok(Some(slice)) = storage.payload_f64_col_major_view_if_contiguous() {
-        let value = *slice.first()?;
-        slice
-            .iter()
-            .all(|&candidate| candidate == value)
-            .then_some(StructuredDeltaScale::Real64(value))?
-    } else if let Ok(Some(slice)) = storage.payload_c64_col_major_view_if_contiguous() {
-        let value = *slice.first()?;
-        slice
-            .iter()
-            .all(|&candidate| candidate == value)
-            .then_some(StructuredDeltaScale::Complex64(value))?
-    } else if let Ok(Some(slice)) = storage.payload_f32_col_major_view_if_contiguous() {
-        let value = *slice.first()?;
-        slice
-            .iter()
-            .all(|&candidate| candidate == value)
-            .then_some(StructuredDeltaScale::Real32(value))?
-    } else if let Ok(Some(slice)) = storage.payload_c32_col_major_view_if_contiguous() {
-        let value = *slice.first()?;
-        slice
-            .iter()
-            .all(|&candidate| candidate == value)
-            .then_some(StructuredDeltaScale::Complex32(value))?
+    // Read the payload once, as its stored scalar type.
+    let scale = if tensor.is_f64() {
+        StructuredDeltaScale::Real64(uniform_payload_value(tensor.payload_to_vec().ok()?)?)
+    } else if tensor.is_c64() {
+        StructuredDeltaScale::Complex64(uniform_payload_value(tensor.payload_to_vec().ok()?)?)
+    } else if tensor.is_f32() {
+        StructuredDeltaScale::Real32(uniform_payload_value(tensor.payload_to_vec().ok()?)?)
+    } else if tensor.is_c32() {
+        StructuredDeltaScale::Complex32(uniform_payload_value(tensor.payload_to_vec().ok()?)?)
     } else {
         return None;
     };
-    let classes = storage.axis_classes();
+    let layout = tensor.compact_layout().ok()?;
+    let classes = layout.axis_classes();
     let inds = tensor.external_indices();
     if classes.len() != inds.len() {
         return None;
     }
-    let n_classes = classes.iter().copied().max().map(|m| m + 1).unwrap_or(0);
+    let n_classes = classes.iter().copied().max().map_or(0, |m| m + 1);
     let mut groups: Vec<Vec<tensor4all_core::DynIndex>> = vec![Vec::new(); n_classes];
     for (idx, &cls) in inds.into_iter().zip(classes.iter()) {
         groups[cls].push(idx);
     }
     Some((groups, scale))
-}
-
-pub(super) fn idx_tensor_structured_delta_classes(
-    tensor: &IdxTensor,
-) -> Option<Vec<Vec<tensor4all_core::DynIndex>>> {
-    let (classes, scale) = idx_tensor_uniform_structured_delta(tensor)?;
-    scale.is_one().then_some(classes)
 }
 
 fn can_contract_structured_delta_into(

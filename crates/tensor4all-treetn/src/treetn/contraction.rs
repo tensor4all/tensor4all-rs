@@ -61,7 +61,6 @@ mod exact_local;
 pub use exact_local::{contract_local_exact, contract_local_exact_on_session, ContractionTopology};
 mod structured_delta_session;
 pub(super) use structured_delta_session::contract_pair_on_session_with_structured_delta;
-use structured_delta_session::idx_tensor_structured_delta_classes;
 
 pub(super) mod randomized;
 pub use randomized::{contract_with_rng, contract_with_rng_in};

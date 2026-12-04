@@ -2707,8 +2707,10 @@ where
     /// target assignment cannot produce a valid schedule (for example an unknown
     /// target index), when any operand tensor touched by canonicalization,
     /// transport, contraction, or factorization is not admitted by the explicit
-    /// session (such as an AD-tracked, device-resident, diagonal, or structured
-    /// payload; 0-step metadata paths do not enter `session`), or when
+    /// session (such as an AD-tracked or device-resident payload, or a diagonal
+    /// or structured payload whose values are not all equal; a uniform one is a
+    /// scaled Kronecker delta and is contracted as an exact identity; 0-step
+    /// metadata paths do not enter `session`), or when
     /// canonicalization, transport, or a per-edge swap fails on `session`.
     ///
     /// # Examples
