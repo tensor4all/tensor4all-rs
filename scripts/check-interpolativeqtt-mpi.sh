@@ -28,7 +28,7 @@ for count in $worlds; do
     for test in launched_mpi launched_execution_ownership launched_thread_support launched_entry_thread; do
         "$binary" --list --ignored | grep -Fxq "patched::mpi::tests::$test: test"
         echo "interpolativeqtt MPI: backend=$backend ranks=$count test=$test"
-        "$launcher" "${launcher_flags[@]}" -n "$count" "$binary" \
+        "$launcher" ${launcher_flags[@]+"${launcher_flags[@]}"} -n "$count" "$binary" \
             --ignored --exact "patched::mpi::tests::$test" --nocapture
     done
 done

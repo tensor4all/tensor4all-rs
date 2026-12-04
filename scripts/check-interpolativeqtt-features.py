@@ -40,8 +40,17 @@ def main():
                 command.append("--offline")
             result = subprocess.run(command, text=True, capture_output=True, check=True)
             graph = result.stdout
-            if "simplett" in graph.lower():
-                raise RuntimeError(f"{adapter or 'serial'} enables SimpleTT/bridge:\n{graph}")
+            lowered = graph.lower()
+            for forbidden in ["simplett", "tensor4all-partitionedtreetn", "tensor4all-quanticstransform"]:
+                if forbidden in lowered:
+                    raise RuntimeError(f"{adapter or 'serial'} depends on {forbidden}:\n{graph}")
+            mpi_lines = [line for line in graph.splitlines() if line.startswith("mpi v")]
+            runtime_mpi = any("rsmpi-rt" in line for line in mpi_lines)
+            system_mpi = any("rsmpi-rt" not in line for line in mpi_lines)
+            if adapter == "hataori-mpi" and (runtime_mpi or "mpi-rt-sys v" in graph):
+                raise RuntimeError(f"hataori-mpi resolves the runtime MPI backend:\n{graph}")
+            if adapter == "hataori-mpi-rsmpi-rt" and system_mpi:
+                raise RuntimeError(f"hataori-mpi-rsmpi-rt resolves the system MPI crate:\n{graph}")
             identities = sorted({line.removesuffix(" (*)") for line in graph.splitlines()
                                  if line.startswith(("mpi v", "mpi-rt-sys v", "tenferro-cpu v", "hataori v"))})
             if adapter in ("", "parallel") and any(
@@ -50,7 +59,8 @@ def main():
             for name in ["mpi", "mpi-rt-sys", "tenferro-cpu", "hataori"]:
                 if sum(line.startswith(name + " v") for line in identities) > 1:
                     raise RuntimeError(f"{adapter}: duplicate {name} identities: {identities}")
-            print(f"{adapter or 'serial'}: no SimpleTT/bridge; " + "; ".join(identities))
+            print(f"{adapter or 'serial'}: no SimpleTT/partitionedtreetn/quanticstransform; "
+                  + "; ".join(identities))
 
 
 if __name__ == "__main__":

@@ -627,7 +627,12 @@ fn launched_thread_support() {
 fn launched_entry_thread() {
     let (_universe, support) =
         mpi_api::initialize_with_threading(mpi_api::Threading::Multiple).unwrap();
-    assert_eq!(support, mpi_api::Threading::Multiple);
+    if support < mpi_api::Threading::Multiple {
+        // A second thread may only call MPI under MULTIPLE; without it this
+        // check is not expressible, as in `launched_thread_support`.
+        eprintln!("skipping launched_entry_thread: MPI grants {support:?}, not MULTIPLE");
+        return;
+    }
     // MULTIPLE makes the rejecting collective legal on this non-initializing
     // thread, while the interpolative API still requires initialization-thread entry.
     std::thread::spawn(|| {
