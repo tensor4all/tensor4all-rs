@@ -1221,3 +1221,131 @@ fn scale_and_axpby_truncated_on_lanes_canonical_first_error_order() {
         );
     }
 }
+
+/// Build a 3-site chain operator whose node 1 is an implicit identity; the
+/// explicit nodes 0 and 2 hold 2x2 matrices on `(s_out, s_in)`.
+fn make_implicit_chain_operator(
+    s_out: &[DynIndex],
+    s_in: &[DynIndex],
+    projector: Projector,
+    mat: [f64; 4],
+) -> SubDomainTreeTN<usize> {
+    let b01 = DynIndex::new_dyn(1);
+    let b12 = DynIndex::new_dyn(1);
+    let eye = [1.0, 0.0, 0.0, 1.0];
+    let t0 = IdxTensor::from_dense(
+        vec![s_out[0].clone(), s_in[0].clone(), b01.clone()],
+        mat.to_vec(),
+    )
+    .unwrap();
+    let t1 = IdxTensor::from_dense(vec![b01, b12.clone()], vec![1.0_f64]).unwrap();
+    let t2 =
+        IdxTensor::from_dense(vec![s_out[2].clone(), s_in[2].clone(), b12], eye.to_vec()).unwrap();
+    let tree = TreeTN::from_tensors(vec![t0, t1, t2], vec![0usize, 1, 2]).unwrap();
+    SubDomainTreeTN::with_implicit_identity_nodes(tree, projector, [1usize]).unwrap()
+}
+
+#[test]
+fn axpby_truncated_on_lanes_implicit_identity_one_sided_and_all_implicit() {
+    let s_in: Vec<_> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let p0 = Projector::from_pairs([(s_in[0].clone(), 0)]).unwrap();
+    let p1 = Projector::from_pairs([(s_in[0].clone(), 1)]).unwrap();
+    let m1 = [1.0, 2.0, -1.0, 0.5];
+    let m2 = [0.5, -1.5, 2.0, 1.0];
+    let op1 = PartitionedTreeTN::from_subdomain(make_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        p0.clone(),
+        m1,
+    ))
+    .unwrap();
+    let op2 = PartitionedTreeTN::from_subdomain(make_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        p1.clone(),
+        m2,
+    ))
+    .unwrap();
+    let mut lanes = make_lanes(2);
+
+    // Disjoint projectors: each patch is scaled by its own coefficient.
+    let comb = op1
+        .axpby_truncated_on_lanes(
+            AnyScalar::new_real(2.5),
+            &op2,
+            AnyScalar::new_real(-1.5),
+            &0,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        )
+        .unwrap();
+    for (proj, kept, mat, coeff) in [(&p0, 0usize, m1, 2.5), (&p1, 1usize, m2, -1.5)] {
+        let patch = comb.get(proj).unwrap();
+        assert!(patch.is_implicit_identity(&1));
+        let got = patch
+            .data()
+            .to_dense()
+            .unwrap()
+            .permute_indices(&[
+                s_out[0].clone(),
+                s_in[0].clone(),
+                s_out[2].clone(),
+                s_in[2].clone(),
+            ])
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap();
+        // Column-major (o0, i0, o2, i2) with identity on site 2: entry
+        // o0 + 2*i0 + 4*o2 + 8*i2 is nonzero only for o2 == i2.
+        for (pos, g) in got.iter().enumerate() {
+            let (o0, i0, o2, i2) = (pos % 2, (pos / 2) % 2, (pos / 4) % 2, pos / 8);
+            let want = if i0 == kept && o2 == i2 {
+                coeff * mat[o0 + 2 * i0]
+            } else {
+                0.0
+            };
+            assert!((g - want).abs() < 1e-12, "{g} vs {want}");
+        }
+    }
+
+    // Same projector on both sides: the combination goes through the
+    // two-sided implicit-identity path.
+    let same = PartitionedTreeTN::from_subdomain(make_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        p0.clone(),
+        m2,
+    ))
+    .unwrap();
+    let both = op1
+        .axpby_truncated_on_lanes(
+            AnyScalar::new_real(2.0),
+            &same,
+            AnyScalar::new_real(3.0),
+            &0,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        )
+        .unwrap();
+    assert!(both.get(&p0).is_some());
+
+    // Item sites must be projected in every patch key; `s_out[0]` is not.
+    let err = op1
+        .axpby_truncated_on_lanes(
+            AnyScalar::new_real(1.0),
+            &op2,
+            AnyScalar::new_real(1.0),
+            &0,
+            TruncationOptions::default(),
+            Some(&[s_out[0].clone()]),
+            &mut lanes,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        PartitionedTreeTNError::InvalidItemSites { .. }
+    ));
+}

@@ -2048,3 +2048,136 @@ fn output_sites_union_matches_per_pair_contraction_output_indices() {
         assert_eq!(part_set.contains(t), !contracted);
     }
 }
+
+/// `axpby_truncated(_on_lanes)` over operands whose patches live on disjoint
+/// projectors takes the one-sided implicit-identity scaling branches; both the
+/// serial and lane paths must scale each patch by its own coefficient.
+#[test]
+fn axpby_one_sided_implicit_patches_scale_each_side() {
+    let n = 4;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let p0 = Projector::from_pairs([(s_in[2].clone(), 0)]).unwrap();
+    let p1 = Projector::from_pairs([(s_in[2].clone(), 1)]).unwrap();
+    let op1 = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(2, [1.0, 2.0, -1.0, 0.5])],
+        p0.clone(),
+    ))
+    .unwrap();
+    let op2 = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(2, [0.5, -1.5, 2.0, 1.0])],
+        p1.clone(),
+    ))
+    .unwrap();
+
+    let a = AnyScalar::new_real(2.5);
+    let b = AnyScalar::new_real(-1.5);
+    let serial = op1
+        .axpby_truncated(a.clone(), &op2, b.clone(), &0, TruncationOptions::default())
+        .unwrap();
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let on_lanes = op1
+        .axpby_truncated_on_lanes(
+            a,
+            &op2,
+            b,
+            &0,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        )
+        .unwrap();
+
+    // Item sites must be projected in every patch key; `s_out[2]` is not.
+    let err = op1
+        .axpby_truncated_on_lanes(
+            AnyScalar::new_real(1.0),
+            &op2,
+            AnyScalar::new_real(1.0),
+            &0,
+            TruncationOptions::default(),
+            Some(&[s_out[2].clone()]),
+            &mut lanes,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, PartitionedTreeTNError::InvalidItemSites { .. }),
+        "unexpected error: {err}"
+    );
+
+    for comb in [&serial, &on_lanes] {
+        for (proj, kept, mat, coeff) in [
+            (&p0, 0usize, [1.0, 2.0, -1.0, 0.5], 2.5),
+            (&p1, 1usize, [0.5, -1.5, 2.0, 1.0], -1.5),
+        ] {
+            let patch = comb.get(proj).unwrap();
+            assert!(patch.is_implicit_identity(&0));
+            assert!(patch.is_implicit_identity(&1));
+            assert!(patch.is_implicit_identity(&3));
+            let got = patch
+                .data()
+                .to_dense()
+                .unwrap()
+                .permute_indices(&[s_out[2].clone(), s_in[2].clone()])
+                .unwrap()
+                .to_vec::<f64>()
+                .unwrap();
+            // Column-major on (s_out, s_in): entry `o + 2 * i`; only the
+            // projected input value `kept` survives.
+            for (pos, (g, m)) in got.iter().zip(mat).enumerate() {
+                let want = if pos / 2 == kept { coeff * m } else { 0.0 };
+                assert!((g - want).abs() < 1e-12, "{g} vs {want}");
+            }
+        }
+    }
+}
+
+/// `axpby_truncated` of two all-implicit operators folds the coefficients into
+/// one placeholder factor; a complex coefficient on a real multi-node patch is
+/// refused with a typed error rather than silently dropping the imaginary part.
+#[test]
+fn axpby_all_implicit_folds_real_coefficients_and_refuses_complex() {
+    let n = 3;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let make = || {
+        PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+            &s_out,
+            &s_in,
+            &[],
+            Projector::new(),
+        ))
+        .unwrap()
+    };
+    let (x, y) = (make(), make());
+
+    let comb = x
+        .axpby_truncated(
+            AnyScalar::new_real(2.0),
+            &y,
+            AnyScalar::new_real(3.0),
+            &0,
+            TruncationOptions::default(),
+        )
+        .unwrap();
+    let patch = comb.get(&Projector::new()).unwrap();
+    let node0 = patch.data().node_index(&0).unwrap();
+    let factor = patch.data().tensor(node0).unwrap().to_vec::<f64>().unwrap();
+    assert_eq!(factor.len(), 1);
+    assert!((factor[0] - 5.0).abs() < 1e-12);
+
+    let err = x
+        .axpby_truncated(
+            AnyScalar::new_complex(1.0, 1.0),
+            &y,
+            AnyScalar::new_real(3.0),
+            &0,
+            TruncationOptions::default(),
+        )
+        .unwrap_err();
+    assert!(!err.to_string().is_empty());
+}
