@@ -541,6 +541,53 @@ struct MessageCacheLayout {
 struct DirectedComponentLayout<V> {
     layout: MessageCacheLayout,
     child_nodes: Vec<V>,
+    /// One packed `u64` key per point, when the whole component fits in 64 bits.
+    /// `None` keeps the `IndexKey` path (wide components).
+    packed: Option<PackedComponentKey>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests set this to build layouts with no packed key, i.e. the pure
+    /// `IndexKey` path, to compare it against the packed one.
+    static PACKED_KEYS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Bit-packing of one component's site values into a `u64`, aligned with
+/// `MessageCacheLayout::input_positions`. It is only used to group points
+/// that share a subtree assignment; the cached `IndexKey` of each distinct
+/// assignment is still produced by the layout's `FlatIndexer`, so the cache
+/// contents do not depend on this encoding.
+#[derive(Clone, Debug)]
+struct PackedComponentKey {
+    dims: Vec<usize>,
+    shifts: Vec<u32>,
+    total_bits: u32,
+}
+
+impl PackedComponentKey {
+    /// `None` when the total width exceeds 64 bits or a dimension is zero.
+    fn try_new(dimensions: &[usize]) -> Option<Self> {
+        #[cfg(test)]
+        if PACKED_KEYS_DISABLED.with(std::cell::Cell::get) {
+            return None;
+        }
+        let mut shifts = Vec::with_capacity(dimensions.len());
+        let mut total = 0u32;
+        for &dim in dimensions {
+            let bits = tensor4all_core::index_key::dimension_bits(dim).ok()?;
+            shifts.push(total);
+            total += bits;
+            if total > 64 {
+                return None;
+            }
+        }
+        Some(Self {
+            dims: dimensions.to_vec(),
+            shifts,
+            total_bits: total,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2972,7 +3019,26 @@ where
         // node and point was the assignment builder's dominant short-lived
         // allocation; the buffer never escapes this loop.
         let mut raw = Vec::new();
+        // Nodes whose whole subtree component packs into a u64 never need the
+        // per-node local key: their assignment batch is built in one pass.
+        let packed_nodes: HashSet<&V> = plan
+            .postorder
+            .iter()
+            .filter(|node| {
+                plan.parent
+                    .get(*node)
+                    .and_then(Clone::clone)
+                    .and_then(|parent| {
+                        self.directed_component_layouts()
+                            .get(&((*node).clone(), parent))
+                    })
+                    .is_some_and(|layout| layout.packed.is_some())
+            })
+            .collect();
         for node in &self.plan.inner.sorted_node_names {
+            if packed_nodes.contains(node) {
+                continue;
+            }
             let entries = self
                 .layout()
                 .entries_by_node
@@ -3007,7 +3073,125 @@ where
         }
 
         let mut assignment_batches = HashMap::<V, AssignmentBatch>::default();
+        let mut packed_point_keys = HashMap::<V, Vec<u64>>::default();
         for node in &plan.postorder {
+            if packed_nodes.contains(node) {
+                let parent = plan
+                    .parent
+                    .get(node)
+                    .and_then(Clone::clone)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "TreeTNCachedEvaluator::evaluate_batched: missing parent for {:?}",
+                            node
+                        )
+                    })?;
+                let component_layout = self
+                    .directed_component_layouts()
+                    .get(&(node.clone(), parent))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "TreeTNCachedEvaluator::evaluate_batched: missing directed component layout for {:?}",
+                            node
+                        )
+                    })?;
+                let packed = component_layout.packed.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("TreeTNCachedEvaluator: component has no packed key")
+                })?;
+                let children = plan.children.get(node).map(Vec::as_slice).unwrap_or(&[]);
+                ensure!(
+                    component_layout.child_nodes == children,
+                    "TreeTNCachedEvaluator::evaluate_batched: component child order disagrees with rooted plan for {:?}",
+                    node
+                );
+                let positions = &component_layout.layout.input_positions;
+                let n_local = self.layout().entries_by_node.get(node).map_or(0, Vec::len);
+                // A subtree key is the node's own sites followed by each child's
+                // subtree key, so a child's key is OR-ed in at the shift of its
+                // first site: O(sites of this node + children) per point.
+                let mut point_keys = vec![0u64; n_points];
+                Self::or_packed_site_keys(packed, positions, 0..n_local, values, &mut point_keys)?;
+                let mut slot = n_local;
+                for child in children {
+                    let child_keys = packed_point_keys.get(child).ok_or_else(|| {
+                        anyhow::anyhow!("TreeTNCachedEvaluator: missing packed child keys")
+                    })?;
+                    let shift = packed
+                        .shifts
+                        .get(slot)
+                        .copied()
+                        .unwrap_or(packed.total_bits);
+                    for (key, child_key) in point_keys.iter_mut().zip(child_keys) {
+                        *key |= child_key << shift;
+                    }
+                    slot += self
+                        .directed_component_layouts()
+                        .get(&(child.clone(), node.clone()))
+                        .map_or(0, |layout| layout.layout.input_positions.len());
+                }
+                let (point_to_assignment, first_points) = Self::group_packed_points(&point_keys);
+                // The cached `IndexKey` of a distinct assignment is composed from
+                // the node's local key and its children's keys, as on the
+                // unpacked path, so a subtree's key costs O(1) per child
+                // rather than O(sites in the subtree).
+                let local_layout = self
+                    .layout()
+                    .local_layouts_by_node
+                    .get(node)
+                    .ok_or_else(|| anyhow::anyhow!("missing local layout for node {:?}", node))?;
+                let entries = self
+                    .layout()
+                    .entries_by_node
+                    .get(node)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let mut keys = Vec::with_capacity(first_points.len());
+                for &point in &first_points {
+                    raw.clear();
+                    for entry in entries {
+                        raw.push(value_at(
+                            values,
+                            entry.input_position,
+                            point,
+                            "TreeTNCachedEvaluator::evaluate_batched",
+                        )?);
+                    }
+                    let local_key = local_layout
+                        .indexer
+                        .encode(&raw)
+                        .map_err(anyhow::Error::from)?;
+                    let mut builder = KeyBuilder::with_capacity_bits(
+                        component_layout.layout.indexer.width_bits(),
+                    )
+                    .map_err(anyhow::Error::from)?;
+                    builder.push(&local_key).map_err(anyhow::Error::from)?;
+                    for child in children {
+                        let child_batch = assignment_batches.get(child).ok_or_else(|| {
+                            anyhow::anyhow!("TreeTNCachedEvaluator: missing child assignments")
+                        })?;
+                        let child_key = child_batch
+                            .keys
+                            .get(child_batch.point_to_assignment[point])
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("missing child key for point {point}")
+                            })?;
+                        builder.push(child_key).map_err(anyhow::Error::from)?;
+                    }
+                    ensure!(
+                        builder.width_bits() == component_layout.layout.indexer.width_bits(),
+                        "TreeTNCachedEvaluator: composed key width does not match its component layout"
+                    );
+                    keys.push(builder.finish());
+                }
+                let batch = AssignmentBatch {
+                    point_to_assignment,
+                    first_points,
+                    keys,
+                };
+                packed_point_keys.insert(node.clone(), point_keys);
+                assignment_batches.insert(node.clone(), batch);
+                continue;
+            }
             let local_keys = local_keys.get(node).ok_or_else(|| {
                 anyhow::anyhow!(
                     "TreeTNCachedEvaluator::evaluate_batched: missing local keys for {:?}",
@@ -3098,6 +3282,92 @@ where
         Ok(assignment_batches)
     }
 
+    /// Packed `u64` key of every point for the sites at `positions[range]`
+    /// of one component, OR-ed into `keys` (one shift-or per site value).
+    fn or_packed_site_keys(
+        packed: &PackedComponentKey,
+        positions: &[usize],
+        range: std::ops::Range<usize>,
+        values: ColMajorArrayRef<'_, usize>,
+        keys: &mut [u64],
+    ) -> Result<()> {
+        const CONTEXT: &str = "TreeTNCachedEvaluator::evaluate_batched";
+        for slot in range {
+            let (position, dim, shift) = (positions[slot], packed.dims[slot], packed.shifts[slot]);
+            for (point, key) in keys.iter_mut().enumerate() {
+                let value = value_at(values, position, point, CONTEXT)?;
+                anyhow::ensure!(
+                    value < dim,
+                    "{CONTEXT}: coordinate {value} is out of range for dim {dim}"
+                );
+                *key |= (value as u64) << shift;
+            }
+        }
+        Ok(())
+    }
+
+    /// Groups the points by their packed `u64` key (one `u64` hash per point).
+    /// Returns `(point_to_assignment, first_points)`.
+    fn group_packed_points(point_keys: &[u64]) -> (Vec<usize>, Vec<usize>) {
+        let mut assignment_ids =
+            HashMap::<u64, usize>::with_capacity_and_hasher(point_keys.len(), Default::default());
+        let mut first_points = Vec::new();
+        let mut point_to_assignment = Vec::with_capacity(point_keys.len());
+        for (point, &key) in point_keys.iter().enumerate() {
+            let next = first_points.len();
+            let assignment_id = *assignment_ids.entry(key).or_insert_with(|| {
+                first_points.push(point);
+                next
+            });
+            point_to_assignment.push(assignment_id);
+        }
+        (point_to_assignment, first_points)
+    }
+
+    /// Assignment batch of one packed component, read from the values directly:
+    /// the cached `IndexKey` of each distinct assignment is encoded from its
+    /// first point.
+    fn build_packed_assignment_batch(
+        component_layout: &DirectedComponentLayout<V>,
+        values: ColMajorArrayRef<'_, usize>,
+    ) -> Result<AssignmentBatch> {
+        const CONTEXT: &str = "TreeTNCachedEvaluator::evaluate_batched";
+        let packed = component_layout
+            .packed
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("TreeTNCachedEvaluator: component has no packed key"))?;
+        let positions = &component_layout.layout.input_positions;
+        let mut point_keys = vec![0u64; values.shape()[1]];
+        Self::or_packed_site_keys(
+            packed,
+            positions,
+            0..positions.len(),
+            values,
+            &mut point_keys,
+        )?;
+        let (point_to_assignment, first_points) = Self::group_packed_points(&point_keys);
+        let mut raw = Vec::with_capacity(positions.len());
+        let mut keys = Vec::with_capacity(first_points.len());
+        for &point in &first_points {
+            raw.clear();
+            for &position in positions {
+                raw.push(value_at(values, position, point, CONTEXT)?);
+            }
+            keys.push(
+                component_layout
+                    .layout
+                    .indexer
+                    .encode(&raw)
+                    .map_err(anyhow::Error::from)?,
+            );
+        }
+        Ok(AssignmentBatch {
+            point_to_assignment,
+            first_points,
+            keys,
+        })
+    }
+
     /// Builds the assignment batch for one directed component without walking
     /// the rest of a rooted tree. This is the warm-path form: when every key
     /// for the requested edge is already cached, the recursive message lookup
@@ -3119,6 +3389,9 @@ where
                     to
                 )
             })?;
+        if component_layout.packed.is_some() {
+            return Self::build_packed_assignment_batch(component_layout, values);
+        }
         let n_points = values.shape()[1];
         let mut assignment_ids =
             HashMap::<IndexKey, usize>::with_capacity_and_hasher(n_points, Default::default());
@@ -7713,6 +7986,7 @@ where
                 &mut visited,
             )?;
             let indexer = FlatIndexer::try_new(&dimensions).map_err(anyhow::Error::from)?;
+            let packed = PackedComponentKey::try_new(&dimensions);
             directed_layouts.insert(
                 (node.clone(), neighbor.clone()),
                 Arc::new(DirectedComponentLayout {
@@ -7721,6 +7995,7 @@ where
                         indexer,
                     },
                     child_nodes,
+                    packed,
                 }),
             );
         }
