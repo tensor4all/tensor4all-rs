@@ -2147,7 +2147,7 @@ where
 
         let tensor_ab = T::contract(&[&tensor_a, &tensor_b]).context("swap_on_edge: contract")?;
 
-        let ab_indices = tensor_ab.external_indices();
+        let ab_indices = tensor4all_core::TensorIndex::external_indices(&tensor_ab);
         let left_inds: Vec<T::Index> = ab_indices
             .iter()
             .filter(|i| other_bonds_a.contains(*i) || a_side_sites.contains(*i))
@@ -2542,6 +2542,310 @@ where
                     .context("verify_internal_consistency: tensor shape mismatch"),
                 ));
             }
+        }
+
+        Ok(())
+    }
+}
+
+impl<V> TreeTN<tensor4all_core::IdxTensor, V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    /// Perform an in-place adjacent swap on the edge `(node_a_idx, node_b_idx)`
+    /// using the supplied explicit execution session.
+    pub(crate) fn swap_on_edge_on_session(
+        &mut self,
+        node_a_idx: NodeIndex,
+        node_b_idx: NodeIndex,
+        a_side_sites: &HashSet<tensor4all_core::DynIndex>,
+        b_side_sites: &HashSet<tensor4all_core::DynIndex>,
+        factorize_options: &FactorizeOptions,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<()> {
+        let node_b_name = self
+            .graph
+            .node_name(node_b_idx)
+            .ok_or_else(|| anyhow::anyhow!("swap_on_edge_on_session: node_b not found"))?
+            .clone();
+
+        let edge = {
+            let g = self.graph.graph();
+            g.edges_connecting(node_a_idx, node_b_idx)
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("swap_on_edge_on_session: no edge between nodes"))?
+                .id()
+        };
+        let bond_ab = self
+            .bond_index(edge)
+            .ok_or_else(|| anyhow::anyhow!("swap_on_edge_on_session: bond not found"))?
+            .clone();
+
+        let other_bonds_a: HashSet<tensor4all_core::DynIndex> = self
+            .edges_for_node(node_a_idx)
+            .iter()
+            .filter_map(|(e, _)| self.bond_index(*e).cloned())
+            .filter(|b| b != &bond_ab)
+            .collect();
+        let other_bonds_b: HashSet<tensor4all_core::DynIndex> = self
+            .edges_for_node(node_b_idx)
+            .iter()
+            .filter_map(|(e, _)| self.bond_index(*e).cloned())
+            .filter(|b| b != &bond_ab)
+            .collect();
+
+        let tensor_a = self
+            .tensor(node_a_idx)
+            .ok_or_else(|| anyhow::anyhow!("swap_on_edge_on_session: tensor_a not found"))?
+            .clone();
+        let tensor_b = self
+            .tensor(node_b_idx)
+            .ok_or_else(|| anyhow::anyhow!("swap_on_edge_on_session: tensor_b not found"))?
+            .clone();
+
+        let site_indices_a: HashSet<tensor4all_core::DynIndex> =
+            tensor4all_core::TensorIndex::external_indices(&tensor_a)
+                .into_iter()
+                .filter(|i| i != &bond_ab && !other_bonds_a.contains(i))
+                .collect();
+        let site_indices_b: HashSet<tensor4all_core::DynIndex> =
+            tensor4all_core::TensorIndex::external_indices(&tensor_b)
+                .into_iter()
+                .filter(|i| i != &bond_ab && !other_bonds_b.contains(i))
+                .collect();
+        let all_site_indices: HashSet<_> = site_indices_a.union(&site_indices_b).cloned().collect();
+        let assigned_site_indices: HashSet<_> = a_side_sites.union(b_side_sites).cloned().collect();
+
+        if !a_side_sites.is_disjoint(b_side_sites) {
+            return Err(anyhow::anyhow!(
+                "swap_on_edge_on_session: a_side_sites and b_side_sites overlap"
+            ));
+        }
+        if assigned_site_indices != all_site_indices {
+            return Err(anyhow::anyhow!(
+                "swap_on_edge_on_session: scheduled site partition does not match current edge sites"
+            ));
+        }
+
+        let tensor_ab = tensor4all_core::contract_pair_on_session(
+            session,
+            &tensor_a,
+            &tensor_b,
+            tensor4all_core::PairwiseContractionOptions::new(),
+        )
+        .context("swap_on_edge_on_session: contract")?;
+
+        let ab_indices = tensor4all_core::TensorIndex::external_indices(&tensor_ab);
+        let left_inds: Vec<tensor4all_core::DynIndex> = ab_indices
+            .iter()
+            .filter(|i| other_bonds_a.contains(*i) || a_side_sites.contains(*i))
+            .cloned()
+            .collect();
+
+        let session = std::cell::RefCell::new(session);
+        let result = factorize_allowing_empty_side_with(
+            &tensor_ab,
+            &left_inds,
+            |tensor, left| {
+                tensor4all_core::factorize_on_session(
+                    &mut session.borrow_mut(),
+                    tensor,
+                    left,
+                    factorize_options,
+                )
+                .context("factorize_on_session")
+            },
+            |tensor, index, axis| {
+                tensor4all_core::stack_along_new_index_on_session(
+                    &mut session.borrow_mut(),
+                    &[tensor],
+                    index,
+                    axis,
+                )
+                .map_err(anyhow::Error::from)
+            },
+            |tensor, index, position| {
+                tensor4all_core::select_indices_on_session(
+                    &mut session.borrow_mut(),
+                    tensor,
+                    std::slice::from_ref(index),
+                    &[position],
+                )
+                .map_err(anyhow::Error::from)
+            },
+        )
+        .context("swap_on_edge_on_session: factorize")?;
+
+        self.replace_edge_bond(edge, result.bond_index)
+            .context("swap_on_edge_on_session: replace_edge_bond")?;
+        self.replace_tensor(node_a_idx, result.left)
+            .context("swap_on_edge_on_session: replace tensor_a")?;
+        self.replace_tensor(node_b_idx, result.right)
+            .context("swap_on_edge_on_session: replace tensor_b")?;
+        self.set_edge_ortho_towards(edge, Some(node_b_name))
+            .context("swap_on_edge_on_session: set_edge_ortho_towards")?;
+
+        Ok(())
+    }
+
+    /// Reorder site indices so that each full index ends up at the target node,
+    /// executing all internal contractions, factorizations, and canonicalization
+    /// on the caller-owned explicit
+    /// [`Session`](tensor4all_tensorbackend::explicit::Session).
+    ///
+    /// Mirrors [`Self::swap_site_indices`] without entering the process-global
+    /// default execution backend.
+    ///
+    /// # Arguments
+    /// * `target_assignment` - Map from full site index to target node name.
+    /// * `options` - Truncation options for each SVD (default: no truncation, exact).
+    /// * `session` - Caller-owned explicit execution session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] when the network is empty, when the
+    /// target assignment cannot produce a valid schedule (for example an unknown
+    /// target index), when any operand tensor touched by canonicalization,
+    /// transport, contraction, or factorization is not admitted by the explicit
+    /// session (such as an AD-tracked, device-resident, diagonal, or structured
+    /// payload; 0-step metadata paths do not enter `session`), or when
+    /// canonicalization, transport, or a per-edge swap fails on `session`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
+    /// use tensor4all_treetn::{SwapOptions, TreeTN};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    /// let idx_a = DynIndex::new_dyn(2);
+    /// let idx_b = DynIndex::new_dyn(2);
+    /// let bond = DynIndex::new_dyn(1);
+    /// let t0 = IdxTensor::from_dense_compact(vec![idx_a.clone(), bond.clone()], vec![1.0, 0.0])?;
+    /// let t1 = IdxTensor::from_dense_compact(vec![bond, idx_b.clone()], vec![1.0, 0.0])?;
+    /// let mut treetn = TreeTN::<IdxTensor, String>::from_tensors(
+    ///     vec![t0, t1],
+    ///     vec!["A".to_string(), "B".to_string()],
+    /// )?;
+    ///
+    /// let mut target = HashMap::new();
+    /// target.insert(idx_a.clone(), "B".to_string());
+    /// target.insert(idx_b.clone(), "A".to_string());
+    ///
+    /// treetn.swap_site_indices_on_session(&target, &SwapOptions::default(), &mut session)?;
+    ///
+    /// assert_eq!(
+    ///     treetn
+    ///         .site_index_network()
+    ///         .find_node_by_index(&idx_a)
+    ///         .map(|name| name.as_str()),
+    ///     Some("B")
+    /// );
+    /// assert!(treetn.is_canonicalized());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn swap_site_indices_on_session(
+        &mut self,
+        target_assignment: &HashMap<tensor4all_core::DynIndex, V>,
+        options: &swap::SwapOptions,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<(), TreeTNOperationError> {
+        if target_assignment.is_empty() {
+            return Ok(());
+        }
+
+        let current = swap::current_site_assignment(self);
+        let root = self
+            .node_names()
+            .into_iter()
+            .min()
+            .ok_or_else(|| anyhow::anyhow!("swap_site_indices_on_session: empty network"))?;
+        let schedule = swap::SwapSchedule::build(
+            self.site_index_network().topology(),
+            &current,
+            target_assignment,
+            &root,
+        )
+        .context("swap_site_indices_on_session: build schedule")?;
+
+        if schedule.steps.is_empty() {
+            return Ok(());
+        }
+
+        self.canonicalize_mut_on_session(
+            std::iter::once(schedule.root.clone()),
+            crate::options::CanonicalizationOptions::default(),
+            session,
+        )
+        .context("swap_site_indices_on_session: canonicalize")?;
+
+        let mut swap_factorize_options = FactorizeOptions::svd()
+            .with_canonical(Canonical::Left)
+            .with_svd_policy(
+                options
+                    .svd_policy
+                    .unwrap_or(tensor4all_core::SvdTruncationPolicy::new(0.0)),
+            );
+        if let Some(mr) = options.max_bond_dim {
+            swap_factorize_options = swap_factorize_options.with_max_bond_dim(mr);
+        }
+
+        for step in &schedule.steps {
+            for edge in step.transport_path.windows(2) {
+                let src_name = &edge[0];
+                let dst_name = &edge[1];
+                let src_idx = self.node_index(src_name).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "swap_site_indices_on_session: transport node {:?} not found",
+                        src_name
+                    )
+                })?;
+                let dst_idx = self.node_index(dst_name).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "swap_site_indices_on_session: transport node {:?} not found",
+                        dst_name
+                    )
+                })?;
+                self.sweep_edge_full_rank_on_session(
+                    src_idx,
+                    dst_idx,
+                    FactorizeAlg::QR,
+                    Canonical::Left,
+                    "swap_transport_on_session",
+                    session,
+                )
+                .context("swap_site_indices_on_session: transport")?;
+            }
+
+            let a_idx = self.node_index(&step.node_a).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "swap_site_indices_on_session: node {:?} not found",
+                    step.node_a
+                )
+            })?;
+            let b_idx = self.node_index(&step.node_b).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "swap_site_indices_on_session: node {:?} not found",
+                    step.node_b
+                )
+            })?;
+            self.swap_on_edge_on_session(
+                a_idx,
+                b_idx,
+                &step.a_side_sites,
+                &step.b_side_sites,
+                &swap_factorize_options,
+                session,
+            )
+            .context("swap_site_indices_on_session: swap_on_edge_on_session")?;
+            self.set_canonical_region([step.node_b.clone()])
+                .context("swap_site_indices_on_session: set_canonical_region")?;
         }
 
         Ok(())
