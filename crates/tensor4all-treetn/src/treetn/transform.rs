@@ -1162,7 +1162,7 @@ where
                 b,
                 tensor4all_core::PairwiseContractionOptions::default(),
             )
-            .map_err(|e| anyhow::anyhow!("Failed to contract tensors on session: {e}"))
+            .context("Failed to contract tensors on session")
         })
     }
 
@@ -1186,7 +1186,7 @@ where
                     left_inds,
                     factorize_options,
                 )
-                .map_err(|e| anyhow::anyhow!("Factorization on session failed: {e}"))
+                .context("Factorization on session failed")
             },
             |result, center, truncation_options| {
                 result

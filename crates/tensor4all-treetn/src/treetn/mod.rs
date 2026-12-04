@@ -2653,7 +2653,7 @@ where
                     left,
                     factorize_options,
                 )
-                .map_err(|e| anyhow::anyhow!("factorize_on_session: {e}"))
+                .context("factorize_on_session")
             },
             |tensor, index, axis| {
                 tensor4all_core::stack_along_new_index_on_session(
@@ -2705,10 +2705,11 @@ where
     ///
     /// Returns [`TreeTNOperationError`] when the network is empty, when the
     /// target assignment cannot produce a valid schedule (for example an unknown
-    /// target index), when any operand tensor is not admitted by the explicit
+    /// target index), when any operand tensor touched by canonicalization,
+    /// transport, contraction, or factorization is not admitted by the explicit
     /// session (such as an AD-tracked, device-resident, diagonal, or structured
-    /// payload), or when canonicalization, transport, or a per-edge swap fails
-    /// on `session`.
+    /// payload; 0-step metadata paths do not enter `session`), or when
+    /// canonicalization, transport, or a per-edge swap fails on `session`.
     ///
     /// # Examples
     ///

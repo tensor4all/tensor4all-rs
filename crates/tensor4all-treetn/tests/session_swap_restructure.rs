@@ -580,3 +580,277 @@ fn swap_and_restructure_on_session_reject_non_admitted_tensors() {
         assert_rejected("structured", t0, t1, s0, s1, &mut session);
     }
 }
+
+fn assert_has_typed_error_source<E: std::error::Error + 'static>(
+    label: &str,
+    err: &tensor4all_treetn::TreeTNOperationError,
+) {
+    assert!(
+        matches!(
+            err,
+            tensor4all_treetn::TreeTNOperationError::Operation { .. }
+        ),
+        "{label}: expected TreeTNOperationError::Operation, got {err:?}"
+    );
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    let mut found = false;
+    while let Some(source) = cur {
+        if source.downcast_ref::<E>().is_some() {
+            found = true;
+            break;
+        }
+        cur = source.source();
+    }
+    assert!(
+        found,
+        "{label}: expected {} in Error::source() chain, got {err:?}",
+        std::any::type_name::<E>()
+    );
+}
+
+#[test]
+fn swap_and_restructure_on_session_preserve_idx_tensor_error_source_chain() {
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+
+    // 1. AD-tracked: swap_site_indices_on_session, FuseOnly, LinearOperator::restructure_to_on_session
+    {
+        let s0 = DynIndex::new_dyn(2);
+        let s1 = DynIndex::new_dyn(2);
+        let bond = DynIndex::new_dyn(2);
+        let t0 = IdxTensor::from_dense(vec![s0.clone(), bond.clone()], vec![1.0, 0.2, -0.3, 0.9])
+            .unwrap()
+            .enable_grad()
+            .unwrap();
+        let t1 = IdxTensor::from_dense(vec![bond, s1.clone()], vec![0.5, -0.4, 0.7, 0.8]).unwrap();
+        let tn =
+            TreeTN::from_tensors(vec![t0, t1], vec!["A".to_string(), "B".to_string()]).unwrap();
+
+        let mut swap_target = HashMap::new();
+        swap_target.insert(s0.clone(), "B".to_string());
+        swap_target.insert(s1.clone(), "A".to_string());
+        let mut swap_tn = tn.clone();
+        let err = swap_tn
+            .swap_site_indices_on_session(&swap_target, &SwapOptions::default(), &mut session)
+            .unwrap_err();
+        assert_has_typed_error_source::<tensor4all_core::IdxTensorError>("swap AD-tracked", &err);
+
+        let mut fuse_target = SiteIndexNetwork::new();
+        fuse_target
+            .add_node("AB".to_string(), HashSet::from([s0.clone(), s1.clone()]))
+            .unwrap();
+        let err = tn
+            .restructure_to_on_session(&fuse_target, &RestructureOptions::default(), &mut session)
+            .unwrap_err();
+        assert_has_typed_error_source::<tensor4all_core::IdxTensorError>("fuse AD-tracked", &err);
+
+        let mut input = HashMap::new();
+        input.insert(
+            "A".to_string(),
+            IndexMapping {
+                true_index: DynIndex::new_dyn(2),
+                internal_index: s0.clone(),
+            },
+        );
+        let mut output = HashMap::new();
+        output.insert(
+            "B".to_string(),
+            IndexMapping {
+                true_index: DynIndex::new_dyn(2),
+                internal_index: s1.clone(),
+            },
+        );
+        let op = LinearOperator::new(tn, input, output);
+        let err = op
+            .restructure_to_on_session(&fuse_target, &RestructureOptions::default(), &mut session)
+            .unwrap_err();
+        assert_has_typed_error_source::<tensor4all_core::IdxTensorError>(
+            "LinearOperator AD-tracked",
+            &err,
+        );
+    }
+
+    // 2. SplitOnly on AD-tracked, diagonal, and structured single-node tensor
+    for label in ["AD-tracked", "diagonal", "structured"] {
+        let s0 = DynIndex::new_dyn(2);
+        let s1 = DynIndex::new_dyn(2);
+        let t = match label {
+            "AD-tracked" => {
+                IdxTensor::from_dense(vec![s0.clone(), s1.clone()], vec![1.0, 0.2, -0.3, 0.9])
+                    .unwrap()
+                    .enable_grad()
+                    .unwrap()
+            }
+            "diagonal" => {
+                IdxTensor::from_diag(vec![s0.clone(), s1.clone()], vec![1.0_f64, 2.0]).unwrap()
+            }
+            _ => tensor4all_core::structured_identity_tensor(
+                std::slice::from_ref(&s0),
+                std::slice::from_ref(&s1),
+                false,
+            )
+            .unwrap(),
+        };
+        let tn = TreeTN::from_tensors(vec![t], vec!["AB".to_string()]).unwrap();
+        let mut split_target = SiteIndexNetwork::new();
+        split_target
+            .add_node("A".to_string(), HashSet::from([s0]))
+            .unwrap();
+        split_target
+            .add_node("B".to_string(), HashSet::from([s1]))
+            .unwrap();
+        split_target
+            .add_edge(&"A".to_string(), &"B".to_string())
+            .unwrap();
+        let err = tn
+            .restructure_to_on_session(&split_target, &RestructureOptions::default(), &mut session)
+            .unwrap_err();
+        assert_has_typed_error_source::<tensor4all_core::FactorizeError>(
+            &format!("split {label}"),
+            &err,
+        );
+    }
+}
+
+#[test]
+fn swap_and_restructure_on_session_apply_nontrivial_truncation_without_global_backend() {
+    // 1. FuseOnly + nontrivial final_truncation (rank 4 -> rank 2)
+    {
+        let (tn, sites) = four_site_chain();
+        let mut target = SiteIndexNetwork::new();
+        target
+            .add_node(
+                "A".to_string(),
+                HashSet::from([sites[0].clone(), sites[1].clone()]),
+            )
+            .unwrap();
+        target
+            .add_node(
+                "B".to_string(),
+                HashSet::from([sites[2].clone(), sites[3].clone()]),
+            )
+            .unwrap();
+        target.add_edge(&"A".to_string(), &"B".to_string()).unwrap();
+
+        let opts = RestructureOptions {
+            final_truncation: Some(TruncationOptions::default().with_max_bond_dim(2)),
+            ..RestructureOptions::default()
+        };
+        let eager = tn
+            .restructure_to(&target, &opts)
+            .expect("eager FuseOnly truncated");
+        assert_eq!(eager.link_dims(), vec![2]);
+        let expected = eager.contract_to_tensor().unwrap();
+
+        let target_clone = target.clone();
+        let opts_clone = opts.clone();
+        let actual = run_while_global_held(
+            "restructure_to_on_session FuseOnly truncated",
+            move |session| {
+                tn.restructure_to_on_session(&target_clone, &opts_clone, session)
+                    .expect("session FuseOnly truncated")
+            },
+        );
+        assert_eq!(actual.link_dims(), vec![2]);
+        assert!(
+            actual
+                .contract_to_tensor()
+                .unwrap()
+                .distance(&expected)
+                .unwrap()
+                < 1e-12
+        );
+    }
+
+    // 2. SplitOnly + nontrivial final_sweep truncation (rank 4 -> <= 2)
+    {
+        let (tn, sites) = two_node_groups_of_two();
+        let mut target = SiteIndexNetwork::new();
+        for (i, s) in sites.iter().enumerate() {
+            target
+                .add_node(format!("s{i}"), HashSet::from([s.clone()]))
+                .unwrap();
+        }
+        target
+            .add_edge(&"s0".to_string(), &"s1".to_string())
+            .unwrap();
+        target
+            .add_edge(&"s1".to_string(), &"s2".to_string())
+            .unwrap();
+        target
+            .add_edge(&"s2".to_string(), &"s3".to_string())
+            .unwrap();
+
+        let opts = RestructureOptions {
+            split: SplitOptions::default()
+                .with_final_sweep(true)
+                .with_max_bond_dim(2),
+            ..RestructureOptions::default()
+        };
+        let eager = tn
+            .restructure_to(&target, &opts)
+            .expect("eager SplitOnly truncated");
+        assert!(eager.link_dims().iter().all(|&d| d <= 2));
+        let expected = eager.contract_to_tensor().unwrap();
+
+        let target_clone = target.clone();
+        let opts_clone = opts.clone();
+        let actual = run_while_global_held(
+            "restructure_to_on_session SplitOnly truncated",
+            move |session| {
+                tn.restructure_to_on_session(&target_clone, &opts_clone, session)
+                    .expect("session SplitOnly truncated")
+            },
+        );
+        assert!(actual.link_dims().iter().all(|&d| d <= 2));
+        assert!(
+            actual
+                .contract_to_tensor()
+                .unwrap()
+                .distance(&expected)
+                .unwrap()
+                < 1e-12
+        );
+    }
+
+    // 3. swap_site_indices_on_session + nontrivial max_bond_dim(2) truncation
+    {
+        let (tn, sites) = four_site_chain();
+        let mut target = HashMap::new();
+        target.insert(sites[0].clone(), "n3".to_string());
+        target.insert(sites[1].clone(), "n2".to_string());
+        target.insert(sites[2].clone(), "n1".to_string());
+        target.insert(sites[3].clone(), "n0".to_string());
+
+        let opts = SwapOptions {
+            max_bond_dim: Some(2),
+            svd_policy: None,
+        };
+        let mut eager = tn.clone();
+        eager
+            .swap_site_indices(&target, &opts)
+            .expect("eager swap truncated");
+        assert!(eager.link_dims().iter().all(|&d| d <= 2));
+        let expected = eager.contract_to_tensor().unwrap();
+
+        let target_clone = target.clone();
+        let opts_clone = opts.clone();
+        let actual =
+            run_while_global_held("swap_site_indices_on_session truncated", move |session| {
+                let mut working = tn;
+                working
+                    .swap_site_indices_on_session(&target_clone, &opts_clone, session)
+                    .expect("session swap truncated");
+                working
+            });
+        assert!(actual.link_dims().iter().all(|&d| d <= 2));
+        assert!(
+            actual
+                .contract_to_tensor()
+                .unwrap()
+                .distance(&expected)
+                .unwrap()
+                < 1e-12
+        );
+    }
+}
