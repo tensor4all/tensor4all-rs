@@ -310,13 +310,13 @@ fn exact_patched_fourier_on_an_engine_keeps_the_serial_bonds() {
             &mut engine,
         )
         .unwrap();
-        let bonds = |result: &tensor4all_quanticstransform::MergeRefineResult<usize>| {
+        let bond_profiles = |result: &tensor4all_quanticstransform::MergeRefineResult<usize>| {
             result
                 .regions()
-                .flat_map(|(_, terms)| terms.iter().map(|term| term.max_bond_dim()))
+                .flat_map(|(_, terms)| terms.iter().map(|term| term.data().link_dims()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(bonds(&explicit), bonds(&serial), "n = {n}");
+        assert_eq!(bond_profiles(&explicit), bond_profiles(&serial), "n = {n}");
         let (explicit_report, serial_report) = (explicit.report(), serial.report());
         assert_eq!(
             (
