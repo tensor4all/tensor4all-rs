@@ -464,6 +464,163 @@ fn exact_patched_fourier_on_an_engine_keeps_the_serial_bonds() {
     }
 }
 
+/// Assert that the explicit-engine result reproduces the serial one: the same
+/// stored bonds, the same integer report fields and level counts, bounds that
+/// agree to roundoff, and the same dense transform.
+fn assert_engine_matches_serial(
+    explicit: &tensor4all_quanticstransform::MergeRefineResult<usize>,
+    serial: &tensor4all_quanticstransform::MergeRefineResult<usize>,
+    label: &str,
+) {
+    let bond_profiles = |result: &tensor4all_quanticstransform::MergeRefineResult<usize>| {
+        result
+            .regions()
+            .flat_map(|(_, terms)| terms.iter().map(|term| term.data().link_dims()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bond_profiles(explicit), bond_profiles(serial), "{label}");
+    let (e, s) = (explicit.report(), serial.report());
+    for (name, explicit_count, serial_count) in [
+        (
+            "applied_operator_count",
+            e.applied_operator_count,
+            s.applied_operator_count,
+        ),
+        ("additions", e.additions, s.additions),
+        ("projections", e.projections, s.projections),
+        ("dropped_terms", e.dropped_terms, s.dropped_terms),
+        (
+            "compression_attempts",
+            e.compression_attempts,
+            s.compression_attempts,
+        ),
+        ("compressions", e.compressions, s.compressions),
+        ("refined_regions", e.refined_regions, s.refined_regions),
+        ("stopped_regions", e.stopped_regions, s.stopped_regions),
+        ("pruned_regions", e.pruned_regions, s.pruned_regions),
+        ("region_count", e.region_count, s.region_count),
+        ("term_count", e.term_count, s.term_count),
+        ("max_bond_dim", e.max_bond_dim, s.max_bond_dim),
+        (
+            "max_transient_bond_dim",
+            e.max_transient_bond_dim,
+            s.max_transient_bond_dim,
+        ),
+        (
+            "logical_parameters",
+            e.logical_parameters,
+            s.logical_parameters,
+        ),
+    ] {
+        assert_eq!(explicit_count, serial_count, "{label}: {name}");
+    }
+    assert_eq!(e.work_items_per_level, s.work_items_per_level, "{label}");
+    assert_eq!(e.level_count, s.level_count, "{label}");
+    for (name, explicit_bound, serial_bound) in [
+        ("error_bound", e.error_bound, s.error_bound),
+        (
+            "application_error_bound",
+            e.application_error_bound,
+            s.application_error_bound,
+        ),
+        ("dropped_error", e.dropped_error, s.dropped_error),
+    ] {
+        assert!(
+            (explicit_bound - serial_bound).abs() <= 1e-10 * serial_bound.abs().max(1.0),
+            "{label}: {name} {explicit_bound} vs serial {serial_bound}"
+        );
+    }
+    let difference = result_dense(explicit)
+        .sub(&result_dense(serial))
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(
+        difference <= ROUND_OFF,
+        "{label}: dense difference {difference}"
+    );
+}
+
+#[test]
+fn measured_and_certified_engine_routes_match_serial_with_and_without_spectators() {
+    // Review of #1608: with a spectator site the operator covers only part of
+    // the state, so a compact structured identity fills the gap node. The
+    // serial route accepted these configurations while the engine route
+    // failed in the measured Naive, Zip-up and Fit kernels.
+    let sites: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let input = values(sites.len());
+    let tree = chain(&sites, &input, &[0, 1, 2, 3]);
+    // The spectator geometry fixes s3 in some patches; with every site
+    // selected, only a prefix of the selected axes may be fixed.
+    let spectator_state = partition(
+        &tree,
+        &[
+            vec![(sites[0].clone(), 0)],
+            vec![(sites[0].clone(), 1), (sites[3].clone(), 0)],
+            vec![(sites[0].clone(), 1), (sites[3].clone(), 1)],
+        ],
+    );
+    let full_state = partition(
+        &tree,
+        &[vec![(sites[0].clone(), 0)], vec![(sites[0].clone(), 1)]],
+    );
+    let mut engine = CpuEngine::serial();
+    for (geometry, state, selected) in [
+        ("spectator s3", &spectator_state, sites[..3].to_vec()),
+        ("full coverage", &full_state, sites.clone()),
+    ] {
+        let axes = [selected];
+        for (name, application) in [
+            (
+                "naive",
+                OperatorApplication::Measured(ApplyOptions::naive()),
+            ),
+            (
+                "zipup",
+                OperatorApplication::Measured(ApplyOptions::zipup().with_max_bond_dim(3)),
+            ),
+            (
+                "fit",
+                OperatorApplication::Measured(ApplyOptions::fit().with_max_bond_dim(3)),
+            ),
+            ("certified", OperatorApplication::certified(0.5)),
+        ] {
+            let label = format!("{geometry}, {name}");
+            let mut options = PatchedFourierOptions::default();
+            options.tolerance.rtol = 0.0;
+            options.tolerance.atol = 10.0;
+            options.merge_refine.application = application;
+            let serial =
+                patched_fourier_transform(state, &0, &axes, FourierOptions::forward(), &options)
+                    .unwrap_or_else(|error| panic!("{label}: serial route failed: {error}"));
+            let explicit = with_global_backend_held(|| {
+                patched_fourier_transform_with_engine(
+                    state,
+                    &0,
+                    &axes,
+                    FourierOptions::forward(),
+                    &options,
+                    &mut engine,
+                )
+            })
+            .unwrap_or_else(|error| panic!("{label}: engine route failed: {error}"));
+            assert_engine_matches_serial(&explicit, &serial, &label);
+            let expected = dft(&input, &logical_layout(&sites, &axes), -1.0, true);
+            let expected = IdxTensor::from_dense(sites.clone(), expected).unwrap();
+            let error = result_dense(&explicit)
+                .sub(&expected)
+                .unwrap()
+                .norm()
+                .unwrap();
+            assert!(
+                error <= explicit.report().error_bound + ROUND_OFF,
+                "{label}: error {error} above bound {}",
+                explicit.report().error_bound
+            );
+        }
+    }
+}
+
 /// A chain whose nodes hold two sites each (the last may hold one), so a
 /// one-site-per-node operator must be fused onto it by contraction.
 fn grouped_chain(sites: &[DynIndex], values: &[Complex64]) -> TreeTN<IdxTensor, usize> {
