@@ -145,11 +145,11 @@ fn bond_dims(network: &TreeTN<IdxTensor, usize>, edges: &[(usize, usize)]) -> Ve
 /// The dense tensor of `network`, read back to host storage.
 fn dense(network: &TreeTN<IdxTensor, usize>, leaves: &dyn LeafOps<IdxTensor>) -> IdxTensor {
     let dense = network.contract_to_tensor_with_leaves(leaves).unwrap();
-    IdxTensor::from_storage(dense.indices().to_vec(), dense.to_storage().unwrap()).unwrap()
+    dense.to_compact().unwrap()
 }
 
 fn host(tensor: &IdxTensor) -> IdxTensor {
-    IdxTensor::from_storage(tensor.indices().to_vec(), tensor.to_storage().unwrap()).unwrap()
+    tensor.to_compact().unwrap()
 }
 
 fn check<T: TensorElement>(

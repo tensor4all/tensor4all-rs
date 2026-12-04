@@ -1247,7 +1247,7 @@ pub fn structured_identity_tensor(
         )
     }
     .map_err(|err| IdxTensorError::operation(OP, err))?;
-    IdxTensor::from_structured_storage(indices, Arc::new(storage))
+    IdxTensor::from_storage(indices, Arc::new(storage))
 }
 
 /// Combine two all-ones structured identity/bridge or dimension-one tensors
@@ -1289,22 +1289,7 @@ pub fn structured_outer_product_ones(
                 anyhow::anyhow!("{side} operand must hold compact host storage"),
             )
         })?;
-        let is_ones = if let Ok(Some(slice)) = storage.payload_f64_col_major_view_if_contiguous() {
-            slice.iter().all(|&v| v == 1.0_f64)
-        } else if let Ok(Some(slice)) = storage.payload_c64_col_major_view_if_contiguous() {
-            slice
-                .iter()
-                .all(|&v| v == num_complex::Complex64::new(1.0, 0.0))
-        } else if let Ok(Some(slice)) = storage.payload_f32_col_major_view_if_contiguous() {
-            slice.iter().all(|&v| v == 1.0_f32)
-        } else if let Ok(Some(slice)) = storage.payload_c32_col_major_view_if_contiguous() {
-            slice
-                .iter()
-                .all(|&v| v == num_complex::Complex32::new(1.0, 0.0))
-        } else {
-            false
-        };
-        if !is_ones {
+        if !super::idx_tensor::payload_is_all_ones(storage.as_ref()) {
             return Err(IdxTensorError::operation(
                 OP,
                 anyhow::anyhow!("{side} operand payload must be all ones"),
@@ -1379,7 +1364,7 @@ pub fn structured_outer_product_ones(
         )
     }
     .map_err(|err| IdxTensorError::operation(OP, err))?;
-    IdxTensor::from_structured_storage(indices, Arc::new(storage))
+    IdxTensor::from_storage(indices, Arc::new(storage))
 }
 
 /// Elementwise complex conjugate of a dense host tensor on a caller-held explicit session.

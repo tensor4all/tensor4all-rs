@@ -170,7 +170,7 @@ fn structured_contraction_does_not_install_logical_dense_cache() {
 
     assert_eq!(result.storage_kind(), StorageKind::Structured);
     assert!(result.eager_cache.get().is_none());
-    assert_eq!(result.storage().unwrap().payload_len(), n * 3);
+    assert_eq!(result.to_storage().unwrap().payload_len(), n * 3);
 }
 
 #[test]

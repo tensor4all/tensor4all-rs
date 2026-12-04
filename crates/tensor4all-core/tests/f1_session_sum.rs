@@ -3,13 +3,11 @@
 //! The reduction must agree with `IdxTensor::sum` for every dense host representation this slice serves -
 //! including the narrow `f32`/`c32` payloads - and must refuse what it does not serve instead of falling back.
 
-use std::sync::Arc;
-
 use num_complex::{Complex32, Complex64};
 use tensor4all_core::index::DefaultIndex as Index;
 use tensor4all_core::{sum_on_session, IdxTensor};
 use tensor4all_tensorbackend::CpuBackend;
-use tensor4all_tensorbackend::{CpuExecutionContext, Storage};
+use tensor4all_tensorbackend::CpuExecutionContext;
 
 fn session_context() -> CpuExecutionContext {
     let backend = CpuBackend::with_threads(1).expect("1T CPU backend");
@@ -30,11 +28,7 @@ fn sum_on_session_matches_the_dense_expansion_and_the_compatibility_route() {
         ),
         (
             "from_storage",
-            IdxTensor::from_storage(
-                vec![i.clone(), k.clone()],
-                Arc::new(Storage::from_dense_col_major(values.clone(), &[2, 3]).expect("storage")),
-            )
-            .unwrap(),
+            IdxTensor::from_dense_compact(vec![i.clone(), k.clone()], values.clone()).unwrap(),
         ),
         (
             "rank zero",
@@ -166,11 +160,7 @@ fn complex_values_keep_compatibility_parity_through_every_accepted_representatio
     ];
 
     let dense = IdxTensor::from_dense(vec![i.clone(), k.clone()], values.clone()).unwrap();
-    let stored = IdxTensor::from_storage(
-        vec![i.clone(), k.clone()],
-        Arc::new(Storage::from_dense_col_major(values.clone(), &[2, 2]).expect("storage")),
-    )
-    .unwrap();
+    let stored = IdxTensor::from_dense_compact(vec![i.clone(), k.clone()], values.clone()).unwrap();
     let rank_zero = IdxTensor::from_dense(Vec::new(), vec![Complex64::new(-2.0, 3.0)]).unwrap();
 
     for (label, tensor, expected) in [
@@ -238,11 +228,16 @@ fn a_zero_length_axis_returns_the_folds_identity_and_leaves_the_session_usable()
 
     // An empty reduction domain folds to the operation's unit, so both routes answer 0 over the empty
     // payload instead of one of them refusing it.
-    let empty = IdxTensor::from_storage(
-        vec![empty_index.clone(), k.clone()],
-        Arc::new(Storage::from_dense_col_major(Vec::<f64>::new(), &[0, 3]).expect("storage")),
-    )
-    .unwrap();
+    let empty =
+        // `from_dense_compact` refuses a zero-length axis; one class per axis is a dense layout.
+        IdxTensor::from_structured(
+            vec![empty_index.clone(), k.clone()],
+            Vec::<f64>::new(),
+            vec![0, 3],
+            vec![1, 0],
+            vec![0, 1],
+        )
+        .unwrap();
     let compatibility = empty.sum().expect("compatibility sum");
     assert_eq!(
         compatibility.real(),

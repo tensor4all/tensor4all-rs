@@ -10,7 +10,7 @@ use tensor4all_core::{
     contract_pair, contract_pair_on_session, ExecutionContext, IdxTensor,
     PairwiseContractionOptions,
 };
-use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext, Storage};
+use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
 
 /// Deterministic pseudo-random values in [-1, 1).
 fn values(len: usize, seed: u64) -> Vec<f64> {
@@ -77,12 +77,10 @@ fn operand(
             IdxTensor::from_dense_in(handle, indices.to_vec(), complex_values(len, seed)).unwrap()
         }
         (Scalar::F64, Repr::Materialized) => {
-            let storage = Storage::from_dense_col_major(values(len, seed), &dims).unwrap();
-            IdxTensor::from_storage(indices.to_vec(), Arc::new(storage)).unwrap()
+            IdxTensor::from_dense_compact(indices.to_vec(), values(len, seed)).unwrap()
         }
         (Scalar::C64, Repr::Materialized) => {
-            let storage = Storage::from_dense_col_major(complex_values(len, seed), &dims).unwrap();
-            IdxTensor::from_storage(indices.to_vec(), Arc::new(storage)).unwrap()
+            IdxTensor::from_dense_compact(indices.to_vec(), complex_values(len, seed)).unwrap()
         }
     }
 }

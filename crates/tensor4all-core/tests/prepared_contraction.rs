@@ -84,10 +84,7 @@ fn prepared_structured_contraction_stays_compact() {
 
     let result = plan.execute(&[&a, &b, &c]).unwrap();
     assert_eq!(result.indices(), &[i, output]);
-    assert_eq!(
-        result.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
+    assert_eq!(result.storage_kind(), StorageKind::Diagonal);
     assert_eq!(
         result.to_vec::<f64>().unwrap(),
         vec![4.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 18.0]
@@ -105,10 +102,7 @@ fn prepared_structured_contraction_supports_mixed_dtype() {
     let a = IdxTensor::from_diag(vec![i, k], vec![1.0_f32, 2.0]).unwrap();
 
     let result = plan.execute(&[&a, &b]).unwrap();
-    assert_eq!(
-        result.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
+    assert_eq!(result.storage_kind(), StorageKind::Diagonal);
     assert!(result.is_f64());
     assert_eq!(result.to_vec::<f64>().unwrap(), vec![3.0, 0.0, 0.0, 8.0]);
 }
@@ -167,10 +161,7 @@ fn prepared_structured_contraction_preserves_gradients() {
         .backward()
         .unwrap();
     let gradient = a.grad().unwrap().unwrap();
-    assert_eq!(
-        gradient.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
+    assert_eq!(gradient.storage_kind(), StorageKind::Diagonal);
     assert_eq!(
         gradient.to_vec::<f64>().unwrap(),
         vec![15.0, 0.0, 0.0, 24.0]
@@ -277,10 +268,7 @@ fn assert_structured_gradient_dispatch(retained: bool) {
         let expected = IdxTensor::from_diag(expected_indices, vec![15.0_f64, 48.0]).unwrap();
         assert!(result.is_f64());
         assert!(result.isapprox(&expected, 1e-12, 0.0).unwrap());
-        assert_eq!(
-            result.storage().unwrap().storage_kind(),
-            StorageKind::Diagonal
-        );
+        assert_eq!(result.storage_kind(), StorageKind::Diagonal);
         result.sum().unwrap().backward().unwrap();
         assert_eq!(
             a.grad().unwrap().unwrap().to_vec::<f64>().unwrap(),

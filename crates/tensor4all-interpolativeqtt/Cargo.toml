@@ -15,7 +15,17 @@ description = "Interpolative Quantics Tensor Train construction"
 # Lane fan-out over caller-owned engines.
 parallel = ["dep:hataori", "dep:hataori-tenferro"]
 
+# Mutually exclusive MPI transports over the same caller-owned lanes.
+hataori-mpi = ["hataori-mpi-core", "hataori/mpi", "dep:mpi"]
+hataori-mpi-rsmpi-rt = ["hataori-mpi-core", "hataori/rsmpi-rt", "dep:mpi-rt"]
+# Internal-purpose shared wire/scheduler support; select a transport above.
+hataori-mpi-core = ["parallel", "dep:serde", "dep:num-complex", "num-complex/serde", "hataori/rayon"]
+
 [dependencies]
+serde = { workspace = true, optional = true }
+num-complex = { workspace = true, optional = true }
+mpi = { workspace = true, optional = true }
+mpi-rt = { workspace = true, optional = true }
 hataori = { workspace = true, optional = true }
 hataori-tenferro = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -38,3 +48,7 @@ approx.workspace = true
 num-complex.workspace = true
 quanticsgrids.workspace = true
 rand.workspace = true
+
+[[example]]
+name = "patched_mpi"
+required-features = ["hataori-mpi-core"]

@@ -3,13 +3,11 @@
 //! The session route must agree with `IdxTensor::permute` on values, layout and indices for the dense host
 //! representations this slice serves, and must refuse what it does not serve instead of falling back.
 
-use std::sync::Arc;
-
 use num_complex::{Complex32, Complex64};
 use tensor4all_core::index::{DefaultIndex as Index, DynIndex};
 use tensor4all_core::{permute_on_session, IdxTensor};
 use tensor4all_tensorbackend::CpuBackend;
-use tensor4all_tensorbackend::{CpuExecutionContext, Storage};
+use tensor4all_tensorbackend::CpuExecutionContext;
 
 fn session_context() -> CpuExecutionContext {
     let backend = CpuBackend::with_threads(1).expect("1T CPU backend");
@@ -32,11 +30,9 @@ fn permutation_matches_the_compatibility_route_and_an_independent_oracle() {
 
     let dense =
         IdxTensor::from_dense(vec![i.clone(), j.clone(), k.clone()], values.clone()).unwrap();
-    let stored = IdxTensor::from_storage(
-        vec![i.clone(), j.clone(), k.clone()],
-        Arc::new(Storage::from_dense_col_major(values.clone(), &[2, 3, 2]).expect("storage")),
-    )
-    .unwrap();
+    let stored =
+        IdxTensor::from_dense_compact(vec![i.clone(), j.clone(), k.clone()], values.clone())
+            .unwrap();
 
     for (label, tensor) in [("dense", dense), ("from_storage", stored)] {
         for perm in [vec![2, 1, 0], vec![1, 2, 0], vec![0, 2, 1]] {

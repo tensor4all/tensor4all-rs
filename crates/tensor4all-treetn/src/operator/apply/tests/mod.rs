@@ -1408,13 +1408,13 @@ fn naive_apply_noncontiguous_bonded_identity_uses_compact_bridge_delta() {
     let middle = extended.mpo.node_index(&sites[1].0).unwrap();
     let middle_tensor = extended.mpo.tensor(middle).unwrap();
 
+    assert_eq!(middle_tensor.storage_kind(), StorageKind::Structured);
     assert_eq!(
-        middle_tensor.storage().unwrap().storage_kind(),
-        StorageKind::Structured
+        middle_tensor.compact_layout().unwrap().payload_dims(),
+        &[2, 2]
     );
-    assert_eq!(middle_tensor.storage().unwrap().payload_dims(), &[2, 2]);
     assert_eq!(
-        middle_tensor.storage().unwrap().axis_classes(),
+        middle_tensor.compact_layout().unwrap().axis_classes(),
         &[0, 0, 1, 1]
     );
 

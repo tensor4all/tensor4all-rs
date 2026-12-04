@@ -489,7 +489,7 @@ where
 ///
 /// # Errors
 /// Returns the same errors as [`interpolate_chebyshev_patches`], plus
-/// [`InterpolativeQttError::FanOut`] if the lane executor fails. In a wave with
+/// [`InterpolativeQttError::LaneExecution`] if the lane executor fails. In a wave with
 /// several evaluator failures, the first box in canonical wave order wins.
 ///
 /// # Examples
@@ -534,7 +534,7 @@ where
         hataori::map_in_lanes(lanes, wave, |work, engine| {
             Ok::<_, std::convert::Infallible>(box_body(&plan, &evaluate, work, engine))
         })
-        .map_err(InterpolativeQttError::FanOut)?
+        .map_err(InterpolativeQttError::LaneExecution)?
         .into_iter()
         .collect()
     })?;

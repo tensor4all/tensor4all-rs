@@ -13,7 +13,7 @@ use tensor4all_core::{
     PairwiseContractionOptions,
 };
 use tensor4all_tensorbackend::CpuBackend;
-use tensor4all_tensorbackend::{CpuExecutionContext, Storage};
+use tensor4all_tensorbackend::CpuExecutionContext;
 
 fn cpu_context() -> CpuExecutionContext {
     let backend = CpuBackend::with_threads(1).expect("1T CPU backend");
@@ -297,7 +297,12 @@ fn the_entry_point_and_its_helpers_contain_no_default_context_entry() {
         "default_cpu_execution_context",
         "with_default_session",
         "explicit::detach",
-        ".storage()",
+        ".to_storage()",
+        // Public compact wrappers that snapshot through `to_storage` internally.
+        ".compact_layout()",
+        ".payload_to_vec",
+        ".to_compact()",
+        ".delta_index_groups()",
         "ensure_storage_ready",
         // Scalar publication must take the value from the concrete result: `AnyScalar::from_tensor`
         // extracts it through the tensor's eager representation, which adopts a freshly materialized
@@ -459,8 +464,9 @@ fn fresh_storage_operands_and_same_session_recovery_are_served() {
     let j = Index::new_dyn(3);
 
     // A fresh `from_storage` operand: materialized host storage that never went through an eager value.
-    let lhs_storage = Storage::from_dense_col_major(vec![1.0_f64, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
-    let lhs = IdxTensor::from_storage(vec![i.clone(), k.clone()], Arc::new(lhs_storage)).unwrap();
+    let lhs =
+        IdxTensor::from_dense_compact(vec![i.clone(), k.clone()], vec![1.0_f64, 2.0, 3.0, 4.0])
+            .unwrap();
     let rhs = IdxTensor::from_dense(
         vec![k.clone(), j.clone()],
         vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],

@@ -99,7 +99,7 @@ what keeps the public API stable while the kernels underneath are replaced.
 | Layer | Repositories and crates | Entry point from this workspace |
 | --- | --- | --- |
 | Frontends | [`Tensor4all.jl`](https://github.com/tensor4all/Tensor4all.jl); the `tensor4all-capi` (C FFI) and `tensor4all-py` crates in this workspace | this workspace is what they build on |
-| Algorithms | this repository; [`quanticsgrids-rs`](https://github.com/tensor4all/quanticsgrids-rs); [`hataori-rs`](https://github.com/tensor4all/hataori-rs) | `quanticsgrids` through `tensor4all-quanticstci`, `tensor4all-quanticstransform`, `tensor4all-treetci` and `tensor4all-interpolativeqtt`; `hataori` / `hataori-tenferro` through `tensor4all-partitionedtreetn` and the optional `parallel` feature of `tensor4all-interpolativeqtt` |
+| Algorithms | this repository; [`quanticsgrids-rs`](https://github.com/tensor4all/quanticsgrids-rs); [`hataori-rs`](https://github.com/tensor4all/hataori-rs) | `quanticsgrids` through `tensor4all-quanticstci`, `tensor4all-quanticstransform`, `tensor4all-treetci` and `tensor4all-interpolativeqtt`; `hataori` / `hataori-tenferro` through `tensor4all-partitionedtreetn` and the optional `parallel` / MPI features of `tensor4all-interpolativeqtt` |
 | Tensor runtime | [`tenferro-rs`](https://github.com/tensor4all/tenferro-rs) (caller-owned engines); [`computegraph-rs`](https://github.com/tensor4all/computegraph-rs) | `tensor4all-tensorbackend` |
 | Kernel providers | [`cpueinsum-rs`](https://github.com/tensor4all/cpueinsum-rs), [`tcontract-rs`](https://github.com/tensor4all/tcontract-rs), [`tlinalg-rs`](https://github.com/tensor4all/tlinalg-rs) | none: reached inside tenferro-rs |
 | Foundation | [`strided-rs`](https://github.com/tensor4all/strided-rs), `colmat` ([`faer` fork](https://github.com/tensor4all/faer), formerly `t4a-faer`) | none: reached inside the kernel providers and colmat |
@@ -241,7 +241,7 @@ requirements onto unrelated generic code.
 | Crate | Description |
 |-------|-------------|
 | **quanticstransform** | Constructs TreeTN Fourier operators (including explicit multi-axis layouts). The optional `partitioned` feature provides lazy patched Fourier transforms on one tree path. The default `simplett-transforms` feature provides shift, flip, affine, and other transforms that use SimpleTT. |
-| **interpolativeqtt** | Native TreeTN interpolative QTT construction on a coarse grid, returning ordered physical indices. See the [interpolative-QTT tutorial](tutorials/quantics-basics/interpolative-qtt.md). |
+| **interpolativeqtt** | Native TreeTN interpolative QTT construction on a coarse grid, returning ordered physical indices; adaptive dyadic patches can be distributed over caller-owned lanes and MPI ranks. See the [interpolative-QTT tutorial](tutorials/quantics-basics/interpolative-qtt.md). |
 
 ### Applications
 

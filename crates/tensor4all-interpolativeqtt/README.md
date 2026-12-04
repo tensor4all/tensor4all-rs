@@ -63,3 +63,28 @@ lane contract; the inherited node values travel inside each lane's work item.
 The [guide tutorial](../../docs/book/src/tutorials/quantics-basics/interpolative-qtt.md#independent-dyadic-patches)
 links an executable complex 2D construction, TreeTN embedding and patched
 Fourier reference check.
+
+Optional `hataori-mpi` (system MPI) or `hataori-mpi-rsmpi-rt` (MPIwrapper
+runtime loading) adds `interpolate_patched_nd_mpi(world, lanes, root, ...)`.
+Select exactly one MPI feature. Every rank supplies the same configuration and
+lane count, and a rank-independent off-grid evaluator. Call on the MPI
+initialization thread with FUNNELED or stronger support. Root receives
+`Some(patches)` in canonical prefix order; peers receive `None`.
+
+Each rank supplies P engines of B threads, for P × B numerical threads plus
+coordinator overhead. Scheduling uses Outer, batch size P and no prefetch;
+narrow waves leave lanes idle. MPI sends compressed column-major chain cores,
+preserving their values and gauge while rebuilding fresh indices and dropping
+canonical-region metadata. MPI patch errors converge as `FanOut { message }`
+on every rank and cannot preserve a callback's Rust source identity. Root
+refinement-limit errors remain typed there; peers receive the agreed diagnostic
+in `FanOut`. The former local-lane `FanOut(MapInError)` is now `LaneExecution`.
+
+The runnable asserted example is `examples/patched_mpi.rs`: build with
+`cargo build -p tensor4all-interpolativeqtt --features hataori-mpi --example patched_mpi`
+and launch `mpiexec -n 2 target/debug/examples/patched_mpi`. For runtime MPI,
+select `hataori-mpi-rsmpi-rt` instead and set `MPI_RT_LIB` to an absolute
+MPIwrapper shared-library path. Open MPI run as root also needs
+`--allow-run-as-root`; local oversubscription may need `--oversubscribe`.
+`scripts/check-interpolativeqtt-mpi.sh` launches the numerical, concurrency,
+error-convergence and execution-ownership tests at one and two ranks.

@@ -193,7 +193,7 @@ where
 ///
 /// # Errors
 /// Returns the same errors as [`interpolate_patched_nd`], plus
-/// [`InterpolativeQttError::FanOut`] if the lane executor fails. In a wave with
+/// [`InterpolativeQttError::LaneExecution`] if the lane executor fails. In a wave with
 /// several evaluator failures, the first box in canonical wave order wins.
 ///
 /// # Examples
@@ -235,7 +235,7 @@ where
         hataori::map_in_lanes(lanes, wave, |patch, engine| {
             Ok::<_, std::convert::Infallible>(patch_body(&plan, &evaluate, patch, engine))
         })
-        .map_err(InterpolativeQttError::FanOut)?
+        .map_err(InterpolativeQttError::LaneExecution)?
         .into_iter()
         .collect()
     })
@@ -339,17 +339,40 @@ fn run_waves<T: InterpolativeScalar>(
     plan: &Plan<'_, T>,
     mut run: impl FnMut(Vec<BoxSpec>) -> Result<Vec<PatchOutcome>>,
 ) -> Result<Vec<InterpolativePatch>> {
-    let mut wave = vec![BoxSpec {
-        domain: plan.domain.clone(),
-        prefix: vec![vec![]; plan.domain.ndims()],
-        depth: 0,
-    }];
-    let mut accepted = Vec::new();
-    while !wave.is_empty() {
-        // Save only metadata for refinement; tensors remain owned by the outcome.
-        let results = run(wave)?;
+    let mut state = WaveState::new(plan);
+    while !state.wave.is_empty() {
+        let results = run(std::mem::take(&mut state.wave))?;
+        state.advance(plan, results)?;
+    }
+    Ok(state.finish())
+}
+
+/// Shared breadth-first acceptance and splitting, owned by the MPI root only.
+struct WaveState {
+    wave: Vec<BoxSpec>,
+    accepted: Vec<InterpolativePatch>,
+}
+
+impl WaveState {
+    fn new<T: InterpolativeScalar>(plan: &Plan<'_, T>) -> Self {
+        Self {
+            wave: vec![BoxSpec {
+                domain: plan.domain.clone(),
+                prefix: vec![vec![]; plan.domain.ndims()],
+                depth: 0,
+            }],
+            accepted: Vec::new(),
+        }
+    }
+
+    fn advance<T: InterpolativeScalar>(
+        &mut self,
+        plan: &Plan<'_, T>,
+        results: Vec<PatchOutcome>,
+    ) -> Result<()> {
         let mut next = Vec::new();
-        let mut leaves = accepted
+        let mut leaves = self
+            .accepted
             .len()
             .checked_add(results.len())
             .ok_or_else(|| invalid_argument("patch count overflows"))?;
@@ -363,7 +386,7 @@ fn run_waves<T: InterpolativeScalar>(
             if patch.error_estimate <= plan.options.tolerance
                 && plan.options.max_bond_dim.is_none_or(|cap| rank <= cap)
             {
-                accepted.push(patch);
+                self.accepted.push(patch);
                 continue;
             }
             if depth >= plan.max_depth {
@@ -395,10 +418,14 @@ fn run_waves<T: InterpolativeScalar>(
             }
         }
         next.sort_by(|a, b| a.prefix.cmp(&b.prefix));
-        wave = next;
+        self.wave = next;
+        Ok(())
     }
-    accepted.sort_by(|a, b| a.prefix.cmp(&b.prefix));
-    Ok(accepted)
+
+    fn finish(mut self) -> Vec<InterpolativePatch> {
+        self.accepted.sort_by(|a, b| a.prefix.cmp(&b.prefix));
+        self.accepted
+    }
 }
 
 fn patch_body<T, F, E>(
@@ -756,3 +783,6 @@ fn validate(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(feature = "hataori-mpi", feature = "hataori-mpi-rsmpi-rt"))]
+pub(crate) mod mpi;
