@@ -1062,6 +1062,86 @@ where
         ))
     }
 
+    /// Restructure the underlying MPO to match `target` on a caller-owned
+    /// explicit [`Session`](tensor4all_tensorbackend::explicit::Session) and
+    /// move every input/output mapping to the node owning its internal index.
+    ///
+    /// Mirrors [`Self::restructure_to`] without entering the process-global
+    /// default execution backend.
+    ///
+    /// # Arguments
+    /// * `target` - Target [`SiteIndexNetwork`] describing the final MPO topology and site grouping.
+    /// * `options` - [`RestructureOptions`] configuring split, swap, and optional final truncation.
+    /// * `session` - Caller-owned explicit execution session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] when `target` is incompatible with
+    /// `self.mpo()`, when any operand tensor is not admitted by the explicit
+    /// session (such as an AD-tracked, device-resident, diagonal, or structured
+    /// payload), when restructuring the MPO on `session` fails, or when an
+    /// internal mapping index is absent from `target`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::{HashMap, HashSet};
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
+    /// use tensor4all_treetn::{
+    ///     IndexMapping, LinearOperator, RestructureOptions, SiteIndexNetwork, TreeTN,
+    /// };
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    /// let (in_true, out_true) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// let (in_int, out_int) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// let mpo = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense_compact(
+    ///         vec![in_int.clone(), out_int.clone()],
+    ///         vec![1.0, 0.0, 0.0, 1.0],
+    ///     )?],
+    ///     vec![0usize],
+    /// )?;
+    /// let mut input_mapping = HashMap::new();
+    /// input_mapping.insert(0usize, IndexMapping { true_index: in_true, internal_index: in_int.clone() });
+    /// let mut output_mapping = HashMap::new();
+    /// output_mapping.insert(0usize, IndexMapping { true_index: out_true, internal_index: out_int.clone() });
+    /// let op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    /// let mut target = SiteIndexNetwork::new();
+    /// target.add_node("site".to_string(), HashSet::from([in_int, out_int]))?;
+    /// let moved = op.restructure_to_on_session(
+    ///     &target,
+    ///     &RestructureOptions::default(),
+    ///     &mut session,
+    /// )?;
+    /// assert!(moved.get_input_mapping(&"site".to_string()).is_some());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn restructure_to_on_session<TargetV>(
+        &self,
+        target: &SiteIndexNetwork<TargetV, DynIndex>,
+        options: &RestructureOptions,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<LinearOperator<IdxTensor, TargetV>, TreeTNOperationError>
+    where
+        TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    {
+        let mpo = self
+            .mpo
+            .restructure_to_on_session(target, options, session)?;
+        let input_mapping = self.restructure_mapping_nodes(&self.input_mapping, target, "input")?;
+        let output_mapping =
+            self.restructure_mapping_nodes(&self.output_mapping, target, "output")?;
+        Ok(LinearOperator::new_multi(
+            mpo,
+            input_mapping,
+            output_mapping,
+        ))
+    }
+
     /// Replace one fused input mapping with several ordered input mappings.
     ///
     /// The operator's internal input index is exactly unfused inside the MPO

@@ -1278,5 +1278,164 @@ where
     }
 }
 
+fn apply_final_truncation_on_session<V>(
+    tree: TreeTN<tensor4all_core::IdxTensor, V>,
+    options: &RestructureOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> Result<TreeTN<tensor4all_core::IdxTensor, V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let Some(final_truncation) = options.final_truncation else {
+        return Ok(tree);
+    };
+    let center = tree.node_names().into_iter().min().ok_or_else(|| {
+        anyhow::anyhow!("restructure_to_on_session: cannot truncate an empty network")
+    })?;
+    tree.truncate_on_session([center], final_truncation, session)
+        .context("restructure_to_on_session: final truncation")
+}
+
+fn execute_plan_on_session<CurrentV, TargetV>(
+    tree: &TreeTN<tensor4all_core::IdxTensor, CurrentV>,
+    plan: RestructurePlan<CurrentV, TargetV, tensor4all_core::DynIndex>,
+    target: &SiteIndexNetwork<TargetV, tensor4all_core::DynIndex>,
+    options: &RestructureOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> Result<TreeTN<tensor4all_core::IdxTensor, TargetV>>
+where
+    CurrentV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let result = match plan.kind {
+        RestructurePlanKind::FuseOnly => tree.fuse_to_on_session(target, session),
+        RestructurePlanKind::SplitOnly => tree.split_to_on_session(target, &options.split, session),
+        RestructurePlanKind::SwapOnly { target_assignment } => {
+            let mut working = clone_tree(tree)?;
+            working
+                .swap_site_indices_on_session(&target_assignment, &options.swap, session)
+                .context("restructure_to_on_session: swap phase")?;
+            Ok(working
+                .fuse_to_on_session(target, session)
+                .context("restructure_to_on_session: finalize after swap")?)
+        }
+        RestructurePlanKind::SwapThenFuse { target_assignment } => {
+            let mut working = clone_tree(tree)?;
+            working
+                .swap_site_indices_on_session(&target_assignment, &options.swap, session)
+                .context("restructure_to_on_session: swap phase")?;
+            Ok(working
+                .fuse_to_on_session(target, session)
+                .context("restructure_to_on_session: finalize after swap")?)
+        }
+        RestructurePlanKind::SplitThenFuse { split_target } => {
+            let split = tree
+                .split_to_on_session(split_target.as_ref(), &options.split, session)
+                .context("restructure_to_on_session: split phase")?;
+            split
+                .fuse_to_on_session(target, session)
+                .context("restructure_to_on_session: fuse phase")
+                .map_err(TreeTNOperationError::from)
+        }
+    }?;
+
+    let result = apply_final_truncation_on_session(result, options, session)?;
+    if target.edge_count() > 0
+        && !result
+            .site_index_network()
+            .share_equivalent_site_index_network(target)
+    {
+        bail!(
+            "restructure_to_on_session: result topology does not match target: expected edges {:?}, got {:?}",
+            target.edges().collect::<Vec<_>>(),
+            result.site_index_network().edges().collect::<Vec<_>>()
+        );
+    }
+
+    Ok(result)
+}
+
+impl<V> TreeTN<tensor4all_core::IdxTensor, V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    /// Restructure this TreeTN to match a target site-index network on a
+    /// caller-owned explicit
+    /// [`Session`](tensor4all_tensorbackend::explicit::Session).
+    ///
+    /// Mirrors [`Self::restructure_to`] across all supported restructure plans
+    /// (fuse-only, split-only, swap-only, swap-then-fuse, split-then-fuse, and
+    /// optional final truncation) without entering the process-global default
+    /// execution backend.
+    ///
+    /// # Arguments
+    /// * `target` - Target [`SiteIndexNetwork`] describing the final topology and site grouping.
+    /// * `options` - [`RestructureOptions`] configuring split, swap, and optional final truncation.
+    /// * `session` - Caller-owned explicit execution session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] when the current and target site sets
+    /// differ, when the requested restructure pattern is unsupported, when any
+    /// operand tensor is not admitted by the explicit session (such as an
+    /// AD-tracked, device-resident, diagonal, or structured payload), when any
+    /// internal split, swap, fuse, or truncation step fails on `session`, or
+    /// when the resulting topology does not match `target`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashSet;
+    ///
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
+    /// use tensor4all_treetn::{RestructureOptions, SiteIndexNetwork, TreeTN};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    /// let left = DynIndex::new_dyn(2);
+    /// let right = DynIndex::new_dyn(2);
+    /// let bond = DynIndex::new_dyn(1);
+    /// let t0 = IdxTensor::from_dense_compact(vec![left.clone(), bond.clone()], vec![1.0, 0.0])?;
+    /// let t1 = IdxTensor::from_dense_compact(vec![bond, right.clone()], vec![1.0, 0.0])?;
+    /// let treetn = TreeTN::<IdxTensor, String>::from_tensors(
+    ///     vec![t0, t1],
+    ///     vec!["A".to_string(), "B".to_string()],
+    /// )?;
+    ///
+    /// let mut target: SiteIndexNetwork<String, DynIndex> = SiteIndexNetwork::new();
+    /// target.add_node("AB".to_string(), HashSet::from([left, right]))?;
+    ///
+    /// let result = treetn.restructure_to_on_session(
+    ///     &target,
+    ///     &RestructureOptions::default(),
+    ///     &mut session,
+    /// )?;
+    /// assert_eq!(result.node_count(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn restructure_to_on_session<TargetV>(
+        &self,
+        target: &SiteIndexNetwork<TargetV, tensor4all_core::DynIndex>,
+        options: &RestructureOptions,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<TreeTN<tensor4all_core::IdxTensor, TargetV>, TreeTNOperationError>
+    where
+        TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    {
+        let plan = build_plan::<tensor4all_core::IdxTensor, V, TargetV>(
+            self.site_index_network(),
+            target,
+            &self.graph,
+        )
+        .context("restructure_to_on_session: build plan")?;
+        execute_plan_on_session(self, plan, target, options, session)
+            .context("restructure_to_on_session: execute plan")
+            .map_err(TreeTNOperationError::from)
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -515,6 +515,43 @@ where
     where
         TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     {
+        self.split_to_with(
+            target,
+            options,
+            |tensor, left_inds, factorize_options| {
+                tensor
+                    .factorize(left_inds, factorize_options)
+                    .map_err(|e| anyhow::anyhow!("Factorization failed: {:?}", e))
+            },
+            |result, center, truncation_options| {
+                result
+                    .truncate([center], truncation_options)
+                    .context("split_to: truncation sweep failed")
+                    .map_err(TreeTNOperationError::from)
+            },
+        )
+    }
+
+    fn split_to_with<TargetV, Factorize, Truncate>(
+        &self,
+        target: &SiteIndexNetwork<TargetV, T::Index>,
+        options: &SplitOptions,
+        mut factorize: Factorize,
+        mut truncate: Truncate,
+    ) -> std::result::Result<TreeTN<T, TargetV>, TreeTNOperationError>
+    where
+        TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+        Factorize: FnMut(
+            &T,
+            &[T::Index],
+            &FactorizeOptions,
+        ) -> Result<tensor4all_core::FactorizeResult<T>>,
+        Truncate: FnMut(
+            TreeTN<T, TargetV>,
+            TargetV,
+            crate::TruncationOptions,
+        ) -> std::result::Result<TreeTN<T, TargetV>, TreeTNOperationError>,
+    {
         // Step 1: Build mapping from site index to target node name
         let mut site_to_target: HashMap<T::Index, TargetV> = HashMap::new();
         for target_node_name in target.node_names() {
@@ -629,11 +666,12 @@ where
                 // Need to split this node
                 let fragment_target = build_fragment_sub_target(target, targets_for_node)?;
                 let split_tensors = self
-                    .split_tensor_for_targets(
+                    .split_tensor_for_targets_with(
                         tensor,
                         &site_to_target,
                         boundary_indices.get(&current_node_name),
                         &fragment_target,
+                        &mut factorize,
                     )
                     .with_context(|| {
                         format!("split_to: failed to split node {:?}", current_node_name)
@@ -689,10 +727,7 @@ where
                 truncation: options.truncation,
             };
 
-            return result
-                .truncate([center], truncation_options)
-                .context("split_to: truncation sweep failed")
-                .map_err(TreeTNOperationError::from);
+            return truncate(result, center, truncation_options);
         }
 
         Ok(result)
@@ -776,15 +811,21 @@ where
     /// fragment nodes within the current node). The algorithm mirrors
     /// `factorize_tensor_to_treetn_with_root_impl`: process leaves first, include
     /// child bonds in `left_inds`, root gets the remaining tensor.
-    fn split_tensor_for_targets<TargetV>(
+    fn split_tensor_for_targets_with<TargetV, Factorize>(
         &self,
         tensor: &T,
         site_to_target: &HashMap<T::Index, TargetV>,
         boundary_indices: Option<&HashMap<TargetV, HashSet<T::Index>>>,
         fragment_target: &SiteIndexNetwork<TargetV, T::Index>,
+        factorize: &mut Factorize,
     ) -> Result<Vec<(TargetV, T)>>
     where
         TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+        Factorize: FnMut(
+            &T,
+            &[T::Index],
+            &FactorizeOptions,
+        ) -> Result<tensor4all_core::FactorizeResult<T>>,
     {
         // Group tensor's site indices by their target node
         let mut partition: HashMap<TargetV, HashSet<T::Index>> = HashMap::new();
@@ -828,7 +869,12 @@ where
         // For edgeless targets, fall back to sequential QR (caller doesn't
         // care about topology, any decomposition is acceptable).
         if fragment_target.edge_count() == 0 {
-            return self.split_tensor_for_targets_sequential(tensor, &partition, &target_names);
+            return self.split_tensor_for_targets_sequential_with(
+                tensor,
+                &partition,
+                &target_names,
+                factorize,
+            );
         }
 
         // Choose root: prefer the fragment with boundary indices (those need
@@ -935,9 +981,7 @@ where
                 ..FactorizeOptions::default()
             };
 
-            let factorize_result = remaining_tensor
-                .factorize(&left_inds, &factorize_options)
-                .map_err(|e| anyhow::anyhow!("Factorization failed: {:?}", e))?;
+            let factorize_result = factorize(&remaining_tensor, &left_inds, &factorize_options)?;
 
             // Detect the parent bond (shared between left and right tensors)
             let left_indices = factorize_result.left.external_indices();
@@ -970,14 +1014,20 @@ where
     /// Processes targets in sorted order, peeling each via QR. The last target
     /// accumulates all bonds (star topology). This is acceptable when the caller
     /// does not specify target edges.
-    fn split_tensor_for_targets_sequential<TargetV>(
+    fn split_tensor_for_targets_sequential_with<TargetV, Factorize>(
         &self,
         tensor: &T,
         partition: &HashMap<TargetV, HashSet<T::Index>>,
         target_names: &[TargetV],
+        factorize: &mut Factorize,
     ) -> Result<Vec<(TargetV, T)>>
     where
         TargetV: Clone + Hash + Eq + Ord + std::fmt::Debug,
+        Factorize: FnMut(
+            &T,
+            &[T::Index],
+            &FactorizeOptions,
+        ) -> Result<tensor4all_core::FactorizeResult<T>>,
     {
         let mut remaining_tensor = tensor.clone();
         let mut result: Vec<(TargetV, T)> = Vec::new();
@@ -1010,9 +1060,7 @@ where
                 ..FactorizeOptions::default()
             };
 
-            let factorize_result = remaining_tensor
-                .factorize(&left_inds, &factorize_options)
-                .map_err(|e| anyhow::anyhow!("Factorization failed: {:?}", e))?;
+            let factorize_result = factorize(&remaining_tensor, &left_inds, &factorize_options)?;
 
             result.push((target_name.clone(), factorize_result.left));
             remaining_tensor = factorize_result.right;
@@ -1116,5 +1164,36 @@ where
             )
             .map_err(|e| anyhow::anyhow!("Failed to contract tensors on session: {e}"))
         })
+    }
+
+    pub(crate) fn split_to_on_session<TargetV>(
+        &self,
+        target: &SiteIndexNetwork<TargetV, tensor4all_core::DynIndex>,
+        options: &SplitOptions,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<TreeTN<tensor4all_core::IdxTensor, TargetV>, TreeTNOperationError>
+    where
+        TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    {
+        let session = std::cell::RefCell::new(session);
+        self.split_to_with(
+            target,
+            options,
+            |tensor, left_inds, factorize_options| {
+                tensor4all_core::factorize_on_session(
+                    &mut session.borrow_mut(),
+                    tensor,
+                    left_inds,
+                    factorize_options,
+                )
+                .map_err(|e| anyhow::anyhow!("Factorization on session failed: {e}"))
+            },
+            |result, center, truncation_options| {
+                result
+                    .truncate_on_session([center], truncation_options, &mut session.borrow_mut())
+                    .context("split_to_on_session: truncation sweep failed")
+                    .map_err(TreeTNOperationError::from)
+            },
+        )
     }
 }
