@@ -1,3 +1,10 @@
+mod src;
+pub(crate) use src::src_rank_tolerance;
+pub use src::{
+    concatenate_along_index_on_session, factorize_src_batch_on_session,
+    src_error_estimate_on_session,
+};
+
 use std::sync::Arc;
 
 use tenferro::{Tensor as NativeTensor, TensorScalar};

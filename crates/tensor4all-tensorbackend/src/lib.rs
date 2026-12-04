@@ -54,6 +54,9 @@ mod runtime;
 /// Tensor snapshot storage types and low-level dense/diagonal kernels.
 mod storage;
 #[cfg(feature = "explicit-context")]
+/// Contraction of compact (diagonal, copy-tensor) payloads on the caller's engine.
+mod structured_contraction;
+#[cfg(feature = "explicit-context")]
 pub(crate) mod tenferro_bridge;
 #[cfg(feature = "explicit-context")]
 /// Supported public tensor element types and native constructor hooks.
@@ -117,6 +120,11 @@ pub use runtime::{Runtime, RuntimeError};
 pub use storage::{
     scale_target_dtype, NonfiniteFlags, Storage, StorageError, StorageKind, StorageResult,
     StorageScalar, StructuredStorage, SumFromStorage,
+};
+#[cfg(feature = "explicit-context")]
+pub use structured_contraction::{
+    contract_structured, CompactPayload, StructuredContractionError, StructuredContractionPlan,
+    StructuredLayout,
 };
 /// The engine trait every computing entry takes as `exec: &mut dyn ExecutionEngine`.
 #[cfg(feature = "explicit-context")]

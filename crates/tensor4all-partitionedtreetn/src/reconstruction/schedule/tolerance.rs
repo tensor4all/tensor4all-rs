@@ -218,6 +218,10 @@ where
 }
 
 /// Immutable inputs and allocation shared by alternative probes of one region.
+///
+/// The retained prefix of earlier regions is not stored here: each call to
+/// [`RegionTrial::candidate`], [`RegionTrial::probe`] and [`RegionTrial::choose`]
+/// takes it as an argument.
 struct RegionTrial<'a, 'ctx, V>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
@@ -235,6 +239,11 @@ impl<V> RegionTrial<'_, '_, V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    /// Build one candidate: restrict and merge each planned child of `axes`.
+    ///
+    /// `retained` is the incoming prefix. It only feeds the per-child admission
+    /// checks; child keys, shares and parameters depend on local inputs alone.
+    /// The returned candidate carries the prefix advanced by its own children.
     fn candidate(
         &self,
         axes: &[usize],
@@ -306,6 +315,10 @@ where
         }
     }
 
+    /// Select the unsplit candidate, a single-axis split or the joint split.
+    ///
+    /// Every candidate and probe starts from the same incoming `retained`
+    /// prefix, never from the incumbent's ledger.
     fn choose(
         &self,
         level_index: usize,

@@ -28,7 +28,6 @@ pub mod index;
 // Contraction
 pub mod contract;
 mod contract_session;
-pub(crate) mod structured_contraction;
 
 // Linear algebra modules
 pub mod direct_sum;
@@ -41,10 +40,11 @@ pub use contract::{
     print_and_reset_contract_profile, reset_contract_profile, tensordot, ContractionOptions,
 };
 pub use contract_session::{
-    axpby_on_session, conj_on_session, contract_pair_on_session, contract_with_options_on_session,
-    dense_values_on_session, fuse_indices_on_session, index_select_on_session,
+    axpby_on_session, concatenate_along_index_on_session, conj_on_session,
+    contract_pair_on_session, contract_with_options_on_session, dense_values_on_session,
+    factorize_src_batch_on_session, fuse_indices_on_session, index_select_on_session,
     inner_product_on_session, norm_on_session, norm_squared_on_session, permute_indices_on_session,
-    permute_on_session, scale_on_session, select_indices_on_session,
+    permute_on_session, scale_on_session, select_indices_on_session, src_error_estimate_on_session,
     stack_along_new_index_on_session, structured_identity_tensor, structured_outer_product_ones,
     sum_on_session,
 };

@@ -147,6 +147,10 @@ name = "benchmark_tensor_ops"
 path = "benchmark_tensor_ops.rs"
 
 [[example]]
+name = "benchmark_structured_contraction"
+path = "benchmark_structured_contraction.rs"
+
+[[example]]
 name = "inspect_mps_inputs"
 path = "inspect_hdf5_mps_inputs.rs"
 required-features = ["hdf5"]
