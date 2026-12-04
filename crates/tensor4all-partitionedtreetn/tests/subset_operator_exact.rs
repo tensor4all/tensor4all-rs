@@ -14,9 +14,11 @@
 //! that the two factorizations give the same images to roundoff.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+use hataori_tenferro::TenferroLanes;
 use num_complex::Complex64;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -179,6 +181,22 @@ fn dense_images(target: &ReconstructionTarget, template: &TreeTN<IdxTensor, usiz
     sum.to_dense().unwrap()
 }
 
+fn dense_schedule_result(
+    result: &tensor4all_partitionedtreetn::reconstruction::MergeRefineResult<usize>,
+) -> IdxTensor {
+    let mut sum: Option<IdxTensor> = None;
+    for (_, terms) in result.regions() {
+        for term in terms {
+            let dense = term.data().to_dense().unwrap();
+            sum = Some(match sum {
+                Some(previous) => previous.add(&dense).unwrap(),
+                None => dense,
+            });
+        }
+    }
+    sum.expect("nonempty schedule result")
+}
+
 /// Apply a random operator to `selection` of a random state split into two
 /// patches on `split`, and compare the images with the dense reference.
 fn check<T: TensorElement>(
@@ -329,6 +347,49 @@ fn branched_tree_with_a_multi_site_node_matches_the_dense_reference_real() {
 #[test]
 fn branched_tree_with_a_multi_site_node_matches_the_dense_reference_complex() {
     branched_case(complex);
+}
+
+#[test]
+fn explicit_target_rejects_norm_of_an_implicit_identity_patch() {
+    let site = DynIndex::new_dyn(2);
+    let bond = DynIndex::new_dyn(1);
+    let tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![site, bond.clone()], vec![3.0_f64, 4.0]).unwrap(),
+            IdxTensor::from_dense(vec![bond], vec![1.0_f64]).unwrap(),
+        ],
+        vec![0usize, 1usize],
+    )
+    .unwrap();
+    let patch =
+        SubDomainTreeTN::with_implicit_identity_nodes(tree, Projector::new(), [1usize]).unwrap();
+    let partition = PartitionedTreeTN::from_subdomain(patch).unwrap();
+
+    assert!(matches!(
+        ReconstructionTarget::from_partition(&partition),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "norm",
+            ..
+        })
+    ));
+
+    let mut engine = CpuEngine::serial();
+    assert!(matches!(
+        ReconstructionTarget::from_partition_with_engine(&partition, &mut engine),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "norm",
+            ..
+        })
+    ));
+
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
+    assert!(matches!(
+        ReconstructionTarget::from_partition_on_lanes(&mut lanes, &partition),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "norm",
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -501,4 +562,89 @@ fn explicit_subset_application_rejects_a_non_host_engine() {
         Err(PartitionedTreeTNError::InvalidOptions { reason, .. })
             if reason.contains("host execution engine")
     ));
+
+    assert!(matches!(
+        ReconstructionTarget::from_partition_with_engine(&partition, &mut engine),
+        Err(PartitionedTreeTNError::InvalidOptions { reason, .. })
+            if reason.contains("host execution engine")
+    ));
+}
+
+#[test]
+fn explicit_rank_goal_handles_a_branched_multi_site_tree() {
+    let sites: Vec<Vec<DynIndex>> = [1, 2, 1, 1, 1]
+        .iter()
+        .map(|&count| (0..count).map(|_| DynIndex::new_dyn(2)).collect())
+        .collect();
+    let edges = [(0, 1), (0, 2), (0, 3), (3, 4)];
+    let selection = [
+        sites[1][0].clone(),
+        sites[1][1].clone(),
+        sites[0][0].clone(),
+        sites[3][0].clone(),
+    ];
+    let mut random = ChaCha8Rng::seed_from_u64(0x1607_1607);
+    let state = random_tree(&sites, &edges, real, &mut random);
+    let operator = random_operator(&selection, real, &mut random);
+    let partition =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state.clone()).unwrap())
+            .unwrap();
+    let serial_target = ReconstructionTarget::from_partition(&partition).unwrap();
+    let options = MergeRefineOptions {
+        merge_policy: MergePolicy::RankGoal(NonZeroUsize::new(4).unwrap()),
+        ..Default::default()
+    };
+    let tolerance = ReconstructionTolerance::default();
+    let serial = schedule_merge_refine(
+        &serial_target,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        tolerance,
+        &options,
+    )
+    .unwrap();
+    let serial_dense = dense_schedule_result(&serial);
+    let expected = dense_reference(&operator, &state, &selection);
+
+    let (ready, held) = mpsc::channel();
+    let (release, done) = mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        with_default_backend(|_| {
+            ready.send(()).unwrap();
+            done.recv_timeout(Duration::from_secs(30)).is_ok()
+        })
+    });
+    held.recv().unwrap();
+    let mut engine = CpuEngine::serial();
+    let target = ReconstructionTarget::from_partition_with_engine(&partition, &mut engine).unwrap();
+    let explicit = schedule_merge_refine_with_engine(
+        &target,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        tolerance,
+        &options,
+        &mut engine,
+    );
+    let _ = release.send(());
+    assert!(
+        holder.join().unwrap(),
+        "the rank-goal schedule waited for the global backend"
+    );
+
+    let explicit = explicit.unwrap();
+    let actual = dense_schedule_result(&explicit);
+    let scale = expected.maxabs().unwrap();
+    assert!(
+        actual.sub(&serial_dense).unwrap().maxabs().unwrap() <= 1e-11 * scale,
+        "explicit and serial rank-goal results differ"
+    );
+    assert!(
+        actual.sub(&expected).unwrap().maxabs().unwrap() <= 1e-10 * scale,
+        "explicit result differs from the dense operator application"
+    );
+    assert_eq!(explicit.report().max_bond_dim, serial.report().max_bond_dim);
 }

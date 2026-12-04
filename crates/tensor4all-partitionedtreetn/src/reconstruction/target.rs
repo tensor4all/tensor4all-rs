@@ -144,8 +144,10 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     /// Returns [`PartitionedTreeTNError::InvalidOptions`] when `exec` targets a
     /// device allocation domain or a patch holds a tensor that tracks
     /// gradients. Returns [`PartitionedTreeTNError::DerivedRegion`] when
-    /// `partition` carries derived regions. Propagates invalid topology, site
-    /// identity, dtype, projector, and backend errors. Returns
+    /// `partition` carries derived regions, and
+    /// [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when a patch
+    /// has implicit-identity nodes. Propagates invalid topology, site identity,
+    /// dtype, projector, and backend errors. Returns
     /// [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when a norm is
     /// non-finite.
     ///
@@ -217,7 +219,9 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     ///
     /// # Errors
     ///
-    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when `partition` carries derived regions.
+    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when `partition` carries derived regions
+    /// and [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when a patch
+    /// has implicit-identity nodes.
     /// Propagates invalid topology, site identity, dtype, projector, lane
     /// executor, and backend errors. Returns
     /// [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when a norm is
@@ -259,14 +263,12 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
                 scale: 0.0,
             });
         }
+        for patch in &patches {
+            patch.ensure_norm_supported()?;
+        }
         let outcome = map_in_lanes(lanes, patches.clone(), |patch, lane| {
             let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
-            let mut data = patch.data().clone();
-            Ok::<_, String>(
-                data.norm_on_session(&mut session)
-                    .map_err(PartitionedTreeTNError::from)
-                    .and_then(finite),
-            )
+            Ok::<_, String>(patch.norm_on_session(&mut session).and_then(finite))
         });
         let norms: Vec<Result<f64>> = match outcome {
             Ok(results) => results,

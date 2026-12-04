@@ -15,7 +15,7 @@ use tensor4all_partitionedtreetn::{
         OperatorApplication, ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
         UniformMergeRefineOptions,
     },
-    PartitionedTreeTN, TenferroLanes,
+    PartitionedTreeTN, PartitionedTreeTNError, TenferroLanes,
 };
 use tensor4all_tensorbackend::{explicit::Session, ExecutionEngine};
 use tensor4all_treetn::SiteIndexNetwork;
@@ -233,6 +233,13 @@ where
         return Err(invalid(
             "explicit patched Fourier requires an exact operator application",
         ));
+    }
+    if exec.target().allocation_domain().is_some() {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "patched_fourier_transform_with_engine",
+            reason: "requires a host execution engine",
+        }
+        .into());
     }
     let (selection, layout) = patched_path_layout(state, center, axes, &patched.merge_refine)?;
     let preimage = ReconstructionTarget::from_partition_with_engine(state, exec)?;

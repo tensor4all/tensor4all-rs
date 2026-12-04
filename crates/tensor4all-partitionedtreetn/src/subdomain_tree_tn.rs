@@ -1642,6 +1642,27 @@ where
         )
     }
 
+    pub(crate) fn ensure_norm_supported(&self) -> Result<()> {
+        if self.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "norm",
+                reason: "cannot compute norm of an implicit-identity patch without explicit site dimensions",
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn norm_on_session(
+        &self,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<f64> {
+        self.ensure_norm_supported()?;
+        self.data
+            .clone()
+            .norm_on_session(session)
+            .map_err(PartitionedTreeTNError::from)
+    }
+
     /// Compute the Frobenius norm without mutating the stored TreeTN.
     ///
     /// This clones the TreeTN wrapper and allows the clone to canonicalize
@@ -1674,12 +1695,7 @@ where
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn norm(&self) -> Result<f64> {
-        if self.has_implicit_identity_nodes() {
-            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
-                operation: "norm",
-                reason: "cannot compute norm of an implicit-identity patch without explicit site dimensions",
-            });
-        }
+        self.ensure_norm_supported()?;
         let mut data = self.data.clone();
         data.norm().map_err(PartitionedTreeTNError::from)
     }
@@ -2338,28 +2354,28 @@ where
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f32;
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                        IdxTensor::from_dense_compact(vec![canonical.clone()], indicator)?
                     }
                     ScalarKind::F64 => {
                         let mut indicator = vec![0.0_f64; dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f64;
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                        IdxTensor::from_dense_compact(vec![canonical.clone()], indicator)?
                     }
                     ScalarKind::C32 => {
                         let mut indicator = vec![num_complex::Complex32::new(0.0, 0.0); dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = num_complex::Complex32::new(1.0, 0.0);
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                        IdxTensor::from_dense_compact(vec![canonical.clone()], indicator)?
                     }
                     ScalarKind::C64 => {
                         let mut indicator = vec![num_complex::Complex64::new(0.0, 0.0); dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = num_complex::Complex64::new(1.0, 0.0);
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                        IdxTensor::from_dense_compact(vec![canonical.clone()], indicator)?
                     }
                 };
                 tensor = tensor4all_core::contract_with_options_on_session(

@@ -413,7 +413,7 @@ impl MergeExecution<'_, '_> {
     ) -> Result<f64> {
         match self {
             Self::Legacy => value.norm(),
-            Self::Session(session) => Ok(value.data().clone().norm_on_session(session)?),
+            Self::Session(session) => value.norm_on_session(session),
         }
     }
 

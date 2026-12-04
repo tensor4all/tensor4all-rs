@@ -1707,8 +1707,9 @@ where
 /// reference scale on the same engine.
 ///
 /// The subset plan requires one input and one output mapping per operator
-/// node. It assigns each operator node to its preimage node, then fuses the
-/// resulting connected groups onto the preimage topology on `exec`.
+/// node. It assigns each operator node to its preimage owner and builds a
+/// quotient topology from the selected owner nodes. The session application
+/// extends the operator over spectator nodes.
 ///
 /// # Errors
 ///
