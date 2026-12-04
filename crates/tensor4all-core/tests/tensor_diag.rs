@@ -1,8 +1,8 @@
 use num_complex::Complex64;
 use tensor4all_core::index::DefaultIndex as Index;
 use tensor4all_core::{
-    diag_idx_tensor, outer_product, tensordot, AnyScalar, IdxTensor, TensorConstructionLike,
-    TensorContractionLike,
+    diag_idx_tensor, outer_product, structured_identity_tensor, structured_outer_product_ones,
+    tensordot, AnyScalar, IdxTensor, TensorConstructionLike, TensorContractionLike,
 };
 use tensor4all_tensorbackend::StorageKind;
 
@@ -15,10 +15,7 @@ fn test_diag_tensor_creation() {
     let tensor = diag_idx_tensor(vec![i.clone(), j.clone()], diag_data.clone()).unwrap();
     assert_eq!(tensor.dims(), vec![3, 3]);
     assert!(tensor.is_diag());
-    assert_eq!(
-        tensor.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
+    assert_eq!(tensor.storage_kind(), StorageKind::Diagonal);
     assert_eq!(
         tensor.to_vec::<f64>().unwrap(),
         vec![
@@ -60,10 +57,7 @@ fn test_diag_tensor_scale_preserves_diagonal_values() {
     let scaled = tensor.scale(AnyScalar::new_real(-0.5)).unwrap();
 
     assert!(scaled.is_diag());
-    assert_eq!(
-        scaled.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
+    assert_eq!(scaled.storage_kind(), StorageKind::Diagonal);
     let expected = diag_idx_tensor(vec![i, j], vec![-0.5, 1.0, -2.0]).unwrap();
     assert!(scaled.isapprox(&expected, 1e-12, 0.0).unwrap());
 }
@@ -93,10 +87,7 @@ fn diag_tensor_select_index_returns_dense_slice_from_payload() {
     let selected = tensor.select_indices(&[j], &[1]).unwrap();
 
     assert_eq!(selected.dims(), vec![3]);
-    assert_eq!(
-        selected.storage().unwrap().storage_kind(),
-        StorageKind::Dense
-    );
+    assert_eq!(selected.storage_kind(), StorageKind::Dense);
     assert_eq!(selected.to_vec::<f64>().unwrap(), vec![0.0, 5.0, 0.0]);
 }
 
@@ -155,10 +146,7 @@ fn test_diag_tensor_contract_diag_diag_partial() {
 
     assert_eq!(result.dims(), vec![3, 3]);
     assert!(result.is_diag());
-    assert_eq!(
-        result.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
+    assert_eq!(result.storage_kind(), StorageKind::Diagonal);
 
     // Result diagonal should be element-wise product: [1*4, 2*5, 3*6] = [4, 10, 18]
     let expected = diag_idx_tensor(vec![i, k], vec![4.0, 10.0, 18.0]).unwrap();
@@ -177,21 +165,15 @@ fn tracked_diag_partial_contraction_preserves_diag_result_and_grad() {
     let b = diag_idx_tensor(vec![j, k.clone()], vec![7.0, 11.0, 13.0]).unwrap();
 
     let c = a.contract_pair(&b).unwrap();
-    assert_eq!(c.storage().unwrap().storage_kind(), StorageKind::Diagonal);
+    assert_eq!(c.storage_kind(), StorageKind::Diagonal);
 
     let ones = diag_idx_tensor(vec![i, k], vec![1.0, 1.0, 1.0]).unwrap();
     let loss = c.contract_pair(&ones).unwrap();
     loss.backward().unwrap();
 
     let grad = a.grad().unwrap().unwrap();
-    assert_eq!(
-        grad.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
-    assert_eq!(
-        grad.storage().unwrap().payload_f64_col_major_vec().unwrap(),
-        vec![7.0, 11.0, 13.0]
-    );
+    assert_eq!(grad.storage_kind(), StorageKind::Diagonal);
+    assert_eq!(grad.payload_to_vec::<f64>().unwrap(), vec![7.0, 11.0, 13.0]);
 }
 
 #[test]
@@ -209,10 +191,7 @@ fn test_diag_tensor_tensordot_diag_diag_partial_preserves_diagonal_storage() {
 
     assert_eq!(result.dims(), vec![3, 3]);
     assert!(result.is_diag());
-    assert_eq!(
-        result.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
+    assert_eq!(result.storage_kind(), StorageKind::Diagonal);
 
     let expected = diag_idx_tensor(vec![i, l], vec![4.0, 10.0, 18.0]).unwrap();
     assert!(result.isapprox(&expected, 1e-12, 0.0).unwrap());
@@ -265,15 +244,12 @@ fn from_diag_storage_roundtrip_uses_payload_not_dense_logical_values() {
     let i = Index::new_dyn(3);
     let j = Index::new_dyn(3);
     let tensor = IdxTensor::from_diag(vec![i, j], vec![1.0_f64, 2.0, 3.0]).unwrap();
-    let storage = tensor.storage().unwrap();
+    let storage = tensor.compact_layout().unwrap();
 
-    assert_eq!(storage.storage_kind(), StorageKind::Diagonal);
+    assert_eq!(storage.kind(), StorageKind::Diagonal);
     assert_eq!(storage.payload_dims(), &[3]);
     assert_eq!(storage.axis_classes(), &[0, 0]);
-    assert_eq!(
-        storage.payload_f64_col_major_vec().unwrap(),
-        vec![1.0, 2.0, 3.0]
-    );
+    assert_eq!(tensor.payload_to_vec::<f64>().unwrap(), vec![1.0, 2.0, 3.0]);
     assert_eq!(
         tensor.to_vec::<f64>().unwrap(),
         vec![1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0]
@@ -288,18 +264,11 @@ fn tensorlike_diagonal_uses_compact_diagonal_storage() {
     let delta = <IdxTensor as TensorConstructionLike>::diagonal(&i, &o).unwrap();
 
     assert!(delta.is_diag());
+    assert_eq!(delta.storage_kind(), StorageKind::Diagonal);
+    assert_eq!(delta.compact_layout().unwrap().payload_dims(), &[4]);
+    assert_eq!(delta.compact_layout().unwrap().axis_classes(), &[0, 0]);
     assert_eq!(
-        delta.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
-    assert_eq!(delta.storage().unwrap().payload_dims(), &[4]);
-    assert_eq!(delta.storage().unwrap().axis_classes(), &[0, 0]);
-    assert_eq!(
-        delta
-            .storage()
-            .unwrap()
-            .payload_f64_col_major_vec()
-            .unwrap(),
+        delta.payload_to_vec::<f64>().unwrap(),
         vec![1.0, 1.0, 1.0, 1.0],
     );
 }
@@ -318,12 +287,12 @@ fn tensorlike_delta_two_pairs_preserves_independent_copy_structure() {
     .unwrap();
 
     assert_eq!(delta.dims(), vec![2, 2, 3, 3]);
+    assert_eq!(delta.storage_kind(), StorageKind::Structured);
+    assert_eq!(delta.compact_layout().unwrap().payload_dims(), &[2, 3]);
     assert_eq!(
-        delta.storage().unwrap().storage_kind(),
-        StorageKind::Structured
+        delta.compact_layout().unwrap().axis_classes(),
+        &[0, 0, 1, 1]
     );
-    assert_eq!(delta.storage().unwrap().payload_dims(), &[2, 3]);
-    assert_eq!(delta.storage().unwrap().axis_classes(), &[0, 0, 1, 1]);
 
     let expected = outer_product(
         &IdxTensor::from_diag(vec![i1, o1], vec![1.0_f64, 1.0]).unwrap(),
@@ -346,46 +315,33 @@ fn diag_permute_scale_conj_and_replaceind_preserve_payload_metadata() {
 
     let permuted = tensor.permute(&[2, 0, 1]).unwrap();
     assert!(permuted.is_diag());
-    assert_eq!(permuted.storage().unwrap().axis_classes(), &[0, 0, 0]);
     assert_eq!(
-        permuted
-            .storage()
-            .unwrap()
-            .payload_f64_col_major_vec()
-            .unwrap(),
+        permuted.compact_layout().unwrap().axis_classes(),
+        &[0, 0, 0]
+    );
+    assert_eq!(
+        permuted.payload_to_vec::<f64>().unwrap(),
         vec![1.0, -2.0, 4.0]
     );
 
     let scaled = permuted.scale(AnyScalar::new_real(2.0)).unwrap();
     assert!(scaled.is_diag());
     assert_eq!(
-        scaled
-            .storage()
-            .unwrap()
-            .payload_f64_col_major_vec()
-            .unwrap(),
+        scaled.payload_to_vec::<f64>().unwrap(),
         vec![2.0, -4.0, 8.0]
     );
 
     let replaced = scaled.replaceind(&k, &Index::new_dyn(3)).unwrap();
     assert!(replaced.is_diag());
     assert_eq!(
-        replaced
-            .storage()
-            .unwrap()
-            .payload_f64_col_major_vec()
-            .unwrap(),
+        replaced.payload_to_vec::<f64>().unwrap(),
         vec![2.0, -4.0, 8.0]
     );
 
     let conjugated = replaced.conj();
     assert!(conjugated.is_diag());
     assert_eq!(
-        conjugated
-            .storage()
-            .unwrap()
-            .payload_f64_col_major_vec()
-            .unwrap(),
+        conjugated.payload_to_vec::<f64>().unwrap(),
         vec![2.0, -4.0, 8.0]
     );
 }
@@ -401,10 +357,7 @@ fn test_diag_tensor_rank3() {
     let tensor = diag_idx_tensor(vec![i.clone(), j.clone(), k.clone()], diag_data.clone()).unwrap();
     assert_eq!(tensor.dims(), vec![2, 2, 2]);
     assert!(tensor.is_diag());
-    assert_eq!(
-        tensor.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
+    assert_eq!(tensor.storage_kind(), StorageKind::Diagonal);
 
     // Sum should work
     let sum: AnyScalar = tensor.sum().unwrap();
@@ -482,10 +435,7 @@ fn test_diag_tensor_complex() {
     let tensor = IdxTensor::from_diag(vec![i.clone(), j.clone()], diag_data.clone()).unwrap();
     assert_eq!(tensor.dims(), vec![2, 2]);
     assert!(tensor.is_diag());
-    assert_eq!(
-        tensor.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
+    assert_eq!(tensor.storage_kind(), StorageKind::Diagonal);
     assert_eq!(
         tensor.to_vec::<Complex64>().unwrap(),
         vec![
@@ -519,10 +469,7 @@ fn test_diag_tensor_complex_axpby_preserves_diagonal_values() {
     let result = tensor_a.axpby(a, &tensor_b, b).unwrap();
 
     assert!(result.is_diag());
-    assert_eq!(
-        result.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
+    assert_eq!(result.storage_kind(), StorageKind::Diagonal);
     let b_c = Complex64::new(-0.5, 1.0);
     let expected_diag: Vec<Complex64> = diag_a
         .iter()
@@ -551,12 +498,91 @@ fn test_diag_tensor_contract_rank3() {
 
     assert_eq!(result.dims(), vec![2, 2, 2]);
     assert!(result.is_diag());
-    assert_eq!(
-        result.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
+    assert_eq!(result.storage_kind(), StorageKind::Diagonal);
 
     // Result diagonal should be element-wise product: [1*3, 2*4] = [3, 8]
     let expected = diag_idx_tensor(vec![i, j, l], vec![3.0, 8.0]).unwrap();
     assert!(result.isapprox(&expected, 1e-12, 0.0).unwrap());
+}
+
+#[test]
+fn delta_index_groups_reports_all_ones_structured_tensors_only() {
+    let (a, b) = (Index::new_dyn(2), Index::new_dyn(2));
+    let (c, d) = (Index::new_dyn(3), Index::new_dyn(3));
+
+    // Dense storage, and a diagonal whose payload is not all ones.
+    let dense = IdxTensor::from_dense(vec![a.clone(), b.clone()], vec![1.0_f64; 4]).unwrap();
+    assert_eq!(dense.delta_index_groups(), None);
+    let scaled = IdxTensor::from_diag(vec![a.clone(), b.clone()], vec![1.0_f64, 2.0]).unwrap();
+    assert_eq!(scaled.delta_index_groups(), None);
+
+    // Real and complex identities, and their outer product.
+    for complex in [false, true] {
+        let id =
+            structured_identity_tensor(std::slice::from_ref(&a), std::slice::from_ref(&b), complex)
+                .unwrap();
+        assert_eq!(
+            id.delta_index_groups(),
+            Some(vec![vec![a.clone(), b.clone()]])
+        );
+    }
+    let id_ab =
+        structured_identity_tensor(std::slice::from_ref(&a), std::slice::from_ref(&b), false)
+            .unwrap();
+    let id_cd =
+        structured_identity_tensor(std::slice::from_ref(&c), std::slice::from_ref(&d), false)
+            .unwrap();
+    let product = structured_outer_product_ones(&id_ab, &id_cd).unwrap();
+    assert_eq!(
+        product.delta_index_groups(),
+        Some(vec![vec![a.clone(), b.clone()], vec![c.clone(), d.clone()]])
+    );
+
+    // A class with one axis is a factor of ones; groups follow class order.
+    let bridge = IdxTensor::from_structured(
+        vec![a.clone(), c.clone(), b.clone()],
+        vec![1.0_f64; 6],
+        vec![2, 3],
+        vec![1, 2],
+        vec![0, 1, 0],
+    )
+    .unwrap();
+    assert_eq!(
+        bridge.delta_index_groups(),
+        Some(vec![vec![a.clone(), b.clone()], vec![c.clone()]])
+    );
+
+    // Narrow dtypes, from eager payloads that are snapshotted first.
+    let narrow = IdxTensor::from_diag(vec![a.clone(), b.clone()], vec![1.0_f32; 2]).unwrap();
+    assert_eq!(
+        narrow.delta_index_groups(),
+        Some(vec![vec![a.clone(), b.clone()]])
+    );
+    let narrow_complex = IdxTensor::from_diag(
+        vec![a.clone(), b.clone()],
+        vec![num_complex::Complex32::new(1.0, 0.0); 2],
+    )
+    .unwrap();
+    assert_eq!(
+        narrow_complex.delta_index_groups(),
+        Some(vec![vec![a.clone(), b.clone()]])
+    );
+    let not_one = IdxTensor::from_diag(
+        vec![a.clone(), b.clone()],
+        vec![Complex64::new(1.0, 0.0), Complex64::new(0.0, 1.0)],
+    )
+    .unwrap();
+    assert_eq!(not_one.delta_index_groups(), None);
+
+    // A payload that cannot be read in place is not known to be all ones,
+    // even when every referenced value is one.
+    let strided = IdxTensor::from_structured(
+        vec![a, b],
+        vec![1.0_f64, 9.0, 1.0],
+        vec![2],
+        vec![2],
+        vec![0, 0],
+    )
+    .unwrap();
+    assert_eq!(strided.delta_index_groups(), None);
 }

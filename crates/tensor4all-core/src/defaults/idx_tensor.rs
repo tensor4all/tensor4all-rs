@@ -324,9 +324,9 @@ pub(crate) struct StructuredPayload {
     axis_classes: Vec<usize>,
 }
 
-/// Error returned when [`IdxTensor::storage`] or
-/// [`IdxTensor::to_storage`] cannot produce a compact `f64`/`Complex64`
-/// storage snapshot from the authoritative payload.
+/// Error returned when a compact storage snapshot of the authoritative
+/// payload cannot be produced, for example by [`IdxTensor::compact_layout`],
+/// [`IdxTensor::payload_to_vec`] or [`IdxTensor::to_compact`].
 /// Backend diagnostics remain available through [`std::error::Error::source`]
 /// instead of being erased into a display string. The error is cloneable so a
 /// deferred failure can be retained by cloned tensors without rebuilding a
@@ -3499,76 +3499,17 @@ impl IdxTensor {
         Self::from_inner(result_indices, selected).map_err(IdxTensorError::from)
     }
 
-    /// Create a new tensor with dynamic rank.
-    ///
-    /// # Errors
-    /// Returns an [`IdxTensorError`] when the indices are not unique or when
-    /// the storage layout is incompatible with the index space.
-    /// # Examples
-    ///
-    /// ```
-    /// use tensor4all_core::{DynIndex, IdxTensor};
-    /// use tensor4all_tensorbackend::Storage;
-    /// use std::sync::Arc;
-    ///
-    /// let i = DynIndex::new_dyn(3);
-    /// let storage = Arc::new(Storage::new_dense::<f64>(3).unwrap());
-    /// let t = IdxTensor::new(vec![i], storage).unwrap();
-    /// assert_eq!(t.dims(), vec![3]);
-    /// ```
-    pub fn new(
-        indices: Vec<DynIndex>,
-        storage: Arc<Storage>,
-    ) -> std::result::Result<Self, IdxTensorError> {
-        Self::from_storage(indices, storage)
-    }
-
-    /// Create a new tensor with dynamic rank, automatically computing dimensions from indices.
-    ///
-    /// This is a convenience constructor that extracts dimensions from indices using `IndexLike::dim()`.
-    ///
-    /// # Errors
-    /// Returns an [`IdxTensorError`] when the indices are not unique or when
-    /// the storage layout is incompatible with the index space.
-    /// # Examples
-    ///
-    /// ```
-    /// use tensor4all_core::{DynIndex, IdxTensor};
-    /// use tensor4all_tensorbackend::Storage;
-    /// use std::sync::Arc;
-    ///
-    /// let i = DynIndex::new_dyn(4);
-    /// let storage = Arc::new(Storage::new_dense::<f64>(4).unwrap());
-    /// let t = IdxTensor::from_indices(vec![i], storage).unwrap();
-    /// assert_eq!(t.dims(), vec![4]);
-    /// ```
-    pub fn from_indices(
-        indices: Vec<DynIndex>,
-        storage: Arc<Storage>,
-    ) -> std::result::Result<Self, IdxTensorError> {
-        Self::new(indices, storage)
-    }
-
     /// Create a tensor from explicit compact storage.
+    ///
+    /// Crate-internal: downstream code builds compact tensors with
+    /// [`IdxTensor::from_dense_compact`] or [`IdxTensor::from_structured`]
+    /// (tensor4all-rs#1380).
     ///
     /// # Errors
     /// Returns an [`IdxTensorError`] when the indices are not unique, when the
     /// storage logical dimension differs from the index-dimension product, or
     /// when the storage kind cannot represent the index space.
-    /// # Examples
-    ///
-    /// ```
-    /// use tensor4all_core::{DynIndex, IdxTensor};
-    /// use tensor4all_tensorbackend::Storage;
-    /// use std::sync::Arc;
-    ///
-    /// let i = DynIndex::new_dyn(2);
-    /// let j = DynIndex::new_dyn(2);
-    /// let storage = Arc::new(Storage::new_diag(vec![1.0_f64, 2.0]).unwrap());
-    /// let t = IdxTensor::from_storage(vec![i, j], storage).unwrap();
-    /// assert_eq!(t.dims(), vec![2, 2]);
-    /// ```
-    pub fn from_storage(
+    pub(crate) fn from_storage(
         indices: Vec<DynIndex>,
         storage: Arc<Storage>,
     ) -> std::result::Result<Self, IdxTensorError> {
@@ -3579,34 +3520,6 @@ impl IdxTensor {
             storage: IdxTensorStorage::from_storage(storage),
             eager_cache: Self::empty_eager_cache(),
         })
-    }
-
-    /// Create a tensor from explicit structured storage.
-    ///
-    /// This is an alias for [`IdxTensor::from_storage`] with a name that
-    /// emphasizes that compact structured metadata is preserved.
-    ///
-    /// # Errors
-    /// Returns an [`IdxTensorError`] when the structured storage is invalid or
-    /// its layout is incompatible with the index space.
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::Arc;
-    /// use tensor4all_core::{DynIndex, IdxTensor};
-    /// use tensor4all_tensorbackend::{Storage, StorageKind};
-    ///
-    /// let i = DynIndex::new_dyn(2);
-    /// let j = DynIndex::new_dyn(2);
-    /// let storage = Arc::new(Storage::from_diag_col_major(vec![1.0_f64, 2.0], 2).unwrap());
-    /// let tensor = IdxTensor::from_structured_storage(vec![i, j], storage).unwrap();
-    /// assert_eq!(tensor.storage().unwrap().storage_kind(), StorageKind::Diagonal);
-    /// ```
-    pub fn from_structured_storage(
-        indices: Vec<DynIndex>,
-        storage: Arc<Storage>,
-    ) -> std::result::Result<Self, IdxTensorError> {
-        Self::from_storage(indices, storage)
     }
 
     /// Construct a compact copy tensor that selects one physical-site value.
@@ -3656,8 +3569,8 @@ impl IdxTensor {
     ///     2.5_f64,
     /// ).unwrap();
     ///
-    /// assert_eq!(tensor.storage().unwrap().storage_kind(), StorageKind::Structured);
-    /// assert_eq!(tensor.storage().unwrap().payload_len(), 6);
+    /// assert_eq!(tensor.storage_kind(), StorageKind::Structured);
+    /// assert_eq!(tensor.compact_layout().unwrap().payload_len(), 6);
     /// assert_eq!(
     ///     tensor.to_vec::<f64>().unwrap(),
     ///     vec![0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.5, 0.0, 0.0],
@@ -4348,39 +4261,17 @@ impl IdxTensor {
     ///
     /// Every floating dtype keeps its own scalar kind in compact storage; the
     /// eager payload remains authoritative for tracked structured tensors, and
-    /// this method is the fallible bridge that snapshots it.
+    /// this method is the fallible bridge that snapshots it. Crate-internal:
+    /// downstream code reads the snapshot through [`IdxTensor::compact_layout`],
+    /// [`IdxTensor::payload_to_vec`] and [`IdxTensor::to_compact`]
+    /// (tensor4all-rs#1380).
     ///
     /// # Errors
     ///
     /// Returns [`TensorStorageError`] when an eager backend payload cannot be
     /// converted to compact storage, when its scalar kind has no compact
     /// representation, or when a deferred eager operation failed.
-    pub fn to_storage(&self) -> std::result::Result<Arc<Storage>, TensorStorageError> {
-        self.storage.materialize(self.indices.len())
-    }
-
-    /// Materializes and returns a compact storage snapshot.
-    ///
-    /// # Errors
-    /// Returns [`TensorStorageError::Materialization`] when the eager payload
-    /// cannot be converted to compact storage,
-    /// [`TensorStorageError::UnsupportedDtype`] for a scalar kind compact
-    /// storage cannot hold, or [`TensorStorageError::Conjugation`] when a
-    /// deferred conjugation failed.
-    /// # Examples
-    ///
-    /// ```
-    /// use tensor4all_core::{DynIndex, IdxTensor};
-    /// use tensor4all_tensorbackend::StorageKind;
-    ///
-    /// let tensor = IdxTensor::from_dense(
-    ///     vec![DynIndex::new_dyn(2)],
-    ///     vec![1.0_f64, 2.0],
-    /// )
-    /// .unwrap();
-    /// assert_eq!(tensor.storage().unwrap().storage_kind(), StorageKind::Dense);
-    /// ```
-    pub fn storage(&self) -> std::result::Result<Arc<Storage>, TensorStorageError> {
+    pub(crate) fn to_storage(&self) -> std::result::Result<Arc<Storage>, TensorStorageError> {
         self.storage.materialize(self.indices.len())
     }
 
@@ -4411,7 +4302,7 @@ impl IdxTensor {
     ///
     /// Use this as an order tiebreak between tensors whose indices and shape
     /// already compare equal, where the difference is the payload. Unlike
-    /// [`Self::to_storage`] it never builds a compact snapshot, and unlike
+    /// [`Self::compact_layout`] it never builds a compact snapshot, and unlike
     /// [`Self::with_dense_slice`] it never densifies a diagonal or structured
     /// payload, so it is safe to call from a comparator: the hash is taken over
     /// the payload that is already resident, at a cost linear in that payload.
@@ -6748,7 +6639,7 @@ impl std::fmt::Debug for IdxTensor {
 /// * `diag_data` - The diagonal elements (length must equal the dimension of indices)
 ///
 /// The returned tensor preserves compact diagonal payload metadata; use
-/// [`IdxTensor::is_diag`] or [`IdxTensor::storage`] to inspect that
+/// [`IdxTensor::is_diag`] or [`IdxTensor::compact_layout`] to inspect that
 /// representation.
 ///
 /// # Errors
@@ -8955,7 +8846,7 @@ impl IdxTensor {
 }
 
 // ============================================================================
-// High-level API for data extraction (avoids direct .storage() access)
+// High-level API for data extraction (avoids direct storage access)
 // ============================================================================
 
 impl IdxTensor {
@@ -9254,7 +9145,6 @@ impl IdxTensor {
     ///
     /// ```
     /// use tensor4all_core::{DynIndex, IdxTensor};
-    /// use tensor4all_tensorbackend::Storage;
     ///
     /// // Tensors from `from_dense` use dense storage
     /// let i = DynIndex::new_dyn(2);
@@ -9262,16 +9152,10 @@ impl IdxTensor {
     /// let dense = IdxTensor::from_dense(vec![i, j], vec![1.0, 0.0, 0.0, 1.0]).unwrap();
     /// assert!(!dense.is_diag());
     ///
-    /// // Diagonal metadata is preserved when constructing from diagonal storage.
+    /// // Diagonal metadata is preserved when constructing from a diagonal payload.
     /// let k = DynIndex::new_dyn(2);
     /// let l = DynIndex::new_dyn(2);
-    /// let diag = IdxTensor::from_storage(
-    ///     vec![k, l],
-    ///     Storage::from_diag_col_major(vec![1.0, 2.0], 2)
-    ///         .map(std::sync::Arc::new)
-    ///         .unwrap(),
-    /// )
-    /// .unwrap();
+    /// let diag = IdxTensor::from_diag(vec![k, l], vec![1.0, 2.0]).unwrap();
     /// assert!(diag.is_diag());
     /// ```
     pub fn is_diag(&self) -> bool {
@@ -10410,6 +10294,10 @@ impl IdxTensor {
         })
     }
 }
+
+mod compact;
+pub(crate) use compact::payload_is_all_ones;
+pub use compact::CompactLayout;
 
 #[cfg(test)]
 mod tests;

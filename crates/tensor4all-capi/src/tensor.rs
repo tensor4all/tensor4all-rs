@@ -1,14 +1,12 @@
 //! C API for dense tensor construction, inspection, and contraction.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Arc;
 
 use num_complex::Complex64;
 use tensor4all_core::{
     contract_pair, contract_pair_with_options, contract_with_options, qr_with, svd_with,
-    ContractionOptions, QrOptions, SvdOptions, SvdTruncationPolicy, TensorStorageError,
+    CompactLayout, ContractionOptions, IdxTensorError, QrOptions, SvdOptions, SvdTruncationPolicy,
 };
-use tensor4all_tensorbackend::{Storage, StorageError};
 
 use crate::types::{
     t4a_index, t4a_scalar_kind, t4a_storage_kind, t4a_svd_truncation_policy, t4a_tensor,
@@ -104,22 +102,36 @@ fn dims_from_indices(indices: &[InternalIndex]) -> Vec<usize> {
     indices.iter().map(|index| index.size()).collect()
 }
 
-fn tensor_storage_error(error: TensorStorageError) -> (t4a_status_code, String) {
+fn tensor_storage_error(error: IdxTensorError) -> (t4a_status_code, String) {
     capi_error(
         T4A_INTERNAL_ERROR,
         format!("tensor storage materialization failed: {error}"),
     )
 }
 
-fn storage_payload_error(error: StorageError) -> (t4a_status_code, String) {
-    let status = match error {
-        StorageError::ScalarKindMismatch { .. } => T4A_INVALID_ARGUMENT,
-        _ => T4A_INTERNAL_ERROR,
-    };
-    capi_error(
-        status,
-        format!("tensor storage payload operation failed: {error}"),
-    )
+fn compact_layout(tensor: &t4a_tensor) -> CapiResult<CompactLayout> {
+    tensor
+        .inner()
+        .compact_layout()
+        .map_err(tensor_storage_error)
+}
+
+/// Map a compact-payload readback failure: asking for another scalar type than
+/// the stored one is the caller's error, anything else is internal.
+fn storage_payload_error(expected: &str, error: IdxTensorError) -> (t4a_status_code, String) {
+    if error.is_payload_scalar_type_mismatch() {
+        capi_error(
+            T4A_INVALID_ARGUMENT,
+            format!(
+                "tensor storage payload operation failed: expected {expected} storage: {error}"
+            ),
+        )
+    } else {
+        capi_error(
+            T4A_INTERNAL_ERROR,
+            format!("tensor storage payload operation failed: {error}"),
+        )
+    }
 }
 
 fn checked_dims_product(name: &str, dims: &[usize]) -> CapiResult<usize> {
@@ -453,8 +465,7 @@ pub extern "C" fn t4a_tensor_storage_kind(
             return Err(capi_error(T4A_NULL_POINTER, "out_kind is null"));
         }
         unsafe {
-            let storage = tensor.inner().storage().map_err(tensor_storage_error)?;
-            *out_kind = t4a_storage_kind::from(storage.storage_kind());
+            *out_kind = t4a_storage_kind::from(compact_layout(tensor)?.kind());
         }
         Ok(())
     })
@@ -477,8 +488,7 @@ pub extern "C" fn t4a_tensor_payload_rank(
             return Err(capi_error(T4A_NULL_POINTER, "out_rank is null"));
         }
         unsafe {
-            let storage = tensor.inner().storage().map_err(tensor_storage_error)?;
-            *out_rank = storage.payload_dims().len();
+            *out_rank = compact_layout(tensor)?.payload_dims().len();
         }
         Ok(())
     })
@@ -501,8 +511,7 @@ pub extern "C" fn t4a_tensor_payload_len(
             return Err(capi_error(T4A_NULL_POINTER, "out_len is null"));
         }
         unsafe {
-            let storage = tensor.inner().storage().map_err(tensor_storage_error)?;
-            *out_len = storage.payload_len();
+            *out_len = compact_layout(tensor)?.payload_len();
         }
         Ok(())
     })
@@ -523,14 +532,8 @@ pub extern "C" fn t4a_tensor_payload_dims(
 ) -> t4a_status_code {
     run_status(|| {
         let tensor = require_tensor(ptr)?;
-        let storage = tensor.inner().storage().map_err(tensor_storage_error)?;
-        copy_plain_slice(
-            "payload_dims",
-            storage.payload_dims(),
-            buf,
-            buf_len,
-            out_len,
-        )
+        let layout = compact_layout(tensor)?;
+        copy_plain_slice("payload_dims", layout.payload_dims(), buf, buf_len, out_len)
     })
 }
 
@@ -549,10 +552,10 @@ pub extern "C" fn t4a_tensor_payload_strides(
 ) -> t4a_status_code {
     run_status(|| {
         let tensor = require_tensor(ptr)?;
-        let storage = tensor.inner().storage().map_err(tensor_storage_error)?;
+        let layout = compact_layout(tensor)?;
         copy_plain_slice(
             "payload_strides",
-            storage.payload_strides(),
+            layout.payload_strides(),
             buf,
             buf_len,
             out_len,
@@ -575,14 +578,8 @@ pub extern "C" fn t4a_tensor_axis_classes(
 ) -> t4a_status_code {
     run_status(|| {
         let tensor = require_tensor(ptr)?;
-        let storage = tensor.inner().storage().map_err(tensor_storage_error)?;
-        copy_plain_slice(
-            "axis_classes",
-            storage.axis_classes(),
-            buf,
-            buf_len,
-            out_len,
-        )
+        let layout = compact_layout(tensor)?;
+        copy_plain_slice("axis_classes", layout.axis_classes(), buf, buf_len, out_len)
     })
 }
 
@@ -712,10 +709,8 @@ pub extern "C" fn t4a_tensor_copy_payload_f64(
         let tensor = require_tensor(ptr)?;
         let data = tensor
             .inner()
-            .storage()
-            .map_err(tensor_storage_error)?
-            .payload_f64_col_major_vec()
-            .map_err(storage_payload_error)?;
+            .payload_to_vec::<f64>()
+            .map_err(|error| storage_payload_error("f64", error))?;
         copy_plain_slice("payload_f64", &data, buf, buf_len, out_len)
     })
 }
@@ -737,10 +732,8 @@ pub extern "C" fn t4a_tensor_copy_payload_c64(
         let tensor = require_tensor(ptr)?;
         let data = tensor
             .inner()
-            .storage()
-            .map_err(tensor_storage_error)?
-            .payload_c64_col_major_vec()
-            .map_err(storage_payload_error)?;
+            .payload_to_vec::<Complex64>()
+            .map_err(|error| storage_payload_error("Complex64", error))?;
         copy_c64_interleaved("payload_c64", &data, buf_interleaved, n_complex, out_len)
     })
 }
@@ -999,7 +992,7 @@ pub extern "C" fn t4a_tensor_new_structured_f64(
             read_plain_slice("payload_strides", payload_strides, payload_strides_len)?;
         let axis_classes = read_plain_slice("axis_classes", axis_classes, axis_classes_len)?;
         let required_len =
-            Storage::validate_structured_metadata(&payload_dims, &payload_strides, &axis_classes)
+            CompactLayout::structured_payload_len(&payload_dims, &payload_strides, &axis_classes)
                 .map_err(|err| {
                 capi_error(
                     T4A_INVALID_ARGUMENT,
@@ -1015,10 +1008,14 @@ pub extern "C" fn t4a_tensor_new_structured_f64(
             ));
         }
         let values = read_plain_slice("data", data, data_len)?;
-        let storage = Storage::new_structured(values, payload_dims, payload_strides, axis_classes)
-            .map_err(|err| capi_error(T4A_INVALID_ARGUMENT, err))?;
-        let tensor = InternalTensor::from_structured_storage(indices, Arc::new(storage))
-            .map_err(|err| capi_error(T4A_INVALID_ARGUMENT, err))?;
+        let tensor = InternalTensor::from_structured(
+            indices,
+            values,
+            payload_dims,
+            payload_strides,
+            axis_classes,
+        )
+        .map_err(|err| capi_error(T4A_INVALID_ARGUMENT, err))?;
         Ok(t4a_tensor::new(tensor))
     })
 }
@@ -1045,7 +1042,7 @@ pub extern "C" fn t4a_tensor_new_structured_c64(
             read_plain_slice("payload_strides", payload_strides, payload_strides_len)?;
         let axis_classes = read_plain_slice("axis_classes", axis_classes, axis_classes_len)?;
         let required_len =
-            Storage::validate_structured_metadata(&payload_dims, &payload_strides, &axis_classes)
+            CompactLayout::structured_payload_len(&payload_dims, &payload_strides, &axis_classes)
                 .map_err(|err| {
                 capi_error(
                     T4A_INVALID_ARGUMENT,
@@ -1061,10 +1058,14 @@ pub extern "C" fn t4a_tensor_new_structured_c64(
             ));
         }
         let values = read_c64_slice("data_interleaved", data_interleaved, n_complex)?;
-        let storage = Storage::new_structured(values, payload_dims, payload_strides, axis_classes)
-            .map_err(|err| capi_error(T4A_INVALID_ARGUMENT, err))?;
-        let tensor = InternalTensor::from_structured_storage(indices, Arc::new(storage))
-            .map_err(|err| capi_error(T4A_INVALID_ARGUMENT, err))?;
+        let tensor = InternalTensor::from_structured(
+            indices,
+            values,
+            payload_dims,
+            payload_strides,
+            axis_classes,
+        )
+        .map_err(|err| capi_error(T4A_INVALID_ARGUMENT, err))?;
         Ok(t4a_tensor::new(tensor))
     })
 }

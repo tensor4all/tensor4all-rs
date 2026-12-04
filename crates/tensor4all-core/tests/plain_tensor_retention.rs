@@ -10,7 +10,6 @@ use num_complex::{Complex32, Complex64};
 use tensor4all_core::{DynIndex, ExecutionContext, IdxTensor};
 use tensor4all_tensorbackend::CpuBackend;
 use tensor4all_tensorbackend::CpuExecutionContext;
-use tensor4all_tensorbackend::Storage;
 
 struct CountingAllocator;
 static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
@@ -262,8 +261,7 @@ fn check_dense_select_allocation() {
         .map(|linear| linear as f64)
         .collect();
     let payload_bytes = std::mem::size_of_val(data.as_slice());
-    let storage = Storage::from_dense_col_major(data, &dims).unwrap();
-    let tensor = IdxTensor::from_storage(indices.clone(), Arc::new(storage)).unwrap();
+    let tensor = IdxTensor::from_dense_compact(indices.clone(), data).unwrap();
 
     let measurement = Measurement::start();
     // Fix `a = 3` and `b = 5`; the result keeps `c` only, so it is 4 values.

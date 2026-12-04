@@ -3,7 +3,9 @@ use std::error::Error;
 use std::sync::Arc;
 use tensor4all_core::index::DefaultIndex as Index;
 use tensor4all_core::index::DynIndex;
-use tensor4all_core::{AnyScalar, IdxTensor, TensorElement, TensorStorageError};
+use tensor4all_core::{
+    AnyScalar, CompactLayout, IdxTensor, IdxTensorError, TensorElement, TensorStorageError,
+};
 use tensor4all_tensorbackend::{Storage, StorageKind};
 
 /// Helper to create DenseF64 storage with shape information
@@ -84,8 +86,8 @@ where
     assert!(tensor.is_diag());
     assert_eq!(tensor.storage_kind(), StorageKind::Diagonal);
     // Every supported element type keeps its own scalar kind in compact storage.
-    let storage = tensor.storage().expect("compact storage snapshot");
-    assert_eq!(storage.storage_kind(), StorageKind::Diagonal);
+    let storage = tensor.compact_layout().unwrap();
+    assert_eq!(storage.kind(), StorageKind::Diagonal);
     // The snapshot keeps the element type: a strict typed read succeeds and the
     // other width of the same real/complex kind is refused.
     let dense = tensor.to_vec::<T>().expect("own-dtype read");
@@ -93,13 +95,13 @@ where
 }
 
 #[test]
-fn tensor_storage_has_typed_error_contract() {
+fn payload_to_vec_reads_an_eager_payload_in_its_own_dtype() {
     let tensor = make_tensor_f64(vec![Index::new_dyn(2)], vec![1.0, 2.0]);
-    let result: std::result::Result<Arc<Storage>, TensorStorageError> = tensor.storage();
-    assert_eq!(
-        result.unwrap().to_dense_f64_col_major_vec(&[2]).unwrap(),
-        vec![1.0, 2.0]
-    );
+    assert_eq!(tensor.payload_to_vec::<f64>().unwrap(), vec![1.0, 2.0]);
+    let error = tensor.payload_to_vec::<Complex64>().unwrap_err();
+    assert!(error.is_payload_scalar_type_mismatch());
+    let error = tensor.payload_to_vec::<f32>().unwrap_err();
+    assert!(error.is_payload_scalar_type_mismatch());
 }
 
 #[test]
@@ -117,10 +119,51 @@ fn tensor_storage_error_preserves_source_chain() {
 }
 
 #[test]
-fn to_storage_uses_typed_storage_error() {
-    let tensor = make_tensor_f64(vec![Index::new_dyn(2)], vec![1.0, 2.0]);
-    let result: std::result::Result<Arc<Storage>, TensorStorageError> = tensor.to_storage();
-    assert_eq!(result.unwrap().payload_len(), 2);
+fn compact_layout_of_an_eager_dense_tensor_is_its_dense_layout() {
+    let tensor = make_tensor_f64(
+        vec![Index::new_dyn(2), Index::new_dyn(3)],
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+    );
+    let layout = tensor.compact_layout().unwrap();
+    assert_eq!(layout.kind(), StorageKind::Dense);
+    assert_eq!(layout.payload_dims(), &[2, 3]);
+    assert_eq!(layout.payload_strides(), &[1, 2]);
+    assert_eq!(layout.axis_classes(), &[0, 1]);
+    assert_eq!(layout.payload_len(), 6);
+}
+
+#[test]
+fn to_compact_keeps_indices_kind_and_values() {
+    let i = Index::new_dyn(2);
+    let j = Index::new_dyn(3);
+    let k = Index::new_dyn(2);
+    for tensor in [
+        make_tensor_f64(
+            vec![i.clone(), j.clone()],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        ),
+        IdxTensor::from_diag(vec![i.clone(), k.clone()], vec![1.0_f64, -2.0]).unwrap(),
+        IdxTensor::from_structured(
+            vec![i.clone(), j.clone(), k.clone()],
+            vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
+            vec![2, 3],
+            vec![1, 2],
+            vec![0, 1, 0],
+        )
+        .unwrap(),
+    ] {
+        let compact = tensor.to_compact().unwrap();
+        assert_eq!(compact.indices(), tensor.indices());
+        assert_eq!(compact.storage_kind(), tensor.storage_kind());
+        assert_eq!(
+            compact.compact_layout().unwrap(),
+            tensor.compact_layout().unwrap()
+        );
+        assert_eq!(
+            compact.to_vec::<f64>().unwrap(),
+            tensor.to_vec::<f64>().unwrap()
+        );
+    }
 }
 
 #[test]
@@ -139,11 +182,7 @@ fn eager_complex_conjugation_materializes_conjugated_values() {
         vec![Complex64::new(1.0, -2.0), Complex64::new(-3.0, -4.0)]
     );
     assert_eq!(
-        conjugated
-            .storage()
-            .unwrap()
-            .to_dense_c64_col_major_vec(&[2])
-            .unwrap(),
+        conjugated.payload_to_vec::<Complex64>().unwrap(),
         vec![Complex64::new(1.0, -2.0), Complex64::new(-3.0, -4.0)]
     );
 }
@@ -220,9 +259,8 @@ fn test_cow_storage() {
 #[test]
 fn test_idx_tensor_creation() {
     let indices = vec![Index::new_dyn(2), Index::new_dyn(3)];
-    let storage = Arc::new(Storage::from_dense_col_major(vec![0.0; 6], &[2, 3]).unwrap());
 
-    let tensor: IdxTensor = IdxTensor::new(indices, storage).unwrap();
+    let tensor: IdxTensor = IdxTensor::from_dense_compact(indices, vec![0.0_f64; 6]).unwrap();
     assert_eq!(tensor.indices().len(), 2);
     let dims = tensor.dims();
     assert_eq!(dims.len(), 2);
@@ -231,29 +269,27 @@ fn test_idx_tensor_creation() {
 }
 
 #[test]
-fn tensor_from_structured_storage_preserves_compact_payload() {
+fn tensor_from_structured_preserves_compact_payload() {
     let i = Index::new_dyn(2);
     let j = Index::new_dyn(3);
     let k = Index::new_dyn(2);
-    let storage = Arc::new(
-        Storage::new_structured(
-            vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
-            vec![2, 3],
-            vec![1, 2],
-            vec![0, 1, 0],
-        )
-        .unwrap(),
-    );
 
-    let tensor = IdxTensor::from_storage(vec![i, j, k], Arc::clone(&storage)).unwrap();
-    let snapshot = tensor.storage().unwrap();
+    let tensor = IdxTensor::from_structured(
+        vec![i, j, k],
+        vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
+        vec![2, 3],
+        vec![1, 2],
+        vec![0, 1, 0],
+    )
+    .unwrap();
+    let snapshot = tensor.compact_layout().unwrap();
 
-    assert_eq!(snapshot.storage_kind(), StorageKind::Structured);
+    assert_eq!(snapshot.kind(), StorageKind::Structured);
     assert_eq!(snapshot.payload_dims(), &[2, 3]);
     assert_eq!(snapshot.payload_strides(), &[1, 2]);
     assert_eq!(snapshot.axis_classes(), &[0, 1, 0]);
     assert_eq!(
-        snapshot.payload_f64_col_major_vec().unwrap(),
+        tensor.payload_to_vec::<f64>().unwrap(),
         vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
     );
     assert_eq!(tensor.dims(), vec![2, 3, 2]);
@@ -267,12 +303,9 @@ fn copy_selector_is_compact_and_numerically_correct() {
 
     let tensor = IdxTensor::from_copy_selector(left, site, right, 1, 2.5_f64).unwrap();
 
-    assert_eq!(
-        tensor.storage().unwrap().storage_kind(),
-        StorageKind::Structured
-    );
-    assert_eq!(tensor.storage().unwrap().payload_len(), 6);
-    assert_eq!(tensor.storage().unwrap().axis_classes(), &[0, 1, 0]);
+    assert_eq!(tensor.storage_kind(), StorageKind::Structured);
+    assert_eq!(tensor.compact_layout().unwrap().payload_len(), 6);
+    assert_eq!(tensor.compact_layout().unwrap().axis_classes(), &[0, 1, 0]);
     assert_eq!(
         tensor.to_vec::<f64>().unwrap(),
         vec![0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.5, 0.0, 0.0]
@@ -310,21 +343,61 @@ fn copy_selector_rejects_payload_and_stride_overflow_before_allocation() {
 }
 
 #[test]
-fn tensor_from_structured_storage_rejects_index_dim_mismatch() {
+fn tensor_from_structured_rejects_index_dim_mismatch() {
     let i = Index::new_dyn(2);
     let j = Index::new_dyn(4);
-    let storage = Arc::new(
-        Storage::new_structured(
-            vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
-            vec![2, 3],
-            vec![1, 2],
-            vec![0, 1],
-        )
-        .unwrap(),
-    );
 
-    let err = IdxTensor::from_storage(vec![i, j], storage).unwrap_err();
+    let err = IdxTensor::from_structured(
+        vec![i, j],
+        vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
+        vec![2, 3],
+        vec![1, 2],
+        vec![0, 1],
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("storage logical dims"));
+}
+
+#[test]
+fn tensor_from_structured_rejects_invalid_metadata_and_payload_length() {
+    let i = Index::new_dyn(2);
+    let j = Index::new_dyn(2);
+    // Non-canonical axis classes (the first class must be 0).
+    let err = IdxTensor::from_structured(
+        vec![i.clone(), j.clone()],
+        vec![1.0_f64, 2.0],
+        vec![2],
+        vec![1],
+        vec![1, 1],
+    )
+    .unwrap_err();
+    assert!(matches!(err, IdxTensorError::Operation { .. }), "{err}");
+    // A payload shorter than the metadata requires.
+    let err = IdxTensor::from_structured(vec![i, j], vec![1.0_f64], vec![2], vec![1], vec![0, 0])
+        .unwrap_err();
+    assert!(matches!(err, IdxTensorError::Operation { .. }), "{err}");
+}
+
+#[test]
+fn structured_payload_len_validates_metadata_before_any_payload() {
+    assert_eq!(
+        CompactLayout::structured_payload_len(&[2, 3], &[1, 2], &[0, 1, 0]).unwrap(),
+        6
+    );
+    // A stride gap is part of the required length.
+    assert_eq!(
+        CompactLayout::structured_payload_len(&[2, 2], &[3, 1], &[0, 1]).unwrap(),
+        5
+    );
+    for (dims, strides, classes) in [
+        (vec![2], vec![-1], vec![0]),         // negative stride
+        (vec![2, 3], vec![1, 2], vec![0, 0]), // payload rank above the classes
+        (vec![2], vec![1, 2], vec![0]),       // dims and strides differ in length
+        (vec![2], vec![1], vec![1]),          // non-canonical classes
+    ] {
+        let err = CompactLayout::structured_payload_len(&dims, &strides, &classes).unwrap_err();
+        assert!(matches!(err, IdxTensorError::Operation { .. }), "{err}");
+    }
 }
 
 #[test]
@@ -332,37 +405,22 @@ fn structured_select_indices_preserves_copy_structure_when_possible() {
     let i = Index::new_dyn(2);
     let j = Index::new_dyn(3);
     let k = Index::new_dyn(2);
-    let tensor = IdxTensor::from_storage(
+    let tensor = IdxTensor::from_structured(
         vec![i.clone(), j.clone(), k.clone()],
-        Arc::new(
-            Storage::new_structured(
-                vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
-                vec![2, 3],
-                vec![1, 2],
-                vec![0, 1, 0],
-            )
-            .unwrap(),
-        ),
+        vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
+        vec![2, 3],
+        vec![1, 2],
+        vec![0, 1, 0],
     )
     .unwrap();
 
     let selected = tensor.select_indices(&[j], &[1]).unwrap();
 
     assert_eq!(selected.dims(), vec![2, 2]);
-    assert_eq!(
-        selected.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
-    assert_eq!(selected.storage().unwrap().payload_dims(), &[2]);
-    assert_eq!(selected.storage().unwrap().axis_classes(), &[0, 0]);
-    assert_eq!(
-        selected
-            .storage()
-            .unwrap()
-            .payload_f64_col_major_vec()
-            .unwrap(),
-        vec![3.0, 4.0]
-    );
+    assert_eq!(selected.storage_kind(), StorageKind::Diagonal);
+    assert_eq!(selected.compact_layout().unwrap().payload_dims(), &[2]);
+    assert_eq!(selected.compact_layout().unwrap().axis_classes(), &[0, 0]);
+    assert_eq!(selected.payload_to_vec::<f64>().unwrap(), vec![3.0, 4.0]);
     assert_eq!(selected.to_vec::<f64>().unwrap(), vec![3.0, 0.0, 0.0, 4.0]);
 }
 
@@ -371,17 +429,12 @@ fn structured_select_indices_handles_fixed_copy_class() {
     let i = Index::new_dyn(2);
     let j = Index::new_dyn(3);
     let k = Index::new_dyn(2);
-    let tensor = IdxTensor::from_storage(
+    let tensor = IdxTensor::from_structured(
         vec![i.clone(), j.clone(), k.clone()],
-        Arc::new(
-            Storage::new_structured(
-                vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
-                vec![2, 3],
-                vec![1, 2],
-                vec![0, 1, 0],
-            )
-            .unwrap(),
-        ),
+        vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
+        vec![2, 3],
+        vec![1, 2],
+        vec![0, 1, 0],
     )
     .unwrap();
 
@@ -389,10 +442,7 @@ fn structured_select_indices_handles_fixed_copy_class() {
         .select_indices(std::slice::from_ref(&k), &[1])
         .unwrap();
     assert_eq!(selected.dims(), vec![2, 3]);
-    assert_eq!(
-        selected.storage().unwrap().storage_kind(),
-        StorageKind::Dense
-    );
+    assert_eq!(selected.storage_kind(), StorageKind::Dense);
     assert_eq!(
         selected.to_vec::<f64>().unwrap(),
         vec![0.0, 2.0, 0.0, 4.0, 0.0, 6.0]
@@ -415,24 +465,19 @@ fn same_layout_axpby_preserves_structured_metadata() {
     let j = Index::new_dyn(3);
     let k = Index::new_dyn(2);
     let make = |offset| {
-        IdxTensor::from_storage(
+        IdxTensor::from_structured(
             vec![i.clone(), j.clone(), k.clone()],
-            Arc::new(
-                Storage::new_structured(
-                    vec![
-                        1.0 + offset,
-                        2.0 + offset,
-                        3.0 + offset,
-                        4.0 + offset,
-                        5.0 + offset,
-                        6.0 + offset,
-                    ],
-                    vec![2, 3],
-                    vec![1, 2],
-                    vec![0, 1, 0],
-                )
-                .unwrap(),
-            ),
+            vec![
+                1.0 + offset,
+                2.0 + offset,
+                3.0 + offset,
+                4.0 + offset,
+                5.0 + offset,
+                6.0 + offset,
+            ],
+            vec![2, 3],
+            vec![1, 2],
+            vec![0, 1, 0],
         )
         .unwrap()
     };
@@ -442,12 +487,12 @@ fn same_layout_axpby_preserves_structured_metadata() {
     let result = a
         .axpby(AnyScalar::new_real(2.0), &b, AnyScalar::new_real(-1.0))
         .unwrap();
-    let storage = result.storage().unwrap();
+    let storage = result.compact_layout().unwrap();
 
-    assert_eq!(storage.storage_kind(), StorageKind::Structured);
+    assert_eq!(storage.kind(), StorageKind::Structured);
     assert_eq!(storage.axis_classes(), &[0, 1, 0]);
     assert_eq!(
-        storage.payload_f64_col_major_vec().unwrap(),
+        result.payload_to_vec::<f64>().unwrap(),
         vec![-9.0, -8.0, -7.0, -6.0, -5.0, -4.0]
     );
 }
@@ -471,7 +516,7 @@ fn test_tensor_shared_storage() {
     );
 
     // Check that both tensors have the expected storage
-    assert!(tensor1.storage().unwrap().is_dense());
+    assert!(tensor1.storage_kind() == StorageKind::Dense);
     assert_eq!(tensor1.dims(), vec![2]);
 }
 
@@ -503,24 +548,29 @@ fn test_tensor_sum_c64() {
 }
 
 #[test]
-fn test_tensor_duplicate_indices_new() {
+fn test_tensor_duplicate_indices_from_dense_compact() {
     let i = Index::new_dyn(2);
     let j = Index::new_dyn(3);
     let indices = vec![i.clone(), j.clone(), i.clone()]; // duplicate i
-    let storage = Arc::new(Storage::from_dense_col_major(vec![0.0; 12], &[2, 3, 2]).unwrap());
 
-    let err = IdxTensor::new(indices, storage).unwrap_err();
+    let err = IdxTensor::from_dense_compact(indices, vec![0.0_f64; 12]).unwrap_err();
     assert!(err.to_string().contains("unique"));
 }
 
 #[test]
-fn test_tensor_duplicate_indices_from_indices() {
+fn test_tensor_duplicate_indices_from_structured() {
     let i = Index::new_dyn(2);
     let j = Index::new_dyn(3);
     let indices = vec![i.clone(), j.clone(), i.clone()]; // duplicate i
-    let storage = Arc::new(Storage::from_dense_col_major(vec![0.0; 12], &[2, 3, 2]).unwrap());
 
-    let err = IdxTensor::from_indices(indices, storage).unwrap_err();
+    let err = IdxTensor::from_structured(
+        indices,
+        vec![0.0_f64; 12],
+        vec![2, 3, 2],
+        vec![1, 2, 6],
+        vec![0, 1, 2],
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("unique"));
 }
 
@@ -1193,14 +1243,14 @@ fn assert_structured_select_matches_dense<T>(
 /// Copy-class structured tensor with axis classes `[0, 1, 0]` and payload
 /// `[2, 3]`, matching the existing structured-selection fixtures.
 fn copy_class_structured_f64(i: &DynIndex, j: &DynIndex, k: &DynIndex) -> IdxTensor {
-    let storage = Storage::new_structured(
+    IdxTensor::from_structured(
+        vec![i.clone(), j.clone(), k.clone()],
         vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
         vec![2, 3],
         vec![1, 2],
         vec![0, 1, 0],
     )
-    .unwrap();
-    IdxTensor::from_storage(vec![i.clone(), j.clone(), k.clone()], Arc::new(storage)).unwrap()
+    .unwrap()
 }
 
 #[test]
@@ -1225,7 +1275,8 @@ fn structured_select_indices_matches_dense_reference_c64() {
     let i = Index::new_dyn(2);
     let j = Index::new_dyn(3);
     let k = Index::new_dyn(2);
-    let storage = Storage::new_structured(
+    let structured = IdxTensor::from_structured(
+        vec![i.clone(), j.clone(), k.clone()],
         vec![
             Complex64::new(1.0, -1.0),
             Complex64::new(2.0, 0.5),
@@ -1239,8 +1290,6 @@ fn structured_select_indices_matches_dense_reference_c64() {
         vec![0, 1, 0],
     )
     .unwrap();
-    let structured =
-        IdxTensor::from_storage(vec![i.clone(), j.clone(), k.clone()], Arc::new(storage)).unwrap();
     let selections = vec![
         (vec![j.clone()], vec![2]),
         (vec![k.clone()], vec![0]),

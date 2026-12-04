@@ -121,7 +121,7 @@ fn test_contract_diag_diag_partial_preserves_diagonal_storage() {
     assert_eq!(result.dims(), vec![3, 3]);
     assert!(result.is_diag());
     assert_eq!(
-        result.storage().unwrap().storage_kind(),
+        result.to_storage().unwrap().storage_kind(),
         StorageKind::Diagonal
     );
 
@@ -486,7 +486,7 @@ fn test_prepared_pair_preserves_structured_storage() {
 
     assert_eq!(prepared.indices(), borrowed.indices());
     assert_eq!(
-        prepared.storage().unwrap().storage_kind(),
+        prepared.to_storage().unwrap().storage_kind(),
         StorageKind::Diagonal
     );
     assert!(prepared.isapprox(&borrowed, 1e-12, 0.0).unwrap());
