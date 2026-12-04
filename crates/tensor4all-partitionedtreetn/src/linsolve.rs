@@ -75,7 +75,7 @@ where
     /// Relative residual `‖(a0 + a1 A) x - b‖ / ‖b‖` of the whole coupled
     /// system (or `Some(0.0)` when `‖b‖ == 0`), or `None` when residual
     /// computation was skipped (for example on [`LinsolveRoute::PatchLocal`]
-    /// with `check_residual = false` and `convergence_tol = None`).
+    /// with `ResidualCheck::Off` and `convergence_tol = None`).
     pub residual: Option<f64>,
     /// Per-patch relative residuals on [`LinsolveRoute::PatchLocal`] (empty on
     /// [`LinsolveRoute::GlobalKrylov`]). Each patch entry is `None` when that
