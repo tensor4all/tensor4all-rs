@@ -3,9 +3,8 @@ use std::cell::{Cell, RefCell};
 
 const SHAPE: MatrixShape = MatrixShape { rows: 2, cols: 3 };
 
-/// Accounted payload of one cached 2 x 3 `f64` point: the six entries and the
-/// two reference-count words of the shared allocation.
-const POINT_PAYLOAD: usize = 6 * std::mem::size_of::<f64>() + 2 * std::mem::size_of::<usize>();
+/// Accounted payload of one stored 2 x 3 `f64` point: its six entries.
+const POINT_PAYLOAD: usize = 6 * std::mem::size_of::<f64>();
 
 /// Entry `(i, j)` of the matrix at `x = (a, b)`; distinct for every slot.
 fn value(x: &[usize], i: usize, j: usize) -> f64 {
@@ -351,81 +350,224 @@ fn scrambled_requests_keep_every_component_in_its_own_slot() {
     }
 }
 
-#[test]
-fn point_payload_is_the_arc_allocation_size() {
-    // f64 and Complex64 are at most word-aligned (on 64-bit), so the header
-    // is exactly the two counts and nothing is padded.
-    let header = 2 * std::mem::size_of::<usize>();
-    assert_eq!(point_payload_bytes::<f64>(6), POINT_PAYLOAD);
-    assert_eq!(point_payload_bytes::<f64>(6), header + 6 * 8);
-    assert_eq!(
-        point_payload_bytes::<num_complex::Complex64>(1),
-        header + 16
-    );
-    assert_eq!(
-        point_payload_bytes::<num_complex::Complex64>(5),
-        header + 5 * 16
-    );
-    assert_eq!(point_payload_bytes::<f64>(usize::MAX), usize::MAX);
+/// A state with the byte budget `limit` and the 2 x 3 `f64` test source.
+fn limited_state<'a>(
+    limit: usize,
+    dims: &[usize],
+    calls: &'a Cell<usize>,
+    seen: &'a Cell<usize>,
+) -> SourceState<f64, impl Fn(&[MultiIndex], &mut [f64]) + 'a> {
+    SourceState::with_byte_limit(layout_source(calls, seen), SHAPE, dims, limit).unwrap()
 }
 
-#[test]
-fn point_payload_pads_the_header_for_over_aligned_values() {
-    #[repr(align(32))]
-    #[derive(Clone, Copy)]
-    struct Wide(#[allow(dead_code)] [u8; 32]);
-    // Counts (16 bytes) are padded to the 32-byte alignment of the slice.
-    assert_eq!(point_payload_bytes::<Wide>(3), 32 + 3 * 32);
-}
-
-#[test]
-fn wide_matrices_count_toward_the_limit_and_drive_eviction() {
-    let calls = Cell::new(0);
-    let seen = Cell::new(0);
-    let mut state = SourceState::new(layout_source(&calls, &seen), SHAPE, &[3, 4]).unwrap();
-    state.entries(&[(&[0, 0], 0, 0), (&[1, 0], 0, 0)]);
-    let two_points = state.finished_stats();
-    assert_eq!(two_points.payload_bytes, 2 * POINT_PAYLOAD);
-    assert_eq!(
-        two_points.retained_bytes,
-        two_points.table_bytes + two_points.payload_bytes
+/// The budget bounds the cache tables plus everything the chunks allocate.
+fn assert_within_budget<F>(state: &SourceState<f64, F>)
+where
+    F: Fn(&[MultiIndex], &mut [f64]),
+{
+    let store = &state.store;
+    let capacity: usize = store
+        .chunks
+        .iter()
+        .map(|chunk| chunk.capacity() * std::mem::size_of::<f64>())
+        .sum();
+    assert!(
+        capacity + store.cache.retained_bytes() <= store.byte_limit,
+        "allocation {capacity} + tables {} over the limit {}",
+        store.cache.retained_bytes(),
+        store.byte_limit
     );
-    // The table alone has room for a third entry (capacity 3); the limit below
-    // pays for two payloads only, so the payload is what forces the eviction.
-    state
-        .cache
-        .set_retained_byte_limit(two_points.retained_bytes);
-    state.entries(&[(&[2, 0], 0, 0)]);
-    assert_eq!(state.cache.evicted_entries(), 2);
-    assert_eq!(state.cache.dropped_inserts(), 0);
+    assert_eq!(capacity, store.allocated_bytes());
     let stats = state.finished_stats();
-    assert_eq!(stats.payload_bytes, POINT_PAYLOAD);
-    assert!(stats.retained_bytes <= two_points.retained_bytes);
-    assert_eq!(stats.source_points, 3);
-
-    // An evicted point is evaluated again; a retained one is not.
-    let value_again = state.entries(&[(&[0, 0], 1, 2), (&[2, 0], 1, 2)]);
+    assert!(stats.retained_bytes <= store.byte_limit);
     assert_eq!(
-        value_again,
-        vec![value(&[0, 0], 1, 2), value(&[2, 0], 1, 2)]
+        stats.retained_bytes,
+        stats.table_bytes + stats.payload_bytes
     );
-    assert_eq!(state.finished_stats().source_points, 4);
+    assert!(stats.payload_bytes <= capacity);
 }
 
 #[test]
-fn a_matrix_larger_than_the_limit_is_never_retained_but_still_served() {
+fn chunks_hold_whole_blocks_and_the_default_chunk_is_about_one_mebibyte() {
     let calls = Cell::new(0);
     let seen = Cell::new(0);
-    let mut state = SourceState::new(layout_source(&calls, &seen), SHAPE, &[3, 4]).unwrap();
-    state.cache.set_retained_byte_limit(POINT_PAYLOAD);
-    let values = state.entries(&[(&[1, 1], 1, 2)]);
-    assert_eq!(values, vec![value(&[1, 1], 1, 2)]);
-    assert_eq!(state.cache.dropped_inserts(), 1);
+    let state = SourceState::new(layout_source(&calls, &seen), SHAPE, &[3, 4]).unwrap();
+    // 48-byte blocks: the largest power of two of them within 1 MiB.
+    assert_eq!(state.store.blocks_per_chunk(), 16384);
+    assert_eq!(state.store.chunk_bytes(), 16384 * POINT_PAYLOAD);
+    // A budget smaller than two blocks still admits one block per chunk.
+    let tiny = limited_state(POINT_PAYLOAD, &[3, 4], &calls, &seen);
+    assert_eq!(tiny.store.blocks_per_chunk(), 1);
+}
+
+#[test]
+fn blocks_are_read_back_across_chunk_boundaries() {
+    let calls = Cell::new(0);
+    let seen = Cell::new(0);
+    // Room for many chunks of four blocks each.
+    let mut state = limited_state(1 << 14, &[3, 4], &calls, &seen);
+    // Four blocks per chunk (set directly: a budget this large would pick a
+    // bigger chunk), so the 12 points span 3 chunks.
+    state.store.chunk_shift = 2;
+    let mut requests: Vec<(Vec<usize>, usize, usize)> = Vec::new();
+    for a in 0..3 {
+        for b in 0..4 {
+            requests.push((vec![a, b], 1, 2));
+            requests.push((vec![a, b], 0, 1));
+        }
+    }
+    let values = state.entries(&as_requests(&requests));
+    for ((x, i, j), v) in requests.iter().zip(&values) {
+        assert_eq!(*v, value(x, *i, *j));
+    }
+    assert_eq!(state.store.chunks.len(), 3);
+    // A second pass answers every point from the chunks.
+    let again = state.entries(&as_requests(&requests));
+    assert_eq!(again, values);
+    assert_eq!(state.finished_stats().source_points, 12);
+    assert_within_budget(&state);
+}
+
+#[test]
+fn one_budget_covers_tables_and_chunks_and_evicted_blocks_stay() {
+    let calls = Cell::new(0);
+    let seen = Cell::new(0);
+    let mut probe = SourceState::new(layout_source(&calls, &seen), SHAPE, &[3, 4]).unwrap();
+    probe.entries(&[(&[0, 0], 0, 0), (&[1, 0], 0, 0)]);
+    let two_points = probe.finished_stats();
+    assert_eq!(two_points.payload_bytes, 2 * POINT_PAYLOAD);
+
+    // A budget that holds the tables and two blocks, one block per chunk.
+    let limit = two_points.table_bytes + 2 * POINT_PAYLOAD;
+    let mut state = limited_state(limit, &[3, 4], &calls, &seen);
+    assert_eq!(state.store.blocks_per_chunk(), 1);
+    state.entries(&[(&[0, 0], 0, 0), (&[1, 0], 0, 0)]);
+    assert_within_budget(&state);
+    let third = state.entries(&[(&[2, 0], 1, 2)]);
+    assert_eq!(third, vec![value(&[2, 0], 1, 2)]);
+    assert_within_budget(&state);
+    let stats = state.finished_stats();
+    assert_eq!(stats.source_points, 3);
+    // Append-only: nothing admitted is reclaimed, so the payload never shrinks.
+    assert!(stats.payload_bytes >= 2 * POINT_PAYLOAD);
+
+    // Every point is still answered correctly, retained or not.
+    let again = state.entries(&[(&[0, 0], 1, 2), (&[1, 0], 0, 1), (&[2, 0], 0, 2)]);
+    assert_eq!(
+        again,
+        vec![
+            value(&[0, 0], 1, 2),
+            value(&[1, 0], 0, 1),
+            value(&[2, 0], 0, 2)
+        ]
+    );
+    assert_within_budget(&state);
+    assert!(state.finished_stats().payload_bytes >= stats.payload_bytes);
+}
+
+#[test]
+fn a_block_over_the_remaining_budget_is_kept_for_the_call_only() {
+    let calls = Cell::new(0);
+    let seen = Cell::new(0);
+    // Smaller than one block: nothing can be admitted.
+    let mut state = limited_state(POINT_PAYLOAD - 1, &[3, 4], &calls, &seen);
+    let requests: Vec<(&[usize], usize, usize)> =
+        vec![(&[1, 1], 1, 2), (&[0, 2], 0, 1), (&[1, 1], 0, 0)];
+    let values = state.entries(&requests);
+    for (&(x, i, j), v) in requests.iter().zip(&values) {
+        assert_eq!(*v, value(x, i, j));
+    }
     let stats = state.finished_stats();
     assert_eq!((stats.retained_bytes, stats.payload_bytes), (0, 0));
-    // The point is evaluated again on the next request.
+    assert!(state.store.chunks.is_empty());
+    // The points are evaluated again on the next call.
+    state.entries(&[(&[1, 1], 0, 0)]);
+    assert_eq!(state.finished_stats().source_points, 3);
+}
+
+#[test]
+fn a_block_that_fits_but_leaves_no_room_for_the_table_allocates_no_chunk() {
+    let calls = Cell::new(0);
+    let seen = Cell::new(0);
+    // The chunk fits, but the table needs bytes the budget no longer has: the
+    // insert is dropped and no chunk is allocated.
+    let mut state = limited_state(POINT_PAYLOAD, &[3, 4], &calls, &seen);
+    let values = state.entries(&[(&[1, 1], 1, 2)]);
+    assert_eq!(values, vec![value(&[1, 1], 1, 2)]);
+    assert_eq!(state.store.cache.dropped_inserts(), 1);
+    assert!(state.store.chunks.is_empty());
+    let stats = state.finished_stats();
+    assert_eq!((stats.retained_bytes, stats.payload_bytes), (0, 0));
     state.entries(&[(&[1, 1], 0, 0)]);
     assert_eq!(state.finished_stats().source_points, 2);
+}
+
+#[test]
+fn scrambled_passes_under_a_small_budget_stay_correct_and_bounded() {
+    let calls = Cell::new(0);
+    let seen = Cell::new(0);
+    // 400 points of 48 bytes need about 19 KiB; the budget is 6 KiB.
+    let dims = [20, 20];
+    let mut state = limited_state(6 * 1024, &dims, &calls, &seen);
+    let points: Vec<Vec<usize>> = (0..20)
+        .flat_map(|a| (0..20).map(move |b| vec![a, b]))
+        .collect();
+    for pass in 0..4 {
+        let requests: Vec<(&[usize], usize, usize)> = (0..points.len())
+            .map(|k| {
+                let x = &points[(k * 137 + pass * 29) % points.len()];
+                (x.as_slice(), k % 2, k % 3)
+            })
+            .collect();
+        let values = state.entries(&requests);
+        for (&(x, i, j), v) in requests.iter().zip(&values) {
+            assert_eq!(*v, value(x, i, j));
+        }
+        assert_within_budget(&state);
+    }
+    // The budget was too small for the 400 points: some were evaluated again.
+    assert!(state.finished_stats().source_points > 400);
+    assert!(state.store.cache.evicted_entries() + state.store.cache.dropped_inserts() > 0);
+}
+
+#[test]
+fn a_fit_under_a_tiny_budget_matches_the_default_budget_fit() {
+    let dims = vec![6, 6, 6, 6];
+    let source = |points: &[MultiIndex], out: &mut [f64]| {
+        for (p, x) in points.iter().enumerate() {
+            let s: f64 = x.iter().map(|&c| 1.0 + 0.5 * c as f64).sum();
+            let t: f64 = x.iter().map(|&c| 1.0 / (1.0 + c as f64)).product();
+            for j in 0..3 {
+                for i in 0..2 {
+                    out[p * 6 + i + 2 * j] = (1 + i + 2 * j) as f64 * s + (1 + i) as f64 * t;
+                }
+            }
+        }
+    };
+    let options = || TCI2Options {
+        seed: Some(5),
+        tolerance: 1e-10,
+        ..TCI2Options::default()
+    };
+    let run = |state: SourceState<f64, _>| {
+        let mut rng = seeded_rng(Some(5));
+        fit_with_state(state, SHAPE, dims.clone(), vec![], options(), &mut rng).unwrap()
+    };
+    let reference = run(SourceState::new(source, SHAPE, &dims).unwrap());
+    // 4 KiB holds a few dozen of the 1296 blocks, so the cache keeps evicting
+    // and dropping and the arena fills up.
+    let limit = 4 * 1024;
+    let tiny = run(SourceState::with_byte_limit(source, SHAPE, &dims, limit).unwrap());
+    assert_eq!(tiny.result.ranks, reference.result.ranks);
+    assert_eq!(tiny.result.errors, reference.result.errors);
+    for x in [[0, 0, 0, 0], [5, 4, 3, 2], [1, 5, 0, 3]] {
+        let (a, b) = (tiny.evaluate(&x).unwrap(), reference.evaluate(&x).unwrap());
+        assert_eq!(a.as_col_major_slice(), b.as_col_major_slice());
+    }
+    let (tiny_stats, reference_stats) = (tiny.sampling_stats(), reference.sampling_stats());
+    assert!(tiny_stats.retained_bytes <= limit);
+    assert!(tiny_stats.source_points > reference_stats.source_points);
+    assert_eq!(tiny_stats.entry_requests, reference_stats.entry_requests);
 }
 
 /// Fit of `F(x)[i, j] = value(x, i, j)`-like data on `dims`, exactly low rank.
