@@ -29,17 +29,22 @@
 //! The cache uses the default retained-byte limit
 //! ([`tensor4all_core::DEFAULT_RETAINED_BYTE_LIMIT`], 256 MiB), and that limit
 //! bounds the hash table **and** the matrix payload. The matrices of the
-//! evaluated points are stored one after another in a single append-only
-//! buffer, and every stored matrix is accounted as
+//! evaluated points are stored one after another in append-only chunks of
+//! about 1 MiB, each allocated once with its final size (nothing is grown or
+//! copied), and every stored matrix is accounted as
 //! `rows * cols * size_of::<T>()` bytes, see
-//! [`MatrixSamplingStats::payload_bytes`]. A matrix that does not fit the
-//! remaining budget is kept only for the current callback round and evaluated
-//! again when requested later. When the limit is reached the oldest generation
-//! of points is evicted from the lookup table, and a point requested again is
-//! passed to the callback again; its old matrix stays in the buffer, still
-//! counted, and is not reclaimed (the buffer is never compacted). At-most-once evaluation
-//! per point therefore holds only while the point stays retained; a fit whose
-//! distinct points exceed the limit re-evaluates evicted ones. The limit is not
+//! [`MatrixSamplingStats::payload_bytes`]. The limit is charged against the
+//! allocation, so the unused tail of the newest chunk counts against it too.
+//! A matrix that does not fit the remaining budget is kept only for the current
+//! callback round and evaluated again when requested later. When the limit is
+//! reached the oldest generation of points is evicted from the lookup table,
+//! and a point requested again is passed to the callback again; its old matrix
+//! stays in its chunk, still counted, and is not reclaimed (the chunks are
+//! never compacted). After the first eviction the cache therefore degrades
+//! towards no caching: new matrices keep filling the chunks until none fits.
+//! At-most-once evaluation per point holds only while the point stays
+//! retained; a fit whose distinct points exceed the limit re-evaluates evicted
+//! ones. The limit is not
 //! caller-tunable yet, see [`crossinterpolate2_matrix`].
 
 use super::TciLinalg;
@@ -109,10 +114,11 @@ pub struct MatrixSamplingStats {
     /// to the payloads and control bytes).
     pub table_bytes: usize,
     /// Payload part of [`Self::retained_bytes`]: `stored matrices * rows * cols *
-    /// size_of::<T>()`, the matrix data in the append-only buffer. A matrix whose
-    /// point the lookup table has evicted stays in the buffer and keeps
-    /// counting; the buffer is not compacted. Spare vector capacity and
-    /// allocator overhead are not counted.
+    /// size_of::<T>()`, the matrix data in the append-only chunks. A matrix whose
+    /// point the lookup table has evicted stays in its chunk and keeps
+    /// counting; the chunks are not compacted. The unused tail of the newest
+    /// chunk (charged against the limit, at most one chunk) and allocator
+    /// overhead are not counted.
     pub payload_bytes: usize,
 }
 
@@ -440,33 +446,49 @@ where
     scratch: Scratch<T>,
 }
 
-/// Matrix blocks of the evaluated points, stored contiguously in one arena.
+/// Target size of one arena chunk. The actual chunk is the largest power-of-two
+/// number of blocks that fits it, and at most half the byte budget, so a small
+/// budget still admits blocks; at least one block.
+const ARENA_CHUNK_BYTES: usize = 1 << 20;
+
+/// Matrix blocks of the evaluated points, stored in fixed-size arena chunks.
 ///
-/// Block `b` is `block_len` consecutive entries of `arena`, starting at the
-/// offset `cache` returns for its point. This avoids one allocation per point
-/// and a reference-count update per cache hit. The cache maps a point to that
-/// offset only; it holds no payload.
+/// A block is `block_len` consecutive entries inside one chunk, so it is
+/// contiguous, and a chunk holds `1 << chunk_shift` blocks. The cache maps a
+/// point to the index of its block; the block is at entry
+/// `(index & mask) * block_len` of chunk `index >> chunk_shift`. This avoids one
+/// allocation per point and a reference-count update per cache hit. The cache
+/// holds no payload.
 ///
 /// # Budget
 ///
 /// One byte budget (`byte_limit`, [`tensor4all_core::DEFAULT_RETAINED_BYTE_LIMIT`]
-/// by default) covers the cache tables **and** the arena:
-/// `cache.retained_bytes() + arena_bytes() <= byte_limit` at all times. The
+/// by default) covers the cache tables **and** the allocated chunks:
+/// `cache.retained_bytes() + allocated_bytes() <= byte_limit` at all times.
+/// Each chunk is allocated once with its final capacity and never grown or
+/// copied, so the allocation is exactly what is charged; the unused tail of the
+/// newest chunk (at most one chunk) is charged but not reported as payload. The
 /// arena is append-only and never compacted. A block that does not fit the
 /// remaining budget is not stored; it is kept only for the current
 /// [`SourceState::entries`] call and evaluated again when requested later.
 ///
-/// When the cache evicts an offset (oldest generation first), its block stays
-/// in the arena: the point is evaluated again and gets a new block, and the
-/// old block keeps counting toward the budget as unreachable storage. The
-/// arena therefore counts every block ever admitted, and its bytes count the
-/// stored elements, not the spare capacity of the vector.
+/// When the cache evicts a point (oldest generation first), its block stays in
+/// its chunk: the point is evaluated again and gets a new block, and the old
+/// block keeps counting as unreachable storage. After the first eviction the
+/// arena therefore only fills up, and once it is full every miss is call-only.
 struct BlockStore<T> {
     cache: MultiIndexCache<usize>,
-    arena: Vec<T>,
+    chunks: Vec<Vec<T>>,
+    /// Blocks stored so far, evicted ones included.
+    n_blocks: usize,
+    /// The one budget for tables and chunks. The cache's own limit is derived
+    /// from it on every admission, so this field is the only place the limit
+    /// lives; tests set it through `SourceState::with_byte_limit`.
     byte_limit: usize,
-    /// Bytes one block adds to the arena.
+    block_len: usize,
+    /// Bytes one block adds to the reported payload.
     block_bytes: usize,
+    chunk_shift: u32,
 }
 
 impl<T: Scalar> BlockStore<T> {
@@ -476,20 +498,56 @@ impl<T: Scalar> BlockStore<T> {
                 message: format!("cannot key the matrix cache: {error}"),
             }
         })?;
-        Ok(Self {
-            byte_limit: cache.retained_byte_limit(),
+        let byte_limit = cache.retained_byte_limit();
+        Ok(Self::with_cache(cache, block_len, byte_limit))
+    }
+
+    fn with_cache(mut cache: MultiIndexCache<usize>, block_len: usize, byte_limit: usize) -> Self {
+        cache.set_retained_byte_limit(byte_limit);
+        let block_bytes = block_len.saturating_mul(std::mem::size_of::<T>()).max(1);
+        let target = ARENA_CHUNK_BYTES.min(byte_limit / 2);
+        // Largest power of two of blocks within the target, at least one.
+        let blocks = (target / block_bytes).max(1);
+        let chunk_shift = usize::BITS - 1 - blocks.leading_zeros();
+        Self {
             cache,
-            arena: Vec::new(),
-            block_bytes: block_len.saturating_mul(std::mem::size_of::<T>()),
+            chunks: Vec::new(),
+            n_blocks: 0,
+            byte_limit,
+            block_len,
+            block_bytes,
+            chunk_shift,
+        }
+    }
+
+    fn blocks_per_chunk(&self) -> usize {
+        1 << self.chunk_shift
+    }
+
+    /// Bytes one chunk allocates, saturating.
+    fn chunk_bytes(&self) -> usize {
+        self.blocks_per_chunk().saturating_mul(self.block_bytes)
+    }
+
+    /// Bytes allocated by the chunks (their capacities), used or not.
+    fn allocated_bytes(&self) -> usize {
+        self.chunks.iter().fold(0usize, |bytes, chunk| {
+            bytes.saturating_add(chunk.capacity().saturating_mul(std::mem::size_of::<T>()))
         })
     }
 
     /// Bytes of the stored blocks, evicted ones included.
-    fn arena_bytes(&self) -> usize {
-        self.arena.len().saturating_mul(std::mem::size_of::<T>())
+    fn payload_bytes(&self) -> usize {
+        self.n_blocks.saturating_mul(self.block_bytes)
     }
 
-    /// Offset of the block of `x`, if it is retained.
+    /// Entry `k` of the block with index `block`.
+    fn entry(&self, block: usize, k: usize) -> T {
+        let chunk = &self.chunks[block >> self.chunk_shift];
+        chunk[(block & (self.blocks_per_chunk() - 1)) * self.block_len + k]
+    }
+
+    /// Index of the block of `x`, if it is retained.
     fn lookup(&mut self, x: &[usize]) -> Option<usize> {
         // The solver only requests in-range points, so a cache key error cannot
         // occur; it would be treated as a miss.
@@ -497,30 +555,43 @@ impl<T: Scalar> BlockStore<T> {
     }
 
     /// Stores `block` for `x` if it fits the remaining budget and returns its
-    /// offset; otherwise stores nothing.
+    /// index; otherwise stores nothing.
     fn admit(&mut self, x: &[usize], block: &[T]) -> Option<usize> {
-        let grown = self.arena_bytes().saturating_add(self.block_bytes);
-        if grown > self.byte_limit {
+        let needs_chunk = self.n_blocks == self.chunks.len() * self.blocks_per_chunk();
+        let allocated = self.allocated_bytes();
+        let after = if needs_chunk {
+            allocated.saturating_add(self.chunk_bytes())
+        } else {
+            allocated
+        };
+        if after > self.byte_limit {
             return None;
         }
-        // The tables may use what the arena, including this block, leaves.
-        self.cache.set_retained_byte_limit(self.byte_limit - grown);
-        let offset = self.arena.len();
+        // The tables may use what the chunks, including a new one, leave.
+        self.cache.set_retained_byte_limit(self.byte_limit - after);
+        let index = self.n_blocks;
         let dropped = self.cache.dropped_inserts();
         // An insert fails only for an invalid key, which cannot happen for a
         // point the callback was just asked about.
-        self.cache.insert(x, offset).ok()?;
+        self.cache.insert(x, index).ok()?;
         if self.cache.dropped_inserts() != dropped {
             return None;
         }
-        self.arena.extend_from_slice(block);
-        Some(offset)
+        if needs_chunk {
+            self.chunks
+                .push(Vec::with_capacity(self.blocks_per_chunk() * self.block_len));
+        }
+        if let Some(chunk) = self.chunks.last_mut() {
+            chunk.extend_from_slice(block);
+        }
+        self.n_blocks += 1;
+        Some(index)
     }
 
-    /// Total, table and arena bytes: `(retained, table, payload)`.
+    /// Total, table and payload bytes: `(retained, table, payload)`.
     fn bytes(&self) -> (usize, usize, usize) {
         let table = self.cache.retained_bytes();
-        let payload = self.arena_bytes();
+        let payload = self.payload_bytes();
         (table.saturating_add(payload), table, payload)
     }
 }
@@ -570,17 +641,18 @@ impl<T> Scratch<T> {
 
 /// How a distinct point of one request batch is obtained.
 enum PointSlot {
-    /// Cached; offset of its block in the arena.
+    /// Cached; index of its block in the arena.
     Ready(usize),
     /// Evaluated in this call; index into `Scratch::miss_blocks`.
     Missing(usize),
 }
 
 /// Where the block of a point evaluated in this call is read from.
+#[derive(Clone, Copy)]
 enum BlockLocation {
-    /// Offset in the arena.
+    /// Index of the block in the arena.
     Arena(usize),
-    /// Offset in `Scratch::call_only`.
+    /// Entry offset in `Scratch::call_only`.
     CallOnly(usize),
 }
 
@@ -592,6 +664,34 @@ where
     fn new(source: F, shape: MatrixShape, physical_dims: &[usize]) -> Result<Self> {
         let block_len = checked_block_len::<T>(shape)?;
         let store = BlockStore::new(physical_dims, block_len)?;
+        Self::with_store(source, shape, store, block_len)
+    }
+
+    /// [`Self::new`] with the byte budget `byte_limit` instead of the default,
+    /// for tests that exercise the budget.
+    #[cfg(test)]
+    fn with_byte_limit(
+        source: F,
+        shape: MatrixShape,
+        physical_dims: &[usize],
+        byte_limit: usize,
+    ) -> Result<Self> {
+        let block_len = checked_block_len::<T>(shape)?;
+        let cache = MultiIndexCache::new(physical_dims).map_err(|error| {
+            TCIError::InvalidConfiguration {
+                message: format!("cannot key the matrix cache: {error}"),
+            }
+        })?;
+        let store = BlockStore::with_cache(cache, block_len, byte_limit);
+        Self::with_store(source, shape, store, block_len)
+    }
+
+    fn with_store(
+        source: F,
+        shape: MatrixShape,
+        store: BlockStore<T>,
+        block_len: usize,
+    ) -> Result<Self> {
         let max_points_per_call = (isize::MAX as usize / std::mem::size_of::<T>().max(1))
             .checked_div(block_len)
             .unwrap_or(1)
@@ -675,14 +775,15 @@ where
 
         let mut values = Vec::with_capacity(requests.len());
         for (&(_, i, j), &slot) in requests.iter().zip(&scratch.request_slots) {
-            let (data, offset) = match &scratch.slots[slot] {
-                PointSlot::Ready(offset) => (&self.store.arena, *offset),
-                PointSlot::Missing(m) => match scratch.miss_blocks[*m] {
-                    BlockLocation::Arena(offset) => (&self.store.arena, offset),
-                    BlockLocation::CallOnly(offset) => (&scratch.call_only, offset),
-                },
+            let k = i + self.rows * j;
+            let location = match scratch.slots[slot] {
+                PointSlot::Ready(block) => BlockLocation::Arena(block),
+                PointSlot::Missing(m) => scratch.miss_blocks[m],
             };
-            values.push(data[offset + i + self.rows * j]);
+            values.push(match location {
+                BlockLocation::Arena(block) => self.store.entry(block, k),
+                BlockLocation::CallOnly(offset) => scratch.call_only[offset + k],
+            });
         }
         self.stats.entry_requests += requests.len();
         self.stats.cache_hits += requests.len() - n_misses;
@@ -785,12 +886,12 @@ fn validate_matrix_problem(
 /// The fit-owned cache uses the default retained-byte limit
 /// ([`tensor4all_core::DEFAULT_RETAINED_BYTE_LIMIT`], 256 MiB), which bounds
 /// the hash tables **and** the matrix payloads: each cached point is accounted
-/// as `rows * cols * size_of::<T>()` bytes of payload in an append-only buffer,
+/// as `rows * cols * size_of::<T>()` bytes of payload in append-only chunks,
 /// see [`MatrixSamplingStats::retained_bytes`]. When the limit is reached the
 /// oldest generation of points is evicted and a point asked for again is
 /// evaluated again: "not asked for a point that is still cached" is the
 /// guarantee, and at-most-once evaluation holds only while a point stays
-/// retained. The old matrix of an evicted point stays in the buffer and keeps
+/// retained. The old matrix of an evicted point stays in its chunk and keeps
 /// counting (no compaction). A matrix that does not fit the remaining budget
 /// is kept only for the current callback round.
 ///
@@ -958,8 +1059,26 @@ where
     R: rand::Rng + ?Sized,
 {
     validate_matrix_problem(shape, &local_dims, &initial_pivots)?;
+    let state = SourceState::new(source, shape, &local_dims)?;
+    fit_with_state(state, shape, local_dims, initial_pivots, options, rng)
+}
+
+/// Runs the fit on a prepared [`SourceState`]; the problem is already validated.
+fn fit_with_state<T, F, R>(
+    state: SourceState<T, F>,
+    shape: MatrixShape,
+    local_dims: Vec<usize>,
+    initial_pivots: Vec<MultiIndex>,
+    options: TCI2Options,
+    rng: &mut R,
+) -> Result<MatrixTCI2Result<T>>
+where
+    T: Scalar + TTScalar + Default + MatrixLuciScalar + Send + Sync + 'static,
+    F: Fn(&[MultiIndex], &mut [T]),
+    R: rand::Rng + ?Sized,
+{
     let n_physical = local_dims.len();
-    let state = RefCell::new(SourceState::new(source, shape, &local_dims)?);
+    let state = RefCell::new(state);
 
     let single = |index: &MultiIndex| -> T {
         let request = (&index[1..=n_physical], index[0], index[n_physical + 1]);
