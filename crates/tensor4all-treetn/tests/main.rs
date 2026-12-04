@@ -34,6 +34,7 @@ mod repro_swap_truncation;
 mod session_cached_evaluator;
 mod session_factorization;
 mod session_linsolve;
+mod session_swap_restructure;
 #[cfg(feature = "simplett-bridge")]
 mod simplett_bridge;
 mod site_free_nodes;
