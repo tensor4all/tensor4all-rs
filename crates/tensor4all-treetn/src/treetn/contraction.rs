@@ -451,44 +451,6 @@ impl<'a, 'session> SessionViewLeaves<'a, 'session> {
     }
 }
 
-fn idx_tensor_structured_delta_classes(
-    tensor: &tensor4all_core::IdxTensor,
-) -> Option<Vec<Vec<tensor4all_core::DynIndex>>> {
-    if tensor.storage_kind() == tensor4all_tensorbackend::StorageKind::Dense {
-        return None;
-    }
-    let storage = tensor.storage().ok()?;
-    let is_all_ones = if let Ok(Some(slice)) = storage.payload_f64_col_major_view_if_contiguous() {
-        slice.iter().all(|&v| v == 1.0_f64)
-    } else if let Ok(Some(slice)) = storage.payload_c64_col_major_view_if_contiguous() {
-        slice
-            .iter()
-            .all(|&v| v == num_complex::Complex64::new(1.0, 0.0))
-    } else if let Ok(Some(slice)) = storage.payload_f32_col_major_view_if_contiguous() {
-        slice.iter().all(|&v| v == 1.0_f32)
-    } else if let Ok(Some(slice)) = storage.payload_c32_col_major_view_if_contiguous() {
-        slice
-            .iter()
-            .all(|&v| v == num_complex::Complex32::new(1.0, 0.0))
-    } else {
-        false
-    };
-    if !is_all_ones {
-        return None;
-    }
-    let classes = storage.axis_classes();
-    let inds = tensor.external_indices();
-    if classes.len() != inds.len() {
-        return None;
-    }
-    let n_classes = classes.iter().copied().max().map(|m| m + 1).unwrap_or(0);
-    let mut groups: Vec<Vec<tensor4all_core::DynIndex>> = vec![Vec::new(); n_classes];
-    for (idx, &cls) in inds.into_iter().zip(classes.iter()) {
-        groups[cls].push(idx);
-    }
-    Some(groups)
-}
-
 fn apply_structured_delta_block<T: TensorLike>(
     mut r_list: Vec<T>,
     mut tensor_a: T,
@@ -560,7 +522,7 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         &self,
         tensor: &tensor4all_core::IdxTensor,
     ) -> Option<Vec<Vec<tensor4all_core::DynIndex>>> {
-        idx_tensor_structured_delta_classes(tensor)
+        tensor.delta_index_groups()
     }
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
         let len = indices.iter().try_fold(1usize, |acc, idx| {
@@ -700,7 +662,7 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
         &self,
         tensor: &tensor4all_core::IdxTensor,
     ) -> Option<Vec<Vec<tensor4all_core::DynIndex>>> {
-        idx_tensor_structured_delta_classes(tensor)
+        tensor.delta_index_groups()
     }
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
         let len = indices.iter().try_fold(1usize, |acc, idx| {
@@ -3755,9 +3717,8 @@ where
 /// `session`, so no stage enters the process-global execution backend.
 ///
 /// Supports [`ContractionMethod::Zipup`] and [`ContractionMethod::Fit`]
-/// (including [`FactorizeAlg::RSVD`]), and [`ContractionMethod::Src`] on chains
-/// of untracked dense host tensors with an endpoint as the center. For SRC on a
-/// rooted tree, use [`contract_in`].
+/// (including [`FactorizeAlg::RSVD`]). [`ContractionMethod::Src`] supports
+/// chains and rooted trees with untracked dense host tensors.
 ///
 /// # Arguments
 ///
@@ -3770,9 +3731,8 @@ where
 /// # Errors
 ///
 /// Returns [`TreeTNOperationError::InvalidConfiguration`] for
-/// [`ContractionMethod::Naive`] or an SRC topology or center that requires the
-/// rooted-tree path. Propagates option validation and errors in topology,
-/// operand admission, contraction, or factorization on the supplied session.
+/// [`ContractionMethod::Naive`]. Propagates option validation and errors in
+/// topology, operand admission, contraction, or factorization on `session`.
 ///
 /// # Examples
 ///
@@ -3838,15 +3798,10 @@ where
             session,
         ),
         ContractionMethod::Src => {
-            if !tn_a.chain_order(center).is_some_and(|chain| chain.last() == Some(center)) {
-                return Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
-                    "contract_on_session supports SRC on chains centered at an endpoint; use contract_in for rooted-tree SRC"
-                )));
-            }
             let rank = options.max_bond_dim.or(options.src_options.max_rank)
                 .ok_or_else(|| anyhow::anyhow!("contract: SRC requires a finite output rank"))?;
             let rng = ChaCha8Rng::seed_from_u64(options.src_options.seed);
-            src_chain::contract_using(
+            src_tree::contract_using(
                 tn_a, tn_b, center, options.svd_policy, rank, &options.src_options, rng,
                 &SessionViewLeaves::new(session),
             ).map_err(TreeTNOperationError::from)

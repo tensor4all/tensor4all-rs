@@ -109,7 +109,10 @@ fn copy_tensor_into_dense_site_tensor_stays_compact_on_copied_legs() {
     let result = contract_pair(&copy, &t).unwrap();
     assert_eq!(result.indices(), &[s1, s2, a, b]);
     // The two copied legs share one payload axis.
-    assert_eq!(result.storage().unwrap().axis_classes(), &[0, 0, 1, 2]);
+    assert_eq!(
+        result.compact_layout().unwrap().axis_classes(),
+        &[0, 0, 1, 2]
+    );
     assert_matches_dense(&result, &[&copy, &t]);
 }
 
@@ -146,10 +149,7 @@ fn diagonal_times_diagonal_stays_diagonal_for_f64_and_c64() {
 
     let result = contract_pair(&real, &complex).unwrap();
     assert_eq!(result.indices(), &[i, j]);
-    assert_eq!(
-        result.storage().unwrap().storage_kind(),
-        StorageKind::Diagonal
-    );
+    assert_eq!(result.storage_kind(), StorageKind::Diagonal);
     let expected = ints(4, 1)
         .into_iter()
         .zip(complex_ints(4, 2))

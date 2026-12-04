@@ -34,3 +34,6 @@ pub use crate::{
 #[cfg(feature = "parallel")]
 pub use crate::{interpolate_chebyshev_patches_on_lanes, interpolate_patched_nd_on_lanes};
 pub use crate::{interpolate_patched_nd, InterpolativePatch, PatchedInterpolativeOptions};
+
+#[cfg(any(feature = "hataori-mpi", feature = "hataori-mpi-rsmpi-rt"))]
+pub use crate::interpolate_patched_nd_mpi;

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use tensor4all_core::{DynIndex, ExecutionContext, IdxTensor, IndexLike};
 use tensor4all_tensorbackend::{
-    with_default_backend, CpuBackend, CpuExecutionContext, Storage, StorageScalar,
+    with_default_backend, CpuBackend, CpuExecutionContext, StorageScalar,
 };
 
 /// Run `run` on another thread while this thread holds the process-global engine.
@@ -42,9 +42,7 @@ fn while_the_default_engine_is_held<R: Send + 'static>(
 
 /// Compact (host-storage) tensor over `[i = 2, j = 3]` from column-major data.
 fn compact_pair<T: StorageScalar>(i: DynIndex, j: DynIndex, data: Vec<T>) -> IdxTensor {
-    let storage =
-        Storage::from_dense_col_major(data, &[i.dim(), j.dim()]).expect("compact storage");
-    IdxTensor::from_storage(vec![i, j], Arc::new(storage)).expect("compact tensor")
+    IdxTensor::from_dense_compact(vec![i, j], data).expect("compact tensor")
 }
 
 fn select_and_stack<T: StorageScalar + std::fmt::Debug + Send + 'static>(
@@ -117,7 +115,7 @@ fn exercise_select_and_stack<T: StorageScalar + std::fmt::Debug + Send + 'static
 
     // Host-storage inputs keep producing host compact storage.
     for result in [&along_j, &along_i, &stacked_last, &stacked_first] {
-        assert!(result.storage().is_ok());
+        assert!(result.compact_layout().is_ok());
     }
 }
 

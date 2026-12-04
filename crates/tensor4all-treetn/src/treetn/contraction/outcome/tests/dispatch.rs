@@ -126,8 +126,7 @@ fn assert_dense(
             .unwrap(),
         None => tree.to_dense().unwrap(),
     };
-    let host =
-        IdxTensor::from_storage(dense.indices().to_vec(), dense.to_storage().unwrap()).unwrap();
+    let host = dense.to_compact().unwrap();
     let error = host.sub(expected).unwrap().maxabs().unwrap();
     assert!(error < tol, "known-GHZ max-absolute error {error:e}");
 }

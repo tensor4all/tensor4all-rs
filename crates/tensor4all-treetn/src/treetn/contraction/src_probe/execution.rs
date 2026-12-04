@@ -96,12 +96,15 @@ where
         center: &V,
         policy: Option<SvdTruncationPolicy>,
         cap: usize,
+        operation: &str,
     ) -> Result<()>;
 }
 
 pub(super) struct GlobalSrcOps;
 impl<T: TensorLike> SrcOps<T> for GlobalSrcOps {}
 
+/// The context route scopes probe construction, factorization, and estimation.
+/// Other operations retain the tensor type's default execution path.
 pub(in crate::treetn::contraction) struct ContextSrcOps<'a>(
     pub(in crate::treetn::contraction) &'a ExecutionContext,
 );
@@ -157,14 +160,9 @@ where
         center: &V,
         policy: Option<SvdTruncationPolicy>,
         cap: usize,
+        operation: &str,
     ) -> Result<()> {
-        tree.truncate_impl_in(
-            [center.clone()],
-            policy,
-            Some(cap),
-            "contract_src: final truncate",
-            self.0,
-        )
+        tree.truncate_impl_in([center.clone()], policy, Some(cap), operation, self.0)
     }
 }
 
@@ -304,12 +302,13 @@ where
         center: &V,
         policy: Option<SvdTruncationPolicy>,
         cap: usize,
+        operation: &str,
     ) -> Result<()> {
         tree.truncate_impl_on_session(
             [center.clone()],
             policy,
             Some(cap),
-            "contract_src: final truncate",
+            operation,
             &mut self.session.borrow_mut(),
         )
     }

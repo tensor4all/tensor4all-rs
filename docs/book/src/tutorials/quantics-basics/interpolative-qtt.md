@@ -190,3 +190,42 @@ compression use the same lane engine; narrow waves leave lanes idle. Keep the
 callback pure and independent of thread count. Patches are merged and returned
 in canonical prefix order. Each lane's algebra runs on tenferro's faer-backed
 CPU stack within the lane's thread budget.
+
+### Distributing independent patches with MPI
+
+Enable exactly one of `hataori-mpi` (system MPI) or
+`hataori-mpi-rsmpi-rt` (runtime-loaded MPIwrapper), and call
+`interpolate_patched_nd_mpi(world, lanes, root, evaluate, lower, upper,
+num_bits, polynomial_degree, options)`. The asserted source example
+[`patched_mpi.rs`](https://github.com/tensor4all/tensor4all-rs/blob/main/crates/tensor4all-interpolativeqtt/examples/patched_mpi.rs)
+constructs two caller-owned engines per rank and interpolates a complex 2D
+function. Build it with `cargo build -p tensor4all-interpolativeqtt
+--features hataori-mpi --example patched_mpi`, then launch
+`mpiexec -n 2 target/debug/examples/patched_mpi`. Runtime loading additionally
+requires `MPI_RT_LIB` to name an MPIwrapper shared library. The two features
+are mutually exclusive.
+
+All ranks enter on the MPI initialization thread with FUNNELED or stronger
+support, the same configuration and lane count, and rank-independent callbacks.
+The callback receives off-grid column-major physical coordinates and its engine's
+`Exec`; it performs no MPI calls. With P lanes of B threads, budget P × B
+numerical threads plus coordinator overhead per rank. Outer scheduling uses a
+batch of P patches without prefetch. Early waves may have too little work to
+occupy every lane; budgets are not rebalanced. The numerical body and
+acceptance/split rules are shared with the serial and local-lane entries; MPI
+support alone is not a scaling claim.
+
+Root receives `Some(patches)` in canonical prefix order and peers receive `None`.
+Transport preserves compressed core values, gauge, and column-major layout,
+recreates physical indices, and drops canonical-region metadata. The sampled
+error estimate keeps its original meaning. Identical prefixes are expected on
+homogeneous native/faer setups; different CPUs may change near-threshold
+acceptance, so cross-host comparisons use numerical tolerances.
+
+MPI patch failures, including those executed on root, converge as
+`FanOut { message }` with originating rank, patch identity, category, and
+diagnostic text. Their original Rust source/downcast identity is lost. Root
+`NotConverged`/`PatchLimit` transitions retain their typed variants there;
+peers receive the same diagnostic in `FanOut`. The local-lane executor error
+is named `LaneExecution`. Launched regression commands and the transport
+contract are recorded in the [MPI design](https://github.com/tensor4all/tensor4all-rs/blob/main/docs/design/interpolativeqtt-mpi.md).

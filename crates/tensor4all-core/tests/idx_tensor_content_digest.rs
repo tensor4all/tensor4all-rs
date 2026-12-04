@@ -1,7 +1,7 @@
 //! `IdxTensor::content_digest` fingerprints a payload without materializing it (#1086).
 //!
 //! Patch ordering in `tensor4all-partitionedtreetn` needs a content tiebreak that
-//! a comparator can afford: `to_storage` builds a compact snapshot, and
+//! a comparator can afford: `compact_layout` builds a compact snapshot, and
 //! `with_dense_slice`/`with_dense_host_slice` densify a diagonal or structured
 //! payload. The digest must instead read the payload in place, and it must report
 //! `None` rather than copy when the payload cannot be read that way.
@@ -11,10 +11,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::Arc;
-
 use tensor4all_core::{outer_product, DynIndex, IdxTensor};
-use tensor4all_tensorbackend::{Storage, StructuredStorage};
 
 struct CountingAllocator;
 
@@ -74,12 +71,9 @@ fn dense_storage_payload_bytes(dims: &[usize]) -> usize {
 #[test]
 fn content_digest_borrows_a_dense_materialized_payload() {
     let dims = [64, 64];
-    let storage = Arc::new(
-        Storage::from_dense_col_major((0..4096).map(|i| i as f64).collect(), &dims).unwrap(),
-    );
-    let tensor = IdxTensor::from_storage(
+    let tensor = IdxTensor::from_dense_compact(
         dims.iter().map(|&dim| DynIndex::new_dyn(dim)).collect(),
-        storage,
+        (0..4096).map(|i| i as f64).collect(),
     )
     .unwrap();
 
@@ -102,12 +96,12 @@ fn content_digest_borrows_a_dense_materialized_payload() {
 #[test]
 fn content_digest_does_not_densify_a_diagonal_payload() {
     let dim = 512;
-    let storage = Arc::new(
-        Storage::from_diag_col_major((0..dim).map(|i| i as f64 + 0.5).collect(), 2).unwrap(),
-    );
-    let tensor = IdxTensor::from_storage(
+    let tensor = IdxTensor::from_structured(
         vec![DynIndex::new_dyn(dim), DynIndex::new_dyn(dim)],
-        storage,
+        (0..dim).map(|i| i as f64 + 0.5).collect(),
+        vec![dim],
+        vec![1],
+        vec![0, 0],
     )
     .unwrap();
     assert!(tensor.is_diag());
@@ -164,16 +158,12 @@ fn content_digest_borrows_an_eager_payload() {
 #[test]
 fn content_digest_is_none_for_a_non_contiguous_payload() {
     // Column-major strides for `[2, 3]` are `[1, 2]`; `[1, 4]` needs 10 values.
-    let strided = StructuredStorage::new(
+    let tensor = IdxTensor::from_structured(
+        vec![DynIndex::new_dyn(2), DynIndex::new_dyn(3)],
         (0..10).map(|i| i as f64).collect(),
         vec![2, 3],
         vec![1, 4],
         vec![0, 1],
-    )
-    .unwrap();
-    let tensor = IdxTensor::from_storage(
-        vec![DynIndex::new_dyn(2), DynIndex::new_dyn(3)],
-        Arc::new(strided.into_storage()),
     )
     .unwrap();
 
@@ -195,9 +185,12 @@ fn content_digest_distinguishes_content_and_scalar_kind() {
     let b = IdxTensor::from_dense(vec![index.clone()], vec![1.0_f64, 0.0, -2.0]).unwrap();
     let other = IdxTensor::from_dense(vec![index.clone()], vec![1.0_f64, -0.0, -2.0]).unwrap();
     let narrow = IdxTensor::from_dense(vec![index.clone()], vec![1.0_f32, 0.0, -2.0]).unwrap();
-    let diag = IdxTensor::from_storage(
+    let diag = IdxTensor::from_structured(
         vec![index.clone(), DynIndex::new_dyn(3)],
-        Arc::new(Storage::from_diag_col_major(vec![1.0_f64, 0.0, -2.0], 2).unwrap()),
+        vec![1.0_f64, 0.0, -2.0],
+        vec![3],
+        vec![1],
+        vec![0, 0],
     )
     .unwrap();
 

@@ -22,6 +22,7 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use tensor4all_core::{IndexLike, TensorLike};
+#[cfg(test)]
 use tensor4all_tensorbackend::ExecutionContext;
 
 mod execution;
@@ -171,6 +172,7 @@ where
         .map_err(|error| anyhow::anyhow!("contract_src: probe construction failed: {error}"))
 }
 
+#[cfg(test)]
 pub(super) fn probe_batch_tensors<T, R>(
     outputs: &[T::Index],
     probes: &ProbeBank<T::Index, R>,
@@ -597,6 +599,7 @@ where
 /// factors carrying `batch` belong to one component, so their columns are
 /// matched elementwise, never cross-multiplied. Component planning scans local
 /// index metadata; tensor arithmetic stays in the owning backend.
+#[cfg(test)]
 pub(super) fn contract_components<T: TensorLike>(
     tensors: &[&T],
     batch: Option<&T::Index>,
@@ -665,6 +668,7 @@ where
 }
 
 /// Contract SRC factors while retaining the batch index as the final axis.
+#[cfg(test)]
 pub(super) fn contract_retaining<T: TensorLike>(tensors: &[&T], batch: &T::Index) -> Result<T> {
     contract_retaining_using(tensors, batch, &execution::GlobalSrcOps)
 }
@@ -836,34 +840,10 @@ pub(super) fn initial_width(maximum_width: usize, src_options: &SrcOptions) -> u
     src_options.min_rank.min(maximum_width).max(1)
 }
 
-/// Context-scoped batch-native adaptive sketch growth loop.
+/// Grow an adaptive sketch in batches using the supplied SRC operations.
 ///
-/// The batch tensors produced by `make_batch` must already belong to
-/// `context` (callers build them with the scoped probe constructors);
-/// factorization and estimation run through the scoped entries.
-pub(super) fn factorize_probe_batches<
-    T: TensorLike,
-    F: FnMut(usize, usize) -> Result<(T, T::Index)>,
->(
-    left_indices: &[T::Index],
-    initial_width: usize,
-    maximum_width: usize,
-    src_options: &SrcOptions,
-    label: &str,
-    make_batch: F,
-    context: &ExecutionContext,
-) -> Result<(T, T::Index)> {
-    factorize_probe_batches_using(
-        left_indices,
-        initial_width,
-        maximum_width,
-        src_options,
-        label,
-        make_batch,
-        &ContextSrcOps(context),
-    )
-}
-
+/// `make_batch` must produce tensors accepted by `ops`, which factorizes the
+/// growing sketch and estimates its error.
 pub(super) fn factorize_probe_batches_using<T, F>(
     left_indices: &[T::Index],
     initial_width: usize,

@@ -6,11 +6,8 @@
 //! exercises the path where a selected class is also a kept axis (the former
 //! full-slice clone plus `Vec<Option<usize>>` conversion).
 
-use std::sync::Arc;
-
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use tensor4all_core::{DynIndex, IdxTensor};
-use tensor4all_tensorbackend::Storage;
 
 /// Build a copy-class structured tensor with axis classes `[0, 1, 0]` and payload
 /// shape `[n, m]`, returning the tensor and its three indices.
@@ -19,10 +16,14 @@ fn structured_copy_tensor(n: usize, m: usize) -> (IdxTensor, DynIndex, DynIndex,
     let j = DynIndex::new_dyn(m);
     let k = DynIndex::new_dyn(n);
     let payload: Vec<f64> = (0..n * m).map(|x| x as f64).collect();
-    let storage =
-        Storage::new_structured(payload, vec![n, m], vec![1, n as isize], vec![0, 1, 0]).unwrap();
-    let tensor =
-        IdxTensor::from_storage(vec![i.clone(), j.clone(), k.clone()], Arc::new(storage)).unwrap();
+    let tensor = IdxTensor::from_structured(
+        vec![i.clone(), j.clone(), k.clone()],
+        payload,
+        vec![n, m],
+        vec![1, n as isize],
+        vec![0, 1, 0],
+    )
+    .unwrap();
     (tensor, i, j, k)
 }
 

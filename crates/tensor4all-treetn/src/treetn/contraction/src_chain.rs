@@ -15,47 +15,15 @@ use rand::Rng;
 use std::hash::Hash;
 
 use tensor4all_core::{IndexLike, SvdTruncationPolicy, TensorLike};
-use tensor4all_tensorbackend::ExecutionContext;
 
 use super::src_probe::{
     connect_result_edge, contract_prefix_with_probed_site_pair_batch_range_using,
     contract_retaining_using, contract_site_pair_using, factorize_probe_batches_using,
     initial_width, local_output_indices, local_site_pairs, mark_result_canonical,
-    maximum_site_width, probed_site_pair_batch_range_using, product_dim, ContextSrcOps, ProbeBank,
-    SrcCenterOps, SrcOps,
+    maximum_site_width, probed_site_pair_batch_range_using, product_dim, ProbeBank, SrcCenterOps,
+    SrcOps,
 };
 use super::{SrcOptions, TreeTN};
-
-#[allow(clippy::too_many_arguments)]
-/// Execute the paper's successive randomized compression schedule on a chain.
-pub(super) fn contract<T, V, R>(
-    tn_a: &TreeTN<T, V>,
-    tn_b: &TreeTN<T, V>,
-    center: &V,
-    svd_policy: Option<SvdTruncationPolicy>,
-    max_bond_dim: usize,
-    src_options: &SrcOptions,
-    rng: R,
-    context: &ExecutionContext,
-) -> Result<TreeTN<T, V>>
-where
-    T: TensorLike,
-    T::Index: IndexLike + Clone + Hash + Eq,
-    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
-    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
-    R: Rng,
-{
-    contract_using(
-        tn_a,
-        tn_b,
-        center,
-        svd_policy,
-        max_bond_dim,
-        src_options,
-        rng,
-        &ContextSrcOps(context),
-    )
-}
 
 // INVARIANT: all modes share the same chain recurrence and ordered probe stream.
 #[allow(clippy::too_many_arguments)]
@@ -275,7 +243,13 @@ where
     }
 
     if src_options.final_svd {
-        ops.truncate(&mut result, center, svd_policy, max_bond_dim)?;
+        ops.truncate(
+            &mut result,
+            center,
+            svd_policy,
+            max_bond_dim,
+            "contract_src: final truncate",
+        )?;
     } else {
         let rooted_edges = chain
             .windows(2)
@@ -446,7 +420,13 @@ where
         connect_result_edge(&mut result, &chain[site - 1], &chain[site])?;
     }
     if final_svd {
-        ops.truncate(&mut result, center, svd_policy, max_bond_dim)?;
+        ops.truncate(
+            &mut result,
+            center,
+            svd_policy,
+            max_bond_dim,
+            "contract_src: final truncate",
+        )?;
     } else {
         let rooted_edges = chain
             .windows(2)

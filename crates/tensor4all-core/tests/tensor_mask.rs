@@ -46,7 +46,7 @@ fn mask_index_preserves_compact_diagonal_storage() {
     let source = IdxTensor::from_diag(vec![i.clone(), j], vec![3.0_f64, 4.0]).unwrap();
 
     let masked = source.mask_index(&i, 1).unwrap();
-    let storage = masked.storage().unwrap();
+    let storage = masked.compact_layout().unwrap();
     assert!(masked.is_diag());
     assert_eq!(storage.payload_dims(), &[2]);
     assert_eq!(storage.axis_classes(), &[0, 0]);
@@ -311,11 +311,11 @@ fn compact_scale_preserves_large_selector_layout_for_all_supported_dtypes() {
     let f64_scaled = f64_tensor
         .scale(tensor4all_core::AnyScalar::new_real(3.0))
         .unwrap();
-    let f64_storage = f64_scaled.storage().unwrap();
+    let f64_storage = f64_scaled.compact_layout().unwrap();
     assert_eq!(f64_storage.axis_classes(), &[0, 1, 0]);
     assert_eq!(f64_storage.payload_dims(), &[bond_dim, 3]);
     assert_eq!(f64_storage.payload_len(), bond_dim * 3);
-    assert_eq!(f64_storage.scalar_at(&[0, 1]).unwrap().real(), 6.0);
+    assert_eq!(f64_scaled.payload_to_vec::<f64>().unwrap()[bond_dim], 6.0);
 
     let tracked = IdxTensor::from_copy_selector(
         DynIndex::new_dyn(32),
@@ -332,14 +332,17 @@ fn compact_scale_preserves_large_selector_layout_for_all_supported_dtypes() {
         .scale(tensor4all_core::AnyScalar::new_real(3.0))
         .unwrap();
     assert!(tracked_scaled.tracks_grad());
-    assert_eq!(tracked_scaled.storage().unwrap().payload_len(), 32 * 3);
+    assert_eq!(
+        tracked_scaled.compact_layout().unwrap().payload_len(),
+        32 * 3
+    );
     tracked_scaled.sum().unwrap().backward().unwrap();
     assert_eq!(
         tracked_alias
             .grad()
             .unwrap()
             .unwrap()
-            .storage()
+            .compact_layout()
             .unwrap()
             .payload_len(),
         32 * 3
@@ -368,7 +371,7 @@ fn compact_scale_preserves_large_selector_layout_for_all_supported_dtypes() {
         .scale(tensor4all_core::AnyScalar::new_real(-2.0))
         .unwrap();
     assert!(scaled_diag.is_diag());
-    assert_eq!(scaled_diag.storage().unwrap().payload_len(), 3);
+    assert_eq!(scaled_diag.compact_layout().unwrap().payload_len(), 3);
     assert_eq!(
         scaled_diag.to_vec::<f64>().unwrap(),
         vec![-2.0, 0.0, 0.0, 0.0, -4.0, 0.0, 0.0, 0.0, -6.0]
@@ -384,7 +387,7 @@ fn structured_mask_retains_compact_payload_for_large_copy_selector() {
     let source = IdxTensor::from_copy_selector(left, site.clone(), right, 1, 2.0_f64).unwrap();
 
     let masked = source.mask_index(&site, 1).unwrap();
-    let storage = masked.storage().unwrap();
+    let storage = masked.compact_layout().unwrap();
     assert_eq!(storage.axis_classes(), &[0, 1, 0]);
     assert_eq!(storage.payload_dims(), &[bond_dim, 3]);
     assert_eq!(storage.payload_len(), bond_dim * 3);
@@ -400,7 +403,7 @@ fn structured_mask_retains_compact_payload_for_large_copy_selector() {
     .enable_grad()
     .unwrap();
     let tracked_masked = tracked.mask_index(&site, 1).unwrap();
-    let tracked_storage = tracked_masked.storage().unwrap();
+    let tracked_storage = tracked_masked.compact_layout().unwrap();
     assert!(tracked_masked.tracks_grad());
     assert_eq!(tracked_storage.axis_classes(), &[0, 1, 0]);
     assert_eq!(tracked_storage.payload_dims(), &[bond_dim, 3]);

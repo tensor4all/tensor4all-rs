@@ -4,7 +4,7 @@ use super::super::src_probe::{
 };
 use super::{
     directed_messages_batched, directed_messages_batched_from_factors, uncontracted_indices,
-    EnvironmentCache,
+    ContextSrcOps, EnvironmentCache,
 };
 use crate::treetn::TreeTN;
 use std::collections::{HashMap, HashSet};
@@ -102,6 +102,7 @@ fn request_grows_a_fresh_segment_and_re_reads_an_aligned_one() {
     let context = tensor4all_tensorbackend::ExecutionContext::Cpu(
         tensor4all_tensorbackend::default_cpu_execution_context(),
     );
+    let ops = ContextSrcOps(&context);
     let mut cache = EnvironmentCache::new(
         &tn_a,
         &edges,
@@ -110,7 +111,7 @@ fn request_grows_a_fresh_segment_and_re_reads_an_aligned_one() {
         &outputs,
         &mut probes,
         5,
-        &context,
+        &ops,
     );
     assert!(cache
         .request(&"B".to_string(), &"A".to_string(), 0, 0)
@@ -179,6 +180,7 @@ fn request_shared_across_edges_replays_a_misaligned_range_exactly() {
     let context = tensor4all_tensorbackend::ExecutionContext::Cpu(
         tensor4all_tensorbackend::default_cpu_execution_context(),
     );
+    let ops = ContextSrcOps(&context);
     let mut cache = EnvironmentCache::new(
         &tn_a,
         &edges,
@@ -187,7 +189,7 @@ fn request_shared_across_edges_replays_a_misaligned_range_exactly() {
         &outputs,
         &mut probes,
         2,
-        &context,
+        &ops,
     );
 
     let (_wide, wide_batch) = cache
@@ -306,7 +308,7 @@ fn factorized_directed_messages_match_prepaired_reference() {
         &local,
         &probe_batches,
         &batch,
-        &context,
+        &ContextSrcOps(&context),
     )
     .unwrap();
 
@@ -384,6 +386,7 @@ fn batch_materializes_only_the_missing_probe_columns() {
     let context = cpu_context();
     // Every width below is on the segment grid this cache builds, so each
     // miss is expected to add exactly `width - already` columns.
+    let ops = ContextSrcOps(&context);
     let mut cache = EnvironmentCache::new(
         &tn_a,
         &edges,
@@ -392,7 +395,7 @@ fn batch_materializes_only_the_missing_probe_columns() {
         &outputs,
         &mut probes,
         2,
-        &context,
+        &ops,
     );
 
     let parent = "B".to_string();
@@ -467,6 +470,7 @@ fn incremental_batch_matches_a_from_zero_rebuild_reference() {
         ProbeBank::from_seed(probe_indices(&nodes, &outputs), 1, 23).unwrap();
     let mut incremental_probes =
         ProbeBank::from_seed(probe_indices(&nodes, &outputs), 1, 23).unwrap();
+    let ops = ContextSrcOps(&context);
     let mut cache = EnvironmentCache::new(
         &tn_a,
         &edges,
@@ -475,7 +479,7 @@ fn incremental_batch_matches_a_from_zero_rebuild_reference() {
         &outputs,
         &mut incremental_probes,
         2,
-        &context,
+        &ops,
     );
     let parent = "B".to_string();
     let child = "C".to_string();
@@ -506,7 +510,7 @@ fn incremental_batch_matches_a_from_zero_rebuild_reference() {
             &local,
             &probe_batches,
             &reference_batch,
-            &context,
+            &ContextSrcOps(&context),
         )
         .unwrap();
         (
@@ -630,6 +634,7 @@ fn bench_batch_cost_per_call_by_width() {
         let mut pass = Vec::new();
         for _ in 0..repetitions {
             let mut probes = ProbeBank::from_seed(probe_indices(&nodes, &outputs), 1, 31).unwrap();
+            let ops = ContextSrcOps(&context);
             let mut cache = EnvironmentCache::new(
                 &tn_a,
                 &edges,
@@ -638,7 +643,7 @@ fn bench_batch_cost_per_call_by_width() {
                 &outputs,
                 &mut probes,
                 batch_size,
-                &context,
+                &ops,
             );
             let start_time = std::time::Instant::now();
             for (slot, (parent, child, width)) in requests.iter().enumerate() {

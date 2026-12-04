@@ -5,7 +5,7 @@ use tensor4all_core::{
     contract, contract_pair, contract_pair_with_operand_options, tensordot, DynIndex, IdxTensor,
     PairwiseContractionOptions, TensorContractionLike,
 };
-use tensor4all_tensorbackend::{Storage, StorageKind};
+use tensor4all_tensorbackend::StorageKind;
 
 fn dense_f64(indices: Vec<DynIndex>, data: Vec<f64>) -> IdxTensor {
     IdxTensor::from_dense(indices, data).unwrap()
@@ -162,16 +162,12 @@ fn general_structured_contract_preserves_output_axis_classes() {
     let j = Index::new_dyn(3);
     let k = Index::new_dyn(2);
     let l = Index::new_dyn(2);
-    let structured = IdxTensor::from_storage(
+    let structured = IdxTensor::from_structured(
         vec![i.clone(), j.clone(), k.clone()],
-        Storage::new_structured(
-            vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
-            vec![2, 3],
-            vec![1, 2],
-            vec![0, 1, 0],
-        )
-        .map(std::sync::Arc::new)
-        .unwrap(),
+        vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
+        vec![2, 3],
+        vec![1, 2],
+        vec![0, 1, 0],
     )
     .unwrap();
     let dense = IdxTensor::from_dense(
@@ -183,17 +179,10 @@ fn general_structured_contract_preserves_output_axis_classes() {
     let result = structured.contract_pair(&dense).unwrap();
 
     assert_eq!(result.indices(), vec![i, k, l]);
+    assert_eq!(result.storage_kind(), StorageKind::Structured);
+    assert_eq!(result.compact_layout().unwrap().axis_classes(), &[0, 0, 1]);
     assert_eq!(
-        result.storage().unwrap().storage_kind(),
-        StorageKind::Structured
-    );
-    assert_eq!(result.storage().unwrap().axis_classes(), &[0, 0, 1]);
-    assert_eq!(
-        result
-            .storage()
-            .unwrap()
-            .payload_f64_col_major_vec()
-            .unwrap(),
+        result.payload_to_vec::<f64>().unwrap(),
         vec![220.0, 280.0, 2200.0, 2800.0]
     );
     assert_eq!(

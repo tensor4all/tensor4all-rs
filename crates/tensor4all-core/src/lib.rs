@@ -144,8 +144,8 @@ pub use defaults::idx_tensor as tensor;
 
 pub use any_scalar::{AnyScalar, AnyScalarError};
 pub use defaults::idx_tensor::{
-    compute_permutation_from_indices, diag_idx_tensor, unfold_split, IdxTensor, IdxTensorError,
-    StructuredSelectorError, TensorStorageError,
+    compute_permutation_from_indices, diag_idx_tensor, unfold_split, CompactLayout, IdxTensor,
+    IdxTensorError, StructuredSelectorError, TensorStorageError,
 };
 #[cfg(feature = "tenferro-cuda")]
 pub use defaults::IdxTensorCudaError;

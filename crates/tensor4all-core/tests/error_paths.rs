@@ -1,12 +1,9 @@
-use std::sync::Arc;
-
 use tensor4all_core::block_tensor::BlockTensor;
 use tensor4all_core::col_major_array::{ColMajorArrayError, ColMajorArrayRef};
 use tensor4all_core::index_like::IndexLike;
 use tensor4all_core::{
     compute_permutation_from_indices, diag_idx_tensor, DynIndex, IdxTensor, TensorContractionLike,
 };
-use tensor4all_tensorbackend::Storage;
 
 #[test]
 fn permutation_helper_rejects_non_permutation() {
@@ -20,11 +17,10 @@ fn permutation_helper_rejects_non_permutation() {
 }
 
 #[test]
-fn tensor_new_rejects_duplicate_indices() {
+fn compact_constructor_rejects_duplicate_indices() {
     let i = DynIndex::new_dyn(2);
-    let storage = Arc::new(Storage::from_dense_col_major(vec![1.0_f64, 2.0], &[2]).unwrap());
-
-    let err = IdxTensor::new(vec![i.clone(), i], storage).unwrap_err();
+    let err = IdxTensor::from_dense_compact(vec![i.clone(), i], vec![1.0_f64, 2.0, 3.0, 4.0])
+        .unwrap_err();
 
     assert!(err.to_string().contains("unique"));
 }

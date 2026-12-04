@@ -7,10 +7,7 @@
 //! that component: it must be decided by content, not by the order in which the
 //! patches were built.
 
-use std::sync::Arc;
-
 use tensor4all_core::{DynIndex, IdxTensor};
-use tensor4all_tensorbackend::StructuredStorage;
 use tensor4all_treetn::{TreeTN, TruncationOptions};
 
 use crate::projector::Projector;
@@ -240,15 +237,14 @@ fn content_digest_follows_truncation() {
 fn tree_content_digest_is_none_for_an_unreadable_payload() {
     let site = DynIndex::new_dyn(3);
     // Column-major strides for `[3]` are `[1]`; `[4]` keeps a strided payload.
-    let strided = StructuredStorage::new(
+    let tensor = IdxTensor::from_structured(
+        vec![site.clone()],
         (0..9).map(|i| i as f64).collect(),
         vec![3],
         vec![4],
         vec![0],
     )
     .unwrap();
-    let tensor =
-        IdxTensor::from_storage(vec![site.clone()], Arc::new(strided.into_storage())).unwrap();
     assert_eq!(tensor.content_digest(), None);
 
     let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();

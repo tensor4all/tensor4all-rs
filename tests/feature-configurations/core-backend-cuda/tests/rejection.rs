@@ -17,7 +17,7 @@ use tensor4all_core::{
     factorize_in, Canonical, DynIndex, ExecutionContext, FactorizeAlg, FactorizeOptions, IdxTensor,
     IdxTensorError, TensorContractionLike, TensorFactorizationLike,
 };
-use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext, CudaExecutionContext, Storage};
+use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext, CudaExecutionContext};
 
 fn cuda_context() -> (Arc<CudaExecutionContext>, ExecutionContext) {
     let cuda = Arc::new(CudaExecutionContext::new().expect("a CUDA device and toolkit"));
@@ -66,13 +66,13 @@ fn eager_tensor() -> IdxTensor {
     .unwrap()
 }
 
-/// Materialized-storage fixture: `from_storage` keeps the payload compact, so
-/// `storage.eager()` is `None` and `validate_context` takes its early branch.
+/// Materialized-storage fixture: `from_dense_compact` keeps the payload
+/// compact, so `storage.eager()` is `None` and `validate_context` takes its
+/// early branch.
 fn materialized_tensor() -> IdxTensor {
-    let storage = Storage::from_dense_col_major(vec![3.0_f64, 0.0, 0.0, 4.0], &[2, 2]).unwrap();
-    IdxTensor::from_storage(
+    IdxTensor::from_dense_compact(
         vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)],
-        Arc::new(storage),
+        vec![3.0_f64, 0.0, 0.0, 4.0],
     )
     .unwrap()
 }

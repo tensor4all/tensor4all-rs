@@ -95,3 +95,11 @@ pub type InterpolativeQtt = (
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(feature = "hataori-mpi", feature = "hataori-mpi-rsmpi-rt"))]
+pub use patched::mpi::interpolate_patched_nd_mpi;
+
+#[cfg(all(feature = "hataori-mpi", feature = "hataori-mpi-rsmpi-rt"))]
+compile_error!(
+    "features `hataori-mpi` and `hataori-mpi-rsmpi-rt` are mutually exclusive MPI backends"
+);
