@@ -590,6 +590,14 @@ impl PackedComponentKey {
     }
 }
 
+/// `value << shift` for a packed key. A zero-width component (all dim-1 sites
+/// or no sites) sits at `shift == 64` when the preceding components fill the
+/// key; its value is 0, so the OR contributes nothing instead of overflowing
+/// the shift (a panic in debug builds).
+fn shl_packed(value: u64, shift: u32) -> u64 {
+    value.checked_shl(shift).unwrap_or(0)
+}
+
 #[derive(Clone, Debug)]
 struct EvaluatorLayout<V> {
     entries_by_node: HashMap<V, Vec<SiteEntry>>,
@@ -3122,7 +3130,7 @@ where
                         .copied()
                         .unwrap_or(packed.total_bits);
                     for (key, child_key) in point_keys.iter_mut().zip(child_keys) {
-                        *key |= child_key << shift;
+                        *key |= shl_packed(*child_key, shift);
                     }
                     slot += self
                         .directed_component_layouts()
@@ -3300,7 +3308,7 @@ where
                     value < dim,
                     "{CONTEXT}: coordinate {value} is out of range for dim {dim}"
                 );
-                *key |= (value as u64) << shift;
+                *key |= shl_packed(value as u64, shift);
             }
         }
         Ok(())
