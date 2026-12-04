@@ -155,6 +155,12 @@ impl CompactLayout {
 
     /// Return the number of stored payload elements.
     ///
+    /// This is the length of the backing payload buffer. For a strided
+    /// payload with gaps (for example `payload_dims = [2, 2]` with
+    /// `payload_strides = [3, 1]`, five elements) it includes the gap
+    /// elements, while [`IdxTensor::payload_to_vec`] returns only the
+    /// `payload_dims.iter().product()` referenced values.
+    ///
     /// # Examples
     ///
     /// ```
@@ -244,7 +250,9 @@ impl IdxTensor {
     /// [`Self::compact_layout`], not the logical dense tensor: a diagonal
     /// tensor returns its diagonal. Use [`Self::to_vec`] for the logical
     /// dense values. The scalar type must be the stored one; nothing is
-    /// widened or narrowed.
+    /// widened or narrowed. The result has one value per payload position,
+    /// `payload_dims.iter().product()` elements, so for a strided payload
+    /// with gaps it is shorter than [`CompactLayout::payload_len`].
     ///
     /// # Errors
     ///
@@ -344,8 +352,10 @@ impl IdxTensor {
     ///
     /// The copy has the same indices, values and storage kind. Its payload is
     /// detached from any eager runtime, so indexed reads on it enter no
-    /// execution engine. Use it to read a result produced on an explicit
-    /// session back as an ordinary host tensor.
+    /// execution engine. It is also detached from automatic differentiation:
+    /// the copy never tracks gradients, even when `self` does
+    /// ([`Self::tracks_grad`]). Use it to read a result produced on an
+    /// explicit session back as an ordinary host tensor.
     ///
     /// # Errors
     ///
@@ -383,8 +393,10 @@ impl IdxTensor {
     /// # Returns
     ///
     /// `None` for dense storage, for a payload with any value other than one,
-    /// and for a payload that cannot be snapshotted or read in place; a
-    /// `None` is "not known to be a delta", not an error.
+    /// for a payload that cannot be snapshotted or read in place, and for a
+    /// tensor that tracks gradients ([`Self::tracks_grad`]): applying such a
+    /// tensor algebraically would drop its gradient, so it must be contracted.
+    /// A `None` is "not known to be a delta", not an error.
     ///
     /// # Examples
     ///
@@ -399,7 +411,7 @@ impl IdxTensor {
     /// assert_eq!(diag.delta_index_groups(), None);
     /// ```
     pub fn delta_index_groups(&self) -> Option<Vec<Vec<DynIndex>>> {
-        if self.storage_kind() == StorageKind::Dense {
+        if self.storage_kind() == StorageKind::Dense || self.tracks_grad() {
             return None;
         }
         let storage = self.to_storage().ok()?;

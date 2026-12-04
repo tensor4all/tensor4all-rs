@@ -552,6 +552,15 @@ fn delta_index_groups_reports_all_ones_structured_tensors_only() {
         Some(vec![vec![a.clone(), b.clone()], vec![c.clone()]])
     );
 
+    // A tracked identity must be contracted, so it is never reported.
+    let tracked =
+        structured_identity_tensor(std::slice::from_ref(&a), std::slice::from_ref(&b), false)
+            .unwrap()
+            .enable_grad()
+            .unwrap();
+    assert!(tracked.tracks_grad());
+    assert_eq!(tracked.delta_index_groups(), None);
+
     // Narrow dtypes, from eager payloads that are snapshotted first.
     let narrow = IdxTensor::from_diag(vec![a.clone(), b.clone()], vec![1.0_f32; 2]).unwrap();
     assert_eq!(

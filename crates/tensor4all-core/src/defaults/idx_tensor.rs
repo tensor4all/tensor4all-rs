@@ -434,7 +434,7 @@ pub enum IdxTensorError {
         source: Arc<dyn std::error::Error + Send + Sync + 'static>,
     },
     /// The payload stores a different scalar type than the one
-    /// [`IdxTensor::to_vec`] was asked to read.
+    /// [`IdxTensor::to_vec`] or [`IdxTensor::payload_to_vec`] was asked to read.
     ///
     /// This is a caller error: the payload is intact and can be read as its own
     /// scalar type. A readback that fails for any other reason keeps its typed
@@ -629,7 +629,8 @@ impl IdxTensorError {
     }
 
     /// Whether this is a payload of another scalar type than the caller asked
-    /// [`IdxTensor::to_vec`] for, as opposed to a failed readback.
+    /// [`IdxTensor::to_vec`] or [`IdxTensor::payload_to_vec`] for, as opposed
+    /// to a failed readback.
     pub fn is_payload_scalar_type_mismatch(&self) -> bool {
         matches!(self, Self::PayloadScalarTypeMismatch)
     }

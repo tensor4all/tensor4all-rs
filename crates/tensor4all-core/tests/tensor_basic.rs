@@ -164,6 +164,40 @@ fn to_compact_keeps_indices_kind_and_values() {
             tensor.to_vec::<f64>().unwrap()
         );
     }
+
+    // The copy is also detached from automatic differentiation.
+    let tracked = IdxTensor::from_diag(vec![i.clone(), k.clone()], vec![1.0_f64, -2.0])
+        .unwrap()
+        .enable_grad()
+        .unwrap();
+    assert!(tracked.tracks_grad());
+    let compact = tracked.to_compact().unwrap();
+    assert!(!compact.tracks_grad());
+    assert_eq!(compact.to_vec::<f64>().unwrap(), vec![1.0, 0.0, 0.0, -2.0]);
+}
+
+#[test]
+fn payload_len_counts_stride_gaps_and_payload_to_vec_does_not() {
+    let i = Index::new_dyn(2);
+    let j = Index::new_dyn(2);
+    // Column-major [2, 2] payload with row stride 3: elements 0, 1, 3, 4 are
+    // referenced, element 2 is a gap.
+    let tensor = IdxTensor::from_structured(
+        vec![i, j],
+        vec![1.0_f64, 2.0, 99.0, 3.0, 4.0],
+        vec![2, 2],
+        vec![1, 3],
+        vec![0, 1],
+    )
+    .unwrap();
+    let layout = tensor.compact_layout().unwrap();
+    assert_eq!(layout.payload_len(), 5);
+    let values = tensor.payload_to_vec::<f64>().unwrap();
+    assert_eq!(values, vec![1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(
+        values.len(),
+        layout.payload_dims().iter().product::<usize>()
+    );
 }
 
 #[test]

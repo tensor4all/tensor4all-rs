@@ -298,6 +298,11 @@ fn the_entry_point_and_its_helpers_contain_no_default_context_entry() {
         "with_default_session",
         "explicit::detach",
         ".to_storage()",
+        // Public compact wrappers that snapshot through `to_storage` internally.
+        ".compact_layout()",
+        ".payload_to_vec",
+        ".to_compact()",
+        ".delta_index_groups()",
         "ensure_storage_ready",
         // Scalar publication must take the value from the concrete result: `AnyScalar::from_tensor`
         // extracts it through the tensor's eager representation, which adopts a freshly materialized
