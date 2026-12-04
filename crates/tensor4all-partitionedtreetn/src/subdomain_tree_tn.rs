@@ -775,9 +775,9 @@ where
 
     /// Add two subdomains with the same projector on a caller-owned explicit `Session`.
     ///
-    /// Multi-node trees use the session's block-diagonal direct sum. Patches
-    /// with implicit-identity nodes keep their structured summation path.
-    /// For single-node trees it aligns axes via
+    /// Multi-node trees without implicit-identity nodes use the session's
+    /// block-diagonal direct sum; implicit-identity patches keep their
+    /// structured summation path. A single-node tree aligns axes via
     /// `permute_indices_on_session` and sums dense host `Storage` via `axpby`
     /// so no call enters the process-global execution backend.
     pub(crate) fn add_on_session(

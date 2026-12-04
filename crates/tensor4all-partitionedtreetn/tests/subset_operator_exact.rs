@@ -14,7 +14,7 @@
 //! that the two factorizations give the same images to roundoff.
 
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use num_complex::Complex64;
@@ -29,6 +29,28 @@ use tensor4all_partitionedtreetn::{
 };
 use tensor4all_tensorbackend::{with_default_backend, CpuEngine};
 use tensor4all_treetn::{ApplyOptions, IndexMapping, LinearOperator};
+
+#[derive(Debug)]
+struct NeverAllocates {
+    id: tenferro_tensor::AllocationDomainId,
+}
+
+impl tenferro_tensor::SharedTensorAllocationDomain for NeverAllocates {
+    fn id(&self) -> tenferro_tensor::AllocationDomainId {
+        self.id
+    }
+
+    fn allocate(
+        &self,
+        _dtype: tenferro_tensor::DType,
+        _shape: &[usize],
+    ) -> tenferro_tensor::Result<tenferro_tensor::Tensor> {
+        Err(tenferro_tensor::Error::unsupported(
+            "NeverAllocates::allocate",
+            "the test engine is rejected before allocation",
+        ))
+    }
+}
 
 /// A tree tensor network with the given sites per node and edges, filled with
 /// seeded random entries; bond dimensions are 3.
@@ -421,4 +443,62 @@ fn explicit_subset_application_rejects_a_tracked_preimage_or_operator() {
                 if reason.contains("untracked tensors")
         ));
     }
+}
+
+#[test]
+fn explicit_subset_application_rejects_a_non_host_engine() {
+    let site = DynIndex::new_dyn(2);
+    let state = IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0]).unwrap();
+    let tree = TreeTN::from_tensors(vec![state], vec![0usize]).unwrap();
+    let patch = SubDomainTreeTN::from_treetn(tree).unwrap();
+    let partition = PartitionedTreeTN::from_subdomain(patch).unwrap();
+    let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+
+    let input = DynIndex::new_dyn(2);
+    let output = DynIndex::new_dyn(2);
+    let identity = IdxTensor::from_dense(
+        vec![input.clone(), output.clone()],
+        vec![1.0, 0.0, 0.0, 1.0],
+    )
+    .unwrap();
+    let operator = LinearOperator::new(
+        TreeTN::from_tensors(vec![identity], vec![0usize]).unwrap(),
+        [(
+            0,
+            IndexMapping {
+                true_index: site.clone(),
+                internal_index: input,
+            },
+        )]
+        .into(),
+        [(
+            0,
+            IndexMapping {
+                true_index: site.clone(),
+                internal_index: output,
+            },
+        )]
+        .into(),
+    );
+
+    let domain: Arc<dyn tenferro_tensor::SharedTensorAllocationDomain> = Arc::new(NeverAllocates {
+        id: tenferro_tensor::AllocationDomainId::fresh(),
+    });
+    let mut engine = CpuEngine::serial().with_allocation_domain(domain);
+    let result = schedule_merge_refine_with_engine(
+        &preimage,
+        &0,
+        &operator,
+        &[site],
+        &SubsetOperatorOptions { unitary: true },
+        ReconstructionTolerance::default(),
+        &MergeRefineOptions::default(),
+        &mut engine,
+    );
+
+    assert!(matches!(
+        result,
+        Err(PartitionedTreeTNError::InvalidOptions { reason, .. })
+            if reason.contains("host execution engine")
+    ));
 }

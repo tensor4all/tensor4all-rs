@@ -165,3 +165,11 @@ spectator grid, a nonunitary amplification norm, output selection, and
 tolerance probes. It checks ordered projectors, work counts, and the retained
 result against a small dense DFT. Bitwise serial/lane comparisons and the
 aggregate memory admission contract belong to the region dispatch stage.
+
+## Synchronization with current main
+
+Main added structured implicit-identity summation while this branch added the
+explicit-session addition path. The resolved implementation keeps the
+implicit-identity summation route and sends ordinary multi-node sums through
+TreeTN's explicit binary sum on the caller's session. This preserves the new
+main behavior without routing ordinary session sums through the global backend.

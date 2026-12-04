@@ -50,6 +50,8 @@ tensor4all-treetn = { path = "../tensor4all-treetn", default-features = false }
 tensor4all-core = { path = "../tensor4all-core", default-features = false, features = ["global-defaults"] }
 criterion.workspace = true
 tenferro-cpu.workspace = true
+# The non-host engine test supplies a stub allocation domain.
+tenferro-tensor.workspace = true
 num-complex.workspace = true
 serde_json.workspace = true
 # Path-only cross-layer dev-dependency (stripped from published manifests) so

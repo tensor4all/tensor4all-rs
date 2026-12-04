@@ -523,10 +523,10 @@ fn merge_refine_multi_node_uses_only_supplied_engines() {
         let holder = thread::spawn(move || {
             with_default_backend(|_| {
                 ready.send(()).unwrap();
-                stop.recv_timeout(Duration::from_secs(8)).is_ok()
+                stop.recv_timeout(Duration::from_secs(30)).is_ok()
             })
         });
-        held.recv_timeout(Duration::from_secs(20)).unwrap();
+        held.recv_timeout(Duration::from_secs(40)).unwrap();
         let mut engine = CpuEngine::serial();
         let mut session = Session::new(&mut engine);
         let mut counters = MergeCounters::default();
