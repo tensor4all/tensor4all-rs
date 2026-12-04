@@ -613,7 +613,7 @@ where
         )?,
         other => {
             return Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
-                "apply_linear_operator_on_session supports ApplyOptions::naive(), ApplyOptions::zipup(), and chain ApplyOptions::src(); got {other:?}"
+                "apply_linear_operator_on_session supports ApplyOptions::naive(), ApplyOptions::zipup(), and ApplyOptions::src(); got {other:?}"
             )));
         }
     };
@@ -781,14 +781,15 @@ where
 ///
 /// Mirrors [`apply_linear_operator_to_indices`] without entering the
 /// process-global execution backend. Supports `ApplyOptions::naive()`,
-/// `ApplyOptions::zipup()`, and `ApplyOptions::src()` for chains centered at an endpoint.
+/// `ApplyOptions::zipup()`, and `ApplyOptions::src()`. SRC uses the dense host
+/// operand contract of [`contract_on_session`](crate::contraction::contract_on_session).
 ///
 /// # Arguments
 /// * `operator` - Operator to rebind and apply.
 /// * `state` - State network to apply the operator to.
 /// * `input_pairs` - `(operator_true_input, state_input)` replacements.
 /// * `output_pairs` - `(operator_true_output, desired_output)` replacements.
-/// * `options` - Apply algorithm and truncation options (`Naive` or `Zipup`).
+/// * `options` - Apply algorithm and truncation options.
 /// * `session` - Caller-owned explicit execution session.
 ///
 /// # Errors
@@ -796,7 +797,8 @@ where
 /// Returns [`LinearOperatorIndexApplyError::BindIndices`] when rebinding the
 /// true indices fails (see [`bind_linear_operator_indices`]), and
 /// [`LinearOperatorIndexApplyError::ApplyFailed`] when the rebound operator
-/// cannot be applied to `state` on `session`.
+/// cannot be applied to `state` on `session`, including when SRC encounters
+/// compact identities from an operator that covers only part of the state.
 ///
 /// # Examples
 /// ```
