@@ -614,3 +614,49 @@ fn scale_on_session_preserves_single_canonical_center_and_uses_min_node_fallback
     assert_eq!(u0, vec![-6.0, -8.0]);
     assert_eq!(u1, vec![1.0, 2.0]);
 }
+
+#[test]
+fn square_linsolve_on_session_random_probe_matches_serial() {
+    use tensor4all_treetn::ResidualCheck;
+
+    let (op, rhs, init, in_map, out_map) = make_3site_hpd_problem();
+    let options = LinsolveOptions::default()
+        .with_nfullsweeps(4)
+        .with_gmres_tol(1.0e-10)
+        .with_gmres_restart_dim(20)
+        .with_gmres_max_restarts(20)
+        .with_residual_check(ResidualCheck::random_probe(2, 8, 42, 1.0e-8));
+
+    let serial = square_linsolve(
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        options.clone(),
+        Some(in_map.clone()),
+        Some(out_map.clone()),
+    )
+    .unwrap();
+    let on_session = with_session(|session| {
+        square_linsolve_on_session(
+            &op,
+            &rhs,
+            init,
+            &0usize,
+            options,
+            Some(in_map),
+            Some(out_map),
+            session,
+        )
+    })
+    .unwrap();
+
+    let serial_residual = serial.residual.expect("serial probe residual");
+    let session_residual = on_session.residual.expect("session probe residual");
+    assert!(
+        (serial_residual - session_residual).abs() < 1.0e-12,
+        "serial = {serial_residual:e}, session = {session_residual:e}"
+    );
+    assert_eq!(serial.converged, on_session.converged);
+    assert_eq!(serial.sweeps, on_session.sweeps);
+}
