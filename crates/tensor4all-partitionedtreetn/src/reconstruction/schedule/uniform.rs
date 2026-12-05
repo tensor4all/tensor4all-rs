@@ -788,6 +788,7 @@ where
 ///     PartitionedTreeTN, Projector, SubDomainTreeTN,
 /// };
 /// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+/// use tensor4all_tensorbackend::CpuEngine;
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let site = DynIndex::new_dyn(2);
@@ -799,7 +800,7 @@ where
 ///     Ok(SubDomainTreeTN::new(tree, Projector::from_pairs([(site.clone(), value)])?)?)
 /// };
 /// let preimage = ReconstructionTarget::from_partition(
-///     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+///     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?, &mut CpuEngine::serial(),
 /// )?;
 /// let (internal_in, internal_out) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
 /// let mpo = TreeTN::from_tensors(
@@ -924,7 +925,7 @@ where
 ///     Ok(SubDomainTreeTN::new(tree, Projector::from_pairs([(site.clone(), value)])?)?)
 /// };
 /// let preimage = ReconstructionTarget::from_partition(
-///     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+///     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?, &mut CpuEngine::serial(),
 /// )?;
 /// let (internal_in, internal_out) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
 /// let mpo = TreeTN::from_tensors(

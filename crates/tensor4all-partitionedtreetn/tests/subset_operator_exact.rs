@@ -215,6 +215,7 @@ fn check<T: TensorElement>(
     };
     let preimage = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![patch(0), patch(1)]).unwrap(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     let target = ReconstructionTarget::from_subset_operator(
@@ -252,6 +253,7 @@ fn check<T: TensorElement>(
     };
     let preimage = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![prefix_patch(0), prefix_patch(1)]).unwrap(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     let tolerance = ReconstructionTolerance {
@@ -273,6 +275,7 @@ fn check<T: TensorElement>(
             }),
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     let report = compared.report();
@@ -363,7 +366,7 @@ fn explicit_target_rejects_norm_of_an_implicit_identity_patch() {
     let partition = PartitionedTreeTN::from_subdomain(patch).unwrap();
 
     assert!(matches!(
-        ReconstructionTarget::from_partition(&partition),
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()),
         Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
             operation: "norm",
             ..
@@ -372,7 +375,7 @@ fn explicit_target_rejects_norm_of_an_implicit_identity_patch() {
 
     let mut engine = CpuEngine::serial();
     assert!(matches!(
-        ReconstructionTarget::from_partition_with_engine(&partition, &mut engine),
+        ReconstructionTarget::from_partition(&partition, &mut engine),
         Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
             operation: "norm",
             ..
@@ -414,7 +417,7 @@ fn explicit_subset_application_materializes_products_on_the_engine() {
         })
     });
     held.recv().unwrap();
-    let result = schedule_merge_refine_with_engine(
+    let result = schedule_merge_refine(
         &target,
         &0,
         &operator,
@@ -454,6 +457,7 @@ fn measured_partial_application_on_session_handles_spectator_identities() {
             patch(vec![(selection[0].clone(), 1), (sites[3][0].clone(), 1)]),
         ])
         .unwrap(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     let expected = dense_reference(&operator, &state, &selection);
@@ -472,17 +476,7 @@ fn measured_partial_application_on_session_handles_spectator_identities() {
             application: OperatorApplication::Measured(apply_options),
             ..Default::default()
         };
-        let serial = schedule_merge_refine(
-            &preimage,
-            &0,
-            &operator,
-            &selection,
-            &SubsetOperatorOptions::default(),
-            tolerance,
-            &options,
-        )
-        .unwrap_or_else(|error| panic!("serial {name} application failed: {error}"));
-        let explicit = schedule_merge_refine_with_engine(
+        let explicit = schedule_merge_refine(
             &preimage,
             &0,
             &operator,
@@ -494,42 +488,20 @@ fn measured_partial_application_on_session_handles_spectator_identities() {
         )
         .unwrap_or_else(|error| panic!("session {name} application failed: {error}"));
 
-        assert_eq!(
-            explicit.report().applied_operator_count,
-            serial.report().applied_operator_count,
-            "{name} applied operator count differs by route",
-        );
-        assert_eq!(
-            explicit.report().max_bond_dim,
-            serial.report().max_bond_dim,
-            "{name} maximum bond differs by route",
-        );
+        let report = explicit.report();
+        assert_eq!(report.applied_operator_count, 3, "{name}");
         assert!(
-            (explicit.report().application_error_bound - serial.report().application_error_bound)
-                .abs()
-                <= 1e-12 * scale,
-            "{name} application bound differs by route",
+            report.error_bound <= report.absolute_tolerance,
+            "{name} bound {:e} above the allowance {:e}",
+            report.error_bound,
+            report.absolute_tolerance,
         );
+        let actual = dense_result(&explicit, &state);
+        let residual = actual.sub(&expected).unwrap().norm().unwrap();
         assert!(
-            (explicit.report().error_bound - serial.report().error_bound).abs() <= 1e-12 * scale,
-            "{name} total bound differs by route",
-        );
-
-        for result in [&serial, &explicit] {
-            let actual = dense_result(result, &state);
-            let residual = actual.sub(&expected).unwrap().norm().unwrap();
-            assert!(
-                residual <= result.report().error_bound + 1e-11 * scale,
-                "{name} residual {residual:e} exceeds measured bound {:e}",
-                result.report().error_bound,
-            );
-        }
-        let serial_dense = dense_result(&serial, &state);
-        let explicit_dense = dense_result(&explicit, &state);
-        let route_difference = serial_dense.sub(&explicit_dense).unwrap().norm().unwrap();
-        assert!(
-            route_difference <= 1e-11 * scale,
-            "{name} serial/session difference {route_difference:e} exceeds scale {scale:e}",
+            residual <= report.error_bound + 1e-11 * scale,
+            "{name} residual {residual:e} exceeds measured bound {:e}",
+            report.error_bound,
         );
     }
 }
@@ -538,12 +510,34 @@ fn measured_partial_application_on_session_handles_spectator_identities() {
 fn explicit_subset_application_rejects_a_tracked_preimage_or_operator() {
     let site = DynIndex::new_dyn(2);
     let state_tensor = IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0]).unwrap();
-    let preimage = |tensor| {
+    let partition = |tensor| {
         let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
-        let patch = SubDomainTreeTN::from_treetn(tree).unwrap();
-        ReconstructionTarget::from_partition(&PartitionedTreeTN::from_subdomain(patch).unwrap())
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree).unwrap()).unwrap()
+    };
+    // `from_partition` refuses a tracked partition itself. A tensor-product
+    // target does not, so the scheduler still checks the preimage it is given.
+    let tracked_state = state_tensor.clone().enable_grad().unwrap();
+    assert!(matches!(
+        ReconstructionTarget::from_partition(
+            &partition(tracked_state.clone()),
+            &mut CpuEngine::serial(),
+        ),
+        Err(PartitionedTreeTNError::InvalidOptions { reason, .. })
+            if reason.contains("untracked tensors")
+    ));
+    let spectator = IdxTensor::from_dense(vec![DynIndex::new_dyn(2)], vec![1.0, 0.0]).unwrap();
+    let subdomain = |tensor| {
+        SubDomainTreeTN::from_treetn(TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap())
             .unwrap()
     };
+    let tracked = ReconstructionTarget::from_tensor_products(vec![(
+        subdomain(tracked_state),
+        subdomain(spectator),
+    )])
+    .unwrap();
+    let untracked =
+        ReconstructionTarget::from_partition(&partition(state_tensor), &mut CpuEngine::serial())
+            .unwrap();
     let input = DynIndex::new_dyn(2);
     let output = DynIndex::new_dyn(2);
     let identity = IdxTensor::from_dense(
@@ -574,16 +568,10 @@ fn explicit_subset_application_rejects_a_tracked_preimage_or_operator() {
     };
     let mut engine = CpuEngine::serial();
     for (preimage, operator) in [
-        (
-            preimage(state_tensor.clone().enable_grad().unwrap()),
-            operator(identity.clone()),
-        ),
-        (
-            preimage(state_tensor),
-            operator(identity.enable_grad().unwrap()),
-        ),
+        (tracked, operator(identity.clone())),
+        (untracked, operator(identity.enable_grad().unwrap())),
     ] {
-        let result = schedule_merge_refine_with_engine(
+        let result = schedule_merge_refine(
             &preimage,
             &0,
             &operator,
@@ -608,7 +596,8 @@ fn explicit_subset_application_rejects_a_non_host_engine() {
     let tree = TreeTN::from_tensors(vec![state], vec![0usize]).unwrap();
     let patch = SubDomainTreeTN::from_treetn(tree).unwrap();
     let partition = PartitionedTreeTN::from_subdomain(patch).unwrap();
-    let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
 
     let input = DynIndex::new_dyn(2);
     let output = DynIndex::new_dyn(2);
@@ -641,7 +630,7 @@ fn explicit_subset_application_rejects_a_non_host_engine() {
         id: tenferro_tensor::AllocationDomainId::fresh(),
     });
     let mut engine = CpuEngine::serial().with_allocation_domain(domain);
-    let result = schedule_merge_refine_with_engine(
+    let result = schedule_merge_refine(
         &preimage,
         &0,
         &operator,
@@ -659,7 +648,7 @@ fn explicit_subset_application_rejects_a_non_host_engine() {
     ));
 
     assert!(matches!(
-        ReconstructionTarget::from_partition_with_engine(&partition, &mut engine),
+        ReconstructionTarget::from_partition(&partition, &mut engine),
         Err(PartitionedTreeTNError::InvalidOptions { reason, .. })
             if reason.contains("host execution engine")
     ));
@@ -684,23 +673,11 @@ fn explicit_rank_goal_handles_a_branched_multi_site_tree() {
     let partition =
         PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state.clone()).unwrap())
             .unwrap();
-    let serial_target = ReconstructionTarget::from_partition(&partition).unwrap();
     let options = MergeRefineOptions {
         merge_policy: MergePolicy::RankGoal(NonZeroUsize::new(4).unwrap()),
         ..Default::default()
     };
     let tolerance = ReconstructionTolerance::default();
-    let serial = schedule_merge_refine(
-        &serial_target,
-        &0,
-        &operator,
-        &selection,
-        &SubsetOperatorOptions::default(),
-        tolerance,
-        &options,
-    )
-    .unwrap();
-    let serial_dense = dense_result(&serial, &state);
     let expected = dense_reference(&operator, &state, &selection);
 
     let (ready, held) = mpsc::channel();
@@ -713,8 +690,8 @@ fn explicit_rank_goal_handles_a_branched_multi_site_tree() {
     });
     held.recv().unwrap();
     let mut engine = CpuEngine::serial();
-    let target = ReconstructionTarget::from_partition_with_engine(&partition, &mut engine).unwrap();
-    let explicit = schedule_merge_refine_with_engine(
+    let target = ReconstructionTarget::from_partition(&partition, &mut engine).unwrap();
+    let explicit = schedule_merge_refine(
         &target,
         &0,
         &operator,
@@ -734,12 +711,10 @@ fn explicit_rank_goal_handles_a_branched_multi_site_tree() {
     let actual = dense_result(&explicit, &state);
     let scale = expected.maxabs().unwrap();
     assert!(
-        actual.sub(&serial_dense).unwrap().maxabs().unwrap() <= 1e-11 * scale,
-        "explicit and serial rank-goal results differ"
-    );
-    assert!(
         actual.sub(&expected).unwrap().maxabs().unwrap() <= 1e-10 * scale,
         "explicit result differs from the dense operator application"
     );
-    assert_eq!(explicit.report().max_bond_dim, serial.report().max_bond_dim);
+    // The largest stored bond the implicit-backend route produced before it
+    // was removed; the goal of 4 is soft.
+    assert_eq!(explicit.report().max_bond_dim, 6);
 }

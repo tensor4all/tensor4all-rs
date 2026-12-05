@@ -70,6 +70,7 @@ use tensor4all_treetn::{
 #[path = "g0_grid.rs"]
 mod g0_grid;
 use g0_grid::{frequency_sums, Grid, MU};
+use tensor4all_tensorbackend::CpuEngine;
 
 type Tree = TreeTN<IdxTensor, usize>;
 type Partition = PartitionedTreeTN<usize>;
@@ -661,6 +662,7 @@ fn run_arm(
                 &axes,
                 FourierOptions::forward(),
                 &options,
+                &mut CpuEngine::serial(),
             )?;
             let seconds = start.elapsed().as_secs_f64();
             let report = json!({

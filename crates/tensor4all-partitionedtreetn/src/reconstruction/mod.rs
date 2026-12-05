@@ -32,9 +32,9 @@ pub use engine::reconstruct;
 pub(crate) use engine::truncate_toward_allowance;
 pub use schedule::{
     schedule_merge_refine, schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes,
-    schedule_merge_refine_with_engine, CoordinateGroup, CoverageContract, MergePolicy,
-    MergeRefineLevelReport, MergeRefineOptions, MergeRefineReport, MergeRefineResult,
-    OperatorApplication, OutputRegion, UniformMergeRefineOptions,
+    CoordinateGroup, CoverageContract, MergePolicy, MergeRefineLevelReport, MergeRefineOptions,
+    MergeRefineReport, MergeRefineResult, OperatorApplication, OutputRegion,
+    UniformMergeRefineOptions,
 };
 pub use target::ReconstructionTarget;
 
@@ -177,7 +177,11 @@ pub struct SubsetOperatorOptions {
 ///
 /// ```
 /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, reconstruction::*};
-/// let target = ReconstructionTarget::from_partition(&PartitionedTreeTN::<usize>::new())?;
+/// use tensor4all_tensorbackend::CpuEngine;
+/// let target = ReconstructionTarget::from_partition(
+///     &PartitionedTreeTN::<usize>::new(),
+///     &mut CpuEngine::serial(),
+/// )?;
 /// let output = reconstruct(&target, &0, ReconstructionTolerance::default(), &Default::default())?;
 /// assert_eq!(output.report().reference_scale, 0.0);
 /// assert_eq!(output.report().error_bound, 0.0);
@@ -222,7 +226,11 @@ struct Region<V: Clone + Hash + Eq + Send + Sync + Debug> {
 ///
 /// ```
 /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, reconstruction::*};
-/// let target = ReconstructionTarget::from_partition(&PartitionedTreeTN::<usize>::new())?;
+/// use tensor4all_tensorbackend::CpuEngine;
+/// let target = ReconstructionTarget::from_partition(
+///     &PartitionedTreeTN::<usize>::new(),
+///     &mut CpuEngine::serial(),
+/// )?;
 /// let output = reconstruct(&target, &0, Default::default(), &Default::default())?;
 /// assert_eq!(output.regions().count(), 0);
 /// assert_eq!(output.into_partition()?.norm()?, 0.0);
@@ -243,7 +251,11 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructedTreeTN<V> {
     /// # Examples
     /// ```
     /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, reconstruction::*};
-    /// let target = ReconstructionTarget::from_partition(&PartitionedTreeTN::<usize>::new())?;
+    /// use tensor4all_tensorbackend::CpuEngine;
+    /// let target = ReconstructionTarget::from_partition(
+    ///     &PartitionedTreeTN::<usize>::new(),
+    ///     &mut CpuEngine::serial(),
+    /// )?;
     /// let output = reconstruct(&target, &0, Default::default(), &Default::default())?;
     /// assert_eq!(output.regions().count(), 0);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -259,7 +271,11 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructedTreeTN<V> {
     /// # Examples
     /// ```
     /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, reconstruction::*};
-    /// let target = ReconstructionTarget::from_partition(&PartitionedTreeTN::<usize>::new())?;
+    /// use tensor4all_tensorbackend::CpuEngine;
+    /// let target = ReconstructionTarget::from_partition(
+    ///     &PartitionedTreeTN::<usize>::new(),
+    ///     &mut CpuEngine::serial(),
+    /// )?;
     /// let output = reconstruct(&target, &0, Default::default(), &Default::default())?;
     /// assert_eq!(output.report().absolute_tolerance, 0.0);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -278,7 +294,11 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructedTreeTN<V> {
     /// # Examples
     /// ```
     /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, reconstruction::*};
-    /// let target = ReconstructionTarget::from_partition(&PartitionedTreeTN::<usize>::new())?;
+    /// use tensor4all_tensorbackend::CpuEngine;
+    /// let target = ReconstructionTarget::from_partition(
+    ///     &PartitionedTreeTN::<usize>::new(),
+    ///     &mut CpuEngine::serial(),
+    /// )?;
     /// let output = reconstruct(&target, &0, Default::default(), &Default::default())?;
     /// assert_eq!(output.into_partition()?.norm()?, 0.0);
     /// # Ok::<(), Box<dyn std::error::Error>>(())

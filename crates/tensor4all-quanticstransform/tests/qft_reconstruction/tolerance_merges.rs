@@ -114,6 +114,7 @@ fn tolerance_merges_compress_without_a_rank_goal() {
                 merge_policy: MergePolicy::Tolerance,
                 ..Default::default()
             },
+            &mut CpuEngine::serial(),
         )
         .unwrap();
         let report = result.report();
@@ -166,6 +167,7 @@ fn tolerance_merges_bound_cancellation_and_charge_only_kept_candidates() {
             merge_policy: MergePolicy::Tolerance,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     check_levels(result.report());
@@ -200,9 +202,11 @@ fn tolerance_merges_report_inactive_levels_early_stops_and_zero_budget() {
             full.project(&projector).unwrap().unwrap()
         })
         .collect();
-    let uneven =
-        ReconstructionTarget::from_partition(&PartitionedTreeTN::from_subdomains(leaves).unwrap())
-            .unwrap();
+    let uneven = ReconstructionTarget::from_partition(
+        &PartitionedTreeTN::from_subdomains(leaves).unwrap(),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
     let whole = target_of(tree.clone());
     let operator = quantics_fourier_operator(3, FourierOptions::default()).unwrap();
     for (target, depth, tolerance, inactive) in [
@@ -226,6 +230,7 @@ fn tolerance_merges_report_inactive_levels_early_stops_and_zero_budget() {
                 output_depth: depth,
                 ..Default::default()
             },
+            &mut CpuEngine::serial(),
         )
         .unwrap();
         check_levels(result.report());
@@ -273,9 +278,11 @@ fn tolerance_merges_handle_selected_multiaxis_sparse_spectator_cells() {
             }
         }
     }
-    let target =
-        ReconstructionTarget::from_partition(&PartitionedTreeTN::from_subdomains(leaves).unwrap())
-            .unwrap();
+    let target = ReconstructionTarget::from_partition(
+        &PartitionedTreeTN::from_subdomains(leaves).unwrap(),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
     let groups = axis_groups(&[2, 2], selected);
     let operator = chain_axis_fourier_operator(&[2, 2], selected);
     let result = schedule_merge_refine(
@@ -295,6 +302,7 @@ fn tolerance_merges_handle_selected_multiaxis_sparse_spectator_cells() {
             output_regions: Some(vec![OutputRegion::per_axis([(1, 0), (0, 0)])]),
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     check_levels(result.report());
@@ -365,6 +373,7 @@ fn tolerance_merges_charge_application_before_the_level_budget() {
                 ),
                 ..Default::default()
             },
+            &mut CpuEngine::serial(),
         )
         .unwrap();
         let report = result.report();

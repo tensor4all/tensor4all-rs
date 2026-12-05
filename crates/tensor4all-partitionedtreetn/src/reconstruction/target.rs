@@ -96,9 +96,12 @@ where
 /// ```
 /// use tensor4all_partitionedtreetn::{DynIndex, IdxTensor, TreeTN, SubDomainTreeTN,
 ///     PartitionedTreeTN, reconstruction::ReconstructionTarget};
+/// use tensor4all_tensorbackend::CpuEngine;
 /// let tensor = IdxTensor::from_dense(vec![DynIndex::new_dyn(2)], vec![3.0, 4.0])?;
 /// let patch = SubDomainTreeTN::from_treetn(TreeTN::from_tensors(vec![tensor], vec![0usize])?)?;
-/// let target = ReconstructionTarget::from_partition(&PartitionedTreeTN::from_subdomain(patch)?)?;
+/// let mut engine = CpuEngine::serial();
+/// let target = ReconstructionTarget::from_partition(
+///     &PartitionedTreeTN::from_subdomain(patch)?, &mut engine)?;
 /// assert!((target.reference_scale() - 5.0).abs() < 1e-12);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -113,32 +116,14 @@ where
 }
 
 impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
-    /// Snapshot `partition` and compute its L2 norm from disjoint patch norms.
+    /// Snapshot `partition` and pin its L2 norm, computed from disjoint patch
+    /// norms on the caller's host engine `exec`.
     ///
     /// The empty partition is a valid zero target with no site topology.
-    /// No full dense tensor or global direct sum is constructed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PartitionedTreeTNError::DerivedRegion`] when `partition` carries derived regions.
-    /// Propagates invalid topology, site identity, dtype, projector, and backend
-    /// errors. Returns [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when a norm is non-finite.
-    ///
-    /// # Examples
-    /// ```
-    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, reconstruction::ReconstructionTarget};
-    /// let target = ReconstructionTarget::from_partition(&PartitionedTreeTN::<usize>::new())?;
-    /// assert_eq!(target.reference_scale(), 0.0);
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn from_partition(partition: &PartitionedTreeTN<V>) -> Result<Self> {
-        Self::from_partition_using(partition, &mut MergeExecution::Legacy)
-    }
-
-    /// Snapshot a partition and pin its L2 scale on the caller's host engine.
-    ///
-    /// The parts must contain untracked tensors. The empty partition has scale
-    /// zero. The result can feed the explicit merge-refine scheduler.
+    /// No full dense tensor or global direct sum is constructed, and the
+    /// process-global backend is never entered. The parts must contain
+    /// untracked tensors. The result can feed [`super::schedule_merge_refine`] on the
+    /// same engine.
     ///
     /// # Errors
     ///
@@ -160,33 +145,29 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     ///     SubDomainTreeTN, TreeTN,
     /// };
     /// use tensor4all_tensorbackend::CpuEngine;
+    /// let mut engine = CpuEngine::serial();
+    /// let empty =
+    ///     ReconstructionTarget::from_partition(&PartitionedTreeTN::<usize>::new(), &mut engine)?;
+    /// assert_eq!(empty.reference_scale(), 0.0);
+    ///
     /// let tensor = IdxTensor::from_dense(vec![DynIndex::new_dyn(2)], vec![3.0, 4.0])?;
     /// let tree = TreeTN::from_tensors(vec![tensor], vec![0usize])?;
     /// let partition = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
-    /// let mut engine = CpuEngine::serial();
-    /// let target = ReconstructionTarget::from_partition_with_engine(&partition, &mut engine)?;
+    /// let target = ReconstructionTarget::from_partition(&partition, &mut engine)?;
     /// assert!((target.reference_scale() - 5.0).abs() < 1e-12);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
-    pub fn from_partition_with_engine(
+    pub fn from_partition(
         partition: &PartitionedTreeTN<V>,
         exec: &mut dyn ExecutionEngine,
     ) -> Result<Self> {
         let mut session = host_session(exec)?;
-        Self::from_partition_using(partition, &mut MergeExecution::Session(&mut session))
-    }
-
-    fn from_partition_using(
-        partition: &PartitionedTreeTN<V>,
-        execution: &mut MergeExecution<'_, '_>,
-    ) -> Result<Self> {
+        let execution = &mut MergeExecution::Session(&mut session);
         partition.validate_contents()?;
         crate::partitioned_tree_tn::ensure_no_derived_regions(partition.derived_regions())?;
         let mut patches: Vec<_> = partition.values().collect();
-        if matches!(execution, MergeExecution::Session(_)) {
-            for patch in &patches {
-                ensure_untracked_tree(patch.data())?;
-            }
+        for patch in &patches {
+            ensure_untracked_tree(patch.data())?;
         }
         sort_by_patch_order(
             &mut patches,
@@ -482,12 +463,15 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     ///     PartitionedTreeTN, SubDomainTreeTN,
     /// };
     /// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+    /// use tensor4all_tensorbackend::CpuEngine;
     ///
     /// let site = DynIndex::new_dyn(2);
     /// let state = TreeTN::from_tensors(
     ///     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0])?], vec![0usize])?;
     /// let preimage = ReconstructionTarget::from_partition(
-    ///     &PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state)?)?)?;
+    ///     &PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state)?)?,
+    ///     &mut CpuEngine::serial(),
+    /// )?;
     ///
     /// // A 2x2 identity operator written as a one-node MPO.
     /// let internal_input = DynIndex::new_dyn(2);
@@ -1023,7 +1007,11 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     /// # Examples
     /// ```
     /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, reconstruction::ReconstructionTarget};
-    /// let target = ReconstructionTarget::from_partition(&PartitionedTreeTN::<usize>::new())?;
+    /// use tensor4all_tensorbackend::CpuEngine;
+    /// let target = ReconstructionTarget::from_partition(
+    ///     &PartitionedTreeTN::<usize>::new(),
+    ///     &mut CpuEngine::serial(),
+    /// )?;
     /// assert_eq!(target.reference_scale(), 0.0);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```

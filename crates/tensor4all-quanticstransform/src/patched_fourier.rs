@@ -1,7 +1,7 @@
 //! Fourier-specific preparation for the lazy merge-refine scheduler.
 
 use crate::multiaxis_fourier::{invalid, quantics_fourier_operator_multiaxis_on_session};
-use crate::{quantics_fourier_operator_multiaxis, AxisBit, FourierOptions, QuanticsTransformError};
+use crate::{AxisBit, FourierOptions, QuanticsTransformError};
 use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
@@ -10,10 +10,9 @@ use std::{
 use tensor4all_core::{DynIndex, IndexLike};
 use tensor4all_partitionedtreetn::{
     reconstruction::{
-        schedule_merge_refine, schedule_merge_refine_uniform_on_lanes,
-        schedule_merge_refine_with_engine, CoordinateGroup, MergeRefineOptions, MergeRefineResult,
-        ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
-        UniformMergeRefineOptions,
+        schedule_merge_refine, schedule_merge_refine_uniform_on_lanes, CoordinateGroup,
+        MergeRefineOptions, MergeRefineResult, ReconstructionTarget, ReconstructionTolerance,
+        SubsetOperatorOptions, UniformMergeRefineOptions,
     },
     PartitionedTreeTN, PartitionedTreeTNError, TenferroLanes,
 };
@@ -76,7 +75,13 @@ impl<V> Default for PatchedFourierOptions<V> {
 ///
 /// The front end derives physical path order and coordinate groups, builds the
 /// exact layout product of the per-axis operators specified by `options` (see
-/// [`quantics_fourier_operator_multiaxis`]), and delegates to the merge-refine scheduler. It never globally sums patches.
+/// [`quantics_fourier_operator_multiaxis`](crate::quantics_fourier_operator_multiaxis)),
+/// and delegates to the merge-refine scheduler. It never globally sums patches.
+/// The caller's host engine `exec` computes the input scale, constructs the
+/// operator, and drives the entire schedule; the process-global backend is
+/// never entered. The state must contain untracked tensors. All merge policies
+/// are supported, and the scheduler's
+/// [`schedule_merge_refine`] entry lists the supported application methods.
 /// A region can retain several terms, so `into_partition()` can fail. Requested
 /// `output_regions` select intersecting schedule cells, which can be coarser
 /// than the request. The front end derives one coordinate group per element of
@@ -125,7 +130,9 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// # Errors
 /// Returns [`QuanticsTransformError::InvalidConfiguration`] for empty/short
 /// axes, duplicate/unknown/nonbinary indices, a missing center, an empty state,
-/// branching selections, or caller-supplied coordinate groups. Construction and
+/// branching selections, or caller-supplied coordinate groups, and
+/// [`QuanticsTransformError::Reconstruction`] for a device engine or tracked
+/// tensors. Construction and
 /// restructuring failures retain their operation source; scheduler validation,
 /// coverage, derived-region (`PartitionedTreeTNError::DerivedRegion`), resource and backend failures are preserved by
 /// [`QuanticsTransformError::Reconstruction`], including repair guidance and
@@ -137,7 +144,9 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// use tensor4all_treetn::TreeTN;
 /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, SubDomainTreeTN};
 /// use tensor4all_quanticstransform::{patched_fourier_transform, FourierOptions, MergePolicy, PatchedFourierOptions};
+/// use tensor4all_tensorbackend::CpuEngine;
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut engine = CpuEngine::serial();
 /// let bits = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
 /// // Both selected bits share a named node. Flat payloads are column-major.
 /// let tree = TreeTN::from_tensors(
@@ -147,7 +156,7 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// policy.merge_refine.merge_policy = MergePolicy::RankGoal(4_usize.try_into()?);
 /// policy.merge_refine.output_depth = Some(2);
 /// let result = patched_fourier_transform(&state, &"site", &[bits],
-///     FourierOptions::forward(), &policy)?;
+///     FourierOptions::forward(), &policy, &mut engine)?;
 /// // A normalized four-point DFT maps the constant function to 2 at zero.
 /// let partition = result.into_partition()?;
 /// assert!((partition.norm()? - 2.0).abs() < 1e-10);
@@ -160,71 +169,6 @@ pub fn patched_fourier_transform<V>(
     axes: &[Vec<DynIndex>],
     options: FourierOptions,
     patched: &PatchedFourierOptions<V>,
-) -> Result<MergeRefineResult<V>, QuanticsTransformError>
-where
-    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
-{
-    let (selection, layout) = patched_path_layout(state, center, axes, &patched.merge_refine)?;
-    let operator = quantics_fourier_operator_multiaxis(&layout, options.clone())?;
-    let preimage = ReconstructionTarget::from_partition(state)?;
-    let mut schedule = patched.merge_refine.clone();
-    schedule.coordinate_groups = Some(axes.iter().cloned().map(CoordinateGroup::new).collect());
-    Ok(schedule_merge_refine(
-        &preimage,
-        center,
-        &operator,
-        &selection,
-        &SubsetOperatorOptions {
-            unitary: options.normalize,
-        },
-        patched.tolerance,
-        &schedule,
-    )?)
-}
-
-/// Transform selected quantics axes with the serial scheduler on a caller's host engine.
-///
-/// The axes, center, output layout, and error report follow
-/// [`patched_fourier_transform`]. The scheduler's
-/// [`schedule_merge_refine_with_engine`] entry lists the supported application
-/// methods. All merge policies are supported.
-/// The state must contain untracked tensors. The caller's `exec` computes
-/// the input scale, constructs the operator, and drives the entire schedule.
-///
-/// # Errors
-///
-/// Returns [`QuanticsTransformError::InvalidConfiguration`] for invalid Fourier
-/// geometry and [`QuanticsTransformError::Reconstruction`] for device engines,
-/// tracked tensors, or schedule failures.
-/// Operator construction errors retain their source.
-///
-/// # Examples
-///
-/// ```
-/// use tensor4all_core::{DynIndex, IdxTensor};
-/// use tensor4all_partitionedtreetn::{PartitionedTreeTN, SubDomainTreeTN, TreeTN};
-/// use tensor4all_quanticstransform::{
-///     patched_fourier_transform_with_engine, FourierOptions, PatchedFourierOptions,
-/// };
-/// use tensor4all_tensorbackend::CpuEngine;
-/// let bits = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
-/// let tree = TreeTN::from_tensors(
-///     vec![IdxTensor::from_dense(bits.clone(), vec![1.0; 4])?], vec![0usize])?;
-/// let state = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
-/// let mut engine = CpuEngine::serial();
-/// let result = patched_fourier_transform_with_engine(
-///     &state, &0, &[bits], FourierOptions::forward(),
-///     &PatchedFourierOptions::default(), &mut engine)?;
-/// assert_eq!(result.report().application_error_bound, 0.0);
-/// assert!((result.into_partition()?.norm()? - 2.0).abs() < 1e-10);
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-pub fn patched_fourier_transform_with_engine<V>(
-    state: &PartitionedTreeTN<V>,
-    center: &V,
-    axes: &[Vec<DynIndex>],
-    options: FourierOptions,
-    patched: &PatchedFourierOptions<V>,
     exec: &mut dyn ExecutionEngine,
 ) -> Result<MergeRefineResult<V>, QuanticsTransformError>
 where
@@ -232,13 +176,13 @@ where
 {
     if exec.target().allocation_domain().is_some() {
         return Err(PartitionedTreeTNError::InvalidOptions {
-            operation: "patched_fourier_transform_with_engine",
+            operation: "patched_fourier_transform",
             reason: "requires a host execution engine",
         }
         .into());
     }
     let (selection, layout) = patched_path_layout(state, center, axes, &patched.merge_refine)?;
-    let preimage = ReconstructionTarget::from_partition_with_engine(state, exec)?;
+    let preimage = ReconstructionTarget::from_partition(state, exec)?;
     let operator = quantics_fourier_operator_multiaxis_on_session(
         &layout,
         options.clone(),
@@ -246,7 +190,7 @@ where
     )?;
     let mut schedule = patched.merge_refine.clone();
     schedule.coordinate_groups = Some(axes.iter().cloned().map(CoordinateGroup::new).collect());
-    Ok(schedule_merge_refine_with_engine(
+    Ok(schedule_merge_refine(
         &preimage,
         center,
         &operator,

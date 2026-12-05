@@ -154,10 +154,10 @@ schedulers share the explicit exact leaf kernel and the balanced tree-block
 guard from #1572. Canonical patch order feeds the same adaptive driver and
 error ledger used by the existing entry.
 
-The Exact-only entry points use the `_with_engine` suffix for this stage.
-The existing base names still serve Measured and Certified applications
-while their numerical calls are migrated. The explicit path rejects tracked
-inputs before numerical preparation.
+The Exact-only entry points first used a `_with_engine` suffix, while the
+base names still served Measured and Certified applications. The explicit
+path rejects tracked inputs before numerical preparation. The suffix did not
+survive review; see [Final public names](#final-public-names).
 
 The Fourier routing fixture holds the global backend while running with
 real and complex inputs. It includes a non-monotone axis, an overlapping
@@ -200,3 +200,29 @@ same gauge and does not require the preliminary MPO canonicalization.
 The scheduler pins the certified budget before applying leaves and uses the
 existing error ledger for both modes. The per-leaf certified memory estimate
 is a different contract from the aggregate budget needed for region dispatch.
+
+## Final public names
+
+The [maintainer decision](https://github.com/tensor4all/tensor4all-rs/pull/1607#issuecomment-7432197199)
+follows section 6.2 of the explicit-engine design: a migrated function keeps
+its base name, takes `exec` last, and loses its implicit twin in the same
+change, so downstream callers migrate once. `schedule_merge_refine`,
+`ReconstructionTarget::from_partition` and `patched_fourier_transform` now
+take the engine, and their implicit-backend forms are removed. #1607 was
+folded into #1608 so `main` never exposed a `_with_engine` name.
+
+Tests that compared the engine route with the removed implicit route now
+compare against independent references: the dense operator application or
+DFT, the reported error bound, and, where a past bug changed only the stored
+bonds, the bond profile and parameter count the implicit route produced.
+
+Removing the implicit route exposed two differences that the route-to-route
+comparisons had hidden. First, the host session refuses compact operator
+tensors instead of densifying them, while the implicit route accepted a chain
+of compact diagonals; a uniform identity filling a spectator node is still
+applied in compact form. Second, Measured Zip-up with a spectator identity
+keeps that node out of its QR sweep, so its rank-one truncation of a
+three-site leaf differs from the implicit kernel's (per-leaf errors of 1.69e-2
+against 1.30e-2 in `spectator_splits_charge_each_original_application_error_once`).
+The scheduler still charges each leaf's measured error exactly once; that
+test now measures its reference with the session kernels.

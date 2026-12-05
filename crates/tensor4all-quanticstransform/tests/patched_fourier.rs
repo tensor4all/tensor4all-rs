@@ -19,9 +19,9 @@ use tensor4all_partitionedtreetn::{
 };
 use tensor4all_quanticstransform::{
     patched_fourier_transform, patched_fourier_transform_uniform,
-    patched_fourier_transform_uniform_on_lanes, patched_fourier_transform_with_engine,
-    quantics_fourier_operator, quantics_fourier_operator_multiaxis, AxisBit, CoordinateGroup,
-    FourierOptions, MergeRefineOptions, PartitionedContractionOptions, PatchedFourierOptions,
+    patched_fourier_transform_uniform_on_lanes, quantics_fourier_operator,
+    quantics_fourier_operator_multiaxis, AxisBit, CoordinateGroup, FourierOptions,
+    MergeRefineOptions, PartitionedContractionOptions, PatchedFourierOptions,
     QuanticsTransformError, SumEngine, TenferroLanes, UniformMergeRefineOptions,
 };
 use tensor4all_tensorbackend::{with_default_backend, CpuEngine};
@@ -138,6 +138,7 @@ fn nonuniform_patches_match_constructed_operator_and_dft() {
                 &axes,
                 options.clone(),
                 &PatchedFourierOptions::default(),
+                &mut CpuEngine::serial(),
             )
             .unwrap();
             let actual = result_dense(&result);
@@ -208,19 +209,13 @@ fn adaptive_patched_fourier_uses_only_the_supplied_engine() {
         };
         let requests = [(forward, adaptive), (unnormalized, restricted)];
         let input_norm = state.norm().unwrap();
-        let legacy: Vec<_> = requests
-            .iter()
-            .map(|(fourier, policy)| {
-                patched_fourier_transform(&state, &0, &axes, fourier.clone(), policy).unwrap()
-            })
-            .collect();
 
         let mut engine = CpuEngine::serial();
         let results: Vec<_> = with_global_backend_held(|| {
             requests
                 .iter()
                 .map(|(fourier, policy)| {
-                    patched_fourier_transform_with_engine(
+                    patched_fourier_transform(
                         &state,
                         &0,
                         &axes,
@@ -233,7 +228,7 @@ fn adaptive_patched_fourier_uses_only_the_supplied_engine() {
         });
 
         let input: Vec<Complex64> = input.into_iter().map(Into::into).collect();
-        for (((fourier, _), result), serial) in requests.iter().zip(results).zip(legacy) {
+        for ((fourier, _), result) in requests.iter().zip(results) {
             let result = result.unwrap();
             let report = result.report();
             assert_eq!(report.applied_operator_count, 3);
@@ -247,14 +242,6 @@ fn adaptive_patched_fourier_uses_only_the_supplied_engine() {
                 8.0 * input_norm
             };
             assert!((report.reference_scale - scale).abs() <= ROUND_OFF);
-            assert_eq!(
-                report.work_items_per_level,
-                serial.report().work_items_per_level
-            );
-            assert!(result
-                .regions()
-                .map(|(projector, _)| projector)
-                .eq(serial.regions().map(|(projector, _)| projector)));
 
             let mut expected = dft(
                 &input,
@@ -311,7 +298,7 @@ fn measured_patched_fourier_uses_the_supplied_engine_for_both_applications_and_r
         options.merge_refine.application =
             OperatorApplication::Measured(application.with_max_bond_dim(1));
         let result = with_global_backend_held(|| {
-            patched_fourier_transform_with_engine(
+            patched_fourier_transform(
                 &state,
                 &0,
                 &axes,
@@ -357,7 +344,7 @@ fn certified_patched_fourier_uses_the_supplied_engine_and_reports_its_certificat
         options.tolerance.atol = 10.0;
         options.merge_refine.application = OperatorApplication::certified(0.5);
         let result = with_global_backend_held(|| {
-            patched_fourier_transform_with_engine(
+            patched_fourier_transform(
                 &state,
                 &0,
                 &axes,
@@ -386,7 +373,7 @@ fn certified_patched_fourier_uses_the_supplied_engine_and_reports_its_certificat
             memory_limit: 1,
         };
         assert!(matches!(
-            with_global_backend_held(|| patched_fourier_transform_with_engine(
+            with_global_backend_held(|| patched_fourier_transform(
                 &state, &0, &axes, FourierOptions::forward(), &options, &mut engine,
             )),
             Err(QuanticsTransformError::Reconstruction {
@@ -399,11 +386,15 @@ fn certified_patched_fourier_uses_the_supplied_engine_and_reports_its_certificat
 }
 
 #[test]
-fn exact_patched_fourier_on_an_engine_keeps_the_serial_bonds() {
+fn exact_patched_fourier_on_an_engine_keeps_the_expected_bonds() {
     // The same tensor zipped up at another center has larger bonds (32 instead
     // of 16 at n = 6 when the engine route took the operator's center), so a
-    // dense comparison alone does not pin the engine route to the serial one.
-    for n in [6, 8] {
+    // dense comparison alone does not pin the bonds. The expected profiles are
+    // the ones the implicit-backend route produced before it was removed.
+    for (n, profile, parameters) in [
+        (6, vec![4, 8, 16, 8, 4], 20_992),
+        (8, vec![4, 8, 16, 32, 16, 8, 4], 86_528),
+    ] {
         let sites: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
         let axes = vec![sites[..4].to_vec()];
         let names: Vec<usize> = (0..n).collect();
@@ -417,34 +408,28 @@ fn exact_patched_fourier_on_an_engine_keeps_the_serial_bonds() {
                 vec![(sites[0].clone(), 1), (sites[n - 1].clone(), 1)],
             ],
         );
-        let options = PatchedFourierOptions::default();
-        let serial =
-            patched_fourier_transform(&state, &0, &axes, FourierOptions::forward(), &options)
-                .unwrap();
-        let mut engine = CpuEngine::serial();
-        let explicit = patched_fourier_transform_with_engine(
+        let explicit = patched_fourier_transform(
             &state,
             &0,
             &axes,
             FourierOptions::forward(),
-            &options,
-            &mut engine,
+            &PatchedFourierOptions::default(),
+            &mut CpuEngine::serial(),
         )
         .unwrap();
-        let bond_profiles = |result: &tensor4all_quanticstransform::MergeRefineResult<usize>| {
-            result
-                .regions()
-                .flat_map(|(_, terms)| terms.iter().map(|term| term.data().link_dims()))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(bond_profiles(&explicit), bond_profiles(&serial), "n = {n}");
-        let (explicit_report, serial_report) = (explicit.report(), serial.report());
+        let profiles: Vec<_> = explicit
+            .regions()
+            .flat_map(|(_, terms)| terms.iter().map(|term| term.data().link_dims()))
+            .collect();
+        assert_eq!(profiles.len(), 32, "n = {n}");
+        assert!(
+            profiles.iter().all(|bonds| *bonds == profile),
+            "n = {n}: {profiles:?}"
+        );
+        let report = explicit.report();
         assert_eq!(
-            (
-                explicit_report.max_bond_dim,
-                explicit_report.logical_parameters
-            ),
-            (serial_report.max_bond_dim, serial_report.logical_parameters),
+            (report.max_bond_dim, report.logical_parameters),
+            (profile.iter().copied().max().unwrap(), parameters),
             "n = {n}"
         );
         assert_dense(
@@ -456,89 +441,12 @@ fn exact_patched_fourier_on_an_engine_keeps_the_serial_bonds() {
     }
 }
 
-/// Assert that the explicit-engine result reproduces the serial one: the same
-/// stored bonds, the same integer report fields and level counts, bounds that
-/// agree to roundoff, and the same dense transform.
-fn assert_engine_matches_serial(
-    explicit: &tensor4all_quanticstransform::MergeRefineResult<usize>,
-    serial: &tensor4all_quanticstransform::MergeRefineResult<usize>,
-    label: &str,
-) {
-    let bond_profiles = |result: &tensor4all_quanticstransform::MergeRefineResult<usize>| {
-        result
-            .regions()
-            .flat_map(|(_, terms)| terms.iter().map(|term| term.data().link_dims()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(bond_profiles(explicit), bond_profiles(serial), "{label}");
-    let (e, s) = (explicit.report(), serial.report());
-    for (name, explicit_count, serial_count) in [
-        (
-            "applied_operator_count",
-            e.applied_operator_count,
-            s.applied_operator_count,
-        ),
-        ("additions", e.additions, s.additions),
-        ("projections", e.projections, s.projections),
-        ("dropped_terms", e.dropped_terms, s.dropped_terms),
-        (
-            "compression_attempts",
-            e.compression_attempts,
-            s.compression_attempts,
-        ),
-        ("compressions", e.compressions, s.compressions),
-        ("refined_regions", e.refined_regions, s.refined_regions),
-        ("stopped_regions", e.stopped_regions, s.stopped_regions),
-        ("pruned_regions", e.pruned_regions, s.pruned_regions),
-        ("region_count", e.region_count, s.region_count),
-        ("term_count", e.term_count, s.term_count),
-        ("max_bond_dim", e.max_bond_dim, s.max_bond_dim),
-        (
-            "max_transient_bond_dim",
-            e.max_transient_bond_dim,
-            s.max_transient_bond_dim,
-        ),
-        (
-            "logical_parameters",
-            e.logical_parameters,
-            s.logical_parameters,
-        ),
-    ] {
-        assert_eq!(explicit_count, serial_count, "{label}: {name}");
-    }
-    assert_eq!(e.work_items_per_level, s.work_items_per_level, "{label}");
-    assert_eq!(e.level_count, s.level_count, "{label}");
-    for (name, explicit_bound, serial_bound) in [
-        ("error_bound", e.error_bound, s.error_bound),
-        (
-            "application_error_bound",
-            e.application_error_bound,
-            s.application_error_bound,
-        ),
-        ("dropped_error", e.dropped_error, s.dropped_error),
-    ] {
-        assert!(
-            (explicit_bound - serial_bound).abs() <= 1e-10 * serial_bound.abs().max(1.0),
-            "{label}: {name} {explicit_bound} vs serial {serial_bound}"
-        );
-    }
-    let difference = result_dense(explicit)
-        .sub(&result_dense(serial))
-        .unwrap()
-        .norm()
-        .unwrap();
-    assert!(
-        difference <= ROUND_OFF,
-        "{label}: dense difference {difference}"
-    );
-}
-
 #[test]
-fn measured_and_certified_engine_routes_match_serial_with_and_without_spectators() {
+fn measured_and_certified_engine_routes_with_and_without_spectators() {
     // Review of #1608: with a spectator site the operator covers only part of
     // the state, so a compact structured identity fills the gap node. The
-    // serial route accepted these configurations while the engine route
-    // failed in the measured Naive, Zip-up and Fit kernels.
+    // implicit-backend route accepted these configurations while the engine
+    // route failed in the measured Naive, Zip-up and Fit kernels.
     let sites: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
     let input = values(sites.len());
     let tree = chain(&sites, &input, &[0, 1, 2, 3]);
@@ -591,11 +499,8 @@ fn measured_and_certified_engine_routes_match_serial_with_and_without_spectators
             options.tolerance.rtol = 0.0;
             options.tolerance.atol = 10.0;
             options.merge_refine.application = application;
-            let serial =
-                patched_fourier_transform(state, &0, &axes, FourierOptions::forward(), &options)
-                    .unwrap_or_else(|error| panic!("{label}: serial route failed: {error}"));
             let explicit = with_global_backend_held(|| {
-                patched_fourier_transform_with_engine(
+                patched_fourier_transform(
                     state,
                     &0,
                     &axes,
@@ -605,7 +510,13 @@ fn measured_and_certified_engine_routes_match_serial_with_and_without_spectators
                 )
             })
             .unwrap_or_else(|error| panic!("{label}: engine route failed: {error}"));
-            assert_engine_matches_serial(&explicit, &serial, &label);
+            let report = explicit.report();
+            assert!(
+                report.error_bound <= report.absolute_tolerance,
+                "{label}: bound {} above the allowance {}",
+                report.error_bound,
+                report.absolute_tolerance
+            );
             let expected = dft(&input, &logical_layout(&sites, &axes), -1.0, true);
             let expected = IdxTensor::from_dense(sites.clone(), expected).unwrap();
             let error = result_dense(&explicit)
@@ -656,12 +567,9 @@ fn exact_patched_fourier_fuses_the_operator_on_the_supplied_engine() {
         ],
     );
     let options = PatchedFourierOptions::default();
-    let serial =
-        patched_fourier_transform(&state, &0, &axes, FourierOptions::forward(), &options).unwrap();
-
     let mut engine = CpuEngine::serial();
     let explicit = with_global_backend_held(|| {
-        patched_fourier_transform_with_engine(
+        patched_fourier_transform(
             &state,
             &0,
             &axes,
@@ -671,7 +579,14 @@ fn exact_patched_fourier_fuses_the_operator_on_the_supplied_engine() {
         )
     })
     .unwrap();
-    assert_eq!(explicit.report().max_bond_dim, serial.report().max_bond_dim);
+    // The bond and size the implicit-backend route produced before it was removed.
+    assert_eq!(
+        (
+            explicit.report().max_bond_dim,
+            explicit.report().logical_parameters
+        ),
+        (8, 5_376)
+    );
     assert_dense(
         &result_dense(&explicit),
         &sites,
@@ -693,7 +608,7 @@ fn adaptive_patched_fourier_rejects_tracked_input() {
     let mut engine = CpuEngine::serial();
     let axes = [bits];
     assert!(matches!(
-        patched_fourier_transform_with_engine(
+        patched_fourier_transform(
             &state, &0, &axes, FourierOptions::forward(), &PatchedFourierOptions::default(),
             &mut engine,
         ),
@@ -753,9 +668,15 @@ fn tolerance_full_depth_refines_two_axis_outputs_onto_a_shared_layout() {
         options.merge_refine.merge_policy = MergePolicy::Tolerance;
         // Execute every input-merge level, even if output splitting stops early.
         options.merge_refine.output_depth = Some(2);
-        let result =
-            patched_fourier_transform(&state, &0, &axes, FourierOptions::forward(), &options)
-                .unwrap();
+        let result = patched_fourier_transform(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &options,
+            &mut CpuEngine::serial(),
+        )
+        .unwrap();
         let report = result.report().clone();
         assert_eq!(report.level_count, 2);
         assert_eq!(report.term_count, report.region_count);
@@ -853,6 +774,7 @@ fn spectator_and_single_patch_preserve_dense_application() {
             &axes,
             FourierOptions::forward(),
             &PatchedFourierOptions::default(),
+            &mut CpuEngine::serial(),
         )
         .unwrap();
         let reference = constructed_reference(&tree, &sites, &axes, FourierOptions::forward());
@@ -899,6 +821,7 @@ fn mixed_spectator_constraints_match_manual_grouping_and_dft() {
         &axes,
         FourierOptions::forward(),
         &PatchedFourierOptions::default(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     assert_eq!(result.report().applied_operator_count, 3);
@@ -938,6 +861,7 @@ fn mixed_spectator_constraints_match_manual_grouping_and_dft() {
             &axes,
             FourierOptions::forward(),
             &PatchedFourierOptions::default(),
+            &mut CpuEngine::serial(),
         )
         .unwrap();
         // Each output term keeps its group's spectator constraint.
@@ -1058,6 +982,7 @@ fn spectator_refinement_on_chains_and_degree_three_trees_matches_dft_and_bounds(
                     &axes,
                     FourierOptions::forward(),
                     &policy,
+                    &mut CpuEngine::serial(),
                 )
                 .unwrap();
                 let report = result.report();
@@ -1140,6 +1065,7 @@ fn patched_elementwise_with_all_sites_in_patch_order_feeds_fourier_directly() {
             &axes,
             FourierOptions::forward(),
             &PatchedFourierOptions::default(),
+            &mut CpuEngine::serial(),
         )
         .unwrap();
         let expected = constructed_reference(&tree, &sites, &axes, FourierOptions::forward());
@@ -1163,8 +1089,15 @@ fn spectator_cells_compose_with_selected_output_regions() {
     let mut options = PatchedFourierOptions::default();
     options.merge_refine.output_depth = Some(1);
     options.merge_refine.output_regions = Some(vec![OutputRegion::new(1, 1)]);
-    let result =
-        patched_fourier_transform(&state, &0, &axes, FourierOptions::forward(), &options).unwrap();
+    let result = patched_fourier_transform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &options,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
     assert_eq!(result.report().region_count, 4);
     assert_eq!(result.report().applied_operator_count, state.len());
     assert!(result.regions().all(|(p, _)| p.get(&sites[2]) == Some(1)
@@ -1195,10 +1128,17 @@ fn reversed_axes_inverse_restores_input_and_same_order_does_not() {
     let mut bounded = PatchedFourierOptions::default();
     bounded.tolerance.rtol = 1e-12;
     bounded.merge_refine.merge_policy = MergePolicy::RankGoal(4_usize.try_into().unwrap());
-    let forward = patched_fourier_transform(&state, &0, &axes, FourierOptions::forward(), &bounded)
-        .unwrap()
-        .into_partition()
-        .unwrap();
+    let forward = patched_fourier_transform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &bounded,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap()
+    .into_partition()
+    .unwrap();
     let inverse_axes: Vec<_> = axes
         .iter()
         .map(|axis| axis.iter().rev().cloned().collect())
@@ -1209,11 +1149,19 @@ fn reversed_axes_inverse_restores_input_and_same_order_does_not() {
         &inverse_axes,
         FourierOptions::inverse(),
         &bounded,
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     assert_dense(&result_dense(&restored), &sites, &input, ROUND_OFF);
-    let wrong = patched_fourier_transform(&forward, &0, &axes, FourierOptions::inverse(), &bounded)
-        .unwrap();
+    let wrong = patched_fourier_transform(
+        &forward,
+        &0,
+        &axes,
+        FourierOptions::inverse(),
+        &bounded,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
     let oracle = IdxTensor::from_dense(sites, input).unwrap();
     assert!(result_dense(&wrong).sub(&oracle).unwrap().maxabs().unwrap() > 0.1);
 }
@@ -1226,8 +1174,15 @@ fn output_regions_restrict_the_returned_transform() {
     let state = partition(&tree, &asym(&axes));
     let mut options = PatchedFourierOptions::default();
     options.merge_refine.output_regions = Some(vec![OutputRegion::new(1, 1)]);
-    let result =
-        patched_fourier_transform(&state, &0, &axes, FourierOptions::forward(), &options).unwrap();
+    let result = patched_fourier_transform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &options,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
     assert_eq!(result.regions().count(), 4);
     assert!(result.regions().all(|(p, _)| p.get(&sites[2]) == Some(1)));
     let mut expected = dft(&input, &logical_layout(&sites, &axes), -1.0, true);
@@ -1257,8 +1212,15 @@ fn adaptive_bound_covers_constructed_operator_error() {
     let mut options = PatchedFourierOptions::default();
     options.tolerance.rtol = 0.3;
     options.merge_refine.merge_policy = MergePolicy::RankGoal(2_usize.try_into().unwrap());
-    let result =
-        patched_fourier_transform(&state, &0, &axes, FourierOptions::forward(), &options).unwrap();
+    let result = patched_fourier_transform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &options,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
     let report = result.report();
     assert!(report.compressions > 0, "{report:?}");
     assert!(report.error_bound > 0.0, "{report:?}");
@@ -1292,6 +1254,7 @@ fn generic_names_and_multiple_bits_on_one_node() {
         &axes,
         FourierOptions::forward(),
         &PatchedFourierOptions::default(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     assert_dense(
@@ -1301,7 +1264,7 @@ fn generic_names_and_multiple_bits_on_one_node() {
         ROUND_OFF,
     );
     // The canonical reconstruction entry point accepts independent node types too.
-    let target = ReconstructionTarget::from_partition(&state).unwrap();
+    let target = ReconstructionTarget::from_partition(&state, &mut CpuEngine::serial()).unwrap();
     let operator = quantics_fourier_operator(2, FourierOptions::forward()).unwrap();
     let image = ReconstructionTarget::from_subset_operator(
         &target,
@@ -1319,6 +1282,7 @@ fn generic_names_and_multiple_bits_on_one_node() {
         &axes,
         FourierOptions::forward(),
         &PatchedFourierOptions::default(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     assert_dense(
@@ -1355,6 +1319,7 @@ fn path_on_branched_tree_is_accepted_but_branching_selection_is_rejected() {
         &axes,
         FourierOptions::forward(),
         &PatchedFourierOptions::default(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     assert_dense(
@@ -1369,6 +1334,7 @@ fn path_on_branched_tree_is_accepted_but_branching_selection_is_rejected() {
         &[sites[1..].to_vec()],
         FourierOptions::forward(),
         &PatchedFourierOptions::default(),
+        &mut CpuEngine::serial(),
     )
     .unwrap_err();
     assert!(matches!(
@@ -1396,25 +1362,32 @@ fn validation_and_scheduler_sources_are_preserved() {
                 &0,
                 &invalid_axes,
                 FourierOptions::forward(),
-                &PatchedFourierOptions::default()
+                &PatchedFourierOptions::default(),
+                &mut CpuEngine::serial()
             ),
             Err(QuanticsTransformError::InvalidConfiguration { .. })
         ));
     }
     let mut options = PatchedFourierOptions::default();
     options.merge_refine.coordinate_groups = Some(vec![CoordinateGroup::new(sites.clone())]);
-    assert!(
-        patched_fourier_transform(&state, &0, &axes, FourierOptions::forward(), &options)
-            .unwrap_err()
-            .to_string()
-            .contains("leave it unset")
-    );
+    assert!(patched_fourier_transform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &options,
+        &mut CpuEngine::serial()
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("leave it unset"));
     assert!(patched_fourier_transform(
         &state,
         &99,
         &axes,
         FourierOptions::forward(),
-        &PatchedFourierOptions::default()
+        &PatchedFourierOptions::default(),
+        &mut CpuEngine::serial()
     )
     .is_err());
     assert!(patched_fourier_transform(
@@ -1422,13 +1395,21 @@ fn validation_and_scheduler_sources_are_preserved() {
         &0,
         &axes,
         FourierOptions::forward(),
-        &PatchedFourierOptions::default()
+        &PatchedFourierOptions::default(),
+        &mut CpuEngine::serial()
     )
     .is_err());
     let mut options = PatchedFourierOptions::default();
     options.merge_refine.max_work_items = 0;
-    let error = patched_fourier_transform(&state, &0, &axes, FourierOptions::forward(), &options)
-        .unwrap_err();
+    let error = patched_fourier_transform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &options,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap_err();
     assert!(matches!(
         error,
         QuanticsTransformError::Reconstruction {
@@ -1443,7 +1424,8 @@ fn validation_and_scheduler_sources_are_preserved() {
             &0,
             &axes,
             FourierOptions::forward(),
-            &PatchedFourierOptions::default()
+            &PatchedFourierOptions::default(),
+            &mut CpuEngine::serial()
         ),
         Err(QuanticsTransformError::Reconstruction { .. })
     ));
@@ -1481,6 +1463,7 @@ fn patched_fourier_uniform_matches_exact_and_lanes_bit_identical() {
         &axes,
         FourierOptions::forward(),
         &PatchedFourierOptions::default(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     let ref_dense = exact_ref
@@ -1621,6 +1604,7 @@ fn patched_fourier_uniform_matches_exact_and_lanes_bit_identical() {
             &axes,
             FourierOptions::forward(),
             &PatchedFourierOptions::default(),
+            &mut CpuEngine::serial(),
         )
         .unwrap(),
     );
@@ -1833,6 +1817,7 @@ fn patched_fourier_refuses_derived_regions() {
         &axes,
         FourierOptions::forward(),
         &PatchedFourierOptions::default(),
+        &mut CpuEngine::serial(),
     ));
     assert_refused(patched_fourier_transform_uniform(
         &state,

@@ -288,7 +288,8 @@ fn uniform_exact_matches_merge_policy_exact_f64_and_c64() {
             build_hadamard_mpo::<f64>(4)
         };
         let partition = uniform_partition(&state, &selection);
-        let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+        let preimage =
+            ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
 
         let ref_opts = MergeRefineOptions {
             coordinate_groups: Some(groups.clone()),
@@ -306,6 +307,7 @@ fn uniform_exact_matches_merge_policy_exact_f64_and_c64() {
                 atol: 0.0,
             },
             &ref_opts,
+            &mut CpuEngine::serial(),
         )
         .unwrap();
         let ref_dense = reference
@@ -385,7 +387,8 @@ fn uniform_truncated_within_bound_across_sum_engines() {
     let state = build_chain_state::<f64>(&sites, 2);
     let op = build_hadamard_mpo::<f64>(4);
     let partition = uniform_partition(&state, &selection);
-    let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
 
     let exact = schedule_merge_refine_uniform(
         &preimage,
@@ -523,7 +526,8 @@ fn uniform_periodic_symmetric_2d_with_2x30_spectator_bits() {
         let state = build_chain_state::<f64>(&sites, 1);
         let op = build_hadamard_mpo::<f64>(n_active);
         let partition = uniform_partition(&state, &selection);
-        let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+        let preimage =
+            ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
 
         let opts = UniformMergeRefineOptions {
             merge_refine: MergeRefineOptions {
@@ -608,7 +612,8 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
         let state = build_chain_state::<f64>(&sites, 2);
         let op = build_hadamard_mpo::<f64>(4);
         let partition = uniform_partition(&state, &selection);
-        let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+        let preimage =
+            ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
 
         for truncation in [TruncationOptions::default(), trunc] {
             let opts = UniformMergeRefineOptions {
@@ -686,7 +691,8 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
         let state = build_complex_chain_state(&sites, 2);
         let op = build_hadamard_mpo::<Complex64>(4);
         let partition = uniform_partition(&state, &selection);
-        let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+        let preimage =
+            ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
 
         for truncation in [TruncationOptions::default(), trunc] {
             let opts = UniformMergeRefineOptions {
@@ -764,7 +770,8 @@ fn uniform_output_regions_filter_and_validation() {
     let state = build_chain_state::<f64>(&sites, 2);
     let op = build_hadamard_mpo::<f64>(4);
     let partition = uniform_partition(&state, &sites);
-    let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
 
     let full = schedule_merge_refine_uniform(
         &preimage,
@@ -897,7 +904,8 @@ fn uniform_rejects_ignored_adaptive_knobs() {
     let state = build_chain_state::<f64>(&sites, 1);
     let op = build_hadamard_mpo::<f64>(2);
     let partition = uniform_partition(&state, &sites);
-    let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
 
     // Reject MergePolicy::RankGoal
     let err = schedule_merge_refine_uniform(
@@ -1000,7 +1008,8 @@ fn uniform_canonical_first_error_across_lane_counts() {
     let state = build_chain_state::<f64>(&sites, 2);
     let op = build_hadamard_mpo::<f64>(4);
     let partition = uniform_partition(&state, &sites);
-    let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
 
     // Limit of 1 byte causes every butterfly group sum to fail with GroupSumLimit.
     let opts = UniformMergeRefineOptions {
@@ -1059,7 +1068,8 @@ fn uniform_lanes_zero_global_engine_entry() {
     let state = build_chain_state::<f64>(&sites, 2);
     let op = build_hadamard_mpo::<f64>(4);
     let partition = uniform_partition(&state, &sites);
-    let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
 
     let opts = UniformMergeRefineOptions {
         merge_refine: MergeRefineOptions {
@@ -1143,7 +1153,8 @@ fn uniform_canonical_input_key_summation_order_is_pinned() {
     )
     .unwrap();
     let partition = uniform_partition(&state, &[s0.clone(), s1.clone()]);
-    let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
 
     let mut tensors = Vec::new();
     let mut in_map = HashMap::new();
@@ -1234,14 +1245,16 @@ fn uniform_lanes_zero_global_engine_entry_with_spectators_steiner_gap_and_produc
     let sites_leaf: Vec<DynIndex> = (0..5).map(|_| DynIndex::new_dyn(2)).collect();
     let tree_leaf = build_chain_state::<f64>(&sites_leaf, 2);
     let part_leaf = uniform_partition(&tree_leaf, &[sites_leaf[0].clone()]);
-    let preimage_leaf = ReconstructionTarget::from_partition(&part_leaf).unwrap();
+    let preimage_leaf =
+        ReconstructionTarget::from_partition(&part_leaf, &mut CpuEngine::serial()).unwrap();
     let op_leaf = build_hadamard_mpo::<f64>(4);
 
     // Case B: 3-site chain with interior Steiner-gap spectator [s0, spec_mid, s1], selection = [s0, s1].
     let sites_gap: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
     let tree_gap = build_chain_state::<f64>(&sites_gap, 2);
     let part_gap = uniform_partition(&tree_gap, &[sites_gap[0].clone()]);
-    let preimage_gap = ReconstructionTarget::from_partition(&part_gap).unwrap();
+    let preimage_gap =
+        ReconstructionTarget::from_partition(&part_gap, &mut CpuEngine::serial()).unwrap();
     let op_gap = build_hadamard_mpo::<f64>(2);
 
     // Case C: from_tensor_products preimage on 2 sites (same topology, disjoint site indices).

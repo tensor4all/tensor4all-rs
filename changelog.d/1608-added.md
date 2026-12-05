@@ -3,8 +3,3 @@
   `apply_linear_operator_to_indices_on_session` entry now accepts Fit, and its
   Naive, Zip-up, Fit, and SRC methods handle partial operators with spectator
   sites.
-  The `_with_engine` merge-refine and patched Fourier entries of
-  `tensor4all-partitionedtreetn` and `tensor4all-quanticstransform` now also accept
-  `OperatorApplication::Measured` (Naive, Zip-up, Fit, SRC) and
-  `OperatorApplication::Certified`, including partial operators with spectator
-  sites.

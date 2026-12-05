@@ -11,6 +11,7 @@ use crate::{
     DynIndex, IdxTensor, PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
     TreeTN,
 };
+use tensor4all_tensorbackend::CpuEngine;
 /// A region key with the given per-axis prefixes and no spectator constraint.
 fn prefix_key(prefix: Vec<(usize, usize)>) -> OutputKey {
     OutputKey {
@@ -494,6 +495,7 @@ fn dyadic_preimage(
         .collect::<Vec<_>>();
     let target = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(leaves).expect("partition"),
+        &mut CpuEngine::serial(),
     )
     .expect("target");
     let mut start = 0usize;

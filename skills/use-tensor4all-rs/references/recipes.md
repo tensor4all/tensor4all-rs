@@ -382,7 +382,8 @@ use tensor4all_hdf5::{load_mps, save_mps};
 For a Fourier transform of existing `PartitionedTreeTN` patches, enable the
 `partitioned` feature on `tensor4all-quanticstransform`. In a Fourier-only
 project disable the transform crate's defaults.
-Call `patched_fourier_transform` with one MSB-first index vector per axis.
+Call `patched_fourier_transform` with one MSB-first index vector per axis and a
+host engine such as `&mut CpuEngine::serial()`.
 Selected indices must lie on one tree path. Spectators retain their identities.
 Every input patch must fix a contiguous MSB prefix of each axis. Different spectator
 constraints are supported through disjoint cells; overlapping constraints use

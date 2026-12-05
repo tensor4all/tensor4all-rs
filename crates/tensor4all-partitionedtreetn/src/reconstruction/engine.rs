@@ -69,6 +69,7 @@ struct WorkingRegion<V: Clone + Hash + Eq + Send + Sync + Debug> {
 /// ```
 /// use tensor4all_partitionedtreetn::{DynIndex, IdxTensor, TreeTN, SubDomainTreeTN,
 ///     PartitionedTreeTN, Projector, reconstruction::*};
+/// use tensor4all_tensorbackend::CpuEngine;
 /// let site = DynIndex::new_dyn(2);
 /// let tensor = IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0])?;
 /// let tree = TreeTN::from_tensors(vec![tensor], vec![0usize])?;
@@ -76,7 +77,7 @@ struct WorkingRegion<V: Clone + Hash + Eq + Send + Sync + Debug> {
 ///     SubDomainTreeTN::new(tree.clone(), Projector::from_pairs([(site.clone(), 0)])?)?,
 ///     SubDomainTreeTN::new(tree, Projector::from_pairs([(site, 1)])?)?,
 /// ])?;
-/// let target = ReconstructionTarget::from_partition(&partition)?;
+/// let target = ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial())?;
 /// let output = reconstruct(&target, &0, ReconstructionTolerance { rtol: 1e-8, atol: 0.0 },
 ///     &ReconstructionOptions::default())?;
 /// assert!((output.report().reference_scale - 5.0).abs() < 1e-12);

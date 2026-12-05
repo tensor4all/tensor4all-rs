@@ -172,7 +172,9 @@ while a grouped layout keeps the per-axis bond `12`.
 
 Enable `tensor4all-quanticstransform`'s optional `partitioned` feature to use
 `patched_fourier_transform`. Pass an existing `PartitionedTreeTN`, a center
-node, and each axis's full binary indices in MSB-first order. The selected
+node, each axis's full binary indices in MSB-first order, and a host
+`ExecutionEngine` (for example `&mut CpuEngine::serial()`) that runs the whole
+transform. The selected
 indices must lie on one path; they may skip spectator nodes or share a node
 with other selected indices or spectators. Branching selections are rejected.
 State node names need not be integers.

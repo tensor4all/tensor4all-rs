@@ -564,7 +564,7 @@ fn refuses_reconstruction_target_for_schedule_merge_refine() {
     let mut l = lanes();
 
     assert_derived_err(
-        ReconstructionTarget::from_partition(&derived),
+        ReconstructionTarget::from_partition(&derived, &mut CpuEngine::serial()),
         &p1,
         DerivedTag(13),
         "fourier_derived",

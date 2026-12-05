@@ -78,7 +78,7 @@ use std::{
 };
 
 use tensor4all_core::IdxTensor;
-use tensor4all_tensorbackend::ExecutionEngine;
+use tensor4all_tensorbackend::{explicit::Session, ExecutionEngine};
 use tensor4all_treetn::{ApplyOptions, CertifiedApplyOptions, LinearOperator};
 
 use super::application::LeafApplication;
@@ -610,6 +610,7 @@ where
 /// #     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
 /// # };
 /// # use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+/// # use tensor4all_tensorbackend::CpuEngine;
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// # let result = one_bit_identity_result()?;
 /// assert_eq!(result.report().region_count, 2);
@@ -633,6 +634,7 @@ where
 /// # };
 /// # let preimage = ReconstructionTarget::from_partition(
 /// #     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+/// #     &mut CpuEngine::serial(),
 /// # )?;
 /// # let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
 /// # let mpo = TreeTN::from_tensors(
@@ -653,7 +655,7 @@ where
 /// #     std::slice::from_ref(&site),
 /// #     &SubsetOperatorOptions { unitary: true },
 /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
-/// #     &MergeRefineOptions::default(),
+/// #     &MergeRefineOptions::default(), &mut CpuEngine::serial(),
 /// # )?)
 /// # }
 /// ```
@@ -685,6 +687,7 @@ where
     /// #     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
     /// # };
     /// # use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+    /// # use tensor4all_tensorbackend::CpuEngine;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let result = one_bit_identity_result()?;
     /// assert_eq!(result.regions().count(), 2);
@@ -705,6 +708,7 @@ where
     /// # };
     /// # let preimage = ReconstructionTarget::from_partition(
     /// #     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+    /// #     &mut CpuEngine::serial(),
     /// # )?;
     /// # let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
     /// # let mpo = TreeTN::from_tensors(
@@ -725,7 +729,7 @@ where
     /// #     std::slice::from_ref(&site),
     /// #     &SubsetOperatorOptions { unitary: true },
     /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
-    /// #     &MergeRefineOptions::default(),
+    /// #     &MergeRefineOptions::default(), &mut CpuEngine::serial(),
     /// # )?)
     /// # }
     /// ```
@@ -750,6 +754,7 @@ where
     /// #     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
     /// # };
     /// # use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+    /// # use tensor4all_tensorbackend::CpuEngine;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let result = one_bit_identity_result()?;
     /// let (inputs, outputs): (Vec<_>, Vec<_>) = result
@@ -776,6 +781,7 @@ where
     /// # };
     /// # let preimage = ReconstructionTarget::from_partition(
     /// #     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+    /// #     &mut CpuEngine::serial(),
     /// # )?;
     /// # let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
     /// # let mpo = TreeTN::from_tensors(
@@ -796,7 +802,7 @@ where
     /// #     std::slice::from_ref(&site),
     /// #     &SubsetOperatorOptions { unitary: true },
     /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
-    /// #     &MergeRefineOptions::default(),
+    /// #     &MergeRefineOptions::default(), &mut CpuEngine::serial(),
     /// # )?)
     /// # }
     /// ```
@@ -821,6 +827,7 @@ where
     /// #     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
     /// # };
     /// # use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+    /// # use tensor4all_tensorbackend::CpuEngine;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let result = one_bit_identity_result()?;
     /// let report = result.report();
@@ -844,6 +851,7 @@ where
     /// # };
     /// # let preimage = ReconstructionTarget::from_partition(
     /// #     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+    /// #     &mut CpuEngine::serial(),
     /// # )?;
     /// # let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
     /// # let mpo = TreeTN::from_tensors(
@@ -864,7 +872,7 @@ where
     /// #     std::slice::from_ref(&site),
     /// #     &SubsetOperatorOptions { unitary: true },
     /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
-    /// #     &MergeRefineOptions::default(),
+    /// #     &MergeRefineOptions::default(), &mut CpuEngine::serial(),
     /// # )?)
     /// # }
     /// ```
@@ -891,6 +899,7 @@ where
     /// #     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
     /// # };
     /// # use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+    /// # use tensor4all_tensorbackend::CpuEngine;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let result = one_bit_identity_result()?;
     /// assert_eq!(result.into_partition()?.len(), 2);
@@ -911,6 +920,7 @@ where
     /// # };
     /// # let preimage = ReconstructionTarget::from_partition(
     /// #     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+    /// #     &mut CpuEngine::serial(),
     /// # )?;
     /// # let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
     /// # let mpo = TreeTN::from_tensors(
@@ -931,7 +941,7 @@ where
     /// #     std::slice::from_ref(&site),
     /// #     &SubsetOperatorOptions { unitary: true },
     /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
-    /// #     &MergeRefineOptions::default(),
+    /// #     &MergeRefineOptions::default(), &mut CpuEngine::serial(),
     /// # )?)
     /// # }
     /// ```
@@ -1573,8 +1583,23 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 /// [`SumEngine`](tensor4all_treetn::SumEngine): for two terms the binary add
 /// and the N-ary direct sum do the same work.
 ///
+/// Every leaf application, projection, addition, truncation, and norm runs on
+/// `exec`, which must be a host engine; the schedule never enters the
+/// process-global backend. The preimage and the operator must contain
+/// untracked tensors. Use [`ReconstructionTarget::from_partition`] with the same
+/// engine to pin a partition's reference scale. All merge policies and
+/// application modes are supported; [`OperatorApplication::Measured`] supports
+/// the Naive, Zip-up, Fit, and SRC methods.
+///
+/// The subset plan requires one input and one output mapping per operator
+/// node. It assigns each operator node to its preimage owner and builds a
+/// quotient topology from the selected owner nodes. The application extends
+/// the operator over spectator nodes.
+///
 /// # Errors
-/// Returns [`PartitionedTreeTNError::InvalidOptions`] for a non-binary or empty
+/// Returns [`PartitionedTreeTNError::InvalidOptions`] for a non-host `exec`,
+/// tracked tensors in the preimage or the operator, invalid subset-operator
+/// mappings, a non-binary or empty
 /// selection, an `output_depth` above the selection depth, an empty
 /// coordinate group, `usize::BITS` or more selected indices across all
 /// coordinate groups (or in the selection without groups), an empty
@@ -1604,7 +1629,10 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 /// estimate and the limit, when a certified leaf's memory estimate exceeds its
 /// `memory_limit`, before that leaf is applied; and the operator-mapping,
 /// node-merging, application, projection, addition, and backend errors reported
-/// by the underlying TreeTN operations.
+/// by the underlying TreeTN operations. Among these, the host session refuses
+/// compact (diagonal or structured) operator tensors rather than densifying
+/// them; only the uniform identity that fills a spectator node is applied in
+/// compact form, so build operator tensors densely.
 ///
 /// # Examples
 ///
@@ -1614,8 +1642,10 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 /// use tensor4all_partitionedtreetn::{
 ///     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
 /// };
+/// use tensor4all_tensorbackend::CpuEngine;
 /// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut engine = CpuEngine::serial();
 /// let site = DynIndex::new_dyn(2);
 /// // The preimage is split into the two dyadic input leaves x = 0 and x = 1.
 /// let leaf = |value: usize| -> Result<SubDomainTreeTN, Box<dyn std::error::Error>> {
@@ -1626,7 +1656,9 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 ///     Ok(SubDomainTreeTN::new(tree, Projector::from_pairs([(site.clone(), value)])?)?)
 /// };
 /// let preimage = ReconstructionTarget::from_partition(
-///     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?)?;
+///     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+///     &mut engine,
+/// )?;
 ///
 /// // A 2x2 identity operator written as a one-node MPO.
 /// let internal_input = DynIndex::new_dyn(2);
@@ -1658,6 +1690,7 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 ///     &SubsetOperatorOptions { unitary: true },
 ///     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
 ///     &MergeRefineOptions::default(),
+///     &mut engine,
 /// )?;
 ///
 /// // One complete transform per leaf, one level, one addition per output child.
@@ -1672,82 +1705,8 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 /// # Ok(())
 /// # }
 /// ```
+#[allow(clippy::too_many_arguments)] // `exec` follows the schedule arguments.
 pub fn schedule_merge_refine<V, OperatorV>(
-    preimage: &ReconstructionTarget<V>,
-    center: &V,
-    operator: &LinearOperator<IdxTensor, OperatorV>,
-    selection: &[DynIndex],
-    subset: &SubsetOperatorOptions,
-    tolerance: ReconstructionTolerance,
-    options: &MergeRefineOptions<V>,
-) -> Result<MergeRefineResult<V>>
-where
-    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
-    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
-{
-    schedule_merge_refine_using(
-        preimage,
-        center,
-        operator,
-        selection,
-        subset,
-        tolerance,
-        options,
-        &mut MergeExecution::Legacy,
-    )
-}
-
-/// Run the serial merge-refine schedule on `exec`.
-///
-/// The arguments and output have the same meaning as in [`schedule_merge_refine`].
-/// All merge policies and application modes are supported.
-/// Measured application supports the Naive, Zip-up, Fit, and SRC methods.
-/// `exec` must be a host engine and the preimage
-/// and operator must contain untracked tensors. Use
-/// [`ReconstructionTarget::from_partition_with_engine`] to pin a partition's
-/// reference scale on the same engine.
-///
-/// The subset plan requires one input and one output mapping per operator
-/// node. It assigns each operator node to its preimage owner and builds a
-/// quotient topology from the selected owner nodes. The session application
-/// extends the operator over spectator nodes.
-///
-/// # Errors
-///
-/// Returns [`PartitionedTreeTNError::InvalidOptions`] for a non-host engine,
-/// tracked tensors, or invalid subset-operator mappings. Propagates other
-/// validation, TreeTN, and numerical errors from the schedule and operator
-/// application.
-///
-/// # Examples
-///
-/// ```
-/// use tensor4all_core::{DynIndex, IdxTensor};
-/// use tensor4all_partitionedtreetn::{reconstruction::*, PartitionedTreeTN, SubDomainTreeTN};
-/// use tensor4all_tensorbackend::CpuEngine;
-/// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
-/// let site = DynIndex::new_dyn(2);
-/// let tree = TreeTN::from_tensors(
-///     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0])?], vec![0usize])?;
-/// let state = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
-/// let input = DynIndex::new_dyn(2);
-/// let output = DynIndex::new_dyn(2);
-/// let mpo = TreeTN::from_tensors(vec![IdxTensor::from_dense(
-///     vec![input.clone(), output.clone()], vec![1.0, 0.0, 0.0, 1.0])?], vec![0usize])?;
-/// let operator = LinearOperator::new(mpo,
-///     [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
-///     [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into());
-/// let mut engine = CpuEngine::serial();
-/// let target = ReconstructionTarget::from_partition_with_engine(&state, &mut engine)?;
-/// let result = schedule_merge_refine_with_engine(
-///     &target, &0, &operator, &[site], &SubsetOperatorOptions { unitary: true },
-///     ReconstructionTolerance::default(), &MergeRefineOptions::default(), &mut engine)?;
-/// assert_eq!(result.report().application_error_bound, 0.0);
-/// assert!((result.into_partition()?.norm()? - 5.0).abs() < 1e-12);
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-#[allow(clippy::too_many_arguments)] // The explicit engine follows the existing schedule arguments.
-pub fn schedule_merge_refine_with_engine<V, OperatorV>(
     preimage: &ReconstructionTarget<V>,
     center: &V,
     operator: &LinearOperator<IdxTensor, OperatorV>,
@@ -1764,7 +1723,7 @@ where
     let mut session = host_session(exec)?;
     preimage.ensure_untracked()?;
     ensure_untracked_tree(operator.mpo())?;
-    schedule_merge_refine_using(
+    schedule_merge_refine_on_session(
         preimage,
         center,
         operator,
@@ -1772,12 +1731,12 @@ where
         subset,
         tolerance,
         options,
-        &mut MergeExecution::Session(&mut session),
+        &mut session,
     )
 }
 
-#[allow(clippy::too_many_arguments)] // Shares the driver between the two execution routes.
-fn schedule_merge_refine_using<V, OperatorV>(
+#[allow(clippy::too_many_arguments)] // The session follows the schedule arguments.
+fn schedule_merge_refine_on_session<V, OperatorV>(
     preimage: &ReconstructionTarget<V>,
     center: &V,
     operator: &LinearOperator<IdxTensor, OperatorV>,
@@ -1785,7 +1744,7 @@ fn schedule_merge_refine_using<V, OperatorV>(
     subset: &SubsetOperatorOptions,
     tolerance: ReconstructionTolerance,
     options: &MergeRefineOptions<V>,
-    execution: &mut MergeExecution<'_, '_>,
+    session: &mut Session<'_>,
 ) -> Result<MergeRefineResult<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -1892,24 +1851,15 @@ where
             tolerance,
         },
     };
-    let prepared = match execution {
-        MergeExecution::Legacy => ReconstructionTarget::prepare_subset_images(
-            preimage,
-            center,
-            operator,
-            selection,
-            subset,
-            application,
-        )?,
-        MergeExecution::Session(session) => preimage.prepare_subset_images_on_session(
-            center,
-            operator,
-            selection,
-            subset,
-            application,
-            session,
-        )?,
-    };
+    let prepared = preimage.prepare_subset_images_on_session(
+        center,
+        operator,
+        selection,
+        subset,
+        application,
+        session,
+    )?;
+    let execution = &mut MergeExecution::Session(session);
     let super::target::PreparedImages { images, scale } = prepared;
     let allowance = absolute_allowance(tolerance, scale)?;
     // Live output regions, keyed by their prefix value, each holding one item per

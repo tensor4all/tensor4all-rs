@@ -338,8 +338,9 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   projectors (split outputs refine a wanted key); its `Volume` budget uses the
   totals of the selected outputs, so a block can be truncated differently than
   in the full call.
-- `reconstruction::ReconstructionTarget::from_partition(&partition)` — immutable
-  disjoint-patch target with a pinned L2 norm. `from_tensor_products(pairs)`
+- `reconstruction::ReconstructionTarget::from_partition(&partition, exec)` —
+  immutable disjoint-patch target with an L2 norm pinned on the host engine
+  `exec`. `from_tensor_products(pairs)`
   accepts independent factor pairs on the same named topology, keeps them
   factorized until reconstruction, and validates disjoint product supports.
 - `reconstruction::reconstruct(&target, &center, tolerance, &options)` — fixed
@@ -366,8 +367,8 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   guarantee of factor one), which multiplies the preimage reference scale and
   propagates across successive applications.
 - `reconstruction::schedule_merge_refine(&preimage, &center, &operator, &selection,
-  &SubsetOperatorOptions, tolerance, &MergeRefineOptions)` — level-coupled
-  input-merge/output-refine QFT schedule. The preimage must be the `2^d` dyadic
+  &SubsetOperatorOptions, tolerance, &MergeRefineOptions, exec)` — level-coupled
+  input-merge/output-refine QFT schedule, run entirely on the host engine `exec`. The preimage must be the `2^d` dyadic
   input leaves of the `d` selected binary indices. Spectator constraints may
   differ: disjoint groups are kept directly and overlapping constraints use a
   common grid bounded by work and term limits before tensor operations. Each

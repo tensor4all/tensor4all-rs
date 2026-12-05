@@ -44,6 +44,7 @@ fn case<T: TensorElement>(entry: fn(&mut ChaCha8Rng) -> T) -> Case {
     };
     let preimage = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![patch(0), patch(1)]).unwrap(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     Case {
@@ -59,18 +60,7 @@ fn schedule(
     rtol: f64,
     application: OperatorApplication<usize>,
 ) -> Result<MergeRefineResult<usize>, PartitionedTreeTNError> {
-    schedule_merge_refine(
-        &case.preimage,
-        &0,
-        &case.operator,
-        &case.selection,
-        &SubsetOperatorOptions::default(),
-        ReconstructionTolerance { rtol, atol: 0.0 },
-        &MergeRefineOptions {
-            application,
-            ..Default::default()
-        },
-    )
+    schedule_with_engine(case, rtol, application, &mut CpuEngine::serial())
 }
 
 fn schedule_with_engine(
@@ -79,7 +69,7 @@ fn schedule_with_engine(
     application: OperatorApplication<usize>,
     engine: &mut CpuEngine,
 ) -> Result<MergeRefineResult<usize>, PartitionedTreeTNError> {
-    schedule_merge_refine_with_engine(
+    schedule_merge_refine(
         &case.preimage,
         &0,
         &case.operator,
@@ -151,52 +141,36 @@ fn certified_matches_the_dense_reference<T: TensorElement>(entry: fn(&mut ChaCha
 }
 
 #[test]
-fn measured_and_certified_engine_schedules_match_serial_reports() {
+fn measured_and_certified_engine_schedules_stay_within_their_bounds() {
     let case = case(real);
+    let expected = dense_reference(&case.operator, &case.state, &case.selection);
+    let scale = expected.norm().unwrap();
     let tolerance = 0.3;
     let applications = [
         OperatorApplication::Measured(ApplyOptions::zipup().with_max_bond_dim(3)),
         OperatorApplication::certified(0.5),
     ];
     for application in applications {
-        let serial = schedule(&case, tolerance, application.clone()).unwrap();
         let mut engine = CpuEngine::serial();
         let explicit = schedule_with_engine(&case, tolerance, application, &mut engine).unwrap();
-        let serial_report = serial.report();
-        let explicit_report = explicit.report();
-
-        assert_eq!(
-            explicit_report.applied_operator_count,
-            serial_report.applied_operator_count
-        );
-        assert_eq!(explicit_report.additions, serial_report.additions);
-        assert_eq!(explicit_report.projections, serial_report.projections);
-        assert_eq!(explicit_report.max_bond_dim, serial_report.max_bond_dim);
-        assert_eq!(
-            explicit_report.max_transient_bond_dim,
-            serial_report.max_transient_bond_dim
-        );
-        assert_eq!(explicit_report.compressions, serial_report.compressions);
-        assert_eq!(explicit_report.dropped_terms, serial_report.dropped_terms);
-        assert_eq!(
-            explicit_report.work_items_per_level,
-            serial_report.work_items_per_level
-        );
-        let scale = serial_report.reference_scale.max(1.0);
+        let report = explicit.report();
+        assert_eq!(report.applied_operator_count, 2);
+        assert_eq!(report.work_items_per_level[0], 2);
         assert!(
-            (explicit_report.application_error_bound - serial_report.application_error_bound).abs()
-                <= 1e-12 * scale
+            report.error_bound <= report.absolute_tolerance,
+            "bound {:e} above the allowance {:e}",
+            report.error_bound,
+            report.absolute_tolerance
         );
-        assert!((explicit_report.error_bound - serial_report.error_bound).abs() <= 1e-12 * scale);
-
-        let dense_difference = dense_result(&explicit, &case.state)
-            .sub(&dense_result(&serial, &case.state))
+        let error = dense_result(&explicit, &case.state)
+            .sub(&expected)
             .unwrap()
             .norm()
             .unwrap();
         assert!(
-            dense_difference <= 1e-12 * scale,
-            "difference {dense_difference:e}"
+            error <= report.error_bound + 1e-12 * scale,
+            "true error {error:e} above the reported bound {:e}",
+            report.error_bound
         );
     }
 }
@@ -266,6 +240,7 @@ fn a_certified_application_on_a_branched_state_is_rejected() {
     };
     let preimage = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![patch(0), patch(1)]).unwrap(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     let error = schedule_merge_refine(
@@ -282,6 +257,7 @@ fn a_certified_application_on_a_branched_state_is_rejected() {
             application: OperatorApplication::certified(0.5),
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .unwrap_err();
     assert!(
