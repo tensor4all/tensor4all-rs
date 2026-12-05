@@ -240,7 +240,8 @@ impl<T: TTScalar> MPO<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`MPOError::IndexOutOfBounds`] when `i + 1 >= len()`.
+    /// Returns [`MPOError::IndexOutOfBounds`] when `i + 1 >= len()`, including
+    /// the `i == usize::MAX` overflow case.
     pub fn link_dim(&self, i: usize) -> Result<usize> {
         let right = checked_link_right_site(i, self.len()).map_err(into_mpo_error)?;
         Ok(self.tensors[right].left_dim())

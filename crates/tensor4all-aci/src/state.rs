@@ -683,7 +683,8 @@ impl<T: AciScalar> ElementwiseProblem<T> {
     /// largest number of linearly independent rows (or columns) its frames can
     /// hold; entries `0` and `n` are the trivial boundary bonds and are `1`.
     /// Products are checked and reported as an [`AciError::InvalidInitialGuess`]
-    /// when the index-space size overflows `usize`.
+    /// when the index-space size overflows `usize`. A solution site that cannot
+    /// report its dimension surfaces as [`AciError::SimpleTensorTrain`].
     fn algebraic_bond_bounds(&self) -> Result<Vec<usize>> {
         let n = self.len();
         let dims: Vec<usize> = (0..n)
