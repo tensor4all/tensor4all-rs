@@ -2403,6 +2403,59 @@ fn test_square_linsolve_with_random_probe_identity() {
 }
 
 #[test]
+fn test_square_linsolve_invalid_random_probe_carries_typed_error() {
+    use tensor4all_treetn::{square_linsolve, ResidualCheck, ResidualCheckError};
+
+    let phys_dim = 2;
+    let (rhs, site_indices, _bonds) = create_mps_from_values(&[1.0, 2.0, 3.0, 4.0], phys_dim);
+    let (mpo, s_in_tmp, s_out_tmp) = create_mpo_with_internal_indices(&[1.0, 1.0], phys_dim);
+
+    let cases = [
+        (
+            ResidualCheck::random_probe(0, 8, 0, 1.0e-8),
+            ResidualCheckError::ZeroRank,
+        ),
+        (
+            ResidualCheck::random_probe(2, 0, 0, 1.0e-8),
+            ResidualCheckError::ZeroSamples,
+        ),
+        (
+            ResidualCheck::random_probe(2, 8, 0, -1.0),
+            ResidualCheckError::InvalidTol { tol: -1.0 },
+        ),
+    ];
+    for (check, expected) in cases {
+        let (input_mapping, output_mapping) = create_fixed_site_index_mappings(
+            ["site0", "site1"],
+            &site_indices,
+            &s_in_tmp,
+            &s_out_tmp,
+        );
+        let error = square_linsolve(
+            &mpo,
+            &rhs,
+            rhs.clone(),
+            &"site0",
+            LinsolveOptions::default().with_residual_check(check),
+            Some(input_mapping),
+            Some(output_mapping),
+        )
+        .err()
+        .expect("invalid probe must be rejected");
+        let mut found = None;
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+        while let Some(cause) = current {
+            if let Some(typed) = cause.downcast_ref::<ResidualCheckError>() {
+                found = Some(*typed);
+                break;
+            }
+            current = cause.source();
+        }
+        assert_eq!(found, Some(expected), "{error:?}");
+    }
+}
+
+#[test]
 fn test_square_linsolve_random_probe_marks_a_wrong_solution_as_not_converged() {
     use tensor4all_treetn::{square_linsolve, ResidualCheck};
 
