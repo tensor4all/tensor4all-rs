@@ -162,7 +162,7 @@ fn pairwise_fit_reaches_exact_then_truncate_accuracy() {
             TruncationOptions::default().with_svd_policy(policy),
         )
         .unwrap();
-    let result = TreeTN::pairwise_sum_fit(
+    let result = TreeTN::fit_sum_with_pairwise_seed(
         &terms,
         PairwiseSumOrder::Sequential,
         PerAddCutoff {

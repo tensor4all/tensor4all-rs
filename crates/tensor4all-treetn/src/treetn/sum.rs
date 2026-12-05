@@ -336,6 +336,145 @@ where
             estimated_nary_bytes,
         })
     }
+
+    /// Sum `terms` pairwise in `order` on a caller-owned explicit
+    /// [`Session`](tensor4all_tensorbackend::explicit::Session), with an
+    /// optional truncation after every add.
+    ///
+    /// Identical to [`Self::pairwise_sum`] except that every pairwise addition
+    /// and truncation sweep runs on `session` instead of entering the
+    /// process-global execution backend.
+    ///
+    /// # Arguments
+    ///
+    /// * `terms` - The networks to sum; at least one. All must share the
+    ///   topology, site indices, and scalar type of `terms[0]`.
+    /// * `order` - [`PairwiseSumOrder::Sequential`] or
+    ///   [`PairwiseSumOrder::Balanced`].
+    /// * `per_add_cutoff` - Truncation after every add, or `None` for the exact
+    ///   sum.
+    /// * `session` - Caller-owned explicit execution session.
+    ///
+    /// # Returns
+    ///
+    /// The sum built in `order`. Nothing is truncated without `per_add_cutoff`,
+    /// and a single term is returned as a clone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] under the same validation and numerical
+    /// failure conditions as [`Self::pairwise_sum`], or when an addition or
+    /// truncation on `session` fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+    /// use tensor4all_treetn::{PairwiseSumOrder, PerAddCutoff, TreeTN};
+    ///
+    /// let s = DynIndex::new_dyn(2);
+    /// let term = TreeTN::<IdxTensor, usize>::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![s], vec![1.0_f64, 2.0])?],
+    ///     vec![0],
+    /// )?;
+    /// let mut backend = CpuBackend::with_threads(1)?;
+    /// let mut session = Session::new(backend.engine_mut());
+    /// let sum = TreeTN::pairwise_sum_on_session(
+    ///     &[&term, &term, &term],
+    ///     PairwiseSumOrder::Balanced,
+    ///     Some(PerAddCutoff { center: &0, cutoff: 1e-12, max_bond_dim: None }),
+    ///     &mut session,
+    /// )?;
+    /// assert_eq!(sum.to_dense()?.to_vec::<f64>()?, vec![3.0, 6.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn pairwise_sum_on_session(
+        terms: &[&Self],
+        order: PairwiseSumOrder,
+        per_add_cutoff: Option<PerAddCutoff<'_, V>>,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<Self, TreeTNOperationError> {
+        pairwise_sum_with(
+            terms,
+            order,
+            per_add_cutoff,
+            session,
+            |session, left, right| left.add_on_session(right, session),
+            |session, sum, center, truncation| {
+                sum.truncate_on_session([center], truncation, session)
+            },
+        )
+    }
+
+    /// Fit the sum against all original terms on a caller-owned explicit
+    /// [`Session`](tensor4all_tensorbackend::explicit::Session), using a
+    /// truncated pairwise reduction only to build the seed.
+    ///
+    /// Composes [`Self::pairwise_sum_on_session`] with
+    /// [`crate::fit_sum_with_report_on_session`]. Identical to
+    /// [`Self::fit_sum_with_pairwise_seed`] except that both the seed
+    /// reduction and the variational fit sweeps run on `session` instead of
+    /// entering the process-global execution backend.
+    ///
+    /// # Arguments
+    ///
+    /// * `terms` - Non-empty summands with the same named topology, full site
+    ///   indices, and scalar kind, as required by [`Self::pairwise_sum_on_session`].
+    /// * `order` - Sequential or balanced pairwise reduction for the seed.
+    /// * `per_add` - Seed cutoff and optional seed bond cap, applied after
+    ///   every add. Its `center` is also the root of the fit sweeps.
+    /// * `options` - Independent fit truncation, bond cap, and sweep settings.
+    /// * `session` - Caller-owned explicit execution session.
+    ///
+    /// # Returns
+    ///
+    /// The fitted network and each fit region's discarded norm in sweep order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] under the same validation and numerical
+    /// failure conditions as [`Self::fit_sum_with_pairwise_seed`], or when a
+    /// session operation fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+    /// use tensor4all_treetn::{FitOptions, PairwiseSumOrder, PerAddCutoff, TreeTN};
+    ///
+    /// let term = TreeTN::<IdxTensor, usize>::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![DynIndex::new_dyn(2)], vec![1.0_f64, 2.0])?],
+    ///     vec![0],
+    /// )?;
+    /// let mut backend = CpuBackend::with_threads(1)?;
+    /// let mut session = Session::new(backend.engine_mut());
+    /// let result = TreeTN::fit_sum_with_pairwise_seed_on_session(
+    ///     &[term.clone(), term],
+    ///     PairwiseSumOrder::Balanced,
+    ///     PerAddCutoff { center: &0, cutoff: 1e-8, max_bond_dim: None },
+    ///     FitOptions::new(1),
+    ///     &mut session,
+    /// )?;
+    /// assert_eq!(result.network.to_dense()?.to_vec::<f64>()?, vec![2.0, 4.0]);
+    /// assert!(result.truncations.is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn fit_sum_with_pairwise_seed_on_session(
+        terms: &[Self],
+        order: PairwiseSumOrder,
+        per_add: PerAddCutoff<'_, V>,
+        options: FitOptions,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> std::result::Result<FitSumResult<tensor4all_core::IdxTensor, V>, TreeTNOperationError>
+    {
+        super::fit::validate_fit_sum_options(&options)?;
+        let refs: Vec<_> = terms.iter().collect();
+        let center = per_add.center;
+        let seed = Self::pairwise_sum_on_session(&refs, order, Some(per_add), session)?;
+        super::fit::fit_sum_with_report_on_session(terms, &seed, center, options, session)
+    }
 }
 
 impl<T, V> TreeTN<T, V>
@@ -431,24 +570,18 @@ where
         order: PairwiseSumOrder,
         per_add_cutoff: Option<PerAddCutoff<'_, V>>,
     ) -> std::result::Result<Self, TreeTNOperationError> {
-        let first = Self::ensure_summable(terms)?;
-        let Some(per_add) = per_add_cutoff else {
-            return reduce_in_order(terms, order, |left, right| left.add(right));
-        };
-        per_add.validate()?;
-        if first.node_index(per_add.center).is_none() {
-            return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
-                "pairwise_sum: center is not a node of the terms"
-            )));
-        }
-        let truncation = per_add.truncation_options();
-        reduce_in_order(terms, order, |left, right| {
-            let sum = left.add(right)?;
-            sum.truncate([per_add.center.clone()], truncation)
-        })
+        pairwise_sum_with(
+            terms,
+            order,
+            per_add_cutoff,
+            &mut (),
+            |(), left, right| left.add(right),
+            |(), sum, center, truncation| sum.truncate([center], truncation),
+        )
     }
 
-    /// Build a truncated pairwise seed, then fit the sum of all original terms.
+    /// Fit the sum against all original terms, using a truncated pairwise
+    /// reduction only to build the seed.
     ///
     /// This composes [`Self::pairwise_sum`] with [`crate::fit_sum_with_report`];
     /// it does not fit the already-truncated seed as its target. It is opt-in
@@ -505,7 +638,7 @@ where
     /// let term = TreeTN::<IdxTensor, usize>::from_tensors(
     ///     vec![IdxTensor::from_dense(vec![DynIndex::new_dyn(2)], vec![1.0, 2.0]).unwrap()], vec![0],
     /// ).unwrap();
-    /// let result = TreeTN::pairwise_sum_fit(
+    /// let result = TreeTN::fit_sum_with_pairwise_seed(
     ///     &[term.clone(), term], PairwiseSumOrder::Sequential,
     ///     PerAddCutoff { center: &0, cutoff: 1e-8, max_bond_dim: None },
     ///     FitOptions::new(1),
@@ -513,7 +646,7 @@ where
     /// assert_eq!(result.network.to_dense().unwrap().to_vec::<f64>().unwrap(), vec![2.0, 4.0]);
     /// assert!(result.truncations.is_empty());
     /// ```
-    pub fn pairwise_sum_fit(
+    pub fn fit_sum_with_pairwise_seed(
         terms: &[Self],
         order: PairwiseSumOrder,
         per_add: PerAddCutoff<'_, V>,
@@ -524,6 +657,26 @@ where
         let center = per_add.center;
         let seed = Self::pairwise_sum(&refs, order, Some(per_add))?;
         super::fit::fit_sum_with_report(terms, &seed, center, options)
+    }
+
+    /// Fit the sum against all original terms, using a truncated pairwise
+    /// reduction only to build the seed.
+    ///
+    /// Deprecated alias for [`Self::fit_sum_with_pairwise_seed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::fit_sum_with_pairwise_seed`].
+    #[deprecated(
+        note = "pairwise reduction only builds the seed while the fit runs against all terms; use `TreeTN::fit_sum_with_pairwise_seed` instead"
+    )]
+    pub fn pairwise_sum_fit(
+        terms: &[Self],
+        order: PairwiseSumOrder,
+        per_add: PerAddCutoff<'_, V>,
+        options: FitOptions,
+    ) -> std::result::Result<FitSumResult<T, V>, TreeTNOperationError> {
+        Self::fit_sum_with_pairwise_seed(terms, order, per_add, options)
     }
 }
 
@@ -609,6 +762,48 @@ impl<V> PerAddCutoff<'_, V> {
             None => options,
         }
     }
+}
+
+/// Shared validation and pairwise reduction driver for [`TreeTN::pairwise_sum`]
+/// and [`TreeTN::pairwise_sum_on_session`].
+fn pairwise_sum_with<T, V, C>(
+    terms: &[&TreeTN<T, V>],
+    order: PairwiseSumOrder,
+    per_add_cutoff: Option<PerAddCutoff<'_, V>>,
+    ctx: &mut C,
+    mut add_fn: impl FnMut(
+        &mut C,
+        &TreeTN<T, V>,
+        &TreeTN<T, V>,
+    ) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>,
+    mut truncate_fn: impl FnMut(
+        &mut C,
+        TreeTN<T, V>,
+        V,
+        TruncationOptions,
+    ) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>,
+) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>
+where
+    T: TensorLike,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    T::Index: Eq + Hash,
+    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+{
+    let first = TreeTN::ensure_summable(terms)?;
+    let Some(per_add) = per_add_cutoff else {
+        return reduce_in_order(terms, order, |left, right| add_fn(ctx, left, right));
+    };
+    per_add.validate()?;
+    if first.node_index(per_add.center).is_none() {
+        return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
+            "pairwise_sum: center is not a node of the terms"
+        )));
+    }
+    let truncation = per_add.truncation_options();
+    reduce_in_order(terms, order, |left, right| {
+        let sum = add_fn(ctx, left, right)?;
+        truncate_fn(ctx, sum, per_add.center.clone(), truncation)
+    })
 }
 
 /// Reduce `terms` pairwise in `order`, combining each pair with `combine`.

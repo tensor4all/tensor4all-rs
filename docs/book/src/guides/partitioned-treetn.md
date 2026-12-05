@@ -132,7 +132,7 @@ engine section of `docs/design/partitioned-treetn.md` carries the measurement
 conditions and the full table.
 
 For a cheap seed followed by variational refinement, use
-`TreeTN::pairwise_sum_fit(&terms, order, per_add, FitOptions::new(1))`.
+`TreeTN::fit_sum_with_pairwise_seed(&terms, order, per_add, FitOptions::new(1))`.
 The pairwise cutoff and cap control only the seed; fit options independently
 control the sweeps over **all original summands**. Give the fit a larger bond
 cap or an SVD policy to grow beyond the seed. The result contains `network`
