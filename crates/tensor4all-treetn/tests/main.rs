@@ -21,6 +21,7 @@ mod f7_zipup_context;
 mod fit_sum;
 mod gse;
 mod heavy_pairwise_sum;
+mod issue1635_src_apply_norm;
 mod issue192_regression;
 mod issue695_zipup_max_rank;
 mod linsolve;
