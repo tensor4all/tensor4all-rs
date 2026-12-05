@@ -658,26 +658,6 @@ where
         let seed = Self::pairwise_sum(&refs, order, Some(per_add))?;
         super::fit::fit_sum_with_report(terms, &seed, center, options)
     }
-
-    /// Fit the sum against all original terms, using a truncated pairwise
-    /// reduction only to build the seed.
-    ///
-    /// Deprecated alias for [`Self::fit_sum_with_pairwise_seed`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::fit_sum_with_pairwise_seed`].
-    #[deprecated(
-        note = "pairwise reduction only builds the seed while the fit runs against all terms; use `TreeTN::fit_sum_with_pairwise_seed` instead"
-    )]
-    pub fn pairwise_sum_fit(
-        terms: &[Self],
-        order: PairwiseSumOrder,
-        per_add: PerAddCutoff<'_, V>,
-        options: FitOptions,
-    ) -> std::result::Result<FitSumResult<T, V>, TreeTNOperationError> {
-        Self::fit_sum_with_pairwise_seed(terms, order, per_add, options)
-    }
 }
 
 /// Order in which [`TreeTN::pairwise_sum`] combines its terms.

@@ -964,36 +964,3 @@ fn pairwise_sum_and_fit_on_session_complete_while_global_backend_is_held() {
     assert!((site_free_norm - expected_site_free_norm).abs() < 1.0e-10);
     assert!(discarded_count >= 2);
 }
-
-#[test]
-#[allow(deprecated)]
-fn pairwise_sum_fit_deprecated_alias_matches_fit_sum_with_pairwise_seed() {
-    let sites: Vec<_> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
-    let terms = vec![diagonal_term(&sites, [3.0_f64, 1.0]); 3];
-    let per_add = PerAddCutoff {
-        center: &0,
-        cutoff: 0.0,
-        max_bond_dim: Some(1),
-    };
-    let options = FitOptions::new(1).with_max_bond_dim(2);
-    let canonical = TreeTN::fit_sum_with_pairwise_seed(
-        &terms,
-        PairwiseSumOrder::Balanced,
-        per_add,
-        options.clone(),
-    )
-    .unwrap();
-    let alias =
-        TreeTN::pairwise_sum_fit(&terms, PairwiseSumOrder::Balanced, per_add, options).unwrap();
-    assert_eq!(alias.network.link_dims(), canonical.network.link_dims());
-    assert!(
-        alias
-            .network
-            .to_dense()
-            .unwrap()
-            .distance(&canonical.network.to_dense().unwrap())
-            .unwrap()
-            < 1.0e-12
-    );
-    assert_eq!(alias.truncations.len(), canonical.truncations.len());
-}
