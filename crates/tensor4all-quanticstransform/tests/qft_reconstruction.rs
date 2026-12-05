@@ -2625,15 +2625,9 @@ fn tolerance_schedule_selects_the_cheaper_axis_and_stops_the_other() {
             &mut CpuEngine::serial(),
         )
     };
-    // The host session refuses compact operator tensors rather than silently
-    // densifying them; only a uniform identity filling a spectator node is
-    // applied in compact form.
-    let refused = schedule(chain_identity_operator(&sites, true)).unwrap_err();
-    assert!(
-        format!("{refused:?}").contains("compact structured payload"),
-        "{refused:?}"
-    );
-    let result = schedule(chain_identity_operator(&sites, false)).unwrap();
+    // Compact identity operator factors are handled by the structured session
+    // route and must preserve the dense result through the schedule.
+    let result = schedule(chain_identity_operator(&sites, true)).unwrap();
     assert_eq!(axis_depths(&result, &groups), vec![vec![0, 1]; 2]);
     assert_eq!(result.report().refined_regions, 1);
     assert_eq!(result.report().stopped_regions, 1);

@@ -2389,7 +2389,7 @@ impl IdxTensor {
         )
     }
 
-    fn session_compact_payload_on_session(
+    pub(crate) fn session_compact_payload_on_session(
         &self,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
         operation: &'static str,
@@ -4132,6 +4132,10 @@ impl IdxTensor {
 
     pub(crate) fn axis_classes(&self) -> &[usize] {
         self.storage.axis_classes()
+    }
+
+    pub(crate) fn has_compact_storage(&self) -> bool {
+        matches!(&self.storage, IdxTensorStorage::Compact(_))
     }
 
     #[cfg(feature = "tenferro-cuda")]

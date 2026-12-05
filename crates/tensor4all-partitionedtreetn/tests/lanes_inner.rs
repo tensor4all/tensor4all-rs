@@ -1049,7 +1049,7 @@ fn inner_on_lanes_refuses_grad_tracking_storage() {
 }
 
 #[test]
-fn inner_on_lanes_refuses_diagonal_storage() {
+fn inner_on_lanes_refuses_left_diagonal_and_accepts_right() {
     let s0 = DynIndex::new_dyn(2);
     let s1 = DynIndex::new_dyn(2);
     let b01 = DynIndex::new_dyn(2);
@@ -1064,8 +1064,13 @@ fn inner_on_lanes_refuses_diagonal_storage() {
         vec![0usize, 1],
     )
     .unwrap();
-    let dense_tree =
-        make_chain_tree_f64(&s0, &s1, &b01_dense, vec![1.0, 0.0, 2.0, 0.0], vec![1.0; 4]);
+    let dense_tree = make_chain_tree_f64(
+        &s0,
+        &s1,
+        &b01_dense,
+        vec![1.0, 0.0, 2.0, 0.0],
+        vec![1.0, 0.0, 0.0, 2.0],
+    );
     let part = PartitionedTreeTN::from_subdomain(
         SubDomainTreeTN::new(tree, Projector::from_pairs([(s0.clone(), 0)]).unwrap()).unwrap(),
     )
@@ -1076,12 +1081,13 @@ fn inner_on_lanes_refuses_diagonal_storage() {
     .unwrap();
 
     let mut lanes = make_lanes(2);
-    // Left operand diagonal -> refused at conj_on_session
+    // Left operand diagonal -> refused at conj_on_session.
     let err_left = part.inner_on_lanes(&dense_part, &mut lanes).unwrap_err();
     assert_explicit_session_operation_refusal(err_left, &["conj_on_session"]);
-    // Right operand diagonal -> refused at contract_pair_on_session
-    let err_right = dense_part.inner_on_lanes(&part, &mut lanes).unwrap_err();
-    assert_explicit_session_operation_refusal(err_right, &["contract_pair_on_session"]);
+    // Right operand diagonal -> served by contract_pair_on_session's structured route.
+    let actual = dense_part.inner_on_lanes(&part, &mut lanes).unwrap();
+    let expected = dense_part.inner(&dense_part).unwrap();
+    assert_scalar_close(&expected, &actual, 1.0e-12);
 }
 
 #[test]

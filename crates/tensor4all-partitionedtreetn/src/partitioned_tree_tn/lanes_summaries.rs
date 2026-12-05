@@ -614,11 +614,12 @@ where
     /// first [`PartitionedTreeTNError::TreeTN`] error in canonical patch-pair order
     /// when a patch inner product or explicit-`Session` admission fails.
     ///
-    /// Because explicit-`Session` operations (`conj_on_session`,
-    /// `contract_pair_on_session`, `dense_values_on_session`) only admit plain
-    /// dense host tensors, `inner_on_lanes` is stricter than serial [`Self::inner`]:
-    /// AD-tracked (grad-enabled), device-resident, diagonal, and structured
-    /// storages are refused with [`PartitionedTreeTNError::TreeTN`].
+    /// `inner_on_lanes` conjugates each left tensor with `conj_on_session`, which
+    /// requires dense host storage, then contracts it with the corresponding
+    /// right tensor using `contract_pair_on_session`, which also serves
+    /// structured and compact floating-point host payloads. AD-tracked and
+    /// device-resident operands are refused; diagonal or structured storage on
+    /// the left is refused, while the same storage on the right is supported.
     ///
     /// # Examples
     ///

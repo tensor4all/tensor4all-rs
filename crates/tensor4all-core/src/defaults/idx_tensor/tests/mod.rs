@@ -505,6 +505,51 @@ fn session_operand_reports_a_deferred_error_before_any_representation_refusal() 
 }
 
 #[test]
+fn compact_identity_axis_classes_use_structured_session_contraction() {
+    let context = CpuExecutionContext::from_backend(
+        tensor4all_tensorbackend::CpuBackend::with_threads(1).unwrap(),
+    );
+    let runtime = context.eager_runtime().unwrap();
+    let index = DynIndex::new_dyn(2);
+    let compact_payload = runtime
+        .constant_from(NativeTensor::from_vec_col_major(vec![2], vec![1.0_f64, 2.0]).unwrap())
+        .unwrap();
+    let compact = IdxTensor::from_diag_inner(vec![index.clone()], compact_payload).unwrap();
+    assert!(matches!(compact.storage, IdxTensorStorage::Compact(_)));
+    assert_eq!(compact.axis_classes(), &[0]);
+
+    let dense_payload = runtime
+        .constant_from(NativeTensor::from_vec_col_major(vec![2], vec![3.0_f64, 4.0]).unwrap())
+        .unwrap();
+    let dense = IdxTensor::from_inner(vec![index], dense_payload).unwrap();
+
+    let pair = context
+        .with_concrete_session(|session| {
+            crate::contract_pair_on_session(
+                session,
+                &compact,
+                &dense,
+                PairwiseContractionOptions::new(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(pair.to_vec::<f64>().unwrap(), vec![11.0]);
+
+    let nary = context
+        .with_concrete_session(|session| {
+            crate::contract_with_options_on_session(
+                session,
+                &[&compact, &dense],
+                ContractionOptions::new(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(nary.to_vec::<f64>().unwrap(), vec![11.0]);
+}
+
+#[test]
 fn encode_col_major_linear_rejects_offset_overflow() {
     let error =
         encode_col_major_linear(&[usize::MAX - 1, usize::MAX - 1], &[usize::MAX, usize::MAX])

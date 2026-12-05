@@ -9,8 +9,9 @@ use num_complex::Complex64;
 
 use tensor4all_core::index::DefaultIndex as Index;
 use tensor4all_core::{
-    contract_pair, contract_pair_on_session, contract_with_options_on_session, ContractionOptions,
-    ExecutionContext, IdxTensor, PairwiseContractionOptions,
+    contract_pair, contract_pair_on_session, contract_with_options_on_session,
+    fuse_indices_on_session, ContractionOptions, ExecutionContext, IdxTensor, LinearizationOrder,
+    PairwiseContractionOptions,
 };
 use tensor4all_tensorbackend::CpuBackend;
 use tensor4all_tensorbackend::CpuExecutionContext;
@@ -375,9 +376,10 @@ fn structured_f32_and_dense_f64_promote_on_the_session() {
 #[test]
 fn the_entry_point_and_its_helpers_contain_no_default_context_entry() {
     // A direct-source guard, not a transitive zero-entry proof: it pins the text of the session module -
-    // which carries both entry points - and of the operand helper in the crate's own module, against the
-    // symbols that would mean reaching the default or compatibility path. It deliberately also bans the
-    // eager-adopting scalar wrapper, because publication is as much a boundary as adaptation. Identity comparison cannot do this:
+    // which carries both entry points - and of the operand and structured helpers in the crate's own
+    // module, against the symbols that would mean reaching the default or compatibility path. It
+    // deliberately also bans the eager-adopting scalar wrapper, because publication is as much a
+    // boundary as adaptation. Identity comparison cannot do this:
     // `is_global_default_cpu` itself initializes the process-global eager runtime, and it stays false
     // even when an adaptation secretly used the default runtime.
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -399,6 +401,13 @@ fn the_entry_point_and_its_helpers_contain_no_default_context_entry() {
         .split("/// Whether every index of this tensor is distinct")
         .next()
         .expect("the operand helper ends before the uniqueness witness");
+    let structured_helpers = tensor_source
+        .split("pub(crate) fn contract_structured_payloads_nary_on_session(")
+        .nth(1)
+        .expect("the structured session helpers are present")
+        .split("    fn common_eager_dtype(")
+        .next()
+        .expect("the structured session helpers end before eager dtype promotion");
 
     let banned = [
         "try_materialized_inner",
@@ -426,6 +435,7 @@ fn the_entry_point_and_its_helpers_contain_no_default_context_entry() {
             payload_helper,
         ),
         ("IdxTensor::session_dense_operand", operand_helper),
+        ("IdxTensor structured session helpers", structured_helpers),
     ] {
         for needle in banned {
             if source.contains(needle) {
@@ -597,13 +607,62 @@ fn fresh_storage_operands_are_served() {
         vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
     )
     .unwrap();
+    let tracked = rhs.clone().enable_grad().expect("tracked operand");
     let expected = compatibility(&lhs, &rhs).to_vec::<f64>().unwrap();
 
     let actual = context
         .with_concrete_session(|session| {
+            let refusal = contract_pair_on_session(
+                session,
+                &lhs,
+                &tracked,
+                PairwiseContractionOptions::new(),
+            )
+            .expect_err("a tracked operand must be refused");
+            assert!(refusal.to_string().contains("tracked"));
             contract_pair_on_session(session, &lhs, &rhs, PairwiseContractionOptions::new())
         })
         .expect("session entry")
         .expect("session contraction");
     assert_eq!(actual.to_vec::<f64>().unwrap(), expected);
+}
+
+#[test]
+fn session_fuse_expands_structured_host_payloads() {
+    let (context, _handle) = explicit_setup();
+    let i = Index::new_dyn(2);
+    let j = Index::new_dyn(2);
+    let k = Index::new_dyn(2);
+    let fused = Index::new_dyn(4);
+    let tensor = IdxTensor::from_structured(
+        vec![i.clone(), j.clone(), k.clone()],
+        vec![1.0_f64, 2.0, 3.0, 4.0],
+        vec![2, 2],
+        vec![1, 2],
+        vec![0, 0, 1],
+    )
+    .unwrap();
+    let expected = tensor
+        .fuse_indices(
+            &[i.clone(), k.clone()],
+            fused.clone(),
+            LinearizationOrder::ColumnMajor,
+        )
+        .unwrap();
+
+    let actual = context
+        .with_concrete_session(|session| {
+            fuse_indices_on_session(
+                session,
+                &tensor,
+                &[i, k],
+                fused,
+                LinearizationOrder::ColumnMajor,
+            )
+        })
+        .expect("session entry")
+        .expect("structured session fusion");
+
+    assert_eq!(actual.indices(), expected.indices());
+    assert_eq!(actual.sub(&expected).unwrap().maxabs().unwrap(), 0.0);
 }

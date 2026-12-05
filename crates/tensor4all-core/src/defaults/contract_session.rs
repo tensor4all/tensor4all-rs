@@ -8,6 +8,7 @@ pub use src::{
 use std::sync::Arc;
 
 use tenferro::{Tensor as NativeTensor, TensorScalar};
+use tenferro_tensor::TensorRead;
 
 use crate::defaults::contract::PairwiseContractionOptions;
 use crate::defaults::idx_tensor::{IdxTensor, IdxTensorError, SessionDenseOperand};
@@ -101,11 +102,12 @@ pub fn contract_pair_on_session(
         .map_err(|error| IdxTensorError::operation(OP, anyhow::Error::new(error)))?;
 
     let has_structured_payload = [lhs, rhs].iter().any(|tensor| {
-        !tensor
-            .axis_classes()
-            .iter()
-            .copied()
-            .eq(0..tensor.indices().len())
+        tensor.has_compact_storage()
+            || !tensor
+                .axis_classes()
+                .iter()
+                .copied()
+                .eq(0..tensor.indices().len())
     });
     if has_structured_payload {
         return IdxTensor::contract_structured_pair_on_session(
@@ -150,10 +152,9 @@ pub fn contract_pair_on_session(
 ///
 /// # Errors
 ///
-/// Returns a typed [`IdxTensorError`] under exactly the conditions [`contract_pair_on_session`] refuses an
-/// operand - a tracked value, a device-resident operand, a diagonal, structured or compact payload, an
-/// unsupported dtype, a repeated index, an incompatible index space - when the session rejects the
-/// contraction or the reduction, or when the result cannot be published.
+/// Returns a typed [`IdxTensorError`] when either operand is tracked, device-resident, structured or
+/// compact, has an unsupported dtype, or has repeated or incompatible indices; when the session rejects
+/// the contraction or reduction; or when the result cannot be published.
 ///
 /// # Examples
 ///
@@ -886,11 +887,12 @@ pub fn contract_with_options_on_session(
     };
 
     let has_structured_payload = tensors.iter().any(|tensor| {
-        !tensor
-            .axis_classes()
-            .iter()
-            .copied()
-            .eq(0..tensor.indices().len())
+        tensor.has_compact_storage()
+            || !tensor
+                .axis_classes()
+                .iter()
+                .copied()
+                .eq(0..tensor.indices().len())
     });
     if has_structured_payload {
         return IdxTensor::contract_structured_payloads_nary_on_session(
@@ -1454,17 +1456,19 @@ pub fn conj_on_session(
 /// Fuse multiple indices into one replacement index on a caller-held explicit session.
 ///
 /// The runtime-free counterpart of [`IdxTensor::fuse_indices`]: validates the
-/// fused index set and product dimension, permutes the fused axes together via
-/// [`permute_on_session`], reshapes on `session`, and publishes dense host
-/// storage without entering the process-global backend.
+/// fused index set and product dimension, expands structured host payloads on
+/// `session` when needed, permutes the fused axes, reshapes, and publishes
+/// dense host storage without entering the process-global backend.
 ///
 /// # Errors
 ///
 /// Returns a typed [`IdxTensorError`] when `old_indices` is empty, repeats an
 /// index, names an index absent from `tensor` or with a mismatched dimension,
 /// when the fused dimension product differs from `new_index.dim()`, when the
-/// resulting index list contains duplicates, when `tensor` is refused by
-/// session admission, or when permutation, reshape, or publication fails.
+/// resulting index list contains duplicates, when `tensor` is tracked,
+/// device-resident, deferred, or has an unsupported dtype, or when expansion,
+/// permutation, reshape, or publication fails. Diagonal, structured, and
+/// compact host payloads are expanded on `session` before reshaping.
 ///
 /// # Examples
 ///
@@ -1586,8 +1590,8 @@ pub fn fuse_indices_on_session(
         }
     }
 
-    // Refuse unsupported representations before doing any work.
-    let _ = tensor.session_dense_operand(OP)?;
+    // Validate admission before the session expands or adapts any payload.
+    tensor.validate_session_payload_operand(OP)?;
 
     let mut grouped_axes = old_axes;
     if matches!(order, crate::LinearizationOrder::RowMajor) {
@@ -1600,13 +1604,53 @@ pub fn fuse_indices_on_session(
         ((insertion_axis + 1)..tensor.indices().len()).filter(|axis| !old_axis_set.contains(axis)),
     );
 
-    let packed = permute_on_session(session, tensor, &perm)?;
-    let operand = packed.session_dense_operand(OP)?;
-    let value = materialize_on_session(OP, session, operand)?;
+    let value = dense_logical_value_on_session(session, tensor, OP)?;
+    let packed = session
+        .permute(&value, &perm)
+        .map_err(|error| session_error(OP, error))?;
     let reshaped = session
-        .reshape(&value, &new_dims)
+        .reshape(&packed, &new_dims)
         .map_err(|error| session_error(OP, error))?;
     IdxTensor::publish_dense_session_result_owned(result_indices, reshaped)
+}
+
+/// Return an admitted tensor's dense logical value on the caller's session.
+fn dense_logical_value_on_session(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    tensor: &IdxTensor,
+    operation: &'static str,
+) -> Result<NativeTensor, IdxTensorError> {
+    let axis_classes = tensor.axis_classes();
+    let dense_axis_classes = axis_classes.iter().copied().eq(0..tensor.indices().len());
+    if dense_axis_classes && !tensor.has_compact_storage() {
+        let operand = tensor.session_dense_operand(operation)?;
+        return materialize_on_session(operation, session, operand);
+    }
+
+    let mut value = tensor.session_compact_payload_on_session(session, operation)?;
+    let class_count = axis_classes
+        .iter()
+        .copied()
+        .max()
+        .map_or(0, |class| class + 1);
+    let mut class_positions = vec![None; class_count];
+    for (logical_axis, &class) in axis_classes.iter().enumerate() {
+        if let Some(source_axis) = class_positions[class] {
+            value = session
+                .engine()
+                .embed_diagonal_read(TensorRead::from_tensor(&value), source_axis, logical_axis)
+                .map_err(|error| session_error(operation, error))?;
+            for position in class_positions.iter_mut().flatten() {
+                if *position >= logical_axis {
+                    *position += 1;
+                }
+            }
+            class_positions[class] = Some(logical_axis);
+        } else {
+            class_positions[class] = Some(logical_axis);
+        }
+    }
+    Ok(value)
 }
 
 /// A contraction operand held for one session call: an owned value or a borrowed read.
