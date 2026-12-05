@@ -113,6 +113,7 @@ pub use treetn::{
     factorize_tensor_to_treetn_with_on_session,
     fit_sum,
     fit_sum_with_report,
+    fit_sum_with_report_on_session,
     fix_and_remove_site,
     get_boundary_edges,
     hadamard,

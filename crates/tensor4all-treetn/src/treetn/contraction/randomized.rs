@@ -49,6 +49,18 @@ impl<T: TensorLike, R: Rng + ?Sized> LeafOps<T> for RandomizedLeaves<'_, T, R> {
     fn conj(&self, t: &T) -> Result<T> {
         self.base.conj(t)
     }
+    fn axpby(
+        &self,
+        lhs: &T,
+        a: tensor4all_core::AnyScalar,
+        rhs: &T,
+        b: tensor4all_core::AnyScalar,
+    ) -> Result<T> {
+        self.base.axpby(lhs, a, rhs, b)
+    }
+    fn tensor_norm(&self, t: &T) -> Result<f64> {
+        self.base.tensor_norm(t)
+    }
 
     fn factorize(
         &self,
