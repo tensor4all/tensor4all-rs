@@ -267,6 +267,16 @@ where
         tensor.scale(scalar).map_err(anyhow::Error::from)
     }
 
+    /// Linear combination `a * lhs + b * rhs`.
+    fn axpby(&self, lhs: &T, a: AnyScalar, rhs: &T, b: AnyScalar) -> Result<T> {
+        lhs.axpby(a, rhs, b).map_err(anyhow::Error::from)
+    }
+
+    /// Frobenius norm of `tensor`.
+    fn tensor_norm(&self, tensor: &T) -> Result<f64> {
+        tensor.norm().map_err(anyhow::Error::from)
+    }
+
     /// If `tensor` is a structured identity/bridge delta that this `LeafOps`
     /// implementation cannot contract directly, return its index equivalence
     /// classes so zip-up can apply it algebraically on the dense operands.
@@ -543,6 +553,22 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         tensor4all_core::scale_on_session(&mut session, tensor, scalar).map_err(anyhow::Error::from)
     }
 
+    fn axpby(
+        &self,
+        lhs: &tensor4all_core::IdxTensor,
+        a: AnyScalar,
+        rhs: &tensor4all_core::IdxTensor,
+        b: AnyScalar,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::axpby_on_session(&mut session, lhs, a, rhs, b).map_err(anyhow::Error::from)
+    }
+
+    fn tensor_norm(&self, tensor: &tensor4all_core::IdxTensor) -> Result<f64> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::norm_on_session(&mut session, tensor).map_err(anyhow::Error::from)
+    }
+
     fn contract_pair(
         &self,
         lhs: &tensor4all_core::IdxTensor,
@@ -680,6 +706,22 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
     ) -> Result<tensor4all_core::IdxTensor> {
         let mut session = self.session.borrow_mut();
         tensor4all_core::scale_on_session(&mut session, tensor, scalar).map_err(anyhow::Error::from)
+    }
+
+    fn axpby(
+        &self,
+        lhs: &tensor4all_core::IdxTensor,
+        a: AnyScalar,
+        rhs: &tensor4all_core::IdxTensor,
+        b: AnyScalar,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::axpby_on_session(&mut session, lhs, a, rhs, b).map_err(anyhow::Error::from)
+    }
+
+    fn tensor_norm(&self, tensor: &tensor4all_core::IdxTensor) -> Result<f64> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::norm_on_session(&mut session, tensor).map_err(anyhow::Error::from)
     }
 
     fn contract_pair(
