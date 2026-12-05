@@ -2,8 +2,8 @@
 
 use anyhow::Result;
 use tensor4all_core::{
-    contract_pair_on_session, scale_on_session, AnyScalar, IdxTensor, IndexLike,
-    PairwiseContractionOptions, TensorIndex,
+    contract_pair_on_session, contract_with_options_on_session, scale_on_session, AnyScalar,
+    ContractionOptions, DynIndex, IdxTensor, IndexLike, PairwiseContractionOptions, TensorIndex,
 };
 use tensor4all_tensorbackend::{explicit::Session, StorageKind};
 
@@ -160,4 +160,75 @@ pub(in crate::treetn) fn contract_pair_on_session_with_structured_delta(
     }
     contract_pair_on_session(session, lhs, rhs, PairwiseContractionOptions::new())
         .map_err(anyhow::Error::from)
+}
+
+/// Contract `tensors` on `session`, first absorbing every uniform structured
+/// factor (a scaled Kronecker delta, such as a spectator identity) into a
+/// neighbouring factor as an exact identity.
+///
+/// A delta is absorbed only when none of its legs is in `retained` and each
+/// leg appears in at most one other factor, so renaming the neighbour's leg is
+/// the same contraction. Any other factor, including a delta that cannot be
+/// absorbed, goes to the session contraction unchanged and is refused there
+/// when its payload is not admitted.
+pub(in crate::treetn) fn contract_with_structured_deltas_on_session(
+    session: &mut Session<'_>,
+    tensors: &[&IdxTensor],
+    retained: &[DynIndex],
+) -> Result<IdxTensor> {
+    let contract = |session: &mut Session<'_>, tensors: &[&IdxTensor]| {
+        contract_with_options_on_session(
+            session,
+            tensors,
+            ContractionOptions::new().with_retain_indices(retained),
+        )
+        .map_err(anyhow::Error::from)
+    };
+    if tensors
+        .iter()
+        .all(|tensor| tensor.storage_kind() == StorageKind::Dense)
+    {
+        return contract(session, tensors);
+    }
+    let mut factors: Vec<IdxTensor> = tensors.iter().map(|&tensor| tensor.clone()).collect();
+    while let Some((delta, target, classes, scale)) = absorbable_delta(&factors, retained) {
+        let absorbed =
+            contract_structured_delta_into(factors[target].clone(), scale, &classes, session)?;
+        factors[target] = absorbed;
+        factors.remove(delta);
+    }
+    let refs: Vec<&IdxTensor> = factors.iter().collect();
+    contract(session, &refs)
+}
+
+type AbsorbableDelta = (usize, usize, Vec<Vec<DynIndex>>, StructuredDeltaScale);
+
+/// The first uniform structured factor of `factors` that can be absorbed into
+/// another factor, with that factor's position, its classes and its scale.
+fn absorbable_delta(factors: &[IdxTensor], retained: &[DynIndex]) -> Option<AbsorbableDelta> {
+    factors.iter().enumerate().find_map(|(position, factor)| {
+        let (classes, scale) = idx_tensor_uniform_structured_delta(factor)?;
+        let legs_are_private = classes.iter().flatten().all(|leg| {
+            !retained.iter().any(|index| index.same_id(leg))
+                && factors
+                    .iter()
+                    .enumerate()
+                    .filter(|&(other, tensor)| {
+                        other != position
+                            && tensor
+                                .external_indices()
+                                .iter()
+                                .any(|index| index.same_id(leg))
+                    })
+                    .count()
+                    <= 1
+        });
+        if !legs_are_private {
+            return None;
+        }
+        let target = factors.iter().enumerate().position(|(other, tensor)| {
+            other != position && can_contract_structured_delta_into(&classes, tensor)
+        })?;
+        Some((position, target, classes, scale))
+    })
 }

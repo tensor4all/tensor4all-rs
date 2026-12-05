@@ -1701,7 +1701,7 @@ where
 ///
 /// The arguments and output have the same meaning as in [`schedule_merge_refine`].
 /// All merge policies and application modes are supported.
-/// Measured application supports the Naive, Zip-up, and Fit methods.
+/// Measured application supports the Naive, Zip-up, Fit, and SRC methods.
 /// `exec` must be a host engine and the preimage
 /// and operator must contain untracked tensors. Use
 /// [`ReconstructionTarget::from_partition_with_engine`] to pin a partition's
@@ -1714,9 +1714,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`PartitionedTreeTNError::InvalidOptions`] for an unsupported
-/// application, a non-host engine, tracked tensors, or invalid subset-operator
-/// mappings. Propagates other validation, TreeTN, and numerical errors from
+/// Returns [`PartitionedTreeTNError::InvalidOptions`] for a non-host engine,
+/// tracked tensors, or invalid subset-operator mappings. Propagates other validation, TreeTN, and numerical errors from
 /// the schedule and exact application.
 ///
 /// # Examples
@@ -1761,13 +1760,6 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    if matches!(&options.application, OperatorApplication::Measured(requested)
-        if requested.method == tensor4all_treetn::contraction::ContractionMethod::Src)
-    {
-        return Err(invalid(
-            "explicit measured application supports Naive, Zip-up, and Fit; SRC engine support is tracked by #1592",
-        ));
-    }
     let mut session = host_session(exec)?;
     preimage.ensure_untracked()?;
     ensure_untracked_tree(operator.mpo())?;

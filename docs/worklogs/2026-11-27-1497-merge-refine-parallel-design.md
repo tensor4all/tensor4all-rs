@@ -178,13 +178,14 @@ main behavior without routing ordinary session sums through the global backend.
 
 The explicit-engine scheduler measures a truncated image against the exact
 image using the same engine for both applications and the difference norm.
-Naive, Zip-up, and Fit use their explicit TreeTN kernels. TreeTN's borrowed
-session API also has an SRC route, while the measured application scheduler
-continues to reject SRC as an unsupported measured-application method.
+Naive, Zip-up, Fit, and SRC use their explicit TreeTN kernels. SRC was first
+rejected on the scheduler entries while its session route was tracked by #1592;
+with session SRC on main (#1594, #1618) the rejection was lifted in #1608.
 
 Measured application also supports partial operators with spectator sites.
 Session contractions apply uniform structured identity factors by index
-substitution; Zip-up and Fit skip QR edges incident to those identity nodes so
+substitution, including SRC's multi-factor contractions, which absorb a
+private identity into its neighbour before contracting; Zip-up and Fit skip QR edges incident to those identity nodes so
 the sweep never tries to absorb a structured identity into a dense factor.
 
 Certified application shares the chain sweep, rank decisions, error

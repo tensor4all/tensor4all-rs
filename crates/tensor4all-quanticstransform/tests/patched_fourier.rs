@@ -300,7 +300,11 @@ fn measured_patched_fourier_uses_the_supplied_engine_for_both_applications_and_r
         &[vec![(sites[0].clone(), 0)], vec![(sites[0].clone(), 1)]],
     );
     let mut engine = CpuEngine::serial();
-    for application in [ApplyOptions::zipup(), ApplyOptions::fit()] {
+    for application in [
+        ApplyOptions::zipup(),
+        ApplyOptions::fit(),
+        ApplyOptions::src(),
+    ] {
         let mut options = PatchedFourierOptions::default();
         options.tolerance.rtol = 0.0;
         options.tolerance.atol = 10.0;
@@ -331,18 +335,6 @@ fn measured_patched_fourier_uses_the_supplied_engine_for_both_applications_and_r
         assert_eq!(report.error_bound, report.application_error_bound);
         assert!(report.error_bound <= report.absolute_tolerance);
     }
-
-    let mut invalid_options = PatchedFourierOptions::default();
-    invalid_options.merge_refine.application =
-        OperatorApplication::Measured(ApplyOptions::src().with_max_bond_dim(1));
-    assert!(matches!(
-        with_global_backend_held(|| patched_fourier_transform_with_engine(
-            &state, &0, &axes, FourierOptions::forward(), &invalid_options, &mut engine,
-        )),
-        Err(QuanticsTransformError::Reconstruction {
-            source: PartitionedTreeTNError::InvalidOptions { reason, .. },
-        }) if reason.contains("Naive, Zip-up, and Fit")
-    ));
 }
 
 #[test]
@@ -582,6 +574,10 @@ fn measured_and_certified_engine_routes_match_serial_with_and_without_spectators
             (
                 "fit",
                 OperatorApplication::Measured(ApplyOptions::fit().with_max_bond_dim(3)),
+            ),
+            (
+                "src",
+                OperatorApplication::Measured(ApplyOptions::src().with_max_bond_dim(3)),
             ),
             ("certified", OperatorApplication::certified(0.5)),
         ] {
