@@ -194,8 +194,8 @@ where
 /// # Errors
 ///
 /// Returns [`QuanticsTransformError::InvalidConfiguration`] for invalid Fourier
-/// geometry and [`QuanticsTransformError::Reconstruction`] for unsupported
-/// applications, device engines, tracked tensors, or schedule failures.
+/// geometry and [`QuanticsTransformError::Reconstruction`] for device engines,
+/// tracked tensors, or schedule failures.
 /// Operator construction errors retain their source.
 ///
 /// # Examples

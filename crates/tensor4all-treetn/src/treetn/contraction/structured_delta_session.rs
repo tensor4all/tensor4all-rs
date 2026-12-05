@@ -2,8 +2,8 @@
 
 use anyhow::Result;
 use tensor4all_core::{
-    contract_pair_on_session, contract_with_options_on_session, scale_on_session, AnyScalar,
-    ContractionOptions, DynIndex, IdxTensor, IndexLike, PairwiseContractionOptions, TensorIndex,
+    contract_pair_on_session, contract_with_options_on_session, ContractionOptions, DynIndex,
+    IdxTensor, IndexLike, PairwiseContractionOptions, TensorIndex,
 };
 use tensor4all_tensorbackend::{explicit::Session, StorageKind};
 
@@ -16,22 +16,18 @@ enum StructuredDeltaScale {
 }
 
 impl StructuredDeltaScale {
-    fn is_one(self) -> bool {
-        match self {
-            Self::Real32(value) => value == 1.0,
-            Self::Real64(value) => value == 1.0,
-            Self::Complex32(value) => value == num_complex::Complex32::new(1.0, 0.0),
-            Self::Complex64(value) => value == num_complex::Complex64::new(1.0, 0.0),
-        }
-    }
-
-    fn scalar(self) -> AnyScalar {
-        match self {
-            Self::Real32(value) => AnyScalar::from(value),
-            Self::Real64(value) => AnyScalar::from(value),
-            Self::Complex32(value) => AnyScalar::from(value),
-            Self::Complex64(value) => AnyScalar::from(value),
-        }
+    /// A dense factor holding this scale, in the delta's own scalar type, over
+    /// `legs` (each of dimension 1; none gives a rank-0 factor).
+    ///
+    /// Contracting it on the session applies the scale and promotes the
+    /// neighbour's dtype exactly as a dense contraction with the delta would.
+    fn dense_factor(self, legs: Vec<DynIndex>) -> Result<IdxTensor> {
+        Ok(match self {
+            Self::Real32(value) => IdxTensor::from_dense_compact(legs, vec![value]),
+            Self::Real64(value) => IdxTensor::from_dense_compact(legs, vec![value]),
+            Self::Complex32(value) => IdxTensor::from_dense_compact(legs, vec![value]),
+            Self::Complex64(value) => IdxTensor::from_dense_compact(legs, vec![value]),
+        }?)
     }
 }
 
@@ -82,37 +78,44 @@ fn idx_tensor_uniform_structured_delta(
     Some((groups, scale))
 }
 
-fn can_contract_structured_delta_into(
-    classes: &[Vec<tensor4all_core::DynIndex>],
-    tensor: &IdxTensor,
-) -> bool {
+/// Whether `tensor` can absorb a delta with `classes`: it is a dense factor
+/// and holds exactly one leg of every two-leg class. Legs are matched by full
+/// index equality, as contraction pairs them.
+///
+/// Only dense neighbours absorb a delta, so two compact factors are never
+/// merged here and reach the session contraction, which refuses them, in
+/// either order.
+fn can_contract_structured_delta_into(classes: &[Vec<DynIndex>], tensor: &IdxTensor) -> bool {
+    if tensor.storage_kind() != StorageKind::Dense {
+        return false;
+    }
     let indices = tensor.external_indices();
     classes.iter().all(|group| match group.as_slice() {
-        [u, v] if u.dim() == v.dim() => {
-            let has_u = indices.iter().any(|index| index.same_id(u));
-            let has_v = indices.iter().any(|index| index.same_id(v));
-            has_u ^ has_v
-        }
+        [u, v] if u.dim() == v.dim() => indices.contains(u) != indices.contains(v),
         [index] => index.dim() == 1,
         _ => false,
     })
 }
 
+/// Contract `scale * delta(classes)` into `tensor` exactly.
+///
+/// Each two-leg class renames the neighbour's leg to the other leg. The scale
+/// and the dimension-1 single-leg classes then enter through one session
+/// contraction with a small dense factor of the delta's scalar type, so the
+/// neighbour is always checked for session admission (tracking, residency,
+/// payload) and its dtype is promoted as a dense contraction would.
 fn contract_structured_delta_into(
     mut tensor: IdxTensor,
     scale: StructuredDeltaScale,
-    classes: &[Vec<tensor4all_core::DynIndex>],
+    classes: &[Vec<DynIndex>],
     session: &mut Session<'_>,
 ) -> Result<IdxTensor> {
-    if !scale.is_one() {
-        tensor = scale_on_session(session, &tensor, scale.scalar())?;
-    }
+    let mut single_legs = Vec::new();
     for group in classes {
         match group.as_slice() {
             [u, v] => {
                 let indices = tensor.external_indices();
-                let has_u = indices.iter().any(|index| index.same_id(u));
-                let has_v = indices.iter().any(|index| index.same_id(v));
+                let (has_u, has_v) = (indices.contains(u), indices.contains(v));
                 if has_u && !has_v {
                     tensor = tensor.replaceind(u, v)?;
                 } else if has_v && !has_u {
@@ -123,15 +126,7 @@ fn contract_structured_delta_into(
                     ));
                 }
             }
-            [leg] if leg.dim() == 1 => {
-                let ones = IdxTensor::from_dense_compact(vec![leg.clone()], vec![1.0_f64])?;
-                tensor = contract_pair_on_session(
-                    session,
-                    &ones,
-                    &tensor,
-                    PairwiseContractionOptions::new(),
-                )?;
-            }
+            [leg] if leg.dim() == 1 => single_legs.push(leg.clone()),
             _ => {
                 return Err(anyhow::anyhow!(
                     "session contraction cannot apply a structured delta class of size {}",
@@ -140,7 +135,13 @@ fn contract_structured_delta_into(
             }
         }
     }
-    Ok(tensor)
+    let factor = scale.dense_factor(single_legs)?;
+    Ok(contract_pair_on_session(
+        session,
+        &factor,
+        &tensor,
+        PairwiseContractionOptions::new(),
+    )?)
 }
 
 pub(in crate::treetn) fn contract_pair_on_session_with_structured_delta(
@@ -164,7 +165,7 @@ pub(in crate::treetn) fn contract_pair_on_session_with_structured_delta(
 
 /// Contract `tensors` on `session`, first absorbing every uniform structured
 /// factor (a scaled Kronecker delta, such as a spectator identity) into a
-/// neighbouring factor as an exact identity.
+/// dense neighbouring factor as an exact identity.
 ///
 /// A delta is absorbed only when none of its legs is in `retained` and each
 /// leg appears in at most one other factor, so renaming the neighbour's leg is
@@ -209,16 +210,12 @@ fn absorbable_delta(factors: &[IdxTensor], retained: &[DynIndex]) -> Option<Abso
     factors.iter().enumerate().find_map(|(position, factor)| {
         let (classes, scale) = idx_tensor_uniform_structured_delta(factor)?;
         let legs_are_private = classes.iter().flatten().all(|leg| {
-            !retained.iter().any(|index| index.same_id(leg))
+            !retained.contains(leg)
                 && factors
                     .iter()
                     .enumerate()
                     .filter(|&(other, tensor)| {
-                        other != position
-                            && tensor
-                                .external_indices()
-                                .iter()
-                                .any(|index| index.same_id(leg))
+                        other != position && tensor.external_indices().contains(leg)
                     })
                     .count()
                     <= 1

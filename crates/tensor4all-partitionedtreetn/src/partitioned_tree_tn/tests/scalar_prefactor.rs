@@ -504,7 +504,9 @@ fn scalar_prefactor_ad_fallback_and_session_admission_parity() {
     assert_dense_tol(out.get(&Projector::new()).unwrap().data(), &expected, 1e-11);
 
     // 2. On contract_on_lanes, Session admission must still refuse AD-tracked and
-    //    Diagonal-storage prefactors rather than bypassing admission via host slices.
+    //    non-uniform Diagonal-storage prefactors rather than bypassing admission via
+    //    host slices. A uniform diagonal is a scaled Kronecker delta, which the session
+    //    contracts into its dense neighbour as an exact identity (#1608).
     let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
     assert!(
         state
@@ -518,7 +520,33 @@ fn scalar_prefactor_ad_fallback_and_session_admission_parity() {
             .is_err(),
         "contract_on_lanes must refuse AD-tracked prefactor"
     );
-    let diag = IdxTensor::from_diag(vec![s0.clone(), s1.clone()], vec![2.0_f64, 2.0]).unwrap();
+    let uniform = IdxTensor::from_diag(vec![s0.clone(), s1.clone()], vec![2.0_f64, 2.0]).unwrap();
+    assert!(uniform.is_diag());
+    let uniform_prefactor = partition(TreeTN::from_tensors(vec![uniform], vec![0]).unwrap());
+    let on_lanes = state
+        .contract_on_lanes(
+            &uniform_prefactor,
+            &0,
+            truncating(ContractionMethod::Zipup),
+            None,
+            &mut lanes,
+        )
+        .unwrap();
+    let serial = state
+        .contract(&uniform_prefactor, &0, truncating(ContractionMethod::Zipup))
+        .unwrap();
+    let serial_dense = serial
+        .get(&Projector::new())
+        .unwrap()
+        .data()
+        .to_dense()
+        .unwrap();
+    assert_dense_tol(
+        on_lanes.get(&Projector::new()).unwrap().data(),
+        &serial_dense,
+        1e-12,
+    );
+    let diag = IdxTensor::from_diag(vec![s0.clone(), s1.clone()], vec![2.0_f64, 3.0]).unwrap();
     assert!(diag.is_diag());
     let diag_prefactor = partition(TreeTN::from_tensors(vec![diag], vec![0]).unwrap());
     assert!(
@@ -531,7 +559,7 @@ fn scalar_prefactor_ad_fallback_and_session_admission_parity() {
                 &mut lanes,
             )
             .is_err(),
-        "contract_on_lanes must refuse Diagonal-storage prefactor"
+        "contract_on_lanes must refuse a non-uniform Diagonal-storage prefactor"
     );
 
     // 3. On contract_on_lanes, Session admission must also refuse Diagonal-storage and

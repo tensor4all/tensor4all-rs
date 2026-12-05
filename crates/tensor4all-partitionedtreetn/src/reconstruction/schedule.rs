@@ -1715,8 +1715,9 @@ where
 /// # Errors
 ///
 /// Returns [`PartitionedTreeTNError::InvalidOptions`] for a non-host engine,
-/// tracked tensors, or invalid subset-operator mappings. Propagates other validation, TreeTN, and numerical errors from
-/// the schedule and exact application.
+/// tracked tensors, or invalid subset-operator mappings. Propagates other
+/// validation, TreeTN, and numerical errors from the schedule and operator
+/// application.
 ///
 /// # Examples
 ///

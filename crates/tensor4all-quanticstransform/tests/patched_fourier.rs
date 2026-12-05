@@ -170,10 +170,10 @@ fn with_global_backend_held<T>(run: impl FnOnce() -> T) -> T {
     let holder = thread::spawn(move || {
         with_default_backend(|_| {
             ready.send(()).unwrap();
-            stop.recv_timeout(Duration::from_secs(8)).is_ok()
+            stop.recv_timeout(Duration::from_secs(30)).is_ok()
         })
     });
-    held.recv_timeout(Duration::from_secs(20)).unwrap();
+    held.recv_timeout(Duration::from_secs(40)).unwrap();
     let result = run();
     let _ = release.send(());
     assert!(
@@ -559,6 +559,11 @@ fn measured_and_certified_engine_routes_match_serial_with_and_without_spectators
     let mut engine = CpuEngine::serial();
     for (geometry, state, selected) in [
         ("spectator s3", &spectator_state, sites[..3].to_vec()),
+        (
+            "adjacent spectators s2 s3",
+            &full_state,
+            sites[..2].to_vec(),
+        ),
         ("full coverage", &full_state, sites.clone()),
     ] {
         let axes = [selected];

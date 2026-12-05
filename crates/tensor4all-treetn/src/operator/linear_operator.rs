@@ -1079,8 +1079,10 @@ where
     /// Returns [`TreeTNOperationError`] when `target` is incompatible with
     /// `self.mpo()`, when any operand tensor is not admitted by the explicit
     /// session (such as an AD-tracked or device-resident payload, or a diagonal
-    /// or structured payload whose values are not all equal; a uniform one is a
-    /// scaled Kronecker delta and is contracted as an exact identity), when
+    /// or structured payload whose values are not all equal, or two such
+    /// factors meeting without a dense neighbour; a uniform one is a scaled
+    /// Kronecker delta and is contracted into its dense neighbour as an exact
+    /// identity), when
     /// restructuring the MPO on `session` fails, or when an
     /// internal mapping index is absent from `target`.
     ///

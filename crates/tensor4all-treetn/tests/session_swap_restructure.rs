@@ -583,6 +583,28 @@ fn swap_and_restructure_on_session_reject_non_admitted_tensors() {
         let t1 = IdxTensor::from_dense(vec![bond, s1.clone()], vec![0.5, -0.4, 0.7, 0.8]).unwrap();
         assert_rejected("non-uniform structured", t0, t1, s0, s1, &mut session);
     }
+
+    // 4. A unit compact identity next to an AD-tracked tensor. The identity is
+    //    absorbed through a session contraction, so the tracked neighbour is
+    //    still refused (a two-node fuse runs no factorization afterwards).
+    {
+        let s0 = DynIndex::new_dyn(2);
+        let s1 = DynIndex::new_dyn(2);
+        let bond = DynIndex::new_dyn(2);
+        let t0 = IdxTensor::from_structured(
+            vec![s0.clone(), bond.clone()],
+            vec![1.0_f64; 2],
+            vec![2],
+            vec![1],
+            vec![0, 0],
+        )
+        .unwrap();
+        let t1 = IdxTensor::from_dense(vec![bond, s1.clone()], vec![0.5, -0.4, 0.7, 0.8])
+            .unwrap()
+            .enable_grad()
+            .unwrap();
+        assert_rejected("identity next to AD-tracked", t0, t1, s0, s1, &mut session);
+    }
 }
 
 #[test]

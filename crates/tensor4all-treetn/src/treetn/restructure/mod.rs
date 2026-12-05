@@ -1380,8 +1380,9 @@ where
     /// operand tensor touched by contraction, factorization, canonicalization,
     /// or truncation is not admitted by the explicit session (such as an
     /// AD-tracked or device-resident payload, or a diagonal or structured
-    /// payload whose values are not all equal; a uniform one is a scaled
-    /// Kronecker delta and is contracted as an exact identity; 0-step or
+    /// payload whose values are not all equal, or two such factors meeting
+    /// without a dense neighbour; a uniform one is a scaled Kronecker delta and
+    /// is contracted into its dense neighbour as an exact identity; 0-step or
     /// single-node-group metadata paths do not enter `session`), when any
     /// internal split, swap, fuse, or truncation step fails on `session`, or
     /// when the resulting topology does not match `target`.

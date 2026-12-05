@@ -1,13 +1,20 @@
+use num_complex::Complex64;
 use tensor4all_core::{
     axpby_on_session, contract_with_options_on_session, AnyScalar, ContractionOptions, DynIndex,
     IdxTensor, IndexLike,
 };
-use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
+use tensor4all_tensorbackend::{explicit::Session, CpuEngine, TensorElement};
 
-use super::super::structured_delta_session::contract_with_structured_deltas_on_session;
+use super::super::structured_delta_session::{
+    contract_pair_on_session_with_structured_delta, contract_with_structured_deltas_on_session,
+};
 
 /// A compact `scale * delta(left, right)`.
-fn compact_delta(left: &DynIndex, right: &DynIndex, scale: f64) -> IdxTensor {
+fn compact_delta<T: TensorElement + tensor4all_tensorbackend::StorageScalar + Copy>(
+    left: &DynIndex,
+    right: &DynIndex,
+    scale: T,
+) -> IdxTensor {
     IdxTensor::from_structured(
         vec![left.clone(), right.clone()],
         vec![scale; left.dim()],
@@ -19,9 +26,13 @@ fn compact_delta(left: &DynIndex, right: &DynIndex, scale: f64) -> IdxTensor {
 }
 
 /// The same delta with a dense payload, which the session contracts directly.
-fn dense_delta(left: &DynIndex, right: &DynIndex, scale: f64) -> IdxTensor {
+fn dense_delta<T: TensorElement + Copy + Default>(
+    left: &DynIndex,
+    right: &DynIndex,
+    scale: T,
+) -> IdxTensor {
     let n = left.dim();
-    let mut data = vec![0.0; n * n];
+    let mut data = vec![T::default(); n * n];
     for i in 0..n {
         data[i + n * i] = scale;
     }
@@ -150,5 +161,166 @@ fn deltas_that_are_not_private_identities_reach_the_session_and_are_refused() {
         ("non-uniform", scaled),
     ] {
         assert!(outcome.is_err(), "{case}: the compact factor was absorbed");
+    }
+}
+
+#[test]
+fn legs_are_matched_by_full_index_equality() {
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let [s, c] = [3, 2].map(DynIndex::new_dyn);
+    let primed = s.prime();
+    let neighbour = dense(&[&s, &c], 0.4);
+
+    // A same-ID prime pair is an ordinary identity between two distinct legs.
+    let delta = compact_delta(&s, &primed, -2.5);
+    let expected = contract_dense(
+        &mut session,
+        &[&dense_delta(&s, &primed, -2.5), &neighbour],
+        &[],
+    );
+    let pairwise =
+        contract_pair_on_session_with_structured_delta(&mut session, &delta, &neighbour).unwrap();
+    let multi =
+        contract_with_structured_deltas_on_session(&mut session, &[&delta, &neighbour], &[])
+            .unwrap();
+    for result in [pairwise, multi] {
+        assert!(result.indices().contains(&primed));
+        assert!(max_difference(&mut session, &result, &expected) < 1e-12);
+    }
+
+    // A neighbour holding `s'` shares no leg with `delta(s, v)`: the delta
+    // must not be absorbed (and silently dropped) by an ID-only match.
+    let v = DynIndex::new_dyn(3);
+    let delta = compact_delta(&s, &v, 1.0);
+    let primed_neighbour = dense(&[&primed, &c], 0.4);
+    assert!(contract_pair_on_session_with_structured_delta(
+        &mut session,
+        &delta,
+        &primed_neighbour
+    )
+    .is_err());
+    assert!(contract_with_structured_deltas_on_session(
+        &mut session,
+        &[&delta, &primed_neighbour],
+        &[]
+    )
+    .is_err());
+}
+
+#[test]
+fn absorbed_identities_promote_the_neighbour_like_a_dense_contraction() {
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let [s, b, c] = [2, 2, 2].map(DynIndex::new_dyn);
+    let real = dense(&[&b, &c], 0.4);
+    let narrow =
+        IdxTensor::from_dense(vec![b.clone(), c.clone()], vec![0.5_f32, -1.0, 2.0, 0.25]).unwrap();
+    let unit = Complex64::new(1.0, 0.0);
+    let cases = [
+        (
+            "unit complex delta, real neighbour",
+            compact_delta(&s, &b, unit),
+            dense_delta(&s, &b, unit),
+            &real,
+        ),
+        (
+            "unit f64 delta, f32 neighbour",
+            compact_delta(&s, &b, 1.0_f64),
+            dense_delta(&s, &b, 1.0_f64),
+            &narrow,
+        ),
+        (
+            "unit f32 delta, f64 neighbour",
+            compact_delta(&s, &b, 1.0_f32),
+            dense_delta(&s, &b, 1.0_f32),
+            &real,
+        ),
+    ];
+    for (case, compact, dense_equivalent, neighbour) in cases {
+        let expected = contract_dense(&mut session, &[&dense_equivalent, neighbour], &[]);
+        let result =
+            contract_pair_on_session_with_structured_delta(&mut session, &compact, neighbour)
+                .unwrap();
+        assert_eq!(
+            (
+                result.is_f32(),
+                result.is_f64(),
+                result.is_c32(),
+                result.is_c64()
+            ),
+            (
+                expected.is_f32(),
+                expected.is_f64(),
+                expected.is_c32(),
+                expected.is_c64()
+            ),
+            "{case}: dtype"
+        );
+        assert!(
+            max_difference(&mut session, &result, &expected) < 1e-6,
+            "{case}: values"
+        );
+    }
+}
+
+#[test]
+fn absorption_checks_the_neighbour_for_session_admission() {
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let [s, b, c] = [2, 2, 2].map(DynIndex::new_dyn);
+    let unit = compact_delta(&s, &b, 1.0);
+    let tracked = dense(&[&b, &c], 0.4).enable_grad().unwrap();
+    let non_uniform = IdxTensor::from_structured(
+        vec![b.clone(), c.clone()],
+        vec![1.0_f64, -3.0],
+        vec![2],
+        vec![1],
+        vec![0, 0],
+    )
+    .unwrap();
+    for (case, neighbour) in [("tracked", &tracked), ("non-uniform", &non_uniform)] {
+        for (lhs, rhs) in [(&unit, neighbour), (neighbour, &unit)] {
+            assert!(
+                contract_pair_on_session_with_structured_delta(&mut session, lhs, rhs).is_err(),
+                "{case}: pairwise contraction admitted the neighbour"
+            );
+            assert!(
+                contract_with_structured_deltas_on_session(&mut session, &[lhs, rhs], &[]).is_err(),
+                "{case}: multi-factor contraction admitted the neighbour"
+            );
+        }
+    }
+}
+
+#[test]
+fn chained_identities_do_not_depend_on_factor_order() {
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let [a, b, c, d] = [2, 2, 2, 3].map(DynIndex::new_dyn);
+    let scaled = compact_delta(&a, &b, -2.5);
+    let unit = compact_delta(&b, &c, 1.0);
+    let tail = dense(&[&c, &d], 0.7);
+
+    // Two compact factors alone are never merged into each other: the session
+    // refuses the pair whichever comes first.
+    for (lhs, rhs) in [(&scaled, &unit), (&unit, &scaled)] {
+        assert!(contract_pair_on_session_with_structured_delta(&mut session, lhs, rhs).is_err());
+    }
+
+    // With a dense neighbour both are absorbed, one after the other.
+    let expected = contract_dense(
+        &mut session,
+        &[&dense_delta(&a, &b, -2.5), &dense_delta(&b, &c, 1.0), &tail],
+        &[],
+    );
+    for factors in [
+        [&scaled, &unit, &tail],
+        [&unit, &scaled, &tail],
+        [&tail, &scaled, &unit],
+    ] {
+        let result =
+            contract_with_structured_deltas_on_session(&mut session, &factors, &[]).unwrap();
+        assert!(max_difference(&mut session, &result, &expected) < 1e-12);
     }
 }

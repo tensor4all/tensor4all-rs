@@ -2708,8 +2708,10 @@ where
     /// target index), when any operand tensor touched by canonicalization,
     /// transport, contraction, or factorization is not admitted by the explicit
     /// session (such as an AD-tracked or device-resident payload, or a diagonal
-    /// or structured payload whose values are not all equal; a uniform one is a
-    /// scaled Kronecker delta and is contracted as an exact identity; 0-step
+    /// or structured payload whose values are not all equal, or two such
+    /// factors meeting without a dense neighbour; a uniform one is a scaled
+    /// Kronecker delta and is contracted into its dense neighbour as an exact
+    /// identity; 0-step
     /// metadata paths do not enter `session`), or when
     /// canonicalization, transport, or a per-edge swap fails on `session`.
     ///
