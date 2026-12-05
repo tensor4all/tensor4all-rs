@@ -2048,3 +2048,113 @@ fn output_sites_union_matches_per_pair_contraction_output_indices() {
         assert_eq!(part_set.contains(t), !contracted);
     }
 }
+
+/// Two disjoint implicit-identity patches: `axpby_truncated_on_lanes` and
+/// `scale_on_lanes` must handle one-sided patches (only in `self` or only in
+/// `other`) and report errors from the implicit-identity kernels.
+#[test]
+fn lanes_scale_axpby_one_sided_implicit_patches_and_errors() {
+    let n = 3;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let proj0 = Projector::from_pairs([(s_in[0].clone(), 0)]).unwrap();
+    let proj1 = Projector::from_pairs([(s_in[0].clone(), 1)]).unwrap();
+    let left = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(0, [1.0, 2.0, 3.0, 4.0])],
+        proj0.clone(),
+    ))
+    .unwrap();
+    let right = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &[(0, [0.5, -1.0, 0.0, 2.0])],
+        proj1.clone(),
+    ))
+    .unwrap();
+
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let comb = left
+        .axpby_truncated_on_lanes(
+            AnyScalar::new_real(2.0),
+            &right,
+            AnyScalar::new_real(-3.0),
+            &0,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        )
+        .unwrap();
+    assert_eq!(comb.len(), 2);
+    assert!(comb.get(&proj0).unwrap().has_implicit_identity_nodes());
+    assert!(comb.get(&proj1).unwrap().has_implicit_identity_nodes());
+
+    // Complex scalars on real implicit patches: errors must propagate from
+    // every implicit-identity branch (both, left-only, right-only).
+    let c = AnyScalar::new_complex(0.0, 1.0);
+    let one = AnyScalar::new_real(1.0);
+    let is_dtype_err = |r: Result<PartitionedTreeTN<usize>>| {
+        matches!(r, Err(PartitionedTreeTNError::DTypeMismatch { .. }))
+    };
+    assert!(is_dtype_err(left.scale_on_lanes(c.clone(), &mut lanes)));
+    for (a, b) in [(c.clone(), one.clone()), (one.clone(), c.clone())] {
+        assert!(is_dtype_err(left.axpby_truncated_on_lanes(
+            a,
+            &right,
+            b,
+            &0,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        )));
+    }
+    // Both sides present: the sum promotes to complex instead of failing.
+    assert!(left
+        .axpby_truncated_on_lanes(
+            one,
+            &left,
+            c,
+            &0,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        )
+        .is_ok());
+}
+
+/// Implicit-identity operands on different topologies are rejected by
+/// `axpby_truncated_on_lanes` before any lane work starts.
+#[test]
+fn lanes_axpby_rejects_implicit_topology_mismatch() {
+    let s_in: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let mats = [(0, [1.0, 0.0, 0.0, 1.0])];
+    let short = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_out[..3],
+        &s_in[..3],
+        &mats,
+        Projector::new(),
+    ))
+    .unwrap();
+    let long = PartitionedTreeTN::from_subdomain(build_implicit_chain_operator(
+        &s_out,
+        &s_in,
+        &mats,
+        Projector::new(),
+    ))
+    .unwrap();
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
+    let one = AnyScalar::new_real(1.0);
+    assert!(short
+        .axpby_truncated_on_lanes(
+            one.clone(),
+            &long,
+            one,
+            &0,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        )
+        .is_err());
+}

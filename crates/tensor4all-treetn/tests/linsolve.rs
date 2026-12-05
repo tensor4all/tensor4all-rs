@@ -2365,6 +2365,131 @@ fn test_square_linsolve_with_mappings_identity() {
 }
 
 #[test]
+fn test_square_linsolve_with_random_probe_identity() {
+    use tensor4all_treetn::{square_linsolve, ResidualCheck};
+
+    let phys_dim = 2;
+    let (rhs, site_indices, _bonds) = create_mps_from_values(&[1.0, 2.0, 3.0, 4.0], phys_dim);
+    let (mpo, s_in_tmp, s_out_tmp) = create_mpo_with_internal_indices(&[1.0, 1.0], phys_dim);
+    let (input_mapping, output_mapping) =
+        create_fixed_site_index_mappings(["site0", "site1"], &site_indices, &s_in_tmp, &s_out_tmp);
+
+    let options = LinsolveOptions::default()
+        .with_nfullsweeps(3)
+        .with_gmres_tol(1.0e-10)
+        .with_gmres_restart_dim(10)
+        .with_gmres_max_restarts(30)
+        .with_max_bond_dim(4)
+        .with_residual_check(ResidualCheck::random_probe(2, 8, 42, 1.0e-8));
+
+    let result = square_linsolve(
+        &mpo,
+        &rhs,
+        rhs.clone(),
+        &"site0",
+        options,
+        Some(input_mapping),
+        Some(output_mapping),
+    )
+    .unwrap();
+
+    let residual = result.residual.expect("probe residual is computed");
+    assert!(
+        residual < 1.0e-8,
+        "exact identity solution probe ratio = {residual:e}"
+    );
+    assert!(result.converged);
+    assert_eq!(result.sweeps, 3);
+}
+
+#[test]
+fn test_square_linsolve_invalid_random_probe_carries_typed_error() {
+    use tensor4all_treetn::{square_linsolve, ResidualCheck, ResidualCheckError};
+
+    let phys_dim = 2;
+    let (rhs, site_indices, _bonds) = create_mps_from_values(&[1.0, 2.0, 3.0, 4.0], phys_dim);
+    let (mpo, s_in_tmp, s_out_tmp) = create_mpo_with_internal_indices(&[1.0, 1.0], phys_dim);
+
+    let cases = [
+        (
+            ResidualCheck::random_probe(0, 8, 0, 1.0e-8),
+            ResidualCheckError::ZeroRank,
+        ),
+        (
+            ResidualCheck::random_probe(2, 0, 0, 1.0e-8),
+            ResidualCheckError::ZeroSamples,
+        ),
+        (
+            ResidualCheck::random_probe(2, 8, 0, -1.0),
+            ResidualCheckError::InvalidTol { tol: -1.0 },
+        ),
+    ];
+    for (check, expected) in cases {
+        let (input_mapping, output_mapping) = create_fixed_site_index_mappings(
+            ["site0", "site1"],
+            &site_indices,
+            &s_in_tmp,
+            &s_out_tmp,
+        );
+        let error = square_linsolve(
+            &mpo,
+            &rhs,
+            rhs.clone(),
+            &"site0",
+            LinsolveOptions::default().with_residual_check(check),
+            Some(input_mapping),
+            Some(output_mapping),
+        )
+        .expect_err("invalid probe must be rejected");
+        let mut found = None;
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+        while let Some(cause) = current {
+            if let Some(typed) = cause.downcast_ref::<ResidualCheckError>() {
+                found = Some(*typed);
+                break;
+            }
+            current = cause.source();
+        }
+        assert_eq!(found, Some(expected), "{error:?}");
+    }
+}
+
+#[test]
+fn test_square_linsolve_random_probe_marks_a_wrong_solution_as_not_converged() {
+    use tensor4all_treetn::{square_linsolve, ResidualCheck};
+
+    let phys_dim = 2;
+    let (rhs, site_indices, _bonds) = create_mps_from_values(&[1.0, 2.0, 3.0, 4.0], phys_dim);
+    let (mpo, s_in_tmp, s_out_tmp) = create_mpo_with_internal_indices(&[1.0, 1.0], phys_dim);
+    let (input_mapping, output_mapping) =
+        create_fixed_site_index_mappings(["site0", "site1"], &site_indices, &s_in_tmp, &s_out_tmp);
+    let init = rhs.clone().scale(AnyScalar::new_real(0.0)).unwrap();
+
+    // With no sweeps the zero initial guess is checked against a nonzero RHS,
+    // so the probe ratio is about one.
+    let options = LinsolveOptions::default()
+        .with_nfullsweeps(0)
+        .with_coefficients(AnyScalar::new_real(1.0), AnyScalar::new_real(1.0))
+        .with_residual_check(ResidualCheck::random_probe(2, 8, 42, 1.0e-8));
+
+    let result = square_linsolve(
+        &mpo,
+        &rhs,
+        init,
+        &"site0",
+        options,
+        Some(input_mapping),
+        Some(output_mapping),
+    )
+    .unwrap();
+
+    let residual = result.residual.expect("probe residual is computed");
+    assert!(residual > 0.1, "wrong solution probe ratio = {residual:e}");
+    assert!(!result.converged);
+    assert_eq!(result.sweeps, 0);
+}
+
+#[test]
 fn test_relative_linear_system_residual_with_mapped_coefficients() {
     let phys_dim = 2;
     let (solution, site_indices, _bonds) = create_mps_from_values(&[1.0, 2.0, 3.0, 4.0], phys_dim);
@@ -2758,7 +2883,7 @@ fn solve_coefficient_ad_system(a1: AnyScalar) -> IdxTensor {
         .with_max_bond_dim(4)
         // See the section header: the residual diagnostic adds TreeTNs, which
         // the tracked tensor path cannot do.
-        .with_residual_check(false)
+        .with_residual_check(tensor4all_treetn::ResidualCheck::Off)
         .with_coefficients(COEFF_AD_A0, a1);
 
     let init = rhs.clone();

@@ -1,5 +1,6 @@
 mod exact_local;
 mod src_session;
+mod structured_delta;
 mod structured_delta_session;
 
 use super::*;

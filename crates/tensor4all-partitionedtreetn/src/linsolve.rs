@@ -54,10 +54,15 @@ pub enum LinsolveRoute {
 
 /// Result of [`partitioned_linsolve`].
 ///
-/// `residual` is always the relative residual of the whole coupled system, not
-/// the maximum of per-patch residuals. `patch_residuals` and `sweeps` are
-/// populated on [`LinsolveRoute::PatchLocal`]; `krylov_iterations` is populated
-/// on [`LinsolveRoute::GlobalKrylov`].
+/// `residual` is the relative residual of the whole coupled system, not the
+/// maximum of per-patch residuals, except on
+/// [`LinsolveRoute::PatchLocal`] under
+/// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe):
+/// then each patch reports its maximum probe ratio and the global `residual`
+/// is the maximum over patches (an estimator, not a bound).
+/// `patch_residuals` and `sweeps` are populated on
+/// [`LinsolveRoute::PatchLocal`]; `krylov_iterations` is populated on
+/// [`LinsolveRoute::GlobalKrylov`].
 #[derive(Clone, Debug)]
 pub struct PartitionedLinsolveResult<V = usize>
 where
@@ -67,13 +72,32 @@ where
     /// a right-hand-side block are omitted.
     pub solution: PartitionedTreeTN<V>,
     /// Whether the solver reported convergence within the requested tolerance.
+    ///
+    /// On [`LinsolveRoute::PatchLocal`] with `ResidualCheck::Off` and
+    /// `convergence_tol = None`, this is `false` (meaning "not checked",
+    /// matching `square_linsolve`). Under
+    /// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+    /// on [`LinsolveRoute::PatchLocal`] it is the AND of the per-patch
+    /// `probe_residual < tol` verdicts.
     pub converged: bool,
-    /// Relative residual `‖(a0 + a1 A) x - b‖ / ‖b‖` of the whole coupled
-    /// system (or `0.0` when `‖b‖ == 0`).
-    pub residual: f64,
-    /// Per-patch relative residuals on [`LinsolveRoute::PatchLocal`] (empty on
-    /// [`LinsolveRoute::GlobalKrylov`]).
-    pub patch_residuals: Vec<(Projector, f64)>,
+    /// Residual of the whole coupled system.
+    ///
+    /// For [`ResidualCheck::Full`](tensor4all_treetn::ResidualCheck::Full) this
+    /// is the relative residual `‖(a0 + a1 A) x - b‖ / ‖b‖` (or `Some(0.0)`
+    /// when `‖b‖ == 0`). For
+    /// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+    /// on [`LinsolveRoute::PatchLocal`] it is the maximum per-patch probe ratio,
+    /// which is an estimator rather than a bound. It is `None` when residual
+    /// computation was skipped (for example on
+    /// [`LinsolveRoute::PatchLocal`] with `ResidualCheck::Off` and
+    /// `convergence_tol = None`).
+    pub residual: Option<f64>,
+    /// Per-patch residuals on [`LinsolveRoute::PatchLocal`] (empty on
+    /// [`LinsolveRoute::GlobalKrylov`]). Each patch entry is `None` when that
+    /// patch skipped its residual check. Under
+    /// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+    /// each `Some` is that patch's maximum probe ratio.
+    pub patch_residuals: Vec<(Projector, Option<f64>)>,
     /// Per-patch sweep counts on [`LinsolveRoute::PatchLocal`] (empty on
     /// [`LinsolveRoute::GlobalKrylov`]).
     pub sweeps: Vec<(Projector, usize)>,
@@ -140,6 +164,19 @@ where
         }
     }
     Ok(current)
+}
+
+/// Validate `options.residual_check` once per entry point.
+///
+/// Rejecting a `RandomProbe` configuration here, before routing, keeps the same
+/// `LinsolveOptions` legal or illegal on every route; previously the
+/// `GlobalKrylov` route (which ignores the variant) accepted rank/samples/tol
+/// values that the patch-local route rejects.
+fn validate_residual_check(options: &LinsolveOptions, operation: &'static str) -> Result<()> {
+    options
+        .residual_check
+        .validate()
+        .map_err(|source| PartitionedTreeTNError::InvalidResidualCheck { operation, source })
 }
 
 fn contraction_options_from_linsolve(options: &LinsolveOptions) -> ContractionOptions {
@@ -240,8 +277,13 @@ where
 ///   costs: one truncated sum per Krylov vector, and convergence is not
 ///   certified.
 ///
-/// On both routes, [`PartitionedLinsolveResult::residual`] is the residual of
-/// the whole coupled system, not the maximum of per-patch residuals. No
+/// On [`LinsolveRoute::PatchLocal`], [`PartitionedLinsolveResult::residual`] is
+/// normally the residual of the whole coupled system, not the maximum of
+/// per-patch residuals. Under
+/// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+/// it is instead the maximum per-patch probe ratio (an estimator, not a bound).
+/// [`LinsolveRoute::GlobalKrylov`] always computes the full relative residual
+/// and ignores the random-probe variant. No
 /// solution patch is created where there is neither an operator block nor a
 /// right-hand-side block, and [`PartitionedLinsolveResult::solution`] preserves
 /// `rhs.coverage()` when compatible (`None` stays `None`, and full-domain
@@ -255,6 +297,10 @@ where
 /// [`PartitionedTreeTNError::OutsideCoverage`] when `rhs` carries a partial
 /// coverage that does not cover the full domain (matching
 /// [`PartitionedTreeTN::norm`]),
+/// [`PartitionedTreeTNError::InvalidResidualCheck`] when
+/// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+/// has `rank = 0`, `samples = 0`, or a negative or non-finite `tol` (the typed
+/// [`ResidualCheckError`](tensor4all_treetn::ResidualCheckError) is its source),
 /// [`PartitionedTreeTNError::InvalidOptions`] when mappings are half-specified
 /// or `a0 == 0` on a patch with no operator block, or
 /// [`PartitionedTreeTNError::TreeTN`] (preserving the underlying
@@ -309,7 +355,7 @@ where
 ///     .with_nfullsweeps(3);
 /// let res = partitioned_linsolve(&op, &rhs, init, &0usize, opts, Some(in_map), Some(out_map))?;
 /// assert_eq!(res.route, LinsolveRoute::PatchLocal);
-/// assert!(res.residual < 1.0e-8);
+/// assert!(res.residual.expect("residual computed") < 1.0e-8);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn partitioned_linsolve<V>(
@@ -324,6 +370,7 @@ pub fn partitioned_linsolve<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug + 'static,
 {
+    validate_residual_check(&options, "partitioned_linsolve")?;
     match analyze_route(
         "partitioned_linsolve",
         operator,
@@ -366,9 +413,11 @@ where
 ///   independently across `lanes` using a lane-local explicit [`Session`] and
 ///   [`square_linsolve_on_session`] without entering the process-global
 ///   backend. Output patches, per-patch residuals, sweep counts, and the
-///   global relative residual are assembled in canonical patch order, and the
+///   global residual are assembled in canonical patch order, and the
 ///   first error in canonical order is returned, independent of lane count and
-///   index allocation order.
+///   index allocation order. Under
+///   [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+///   the assembled global residual is the maximum per-patch probe ratio.
 /// - On [`LinsolveRoute::GlobalKrylov`] (when any operator block couples
 ///   distinct state patches or overlaps a state patch non-exactly), this
 ///   function falls back to the serial [`partitioned_linsolve`] global Krylov
@@ -397,6 +446,10 @@ where
 /// [`PartitionedTreeTNError::OutsideCoverage`] when `rhs` carries a partial
 /// coverage that does not cover the full domain (matching
 /// [`PartitionedTreeTN::norm`]),
+/// [`PartitionedTreeTNError::InvalidResidualCheck`] when
+/// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+/// has `rank = 0`, `samples = 0`, or a negative or non-finite `tol` (the typed
+/// [`ResidualCheckError`](tensor4all_treetn::ResidualCheckError) is its source),
 /// [`PartitionedTreeTNError::InvalidOptions`] when mappings are half-specified
 /// or `a0 == 0` on a patch with no operator block,
 /// [`PartitionedTreeTNError::LaneFanOut`] when the lane executor fails on
@@ -468,7 +521,7 @@ where
 ///     Some(out_map),
 /// )?;
 /// assert_eq!(res.route, LinsolveRoute::PatchLocal);
-/// assert!(res.residual < 1.0e-8);
+/// assert!(res.residual.expect("residual computed") < 1.0e-8);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[allow(clippy::too_many_arguments)] // INVARIANT: mirrors partitioned_linsolve with lanes prepended.
@@ -485,6 +538,7 @@ pub fn partitioned_linsolve_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug + 'static,
 {
+    validate_residual_check(&options, "partitioned_linsolve_on_lanes")?;
     match analyze_route(
         "partitioned_linsolve_on_lanes",
         operator,
@@ -524,7 +578,7 @@ where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
     bp_norm: f64,
-    patch_res: f64,
+    patch_res: Option<f64>,
     sweeps: usize,
     converged: bool,
     subdomain: SubDomainTreeTN<V>,
@@ -573,25 +627,22 @@ where
                             .scale_on_session(AnyScalar::new_real(0.0), &mut session)
                             .map_err(PartitionedTreeTNError::from)?,
                     };
-                    let mut patch_options = options.clone();
-                    patch_options.check_residual = true;
                     let res = square_linsolve_on_session(
                         op_patch.data(),
                         rhs_patch.data(),
                         init_tree,
                         center,
-                        patch_options,
+                        options.clone(),
                         input_mapping.clone(),
                         output_mapping.clone(),
                         &mut session,
                     )
                     .map_err(PartitionedTreeTNError::from)?;
-                    let patch_res = res.residual.unwrap_or(f64::NAN);
                     let subdomain =
                         SubDomainTreeTN::new_on_session(res.solution, proj.clone(), &mut session)?;
                     Ok(PatchSolveOutput {
                         bp_norm,
-                        patch_res,
+                        patch_res: res.residual,
                         sweeps: res.sweeps,
                         converged: res.converged,
                         subdomain,
@@ -613,7 +664,7 @@ where
                         SubDomainTreeTN::new_on_session(sol_tree, proj.clone(), &mut session)?;
                     Ok(PatchSolveOutput {
                         bp_norm,
-                        patch_res: 0.0,
+                        patch_res: Some(0.0),
                         sweeps: 0,
                         converged: true,
                         subdomain,
@@ -644,8 +695,11 @@ where
     let mut patch_residuals = Vec::with_capacity(patches.len());
     let mut sweeps = Vec::with_capacity(patches.len());
     let mut all_converged = true;
+    let mut all_residuals_computed = true;
     let mut b_norm = 0.0_f64;
     let mut residual_abs = 0.0_f64;
+    let probe_mode = options.residual_check.is_random_probe();
+    let mut max_probe = 0.0_f64;
 
     for (patch_idx, slot) in per_patch.into_iter().enumerate() {
         let Some(result) = slot else {
@@ -658,7 +712,15 @@ where
         let out = result?;
         let (proj, _) = patches[patch_idx];
         b_norm = b_norm.hypot(out.bp_norm);
-        residual_abs = residual_abs.hypot(out.patch_res * out.bp_norm);
+        if let Some(patch_res) = out.patch_res {
+            if probe_mode {
+                max_probe = max_probe.max(patch_res);
+            } else {
+                residual_abs = residual_abs.hypot(patch_res * out.bp_norm);
+            }
+        } else {
+            all_residuals_computed = false;
+        }
         all_converged &= out.converged;
         patch_residuals.push((proj.clone(), out.patch_res));
         sweeps.push((proj.clone(), out.sweeps));
@@ -667,10 +729,14 @@ where
 
     let solution = PartitionedTreeTN::from_subdomains(solution_patches)?
         .preserve_compatible_coverage(rhs.coverage())?;
-    let residual = if b_norm == 0.0 {
-        0.0
+    let residual = if !all_residuals_computed {
+        None
+    } else if probe_mode {
+        Some(max_probe)
+    } else if b_norm == 0.0 {
+        Some(0.0)
     } else {
-        residual_abs / b_norm
+        Some(residual_abs / b_norm)
     };
 
     Ok(PartitionedLinsolveResult {
@@ -701,7 +767,10 @@ where
     let mut patch_residuals = Vec::new();
     let mut sweeps = Vec::new();
     let mut all_converged = true;
+    let mut all_residuals_computed = true;
     let mut residual_abs = 0.0_f64;
+    let probe_mode = options.residual_check.is_random_probe();
+    let mut max_probe = 0.0_f64;
 
     for (proj, rhs_patch) in rhs {
         let bp_norm = rhs_patch.norm()?;
@@ -714,22 +783,27 @@ where
                     .scale(AnyScalar::new_real(0.0))
                     .map_err(PartitionedTreeTNError::from)?,
             };
-            let mut patch_options = options.clone();
-            patch_options.check_residual = true;
             let res = square_linsolve(
                 op_patch.data(),
                 rhs_patch.data(),
                 init_tree,
                 center,
-                patch_options,
+                options.clone(),
                 input_mapping.clone(),
                 output_mapping.clone(),
             )
             .map_err(PartitionedTreeTNError::from)?;
-            let patch_res = res.residual.unwrap_or(f64::NAN);
-            residual_abs = residual_abs.hypot(patch_res * bp_norm);
+            if let Some(patch_res) = res.residual {
+                if probe_mode {
+                    max_probe = max_probe.max(patch_res);
+                } else {
+                    residual_abs = residual_abs.hypot(patch_res * bp_norm);
+                }
+            } else {
+                all_residuals_computed = false;
+            }
             all_converged &= res.converged;
-            patch_residuals.push((proj.clone(), patch_res));
+            patch_residuals.push((proj.clone(), res.residual));
             sweeps.push((proj.clone(), res.sweeps));
             solution_patches.push(SubDomainTreeTN::new(res.solution, proj.clone())?);
         } else {
@@ -745,7 +819,7 @@ where
                 .data()
                 .scale(inv_a0)
                 .map_err(PartitionedTreeTNError::from)?;
-            patch_residuals.push((proj.clone(), 0.0));
+            patch_residuals.push((proj.clone(), Some(0.0)));
             sweeps.push((proj.clone(), 0));
             solution_patches.push(SubDomainTreeTN::new(sol_tree, proj.clone())?);
         }
@@ -753,10 +827,14 @@ where
 
     let solution = PartitionedTreeTN::from_subdomains(solution_patches)?
         .preserve_compatible_coverage(rhs.coverage())?;
-    let residual = if b_norm == 0.0 {
-        0.0
+    let residual = if !all_residuals_computed {
+        None
+    } else if probe_mode {
+        Some(max_probe)
+    } else if b_norm == 0.0 {
+        Some(0.0)
     } else {
-        residual_abs / b_norm
+        Some(residual_abs / b_norm)
     };
 
     Ok(PartitionedLinsolveResult {
@@ -891,7 +969,7 @@ where
     Ok(PartitionedLinsolveResult {
         solution,
         converged: gmres_res.converged,
-        residual,
+        residual: Some(residual),
         patch_residuals: Vec::new(),
         sweeps: Vec::new(),
         krylov_iterations: gmres_res.iterations,

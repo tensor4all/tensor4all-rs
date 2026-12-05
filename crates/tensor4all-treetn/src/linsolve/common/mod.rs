@@ -13,7 +13,8 @@ pub use environment::{EnvironmentCache, NetworkTopology};
 pub use local_solver::LocalSolver;
 pub(crate) use local_solver::{solve_local_system, solve_local_system_on_session};
 pub use options::{
-    GmresToleranceMode, LinsolveOptions, ResidualEnrichment, ResidualEnrichmentRangeError,
+    GmresToleranceMode, LinsolveOptions, ResidualCheck, ResidualCheckError, ResidualEnrichment,
+    ResidualEnrichmentRangeError,
 };
 pub use projected_operator::ProjectedOperator;
 pub(crate) use projected_operator::{GlobalProjectedOps, ProjectedTensorOps, SessionProjectedOps};

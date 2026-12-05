@@ -358,7 +358,9 @@ fn one_site_als_zero_sweeps_and_skipped_residual() {
             .unwrap()
             < 1e-12
     );
-    let mut options = p.options(1).with_residual_check(false);
+    let mut options = p
+        .options(1)
+        .with_residual_check(tensor4all_treetn::ResidualCheck::Off);
     options.convergence_tol = None;
     let result = p.solve(p.init.clone(), 0, options);
     assert!(result.residual.is_none());
@@ -512,7 +514,7 @@ fn one_site_als_absolute_local_tolerance_and_required_residual() {
         0,
         p.options(3)
             .with_gmres_absolute_tolerance()
-            .with_residual_check(false),
+            .with_residual_check(tensor4all_treetn::ResidualCheck::Off),
     );
     p.assert_solution(&result);
     assert!(result.residual.is_some());
@@ -764,7 +766,7 @@ fn a_single_index_mapping_is_rejected_before_the_identity_shortcut() {
         .options(1)
         .with_nsite(2)
         .with_coefficients(2.0, 0.0)
-        .with_residual_check(false);
+        .with_residual_check(tensor4all_treetn::ResidualCheck::Off);
     assert!(options.convergence_tol.is_some());
     let options = LinsolveOptions {
         convergence_tol: None,
@@ -809,7 +811,7 @@ fn non_finite_coefficients_are_rejected_before_the_identity_shortcut() {
             ..p.options(1)
                 .with_nsite(2)
                 .with_coefficients(a0, 0.0)
-                .with_residual_check(false)
+                .with_residual_check(tensor4all_treetn::ResidualCheck::Off)
         };
         let error = square_linsolve(
             &p.operator,
@@ -845,7 +847,7 @@ fn two_site_truncation_options_are_rejected_before_the_identity_shortcut() {
             ..options
                 .with_nsite(2)
                 .with_coefficients(1.0, 0.0)
-                .with_residual_check(false)
+                .with_residual_check(tensor4all_treetn::ResidualCheck::Off)
         };
         let error = square_linsolve(
             &p.operator,
@@ -909,7 +911,7 @@ fn identity_only_solve_divides_by_a_tiny_or_huge_a0_without_overflow() {
                 ..p.options(1)
                     .with_nsite(nsite)
                     .with_coefficients(AnyScalar::new_complex(a0.re, a0.im), 0.0)
-                    .with_residual_check(false)
+                    .with_residual_check(tensor4all_treetn::ResidualCheck::Off)
             };
             let result = p.solve(p.init.clone(), 0, options);
             assert_eq!(result.sweeps, if nsite == 2 { 0 } else { 1 });
