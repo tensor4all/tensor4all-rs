@@ -466,7 +466,7 @@ fn routes_and_global_residual() {
         assert_eq!(probe.route, LinsolveRoute::GlobalKrylov, "{entry}");
         assert!(probe.converged, "{entry}");
         assert!(probe.patch_residuals.is_empty(), "{entry}");
-        assert_eq!(probe.sweeps, full_res.sweeps, "{entry}");
+        assert!(probe.sweeps.is_empty(), "{entry}");
         assert_eq!(
             probe.residual.expect("full residual computed"),
             full_residual,
@@ -505,7 +505,7 @@ fn routes_and_global_residual() {
         for (entry, err) in [("serial", serial_err), ("lanes", lanes_err)] {
             match err {
                 PartitionedTreeTNError::InvalidResidualCheck { source, .. } => {
-                    assert_eq!(format!("{source:?}"), format!("{expected:?}"), "{entry}");
+                    assert_probe_error_eq(&source, &expected);
                 }
                 other => panic!("{entry}: unexpected error for {bad_check:?}: {other:?}"),
             }
@@ -897,6 +897,20 @@ fn patch_local_honours_check_residual_false_and_truncated_residual() {
     );
 }
 
+/// Typed equality of residual-check errors; NaN `tol` is compared by bits.
+fn assert_probe_error_eq(
+    got: &tensor4all_treetn::ResidualCheckError,
+    want: &tensor4all_treetn::ResidualCheckError,
+) {
+    use tensor4all_treetn::ResidualCheckError as E;
+    match (got, want) {
+        (E::InvalidTol { tol: g }, E::InvalidTol { tol: w }) if w.is_nan() => {
+            assert_eq!(g.to_bits(), w.to_bits());
+        }
+        _ => assert_eq!(got, want),
+    }
+}
+
 #[test]
 fn partitioned_linsolve_rejects_invalid_random_probe_options_on_patch_local_route() {
     use hataori_tenferro::TenferroLanes;
@@ -982,10 +996,14 @@ fn partitioned_linsolve_rejects_invalid_random_probe_options_on_patch_local_rout
             Some(output_mapping.clone()),
         )
         .expect_err("serial entry point must reject invalid probe options");
-        assert!(
-            matches!(error, PartitionedTreeTNError::InvalidResidualCheck { .. }),
-            "unexpected serial error for {check:?}: {error:?}"
-        );
+        let expected = check.validate().unwrap_err();
+        match error {
+            PartitionedTreeTNError::InvalidResidualCheck { source, operation } => {
+                assert_eq!(operation, "partitioned_linsolve");
+                assert_probe_error_eq(&source, &expected);
+            }
+            other => panic!("unexpected serial error for {check:?}: {other:?}"),
+        }
 
         let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
         let error = partitioned_linsolve_on_lanes(
@@ -999,9 +1017,12 @@ fn partitioned_linsolve_rejects_invalid_random_probe_options_on_patch_local_rout
             Some(output_mapping.clone()),
         )
         .expect_err("lanes entry point must reject invalid probe options");
-        assert!(
-            matches!(error, PartitionedTreeTNError::InvalidResidualCheck { .. }),
-            "unexpected lanes error for {check:?}: {error:?}"
-        );
+        match error {
+            PartitionedTreeTNError::InvalidResidualCheck { source, operation } => {
+                assert_eq!(operation, "partitioned_linsolve_on_lanes");
+                assert_probe_error_eq(&source, &expected);
+            }
+            other => panic!("unexpected lanes error for {check:?}: {other:?}"),
+        }
     }
 }

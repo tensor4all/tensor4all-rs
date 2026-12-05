@@ -75,7 +75,10 @@ where
     ///
     /// On [`LinsolveRoute::PatchLocal`] with `ResidualCheck::Off` and
     /// `convergence_tol = None`, this is `false` (meaning "not checked",
-    /// matching `square_linsolve`).
+    /// matching `square_linsolve`). Under
+    /// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+    /// on [`LinsolveRoute::PatchLocal`] it is the AND of the per-patch
+    /// `probe_residual < tol` verdicts.
     pub converged: bool,
     /// Residual of the whole coupled system.
     ///
