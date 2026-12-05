@@ -1,7 +1,7 @@
 use num_complex::Complex64;
 use tensor4all_core::{
     axpby_on_session, contract_with_options_on_session, AnyScalar, ContractionOptions, DynIndex,
-    IdxTensor, IndexLike,
+    IdxTensor, IndexLike, TensorIndex,
 };
 use tensor4all_tensorbackend::{explicit::Session, CpuEngine, TensorElement};
 
@@ -473,4 +473,42 @@ fn a_delta_met_by_no_renamed_leg_is_refused_rather_than_densified() {
         &[]
     )
     .is_err());
+}
+
+#[test]
+fn joined_renamed_factors_keep_a_retained_batch_leg() {
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let [s, t, l, r, x, batch] = [2, 2, 3, 3, 2, 4].map(DynIndex::new_dyn);
+    let delta = compact_gap_delta(&s, &t, &l, &r, 1.5);
+    let dense_equivalent = dense_gap_delta(&s, &t, &l, &r, 1.5, 1.0);
+    let site = dense(&[&s, &batch], 0.4);
+    let left = dense(&[&l, &batch], -0.3);
+    let other = dense(&[&x, &batch], 0.7);
+    let retained = [batch.clone()];
+
+    // Both classes rename a leg of a factor that also carries the retained
+    // batch leg; joining those two factors must keep it, with or without a
+    // third factor that carries it too.
+    for factors in [
+        vec![&delta, &site, &left],
+        vec![&delta, &site, &left, &other],
+        vec![&other, &left, &delta, &site],
+    ] {
+        let mut dense_factors = factors.clone();
+        let position = dense_factors
+            .iter()
+            .position(|&factor| std::ptr::eq(factor, &delta))
+            .unwrap();
+        dense_factors[position] = &dense_equivalent;
+        let expected = contract_dense(&mut session, &dense_factors, &retained);
+        let result =
+            contract_with_structured_deltas_on_session(&mut session, &factors, &retained).unwrap();
+        assert!(result.external_indices().contains(&batch));
+        assert!(
+            max_difference(&mut session, &result, &expected) < 1e-12,
+            "{} factors",
+            factors.len()
+        );
+    }
 }

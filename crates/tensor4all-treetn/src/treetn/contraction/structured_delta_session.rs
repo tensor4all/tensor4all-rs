@@ -269,11 +269,11 @@ pub(in crate::treetn) fn contract_with_structured_deltas_on_session(
         match carrier {
             Some(carrier) => {
                 for &other in targets.iter().skip(1) {
-                    factors[carrier] = contract_pair_on_session(
+                    factors[carrier] = join_keeping_retained(
                         session,
                         &factors[carrier],
                         &factors[other],
-                        PairwiseContractionOptions::new(),
+                        retained,
                     )?;
                     removed.push(other);
                 }
@@ -310,6 +310,39 @@ pub(in crate::treetn) fn contract_with_structured_deltas_on_session(
     }
     let refs: Vec<&IdxTensor> = factors.iter().collect();
     contract(session, &refs)
+}
+
+/// Contract two factors a delta joined, keeping every retained leg both carry.
+///
+/// A pairwise contraction sums over every shared leg, so a retained (batch)
+/// leg shared by both factors is kept through the retained-index contraction
+/// instead. Without one, the factors share at most legs a dense contraction
+/// would also sum over, and the pairwise contraction is used.
+fn join_keeping_retained(
+    session: &mut Session<'_>,
+    left: &IdxTensor,
+    right: &IdxTensor,
+    retained: &[DynIndex],
+) -> Result<IdxTensor> {
+    let (left_legs, right_legs) = (left.external_indices(), right.external_indices());
+    let shared: Vec<DynIndex> = retained
+        .iter()
+        .filter(|&leg| left_legs.contains(leg) && right_legs.contains(leg))
+        .cloned()
+        .collect();
+    if shared.is_empty() {
+        return Ok(contract_pair_on_session(
+            session,
+            left,
+            right,
+            PairwiseContractionOptions::new(),
+        )?);
+    }
+    Ok(contract_with_options_on_session(
+        session,
+        &[left, right],
+        ContractionOptions::new().with_retain_indices(&shared),
+    )?)
 }
 
 /// How one two-leg class of a delta is applied.
