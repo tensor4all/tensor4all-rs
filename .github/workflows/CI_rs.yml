@@ -394,6 +394,9 @@ jobs:
       - name: Test SRC benchmark gate runner
         run: python3 scripts/test-run-src-benchmark-gates.py
 
+      - name: Test ACI sum benchmark runner
+        run: python3 scripts/test-run-sum-benchmark.py
+
   rollup-rs:
     runs-on: ubuntu-latest
     needs:
