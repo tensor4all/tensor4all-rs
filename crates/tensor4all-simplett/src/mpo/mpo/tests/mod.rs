@@ -49,7 +49,7 @@ fn test_mpo_empty_and_single_site_constructors() {
         .contains("MPO is empty"));
 
     let single = MPO::<f64>::constant(&[(2, 3)], 4.0).unwrap();
-    assert_eq!(single.site_dim(0), (2, 3));
+    assert_eq!(single.site_dim(0).unwrap(), (2, 3));
     assert_eq!(single.link_dims(), Vec::<usize>::new());
     assert_eq!(single.evaluate(&[1, 2]).unwrap(), 4.0);
     assert_eq!(single.scale(0.5).evaluate(&[1, 2]).unwrap(), 2.0);

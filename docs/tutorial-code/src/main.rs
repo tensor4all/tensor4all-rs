@@ -23,10 +23,10 @@ where
     if !tt.is_empty() {
         let mut indices = vec![0; tt.len()];
         if tt.len() > 1 {
-            indices[1] = 1.min(tt.site_dim(1).saturating_sub(1));
+            indices[1] = 1.min(tt.site_dim(1).unwrap_or(1).saturating_sub(1));
         }
         if tt.len() > 2 {
-            indices[2] = 2.min(tt.site_dim(2).saturating_sub(1));
+            indices[2] = 2.min(tt.site_dim(2).unwrap_or(1).saturating_sub(1));
         }
 
         let value = tt.evaluate(&indices).unwrap();

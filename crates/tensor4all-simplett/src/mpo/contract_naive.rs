@@ -64,8 +64,8 @@ where
 
     // Validate shared dimensions
     for i in 0..n {
-        let (_, s2_a) = mpo_a.site_dim(i);
-        let (s1_b, _) = mpo_b.site_dim(i);
+        let (_, s2_a) = mpo_a.site_dim(i)?;
+        let (s1_b, _) = mpo_b.site_dim(i)?;
         if s2_a != s1_b {
             return Err(MPOError::SharedDimensionMismatch {
                 site: i,
