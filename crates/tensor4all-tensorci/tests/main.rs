@@ -6,6 +6,7 @@
 mod batched_request_sequence;
 mod global_pivot_coordinate_search;
 mod issue1358_chain_global_residual;
+mod matrix_cache_layout;
 mod matrix_tci2;
 mod rng_stream_contract;
 mod rook_four_site_ridge;

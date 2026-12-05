@@ -368,7 +368,7 @@ fn main() -> anyhow::Result<()> {
         .with_gmres_restart_dim(gmres_restart_dim)
         .with_max_bond_dim(state_bond_dim)
         .with_svd_policy(SvdTruncationPolicy::new(0.0))
-        .with_residual_check(false);
+        .with_residual_check(tensor4all_treetn::ResidualCheck::Off);
 
     let full_start = Instant::now();
     let full_result = square_linsolve(

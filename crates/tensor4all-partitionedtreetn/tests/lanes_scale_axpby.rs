@@ -10,7 +10,8 @@ use num_complex::{Complex32, Complex64};
 use tenferro_cpu::CpuEngine;
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
 use tensor4all_partitionedtreetn::{
-    PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
+    DerivationKind, DerivedRegion, DerivedTag, PartitionedTreeTN, PartitionedTreeTNError,
+    Projector, SubDomainTreeTN,
 };
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::{TreeTN, TruncationOptions};
@@ -1220,4 +1221,170 @@ fn scale_and_axpby_truncated_on_lanes_canonical_first_error_order() {
             "expected DTypeMismatch from p00 on {lane_count} lanes, got {err_axpby_dtype:?}"
         );
     }
+}
+
+#[test]
+fn axpby_truncated_on_lanes_rejects_center_dtype_topology_and_unprojected_item_sites() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+    let p00 = Projector::from_pairs([(k.clone(), 0), (s.clone(), 0)]).unwrap();
+    let make = |tree| {
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(tree, p00.clone()).unwrap()).unwrap()
+    };
+    let real = make(make_f64_chain(&k, &s, &x, 2, 1.0));
+    let cplx = make(make_c64_chain(&k, &s, &x, 2, 1.0));
+    let a = AnyScalar::new_real(1.0);
+    let opts = TruncationOptions::default().with_max_bond_dim(2);
+    let mut lanes = make_lanes(2);
+
+    // Center that is not a node of the shared topology.
+    let err = real
+        .axpby_truncated_on_lanes(a.clone(), &real, a.clone(), &99, opts, None, &mut lanes)
+        .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidCenter));
+
+    // Operand dtypes differ (f64 vs Complex64).
+    let err = real
+        .axpby_truncated_on_lanes(a.clone(), &cplx, a.clone(), &0, opts, None, &mut lanes)
+        .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::DTypeMismatch { .. }));
+
+    // Different tree structure (single node instead of a 3-node chain).
+    let single = make(
+        TreeTN::from_tensors(
+            vec![
+                IdxTensor::from_dense(vec![k.clone(), s.clone(), x.clone()], vec![1.0_f64; 8])
+                    .unwrap(),
+            ],
+            vec![0usize],
+        )
+        .unwrap(),
+    );
+    assert!(real
+        .axpby_truncated_on_lanes(a.clone(), &single, a.clone(), &0, opts, None, &mut lanes)
+        .is_err());
+
+    // Item site that is projected in one patch but not in the other.
+    let only_k = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::new(
+            make_f64_chain(&k, &s, &x, 2, 2.0),
+            Projector::from_pairs([(k.clone(), 1)]).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let err = real
+        .axpby_truncated_on_lanes(
+            a.clone(),
+            &only_k,
+            a,
+            &0,
+            opts,
+            Some(std::slice::from_ref(&s)),
+            &mut lanes,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        PartitionedTreeTNError::InvalidItemSites { .. }
+    ));
+}
+
+#[test]
+fn axpby_truncated_on_lanes_rejects_derived_regions_on_either_operand() {
+    let site = DynIndex::new_dyn(4);
+    let p0 = Projector::from_pairs([(site.clone(), 0)]).unwrap();
+    let p1 = Projector::from_pairs([(site.clone(), 1)]).unwrap();
+    let tree = TreeTN::from_tensors(
+        vec![IdxTensor::from_dense(vec![site.clone()], vec![1.0_f64, 2.0, 3.0, 4.0]).unwrap()],
+        vec![0usize],
+    )
+    .unwrap();
+    let plain =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(tree, p0.clone()).unwrap()).unwrap();
+    let derived = plain
+        .clone()
+        .with_derived_regions(vec![DerivedRegion {
+            target: p1,
+            sources: vec![p0],
+            tag: DerivedTag(1),
+            tag_name: "derived".to_string(),
+            kind: DerivationKind::Exact,
+        }])
+        .unwrap();
+    let a = AnyScalar::new_real(1.0);
+    let opts = TruncationOptions::default();
+    let mut lanes = make_lanes(2);
+    for (lhs, rhs) in [(&derived, &plain), (&plain, &derived)] {
+        let err = lhs
+            .axpby_truncated_on_lanes(a.clone(), rhs, a.clone(), &0, opts, None, &mut lanes)
+            .unwrap_err();
+        assert!(matches!(err, PartitionedTreeTNError::DerivedRegion { .. }));
+    }
+}
+
+#[test]
+fn axpby_truncated_on_lanes_reports_scale_errors_for_complex_scalar_on_real_chain() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+    let p00 = Projector::from_pairs([(k.clone(), 0), (s.clone(), 0)]).unwrap();
+    let p10 = Projector::from_pairs([(k.clone(), 1), (s.clone(), 0)]).unwrap();
+    let part = |proj: &Projector, seed: f64| {
+        PartitionedTreeTN::from_subdomain(
+            SubDomainTreeTN::new(make_f64_chain(&k, &s, &x, 2, seed), proj.clone()).unwrap(),
+        )
+        .unwrap()
+    };
+    let (left, right) = (part(&p00, 1.0), part(&p00, 2.0));
+    let right_disjoint = part(&p10, 3.0);
+
+    let real = AnyScalar::new_real(1.0);
+    let cplx = AnyScalar::new_complex(0.5, 0.5);
+    let opts = TruncationOptions::default().with_max_bond_dim(2);
+    let mut lanes = make_lanes(2);
+    let mut run = |l: &PartitionedTreeTN<usize>,
+                   a: &AnyScalar,
+                   r: &PartitionedTreeTN<usize>,
+                   b: &AnyScalar| {
+        l.axpby_truncated_on_lanes(a.clone(), r, b.clone(), &0, opts, None, &mut lanes)
+    };
+
+    // Both patches present: complex `a`, then complex `b`.
+    for (a, b) in [(&cplx, &real), (&real, &cplx)] {
+        let err = run(&left, a, &right, b).unwrap_err();
+        assert!(matches!(err, PartitionedTreeTNError::DTypeMismatch { .. }));
+    }
+    // Left-only and right-only patches (disjoint supports).
+    let err = run(&left, &cplx, &right_disjoint, &real).unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::DTypeMismatch { .. }));
+    let err = run(&left, &real, &right_disjoint, &cplx).unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::DTypeMismatch { .. }));
+}
+
+#[test]
+fn axpby_truncated_on_lanes_keeps_unclipped_patches_when_coverage_already_matches() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+    let p00 = Projector::from_pairs([(k.clone(), 0), (s.clone(), 0)]).unwrap();
+    let part = |seed: f64| {
+        PartitionedTreeTN::from_subdomain(
+            SubDomainTreeTN::new(make_f64_chain(&k, &s, &x, 2, seed), p00.clone()).unwrap(),
+        )
+        .unwrap()
+        .with_coverage(vec![p00.clone()])
+        .unwrap()
+    };
+    let (left, right) = (part(1.0), part(2.0));
+    let a = AnyScalar::new_real(1.5);
+    let b = AnyScalar::new_real(-0.5);
+    let opts = TruncationOptions::default().with_max_bond_dim(2);
+    let mut lanes = make_lanes(2);
+    let res = left
+        .axpby_truncated_on_lanes(a, &right, b, &0, opts, None, &mut lanes)
+        .unwrap();
+    assert_eq!(res.len(), 1);
+    assert_eq!(res.coverage(), Some(&[p00][..]));
 }

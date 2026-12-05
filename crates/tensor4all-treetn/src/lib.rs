@@ -159,8 +159,8 @@ pub use linsolve::{
     relative_linear_system_residual, relative_linear_system_residual_on_session, square_linsolve,
     square_linsolve_on_session, EnvironmentCache, GmresToleranceMode, LinsolveOptions,
     LinsolveVerifyReport, LocalSolver, NetworkTopology, NodeVerifyDetail, ProjectedOperator,
-    ProjectedState, ResidualEnrichment, ResidualEnrichmentRangeError, SquareLinsolveResult,
-    SquareLinsolveUpdater,
+    ProjectedState, ResidualCheck, ResidualCheckError, ResidualEnrichment,
+    ResidualEnrichmentRangeError, SquareLinsolveResult, SquareLinsolveUpdater,
 };
 
 use petgraph::graph::NodeIndex;

@@ -35,7 +35,7 @@ def main():
             # adds this temporary consumer to its private copy of the lock.
             shutil.copy(root / "Cargo.lock", probe / "Cargo.lock")
             command = ["cargo", "tree", "--manifest-path", str(probe / "Cargo.toml"),
-                       "-e", "normal,build,features", "--prefix", "none"]
+                       "-e", "normal,build,features", "--prefix", "none", "--color", "never"]
             if args.offline:
                 command.append("--offline")
             result = subprocess.run(command, text=True, capture_output=True, check=True)

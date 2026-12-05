@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use num_complex::Complex64;
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorVectorSpace};
 use tensor4all_partitionedtreetn::{
-    partitioned_linsolve, LinsolveRoute, PartitionedTreeTN, Projector, SubDomainTreeTN,
+    partitioned_linsolve, LinsolveRoute, PartitionedTreeTN, PartitionedTreeTNError, Projector,
+    SubDomainTreeTN,
 };
 use tensor4all_treetn::{
     square_linsolve, IndexMapping, LinsolveOptions, TreeTN, TruncationOptions,
@@ -233,7 +234,7 @@ fn routes_and_global_residual() {
     assert_eq!(local_res.route, LinsolveRoute::PatchLocal);
     assert_eq!(local_res.krylov_iterations, 0);
     assert!(local_res.converged);
-    assert!(local_res.residual <= 10.0 * tolerance);
+    assert!(local_res.residual.expect("residual computed") <= 10.0 * tolerance);
     assert!(local_res.solution.contains(&p0));
     assert!(local_res.solution.contains(&p1));
     assert!(!local_res.solution.contains(&p2));
@@ -346,7 +347,7 @@ fn routes_and_global_residual() {
     )
     .unwrap();
     assert!(unproj_res.converged);
-    assert!(unproj_res.residual <= 10.0 * tolerance);
+    assert!(unproj_res.residual.expect("residual computed") <= 10.0 * tolerance);
     let unproj_err = unproj_res
         .solution
         .axpby(
@@ -384,7 +385,7 @@ fn routes_and_global_residual() {
     let coupled_res = partitioned_linsolve(
         &op_coupled,
         &b_coupled,
-        init,
+        init.clone(),
         &0usize,
         options.clone(),
         Some(input_mapping.clone()),
@@ -394,7 +395,7 @@ fn routes_and_global_residual() {
     assert_eq!(coupled_res.route, LinsolveRoute::GlobalKrylov);
     assert!(coupled_res.krylov_iterations > 0);
     assert!(coupled_res.converged);
-    assert!(coupled_res.residual <= 10.0 * tolerance);
+    assert!(coupled_res.residual.expect("residual computed") <= 10.0 * tolerance);
     assert!(coupled_res.solution.contains(&p0));
     assert!(coupled_res.solution.contains(&p1));
     assert!(!coupled_res.solution.contains(&p2));
@@ -409,6 +410,107 @@ fn routes_and_global_residual() {
         .norm()
         .unwrap();
     assert!(coupled_err <= 10.0 * tolerance);
+
+    // 3b. GlobalKrylov ignores a valid RandomProbe (it always reports the full
+    // relative residual) but rejects an invalid one, like the PatchLocal route,
+    // on both the serial and the lanes entry point.
+    use hataori_tenferro::TenferroLanes;
+    use tensor4all_partitionedtreetn::partitioned_linsolve_on_lanes;
+    use tensor4all_tensorbackend::CpuEngine;
+    let full_options = options
+        .clone()
+        .with_residual_check(tensor4all_treetn::ResidualCheck::full(
+            tensor4all_treetn::ApplyOptions::naive(),
+        ));
+    let full_res = partitioned_linsolve(
+        &op_coupled,
+        &b_coupled,
+        init.clone(),
+        &0usize,
+        full_options.clone(),
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    assert_eq!(full_res.route, LinsolveRoute::GlobalKrylov);
+    let full_residual = full_res.residual.expect("full residual computed");
+    let probe_options =
+        options
+            .clone()
+            .with_residual_check(tensor4all_treetn::ResidualCheck::random_probe(
+                2, 8, 42, 1.0e-8,
+            ));
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let serial_probe = partitioned_linsolve(
+        &op_coupled,
+        &b_coupled,
+        init.clone(),
+        &0usize,
+        probe_options.clone(),
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    let lanes_probe = partitioned_linsolve_on_lanes(
+        &mut lanes,
+        &op_coupled,
+        &b_coupled,
+        init.clone(),
+        &0usize,
+        probe_options,
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    for (entry, probe) in [("serial", &serial_probe), ("lanes", &lanes_probe)] {
+        assert_eq!(probe.route, LinsolveRoute::GlobalKrylov, "{entry}");
+        assert!(probe.converged, "{entry}");
+        assert!(probe.patch_residuals.is_empty(), "{entry}");
+        assert!(probe.sweeps.is_empty(), "{entry}");
+        assert_eq!(
+            probe.residual.expect("full residual computed"),
+            full_residual,
+            "{entry}"
+        );
+    }
+    for bad_check in [
+        tensor4all_treetn::ResidualCheck::random_probe(0, 8, 42, 1.0e-8),
+        tensor4all_treetn::ResidualCheck::random_probe(2, 0, 42, 1.0e-8),
+        tensor4all_treetn::ResidualCheck::random_probe(2, 8, 42, f64::NAN),
+        tensor4all_treetn::ResidualCheck::random_probe(2, 8, 42, f64::INFINITY),
+    ] {
+        let bad = options.clone().with_residual_check(bad_check.clone());
+        let serial_err = partitioned_linsolve(
+            &op_coupled,
+            &b_coupled,
+            init.clone(),
+            &0usize,
+            bad.clone(),
+            Some(input_mapping.clone()),
+            Some(output_mapping.clone()),
+        )
+        .unwrap_err();
+        let lanes_err = partitioned_linsolve_on_lanes(
+            &mut lanes,
+            &op_coupled,
+            &b_coupled,
+            init.clone(),
+            &0usize,
+            bad,
+            Some(input_mapping.clone()),
+            Some(output_mapping.clone()),
+        )
+        .unwrap_err();
+        let expected = bad_check.validate().unwrap_err();
+        for (entry, err) in [("serial", serial_err), ("lanes", lanes_err)] {
+            match err {
+                PartitionedTreeTNError::InvalidResidualCheck { source, .. } => {
+                    assert_probe_error_eq(&source, &expected);
+                }
+                other => panic!("{entry}: unexpected error for {bad_check:?}: {other:?}"),
+            }
+        }
+    }
 
     // 4. Coverage parity across both routes: full-domain coverage is preserved on
     // `solution`, and partial coverage is rejected with `OutsideCoverage`.
@@ -477,4 +579,450 @@ fn routes_and_global_residual() {
         err_coupled,
         tensor4all_partitionedtreetn::PartitionedTreeTNError::OutsideCoverage { .. }
     ));
+}
+
+#[test]
+fn patch_local_honours_check_residual_false_and_truncated_residual() {
+    use hataori_tenferro::TenferroLanes;
+    use tensor4all_core::SvdTruncationPolicy;
+    use tensor4all_partitionedtreetn::partitioned_linsolve_on_lanes;
+    use tensor4all_tensorbackend::CpuEngine;
+    use tensor4all_treetn::{apply_linear_operator, ApplyOptions, LinearOperator, ResidualCheck};
+
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let s0_in = DynIndex::new_dyn(2);
+    let s0_out = DynIndex::new_dyn(2);
+    let s1_in = DynIndex::new_dyn(2);
+    let s1_out = DynIndex::new_dyn(2);
+
+    let mut input_mapping = HashMap::new();
+    input_mapping.insert(
+        0usize,
+        IndexMapping {
+            true_index: s0.clone(),
+            internal_index: s0_in.clone(),
+        },
+    );
+    input_mapping.insert(
+        1usize,
+        IndexMapping {
+            true_index: s1.clone(),
+            internal_index: s1_in.clone(),
+        },
+    );
+    let mut output_mapping = HashMap::new();
+    output_mapping.insert(
+        0usize,
+        IndexMapping {
+            true_index: s0.clone(),
+            internal_index: s0_out.clone(),
+        },
+    );
+    output_mapping.insert(
+        1usize,
+        IndexMapping {
+            true_index: s1.clone(),
+            internal_index: s1_out.clone(),
+        },
+    );
+
+    // Patch 0 has a diagonal operator block; patch 1 has no operator block
+    // (solved in closed form as b_1 / a0).
+    let m00 = [
+        Complex64::new(0.2, 0.0),
+        Complex64::new(0.05, 0.0),
+        Complex64::new(0.03, 0.0),
+        Complex64::new(0.15, 0.0),
+    ];
+    let x0 = [Complex64::new(1.5, 0.0), Complex64::new(-0.75, 0.0)];
+    let x1 = [Complex64::new(0.5, 0.0), Complex64::new(2.0, 0.0)];
+    let ax0 = mat_vec2(&m00, &x0);
+    let p0 = Projector::from_pairs([(s0.clone(), 0)]).unwrap();
+    let p1 = Projector::from_pairs([(s0.clone(), 1)]).unwrap();
+
+    let op = PartitionedTreeTN::from_subdomain(make_op_block(
+        &s0_out, &s0_in, &s1_out, &s1_in, 0, 0, &m00,
+    ))
+    .unwrap();
+    let rhs = PartitionedTreeTN::from_subdomains(vec![
+        make_state_patch(&s0, &s1, 0, &[x0[0] - ax0[0], x0[1] - ax0[1]]),
+        make_state_patch(&s0, &s1, 1, &x1),
+    ])
+    .unwrap();
+    let x_exact = PartitionedTreeTN::from_subdomains(vec![
+        make_state_patch(&s0, &s1, 0, &x0),
+        make_state_patch(&s0, &s1, 1, &x1),
+    ])
+    .unwrap();
+    let init = rhs.scale(AnyScalar::new_real(0.0)).unwrap();
+
+    // 1. ResidualCheck::Off and convergence_tol = None: no residual computed
+    //    on either serial or lanes path.
+    let opts_no_res = LinsolveOptions::default()
+        .with_coefficients(AnyScalar::new_real(1.0), AnyScalar::new_real(-1.0))
+        .with_nfullsweeps(4)
+        .with_residual_check(ResidualCheck::Off);
+
+    let serial_no_res = partitioned_linsolve(
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        opts_no_res.clone(),
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    assert_eq!(serial_no_res.route, LinsolveRoute::PatchLocal);
+    assert!(serial_no_res.residual.is_none());
+    assert!(!serial_no_res.converged);
+    assert_eq!(
+        serial_no_res.patch_residuals,
+        vec![(p0.clone(), None), (p1.clone(), Some(0.0))]
+    );
+
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let lanes_no_res = partitioned_linsolve_on_lanes(
+        &mut lanes,
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        opts_no_res,
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    assert_eq!(lanes_no_res.route, LinsolveRoute::PatchLocal);
+    assert!(lanes_no_res.residual.is_none());
+    assert!(!lanes_no_res.converged);
+    assert_eq!(
+        lanes_no_res.patch_residuals,
+        vec![(p0.clone(), None), (p1.clone(), Some(0.0))]
+    );
+
+    for res in [&serial_no_res, &lanes_no_res] {
+        let err = res
+            .solution
+            .axpby(
+                AnyScalar::new_real(1.0),
+                &x_exact,
+                AnyScalar::new_real(-1.0),
+            )
+            .unwrap()
+            .norm()
+            .unwrap();
+        assert!(err < 1.0e-8, "err = {err:e}");
+    }
+
+    // 2. ResidualCheck::Full: default naive residual matches explicit naive,
+    //    and truncated zipup/fit residuals satisfy the analytical bound
+    //    |r_naive - r_trunc| <= |a1| * ||(A x)_naive - (A x)_trunc|| / ||b||.
+    let a1_abs = 1.0_f64;
+    let opts_default = LinsolveOptions::default()
+        .with_coefficients(AnyScalar::new_real(1.0), AnyScalar::new_real(-1.0))
+        .with_nfullsweeps(4);
+    let opts_naive = opts_default
+        .clone()
+        .with_residual_check(ResidualCheck::full(ApplyOptions::naive()));
+    let rtol = 1.0e-10;
+    let zipup_apply = ApplyOptions::zipup().with_svd_policy(SvdTruncationPolicy::new(rtol));
+    let fit_apply = ApplyOptions::fit().with_svd_policy(SvdTruncationPolicy::new(rtol));
+    let opts_zipup = opts_default
+        .clone()
+        .with_residual_check(ResidualCheck::full(zipup_apply.clone()));
+    let opts_fit = opts_default
+        .clone()
+        .with_residual_check(ResidualCheck::full(fit_apply.clone()));
+
+    let res_default = partitioned_linsolve(
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        opts_default,
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    let res_naive = partitioned_linsolve(
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        opts_naive,
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    let r_default = res_default.residual.expect("default residual computed");
+    let r_naive = res_naive.residual.expect("naive residual computed");
+    assert_eq!(r_default.to_bits(), r_naive.to_bits());
+
+    // Compute the analytical bound |a1| * ||(A x)_naive - (A x)_trunc|| / ||b||
+    // on patch 0 (patch 1 has no operator block).
+    let op_p0 = op.iter().next().unwrap().1.data();
+    let lin_op = LinearOperator::new(op_p0.clone(), input_mapping.clone(), output_mapping.clone());
+    let x_p0 = res_naive.solution.get(&p0).unwrap().data();
+    let b_norm = rhs.norm().unwrap();
+    let ax_naive = apply_linear_operator(&lin_op, x_p0, ApplyOptions::naive()).unwrap();
+
+    let analytical_bound = |apply_opts: ApplyOptions<usize>| -> f64 {
+        let ax_trunc = apply_linear_operator(&lin_op, x_p0, apply_opts).unwrap();
+        let diff = ax_naive
+            .axpby(
+                AnyScalar::new_real(1.0),
+                &ax_trunc,
+                AnyScalar::new_real(-1.0),
+            )
+            .unwrap();
+        a1_abs * diff.norm().unwrap() / b_norm
+    };
+
+    // Zipup works on both serial and lanes paths.
+    let serial_zipup = partitioned_linsolve(
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        opts_zipup.clone(),
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    let lanes_zipup = partitioned_linsolve_on_lanes(
+        &mut lanes,
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        opts_zipup,
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    let r_serial_zipup = serial_zipup.residual.expect("zipup serial residual");
+    let r_lanes_zipup = lanes_zipup.residual.expect("zipup lanes residual");
+    let zipup_bound =
+        analytical_bound(ApplyOptions::zipup().with_svd_policy(SvdTruncationPolicy::new(rtol)));
+    assert!(
+        zipup_bound <= 1.0e-8,
+        "zipup bound too large: {zipup_bound:e}"
+    );
+    assert!(
+        (r_serial_zipup - r_naive).abs() <= zipup_bound + 1.0e-14,
+        "serial zipup residual {r_serial_zipup:e} vs naive {r_naive:e} (bound {zipup_bound:e})"
+    );
+    assert!(
+        (r_lanes_zipup - r_naive).abs() <= zipup_bound + 1.0e-14,
+        "lanes zipup residual {r_lanes_zipup:e} vs naive {r_naive:e} (bound {zipup_bound:e})"
+    );
+
+    // 3. RandomProbe: an exact solution has a tiny probe ratio, the global
+    //    residual is the maximum patch ratio, and the lanes path matches the
+    //    serial path.
+    let opts_probe = LinsolveOptions::default()
+        .with_coefficients(AnyScalar::new_real(1.0), AnyScalar::new_real(-1.0))
+        .with_nfullsweeps(4)
+        .with_residual_check(ResidualCheck::random_probe(2, 8, 42, 1.0e-8));
+    let serial_probe = partitioned_linsolve(
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        opts_probe.clone(),
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    let serial_probe_residual = serial_probe.residual.expect("probe residual computed");
+    let expected_max = serial_probe
+        .patch_residuals
+        .iter()
+        .filter_map(|(_, residual)| *residual)
+        .fold(0.0_f64, f64::max);
+    assert_eq!(serial_probe_residual.to_bits(), expected_max.to_bits());
+    assert!(
+        serial_probe_residual < 1.0e-8,
+        "exact solution probe ratio = {serial_probe_residual:e}"
+    );
+    assert!(serial_probe.converged);
+    assert_eq!(serial_probe.patch_residuals.len(), 2);
+    assert!(serial_probe
+        .patch_residuals
+        .iter()
+        .all(|(_, residual)| residual.is_some()));
+
+    let lanes_probe = partitioned_linsolve_on_lanes(
+        &mut lanes,
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        opts_probe,
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    assert_eq!(lanes_probe.route, LinsolveRoute::PatchLocal);
+    assert_eq!(
+        lanes_probe
+            .residual
+            .expect("lanes probe residual")
+            .to_bits(),
+        serial_probe_residual.to_bits()
+    );
+    assert_eq!(lanes_probe.converged, serial_probe.converged);
+    assert_eq!(lanes_probe.patch_residuals, serial_probe.patch_residuals);
+
+    // Fit also works on the serial path.
+    let serial_fit = partitioned_linsolve(
+        &op,
+        &rhs,
+        init,
+        &0usize,
+        opts_fit,
+        Some(input_mapping),
+        Some(output_mapping),
+    )
+    .unwrap();
+    let r_serial_fit = serial_fit.residual.expect("fit serial residual");
+    let fit_bound =
+        analytical_bound(ApplyOptions::fit().with_svd_policy(SvdTruncationPolicy::new(rtol)));
+    assert!(fit_bound <= 1.0e-8, "fit bound too large: {fit_bound:e}");
+    assert!(
+        (r_serial_fit - r_naive).abs() <= fit_bound + 1.0e-14,
+        "serial fit residual {r_serial_fit:e} vs naive {r_naive:e} (bound {fit_bound:e})"
+    );
+}
+
+/// Typed equality of residual-check errors; NaN `tol` is compared by bits.
+fn assert_probe_error_eq(
+    got: &tensor4all_treetn::ResidualCheckError,
+    want: &tensor4all_treetn::ResidualCheckError,
+) {
+    use tensor4all_treetn::ResidualCheckError as E;
+    match (got, want) {
+        (E::InvalidTol { tol: g }, E::InvalidTol { tol: w }) if w.is_nan() => {
+            assert_eq!(g.to_bits(), w.to_bits());
+        }
+        _ => assert_eq!(got, want),
+    }
+}
+
+#[test]
+fn partitioned_linsolve_rejects_invalid_random_probe_options_on_patch_local_route() {
+    use hataori_tenferro::TenferroLanes;
+    use tensor4all_partitionedtreetn::partitioned_linsolve_on_lanes;
+    use tensor4all_tensorbackend::CpuEngine;
+    use tensor4all_treetn::ResidualCheck;
+
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let s0_in = DynIndex::new_dyn(2);
+    let s0_out = DynIndex::new_dyn(2);
+    let s1_in = DynIndex::new_dyn(2);
+    let s1_out = DynIndex::new_dyn(2);
+
+    let identity = [
+        Complex64::new(1.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(1.0, 0.0),
+    ];
+    let op = PartitionedTreeTN::from_subdomain(make_op_block(
+        &s0_out, &s0_in, &s1_out, &s1_in, 0, 0, &identity,
+    ))
+    .unwrap();
+    let rhs = PartitionedTreeTN::from_subdomains(vec![make_state_patch(
+        &s0,
+        &s1,
+        0,
+        &[Complex64::new(1.0, 0.0), Complex64::new(0.5, 0.0)],
+    )])
+    .unwrap();
+    let init = rhs.scale(AnyScalar::new_real(0.0)).unwrap();
+
+    let mut input_mapping = HashMap::new();
+    input_mapping.insert(
+        0usize,
+        IndexMapping {
+            true_index: s0.clone(),
+            internal_index: s0_in,
+        },
+    );
+    input_mapping.insert(
+        1usize,
+        IndexMapping {
+            true_index: s1.clone(),
+            internal_index: s1_in,
+        },
+    );
+    let mut output_mapping = HashMap::new();
+    output_mapping.insert(
+        0usize,
+        IndexMapping {
+            true_index: s0.clone(),
+            internal_index: s0_out,
+        },
+    );
+    output_mapping.insert(
+        1usize,
+        IndexMapping {
+            true_index: s1.clone(),
+            internal_index: s1_out,
+        },
+    );
+
+    for check in [
+        ResidualCheck::random_probe(0, 8, 42, 1.0e-8),
+        ResidualCheck::random_probe(2, 0, 42, 1.0e-8),
+        ResidualCheck::random_probe(2, 8, 42, f64::NAN),
+        ResidualCheck::random_probe(2, 8, 42, f64::INFINITY),
+    ] {
+        let options = LinsolveOptions::default()
+            .with_coefficients(AnyScalar::new_real(1.0), AnyScalar::new_real(1.0))
+            .with_nfullsweeps(2)
+            .with_residual_check(check.clone());
+
+        let error = partitioned_linsolve(
+            &op,
+            &rhs,
+            init.clone(),
+            &0usize,
+            options.clone(),
+            Some(input_mapping.clone()),
+            Some(output_mapping.clone()),
+        )
+        .expect_err("serial entry point must reject invalid probe options");
+        let expected = check.validate().unwrap_err();
+        match error {
+            PartitionedTreeTNError::InvalidResidualCheck { source, operation } => {
+                assert_eq!(operation, "partitioned_linsolve");
+                assert_probe_error_eq(&source, &expected);
+            }
+            other => panic!("unexpected serial error for {check:?}: {other:?}"),
+        }
+
+        let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+        let error = partitioned_linsolve_on_lanes(
+            &mut lanes,
+            &op,
+            &rhs,
+            init.clone(),
+            &0usize,
+            options,
+            Some(input_mapping.clone()),
+            Some(output_mapping.clone()),
+        )
+        .expect_err("lanes entry point must reject invalid probe options");
+        match error {
+            PartitionedTreeTNError::InvalidResidualCheck { source, operation } => {
+                assert_eq!(operation, "partitioned_linsolve_on_lanes");
+                assert_probe_error_eq(&source, &expected);
+            }
+            other => panic!("unexpected lanes error for {check:?}: {other:?}"),
+        }
+    }
 }

@@ -108,6 +108,21 @@ pub enum PartitionedTreeTNError {
         reason: &'static str,
     },
 
+    /// `LinsolveOptions::residual_check` holds invalid `RandomProbe` parameters.
+    ///
+    /// The typed cause is the `source`: match on it for `ZeroRank`,
+    /// `ZeroSamples` or `InvalidTol { tol }` (the rejected value is kept).
+    /// Rejected before routing, so every route gives the same diagnosis as
+    /// `square_linsolve`.
+    #[error("invalid {operation} options: {source}")]
+    InvalidResidualCheck {
+        /// Operation whose options were rejected.
+        operation: &'static str,
+        /// Why the residual check was rejected.
+        #[source]
+        source: tensor4all_treetn::ResidualCheckError,
+    },
+
     /// An operation is not supported on a patch with implicit-identity nodes.
     #[error("{operation} does not support implicit-identity patches: {reason}")]
     ImplicitIdentityUnsupported {
