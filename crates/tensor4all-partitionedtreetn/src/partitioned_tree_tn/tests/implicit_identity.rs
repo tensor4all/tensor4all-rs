@@ -1441,15 +1441,27 @@ fn full_patch_pairs_remain_bit_identical() {
 }
 
 #[test]
-fn admits_on_session_refuses_diagonal_target_on_lanes() {
-    // 1-node all-implicit operator contracted with diagonal target -> admits_on_session returns
-    // false, falling back cleanly to the exact session path which refuses diagonal storage.
+fn admits_on_session_contracts_diagonal_target_on_lanes() {
     let s_a = DynIndex::new_dyn(2);
     let s_b = DynIndex::new_dyn(2);
     let diag_target = PartitionedTreeTN::from_subdomain(
         SubDomainTreeTN::from_treetn(
             TreeTN::from_tensors(
-                vec![IdxTensor::from_diag(vec![s_a, s_b], vec![2.0_f64, 3.0]).unwrap()],
+                vec![
+                    IdxTensor::from_diag(vec![s_a.clone(), s_b.clone()], vec![2.0_f64, 3.0])
+                        .unwrap(),
+                ],
+                vec![0usize],
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let dense_target = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::from_treetn(
+            TreeTN::from_tensors(
+                vec![IdxTensor::from_dense(vec![s_a, s_b], vec![2.0_f64, 0.0, 0.0, 3.0]).unwrap()],
                 vec![0usize],
             )
             .unwrap(),
@@ -1470,16 +1482,19 @@ fn admits_on_session_refuses_diagonal_target_on_lanes() {
         .unwrap(),
     )
     .unwrap();
+    let options = ContractionOptions::default();
+    let expected = imp_op
+        .contract(&dense_target, &0, options.clone())
+        .unwrap()
+        .to_dense::<f64>()
+        .unwrap();
     let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
-    assert!(imp_op
-        .contract_on_lanes(
-            &diag_target,
-            &0,
-            ContractionOptions::default(),
-            None,
-            &mut lanes
-        )
-        .is_err());
+    let actual = imp_op
+        .contract_on_lanes(&diag_target, &0, options, None, &mut lanes)
+        .unwrap()
+        .to_dense::<f64>()
+        .unwrap();
+    assert_eq!(actual.sub(&expected).unwrap().maxabs().unwrap(), 0.0);
 }
 
 #[test]

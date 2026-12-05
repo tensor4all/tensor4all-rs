@@ -1033,6 +1033,11 @@ pub(crate) fn session_contraction_plan(
     if tensors.is_empty() {
         return Err(anyhow::anyhow!("No tensors to contract"));
     }
+    if tensors.iter().any(|tensor| !tensor.has_unique_indices()) {
+        return Err(anyhow::anyhow!(
+            "every index of an operand must be distinct; a repeated index cannot be contracted"
+        ));
+    }
     validate_retained_indices_exist(tensors, options.retain_indices)?;
     if tensors.len() == 1 {
         return Ok(None);

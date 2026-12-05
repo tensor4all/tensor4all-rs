@@ -505,7 +505,7 @@ fn linear_operator_restructure_to_on_session_matches_eager_without_global_backen
 }
 
 #[test]
-fn swap_and_restructure_on_session_reject_non_admitted_tensors() {
+fn swap_and_restructure_on_session_support_structured_and_refuse_ad_tracked_tensors() {
     let mut backend = CpuBackend::with_threads(1).unwrap();
     let mut session = Session::new(backend.engine_mut());
 
@@ -542,6 +542,45 @@ fn swap_and_restructure_on_session_reject_non_admitted_tensors() {
         );
     };
 
+    let assert_supported = |label: &str,
+                            t0: IdxTensor,
+                            t1: IdxTensor,
+                            s0: DynIndex,
+                            s1: DynIndex,
+                            session: &mut Session<'_>| {
+        let tn =
+            TreeTN::from_tensors(vec![t0, t1], vec!["A".to_string(), "B".to_string()]).unwrap();
+        let expected = tn.contract_to_tensor().unwrap();
+
+        let mut swap_target = HashMap::new();
+        swap_target.insert(s0.clone(), "B".to_string());
+        swap_target.insert(s1.clone(), "A".to_string());
+        let mut swapped = tn.clone();
+        swapped
+            .swap_site_indices_on_session(&swap_target, &SwapOptions::default(), session)
+            .unwrap_or_else(|error| panic!("{label}: swap failed: {error}"));
+        let distance = swapped
+            .contract_to_tensor()
+            .unwrap()
+            .distance(&expected)
+            .unwrap();
+        assert!(distance < 1e-12, "{label}: swap distance {distance}");
+
+        let mut fuse_target = SiteIndexNetwork::new();
+        fuse_target
+            .add_node("AB".to_string(), HashSet::from([s0, s1]))
+            .unwrap();
+        let fused = tn
+            .restructure_to_on_session(&fuse_target, &RestructureOptions::default(), session)
+            .unwrap_or_else(|error| panic!("{label}: restructure failed: {error}"));
+        let distance = fused
+            .contract_to_tensor()
+            .unwrap()
+            .distance(&expected)
+            .unwrap();
+        assert!(distance < 1e-12, "{label}: restructure distance {distance}");
+    };
+
     // 1. AD-tracked tensor
     {
         let s0 = DynIndex::new_dyn(2);
@@ -562,7 +601,7 @@ fn swap_and_restructure_on_session_reject_non_admitted_tensors() {
         let bond = DynIndex::new_dyn(2);
         let t0 = IdxTensor::from_diag(vec![s0.clone(), bond.clone()], vec![1.0_f64, 2.0]).unwrap();
         let t1 = IdxTensor::from_dense(vec![bond, s1.clone()], vec![0.5, -0.4, 0.7, 0.8]).unwrap();
-        assert_rejected("diagonal", t0, t1, s0, s1, &mut session);
+        assert_supported("diagonal", t0, t1, s0, s1, &mut session);
     }
 
     // 3. Structured tensor whose payload is not uniform. A uniform one is a
@@ -581,7 +620,7 @@ fn swap_and_restructure_on_session_reject_non_admitted_tensors() {
         )
         .unwrap();
         let t1 = IdxTensor::from_dense(vec![bond, s1.clone()], vec![0.5, -0.4, 0.7, 0.8]).unwrap();
-        assert_rejected("non-uniform structured", t0, t1, s0, s1, &mut session);
+        assert_supported("non-uniform structured", t0, t1, s0, s1, &mut session);
     }
 
     // 4. A unit compact identity next to an AD-tracked tensor. The identity is

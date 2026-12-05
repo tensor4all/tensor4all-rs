@@ -193,13 +193,12 @@ impl SrcOps<IdxTensor> for SessionViewLeaves<'_, '_> {
     }
 
     fn retaining(&self, tensors: &[&IdxTensor], retained: &[DynIndex]) -> Result<IdxTensor> {
-        // A partial operator's spectator nodes carry compact identities, which
-        // are contracted as exact identities rather than refused.
-        super::super::structured_delta_session::contract_with_structured_deltas_on_session(
+        tensor4all_core::contract_with_options_on_session(
             &mut self.session.borrow_mut(),
             tensors,
-            retained,
+            tensor4all_core::ContractionOptions::new().with_retain_indices(retained),
         )
+        .map_err(anyhow::Error::from)
     }
 
     fn permute(&self, tensor: &IdxTensor, indices: &[DynIndex]) -> Result<IdxTensor> {

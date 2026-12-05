@@ -4,7 +4,9 @@ use crate::implicit_route::{
     src_error_estimate as backend_src_error_estimate,
 };
 use crate::index_like::IndexLike;
-use crate::index_ops::{common_ind_positions, prepare_contraction, prepare_contraction_pairs};
+use crate::index_ops::{
+    common_ind_positions, prepare_contraction, prepare_contraction_pairs, ContractionSpec,
+};
 use crate::tensor_like::LinearizationOrder;
 use crate::AnyScalar;
 use anyhow::{Context, Result};
@@ -2253,6 +2255,187 @@ impl IdxTensor {
         )
     }
 
+    /// Contract compact payloads directly on a caller-owned concrete session.
+    ///
+    /// The logical axes are planned with [`StructuredContractionPlan`], while
+    /// the engine sees only each tensor's compact payload. Repeated classes
+    /// therefore remain compact throughout the contraction.
+    pub(crate) fn contract_structured_payloads_nary_on_session(
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+        operands: &[&Self],
+        result_indices: Vec<DynIndex>,
+        input_labels: Vec<Vec<usize>>,
+        output_labels: Vec<usize>,
+        conjugate_inputs: &[bool],
+        operation: &'static str,
+    ) -> std::result::Result<Self, IdxTensorError> {
+        if operands.is_empty() {
+            return Err(IdxTensorError::operation(
+                operation,
+                anyhow::anyhow!("structured contraction needs operands"),
+            ));
+        }
+        if !conjugate_inputs.is_empty() && conjugate_inputs.len() != operands.len() {
+            return Err(IdxTensorError::operation(
+                operation,
+                anyhow::anyhow!("structured contraction needs one conjugation flag per operand"),
+            ));
+        }
+
+        // Validate every representation before the session performs any work.
+        for operand in operands {
+            operand.validate_session_payload_operand(operation)?;
+        }
+        let layouts = operands
+            .iter()
+            .map(|operand| {
+                StructuredLayout::new(operand.dims(), operand.storage.axis_classes().to_vec())
+                    .map_err(|error| {
+                        IdxTensorError::operation(operation, anyhow::Error::new(error))
+                    })
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let plan = StructuredContractionPlan::new(&layouts, &input_labels, &output_labels)
+            .map_err(|error| IdxTensorError::operation(operation, anyhow::Error::new(error)))?;
+
+        let conjugate = !conjugate_inputs.is_empty() && conjugate_inputs.iter().any(|flag| *flag);
+        let value = if conjugate {
+            // Conjugation is uncommon in the TreeTN contraction path. Materialize
+            // only the compact payloads on this explicit session so conjugated
+            // operands remain compact and do not enter an eager runtime.
+            let mut values = Vec::with_capacity(operands.len());
+            for (position, operand) in operands.iter().enumerate() {
+                let mut payload = operand.session_compact_payload_on_session(session, operation)?;
+                if conjugate_inputs[position] {
+                    payload = session.conj(&payload).map_err(|error| {
+                        IdxTensorError::operation(operation, anyhow::Error::new(error))
+                    })?;
+                }
+                values.push(payload);
+            }
+            let payloads = values
+                .iter()
+                .map(|value| CompactPayload::Read(TensorRead::from_tensor(value)))
+                .collect::<Vec<_>>();
+            contract_structured(&payloads, &plan, session.engine())
+                .map_err(|error| IdxTensorError::operation(operation, anyhow::Error::new(error)))?
+        } else {
+            // Borrow compact storage and eager payload reads directly. This
+            // avoids copying payload-sized operands on the hot session route.
+            let payloads = operands
+                .iter()
+                .map(|operand| match &operand.storage {
+                    IdxTensorStorage::Materialized(storage) => {
+                        Ok(CompactPayload::Storage(storage.as_ref()))
+                    }
+                    IdxTensorStorage::Eager { inner, .. } => {
+                        Ok(CompactPayload::Read(inner.tensor_read()))
+                    }
+                    IdxTensorStorage::Compact(payload) => {
+                        Ok(CompactPayload::Read(payload.payload.tensor_read()))
+                    }
+                    IdxTensorStorage::Deferred { error, .. } => Err(IdxTensorError::Storage {
+                        source: error.as_ref().clone(),
+                    }),
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            contract_structured(&payloads, &plan, session.engine())
+                .map_err(|error| IdxTensorError::operation(operation, anyhow::Error::new(error)))?
+        };
+
+        if value.shape() != plan.output_payload_dims() {
+            return Err(IdxTensorError::operation(
+                operation,
+                anyhow::anyhow!(
+                    "structured contraction produced payload shape {:?}, expected {:?}",
+                    value.shape(),
+                    plan.output_payload_dims()
+                ),
+            ));
+        }
+
+        Self::publish_session_result_with_axis_classes(
+            operation,
+            result_indices,
+            value,
+            plan.output_axis_classes().to_vec(),
+        )
+    }
+
+    /// Contract a structured pair using the compatibility planner's axis order.
+    pub(crate) fn contract_structured_pair_on_session(
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+        lhs: &Self,
+        rhs: &Self,
+        spec: ContractionSpec<DynIndex>,
+        options: PairwiseContractionOptions,
+        operation: &'static str,
+    ) -> std::result::Result<Self, IdxTensorError> {
+        let (lhs_labels, rhs_labels, output_labels) = Self::build_binary_contraction_labels(
+            lhs.indices.len(),
+            &spec.axes_a,
+            rhs.indices.len(),
+            &spec.axes_b,
+        )
+        .map_err(|error| IdxTensorError::operation(operation, error))?;
+        Self::contract_structured_payloads_nary_on_session(
+            session,
+            &[lhs, rhs],
+            spec.result_indices,
+            vec![lhs_labels, rhs_labels],
+            output_labels,
+            &[options.lhs_conj, options.rhs_conj],
+            operation,
+        )
+    }
+
+    pub(crate) fn session_compact_payload_on_session(
+        &self,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+        operation: &'static str,
+    ) -> std::result::Result<NativeTensor, IdxTensorError> {
+        match &self.storage {
+            IdxTensorStorage::Materialized(storage) => storage_payload_native(storage)
+                .map_err(|error| IdxTensorError::operation(operation, anyhow::Error::new(error))),
+            IdxTensorStorage::Eager { inner, .. } => {
+                let read = inner.tensor_read();
+                let labels = (0..inner.shape().len()).collect::<Vec<_>>();
+                session
+                    .einsum_reads(&[read], &[&labels], &labels)
+                    .map_err(|error| {
+                        IdxTensorError::operation(operation, anyhow::Error::new(error))
+                    })
+            }
+            IdxTensorStorage::Compact(payload) => {
+                let read = payload.payload.tensor_read();
+                let labels = (0..payload.payload_dims.len()).collect::<Vec<_>>();
+                session
+                    .einsum_reads(&[read], &[&labels], &labels)
+                    .map_err(|error| {
+                        IdxTensorError::operation(operation, anyhow::Error::new(error))
+                    })
+            }
+            IdxTensorStorage::Deferred { error, .. } => Err(IdxTensorError::Storage {
+                source: error.as_ref().clone(),
+            }),
+        }
+    }
+
+    fn publish_session_result_with_axis_classes(
+        operation: &'static str,
+        indices: Vec<DynIndex>,
+        value: NativeTensor,
+        axis_classes: Vec<usize>,
+    ) -> std::result::Result<Self, IdxTensorError> {
+        if axis_classes == Self::dense_axis_classes(indices.len()) {
+            return Self::publish_dense_session_result_owned(indices, value);
+        }
+        let storage =
+            Self::storage_from_native_with_axis_classes(&value, &axis_classes, indices.len())
+                .map_err(|error| IdxTensorError::operation(operation, error))?;
+        Self::from_storage(indices, Arc::new(storage))
+    }
+
     fn common_eager_dtype(dtypes: &[DType]) -> Result<DType> {
         let target = if dtypes.contains(&DType::C64)
             || (dtypes.contains(&DType::C32) && dtypes.contains(&DType::F64))
@@ -3949,6 +4132,10 @@ impl IdxTensor {
 
     pub(crate) fn axis_classes(&self) -> &[usize] {
         self.storage.axis_classes()
+    }
+
+    pub(crate) fn has_compact_storage(&self) -> bool {
+        matches!(&self.storage, IdxTensorStorage::Compact(_))
     }
 
     #[cfg(feature = "tenferro-cuda")]
@@ -9950,20 +10137,17 @@ impl IdxTensor {
         }
     }
 
-    /// Prepare this tensor as a dense host operand for the explicit-session contraction route.
+    /// Validate that this tensor may be read by a plain explicit-session operation.
     ///
-    /// Every representation and dtype this slice does not serve is refused with a typed error naming
-    /// `operation`, so neither AD tracking nor a structured payload can be dropped silently, and no
-    /// default-context entry happens behind the caller's held session. Every floating dtype the
-    /// compatibility route serves is accepted, and the result keeps the operand's own precision.
-    pub(crate) fn session_dense_operand(
+    /// Structured contraction uses this admission check before borrowing its
+    /// compact payload, and single-operand contraction uses it before its
+    /// no-work return. Dense-only operations apply the same checks before their
+    /// additional representation restriction.
+    pub(crate) fn validate_session_payload_operand(
         &self,
         operation: &'static str,
-    ) -> std::result::Result<SessionDenseOperand<'_>, IdxTensorError> {
+    ) -> std::result::Result<(), IdxTensorError> {
         let refuse = |reason: String| IdxTensorError::operation(operation, anyhow::anyhow!(reason));
-        // A retained deferred error takes precedence over the representation refusals below: it is the
-        // failure that actually happened, and the metadata queries used there read through the retained
-        // source, so reporting a generic refusal instead would lose its typed source.
         if let IdxTensorStorage::Deferred { error, .. } = &self.storage {
             return Err(IdxTensorError::Storage {
                 source: error.as_ref().clone(),
@@ -9978,6 +10162,29 @@ impl IdxTensor {
                     .to_string(),
             ));
         }
+        match self.storage.dtype() {
+            Some(DType::F64 | DType::C64 | DType::F32 | DType::C32) => Ok(()),
+            Some(other) => Err(refuse(format!(
+                "this numerical route accepts floating-point operands, not {other:?}"
+            ))),
+            None => Err(refuse(
+                "this numerical route requires a materialized floating-point payload".to_string(),
+            )),
+        }
+    }
+
+    /// Prepare this tensor as a dense host operand for the explicit-session contraction route.
+    ///
+    /// Every representation and dtype this slice does not serve is refused with a typed error naming
+    /// `operation`, so neither AD tracking nor a structured payload can be dropped silently, and no
+    /// default-context entry happens behind the caller's held session. Every floating dtype the
+    /// compatibility route serves is accepted, and the result keeps the operand's own precision.
+    pub(crate) fn session_dense_operand(
+        &self,
+        operation: &'static str,
+    ) -> std::result::Result<SessionDenseOperand<'_>, IdxTensorError> {
+        let refuse = |reason: String| IdxTensorError::operation(operation, anyhow::anyhow!(reason));
+        self.validate_session_payload_operand(operation)?;
         let rank = self.indices.len();
         let dense = Self::dense_axis_classes(rank);
         let dims = self.dims();

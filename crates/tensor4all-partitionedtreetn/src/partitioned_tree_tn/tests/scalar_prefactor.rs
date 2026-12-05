@@ -549,22 +549,45 @@ fn scalar_prefactor_ad_fallback_and_session_admission_parity() {
     let diag = IdxTensor::from_diag(vec![s0.clone(), s1.clone()], vec![2.0_f64, 3.0]).unwrap();
     assert!(diag.is_diag());
     let diag_prefactor = partition(TreeTN::from_tensors(vec![diag], vec![0]).unwrap());
-    assert!(
-        state
-            .contract_on_lanes(
-                &diag_prefactor,
-                &0,
-                truncating(ContractionMethod::Zipup),
-                None,
-                &mut lanes,
-            )
-            .is_err(),
-        "contract_on_lanes must refuse a non-uniform Diagonal-storage prefactor"
+    let dense_diag_prefactor = partition(
+        TreeTN::from_tensors(
+            vec![
+                IdxTensor::from_dense(vec![s0.clone(), s1.clone()], vec![2.0_f64, 0.0, 0.0, 3.0])
+                    .unwrap(),
+            ],
+            vec![0],
+        )
+        .unwrap(),
+    );
+    let on_lanes = state
+        .contract_on_lanes(
+            &diag_prefactor,
+            &0,
+            truncating(ContractionMethod::Zipup),
+            None,
+            &mut lanes,
+        )
+        .unwrap();
+    let dense_reference = state
+        .contract(
+            &dense_diag_prefactor,
+            &0,
+            truncating(ContractionMethod::Zipup),
+        )
+        .unwrap()
+        .get(&Projector::new())
+        .unwrap()
+        .data()
+        .to_dense()
+        .unwrap();
+    assert_dense_tol(
+        on_lanes.get(&Projector::new()).unwrap().data(),
+        &dense_reference,
+        1e-11,
     );
 
-    // 3. On contract_on_lanes, Session admission must also refuse Diagonal-storage and
-    //    AD-tracked *target* operands uniformly for both identity and non-identity prefactors,
-    //    even when the non-dense / AD-tracked tensor sits on an unscaled node (node 1).
+    // 3. Structured session contraction serves Diagonal-storage targets for both identity and
+    //    non-identity prefactors, while AD-tracked targets remain refused even on an unscaled node.
     let t_s0 = DynIndex::new_dyn(2);
     let t_s0_out = t_s0.prime();
     let t_s1 = DynIndex::new_dyn(2);
@@ -613,10 +636,25 @@ fn scalar_prefactor_ad_fallback_and_session_admission_parity() {
     let t_bond2 = DynIndex::new_dyn(2);
     let t_node0_b2 =
         IdxTensor::from_dense(vec![t_s0, t_bond2.clone()], vec![1.0_f64, 2.0, 3.0, 4.0]).unwrap();
-    let diag_node1 = IdxTensor::from_diag(vec![t_s1.clone(), t_bond2], vec![3.0_f64, 5.0]).unwrap();
+    let diag_node1 =
+        IdxTensor::from_diag(vec![t_s1.clone(), t_bond2.clone()], vec![3.0_f64, 5.0]).unwrap();
     assert!(diag_node1.is_diag());
     let diag_target =
-        partition(TreeTN::from_tensors(vec![t_node0_b2, diag_node1], vec![0, 1]).unwrap());
+        partition(TreeTN::from_tensors(vec![t_node0_b2.clone(), diag_node1], vec![0, 1]).unwrap());
+    let dense_target = partition(
+        TreeTN::from_tensors(
+            vec![
+                t_node0_b2,
+                IdxTensor::from_dense(
+                    vec![t_s1.clone(), t_bond2.clone()],
+                    vec![3.0_f64, 0.0, 0.0, 5.0],
+                )
+                .unwrap(),
+            ],
+            vec![0, 1],
+        )
+        .unwrap(),
+    );
 
     let ad_node1 = IdxTensor::from_dense(vec![t_s1, t_bond], vec![3.0_f64, 5.0])
         .unwrap()
@@ -625,21 +663,42 @@ fn scalar_prefactor_ad_fallback_and_session_admission_parity() {
     assert!(ad_node1.tracks_grad());
     let ad_target = partition(TreeTN::from_tensors(vec![t_node0, ad_node1], vec![0, 1]).unwrap());
 
-    for (target_label, target_part) in [("diagonal", &diag_target), ("AD-tracked", &ad_target)] {
-        for (pref_label, pref_part) in [("identity", &id_pref), ("non-identity", &non_id_pref)] {
-            assert!(
-                target_part
-                    .contract_on_lanes(
-                        pref_part,
-                        &0,
-                        truncating(ContractionMethod::Zipup),
-                        None,
-                        &mut lanes,
-                    )
-                    .is_err(),
-                "contract_on_lanes must refuse {target_label} target with {pref_label} prefactor"
-            );
-        }
+    for (pref_label, pref_part) in [("identity", &id_pref), ("non-identity", &non_id_pref)] {
+        let actual = diag_target
+            .contract_on_lanes(
+                pref_part,
+                &0,
+                truncating(ContractionMethod::Zipup),
+                None,
+                &mut lanes,
+            )
+            .unwrap();
+        let expected = dense_target
+            .contract(pref_part, &0, truncating(ContractionMethod::Zipup))
+            .unwrap()
+            .get(&Projector::new())
+            .unwrap()
+            .data()
+            .to_dense()
+            .unwrap();
+        assert_dense_tol(
+            actual.get(&Projector::new()).unwrap().data(),
+            &expected,
+            1e-11,
+        );
+
+        assert!(
+            ad_target
+                .contract_on_lanes(
+                    pref_part,
+                    &0,
+                    truncating(ContractionMethod::Zipup),
+                    None,
+                    &mut lanes,
+                )
+                .is_err(),
+            "contract_on_lanes must still refuse AD-tracked target with {pref_label} prefactor"
+        );
     }
 }
 
