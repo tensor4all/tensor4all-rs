@@ -6,7 +6,8 @@ use num_complex::Complex64;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use tensor4all_core::{
-    DynIndex, IdxTensor, IndexLike, SvdTruncationPolicy, TensorContractionLike, TensorIndex,
+    structured_identity_tensor, DynIndex, IdxTensor, IndexLike, SvdTruncationPolicy,
+    TensorContractionLike, TensorIndex,
 };
 
 /// Helper to create a simple 2-node TreeTN: A -- bond -- B
@@ -2173,6 +2174,91 @@ fn test_every_entry_rejects_zero_initial_max_bond_dim() {
     });
     let err = contract_src_with_rng_in(&a, &b, &center, src(), &mut rng, &context).unwrap_err();
     assert!(format!("{err:#}").contains("initial_max_bond_dim"));
+}
+
+/// #1632: a delta leg and a neighbour leg with the same ID but a different
+/// prime level are distinct legs. `apply_structured_delta_block` must not let
+/// the same-ID neighbour absorb the delta (a silent drop), but rename the
+/// accumulated `r` factor that actually holds the delta's leg.
+#[test]
+fn structured_delta_block_ignores_a_same_id_leg_with_a_different_prime() {
+    let u = DynIndex::new_dyn(2);
+    let v = DynIndex::new_dyn(2);
+    let bond = DynIndex::new_dyn(2);
+    let u_prime = u.prime();
+    assert!(u_prime.same_id(&u));
+    assert_ne!(u_prime, u);
+
+    let a = IdxTensor::from_dense(
+        vec![u_prime.clone(), bond.clone()],
+        vec![5.0, 6.0, 7.0, 8.0],
+    )
+    .unwrap();
+    let r = IdxTensor::from_dense(vec![u.clone(), bond], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    let delta =
+        structured_identity_tensor(std::slice::from_ref(&u), std::slice::from_ref(&v), false)
+            .unwrap();
+    let classes = delta.delta_index_groups().unwrap();
+    let dense_delta =
+        IdxTensor::from_dense(vec![u.clone(), v.clone()], vec![1.0, 0.0, 0.0, 1.0]).unwrap();
+
+    let actual = apply_structured_delta_block(
+        vec![r.clone()],
+        a.clone(),
+        &delta,
+        &classes,
+        &[],
+        &GlobalLeaves,
+    )
+    .unwrap();
+    let expected = dense_delta
+        .contract_pair(&r)
+        .unwrap()
+        .contract_pair(&a)
+        .unwrap();
+
+    assert_eq!(actual.external_indices(), expected.external_indices());
+    assert!(actual.external_indices().contains(&u_prime));
+    assert!(actual.external_indices().contains(&v));
+    assert!(!actual.external_indices().contains(&u));
+    let error = actual.sub(&expected).unwrap().maxabs().unwrap();
+    assert!(
+        error < 1.0e-12,
+        "same-ID primed neighbour changed the delta result by {error}"
+    );
+}
+
+/// #1632: a same-ID prime pair `delta(s, s')` must be absorbed into the
+/// tensor that holds `s`, not fall through to the `r_list`/ones branches.
+#[test]
+fn structured_delta_block_absorbs_a_same_id_prime_pair() {
+    let s = DynIndex::new_dyn(2);
+    let s_prime = s.prime();
+    assert!(s_prime.same_id(&s));
+    assert_ne!(s_prime, s);
+
+    let a = IdxTensor::from_dense(vec![s.clone()], vec![1.0, 2.0]).unwrap();
+    let delta = structured_identity_tensor(
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&s_prime),
+        false,
+    )
+    .unwrap();
+    let classes = delta.delta_index_groups().unwrap();
+    let dense_delta =
+        IdxTensor::from_dense(vec![s.clone(), s_prime.clone()], vec![1.0, 0.0, 0.0, 1.0]).unwrap();
+
+    let actual =
+        apply_structured_delta_block(Vec::new(), a.clone(), &delta, &classes, &[], &GlobalLeaves)
+            .unwrap();
+    let expected = dense_delta.contract_pair(&a).unwrap();
+
+    assert_eq!(actual.external_indices(), vec![s_prime.clone()]);
+    let error = actual.sub(&expected).unwrap().maxabs().unwrap();
+    assert!(
+        error < 1.0e-12,
+        "same-ID prime pair was not renamed by {error}"
+    );
 }
 mod exact_qr;
 

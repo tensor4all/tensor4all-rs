@@ -467,8 +467,11 @@ fn apply_structured_delta_block<T: TensorLike>(
         match group.as_slice() {
             [u, v] => {
                 let a_inds = tensor_a.external_indices();
-                let a_has_u = a_inds.iter().any(|x| x.same_id(u));
-                let a_has_v = a_inds.iter().any(|x| x.same_id(v));
+                // Full index equality, as `replaceind` and contraction match legs:
+                // a same-ID leg with different tags or a prime level is a
+                // different leg and must not absorb this delta class.
+                let a_has_u = a_inds.contains(u);
+                let a_has_v = a_inds.contains(v);
                 if a_has_u && !a_has_v {
                     tensor_a = tensor_a.replaceind(u, v)?;
                 } else if a_has_v && !a_has_u {
@@ -476,10 +479,10 @@ fn apply_structured_delta_block<T: TensorLike>(
                 } else {
                     for r in &mut r_list {
                         let r_inds = r.external_indices();
-                        if r_inds.iter().any(|x| x.same_id(u)) {
+                        if r_inds.contains(u) {
                             *r = r.replaceind(u, v)?;
                             break;
-                        } else if r_inds.iter().any(|x| x.same_id(v)) {
+                        } else if r_inds.contains(v) {
                             *r = r.replaceind(v, u)?;
                             break;
                         }
@@ -506,10 +509,10 @@ fn apply_structured_delta_block<T: TensorLike>(
             .context("Failed to contract dense operands across structured delta")?
     };
     for leg in dummy_legs {
-        let in_c = c_temp.external_indices().iter().any(|x| x.same_id(&leg));
+        let in_c = c_temp.external_indices().contains(&leg);
         if in_c {
             c_temp = sum_out_identity_legs(&c_temp, std::slice::from_ref(&leg), leaves)?;
-        } else if !orphan_legs.iter().any(|x| x.same_id(&leg)) {
+        } else if !orphan_legs.contains(&leg) {
             let ones = leaves.ones(std::slice::from_ref(&leg))?;
             c_temp = leaves.outer_product(&c_temp, &ones)?;
         }
