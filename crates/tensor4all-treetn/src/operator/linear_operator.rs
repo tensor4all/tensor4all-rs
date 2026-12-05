@@ -1082,7 +1082,8 @@ where
     /// or structured payload whose values are not all equal, or two such
     /// factors meeting without a dense neighbour; a uniform one is a scaled
     /// Kronecker delta and is contracted into its dense neighbour as an exact
-    /// identity), when
+    /// identity, but a factorization of such a factor still needs a dense
+    /// operand), when
     /// restructuring the MPO on `session` fails, or when an
     /// internal mapping index is absent from `target`.
     ///

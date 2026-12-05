@@ -473,6 +473,12 @@ fn measured_and_certified_engine_routes_with_and_without_spectators() {
             sites[..2].to_vec(),
         ),
         ("full coverage", &full_state, sites.clone()),
+        // s1 is a gap node between the selected s0 and s2.
+        (
+            "gap s1",
+            &full_state,
+            vec![sites[0].clone(), sites[2].clone()],
+        ),
     ] {
         let axes = [selected];
         for (name, application) in [

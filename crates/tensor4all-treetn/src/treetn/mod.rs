@@ -2711,7 +2711,8 @@ where
     /// or structured payload whose values are not all equal, or two such
     /// factors meeting without a dense neighbour; a uniform one is a scaled
     /// Kronecker delta and is contracted into its dense neighbour as an exact
-    /// identity; 0-step
+    /// identity, but a factorization of such a factor still needs a dense
+    /// operand; 0-step
     /// metadata paths do not enter `session`), or when
     /// canonicalization, transport, or a per-edge swap fails on `session`.
     ///

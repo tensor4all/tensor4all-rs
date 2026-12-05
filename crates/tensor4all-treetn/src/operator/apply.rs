@@ -788,8 +788,12 @@ where
 ///
 /// Mirrors [`apply_linear_operator_to_indices`] without entering the
 /// process-global execution backend. Supports `ApplyOptions::naive()`,
-/// `ApplyOptions::zipup()`, `ApplyOptions::fit()` and `ApplyOptions::src()`.
-/// SRC uses the dense host operand contract of
+/// `ApplyOptions::zipup()`, `ApplyOptions::fit()` and `ApplyOptions::src()`,
+/// including operators that cover only part of the state: the compact
+/// identities filling spectator and gap nodes are applied exactly, by index
+/// renaming. Other compact (diagonal or structured) tensors in the operator
+/// or the state are refused rather than densified. SRC uses the dense host
+/// operand contract of
 /// [`contract_on_session`](crate::contraction::contract_on_session).
 ///
 /// # Arguments
@@ -805,8 +809,8 @@ where
 /// Returns [`LinearOperatorIndexApplyError::BindIndices`] when rebinding the
 /// true indices fails (see [`bind_linear_operator_indices`]), and
 /// [`LinearOperatorIndexApplyError::ApplyFailed`] when the rebound operator
-/// cannot be applied to `state` on `session`, including when SRC encounters
-/// compact identities from an operator that covers only part of the state.
+/// cannot be applied to `state` on `session`, including when the operator or
+/// the state holds a compact tensor other than a spectator or gap identity.
 ///
 /// # Examples
 /// ```

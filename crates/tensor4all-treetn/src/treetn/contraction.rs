@@ -1906,6 +1906,18 @@ where
                     last_tensor_b.clone(),
                 ])
                 .context("contract_zipup: final block contraction failed")?
+        } else if identity_nodes.contains_key(penultimate) || identity_nodes.contains_key(last) {
+            // A compact identity shares no leg with the other operand tensor
+            // of its tree, so it cannot be paired with it first; the
+            // multi-tensor planner contracts it against its own site block.
+            leaves
+                .contract_list(&[
+                    penultimate_tensor_a.clone(),
+                    penultimate_tensor_b.clone(),
+                    last_tensor_a.clone(),
+                    last_tensor_b.clone(),
+                ])
+                .context("contract_zipup: final block contraction failed")?
         } else {
             // Keep the tree-wise pairing of the plain schedule: pair each
             // tree's last two tensors, then pair the two blocks.

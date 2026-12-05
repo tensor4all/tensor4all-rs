@@ -324,3 +324,153 @@ fn chained_identities_do_not_depend_on_factor_order() {
         assert!(max_difference(&mut session, &result, &expected) < 1e-12);
     }
 }
+
+/// A compact `scale * delta(input, output) * delta(left, right)`: the identity
+/// that fills a gap node between two operator bonds.
+fn compact_gap_delta<T: TensorElement + tensor4all_tensorbackend::StorageScalar + Copy>(
+    input: &DynIndex,
+    output: &DynIndex,
+    left: &DynIndex,
+    right: &DynIndex,
+    scale: T,
+) -> IdxTensor {
+    IdxTensor::from_structured(
+        vec![input.clone(), output.clone(), left.clone(), right.clone()],
+        vec![scale; input.dim() * left.dim()],
+        vec![input.dim(), left.dim()],
+        vec![1, input.dim() as isize],
+        vec![0, 0, 1, 1],
+    )
+    .unwrap()
+}
+
+/// The dense equivalent of [`compact_gap_delta`].
+fn dense_gap_delta<T: TensorElement + Copy + Default>(
+    input: &DynIndex,
+    output: &DynIndex,
+    left: &DynIndex,
+    right: &DynIndex,
+    scale: T,
+    unit: T,
+) -> IdxTensor {
+    tensor4all_core::outer_product(
+        &dense_delta(input, output, scale),
+        &dense_delta(left, right, unit),
+    )
+    .unwrap()
+}
+
+#[test]
+fn gap_identities_rename_each_class_or_bridge_the_dangling_bond() {
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let [s, t, l, r, x, y] = [2, 2, 3, 3, 2, 2].map(DynIndex::new_dyn);
+    let delta = compact_gap_delta(&s, &t, &l, &r, -2.5);
+    let dense_equivalent = dense_gap_delta(&s, &t, &l, &r, -2.5, 1.0);
+    let site = dense(&[&s, &x], 0.4);
+    let left = dense(&[&l, &y], 0.3);
+
+    // The site class renames a leg of `site`; the bond class meets no other
+    // factor, so it is the bridging identity of an outer product.
+    let expected = tensor4all_core::outer_product(
+        &contract_dense(&mut session, &[&dense_delta(&s, &t, -2.5), &site], &[]),
+        &dense_delta(&l, &r, 1.0),
+    )
+    .unwrap();
+    let pairwise =
+        contract_pair_on_session_with_structured_delta(&mut session, &delta, &site).unwrap();
+    let reversed =
+        contract_pair_on_session_with_structured_delta(&mut session, &site, &delta).unwrap();
+    let multi =
+        contract_with_structured_deltas_on_session(&mut session, &[&delta, &site], &[]).unwrap();
+    for (case, result) in [
+        ("pairwise", pairwise),
+        ("reversed", reversed),
+        ("multi", multi),
+    ] {
+        assert!(
+            max_difference(&mut session, &result, &expected) < 1e-12,
+            "{case}"
+        );
+    }
+
+    // With both classes met by different dense factors, each is renamed on
+    // its own factor.
+    let expected = contract_dense(&mut session, &[&dense_equivalent, &site, &left], &[]);
+    for factors in [[&delta, &site, &left], [&left, &delta, &site]] {
+        let result =
+            contract_with_structured_deltas_on_session(&mut session, &factors, &[]).unwrap();
+        assert!(max_difference(&mut session, &result, &expected) < 1e-12);
+    }
+}
+
+#[test]
+fn bridging_identities_keep_the_delta_scalar_type() {
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let [s, t, l, r, x] = [2, 2, 2, 2, 2].map(DynIndex::new_dyn);
+    let narrow =
+        IdxTensor::from_dense(vec![s.clone(), x.clone()], vec![0.5_f32, -1.0, 2.0, 0.25]).unwrap();
+    let real = dense(&[&s, &x], 0.4);
+    let scale = Complex64::new(0.5, -2.0);
+    let cases = [
+        (
+            "f32 delta, f32 site",
+            compact_gap_delta(&s, &t, &l, &r, 1.0_f32),
+            dense_gap_delta(&s, &t, &l, &r, 1.0_f32, 1.0_f32),
+            &narrow,
+        ),
+        (
+            "complex delta, real site",
+            compact_gap_delta(&s, &t, &l, &r, scale),
+            dense_gap_delta(&s, &t, &l, &r, scale, Complex64::new(1.0, 0.0)),
+            &real,
+        ),
+    ];
+    for (case, compact, dense_equivalent, site) in cases {
+        let expected = contract_dense(&mut session, &[&dense_equivalent, site], &[]);
+        let result =
+            contract_pair_on_session_with_structured_delta(&mut session, &compact, site).unwrap();
+        assert_eq!(
+            (result.is_f32(), result.is_c64()),
+            (expected.is_f32(), expected.is_c64()),
+            "{case}: dtype"
+        );
+        assert!(
+            max_difference(&mut session, &result, &expected) < 1e-6,
+            "{case}: values"
+        );
+    }
+}
+
+#[test]
+fn a_delta_met_by_no_renamed_leg_is_refused_rather_than_densified() {
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let [s, t, link, x] = [2, 2, 1, 2].map(DynIndex::new_dyn);
+    // `delta(s, t)` with a dimension-1 link, as in a compact identity MPO node.
+    let operator_node = IdxTensor::from_structured(
+        vec![s.clone(), t.clone(), link.clone()],
+        vec![1.0_f64; 2],
+        vec![2, 1],
+        vec![1, 2],
+        vec![0, 0, 1],
+    )
+    .unwrap();
+    // A QR factor absorbed through the link meets neither site leg.
+    let factor = dense(&[&link, &x], 0.4);
+    for (lhs, rhs) in [(&operator_node, &factor), (&factor, &operator_node)] {
+        assert!(contract_pair_on_session_with_structured_delta(&mut session, lhs, rhs).is_err());
+        assert!(
+            contract_with_structured_deltas_on_session(&mut session, &[lhs, rhs], &[]).is_err()
+        );
+    }
+    // An unrelated dense factor does not make a lone delta a bridge either.
+    let unrelated = dense(&[&x], 0.2);
+    assert!(contract_with_structured_deltas_on_session(
+        &mut session,
+        &[&compact_delta(&s, &t, 1.0), &unrelated],
+        &[]
+    )
+    .is_err());
+}

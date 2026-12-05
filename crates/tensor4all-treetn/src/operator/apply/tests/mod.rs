@@ -1,4 +1,5 @@
 mod identity_metadata;
+mod spectator_geometries;
 
 use super::*;
 use crate::random::{random_treetn, LinkSpace};

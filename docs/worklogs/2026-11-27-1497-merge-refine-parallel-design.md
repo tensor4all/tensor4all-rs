@@ -226,3 +226,34 @@ three-site leaf differs from the implicit kernel's (per-leaf errors of 1.69e-2
 against 1.30e-2 in `spectator_splits_charge_each_original_application_error_once`).
 The scheduler still charges each leaf's measured error exactly once; that
 test now measures its reference with the session kernels.
+
+## Gap and multi-site spectator nodes
+
+The cross-provider review of the folded head found three spectator
+geometries that the session kernels refused while the implicit route
+accepted them. Removing the implicit forms made each a regression of the
+public entries:
+
+- a two-node chain with one spectator under truncated Zip-up or Fit;
+- a gap (Steiner) node between operator nodes under Naive, Fit and SRC;
+- a multi-site spectator node under SRC.
+
+The scheduler showed the gap case: patched Fourier on selected sites s0 and
+s2 with Measured Naive failed. The identity filling a gap node is
+`delta(in, out) * delta(left, right)`, and its two classes meet different
+factors, or none. The session absorption now applies each class on its own.
+It renames a leg of the dense factor holding the other leg. When neither leg
+meets a factor, it bridges with a dense identity in the delta's scalar type,
+but only if another class of the same delta was renamed; a delta met by no
+renamed leg is still refused rather than densified. The factors the delta
+joined are then joined pairwise. Zip-up's two-node final block goes through
+the same multi-factor path when it holds an identity node.
+
+The review's Fit-gauge finding did not reproduce. A Fit without truncation
+on unconditioned chains and degree-3 trees with spectator leaves matched the
+Naive result to 1e-15 with consistent norms.
+
+While checking the review, SRC results were found to carry Unitary metadata
+that their tensors do not satisfy, on `main` as well and without spectators.
+`norm()` then disagrees with the dense norm. That is #1635, outside this
+change.
