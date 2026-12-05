@@ -1,7 +1,9 @@
 - `tensor4all-treetn`: add explicit-session variants
-  `TreeTN::pairwise_sum_on_session`, `TreeTN::pairwise_sum_fit_on_session`, and
-  `fit_sum_with_report_on_session` (#1640). All additions, truncations,
-  canonicalizations, environment contractions, local factorizations, residual
-  norms, and convergence log-norm checks run on the caller-owned `Session`
-  without entering the process-global backend, matching the global-context
-  methods.
+  `TreeTN::pairwise_sum_on_session`,
+  `TreeTN::fit_sum_with_pairwise_seed_on_session`, and
+  `fit_sum_with_report_on_session`, and rename `TreeTN::pairwise_sum_fit` to
+  `TreeTN::fit_sum_with_pairwise_seed` with `pairwise_sum_fit` kept as a
+  `#[deprecated]` alias (#1640). All additions, truncations, canonicalizations,
+  environment contractions, local factorizations, residual norms, and
+  convergence log-norm checks run on the caller-owned `Session` without
+  entering the process-global backend, matching the global-context methods.

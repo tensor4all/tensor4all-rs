@@ -1777,7 +1777,7 @@ where
 /// Fit all `targets` from `initial`, reporting the loss of every local split.
 ///
 /// Arguments and validation are those of [`fit_sum`]. `initial` can come from
-/// any seed builder; [`TreeTN::pairwise_sum_fit`] constructs a cheap pairwise
+/// any seed builder; [`TreeTN::fit_sum_with_pairwise_seed`] constructs a cheap pairwise
 /// seed. The same seed, topology insertion order and options give deterministic
 /// results and ranks on the same backend; cross-backend bitwise equality is
 /// not promised.
