@@ -743,92 +743,101 @@ fn src_adaptive_chain_reuses_an_aligned_segment_across_sites_and_matches_dense_r
     assert!(rel_error < 1e-6, "relative error {rel_error} too large");
 }
 
+/// Assert that every non-center factor of a single-center `Unitary` result is
+/// numerically isometric towards the parent recorded in the ortho metadata.
+///
+/// `validate_ortho_consistency` only checks the connectivity/direction
+/// metadata, so this additionally contracts each factor's non-parent indices
+/// into a Gram matrix and compares it with the identity on the parent bond.
+fn assert_non_center_factors_are_isometric(tn: &TreeTN<IdxTensor, String>, center: &str) {
+    tn.validate_ortho_consistency().unwrap();
+    for name in tn.node_names() {
+        if name == center {
+            continue;
+        }
+        let mut parent_edges = Vec::new();
+        for neighbor in tn.site_index_network().neighbors(&name) {
+            let edge = tn.edge_between(&name, &neighbor).unwrap();
+            if tn.ortho_towards_node(edge) != Some(&name) {
+                parent_edges.push(edge);
+            }
+        }
+        assert_eq!(
+            parent_edges.len(),
+            1,
+            "non-center node {name} must have exactly one edge pointing away from it"
+        );
+        let bond_towards_center = tn.bond_index(parent_edges[0]).unwrap().clone();
+        let tensor = tn.tensor(tn.node_index(&name).unwrap()).unwrap();
+
+        // Group every other index into a single "other" axis so the factor is
+        // a genuine matrix in (parent bond) x (everything else), then compare
+        // M^dagger M with the identity on the parent bond.
+        let other_indices: Vec<DynIndex> = tensor
+            .indices()
+            .iter()
+            .filter(|idx| **idx != bond_towards_center)
+            .cloned()
+            .collect();
+        let other_dim: usize = other_indices.iter().map(IndexLike::dim).product();
+        let other_fused = DynIndex::new_dyn(other_dim);
+        let matricized = tensor
+            .fuse_indices(
+                &other_indices,
+                other_fused,
+                tensor4all_core::LinearizationOrder::ColumnMajor,
+            )
+            .unwrap();
+
+        let bond_prime = bond_towards_center.prime();
+        let conj_primed = matricized
+            .conj()
+            .replaceind(&bond_towards_center, &bond_prime)
+            .unwrap();
+        let gram = conj_primed.contract_pair(&matricized).unwrap();
+        let identity = IdxTensor::diagonal(&bond_prime, &bond_towards_center).unwrap();
+        let error = gram.sub(&identity).unwrap().maxabs().unwrap();
+        assert!(
+            error < 1.0e-8,
+            "node {name} is not isometric towards its recorded parent: residual {error}"
+        );
+    }
+}
+
 #[test]
-fn src_result_tensor_is_numerically_isometric() {
+fn src_result_tensor_is_numerically_isometric_for_every_chain_center() {
     // The audit (WS-tests §5c) found that `validate_ortho_consistency` only
     // checks connectivity/direction metadata, never the actual tensor
-    // values, so nothing in the suite proved a non-root SRC result tensor
-    // is numerically unitary/isometric.
+    // values, so nothing in the suite proved a non-root SRC result tensor is
+    // numerically unitary/isometric.
     //
-    // This uses a 4-node chain "S0"-"S1"-"S2"-"S3" with an *interior* center
-    // "S1" (not a chain endpoint). That is deliberate: investigating this
-    // test uncovered that `contract`'s endpoint-center chain specialization
-    // (`src_chain.rs`, taken whenever the requested center is a chain
-    // endpoint, e.g. `make_three_node_chain_pair()` with center "C" as used
-    // elsewhere in this file) reports its canonical metadata backwards --
-    // `canonical_region`/`ortho_towards` claim the requested endpoint is the
-    // orthogonality center, but the actual tensor values are numerically
-    // isometric *away* from it and isometric *towards* the opposite
-    // endpoint instead (residual ~1e-8..1 on the declared direction, vs.
-    // ~1e-15 on the reversed one; reproduced for both endpoint choices).
-    // `validate_ortho_consistency` cannot see this because it only checks
-    // that the metadata is internally self-consistent, not that it matches
-    // the data. This is a pre-existing production bug scoped outside this
-    // test-only task; it is reported separately rather than fixed here.
-    // Requesting an interior center (as this test does) dispatches to the
-    // general rooted-tree path (`src_tree.rs`) instead, which was verified
-    // (along with a branched-tree hub center) to report correct, matching
-    // canonical metadata.
+    // Regression for #1635: endpoint centers used to dispatch to the chain
+    // recurrence with the path in the opposite order from the canonical
+    // sweep, so the recorded center was the endpoint whose factor was *not*
+    // the non-isometric one. `norm()` then took the center shortcut and read
+    // an unrelated factor norm (sqrt(2) instead of the dense norm). Cover
+    // every chain center, including both endpoints, so the chain and rooted
+    // tree paths are both checked against the recorded metadata.
     let (tn_a, tn_b) = make_chain_pair_with_outputs(&[true, true, true, true]);
-    let options = ContractionOptions::src()
-        .with_max_bond_dim(4)
-        .with_src_options(SrcOptions::fixed().with_seed(11).with_final_svd(false));
-    let actual = contract(&tn_a, &tn_b, &"S1".to_string(), options).unwrap();
-    actual.validate_ortho_consistency().unwrap();
 
-    // Node "S2" is a non-center interior node (bonds to both "S1" and "S3"
-    // plus its own site index), so its tensor has three indices: the bond
-    // towards center "S1" (the canonical direction), its own site index,
-    // and the bond towards "S3" (non-canonical). Grouping the latter two
-    // into a single "other" axis via `fuse_indices` is a genuine
-    // matricization (more than one index being fused), not a tensor that
-    // already happens to be a bare 2-index matrix.
-    let node_s2 = actual.node_index(&"S2".to_string()).unwrap();
-    let tensor_s2 = actual.tensor(node_s2).unwrap();
-    let bond_towards_center = actual
-        .bond_index(
-            actual
-                .edge_between(&"S2".to_string(), &"S1".to_string())
-                .unwrap(),
-        )
-        .unwrap()
-        .clone();
+    for center in ["S0", "S1", "S2", "S3"] {
+        let options = ContractionOptions::src()
+            .with_max_bond_dim(4)
+            .with_src_options(SrcOptions::fixed().with_seed(11).with_final_svd(false));
+        let mut actual = contract(&tn_a, &tn_b, &center.to_string(), options).unwrap();
+        assert_eq!(actual.canonical_region().len(), 1);
+        assert!(actual.canonical_region().contains(&center.to_string()));
 
-    let other_indices: Vec<DynIndex> = tensor_s2
-        .indices()
-        .iter()
-        .filter(|idx| **idx != bond_towards_center)
-        .cloned()
-        .collect();
-    assert!(
-        other_indices.len() > 1,
-        "expected node S2 to have more than one non-canonical index to fuse"
-    );
+        assert_non_center_factors_are_isometric(&actual, center);
 
-    let other_dim: usize = other_indices.iter().map(IndexLike::dim).product();
-    let other_fused = DynIndex::new_dyn(other_dim);
-    let matricized = tensor_s2
-        .fuse_indices(
-            &other_indices,
-            other_fused.clone(),
-            tensor4all_core::LinearizationOrder::ColumnMajor,
-        )
-        .unwrap();
-
-    // Build the Gram matrix M^dagger * M by contracting the matricized
-    // tensor against a copy whose canonical bond index has been primed
-    // (so only the shared "other" index is summed over by `contract_pair`),
-    // then compare it against the identity on the bond dimension.
-    let bond_prime = bond_towards_center.prime();
-    let conj_primed = matricized
-        .conj()
-        .replaceind(&bond_towards_center, &bond_prime)
-        .unwrap();
-    let gram = conj_primed.contract_pair(&matricized).unwrap();
-
-    let identity = IdxTensor::diagonal(&bond_prime, &bond_towards_center).unwrap();
-    let error = gram.sub(&identity).unwrap().maxabs().unwrap();
-    assert!(error < 1.0e-8, "isometry residual is {error}");
+        let dense_norm = actual.to_dense().unwrap().norm().unwrap();
+        let norm = actual.norm().unwrap();
+        let relative_error = (norm - dense_norm).abs() / dense_norm;
+        assert!(
+            relative_error < 1.0e-10,
+            "center {center}: norm() {norm:e} differs from dense norm {dense_norm:e}"
+        );
+    }
 }
 
 #[test]

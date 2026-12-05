@@ -933,9 +933,11 @@ where
 
 /// Record the canonical metadata for factors already produced by SRC QR.
 ///
-/// SRC constructs every non-center factor with a left-canonical QR. Re-running
-/// the generic TreeTN canonicalization sweep would perform another QR of the
-/// same factors, so this helper only records the verified orientation.
+/// SRC constructs every non-center factor as the isometric (`Q`) side of a QR
+/// factorization directed towards `center`. Re-running the generic TreeTN
+/// canonicalization sweep would factor the same tensors again, so this helper
+/// only records that orientation. Each `(child, parent)` edge in `edges` is
+/// recorded as pointing from `child` towards `parent`.
 pub(super) fn mark_result_canonical<T, V>(
     result: &mut TreeTN<T, V>,
     center: &V,
