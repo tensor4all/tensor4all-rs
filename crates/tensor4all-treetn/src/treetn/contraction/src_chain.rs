@@ -253,9 +253,12 @@ where
     } else {
         let rooted_edges = chain
             .windows(2)
-            .map(|sites| (sites[0].clone(), sites[1].clone()))
+            .map(|sites| (sites[1].clone(), sites[0].clone()))
             .collect::<Vec<_>>();
-        mark_result_canonical(&mut result, center, &rooted_edges)?;
+        // The chain runs from the weight-carrying first site to `center`;
+        // every later site holds an isometric QR factor, so the true
+        // orthogonality center is `chain[0]`, not `center`.
+        mark_result_canonical(&mut result, &chain[0], &rooted_edges)?;
     }
     Ok(result)
 }
@@ -430,9 +433,12 @@ where
     } else {
         let rooted_edges = chain
             .windows(2)
-            .map(|sites| (sites[0].clone(), sites[1].clone()))
+            .map(|sites| (sites[1].clone(), sites[0].clone()))
             .collect::<Vec<_>>();
-        mark_result_canonical(&mut result, center, &rooted_edges)?;
+        // The chain runs from the weight-carrying first site to `center`;
+        // every later site holds an isometric QR factor, so the true
+        // orthogonality center is `chain[0]`, not `center`.
+        mark_result_canonical(&mut result, &chain[0], &rooted_edges)?;
     }
     Ok(result)
 }

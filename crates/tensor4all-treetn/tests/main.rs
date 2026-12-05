@@ -38,6 +38,7 @@ mod session_swap_restructure;
 #[cfg(feature = "simplett-bridge")]
 mod simplett_bridge;
 mod site_free_nodes;
+mod src_canonical_gauge;
 mod src_context_seam;
 mod src_one_sided_outputs;
 mod swap_test;
