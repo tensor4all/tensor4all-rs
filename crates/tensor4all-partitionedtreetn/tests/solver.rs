@@ -466,6 +466,7 @@ fn routes_and_global_residual() {
         assert_eq!(probe.route, LinsolveRoute::GlobalKrylov, "{entry}");
         assert!(probe.converged, "{entry}");
         assert!(probe.patch_residuals.is_empty(), "{entry}");
+        assert_eq!(probe.sweeps, full_res.sweeps, "{entry}");
         assert_eq!(
             probe.residual.expect("full residual computed"),
             full_residual,
