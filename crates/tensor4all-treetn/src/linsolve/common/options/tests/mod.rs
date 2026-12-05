@@ -103,13 +103,20 @@ fn random_probe_builder_and_validation() {
     ));
     probe.validate().unwrap();
 
-    for bad in [
-        ResidualCheck::random_probe(0, 1, 0, 1.0e-8),
-        ResidualCheck::random_probe(1, 0, 0, 1.0e-8),
-        ResidualCheck::random_probe(1, 1, 0, f64::NAN),
-        ResidualCheck::random_probe(1, 1, 0, f64::INFINITY),
-        ResidualCheck::random_probe(1, 1, 0, -1.0),
-    ] {
-        assert!(bad.validate().is_err(), "{bad:?}");
+    assert_eq!(
+        ResidualCheck::random_probe(0, 1, 0, 1.0e-8).validate(),
+        Err(ResidualCheckError::ZeroRank)
+    );
+    assert_eq!(
+        ResidualCheck::random_probe(1, 0, 0, 1.0e-8).validate(),
+        Err(ResidualCheckError::ZeroSamples)
+    );
+    for tol in [f64::NAN, f64::INFINITY, -1.0] {
+        match ResidualCheck::random_probe(1, 1, 0, tol).validate() {
+            Err(ResidualCheckError::InvalidTol { tol: got }) => {
+                assert_eq!(got.to_bits(), tol.to_bits());
+            }
+            other => panic!("tol {tol}: unexpected {other:?}"),
+        }
     }
 }

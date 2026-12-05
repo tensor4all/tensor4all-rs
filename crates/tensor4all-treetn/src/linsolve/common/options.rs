@@ -220,6 +220,7 @@ impl ResidualCheck {
 /// assert!(ResidualCheckError::ZeroSamples.to_string().contains("samples"));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ResidualCheckError {
     /// `rank` was zero.
     #[error("ResidualCheck::RandomProbe rank must be at least 1")]

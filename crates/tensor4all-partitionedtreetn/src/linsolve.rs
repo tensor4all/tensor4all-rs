@@ -173,11 +173,7 @@ fn validate_residual_check(options: &LinsolveOptions, operation: &'static str) -
     options
         .residual_check
         .validate()
-        .map_err(|_| PartitionedTreeTNError::InvalidOptions {
-            operation,
-            reason: "ResidualCheck::RandomProbe requires rank >= 1, samples >= 1, \
-                     and a finite nonnegative tol",
-        })
+        .map_err(|source| PartitionedTreeTNError::InvalidResidualCheck { operation, source })
 }
 
 fn contraction_options_from_linsolve(options: &LinsolveOptions) -> ContractionOptions {
@@ -298,10 +294,12 @@ where
 /// [`PartitionedTreeTNError::OutsideCoverage`] when `rhs` carries a partial
 /// coverage that does not cover the full domain (matching
 /// [`PartitionedTreeTN::norm`]),
-/// [`PartitionedTreeTNError::InvalidOptions`] when mappings are half-specified,
-/// `a0 == 0` on a patch with no operator block, or
+/// [`PartitionedTreeTNError::InvalidResidualCheck`] when
 /// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
-/// has `rank = 0`, `samples = 0`, or a negative or non-finite `tol`, or
+/// has `rank = 0`, `samples = 0`, or a negative or non-finite `tol` (the typed
+/// [`ResidualCheckError`](tensor4all_treetn::ResidualCheckError) is its source),
+/// [`PartitionedTreeTNError::InvalidOptions`] when mappings are half-specified
+/// or `a0 == 0` on a patch with no operator block, or
 /// [`PartitionedTreeTNError::TreeTN`] (preserving the underlying
 /// `TreeTNOperationError` as source) when a per-patch solve or Krylov operation
 /// fails.
@@ -445,10 +443,12 @@ where
 /// [`PartitionedTreeTNError::OutsideCoverage`] when `rhs` carries a partial
 /// coverage that does not cover the full domain (matching
 /// [`PartitionedTreeTN::norm`]),
-/// [`PartitionedTreeTNError::InvalidOptions`] when mappings are half-specified,
-/// `a0 == 0` on a patch with no operator block, or
+/// [`PartitionedTreeTNError::InvalidResidualCheck`] when
 /// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
-/// has `rank = 0`, `samples = 0`, or a negative or non-finite `tol`,
+/// has `rank = 0`, `samples = 0`, or a negative or non-finite `tol` (the typed
+/// [`ResidualCheckError`](tensor4all_treetn::ResidualCheckError) is its source),
+/// [`PartitionedTreeTNError::InvalidOptions`] when mappings are half-specified
+/// or `a0 == 0` on a patch with no operator block,
 /// [`PartitionedTreeTNError::LaneFanOut`] when the lane executor fails on
 /// [`LinsolveRoute::PatchLocal`], or [`PartitionedTreeTNError::TreeTN`]
 /// (preserving the underlying `TreeTNOperationError` and `IdxTensorError`

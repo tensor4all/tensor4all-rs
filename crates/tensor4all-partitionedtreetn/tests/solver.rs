@@ -412,14 +412,47 @@ fn routes_and_global_residual() {
     assert!(coupled_err <= 10.0 * tolerance);
 
     // 3b. GlobalKrylov ignores a valid RandomProbe (it always reports the full
-    // relative residual) but rejects an invalid one, like the PatchLocal route.
+    // relative residual) but rejects an invalid one, like the PatchLocal route,
+    // on both the serial and the lanes entry point.
+    use hataori_tenferro::TenferroLanes;
+    use tensor4all_partitionedtreetn::partitioned_linsolve_on_lanes;
+    use tensor4all_tensorbackend::CpuEngine;
+    let full_options = options
+        .clone()
+        .with_residual_check(tensor4all_treetn::ResidualCheck::full(
+            tensor4all_treetn::ApplyOptions::naive(),
+        ));
+    let full_res = partitioned_linsolve(
+        &op_coupled,
+        &b_coupled,
+        init.clone(),
+        &0usize,
+        full_options.clone(),
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    assert_eq!(full_res.route, LinsolveRoute::GlobalKrylov);
+    let full_residual = full_res.residual.expect("full residual computed");
     let probe_options =
         options
             .clone()
             .with_residual_check(tensor4all_treetn::ResidualCheck::random_probe(
                 2, 8, 42, 1.0e-8,
             ));
-    let coupled_probe = partitioned_linsolve(
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let serial_probe = partitioned_linsolve(
+        &op_coupled,
+        &b_coupled,
+        init.clone(),
+        &0usize,
+        probe_options.clone(),
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    let lanes_probe = partitioned_linsolve_on_lanes(
+        &mut lanes,
         &op_coupled,
         &b_coupled,
         init.clone(),
@@ -429,33 +462,54 @@ fn routes_and_global_residual() {
         Some(output_mapping.clone()),
     )
     .unwrap();
-    assert_eq!(coupled_probe.route, LinsolveRoute::GlobalKrylov);
-    assert!(coupled_probe.converged);
-    assert!(coupled_probe.patch_residuals.is_empty());
-    assert_eq!(
-        coupled_probe.residual.expect("full residual computed"),
-        coupled_res.residual.expect("residual computed")
-    );
-    let bad_probe_options =
-        options
-            .clone()
-            .with_residual_check(tensor4all_treetn::ResidualCheck::random_probe(
-                0, 8, 42, 1.0e-8,
-            ));
-    let coupled_err_invalid = partitioned_linsolve(
-        &op_coupled,
-        &b_coupled,
-        init,
-        &0usize,
-        bad_probe_options,
-        Some(input_mapping.clone()),
-        Some(output_mapping.clone()),
-    )
-    .unwrap_err();
-    assert!(matches!(
-        coupled_err_invalid,
-        PartitionedTreeTNError::InvalidOptions { .. }
-    ));
+    for (entry, probe) in [("serial", &serial_probe), ("lanes", &lanes_probe)] {
+        assert_eq!(probe.route, LinsolveRoute::GlobalKrylov, "{entry}");
+        assert!(probe.converged, "{entry}");
+        assert!(probe.patch_residuals.is_empty(), "{entry}");
+        assert_eq!(
+            probe.residual.expect("full residual computed"),
+            full_residual,
+            "{entry}"
+        );
+    }
+    for bad_check in [
+        tensor4all_treetn::ResidualCheck::random_probe(0, 8, 42, 1.0e-8),
+        tensor4all_treetn::ResidualCheck::random_probe(2, 0, 42, 1.0e-8),
+        tensor4all_treetn::ResidualCheck::random_probe(2, 8, 42, f64::NAN),
+        tensor4all_treetn::ResidualCheck::random_probe(2, 8, 42, f64::INFINITY),
+    ] {
+        let bad = options.clone().with_residual_check(bad_check.clone());
+        let serial_err = partitioned_linsolve(
+            &op_coupled,
+            &b_coupled,
+            init.clone(),
+            &0usize,
+            bad.clone(),
+            Some(input_mapping.clone()),
+            Some(output_mapping.clone()),
+        )
+        .unwrap_err();
+        let lanes_err = partitioned_linsolve_on_lanes(
+            &mut lanes,
+            &op_coupled,
+            &b_coupled,
+            init.clone(),
+            &0usize,
+            bad,
+            Some(input_mapping.clone()),
+            Some(output_mapping.clone()),
+        )
+        .unwrap_err();
+        let expected = bad_check.validate().unwrap_err();
+        for (entry, err) in [("serial", serial_err), ("lanes", lanes_err)] {
+            match err {
+                PartitionedTreeTNError::InvalidResidualCheck { source, .. } => {
+                    assert_eq!(format!("{source:?}"), format!("{expected:?}"), "{entry}");
+                }
+                other => panic!("{entry}: unexpected error for {bad_check:?}: {other:?}"),
+            }
+        }
+    }
 
     // 4. Coverage parity across both routes: full-domain coverage is preserved on
     // `solution`, and partial coverage is rejected with `OutsideCoverage`.
@@ -843,7 +897,7 @@ fn patch_local_honours_check_residual_false_and_truncated_residual() {
 }
 
 #[test]
-fn partitioned_linsolve_rejects_invalid_random_probe_options_on_every_route() {
+fn partitioned_linsolve_rejects_invalid_random_probe_options_on_patch_local_route() {
     use hataori_tenferro::TenferroLanes;
     use tensor4all_partitionedtreetn::partitioned_linsolve_on_lanes;
     use tensor4all_tensorbackend::CpuEngine;
@@ -928,7 +982,7 @@ fn partitioned_linsolve_rejects_invalid_random_probe_options_on_every_route() {
         )
         .expect_err("serial entry point must reject invalid probe options");
         assert!(
-            matches!(error, PartitionedTreeTNError::InvalidOptions { .. }),
+            matches!(error, PartitionedTreeTNError::InvalidResidualCheck { .. }),
             "unexpected serial error for {check:?}: {error:?}"
         );
 
@@ -945,7 +999,7 @@ fn partitioned_linsolve_rejects_invalid_random_probe_options_on_every_route() {
         )
         .expect_err("lanes entry point must reject invalid probe options");
         assert!(
-            matches!(error, PartitionedTreeTNError::InvalidOptions { .. }),
+            matches!(error, PartitionedTreeTNError::InvalidResidualCheck { .. }),
             "unexpected lanes error for {check:?}: {error:?}"
         );
     }
