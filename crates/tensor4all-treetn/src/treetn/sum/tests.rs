@@ -775,6 +775,29 @@ fn pairwise_sum_and_fit_on_session_complete_while_global_backend_is_held() {
         3
     ];
 
+    // A fixture with a site-free node: the two-site fit update splits with an
+    // empty side, which needs singleton-boundary stack/select moves. Those
+    // must run on the session too.
+    let free_site = DynIndex::new_dyn(2);
+    let site_free_terms: Vec<TreeTN<IdxTensor, usize>> = (0..3)
+        .map(|k| {
+            let bond = DynIndex::new_dyn(2);
+            let scale = 1.0 + k as f64;
+            TreeTN::from_tensors(
+                vec![
+                    IdxTensor::from_dense(
+                        vec![free_site.clone(), bond.clone()],
+                        vec![scale, 0.5, -1.0, 2.0],
+                    )
+                    .unwrap(),
+                    IdxTensor::from_dense(vec![bond], vec![1.0_f64, 0.25]).unwrap(),
+                ],
+                vec![0, 1],
+            )
+            .unwrap()
+        })
+        .collect();
+
     // Warm global runtime and compute reference norms before holding the global backend.
     let expected_sum_norm = {
         let refs: Vec<_> = terms.iter().collect();
@@ -793,14 +816,41 @@ fn pairwise_sum_and_fit_on_session_complete_while_global_backend_is_held() {
             .unwrap()
     };
 
-    let (pairwise_norm, fit_norm, one_node_fit_norm, discarded_count) = with_default_backend(
-        |_global| {
+    let expected_site_free_norm = {
+        let refs: Vec<_> = site_free_terms.iter().collect();
+        TreeTN::exact_sum(&refs, SumEngine::Nary)
+            .unwrap()
+            .network
+            .norm()
+            .unwrap()
+    };
+    // Reference for the per-add cap that binds (bond 2 -> 1): the capped seed
+    // differs from the exact sum, so this pins that the cap ran.
+    let (expected_capped_norm, capped_link_dims) = {
+        let refs: Vec<_> = terms.iter().collect();
+        let mut capped = TreeTN::pairwise_sum(
+            &refs,
+            PairwiseSumOrder::Balanced,
+            Some(PerAddCutoff {
+                center: &0,
+                cutoff: 0.0,
+                max_bond_dim: Some(1),
+            }),
+        )
+        .unwrap();
+        (capped.norm().unwrap(), capped.link_dims())
+    };
+    assert_eq!(capped_link_dims, vec![1]);
+    assert!((expected_capped_norm - expected_sum_norm).abs() > 1.0e-3);
+
+    let (pairwise_norm, fit_norm, one_node_fit_norm, site_free_norm, discarded_count) =
+        with_default_backend(|_global| {
             let (ready_tx, ready_rx) = mpsc::channel();
             let (go_tx, go_rx) = mpsc::channel::<()>();
-            let (done_tx, done_rx) = mpsc::channel::<Result<(f64, f64, f64, usize), String>>();
+            let (done_tx, done_rx) = mpsc::channel::<Result<(f64, f64, f64, f64, usize), String>>();
 
             let worker = std::thread::spawn(move || {
-                let outcome = (|| -> Result<(f64, f64, f64, usize), String> {
+                let outcome = (|| -> Result<(f64, f64, f64, f64, usize), String> {
                     let mut backend =
                         CpuBackend::with_threads(1).map_err(|error| error.to_string())?;
                     ready_tx.send(()).expect("signal session ready");
@@ -813,12 +863,15 @@ fn pairwise_sum_and_fit_on_session_complete_while_global_backend_is_held() {
                         PairwiseSumOrder::Balanced,
                         Some(PerAddCutoff {
                             center: &0,
-                            cutoff: 1.0e-12,
-                            max_bond_dim: Some(2),
+                            cutoff: 0.0,
+                            max_bond_dim: Some(1),
                         }),
                         &mut session,
                     )
                     .map_err(|error| error.to_string())?;
+                    if pairwise.link_dims() != vec![1] {
+                        return Err("per-add cap did not bind on the session route".into());
+                    }
                     let pairwise_norm = pairwise
                         .norm_on_session(&mut session)
                         .map_err(|error| error.to_string())?;
@@ -859,10 +912,30 @@ fn pairwise_sum_and_fit_on_session_complete_while_global_backend_is_held() {
                         .norm_on_session(&mut session)
                         .map_err(|error| error.to_string())?;
 
+                    let mut site_free_fitted = TreeTN::fit_sum_with_pairwise_seed_on_session(
+                        &site_free_terms,
+                        PairwiseSumOrder::Sequential,
+                        PerAddCutoff {
+                            center: &0,
+                            cutoff: 0.0,
+                            max_bond_dim: Some(1),
+                        },
+                        FitOptions::new(2)
+                            .with_max_bond_dim(2)
+                            .with_convergence_tol(1.0e-12),
+                        &mut session,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let site_free_norm = site_free_fitted
+                        .network
+                        .norm_on_session(&mut session)
+                        .map_err(|error| error.to_string())?;
+
                     Ok((
                         pairwise_norm,
                         fit_norm,
                         one_node_fit_norm,
+                        site_free_norm,
                         fitted.truncations.len(),
                     ))
                 })();
@@ -883,12 +956,12 @@ fn pairwise_sum_and_fit_on_session_complete_while_global_backend_is_held() {
             };
             worker.join().expect("session worker thread");
             result.expect("session route result")
-        },
-    );
+        });
 
-    assert!((pairwise_norm - expected_sum_norm).abs() < 1.0e-10);
+    assert!((pairwise_norm - expected_capped_norm).abs() < 1.0e-10);
     assert!((fit_norm - expected_sum_norm).abs() < 1.0e-10);
     assert!((one_node_fit_norm - expected_one_node_norm).abs() < 1.0e-10);
+    assert!((site_free_norm - expected_site_free_norm).abs() < 1.0e-10);
     assert!(discarded_count >= 2);
 }
 

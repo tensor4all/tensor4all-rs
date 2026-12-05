@@ -786,8 +786,10 @@ where
     // A site-free endpoint leaves one side of the split empty; the shared
     // helper keeps the requested left-canonical form in that case, so the
     // norm ends up on `node_v` together with the canonical center.
-    let factorize_result =
-        super::factorize_allowing_empty_side(&local_optimum, &left_inds, |tensor, left| {
+    let factorize_result = super::factorize_allowing_empty_side_with(
+        &local_optimum,
+        &left_inds,
+        |tensor, left| {
             let result = if options.alg == FactorizeAlg::RSVD {
                 execution
                     .leaves
@@ -796,7 +798,10 @@ where
                 execution.leaves.factorize(tensor, left, &options)
             };
             result.map_err(|e| anyhow::anyhow!("factorization failed: {e}"))
-        })?;
+        },
+        |tensor, index, axis| execution.leaves.stack_new_index(tensor, index, axis),
+        |tensor, index, position| execution.leaves.select_position(tensor, index, position),
+    )?;
     if let Some(factorize_started) = factorize_started {
         with_fit_profile(|profile| {
             profile.factorize_time += factorize_started.elapsed();

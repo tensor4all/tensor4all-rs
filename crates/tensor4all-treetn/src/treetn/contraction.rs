@@ -277,6 +277,20 @@ where
         tensor.norm().map_err(anyhow::Error::from)
     }
 
+    /// Add a new dimension-one axis `index` at `axis` (the singleton-boundary
+    /// move of `factorize_allowing_empty_side`).
+    fn stack_new_index(&self, tensor: &T, index: T::Index, axis: isize) -> Result<T> {
+        T::stack_along_new_index(&[tensor], index, axis).map_err(anyhow::Error::from)
+    }
+
+    /// Select `position` of the dimension-one axis `index` (the inverse
+    /// singleton-boundary move).
+    fn select_position(&self, tensor: &T, index: &T::Index, position: usize) -> Result<T> {
+        tensor
+            .select_indices(std::slice::from_ref(index), &[position])
+            .map_err(anyhow::Error::from)
+    }
+
     /// If `tensor` is a structured identity/bridge delta that this `LeafOps`
     /// implementation cannot contract directly, return its index equivalence
     /// classes so zip-up can apply it algebraically on the dense operands.
@@ -569,6 +583,33 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         tensor4all_core::norm_on_session(&mut session, tensor).map_err(anyhow::Error::from)
     }
 
+    fn stack_new_index(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+        index: tensor4all_core::DynIndex,
+        axis: isize,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::stack_along_new_index_on_session(&mut session, &[tensor], index, axis)
+            .map_err(anyhow::Error::from)
+    }
+
+    fn select_position(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+        index: &tensor4all_core::DynIndex,
+        position: usize,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::select_indices_on_session(
+            &mut session,
+            tensor,
+            std::slice::from_ref(index),
+            &[position],
+        )
+        .map_err(anyhow::Error::from)
+    }
+
     fn contract_pair(
         &self,
         lhs: &tensor4all_core::IdxTensor,
@@ -722,6 +763,33 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
     fn tensor_norm(&self, tensor: &tensor4all_core::IdxTensor) -> Result<f64> {
         let mut session = self.session.borrow_mut();
         tensor4all_core::norm_on_session(&mut session, tensor).map_err(anyhow::Error::from)
+    }
+
+    fn stack_new_index(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+        index: tensor4all_core::DynIndex,
+        axis: isize,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::stack_along_new_index_on_session(&mut session, &[tensor], index, axis)
+            .map_err(anyhow::Error::from)
+    }
+
+    fn select_position(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+        index: &tensor4all_core::DynIndex,
+        position: usize,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::select_indices_on_session(
+            &mut session,
+            tensor,
+            std::slice::from_ref(index),
+            &[position],
+        )
+        .map_err(anyhow::Error::from)
     }
 
     fn contract_pair(

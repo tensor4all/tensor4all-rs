@@ -61,6 +61,12 @@ impl<T: TensorLike, R: Rng + ?Sized> LeafOps<T> for RandomizedLeaves<'_, T, R> {
     fn tensor_norm(&self, t: &T) -> Result<f64> {
         self.base.tensor_norm(t)
     }
+    fn stack_new_index(&self, t: &T, index: T::Index, axis: isize) -> Result<T> {
+        self.base.stack_new_index(t, index, axis)
+    }
+    fn select_position(&self, t: &T, index: &T::Index, position: usize) -> Result<T> {
+        self.base.select_position(t, index, position)
+    }
 
     fn factorize(
         &self,
