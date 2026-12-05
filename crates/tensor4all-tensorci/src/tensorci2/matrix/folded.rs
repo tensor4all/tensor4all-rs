@@ -444,7 +444,8 @@ impl<T: Scalar + TTScalar> FoldedMatrixTT<T> {
     ///
     /// # Errors
     ///
-    /// Returns an out-of-bounds error when `i >= self.len()`.
+    /// Returns [`TCIError::SimpleTensorTrain`] wrapping
+    /// `SimpleTensorTrainError::IndexOutOfBounds` when `i >= self.len()`.
     ///
     /// # Examples
     ///
@@ -488,7 +489,8 @@ impl<T: Scalar + TTScalar> FoldedMatrixTT<T> {
     ///
     /// # Errors
     ///
-    /// Returns an out-of-bounds error when `i + 1 >= self.len()`
+    /// Returns [`TCIError::SimpleTensorTrain`] wrapping
+    /// `SimpleTensorTrainError::IndexOutOfBounds` when `i + 1 >= self.len()`
     /// (including `i == usize::MAX`).
     ///
     /// # Examples
