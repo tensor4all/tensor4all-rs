@@ -251,7 +251,7 @@ the same work.
 
 ### Pairwise sums with a per-add cutoff
 
-`TreeTN::pairwise_sum_fit` (#1129) composes that reduction with the existing
+`TreeTN::fit_sum_with_pairwise_seed` (#1129, formerly `pairwise_sum_fit`) composes that reduction with the existing
 variational `fit_sum` implementation, fitting every original summand from the
 truncated seed. Seed and fit truncation are independent. The reported fitting
 entry point, `fit_sum_with_report`, also accepts a caller-built seed;
