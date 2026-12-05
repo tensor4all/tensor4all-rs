@@ -71,7 +71,13 @@ where
     /// the maximum random-probe ratio over the requested samples, which is an
     /// estimator rather than a bound.
     pub residual: Option<f64>,
-    /// Converged flag
+    /// Converged flag.
+    ///
+    /// With [`ResidualCheck::RandomProbe`](crate::ResidualCheck::RandomProbe)
+    /// this is `residual < tol` for the probe's tolerance, not the per-sweep
+    /// verdict: if [`LinsolveOptions::convergence_tol`] is also set, a solve that
+    /// early-stopped on the full residual can still be reported as not
+    /// converged (and the reported `residual` is the probe value).
     pub converged: bool,
 }
 
@@ -203,6 +209,8 @@ where
 /// - `convergence_tol` is negative or not finite;
 /// - `max_bond_dim` is zero or the SVD policy threshold is negative or not
 ///   finite;
+/// - `residual_check` is `RandomProbe` with `rank = 0`, `samples = 0`, or a
+///   `tol` that is negative or not finite;
 /// - [`LinsolveOptions::validate_local_solver`] rejects the coefficients or the
 ///   local solver options (a non-finite `a0` or `a1`, `a0 = a1 = 0`, invalid
 ///   active GMRES controls, changed `gmres_*` controls with CG or BiCGSTAB,

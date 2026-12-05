@@ -110,6 +110,6 @@ fn random_probe_builder_and_validation() {
         ResidualCheck::random_probe(1, 1, 0, f64::INFINITY),
         ResidualCheck::random_probe(1, 1, 0, -1.0),
     ] {
-        assert!(!bad.is_random_probe() || bad.validate().is_err());
+        assert!(bad.validate().is_err(), "{bad:?}");
     }
 }

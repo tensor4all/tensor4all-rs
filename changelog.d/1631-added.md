@@ -6,6 +6,9 @@
   low-rank tensor trains without forming `A x`, keeping the peak bond at
   `rank * operator_bond`; the reported value and the `converged` flag come from
   the probe tolerance, and the value is an estimator, not a bound. With
-  `convergence_tol` set, the per-sweep check still computes the full residual.
-  The global Krylov route of `partitioned_linsolve` ignores the setting and
-  keeps the full relative residual.
+  `convergence_tol` set, the per-sweep check still computes the full residual,
+  but the post-sweep probe overrides the reported value and flag. A non-finite
+  probe ratio is reported as `inf` (fail closed), and invalid probe parameters
+  are rejected on every entry point, including the global Krylov route of
+  `partitioned_linsolve`, which otherwise ignores the setting and keeps the
+  full relative residual.

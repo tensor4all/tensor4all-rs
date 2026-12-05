@@ -163,6 +163,23 @@ where
     Ok(current)
 }
 
+/// Validate `options.residual_check` once per entry point.
+///
+/// Rejecting a `RandomProbe` configuration here, before routing, keeps the same
+/// `LinsolveOptions` legal or illegal on every route; previously the
+/// `GlobalKrylov` route (which ignores the variant) accepted rank/samples/tol
+/// values that the patch-local route rejects.
+fn validate_residual_check(options: &LinsolveOptions, operation: &'static str) -> Result<()> {
+    options
+        .residual_check
+        .validate()
+        .map_err(|_| PartitionedTreeTNError::InvalidOptions {
+            operation,
+            reason: "ResidualCheck::RandomProbe requires rank >= 1, samples >= 1, \
+                     and a finite nonnegative tol",
+        })
+}
+
 fn contraction_options_from_linsolve(options: &LinsolveOptions) -> ContractionOptions {
     let mut c = ContractionOptions::default();
     if let Some(max_bond_dim) = options.truncation.max_bond_dim() {
@@ -281,8 +298,10 @@ where
 /// [`PartitionedTreeTNError::OutsideCoverage`] when `rhs` carries a partial
 /// coverage that does not cover the full domain (matching
 /// [`PartitionedTreeTN::norm`]),
-/// [`PartitionedTreeTNError::InvalidOptions`] when mappings are half-specified
-/// or `a0 == 0` on a patch with no operator block, or
+/// [`PartitionedTreeTNError::InvalidOptions`] when mappings are half-specified,
+/// `a0 == 0` on a patch with no operator block, or
+/// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+/// has `rank = 0`, `samples = 0`, or a negative or non-finite `tol`, or
 /// [`PartitionedTreeTNError::TreeTN`] (preserving the underlying
 /// `TreeTNOperationError` as source) when a per-patch solve or Krylov operation
 /// fails.
@@ -350,6 +369,7 @@ pub fn partitioned_linsolve<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug + 'static,
 {
+    validate_residual_check(&options, "partitioned_linsolve")?;
     match analyze_route(
         "partitioned_linsolve",
         operator,
@@ -392,9 +412,12 @@ where
 ///   independently across `lanes` using a lane-local explicit [`Session`] and
 ///   [`square_linsolve_on_session`] without entering the process-global
 ///   backend. Output patches, per-patch residuals, sweep counts, and the
-///   global relative residual are assembled in canonical patch order, and the
+///   output patches, per-patch residuals, sweep counts, and the
+///   global residual are assembled in canonical patch order, and the
 ///   first error in canonical order is returned, independent of lane count and
-///   index allocation order.
+///   index allocation order. Under
+///   [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+///   the assembled global residual is the maximum per-patch probe ratio.
 /// - On [`LinsolveRoute::GlobalKrylov`] (when any operator block couples
 ///   distinct state patches or overlaps a state patch non-exactly), this
 ///   function falls back to the serial [`partitioned_linsolve`] global Krylov
@@ -423,8 +446,10 @@ where
 /// [`PartitionedTreeTNError::OutsideCoverage`] when `rhs` carries a partial
 /// coverage that does not cover the full domain (matching
 /// [`PartitionedTreeTN::norm`]),
-/// [`PartitionedTreeTNError::InvalidOptions`] when mappings are half-specified
-/// or `a0 == 0` on a patch with no operator block,
+/// [`PartitionedTreeTNError::InvalidOptions`] when mappings are half-specified,
+/// `a0 == 0` on a patch with no operator block, or
+/// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
+/// has `rank = 0`, `samples = 0`, or a negative or non-finite `tol`,
 /// [`PartitionedTreeTNError::LaneFanOut`] when the lane executor fails on
 /// [`LinsolveRoute::PatchLocal`], or [`PartitionedTreeTNError::TreeTN`]
 /// (preserving the underlying `TreeTNOperationError` and `IdxTensorError`
@@ -511,6 +536,7 @@ pub fn partitioned_linsolve_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug + 'static,
 {
+    validate_residual_check(&options, "partitioned_linsolve_on_lanes")?;
     match analyze_route(
         "partitioned_linsolve_on_lanes",
         operator,

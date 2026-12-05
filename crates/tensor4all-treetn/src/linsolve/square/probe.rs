@@ -33,8 +33,9 @@ pub(crate) struct ProbeSample {
     pub(crate) value: f64,
     /// Largest bond dimension of `A† z`.
     ///
-    /// This is at most `rank × operator_bond` (and at least `rank`); it is
-    /// independent of the solution bond dimension.
+    /// This is at most `rank × operator_bond` and independent of the solution
+    /// bond dimension. For a network without bonds (a single node) it is `1`,
+    /// because such a network has no bond dimension at all.
     pub(crate) peak_bond: usize,
 }
 
@@ -336,6 +337,10 @@ where
     } else {
         difference / q_abs
     };
+    // A non-finite overlap (for example `inf / inf`) means the sample is not
+    // usable. Report it as `+inf` rather than `NaN` so the value fails closed:
+    // `max_probe_ratio` can no longer drop it and `residual < tol` is `false`.
+    let value = if value.is_nan() { f64::INFINITY } else { value };
 
     let peak_bond = adjoint_z
         .site_index_network()
@@ -366,12 +371,20 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     B: ProbeBackend<T, V>,
 {
+    // A single-node network has no bonds, so `peak_bond` is `1` regardless of
+    // `spec.rank`; the bond invariant only applies to networks with an edge.
+    let has_bond = solution.site_index_network().edges().next().is_some();
     let mut rng = ChaCha8Rng::seed_from_u64(spec.seed);
     let mut samples = Vec::with_capacity(spec.samples);
     for _ in 0..spec.samples {
         let z = random_probe_state(solution, spec.rank, &mut rng)?;
         let sample = probe_sample(backend, adjoint, solution, rhs, a0, a1, &z)?;
-        debug_assert!(sample.peak_bond >= spec.rank);
+        debug_assert!(
+            !has_bond || sample.peak_bond >= spec.rank,
+            "A†z peak bond {} is smaller than the probe rank {}",
+            sample.peak_bond,
+            spec.rank
+        );
         samples.push(sample);
     }
     Ok(samples)
@@ -418,10 +431,20 @@ where
 }
 
 /// Return the maximum probe ratio over all samples.
+///
+/// `f64::max` discards `NaN`, which would silently turn a broken probe into
+/// `residual = 0.0` and `converged = true`. A `NaN` sample is therefore mapped
+/// to `+inf`, which fails closed.
 pub(crate) fn max_probe_ratio(samples: &[ProbeSample]) -> f64 {
     samples
         .iter()
-        .map(|sample| sample.value)
+        .map(|sample| {
+            if sample.value.is_nan() {
+                f64::INFINITY
+            } else {
+                sample.value
+            }
+        })
         .fold(0.0_f64, f64::max)
 }
 

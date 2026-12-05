@@ -76,11 +76,17 @@ pub enum ResidualCheck {
     /// |⟨x, (a₀ + a₁ A)† z⟩ - ⟨b, z⟩| / |⟨b, z⟩|,
     /// ```
     ///
-    /// evaluated without forming `A x`. The largest intermediate bond is about
-    /// `rank × operator_bond`, independent of the solution bond dimension.
+    /// evaluated without forming `A x`. The bonds of the adjoint train `A† z`
+    /// stay at about `rank × operator_bond`, independent of the solution bond
+    /// dimension; the overlap environments built while evaluating the
+    /// estimator also carry a leg of the solution bond dimension.
     /// Samples are i.i.d.; the maximum over [`samples`](Self::RandomProbe::samples)
     /// is reported as the residual, and a value at or above
     /// [`tol`](Self::RandomProbe::tol) marks the solve as not converged.
+    /// If [`LinsolveOptions::convergence_tol`] is also set, the per-sweep
+    /// early-stop test still uses the full residual, but the post-sweep probe
+    /// overwrites both the reported `residual` and `converged`, so a solve that
+    /// early-stopped can still be reported as not converged.
     ///
     /// This is an estimator, not a bound: see the enum-level documentation.
     RandomProbe {
@@ -89,6 +95,11 @@ pub enum ResidualCheck {
         /// Number of independent random probes. Must be at least 1.
         samples: usize,
         /// Seed of the ChaCha8 RNG used to draw the probes.
+        ///
+        /// Equal seeds reproduce the same probes within one process run. The
+        /// probe node and edge order is fixed by each node name's and index's
+        /// `Debug` string, so the guarantee does not extend across versions
+        /// that change those representations.
         seed: u64,
         /// A probe ratio at or above this value means "not converged".
         /// Must be finite and nonnegative.
@@ -148,7 +159,15 @@ impl ResidualCheck {
         matches!(self, Self::RandomProbe { .. })
     }
 
-    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+    /// Validate the [`ResidualCheck::RandomProbe`] parameters.
+    ///
+    /// The other variants have no parameters to validate.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid probe parameters: a zero `rank`, a zero `samples`, or a
+    /// `tol` that is negative or not finite.
+    pub fn validate(&self) -> anyhow::Result<()> {
         if let Self::RandomProbe {
             rank, samples, tol, ..
         } = self
@@ -403,7 +422,11 @@ pub struct LinsolveOptions {
     /// Coefficient a₁ in (a₀ + a₁ * A) * x = b.
     pub a1: AnyScalar,
     /// Convergence tolerance for early termination.
-    /// If Some(tol), stop when relative residual < tol.
+    ///
+    /// If `Some(tol)`, stop when the relative residual is below `tol`. With
+    /// [`ResidualCheck::RandomProbe`], the early-stop test still uses the full
+    /// residual, but the post-sweep probe overwrites the reported `residual`
+    /// and `converged`.
     pub convergence_tol: Option<f64>,
     /// How to compute the true residual (per-sweep under `convergence_tol` and
     /// after the final sweep).

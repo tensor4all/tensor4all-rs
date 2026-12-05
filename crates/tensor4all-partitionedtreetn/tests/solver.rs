@@ -794,3 +794,112 @@ fn patch_local_honours_check_residual_false_and_truncated_residual() {
         "serial fit residual {r_serial_fit:e} vs naive {r_naive:e} (bound {fit_bound:e})"
     );
 }
+
+#[test]
+fn partitioned_linsolve_rejects_invalid_random_probe_options_on_every_route() {
+    use hataori_tenferro::TenferroLanes;
+    use tensor4all_partitionedtreetn::{partitioned_linsolve_on_lanes, PartitionedTreeTNError};
+    use tensor4all_tensorbackend::CpuEngine;
+    use tensor4all_treetn::ResidualCheck;
+
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let s0_in = DynIndex::new_dyn(2);
+    let s0_out = DynIndex::new_dyn(2);
+    let s1_in = DynIndex::new_dyn(2);
+    let s1_out = DynIndex::new_dyn(2);
+
+    let identity = [
+        Complex64::new(1.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(1.0, 0.0),
+    ];
+    let op = PartitionedTreeTN::from_subdomain(make_op_block(
+        &s0_out, &s0_in, &s1_out, &s1_in, 0, 0, &identity,
+    ))
+    .unwrap();
+    let rhs = PartitionedTreeTN::from_subdomains(vec![make_state_patch(
+        &s0,
+        &s1,
+        0,
+        &[Complex64::new(1.0, 0.0), Complex64::new(0.5, 0.0)],
+    )])
+    .unwrap();
+    let init = rhs.scale(AnyScalar::new_real(0.0)).unwrap();
+
+    let mut input_mapping = HashMap::new();
+    input_mapping.insert(
+        0usize,
+        IndexMapping {
+            true_index: s0.clone(),
+            internal_index: s0_in,
+        },
+    );
+    input_mapping.insert(
+        1usize,
+        IndexMapping {
+            true_index: s1.clone(),
+            internal_index: s1_in,
+        },
+    );
+    let mut output_mapping = HashMap::new();
+    output_mapping.insert(
+        0usize,
+        IndexMapping {
+            true_index: s0.clone(),
+            internal_index: s0_out,
+        },
+    );
+    output_mapping.insert(
+        1usize,
+        IndexMapping {
+            true_index: s1.clone(),
+            internal_index: s1_out,
+        },
+    );
+
+    for check in [
+        ResidualCheck::random_probe(0, 8, 42, 1.0e-8),
+        ResidualCheck::random_probe(2, 0, 42, 1.0e-8),
+        ResidualCheck::random_probe(2, 8, 42, f64::NAN),
+        ResidualCheck::random_probe(2, 8, 42, f64::INFINITY),
+    ] {
+        let options = LinsolveOptions::default()
+            .with_coefficients(AnyScalar::new_real(1.0), AnyScalar::new_real(1.0))
+            .with_nfullsweeps(2)
+            .with_residual_check(check.clone());
+
+        let error = partitioned_linsolve(
+            &op,
+            &rhs,
+            init.clone(),
+            &0usize,
+            options.clone(),
+            Some(input_mapping.clone()),
+            Some(output_mapping.clone()),
+        )
+        .expect_err("serial entry point must reject invalid probe options");
+        assert!(
+            matches!(error, PartitionedTreeTNError::InvalidOptions { .. }),
+            "unexpected serial error for {check:?}: {error:?}"
+        );
+
+        let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+        let error = partitioned_linsolve_on_lanes(
+            &mut lanes,
+            &op,
+            &rhs,
+            init.clone(),
+            &0usize,
+            options,
+            Some(input_mapping.clone()),
+            Some(output_mapping.clone()),
+        )
+        .expect_err("lanes entry point must reject invalid probe options");
+        assert!(
+            matches!(error, PartitionedTreeTNError::InvalidOptions { .. }),
+            "unexpected lanes error for {check:?}: {error:?}"
+        );
+    }
+}
