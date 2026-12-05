@@ -2440,8 +2440,7 @@ fn test_square_linsolve_invalid_random_probe_carries_typed_error() {
             Some(input_mapping),
             Some(output_mapping),
         )
-        .err()
-        .expect("invalid probe must be rejected");
+        .expect_err("invalid probe must be rejected");
         let mut found = None;
         let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
         while let Some(cause) = current {
