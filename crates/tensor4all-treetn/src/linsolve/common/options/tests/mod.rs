@@ -85,3 +85,38 @@ fn convergence_tol_must_be_finite_and_nonnegative() {
         );
     }
 }
+
+#[test]
+fn random_probe_builder_and_validation() {
+    let probe = ResidualCheck::random_probe(2, 8, 42, 1.0e-8);
+    assert!(probe.is_enabled());
+    assert!(probe.is_random_probe());
+    assert!(!probe.is_full());
+    assert!(matches!(
+        probe,
+        ResidualCheck::RandomProbe {
+            rank: 2,
+            samples: 8,
+            seed: 42,
+            tol,
+        } if tol == 1.0e-8
+    ));
+    probe.validate().unwrap();
+
+    assert_eq!(
+        ResidualCheck::random_probe(0, 1, 0, 1.0e-8).validate(),
+        Err(ResidualCheckError::ZeroRank)
+    );
+    assert_eq!(
+        ResidualCheck::random_probe(1, 0, 0, 1.0e-8).validate(),
+        Err(ResidualCheckError::ZeroSamples)
+    );
+    for tol in [f64::NAN, f64::INFINITY, -1.0] {
+        match ResidualCheck::random_probe(1, 1, 0, tol).validate() {
+            Err(ResidualCheckError::InvalidTol { tol: got }) => {
+                assert_eq!(got.to_bits(), tol.to_bits());
+            }
+            other => panic!("tol {tol}: unexpected {other:?}"),
+        }
+    }
+}
