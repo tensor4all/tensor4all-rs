@@ -412,7 +412,6 @@ where
 ///   independently across `lanes` using a lane-local explicit [`Session`] and
 ///   [`square_linsolve_on_session`] without entering the process-global
 ///   backend. Output patches, per-patch residuals, sweep counts, and the
-///   output patches, per-patch residuals, sweep counts, and the
 ///   global residual are assembled in canonical patch order, and the
 ///   first error in canonical order is returned, independent of lane count and
 ///   index allocation order. Under
