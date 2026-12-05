@@ -27,7 +27,8 @@ pub mod square;
 // Re-export commonly used types
 pub use common::{
     EnvironmentCache, GmresToleranceMode, LinsolveOptions, LocalSolver, NetworkTopology,
-    ProjectedOperator, ResidualCheck, ResidualEnrichment, ResidualEnrichmentRangeError,
+    ProjectedOperator, ResidualCheck, ResidualCheckError, ResidualEnrichment,
+    ResidualEnrichmentRangeError,
 };
 pub use square::{
     relative_linear_system_residual, relative_linear_system_residual_on_session, square_linsolve,

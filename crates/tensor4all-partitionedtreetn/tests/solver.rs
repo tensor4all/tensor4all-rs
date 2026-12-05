@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use num_complex::Complex64;
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorVectorSpace};
 use tensor4all_partitionedtreetn::{
-    partitioned_linsolve, LinsolveRoute, PartitionedTreeTN, Projector, SubDomainTreeTN,
+    partitioned_linsolve, LinsolveRoute, PartitionedTreeTN, PartitionedTreeTNError, Projector,
+    SubDomainTreeTN,
 };
 use tensor4all_treetn::{
     square_linsolve, IndexMapping, LinsolveOptions, TreeTN, TruncationOptions,
@@ -384,7 +385,7 @@ fn routes_and_global_residual() {
     let coupled_res = partitioned_linsolve(
         &op_coupled,
         &b_coupled,
-        init,
+        init.clone(),
         &0usize,
         options.clone(),
         Some(input_mapping.clone()),
@@ -409,6 +410,52 @@ fn routes_and_global_residual() {
         .norm()
         .unwrap();
     assert!(coupled_err <= 10.0 * tolerance);
+
+    // 3b. GlobalKrylov ignores a valid RandomProbe (it always reports the full
+    // relative residual) but rejects an invalid one, like the PatchLocal route.
+    let probe_options =
+        options
+            .clone()
+            .with_residual_check(tensor4all_treetn::ResidualCheck::random_probe(
+                2, 8, 42, 1.0e-8,
+            ));
+    let coupled_probe = partitioned_linsolve(
+        &op_coupled,
+        &b_coupled,
+        init.clone(),
+        &0usize,
+        probe_options,
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap();
+    assert_eq!(coupled_probe.route, LinsolveRoute::GlobalKrylov);
+    assert!(coupled_probe.converged);
+    assert!(coupled_probe.patch_residuals.is_empty());
+    assert_eq!(
+        coupled_probe.residual.expect("full residual computed"),
+        coupled_res.residual.expect("residual computed")
+    );
+    let bad_probe_options =
+        options
+            .clone()
+            .with_residual_check(tensor4all_treetn::ResidualCheck::random_probe(
+                0, 8, 42, 1.0e-8,
+            ));
+    let coupled_err_invalid = partitioned_linsolve(
+        &op_coupled,
+        &b_coupled,
+        init,
+        &0usize,
+        bad_probe_options,
+        Some(input_mapping.clone()),
+        Some(output_mapping.clone()),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        coupled_err_invalid,
+        PartitionedTreeTNError::InvalidOptions { .. }
+    ));
 
     // 4. Coverage parity across both routes: full-domain coverage is preserved on
     // `solution`, and partial coverage is rejected with `OutsideCoverage`.
@@ -798,7 +845,7 @@ fn patch_local_honours_check_residual_false_and_truncated_residual() {
 #[test]
 fn partitioned_linsolve_rejects_invalid_random_probe_options_on_every_route() {
     use hataori_tenferro::TenferroLanes;
-    use tensor4all_partitionedtreetn::{partitioned_linsolve_on_lanes, PartitionedTreeTNError};
+    use tensor4all_partitionedtreetn::partitioned_linsolve_on_lanes;
     use tensor4all_tensorbackend::CpuEngine;
     use tensor4all_treetn::ResidualCheck;
 

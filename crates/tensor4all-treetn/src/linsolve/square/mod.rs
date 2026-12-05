@@ -142,7 +142,7 @@ where
     options
         .residual_check
         .validate()
-        .map_err(TreeTNOperationError::invalid_configuration)?;
+        .map_err(|error| TreeTNOperationError::invalid_configuration(anyhow::Error::new(error)))?;
     tensor4all_core::validate_svd_truncation_options(
         options.truncation.max_bond_dim(),
         options.truncation.svd_policy(),

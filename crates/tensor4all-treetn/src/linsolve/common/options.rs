@@ -150,11 +150,25 @@ impl ResidualCheck {
     }
 
     /// Return `true` when the full, certified residual is requested.
+    ///
+    /// # Examples
+    /// ```
+    /// use tensor4all_treetn::{ApplyOptions, ResidualCheck};
+    /// assert!(ResidualCheck::full(ApplyOptions::naive()).is_full());
+    /// assert!(!ResidualCheck::Off.is_full());
+    /// ```
     pub fn is_full(&self) -> bool {
         matches!(self, Self::Full { .. })
     }
 
     /// Return `true` when the random-probe estimator is requested.
+    ///
+    /// # Examples
+    /// ```
+    /// use tensor4all_treetn::ResidualCheck;
+    /// assert!(ResidualCheck::random_probe(1, 1, 0, 1.0e-8).is_random_probe());
+    /// assert!(!ResidualCheck::Off.is_random_probe());
+    /// ```
     pub fn is_random_probe(&self) -> bool {
         matches!(self, Self::RandomProbe { .. })
     }
@@ -165,28 +179,60 @@ impl ResidualCheck {
     ///
     /// # Errors
     ///
-    /// Rejects invalid probe parameters: a zero `rank`, a zero `samples`, or a
-    /// `tol` that is negative or not finite.
-    pub fn validate(&self) -> anyhow::Result<()> {
+    /// Returns [`ResidualCheckError`] for invalid probe parameters: a zero
+    /// `rank`, a zero `samples`, or a `tol` that is negative or not finite.
+    ///
+    /// # Examples
+    /// ```
+    /// use tensor4all_treetn::{ApplyOptions, ResidualCheck, ResidualCheckError};
+    /// assert!(ResidualCheck::random_probe(2, 4, 7, 1.0e-8).validate().is_ok());
+    /// assert!(ResidualCheck::full(ApplyOptions::naive()).validate().is_ok());
+    /// assert_eq!(
+    ///     ResidualCheck::random_probe(0, 4, 7, 1.0e-8).validate(),
+    ///     Err(ResidualCheckError::ZeroRank)
+    /// );
+    /// ```
+    pub fn validate(&self) -> Result<(), ResidualCheckError> {
         if let Self::RandomProbe {
             rank, samples, tol, ..
         } = self
         {
-            anyhow::ensure!(
-                *rank >= 1,
-                "ResidualCheck::RandomProbe rank must be at least 1, got {rank}"
-            );
-            anyhow::ensure!(
-                *samples >= 1,
-                "ResidualCheck::RandomProbe samples must be at least 1, got {samples}"
-            );
-            anyhow::ensure!(
-                tol.is_finite() && *tol >= 0.0,
-                "ResidualCheck::RandomProbe tol must be finite and nonnegative, got {tol}"
-            );
+            if *rank < 1 {
+                return Err(ResidualCheckError::ZeroRank);
+            }
+            if *samples < 1 {
+                return Err(ResidualCheckError::ZeroSamples);
+            }
+            if !(tol.is_finite() && *tol >= 0.0) {
+                return Err(ResidualCheckError::InvalidTol { tol: *tol });
+            }
         }
         Ok(())
     }
+}
+
+/// Invalid [`ResidualCheck::RandomProbe`] parameters, returned by
+/// [`ResidualCheck::validate`].
+///
+/// # Examples
+/// ```
+/// use tensor4all_treetn::ResidualCheckError;
+/// assert!(ResidualCheckError::ZeroSamples.to_string().contains("samples"));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+pub enum ResidualCheckError {
+    /// `rank` was zero.
+    #[error("ResidualCheck::RandomProbe rank must be at least 1")]
+    ZeroRank,
+    /// `samples` was zero.
+    #[error("ResidualCheck::RandomProbe samples must be at least 1")]
+    ZeroSamples,
+    /// `tol` was negative or not finite.
+    #[error("ResidualCheck::RandomProbe tol must be finite and nonnegative, got {tol}")]
+    InvalidTol {
+        /// The rejected tolerance.
+        tol: f64,
+    },
 }
 
 /// Residual tolerance convention for local GMRES solves.
