@@ -479,20 +479,23 @@ fn links_ranks_and_dims_for_one_two_and_three_cores() {
     assert!(one.link_dims().is_empty());
     assert_eq!(one.rank(), 1);
     assert_eq!(one.site_dims(), vec![4]);
-    assert_eq!(one.site_dim(0), 4);
+    assert_eq!(one.site_dim(0).unwrap(), 4);
     assert_eq!(one.core_dims(), vec![[2, 4, 3]]);
 
     // L == 2.
     let two = folded_of::<f64>(&[3, 4], &[5]);
     assert_eq!(two.link_dims(), vec![5]);
-    assert_eq!(two.link_dim(0), 5);
+    assert_eq!(two.link_dim(0).unwrap(), 5);
     assert_eq!(two.rank(), 5);
-    assert_eq!((two.site_dim(0), two.site_dim(1)), (3, 4));
+    assert_eq!((two.site_dim(0).unwrap(), two.site_dim(1).unwrap()), (3, 4));
 
     // L == 3: rank is the maximum internal bond, not an end leg.
     let three = folded_of::<f64>(&[2, 3, 2], &[4, 6]);
     assert_eq!(three.link_dims(), vec![4, 6]);
-    assert_eq!((three.link_dim(0), three.link_dim(1)), (4, 6));
+    assert_eq!(
+        (three.link_dim(0).unwrap(), three.link_dim(1).unwrap()),
+        (4, 6)
+    );
     assert_eq!(three.rank(), 6);
     assert_eq!(three.core_dims(), vec![[2, 2, 4], [4, 3, 6], [6, 2, 3]]);
     // The end legs (rows = 2, cols = 3) never count as a bond.
@@ -519,17 +522,44 @@ fn site_tensor_panics_out_of_range() {
 }
 
 #[test]
-#[should_panic]
-fn link_dim_panics_out_of_range() {
+fn link_dim_rejects_invalid_links() {
+    use tensor4all_simplett::SimpleTensorTrainError;
+
     let folded = folded_of::<f64>(&[3, 4], &[5]);
-    let _ = folded.link_dim(1);
+    assert_eq!(folded.link_dim(0).unwrap(), 5);
+    // i == len - 1 is a valid site but not a valid link.
+    for i in [1, 2, usize::MAX] {
+        match folded.link_dim(i) {
+            Err(TCIError::SimpleTensorTrain(SimpleTensorTrainError::IndexOutOfBounds {
+                site,
+                index,
+                max,
+            })) => assert_eq!((site, index, max), (i, i, 2)),
+            other => panic!("expected IndexOutOfBounds for link {i}, got {other:?}"),
+        }
+    }
+
+    // A single core has no link at all.
+    let one = folded_of::<f64>(&[4], &[]);
+    assert!(one.link_dim(0).is_err());
 }
 
 #[test]
-#[should_panic]
-fn site_dim_panics_out_of_range() {
+fn site_dim_rejects_invalid_sites() {
+    use tensor4all_simplett::SimpleTensorTrainError;
+
     let folded = folded_of::<f64>(&[3, 4], &[5]);
-    let _ = folded.site_dim(2);
+    assert_eq!(folded.site_dim(1).unwrap(), 4);
+    for i in [2, usize::MAX] {
+        match folded.site_dim(i) {
+            Err(TCIError::SimpleTensorTrain(SimpleTensorTrainError::IndexOutOfBounds {
+                site,
+                index,
+                max,
+            })) => assert_eq!((site, index, max), (i, i, 2)),
+            other => panic!("expected IndexOutOfBounds for site {i}, got {other:?}"),
+        }
+    }
 }
 
 fn scalar_fit() -> TCI2OptimizationResult<f64> {

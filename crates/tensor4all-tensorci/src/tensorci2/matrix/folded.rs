@@ -8,6 +8,7 @@ use super::{
 use crate::error::{Result, TCIError};
 use crate::tensorci2::TCI2OptimizationResult;
 use tensor4all_core::{MatrixLuciScalar, Scalar};
+use tensor4all_simplett::error::{checked_link_right_site, checked_site_index};
 use tensor4all_simplett::{
     tensor3_from_data, AbstractTensorTrain, SimpleTensorTrain, TTScalar, Tensor3, Tensor3Ops,
 };
@@ -441,9 +442,10 @@ impl<T: Scalar + TTScalar> FoldedMatrixTT<T> {
 
     /// Local dimension `d_{i+1}` of the site at position `i`.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics when `i >= self.len()`.
+    /// Returns [`TCIError::SimpleTensorTrain`] wrapping
+    /// `SimpleTensorTrainError::IndexOutOfBounds` when `i >= self.len()`.
     ///
     /// # Examples
     ///
@@ -453,10 +455,12 @@ impl<T: Scalar + TTScalar> FoldedMatrixTT<T> {
     ///
     /// let core = tensor3_from_data(vec![0.0; 2 * 5 * 3], 2, 5, 3).unwrap();
     /// let folded = FoldedMatrixTT::new(vec![core], MatrixShape { rows: 2, cols: 3 }).unwrap();
-    /// assert_eq!(folded.site_dim(0), 5);
+    /// assert_eq!(folded.site_dim(0).unwrap(), 5);
+    /// assert!(folded.site_dim(1).is_err());
     /// ```
-    pub fn site_dim(&self, i: usize) -> usize {
-        self.cores[i].site_dim()
+    pub fn site_dim(&self, i: usize) -> Result<usize> {
+        let i = checked_site_index(i, self.len())?;
+        Ok(self.cores[i].site_dim())
     }
 
     /// Internal bond dimensions `r_1, .., r_{L-1}` (length `L - 1`).
@@ -474,7 +478,7 @@ impl<T: Scalar + TTScalar> FoldedMatrixTT<T> {
     /// let c2 = tensor3_from_data(vec![0.0; 4 * 2 * 5], 4, 2, 5).unwrap();
     /// let folded = FoldedMatrixTT::new(vec![c0, c1, c2], MatrixShape { rows: 2, cols: 5 }).unwrap();
     /// assert_eq!(folded.link_dims(), vec![3, 4]);
-    /// assert_eq!(folded.link_dim(1), 4);
+    /// assert_eq!(folded.link_dim(1).unwrap(), 4);
     /// assert_eq!(folded.rank(), 4);
     /// ```
     pub fn link_dims(&self) -> Vec<usize> {
@@ -483,9 +487,11 @@ impl<T: Scalar + TTScalar> FoldedMatrixTT<T> {
 
     /// Bond dimension between the cores at positions `i` and `i + 1`.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics when `i + 1 >= self.len()`.
+    /// Returns [`TCIError::SimpleTensorTrain`] wrapping
+    /// `SimpleTensorTrainError::IndexOutOfBounds` when `i + 1 >= self.len()`
+    /// (including `i == usize::MAX`).
     ///
     /// # Examples
     ///
@@ -496,10 +502,12 @@ impl<T: Scalar + TTScalar> FoldedMatrixTT<T> {
     /// let c0 = tensor3_from_data(vec![0.0; 2 * 2 * 7], 2, 2, 7).unwrap();
     /// let c1 = tensor3_from_data(vec![0.0; 7 * 2 * 3], 7, 2, 3).unwrap();
     /// let folded = FoldedMatrixTT::new(vec![c0, c1], MatrixShape { rows: 2, cols: 3 }).unwrap();
-    /// assert_eq!(folded.link_dim(0), 7);
+    /// assert_eq!(folded.link_dim(0).unwrap(), 7);
+    /// assert!(folded.link_dim(1).is_err());
     /// ```
-    pub fn link_dim(&self, i: usize) -> usize {
-        self.cores[i + 1].left_dim()
+    pub fn link_dim(&self, i: usize) -> Result<usize> {
+        let right = checked_link_right_site(i, self.len())?;
+        Ok(self.cores[right].left_dim())
     }
 
     /// Largest internal bond dimension, `1` when `L == 1` (no internal bond).
