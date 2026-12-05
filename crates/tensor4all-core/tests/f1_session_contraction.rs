@@ -9,8 +9,8 @@ use num_complex::Complex64;
 
 use tensor4all_core::index::DefaultIndex as Index;
 use tensor4all_core::{
-    contract_pair, contract_pair_on_session, ExecutionContext, IdxTensor,
-    PairwiseContractionOptions,
+    contract_pair, contract_pair_on_session, contract_with_options_on_session, ContractionOptions,
+    ExecutionContext, IdxTensor, PairwiseContractionOptions,
 };
 use tensor4all_tensorbackend::CpuBackend;
 use tensor4all_tensorbackend::CpuExecutionContext;
@@ -220,7 +220,7 @@ fn eager_and_permuted_host_operands_are_served() {
 }
 
 #[test]
-fn structured_and_tracked_operands_are_refused_by_name() {
+fn diagonal_payloads_are_served_and_tracked_operands_are_refused_by_name() {
     let (context, _handle) = explicit_setup();
     let i = Index::new_dyn(2);
     let j = Index::new_dyn(2);
@@ -228,7 +228,8 @@ fn structured_and_tracked_operands_are_refused_by_name() {
         IdxTensor::from_dense(vec![i.clone(), j.clone()], vec![1.0_f64, 2.0, 3.0, 4.0]).unwrap();
     let diagonal = IdxTensor::from_diag(vec![i.clone(), j.clone()], vec![1.0_f64, 2.0]).unwrap();
 
-    let refusal = context
+    let expected = compatibility(&dense, &diagonal);
+    let value = context
         .with_concrete_session(|session| {
             contract_pair_on_session(
                 session,
@@ -238,13 +239,9 @@ fn structured_and_tracked_operands_are_refused_by_name() {
             )
         })
         .expect("session entry")
-        .expect_err("a diagonal payload is not served by this slice");
-    let message = refusal.to_string();
-    assert!(
-        message.contains("contract_pair_on_session")
-            && message.contains("not served by this slice"),
-        "refusal must name the operation and the reason, got: {message}"
-    );
+        .expect("diagonal payload contraction");
+    assert_eq!(value.indices(), expected.indices());
+    assert_eq!(value.sub(&expected).unwrap().maxabs().unwrap(), 0.0);
 
     let tracked = dense.clone().enable_grad().expect("tracked operand");
     let refusal = context
@@ -271,6 +268,111 @@ fn structured_and_tracked_operands_are_refused_by_name() {
 }
 
 #[test]
+fn nonuniform_structured_pair_contraction_preserves_compact_execution() {
+    let (context, _handle) = explicit_setup();
+    let [i, k, l, j] = [3, 3, 2, 4].map(Index::new_dyn);
+    let structured = IdxTensor::from_structured(
+        vec![i.clone(), k.clone(), l.clone()],
+        vec![1.0_f64, -2.0, 0.5, 3.0, 4.0, -1.5],
+        vec![3, 2],
+        vec![1, 3],
+        vec![0, 0, 1],
+    )
+    .unwrap();
+    let dense = IdxTensor::from_dense(
+        vec![k, j.clone()],
+        (0..12).map(|value| 0.25 * value as f64 - 0.7).collect(),
+    )
+    .unwrap();
+    let structured_dense = IdxTensor::from_dense(
+        structured.indices().to_vec(),
+        structured.to_vec::<f64>().unwrap(),
+    )
+    .unwrap();
+    let expected = compatibility(&structured_dense, &dense);
+
+    let actual = context
+        .with_concrete_session(|session| {
+            contract_pair_on_session(
+                session,
+                &structured,
+                &dense,
+                PairwiseContractionOptions::new(),
+            )
+        })
+        .expect("session entry")
+        .expect("structured pair contraction");
+
+    assert_eq!(actual.indices(), expected.indices());
+    assert!(actual.sub(&expected).unwrap().maxabs().unwrap() < 1e-12);
+    assert_eq!(actual.compact_layout().unwrap().axis_classes(), &[0, 1, 2]);
+}
+
+#[test]
+fn nary_nonuniform_structured_contraction_keeps_diagonal_output_compact() {
+    let (context, _handle) = explicit_setup();
+    let [i, k, a, b] = [3, 3, 2, 4].map(Index::new_dyn);
+    let structured = IdxTensor::from_structured(
+        vec![i.clone(), k.clone(), a.clone()],
+        vec![1.0_f64, -2.0, 0.5, 3.0, 4.0, -1.5],
+        vec![3, 2],
+        vec![1, 3],
+        vec![0, 0, 1],
+    )
+    .unwrap();
+    let bridge = IdxTensor::from_dense(
+        vec![a.clone(), b.clone()],
+        (0..8).map(|value| 0.5 * value as f64 - 1.0).collect(),
+    )
+    .unwrap();
+    let tail = IdxTensor::from_dense(vec![b], vec![0.25_f64, -0.5, 1.25, 2.0]).unwrap();
+    let structured_dense = IdxTensor::from_dense(
+        structured.indices().to_vec(),
+        structured.to_vec::<f64>().unwrap(),
+    )
+    .unwrap();
+    let expected = tensor4all_core::contract(&[&structured_dense, &bridge, &tail]).unwrap();
+
+    let actual = context
+        .with_concrete_session(|session| {
+            contract_with_options_on_session(
+                session,
+                &[&structured, &bridge, &tail],
+                ContractionOptions::new(),
+            )
+        })
+        .expect("session entry")
+        .expect("n-ary structured contraction");
+
+    assert_eq!(actual.indices(), expected.indices());
+    assert_eq!(actual.sub(&expected).unwrap().maxabs().unwrap(), 0.0);
+    assert_eq!(actual.compact_layout().unwrap().axis_classes(), &[0, 0]);
+}
+
+#[test]
+fn structured_f32_and_dense_f64_promote_on_the_session() {
+    let (context, _handle) = explicit_setup();
+    let [i, k, j] = [2, 2, 3].map(Index::new_dyn);
+    let diagonal = IdxTensor::from_diag(vec![i.clone(), k.clone()], vec![0.5_f32, -2.0]).unwrap();
+    let dense = IdxTensor::from_dense(vec![k, j], vec![1.0_f64, 2.0, 3.0, -1.0, 0.5, 4.0]).unwrap();
+    let expected = compatibility(&diagonal, &dense);
+    let actual = context
+        .with_concrete_session(|session| {
+            contract_pair_on_session(
+                session,
+                &diagonal,
+                &dense,
+                PairwiseContractionOptions::new(),
+            )
+        })
+        .expect("session entry")
+        .expect("mixed dtype structured contraction");
+
+    assert!(actual.is_f64());
+    assert_eq!(actual.sub(&expected).unwrap().maxabs().unwrap(), 0.0);
+}
+
+#[test]
 fn the_entry_point_and_its_helpers_contain_no_default_context_entry() {
     // A direct-source guard, not a transitive zero-entry proof: it pins the text of the session module -
     // which carries both entry points - and of the operand helper in the crate's own module, against the
@@ -283,6 +385,13 @@ fn the_entry_point_and_its_helpers_contain_no_default_context_entry() {
         .expect("session module");
     let tensor_source = std::fs::read_to_string(manifest.join("src/defaults/idx_tensor.rs"))
         .expect("idx_tensor module");
+    let payload_helper = tensor_source
+        .split("pub(crate) fn validate_session_payload_operand(")
+        .nth(1)
+        .expect("the payload-admission helper is present")
+        .split("/// Prepare this tensor as a dense host operand")
+        .next()
+        .expect("the payload-admission helper ends before dense adaptation");
     let operand_helper = tensor_source
         .split("pub(crate) fn session_dense_operand(")
         .nth(1)
@@ -312,6 +421,10 @@ fn the_entry_point_and_its_helpers_contain_no_default_context_entry() {
     let mut violations = Vec::new();
     for (name, source) in [
         ("defaults/contract_session.rs", session_source.as_str()),
+        (
+            "IdxTensor::validate_session_payload_operand",
+            payload_helper,
+        ),
         ("IdxTensor::session_dense_operand", operand_helper),
     ] {
         for needle in banned {
@@ -454,10 +567,22 @@ fn a_repeated_index_is_refused_before_planning() {
         message.contains("contract_pair_on_session") && message.contains("distinct"),
         "refusal must name the operation and the reason, got: {message}"
     );
+
+    let refusal = context
+        .with_concrete_session(|session| {
+            contract_with_options_on_session(session, &[&doubled, &rhs], ContractionOptions::new())
+        })
+        .expect("session entry")
+        .expect_err("a repeated index must be refused by the n-ary route too");
+    let message = refusal.to_string();
+    assert!(
+        message.contains("contract_with_options_on_session") && message.contains("distinct"),
+        "refusal must name the operation and the reason, got: {message}"
+    );
 }
 
 #[test]
-fn fresh_storage_operands_and_same_session_recovery_are_served() {
+fn fresh_storage_operands_are_served() {
     let (context, _handle) = explicit_setup();
     let i = Index::new_dyn(2);
     let k = Index::new_dyn(2);
@@ -474,18 +599,11 @@ fn fresh_storage_operands_and_same_session_recovery_are_served() {
     .unwrap();
     let expected = compatibility(&lhs, &rhs).to_vec::<f64>().unwrap();
 
-    let diagonal = IdxTensor::from_diag(vec![i.clone(), k.clone()], vec![1.0_f64, 2.0]).unwrap();
-
-    context
+    let actual = context
         .with_concrete_session(|session| {
-            // A refusal must leave the held session usable for the next call.
-            contract_pair_on_session(session, &diagonal, &rhs, PairwiseContractionOptions::new())
-                .expect_err("diagonal refused");
-            let actual =
-                contract_pair_on_session(session, &lhs, &rhs, PairwiseContractionOptions::new())?;
-            assert_eq!(actual.to_vec::<f64>().unwrap(), expected);
-            Ok::<(), tensor4all_core::IdxTensorError>(())
+            contract_pair_on_session(session, &lhs, &rhs, PairwiseContractionOptions::new())
         })
         .expect("session entry")
-        .expect("session contraction after a refusal");
+        .expect("session contraction");
+    assert_eq!(actual.to_vec::<f64>().unwrap(), expected);
 }

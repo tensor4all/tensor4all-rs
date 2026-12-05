@@ -49,9 +49,10 @@ use anyhow::{Context, Result};
 use crate::algorithm::CanonicalForm;
 use tensor4all_core::legacy::default_cpu_execution_context;
 use tensor4all_core::{
-    contract_pair_on_session, factorize_in, factorize_on_session, validate_svd_truncation_options,
-    AnyScalar, Canonical, FactorizeAlg, FactorizeOptions, IndexLike, PairwiseContractionOptions,
-    SvdTruncationPolicy, TensorContractionLike, TensorFactorizationLike, TensorIndex, TensorLike,
+    contract_pair_on_session, contract_with_options_on_session, factorize_in, factorize_on_session,
+    validate_svd_truncation_options, AnyScalar, Canonical, FactorizeAlg, FactorizeOptions,
+    IndexLike, PairwiseContractionOptions, SvdTruncationPolicy, TensorContractionLike,
+    TensorFactorizationLike, TensorIndex, TensorLike,
 };
 use tensor4all_tensorbackend::ExecutionContext;
 
@@ -59,8 +60,6 @@ use super::TreeTN;
 
 mod exact_local;
 pub use exact_local::{contract_local_exact, contract_local_exact_on_session, ContractionTopology};
-mod structured_delta_session;
-pub(super) use structured_delta_session::contract_pair_on_session_with_structured_delta;
 
 pub(super) mod randomized;
 pub use randomized::{contract_with_rng, contract_with_rng_in};
@@ -448,6 +447,14 @@ pub(crate) struct SessionViewLeaves<'a, 'session> {
     session: std::cell::RefCell<&'a mut tensor4all_tensorbackend::explicit::Session<'session>>,
 }
 
+fn contract_all_on_session(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    tensors: &[&tensor4all_core::IdxTensor],
+) -> Result<tensor4all_core::IdxTensor> {
+    contract_with_options_on_session(session, tensors, tensor4all_core::ContractionOptions::new())
+        .map_err(anyhow::Error::from)
+}
+
 impl<'a, 'session> SessionViewLeaves<'a, 'session> {
     pub(crate) fn new(
         session: &'a mut tensor4all_tensorbackend::explicit::Session<'session>,
@@ -471,8 +478,17 @@ impl<'a, 'session> SessionViewLeaves<'a, 'session> {
         rhs: &tensor4all_core::IdxTensor,
     ) -> Result<tensor4all_core::IdxTensor> {
         self.with_session(|session| {
-            contract_pair_on_session_with_structured_delta(session, lhs, rhs)
+            contract_pair_on_session(session, lhs, rhs, PairwiseContractionOptions::new())
+                .map_err(anyhow::Error::from)
         })
+    }
+
+    fn contract_all(
+        &self,
+        tensors: &[&tensor4all_core::IdxTensor],
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        contract_all_on_session(&mut session, tensors)
     }
 }
 
@@ -622,28 +638,15 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         &self,
         tensors: &[tensor4all_core::IdxTensor],
     ) -> Result<tensor4all_core::IdxTensor> {
-        if tensors.len() == 1 {
-            return Ok(tensors[0].clone());
-        }
-        let mut acc = self.contract(&tensors[0], &tensors[1])?;
-        for tensor in &tensors[2..] {
-            acc = self.contract(&acc, tensor)?;
-        }
-        Ok(acc)
+        let refs = tensors.iter().collect::<Vec<_>>();
+        self.contract_all(&refs)
     }
 
     fn contract_refs(
         &self,
         tensors: &[&tensor4all_core::IdxTensor],
     ) -> Result<tensor4all_core::IdxTensor> {
-        if tensors.len() == 1 {
-            return Ok(tensors[0].clone());
-        }
-        let mut acc = self.contract(tensors[0], tensors[1])?;
-        for tensor in &tensors[2..] {
-            acc = self.contract(&acc, tensor)?;
-        }
-        Ok(acc)
+        self.contract_all(tensors)
     }
 
     fn outer_product(
@@ -720,7 +723,16 @@ impl<'a, 'b, 'session> SharedSessionLeaves<'a, 'b, 'session> {
         rhs: &tensor4all_core::IdxTensor,
     ) -> Result<tensor4all_core::IdxTensor> {
         let mut session = self.session.borrow_mut();
-        contract_pair_on_session_with_structured_delta(&mut session, lhs, rhs)
+        contract_pair_on_session(&mut session, lhs, rhs, PairwiseContractionOptions::new())
+            .map_err(anyhow::Error::from)
+    }
+
+    fn contract_all(
+        &self,
+        tensors: &[&tensor4all_core::IdxTensor],
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        contract_all_on_session(&mut session, tensors)
     }
 }
 
@@ -804,28 +816,15 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
         &self,
         tensors: &[tensor4all_core::IdxTensor],
     ) -> Result<tensor4all_core::IdxTensor> {
-        if tensors.len() == 1 {
-            return Ok(tensors[0].clone());
-        }
-        let mut acc = self.contract(&tensors[0], &tensors[1])?;
-        for tensor in &tensors[2..] {
-            acc = self.contract(&acc, tensor)?;
-        }
-        Ok(acc)
+        let refs = tensors.iter().collect::<Vec<_>>();
+        self.contract_all(&refs)
     }
 
     fn contract_refs(
         &self,
         tensors: &[&tensor4all_core::IdxTensor],
     ) -> Result<tensor4all_core::IdxTensor> {
-        if tensors.len() == 1 {
-            return Ok(tensors[0].clone());
-        }
-        let mut acc = self.contract(tensors[0], tensors[1])?;
-        for tensor in &tensors[2..] {
-            acc = self.contract(&acc, tensor)?;
-        }
-        Ok(acc)
+        self.contract_all(tensors)
     }
 
     fn outer_product(

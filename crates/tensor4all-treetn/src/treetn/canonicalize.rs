@@ -539,11 +539,13 @@ where
             context_name,
             |tensor, left| factorize(&mut session.borrow_mut(), tensor, left),
             |lhs, rhs| {
-                super::contraction::contract_pair_on_session_with_structured_delta(
+                tensor4all_core::contract_pair_on_session(
                     &mut session.borrow_mut(),
                     lhs,
                     rhs,
+                    tensor4all_core::PairwiseContractionOptions::new(),
                 )
+                .map_err(anyhow::Error::from)
             },
             |tensor, index, axis| {
                 tensor4all_core::stack_along_new_index_on_session(

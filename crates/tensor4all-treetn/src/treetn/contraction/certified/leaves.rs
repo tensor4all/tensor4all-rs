@@ -142,4 +142,16 @@ where
             ContractionOptions::new(),
         )?)
     }
+
+    fn site_block(
+        &self,
+        state: &IdxTensor,
+        operator: &IdxTensor,
+        carried: Option<&IdxTensor>,
+    ) -> Result<IdxTensor> {
+        match carried {
+            Some(carried) => self.contract_refs(&[carried, state, operator]),
+            None => self.contract_refs(&[state, operator]),
+        }
+    }
 }
