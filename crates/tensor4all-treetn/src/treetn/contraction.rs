@@ -566,6 +566,11 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         tensor.delta_index_groups()
     }
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
+        // Host-side on purpose: building the unit tensors touches no session
+        // state, so it needs no session admission (and no `borrow_mut` of the
+        // shared session, which a contraction in flight may already hold).
+        // The consumers adopt or contract them through the session. Do not
+        // route this through the session: that risks a re-entrant deadlock.
         let len = indices.iter().try_fold(1usize, |acc, idx| {
             acc.checked_mul(idx.dim())
                 .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
@@ -744,6 +749,11 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
         tensor.delta_index_groups()
     }
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
+        // Host-side on purpose: building the unit tensors touches no session
+        // state, so it needs no session admission (and no `borrow_mut` of the
+        // shared session, which a contraction in flight may already hold).
+        // The consumers adopt or contract them through the session. Do not
+        // route this through the session: that risks a re-entrant deadlock.
         let len = indices.iter().try_fold(1usize, |acc, idx| {
             acc.checked_mul(idx.dim())
                 .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
@@ -1081,7 +1091,20 @@ where
 }
 
 impl LeafOps<tensor4all_core::IdxTensor> for SessionLeaves {
+    // `stack_new_index` / `select_position` are deliberately NOT overridden:
+    // `SessionLeaves` holds an `ExecutionContext`, not a session, and these two
+    // moves are pure structural (layout) operations on a tensor that is already
+    // owned by that context - the trait default runs them on the tensor's own
+    // runtime. The session-borrowing leaves (`SessionViewLeaves`,
+    // `SharedSessionLeaves`) override them only to reuse the caller's single
+    // `&mut Session`. Adding `with_concrete_session` here would also add new
+    // implicit-engine sites (#1376 ratchet) for no behavioral gain.
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
+        // Host-side on purpose: building the unit tensors touches no session
+        // state, so it needs no session admission (and no `borrow_mut` of the
+        // shared session, which a contraction in flight may already hold).
+        // The consumers adopt or contract them through the session. Do not
+        // route this through the session: that risks a re-entrant deadlock.
         let len = indices.iter().try_fold(1usize, |acc, idx| {
             acc.checked_mul(idx.dim())
                 .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
