@@ -1,7 +1,8 @@
 use std::{collections::HashSet, fmt::Debug, hash::Hash};
 
-use tensor4all_core::SvdTruncationPolicy;
-use tensor4all_treetn::TruncationOptions;
+use tensor4all_core::{AnyScalar, IdxTensor, SvdTruncationPolicy};
+use tensor4all_tensorbackend::{explicit::Session, ExecutionEngine};
+use tensor4all_treetn::{SumEngine, TreeTN, TruncationOptions};
 
 use super::{
     absolute_allowance, finite, invalid, validate_tolerance, ReconstructedTreeTN,
@@ -68,6 +69,7 @@ struct WorkingRegion<V: Clone + Hash + Eq + Send + Sync + Debug> {
 /// ```
 /// use tensor4all_partitionedtreetn::{DynIndex, IdxTensor, TreeTN, SubDomainTreeTN,
 ///     PartitionedTreeTN, Projector, reconstruction::*};
+/// use tensor4all_tensorbackend::CpuEngine;
 /// let site = DynIndex::new_dyn(2);
 /// let tensor = IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0])?;
 /// let tree = TreeTN::from_tensors(vec![tensor], vec![0usize])?;
@@ -75,7 +77,7 @@ struct WorkingRegion<V: Clone + Hash + Eq + Send + Sync + Debug> {
 ///     SubDomainTreeTN::new(tree.clone(), Projector::from_pairs([(site.clone(), 0)])?)?,
 ///     SubDomainTreeTN::new(tree, Projector::from_pairs([(site, 1)])?)?,
 /// ])?;
-/// let target = ReconstructionTarget::from_partition(&partition)?;
+/// let target = ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial())?;
 /// let output = reconstruct(&target, &0, ReconstructionTolerance { rtol: 1e-8, atol: 0.0 },
 ///     &ReconstructionOptions::default())?;
 /// assert!((output.report().reference_scale - 5.0).abs() < 1e-12);
@@ -351,29 +353,127 @@ pub(crate) fn truncate_toward_allowance<V: Clone + Hash + Eq + Ord + Send + Sync
     center: &V,
     allowance: f64,
 ) -> Result<(SubDomainTreeTN<V>, f64)> {
-    if allowance == 0.0 || source.max_bond_dim() == 1 {
-        return Ok((source.clone(), 0.0));
+    MergeExecution::Legacy.truncate_toward_allowance(source, center, allowance)
+}
+
+/// Numerical route selected by the reconstruction driver for an entire trial.
+pub(super) enum MergeExecution<'a, 'engine> {
+    Legacy,
+    Session(&'a mut Session<'engine>),
+}
+
+pub(super) fn host_session(exec: &mut dyn ExecutionEngine) -> Result<Session<'_>> {
+    if exec.target().allocation_domain().is_some() {
+        return Err(invalid(
+            "explicit merge-refine requires a host execution engine",
+        ));
     }
-    let edges = source.node_count() - 1;
-    let local = allowance / (2.0 * edges as f64);
-    let cutoff = local * local;
-    if !cutoff.is_finite() {
-        return Ok((source.clone(), 0.0));
+    Ok(Session::new(exec))
+}
+
+pub(super) fn ensure_untracked_tree<V>(tree: &TreeTN<IdxTensor, V>) -> Result<()>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    if tree
+        .node_indices()
+        .into_iter()
+        .any(|node| tree.tensor(node).is_some_and(IdxTensor::tracks_grad))
+    {
+        return Err(invalid("explicit merge-refine requires untracked tensors"));
     }
-    let policy = SvdTruncationPolicy::new(cutoff)
-        .with_absolute()
-        .with_squared_values()
-        .with_discarded_tail_sum();
-    let mut candidate = source.clone();
-    candidate.truncate(center, TruncationOptions::default().with_svd_policy(policy))?;
-    // Restore exact support zeros even if factorization introduced roundoff.
-    let candidate = SubDomainTreeTN::new(candidate.into_data(), source.projector().clone())?;
-    let mut difference = source.data().axpby(1.0, candidate.data(), -1.0)?;
-    let residual = finite(difference.norm()?)?;
-    if residual <= allowance {
-        Ok((candidate, residual))
-    } else {
-        Ok((source.clone(), 0.0))
+    Ok(())
+}
+
+impl MergeExecution<'_, '_> {
+    pub(super) fn project<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
+        &mut self,
+        value: &SubDomainTreeTN<V>,
+        projector: &Projector,
+    ) -> Result<Option<SubDomainTreeTN<V>>> {
+        match self {
+            Self::Legacy => value.project(projector),
+            Self::Session(session) => value.project_on_session(projector, session),
+        }
+    }
+
+    pub(super) fn add<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
+        &mut self,
+        left: &SubDomainTreeTN<V>,
+        right: &SubDomainTreeTN<V>,
+    ) -> Result<SubDomainTreeTN<V>> {
+        match self {
+            Self::Legacy => left.add(right),
+            Self::Session(session) => left.add_on_session(right, session),
+        }
+    }
+
+    pub(super) fn norm<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
+        &mut self,
+        value: &SubDomainTreeTN<V>,
+    ) -> Result<f64> {
+        match self {
+            Self::Legacy => value.norm(),
+            Self::Session(session) => value.norm_on_session(session),
+        }
+    }
+
+    pub(super) fn difference_norm<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
+        &mut self,
+        before: &TreeTN<IdxTensor, V>,
+        after: &TreeTN<IdxTensor, V>,
+    ) -> Result<f64> {
+        let residual = match self {
+            Self::Legacy => before.axpby(1.0, after, -1.0)?.norm()?,
+            Self::Session(session) => {
+                let negative = after.scale_on_session(AnyScalar::new_real(-1.0), session)?;
+                TreeTN::exact_sum_on_session(&[before, &negative], SumEngine::Binary, session)?
+                    .network
+                    .norm_on_session(session)?
+            }
+        };
+        finite(residual)
+    }
+
+    pub(super) fn truncate_toward_allowance<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
+        &mut self,
+        source: &SubDomainTreeTN<V>,
+        center: &V,
+        allowance: f64,
+    ) -> Result<(SubDomainTreeTN<V>, f64)> {
+        if allowance == 0.0 || source.max_bond_dim() == 1 {
+            return Ok((source.clone(), 0.0));
+        }
+        let edges = source.node_count() - 1;
+        let local = allowance / (2.0 * edges as f64);
+        let cutoff = local * local;
+        if !cutoff.is_finite() {
+            return Ok((source.clone(), 0.0));
+        }
+        let policy = SvdTruncationPolicy::new(cutoff)
+            .with_absolute()
+            .with_squared_values()
+            .with_discarded_tail_sum();
+        let options = TruncationOptions::default().with_svd_policy(policy);
+        let mut candidate = source.clone();
+        let candidate = match self {
+            Self::Legacy => {
+                candidate.truncate(center, options)?;
+                // Restore exact support zeros even if factorization introduced roundoff.
+                SubDomainTreeTN::new(candidate.into_data(), source.projector().clone())?
+            }
+            Self::Session(session) => {
+                candidate.truncate_on_session(center, options, session)?;
+                // Session truncation restores support before publishing the candidate.
+                candidate.without_budget_squared()
+            }
+        };
+        let residual = self.difference_norm(source.data(), candidate.data())?;
+        if residual <= allowance {
+            Ok((candidate, residual))
+        } else {
+            Ok((source.clone(), 0.0))
+        }
     }
 }
 

@@ -36,7 +36,8 @@ fn check_selected_modes(lengths: &[usize]) {
             .collect(),
     )
     .unwrap();
-    let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
     let operator = chain_axis_fourier_operator(lengths, &sites);
     let groups = axis_groups(lengths, &sites);
     let axes: Vec<_> = groups.iter().map(|group| group.inputs.clone()).collect();
@@ -64,6 +65,7 @@ fn check_selected_modes(lengths: &[usize]) {
                         &axes,
                         FourierOptions::default(),
                         &options,
+                        &mut CpuEngine::serial(),
                     )
                     .unwrap()
                 } else {
@@ -83,6 +85,7 @@ fn check_selected_modes(lengths: &[usize]) {
                             output_regions: selected.then(|| vec![selection.clone()]),
                             ..Default::default()
                         },
+                        &mut CpuEngine::serial(),
                     )
                     .unwrap()
                 };
@@ -161,6 +164,7 @@ fn minimal_two_bit_exact_fanout_has_two_second_level_region_jobs() {
         &SubsetOperatorOptions { unitary: true },
         ReconstructionTolerance::default(),
         &MergeRefineOptions::default(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     assert_eq!(result.report().applied_operator_count, 1);

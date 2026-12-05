@@ -14,6 +14,7 @@ use tensor4all_partitionedtreetn::{
     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN, TreeTN,
 };
 use tensor4all_quanticstransform::{quantics_fourier_operator, FourierOptions};
+use tensor4all_tensorbackend::CpuEngine;
 use tensor4all_treetn::{apply_linear_operator_to_indices, ApplyOptions, LinearOperator};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -141,6 +142,7 @@ impl Case {
                     atol: 0.0,
                 },
                 &options,
+                &mut CpuEngine::serial(),
             )?;
             Ok(result)
         })?;
@@ -194,6 +196,7 @@ impl Case {
                     atol: 0.0,
                 },
                 options,
+                &mut CpuEngine::serial(),
             )?;
             Ok(result)
         })?;
@@ -287,6 +290,7 @@ impl Case {
                 merge_policy: MergePolicy::Exact,
                 ..Default::default()
             },
+            &mut CpuEngine::serial(),
         )?;
         dense_of(&result)
     }
@@ -391,6 +395,7 @@ fn dyadic_input_leaves(
     }
     Ok(ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(leaves)?,
+        &mut CpuEngine::serial(),
     )?)
 }
 

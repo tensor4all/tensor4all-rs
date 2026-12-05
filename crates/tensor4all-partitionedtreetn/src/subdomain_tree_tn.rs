@@ -775,11 +775,12 @@ where
 
     /// Add two subdomains with the same projector on a caller-owned explicit `Session`.
     ///
-    /// For multi-node trees this delegates to [`Self::add`] (block-diagonal
-    /// direct sum on host storage). For single-node trees it sums with
-    /// [`tensor4all_core::axpby_on_session`], which aligns the axes and sums the
-    /// compact host payloads, so no call enters the process-global execution
-    /// backend.
+    /// Multi-node trees without implicit-identity nodes use the session's
+    /// block-diagonal direct sum; implicit-identity patches keep their
+    /// structured summation path. A single-node tree sums with
+    /// [`tensor4all_core::axpby_on_session`], which aligns the axes and sums
+    /// the compact host payloads, so no call enters the process-global
+    /// execution backend.
     pub(crate) fn add_on_session(
         &self,
         other: &Self,
@@ -807,10 +808,11 @@ where
                 "exact_sum",
             );
         }
-        if self.node_count() != 1 {
-            return self.add(other);
+        let terms = [self, other];
+        let first = Self::validate_sum_terms(&terms)?;
+        if first.node_count() != 1 {
+            return Self::exact_sum_checked_on_session(&terms, SumEngine::Binary, session);
         }
-        let first = Self::validate_sum_terms(&[self, other])?;
         let node_names = first.data.node_names();
         let name = &node_names[0];
         let lhs_idx = self
@@ -1620,6 +1622,27 @@ where
         )
     }
 
+    pub(crate) fn ensure_norm_supported(&self) -> Result<()> {
+        if self.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "norm",
+                reason: "cannot compute norm of an implicit-identity patch without explicit site dimensions",
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn norm_on_session(
+        &self,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<f64> {
+        self.ensure_norm_supported()?;
+        self.data
+            .clone()
+            .norm_on_session(session)
+            .map_err(PartitionedTreeTNError::from)
+    }
+
     /// Compute the Frobenius norm without mutating the stored TreeTN.
     ///
     /// This clones the TreeTN wrapper and allows the clone to canonicalize
@@ -1652,12 +1675,7 @@ where
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn norm(&self) -> Result<f64> {
-        if self.has_implicit_identity_nodes() {
-            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
-                operation: "norm",
-                reason: "cannot compute norm of an implicit-identity patch without explicit site dimensions",
-            });
-        }
+        self.ensure_norm_supported()?;
         let mut data = self.data.clone();
         data.norm().map_err(PartitionedTreeTNError::from)
     }
@@ -2316,28 +2334,28 @@ where
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f32;
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                        IdxTensor::from_dense_compact(vec![canonical.clone()], indicator)?
                     }
                     ScalarKind::F64 => {
                         let mut indicator = vec![0.0_f64; dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f64;
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                        IdxTensor::from_dense_compact(vec![canonical.clone()], indicator)?
                     }
                     ScalarKind::C32 => {
                         let mut indicator = vec![num_complex::Complex32::new(0.0, 0.0); dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = num_complex::Complex32::new(1.0, 0.0);
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                        IdxTensor::from_dense_compact(vec![canonical.clone()], indicator)?
                     }
                     ScalarKind::C64 => {
                         let mut indicator = vec![num_complex::Complex64::new(0.0, 0.0); dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = num_complex::Complex64::new(1.0, 0.0);
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                        IdxTensor::from_dense_compact(vec![canonical.clone()], indicator)?
                     }
                 };
                 tensor = tensor4all_core::contract_with_options_on_session(

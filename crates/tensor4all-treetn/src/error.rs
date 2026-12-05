@@ -147,7 +147,7 @@ pub enum LinearOperatorIndexApplyError {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CertifiedApplyError {
-    /// The options are invalid: a budget that is negative or not finite.
+    /// An invalid error budget or input incompatible with the selected execution route.
     #[error("invalid certified-application options: {reason}")]
     InvalidOptions {
         /// What is wrong with the options.

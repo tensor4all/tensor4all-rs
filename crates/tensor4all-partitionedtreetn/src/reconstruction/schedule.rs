@@ -78,10 +78,13 @@ use std::{
 };
 
 use tensor4all_core::IdxTensor;
+use tensor4all_tensorbackend::{explicit::Session, ExecutionEngine};
 use tensor4all_treetn::{ApplyOptions, CertifiedApplyOptions, LinearOperator};
 
 use super::application::LeafApplication;
-use super::engine::{checked_add, parameter_count, truncate_toward_allowance};
+use super::engine::{
+    checked_add, ensure_untracked_tree, host_session, parameter_count, MergeExecution,
+};
 use super::{
     absolute_allowance, finite, invalid, single_term_partition, validate_tolerance,
     ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
@@ -607,6 +610,7 @@ where
 /// #     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
 /// # };
 /// # use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+/// # use tensor4all_tensorbackend::CpuEngine;
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// # let result = one_bit_identity_result()?;
 /// assert_eq!(result.report().region_count, 2);
@@ -630,6 +634,7 @@ where
 /// # };
 /// # let preimage = ReconstructionTarget::from_partition(
 /// #     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+/// #     &mut CpuEngine::serial(),
 /// # )?;
 /// # let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
 /// # let mpo = TreeTN::from_tensors(
@@ -650,7 +655,7 @@ where
 /// #     std::slice::from_ref(&site),
 /// #     &SubsetOperatorOptions { unitary: true },
 /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
-/// #     &MergeRefineOptions::default(),
+/// #     &MergeRefineOptions::default(), &mut CpuEngine::serial(),
 /// # )?)
 /// # }
 /// ```
@@ -682,6 +687,7 @@ where
     /// #     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
     /// # };
     /// # use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+    /// # use tensor4all_tensorbackend::CpuEngine;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let result = one_bit_identity_result()?;
     /// assert_eq!(result.regions().count(), 2);
@@ -702,6 +708,7 @@ where
     /// # };
     /// # let preimage = ReconstructionTarget::from_partition(
     /// #     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+    /// #     &mut CpuEngine::serial(),
     /// # )?;
     /// # let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
     /// # let mpo = TreeTN::from_tensors(
@@ -722,7 +729,7 @@ where
     /// #     std::slice::from_ref(&site),
     /// #     &SubsetOperatorOptions { unitary: true },
     /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
-    /// #     &MergeRefineOptions::default(),
+    /// #     &MergeRefineOptions::default(), &mut CpuEngine::serial(),
     /// # )?)
     /// # }
     /// ```
@@ -747,6 +754,7 @@ where
     /// #     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
     /// # };
     /// # use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+    /// # use tensor4all_tensorbackend::CpuEngine;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let result = one_bit_identity_result()?;
     /// let (inputs, outputs): (Vec<_>, Vec<_>) = result
@@ -773,6 +781,7 @@ where
     /// # };
     /// # let preimage = ReconstructionTarget::from_partition(
     /// #     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+    /// #     &mut CpuEngine::serial(),
     /// # )?;
     /// # let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
     /// # let mpo = TreeTN::from_tensors(
@@ -793,7 +802,7 @@ where
     /// #     std::slice::from_ref(&site),
     /// #     &SubsetOperatorOptions { unitary: true },
     /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
-    /// #     &MergeRefineOptions::default(),
+    /// #     &MergeRefineOptions::default(), &mut CpuEngine::serial(),
     /// # )?)
     /// # }
     /// ```
@@ -818,6 +827,7 @@ where
     /// #     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
     /// # };
     /// # use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+    /// # use tensor4all_tensorbackend::CpuEngine;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let result = one_bit_identity_result()?;
     /// let report = result.report();
@@ -841,6 +851,7 @@ where
     /// # };
     /// # let preimage = ReconstructionTarget::from_partition(
     /// #     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+    /// #     &mut CpuEngine::serial(),
     /// # )?;
     /// # let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
     /// # let mpo = TreeTN::from_tensors(
@@ -861,7 +872,7 @@ where
     /// #     std::slice::from_ref(&site),
     /// #     &SubsetOperatorOptions { unitary: true },
     /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
-    /// #     &MergeRefineOptions::default(),
+    /// #     &MergeRefineOptions::default(), &mut CpuEngine::serial(),
     /// # )?)
     /// # }
     /// ```
@@ -888,6 +899,7 @@ where
     /// #     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
     /// # };
     /// # use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+    /// # use tensor4all_tensorbackend::CpuEngine;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let result = one_bit_identity_result()?;
     /// assert_eq!(result.into_partition()?.len(), 2);
@@ -908,6 +920,7 @@ where
     /// # };
     /// # let preimage = ReconstructionTarget::from_partition(
     /// #     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+    /// #     &mut CpuEngine::serial(),
     /// # )?;
     /// # let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
     /// # let mpo = TreeTN::from_tensors(
@@ -928,7 +941,7 @@ where
     /// #     std::slice::from_ref(&site),
     /// #     &SubsetOperatorOptions { unitary: true },
     /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
-    /// #     &MergeRefineOptions::default(),
+    /// #     &MergeRefineOptions::default(), &mut CpuEngine::serial(),
     /// # )?)
     /// # }
     /// ```
@@ -1570,8 +1583,23 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 /// [`SumEngine`](tensor4all_treetn::SumEngine): for two terms the binary add
 /// and the N-ary direct sum do the same work.
 ///
+/// Every leaf application, projection, addition, truncation, and norm runs on
+/// `exec`, which must be a host engine; the schedule never enters the
+/// process-global backend. The preimage and the operator must contain
+/// untracked tensors. Use [`ReconstructionTarget::from_partition`] with the same
+/// engine to pin a partition's reference scale. All merge policies and
+/// application modes are supported; [`OperatorApplication::Measured`] supports
+/// the Naive, Zip-up, Fit, and SRC methods.
+///
+/// The subset plan requires one input and one output mapping per operator
+/// node. It assigns each operator node to its preimage owner and builds a
+/// quotient topology from the selected owner nodes. The application extends
+/// the operator over spectator nodes.
+///
 /// # Errors
-/// Returns [`PartitionedTreeTNError::InvalidOptions`] for a non-binary or empty
+/// Returns [`PartitionedTreeTNError::InvalidOptions`] for a non-host `exec`,
+/// tracked tensors in the preimage or the operator, invalid subset-operator
+/// mappings, a non-binary or empty
 /// selection, an `output_depth` above the selection depth, an empty
 /// coordinate group, `usize::BITS` or more selected indices across all
 /// coordinate groups (or in the selection without groups), an empty
@@ -1601,7 +1629,10 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 /// estimate and the limit, when a certified leaf's memory estimate exceeds its
 /// `memory_limit`, before that leaf is applied; and the operator-mapping,
 /// node-merging, application, projection, addition, and backend errors reported
-/// by the underlying TreeTN operations.
+/// by the underlying TreeTN operations. Among these, the host session refuses
+/// compact (diagonal or structured) operator tensors rather than densifying
+/// them; only the uniform identity that fills a spectator node is applied in
+/// compact form, so build operator tensors densely.
 ///
 /// # Examples
 ///
@@ -1611,8 +1642,10 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 /// use tensor4all_partitionedtreetn::{
 ///     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
 /// };
+/// use tensor4all_tensorbackend::CpuEngine;
 /// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut engine = CpuEngine::serial();
 /// let site = DynIndex::new_dyn(2);
 /// // The preimage is split into the two dyadic input leaves x = 0 and x = 1.
 /// let leaf = |value: usize| -> Result<SubDomainTreeTN, Box<dyn std::error::Error>> {
@@ -1623,7 +1656,9 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 ///     Ok(SubDomainTreeTN::new(tree, Projector::from_pairs([(site.clone(), value)])?)?)
 /// };
 /// let preimage = ReconstructionTarget::from_partition(
-///     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?)?;
+///     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+///     &mut engine,
+/// )?;
 ///
 /// // A 2x2 identity operator written as a one-node MPO.
 /// let internal_input = DynIndex::new_dyn(2);
@@ -1655,6 +1690,7 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 ///     &SubsetOperatorOptions { unitary: true },
 ///     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
 ///     &MergeRefineOptions::default(),
+///     &mut engine,
 /// )?;
 ///
 /// // One complete transform per leaf, one level, one addition per output child.
@@ -1669,6 +1705,7 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 /// # Ok(())
 /// # }
 /// ```
+#[allow(clippy::too_many_arguments)] // `exec` follows the schedule arguments.
 pub fn schedule_merge_refine<V, OperatorV>(
     preimage: &ReconstructionTarget<V>,
     center: &V,
@@ -1677,6 +1714,37 @@ pub fn schedule_merge_refine<V, OperatorV>(
     subset: &SubsetOperatorOptions,
     tolerance: ReconstructionTolerance,
     options: &MergeRefineOptions<V>,
+    exec: &mut dyn ExecutionEngine,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut session = host_session(exec)?;
+    preimage.ensure_untracked()?;
+    ensure_untracked_tree(operator.mpo())?;
+    schedule_merge_refine_on_session(
+        preimage,
+        center,
+        operator,
+        selection,
+        subset,
+        tolerance,
+        options,
+        &mut session,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // The session follows the schedule arguments.
+fn schedule_merge_refine_on_session<V, OperatorV>(
+    preimage: &ReconstructionTarget<V>,
+    center: &V,
+    operator: &LinearOperator<IdxTensor, OperatorV>,
+    selection: &[DynIndex],
+    subset: &SubsetOperatorOptions,
+    tolerance: ReconstructionTolerance,
+    options: &MergeRefineOptions<V>,
+    session: &mut Session<'_>,
 ) -> Result<MergeRefineResult<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -1771,25 +1839,27 @@ where
         None
     };
 
-    let prepared = ReconstructionTarget::prepare_subset_images(
-        preimage,
+    let application = match &options.application {
+        OperatorApplication::Exact => LeafApplication::Exact,
+        OperatorApplication::Measured(requested) => LeafApplication::Measured(requested),
+        OperatorApplication::Certified {
+            share,
+            memory_limit,
+        } => LeafApplication::Certified {
+            share: *share,
+            memory_limit: *memory_limit,
+            tolerance,
+        },
+    };
+    let prepared = preimage.prepare_subset_images_on_session(
         center,
         operator,
         selection,
         subset,
-        match &options.application {
-            OperatorApplication::Exact => LeafApplication::Exact,
-            OperatorApplication::Measured(requested) => LeafApplication::Measured(requested),
-            OperatorApplication::Certified {
-                share,
-                memory_limit,
-            } => LeafApplication::Certified {
-                share: *share,
-                memory_limit: *memory_limit,
-                tolerance,
-            },
-        },
+        application,
+        session,
     )?;
+    let execution = &mut MergeExecution::Session(session);
     let super::target::PreparedImages { images, scale } = prepared;
     let allowance = absolute_allowance(tolerance, scale)?;
     // Live output regions, keyed by their prefix value, each holding one item per
@@ -1818,9 +1888,8 @@ where
                 prepared.image.clone()
             } else {
                 normalization_projections = checked_add(normalization_projections, 1)?;
-                prepared
-                    .image
-                    .project(cell)?
+                execution
+                    .project(&prepared.image, cell)?
                     .ok_or_else(|| invalid("spectator cell must intersect its source image"))?
             };
             level
@@ -1926,6 +1995,7 @@ where
                 wanted.as_deref(),
                 allocated_error,
                 &mut counters,
+                execution,
             )?;
         } else {
             for (region, items) in std::mem::take(&mut level) {
@@ -1942,7 +2012,7 @@ where
                     // level: it consolidates its input siblings there for the remaining
                     // levels instead of freezing one term per leaf.
                     let (merged, incurred) =
-                        merge_own_region(&context, &region, &items, &mut counters)?;
+                        merge_own_region(&context, &region, &items, &mut counters, execution)?;
                     spent = finite(spent + incurred)?;
                     if incurred > 0.0 {
                         level_components.insert(region.clone(), incurred);
@@ -1963,7 +2033,7 @@ where
                     // exactly what a region that stops keeps, so it is the baseline the
                     // decision and every axis' split guard compare against.
                     let (merged, incurred) =
-                        merge_own_region(&context, &region, &items, &mut counters)?;
+                        merge_own_region(&context, &region, &items, &mut counters, execution)?;
                     spent = finite(spent + incurred)?;
                     if max_rank(&merged) <= goal {
                         // The merge this region would keep already fits the goal, so no
@@ -1995,6 +2065,7 @@ where
                                 &projector,
                                 &mut counters,
                                 &mut child_incurred,
+                                execution,
                             )?;
                             // The probe costs its measured components even when this
                             // axis stops, but only a kept child is reported as a
@@ -2055,6 +2126,7 @@ where
                             &projector,
                             &mut counters,
                             &mut incurred,
+                            execution,
                         )?;
                         spent = finite(spent + incurred)?;
                         children.push((child, child_items, incurred));
@@ -2225,10 +2297,14 @@ where
     /// Restriction is nonexpansive and consumes no budget: a measured component is
     /// recorded once in the ledger of the region where it was measured, not copied
     /// into the children that restrict it.
-    fn restrict(&self, projector: &Projector) -> Result<Self> {
+    fn restrict(
+        &self,
+        projector: &Projector,
+        execution: &mut MergeExecution<'_, '_>,
+    ) -> Result<Self> {
         let mut terms = Vec::with_capacity(self.terms.len());
         for value in &self.terms {
-            if let Some(value) = value.project(projector)? {
+            if let Some(value) = execution.project(value, projector)? {
                 terms.push(value);
             }
         }
@@ -2387,13 +2463,14 @@ fn restrict_and_merge<V>(
     projector: &Projector,
     counters: &mut MergeCounters,
     incurred: &mut f64,
+    execution: &mut MergeExecution<'_, '_>,
 ) -> Result<BTreeMap<InputKey, Item<V>>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let mut children: BTreeMap<InputKey, Item<V>> = BTreeMap::new();
     for (input_key, item) in items {
-        let restricted = item.restrict(projector)?;
+        let restricted = item.restrict(projector, execution)?;
         // Every item ascends one selected bit per axis per level. Genuine siblings
         // are summed pairwise as they arrive; a leaf whose sibling is absent keeps
         // its own region, which is already the union of its subtree, so ascending
@@ -2405,7 +2482,14 @@ where
             Entry::Occupied(mut slot) => {
                 // Both siblings carry the same spectator constraints, so strict
                 // subdomain addition applies.
-                let combined = merge_items(slot.get(), &restricted, context, counters, incurred)?;
+                let combined = merge_items(
+                    slot.get(),
+                    &restricted,
+                    context,
+                    counters,
+                    incurred,
+                    execution,
+                )?;
                 counters.additions = checked_add(counters.additions, 1)?;
                 slot.insert(combined);
             }
@@ -2434,13 +2518,21 @@ fn merge_own_region<V>(
     region: &OutputKey,
     items: &BTreeMap<InputKey, Item<V>>,
     counters: &mut MergeCounters,
+    execution: &mut MergeExecution<'_, '_>,
 ) -> Result<(BTreeMap<InputKey, Item<V>>, f64)>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let projector = context.geometry.output_projector(region)?;
     let mut incurred = 0.0_f64;
-    let merged = restrict_and_merge(context, items, &projector, counters, &mut incurred)?;
+    let merged = restrict_and_merge(
+        context,
+        items,
+        &projector,
+        counters,
+        &mut incurred,
+        execution,
+    )?;
     Ok((merged, incurred))
 }
 
@@ -2458,6 +2550,7 @@ fn merge_items<V>(
     context: &ProbeContext<'_, V>,
     counters: &mut MergeCounters,
     incurred: &mut f64,
+    execution: &mut MergeExecution<'_, '_>,
 ) -> Result<Item<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -2466,18 +2559,24 @@ where
     for index in 0..left.terms.len().max(right.terms.len()) {
         match (left.terms.get(index), right.terms.get(index)) {
             (Some(left), Some(right)) => {
-                let sum = left.add(right)?;
+                let sum = execution.add(left, right)?;
                 counters.max_transient_bond_dim =
                     counters.max_transient_bond_dim.max(sum.max_bond_dim());
                 // A contribution whose measured norm fits its share of the
                 // allowance is dropped, charging that norm to this region.
-                if drop_negligible(&sum, context.share, counters, incurred)? {
+                if drop_negligible(&sum, context.share, counters, incurred, execution)? {
                     continue;
                 }
                 match context.options.merge_policy {
                     MergePolicy::Tolerance => {
-                        let (candidate, residual) =
-                            compress_item(&sum, context.center, None, context.share, counters)?;
+                        let (candidate, residual) = compress_item(
+                            &sum,
+                            context.center,
+                            None,
+                            context.share,
+                            counters,
+                            execution,
+                        )?;
                         *incurred = finite(*incurred + residual)?;
                         terms.push(candidate);
                     }
@@ -2490,6 +2589,7 @@ where
                             Some(goal),
                             context.share,
                             counters,
+                            execution,
                         )?;
                         let naive_rank = checked_add(left.max_bond_dim(), right.max_bond_dim())?;
                         let candidate_rank = candidate.max_bond_dim();
@@ -2510,7 +2610,7 @@ where
                 }
             }
             (Some(only), None) | (None, Some(only)) => {
-                if drop_negligible(only, context.share, counters, incurred)? {
+                if drop_negligible(only, context.share, counters, incurred, execution)? {
                     continue;
                 }
                 terms.push(only.clone());
@@ -2530,11 +2630,12 @@ fn drop_negligible<V>(
     share: f64,
     counters: &mut MergeCounters,
     incurred: &mut f64,
+    execution: &mut MergeExecution<'_, '_>,
 ) -> Result<bool>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let norm = finite(value.norm()?)?;
+    let norm = finite(execution.norm(value)?)?;
     if norm > share {
         return Ok(false);
     }
@@ -2610,6 +2711,7 @@ fn compress_item<V>(
     goal: Option<usize>,
     share: f64,
     counters: &mut MergeCounters,
+    execution: &mut MergeExecution<'_, '_>,
 ) -> Result<(SubDomainTreeTN<V>, f64)>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -2618,7 +2720,7 @@ where
         return Ok((sum.clone(), 0.0));
     }
     counters.compression_attempts = checked_add(counters.compression_attempts, 1)?;
-    let (candidate, residual) = truncate_toward_allowance(sum, center, share)?;
+    let (candidate, residual) = execution.truncate_toward_allowance(sum, center, share)?;
     let reduces_storage = if goal.is_some() {
         candidate.max_bond_dim() < sum.max_bond_dim()
     } else {

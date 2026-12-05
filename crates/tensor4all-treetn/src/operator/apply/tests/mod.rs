@@ -1,4 +1,5 @@
 mod identity_metadata;
+mod spectator_geometries;
 
 use super::*;
 use crate::random::{random_treetn, LinkSpace};
@@ -2681,6 +2682,61 @@ fn apply_zipup_leaves_a_chain_partial_apply_on_the_chain_schedule() {
         deviation < 1.0e-12,
         "the zipup result deviates from the exact local apply by {deviation:e}"
     );
+}
+
+#[test]
+fn apply_linear_operator_to_indices_on_session_supports_fit_and_src_with_spectators() {
+    let (state, operator) = build_chain_state_and_operator();
+    let input_pairs: Vec<_> = operator
+        .input_mappings()
+        .values()
+        .flatten()
+        .map(|mapping| (mapping.true_index.clone(), mapping.true_index.clone()))
+        .collect();
+    let output_pairs: Vec<_> = operator
+        .output_mappings()
+        .values()
+        .flatten()
+        .map(|mapping| (mapping.true_index.clone(), mapping.true_index.clone()))
+        .collect();
+    for (name, options) in [
+        ("Fit", ApplyOptions::fit().with_max_bond_dim(6)),
+        ("SRC", ApplyOptions::src().with_max_bond_dim(6)),
+    ] {
+        let serial = apply_linear_operator_to_indices(
+            &operator,
+            &state,
+            &input_pairs,
+            &output_pairs,
+            options.clone(),
+        )
+        .unwrap();
+
+        let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+        let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+        let explicit = apply_linear_operator_to_indices_on_session(
+            &operator,
+            &state,
+            &input_pairs,
+            &output_pairs,
+            options,
+            &mut session,
+        )
+        .unwrap();
+
+        let difference = explicit
+            .to_dense()
+            .unwrap()
+            .sub(&serial.to_dense().unwrap())
+            .unwrap()
+            .norm()
+            .unwrap();
+        let scale = serial.to_dense().unwrap().norm().unwrap();
+        assert!(
+            difference <= 1e-10 * scale,
+            "{name} session difference {difference:e}"
+        );
+    }
 }
 
 /// The apply pipeline with the identity-node skip switched off: the reference

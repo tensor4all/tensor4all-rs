@@ -1155,14 +1155,11 @@ where
     where
         TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     {
+        // Uniform structured factors (scaled Kronecker deltas) are contracted
+        // as exact identities, as in the session canonicalization sweep.
         self.fuse_to_with(target, |a, b| {
-            tensor4all_core::contract_pair_on_session(
-                session,
-                a,
-                b,
-                tensor4all_core::PairwiseContractionOptions::default(),
-            )
-            .context("Failed to contract tensors on session")
+            super::contraction::contract_pair_on_session_with_structured_delta(session, a, b)
+                .context("Failed to contract tensors on session")
         })
     }
 

@@ -42,7 +42,8 @@ pub use apply::{
 };
 pub use certified::{
     apply_linear_operator_certified, apply_linear_operator_certified_to_indices,
-    CertifiedApplication, CertifiedApplyOptions,
+    apply_linear_operator_certified_to_indices_on_session, CertifiedApplication,
+    CertifiedApplyOptions,
 };
 pub use compose::{
     are_exclusive_operators, compose_exclusive_linear_operators,

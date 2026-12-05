@@ -59,6 +59,8 @@ use super::TreeTN;
 
 mod exact_local;
 pub use exact_local::{contract_local_exact, contract_local_exact_on_session, ContractionTopology};
+mod structured_delta_session;
+pub(super) use structured_delta_session::contract_pair_on_session_with_structured_delta;
 
 pub(super) mod randomized;
 pub use randomized::{contract_with_rng, contract_with_rng_in};
@@ -445,8 +447,7 @@ impl<'a, 'session> SessionViewLeaves<'a, 'session> {
         rhs: &tensor4all_core::IdxTensor,
     ) -> Result<tensor4all_core::IdxTensor> {
         self.with_session(|session| {
-            contract_pair_on_session(session, lhs, rhs, PairwiseContractionOptions::new())
-                .map_err(anyhow::Error::from)
+            contract_pair_on_session_with_structured_delta(session, lhs, rhs)
         })
     }
 }
@@ -652,8 +653,7 @@ impl<'a, 'b, 'session> SharedSessionLeaves<'a, 'b, 'session> {
         rhs: &tensor4all_core::IdxTensor,
     ) -> Result<tensor4all_core::IdxTensor> {
         let mut session = self.session.borrow_mut();
-        contract_pair_on_session(&mut session, lhs, rhs, PairwiseContractionOptions::new())
-            .map_err(anyhow::Error::from)
+        contract_pair_on_session_with_structured_delta(&mut session, lhs, rhs)
     }
 }
 
@@ -789,6 +789,27 @@ where
         )
     }
 
+    fn canonicalize_unitary_with_identity_nodes(
+        &self,
+        tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
+        center: V,
+        identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
+        context_name: &str,
+    ) -> Result<()> {
+        if identity_nodes.is_empty() {
+            return self.canonicalize_unitary(tn, center, context_name);
+        }
+        let skipped_nodes = identity_nodes.keys().cloned().collect();
+        let mut session = self.session.borrow_mut();
+        tn.canonicalize_impl_on_session_skipping_nodes(
+            [center],
+            CanonicalForm::Unitary,
+            context_name,
+            &skipped_nodes,
+            &mut session,
+        )
+    }
+
     fn truncate_unitary(
         &self,
         tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
@@ -827,6 +848,16 @@ where
         center: V,
         context_name: &str,
     ) -> Result<()>;
+
+    fn canonicalize_unitary_with_identity_nodes(
+        &self,
+        tn: &mut TreeTN<T, V>,
+        center: V,
+        _identity_nodes: &IdentityNodes<T::Index, V>,
+        context_name: &str,
+    ) -> Result<()> {
+        self.canonicalize_unitary(tn, center, context_name)
+    }
 
     fn truncate_unitary(
         &self,
@@ -888,6 +919,27 @@ where
             [center],
             CanonicalForm::Unitary,
             context_name,
+            &mut session,
+        )
+    }
+
+    fn canonicalize_unitary_with_identity_nodes(
+        &self,
+        tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
+        center: V,
+        identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
+        context_name: &str,
+    ) -> Result<()> {
+        if identity_nodes.is_empty() {
+            return self.canonicalize_unitary(tn, center, context_name);
+        }
+        let skipped_nodes = identity_nodes.keys().cloned().collect();
+        let mut session = self.session.borrow_mut();
+        tn.canonicalize_impl_on_session_skipping_nodes(
+            [center],
+            CanonicalForm::Unitary,
+            context_name,
+            &skipped_nodes,
             &mut session,
         )
     }
@@ -1674,6 +1726,7 @@ where
         svd_policy: Option<SvdTruncationPolicy>,
         max_bond_dim: Option<usize>,
         topology_mode: ContractionTopology,
+        identity_nodes: &IdentityNodes<T::Index, V>,
         leaves: &dyn LeafOps<T>,
         center_ops: &dyn ZipupCenterOps<T, V>,
     ) -> Result<Self>
@@ -1704,9 +1757,10 @@ where
             chain[0].clone(),
             "contract_zipup: first operand QR",
         )?;
-        center_ops.canonicalize_unitary(
+        center_ops.canonicalize_unitary_with_identity_nodes(
             &mut tn_b,
             chain[0].clone(),
+            identity_nodes,
             "contract_zipup: second operand QR",
         )?;
         let tn_a = tn_a.sim_internal_inds();
@@ -1846,6 +1900,18 @@ where
             leaves
                 .contract_list(&[
                     remainder.clone(),
+                    penultimate_tensor_a.clone(),
+                    penultimate_tensor_b.clone(),
+                    last_tensor_a.clone(),
+                    last_tensor_b.clone(),
+                ])
+                .context("contract_zipup: final block contraction failed")?
+        } else if identity_nodes.contains_key(penultimate) || identity_nodes.contains_key(last) {
+            // A compact identity shares no leg with the other operand tensor
+            // of its tree, so it cannot be paired with it first; the
+            // multi-tensor planner contracts it against its own site block.
+            leaves
+                .contract_list(&[
                     penultimate_tensor_a.clone(),
                     penultimate_tensor_b.clone(),
                     last_tensor_a.clone(),
@@ -2149,6 +2215,7 @@ where
                     svd_policy,
                     max_bond_dim,
                     topology_mode,
+                    identity_nodes,
                     leaves,
                     center_ops,
                 )?;
@@ -3800,6 +3867,35 @@ where
             "contract_on_session does not support ContractionMethod::Naive; use ContractionMethod::Zipup or ContractionMethod::Fit"
         ))),
     }
+}
+
+pub(crate) fn contract_fit_on_session_with_identity_nodes<V>(
+    tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
+    tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
+    center: &V,
+    options: ContractionOptions,
+    identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<tensor4all_core::IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    validate_contract_options(&options)?;
+    if options.method != ContractionMethod::Fit {
+        return Err(TreeTNOperationError::invalid_configuration(
+            anyhow::anyhow!(
+                "contract_fit_on_session_with_identity_nodes requires ContractionMethod::Fit"
+            ),
+        ));
+    }
+    super::fit::contract_fit_on_session_with_identity_nodes(
+        tn_a,
+        tn_b,
+        center,
+        fit_options_from(&options),
+        identity_nodes,
+        session,
+    )
 }
 
 /// Contract two TreeTNs using the specified method.

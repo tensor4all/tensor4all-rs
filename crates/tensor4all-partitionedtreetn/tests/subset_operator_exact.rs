@@ -14,7 +14,11 @@
 //! that the two factorizations give the same images to roundoff.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
+use hataori_tenferro::TenferroLanes;
 use num_complex::Complex64;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -22,9 +26,33 @@ use tensor4all_core::{
     contract, AnyScalar, DynIndex, IdxTensor, IndexLike, SvdTruncationPolicy, TensorElement,
 };
 use tensor4all_partitionedtreetn::{
-    reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN, TreeTN,
+    reconstruction::*, PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
+    TreeTN,
 };
+use tensor4all_tensorbackend::{with_default_backend, CpuEngine};
 use tensor4all_treetn::{ApplyOptions, IndexMapping, LinearOperator};
+
+#[derive(Debug)]
+struct NeverAllocates {
+    id: tenferro_tensor::AllocationDomainId,
+}
+
+impl tenferro_tensor::SharedTensorAllocationDomain for NeverAllocates {
+    fn id(&self) -> tenferro_tensor::AllocationDomainId {
+        self.id
+    }
+
+    fn allocate(
+        &self,
+        _dtype: tenferro_tensor::DType,
+        _shape: &[usize],
+    ) -> tenferro_tensor::Result<tenferro_tensor::Tensor> {
+        Err(tenferro_tensor::Error::unsupported(
+            "NeverAllocates::allocate",
+            "the test engine is rejected before allocation",
+        ))
+    }
+}
 
 /// A tree tensor network with the given sites per node and edges, filled with
 /// seeded random entries; bond dimensions are 3.
@@ -153,6 +181,19 @@ fn dense_images(target: &ReconstructionTarget, template: &TreeTN<IdxTensor, usiz
     sum.to_dense().unwrap()
 }
 
+fn dense_result(
+    result: &MergeRefineResult<usize>,
+    template: &TreeTN<IdxTensor, usize>,
+) -> IdxTensor {
+    let mut sum = template.scale(AnyScalar::new_real(0.0)).unwrap();
+    for (_, terms) in result.regions() {
+        for term in terms {
+            sum = sum.add(term.data()).unwrap();
+        }
+    }
+    sum.to_dense().unwrap()
+}
+
 /// Apply a random operator to `selection` of a random state split into two
 /// patches on `split`, and compare the images with the dense reference.
 fn check<T: TensorElement>(
@@ -174,6 +215,7 @@ fn check<T: TensorElement>(
     };
     let preimage = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![patch(0), patch(1)]).unwrap(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     let target = ReconstructionTarget::from_subset_operator(
@@ -211,6 +253,7 @@ fn check<T: TensorElement>(
     };
     let preimage = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![prefix_patch(0), prefix_patch(1)]).unwrap(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     let tolerance = ReconstructionTolerance {
@@ -232,6 +275,7 @@ fn check<T: TensorElement>(
             }),
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     let report = compared.report();
@@ -303,4 +347,374 @@ fn branched_tree_with_a_multi_site_node_matches_the_dense_reference_real() {
 #[test]
 fn branched_tree_with_a_multi_site_node_matches_the_dense_reference_complex() {
     branched_case(complex);
+}
+
+#[test]
+fn explicit_target_rejects_norm_of_an_implicit_identity_patch() {
+    let site = DynIndex::new_dyn(2);
+    let bond = DynIndex::new_dyn(1);
+    let tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![site, bond.clone()], vec![3.0_f64, 4.0]).unwrap(),
+            IdxTensor::from_dense(vec![bond], vec![1.0_f64]).unwrap(),
+        ],
+        vec![0usize, 1usize],
+    )
+    .unwrap();
+    let patch =
+        SubDomainTreeTN::with_implicit_identity_nodes(tree, Projector::new(), [1usize]).unwrap();
+    let partition = PartitionedTreeTN::from_subdomain(patch).unwrap();
+
+    assert!(matches!(
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "norm",
+            ..
+        })
+    ));
+
+    let mut engine = CpuEngine::serial();
+    assert!(matches!(
+        ReconstructionTarget::from_partition(&partition, &mut engine),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "norm",
+            ..
+        })
+    ));
+
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
+    assert!(matches!(
+        ReconstructionTarget::from_partition_on_lanes(&mut lanes, &partition),
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+            operation: "norm",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn explicit_subset_application_materializes_products_on_the_engine() {
+    let sites = [DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
+    let factor = |site, values| {
+        let tensor = IdxTensor::from_dense(vec![site], values).unwrap();
+        let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
+        SubDomainTreeTN::from_treetn(tree).unwrap()
+    };
+    let left = factor(sites[0].clone(), vec![1.0, 3.0]);
+    let right = factor(sites[1].clone(), vec![2.0, 5.0]);
+    let target = ReconstructionTarget::from_tensor_products(vec![(left, right)]).unwrap();
+    let operator = random_operator(&sites, real, &mut ChaCha8Rng::seed_from_u64(0x1607));
+    let dense = IdxTensor::from_dense(sites.to_vec(), vec![2.0, 6.0, 5.0, 15.0]).unwrap();
+    let tree = TreeTN::from_tensors(vec![dense], vec![0usize]).unwrap();
+    let expected = dense_reference(&operator, &tree, &sites);
+
+    let (ready, held) = mpsc::channel();
+    let (release, done) = mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        with_default_backend(|_| {
+            ready.send(()).unwrap();
+            done.recv_timeout(Duration::from_secs(30)).is_ok()
+        })
+    });
+    held.recv().unwrap();
+    let result = schedule_merge_refine(
+        &target,
+        &0,
+        &operator,
+        &sites,
+        &SubsetOperatorOptions::default(),
+        ReconstructionTolerance::default(),
+        &MergeRefineOptions::default(),
+        &mut CpuEngine::serial(),
+    );
+    let _ = release.send(());
+    assert!(
+        holder.join().unwrap(),
+        "the application waited for the global backend"
+    );
+
+    let result = result.unwrap();
+    assert_eq!(result.report().applied_operator_count, 1);
+    let actual = result.into_partition().unwrap().to_dense::<f64>().unwrap();
+    assert!(actual.sub(&expected).unwrap().maxabs().unwrap() < 1e-12);
+}
+
+#[test]
+fn measured_partial_application_on_session_handles_spectator_identities() {
+    let mut random = ChaCha8Rng::seed_from_u64(0x1608);
+    let sites: Vec<Vec<DynIndex>> = (0..4).map(|_| vec![DynIndex::new_dyn(2)]).collect();
+    let edges = [(0, 1), (1, 2), (2, 3)];
+    let state = random_tree(&sites, &edges, real, &mut random);
+    let selection: Vec<_> = sites[..3].iter().map(|site| site[0].clone()).collect();
+    let operator = random_operator(&selection, real, &mut random);
+    let patch = |pairs: Vec<(DynIndex, usize)>| {
+        SubDomainTreeTN::new(state.clone(), Projector::from_pairs(pairs).unwrap()).unwrap()
+    };
+    let preimage = ReconstructionTarget::from_partition(
+        &PartitionedTreeTN::from_subdomains(vec![
+            patch(vec![(selection[0].clone(), 0)]),
+            patch(vec![(selection[0].clone(), 1), (sites[3][0].clone(), 0)]),
+            patch(vec![(selection[0].clone(), 1), (sites[3][0].clone(), 1)]),
+        ])
+        .unwrap(),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    let expected = dense_reference(&operator, &state, &selection);
+    let scale = expected.norm().unwrap();
+    let tolerance = ReconstructionTolerance {
+        rtol: 0.0,
+        atol: 10.0,
+    };
+
+    for (name, apply_options) in [
+        ("naive", ApplyOptions::naive()),
+        ("zip-up", ApplyOptions::zipup().with_max_bond_dim(3)),
+        ("fit", ApplyOptions::fit().with_max_bond_dim(3)),
+    ] {
+        let options = MergeRefineOptions {
+            application: OperatorApplication::Measured(apply_options),
+            ..Default::default()
+        };
+        let explicit = schedule_merge_refine(
+            &preimage,
+            &0,
+            &operator,
+            &selection,
+            &SubsetOperatorOptions::default(),
+            tolerance,
+            &options,
+            &mut CpuEngine::serial(),
+        )
+        .unwrap_or_else(|error| panic!("session {name} application failed: {error}"));
+
+        let report = explicit.report();
+        assert_eq!(report.applied_operator_count, 3, "{name}");
+        assert!(
+            report.error_bound <= report.absolute_tolerance,
+            "{name} bound {:e} above the allowance {:e}",
+            report.error_bound,
+            report.absolute_tolerance,
+        );
+        let actual = dense_result(&explicit, &state);
+        let residual = actual.sub(&expected).unwrap().norm().unwrap();
+        assert!(
+            residual <= report.error_bound + 1e-11 * scale,
+            "{name} residual {residual:e} exceeds measured bound {:e}",
+            report.error_bound,
+        );
+    }
+}
+
+#[test]
+fn explicit_subset_application_rejects_a_tracked_preimage_or_operator() {
+    let site = DynIndex::new_dyn(2);
+    let state_tensor = IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0]).unwrap();
+    let partition = |tensor| {
+        let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree).unwrap()).unwrap()
+    };
+    // `from_partition` refuses a tracked partition itself. A tensor-product
+    // target does not, so the scheduler still checks the preimage it is given.
+    let tracked_state = state_tensor.clone().enable_grad().unwrap();
+    assert!(matches!(
+        ReconstructionTarget::from_partition(
+            &partition(tracked_state.clone()),
+            &mut CpuEngine::serial(),
+        ),
+        Err(PartitionedTreeTNError::InvalidOptions { reason, .. })
+            if reason.contains("untracked tensors")
+    ));
+    let spectator = IdxTensor::from_dense(vec![DynIndex::new_dyn(2)], vec![1.0, 0.0]).unwrap();
+    let subdomain = |tensor| {
+        SubDomainTreeTN::from_treetn(TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap())
+            .unwrap()
+    };
+    let tracked = ReconstructionTarget::from_tensor_products(vec![(
+        subdomain(tracked_state),
+        subdomain(spectator),
+    )])
+    .unwrap();
+    let untracked =
+        ReconstructionTarget::from_partition(&partition(state_tensor), &mut CpuEngine::serial())
+            .unwrap();
+    let input = DynIndex::new_dyn(2);
+    let output = DynIndex::new_dyn(2);
+    let identity = IdxTensor::from_dense(
+        vec![input.clone(), output.clone()],
+        vec![1.0, 0.0, 0.0, 1.0],
+    )
+    .unwrap();
+    let operator = |tensor| {
+        LinearOperator::new(
+            TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap(),
+            [(
+                0,
+                IndexMapping {
+                    true_index: site.clone(),
+                    internal_index: input.clone(),
+                },
+            )]
+            .into(),
+            [(
+                0,
+                IndexMapping {
+                    true_index: site.clone(),
+                    internal_index: output.clone(),
+                },
+            )]
+            .into(),
+        )
+    };
+    let mut engine = CpuEngine::serial();
+    for (preimage, operator) in [
+        (tracked, operator(identity.clone())),
+        (untracked, operator(identity.enable_grad().unwrap())),
+    ] {
+        let result = schedule_merge_refine(
+            &preimage,
+            &0,
+            &operator,
+            std::slice::from_ref(&site),
+            &SubsetOperatorOptions { unitary: true },
+            ReconstructionTolerance::default(),
+            &MergeRefineOptions::default(),
+            &mut engine,
+        );
+        assert!(matches!(
+            result,
+            Err(PartitionedTreeTNError::InvalidOptions { reason, .. })
+                if reason.contains("untracked tensors")
+        ));
+    }
+}
+
+#[test]
+fn explicit_subset_application_rejects_a_non_host_engine() {
+    let site = DynIndex::new_dyn(2);
+    let state = IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0]).unwrap();
+    let tree = TreeTN::from_tensors(vec![state], vec![0usize]).unwrap();
+    let patch = SubDomainTreeTN::from_treetn(tree).unwrap();
+    let partition = PartitionedTreeTN::from_subdomain(patch).unwrap();
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+
+    let input = DynIndex::new_dyn(2);
+    let output = DynIndex::new_dyn(2);
+    let identity = IdxTensor::from_dense(
+        vec![input.clone(), output.clone()],
+        vec![1.0, 0.0, 0.0, 1.0],
+    )
+    .unwrap();
+    let operator = LinearOperator::new(
+        TreeTN::from_tensors(vec![identity], vec![0usize]).unwrap(),
+        [(
+            0,
+            IndexMapping {
+                true_index: site.clone(),
+                internal_index: input,
+            },
+        )]
+        .into(),
+        [(
+            0,
+            IndexMapping {
+                true_index: site.clone(),
+                internal_index: output,
+            },
+        )]
+        .into(),
+    );
+
+    let domain: Arc<dyn tenferro_tensor::SharedTensorAllocationDomain> = Arc::new(NeverAllocates {
+        id: tenferro_tensor::AllocationDomainId::fresh(),
+    });
+    let mut engine = CpuEngine::serial().with_allocation_domain(domain);
+    let result = schedule_merge_refine(
+        &preimage,
+        &0,
+        &operator,
+        &[site],
+        &SubsetOperatorOptions { unitary: true },
+        ReconstructionTolerance::default(),
+        &MergeRefineOptions::default(),
+        &mut engine,
+    );
+
+    assert!(matches!(
+        result,
+        Err(PartitionedTreeTNError::InvalidOptions { reason, .. })
+            if reason.contains("host execution engine")
+    ));
+
+    assert!(matches!(
+        ReconstructionTarget::from_partition(&partition, &mut engine),
+        Err(PartitionedTreeTNError::InvalidOptions { reason, .. })
+            if reason.contains("host execution engine")
+    ));
+}
+
+#[test]
+fn explicit_rank_goal_handles_a_branched_multi_site_tree() {
+    let sites: Vec<Vec<DynIndex>> = [1, 2, 1, 1, 1]
+        .iter()
+        .map(|&count| (0..count).map(|_| DynIndex::new_dyn(2)).collect())
+        .collect();
+    let edges = [(0, 1), (0, 2), (0, 3), (3, 4)];
+    let selection = [
+        sites[1][0].clone(),
+        sites[1][1].clone(),
+        sites[0][0].clone(),
+        sites[3][0].clone(),
+    ];
+    let mut random = ChaCha8Rng::seed_from_u64(0x1607_1607);
+    let state = random_tree(&sites, &edges, real, &mut random);
+    let operator = random_operator(&selection, real, &mut random);
+    let partition =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state.clone()).unwrap())
+            .unwrap();
+    let options = MergeRefineOptions {
+        merge_policy: MergePolicy::RankGoal(NonZeroUsize::new(4).unwrap()),
+        ..Default::default()
+    };
+    let tolerance = ReconstructionTolerance::default();
+    let expected = dense_reference(&operator, &state, &selection);
+
+    let (ready, held) = mpsc::channel();
+    let (release, done) = mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        with_default_backend(|_| {
+            ready.send(()).unwrap();
+            done.recv_timeout(Duration::from_secs(30)).is_ok()
+        })
+    });
+    held.recv().unwrap();
+    let mut engine = CpuEngine::serial();
+    let target = ReconstructionTarget::from_partition(&partition, &mut engine).unwrap();
+    let explicit = schedule_merge_refine(
+        &target,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        tolerance,
+        &options,
+        &mut engine,
+    );
+    let _ = release.send(());
+    assert!(
+        holder.join().unwrap(),
+        "the rank-goal schedule waited for the global backend"
+    );
+
+    let explicit = explicit.unwrap();
+    let actual = dense_result(&explicit, &state);
+    let scale = expected.maxabs().unwrap();
+    assert!(
+        actual.sub(&expected).unwrap().maxabs().unwrap() <= 1e-10 * scale,
+        "explicit result differs from the dense operator application"
+    );
+    // The largest stored bond the implicit-backend route produced before it
+    // was removed; the goal of 4 is soft.
+    assert_eq!(explicit.report().max_bond_dim, 6);
 }

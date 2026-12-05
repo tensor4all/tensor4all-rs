@@ -13,6 +13,8 @@ use tensor4all_partitionedtreetn::{
     reconstruction::*, PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
     TreeTN,
 };
+use tensor4all_tensorbackend::CpuEngine;
+use tensor4all_treetn::ApplyOptions;
 
 use crate::subset_operator_exact::{complex, dense_reference, random_operator, random_tree, real};
 
@@ -42,6 +44,7 @@ fn case<T: TensorElement>(entry: fn(&mut ChaCha8Rng) -> T) -> Case {
     };
     let preimage = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![patch(0), patch(1)]).unwrap(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     Case {
@@ -57,6 +60,15 @@ fn schedule(
     rtol: f64,
     application: OperatorApplication<usize>,
 ) -> Result<MergeRefineResult<usize>, PartitionedTreeTNError> {
+    schedule_with_engine(case, rtol, application, &mut CpuEngine::serial())
+}
+
+fn schedule_with_engine(
+    case: &Case,
+    rtol: f64,
+    application: OperatorApplication<usize>,
+    engine: &mut CpuEngine,
+) -> Result<MergeRefineResult<usize>, PartitionedTreeTNError> {
     schedule_merge_refine(
         &case.preimage,
         &0,
@@ -68,6 +80,7 @@ fn schedule(
             application,
             ..Default::default()
         },
+        engine,
     )
 }
 
@@ -124,6 +137,41 @@ fn certified_matches_the_dense_reference<T: TensorElement>(entry: fn(&mut ChaCha
                 exact.report().max_bond_dim
             );
         }
+    }
+}
+
+#[test]
+fn measured_and_certified_engine_schedules_stay_within_their_bounds() {
+    let case = case(real);
+    let expected = dense_reference(&case.operator, &case.state, &case.selection);
+    let scale = expected.norm().unwrap();
+    let tolerance = 0.3;
+    let applications = [
+        OperatorApplication::Measured(ApplyOptions::zipup().with_max_bond_dim(3)),
+        OperatorApplication::certified(0.5),
+    ];
+    for application in applications {
+        let mut engine = CpuEngine::serial();
+        let explicit = schedule_with_engine(&case, tolerance, application, &mut engine).unwrap();
+        let report = explicit.report();
+        assert_eq!(report.applied_operator_count, 2);
+        assert_eq!(report.work_items_per_level[0], 2);
+        assert!(
+            report.error_bound <= report.absolute_tolerance,
+            "bound {:e} above the allowance {:e}",
+            report.error_bound,
+            report.absolute_tolerance
+        );
+        let error = dense_result(&explicit, &case.state)
+            .sub(&expected)
+            .unwrap()
+            .norm()
+            .unwrap();
+        assert!(
+            error <= report.error_bound + 1e-12 * scale,
+            "true error {error:e} above the reported bound {:e}",
+            report.error_bound
+        );
     }
 }
 
@@ -192,6 +240,7 @@ fn a_certified_application_on_a_branched_state_is_rejected() {
     };
     let preimage = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![patch(0), patch(1)]).unwrap(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     let error = schedule_merge_refine(
@@ -208,6 +257,7 @@ fn a_certified_application_on_a_branched_state_is_rejected() {
             application: OperatorApplication::certified(0.5),
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .unwrap_err();
     assert!(

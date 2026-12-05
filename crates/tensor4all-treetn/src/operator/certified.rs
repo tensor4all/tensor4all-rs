@@ -4,16 +4,17 @@ use std::collections::HashSet;
 use std::fmt::Debug;
 use std::hash::Hash;
 
-use tensor4all_core::{IndexLike, TensorLike};
+use tensor4all_core::{DynIndex, IdxTensor, IndexLike, TensorLike};
+use tensor4all_tensorbackend::explicit::Session;
 
 use super::apply::{
-    bind_linear_operator_indices, extend_operator_to_full_space, transform_output_to_true,
-    transform_state_to_input,
+    bind_linear_operator_indices, extend_operator_to_full_space,
+    extend_operator_to_full_space_on_session, transform_output_to_true, transform_state_to_input,
 };
 use super::linear_operator::LinearOperator;
 use super::Operator;
 use crate::error::{CertifiedApplyError, TreeTNOperationError};
-use crate::treetn::contraction::certified::DEFAULT_MEMORY_LIMIT;
+use crate::treetn::contraction::certified::{CertifiedChain, DEFAULT_MEMORY_LIMIT};
 use crate::treetn::TreeTN;
 
 /// Error budget and memory limit of [`apply_linear_operator_certified`].
@@ -233,6 +234,49 @@ where
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    let PreparedCertifiedInput {
+        center,
+        operator,
+        state,
+    } = prepare_certified_input(operator, state, options, |operator, state| {
+        Ok(extend_operator_to_full_space(operator, state)?.0)
+    })?;
+    let chain = state.contract_certified_chain(
+        operator.mpo(),
+        &center,
+        options.budget,
+        options.memory_limit,
+    )?;
+    finish_certified_application(&operator, chain)
+}
+
+struct PreparedCertifiedInput<T, V>
+where
+    T: TensorLike,
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    center: V,
+    operator: LinearOperator<T, V>,
+    state: TreeTN<T, V>,
+}
+
+fn operation(source: anyhow::Error) -> CertifiedApplyError {
+    CertifiedApplyError::Operation {
+        source: TreeTNOperationError::from(source),
+    }
+}
+
+fn prepare_certified_input<T, V>(
+    operator: &LinearOperator<T, V>,
+    state: &TreeTN<T, V>,
+    options: CertifiedApplyOptions,
+    extend: impl FnOnce(&LinearOperator<T, V>, &TreeTN<T, V>) -> anyhow::Result<LinearOperator<T, V>>,
+) -> Result<PreparedCertifiedInput<T, V>, CertifiedApplyError>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
     if !options.budget.is_finite() || options.budget < 0.0 {
         return Err(CertifiedApplyError::InvalidOptions {
             reason: format!(
@@ -241,9 +285,6 @@ where
             ),
         });
     }
-    let operation = |source: anyhow::Error| CertifiedApplyError::Operation {
-        source: TreeTNOperationError::from(source),
-    };
     let center = state.preferred_contraction_center().ok_or_else(|| {
         operation(anyhow::anyhow!(
             "apply_linear_operator_certified: empty state"
@@ -254,22 +295,30 @@ where
     let full_operator = if op_nodes == state_nodes {
         operator.clone()
     } else if op_nodes.is_subset(&state_nodes) {
-        extend_operator_to_full_space(operator, state)
-            .map_err(operation)?
-            .0
+        extend(operator, state).map_err(operation)?
     } else {
         return Err(operation(anyhow::anyhow!(
             "operator nodes {op_nodes:?} are not a subset of state nodes {state_nodes:?}"
         )));
     };
-    let transformed = transform_state_to_input(&full_operator, state).map_err(operation)?;
-    let chain = transformed.contract_certified_chain(
-        full_operator.mpo(),
-        &center,
-        options.budget,
-        options.memory_limit,
-    )?;
-    let network = transform_output_to_true(&full_operator, chain.network).map_err(operation)?;
+    let state = transform_state_to_input(&full_operator, state).map_err(operation)?;
+    Ok(PreparedCertifiedInput {
+        center,
+        operator: full_operator,
+        state,
+    })
+}
+
+fn finish_certified_application<T, V>(
+    operator: &LinearOperator<T, V>,
+    chain: CertifiedChain<T, V>,
+) -> Result<CertifiedApplication<T, V>, CertifiedApplyError>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let network = transform_output_to_true(operator, chain.network).map_err(operation)?;
     Ok(CertifiedApplication {
         network,
         bound: chain.bound,
@@ -354,6 +403,84 @@ where
 {
     let rebound = bind_linear_operator_indices(operator, input_pairs, output_pairs)?;
     apply_linear_operator_certified(&rebound, state, options)
+}
+
+/// Apply a certified chain operator with explicit bindings on a caller's host session.
+///
+/// The index pairs, error budget, and memory limit have the same meaning as in
+/// [`apply_linear_operator_certified_to_indices`]. The state and operator must
+/// contain untracked host tensors. See [`CertifiedApplication`] for the bound.
+///
+/// # Errors
+///
+/// Propagates index-binding, chain validation, memory-limit, certificate and
+/// numerical errors. Returns [`CertifiedApplyError::InvalidOptions`] for tracked
+/// inputs.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
+/// use tensor4all_treetn::{
+///     apply_linear_operator_certified_to_indices_on_session, CertifiedApplyOptions,
+///     IndexMapping, LinearOperator, TreeTN,
+/// };
+/// let site = DynIndex::new_dyn(2);
+/// let input = DynIndex::new_dyn(2);
+/// let output = DynIndex::new_dyn(2);
+/// let state = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0, 5.0])?], vec![0usize])?;
+/// let mpo = TreeTN::from_tensors(vec![IdxTensor::from_dense(
+///     vec![output.clone(), input.clone()], vec![-1.0, 0.0, 0.0, -1.0])?], vec![0usize])?;
+/// let operator = LinearOperator::new(mpo,
+///     [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
+///     [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into());
+/// let mut engine = CpuEngine::serial();
+/// let result = apply_linear_operator_certified_to_indices_on_session(
+///     &operator, &state, &[], &[], CertifiedApplyOptions::new(0.0),
+///     &mut Session::new(&mut engine))?;
+/// assert_eq!(result.network().to_dense()?.to_vec::<f64>()?, vec![-3.0, -5.0]);
+/// assert_eq!(result.bound(), 0.0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn apply_linear_operator_certified_to_indices_on_session<V>(
+    operator: &LinearOperator<IdxTensor, V>,
+    state: &TreeTN<IdxTensor, V>,
+    input_pairs: &[(DynIndex, DynIndex)],
+    output_pairs: &[(DynIndex, DynIndex)],
+    options: CertifiedApplyOptions,
+    session: &mut Session<'_>,
+) -> Result<CertifiedApplication<IdxTensor, V>, CertifiedApplyError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let rebound = bind_linear_operator_indices(operator, input_pairs, output_pairs)?;
+    if [state, rebound.mpo()].into_iter().any(|tree| {
+        tree.node_indices()
+            .into_iter()
+            .filter_map(|node| tree.tensor(node))
+            .any(IdxTensor::tracks_grad)
+    }) {
+        return Err(CertifiedApplyError::InvalidOptions {
+            reason: "certified application on a host session requires untracked tensors".into(),
+        });
+    }
+    let PreparedCertifiedInput {
+        center,
+        operator,
+        state,
+    } = prepare_certified_input(&rebound, state, options, |operator, state| {
+        Ok(extend_operator_to_full_space_on_session(operator, state, session)?.0)
+    })?;
+    let chain = state.contract_certified_chain_on_session(
+        operator.mpo(),
+        &center,
+        options.budget,
+        options.memory_limit,
+        session,
+    )?;
+    finish_certified_application(&operator, chain)
 }
 
 #[cfg(test)]

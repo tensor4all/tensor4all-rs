@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 use num_complex::Complex64;
 use std::{collections::HashSet, fmt::Debug, hash::Hash};
-use tensor4all_core::{DynIndex, IdxTensor};
+use tensor4all_core::{DynIndex, IdxTensor, TensorElement};
 use tensor4all_quanticstransform::AxisBit;
 use tensor4all_treetn::{
     apply_linear_operator, bind_linear_operator_indices, ApplyOptions, LinearOperator,
@@ -16,7 +16,7 @@ pub fn values(n: usize) -> Vec<Complex64> {
 }
 pub fn chain<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
     sites: &[DynIndex],
-    values: &[Complex64],
+    values: &[impl TensorElement],
     names: &[V],
 ) -> TreeTN<IdxTensor, V> {
     let dense = IdxTensor::from_dense(sites.to_vec(), values.to_vec()).unwrap();

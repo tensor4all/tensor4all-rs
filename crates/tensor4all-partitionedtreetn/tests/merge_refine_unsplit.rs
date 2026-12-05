@@ -35,6 +35,7 @@ use tensor4all_partitionedtreetn::{
     },
     PartitionedTreeTN, Projector, SubDomainTreeTN, TreeTN,
 };
+use tensor4all_tensorbackend::CpuEngine;
 use tensor4all_treetn::{IndexMapping, LinearOperator};
 
 /// Decode a column-major flat offset, the layout `IdxTensor::from_dense` expects.
@@ -180,6 +181,7 @@ fn merge_refine_matches_the_unsplit_merge() {
     };
     let preimage = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![leaf(0), leaf(1)]).unwrap(),
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     let operator = four_product_operator(&sites);
@@ -198,6 +200,7 @@ fn merge_refine_matches_the_unsplit_merge() {
                 merge_policy: policy,
                 ..Default::default()
             },
+            &mut CpuEngine::serial(),
         )
         .unwrap()
     };

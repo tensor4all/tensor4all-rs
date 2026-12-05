@@ -244,7 +244,7 @@ report the bond cap only, not the engine; a statistics type for the engine was
 not added ahead of that need.
 
 `PartitionedTreeTN::add`, `PartitionedTreeTN::add_truncated`, `reconstruct`
-and `schedule_merge_refine` take no engine: every sum they form has two terms
+and `schedule_merge_refine` take no `SumEngine`: every sum they form has two terms
 (two operands per key, or a pairwise merge that decides on its own whether to
 keep the pair combined), and for two terms the binary add and the N-ary pass do
 the same work.

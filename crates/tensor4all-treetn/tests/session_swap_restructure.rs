@@ -565,19 +565,104 @@ fn swap_and_restructure_on_session_reject_non_admitted_tensors() {
         assert_rejected("diagonal", t0, t1, s0, s1, &mut session);
     }
 
-    // 3. Structured tensor
+    // 3. Structured tensor whose payload is not uniform. A uniform one is a
+    //    scaled Kronecker delta, which the session sweep contracts as an
+    //    exact identity (see the next test).
     {
         let s0 = DynIndex::new_dyn(2);
         let s1 = DynIndex::new_dyn(2);
         let bond = DynIndex::new_dyn(2);
-        let t0 = tensor4all_core::structured_identity_tensor(
-            std::slice::from_ref(&s0),
-            std::slice::from_ref(&bond),
-            false,
+        let t0 = IdxTensor::from_structured(
+            vec![s0.clone(), bond.clone()],
+            vec![1.0_f64, -3.0],
+            vec![2],
+            vec![1],
+            vec![0, 0],
         )
         .unwrap();
         let t1 = IdxTensor::from_dense(vec![bond, s1.clone()], vec![0.5, -0.4, 0.7, 0.8]).unwrap();
-        assert_rejected("structured", t0, t1, s0, s1, &mut session);
+        assert_rejected("non-uniform structured", t0, t1, s0, s1, &mut session);
+    }
+
+    // 4. A unit compact identity next to an AD-tracked tensor. The identity is
+    //    absorbed through a session contraction, so the tracked neighbour is
+    //    still refused (a two-node fuse runs no factorization afterwards).
+    {
+        let s0 = DynIndex::new_dyn(2);
+        let s1 = DynIndex::new_dyn(2);
+        let bond = DynIndex::new_dyn(2);
+        let t0 = IdxTensor::from_structured(
+            vec![s0.clone(), bond.clone()],
+            vec![1.0_f64; 2],
+            vec![2],
+            vec![1],
+            vec![0, 0],
+        )
+        .unwrap();
+        let t1 = IdxTensor::from_dense(vec![bond, s1.clone()], vec![0.5, -0.4, 0.7, 0.8])
+            .unwrap()
+            .enable_grad()
+            .unwrap();
+        assert_rejected("identity next to AD-tracked", t0, t1, s0, s1, &mut session);
+    }
+}
+
+#[test]
+fn swap_and_restructure_on_session_contract_uniform_structured_factors_as_identities() {
+    // A compact identity, plain or scaled, is a scaled Kronecker delta: the
+    // session sweep and fuse contract it as an exact identity instead of
+    // refusing it, so the result still represents the same tensor.
+    for scale in [1.0_f64, -2.5] {
+        let mut backend = CpuBackend::with_threads(1).unwrap();
+        let mut session = Session::new(backend.engine_mut());
+        let s0 = DynIndex::new_dyn(2);
+        let s1 = DynIndex::new_dyn(2);
+        let bond = DynIndex::new_dyn(2);
+        let t0 = IdxTensor::from_structured(
+            vec![s0.clone(), bond.clone()],
+            vec![scale; 2],
+            vec![2],
+            vec![1],
+            vec![0, 0],
+        )
+        .unwrap();
+        let t1 = IdxTensor::from_dense(vec![bond, s1.clone()], vec![0.5, -0.4, 0.7, 0.8]).unwrap();
+        let tn =
+            TreeTN::from_tensors(vec![t0, t1], vec!["A".to_string(), "B".to_string()]).unwrap();
+        let expected = tn.contract_to_tensor().unwrap();
+
+        let mut swap_target = HashMap::new();
+        swap_target.insert(s0.clone(), "B".to_string());
+        swap_target.insert(s1.clone(), "A".to_string());
+        let mut swapped = tn.clone();
+        swapped
+            .swap_site_indices_on_session(&swap_target, &SwapOptions::default(), &mut session)
+            .unwrap_or_else(|error| panic!("scale {scale}: swap failed: {error}"));
+        let a = swapped.node_index(&"A".to_string()).unwrap();
+        let b = swapped.node_index(&"B".to_string()).unwrap();
+        assert!(swapped.tensor(a).unwrap().indices().contains(&s1));
+        assert!(swapped.tensor(b).unwrap().indices().contains(&s0));
+        let distance = swapped
+            .contract_to_tensor()
+            .unwrap()
+            .distance(&expected)
+            .unwrap();
+        assert!(distance < 1e-12, "scale {scale}: distance {distance}");
+
+        let mut fuse_target = SiteIndexNetwork::new();
+        fuse_target
+            .add_node("AB".to_string(), HashSet::from([s0.clone(), s1.clone()]))
+            .unwrap();
+        let fused = tn
+            .restructure_to_on_session(&fuse_target, &RestructureOptions::default(), &mut session)
+            .unwrap_or_else(|error| panic!("scale {scale}: restructure failed: {error}"));
+        assert_eq!(fused.node_count(), 1);
+        let distance = fused
+            .contract_to_tensor()
+            .unwrap()
+            .distance(&expected)
+            .unwrap();
+        assert!(distance < 1e-12, "scale {scale}: fused distance {distance}");
     }
 }
 

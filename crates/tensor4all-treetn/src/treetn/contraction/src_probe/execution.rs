@@ -4,11 +4,10 @@ use std::{fmt::Debug, hash::Hash};
 
 use anyhow::Result;
 use tensor4all_core::{
-    concatenate_along_index_on_session, contract_with_options_on_session,
-    factorize_full_rank_on_session, factorize_src_batch_on_session, permute_indices_on_session,
-    select_indices_on_session, src_error_estimate_on_session, stack_along_new_index_on_session,
-    Canonical, ContractionOptions, DynIndex, FactorizeAlg, FactorizeResult, IdxTensor, IndexLike,
-    SvdTruncationPolicy, TensorLike,
+    concatenate_along_index_on_session, factorize_full_rank_on_session,
+    factorize_src_batch_on_session, permute_indices_on_session, select_indices_on_session,
+    src_error_estimate_on_session, stack_along_new_index_on_session, Canonical, DynIndex,
+    FactorizeAlg, FactorizeResult, IdxTensor, IndexLike, SvdTruncationPolicy, TensorLike,
 };
 use tensor4all_tensorbackend::{ExecutionContext, SrcErrorEstimate};
 
@@ -194,11 +193,13 @@ impl SrcOps<IdxTensor> for SessionViewLeaves<'_, '_> {
     }
 
     fn retaining(&self, tensors: &[&IdxTensor], retained: &[DynIndex]) -> Result<IdxTensor> {
-        Ok(contract_with_options_on_session(
+        // A partial operator's spectator nodes carry compact identities, which
+        // are contracted as exact identities rather than refused.
+        super::super::structured_delta_session::contract_with_structured_deltas_on_session(
             &mut self.session.borrow_mut(),
             tensors,
-            ContractionOptions::new().with_retain_indices(retained),
-        )?)
+            retained,
+        )
     }
 
     fn permute(&self, tensor: &IdxTensor, indices: &[DynIndex]) -> Result<IdxTensor> {

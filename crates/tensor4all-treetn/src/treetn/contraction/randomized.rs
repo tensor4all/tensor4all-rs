@@ -250,6 +250,7 @@ where
             b,
             center,
             super::fit_options_from(&options),
+            &IdentityNodes::new(),
             rsvd_leaves,
             &shared,
             &session_cell,

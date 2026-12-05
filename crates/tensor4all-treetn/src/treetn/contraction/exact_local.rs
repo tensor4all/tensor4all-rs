@@ -233,13 +233,11 @@ where
         a,
         b,
         |lhs, rhs| {
-            tensor4all_core::contract_pair_on_session(
+            super::contract_pair_on_session_with_structured_delta(
                 &mut session.borrow_mut(),
                 lhs,
                 rhs,
-                tensor4all_core::PairwiseContractionOptions::new(),
             )
-            .map_err(anyhow::Error::from)
         },
         |tensor, old_indices, product_link| {
             tensor4all_core::fuse_indices_on_session(
@@ -253,13 +251,7 @@ where
         },
     )?;
     prune_to_nodes(result, center, &retained, |lhs, rhs| {
-        tensor4all_core::contract_pair_on_session(
-            &mut session.borrow_mut(),
-            lhs,
-            rhs,
-            tensor4all_core::PairwiseContractionOptions::new(),
-        )
-        .map_err(anyhow::Error::from)
+        super::contract_pair_on_session_with_structured_delta(&mut session.borrow_mut(), lhs, rhs)
     })
     .map_err(TreeTNOperationError::from)
 }

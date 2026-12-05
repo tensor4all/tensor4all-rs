@@ -244,6 +244,90 @@ fn certified_application_of_a_partial_operator_fills_the_gaps() {
 }
 
 #[test]
+fn certified_session_matches_serial_for_a_partial_complex_operator() {
+    let sites = chain(6);
+    let state = random_state(&sites, true, 3, 121);
+    let operator = random_operator(&sites, &[1, 2, 4], &[(1, 2), (2, 4)], true, 3, 122);
+    let exact = apply_linear_operator(&operator, &state, ApplyOptions::naive())
+        .unwrap()
+        .to_dense()
+        .unwrap();
+    let options = CertifiedApplyOptions::new(1e-2 * exact.norm().unwrap());
+    let serial = apply_linear_operator_certified(&operator, &state, options).unwrap();
+
+    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+    let explicit = apply_linear_operator_certified_to_indices_on_session(
+        &operator,
+        &state,
+        &[],
+        &[],
+        options,
+        &mut session,
+    )
+    .unwrap();
+
+    assert_eq!(explicit.network().link_dims(), serial.network().link_dims());
+    assert_eq!(explicit.estimated_bytes(), serial.estimated_bytes());
+    assert_eq!(explicit.factor_bytes(), serial.factor_bytes());
+    let scale = exact.norm().unwrap().max(1.0);
+    assert!((explicit.bound() - serial.bound()).abs() <= 1e-12 * scale);
+    assert_eq!(explicit.step_bounds().len(), serial.step_bounds().len());
+    for (explicit_bound, serial_bound) in explicit.step_bounds().iter().zip(serial.step_bounds()) {
+        assert!((explicit_bound - serial_bound).abs() <= 1e-12 * scale);
+    }
+    let difference = explicit
+        .network()
+        .to_dense()
+        .unwrap()
+        .sub(&serial.network().to_dense().unwrap())
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(difference <= 1e-12 * scale);
+    assert!(dense_error(explicit.network(), &exact) <= explicit.bound() + 1e-12 * scale);
+}
+
+#[test]
+fn certified_session_rejects_tracked_inputs() {
+    let sites = chain(2);
+    let nodes = vec![0, 1];
+    let state = random_state(&sites, false, 2, 131);
+    let tracked_state = TreeTN::from_tensors(
+        nodes
+            .iter()
+            .map(|&node| {
+                let tensor = state
+                    .tensor(state.node_index(&node).unwrap())
+                    .unwrap()
+                    .clone();
+                if node == 0 {
+                    tensor.enable_grad().unwrap()
+                } else {
+                    tensor
+                }
+            })
+            .collect(),
+        nodes.clone(),
+    )
+    .unwrap();
+    let operator = random_operator(&sites, &[0], &[], false, 1, 132);
+    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+
+    let error = apply_linear_operator_certified_to_indices_on_session(
+        &operator,
+        &tracked_state,
+        &[],
+        &[],
+        CertifiedApplyOptions::new(1.0),
+        &mut session,
+    )
+    .unwrap_err();
+    assert!(matches!(error, CertifiedApplyError::InvalidOptions { .. }));
+}
+
+#[test]
 fn a_real_state_under_a_complex_operator_is_certified() {
     let sites = chain(5);
     let nodes: Vec<usize> = (0..5).collect();

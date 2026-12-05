@@ -2564,6 +2564,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tenferro-cpu",
+ "tenferro-tensor",
  "tensor4all-core",
  "tensor4all-interpolativeqtt",
  "tensor4all-tensorbackend",
