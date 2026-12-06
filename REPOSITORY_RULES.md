@@ -312,9 +312,11 @@
 ## Required-Check Overrides (ci-override)
 
 - Required checks are `Lint` and `rollup-rs`, both produced by `pull_request`
-  runs on the PR head. `repository rules review gate` is advisory (#1605): the
-  `review bot` workflow keeps running and commenting, but it does not gate
-  merges, so a broken copy of it at base cannot lock out the PR that repairs it.
+  runs on the PR head. `repository rules review gate` is not a required check
+  (#1605), so a broken copy of the `review bot` workflow at base cannot lock out
+  the PR that repairs it. It is still not advisory: the gate job exits 1 when the
+  review fails, so the PR shows a failing check, and merging past it is an
+  override that needs the label and comment below.
 - A merge that proceeds while a required check is missing, failing or
   unreportable (an admin override) must carry the `ci-override` label and a PR
   comment that names the missing check and states why the override is
@@ -324,6 +326,5 @@
 - Add the label and comment before merging, and keep them after. An override
   does not change branch protection, so the same refusal returns for the next
   PR in the same state; do not reuse an earlier override as justification.
-- This section is a merge procedure that a maintainer owns. Nothing inside a
-  diff can satisfy or violate it, so it is human-only and is not shown to the
-  LLM reviewer.
+- This section is a merge procedure that a maintainer owns. It is routed as
+  human-only in `scripts/repository-rules-review.py`.

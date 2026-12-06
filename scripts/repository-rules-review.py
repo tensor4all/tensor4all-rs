@@ -177,7 +177,7 @@ ALWAYS_SECTIONS = frozenset(
 # "Audit procedure" (PERFORMANCE_TIPS.md) instructs the auditor; a diff cannot
 # violate it.
 # "Required-Check Overrides (ci-override)" is a maintainer merge procedure
-# (label plus comment); a diff cannot satisfy or violate it either.
+# (label plus comment), so it is routed human-only.
 HUMAN_ONLY_SECTIONS = frozenset(
     {
         "Base Branch Synchronization",
