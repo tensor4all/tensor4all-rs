@@ -44,7 +44,9 @@ pub enum SimpleTensorTrainError {
         site: usize,
         /// The invalid index value
         index: usize,
-        /// The maximum allowed index value
+        /// Exclusive upper bound: the number of sites (`len`) of the train.
+        /// For a link position `i` the largest valid value is `len - 2`, but
+        /// `max` still reports `len`.
         max: usize,
     },
 

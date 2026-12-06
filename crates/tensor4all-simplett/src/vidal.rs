@@ -519,6 +519,9 @@ impl<T: TTScalar + Scalar + Default> AbstractTensorTrain<T> for VidalTensorTrain
         self.tensors.len()
     }
 
+    /// # Panics
+    ///
+    /// Panics when `i >= len()`.
     fn site_tensor(&self, i: usize) -> &Tensor3<T> {
         &self.tensors[i]
     }
@@ -806,6 +809,9 @@ impl<T: TTScalar + Scalar + Default> AbstractTensorTrain<T> for InverseTensorTra
         self.tensors.len()
     }
 
+    /// # Panics
+    ///
+    /// Panics when `i >= len()`.
     fn site_tensor(&self, i: usize) -> &Tensor3<T> {
         &self.tensors[i]
     }
