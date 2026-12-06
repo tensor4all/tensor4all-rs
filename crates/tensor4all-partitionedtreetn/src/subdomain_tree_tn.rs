@@ -1193,10 +1193,16 @@ where
     /// residue outside the projected slice of the stored tensors; the returned
     /// subdomain is masked again on every projected site before it is stored,
     /// so its represented tensor changes only by that residue.
-    /// This standalone operation always uses the requested contraction method
-    /// and truncation policy, including dimension-one operands. By contrast,
-    /// [`crate::PartitionedTreeTN::contract`] and `contract_selected` contract
-    /// dimension-one patch pairs exactly before any output-group truncation.
+    /// For full operands (neither carrying implicit-identity nodes), this
+    /// standalone operation always uses the requested contraction method and
+    /// truncation policy, including dimension-one operands. When either
+    /// operand carries implicit-identity nodes, touched nodes are contracted
+    /// exactly and only the touched edges are truncated under `max_bond_dim`
+    /// and `svd_policy` (`method` is not consulted), leaving untouched nodes
+    /// outside the canonical-center-to-touched hull byte-identical to the
+    /// input state. By contrast, [`crate::PartitionedTreeTN::contract`] and
+    /// `contract_selected` contract dimension-one patch pairs exactly before
+    /// any output-group truncation.
     ///
     /// # Errors
     ///
@@ -2271,6 +2277,9 @@ fn rebuild_masked_tree<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    if projector.is_empty() {
+        return Ok(data.clone());
+    }
     let node_names = data.node_names();
     let mut tensors = Vec::with_capacity(node_names.len());
 
@@ -2309,6 +2318,9 @@ fn rebuild_masked_tree_on_session<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    if projector.is_empty() {
+        return Ok(data.clone());
+    }
     let node_names = data.node_names();
     let mut tensors = Vec::with_capacity(node_names.len());
 

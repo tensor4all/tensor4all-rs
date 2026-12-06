@@ -146,6 +146,7 @@ pub use treetn::{
     PartialContractionSpec,
     PerAddCutoff,
     ScheduledSwapStep,
+    SessionTruncateUpdater,
     SumEngine,
     SwapOptions,
     SwapSchedule,
