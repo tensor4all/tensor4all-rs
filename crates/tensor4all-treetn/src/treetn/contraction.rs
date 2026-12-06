@@ -1095,6 +1095,14 @@ where
 /// process-global route, and the next leaf operation re-adopts it into the context through
 /// `adopt_dense_readback` (see its docs), so the stacked index is the same as on the other routes.
 impl LeafOps<tensor4all_core::IdxTensor> for SessionLeaves {
+    // `stack_new_index` / `select_position` are deliberately NOT overridden:
+    // `SessionLeaves` holds an `ExecutionContext`, not a session, and these two
+    // moves are pure structural (layout) operations on a tensor that is already
+    // owned by that context - the trait default runs them on the tensor's own
+    // runtime. The session-borrowing leaves (`SessionViewLeaves`,
+    // `SharedSessionLeaves`) override them only to reuse the caller's single
+    // `&mut Session`. Adding `with_concrete_session` here would also add new
+    // implicit-engine sites (#1376 ratchet) for no behavioral gain.
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
         host_ones(indices)
     }

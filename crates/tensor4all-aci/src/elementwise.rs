@@ -337,7 +337,7 @@ where
     F: for<'batch> FnMut(ElementwiseBatch<'batch, T>, &mut [T]) -> Result<()>,
 {
     let n_inputs = inputs.len();
-    let n_points = inputs[0].site_dim(0);
+    let n_points = inputs[0].site_dim(0)?;
     let input_values_len =
         n_inputs
             .checked_mul(n_points)

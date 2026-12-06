@@ -1,6 +1,6 @@
 //! Abstract traits for tensor train objects
 
-use crate::error::{Result, SimpleTensorTrainError};
+use crate::error::{checked_link_right_site, checked_site_index, Result, SimpleTensorTrainError};
 use crate::types::{LocalIndex, Tensor3, Tensor3Ops};
 use tenferro_tensor::TensorScalar;
 
@@ -73,7 +73,7 @@ pub(crate) fn ensure_unit_leading_bond<T: TTScalar>(first: &Tensor3<T>) -> Resul
 /// assert_eq!(tt.len(), 3);
 /// assert!(!tt.is_empty());
 /// assert_eq!(tt.site_dims(), vec![2, 3, 4]);
-/// assert_eq!(tt.site_dim(1), 3);
+/// assert_eq!(tt.site_dim(1).unwrap(), 3);
 /// assert_eq!(tt.link_dims(), vec![1, 1]);
 ///
 /// // Evaluate, sum, and norm
@@ -96,6 +96,11 @@ pub trait AbstractTensorTrain<T: TTScalar>: Sized {
     }
 
     /// Borrow the rank-3 core tensor at site `i`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `i >= len()`. Use [`Self::site_dim`] or
+    /// [`Self::link_dim`] for validated access.
     fn site_tensor(&self, i: usize) -> &Tensor3<T>;
 
     /// Borrow all core tensors as a slice.
@@ -112,8 +117,16 @@ pub trait AbstractTensorTrain<T: TTScalar>: Sized {
     }
 
     /// Bond dimension at the link between site `i` and site `i+1`.
-    fn link_dim(&self, i: usize) -> usize {
-        self.site_tensor(i + 1).left_dim()
+    ///
+    /// A train of `n` sites has links `0..n - 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimpleTensorTrainError::IndexOutOfBounds`] when `i + 1 >= len()`
+    /// (including `i == usize::MAX` and any `i` on an empty train).
+    fn link_dim(&self, i: usize) -> Result<usize> {
+        let right = checked_link_right_site(i, self.len())?;
+        Ok(self.site_tensor(right).left_dim())
     }
 
     /// Physical (site) dimensions for every site.
@@ -124,8 +137,13 @@ pub trait AbstractTensorTrain<T: TTScalar>: Sized {
     }
 
     /// Physical (site) dimension at site `i`.
-    fn site_dim(&self, i: usize) -> usize {
-        self.site_tensor(i).site_dim()
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimpleTensorTrainError::IndexOutOfBounds`] when `i >= len()`.
+    fn site_dim(&self, i: usize) -> Result<usize> {
+        let i = checked_site_index(i, self.len())?;
+        Ok(self.site_tensor(i).site_dim())
     }
 
     /// Maximum bond dimension across all links.

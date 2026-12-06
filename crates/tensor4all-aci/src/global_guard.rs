@@ -65,7 +65,7 @@ where
 
     let site_dims: Vec<usize> = (0..n_sites)
         .map(|site| problem.solution.site_dim(site))
-        .collect();
+        .collect::<std::result::Result<_, _>>()?;
 
     let starts: Vec<Vec<usize>> = (0..nsearch)
         .map(|_| site_dims.iter().map(|&d| rng.random_range(0..d)).collect())

@@ -44,7 +44,9 @@ pub enum SimpleTensorTrainError {
         site: usize,
         /// The invalid index value
         index: usize,
-        /// The maximum allowed index value
+        /// Exclusive upper bound: the number of sites (`len`) of the train.
+        /// For a link position `i` the largest valid value is `len - 2`, but
+        /// `max` still reports `len`.
         max: usize,
     },
 
@@ -87,4 +89,64 @@ pub enum SimpleTensorTrainError {
     /// Matrix CI error
     #[error("Matrix CI error: {0}")]
     MatrixCI(#[from] tensor4all_core::MatrixCIError),
+}
+
+/// Validate a site position `i` against a train of `len` sites.
+///
+/// # Errors
+///
+/// Returns [`SimpleTensorTrainError::IndexOutOfBounds`] when `i >= len`
+/// (including every `i` for an empty train).
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_simplett::error::checked_site_index;
+///
+/// assert_eq!(checked_site_index(1, 2).unwrap(), 1);
+/// assert!(checked_site_index(2, 2).is_err());
+/// ```
+pub fn checked_site_index(i: usize, len: usize) -> Result<usize> {
+    if i < len {
+        Ok(i)
+    } else {
+        Err(SimpleTensorTrainError::IndexOutOfBounds {
+            site: i,
+            index: i,
+            max: len,
+        })
+    }
+}
+
+/// Validate a link position `i` (the link between sites `i` and `i + 1`)
+/// against a train of `len` sites, and return the site `i + 1` to its right.
+///
+/// A train of `len` sites has links `0..len - 1`; `i == len - 1` is a valid
+/// site but not a valid link. The addition uses `checked_add`, so
+/// `i == usize::MAX` is rejected rather than overflowing.
+///
+/// # Errors
+///
+/// Returns [`SimpleTensorTrainError::IndexOutOfBounds`] when `i + 1 >= len`
+/// or `i + 1` overflows (including every `i` for an empty train).
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_simplett::error::checked_link_right_site;
+///
+/// assert_eq!(checked_link_right_site(0, 2).unwrap(), 1);
+/// assert!(checked_link_right_site(1, 2).is_err());
+/// assert!(checked_link_right_site(usize::MAX, 2).is_err());
+/// assert!(checked_link_right_site(0, 0).is_err());
+/// ```
+pub fn checked_link_right_site(i: usize, len: usize) -> Result<usize> {
+    match i.checked_add(1) {
+        Some(right) if right < len => Ok(right),
+        _ => Err(SimpleTensorTrainError::IndexOutOfBounds {
+            site: i,
+            index: i,
+            max: len,
+        }),
+    }
 }

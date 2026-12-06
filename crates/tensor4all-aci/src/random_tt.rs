@@ -134,6 +134,8 @@ fn default_link_dims<T: AciScalar>(
         let min_input_link_dim = inputs
             .iter()
             .map(|input| input.link_dim(bond))
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
             .min()
             .unwrap_or(usize::MAX);
         let link_dim = max_bond_dim

@@ -822,6 +822,10 @@ where
     }
 
     /// Get site tensor at position p
+    ///
+    /// # Panics
+    ///
+    /// Panics when `p >= self.site_tensors.len()` (the number of sites).
     pub fn site_tensor(&self, p: usize) -> &Tensor3<T> {
         &self.site_tensors[p]
     }

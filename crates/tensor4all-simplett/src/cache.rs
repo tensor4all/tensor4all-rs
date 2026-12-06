@@ -9,7 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tensor4all_core::index_key::{FlatIndexer, IndexKey, IndexKeyError};
 
 use crate::einsum_helper::{matrix_times_col_vector, row_vector_times_matrix};
-use crate::error::{Result, SimpleTensorTrainError};
+use crate::error::{checked_link_right_site, Result, SimpleTensorTrainError};
 use crate::traits::{AbstractTensorTrain, TTScalar};
 use crate::types::{LocalIndex, MultiIndex, Tensor3, Tensor3Ops};
 
@@ -234,8 +234,13 @@ impl<T: TTScalar> TTCache<T> {
     }
 
     /// Get link dimension at position i (between site i and i+1)
-    pub fn link_dim(&self, i: usize) -> usize {
-        self.tensors[i + 1].left_dim()
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimpleTensorTrainError::IndexOutOfBounds`] when `i + 1 >= len()`.
+    pub fn link_dim(&self, i: usize) -> Result<usize> {
+        let right = checked_link_right_site(i, self.len())?;
+        Ok(self.tensors[right].left_dim())
     }
 
     /// Clear all cached values
