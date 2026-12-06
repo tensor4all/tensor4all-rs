@@ -1255,6 +1255,34 @@ where
         .unwrap_or_else(|| center.clone())
 }
 
+/// Populate `ortho_towards` on every edge of `tree` to point toward `root`,
+/// without reading or reallocating any node tensor.
+fn populate_ortho_towards_root<V>(tree: &mut TreeTN<IdxTensor, V>, root: &V) -> Result<()>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(root.clone());
+    queue.push_back(root.clone());
+    let mut edges_to_set: Vec<(V, V)> = Vec::new();
+    while let Some(curr) = queue.pop_front() {
+        for nb in tree.site_index_network().neighbors(&curr) {
+            if visited.insert(nb.clone()) {
+                edges_to_set.push((curr.clone(), nb.clone()));
+                queue.push_back(nb);
+            }
+        }
+    }
+    for (parent, child) in edges_to_set {
+        let edge = tree
+            .edge_between(&parent, &child)
+            .ok_or_else(|| PartitionedTreeTNError::tree("missing edge for ortho_towards"))?;
+        tree.set_edge_ortho_towards(edge, Some(parent))?;
+    }
+    Ok(())
+}
+
 /// Truncate only the touched edges of `tree` after contracting a full state
 /// `full_state` with an implicit-identity operator whose explicit support is
 /// `touched`.
@@ -1333,11 +1361,19 @@ where
             [initial_root].into_iter().collect()
         };
 
-    for comp in &active_components {
+    for (comp_idx, comp) in active_components.iter().enumerate() {
         let local_root = closest_node_in_component(tree, center, comp);
 
         let mut dirty = current_region.clone();
-        dirty.extend(comp.iter().cloned());
+        if comp_idx == 0 {
+            // Include all touched nodes (other components and single-node
+            // touched components) in the first QR pass so every node outside
+            // `local_root` is unitary-isometric before any SVD truncation.
+            // For a single connected touched component, `touched == comp`.
+            dirty.extend(touched.iter().cloned());
+        } else {
+            dirty.extend(comp.iter().cloned());
+        }
         let hull = steiner_subtree(tree, &dirty);
 
         if hull.len() > 1 {
@@ -1358,6 +1394,7 @@ where
 
         tree.set_canonical_region([local_root.clone()])?;
         tree.set_canonical_form(Some(CanonicalForm::Unitary));
+        populate_ortho_towards_root(tree, &local_root)?;
 
         let comp_nodes: Vec<V> = comp.iter().cloned().collect();
         let comp_sub = tree.extract_subtree(&comp_nodes)?;

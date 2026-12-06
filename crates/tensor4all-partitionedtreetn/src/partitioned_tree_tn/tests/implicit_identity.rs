@@ -2344,6 +2344,7 @@ fn targeted_truncation_preserves_untouched_nodes_and_matches_accuracy() {
     let targeted_tree = targeted_ptn.get(&Projector::new()).unwrap().data();
 
     // 1. Touched edge (1, 2) is capped at <= 3; untouched edges keep dim 4.
+    targeted_tree.validate_ortho_consistency().unwrap();
     let bond_dim = |t: &TreeTN<IdxTensor, usize>, u: usize, v: usize| {
         t.bond_index(t.edge_between(&u, &v).unwrap()).unwrap().dim
     };
@@ -2385,6 +2386,7 @@ fn targeted_truncation_preserves_untouched_nodes_and_matches_accuracy() {
         .contract_on_lanes(&op_ptn, &2, opts, None, &mut lanes)
         .unwrap();
     let lanes_tree = lanes_ptn.get(&Projector::new()).unwrap().data();
+    lanes_tree.validate_ortho_consistency().unwrap();
     assert!(bond_dim(lanes_tree, 1, 2) <= 3);
     for (u, v) in [(0, 1), (2, 3), (3, 4), (4, 5)] {
         assert_eq!(bond_dim(lanes_tree, u, v), bond_dim(&state_tree, u, v));
@@ -2418,6 +2420,7 @@ fn targeted_truncation_existing_center_outside_touched_region() {
     let opts = ContractionOptions::default().with_max_bond_dim(3);
     let out_ptn = state_ptn.contract(&op_ptn, &2, opts).unwrap();
     let out_tree = out_ptn.get(&Projector::new()).unwrap().data();
+    out_tree.validate_ortho_consistency().unwrap();
 
     let bond_dim = |t: &TreeTN<IdxTensor, usize>, u: usize, v: usize| {
         t.bond_index(t.edge_between(&u, &v).unwrap()).unwrap().dim
@@ -2482,9 +2485,291 @@ fn targeted_truncation_single_node_and_disconnected_regions() {
         )
         .unwrap();
     let disc_tree = disc_out.get(&Projector::new()).unwrap().data();
+    disc_tree.validate_ortho_consistency().unwrap();
     assert!(bond_dim(disc_tree, 0, 1) <= 3);
     assert!(bond_dim(disc_tree, 4, 5) <= 3);
     for (u, v) in [(1, 2), (2, 3), (3, 4)] {
         assert_eq!(bond_dim(disc_tree, u, v), 4);
+    }
+}
+
+/// Build an implicit-identity chain operator on `explicit_nodes` where node
+/// `aniso_node` applies a strongly anisotropic diagonal `diag(1e4, 1e-4)` so
+/// truncating another component against an un-canonicalized environment would
+/// discard the dominant modes.
+fn build_anisotropic_implicit_op(
+    s_out: &[DynIndex],
+    s_in: &[DynIndex],
+    explicit_nodes: &[usize],
+    aniso_node: usize,
+    op_bond_dim: usize,
+) -> SubDomainTreeTN<usize> {
+    let n = s_in.len();
+    let explicit_set: std::collections::BTreeSet<usize> = explicit_nodes.iter().copied().collect();
+    let bonds: Vec<DynIndex> = (0..n.saturating_sub(1))
+        .map(|i| {
+            let dim = if explicit_set.contains(&i) && explicit_set.contains(&(i + 1)) {
+                op_bond_dim
+            } else {
+                1
+            };
+            DynIndex::new_dyn(dim)
+        })
+        .collect();
+    let mut tensors = Vec::with_capacity(n);
+    let mut implicit_nodes = Vec::new();
+    for i in 0..n {
+        let mut indices = Vec::new();
+        if i > 0 {
+            indices.push(bonds[i - 1].clone());
+        }
+        if explicit_set.contains(&i) {
+            indices.push(s_out[i].clone());
+            indices.push(s_in[i].clone());
+        } else {
+            implicit_nodes.push(i);
+        }
+        if i + 1 < n {
+            indices.push(bonds[i].clone());
+        }
+        let numel: usize = indices.iter().map(|idx| idx.dim).product();
+        let data: Vec<f64> = if i == aniso_node {
+            // Diagonal scaling diag(1e4, 1e-4) repeated across any incident bond legs.
+            let mut vals = vec![0.0_f64; numel];
+            let left_dim = if i > 0 { bonds[i - 1].dim } else { 1 };
+            let right_dim = if i + 1 < n { bonds[i].dim } else { 1 };
+            for l in 0..left_dim {
+                for r in 0..right_dim {
+                    for s in 0..2 {
+                        let scale = if s == 0 { 1e4_f64 } else { 1e-4_f64 };
+                        let idx = l + left_dim * (s + 2 * (s + 2 * r));
+                        vals[idx] = scale;
+                    }
+                }
+            }
+            vals
+        } else if explicit_set.contains(&i) {
+            (0..numel)
+                .map(|k| ((i * 19 + k * 23 + 3) as f64 * 0.17).cos() + 0.15)
+                .collect()
+        } else {
+            vec![1.0_f64]
+        };
+        tensors.push(IdxTensor::from_dense(indices, data).unwrap());
+    }
+    let tree = TreeTN::from_tensors(tensors, (0..n).collect()).unwrap();
+    SubDomainTreeTN::with_implicit_identity_nodes(tree, Projector::new(), implicit_nodes).unwrap()
+}
+
+#[test]
+fn targeted_truncation_disconnected_and_mixed_size_anisotropic_accuracy() {
+    let n = 6;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let state_tree = build_canonical_chain_state(&s_in, 4, Some(2));
+    let state_ptn =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state_tree).unwrap())
+            .unwrap();
+
+    for explicit in [&[0usize, 1, 4, 5][..], &[0usize, 1, 4][..]] {
+        let op_ptn = PartitionedTreeTN::from_subdomain(build_anisotropic_implicit_op(
+            &s_out, &s_in, explicit, 4, 2,
+        ))
+        .unwrap();
+        let exact_ptn = state_ptn
+            .contract(&op_ptn, &0, ContractionOptions::default())
+            .unwrap();
+        let exact_dense = exact_ptn.to_dense::<f64>().unwrap();
+
+        let mut baseline = exact_ptn.get(&Projector::new()).unwrap().data().clone();
+        baseline
+            .truncate_mut([0], TruncationOptions::default().with_max_bond_dim(2))
+            .unwrap();
+        let baseline_dense = baseline.to_dense().unwrap();
+        let baseline_err = baseline_dense
+            .axpby(
+                AnyScalar::new_real(1.0),
+                &exact_dense,
+                AnyScalar::new_real(-1.0),
+            )
+            .unwrap()
+            .maxabs()
+            .unwrap();
+
+        let targeted_ptn = state_ptn
+            .contract(
+                &op_ptn,
+                &0,
+                ContractionOptions::default().with_max_bond_dim(2),
+            )
+            .unwrap();
+        let targeted_tree = targeted_ptn.get(&Projector::new()).unwrap().data();
+        targeted_tree.validate_ortho_consistency().unwrap();
+        let targeted_dense = targeted_ptn.to_dense::<f64>().unwrap();
+        let targeted_err = targeted_dense
+            .axpby(
+                AnyScalar::new_real(1.0),
+                &exact_dense,
+                AnyScalar::new_real(-1.0),
+            )
+            .unwrap()
+            .maxabs()
+            .unwrap();
+        assert!(
+            targeted_err <= baseline_err + 1e-8,
+            "explicit={explicit:?}: targeted_err={targeted_err} exceeded baseline_err={baseline_err}"
+        );
+    }
+}
+
+#[test]
+fn targeted_truncation_left_implicit_and_non_unitary_states() {
+    let n = 6;
+    let s_in: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let s_out: Vec<_> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let op_ptn = PartitionedTreeTN::from_subdomain(build_implicit_op_with_bond_dim(
+        &s_out,
+        &s_in,
+        &[1, 2],
+        2,
+    ))
+    .unwrap();
+    let bond_dim = |t: &TreeTN<IdxTensor, usize>, u: usize, v: usize| {
+        t.bond_index(t.edge_between(&u, &v).unwrap()).unwrap().dim
+    };
+    let opts = ContractionOptions::default().with_max_bond_dim(3);
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
+
+    // 1. Left-implicit operand: op.contract(&state) (eager + _on_lanes).
+    let unitary_state = build_canonical_chain_state(&s_in, 4, Some(2));
+    let unitary_ptn = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::from_treetn(unitary_state.clone()).unwrap(),
+    )
+    .unwrap();
+    let exact_dense = op_ptn
+        .contract(&unitary_ptn, &2, ContractionOptions::default())
+        .unwrap()
+        .to_dense::<f64>()
+        .unwrap();
+    let mut baseline = op_ptn
+        .contract(&unitary_ptn, &2, ContractionOptions::default())
+        .unwrap()
+        .get(&Projector::new())
+        .unwrap()
+        .data()
+        .clone();
+    baseline
+        .truncate_mut([2], TruncationOptions::default().with_max_bond_dim(3))
+        .unwrap();
+    let baseline_err = baseline
+        .to_dense()
+        .unwrap()
+        .axpby(
+            AnyScalar::new_real(1.0),
+            &exact_dense,
+            AnyScalar::new_real(-1.0),
+        )
+        .unwrap()
+        .maxabs()
+        .unwrap();
+
+    for res in [
+        op_ptn.contract(&unitary_ptn, &2, opts.clone()).unwrap(),
+        op_ptn
+            .contract_on_lanes(&unitary_ptn, &2, opts.clone(), None, &mut lanes)
+            .unwrap(),
+    ] {
+        let tree = res.get(&Projector::new()).unwrap().data();
+        tree.validate_ortho_consistency().unwrap();
+        assert!(bond_dim(tree, 1, 2) <= 3);
+        for (u, v) in [(0, 1), (2, 3), (3, 4), (4, 5)] {
+            assert_eq!(bond_dim(tree, u, v), bond_dim(&unitary_state, u, v));
+        }
+        let err = res
+            .to_dense::<f64>()
+            .unwrap()
+            .axpby(
+                AnyScalar::new_real(1.0),
+                &exact_dense,
+                AnyScalar::new_real(-1.0),
+            )
+            .unwrap()
+            .maxabs()
+            .unwrap();
+        assert!(
+            err <= baseline_err + 1e-12,
+            "left-implicit err={err} > baseline={baseline_err}"
+        );
+    }
+
+    // 2. Uncanonicalized and non-unitary (LU, CI) input states (eager + _on_lanes).
+    let uncanonicalized = build_canonical_chain_state(&s_in, 4, None);
+    let mut lu_state = uncanonicalized.clone();
+    lu_state
+        .canonicalize_mut(
+            [2],
+            tensor4all_treetn::CanonicalizationOptions::default()
+                .with_form(tensor4all_treetn::CanonicalForm::LU),
+        )
+        .unwrap();
+    let mut ci_state = uncanonicalized.clone();
+    ci_state
+        .canonicalize_mut(
+            [2],
+            tensor4all_treetn::CanonicalizationOptions::default()
+                .with_form(tensor4all_treetn::CanonicalForm::CI),
+        )
+        .unwrap();
+
+    for state_tree in [uncanonicalized, lu_state, ci_state] {
+        let state_ptn =
+            PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state_tree).unwrap())
+                .unwrap();
+        let exact = state_ptn
+            .contract(&op_ptn, &2, ContractionOptions::default())
+            .unwrap();
+        let exact_d = exact.to_dense::<f64>().unwrap();
+        let mut base = exact.get(&Projector::new()).unwrap().data().clone();
+        base.truncate_mut([2], TruncationOptions::default().with_max_bond_dim(3))
+            .unwrap();
+        let base_err = base
+            .to_dense()
+            .unwrap()
+            .axpby(
+                AnyScalar::new_real(1.0),
+                &exact_d,
+                AnyScalar::new_real(-1.0),
+            )
+            .unwrap()
+            .maxabs()
+            .unwrap();
+
+        for res in [
+            state_ptn.contract(&op_ptn, &2, opts.clone()).unwrap(),
+            state_ptn
+                .contract_on_lanes(&op_ptn, &2, opts.clone(), None, &mut lanes)
+                .unwrap(),
+        ] {
+            let tree = res.get(&Projector::new()).unwrap().data();
+            tree.validate_ortho_consistency().unwrap();
+            assert!(bond_dim(tree, 1, 2) <= 3);
+            assert_eq!(bond_dim(tree, 2, 3), 4);
+            assert_eq!(bond_dim(tree, 3, 4), 4);
+            let err = res
+                .to_dense::<f64>()
+                .unwrap()
+                .axpby(
+                    AnyScalar::new_real(1.0),
+                    &exact_d,
+                    AnyScalar::new_real(-1.0),
+                )
+                .unwrap()
+                .maxabs()
+                .unwrap();
+            assert!(
+                err <= base_err + 1e-12,
+                "non-unitary err={err} > base={base_err}"
+            );
+        }
     }
 }
