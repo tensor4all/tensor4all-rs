@@ -447,6 +447,24 @@ pub(crate) struct SessionViewLeaves<'a, 'session> {
     session: std::cell::RefCell<&'a mut tensor4all_tensorbackend::explicit::Session<'session>>,
 }
 
+/// Build the all-ones unit tensor on `indices` as a runtime-free host tensor.
+///
+/// Every session-route `LeafOps::ones` shares this. Building on the host even when the caller
+/// holds a session is deliberate and admitted by the session-admission rules: a compact host
+/// tensor carries no execution runtime, so it needs no session to be created, and every session
+/// operation that later consumes it (`contract_pair_on_session`, ...) accepts runtime-free
+/// operands. Routing it through the session instead would make the leaf re-enter the caller's
+/// already-borrowed session (`RefCell` double borrow) or, on a scheduler-owned lane, wait on the
+/// lane that is currently running this leaf - a deadlock, not a fix.
+fn host_ones(indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
+    let len = indices.iter().try_fold(1usize, |acc, idx| {
+        acc.checked_mul(idx.dim())
+            .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
+    })?;
+    tensor4all_core::IdxTensor::from_dense_compact(indices.to_vec(), vec![1.0_f64; len])
+        .map_err(anyhow::Error::from)
+}
+
 fn contract_all_on_session(
     session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     tensors: &[&tensor4all_core::IdxTensor],
@@ -566,17 +584,7 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         tensor.delta_index_groups()
     }
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
-        // Host-side on purpose: building the unit tensors touches no session
-        // state, so it needs no session admission (and no `borrow_mut` of the
-        // shared session, which a contraction in flight may already hold).
-        // The consumers adopt or contract them through the session. Do not
-        // route this through the session: that risks a re-entrant deadlock.
-        let len = indices.iter().try_fold(1usize, |acc, idx| {
-            acc.checked_mul(idx.dim())
-                .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
-        })?;
-        tensor4all_core::IdxTensor::from_dense_compact(indices.to_vec(), vec![1.0_f64; len])
-            .map_err(anyhow::Error::from)
+        host_ones(indices)
     }
 
     fn scale(
@@ -749,17 +757,7 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
         tensor.delta_index_groups()
     }
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
-        // Host-side on purpose: building the unit tensors touches no session
-        // state, so it needs no session admission (and no `borrow_mut` of the
-        // shared session, which a contraction in flight may already hold).
-        // The consumers adopt or contract them through the session. Do not
-        // route this through the session: that risks a re-entrant deadlock.
-        let len = indices.iter().try_fold(1usize, |acc, idx| {
-            acc.checked_mul(idx.dim())
-                .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
-        })?;
-        tensor4all_core::IdxTensor::from_dense_compact(indices.to_vec(), vec![1.0_f64; len])
-            .map_err(anyhow::Error::from)
+        host_ones(indices)
     }
 
     fn scale(
@@ -1090,6 +1088,12 @@ where
     }
 }
 
+/// `SessionLeaves` deliberately keeps the trait defaults for `stack_new_index` and
+/// `select_position`: `tensor4all-core` has no context-scoped (`_in`) twin of
+/// `stack_along_new_index` / `select_indices` (only `_on_session` ones, which need an explicit
+/// `Session` this route does not hold). The default builds the singleton-boundary tensor on the
+/// process-global route, and the next leaf operation re-adopts it into the context through
+/// `adopt_dense_readback` (see its docs), so the stacked index is the same as on the other routes.
 impl LeafOps<tensor4all_core::IdxTensor> for SessionLeaves {
     // `stack_new_index` / `select_position` are deliberately NOT overridden:
     // `SessionLeaves` holds an `ExecutionContext`, not a session, and these two
@@ -1100,17 +1104,7 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionLeaves {
     // `&mut Session`. Adding `with_concrete_session` here would also add new
     // implicit-engine sites (#1376 ratchet) for no behavioral gain.
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
-        // Host-side on purpose: building the unit tensors touches no session
-        // state, so it needs no session admission (and no `borrow_mut` of the
-        // shared session, which a contraction in flight may already hold).
-        // The consumers adopt or contract them through the session. Do not
-        // route this through the session: that risks a re-entrant deadlock.
-        let len = indices.iter().try_fold(1usize, |acc, idx| {
-            acc.checked_mul(idx.dim())
-                .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
-        })?;
-        tensor4all_core::IdxTensor::from_dense_compact(indices.to_vec(), vec![1.0_f64; len])
-            .map_err(anyhow::Error::from)
+        host_ones(indices)
     }
 
     fn contract_pair(

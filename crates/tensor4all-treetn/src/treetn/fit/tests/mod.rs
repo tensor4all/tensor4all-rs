@@ -1381,14 +1381,16 @@ fn fit_empty_side_singleton_moves_go_through_the_leaf_ops() {
         &0,
         options,
         None,
-        &leaves,
-        |psi, center| {
-            psi.canonicalize_mut(
-                std::iter::once(*center),
-                crate::options::CanonicalizationOptions::forced(),
-            )
-        },
-        |tn| tn.log_norm().map_err(anyhow::Error::from),
+        FitRoute::new(
+            &leaves,
+            |psi, center: &usize| {
+                psi.canonicalize_mut(
+                    std::iter::once(*center),
+                    crate::options::CanonicalizationOptions::forced(),
+                )
+            },
+            |tn| tn.log_norm().map_err(anyhow::Error::from),
+        ),
     )
     .unwrap();
     assert!(leaves.stacks.get() > 0, "stack moves bypassed the leaves");
