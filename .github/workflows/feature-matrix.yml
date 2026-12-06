@@ -132,6 +132,13 @@ jobs:
         if: matrix.name == 'fourier-without-simplett'
         run: ./scripts/check-fourier-dependencies.sh --run
 
+      - name: Test the ACI sum benchmark worker
+        if: matrix.name == 'fourier-without-simplett'
+        # `sum_benchmark` (#1127 harness) needs the benchmark `fourier` feature,
+        # which PR CI only compiles (Lint, opt-in benchmark targets): running it
+        # there would rebuild the dependency tree outside the PR budget.
+        run: cargo test --locked -p tensor4all-benchmarks --features fourier --example sum_benchmark
+
       - name: Run the transform crate's tests without SimpleTT transforms
         if: matrix.name == 'fourier-without-simplett'
         # Unit tests, doctests and the integration tests whose required
