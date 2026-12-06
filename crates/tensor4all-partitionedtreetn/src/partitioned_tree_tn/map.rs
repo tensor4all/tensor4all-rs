@@ -30,8 +30,9 @@ where
     /// lie inside `cov`; any output projector reaching outside `cov` returns
     /// [`PartitionedTreeTNError::OutsideCoverage`](crate::PartitionedTreeTNError::OutsideCoverage).
     /// If `f` removes or changes a site index referenced by `cov` so `cov`
-    /// cannot be transported, the result carries no coverage (`None`, meaning
-    /// absent patches read as exact zeros everywhere); re-attach one with
+    /// cannot be transported, returns
+    /// [`PartitionedTreeTNError::CoverageSiteSpaceChanged`](crate::PartitionedTreeTNError::CoverageSiteSpaceChanged);
+    /// call [`Self::clear_coverage`] first to opt out, then re-attach one with
     /// [`Self::with_coverage`].
     /// `f` is `Sync` so a lane-parallel variant can reuse the same closure
     /// bound without changing callers. On any error, `self` is left untouched.
@@ -43,7 +44,9 @@ where
     /// Returns the first error raised by `f`,
     /// [`PartitionedTreeTNError::OutsideCoverage`](crate::PartitionedTreeTNError::OutsideCoverage)
     /// if `self.coverage()` is `Some(cov)` on a compatible site space and a
-    /// returned patch's projector reaches outside `cov`, or the first
+    /// returned patch's projector reaches outside `cov`,
+    /// [`PartitionedTreeTNError::CoverageSiteSpaceChanged`](crate::PartitionedTreeTNError::CoverageSiteSpaceChanged)
+    /// if `cov` cannot be transported to the mapped site space, or the first
     /// validation error from [`Self::from_subdomains`]:
     /// [`PartitionedTreeTNError::TopologyMismatch`](crate::PartitionedTreeTNError::TopologyMismatch),
     /// [`PartitionedTreeTNError::SiteIndexMismatch`](crate::PartitionedTreeTNError::SiteIndexMismatch),
@@ -104,8 +107,7 @@ where
         if !projectors_preserved {
             ensure_no_derived_regions(self.derived_regions())?;
         }
-        let result =
-            Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())?;
+        let result = Self::from_subdomains(mapped)?.transport_coverage_strict(self.coverage())?;
         super::derived::preserve_derived_regions_after_map(result, self.derived_regions())
     }
 

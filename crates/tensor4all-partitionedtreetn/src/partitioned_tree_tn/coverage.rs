@@ -196,6 +196,17 @@ where
         self,
         coverage: Option<&[Projector]>,
     ) -> Result<Self> {
+        self.transport_coverage(coverage, false)
+    }
+
+    /// Like [`Self::preserve_compatible_coverage`], but returns
+    /// [`PartitionedTreeTNError::CoverageSiteSpaceChanged`] instead of dropping
+    /// coverage when `coverage` is `Some` and no longer fits `self`'s site space.
+    pub(crate) fn transport_coverage_strict(self, coverage: Option<&[Projector]>) -> Result<Self> {
+        self.transport_coverage(coverage, true)
+    }
+
+    fn transport_coverage(self, coverage: Option<&[Projector]>, strict: bool) -> Result<Self> {
         let Some(cov) = coverage else {
             return Ok(self);
         };
@@ -219,6 +230,9 @@ where
                 ensure_covered(projector, Some(cov))?;
             }
             return Ok(self.with_canonical_coverage(Some(cov.to_vec())));
+        }
+        if strict {
+            return Err(PartitionedTreeTNError::CoverageSiteSpaceChanged);
         }
         Ok(self)
     }

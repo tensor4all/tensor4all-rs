@@ -101,9 +101,10 @@ where
     /// mapped site space, `cov` is preserved and every output projector must
     /// lie inside `cov`; any output projector reaching outside `cov` returns
     /// [`PartitionedTreeTNError::OutsideCoverage`]. If `f` removes or changes
-    /// a site index referenced by `cov` so `cov` cannot be transported, the
-    /// result carries no coverage (`None`, meaning absent patches read as
-    /// exact zeros everywhere); re-attach one with [`Self::with_coverage`].
+    /// a site index referenced by `cov` so `cov` cannot be transported, returns
+    /// [`PartitionedTreeTNError::CoverageSiteSpaceChanged`]; call
+    /// [`Self::clear_coverage`] first to opt out, then re-attach one with
+    /// [`Self::with_coverage`].
     /// `f` is `Sync` so a lane-parallel
     /// variant can reuse the same closure bound without changing callers. On
     /// any error, `self` is left untouched.
@@ -120,7 +121,9 @@ where
     /// patches have equal or overlapping projectors,
     /// [`PartitionedTreeTNError::OutsideCoverage`] if `self.coverage()` is
     /// `Some(cov)` on a compatible site space and a returned patch's projector
-    /// reaches outside `cov`, or the first validation
+    /// reaches outside `cov`,
+    /// [`PartitionedTreeTNError::CoverageSiteSpaceChanged`] if `cov` cannot be
+    /// transported to the mapped site space, or the first validation
     /// error from [`Self::from_subdomains`]:
     /// [`PartitionedTreeTNError::TopologyMismatch`],
     /// [`PartitionedTreeTNError::SiteIndexMismatch`],
@@ -197,6 +200,6 @@ where
         }
         let mapped = collector.into_mapped();
 
-        Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())
+        Self::from_subdomains(mapped)?.transport_coverage_strict(self.coverage())
     }
 }
