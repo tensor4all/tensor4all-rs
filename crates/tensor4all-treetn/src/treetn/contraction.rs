@@ -1092,9 +1092,10 @@ where
 /// `SessionLeaves` deliberately keeps the trait defaults for `stack_new_index` and
 /// `select_position`: `tensor4all-core` has no context-scoped (`_in`) twin of
 /// `stack_along_new_index` / `select_indices` (only `stack_along_new_index_on_session` and
-/// `select_indices_on_session`, which need an explicit `Session` this route does not hold). The default builds the singleton-boundary tensor on the
-/// process-global route, and the next leaf operation re-adopts it into the context through
-/// `adopt_dense_readback` (see its docs), so the stacked index is the same as on the other routes.
+/// `select_indices_on_session`, which need an explicit `Session` this route does not hold). The
+/// default builds the singleton-boundary tensor on the process-global route, and the next leaf
+/// operation re-adopts it into the context through `adopt_dense_readback` (see its docs), so the
+/// stacked index is the same as on the other routes.
 impl LeafOps<tensor4all_core::IdxTensor> for SessionLeaves {
     // `stack_new_index` / `select_position` are deliberately NOT overridden:
     // `SessionLeaves` holds an `ExecutionContext`, not a session, and these two
