@@ -487,6 +487,31 @@ where
         self.coverage.as_deref()
     }
 
+    /// Remove any explicit coverage, so absent patches read as exact zeros
+    /// everywhere (`coverage()` becomes `None`).
+    ///
+    /// Use this before a mapping that changes the site space, which otherwise
+    /// returns [`PartitionedTreeTNError::CoverageSiteSpaceChanged`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::DynIndex;
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector};
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let p0 = Projector::from_pairs([(site, 0)])?;
+    /// let covered = PartitionedTreeTN::<usize>::new().with_coverage(vec![p0])?;
+    /// assert!(covered.coverage().is_some());
+    /// assert_eq!(covered.clear_coverage().coverage(), None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn clear_coverage(mut self) -> Self {
+        self.coverage = None;
+        self
+    }
+
     /// Attach a canonicalized coverage list without re-validating.
     pub(crate) fn with_canonical_coverage(mut self, coverage: Option<Vec<Projector>>) -> Self {
         self.coverage = coverage.map(canonicalize_coverage);

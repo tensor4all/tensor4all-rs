@@ -371,7 +371,7 @@ fn try_map_patch_groups_preserves_coverage_within_cov_and_rejects_widening() {
         .unwrap();
     assert_eq!(empty_mapped.coverage(), empty_with_cov.coverage());
 
-    // 5. Contracting out an unprojected site referenced by coverage drops coverage to None
+    // 5. Contracting out an unprojected site referenced by coverage returns CoverageSiteSpaceChanged
     // even when stored patch projectors remain unchanged.
     let bond = DynIndex::new_dyn(1);
     let t0 = IdxTensor::from_dense(
@@ -409,7 +409,7 @@ fn try_map_patch_groups_preserves_coverage_within_cov_and_rejects_widening() {
         ],
     )
     .unwrap();
-    let reduced = partial
+    let reduced_err = partial
         .try_map_patch_groups(std::slice::from_ref(&site_g), |_, group| {
             let dense = group[0].data().to_dense().unwrap();
             let contracted = dense.contract_pair(&ones_s).unwrap();
@@ -419,8 +419,14 @@ fn try_map_patch_groups_preserves_coverage_within_cov_and_rejects_widening() {
                 group[0].projector().clone(),
             )?])
         })
-        .unwrap();
-    assert_eq!(reduced.coverage(), None);
+        .unwrap_err();
+    assert!(
+        matches!(
+            reduced_err,
+            PartitionedTreeTNError::CoverageSiteSpaceChanged
+        ),
+        "expected CoverageSiteSpaceChanged, got {reduced_err:?}"
+    );
 
     // 6. Merging a partially covered group into a wider projector reaching outside cov
     // fails with OutsideCoverage instead of widening cov.
