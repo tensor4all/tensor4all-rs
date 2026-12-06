@@ -53,7 +53,8 @@ pub enum MPOError {
         site: usize,
         /// The invalid index value
         index: usize,
-        /// The maximum allowed index value
+        /// The exclusive upper bound on valid positions: the length `len` of the
+        /// site or link range (the largest valid link position is `len - 2`)
         max: usize,
     },
 

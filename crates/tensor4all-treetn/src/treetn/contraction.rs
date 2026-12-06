@@ -449,7 +449,8 @@ pub(crate) struct SessionViewLeaves<'a, 'session> {
 
 /// Build the all-ones unit tensor on `indices` as a runtime-free host tensor.
 ///
-/// Every session-route `LeafOps::ones` shares this. Building on the host even when the caller
+/// Every `LeafOps::ones` impl in this file (all the session-route leaves, and any future leaves
+/// type, session-based or not) should share this. Building on the host even when the caller
 /// holds a session is deliberate and admitted by the session-admission rules: a compact host
 /// tensor carries no execution runtime, so it needs no session to be created, and every session
 /// operation that later consumes it (`contract_pair_on_session`, ...) accepts runtime-free
@@ -1090,8 +1091,8 @@ where
 
 /// `SessionLeaves` deliberately keeps the trait defaults for `stack_new_index` and
 /// `select_position`: `tensor4all-core` has no context-scoped (`_in`) twin of
-/// `stack_along_new_index` / `select_indices` (only `_on_session` ones, which need an explicit
-/// `Session` this route does not hold). The default builds the singleton-boundary tensor on the
+/// `stack_along_new_index` / `select_indices` (only `stack_along_new_index_on_session` and
+/// `select_indices_on_session`, which need an explicit `Session` this route does not hold). The default builds the singleton-boundary tensor on the
 /// process-global route, and the next leaf operation re-adopts it into the context through
 /// `adopt_dense_readback` (see its docs), so the stacked index is the same as on the other routes.
 impl LeafOps<tensor4all_core::IdxTensor> for SessionLeaves {

@@ -251,13 +251,14 @@ the same work.
 
 ### Pairwise sums with a per-add cutoff
 
-`TreeTN::fit_sum_with_pairwise_seed` (#1129) composes that reduction with the existing
-variational `fit_sum` implementation, fitting every original summand from the
-truncated seed. Seed and fit truncation are independent. The reported fitting
-entry point, `fit_sum_with_report`, also accepts a caller-built seed;
+`TreeTN::fit_sum_with_pairwise_seed` (#1129) composes that reduction with the
+existing variational `fit_sum` implementation, fitting every original summand
+from the truncated seed. Seed and fit truncation are independent. The reported
+fitting entry point, `fit_sum_with_report`, also accepts a caller-built seed;
 `TreeTN::density_matrix_sum` supplies a density-matrix seed without forming
-summed input bonds (see [its error and cost contract](density-matrix-sum.md)). Exact engines and the
-partitioned operations' exact-sum contracts remain unchanged.
+summed input bonds (see [its error and cost contract](density-matrix-sum.md)).
+Exact engines and the partitioned operations' exact-sum contracts remain
+unchanged.
 
 Fit reports identify each two-node region in sweep order and measure the
 absolute Frobenius norm between its untruncated local optimum and retained
