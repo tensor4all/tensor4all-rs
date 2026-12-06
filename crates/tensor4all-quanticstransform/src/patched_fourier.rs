@@ -4,6 +4,7 @@ use crate::multiaxis_fourier::{invalid, quantics_fourier_operator_multiaxis_on_s
 use crate::{AxisBit, FourierOptions, QuanticsTransformError};
 use std::{
     collections::{HashMap, HashSet},
+    convert::Infallible,
     fmt::Debug,
     hash::Hash,
 };
@@ -278,7 +279,8 @@ where
 /// Transform selected quantics axes using the fixed-output-layout uniform
 /// butterfly schedule in parallel on caller-owned scheduler `lanes`.
 ///
-/// Mirrors [`patched_fourier_transform_uniform`], computing preimage norms via
+/// Mirrors [`patched_fourier_transform_uniform`], building the Fourier operator
+/// on one of `lanes`, computing preimage norms via
 /// [`ReconstructionTarget::from_partition_on_lanes`] and running Stage 0 and
 /// all butterfly levels on `lanes` via
 /// [`schedule_merge_refine_uniform_on_lanes`]. Results are bit-for-bit
@@ -341,10 +343,23 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let (selection, layout) = patched_path_layout(state, center, axes, &uniform.merge_refine)?;
-    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
-    let mut session = Session::new(&mut engine);
-    let operator =
-        quantics_fourier_operator_multiaxis_on_session(&layout, options.clone(), &mut session)?;
+    // Build the operator on one of the caller's lanes, like every other step of
+    // this entry, rather than on an engine the caller did not supply.
+    let operator = hataori::map_in_lanes(lanes, vec![()], |(), engine| {
+        let mut session = Session::new(engine);
+        Ok::<_, Infallible>(quantics_fourier_operator_multiaxis_on_session(
+            &layout,
+            options.clone(),
+            &mut session,
+        ))
+    })
+    .map_err(|err| QuanticsTransformError::Operation {
+        source: anyhow::Error::from(err),
+    })?
+    .pop()
+    .ok_or_else(|| QuanticsTransformError::Operation {
+        source: anyhow::anyhow!("operator construction on the caller's lanes produced no result"),
+    })??;
     let preimage = ReconstructionTarget::from_partition_on_lanes(lanes, state)?;
     let mut schedule = uniform.clone();
     schedule.merge_refine.coordinate_groups =
