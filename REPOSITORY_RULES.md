@@ -308,3 +308,22 @@
 - Python bindings (`crates/tensor4all-py`) call the public Rust APIs directly
   through PyO3; they do not go through the C API. PyO3-specific types and
   conversions live in that crate so the core crates stay Python-independent.
+
+## Required-Check Overrides (ci-override)
+
+- Required checks are `Lint` and `rollup-rs`, both produced by `pull_request`
+  runs on the PR head. `repository rules review gate` is advisory (#1605): the
+  `review bot` workflow keeps running and commenting, but it does not gate
+  merges, so a broken copy of it at base cannot lock out the PR that repairs it.
+- A merge that proceeds while a required check is missing, failing or
+  unreportable (an admin override) must carry the `ci-override` label and a PR
+  comment that names the missing check and states why the override is
+  justified. `mergedBy` names the credential's account, not the person who
+  decided, and GitHub records no override entry in the repository, so the
+  label and comment are the only in-repo audit trail.
+- Add the label and comment before merging, and keep them after. An override
+  does not change branch protection, so the same refusal returns for the next
+  PR in the same state; do not reuse an earlier override as justification.
+- This section is a merge procedure that a maintainer owns. Nothing inside a
+  diff can satisfy or violate it, so it is human-only and is not shown to the
+  LLM reviewer.

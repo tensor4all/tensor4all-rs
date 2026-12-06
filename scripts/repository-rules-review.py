@@ -176,7 +176,15 @@ ALWAYS_SECTIONS = frozenset(
 # invented findings.
 # "Audit procedure" (PERFORMANCE_TIPS.md) instructs the auditor; a diff cannot
 # violate it.
-HUMAN_ONLY_SECTIONS = frozenset({"Base Branch Synchronization", "Audit procedure"})
+# "Required-Check Overrides (ci-override)" is a maintainer merge procedure
+# (label plus comment); a diff cannot satisfy or violate it either.
+HUMAN_ONLY_SECTIONS = frozenset(
+    {
+        "Base Branch Synchronization",
+        "Audit procedure",
+        "Required-Check Overrides (ci-override)",
+    }
+)
 
 PERFORMANCE_SECTIONS = (
     "Pointwise TT Readout In A Loop",
