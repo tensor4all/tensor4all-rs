@@ -6,7 +6,11 @@ use std::hash::Hash;
 
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, LinearizationOrder};
 use tensor4all_tensorbackend::{explicit::Session, StorageKind};
-use tensor4all_treetn::{contraction::ContractionOptions, SumEngine, TreeTN, TruncationOptions};
+use tensor4all_treetn::{
+    apply_local_update_sweep, contraction::ContractionOptions, CanonicalForm,
+    CanonicalizationOptions, LocalUpdateSweepPlan, SessionTruncateUpdater, SumEngine, TreeTN,
+    TruncateUpdater, TruncationOptions,
+};
 
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
@@ -699,6 +703,34 @@ where
             tree = truncate_explicit_components(
                 &tree, imp_set, center, trunc_opts, session, "contract",
             )?;
+        } else if !left.has_implicit_identity_nodes() && right.has_implicit_identity_nodes() {
+            let touched: BTreeSet<V> = tree
+                .node_names()
+                .into_iter()
+                .filter(|n| !right.is_implicit_identity(n))
+                .collect();
+            truncate_touched_region(
+                &mut tree,
+                left.data(),
+                &touched,
+                center,
+                trunc_opts,
+                session,
+            )?;
+        } else if left.has_implicit_identity_nodes() && !right.has_implicit_identity_nodes() {
+            let touched: BTreeSet<V> = tree
+                .node_names()
+                .into_iter()
+                .filter(|n| !left.is_implicit_identity(n))
+                .collect();
+            truncate_touched_region(
+                &mut tree,
+                right.data(),
+                &touched,
+                center,
+                trunc_opts,
+                session,
+            )?;
         } else {
             match session {
                 Some(sess) => tree.truncate_mut_on_session([center.clone()], trunc_opts, sess)?,
@@ -1221,6 +1253,192 @@ where
         .next()
         .cloned()
         .unwrap_or_else(|| center.clone())
+}
+
+/// Populate `ortho_towards` on the edges of `tree` to point toward `root`,
+/// without reading or reallocating any node tensor. With `scope = Some(set)`
+/// only edges with both endpoints in `set` are visited (`set` must contain
+/// `root`); with `None` the whole tree is walked.
+fn populate_ortho_towards_root<V>(
+    tree: &mut TreeTN<IdxTensor, V>,
+    root: &V,
+    scope: Option<&BTreeSet<V>>,
+) -> Result<()>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(root.clone());
+    queue.push_back(root.clone());
+    let mut edges_to_set: Vec<(V, V)> = Vec::new();
+    while let Some(curr) = queue.pop_front() {
+        for nb in tree.site_index_network().neighbors(&curr) {
+            if scope.is_none_or(|set| set.contains(&nb)) && visited.insert(nb.clone()) {
+                edges_to_set.push((curr.clone(), nb.clone()));
+                queue.push_back(nb);
+            }
+        }
+    }
+    for (parent, child) in edges_to_set {
+        let edge = tree
+            .edge_between(&parent, &child)
+            .ok_or_else(|| PartitionedTreeTNError::tree("missing edge for ortho_towards"))?;
+        tree.set_edge_ortho_towards(edge, Some(parent))?;
+    }
+    Ok(())
+}
+
+/// Truncate only the touched edges of `tree` after contracting a full state
+/// `full_state` with an implicit-identity operator whose explicit support is
+/// `touched`.
+///
+/// Nodes inside the convex hull of `full_state`'s existing unitary canonical
+/// region and `touched` are re-canonicalized and written back as a whole, so
+/// hull nodes the target selection never touched may be rewritten. Nodes
+/// outside that hull are never read, factorized, or reallocated. When `full_state` is already unitary-canonicalized, one QR
+/// pass over that minimal convex hull establishes a single canonical center
+/// inside each touched component, followed by a two-site `LocalUpdateSweepPlan`
+/// truncation sweep restricted strictly to that component's internal edges.
+fn truncate_touched_region<V>(
+    tree: &mut TreeTN<IdxTensor, V>,
+    full_state: &TreeTN<IdxTensor, V>,
+    touched: &BTreeSet<V>,
+    center: &V,
+    options: TruncationOptions,
+    mut session: Option<&mut Session<'_>>,
+) -> Result<()>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    // Partition `touched` into connected components that have at least one
+    // internal edge with bond dim > 1.
+    let mut visited = BTreeSet::new();
+    let mut active_components: Vec<BTreeSet<V>> = Vec::new();
+    for name in touched {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        let mut comp = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        comp.insert(name.clone());
+        queue.push_back(name.clone());
+        while let Some(curr) = queue.pop_front() {
+            for nb in tree.site_index_network().neighbors(&curr) {
+                if touched.contains(&nb) && visited.insert(nb.clone()) {
+                    comp.insert(nb.clone());
+                    queue.push_back(nb);
+                }
+            }
+        }
+        if comp.len() >= 2 {
+            let has_bond_gt_1 = comp.iter().any(|u| {
+                tree.site_index_network().neighbors(u).any(|v| {
+                    comp.contains(&v) && bond_between(tree, u, &v).is_some_and(|b| b.dim > 1)
+                })
+            });
+            if has_bond_gt_1 {
+                active_components.push(comp);
+            }
+        }
+    }
+
+    if active_components.is_empty() {
+        return Ok(());
+    }
+
+    let mut current_region: BTreeSet<V> =
+        if full_state.canonical_form() == Some(CanonicalForm::Unitary)
+            && !full_state.canonical_region().is_empty()
+        {
+            full_state.canonical_region().iter().cloned().collect()
+        } else {
+            // Input state is not unitary-canonicalized: establish a single
+            // unitary center at the first touched component with one forced QR
+            // pass (a non-forced pass may skip on a matching form tag and leave
+            // a non-isometric center).
+            let initial_root = closest_node_in_component(tree, center, &active_components[0]);
+            match session.as_deref_mut() {
+                Some(sess) => tree.canonicalize_mut_on_session(
+                    [initial_root.clone()],
+                    CanonicalizationOptions::forced(),
+                    sess,
+                )?,
+                None => tree
+                    .canonicalize_mut([initial_root.clone()], CanonicalizationOptions::forced())?,
+            }
+            [initial_root].into_iter().collect()
+        };
+
+    for (comp_idx, comp) in active_components.iter().enumerate() {
+        let local_root = closest_node_in_component(tree, center, comp);
+
+        let mut dirty = current_region.clone();
+        if comp_idx == 0 {
+            // Include all touched nodes (other components and single-node
+            // touched components) in the first QR pass so every node outside
+            // `local_root` is unitary-isometric before any SVD truncation.
+            // For a single connected touched component, `touched == comp`.
+            dirty.extend(touched.iter().cloned());
+        } else {
+            dirty.extend(comp.iter().cloned());
+        }
+        let hull = steiner_subtree(tree, &dirty);
+
+        if hull.len() > 1 {
+            let hull_nodes: Vec<V> = hull.iter().cloned().collect();
+            let mut sub = tree.extract_subtree(&hull_nodes)?;
+            match session.as_deref_mut() {
+                Some(sess) => sub.canonicalize_mut_on_session(
+                    [local_root.clone()],
+                    CanonicalizationOptions::forced(),
+                    sess,
+                )?,
+                None => {
+                    sub.canonicalize_mut([local_root.clone()], CanonicalizationOptions::forced())?
+                }
+            }
+            tree.replace_subtree(&hull_nodes, &sub)?;
+        }
+
+        tree.set_canonical_region([local_root.clone()])?;
+        tree.set_canonical_form(Some(CanonicalForm::Unitary));
+        // Scoped to the hull (which contains `comp` and `local_root`): the
+        // sweep only needs the component's edges, so no per-component
+        // whole-tree walk.
+        populate_ortho_towards_root(tree, &local_root, Some(&hull))?;
+
+        let comp_nodes: Vec<V> = comp.iter().cloned().collect();
+        let comp_sub = tree.extract_subtree(&comp_nodes)?;
+        let plan =
+            LocalUpdateSweepPlan::from_treetn(&comp_sub, &local_root, 2).ok_or_else(|| {
+                PartitionedTreeTNError::tree("failed to build targeted truncation sweep plan")
+            })?;
+
+        match session.as_deref_mut() {
+            Some(sess) => {
+                let mut updater =
+                    SessionTruncateUpdater::new(options.max_bond_dim(), options.svd_policy(), sess);
+                apply_local_update_sweep(tree, &plan, &mut updater)?;
+            }
+            None => {
+                let mut updater =
+                    TruncateUpdater::new(options.max_bond_dim(), options.svd_policy());
+                apply_local_update_sweep(tree, &plan, &mut updater)?;
+            }
+        }
+
+        current_region = [local_root].into_iter().collect();
+    }
+
+    // Nodes outside every hull are original input nodes that were already
+    // isometric toward the old region, hence toward the final center; record
+    // that once for the whole tree (metadata only, no tensor access).
+    if let Some(final_root) = current_region.iter().next() {
+        populate_ortho_towards_root(tree, final_root, None)?;
+    }
+
+    Ok(())
 }
 
 /// Truncate only the connected explicit components whose internal bond dim > 1,

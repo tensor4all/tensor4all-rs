@@ -70,7 +70,7 @@ pub use fit::{contract_fit, contract_fit_from_initial, low_rank_initializer_tree
 // Re-export local update types
 pub use localupdate::{
     apply_local_update_sweep, get_boundary_edges, BoundaryEdge, LocalUpdateStep,
-    LocalUpdateSweepPlan, LocalUpdater, TruncateUpdater,
+    LocalUpdateSweepPlan, LocalUpdater, SessionTruncateUpdater, TruncateUpdater,
 };
 
 // Re-export the variational sum-fit entry point and its contraction options alias.
