@@ -21,7 +21,7 @@ autotests = false
 features = ["partitioned"]
 
 [features]
-partitioned = ["dep:tensor4all-partitionedtreetn"]
+partitioned = ["dep:tensor4all-partitionedtreetn", "dep:hataori"]
 default = ["simplett-transforms"]
 simplett-transforms = [
     "dep:tensor4all-simplett",
@@ -34,6 +34,8 @@ simplett-transforms = [
 
 [dependencies]
 tensor4all-partitionedtreetn = { path = "../tensor4all-partitionedtreetn", optional = true, default-features = false }
+# Runs the uniform front end's operator construction on a caller-owned lane.
+hataori = { workspace = true, optional = true }
 tensor4all-treetn = { path = "../tensor4all-treetn", default-features = false }
 tensor4all-core = { path = "../tensor4all-core", default-features = false }
 tensor4all-tensorbackend = { path = "../tensor4all-tensorbackend", default-features = false }
