@@ -53,7 +53,8 @@ pub enum MPOError {
         site: usize,
         /// The invalid index value
         index: usize,
-        /// The maximum allowed index value
+        /// The bound reported by the raising call. Its convention (exclusive or
+        /// inclusive) and meaning depend on the constructor: see the call site.
         max: usize,
     },
 
