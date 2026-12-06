@@ -407,6 +407,9 @@ impl<T: TTScalar + Scalar + Default> AbstractTensorTrain<T> for SiteTensorTrain<
         self.tensors.len()
     }
 
+    /// # Panics
+    ///
+    /// Panics when `i >= len()`.
     fn site_tensor(&self, i: usize) -> &Tensor3<T> {
         &self.tensors[i]
     }
