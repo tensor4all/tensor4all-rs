@@ -312,11 +312,14 @@
 ## Required-Check Overrides (ci-override)
 
 - Required checks are `Lint` and `rollup-rs`, both produced by `pull_request`
-  runs on the PR head. `repository rules review gate` is not a required check
-  (#1605), so a broken copy of the `review bot` workflow at base cannot lock out
-  the PR that repairs it. It is still not advisory: the gate job exits 1 when the
-  review fails, so the PR shows a failing check, and merging past it is an
-  override that needs the label and comment below.
+  runs on the PR head. `Test`, `Doctests` and `Maintenance scripts` roll up into
+  `rollup-rs`, so a `ci-override` comment should name the failing job rather
+  than guess. `repository rules review gate` (job `review-bot-gate`) fails when
+  the deterministic review reports a `block` finding. The only in-repo override
+  is `rules-review:waive`: a maintainer comment `waive-review <head sha>`
+  naming the head sha. Where a maintainer has deliberately left the gate out of
+  branch protection, it is advisory only, and merging past a failing gate is
+  still an override that needs the label and comment below.
 - A merge that proceeds while a required check is missing, failing or
   unreportable (an admin override) must carry the `ci-override` label and a PR
   comment that names the missing check and states why the override is
