@@ -1567,3 +1567,89 @@ fn subdomain_new_and_project_on_session_c32_parity_and_ad_refusal() {
             .collect::<Vec<_>>(),
     );
 }
+
+#[test]
+fn lane_callback_entering_global_backend_panics_and_normal_paths_succeed() {
+    use tensor4all_tensorbackend::default_eager_ctx;
+
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(msg) = payload.downcast_ref::<String>() {
+            msg.clone()
+        } else if let Some(msg) = payload.downcast_ref::<&str>() {
+            (*msg).to_owned()
+        } else {
+            String::new()
+        }
+    }
+
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+    let p0 = Projector::from_pairs([(k.clone(), 0)]).unwrap();
+    let p1 = Projector::from_pairs([(k.clone(), 1)]).unwrap();
+    let sub0 = SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 2, 0.4), p0).unwrap();
+    let sub1 = SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 2, 1.1), p1).unwrap();
+    let partition = PartitionedTreeTN::from_subdomains(vec![sub0, sub1]).unwrap();
+
+    for lane_count in [1usize, 2usize] {
+        // (a) Calling `with_default_backend` inside a lane callback must panic immediately.
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut lanes = make_lanes(lane_count);
+            let _ = partition.try_map_patches_on_lanes(
+                |patch, _session| {
+                    let _ = with_default_backend(|backend| backend.num_threads());
+                    Ok(patch.clone())
+                },
+                &mut lanes,
+            );
+        }))
+        .expect_err("lane callback calling with_default_backend must panic");
+        let msg = panic_message(err);
+        assert!(
+            msg.contains("lane worker thread")
+                && msg.contains("with_default_backend")
+                && msg.contains("*_on_session"),
+            "unexpected panic message for lane_count={lane_count}: {msg}"
+        );
+
+        // (b) Calling `default_eager_ctx` inside a lane callback must panic immediately.
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut lanes = make_lanes(lane_count);
+            let _ = partition.try_map_patches_on_lanes(
+                |patch, _session| {
+                    let _ = default_eager_ctx();
+                    Ok(patch.clone())
+                },
+                &mut lanes,
+            );
+        }))
+        .expect_err("lane callback calling default_eager_ctx must panic");
+        let msg = panic_message(err);
+        assert!(
+            msg.contains("lane worker thread")
+                && msg.contains("default_eager_ctx")
+                && msg.contains("*_on_session"),
+            "unexpected panic message for lane_count={lane_count}: {msg}"
+        );
+
+        // (c) Normal non-lane calls still succeed after unwinding.
+        assert!(with_default_backend(|backend| backend.num_threads()) >= 1);
+        assert!(default_eager_ctx().is_ok());
+
+        // (d) Normal lane path using the explicit Session still passes.
+        let mut lanes = make_lanes(lane_count);
+        let mapped = partition
+            .try_map_patches_on_lanes(
+                |patch, session| {
+                    let scaled = patch
+                        .data()
+                        .scale_on_session(AnyScalar::new_real(1.0), session)
+                        .map_err(PartitionedTreeTNError::from)?;
+                    SubDomainTreeTN::new_on_session(scaled, patch.projector().clone(), session)
+                },
+                &mut lanes,
+            )
+            .expect("normal lane path must succeed");
+        assert_partitions_bit_identical(&mapped, &partition);
+    }
+}

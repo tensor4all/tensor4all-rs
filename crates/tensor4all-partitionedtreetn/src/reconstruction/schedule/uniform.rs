@@ -322,25 +322,27 @@ where
         Mutex::new((0..n_jobs).map(|_| None).collect());
 
     let outcome = map_in_lanes(lanes, indexed_jobs, |(job_idx, job), lane| {
-        // Cooperative cancellation: skip any job strictly after an already
-        // failed canonical index, while letting earlier indices finish so the
-        // first error in canonical order always wins.
-        if job_idx > first_failed.load(Ordering::Relaxed) {
-            return Ok::<Option<Out>, String>(None);
-        }
-        let mut session = Session::new(lane);
-        match f(job, &mut session) {
-            Ok(out) => Ok(Some(out)),
-            Err(err) => {
-                first_failed.fetch_min(job_idx, Ordering::Relaxed);
-                if let Ok(mut slots) = errors.lock()
-                    && let Some(slot) = slots.get_mut(job_idx)
-                {
-                    *slot = Some(err);
-                }
-                Ok(None)
+        tensor4all_tensorbackend::with_lane_scope(|| {
+            // Cooperative cancellation: skip any job strictly after an already
+            // failed canonical index, while letting earlier indices finish so the
+            // first error in canonical order always wins.
+            if job_idx > first_failed.load(Ordering::Relaxed) {
+                return Ok::<Option<Out>, String>(None);
             }
-        }
+            let mut session = Session::new(lane);
+            match f(job, &mut session) {
+                Ok(out) => Ok(Some(out)),
+                Err(err) => {
+                    first_failed.fetch_min(job_idx, Ordering::Relaxed);
+                    if let Ok(mut slots) = errors.lock()
+                        && let Some(slot) = slots.get_mut(job_idx)
+                    {
+                        *slot = Some(err);
+                    }
+                    Ok(None)
+                }
+            }
+        })
     });
 
     let results = match outcome {

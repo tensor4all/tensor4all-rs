@@ -408,14 +408,16 @@ where
             .as_ref()
             .map(|wave| wave.iter().map(WireBox::encode).collect());
         let outcomes = pmap_lanes(world, lanes, scheduling, items, |wire: WireBox, engine| {
-            let prefix = wire.prefix.clone();
-            let outcome = wire
-                .decode(&plan)
-                .and_then(|spec| patch_body(&plan, &evaluate, spec, engine))
-                .and_then(|outcome| WirePatch::encode(outcome.patch))
-                .map_err(|error| WireFailure::new(rank, prefix, error));
-            // Keep numerical failures as data, preserving canonical failure selection.
-            Ok::<WireOutcome<T>, Infallible>(outcome)
+            tensor4all_tensorbackend::with_lane_scope(|| {
+                let prefix = wire.prefix.clone();
+                let outcome = wire
+                    .decode(&plan)
+                    .and_then(|spec| patch_body(&plan, &evaluate, spec, engine))
+                    .and_then(|outcome| WirePatch::encode(outcome.patch))
+                    .map_err(|error| WireFailure::new(rank, prefix, error));
+                // Keep numerical failures as data, preserving canonical failure selection.
+                Ok::<WireOutcome<T>, Infallible>(outcome)
+            })
         })
         .map_err(|e| fan_out(format!("MPI scheduler: {e}")))?;
         let result = match (state.as_mut(), wave, outcomes) {

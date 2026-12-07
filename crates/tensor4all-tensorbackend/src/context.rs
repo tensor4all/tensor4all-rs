@@ -1997,7 +1997,9 @@ mod defaults {
     }
 
     /// Run a closure against the optional process-global CPU backend.
+    #[track_caller]
     pub fn with_default_backend<R>(f: impl FnOnce(&mut CpuBackend) -> R) -> R {
+        crate::lane_scope::assert_not_in_lane_scope("with_default_backend");
         default_context().with_backend(f)
     }
 
@@ -2011,9 +2013,11 @@ mod defaults {
     ///
     /// Returns the tenferro diagnostic when the entry is rejected or when `f`
     /// fails.
+    #[track_caller]
     pub(crate) fn with_default_session<T: Send>(
         f: impl FnOnce(&mut CpuEngine) -> Result<T, tenferro_tensor::Error> + Send,
     ) -> Result<T, tenferro_tensor::Error> {
+        crate::lane_scope::assert_not_in_lane_scope("with_default_session");
         default_context()
             .with_session(f)
             .map_err(|source| {
@@ -2039,7 +2043,9 @@ mod defaults {
     /// let second = default_eager_ctx().unwrap();
     /// assert!(Arc::ptr_eq(&first, &second));
     /// ```
+    #[track_caller]
     pub fn default_eager_ctx() -> Result<Arc<EagerRuntime>, EagerContextError> {
+        crate::lane_scope::assert_not_in_lane_scope("default_eager_ctx");
         #[cfg(test)]
         if FORCE_EAGER_CONTEXT_FAILURE.with(std::cell::Cell::get) {
             return Err(EagerContextError::Registration {

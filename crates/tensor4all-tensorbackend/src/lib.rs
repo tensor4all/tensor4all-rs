@@ -39,6 +39,10 @@ pub mod explicit;
 /// Incremental QR state for successive randomized compression.
 mod incremental_qr;
 #[cfg(feature = "explicit-context")]
+/// Thread-local lane-scope guard for forbidding process-global backend entries
+/// on lane worker threads.
+mod lane_scope;
+#[cfg(feature = "explicit-context")]
 /// Backend-free tensor snapshots for execution-domain transfer.
 mod logical_tensor;
 #[cfg(feature = "explicit-context")]
@@ -97,6 +101,9 @@ pub use cuda::{
 };
 #[cfg(feature = "global-defaults")]
 pub use incremental_qr::{IncrementalQr, IncrementalQrScalar};
+#[cfg(feature = "explicit-context")]
+#[doc(hidden)]
+pub use lane_scope::with_lane_scope;
 #[cfg(feature = "explicit-context")]
 pub use logical_tensor::{LogicalTensor, LogicalTensorData, LogicalTensorError};
 #[cfg(feature = "global-defaults")]

@@ -267,32 +267,34 @@ where
         Mutex::new((0..wave.len()).map(|_| None).collect());
     let shared = Shared(evaluate);
     let outcome = map_in_lanes(lanes, wave, |(index, patch), lane| {
-        // One patch's view of the references: a copy per patch, written back
-        // through the outcome, so a wave merge sees the pins of the root wave
-        // in canonical order.
-        let mut references = start.clone();
-        let pins = if root_wave {
-            Pins::Root(&mut references)
-        } else {
-            Pins::Later(&references)
-        };
-        // The lane's engine runs this patch: the session borrows it for the patch.
-        let mut ctx = EvalContext::new(Session::new(lane), Parallelism::Serial);
-        match patch_outcome(plan, pins, &shared, patch, &mut ctx) {
-            Ok(run) => Ok(run),
-            Err(error) => {
-                // `hataori::map_in_lanes` reports the lowest failing input index and a message, so the
-                // callback stores the typed error under the index of the patch that produced it and
-                // returns the message; the dispatcher then returns that patch's own error.
-                let message = error.to_string();
-                if let Ok(mut slots) = errors.lock()
-                    && let Some(slot) = slots.get_mut(index)
-                {
-                    *slot = Some(error);
+        tensor4all_tensorbackend::with_lane_scope(|| {
+            // One patch's view of the references: a copy per patch, written back
+            // through the outcome, so a wave merge sees the pins of the root wave
+            // in canonical order.
+            let mut references = start.clone();
+            let pins = if root_wave {
+                Pins::Root(&mut references)
+            } else {
+                Pins::Later(&references)
+            };
+            // The lane's engine runs this patch: the session borrows it for the patch.
+            let mut ctx = EvalContext::new(Session::new(lane), Parallelism::Serial);
+            match patch_outcome(plan, pins, &shared, patch, &mut ctx) {
+                Ok(run) => Ok(run),
+                Err(error) => {
+                    // `hataori::map_in_lanes` reports the lowest failing input index and a message, so the
+                    // callback stores the typed error under the index of the patch that produced it and
+                    // returns the message; the dispatcher then returns that patch's own error.
+                    let message = error.to_string();
+                    if let Ok(mut slots) = errors.lock()
+                        && let Some(slot) = slots.get_mut(index)
+                    {
+                        *slot = Some(error);
+                    }
+                    Err(message)
                 }
-                Err(message)
             }
-        }
+        })
     });
     match outcome {
         Ok(runs) => Ok(runs),

@@ -477,59 +477,63 @@ where
             Mutex::new((0..indexed_groups.len()).map(|_| None).collect());
 
         let outcome = map_in_lanes(lanes, indexed_groups, |(group_idx, keys), lane| {
-            let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
-            let mut results: Vec<(Projector, SubDomainTreeTN<V>)> = Vec::with_capacity(keys.len());
-            let record_err = |err: PartitionedTreeTNError| -> String {
-                let msg = err.to_string();
-                if let Ok(mut slots) = errors.lock()
-                    && let Some(slot) = slots.get_mut(group_idx)
-                {
-                    *slot = Some(err);
-                }
-                msg
-            };
-            let resolve_patch = |partition: &Self,
-                                 projector: &Projector,
-                                 session: &mut tensor4all_tensorbackend::explicit::Session<'_>|
-             -> Result<Option<SubDomainTreeTN<V>>> {
-                if let Some(exact) = partition.data.get(projector) {
-                    return Ok(Some(exact.clone()));
-                }
-                for src in partition.data.values() {
-                    if src.projector().intersection(projector).is_some() {
-                        return src.project_on_session(projector, session);
+            tensor4all_tensorbackend::with_lane_scope(|| {
+                let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
+                let mut results: Vec<(Projector, SubDomainTreeTN<V>)> =
+                    Vec::with_capacity(keys.len());
+                let record_err = |err: PartitionedTreeTNError| -> String {
+                    let msg = err.to_string();
+                    if let Ok(mut slots) = errors.lock()
+                        && let Some(slot) = slots.get_mut(group_idx)
+                    {
+                        *slot = Some(err);
                     }
-                }
-                Ok(None)
-            };
-            for projector in keys {
-                let left_patch = match resolve_patch(self, &projector, &mut session) {
-                    Ok(patch) => patch,
-                    Err(err) => return Err(record_err(err)),
+                    msg
                 };
-                let right_patch = match resolve_patch(other, &projector, &mut session) {
-                    Ok(patch) => patch,
-                    Err(err) => return Err(record_err(err)),
-                };
-                let op_name = if truncation.is_some() {
-                    "add_truncated_on_lanes"
-                } else {
-                    "add_on_lanes"
-                };
-                let patch = match (left_patch, right_patch) {
-                    (Some(left), Some(right)) => {
-                        if left.has_implicit_identity_nodes() != right.has_implicit_identity_nodes()
-                        {
-                            return Err(record_err(
+                let resolve_patch =
+                    |partition: &Self,
+                     projector: &Projector,
+                     session: &mut tensor4all_tensorbackend::explicit::Session<'_>|
+                     -> Result<Option<SubDomainTreeTN<V>>> {
+                        if let Some(exact) = partition.data.get(projector) {
+                            return Ok(Some(exact.clone()));
+                        }
+                        for src in partition.data.values() {
+                            if src.projector().intersection(projector).is_some() {
+                                return src.project_on_session(projector, session);
+                            }
+                        }
+                        Ok(None)
+                    };
+                for projector in keys {
+                    let left_patch = match resolve_patch(self, &projector, &mut session) {
+                        Ok(patch) => patch,
+                        Err(err) => return Err(record_err(err)),
+                    };
+                    let right_patch = match resolve_patch(other, &projector, &mut session) {
+                        Ok(patch) => patch,
+                        Err(err) => return Err(record_err(err)),
+                    };
+                    let op_name = if truncation.is_some() {
+                        "add_truncated_on_lanes"
+                    } else {
+                        "add_on_lanes"
+                    };
+                    let patch = match (left_patch, right_patch) {
+                        (Some(left), Some(right)) => {
+                            if left.has_implicit_identity_nodes()
+                                != right.has_implicit_identity_nodes()
+                            {
+                                return Err(record_err(
                                 PartitionedTreeTNError::ImplicitIdentityUnsupported {
                                     operation: op_name,
                                     reason:
                                         "cannot add an implicit-identity patch with a full patch",
                                 },
                             ));
-                        }
-                        let sum_res = if left.has_implicit_identity_nodes() {
-                            crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                            }
+                            let sum_res = if left.has_implicit_identity_nodes() {
+                                crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
                                 &left, &right,
                             )
                             .and_then(|()| {
@@ -541,23 +545,24 @@ where
                                     op_name,
                                 )
                             })
-                        } else {
-                            ensure_same_tree_structure(left.data(), right.data())
-                                .and_then(|()| left.add_on_session(&right, &mut session))
-                        };
-                        let mut sum = match sum_res {
-                            Ok(sum) => sum,
-                            Err(err) => return Err(record_err(err)),
-                        };
-                        if let Some((center, options)) = truncation
-                            && let Err(err) = sum.truncate_on_session(center, options, &mut session)
-                        {
-                            return Err(record_err(err));
+                            } else {
+                                ensure_same_tree_structure(left.data(), right.data())
+                                    .and_then(|()| left.add_on_session(&right, &mut session))
+                            };
+                            let mut sum = match sum_res {
+                                Ok(sum) => sum,
+                                Err(err) => return Err(record_err(err)),
+                            };
+                            if let Some((center, options)) = truncation
+                                && let Err(err) =
+                                    sum.truncate_on_session(center, options, &mut session)
+                            {
+                                return Err(record_err(err));
+                            }
+                            sum
                         }
-                        sum
-                    }
-                    (Some(left), None) => {
-                        if left.has_implicit_identity_nodes()
+                        (Some(left), None) => {
+                            if left.has_implicit_identity_nodes()
                             && let Err(err) =
                                 crate::subdomain_tree_tn::implicit_identity::ensure_explicit_tensors_admitted(
                                     &left, op_name,
@@ -565,10 +570,10 @@ where
                         {
                             return Err(record_err(err));
                         }
-                        left
-                    }
-                    (None, Some(right)) => {
-                        if right.has_implicit_identity_nodes()
+                            left
+                        }
+                        (None, Some(right)) => {
+                            if right.has_implicit_identity_nodes()
                             && let Err(err) =
                                 crate::subdomain_tree_tn::implicit_identity::ensure_explicit_tensors_admitted(
                                     &right, op_name,
@@ -576,13 +581,14 @@ where
                         {
                             return Err(record_err(err));
                         }
-                        right
-                    }
-                    (None, None) => continue,
-                };
-                results.push((projector, patch));
-            }
-            Ok(results)
+                            right
+                        }
+                        (None, None) => continue,
+                    };
+                    results.push((projector, patch));
+                }
+                Ok(results)
+            })
         });
 
         let group_results = match outcome {

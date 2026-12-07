@@ -206,13 +206,15 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             });
         }
         let outcome = map_in_lanes(lanes, patches.clone(), |patch, lane| {
-            let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
-            let mut data = patch.data().clone();
-            Ok::<_, String>(
-                data.norm_on_session(&mut session)
-                    .map_err(PartitionedTreeTNError::from)
-                    .and_then(finite),
-            )
+            tensor4all_tensorbackend::with_lane_scope(|| {
+                let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
+                let mut data = patch.data().clone();
+                Ok::<_, String>(
+                    data.norm_on_session(&mut session)
+                        .map_err(PartitionedTreeTNError::from)
+                        .and_then(finite),
+                )
+            })
         });
         let norms: Vec<Result<f64>> = match outcome {
             Ok(results) => results,

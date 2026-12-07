@@ -547,72 +547,78 @@ where
             |(item_idx, output_groups),
              lane|
              -> std::result::Result<Option<Result<Vec<SubDomainTreeTN<V>>>>, String> {
-                if item_idx > first_error_idx.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                let mut session = Session::new(lane);
-                let mut item_subdomains = Vec::with_capacity(output_groups.len());
+                tensor4all_tensorbackend::with_lane_scope(|| {
+                    if item_idx > first_error_idx.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let mut session = Session::new(lane);
+                    let mut item_subdomains = Vec::with_capacity(output_groups.len());
 
-                let run_item = || -> Result<Option<Vec<SubDomainTreeTN<V>>>> {
-                    for (expected_output, pairs) in output_groups {
-                        if item_idx > first_error_idx.load(Ordering::Acquire) {
-                            return Ok(None);
-                        }
-                        let mut contributions = Vec::with_capacity(pairs.len());
-                        for (left, right) in pairs {
+                    let run_item = || -> Result<Option<Vec<SubDomainTreeTN<V>>>> {
+                        for (expected_output, pairs) in output_groups {
                             if item_idx > first_error_idx.load(Ordering::Acquire) {
                                 return Ok(None);
                             }
-                            #[cfg(test)]
-                            LANE_CONTRACTED_PAIRS.fetch_add(1, Ordering::Relaxed);
-                            let Some(contribution) = left.contract_partition_pair_on_session(
-                                right,
-                                center,
-                                options.clone(),
-                                &mut session,
-                            )?
-                            else {
+                            let mut contributions = Vec::with_capacity(pairs.len());
+                            for (left, right) in pairs {
+                                if item_idx > first_error_idx.load(Ordering::Acquire) {
+                                    return Ok(None);
+                                }
+                                #[cfg(test)]
+                                LANE_CONTRACTED_PAIRS.fetch_add(1, Ordering::Relaxed);
+                                let Some(contribution) = left.contract_partition_pair_on_session(
+                                    right,
+                                    center,
+                                    options.clone(),
+                                    &mut session,
+                                )?
+                                else {
+                                    continue;
+                                };
+                                debug_assert_eq!(
+                                    contribution.projector(),
+                                    &expected_output,
+                                    "predicted output projector differs from the contracted pair's"
+                                );
+                                contributions.push(contribution);
+                            }
+                            if contributions.is_empty() {
                                 continue;
-                            };
-                            debug_assert_eq!(
-                                contribution.projector(),
-                                &expected_output,
-                                "predicted output projector differs from the contracted pair's"
-                            );
-                            contributions.push(contribution);
+                            }
+                            if contributions.len() == 1 {
+                                item_subdomains.extend(contributions.pop());
+                                continue;
+                            }
+                            let terms: Vec<_> = contributions.iter().collect();
+                            SubDomainTreeTN::ensure_exact_sum_within(
+                                &terms,
+                                group_sum_limit_bytes,
+                                "contract",
+                            )?;
+                            let mut combined = SubDomainTreeTN::exact_sum_checked_on_session(
+                                &terms,
+                                sum_engine,
+                                &mut session,
+                            )?;
+                            combined.truncate_on_session(
+                                center,
+                                duplicate_options,
+                                &mut session,
+                            )?;
+                            item_subdomains.push(combined);
                         }
-                        if contributions.is_empty() {
-                            continue;
-                        }
-                        if contributions.len() == 1 {
-                            item_subdomains.extend(contributions.pop());
-                            continue;
-                        }
-                        let terms: Vec<_> = contributions.iter().collect();
-                        SubDomainTreeTN::ensure_exact_sum_within(
-                            &terms,
-                            group_sum_limit_bytes,
-                            "contract",
-                        )?;
-                        let mut combined = SubDomainTreeTN::exact_sum_checked_on_session(
-                            &terms,
-                            sum_engine,
-                            &mut session,
-                        )?;
-                        combined.truncate_on_session(center, duplicate_options, &mut session)?;
-                        item_subdomains.push(combined);
-                    }
-                    Ok(Some(item_subdomains))
-                };
+                        Ok(Some(item_subdomains))
+                    };
 
-                match run_item() {
-                    Ok(Some(subdomains)) => Ok(Some(Ok(subdomains))),
-                    Ok(None) => Ok(None),
-                    Err(err) => {
-                        first_error_idx.fetch_min(item_idx, Ordering::AcqRel);
-                        Ok(Some(Err(err)))
+                    match run_item() {
+                        Ok(Some(subdomains)) => Ok(Some(Ok(subdomains))),
+                        Ok(None) => Ok(None),
+                        Err(err) => {
+                            first_error_idx.fetch_min(item_idx, Ordering::AcqRel);
+                            Ok(Some(Err(err)))
+                        }
                     }
-                }
+                })
             },
         );
 
