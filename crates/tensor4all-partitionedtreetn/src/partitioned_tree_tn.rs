@@ -159,8 +159,11 @@ use tensor4all_treetn::{
 /// ```
 #[derive(Debug, Clone)]
 pub struct PartitionedContractionOptions {
-    /// How pairs without an all-dimension-one operand are contracted, and the
-    /// truncation of every output projector with multiple contributions.
+    /// How pairs without an all-dimension-one operand are contracted, the
+    /// truncation of any single unit-bond contribution whose bond dimension
+    /// exceeds `max_bond_dim` (full truncation for full pairs; targeted
+    /// truncation for implicit-identity pairs), and the truncation of every
+    /// output projector with multiple contributions.
     pub contraction: ContractionOptions,
     /// How the contributions to one output projector are summed. Default:
     /// [`SumEngine::Binary`].

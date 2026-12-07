@@ -1223,6 +1223,9 @@ fn single_unit_bond_contribution_truncates_on_lanes_when_max_bond_dim_exceeded()
         .with_svd_policy(SvdTruncationPolicy::new(1e-12));
 
     let mut lanes = make_lanes(2);
+    let res_serial = left.contract(&right, &0, options.clone()).unwrap();
+    let serial_dense = res_serial.get(&key).unwrap().data().to_dense().unwrap();
+
     let res_lanes = left
         .contract_on_lanes(&right, &0, options.clone(), None, &mut lanes)
         .unwrap();
@@ -1231,6 +1234,18 @@ fn single_unit_bond_contribution_truncates_on_lanes_when_max_bond_dim_exceeded()
         patch_lanes.max_bond_dim() <= cap,
         "contract_on_lanes: expected max_bond_dim <= {cap}, got {}",
         patch_lanes.max_bond_dim()
+    );
+    let lanes_err = patch_lanes
+        .data()
+        .to_dense()
+        .unwrap()
+        .sub(&serial_dense)
+        .unwrap()
+        .maxabs()
+        .unwrap();
+    assert!(
+        lanes_err < 1e-11,
+        "contract_on_lanes vs serial dense error: {lanes_err:e}"
     );
 
     let res_selected_lanes = left
@@ -1241,5 +1256,102 @@ fn single_unit_bond_contribution_truncates_on_lanes_when_max_bond_dim_exceeded()
         patch_selected_lanes.max_bond_dim() <= cap,
         "contract_selected_on_lanes: expected max_bond_dim <= {cap}, got {}",
         patch_selected_lanes.max_bond_dim()
+    );
+    let selected_err = patch_selected_lanes
+        .data()
+        .to_dense()
+        .unwrap()
+        .sub(&serial_dense)
+        .unwrap()
+        .maxabs()
+        .unwrap();
+    assert!(
+        selected_err < 1e-11,
+        "contract_selected_on_lanes vs serial dense error: {selected_err:e}"
+    );
+
+    // Already-bounded unit-bond contraction (cap == D_in) stays exact without SVD on lanes.
+    let bounded_options = ContractionOptions::zipup()
+        .with_max_bond_dim(4)
+        .with_svd_policy(SvdTruncationPolicy::new(0.25));
+    let res_bounded = left
+        .contract_on_lanes(&right, &0, bounded_options, None, &mut lanes)
+        .unwrap();
+    let patch_bounded = res_bounded.get(&key).unwrap();
+    assert_eq!(patch_bounded.max_bond_dim(), 4);
+    assert!(patch_bounded.data().canonical_region().is_empty());
+}
+
+#[test]
+fn single_unit_bond_implicit_identity_truncates_on_lanes_when_cap_exceeded() {
+    use tensor4all_core::SvdTruncationPolicy;
+
+    let s0 = DynIndex::new_dyn(4);
+    let s1 = DynIndex::new_dyn(4);
+    let s2 = DynIndex::new_dyn(2);
+    let s0_out = s0.prime();
+    let s1_out = s1.prime();
+    let b01 = DynIndex::new_dyn(4);
+    let b12 = DynIndex::new_dyn(4);
+    let u01 = DynIndex::new_dyn(1);
+    let u12 = DynIndex::new_dyn(1);
+
+    let state = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(
+                vec![s0.clone(), b01.clone()],
+                (0..16).map(|i| ((i + 1) as f64).sin()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b01, s1.clone(), b12.clone()],
+                (0..64).map(|i| ((i + 2) as f64).cos()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b12, s2],
+                (0..8).map(|i| ((i + 5) as f64).sin()).collect(),
+            )
+            .unwrap(),
+        ],
+        vec![0, 1, 2],
+    )
+    .unwrap();
+
+    let op_data: Vec<f64> = (0..16)
+        .map(|i| if i % 5 == 0 { 1.0 } else { 0.1 * (i as f64) })
+        .collect();
+    let id2 = IdxTensor::from_dense(vec![u12.clone()], vec![1.0]).unwrap();
+    let op_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0, s0_out, u01.clone()], op_data.clone()).unwrap(),
+            IdxTensor::from_dense(vec![u01, s1, s1_out, u12], op_data).unwrap(),
+            id2,
+        ],
+        vec![0, 1, 2],
+    )
+    .unwrap();
+
+    let left =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state).unwrap()).unwrap();
+    let right_patch =
+        SubDomainTreeTN::with_implicit_identity_nodes(op_tree, Projector::new(), [2usize]).unwrap();
+    let right = PartitionedTreeTN::from_subdomain(right_patch).unwrap();
+    let key = Projector::new();
+    let cap = 2;
+    let options = ContractionOptions::zipup()
+        .with_max_bond_dim(cap)
+        .with_svd_policy(SvdTruncationPolicy::new(1e-12));
+
+    let mut lanes = make_lanes(2);
+    let res = left
+        .contract_on_lanes(&right, &0, options, None, &mut lanes)
+        .unwrap();
+    let patch = res.get(&key).unwrap();
+    let touched_edge = patch.data().edge_between(&0, &1).unwrap();
+    let touched_dim = patch.data().bond_index(touched_edge).unwrap().dim;
+    assert!(
+        touched_dim <= cap,
+        "touched edge (0,1) on lanes must be truncated to <= {cap}, got {touched_dim}"
     );
 }

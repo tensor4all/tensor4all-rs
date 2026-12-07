@@ -691,11 +691,16 @@ where
         Some(out_implicit)
     };
 
-    // Apply truncation per `options` when not exempt as a unit-bond partition pair.
-    // `options.method` is intentionally not consulted on this implicit-identity path:
-    // touched nodes are contracted exactly and truncated under `max_bond_dim`/`svd_policy`.
-    let needs_truncation =
-        !exact_unit_bonds || (left.max_bond_dim() > 1 && right.max_bond_dim() > 1);
+    // Apply targeted truncation per `options` when not exempt as an
+    // already-bounded unit-bond partition pair. `options.method` is
+    // intentionally not consulted on this implicit-identity path: touched nodes
+    // are contracted exactly and truncated under `max_bond_dim`/`svd_policy`.
+    let exceeds_max_bond_dim = options
+        .max_bond_dim
+        .is_some_and(|cap| tree.link_dims().into_iter().any(|d| d > cap));
+    let needs_truncation = !exact_unit_bonds
+        || (left.max_bond_dim() > 1 && right.max_bond_dim() > 1)
+        || exceeds_max_bond_dim;
     if needs_truncation
         && (options.max_bond_dim.is_some() || options.svd_policy.is_some())
         && tree.link_dims().into_iter().any(|d| d > 1)

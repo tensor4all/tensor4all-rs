@@ -585,6 +585,22 @@ fn single_unit_bond_contribution_truncates_when_max_bond_dim_exceeded() {
         .with_max_bond_dim(cap)
         .with_svd_policy(SvdTruncationPolicy::new(1e-12));
 
+    // Independently truncated exact reference.
+    let mut expected_truncated = left
+        .contract(
+            &right,
+            &0,
+            ContractionOptions::new(ContractionMethod::Zipup),
+        )
+        .unwrap()
+        .get(&key)
+        .unwrap()
+        .clone();
+    expected_truncated
+        .truncate(&0, truncation_options_from_contraction(&options))
+        .unwrap();
+    let expected_dense = expected_truncated.data().to_dense().unwrap();
+
     let res_contract = left.contract(&right, &0, options.clone()).unwrap();
     let patch_contract = res_contract.get(&key).unwrap();
     assert!(
@@ -592,6 +608,7 @@ fn single_unit_bond_contribution_truncates_when_max_bond_dim_exceeded() {
         "contract: expected max_bond_dim <= {cap}, got {}",
         patch_contract.max_bond_dim()
     );
+    assert_dense(patch_contract.data(), &expected_dense);
 
     let res_selected = left
         .contract_selected(&right, &0, options.clone(), &wanted)
@@ -602,6 +619,7 @@ fn single_unit_bond_contribution_truncates_when_max_bond_dim_exceeded() {
         "contract_selected: expected max_bond_dim <= {cap}, got {}",
         patch_selected.max_bond_dim()
     );
+    assert_dense(patch_selected.data(), &expected_dense);
 
     // Already-bounded unit-bond contraction (cap >= D_in) stays exact without SVD.
     let bounded_options = ContractionOptions::new(ContractionMethod::Zipup)
@@ -619,4 +637,75 @@ fn single_unit_bond_contribution_truncates_when_max_bond_dim_exceeded() {
     let patch_unbounded = res_unbounded.get(&key).unwrap();
     assert_eq!(patch_unbounded.max_bond_dim(), 4);
     assert!(patch_unbounded.data().canonical_region().is_empty());
+}
+
+#[test]
+fn single_unit_bond_implicit_identity_contribution_truncates_touched_edge_when_cap_exceeded() {
+    // 3-node chain 0 - 1 - 2. State has bond dim 4 on (0,1) and (1,2).
+    // Operator has unit bonds (max_bond_dim == 1), explicit on nodes 0 and 1,
+    // and implicit-identity on node 2.
+    let s0 = DynIndex::new_dyn(4);
+    let s1 = DynIndex::new_dyn(4);
+    let s2 = DynIndex::new_dyn(2);
+    let s0_out = s0.prime();
+    let s1_out = s1.prime();
+    let b01 = DynIndex::new_dyn(4);
+    let b12 = DynIndex::new_dyn(4);
+    let u01 = DynIndex::new_dyn(1);
+    let u12 = DynIndex::new_dyn(1);
+
+    let state = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(
+                vec![s0.clone(), b01.clone()],
+                (0..16).map(|i| ((i + 1) as f64).sin()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b01, s1.clone(), b12.clone()],
+                (0..64).map(|i| ((i + 2) as f64).cos()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b12, s2],
+                (0..8).map(|i| ((i + 5) as f64).sin()).collect(),
+            )
+            .unwrap(),
+        ],
+        vec![0, 1, 2],
+    )
+    .unwrap();
+
+    let op_data: Vec<f64> = (0..16)
+        .map(|i| if i % 5 == 0 { 1.0 } else { 0.1 * (i as f64) })
+        .collect();
+    let id2 = IdxTensor::from_dense(vec![u12.clone()], vec![1.0]).unwrap();
+    let op_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0, s0_out, u01.clone()], op_data.clone()).unwrap(),
+            IdxTensor::from_dense(vec![u01, s1, s1_out, u12], op_data).unwrap(),
+            id2,
+        ],
+        vec![0, 1, 2],
+    )
+    .unwrap();
+
+    let left = partition(state);
+    let right_patch =
+        SubDomainTreeTN::with_implicit_identity_nodes(op_tree, Projector::new(), [2usize]).unwrap();
+    let right = PartitionedTreeTN::from_subdomain(right_patch).unwrap();
+    let key = Projector::new();
+    let cap = 2;
+    let options = ContractionOptions::new(ContractionMethod::Zipup)
+        .with_max_bond_dim(cap)
+        .with_svd_policy(SvdTruncationPolicy::new(1e-12));
+
+    let res = left.contract(&right, &0, options).unwrap();
+    let patch = res.get(&key).unwrap();
+    let touched_edge = patch.data().edge_between(&0, &1).unwrap();
+    let touched_dim = patch.data().bond_index(touched_edge).unwrap().dim;
+    assert!(
+        touched_dim <= cap,
+        "touched edge (0,1) must be truncated to <= {cap}, got {touched_dim}"
+    );
 }

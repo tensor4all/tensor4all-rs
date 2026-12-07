@@ -351,7 +351,7 @@ fn scalar_prefactor_non_identity_unit_bond_falls_back_and_nonunit_is_bit_identic
 
     // Nonunit (D > 1) pairs must stay bit-identical to direct TreeTN contraction.
     let product = BlockProduct::new(None, 1.0);
-    let options = truncating(ContractionMethod::Zipup);
+    let options = exact_bounded(ContractionMethod::Zipup);
     let pairs = product
         .a
         .contract_pairs(&product.b, &0, &options, None)
@@ -400,7 +400,7 @@ fn scalar_prefactor_on_lanes_matches_serial_and_avoids_global_backend() {
         0.0,
         false,
     ));
-    let options = truncating(ContractionMethod::Zipup);
+    let options = exact_bounded(ContractionMethod::Zipup);
     let serial = state.contract(&prefactor, &0, options.clone()).unwrap();
     let expected = serial
         .get(&Projector::new())
@@ -915,7 +915,7 @@ fn scalar_prefactor_add_and_mixed_sum_behavior() {
     .unwrap();
     let right = PartitionedTreeTN::from_subdomains(vec![r0, r1]).unwrap();
 
-    let options = truncating(ContractionMethod::Zipup);
+    let options = exact_bounded(ContractionMethod::Zipup);
     let pairs = left.contract_pairs(&right, &0, &options, None).unwrap();
     assert_eq!(pairs.len(), 2);
     let terms: Vec<_> = pairs.iter().map(|(_, _, c)| c).collect();
@@ -998,7 +998,7 @@ fn scalar_prefactor_axis_order_and_patch_order_key_parity_with_contract_local_ex
         let ref_patch = SubDomainTreeTN::from_treetn(ref_tree).unwrap();
 
         let serial = a
-            .contract(b, &0, truncating(ContractionMethod::Zipup))
+            .contract(b, &0, exact_bounded(ContractionMethod::Zipup))
             .unwrap();
         let serial_patch = serial.get(&Projector::new()).unwrap();
         assert_eq!(
@@ -1029,7 +1029,7 @@ fn scalar_prefactor_axis_order_and_patch_order_key_parity_with_contract_local_ex
             .contract_on_lanes(
                 b,
                 &0,
-                truncating(ContractionMethod::Zipup),
+                exact_bounded(ContractionMethod::Zipup),
                 None,
                 &mut lanes,
             )
