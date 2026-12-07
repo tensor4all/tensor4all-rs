@@ -153,13 +153,14 @@ impl<T: TTScalar> TTCache<T> {
 
     /// Create a new TTCache with custom site dimensions
     ///
-    /// Each entry records the logical dimensions that were flattened into the
-    /// corresponding tensor site. Their product must match the site dimension.
+    /// Each entry in [`Self::site_dims`] records the logical dimensions that were
+    /// flattened into the corresponding tensor site. Their product must match
+    /// the site dimension.
     ///
     /// Evaluation still takes **one flat index per site**; the cache does not
     /// map a multi-index to a flat index. A caller that wants to evaluate a
-    /// site as several logical indices must flatten the index itself, in
-    /// row-major order over the matching [`Self::site_dims`] entry.
+    /// site as several logical indices must flatten a logical coordinate into
+    /// one flat index itself.
     ///
     /// # Errors
     ///
@@ -167,7 +168,6 @@ impl<T: TTScalar> TTCache<T> {
     /// a different length than the train, when an entry is empty, when a
     /// dimension product overflows `usize`, or when a product does not match
     /// the corresponding site dimension.
-    ///
     pub fn with_site_dims<TT: AbstractTensorTrain<T>>(
         tt: &TT,
         site_dims: Vec<Vec<usize>>,
