@@ -689,7 +689,7 @@ fn single_unit_bond_implicit_identity_contribution_truncates_touched_edge_when_c
         .collect();
     let op_tree = TreeTN::from_tensors(
         vec![
-            IdxTensor::from_dense(vec![s0, s0_out, u01.clone()], op_data.clone()).unwrap(),
+            IdxTensor::from_dense(vec![s0, s0_out.clone(), u01.clone()], op_data.clone()).unwrap(),
             IdxTensor::from_dense(vec![u01, s1, s1_out, u12.clone()], op_data).unwrap(),
             IdxTensor::from_dense(vec![u12, u23.clone()], vec![1.0]).unwrap(),
             IdxTensor::from_dense(vec![u23], vec![1.0]).unwrap(),
@@ -699,11 +699,12 @@ fn single_unit_bond_implicit_identity_contribution_truncates_touched_edge_when_c
     .unwrap();
 
     let left = partition(state);
+    let proj = Projector::from_pairs([(s0_out.clone(), 0)]).unwrap();
     let right_patch =
-        SubDomainTreeTN::with_implicit_identity_nodes(op_tree, Projector::new(), [2usize, 3usize])
+        SubDomainTreeTN::with_implicit_identity_nodes(op_tree, proj.clone(), [2usize, 3usize])
             .unwrap();
     let right = PartitionedTreeTN::from_subdomain(right_patch).unwrap();
-    let key = Projector::new();
+    let key = proj;
     let cap = 2;
     let options = ContractionOptions::new(ContractionMethod::Zipup)
         .with_max_bond_dim(cap)
@@ -711,6 +712,31 @@ fn single_unit_bond_implicit_identity_contribution_truncates_touched_edge_when_c
 
     let res = left.contract(&right, &0, options.clone()).unwrap();
     let patch = res.get(&key).unwrap();
+    assert!(
+        patch.data().canonical_region().is_empty(),
+        "masked output patch must have empty canonical_region after re-masking"
+    );
+    let node0 = patch
+        .data()
+        .tensor(patch.data().node_index(&0).unwrap())
+        .unwrap();
+    let node0_vals = node0.to_vec::<f64>().unwrap();
+    let s0_axis = node0
+        .indices()
+        .iter()
+        .position(|idx| idx == &s0_out)
+        .unwrap();
+    let s0_dim = node0.indices()[s0_axis].dim;
+    let stride: usize = node0.indices()[..s0_axis].iter().map(|i| i.dim).product();
+    for (flat, &val) in node0_vals.iter().enumerate() {
+        let coord = (flat / stride) % s0_dim;
+        if coord != 0 {
+            assert_eq!(
+                val, 0.0,
+                "off-projector entry at coord {coord} must be exact 0.0, got {val}"
+            );
+        }
+    }
     let touched_edge = patch.data().edge_between(&0, &1).unwrap();
     let touched_dim = patch.data().bond_index(touched_edge).unwrap().dim;
     assert!(
@@ -727,7 +753,7 @@ fn single_unit_bond_implicit_identity_contribution_truncates_touched_edge_when_c
     // Compare against an independently truncated exact reference (with cap=2 on (0,1) only,
     // which is what standalone SubDomainTreeTN::contract produces).
     let ref_patch = left
-        .get(&key)
+        .get(&Projector::new())
         .unwrap()
         .contract(right.get(&key).unwrap(), &0, options.clone())
         .unwrap()
@@ -799,7 +825,7 @@ fn single_unit_bond_implicit_identity_contribution_truncates_touched_edge_when_c
         .with_max_bond_dim(3)
         .with_svd_policy(SvdTruncationPolicy::new(0.25));
     let res_b = left_b.contract(&right_b, &0, opts_b).unwrap();
-    let patch_b = res_b.get(&key).unwrap();
+    let patch_b = res_b.get(&Projector::new()).unwrap();
     assert!(
         patch_b.data().canonical_region().is_empty(),
         "d_touched <= cap < d_untouched must stay zero-SVD"

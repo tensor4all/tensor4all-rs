@@ -779,13 +779,25 @@ pub(crate) fn truncate_single_unit_bond_implicit_identity<V>(
     right: &SubDomainTreeTN<V>,
     center: &V,
     options: &ContractionOptions,
-    session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
+    mut session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
 ) -> Result<()>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug + Ord,
 {
     let Some(cap) = options.max_bond_dim else {
         return Ok(());
+    };
+    let remask = |tree: TreeTN<IdxTensor, V>,
+                  projector: &Projector,
+                  session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>|
+     -> Result<TreeTN<IdxTensor, V>> {
+        if projector.is_empty() {
+            return Ok(tree);
+        }
+        match session {
+            Some(sess) => super::rebuild_masked_tree_on_session(&tree, projector, sess),
+            None => super::rebuild_masked_tree(&tree, projector),
+        }
     };
     let trunc_opts = truncation_options_from_contraction(options);
     if let Some(imp_set) = single.implicit_identity_nodes().cloned() {
@@ -803,9 +815,10 @@ where
             &imp_set,
             center,
             trunc_opts,
-            session,
+            session.as_deref_mut(),
             "contract",
         )?;
+        let tree = remask(tree, single.projector(), session)?;
         single.replace_data_preserving_implicit(tree)?;
         return Ok(());
     }
@@ -826,8 +839,9 @@ where
             &touched,
             center,
             trunc_opts,
-            session,
+            session.as_deref_mut(),
         )?;
+        let tree = remask(tree, single.projector(), session)?;
         single.replace_data_preserving_implicit(tree)?;
         return Ok(());
     }
@@ -848,8 +862,9 @@ where
             &touched,
             center,
             trunc_opts,
-            session,
+            session.as_deref_mut(),
         )?;
+        let tree = remask(tree, single.projector(), session)?;
         single.replace_data_preserving_implicit(tree)?;
         return Ok(());
     }
