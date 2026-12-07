@@ -34,8 +34,10 @@ where
     F: Fn(Item, &mut Session<'_>) -> Result<Out> + Sync,
 {
     let outcome = map_in_lanes(lanes, items, |item, lane| {
-        let mut session = Session::new(lane);
-        Ok::<_, String>(f(item, &mut session))
+        tensor4all_tensorbackend::with_lane_scope(|| {
+            let mut session = Session::new(lane);
+            Ok::<_, String>(f(item, &mut session))
+        })
     });
 
     match outcome {
@@ -357,7 +359,7 @@ where
     ///                 .add(patch.data())
     ///                 .map_err(PartitionedTreeTNError::from)?;
     ///         }
-    ///         let mut out = SubDomainTreeTN::new(sum, group_proj.clone())?;
+    ///         let mut out = SubDomainTreeTN::new_on_session(sum, group_proj.clone(), session)?;
     ///         out.truncate_on_session(&0, opts, session)?;
     ///         Ok(vec![out])
     ///     },

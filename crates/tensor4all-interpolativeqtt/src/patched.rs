@@ -233,7 +233,9 @@ where
         // Keep typed errors as ordered output values, so no source is erased by
         // the scheduler and failure selection is independent of completion order.
         hataori::map_in_lanes(lanes, wave, |patch, engine| {
-            Ok::<_, std::convert::Infallible>(patch_body(&plan, &evaluate, patch, engine))
+            tensor4all_tensorbackend::with_lane_scope(|| {
+                Ok::<_, std::convert::Infallible>(patch_body(&plan, &evaluate, patch, engine))
+            })
         })
         .map_err(InterpolativeQttError::LaneExecution)?
         .into_iter()

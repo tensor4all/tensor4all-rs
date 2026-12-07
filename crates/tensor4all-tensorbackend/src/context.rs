@@ -1299,6 +1299,8 @@ pub(crate) struct EngineOwner {
     /// The engine's runtime id and allocation domain, captured once at
     /// construction so the context's runtime is built without the engine lock.
     cpu_target: crate::runtime::CpuTarget,
+    #[cfg(feature = "global-defaults")]
+    is_process_global: bool,
     engine: Mutex<EngineState>,
 }
 
@@ -1308,7 +1310,17 @@ impl EngineOwner {
             id: next_context_id(),
             plans: backend.engine().plan_cache().clone(),
             cpu_target: crate::runtime::CpuTarget::of(backend.engine()),
+            #[cfg(feature = "global-defaults")]
+            is_process_global: false,
             engine: Mutex::new(EngineState::new(backend)),
+        }
+    }
+
+    #[cfg(feature = "global-defaults")]
+    fn new_process_global(backend: CpuBackend) -> Self {
+        Self {
+            is_process_global: true,
+            ..Self::new(backend)
         }
     }
 
@@ -1352,7 +1364,12 @@ impl EngineOwner {
     /// lock without holding the guard too. [`CpuExecutionContext::with_backend`]
     /// is the one remaining locking entry, and it installs the same guard
     /// without being able to report the rejection.
+    #[track_caller]
     fn begin_session(&self) -> Result<EngineEntry<'_>, CpuExecutionContextError> {
+        #[cfg(feature = "global-defaults")]
+        if self.is_process_global {
+            crate::lane_scope::assert_not_in_lane_scope("default_context().begin_session");
+        }
         let guard = self.enter_session()?;
         Ok(EngineEntry {
             state: self.lock_engine(),
@@ -1365,10 +1382,15 @@ impl EngineOwner {
     /// This is the single session-entry implementation shared by the owning
     /// context and the eager-runtime route: the same per-context re-entry guard
     /// and the same inline-serial rule for Rayon workers apply either way.
+    #[track_caller]
     fn with_session<R>(
         &self,
         f: impl FnOnce(&mut CpuEngine) -> R,
     ) -> Result<R, CpuExecutionContextError> {
+        #[cfg(feature = "global-defaults")]
+        if self.is_process_global {
+            crate::lane_scope::assert_not_in_lane_scope("default_context().with_session");
+        }
         // A worker runs inline on its own serial engine instead of waiting for a
         // pool it belongs to (tensor4all-rs#830). The fresh engine shares the
         // plan cache, whose entries are immutable prepared plans, so a stage
@@ -1459,6 +1481,14 @@ impl CpuExecutionContext {
         }
     }
 
+    #[cfg(feature = "global-defaults")]
+    pub(crate) fn from_process_global_backend(backend: CpuBackend) -> Self {
+        Self {
+            owner: Arc::new(EngineOwner::new_process_global(backend)),
+            runtime: OnceLock::new(),
+        }
+    }
+
     /// This context's private runtime, built on first use.
     ///
     /// The runtime is built for the context engine's own runtime id and
@@ -1506,7 +1536,12 @@ impl CpuExecutionContext {
     /// Calling `with_backend` from inside a session of this context is the
     /// caller's obligation not to do: this entry cannot report an error, so it
     /// would wait for the engine the session already holds.
+    #[track_caller]
     pub fn with_backend<R>(&self, f: impl FnOnce(&mut CpuBackend) -> R) -> R {
+        #[cfg(feature = "global-defaults")]
+        if self.owner.is_process_global {
+            crate::lane_scope::assert_not_in_lane_scope("default_context().with_backend");
+        }
         // The guard makes a nested session entry of this context a typed error,
         // not a wait; another context's engine stays independently enterable.
         let _guard = CanonicalSessionGuard::enter(self.owner.id);
@@ -1967,8 +2002,11 @@ mod defaults {
     /// process-global convenience path and for callers that map the session-entry
     /// rejection into their own error type.
     pub(crate) fn default_context() -> &'static Arc<CpuExecutionContext> {
-        DEFAULT_CONTEXT
-            .get_or_init(|| Arc::new(CpuExecutionContext::from_backend(CpuBackend::new())))
+        DEFAULT_CONTEXT.get_or_init(|| {
+            Arc::new(CpuExecutionContext::from_process_global_backend(
+                CpuBackend::new(),
+            ))
+        })
     }
 
     /// Error returned when the process-global eager AD runtime cannot be initialized.
@@ -1997,7 +2035,9 @@ mod defaults {
     }
 
     /// Run a closure against the optional process-global CPU backend.
+    #[track_caller]
     pub fn with_default_backend<R>(f: impl FnOnce(&mut CpuBackend) -> R) -> R {
+        crate::lane_scope::assert_not_in_lane_scope("with_default_backend");
         default_context().with_backend(f)
     }
 
@@ -2011,9 +2051,11 @@ mod defaults {
     ///
     /// Returns the tenferro diagnostic when the entry is rejected or when `f`
     /// fails.
+    #[track_caller]
     pub(crate) fn with_default_session<T: Send>(
         f: impl FnOnce(&mut CpuEngine) -> Result<T, tenferro_tensor::Error> + Send,
     ) -> Result<T, tenferro_tensor::Error> {
+        crate::lane_scope::assert_not_in_lane_scope("with_default_session");
         default_context()
             .with_session(f)
             .map_err(|source| {
