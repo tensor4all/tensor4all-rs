@@ -216,7 +216,35 @@ pub struct PartitionedContractionOptions {
 /// and their `_on_lanes` variants.
 ///
 /// The single-contribution fast path (a group of one contribution) is
-/// unaffected by this setting and returns that contribution unchanged.
+/// unaffected by this setting and returns that contribution unchanged. Groups
+/// containing implicit-identity nodes fall back to exact summation followed by
+/// truncation.
+///
+/// # Cost and accuracy
+///
+/// - [`Self::Exact`] builds the untruncated direct sum (bond up to the sum of
+///   contribution bonds) and truncates once.
+/// - [`Self::Pairwise`] keeps intermediate bonds bounded by truncating after
+///   each add; the cutoff bounds one add, not the total sum.
+/// - [`Self::FitWithPairwiseSeed`] builds a truncated pairwise seed and refines
+///   it against all original contributions with variational sweeps; it is the
+///   recommended approximate path when summing many contributions.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_partitionedtreetn::{GroupSum, PairwiseSumOrder, SumEngine};
+///
+/// assert_eq!(GroupSum::default(), GroupSum::Exact(SumEngine::Binary));
+/// let fit = GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Balanced);
+/// assert_eq!(
+///     fit,
+///     GroupSum::FitWithPairwiseSeed {
+///         order: PairwiseSumOrder::Balanced,
+///         sweeps: 1,
+///     }
+/// );
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupSum {
     /// Exact sum followed by a single truncation.
@@ -259,6 +287,20 @@ impl From<SumEngine> for GroupSum {
 impl GroupSum {
     /// Recommended approximate group sum: pairwise seed in `order` followed by
     /// one variational fit sweep (`sweeps = 1`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_partitionedtreetn::{GroupSum, PairwiseSumOrder};
+    ///
+    /// assert_eq!(
+    ///     GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential),
+    ///     GroupSum::FitWithPairwiseSeed {
+    ///         order: PairwiseSumOrder::Sequential,
+    ///         sweeps: 1,
+    ///     }
+    /// );
+    /// ```
     #[must_use]
     pub const fn fit_with_pairwise_seed(order: tensor4all_treetn::PairwiseSumOrder) -> Self {
         Self::FitWithPairwiseSeed { order, sweeps: 1 }
@@ -2502,7 +2544,13 @@ where
         // refused group costs no sum or truncation of the groups before it.
         for (_, contributions) in &groups {
             let terms: Vec<_> = contributions.iter().collect();
-            SubDomainTreeTN::ensure_exact_sum_within(&terms, group_sum_limit_bytes, "contract")?;
+            SubDomainTreeTN::ensure_group_sum_within(
+                &terms,
+                group_sum,
+                &options,
+                group_sum_limit_bytes,
+                "contract",
+            )?;
         }
         let mut subdomains = Vec::with_capacity(groups.len());
         for (_, mut contributions) in groups {

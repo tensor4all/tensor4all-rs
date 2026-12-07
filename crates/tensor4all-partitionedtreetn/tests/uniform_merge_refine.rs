@@ -996,6 +996,26 @@ fn uniform_rejects_ignored_adaptive_knobs() {
     )
     .unwrap_err();
     assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+
+    // Reject approximate GroupSum inside PartitionedContractionOptions
+    let err = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            contraction: PartitionedContractionOptions {
+                group_sum: GroupSum::fit_with_pairwise_seed(
+                    tensor4all_partitionedtreetn::PairwiseSumOrder::Balanced,
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
 }
 
 #[test]

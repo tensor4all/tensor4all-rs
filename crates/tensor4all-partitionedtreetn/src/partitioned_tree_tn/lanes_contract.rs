@@ -586,8 +586,10 @@ where
                                 continue;
                             }
                             let terms: Vec<_> = contributions.iter().collect();
-                            SubDomainTreeTN::ensure_exact_sum_within(
+                            SubDomainTreeTN::ensure_group_sum_within(
                                 &terms,
+                                group_sum,
+                                &options,
                                 group_sum_limit_bytes,
                                 "contract",
                             )?;

@@ -72,7 +72,7 @@ inherit no absolute budget. The same choice applies to `add_with_patching`,
 When several patches are summed exactly (contributions to one output projector in
 `contract` and `contract_adaptive`, inputs with an equal key in `add_with_patching`,
 and all patches in `to_treetn`), the sum is built with a `SumEngine`.
-`PatchingOptions::sum_engine` and `PartitionedContractionOptions::sum_engine`
+`PatchingOptions::sum_engine` and `PartitionedContractionOptions::group_sum`
 default to `SumEngine::Binary`, which adds the patches one by one.
 `SumEngine::Balanced` makes the same adds on a balanced tree over the patches,
 `ceil(log2 N)` levels deep: same sum, about `N^2` instead of `N^3` time, and one

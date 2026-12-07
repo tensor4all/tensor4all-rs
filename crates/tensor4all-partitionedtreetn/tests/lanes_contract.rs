@@ -1264,3 +1264,80 @@ fn lane_contract_group_sum_limit_refuses_approximate_methods() {
         );
     }
 }
+
+#[test]
+fn lane_contract_sixteen_contributions_approximate_matches_serial() {
+    let k = DynIndex::new_dyn(16);
+    let x = DynIndex::new_dyn(2);
+    let y = DynIndex::new_dyn(2);
+    let z = DynIndex::new_dyn(2);
+    let w = DynIndex::new_dyn(2);
+    let b_l = DynIndex::new_dyn(2);
+    let b_r = DynIndex::new_dyn(2);
+
+    let vals = |len: usize, seed: usize| -> Vec<f64> {
+        (0..len)
+            .map(|i| ((seed * 31 + i) as f64 * 0.617).sin())
+            .collect()
+    };
+
+    let left_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![k.clone(), x.clone(), b_l.clone()], vals(64, 1)).unwrap(),
+            IdxTensor::from_dense(vec![b_l, y.clone()], vals(4, 2)).unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+    let right_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![k.clone(), z.clone(), b_r.clone()], vals(64, 3)).unwrap(),
+            IdxTensor::from_dense(vec![b_r, w.clone()], vals(4, 4)).unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+
+    let split = |tree: &TreeTN<IdxTensor, usize>| -> PartitionedTreeTN<usize> {
+        PartitionedTreeTN::from_subdomains(
+            (0..k.dim())
+                .map(|ik| {
+                    let proj = Projector::from_pairs([(k.clone(), ik)]).unwrap();
+                    SubDomainTreeTN::new(tree.clone(), proj).unwrap()
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+    let left = split(&left_tree);
+    let right = split(&right_tree);
+
+    let base_contraction = ContractionOptions::zipup().with_max_bond_dim(4);
+    for group_sum in [
+        GroupSum::Pairwise {
+            order: PairwiseSumOrder::Sequential,
+        },
+        GroupSum::Pairwise {
+            order: PairwiseSumOrder::Balanced,
+        },
+        GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Balanced),
+    ] {
+        let opts = PartitionedContractionOptions {
+            contraction: base_contraction.clone(),
+            group_sum,
+            ..PartitionedContractionOptions::default()
+        };
+        let serial = left.contract(&right, &0, opts.clone()).expect("serial");
+        let mut lanes = make_lanes(2);
+        let on_lanes = left
+            .contract_on_lanes(&right, &0, opts, None, &mut lanes)
+            .expect("lanes");
+        let s_dense = serial.to_treetn().unwrap().to_dense().unwrap();
+        let l_dense = on_lanes.to_treetn().unwrap().to_dense().unwrap();
+        let rel = l_dense.distance(&s_dense).unwrap() / s_dense.norm().unwrap();
+        assert!(
+            rel < 1e-10,
+            "16-contribution {group_sum:?}: lanes vs serial relative error {rel}"
+        );
+    }
+}

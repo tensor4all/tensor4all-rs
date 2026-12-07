@@ -70,11 +70,11 @@ use crate::{
 ///   `‖sum − truncated‖_F` in [`MergeRefineReport::error_bound`] (combined in
 ///   L2 across disjoint output regions within each level and summed across
 ///   levels by the triangle inequality).
-/// - `contraction.sum_engine` and `contraction.group_sum_limit_bytes` govern
-///   exact sibling summation in each butterfly group. `contraction.contraction`
-///   is validated upfront and otherwise unused because Stage 0 applies the
-///   operator exactly and butterfly merges use `contraction.sum_engine` and
-///   `truncation`.
+/// - `contraction.group_sum` (must be [`GroupSum::Exact`](crate::GroupSum::Exact))
+///   and `contraction.group_sum_limit_bytes` govern exact sibling summation in
+///   each butterfly group. `contraction.contraction` is validated upfront and
+///   otherwise unused because Stage 0 applies the operator exactly and
+///   butterfly merges use `contraction.group_sum` and `truncation`.
 /// - `merge_refine.merge_policy` must be [`MergePolicy::Exact`] and
 ///   `merge_refine.application` must be [`OperatorApplication::Exact`]; any
 ///   other value is rejected as invalid configuration.
@@ -86,7 +86,7 @@ use crate::{
 ///     reconstruction::{
 ///         CoverageContract, MergePolicy, OperatorApplication, UniformMergeRefineOptions,
 ///     },
-///     SumEngine, DEFAULT_GROUP_SUM_LIMIT_BYTES,
+///     GroupSum, SumEngine, DEFAULT_GROUP_SUM_LIMIT_BYTES,
 /// };
 ///
 /// let options = UniformMergeRefineOptions::<usize>::default();
@@ -97,7 +97,10 @@ use crate::{
 ///     OperatorApplication::Exact
 /// ));
 /// assert_eq!(options.merge_refine.coverage, CoverageContract::Complete);
-/// assert_eq!(options.contraction.sum_engine, SumEngine::Binary);
+/// assert_eq!(
+///     options.contraction.group_sum,
+///     GroupSum::Exact(SumEngine::Binary)
+/// );
 /// assert_eq!(
 ///     options.contraction.group_sum_limit_bytes,
 ///     DEFAULT_GROUP_SUM_LIMIT_BYTES
@@ -111,7 +114,8 @@ pub struct UniformMergeRefineOptions<V> {
     /// limits. `merge_policy` must be [`MergePolicy::Exact`] and `application`
     /// must be [`OperatorApplication::Exact`].
     pub merge_refine: MergeRefineOptions<V>,
-    /// Group-summation controls (`sum_engine` and `group_sum_limit_bytes`).
+    /// Group-summation controls (`group_sum` and `group_sum_limit_bytes`).
+    /// `group_sum` must be [`GroupSum::Exact`](crate::GroupSum::Exact);
     /// `contraction.contraction` is validated upfront and otherwise unused.
     pub contraction: PartitionedContractionOptions,
     /// Per-butterfly-group SVD truncation applied once at `center` after
@@ -212,6 +216,14 @@ where
     if !matches!(options.merge_refine.application, OperatorApplication::Exact) {
         return Err(invalid(
             "uniform merge-refine requires OperatorApplication::Exact; use schedule_merge_refine for measured or certified operator applications",
+        ));
+    }
+    if !matches!(
+        options.contraction.resolved_group_sum(),
+        crate::GroupSum::Exact(_)
+    ) {
+        return Err(invalid(
+            "uniform merge-refine requires GroupSum::Exact; approximate group sums are not supported",
         ));
     }
     validate_contraction_options(&options.contraction.contraction)?;
