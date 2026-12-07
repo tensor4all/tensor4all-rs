@@ -22,7 +22,7 @@ use std::{
     hash::Hash,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
 
@@ -104,6 +104,7 @@ use crate::{
 /// );
 /// assert!(options.truncation.svd_policy().is_none());
 /// assert!(options.truncation.max_bond_dim().is_none());
+/// assert!(options.compute_error_bound);
 /// ```
 #[derive(Debug, Clone)]
 pub struct UniformMergeRefineOptions<V> {
@@ -118,6 +119,16 @@ pub struct UniformMergeRefineOptions<V> {
     /// summing siblings. [`TruncationOptions::default()`] means exact sum (no
     /// SVD truncation).
     pub truncation: TruncationOptions,
+    /// Whether to compute the local truncation residual `‖before − value‖_F`
+    /// after each truncated butterfly merge and accumulate it into
+    /// [`MergeRefineReport::error_bound`] (and per-level
+    /// [`MergeRefineLevelReport::error_bound`]).
+    ///
+    /// Defaults to `true`. Setting this to `false` skips cloning the
+    /// uncompressed summed `TreeTN` before truncation and skips the
+    /// `difference_norm` contraction, reducing transient memory and compute
+    /// when callers do not inspect `error_bound` (which then stays `0.0`).
+    pub compute_error_bound: bool,
 }
 
 impl<V> Default for UniformMergeRefineOptions<V> {
@@ -126,6 +137,7 @@ impl<V> Default for UniformMergeRefineOptions<V> {
             merge_refine: MergeRefineOptions::default(),
             contraction: PartitionedContractionOptions::default(),
             truncation: TruncationOptions::default(),
+            compute_error_bound: true,
         }
     }
 }
@@ -156,7 +168,7 @@ where
     child_key: OutputKey,
     child_projector: Projector,
     parent_input: InputKey,
-    siblings: Vec<SubDomainTreeTN<V>>,
+    siblings: Arc<[SubDomainTreeTN<V>]>,
 }
 
 /// Per-job output and counters merged in canonical job order after a level.
@@ -486,7 +498,8 @@ where
 
         // Group sibling input items by their parent input key. Because `items`
         // is a `BTreeMap<InputKey, _>`, siblings inside each group are in
-        // canonical `InputKey` order.
+        // canonical `InputKey` order. Share each immutable sibling slice via
+        // `Arc` across all child output jobs instead of cloning subdomains.
         let mut grouped_inputs: BTreeMap<InputKey, Vec<SubDomainTreeTN<V>>> = BTreeMap::new();
         for (input_key, term) in items {
             grouped_inputs
@@ -494,15 +507,19 @@ where
                 .or_default()
                 .push(term);
         }
+        let shared_inputs: Vec<(InputKey, Arc<[SubDomainTreeTN<V>]>)> = grouped_inputs
+            .into_iter()
+            .map(|(parent_input, siblings)| (parent_input, Arc::from(siblings)))
+            .collect();
 
         for child_key in child_keys {
             let child_projector = geometry.output_projector(&child_key)?;
-            for (parent_input, siblings) in &grouped_inputs {
+            for (parent_input, siblings) in &shared_inputs {
                 jobs.push(ButterflyJob {
                     child_key: child_key.clone(),
                     child_projector: child_projector.clone(),
                     parent_input: parent_input.clone(),
-                    siblings: siblings.clone(),
+                    siblings: Arc::clone(siblings),
                 });
             }
         }
@@ -521,7 +538,7 @@ where
 {
     let projections = job.siblings.len();
     let mut restricted = Vec::with_capacity(job.siblings.len());
-    for sibling in &job.siblings {
+    for sibling in job.siblings.iter() {
         if let Some(projected) = sibling.project_on_session(&job.child_projector, session)? {
             restricted.push(projected);
         }
@@ -561,15 +578,23 @@ where
     let mut residual = 0.0_f64;
     if options.is_truncating() {
         compression_attempts = 1;
-        let before = value.clone();
-        value.truncate_on_session(center, options.truncation, session)?;
-        if value.max_bond_dim() < transient {
-            compressions = 1;
+        if options.compute_error_bound {
+            let before = value.clone();
+            value.truncate_on_session(center, options.truncation, session)?;
+            if value.max_bond_dim() < transient {
+                compressions = 1;
+            }
+            // Measure the exact local truncation residual `‖before − value‖_F` on
+            // the lane's explicit session so `report().error_bound` reports a
+            // genuine finite L2 bound whenever truncation ran.
+            residual =
+                MergeExecution::Session(session).difference_norm(before.data(), value.data())?;
+        } else {
+            value.truncate_on_session(center, options.truncation, session)?;
+            if value.max_bond_dim() < transient {
+                compressions = 1;
+            }
         }
-        // Measure the exact local truncation residual `‖before − value‖_F` on
-        // the lane's explicit session so `report().error_bound` reports a
-        // genuine finite L2 bound whenever truncation ran.
-        residual = MergeExecution::Session(session).difference_norm(before.data(), value.data())?;
     }
     Ok(ButterflyOutcome {
         child_key: job.child_key,
@@ -589,16 +614,16 @@ where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
     next: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
+    live_items: usize,
     additions: usize,
     compression_attempts: usize,
     compressions: usize,
-    error_bound: f64,
+    region_errors: Vec<f64>,
 }
 
 fn assemble_level<V>(
     outcomes: Vec<ButterflyOutcome<V>>,
     counters: &mut MergeCounters,
-    options: &UniformMergeRefineOptions<V>,
 ) -> Result<LevelAssembly<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -634,32 +659,13 @@ where
         }
     }
     let live_items: usize = next.values().map(BTreeMap::len).sum();
-    if live_items > options.merge_refine.max_work_items {
-        return Err(PartitionedTreeTNError::ResourceLimit {
-            operation: "uniform merge-refine scheduling",
-            limit: "max_work_items",
-            value: live_items,
-        });
-    }
-    if live_items > options.merge_refine.max_terms {
-        return Err(PartitionedTreeTNError::ResourceLimit {
-            operation: "uniform merge-refine scheduling",
-            limit: "max_terms",
-            value: live_items,
-        });
-    }
-    counters.peak_work_items = counters.peak_work_items.max(live_items);
-    let error_bound = region_errors
-        .values()
-        .try_fold(0.0_f64, |total, region_err| {
-            finite(total.hypot(*region_err))
-        })?;
     Ok(LevelAssembly {
         next,
+        live_items,
         additions: level_additions,
         compression_attempts: level_compression_attempts,
         compressions: level_compressions,
-        error_bound,
+        region_errors: region_errors.into_values().collect(),
     })
 }
 
@@ -1039,45 +1045,110 @@ where
         projections: normalization_projections,
         ..MergeCounters::default()
     };
-    let mut work_items_per_level = Vec::with_capacity(plan.output_depth + 1);
-    work_items_per_level.push(plan.leaf_count);
+    let mut work_items_per_level = vec![0usize; plan.output_depth + 1];
+    work_items_per_level[0] = plan.leaf_count;
+    let mut level_additions = vec![0usize; plan.output_depth];
+    let mut level_compression_attempts = vec![0usize; plan.output_depth];
+    let mut level_compressions = vec![0usize; plan.output_depth];
+    let mut level_region_errors: Vec<Vec<f64>> = vec![Vec::new(); plan.output_depth];
+
+    let final_level = if plan.output_depth == 0 {
+        level
+    } else {
+        // Stream independent spectator groups in batches sized to saturate
+        // `lanes` without keeping all spectators' intermediate levels resident
+        // simultaneously.
+        let mut pending_spectators: Vec<(OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>)> =
+            level.into_iter().collect();
+        let patches_per_spectator = pending_spectators
+            .iter()
+            .map(|(_, items)| items.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let batch_size = (lanes.lane_count().max(1) / patches_per_spectator).max(1);
+
+        let mut assembled_final: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> =
+            BTreeMap::new();
+        while !pending_spectators.is_empty() {
+            let take = batch_size.min(pending_spectators.len());
+            let mut batch_level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> =
+                pending_spectators.drain(..take).collect();
+
+            for (level_index, level_work_items) in
+                work_items_per_level.iter_mut().enumerate().skip(1)
+            {
+                let jobs = build_level_jobs(
+                    std::mem::take(&mut batch_level),
+                    &plan.geometry,
+                    level_index,
+                    plan.wanted.as_deref(),
+                    &mut counters,
+                )?;
+                let outcomes = run_jobs_on_lanes(lanes, jobs, |job, session| {
+                    execute_butterfly_job_on_session(job, center, options, session)
+                })?;
+                let assembled = assemble_level(outcomes, &mut counters)?;
+                let slot = level_index - 1;
+                *level_work_items = checked_add(*level_work_items, assembled.live_items)?;
+                let total_live = *level_work_items;
+                if total_live > options.merge_refine.max_work_items {
+                    return Err(PartitionedTreeTNError::ResourceLimit {
+                        operation: "uniform merge-refine scheduling",
+                        limit: "max_work_items",
+                        value: total_live,
+                    });
+                }
+                if total_live > options.merge_refine.max_terms {
+                    return Err(PartitionedTreeTNError::ResourceLimit {
+                        operation: "uniform merge-refine scheduling",
+                        limit: "max_terms",
+                        value: total_live,
+                    });
+                }
+                counters.peak_work_items = counters.peak_work_items.max(total_live);
+                level_additions[slot] = checked_add(level_additions[slot], assembled.additions)?;
+                level_compression_attempts[slot] = checked_add(
+                    level_compression_attempts[slot],
+                    assembled.compression_attempts,
+                )?;
+                level_compressions[slot] =
+                    checked_add(level_compressions[slot], assembled.compressions)?;
+                level_region_errors[slot].extend(assembled.region_errors);
+                batch_level = assembled.next;
+            }
+            assembled_final.extend(batch_level);
+        }
+        assembled_final
+    };
+
     let mut level_reports = Vec::with_capacity(plan.output_depth);
     let mut total_error_bound = 0.0_f64;
-
-    for level_index in 1..=plan.output_depth {
-        let jobs = build_level_jobs(
-            std::mem::take(&mut level),
-            &plan.geometry,
-            level_index,
-            plan.wanted.as_deref(),
-            &mut counters,
-        )?;
-        let outcomes = run_jobs_on_lanes(lanes, jobs, |job, session| {
-            execute_butterfly_job_on_session(job, center, options, session)
-        })?;
-        let assembled = assemble_level(outcomes, &mut counters, options)?;
-        let live_items: usize = assembled.next.values().map(BTreeMap::len).sum();
-        work_items_per_level.push(live_items);
-        total_error_bound = finite(total_error_bound + assembled.error_bound)?;
-        level = assembled.next;
+    for slot in 0..plan.output_depth {
+        let level_error_bound = level_region_errors[slot]
+            .iter()
+            .try_fold(0.0_f64, |total, &region_err| {
+                finite(total.hypot(region_err))
+            })?;
+        total_error_bound = finite(total_error_bound + level_error_bound)?;
         level_reports.push(MergeRefineLevelReport {
-            level: level_index,
+            level: slot + 1,
             merging_levels_left: None,
             allocated_error: 0.0,
-            error_bound: assembled.error_bound,
+            error_bound: level_error_bound,
             remaining_before: 0.0,
             remaining_after: 0.0,
             budget_spent: 0.0,
             unused_allocation: 0.0,
-            additions: assembled.additions,
-            compression_attempts: assembled.compression_attempts,
-            compressions: assembled.compressions,
+            additions: level_additions[slot],
+            compression_attempts: level_compression_attempts[slot],
+            compressions: level_compressions[slot],
             dropped_terms: 0,
         });
     }
 
     finalize_uniform_result(
-        level,
+        final_level,
         &plan.geometry,
         UniformRunSummary {
             scale,

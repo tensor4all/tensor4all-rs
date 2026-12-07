@@ -66,3 +66,55 @@ fn run_jobs_on_lanes_canonical_earlier_error_wins_over_faster_later_error() {
         "no jobs beyond the in-flight wave (idx >= 2) should execute once first_failed is set"
     );
 }
+
+#[test]
+fn build_level_jobs_shares_sibling_subdomains_via_arc() {
+    use tensor4all_treetn::TreeTN;
+
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let selection = vec![s0.clone(), s1.clone()];
+    let mut geometry = ScheduleGeometry::new(&selection, None).expect("geometry");
+    let leaf = |v0: usize| -> SubDomainTreeTN<usize> {
+        let bond = DynIndex::new_dyn(1);
+        let t0 = IdxTensor::from_dense_compact(vec![s0.clone(), bond.clone()], vec![1.0, 2.0])
+            .expect("t0");
+        let t1 = IdxTensor::from_dense_compact(vec![bond, s1.clone()], vec![3.0, 4.0]).expect("t1");
+        let tree = TreeTN::from_tensors(vec![t0, t1], vec![0usize, 1usize]).expect("tree");
+        SubDomainTreeTN::new(
+            tree,
+            Projector::from_pairs([(s0.clone(), v0)]).expect("proj"),
+        )
+        .expect("subdomain")
+    };
+    let leaves = [leaf(0), leaf(1)];
+    spectators::prepare(
+        leaves.iter().map(SubDomainTreeTN::projector),
+        &mut geometry,
+        super::super::CoverageContract::Complete,
+        16,
+        16,
+    )
+    .expect("spectators");
+
+    let mut level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<usize>>> =
+        BTreeMap::new();
+    let root = geometry.root_output(0);
+    for l in leaves {
+        let key = geometry.input_prefix(l.projector()).expect("input prefix");
+        level.entry(root.clone()).or_default().insert(key, l);
+    }
+
+    let mut counters = MergeCounters::default();
+    let jobs = build_level_jobs(level, &geometry, 1, None, &mut counters).expect("build jobs");
+    assert_eq!(jobs.len(), 2, "1D level 1 splits into 2 child output keys");
+    assert!(
+        Arc::ptr_eq(&jobs[0].siblings, &jobs[1].siblings),
+        "sibling slice must be shared via Arc across child jobs"
+    );
+    assert_eq!(
+        Arc::strong_count(&jobs[0].siblings),
+        2,
+        "exactly the 2 child jobs should hold references to the shared sibling slice"
+    );
+}
