@@ -6,12 +6,15 @@ use crate::error::TreeTNOperationError;
 use std::collections::HashSet;
 use std::hash::Hash;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use petgraph::stable_graph::NodeIndex;
 use tensor4all_tensorbackend::explicit::Session;
 
 use crate::algorithm::CanonicalForm;
-use tensor4all_core::{Canonical, DynIndex, FactorizeAlg, FactorizeResult, IdxTensor, TensorLike};
+use tensor4all_core::{
+    Canonical, DynIndex, FactorizeAlg, FactorizeResult, IdxTensor, IndexLike, TensorIndex,
+    TensorLike,
+};
 
 use super::TreeTN;
 use crate::options::CanonicalizationOptions;
@@ -437,12 +440,22 @@ where
         Ok(())
     }
 
+    /// Session QR sweep that keeps spectator identity nodes compact.
+    ///
+    /// A dense node whose sweep edge leads into a chain of degree-two identity
+    /// nodes is factorized as usual. The identity chain is then not
+    /// factorized: the `R` factor is relabelled across it and absorbed into the
+    /// dense node behind the chain, and every identity of the chain is rebuilt
+    /// as a compact identity on the new bond. The gauge therefore propagates
+    /// across the spectator exactly as in the dense sweep, and no dense
+    /// identity is formed. Edges that cannot be handled this way (an identity
+    /// leaf, or one of degree above two) are skipped.
     pub(crate) fn canonicalize_impl_on_session_skipping_nodes(
         &mut self,
         canonical_region: impl IntoIterator<Item = V>,
         form: CanonicalForm,
         context_name: &str,
-        skipped_nodes: &std::collections::HashSet<V>,
+        identity_nodes: &super::contraction::IdentityNodes<DynIndex, V>,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     ) -> Result<()> {
         let alg = match form {
@@ -459,18 +472,40 @@ where
         let Some(sweep_ctx) = self.prepare_sweep_to_center(canonical_region, context_name)? else {
             return Ok(());
         };
-        for (src, dst) in &sweep_ctx.edges {
-            let skips_edge = [*src, *dst].into_iter().any(|node| {
-                self.graph
-                    .node_name(node)
-                    .is_some_and(|name| skipped_nodes.contains(name))
-            });
-            if skips_edge {
+        let is_identity = |tn: &Self, node: NodeIndex| {
+            tn.graph
+                .node_name(node)
+                .is_some_and(|name| identity_nodes.contains_key(name))
+        };
+        let sweep_edges: HashSet<(NodeIndex, NodeIndex)> =
+            sweep_ctx.edges.iter().copied().collect();
+        let mut handled: HashSet<(NodeIndex, NodeIndex)> = HashSet::new();
+        for &(src, dst) in &sweep_ctx.edges {
+            if handled.contains(&(src, dst)) || is_identity(self, src) {
+                continue;
+            }
+            if is_identity(self, dst) {
+                if let Some(chain) =
+                    self.identity_chain_behind(src, dst, identity_nodes, &sweep_edges)
+                {
+                    for pair in chain.windows(2) {
+                        handled.insert((pair[0], pair[1]));
+                    }
+                    let mut path = vec![src];
+                    path.extend(chain);
+                    self.sweep_across_identity_chain(
+                        &path,
+                        alg,
+                        identity_nodes,
+                        context_name,
+                        session,
+                    )?;
+                }
                 continue;
             }
             self.sweep_edge_with_on_session(
-                *src,
-                *dst,
+                src,
+                dst,
                 alg,
                 context_name,
                 session,
@@ -487,10 +522,190 @@ where
             )?;
         }
 
-        // The skipped tensors are compact identity factors, not unitary
-        // isometries of the factorization sweep. Do not claim a canonical form
-        // for the partially canonicalized operator.
+        // The compact identity factors are not isometries of the factorization
+        // sweep. Do not claim a canonical form for the partially canonicalized
+        // operator.
         self.canonical_form = None;
+        Ok(())
+    }
+
+    /// Walk from the identity node `first` (entered from the dense `src`)
+    /// along the sweep and return `[first, .., last_identity, dense]`, or
+    /// `None` when the chain is not a run of compact degree-two identities
+    /// ending at a dense node on the sweep.
+    fn identity_chain_behind(
+        &self,
+        src: NodeIndex,
+        first: NodeIndex,
+        identity_nodes: &super::contraction::IdentityNodes<DynIndex, V>,
+        sweep_edges: &HashSet<(NodeIndex, NodeIndex)>,
+    ) -> Option<Vec<NodeIndex>> {
+        let mut chain = vec![first];
+        let mut prev = src;
+        let mut current = first;
+        loop {
+            let name = self.graph.node_name(current)?;
+            let pairs = identity_nodes.get(name)?;
+            let neighbors: Vec<NodeIndex> = self.graph.graph().neighbors(current).collect();
+            if neighbors.len() != 2 {
+                return None;
+            }
+            // The tensor must be exactly the site deltas and the two bonds.
+            let tensor = self.tensor(current)?;
+            if tensor.external_indices().len() != 2 * pairs.len() + 2 {
+                return None;
+            }
+            let next = *neighbors.iter().find(|&&n| n != prev)?;
+            if !sweep_edges.contains(&(current, next)) {
+                return None;
+            }
+            chain.push(next);
+            let next_name = self.graph.node_name(next)?;
+            if !identity_nodes.contains_key(next_name) {
+                return Some(chain);
+            }
+            prev = current;
+            current = next;
+        }
+    }
+
+    /// Factorize `path[0]` towards `path[1]` and carry `R` across the identity
+    /// nodes `path[1..len-1]` into the dense node `path[len-1]`.
+    fn sweep_across_identity_chain(
+        &mut self,
+        path: &[NodeIndex],
+        alg: FactorizeAlg,
+        identity_nodes: &super::contraction::IdentityNodes<DynIndex, V>,
+        context_name: &str,
+        session: &mut Session<'_>,
+    ) -> Result<()> {
+        let ctx = |what: &str| format!("{context_name}: identity-chain sweep: {what}");
+        let src = path[0];
+        let dense = path[path.len() - 1];
+        let identities = &path[1..path.len() - 1];
+
+        // Edges and old bonds along the path.
+        let mut edges = Vec::with_capacity(path.len() - 1);
+        let mut old_bonds: Vec<DynIndex> = Vec::with_capacity(path.len() - 1);
+        for pair in path.windows(2) {
+            let edge = self
+                .graph
+                .graph()
+                .edges_connecting(pair[0], pair[1])
+                .next()
+                .map(|e| petgraph::visit::EdgeRef::id(&e))
+                .ok_or_else(|| anyhow::anyhow!("edge not found"))
+                .with_context(|| ctx("edge"))?;
+            let bond = self
+                .bond_index(edge)
+                .ok_or_else(|| anyhow::anyhow!("bond index not found"))
+                .with_context(|| ctx("bond"))?
+                .clone();
+            edges.push(edge);
+            old_bonds.push(bond);
+        }
+
+        let tensor_src = self
+            .tensor(src)
+            .ok_or_else(|| anyhow::anyhow!("source tensor missing"))
+            .with_context(|| ctx("source"))?;
+        let left_inds: Vec<DynIndex> = tensor_src
+            .external_indices()
+            .into_iter()
+            .filter(|idx| *idx != old_bonds[0])
+            .collect();
+        if left_inds.is_empty() {
+            // A site-free source has nothing to orthogonalize.
+            return Ok(());
+        }
+        let factorized = tensor4all_core::factorize_full_rank_on_session(
+            session,
+            tensor_src,
+            &left_inds,
+            alg,
+            Canonical::Left,
+        )
+        .map_err(anyhow::Error::from)
+        .with_context(|| ctx("factorization failed"))?;
+        let first_bond = factorized.bond_index;
+
+        // New bonds: `first_bond` on the source edge and fresh same-dimension
+        // copies on every following edge.
+        let mut new_bonds = vec![first_bond.clone()];
+        for _ in 1..edges.len() {
+            new_bonds.push(first_bond.sim());
+        }
+        let last = edges.len() - 1;
+
+        // R(first_bond, old_bonds[0]) -> R(new_bonds[last], old_bonds[last]).
+        let r = if last == 0 {
+            factorized.right
+        } else {
+            factorized
+                .right
+                .replaceind(&first_bond, &new_bonds[last])
+                .and_then(|r| r.replaceind(&old_bonds[0], &old_bonds[last]))
+                .map_err(anyhow::Error::from)
+                .with_context(|| ctx("relabelling R"))?
+        };
+        let dense_tensor = self
+            .tensor(dense)
+            .ok_or_else(|| anyhow::anyhow!("dense tensor missing"))
+            .with_context(|| ctx("dense"))?;
+        let new_dense = tensor4all_core::contract_pair_on_session(
+            session,
+            dense_tensor,
+            &r,
+            tensor4all_core::PairwiseContractionOptions::new(),
+        )
+        .map_err(anyhow::Error::from)
+        .with_context(|| ctx("absorbing R"))?;
+
+        let mut new_identities = Vec::with_capacity(identities.len());
+        for (i, &node) in identities.iter().enumerate() {
+            let name = self
+                .graph
+                .node_name(node)
+                .ok_or_else(|| anyhow::anyhow!("identity node name missing"))
+                .with_context(|| ctx("identity"))?;
+            let pairs = identity_nodes
+                .get(name)
+                .ok_or_else(|| anyhow::anyhow!("identity pairs missing"))
+                .with_context(|| ctx("identity"))?;
+            let complex = self.tensor(node).is_some_and(|t| t.is_complex());
+            let mut inputs: Vec<DynIndex> = pairs.iter().map(|(a, _)| a.clone()).collect();
+            let mut outputs: Vec<DynIndex> = pairs.iter().map(|(_, b)| b.clone()).collect();
+            inputs.push(new_bonds[i].clone());
+            outputs.push(new_bonds[i + 1].clone());
+            new_identities.push(
+                tensor4all_core::structured_identity_tensor(&inputs, &outputs, complex)
+                    .map_err(anyhow::Error::from)
+                    .with_context(|| ctx("rebuilding identity"))?,
+            );
+        }
+
+        // Rebind every edge first, then replace the tensors, as `sweep_edge_with`.
+        for (i, &edge) in edges.iter().enumerate() {
+            self.rebind_edge_bond(edge, &old_bonds[i], new_bonds[i].clone())
+                .with_context(|| ctx("rebinding bond"))?;
+        }
+        self.replace_tensor(src, factorized.left)
+            .with_context(|| ctx("replacing source"))?;
+        for (&node, tensor) in identities.iter().zip(new_identities) {
+            self.replace_tensor(node, tensor)
+                .with_context(|| ctx("replacing identity"))?;
+        }
+        self.replace_tensor(dense, new_dense)
+            .with_context(|| ctx("replacing dense node"))?;
+        for (i, bond) in new_bonds.iter().enumerate() {
+            let toward = self
+                .graph
+                .node_name(path[i + 1])
+                .ok_or_else(|| anyhow::anyhow!("node name missing"))
+                .with_context(|| ctx("ortho direction"))?
+                .clone();
+            self.set_ortho_towards(bond, Some(toward));
+        }
         Ok(())
     }
 

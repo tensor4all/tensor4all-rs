@@ -207,3 +207,138 @@ fn a_multi_site_spectator_node() {
         false,
     );
 }
+
+/// Relative distance between the session and the implicit Zip-up with a
+/// one-dimensional bond cap, and the implicit truncation error against the
+/// exact image (so the cap is known to bite).
+fn zipup_cap_one(
+    sites: &[usize],
+    edges: &[(usize, usize)],
+    op_nodes: &[usize],
+    complex: bool,
+) -> (f64, f64) {
+    let (state, site_indices) = tree(sites, edges, 7, complex);
+    let operator = operator(op_nodes, &site_indices, 11);
+    let exact = crate::operator::apply_linear_operator(&operator, &state, ApplyOptions::naive())
+        .unwrap()
+        .to_dense()
+        .unwrap();
+    let scale = exact.norm().unwrap();
+    let implicit = crate::operator::apply_linear_operator(
+        &operator,
+        &state,
+        ApplyOptions::zipup().with_max_bond_dim(1),
+    )
+    .unwrap()
+    .to_dense()
+    .unwrap();
+    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+    let session_result = crate::operator::apply_linear_operator_on_session(
+        &operator,
+        &state,
+        ApplyOptions::zipup().with_max_bond_dim(1),
+        &mut session,
+    )
+    .unwrap()
+    .to_dense()
+    .unwrap();
+    let route_gap = session_result.sub(&implicit).unwrap().norm().unwrap() / scale;
+    let truncation = implicit.sub(&exact).unwrap().norm().unwrap() / scale;
+    (route_gap, truncation)
+}
+
+/// #1655: with a spectator identity between the operator's dense nodes the
+/// session Zip-up used to leave the operator uncanonicalized and truncated
+/// against a non-orthonormal environment. It must now truncate exactly as the
+/// implicit route does.
+#[test]
+fn session_zipup_matches_the_implicit_route_across_a_spectator_identity() {
+    let star = [(0, 1), (1, 2), (1, 3)];
+    let comb = [(0, 1), (1, 2), (2, 3), (2, 4)];
+    for complex in [false, true] {
+        for (label, sites, edges, op_nodes) in [
+            (
+                "chain, one spectator",
+                vec![1, 1, 1],
+                chain_edges(3),
+                vec![0, 2],
+            ),
+            (
+                "chain, two spectators",
+                vec![1, 1, 1, 1],
+                chain_edges(4),
+                vec![0, 3],
+            ),
+            (
+                "chain, multi-site spectators",
+                vec![1, 2, 2, 1],
+                chain_edges(4),
+                vec![0, 3],
+            ),
+            (
+                "star, spectator hub",
+                vec![1, 1, 1, 1],
+                star.to_vec(),
+                vec![0, 2],
+            ),
+            (
+                "comb, spectator before a branch",
+                vec![1, 1, 1, 1, 1],
+                comb.to_vec(),
+                vec![0, 2],
+            ),
+        ] {
+            let (route_gap, truncation) = zipup_cap_one(&sites, &edges, &op_nodes, complex);
+            eprintln!("{label} (complex={complex}): session-implicit {route_gap:e}, truncation {truncation:e}");
+            assert!(truncation > 1e-6, "{label}: the bond cap does not truncate");
+            assert!(
+                route_gap < 1e-12,
+                "{label} (complex={complex}): session and implicit Zip-up differ by {route_gap:e}"
+            );
+        }
+    }
+}
+
+/// The sweep relabels `R` across a spectator and keeps it a compact identity of
+/// the new bond dimension; it never forms a dense identity.
+#[test]
+fn the_session_sweep_keeps_the_spectator_identity_compact() {
+    for complex in [false, true] {
+        let (state, site_indices) = tree(&[1, 2, 1], &chain_edges(3), 7, complex);
+        let operator = operator(&[0, 2], &site_indices, 11);
+        let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+        let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+        let (extended, identity_nodes) =
+            super::super::extend_operator_to_full_space_on_session(&operator, &state, &mut session)
+                .unwrap();
+        let mut mpo = extended.mpo.clone();
+        let before = mpo.to_dense().unwrap();
+        mpo.canonicalize_impl_on_session_skipping_nodes(
+            ["n0".to_string()],
+            crate::algorithm::CanonicalForm::Unitary,
+            "test",
+            &identity_nodes,
+            &mut session,
+        )
+        .unwrap();
+        // The operator is unchanged; only its gauge moved.
+        let after = mpo.to_dense().unwrap();
+        assert!(after.sub(&before).unwrap().norm().unwrap() <= 1e-12 * before.norm().unwrap());
+
+        let spectator = mpo.node_index(&"n1".to_string()).unwrap();
+        let tensor = mpo.tensor(spectator).unwrap();
+        let pairs = &identity_nodes["n1"];
+        // Two site pairs (four legs) and the two bonds, with equal bond dimension.
+        assert_eq!(tensor.external_indices().len(), 2 * pairs.len() + 2);
+        assert_ne!(tensor.storage_kind(), StorageKind::Dense);
+        let bonds: Vec<usize> = tensor
+            .external_indices()
+            .iter()
+            .filter(|index| !pairs.iter().any(|(a, b)| a == *index || b == *index))
+            .map(|index| index.dim())
+            .collect();
+        assert_eq!(bonds.len(), 2);
+        assert_eq!(bonds[0], bonds[1]);
+    }
+}

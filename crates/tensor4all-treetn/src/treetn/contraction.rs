@@ -917,13 +917,12 @@ where
         if identity_nodes.is_empty() {
             return self.canonicalize_unitary(tn, center, context_name);
         }
-        let skipped_nodes = identity_nodes.keys().cloned().collect();
         let mut session = self.session.borrow_mut();
         tn.canonicalize_impl_on_session_skipping_nodes(
             [center],
             CanonicalForm::Unitary,
             context_name,
-            &skipped_nodes,
+            identity_nodes,
             &mut session,
         )
     }
@@ -1051,13 +1050,12 @@ where
         if identity_nodes.is_empty() {
             return self.canonicalize_unitary(tn, center, context_name);
         }
-        let skipped_nodes = identity_nodes.keys().cloned().collect();
         let mut session = self.session.borrow_mut();
         tn.canonicalize_impl_on_session_skipping_nodes(
             [center],
             CanonicalForm::Unitary,
             context_name,
-            &skipped_nodes,
+            identity_nodes,
             &mut session,
         )
     }

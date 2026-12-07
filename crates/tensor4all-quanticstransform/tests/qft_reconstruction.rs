@@ -1901,9 +1901,9 @@ fn spectator_splits_charge_each_original_application_error_once() {
         })
         .collect();
     let approximate = ApplyOptions::zipup().with_max_bond_dim(1);
-    // The scheduler measures each leaf with the session kernels, whose Zip-up
-    // keeps the spectator identity out of its QR sweep; the reference uses the
-    // same kernels.
+    // The scheduler measures each leaf with the session kernels. The reference
+    // rounds on the implicit route, which canonicalizes the operator through the
+    // spectator identity, so the session Zip-up must reproduce its error (#1655).
     let mut engine = CpuEngine::serial();
     let mut session = Session::new(&mut engine);
     let mut application_error = 0.0;
@@ -1921,13 +1921,12 @@ fn spectator_splits_charge_each_original_application_error_once() {
             &mut session,
         )
         .unwrap();
-        let rounded = apply_linear_operator_to_indices_on_session(
+        let rounded = apply_linear_operator_to_indices(
             &operator,
             patch.data(),
             &inputs,
             &outputs,
             approximate.clone(),
-            &mut session,
         )
         .unwrap();
         application_error += exact.axpby(1.0, &rounded, -1.0).unwrap().norm().unwrap();
