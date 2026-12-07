@@ -246,6 +246,30 @@ fn test_with_site_dims_rejects_product_overflow() {
 }
 
 #[test]
+fn with_site_dims_evaluate_many_expects_one_flat_index_per_site() {
+    let mut tensor = tensor3_zeros(1, 6, 1).unwrap();
+    for flat in 0..6 {
+        tensor.set3(0, flat, 0, (flat + 1) as f64);
+    }
+    let tt = SimpleTensorTrain::new(vec![tensor]).unwrap();
+    let mut cache = TTCache::with_site_dims(&tt, vec![vec![2, 3]]).unwrap();
+
+    // Multi-component logical coordinates for the single physical site are
+    // rejected as a length mismatch; callers must pass one flat index per site.
+    let error = cache.evaluate_many(&[vec![1, 2]], None).unwrap_err();
+    assert!(matches!(
+        error,
+        SimpleTensorTrainError::IndexLengthMismatch {
+            expected: 1,
+            got: 2
+        }
+    ));
+
+    // Passing a single flat index in 0..6 evaluates that site slot directly.
+    assert_eq!(cache.evaluate_many(&[vec![5]], None).unwrap(), vec![6.0]);
+}
+
+#[test]
 fn find_split_heuristic() {
     let tt = SimpleTensorTrain::<f64>::constant(&[2, 2, 2, 2], 1.0);
     let cache = TTCache::new(&tt);
