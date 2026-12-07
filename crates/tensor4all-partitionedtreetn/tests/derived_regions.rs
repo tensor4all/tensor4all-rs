@@ -871,12 +871,12 @@ fn refuses_inner_adaptive_groups_map_rename_and_linsolve() {
         DerivationKind::Exact,
     );
     let err_lanes = derived.try_map_patches_on_lanes(
-        |patch, _| {
+        |patch, session| {
             let data = patch
                 .data()
                 .replaceind(&s1, &s1_new)
                 .map_err(PartitionedTreeTNError::from)?;
-            SubDomainTreeTN::new(data, patch.projector().clone())
+            SubDomainTreeTN::new_on_session(data, patch.projector().clone(), session)
         },
         &mut l,
     );

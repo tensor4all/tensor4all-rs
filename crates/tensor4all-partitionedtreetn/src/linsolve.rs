@@ -603,6 +603,11 @@ where
     let patch_indices: Vec<usize> = (0..patches.len()).collect();
     let first_error_idx = AtomicUsize::new(usize::MAX);
 
+    let inv_a0 = if options.a0.is_zero() {
+        None
+    } else {
+        Some(AnyScalar::new_real(1.0) / options.a0.clone())
+    };
     let outcome = map_in_lanes(
         lanes,
         patch_indices,
@@ -652,17 +657,16 @@ where
                             subdomain,
                         })
                     } else {
-                        if options.a0.is_zero() {
+                        let Some(inv_a0) = inv_a0.as_ref() else {
                             return Err(PartitionedTreeTNError::InvalidOptions {
-                            operation: "partitioned_linsolve_on_lanes",
-                            reason:
-                                "a0 is zero on a patch with no operator block; system is singular",
-                        });
-                        }
-                        let inv_a0 = AnyScalar::new_real(1.0) / options.a0.clone();
+                                operation: "partitioned_linsolve_on_lanes",
+                                reason:
+                                    "a0 is zero on a patch with no operator block; system is singular",
+                            });
+                        };
                         let sol_tree = rhs_patch
                             .data()
-                            .scale_on_session(inv_a0, &mut session)
+                            .scale_on_session(inv_a0.clone(), &mut session)
                             .map_err(PartitionedTreeTNError::from)?;
                         let subdomain =
                             SubDomainTreeTN::new_on_session(sol_tree, proj.clone(), &mut session)?;

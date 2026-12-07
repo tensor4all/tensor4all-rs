@@ -359,7 +359,7 @@ where
     ///                 .add(patch.data())
     ///                 .map_err(PartitionedTreeTNError::from)?;
     ///         }
-    ///         let mut out = SubDomainTreeTN::new(sum, group_proj.clone())?;
+    ///         let mut out = SubDomainTreeTN::new_on_session(sum, group_proj.clone(), session)?;
     ///         out.truncate_on_session(&0, opts, session)?;
     ///         Ok(vec![out])
     ///     },

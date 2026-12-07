@@ -1192,6 +1192,10 @@ pub fn native_tensor_primal_to_diag<T: TensorElement>(
         )
         .into());
     }
+    if tensor.dtype() == promote_to {
+        return <T as TensorElement>::diag_values_from_native_temp(tensor)
+            .map_err(BridgeError::from);
+    }
     let promoted = convert_tensor(tensor, promote_to)?;
     <T as TensorElement>::diag_values_from_native_temp(&promoted).map_err(BridgeError::from)
 }
