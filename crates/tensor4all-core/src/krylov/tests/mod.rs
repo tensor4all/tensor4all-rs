@@ -347,6 +347,148 @@ fn hermitian_krylov_expm_multiply_real_tensor_promotes_complex_evolution() {
 }
 
 #[test]
+fn hermitian_krylov_expm_multiply_preserves_small_imaginary_phase() {
+    let v = IdxTensor::from_dense(vec![DynIndex::new_dyn(1)], vec![1.0_f64]).unwrap();
+    let exponent = Complex64::new(0.0, -2.0e-11);
+    let options = HermitianKrylovExpmOptions::default();
+    let result = hermitian_krylov_expm_multiply(|x| Ok(x.clone()), exponent, &v, &options).unwrap();
+    let actual = Complex64::from(result.output.only().unwrap());
+    let expected = exponent.exp();
+    let error = (actual - expected).norm();
+    assert!(result.converged);
+    assert!(result.output.is_complex());
+    assert!(
+        error <= options.tol,
+        "output={actual:?}, expected={expected:?}, error={error:e}, estimate={:e}, tol={:e}",
+        result.error_estimate,
+        options.tol
+    );
+    assert!(
+        error <= result.error_estimate,
+        "true discrepancy {error:e} exceeded reported error_estimate {:e}",
+        result.error_estimate
+    );
+}
+
+#[test]
+fn hermitian_krylov_expm_multiply_real_exponent_preserves_real_dtype() {
+    let idx = DynIndex::new_dyn(3);
+    let initial_data = vec![1.0_f64, 0.5, -0.25];
+    let initial = make_vector_with_index(initial_data.clone(), &idx);
+    let diagonal = [1.0_f64, 2.0, 4.0];
+    let exponent = Complex64::new(-0.5, 0.0);
+    let options = HermitianKrylovExpmOptions::default();
+
+    let result = hermitian_krylov_expm_multiply(
+        |x: &IdxTensor| {
+            let values = x.to_vec::<f64>().unwrap();
+            let scaled: Vec<f64> = values
+                .iter()
+                .zip(diagonal.iter())
+                .map(|(v, d)| v * d)
+                .collect();
+            Ok(make_vector_with_index(scaled, &idx))
+        },
+        exponent,
+        &initial,
+        &options,
+    )
+    .unwrap();
+
+    assert!(result.converged, "error={:e}", result.error_estimate);
+    assert!(
+        !result.output.is_complex(),
+        "real input with real Hermitian operator and real exponent must stay real"
+    );
+    let actual = result.output.to_vec::<f64>().unwrap();
+    for (i, (&got, (&init, &eig))) in actual
+        .iter()
+        .zip(initial_data.iter().zip(diagonal.iter()))
+        .enumerate()
+    {
+        let expected = init * (exponent.re * eig).exp();
+        assert!(
+            (got - expected).abs() <= options.tol,
+            "entry {i}: got={got}, expected={expected}, diff={:e}",
+            (got - expected).abs()
+        );
+    }
+}
+
+#[test]
+fn hermitian_lanczos_preserves_small_imaginary_eigenvector_component() {
+    let idx = DynIndex::new_dyn(2);
+    let initial = make_vector_c64(
+        vec![Complex64::new(1.0, 0.0), Complex64::new(0.0, 0.0)],
+        &idx,
+    );
+    let eps = 2.0e-11;
+    // H = [[0, i*eps], [-i*eps, 1]] is Hermitian; its lowest eigenpair has an
+    // imaginary second component of magnitude ~2e-11, below default hermitian_tol (1e-10).
+    let matrix = [
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, -eps),
+        Complex64::new(0.0, eps),
+        Complex64::new(1.0, 0.0),
+    ];
+    let options = HermitianLanczosOptions {
+        max_iter: 4,
+        rtol: 1.0e-12,
+        ..HermitianLanczosOptions::default()
+    };
+
+    let result = hermitian_lanczos_lowest_eigenpair(
+        |x: &IdxTensor| apply_matrix2_c64(x, &matrix),
+        &initial,
+        &options,
+    )
+    .unwrap();
+
+    assert!(result.converged, "residual={:e}", result.residual_norm);
+    assert!(
+        result.residual_norm <= options.rtol,
+        "residual={:e}",
+        result.residual_norm
+    );
+    let expected_eigenvalue = 0.5 - (0.25 + eps * eps).sqrt();
+    assert!(
+        (result.eigenvalue - expected_eigenvalue).abs() <= 1.0e-14,
+        "eigenvalue={} expected={expected_eigenvalue}",
+        result.eigenvalue
+    );
+}
+
+#[test]
+fn hermitian_lanczos_real_operator_preserves_real_dtype() {
+    let idx = DynIndex::new_dyn(3);
+    let initial = make_vector_with_index(vec![1.0_f64, 0.5, -0.25], &idx);
+    let diagonal = [3.0_f64, 1.0, 5.0];
+    let options = HermitianLanczosOptions::default();
+
+    let result = hermitian_lanczos_lowest_eigenpair(
+        |x: &IdxTensor| {
+            let values = x.to_vec::<f64>().unwrap();
+            let scaled: Vec<f64> = values
+                .iter()
+                .zip(diagonal.iter())
+                .map(|(v, d)| v * d)
+                .collect();
+            Ok(make_vector_with_index(scaled, &idx))
+        },
+        &initial,
+        &options,
+    )
+    .unwrap();
+
+    assert!(result.converged, "residual={:e}", result.residual_norm);
+    assert!(
+        !result.eigenvector.is_complex(),
+        "real input with real symmetric operator must stay real"
+    );
+    assert!((result.eigenvalue - 1.0).abs() <= 1.0e-12);
+}
+
+#[test]
 fn hermitian_krylov_expm_multiply_errors_when_unconverged() {
     let idx = DynIndex::new_dyn(3);
     let initial = make_vector_c64(
@@ -2104,9 +2246,7 @@ fn krylov_basis_combinations_reject_an_empty_basis_or_mismatched_coefficients() 
     let basis = [make_vector_with_index(vec![1.0, 0.0], &idx)];
     let too_many = [Complex64::new(1.0, 0.0), Complex64::new(0.5, 0.0)];
 
-    let lanczos =
-        combine_basis_with_coefficients(&basis, &too_many, &HermitianLanczosOptions::default())
-            .unwrap_err();
+    let lanczos = combine_basis_with_coefficients(&basis, &too_many).unwrap_err();
     assert!(
         lanczos
             .to_string()
@@ -2117,7 +2257,6 @@ fn krylov_basis_combinations_reject_an_empty_basis_or_mismatched_coefficients() 
     let expm = combine_basis_with_complex_coefficients(
         &basis,
         &too_many,
-        1.0e-10,
         "hermitian_krylov_expm_multiply",
     )
     .unwrap_err();
@@ -2127,15 +2266,13 @@ fn krylov_basis_combinations_reject_an_empty_basis_or_mismatched_coefficients() 
         "{expm}"
     );
 
-    let empty: Result<IdxTensor> =
-        combine_basis_with_coefficients::<IdxTensor>(&[], &[], &HermitianLanczosOptions::default());
+    let empty: Result<IdxTensor> = combine_basis_with_coefficients::<IdxTensor>(&[], &[]);
     let empty = empty.unwrap_err();
     assert!(empty.to_string().contains("empty Krylov basis"), "{empty}");
 
     let empty: Result<IdxTensor> = combine_basis_with_complex_coefficients::<IdxTensor>(
         &[],
         &[],
-        1.0e-10,
         "hermitian_krylov_expm_multiply",
     );
     let empty = empty.unwrap_err();
@@ -2144,6 +2281,49 @@ fn krylov_basis_combinations_reject_an_empty_basis_or_mismatched_coefficients() 
         empty.to_string().contains("hermitian_krylov_expm_multiply"),
         "{empty}"
     );
+}
+
+#[test]
+fn krylov_basis_combinations_preserve_small_imaginary_and_exact_real_coefficients() {
+    let idx = DynIndex::new_dyn(2);
+    let basis = [
+        make_vector_with_index(vec![1.0, 0.0], &idx),
+        make_vector_with_index(vec![0.0, 1.0], &idx),
+    ];
+    let small_complex = [Complex64::new(1.0, -2.0e-11), Complex64::new(0.0, 3.0e-13)];
+    let exact_real = [Complex64::new(2.0, 0.0), Complex64::new(-3.0, -0.0)];
+
+    let lanczos_complex = combine_basis_with_coefficients(&basis, &small_complex).unwrap();
+    assert!(lanczos_complex.is_complex());
+    assert_eq!(
+        lanczos_complex.to_vec::<Complex64>().unwrap(),
+        small_complex.to_vec()
+    );
+
+    let expm_complex = combine_basis_with_complex_coefficients(
+        &basis,
+        &small_complex,
+        "hermitian_krylov_expm_multiply",
+    )
+    .unwrap();
+    assert!(expm_complex.is_complex());
+    assert_eq!(
+        expm_complex.to_vec::<Complex64>().unwrap(),
+        small_complex.to_vec()
+    );
+
+    let lanczos_real = combine_basis_with_coefficients(&basis, &exact_real).unwrap();
+    assert!(!lanczos_real.is_complex());
+    assert_eq!(lanczos_real.to_vec::<f64>().unwrap(), vec![2.0, -3.0]);
+
+    let expm_real = combine_basis_with_complex_coefficients(
+        &basis,
+        &exact_real,
+        "hermitian_krylov_expm_multiply",
+    )
+    .unwrap();
+    assert!(!expm_real.is_complex());
+    assert_eq!(expm_real.to_vec::<f64>().unwrap(), vec![2.0, -3.0]);
 }
 
 #[test]

@@ -39,7 +39,7 @@ use num_complex::Complex64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tensor4all_tensorbackend::explicit::Session;
-use tensor4all_tensorbackend::Matrix;
+use tensor4all_tensorbackend::{HermitianEigenError, HermitianEigenpair, Matrix};
 
 use crate::implicit_route::{hermitian_exponential_first_column, lowest_hermitian_eigenpair};
 
@@ -631,8 +631,8 @@ where
             subspace_dim,
             "hermitian_lanczos_lowest_eigenpair",
         )?;
-        let ritz =
-            lowest_hermitian_eigenpair(&projected, options.hermitian_tol).map_err(|err| {
+        let ritz = projected_lowest_hermitian_eigenpair(&projected, options.hermitian_tol)
+            .map_err(|err| {
                 anyhow::Error::new(KrylovError::NonHermitian {
                     solver: "hermitian_lanczos_lowest_eigenpair",
                     source: anyhow::anyhow!("projected operator is not Hermitian: {err}"),
@@ -900,9 +900,12 @@ where
         let subspace_dim = j + 1;
         let projected =
             projected_matrix_from_columns(&h_cols, subspace_dim, "hermitian_krylov_expm_multiply")?;
-        let coefficients =
-            hermitian_exponential_first_column(&projected, exponent, options.hermitian_tol)
-                .map_err(|err| anyhow::anyhow!("projected operator is not Hermitian: {err}"))?;
+        let coefficients = projected_hermitian_exponential_first_column(
+            &projected,
+            exponent,
+            options.hermitian_tol,
+        )
+        .map_err(|err| anyhow::anyhow!("projected operator is not Hermitian: {err}"))?;
         let error_estimate = if beta_next <= options.breakdown_tol {
             0.0
         } else {
@@ -922,7 +925,6 @@ where
                 &basis[..subspace_dim],
                 &coefficients,
                 initial_norm,
-                options.hermitian_tol,
             )?;
             return Ok(HermitianKrylovExpmResult {
                 output,
@@ -946,7 +948,6 @@ where
         &basis[..last_subspace_dim],
         &coefficients,
         initial_norm,
-        options.hermitian_tol,
     )?;
     Ok(HermitianKrylovExpmResult {
         output,
@@ -962,7 +963,6 @@ fn finalize_hermitian_krylov_expm_output<T>(
     basis: &[T],
     coefficients: &[Complex64],
     initial_norm: f64,
-    hermitian_tol: f64,
 ) -> Result<T>
 where
     T: TensorVectorSpace,
@@ -970,7 +970,6 @@ where
     let unit_output = combine_basis_with_complex_coefficients(
         basis,
         coefficients,
-        hermitian_tol,
         "hermitian_krylov_expm_multiply",
     )?;
     unit_output
@@ -3080,6 +3079,50 @@ fn projected_matrix_from_columns(
     Ok(Matrix::from_col_major_vec(dim, dim, data))
 }
 
+fn try_real_projected_matrix(matrix: &Matrix<Complex64>) -> Option<Matrix<f64>> {
+    let slice = matrix.as_col_major_slice();
+    if slice.iter().all(|value| value.im == 0.0) {
+        Some(Matrix::from_col_major_vec(
+            matrix.nrows(),
+            matrix.ncols(),
+            slice.iter().map(|value| value.re).collect(),
+        ))
+    } else {
+        None
+    }
+}
+
+fn projected_lowest_hermitian_eigenpair(
+    projected: &Matrix<Complex64>,
+    hermitian_tol: f64,
+) -> std::result::Result<HermitianEigenpair<Complex64>, HermitianEigenError> {
+    if let Some(real_projected) = try_real_projected_matrix(projected) {
+        let pair = lowest_hermitian_eigenpair(&real_projected, hermitian_tol)?;
+        Ok(HermitianEigenpair {
+            eigenvalue: pair.eigenvalue,
+            eigenvector: pair
+                .eigenvector
+                .into_iter()
+                .map(|value| Complex64::new(value, 0.0))
+                .collect(),
+        })
+    } else {
+        lowest_hermitian_eigenpair(projected, hermitian_tol)
+    }
+}
+
+fn projected_hermitian_exponential_first_column(
+    projected: &Matrix<Complex64>,
+    exponent: Complex64,
+    hermitian_tol: f64,
+) -> std::result::Result<Vec<Complex64>, HermitianEigenError> {
+    if let Some(real_projected) = try_real_projected_matrix(projected) {
+        hermitian_exponential_first_column(&real_projected, exponent, hermitian_tol)
+    } else {
+        hermitian_exponential_first_column(projected, exponent, hermitian_tol)
+    }
+}
+
 /// Allocate an empty Krylov workspace with room for `capacity` entries.
 ///
 /// Every iteration-sized buffer the solvers own (Krylov basis, Hessenberg
@@ -3116,11 +3159,18 @@ fn any_scalar_to_complex(value: &AnyScalar) -> Complex64 {
         .unwrap_or_else(|| Complex64::new(value.real(), 0.0))
 }
 
-fn any_scalar_from_complex(value: Complex64, tolerance: f64) -> Result<AnyScalar> {
-    if value.im.abs() <= tolerance {
-        Ok(AnyScalar::new_real(value.re))
+/// Convert a projected Krylov coefficient to [`AnyScalar`] without dropping any
+/// nonzero imaginary component.
+///
+/// Only exact-zero imaginary parts (`value.im == 0.0`, which real projected
+/// eigensolves and real exponents produce directly) collapse to a real scalar.
+/// Any nonzero imaginary component is preserved as complex so output assembly
+/// never introduces silent phase or amplitude error below `hermitian_tol`.
+fn any_scalar_from_complex(value: Complex64) -> AnyScalar {
+    if value.im == 0.0 {
+        AnyScalar::new_real(value.re)
     } else {
-        Ok(AnyScalar::new_complex(value.re, value.im))
+        AnyScalar::new_complex(value.re, value.im)
     }
 }
 
@@ -3153,7 +3203,7 @@ where
     T: TensorVectorSpace,
     F: Fn(&T) -> Result<T>,
 {
-    let eigenvector = combine_basis_with_coefficients(basis, &ritz.coefficients, options)?;
+    let eigenvector = combine_basis_with_coefficients(basis, &ritz.coefficients)?;
     let residual_norm = hermitian_true_residual_norm(apply_a, &eigenvector, ritz.eigenvalue)?;
     let threshold = hermitian_lanczos_threshold(ritz.eigenvalue, options);
     let converged = residual_norm <= threshold;
@@ -3174,43 +3224,20 @@ where
     })
 }
 
-fn combine_basis_with_coefficients<T>(
-    basis: &[T],
-    coefficients: &[Complex64],
-    options: &HermitianLanczosOptions,
-) -> Result<T>
+fn combine_basis_with_coefficients<T>(basis: &[T], coefficients: &[Complex64]) -> Result<T>
 where
     T: TensorVectorSpace,
 {
-    anyhow::ensure!(
-        !basis.is_empty(),
-        "hermitian_lanczos_lowest_eigenpair: empty Krylov basis"
-    );
-    anyhow::ensure!(
-        basis.len() == coefficients.len(),
-        "hermitian_lanczos_lowest_eigenpair: coefficient length {} does not match basis length {}",
-        coefficients.len(),
-        basis.len()
-    );
-
-    let mut result = basis[0].scale(any_scalar_from_complex(
-        coefficients[0],
-        options.hermitian_tol,
-    )?)?;
-    for (basis_vector, coefficient) in basis.iter().zip(coefficients.iter()).skip(1) {
-        result = result.axpby(
-            AnyScalar::new_real(1.0),
-            basis_vector,
-            any_scalar_from_complex(*coefficient, options.hermitian_tol)?,
-        )?;
-    }
-    Ok(result)
+    combine_basis_with_complex_coefficients(
+        basis,
+        coefficients,
+        "hermitian_lanczos_lowest_eigenpair",
+    )
 }
 
 fn combine_basis_with_complex_coefficients<T>(
     basis: &[T],
     coefficients: &[Complex64],
-    hermitian_tol: f64,
     context: &'static str,
 ) -> Result<T>
 where
@@ -3224,12 +3251,12 @@ where
         basis.len()
     );
 
-    let mut result = basis[0].scale(any_scalar_from_complex(coefficients[0], hermitian_tol)?)?;
+    let mut result = basis[0].scale(any_scalar_from_complex(coefficients[0]))?;
     for (basis_vector, coefficient) in basis.iter().zip(coefficients.iter()).skip(1) {
         result = result.axpby(
             AnyScalar::new_real(1.0),
             basis_vector,
-            any_scalar_from_complex(*coefficient, hermitian_tol)?,
+            any_scalar_from_complex(*coefficient),
         )?;
     }
     Ok(result)
