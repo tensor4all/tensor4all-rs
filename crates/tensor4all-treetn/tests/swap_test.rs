@@ -596,3 +596,226 @@ fn test_swap_invalid_target_unknown_index() {
         "swap_site_indices must fail for unknown index"
     );
 }
+
+// ============================================================================
+// Non-bunching schedule execution tests (chains, general trees, count transfers)
+// ============================================================================
+
+#[test]
+fn test_swap_interleaved_to_split_chain_preserves_dense_tensor() {
+    use rand_chacha::rand_core::{RngCore, SeedableRng};
+    use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
+
+    let bits = 4usize;
+    let n = 2 * bits;
+    let bond_dim = 2usize;
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1662);
+
+    let sites: Vec<DynIndex> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let bonds: Vec<DynIndex> = (0..n - 1).map(|_| DynIndex::new_dyn(bond_dim)).collect();
+    let mut tensors = Vec::with_capacity(n);
+    for node in 0..n {
+        let mut indices = Vec::with_capacity(3);
+        if node > 0 {
+            indices.push(bonds[node - 1].clone());
+        }
+        indices.push(sites[node].clone());
+        if node + 1 < n {
+            indices.push(bonds[node].clone());
+        }
+        let len: usize = indices.iter().map(IndexLike::dim).product();
+        let data: Vec<f64> = (0..len)
+            .map(|_| (rng.next_u64() as f64) / (u64::MAX as f64) - 0.5)
+            .collect();
+        tensors.push(IdxTensor::from_dense(indices, data).unwrap());
+    }
+    let names: Vec<usize> = (0..n).collect();
+    let mut tn = TreeTN::<IdxTensor, usize>::from_tensors(tensors, names).unwrap();
+    let before = tn.contract_to_tensor().unwrap();
+
+    let mut target = HashMap::new();
+    for (node, site) in sites.iter().enumerate() {
+        let dst = if node % 2 == 0 {
+            bits - 1 - node / 2
+        } else {
+            bits + node / 2
+        };
+        target.insert(site.clone(), dst);
+    }
+
+    tn.swap_site_indices(&target, &SwapOptions::default())
+        .unwrap();
+
+    for (site, expected_node) in &target {
+        assert_eq!(
+            tn.site_index_network().find_node_by_index(site),
+            Some(expected_node)
+        );
+    }
+    let after = tn.contract_to_tensor().unwrap();
+    let err = before.sub(&after).unwrap().maxabs().unwrap();
+    assert!(
+        err < 1e-10,
+        "dense tensor error after chain swap: {err:.3e}"
+    );
+}
+
+#[test]
+fn test_swap_star_occupied_center_preserves_dense_tensor() {
+    use rand_chacha::rand_core::{RngCore, SeedableRng};
+    use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
+
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1663);
+    let sc = DynIndex::new_dyn(2);
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let s2 = DynIndex::new_dyn(2);
+    let b0 = DynIndex::new_dyn(2);
+    let b1 = DynIndex::new_dyn(2);
+    let b2 = DynIndex::new_dyn(2);
+
+    let make = |indices: Vec<DynIndex>, rng: &mut rand_chacha::ChaCha8Rng| {
+        let len: usize = indices.iter().map(IndexLike::dim).product();
+        let data: Vec<f64> = (0..len)
+            .map(|_| (rng.next_u64() as f64) / (u64::MAX as f64) - 0.5)
+            .collect();
+        IdxTensor::from_dense(indices, data).unwrap()
+    };
+
+    let tc = make(
+        vec![sc.clone(), b0.clone(), b1.clone(), b2.clone()],
+        &mut rng,
+    );
+    let t0 = make(vec![b0, s0.clone()], &mut rng);
+    let t1 = make(vec![b1, s1.clone()], &mut rng);
+    let t2 = make(vec![b2, s2.clone()], &mut rng);
+
+    let mut tn = TreeTN::<IdxTensor, String>::from_tensors(
+        vec![tc, t0, t1, t2],
+        vec!["C".into(), "L0".into(), "L1".into(), "L2".into()],
+    )
+    .unwrap();
+    let before = tn.contract_to_tensor().unwrap();
+
+    // Rotate leaves cyclically while center site stays at C (exercises leaf-peeling).
+    let target = HashMap::from([
+        (sc.clone(), "C".to_string()),
+        (s0.clone(), "L1".to_string()),
+        (s1.clone(), "L2".to_string()),
+        (s2.clone(), "L0".to_string()),
+    ]);
+
+    tn.swap_site_indices(&target, &SwapOptions::default())
+        .unwrap();
+
+    for (site, expected) in &target {
+        assert_eq!(
+            tn.site_index_network().find_node_by_index(site),
+            Some(expected)
+        );
+    }
+    let after = tn.contract_to_tensor().unwrap();
+    let err = before.sub(&after).unwrap().maxabs().unwrap();
+    assert!(err < 1e-10, "dense tensor error after star swap: {err:.3e}");
+}
+
+#[test]
+fn test_swap_binary_tree_and_count_transfer_preserves_dense_tensor() {
+    use rand_chacha::rand_core::{RngCore, SeedableRng};
+    use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
+
+    // 7-node binary tree: 0 -> {1, 2}, 1 -> {3, 4}, 2 -> {5, 6}
+    let n = 7usize;
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1664);
+    let sites: Vec<DynIndex> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let edges = [(0usize, 1usize), (0, 2), (1, 3), (1, 4), (2, 5), (2, 6)];
+    let bonds: Vec<DynIndex> = (0..edges.len()).map(|_| DynIndex::new_dyn(2)).collect();
+
+    let mut node_indices: Vec<Vec<DynIndex>> = sites.iter().map(|s| vec![s.clone()]).collect();
+    for (ei, &(u, v)) in edges.iter().enumerate() {
+        node_indices[u].push(bonds[ei].clone());
+        node_indices[v].push(bonds[ei].clone());
+    }
+
+    let tensors: Vec<IdxTensor> = node_indices
+        .into_iter()
+        .map(|indices| {
+            let len: usize = indices.iter().map(IndexLike::dim).product();
+            let data: Vec<f64> = (0..len)
+                .map(|_| (rng.next_u64() as f64) / (u64::MAX as f64) - 0.5)
+                .collect();
+            IdxTensor::from_dense(indices, data).unwrap()
+        })
+        .collect();
+
+    let mut tn =
+        TreeTN::<IdxTensor, usize>::from_tensors(tensors, (0..n).collect::<Vec<_>>()).unwrap();
+    let before = tn.contract_to_tensor().unwrap();
+
+    // Non-bijective count transfer + permutation: move sites[0], sites[1] to node 6,
+    // sites[6] to node 3, leaving node 0 empty and node 6 holding 2 sites.
+    let target = HashMap::from([
+        (sites[0].clone(), 6usize),
+        (sites[1].clone(), 6usize),
+        (sites[6].clone(), 3usize),
+        (sites[3].clone(), 1usize),
+        (sites[4].clone(), 2usize),
+        (sites[2].clone(), 4usize),
+        (sites[5].clone(), 5usize),
+    ]);
+
+    tn.swap_site_indices(&target, &SwapOptions::default())
+        .unwrap();
+
+    for (site, expected) in &target {
+        assert_eq!(
+            tn.site_index_network().find_node_by_index(site),
+            Some(expected)
+        );
+    }
+    let after = tn.contract_to_tensor().unwrap();
+    let err = before.sub(&after).unwrap().maxabs().unwrap();
+    assert!(
+        err < 1e-10,
+        "dense tensor error after binary tree swap: {err:.3e}"
+    );
+}
+
+#[test]
+fn test_swap_same_id_different_prime_levels_distinguished() {
+    use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
+
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = s0.prime();
+    assert_eq!(s0.id(), s1.id());
+    assert_ne!(s0, s1);
+
+    let bond = DynIndex::new_dyn(2);
+    let t0 =
+        IdxTensor::from_dense(vec![s0.clone(), bond.clone()], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    let t1 = IdxTensor::from_dense(vec![bond, s1.clone()], vec![5.0, 6.0, 7.0, 8.0]).unwrap();
+    let mut tn =
+        TreeTN::<IdxTensor, String>::from_tensors(vec![t0, t1], vec!["A".into(), "B".into()])
+            .unwrap();
+    let before = tn.contract_to_tensor().unwrap();
+
+    let target = HashMap::from([(s0.clone(), "B".to_string()), (s1.clone(), "A".to_string())]);
+    tn.swap_site_indices(&target, &SwapOptions::default())
+        .unwrap();
+
+    assert_eq!(
+        tn.site_index_network()
+            .find_node_by_index(&s0)
+            .map(String::as_str),
+        Some("B")
+    );
+    assert_eq!(
+        tn.site_index_network()
+            .find_node_by_index(&s1)
+            .map(String::as_str),
+        Some("A")
+    );
+    let after = tn.contract_to_tensor().unwrap();
+    let err = before.sub(&after).unwrap().maxabs().unwrap();
+    assert!(err < 1e-10, "same-ID prime swap error: {err:.3e}");
+}

@@ -1,0 +1,1 @@
+- `tensor4all-treetn`: `SwapSchedule::build` now builds a capacity-preserving, non-bunching swap schedule (alternating adjacent 1-for-1 neighbor sweeps on linear chains and count-balanced opposing-pair plus leaf-peeling swaps on general trees), bounding every intermediate node to at most `max(c_init(v), c_target(v), 1)` sites (#1662).
