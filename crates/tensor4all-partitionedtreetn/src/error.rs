@@ -282,6 +282,21 @@ pub enum PartitionedTreeTNError {
         projector: Projector,
     },
 
+    /// A mapping changed the site space so the partition's explicit coverage can
+    /// no longer be transported.
+    ///
+    /// Coverage is never dropped silently (dropping it would turn unknown
+    /// regions into exact zeros). Call
+    /// [`PartitionedTreeTN::clear_coverage`](crate::PartitionedTreeTN::clear_coverage)
+    /// before mapping, then re-attach a coverage with
+    /// [`PartitionedTreeTN::with_coverage`](crate::PartitionedTreeTN::with_coverage)
+    /// if needed.
+    #[error(
+        "the mapping changed the site space so the partition's explicit coverage cannot be \
+         transported; call clear_coverage() first and re-attach coverage with with_coverage()"
+    )]
+    CoverageSiteSpaceChanged,
+
     /// An operation read a region recorded as derived rather than stored.
     ///
     /// A derived region is not stored as a patch and must not be silently read

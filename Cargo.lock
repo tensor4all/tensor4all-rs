@@ -2602,6 +2602,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "approx 0.5.1",
+ "hataori",
  "num-bigint",
  "num-complex 0.4.6",
  "num-integer",

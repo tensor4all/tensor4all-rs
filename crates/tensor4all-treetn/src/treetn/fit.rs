@@ -1720,14 +1720,16 @@ where
         center,
         options,
         None,
-        &GlobalLeaves,
-        |psi, center| {
-            psi.canonicalize_mut(
-                std::iter::once(center.clone()),
-                crate::options::CanonicalizationOptions::forced(),
-            )
-        },
-        |tn| tn.log_norm().map_err(anyhow::Error::from),
+        FitRoute::new(
+            &GlobalLeaves,
+            |psi, center: &V| {
+                psi.canonicalize_mut(
+                    std::iter::once(center.clone()),
+                    crate::options::CanonicalizationOptions::forced(),
+                )
+            },
+            |tn| tn.log_norm().map_err(anyhow::Error::from),
+        ),
     )
 }
 
@@ -1834,14 +1836,16 @@ where
         center,
         options,
         Some(&mut truncations),
-        &GlobalLeaves,
-        |psi, center| {
-            psi.canonicalize_mut(
-                std::iter::once(center.clone()),
-                crate::options::CanonicalizationOptions::forced(),
-            )
-        },
-        |tn| tn.log_norm().map_err(anyhow::Error::from),
+        FitRoute::new(
+            &GlobalLeaves,
+            |psi, center: &V| {
+                psi.canonicalize_mut(
+                    std::iter::once(center.clone()),
+                    crate::options::CanonicalizationOptions::forced(),
+                )
+            },
+            |tn| tn.log_norm().map_err(anyhow::Error::from),
+        ),
     )?;
     Ok(FitSumResult {
         network,
@@ -1921,18 +1925,20 @@ where
         center,
         options,
         Some(&mut truncations),
-        &leaves,
-        |psi, center| {
-            psi.canonicalize_mut_on_session(
-                std::iter::once(center.clone()),
-                crate::options::CanonicalizationOptions::forced(),
-                &mut session_cell.borrow_mut(),
-            )
-        },
-        |tn| {
-            tn.log_norm_on_session(&mut session_cell.borrow_mut())
-                .map_err(anyhow::Error::from)
-        },
+        FitRoute::new(
+            &leaves,
+            |psi, center: &V| {
+                psi.canonicalize_mut_on_session(
+                    std::iter::once(center.clone()),
+                    crate::options::CanonicalizationOptions::forced(),
+                    &mut session_cell.borrow_mut(),
+                )
+            },
+            |tn| {
+                tn.log_norm_on_session(&mut session_cell.borrow_mut())
+                    .map_err(anyhow::Error::from)
+            },
+        ),
     )?;
     Ok(FitSumResult {
         network,
@@ -1940,16 +1946,46 @@ where
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The execution-route pieces of [`fit_sum_impl`]: the process-global route and the
+/// explicit-session route differ only in these three.
+struct FitRoute<'a, T, CanonFn, LogNormFn>
+where
+    T: TensorLike,
+{
+    /// Per-leaf contraction/factorization strategy.
+    leaves: &'a dyn LeafOps<T>,
+    /// Canonicalizes the seed towards the center node.
+    canonicalize: CanonFn,
+    /// Log-norm used by the sweep convergence check.
+    log_norm: LogNormFn,
+}
+
+impl<'a, T, CanonFn, LogNormFn> FitRoute<'a, T, CanonFn, LogNormFn>
+where
+    T: TensorLike,
+{
+    /// Bundle the leaves strategy with the canonicalization and log-norm callbacks of one route.
+    fn new<V>(leaves: &'a dyn LeafOps<T>, canonicalize: CanonFn, log_norm: LogNormFn) -> Self
+    where
+        V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
+        CanonFn: FnOnce(&mut TreeTN<T, V>, &V) -> std::result::Result<(), TreeTNOperationError>,
+        LogNormFn: FnMut(&mut TreeTN<T, V>) -> Result<f64>,
+    {
+        Self {
+            leaves,
+            canonicalize,
+            log_norm,
+        }
+    }
+}
+
 fn fit_sum_impl<T, V, CanonFn, LogNormFn>(
     targets: &[TreeTN<T, V>],
     initial: &TreeTN<T, V>,
     center: &V,
     options: FitContractionOptions,
     truncations: Option<&mut Vec<FitTruncation<V>>>,
-    leaves: &dyn LeafOps<T>,
-    canonicalize_fn: CanonFn,
-    log_norm_fn: LogNormFn,
+    route: FitRoute<'_, T, CanonFn, LogNormFn>,
 ) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>
 where
     T: TensorLike,
@@ -1958,6 +1994,11 @@ where
     CanonFn: FnOnce(&mut TreeTN<T, V>, &V) -> std::result::Result<(), TreeTNOperationError>,
     LogNormFn: FnMut(&mut TreeTN<T, V>) -> Result<f64>,
 {
+    let FitRoute {
+        leaves,
+        canonicalize: canonicalize_fn,
+        log_norm: log_norm_fn,
+    } = route;
     let profile_enabled = fit_profile_enabled();
     if profile_enabled {
         fit_profile_reset();

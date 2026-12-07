@@ -1,0 +1,1 @@
+- `tensor4all-treetn`: remove the deprecated `TreeTN::pairwise_sum_fit` alias; use `TreeTN::fit_sum_with_pairwise_seed` (#1644).
