@@ -8,6 +8,7 @@ use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN
 use tensor4all_quanticstransform::{
     patched_fourier_transform, FourierOptions, PatchedFourierOptions,
 };
+use tensor4all_tensorbackend::CpuEngine;
 use tensor4all_treetn::{RestructureOptions, SiteIndexNetwork, TreeTN};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -60,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &axes,
         FourierOptions::forward(),
         &reconstruction,
+        &mut CpuEngine::serial(),
     )?;
     assert_eq!(result.report().applied_operator_count, 6);
     assert!(result.report().error_bound <= result.report().absolute_tolerance); // Reconstruction only.
@@ -111,6 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &inverse_axes,
         FourierOptions::inverse(),
         &reconstruction,
+        &mut CpuEngine::serial(),
     )?;
     let mut restored_dense: Option<IdxTensor> = None;
     for (_, terms) in restored.regions() {

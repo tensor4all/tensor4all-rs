@@ -1155,13 +1155,15 @@ where
     where
         TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     {
+        // Compact structured factors are contracted through the core session route.
         self.fuse_to_with(target, |a, b| {
             tensor4all_core::contract_pair_on_session(
                 session,
                 a,
                 b,
-                tensor4all_core::PairwiseContractionOptions::default(),
+                tensor4all_core::PairwiseContractionOptions::new(),
             )
+            .map_err(anyhow::Error::from)
             .context("Failed to contract tensors on session")
         })
     }

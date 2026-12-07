@@ -16,8 +16,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use tenferro::{ExecutionEngine, Tensor as NativeTensor, TensorRead};
+use tenferro::{Tensor as NativeTensor, TensorRead};
 use tenferro_einsum::Subscripts;
+use tenferro_tensor::Engine;
 
 use crate::einsum_ids::checked_native_einsum_labels;
 use crate::storage::Storage;
@@ -556,7 +557,7 @@ pub enum CompactPayload<'a> {
 pub fn contract_structured(
     payloads: &[CompactPayload<'_>],
     plan: &StructuredContractionPlan,
-    exec: &mut dyn ExecutionEngine,
+    exec: &mut dyn Engine,
 ) -> Result<NativeTensor> {
     ensure_valid!(
         payloads.len() == plan.operand_count(),
@@ -564,8 +565,6 @@ pub fn contract_structured(
         payloads.len(),
         plan.operand_count()
     );
-    let exec: &mut dyn tenferro_tensor::Engine = exec;
-
     // Check every payload's shape against the plan before reading, copying or
     // contracting any of them, so a malformed operand fails with no engine work.
     for (operand, ((payload, roots), dims)) in payloads

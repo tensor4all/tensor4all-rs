@@ -7,7 +7,8 @@ use num_complex::Complex64;
 use rand::SeedableRng;
 use std::collections::HashMap;
 use tensor4all_core::{
-    Canonical, DynIndex, FactorizeAlg, IdxTensor, TensorContractionLike, TensorFactorizationLike,
+    structured_identity_tensor, Canonical, DynIndex, FactorizeAlg, IdxTensor,
+    TensorContractionLike, TensorFactorizationLike,
 };
 
 type Network = SiteIndexNetwork<usize, DynIndex>;
@@ -123,6 +124,35 @@ fn random_operator(
     }
     .unwrap();
     LinearOperator::new(mpo, inputs, outputs)
+}
+
+fn one_site_compact_identity_operator(true_site: &DynIndex) -> LinearOperator<IdxTensor, usize> {
+    let input = DynIndex::new_dyn(true_site.dim());
+    let output = DynIndex::new_dyn(true_site.dim());
+    let tensor = structured_identity_tensor(
+        std::slice::from_ref(&input),
+        std::slice::from_ref(&output),
+        false,
+    )
+    .unwrap();
+    let network = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
+    LinearOperator::new(
+        network,
+        HashMap::from([(
+            0,
+            IndexMapping {
+                true_index: true_site.clone(),
+                internal_index: input,
+            },
+        )]),
+        HashMap::from([(
+            0,
+            IndexMapping {
+                true_index: true_site.clone(),
+                internal_index: output,
+            },
+        )]),
+    )
 }
 
 fn chain_edges(nodes: &[usize]) -> Vec<(usize, usize)> {
@@ -244,6 +274,90 @@ fn certified_application_of_a_partial_operator_fills_the_gaps() {
 }
 
 #[test]
+fn certified_session_matches_serial_for_a_partial_complex_operator() {
+    let sites = chain(6);
+    let state = random_state(&sites, true, 3, 121);
+    let operator = random_operator(&sites, &[1, 2, 4], &[(1, 2), (2, 4)], true, 3, 122);
+    let exact = apply_linear_operator(&operator, &state, ApplyOptions::naive())
+        .unwrap()
+        .to_dense()
+        .unwrap();
+    let options = CertifiedApplyOptions::new(1e-2 * exact.norm().unwrap());
+    let serial = apply_linear_operator_certified(&operator, &state, options).unwrap();
+
+    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+    let explicit = apply_linear_operator_certified_to_indices_on_session(
+        &operator,
+        &state,
+        &[],
+        &[],
+        options,
+        &mut session,
+    )
+    .unwrap();
+
+    assert_eq!(explicit.network().link_dims(), serial.network().link_dims());
+    assert_eq!(explicit.estimated_bytes(), serial.estimated_bytes());
+    assert_eq!(explicit.factor_bytes(), serial.factor_bytes());
+    let scale = exact.norm().unwrap().max(1.0);
+    assert!((explicit.bound() - serial.bound()).abs() <= 1e-12 * scale);
+    assert_eq!(explicit.step_bounds().len(), serial.step_bounds().len());
+    for (explicit_bound, serial_bound) in explicit.step_bounds().iter().zip(serial.step_bounds()) {
+        assert!((explicit_bound - serial_bound).abs() <= 1e-12 * scale);
+    }
+    let difference = explicit
+        .network()
+        .to_dense()
+        .unwrap()
+        .sub(&serial.network().to_dense().unwrap())
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(difference <= 1e-12 * scale);
+    assert!(dense_error(explicit.network(), &exact) <= explicit.bound() + 1e-12 * scale);
+}
+
+#[test]
+fn certified_session_rejects_tracked_inputs() {
+    let sites = chain(2);
+    let nodes = vec![0, 1];
+    let state = random_state(&sites, false, 2, 131);
+    let tracked_state = TreeTN::from_tensors(
+        nodes
+            .iter()
+            .map(|&node| {
+                let tensor = state
+                    .tensor(state.node_index(&node).unwrap())
+                    .unwrap()
+                    .clone();
+                if node == 0 {
+                    tensor.enable_grad().unwrap()
+                } else {
+                    tensor
+                }
+            })
+            .collect(),
+        nodes.clone(),
+    )
+    .unwrap();
+    let operator = random_operator(&sites, &[0], &[], false, 1, 132);
+    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+
+    let error = apply_linear_operator_certified_to_indices_on_session(
+        &operator,
+        &tracked_state,
+        &[],
+        &[],
+        CertifiedApplyOptions::new(1.0),
+        &mut session,
+    )
+    .unwrap_err();
+    assert!(matches!(error, CertifiedApplyError::InvalidOptions { .. }));
+}
+
+#[test]
 fn a_real_state_under_a_complex_operator_is_certified() {
     let sites = chain(5);
     let nodes: Vec<usize> = (0..5).collect();
@@ -267,6 +381,61 @@ fn a_single_site_is_applied_exactly_with_a_zero_bound() {
         .to_dense()
         .unwrap();
     assert!(dense_error(certified.network(), &exact) <= 1e-14 * exact.norm().unwrap());
+}
+
+#[test]
+fn one_site_compact_identity_enters_the_session_and_promotes_f32_state() {
+    let sites = chain(1);
+    let true_site = site(&sites, 0);
+    let state_tensor = IdxTensor::from_dense(vec![true_site.clone()], vec![1.0_f32, -2.0]).unwrap();
+    let state = TreeTN::from_tensors(vec![state_tensor], vec![0usize]).unwrap();
+    let operator = one_site_compact_identity_operator(&true_site);
+    let expected = state.to_dense().unwrap();
+
+    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+    let certified = apply_linear_operator_certified_to_indices_on_session(
+        &operator,
+        &state,
+        &[],
+        &[],
+        CertifiedApplyOptions::new(0.0),
+        &mut session,
+    )
+    .unwrap();
+
+    let result_node = certified.network().node_index(&0).unwrap();
+    assert!(certified.network().tensor(result_node).unwrap().is_f64());
+    let actual = certified.network().to_dense().unwrap();
+    assert_eq!(actual.indices(), expected.indices());
+    assert_eq!(actual.sub(&expected).unwrap().maxabs().unwrap(), 0.0);
+    assert_eq!(certified.bound(), 0.0);
+}
+
+#[test]
+fn one_site_compact_identity_checks_session_admission_for_tracked_state() {
+    let sites = chain(1);
+    let true_site = site(&sites, 0);
+    let state_tensor = IdxTensor::from_dense(vec![true_site.clone()], vec![1.0_f64, -2.0])
+        .unwrap()
+        .enable_grad()
+        .unwrap();
+    let state = TreeTN::from_tensors(vec![state_tensor], vec![0usize]).unwrap();
+    let operator = one_site_compact_identity_operator(&true_site);
+
+    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+    let error = apply_linear_operator_certified_to_indices_on_session(
+        &operator,
+        &state,
+        &[],
+        &[],
+        CertifiedApplyOptions::new(0.0),
+        &mut session,
+    )
+    .unwrap_err();
+
+    assert!(matches!(error, CertifiedApplyError::InvalidOptions { .. }));
 }
 
 #[test]

@@ -21,6 +21,7 @@ use tensor4all_partitionedtreetn::{
     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN, TreeTN,
 };
 use tensor4all_quanticstransform::{quantics_fourier_operator, FourierOptions};
+use tensor4all_tensorbackend::CpuEngine;
 use tensor4all_treetn::{apply_linear_operator_to_indices, ApplyOptions, LinearOperator};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -281,6 +282,7 @@ impl Case {
                     &SubsetOperatorOptions { unitary: true },
                     ReconstructionTolerance { rtol, atol: 0.0 },
                     &options,
+                    &mut CpuEngine::serial(),
                 )?)
             })
         };
@@ -435,6 +437,7 @@ fn dyadic_patches(
     }
     Ok(ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(leaves)?,
+        &mut CpuEngine::serial(),
     )?)
 }
 

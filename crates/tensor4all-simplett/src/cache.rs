@@ -9,7 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tensor4all_core::index_key::{FlatIndexer, IndexKey, IndexKeyError};
 
 use crate::einsum_helper::{matrix_times_col_vector, row_vector_times_matrix};
-use crate::error::{Result, SimpleTensorTrainError};
+use crate::error::{checked_link_right_site, Result, SimpleTensorTrainError};
 use crate::traits::{AbstractTensorTrain, TTScalar};
 use crate::types::{LocalIndex, MultiIndex, Tensor3, Tensor3Ops};
 
@@ -153,14 +153,21 @@ impl<T: TTScalar> TTCache<T> {
 
     /// Create a new TTCache with custom site dimensions
     ///
-    /// This allows treating a single tensor site as multiple logical indices.
+    /// Each entry in [`Self::site_dims`] records the logical dimensions that were
+    /// flattened into the corresponding tensor site. Their product must match
+    /// the site dimension.
+    ///
+    /// Evaluation still takes **one flat index per site**; the cache does not
+    /// map a multi-index to a flat index. A caller that wants to evaluate a
+    /// site as several logical indices must flatten a logical coordinate into
+    /// one flat index itself.
+    ///
     /// # Errors
     ///
     /// Returns [`SimpleTensorTrainError::InvalidOperation`] when `site_dims` has
     /// a different length than the train, when an entry is empty, when a
     /// dimension product overflows `usize`, or when a product does not match
     /// the corresponding site dimension.
-    ///
     pub fn with_site_dims<TT: AbstractTensorTrain<T>>(
         tt: &TT,
         site_dims: Vec<Vec<usize>>,
@@ -234,8 +241,13 @@ impl<T: TTScalar> TTCache<T> {
     }
 
     /// Get link dimension at position i (between site i and i+1)
-    pub fn link_dim(&self, i: usize) -> usize {
-        self.tensors[i + 1].left_dim()
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimpleTensorTrainError::IndexOutOfBounds`] when `i + 1 >= len()`.
+    pub fn link_dim(&self, i: usize) -> Result<usize> {
+        let right = checked_link_right_site(i, self.len())?;
+        Ok(self.tensors[right].left_dim())
     }
 
     /// Clear all cached values

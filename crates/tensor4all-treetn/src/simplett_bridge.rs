@@ -473,10 +473,13 @@ where
     };
 
     let tt = treetn_to_tensor_train::<T>(treetn)?;
-    if !(weights.len() == tt.site_dim(position)) {
+    let position_site_dim = tt
+        .site_dim(position)
+        .map_err(|e| anyhow::anyhow!("weighted_remove_site_from_treetn_chain: {e}"))?;
+    if !(weights.len() == position_site_dim) {
         return Err(anyhow::anyhow!("weighted_remove_site_from_treetn_chain: weights length {} must match site dimension {}",
         weights.len(),
-        tt.site_dim(position)).into());
+        position_site_dim).into());
     };
 
     let reduced_site = weighted_site_matrix(tt.site_tensor(position), weights)?;
@@ -650,12 +653,12 @@ where
                 tt.len()));
             };
             for (site, index) in indices.iter().enumerate() {
-                if !(index.dim() == tt.site_dim(site)) {
+                if !(index.dim() == tt.site_dim(site)?) {
                     return Err(anyhow::anyhow!("tensor_train_to_treetn: site index {} has dim {} but tensor-train site {} has dim {}",
                     site,
                     index.dim(),
                     site,
-                    tt.site_dim(site)));
+                    tt.site_dim(site)?));
                 };
             }
             indices

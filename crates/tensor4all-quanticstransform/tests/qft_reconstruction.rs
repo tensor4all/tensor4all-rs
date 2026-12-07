@@ -15,10 +15,11 @@ use tensor4all_partitionedtreetn::{
     TreeTN,
 };
 use tensor4all_quanticstransform::{quantics_fourier_operator, FourierOptions};
+use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
 use tensor4all_treetn::{
-    apply_linear_operator_to_indices, bind_linear_operator_indices,
-    compose_exclusive_linear_operators, ApplyOptions, IndexMapping, LinearOperator,
-    RestructureOptions, SiteIndexNetwork,
+    apply_linear_operator_to_indices, apply_linear_operator_to_indices_on_session,
+    bind_linear_operator_indices, compose_exclusive_linear_operators, ApplyOptions, IndexMapping,
+    LinearOperator, RestructureOptions, SiteIndexNetwork,
 };
 
 const TOL: f64 = 1e-8;
@@ -92,6 +93,7 @@ fn target_of(tree: TreeTN<IdxTensor, usize>) -> ReconstructionTarget {
     ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree).expect("subdomain"))
             .expect("partition"),
+        &mut CpuEngine::serial(),
     )
     .expect("target")
 }
@@ -263,6 +265,7 @@ fn partitioned_target(tree: &TreeTN<IdxTensor, usize>, site: &DynIndex) -> Recon
     };
     ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![patch(0), patch(1)]).expect("partition"),
+        &mut CpuEngine::serial(),
     )
     .expect("target")
 }
@@ -826,6 +829,7 @@ fn dyadic_input_leaves(
         .collect::<Vec<_>>();
     ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(leaves).expect("partition"),
+        &mut CpuEngine::serial(),
     )
     .expect("target")
 }
@@ -910,6 +914,7 @@ fn schedule_exact(
             max_work_items,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect("schedule")
 }
@@ -1041,6 +1046,7 @@ fn merge_refine_schedule_rejects_invalid_geometry() {
         &SubsetOperatorOptions { unitary: true },
         ReconstructionTolerance::default(),
         &MergeRefineOptions::default(),
+        &mut CpuEngine::serial(),
     )
     .expect_err("non-binary selection");
     assert!(error.to_string().contains("binary selected indices"));
@@ -1058,6 +1064,7 @@ fn merge_refine_schedule_rejects_invalid_geometry() {
             max_work_items: 16,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect_err("output depth beyond the selection");
     assert!(error.to_string().contains("output_depth"));
@@ -1075,6 +1082,7 @@ fn merge_refine_schedule_rejects_invalid_geometry() {
             max_work_items: 3,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect_err("work limit below the leaf count");
     assert!(error.to_string().contains("max_work_items"));
@@ -1089,6 +1097,7 @@ fn merge_refine_schedule_rejects_invalid_geometry() {
         .expect("nonzero leaf");
     let incomplete = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![partial]).expect("partition"),
+        &mut CpuEngine::serial(),
     )
     .expect("target");
     let error = schedule_merge_refine(
@@ -1099,6 +1108,7 @@ fn merge_refine_schedule_rejects_invalid_geometry() {
         &SubsetOperatorOptions { unitary: true },
         ReconstructionTolerance::default(),
         &MergeRefineOptions::default(),
+        &mut CpuEngine::serial(),
     )
     .expect_err("missing input leaf");
     assert!(error
@@ -1110,6 +1120,7 @@ fn merge_refine_schedule_rejects_invalid_geometry() {
     // as a single item.
     let unrestricted = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![full.clone()]).expect("partition"),
+        &mut CpuEngine::serial(),
     )
     .expect("target");
     let result = schedule_merge_refine(
@@ -1123,6 +1134,7 @@ fn merge_refine_schedule_rejects_invalid_geometry() {
             atol: 0.0,
         },
         &MergeRefineOptions::default(),
+        &mut CpuEngine::serial(),
     )
     .expect("the whole domain is one leaf");
     assert_eq!(result.report().applied_operator_count, 1);
@@ -1139,6 +1151,7 @@ fn merge_refine_schedule_rejects_invalid_geometry() {
     .expect("patch");
     let skipped = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![skipped]).expect("partition"),
+        &mut CpuEngine::serial(),
     )
     .expect("target");
     let error = schedule_merge_refine(
@@ -1149,6 +1162,7 @@ fn merge_refine_schedule_rejects_invalid_geometry() {
         &SubsetOperatorOptions { unitary: true },
         ReconstructionTolerance::default(),
         &MergeRefineOptions::default(),
+        &mut CpuEngine::serial(),
     )
     .expect_err("a non-contiguous prefix is not a dyadic leaf");
     assert!(error.to_string().contains("contiguous prefix"));
@@ -1176,7 +1190,8 @@ fn merge_refine_schedule_checks_selected_coverage_in_each_spectator_cell() {
     // The two input leaves disagree on the spectator coordinate.
     let input =
         PartitionedTreeTN::from_subdomains(vec![leaf(0, 0), leaf(1, 1)]).expect("partition");
-    let preimage = ReconstructionTarget::from_partition(&input).expect("target");
+    let preimage =
+        ReconstructionTarget::from_partition(&input, &mut CpuEngine::serial()).expect("target");
     let operator = one_site_matrix(&selected, [1.0, 0.0, 0.0, 1.0]);
 
     let error = schedule_merge_refine(
@@ -1187,6 +1202,7 @@ fn merge_refine_schedule_checks_selected_coverage_in_each_spectator_cell() {
         &SubsetOperatorOptions { unitary: true },
         ReconstructionTolerance::default(),
         &MergeRefineOptions::default(),
+        &mut CpuEngine::serial(),
     )
     .expect_err("each spectator cell is missing a selected leaf");
     assert!(error
@@ -1203,6 +1219,7 @@ fn merge_refine_schedule_checks_selected_coverage_in_each_spectator_cell() {
             coverage: CoverageContract::ZeroForMissingLeaves,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .unwrap();
     let (indices, values) = dense_of_regions(&result);
@@ -1231,6 +1248,7 @@ fn merge_refine_schedule_keeps_shared_spectator_constraints() {
     };
     let preimage = ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(vec![leaf(0), leaf(1)]).expect("partition"),
+        &mut CpuEngine::serial(),
     )
     .expect("target");
     let operator = one_site_matrix(&selected, [1.0, 0.0, 0.0, 1.0]);
@@ -1300,6 +1318,7 @@ fn schedule_rank_limited(
             merge_policy: MergePolicy::RankGoal(target_bond_dim.try_into().unwrap()),
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect("schedule")
 }
@@ -1544,6 +1563,7 @@ fn merge_refine_schedule_without_a_goal_never_drops_a_small_contribution() {
             max_work_items: 8,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect("schedule");
     let report = result.report().clone();
@@ -1675,6 +1695,7 @@ fn merge_refine_schedule_rejects_a_term_budget_it_cannot_keep() {
             max_terms: 2,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect_err("two terms cannot hold four leaves");
     assert!(matches!(
@@ -1709,6 +1730,7 @@ fn schedule_with_application(
             application: OperatorApplication::Measured(apply_options),
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
 }
 
@@ -1844,7 +1866,8 @@ fn spectator_splits_charge_each_original_application_error_once() {
         .collect(),
     )
     .unwrap();
-    let preimage = ReconstructionTarget::from_partition(&partition).unwrap();
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
     let selection = [sites[0].clone(), sites[2].clone()];
     let operator = identity_plus_scaled_x_tensor(&selection, 0.1)
         .rename_nodes(&[(0, 0), (1, 2)])
@@ -1878,9 +1901,14 @@ fn spectator_splits_charge_each_original_application_error_once() {
         })
         .collect();
     let approximate = ApplyOptions::zipup().with_max_bond_dim(1);
+    // The scheduler measures each leaf with the session kernels. The reference
+    // rounds on the implicit route, which canonicalizes the operator through the
+    // spectator identity, so the session Zip-up must reproduce its error (#1655).
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
     let mut application_error = 0.0;
     for patch in partition.values() {
-        let exact = apply_linear_operator_to_indices(
+        let exact = apply_linear_operator_to_indices_on_session(
             &operator,
             patch.data(),
             &inputs,
@@ -1890,6 +1918,7 @@ fn spectator_splits_charge_each_original_application_error_once() {
                 svd_policy: Some(tensor4all_core::SvdTruncationPolicy::new(0.0)),
                 ..ApplyOptions::zipup()
             },
+            &mut session,
         )
         .unwrap();
         let rounded = apply_linear_operator_to_indices(
@@ -1920,6 +1949,7 @@ fn spectator_splits_charge_each_original_application_error_once() {
                 application: OperatorApplication::Measured(approximate.clone()),
                 ..Default::default()
             },
+            &mut CpuEngine::serial(),
         )
         .unwrap();
         let report = result.report();
@@ -1976,6 +2006,7 @@ fn sparse_input_leaves(
         .collect::<Vec<_>>();
     ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(leaves).expect("partition"),
+        &mut CpuEngine::serial(),
     )
     .expect("target")
 }
@@ -2013,6 +2044,7 @@ fn merge_refine_schedule_accepts_sparse_leaves_only_under_an_explicit_contract()
             coverage: CoverageContract::Complete,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect_err("the default contract requires every leaf");
     assert!(error
@@ -2032,6 +2064,7 @@ fn merge_refine_schedule_accepts_sparse_leaves_only_under_an_explicit_contract()
             coverage: CoverageContract::ZeroForMissingLeaves,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect("sparse coverage");
     let complete_result = schedule_exact(&complete, &operator, &sites, None, 32);
@@ -2049,8 +2082,11 @@ fn merge_refine_schedule_accepts_sparse_leaves_only_under_an_explicit_contract()
 fn merge_refine_schedule_accepts_an_empty_preimage_under_the_zero_contract() {
     let r = 2usize;
     let sites: Vec<DynIndex> = (0..r).map(|_| DynIndex::new_dyn(2)).collect();
-    let empty = ReconstructionTarget::from_partition(&PartitionedTreeTN::<usize>::new())
-        .expect("empty target");
+    let empty = ReconstructionTarget::from_partition(
+        &PartitionedTreeTN::<usize>::new(),
+        &mut CpuEngine::serial(),
+    )
+    .expect("empty target");
     let operator = quantics_fourier_operator(r, FourierOptions::default()).expect("fourier");
 
     let result = schedule_merge_refine(
@@ -2064,6 +2100,7 @@ fn merge_refine_schedule_accepts_an_empty_preimage_under_the_zero_contract() {
             coverage: CoverageContract::ZeroForMissingLeaves,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect("an empty preimage is the zero target");
     let report = result.report();
@@ -2100,6 +2137,7 @@ fn leaf_target(
         .collect::<Vec<_>>();
     ReconstructionTarget::from_partition(
         &PartitionedTreeTN::from_subdomains(leaves).expect("partition"),
+        &mut CpuEngine::serial(),
     )
     .expect("target")
 }
@@ -2182,6 +2220,7 @@ fn merge_refine_schedule_handles_a_sparse_prefix_under_the_zero_contract() {
             coverage: CoverageContract::Complete,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect_err("half the domain does not cover the whole selection");
     assert!(error
@@ -2199,6 +2238,7 @@ fn merge_refine_schedule_handles_a_sparse_prefix_under_the_zero_contract() {
             coverage: CoverageContract::ZeroForMissingLeaves,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect("the missing half is an explicit zero");
     assert_eq!(result.report().applied_operator_count, 1);
@@ -2236,6 +2276,7 @@ fn merge_refine_schedule_enforces_the_work_limit_on_every_level() {
             max_work_items: 5,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect_err("six live items exceed the limit of five");
     assert!(matches!(
@@ -2496,8 +2537,9 @@ fn two_axis_fourier_operator(sites: &[DynIndex]) -> LinearOperator<IdxTensor, us
     chain_axis_fourier_operator(&[2, 2], sites)
 }
 
-/// A compact identity MPO with unit links, preserving every logical site.
-fn chain_identity_operator(sites: &[DynIndex]) -> LinearOperator<IdxTensor, usize> {
+/// An identity MPO with unit links, preserving every logical site. Its node
+/// tensors are dense, or compact diagonals when `compact` is set.
+fn chain_identity_operator(sites: &[DynIndex], compact: bool) -> LinearOperator<IdxTensor, usize> {
     let links: Vec<_> = (1..sites.len()).map(|_| DynIndex::new_dyn(1)).collect();
     let mut inputs = HashMap::new();
     let mut outputs = HashMap::new();
@@ -2507,8 +2549,12 @@ fn chain_identity_operator(sites: &[DynIndex]) -> LinearOperator<IdxTensor, usiz
         .map(|(node, site)| {
             let input = DynIndex::new_dyn(2);
             let output = DynIndex::new_dyn(2);
-            let mut tensor =
-                IdxTensor::from_diag(vec![input.clone(), output.clone()], vec![1.0; 2]).unwrap();
+            let pair = vec![input.clone(), output.clone()];
+            let mut tensor = if compact {
+                IdxTensor::from_diag(pair, vec![1.0; 2]).unwrap()
+            } else {
+                IdxTensor::from_dense(pair, vec![1.0, 0.0, 0.0, 1.0]).unwrap()
+            };
             for link in node
                 .checked_sub(1)
                 .and_then(|previous| links.get(previous))
@@ -2558,24 +2604,29 @@ fn tolerance_schedule_selects_the_cheaper_axis_and_stops_the_other() {
     let tree = mps(&sites, &values);
     let preimage = partitioned_target(&tree, &sites[0]);
     let groups = axis_groups(&[2, 1], &sites);
-    let result = schedule_merge_refine(
-        &preimage,
-        &0,
-        &chain_identity_operator(&sites),
-        &sites,
-        &SubsetOperatorOptions { unitary: true },
-        ReconstructionTolerance {
-            rtol: 1e-10,
-            atol: 0.0,
-        },
-        &MergeRefineOptions {
-            merge_policy: MergePolicy::Tolerance,
-            coordinate_groups: Some(groups.clone()),
-            output_depth: Some(1),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let schedule = |operator| {
+        schedule_merge_refine(
+            &preimage,
+            &0,
+            &operator,
+            &sites,
+            &SubsetOperatorOptions { unitary: true },
+            ReconstructionTolerance {
+                rtol: 1e-10,
+                atol: 0.0,
+            },
+            &MergeRefineOptions {
+                merge_policy: MergePolicy::Tolerance,
+                coordinate_groups: Some(groups.clone()),
+                output_depth: Some(1),
+                ..Default::default()
+            },
+            &mut CpuEngine::serial(),
+        )
+    };
+    // Compact identity operator factors are handled by the structured session
+    // route and must preserve the dense result through the schedule.
+    let result = schedule(chain_identity_operator(&sites, true)).unwrap();
     assert_eq!(axis_depths(&result, &groups), vec![vec![0, 1]; 2]);
     assert_eq!(result.report().refined_regions, 1);
     assert_eq!(result.report().stopped_regions, 1);
@@ -2643,6 +2694,7 @@ fn merge_refine_schedule_transforms_two_coordinate_axes_in_one_level() {
             max_work_items: 64,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect("partial schedule");
     assert_eq!(partial.report().region_count, 4);
@@ -2670,6 +2722,7 @@ fn merge_refine_schedule_transforms_two_coordinate_axes_in_one_level() {
             max_work_items: 64,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect("full schedule");
     assert_eq!(full.report().applied_operator_count, 16);
@@ -2752,6 +2805,7 @@ fn merge_refine_schedule_computes_only_the_selected_output_regions() {
             output_regions: Some(vec![OutputRegion::new(r, 0)]),
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect("selected schedule");
     let report = selected.report().clone();
@@ -2799,6 +2853,7 @@ fn merge_refine_schedule_rejects_an_invalid_output_selection() {
                 output_regions,
                 ..Default::default()
             },
+            &mut CpuEngine::serial(),
         )
     };
 
@@ -2855,6 +2910,7 @@ fn merge_refine_schedule_selects_an_output_region_across_two_axes_with_sparse_in
                 output_regions,
                 ..Default::default()
             },
+            &mut CpuEngine::serial(),
         )
     };
 
@@ -2910,6 +2966,7 @@ fn merge_refine_schedule_rejects_inconsistent_coordinate_groups() {
             )]),
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect_err("inputs and outputs must be the same indices");
     assert!(error.to_string().contains("same full indices"));
@@ -2926,6 +2983,7 @@ fn merge_refine_schedule_rejects_inconsistent_coordinate_groups() {
             coordinate_groups: Some(vec![CoordinateGroup::new(sites[0..2].to_vec())]),
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect_err("every selected index must be assigned exactly once");
     assert!(error
@@ -3051,6 +3109,7 @@ fn merge_refine_schedule_stops_both_axes_when_the_merged_candidate_fits_the_goal
                     .unwrap_or_default(),
                 ..Default::default()
             },
+            &mut CpuEngine::serial(),
         )
         .expect("schedule")
     };
@@ -3130,6 +3189,7 @@ fn merge_refine_schedule_stops_three_axes_when_the_merged_candidate_fits_the_goa
             merge_policy: MergePolicy::RankGoal(64_usize.try_into().unwrap()),
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )
     .expect("schedule");
     let report = result.report().clone();

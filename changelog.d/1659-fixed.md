@@ -1,0 +1,1 @@
+- `tensor4all-treetn`: the session Zip-up now propagates the gauge across a compact spectator identity between the operator's nodes, so the session route matches the implicit route on the #1655 fixture (per-patch error against the exact image, bond cap 1: 1.6865e-2 → 1.3000e-2, 1.7004e-2 → 1.3039e-2, 7.3838e-1 → 7.3832e-1).

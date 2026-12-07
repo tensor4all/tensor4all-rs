@@ -81,7 +81,8 @@ pub use named_graph::NamedGraph;
 pub use node_name_network::{CanonicalizeEdges, NodeNameNetwork};
 pub use operator::{
     apply_linear_operator, apply_linear_operator_certified,
-    apply_linear_operator_certified_to_indices, apply_linear_operator_to_indices,
+    apply_linear_operator_certified_to_indices,
+    apply_linear_operator_certified_to_indices_on_session, apply_linear_operator_to_indices,
     apply_linear_operator_to_indices_on_session, apply_linear_operator_to_numbered_tags,
     are_exclusive_operators, bind_linear_operator_indices, build_identity_operator_tensor,
     compose_exclusive_linear_operators, compose_exclusive_linear_operators_on_session,
@@ -112,6 +113,7 @@ pub use treetn::{
     factorize_tensor_to_treetn_with_on_session,
     fit_sum,
     fit_sum_with_report,
+    fit_sum_with_report_on_session,
     fix_and_remove_site,
     get_boundary_edges,
     hadamard,
@@ -144,6 +146,7 @@ pub use treetn::{
     PartialContractionSpec,
     PerAddCutoff,
     ScheduledSwapStep,
+    SessionTruncateUpdater,
     SumEngine,
     SwapOptions,
     SwapSchedule,
@@ -159,8 +162,8 @@ pub use linsolve::{
     relative_linear_system_residual, relative_linear_system_residual_on_session, square_linsolve,
     square_linsolve_on_session, EnvironmentCache, GmresToleranceMode, LinsolveOptions,
     LinsolveVerifyReport, LocalSolver, NetworkTopology, NodeVerifyDetail, ProjectedOperator,
-    ProjectedState, ResidualCheck, ResidualEnrichment, ResidualEnrichmentRangeError,
-    SquareLinsolveResult, SquareLinsolveUpdater,
+    ProjectedState, ResidualCheck, ResidualCheckError, ResidualEnrichment,
+    ResidualEnrichmentRangeError, SquareLinsolveResult, SquareLinsolveUpdater,
 };
 
 use petgraph::graph::NodeIndex;

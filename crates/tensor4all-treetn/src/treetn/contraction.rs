@@ -49,9 +49,10 @@ use anyhow::{Context, Result};
 use crate::algorithm::CanonicalForm;
 use tensor4all_core::legacy::default_cpu_execution_context;
 use tensor4all_core::{
-    contract_pair_on_session, factorize_in, factorize_on_session, validate_svd_truncation_options,
-    AnyScalar, Canonical, FactorizeAlg, FactorizeOptions, IndexLike, PairwiseContractionOptions,
-    SvdTruncationPolicy, TensorContractionLike, TensorFactorizationLike, TensorIndex, TensorLike,
+    contract_pair_on_session, contract_with_options_on_session, factorize_in, factorize_on_session,
+    validate_svd_truncation_options, AnyScalar, Canonical, FactorizeAlg, FactorizeOptions,
+    IndexLike, PairwiseContractionOptions, SvdTruncationPolicy, TensorContractionLike,
+    TensorFactorizationLike, TensorIndex, TensorLike,
 };
 use tensor4all_tensorbackend::ExecutionContext;
 
@@ -265,6 +266,30 @@ where
         tensor.scale(scalar).map_err(anyhow::Error::from)
     }
 
+    /// Linear combination `a * lhs + b * rhs`.
+    fn axpby(&self, lhs: &T, a: AnyScalar, rhs: &T, b: AnyScalar) -> Result<T> {
+        lhs.axpby(a, rhs, b).map_err(anyhow::Error::from)
+    }
+
+    /// Frobenius norm of `tensor`.
+    fn tensor_norm(&self, tensor: &T) -> Result<f64> {
+        tensor.norm().map_err(anyhow::Error::from)
+    }
+
+    /// Add a new dimension-one axis `index` at `axis` (the singleton-boundary
+    /// move of `factorize_allowing_empty_side`).
+    fn stack_new_index(&self, tensor: &T, index: T::Index, axis: isize) -> Result<T> {
+        T::stack_along_new_index(&[tensor], index, axis).map_err(anyhow::Error::from)
+    }
+
+    /// Select `position` of the dimension-one axis `index` (the inverse
+    /// singleton-boundary move).
+    fn select_position(&self, tensor: &T, index: &T::Index, position: usize) -> Result<T> {
+        tensor
+            .select_indices(std::slice::from_ref(index), &[position])
+            .map_err(anyhow::Error::from)
+    }
+
     /// If `tensor` is a structured identity/bridge delta that this `LeafOps`
     /// implementation cannot contract directly, return its index equivalence
     /// classes so zip-up can apply it algebraically on the dense operands.
@@ -422,6 +447,33 @@ pub(crate) struct SessionViewLeaves<'a, 'session> {
     session: std::cell::RefCell<&'a mut tensor4all_tensorbackend::explicit::Session<'session>>,
 }
 
+/// Build the all-ones unit tensor on `indices` as a runtime-free host tensor.
+///
+/// Every `LeafOps::ones` impl in this file (all the session-route leaves, and any future leaves
+/// type, session-based or not) should share this. Building on the host even when the caller
+/// holds a session is deliberate and admitted by the session-admission rules: a compact host
+/// tensor carries no execution runtime, so it needs no session to be created, and every session
+/// operation that later consumes it (`contract_pair_on_session`, ...) accepts runtime-free
+/// operands. Routing it through the session instead would make the leaf re-enter the caller's
+/// already-borrowed session (`RefCell` double borrow) or, on a scheduler-owned lane, wait on the
+/// lane that is currently running this leaf - a deadlock, not a fix.
+fn host_ones(indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
+    let len = indices.iter().try_fold(1usize, |acc, idx| {
+        acc.checked_mul(idx.dim())
+            .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
+    })?;
+    tensor4all_core::IdxTensor::from_dense_compact(indices.to_vec(), vec![1.0_f64; len])
+        .map_err(anyhow::Error::from)
+}
+
+fn contract_all_on_session(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    tensors: &[&tensor4all_core::IdxTensor],
+) -> Result<tensor4all_core::IdxTensor> {
+    contract_with_options_on_session(session, tensors, tensor4all_core::ContractionOptions::new())
+        .map_err(anyhow::Error::from)
+}
+
 impl<'a, 'session> SessionViewLeaves<'a, 'session> {
     pub(crate) fn new(
         session: &'a mut tensor4all_tensorbackend::explicit::Session<'session>,
@@ -449,6 +501,14 @@ impl<'a, 'session> SessionViewLeaves<'a, 'session> {
                 .map_err(anyhow::Error::from)
         })
     }
+
+    fn contract_all(
+        &self,
+        tensors: &[&tensor4all_core::IdxTensor],
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        contract_all_on_session(&mut session, tensors)
+    }
 }
 
 fn apply_structured_delta_block<T: TensorLike>(
@@ -467,8 +527,8 @@ fn apply_structured_delta_block<T: TensorLike>(
         match group.as_slice() {
             [u, v] => {
                 let a_inds = tensor_a.external_indices();
-                let a_has_u = a_inds.iter().any(|x| x.same_id(u));
-                let a_has_v = a_inds.iter().any(|x| x.same_id(v));
+                let a_has_u = a_inds.contains(u);
+                let a_has_v = a_inds.contains(v);
                 if a_has_u && !a_has_v {
                     tensor_a = tensor_a.replaceind(u, v)?;
                 } else if a_has_v && !a_has_u {
@@ -476,10 +536,10 @@ fn apply_structured_delta_block<T: TensorLike>(
                 } else {
                     for r in &mut r_list {
                         let r_inds = r.external_indices();
-                        if r_inds.iter().any(|x| x.same_id(u)) {
+                        if r_inds.contains(u) {
                             *r = r.replaceind(u, v)?;
                             break;
-                        } else if r_inds.iter().any(|x| x.same_id(v)) {
+                        } else if r_inds.contains(v) {
                             *r = r.replaceind(v, u)?;
                             break;
                         }
@@ -506,10 +566,10 @@ fn apply_structured_delta_block<T: TensorLike>(
             .context("Failed to contract dense operands across structured delta")?
     };
     for leg in dummy_legs {
-        let in_c = c_temp.external_indices().iter().any(|x| x.same_id(&leg));
+        let in_c = c_temp.external_indices().contains(&leg);
         if in_c {
             c_temp = sum_out_identity_legs(&c_temp, std::slice::from_ref(&leg), leaves)?;
-        } else if !orphan_legs.iter().any(|x| x.same_id(&leg)) {
+        } else if !orphan_legs.contains(&leg) {
             let ones = leaves.ones(std::slice::from_ref(&leg))?;
             c_temp = leaves.outer_product(&c_temp, &ones)?;
         }
@@ -525,12 +585,7 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         tensor.delta_index_groups()
     }
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
-        let len = indices.iter().try_fold(1usize, |acc, idx| {
-            acc.checked_mul(idx.dim())
-                .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
-        })?;
-        tensor4all_core::IdxTensor::from_dense_compact(indices.to_vec(), vec![1.0_f64; len])
-            .map_err(anyhow::Error::from)
+        host_ones(indices)
     }
 
     fn scale(
@@ -540,6 +595,49 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
     ) -> Result<tensor4all_core::IdxTensor> {
         let mut session = self.session.borrow_mut();
         tensor4all_core::scale_on_session(&mut session, tensor, scalar).map_err(anyhow::Error::from)
+    }
+
+    fn axpby(
+        &self,
+        lhs: &tensor4all_core::IdxTensor,
+        a: AnyScalar,
+        rhs: &tensor4all_core::IdxTensor,
+        b: AnyScalar,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::axpby_on_session(&mut session, lhs, a, rhs, b).map_err(anyhow::Error::from)
+    }
+
+    fn tensor_norm(&self, tensor: &tensor4all_core::IdxTensor) -> Result<f64> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::norm_on_session(&mut session, tensor).map_err(anyhow::Error::from)
+    }
+
+    fn stack_new_index(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+        index: tensor4all_core::DynIndex,
+        axis: isize,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::stack_along_new_index_on_session(&mut session, &[tensor], index, axis)
+            .map_err(anyhow::Error::from)
+    }
+
+    fn select_position(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+        index: &tensor4all_core::DynIndex,
+        position: usize,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::select_indices_on_session(
+            &mut session,
+            tensor,
+            std::slice::from_ref(index),
+            &[position],
+        )
+        .map_err(anyhow::Error::from)
     }
 
     fn contract_pair(
@@ -554,28 +652,15 @@ impl LeafOps<tensor4all_core::IdxTensor> for SessionViewLeaves<'_, '_> {
         &self,
         tensors: &[tensor4all_core::IdxTensor],
     ) -> Result<tensor4all_core::IdxTensor> {
-        if tensors.len() == 1 {
-            return Ok(tensors[0].clone());
-        }
-        let mut acc = self.contract(&tensors[0], &tensors[1])?;
-        for tensor in &tensors[2..] {
-            acc = self.contract(&acc, tensor)?;
-        }
-        Ok(acc)
+        let refs = tensors.iter().collect::<Vec<_>>();
+        self.contract_all(&refs)
     }
 
     fn contract_refs(
         &self,
         tensors: &[&tensor4all_core::IdxTensor],
     ) -> Result<tensor4all_core::IdxTensor> {
-        if tensors.len() == 1 {
-            return Ok(tensors[0].clone());
-        }
-        let mut acc = self.contract(tensors[0], tensors[1])?;
-        for tensor in &tensors[2..] {
-            acc = self.contract(&acc, tensor)?;
-        }
-        Ok(acc)
+        self.contract_all(tensors)
     }
 
     fn outer_product(
@@ -655,6 +740,14 @@ impl<'a, 'b, 'session> SharedSessionLeaves<'a, 'b, 'session> {
         contract_pair_on_session(&mut session, lhs, rhs, PairwiseContractionOptions::new())
             .map_err(anyhow::Error::from)
     }
+
+    fn contract_all(
+        &self,
+        tensors: &[&tensor4all_core::IdxTensor],
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        contract_all_on_session(&mut session, tensors)
+    }
 }
 
 impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
@@ -665,12 +758,7 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
         tensor.delta_index_groups()
     }
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
-        let len = indices.iter().try_fold(1usize, |acc, idx| {
-            acc.checked_mul(idx.dim())
-                .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
-        })?;
-        tensor4all_core::IdxTensor::from_dense_compact(indices.to_vec(), vec![1.0_f64; len])
-            .map_err(anyhow::Error::from)
+        host_ones(indices)
     }
 
     fn scale(
@@ -680,6 +768,49 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
     ) -> Result<tensor4all_core::IdxTensor> {
         let mut session = self.session.borrow_mut();
         tensor4all_core::scale_on_session(&mut session, tensor, scalar).map_err(anyhow::Error::from)
+    }
+
+    fn axpby(
+        &self,
+        lhs: &tensor4all_core::IdxTensor,
+        a: AnyScalar,
+        rhs: &tensor4all_core::IdxTensor,
+        b: AnyScalar,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::axpby_on_session(&mut session, lhs, a, rhs, b).map_err(anyhow::Error::from)
+    }
+
+    fn tensor_norm(&self, tensor: &tensor4all_core::IdxTensor) -> Result<f64> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::norm_on_session(&mut session, tensor).map_err(anyhow::Error::from)
+    }
+
+    fn stack_new_index(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+        index: tensor4all_core::DynIndex,
+        axis: isize,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::stack_along_new_index_on_session(&mut session, &[tensor], index, axis)
+            .map_err(anyhow::Error::from)
+    }
+
+    fn select_position(
+        &self,
+        tensor: &tensor4all_core::IdxTensor,
+        index: &tensor4all_core::DynIndex,
+        position: usize,
+    ) -> Result<tensor4all_core::IdxTensor> {
+        let mut session = self.session.borrow_mut();
+        tensor4all_core::select_indices_on_session(
+            &mut session,
+            tensor,
+            std::slice::from_ref(index),
+            &[position],
+        )
+        .map_err(anyhow::Error::from)
     }
 
     fn contract_pair(
@@ -694,28 +825,15 @@ impl LeafOps<tensor4all_core::IdxTensor> for SharedSessionLeaves<'_, '_, '_> {
         &self,
         tensors: &[tensor4all_core::IdxTensor],
     ) -> Result<tensor4all_core::IdxTensor> {
-        if tensors.len() == 1 {
-            return Ok(tensors[0].clone());
-        }
-        let mut acc = self.contract(&tensors[0], &tensors[1])?;
-        for tensor in &tensors[2..] {
-            acc = self.contract(&acc, tensor)?;
-        }
-        Ok(acc)
+        let refs = tensors.iter().collect::<Vec<_>>();
+        self.contract_all(&refs)
     }
 
     fn contract_refs(
         &self,
         tensors: &[&tensor4all_core::IdxTensor],
     ) -> Result<tensor4all_core::IdxTensor> {
-        if tensors.len() == 1 {
-            return Ok(tensors[0].clone());
-        }
-        let mut acc = self.contract(tensors[0], tensors[1])?;
-        for tensor in &tensors[2..] {
-            acc = self.contract(&acc, tensor)?;
-        }
-        Ok(acc)
+        self.contract_all(tensors)
     }
 
     fn outer_product(
@@ -789,6 +907,26 @@ where
         )
     }
 
+    fn canonicalize_unitary_with_identity_nodes(
+        &self,
+        tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
+        center: V,
+        identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
+        context_name: &str,
+    ) -> Result<()> {
+        if identity_nodes.is_empty() {
+            return self.canonicalize_unitary(tn, center, context_name);
+        }
+        let mut session = self.session.borrow_mut();
+        tn.canonicalize_impl_on_session_skipping_nodes(
+            [center],
+            CanonicalForm::Unitary,
+            context_name,
+            identity_nodes,
+            &mut session,
+        )
+    }
+
     fn truncate_unitary(
         &self,
         tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
@@ -827,6 +965,16 @@ where
         center: V,
         context_name: &str,
     ) -> Result<()>;
+
+    fn canonicalize_unitary_with_identity_nodes(
+        &self,
+        tn: &mut TreeTN<T, V>,
+        center: V,
+        _identity_nodes: &IdentityNodes<T::Index, V>,
+        context_name: &str,
+    ) -> Result<()> {
+        self.canonicalize_unitary(tn, center, context_name)
+    }
 
     fn truncate_unitary(
         &self,
@@ -892,6 +1040,26 @@ where
         )
     }
 
+    fn canonicalize_unitary_with_identity_nodes(
+        &self,
+        tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
+        center: V,
+        identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
+        context_name: &str,
+    ) -> Result<()> {
+        if identity_nodes.is_empty() {
+            return self.canonicalize_unitary(tn, center, context_name);
+        }
+        let mut session = self.session.borrow_mut();
+        tn.canonicalize_impl_on_session_skipping_nodes(
+            [center],
+            CanonicalForm::Unitary,
+            context_name,
+            identity_nodes,
+            &mut session,
+        )
+    }
+
     fn truncate_unitary(
         &self,
         tn: &mut TreeTN<tensor4all_core::IdxTensor, V>,
@@ -919,14 +1087,24 @@ where
     }
 }
 
+/// `SessionLeaves` deliberately keeps the trait defaults for `stack_new_index` and
+/// `select_position`: `tensor4all-core` has no context-scoped (`_in`) twin of
+/// `stack_along_new_index` / `select_indices` (only `stack_along_new_index_on_session` and
+/// `select_indices_on_session`, which need an explicit `Session` this route does not hold). The
+/// default builds the singleton-boundary tensor on the process-global route, and the next leaf
+/// operation re-adopts it into the context through `adopt_dense_readback` (see its docs), so the
+/// stacked index is the same as on the other routes.
 impl LeafOps<tensor4all_core::IdxTensor> for SessionLeaves {
+    // `stack_new_index` / `select_position` are deliberately NOT overridden:
+    // `SessionLeaves` holds an `ExecutionContext`, not a session, and these two
+    // moves are pure structural (layout) operations on a tensor that is already
+    // owned by that context - the trait default runs them on the tensor's own
+    // runtime. The session-borrowing leaves (`SessionViewLeaves`,
+    // `SharedSessionLeaves`) override them only to reuse the caller's single
+    // `&mut Session`. Adding `with_concrete_session` here would also add new
+    // implicit-engine sites (#1376 ratchet) for no behavioral gain.
     fn ones(&self, indices: &[tensor4all_core::DynIndex]) -> Result<tensor4all_core::IdxTensor> {
-        let len = indices.iter().try_fold(1usize, |acc, idx| {
-            acc.checked_mul(idx.dim())
-                .ok_or_else(|| anyhow::anyhow!("ones tensor size overflow"))
-        })?;
-        tensor4all_core::IdxTensor::from_dense_compact(indices.to_vec(), vec![1.0_f64; len])
-            .map_err(anyhow::Error::from)
+        host_ones(indices)
     }
 
     fn contract_pair(
@@ -1674,6 +1852,7 @@ where
         svd_policy: Option<SvdTruncationPolicy>,
         max_bond_dim: Option<usize>,
         topology_mode: ContractionTopology,
+        identity_nodes: &IdentityNodes<T::Index, V>,
         leaves: &dyn LeafOps<T>,
         center_ops: &dyn ZipupCenterOps<T, V>,
     ) -> Result<Self>
@@ -1704,9 +1883,10 @@ where
             chain[0].clone(),
             "contract_zipup: first operand QR",
         )?;
-        center_ops.canonicalize_unitary(
+        center_ops.canonicalize_unitary_with_identity_nodes(
             &mut tn_b,
             chain[0].clone(),
+            identity_nodes,
             "contract_zipup: second operand QR",
         )?;
         let tn_a = tn_a.sim_internal_inds();
@@ -1846,6 +2026,18 @@ where
             leaves
                 .contract_list(&[
                     remainder.clone(),
+                    penultimate_tensor_a.clone(),
+                    penultimate_tensor_b.clone(),
+                    last_tensor_a.clone(),
+                    last_tensor_b.clone(),
+                ])
+                .context("contract_zipup: final block contraction failed")?
+        } else if identity_nodes.contains_key(penultimate) || identity_nodes.contains_key(last) {
+            // A compact identity shares no leg with the other operand tensor
+            // of its tree, so it cannot be paired with it first; the
+            // multi-tensor planner contracts it against its own site block.
+            leaves
+                .contract_list(&[
                     penultimate_tensor_a.clone(),
                     penultimate_tensor_b.clone(),
                     last_tensor_a.clone(),
@@ -2149,6 +2341,7 @@ where
                     svd_policy,
                     max_bond_dim,
                     topology_mode,
+                    identity_nodes,
                     leaves,
                     center_ops,
                 )?;
@@ -2358,7 +2551,7 @@ where
             };
             let remaining_orphans: Vec<_> = orphan_legs
                 .into_iter()
-                .filter(|leg| c_temp.external_indices().iter().any(|x| x.same_id(leg)))
+                .filter(|leg| c_temp.external_indices().contains(leg))
                 .collect();
             if !remaining_orphans.is_empty() {
                 c_temp = sum_out_identity_legs(&c_temp, &remaining_orphans, leaves)?;
@@ -2455,12 +2648,7 @@ where
             };
             let remaining_orphans: Vec<_> = orphan_legs
                 .into_iter()
-                .filter(|leg| {
-                    root_result
-                        .external_indices()
-                        .iter()
-                        .any(|x| x.same_id(leg))
-                })
+                .filter(|leg| root_result.external_indices().contains(leg))
                 .collect();
             if !remaining_orphans.is_empty() {
                 root_result = sum_out_identity_legs(&root_result, &remaining_orphans, leaves)?;
@@ -2507,12 +2695,7 @@ where
                 };
                 let remaining_orphans: Vec<_> = orphan_legs
                     .into_iter()
-                    .filter(|leg| {
-                        root_result
-                            .external_indices()
-                            .iter()
-                            .any(|x| x.same_id(leg))
-                    })
+                    .filter(|leg| root_result.external_indices().contains(leg))
                     .collect();
                 if !remaining_orphans.is_empty() {
                     root_result = sum_out_identity_legs(&root_result, &remaining_orphans, leaves)?;
@@ -3810,6 +3993,35 @@ where
             "contract_on_session does not support ContractionMethod::Naive; use ContractionMethod::Zipup or ContractionMethod::Fit"
         ))),
     }
+}
+
+pub(crate) fn contract_fit_on_session_with_identity_nodes<V>(
+    tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
+    tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
+    center: &V,
+    options: ContractionOptions,
+    identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<tensor4all_core::IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    validate_contract_options(&options)?;
+    if options.method != ContractionMethod::Fit {
+        return Err(TreeTNOperationError::invalid_configuration(
+            anyhow::anyhow!(
+                "contract_fit_on_session_with_identity_nodes requires ContractionMethod::Fit"
+            ),
+        ));
+    }
+    super::fit::contract_fit_on_session_with_identity_nodes(
+        tn_a,
+        tn_b,
+        center,
+        fit_options_from(&options),
+        identity_nodes,
+        session,
+    )
 }
 
 /// Contract two TreeTNs using the specified method.

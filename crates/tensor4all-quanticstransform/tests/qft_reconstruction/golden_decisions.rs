@@ -299,6 +299,7 @@ fn golden_two_axis_exact_and_rank_goal_decisions() {
                 output_regions: selected.then(|| vec![selection.clone()]),
                 ..Default::default()
             },
+            &mut CpuEngine::serial(),
         )
         .unwrap();
         check(&result, &groups, expected_text, expected_floats);
@@ -447,6 +448,7 @@ fn golden_single_axis_exact_and_rank_goal_decisions() {
                 merge_policy: policy,
                 ..Default::default()
             },
+            &mut CpuEngine::serial(),
         )
         .unwrap();
         check(&result, &groups, expected_text, expected_floats);

@@ -12,6 +12,7 @@ use tensor4all_partitionedtreetn::{
     },
     PartitionedTreeTN, Projector, SubDomainTreeTN, TreeTN,
 };
+use tensor4all_tensorbackend::CpuEngine;
 use tensor4all_treetn::{IndexMapping, LinearOperator};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -31,8 +32,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
         .collect::<Result<Vec<_>, _>>()?;
-    let preimage =
-        ReconstructionTarget::from_partition(&PartitionedTreeTN::from_subdomains(leaves)?)?;
+    let preimage = ReconstructionTarget::from_partition(
+        &PartitionedTreeTN::from_subdomains(leaves)?,
+        &mut CpuEngine::serial(),
+    )?;
 
     // A normalized Hadamard transform written as a one-node MPO.
     let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
@@ -73,6 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             atol: 0.0,
         },
         &MergeRefineOptions::default(),
+        &mut CpuEngine::serial(),
     )?;
 
     // One complete transform per input leaf, one level, one addition per child.
@@ -108,6 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             merge_policy: MergePolicy::Tolerance,
             ..Default::default()
         },
+        &mut CpuEngine::serial(),
     )?;
     assert_eq!(tolerant.report().region_count, 1);
     let dense = tolerant.into_partition()?.to_treetn()?.to_dense()?;

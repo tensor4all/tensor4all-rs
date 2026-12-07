@@ -17,6 +17,7 @@ use tensor4all_quanticstransform::{
     patched_fourier_transform, quantics_fourier_operator_multiaxis, AxisBit, FourierOptions,
     MergePolicy, PatchedFourierOptions,
 };
+use tensor4all_tensorbackend::CpuEngine;
 use tensor4all_treetn::{
     CachedEvaluatorOptions, EvaluationHint, RestructureOptions, SiteIndexNetwork, SwapOptions,
     TreeTN, TreeTNCachedEvaluator, TruncationOptions,
@@ -301,7 +302,7 @@ pub(crate) fn run_case(
     // Time the scheduler separately from the operator and target preparation.
     // Then exercise the public Fourier front end with the same policy.
     let schedule_seconds = if runs == Runs::ScheduleAndFrontEnd {
-        let preimage = ReconstructionTarget::from_partition(&state)?;
+        let preimage = ReconstructionTarget::from_partition(&state, &mut CpuEngine::serial())?;
         let mut schedule = options.merge_refine.clone();
         schedule.coordinate_groups = Some(axes.iter().cloned().map(CoordinateGroup::new).collect());
         let schedule_start = Instant::now();
@@ -313,6 +314,7 @@ pub(crate) fn run_case(
             &SubsetOperatorOptions { unitary: true },
             options.tolerance,
             &schedule,
+            &mut CpuEngine::serial(),
         )?;
         let schedule_seconds = schedule_start.elapsed().as_secs_f64();
         assert!(scheduled.report().error_bound <= scheduled.report().absolute_tolerance);
@@ -323,7 +325,14 @@ pub(crate) fn run_case(
     };
     drop(operator);
     let frontend_start = Instant::now();
-    let result = patched_fourier_transform(&state, &0, &axes, FourierOptions::forward(), &options)?;
+    let result = patched_fourier_transform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &options,
+        &mut CpuEngine::serial(),
+    )?;
     let frontend_seconds = frontend_start.elapsed().as_secs_f64();
     eprintln!("front end finished in {frontend_seconds} seconds");
     let report = result.report();

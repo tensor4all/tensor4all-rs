@@ -4,6 +4,7 @@ use tensor4all_partitionedtreetn::{
     reconstruction::*, PartitionedTreeTN, PartitionedTreeTNError, PatchSplitStrategy, Projector,
     SubDomainTreeTN, TreeTN,
 };
+use tensor4all_tensorbackend::CpuEngine;
 
 fn diagonal<T: TensorElement + From<f64>>(weights: &[T]) -> SubDomainTreeTN {
     let n = weights.len();
@@ -34,8 +35,11 @@ fn diagonal<T: TensorElement + From<f64>>(weights: &[T]) -> SubDomainTreeTN {
 }
 
 fn target(patch: &SubDomainTreeTN) -> ReconstructionTarget {
-    ReconstructionTarget::from_partition(&PartitionedTreeTN::from_subdomain(patch.clone()).unwrap())
-        .unwrap()
+    ReconstructionTarget::from_partition(
+        &PartitionedTreeTN::from_subdomain(patch.clone()).unwrap(),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap()
 }
 
 fn result_dense(
@@ -243,7 +247,8 @@ fn global_reference_is_pinned_when_small_patch_is_dropped() {
             .collect(),
     )
     .unwrap();
-    let prepared = ReconstructionTarget::from_partition(&partition).unwrap();
+    let prepared =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
     // Later caller mutation cannot change the snapshotted target.
     partition = PartitionedTreeTN::new();
     assert_eq!(partition.len(), 0);
@@ -283,7 +288,8 @@ fn no_merge_gain_preserves_superposition() {
         })
         .collect();
     let partition = PartitionedTreeTN::from_subdomains(patches).unwrap();
-    let prepared = ReconstructionTarget::from_partition(&partition).unwrap();
+    let prepared =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
     let output = reconstruct(&prepared, &0, Default::default(), &Default::default()).unwrap();
     assert_eq!(output.report().region_count, 1);
     assert_eq!(output.report().term_count, 2);
@@ -328,7 +334,8 @@ fn productive_merges_recover_constant_from_nonuniform_patches() {
             .collect(),
     )
     .unwrap();
-    let prepared = ReconstructionTarget::from_partition(&partition).unwrap();
+    let prepared =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
     let output = reconstruct(
         &prepared,
         &1,
@@ -446,7 +453,11 @@ fn product_target_rejects_overlaps_shared_indices_and_mixed_dtypes() {
 
 #[test]
 fn validates_options_before_empty_and_zero_shortcuts() {
-    let empty = ReconstructionTarget::from_partition(&PartitionedTreeTN::<usize>::new()).unwrap();
+    let empty = ReconstructionTarget::from_partition(
+        &PartitionedTreeTN::<usize>::new(),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
     for value in [-1.0, f64::NAN, f64::INFINITY] {
         for tolerance in [
             ReconstructionTolerance {
@@ -800,7 +811,7 @@ fn nonfinite_target_norms_and_overflowing_allowances_are_rejected() {
     .unwrap();
     let partition =
         PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree).unwrap()).unwrap();
-    assert!(ReconstructionTarget::from_partition(&partition).is_err());
+    assert!(ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).is_err());
     let original = diagonal(&[2.0, 3.0]);
     assert!(matches!(
         reconstruct(

@@ -10,6 +10,7 @@ use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN
 use tensor4all_quanticstransform::{
     patched_fourier_transform, FourierOptions, PatchedFourierOptions,
 };
+use tensor4all_tensorbackend::CpuEngine;
 use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
 use tensor4all_treetn::{SiteIndexNetwork, SplitOptions};
 
@@ -121,6 +122,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &axes,
         FourierOptions::forward(),
         &reconstruction,
+        &mut CpuEngine::serial(),
     )?;
     let mut dense: Option<IdxTensor> = None;
     for (_, terms) in transformed.regions() {

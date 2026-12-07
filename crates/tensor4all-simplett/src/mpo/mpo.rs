@@ -6,10 +6,23 @@
 use super::error::{MPOError, Result};
 use super::types::{tensor4_zeros, LocalIndex, Tensor4, Tensor4Ops};
 use crate::einsum_helper::{einsum_tensors, row_vector_times_matrix, tensor_to_col_major_vec};
+use crate::error::{checked_link_right_site, checked_site_index, SimpleTensorTrainError};
 use crate::traits::TTScalar;
 use tenferro_tensor::TensorValue;
 use tensor4all_core::legacy::einsum_native_tensor_reads;
 use tensor4all_tensorbackend::{invariant_violated, NativeEinsumPlan, NativeTensorReadInput};
+
+/// Convert a shared index-validation error into the MPO error type.
+fn into_mpo_error(error: SimpleTensorTrainError) -> MPOError {
+    match error {
+        SimpleTensorTrainError::IndexOutOfBounds { site, index, max } => {
+            MPOError::IndexOutOfBounds { site, index, max }
+        }
+        other => MPOError::InvalidOperation {
+            message: other.to_string(),
+        },
+    }
+}
 
 /// Matrix Product Operator representation
 /// An MPO represents a high-dimensional operator as a product of
@@ -185,11 +198,19 @@ impl<T: TTScalar> MPO<T> {
     }
 
     /// Get the site tensor at position i
+    ///
+    /// # Panics
+    ///
+    /// Panics when `i >= self.len()`.
     pub fn site_tensor(&self, i: usize) -> &Tensor4<T> {
         &self.tensors[i]
     }
 
     /// Get mutable reference to the site tensor at position i
+    ///
+    /// # Panics
+    ///
+    /// Panics when `i >= self.len()`.
     pub fn site_tensor_mut(&mut self, i: usize) -> &mut Tensor4<T> {
         &mut self.tensors[i]
     }
@@ -216,8 +237,14 @@ impl<T: TTScalar> MPO<T> {
     }
 
     /// Bond dimension at the link between tensor i and i+1
-    pub fn link_dim(&self, i: usize) -> usize {
-        self.tensors[i + 1].left_dim()
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MPOError::IndexOutOfBounds`] when `i + 1 >= len()`, including
+    /// the `i == usize::MAX` overflow case.
+    pub fn link_dim(&self, i: usize) -> Result<usize> {
+        let right = checked_link_right_site(i, self.len()).map_err(into_mpo_error)?;
+        Ok(self.tensors[right].left_dim())
     }
 
     /// Site dimensions (physical dimensions) for each tensor
@@ -230,8 +257,13 @@ impl<T: TTScalar> MPO<T> {
     }
 
     /// Site dimensions at position i
-    pub fn site_dim(&self, i: usize) -> (usize, usize) {
-        (self.tensors[i].site_dim_1(), self.tensors[i].site_dim_2())
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MPOError::IndexOutOfBounds`] when `i >= len()`.
+    pub fn site_dim(&self, i: usize) -> Result<(usize, usize)> {
+        let i = checked_site_index(i, self.len()).map_err(into_mpo_error)?;
+        Ok((self.tensors[i].site_dim_1(), self.tensors[i].site_dim_2()))
     }
 
     /// Maximum bond dimension (rank) of the MPO

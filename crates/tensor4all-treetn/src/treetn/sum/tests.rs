@@ -46,7 +46,7 @@ fn pairwise_fit_recovers_all_summands_after_seed_truncation() {
         };
         let terms = vec![term; 3];
         for order in [PairwiseSumOrder::Sequential, PairwiseSumOrder::Balanced] {
-            let result = TreeTN::pairwise_sum_fit(
+            let result = TreeTN::fit_sum_with_pairwise_seed(
                 &terms,
                 order,
                 PerAddCutoff {
@@ -118,7 +118,7 @@ fn sum_fit_reports_discarded_norm_for_each_region() {
 fn pairwise_fit_zero_sweeps_returns_the_seed_and_one_site_has_no_regions() {
     let sites: Vec<_> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
     let terms = vec![diagonal_term(&sites, [3.0, 1.0]); 3];
-    let result = TreeTN::pairwise_sum_fit(
+    let result = TreeTN::fit_sum_with_pairwise_seed(
         &terms,
         PairwiseSumOrder::Sequential,
         PerAddCutoff {
@@ -149,7 +149,7 @@ fn pairwise_fit_zero_sweeps_returns_the_seed_and_one_site_has_no_regions() {
         vec![0],
     )
     .unwrap();
-    let result = TreeTN::pairwise_sum_fit(
+    let result = TreeTN::fit_sum_with_pairwise_seed(
         &[term.clone(), term],
         PairwiseSumOrder::Balanced,
         PerAddCutoff {
@@ -180,10 +180,13 @@ fn pairwise_fit_rejects_invalid_seed_and_fit_options_before_shortcuts() {
         FitOptions::new(0).with_max_bond_dim(0),
         FitOptions::new(0).with_convergence_tol(f64::NAN),
     ] {
-        assert!(
-            TreeTN::pairwise_sum_fit(&terms, PairwiseSumOrder::Sequential, seed(), options)
-                .is_err()
-        );
+        assert!(TreeTN::fit_sum_with_pairwise_seed(
+            &terms,
+            PairwiseSumOrder::Sequential,
+            seed(),
+            options
+        )
+        .is_err());
     }
     for invalid in [
         PerAddCutoff {
@@ -199,7 +202,7 @@ fn pairwise_fit_rejects_invalid_seed_and_fit_options_before_shortcuts() {
             ..seed()
         },
     ] {
-        assert!(TreeTN::pairwise_sum_fit(
+        assert!(TreeTN::fit_sum_with_pairwise_seed(
             &terms,
             PairwiseSumOrder::Sequential,
             invalid,
@@ -207,7 +210,7 @@ fn pairwise_fit_rejects_invalid_seed_and_fit_options_before_shortcuts() {
         )
         .is_err());
     }
-    assert!(TreeTN::<IdxTensor, usize>::pairwise_sum_fit(
+    assert!(TreeTN::<IdxTensor, usize>::fit_sum_with_pairwise_seed(
         &[],
         PairwiseSumOrder::Sequential,
         seed(),
@@ -221,7 +224,7 @@ fn pairwise_fit_branching_result_and_ranks_repeat() {
     let sites = star_sites();
     let terms = star_terms(&sites);
     let run = || {
-        TreeTN::pairwise_sum_fit(
+        TreeTN::fit_sum_with_pairwise_seed(
             &terms,
             PairwiseSumOrder::Balanced,
             PerAddCutoff {
@@ -575,4 +578,389 @@ fn pairwise_sum_rejects_invalid_per_add_cutoffs() {
             TreeTNOperationError::InvalidGraph { .. }
         ));
     }
+}
+
+#[test]
+fn pairwise_sum_on_session_matches_pairwise_sum_across_orders_and_cutoffs() {
+    use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+
+    let sites = star_sites();
+    let terms = star_terms(&sites);
+    let refs: Vec<_> = terms.iter().collect();
+
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+
+    for order in [PairwiseSumOrder::Sequential, PairwiseSumOrder::Balanced] {
+        // Exact (no per-add cutoff)
+        let expected = TreeTN::pairwise_sum(&refs, order, None).unwrap();
+        let actual = TreeTN::pairwise_sum_on_session(&refs, order, None, &mut session).unwrap();
+        assert_same_tensors(&actual, &expected);
+
+        // Binding max_bond_dim cap (exact star sum has bond dim 4 > 2)
+        let capped_opts = Some(PerAddCutoff {
+            center: &0,
+            cutoff: 1.0e-20,
+            max_bond_dim: Some(2),
+        });
+        let expected_capped = TreeTN::pairwise_sum(&refs, order, capped_opts).unwrap();
+        let actual_capped =
+            TreeTN::pairwise_sum_on_session(&refs, order, capped_opts, &mut session).unwrap();
+        assert!(actual_capped.link_dims().iter().all(|&dim| dim <= 2));
+        assert_eq!(actual_capped.link_dims(), expected_capped.link_dims());
+        assert!(
+            actual_capped
+                .to_dense()
+                .unwrap()
+                .distance(&expected_capped.to_dense().unwrap())
+                .unwrap()
+                < 1.0e-12
+        );
+
+        // Binding cutoff without max_bond_dim
+        let cutoff_opts = Some(PerAddCutoff {
+            center: &0,
+            cutoff: 0.2,
+            max_bond_dim: None,
+        });
+        let expected_cut = TreeTN::pairwise_sum(&refs, order, cutoff_opts).unwrap();
+        let actual_cut =
+            TreeTN::pairwise_sum_on_session(&refs, order, cutoff_opts, &mut session).unwrap();
+        assert_eq!(actual_cut.link_dims(), expected_cut.link_dims());
+        assert!(
+            actual_cut
+                .to_dense()
+                .unwrap()
+                .distance(&expected_cut.to_dense().unwrap())
+                .unwrap()
+                < 1.0e-12
+        );
+    }
+}
+
+#[test]
+fn fit_sum_with_pairwise_seed_on_session_matches_global_and_improves_over_seed() {
+    use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+
+    // Multi-term fixture where per_add.max_bond_dim = Some(1) strictly binds and
+    // degrades the seed, while the fit with max_bond_dim = 2 recovers the exact sum.
+    let sites: Vec<_> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    for phase in [AnyScalar::new_real(1.0), AnyScalar::new_complex(0.0, 1.0)] {
+        let term = if phase.is_complex() {
+            diagonal_term(
+                &sites,
+                [
+                    num_complex::Complex64::new(0.0, 3.0),
+                    num_complex::Complex64::new(0.0, 1.0),
+                ],
+            )
+        } else {
+            diagonal_term(&sites, [3.0, 1.0])
+        };
+        let terms = vec![term; 4];
+        let refs: Vec<_> = terms.iter().collect();
+        let exact_dense = TreeTN::exact_sum(&refs, SumEngine::Nary)
+            .unwrap()
+            .network
+            .to_dense()
+            .unwrap();
+
+        for order in [PairwiseSumOrder::Sequential, PairwiseSumOrder::Balanced] {
+            let per_add = PerAddCutoff {
+                center: &0,
+                cutoff: 0.0,
+                max_bond_dim: Some(1),
+            };
+            let seed =
+                TreeTN::pairwise_sum_on_session(&refs, order, Some(per_add), &mut session).unwrap();
+            assert_eq!(seed.link_dims(), vec![1]);
+            let seed_err = seed.to_dense().unwrap().distance(&exact_dense).unwrap();
+            assert!(
+                seed_err > 0.25,
+                "fixture must bind max_bond_dim on seed (seed_err = {seed_err})"
+            );
+
+            let fit_opts = FitOptions::new(2)
+                .with_max_bond_dim(2)
+                .with_convergence_tol(1.0e-12);
+            let expected =
+                TreeTN::fit_sum_with_pairwise_seed(&terms, order, per_add, fit_opts.clone())
+                    .unwrap();
+            let actual = TreeTN::fit_sum_with_pairwise_seed_on_session(
+                &terms,
+                order,
+                per_add,
+                fit_opts,
+                &mut session,
+            )
+            .unwrap();
+
+            let fit_err = actual
+                .network
+                .to_dense()
+                .unwrap()
+                .distance(&exact_dense)
+                .unwrap();
+            assert!(
+                fit_err < 1.0e-11 && fit_err < seed_err * 1.0e-6,
+                "fit_on_session must improve over seed: fit_err={fit_err}, seed_err={seed_err}"
+            );
+            assert!(
+                actual
+                    .network
+                    .to_dense()
+                    .unwrap()
+                    .distance(&expected.network.to_dense().unwrap())
+                    .unwrap()
+                    < 1.0e-12
+            );
+            assert_eq!(actual.network.link_dims(), expected.network.link_dims());
+            assert_eq!(actual.truncations.len(), expected.truncations.len());
+            for (got, want) in actual.truncations.iter().zip(expected.truncations.iter()) {
+                assert_eq!(got.region, want.region);
+                assert!((got.discarded_norm - want.discarded_norm).abs() < 1.0e-12);
+            }
+        }
+    }
+
+    // One-node path (exercises single-node accumulation on session) and zero-sweep shortcut.
+    let site = DynIndex::new_dyn(2);
+    let one_node = TreeTN::<IdxTensor, usize>::from_tensors(
+        vec![IdxTensor::from_dense(vec![site], vec![1.0_f64, 2.0]).unwrap()],
+        vec![0],
+    )
+    .unwrap();
+    let one_node_res = TreeTN::fit_sum_with_pairwise_seed_on_session(
+        &[one_node.clone(), one_node.clone(), one_node],
+        PairwiseSumOrder::Balanced,
+        PerAddCutoff {
+            center: &0,
+            cutoff: 1.0e-12,
+            max_bond_dim: None,
+        },
+        FitOptions::new(1),
+        &mut session,
+    )
+    .unwrap();
+    assert_eq!(
+        one_node_res
+            .network
+            .to_dense()
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap(),
+        vec![3.0, 6.0]
+    );
+    assert!(one_node_res.truncations.is_empty());
+}
+
+#[test]
+fn pairwise_sum_and_fit_on_session_complete_while_global_backend_is_held() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tensor4all_tensorbackend::{explicit::Session, with_default_backend, CpuBackend};
+
+    let sites: Vec<_> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let terms = vec![diagonal_term(&sites, [3.0_f64, 1.0]); 3];
+    let one_site = DynIndex::new_dyn(2);
+    let one_node_terms = vec![
+        TreeTN::<IdxTensor, usize>::from_tensors(
+            vec![IdxTensor::from_dense(vec![one_site], vec![1.5_f64, -0.5]).unwrap()],
+            vec![0],
+        )
+        .unwrap();
+        3
+    ];
+
+    // A fixture with a site-free node: the two-site fit update splits with an
+    // empty side, which needs singleton-boundary stack/select moves. Those
+    // must run on the session too.
+    let free_site = DynIndex::new_dyn(2);
+    let site_free_terms: Vec<TreeTN<IdxTensor, usize>> = (0..3)
+        .map(|k| {
+            let bond = DynIndex::new_dyn(2);
+            let scale = 1.0 + k as f64;
+            TreeTN::from_tensors(
+                vec![
+                    IdxTensor::from_dense(
+                        vec![free_site.clone(), bond.clone()],
+                        vec![scale, 0.5, -1.0, 2.0],
+                    )
+                    .unwrap(),
+                    IdxTensor::from_dense(vec![bond], vec![1.0_f64, 0.25]).unwrap(),
+                ],
+                vec![0, 1],
+            )
+            .unwrap()
+        })
+        .collect();
+
+    // Warm global runtime and compute reference norms before holding the global backend.
+    let expected_sum_norm = {
+        let refs: Vec<_> = terms.iter().collect();
+        TreeTN::exact_sum(&refs, SumEngine::Nary)
+            .unwrap()
+            .network
+            .norm()
+            .unwrap()
+    };
+    let expected_one_node_norm = {
+        let refs: Vec<_> = one_node_terms.iter().collect();
+        TreeTN::exact_sum(&refs, SumEngine::Nary)
+            .unwrap()
+            .network
+            .norm()
+            .unwrap()
+    };
+
+    let expected_site_free_norm = {
+        let refs: Vec<_> = site_free_terms.iter().collect();
+        TreeTN::exact_sum(&refs, SumEngine::Nary)
+            .unwrap()
+            .network
+            .norm()
+            .unwrap()
+    };
+    // Reference for the per-add cap that binds (bond 2 -> 1): the capped seed
+    // differs from the exact sum, so this pins that the cap ran.
+    let (expected_capped_norm, capped_link_dims) = {
+        let refs: Vec<_> = terms.iter().collect();
+        let mut capped = TreeTN::pairwise_sum(
+            &refs,
+            PairwiseSumOrder::Balanced,
+            Some(PerAddCutoff {
+                center: &0,
+                cutoff: 0.0,
+                max_bond_dim: Some(1),
+            }),
+        )
+        .unwrap();
+        (capped.norm().unwrap(), capped.link_dims())
+    };
+    assert_eq!(capped_link_dims, vec![1]);
+    assert!((expected_capped_norm - expected_sum_norm).abs() > 1.0e-3);
+
+    let (pairwise_norm, fit_norm, one_node_fit_norm, site_free_norm, discarded_count) =
+        with_default_backend(|_global| {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let (done_tx, done_rx) = mpsc::channel::<Result<(f64, f64, f64, f64, usize), String>>();
+
+            let worker = std::thread::spawn(move || {
+                let outcome = (|| -> Result<(f64, f64, f64, f64, usize), String> {
+                    let mut backend =
+                        CpuBackend::with_threads(1).map_err(|error| error.to_string())?;
+                    ready_tx.send(()).expect("signal session ready");
+                    go_rx.recv().expect("start session work");
+                    let mut session = Session::new(backend.engine_mut());
+
+                    let refs: Vec<_> = terms.iter().collect();
+                    let mut pairwise = TreeTN::pairwise_sum_on_session(
+                        &refs,
+                        PairwiseSumOrder::Balanced,
+                        Some(PerAddCutoff {
+                            center: &0,
+                            cutoff: 0.0,
+                            max_bond_dim: Some(1),
+                        }),
+                        &mut session,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    if pairwise.link_dims() != vec![1] {
+                        return Err("per-add cap did not bind on the session route".into());
+                    }
+                    let pairwise_norm = pairwise
+                        .norm_on_session(&mut session)
+                        .map_err(|error| error.to_string())?;
+
+                    let mut fitted = TreeTN::fit_sum_with_pairwise_seed_on_session(
+                        &terms,
+                        PairwiseSumOrder::Sequential,
+                        PerAddCutoff {
+                            center: &0,
+                            cutoff: 0.0,
+                            max_bond_dim: Some(1),
+                        },
+                        FitOptions::new(2)
+                            .with_max_bond_dim(2)
+                            .with_convergence_tol(1.0e-12),
+                        &mut session,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let fit_norm = fitted
+                        .network
+                        .norm_on_session(&mut session)
+                        .map_err(|error| error.to_string())?;
+
+                    let mut one_node_fitted = TreeTN::fit_sum_with_pairwise_seed_on_session(
+                        &one_node_terms,
+                        PairwiseSumOrder::Balanced,
+                        PerAddCutoff {
+                            center: &0,
+                            cutoff: 0.0,
+                            max_bond_dim: None,
+                        },
+                        FitOptions::new(1),
+                        &mut session,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let one_node_fit_norm = one_node_fitted
+                        .network
+                        .norm_on_session(&mut session)
+                        .map_err(|error| error.to_string())?;
+
+                    let mut site_free_fitted = TreeTN::fit_sum_with_pairwise_seed_on_session(
+                        &site_free_terms,
+                        PairwiseSumOrder::Sequential,
+                        PerAddCutoff {
+                            center: &0,
+                            cutoff: 0.0,
+                            max_bond_dim: Some(1),
+                        },
+                        FitOptions::new(2)
+                            .with_max_bond_dim(2)
+                            .with_convergence_tol(1.0e-12),
+                        &mut session,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let site_free_norm = site_free_fitted
+                        .network
+                        .norm_on_session(&mut session)
+                        .map_err(|error| error.to_string())?;
+
+                    Ok((
+                        pairwise_norm,
+                        fit_norm,
+                        one_node_fit_norm,
+                        site_free_norm,
+                        fitted.truncations.len(),
+                    ))
+                })();
+                let _ = done_tx.send(outcome);
+            });
+
+            ready_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("session worker ready");
+            go_tx.send(()).expect("start session worker");
+            let result = match done_rx.recv_timeout(Duration::from_secs(60)) {
+                Ok(result) => result,
+                Err(_) => panic!(
+                    "pairwise_sum_on_session / fit_sum_with_pairwise_seed_on_session did not finish while \
+                     the process-global backend was held: a numerical path still entered the \
+                     global backend"
+                ),
+            };
+            worker.join().expect("session worker thread");
+            result.expect("session route result")
+        });
+
+    assert!((pairwise_norm - expected_capped_norm).abs() < 1.0e-10);
+    assert!((fit_norm - expected_sum_norm).abs() < 1.0e-10);
+    assert!((one_node_fit_norm - expected_one_node_norm).abs() < 1.0e-10);
+    assert!((site_free_norm - expected_site_free_norm).abs() < 1.0e-10);
+    assert!(discarded_count >= 2);
 }

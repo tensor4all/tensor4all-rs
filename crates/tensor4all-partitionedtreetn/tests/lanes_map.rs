@@ -318,9 +318,9 @@ fn try_map_patches_on_lanes_coverage_preservation_rejection_and_drop() {
         "expected OutsideCoverage on omitted cell (1, 2), got {widen_err:?}"
     );
 
-    // 3. Relabeling a site referenced by cov drops coverage to None.
+    // 3. Relabeling a site referenced by cov returns CoverageSiteSpaceChanged.
     let new_site_a = DynIndex::new_dyn(2);
-    let relabeled = partition
+    let relabeled_err = partition
         .try_map_patches_on_lanes(
             |patch, _session| {
                 let data = patch
@@ -336,10 +336,16 @@ fn try_map_patches_on_lanes_coverage_preservation_rejection_and_drop() {
             },
             &mut lanes,
         )
-        .unwrap();
-    assert_eq!(relabeled.coverage(), None);
+        .unwrap_err();
+    assert!(
+        matches!(
+            relabeled_err,
+            PartitionedTreeTNError::CoverageSiteSpaceChanged
+        ),
+        "expected CoverageSiteSpaceChanged, got {relabeled_err:?}"
+    );
 
-    // 4. Contracting out an unprojected site referenced by cov drops coverage to None.
+    // 4. Contracting out an unprojected site referenced by cov returns CoverageSiteSpaceChanged.
     let ones_b = IdxTensor::from_dense(
         vec![site_b.clone()],
         vec![
@@ -358,7 +364,7 @@ fn try_map_patches_on_lanes_coverage_preservation_rejection_and_drop() {
         Projector::from_pairs([(site_a.clone(), 1), (site_b.clone(), 0)]).unwrap(),
     ])
     .unwrap();
-    let reduced = partial_unprojected
+    let reduced_err = partial_unprojected
         .try_map_patches_on_lanes(
             |patch, _session| {
                 let dense = patch.data().to_dense().unwrap();
@@ -368,8 +374,14 @@ fn try_map_patches_on_lanes_coverage_preservation_rejection_and_drop() {
             },
             &mut lanes,
         )
-        .unwrap();
-    assert_eq!(reduced.coverage(), None);
+        .unwrap_err();
+    assert!(
+        matches!(
+            reduced_err,
+            PartitionedTreeTNError::CoverageSiteSpaceChanged
+        ),
+        "expected CoverageSiteSpaceChanged, got {reduced_err:?}"
+    );
 }
 
 #[test]
@@ -857,7 +869,7 @@ fn try_map_patch_groups_on_lanes_coverage_preservation_rejection_and_drop() {
         "expected OutsideCoverage when merged projector widens cov, got {widen_err:?}"
     );
 
-    // 4. Contracting out an unprojected site referenced by coverage drops coverage to None.
+    // 4. Contracting out an unprojected site referenced by coverage returns CoverageSiteSpaceChanged.
     let bond = DynIndex::new_dyn(1);
     let t0 = IdxTensor::from_dense(
         vec![site_g.clone(), bond.clone()],
@@ -894,7 +906,7 @@ fn try_map_patch_groups_on_lanes_coverage_preservation_rejection_and_drop() {
         ],
     )
     .unwrap();
-    let reduced = partial
+    let reduced_err = partial
         .try_map_patch_groups_on_lanes(
             std::slice::from_ref(&site_g),
             |_, group, _session| {
@@ -908,8 +920,14 @@ fn try_map_patch_groups_on_lanes_coverage_preservation_rejection_and_drop() {
             },
             &mut lanes,
         )
-        .unwrap();
-    assert_eq!(reduced.coverage(), None);
+        .unwrap_err();
+    assert!(
+        matches!(
+            reduced_err,
+            PartitionedTreeTNError::CoverageSiteSpaceChanged
+        ),
+        "expected CoverageSiteSpaceChanged, got {reduced_err:?}"
+    );
 }
 
 #[test]

@@ -5,6 +5,7 @@ use tensor4all_partitionedtreetn::{
     },
     PartitionedTreeTN, PatchSplitStrategy, SubDomainTreeTN, TreeTN,
 };
+use tensor4all_tensorbackend::CpuEngine;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ANCHOR: reconstruction
@@ -21,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let reference = tree.clone().to_dense()?; // Small reference example only.
     let partition = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
-    let target = ReconstructionTarget::from_partition(&partition)?;
+    let target = ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial())?;
     let output = reconstruct(
         &target,
         &0,

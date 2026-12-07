@@ -21,9 +21,10 @@ use tensor4all_treetn::{
 /// A TreeTN together with the projector defining its subdomain.
 ///
 /// The stored TreeTN is always eagerly masked. Every original site axis is
-/// retained, and values outside the projector are zero. Rebuilding from local
-/// tensors also clears canonical and orthogonality metadata; a subdomain does
-/// not store a canonical center.
+/// retained, and values outside the projector are zero. When the projector is
+/// non-empty, rebuilding from masked local tensors clears canonical and
+/// orthogonality metadata; when the projector is empty, canonical metadata on
+/// the stored TreeTN is preserved.
 ///
 /// Operations that rewrite the stored tensors numerically keep that invariant:
 /// construction masks exactly, strict addition and the exact sum place the
@@ -438,8 +439,9 @@ where
     ///
     /// Construction masks each selected local tensor with
     /// [`IdxTensor::mask_index`], retains all site axes, and rebuilds the
-    /// TreeTN. It therefore does not materialize the full network and does not
-    /// retain canonical metadata from the input.
+    /// TreeTN when the projector is non-empty (clearing canonical metadata);
+    /// when the projector is empty, the input TreeTN and its canonical
+    /// metadata are preserved. It never materializes the full network.
     ///
     /// # Errors
     ///
@@ -535,10 +537,11 @@ where
         Self::from_masked_data(data, projector, None)
     }
 
-    /// Construct an eagerly rebuilt subdomain with an empty projector.
+    /// Construct a subdomain with an empty projector.
     ///
-    /// Rebuilding also clears canonical and orthogonality metadata present on
-    /// the input TreeTN.
+    /// Because the projector is empty, no local masking is required and
+    /// canonical and orthogonality metadata present on the input TreeTN are
+    /// preserved.
     ///
     /// # Errors
     ///
@@ -775,11 +778,12 @@ where
 
     /// Add two subdomains with the same projector on a caller-owned explicit `Session`.
     ///
-    /// For multi-node trees this delegates to [`Self::add`] (block-diagonal
-    /// direct sum on host storage). For single-node trees it sums with
-    /// [`tensor4all_core::axpby_on_session`], which aligns the axes and sums the
-    /// compact host payloads, so no call enters the process-global execution
-    /// backend.
+    /// Multi-node trees without implicit-identity nodes use the session's
+    /// block-diagonal direct sum; implicit-identity patches keep their
+    /// structured summation path. A single-node tree sums with
+    /// [`tensor4all_core::axpby_on_session`], which aligns the axes and sums
+    /// the compact host payloads, so no call enters the process-global
+    /// execution backend.
     pub(crate) fn add_on_session(
         &self,
         other: &Self,
@@ -807,10 +811,11 @@ where
                 "exact_sum",
             );
         }
-        if self.node_count() != 1 {
-            return self.add(other);
+        let terms = [self, other];
+        let first = Self::validate_sum_terms(&terms)?;
+        if first.node_count() != 1 {
+            return Self::exact_sum_checked_on_session(&terms, SumEngine::Binary, session);
         }
-        let first = Self::validate_sum_terms(&[self, other])?;
         let node_names = first.data.node_names();
         let name = &node_names[0];
         let lhs_idx = self
@@ -1034,11 +1039,12 @@ where
     ///
     /// The operation works on a clone and commits only after TreeTN truncation
     /// and invariant validation succeed. It preserves all site axes, the
-    /// projector, and the internal squared budget; the center is not stored.
-    /// Canonicalization and the SVD sweep leave rounding residue outside the
-    /// projected slice of the stored tensors, so the result is masked again on
-    /// every projected site before it is stored; the represented tensor changes
-    /// only by that residue, and the fresh canonical form is not retained.
+    /// projector, and the internal squared budget. Canonicalization and the SVD
+    /// sweep leave rounding residue outside the projected slice of the stored
+    /// tensors, so when the projector is non-empty the result is masked again
+    /// on every projected site before it is stored (which clears the fresh
+    /// canonical metadata); when the projector is empty, canonical metadata on
+    /// the truncated TreeTN is preserved.
     ///
     /// # Errors
     ///
@@ -1186,15 +1192,24 @@ where
     /// The operation contracts the already masked stored TreeTNs directly.
     /// Compatible projectors are merged, then entries for site indices absent
     /// from the contracted output are removed. The returned subdomain retains
-    /// the left budget metadata and never stores `center`.
+    /// the left budget metadata; canonical metadata is preserved when the
+    /// output projector is empty and cleared when non-empty masking rebuilds
+    /// local tensors.
     /// Contraction canonicalizes both operands first, which leaves rounding
     /// residue outside the projected slice of the stored tensors; the returned
     /// subdomain is masked again on every projected site before it is stored,
     /// so its represented tensor changes only by that residue.
-    /// This standalone operation always uses the requested contraction method
-    /// and truncation policy, including dimension-one operands. By contrast,
-    /// [`crate::PartitionedTreeTN::contract`] and `contract_selected` contract
-    /// dimension-one patch pairs exactly before any output-group truncation.
+    /// For full operands (neither carrying implicit-identity nodes), this
+    /// standalone operation always uses the requested contraction method and
+    /// truncation policy, including dimension-one operands. When either
+    /// operand carries implicit-identity nodes, touched nodes are contracted
+    /// exactly and only the touched edges are truncated under `max_bond_dim`
+    /// and `svd_policy` (`method` is not consulted). Nodes inside the
+    /// canonical-center-to-touched hull are re-canonicalized and rewritten as
+    /// a whole; only nodes outside that hull stay byte-identical to the input
+    /// state. By contrast, [`crate::PartitionedTreeTN::contract`] and
+    /// `contract_selected` contract dimension-one patch pairs exactly before
+    /// any output-group truncation.
     ///
     /// # Errors
     ///
@@ -1620,6 +1635,27 @@ where
         )
     }
 
+    pub(crate) fn ensure_norm_supported(&self) -> Result<()> {
+        if self.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "norm",
+                reason: "cannot compute norm of an implicit-identity patch without explicit site dimensions",
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn norm_on_session(
+        &self,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<f64> {
+        self.ensure_norm_supported()?;
+        self.data
+            .clone()
+            .norm_on_session(session)
+            .map_err(PartitionedTreeTNError::from)
+    }
+
     /// Compute the Frobenius norm without mutating the stored TreeTN.
     ///
     /// This clones the TreeTN wrapper and allows the clone to canonicalize
@@ -1652,12 +1688,7 @@ where
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn norm(&self) -> Result<f64> {
-        if self.has_implicit_identity_nodes() {
-            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
-                operation: "norm",
-                reason: "cannot compute norm of an implicit-identity patch without explicit site dimensions",
-            });
-        }
+        self.ensure_norm_supported()?;
         let mut data = self.data.clone();
         data.norm().map_err(PartitionedTreeTNError::from)
     }
@@ -2253,6 +2284,9 @@ fn rebuild_masked_tree<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    if projector.is_empty() {
+        return Ok(data.clone());
+    }
     let node_names = data.node_names();
     let mut tensors = Vec::with_capacity(node_names.len());
 
@@ -2291,6 +2325,9 @@ fn rebuild_masked_tree_on_session<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    if projector.is_empty() {
+        return Ok(data.clone());
+    }
     let node_names = data.node_names();
     let mut tensors = Vec::with_capacity(node_names.len());
 
@@ -2316,28 +2353,28 @@ where
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f32;
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                        IdxTensor::from_dense_compact(vec![canonical.clone()], indicator)?
                     }
                     ScalarKind::F64 => {
                         let mut indicator = vec![0.0_f64; dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = 1.0_f64;
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                        IdxTensor::from_dense_compact(vec![canonical.clone()], indicator)?
                     }
                     ScalarKind::C32 => {
                         let mut indicator = vec![num_complex::Complex32::new(0.0, 0.0); dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = num_complex::Complex32::new(1.0, 0.0);
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                        IdxTensor::from_dense_compact(vec![canonical.clone()], indicator)?
                     }
                     ScalarKind::C64 => {
                         let mut indicator = vec![num_complex::Complex64::new(0.0, 0.0); dim];
                         if let Some(slot) = indicator.get_mut(value) {
                             *slot = num_complex::Complex64::new(1.0, 0.0);
                         }
-                        IdxTensor::from_dense(vec![canonical.clone()], indicator)?
+                        IdxTensor::from_dense_compact(vec![canonical.clone()], indicator)?
                     }
                 };
                 tensor = tensor4all_core::contract_with_options_on_session(

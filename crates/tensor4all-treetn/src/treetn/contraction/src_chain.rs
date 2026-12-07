@@ -44,9 +44,16 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     R: Rng,
 {
-    let chain = tn_a
+    let mut chain = tn_a
         .chain_order(center)
         .ok_or_else(|| anyhow::anyhow!("contract_src: expected a chain containing center"))?;
+    // `chain_order` returns the path ending at the requested center, but the
+    // recurrence below places the non-isometric tensor at `chain[0]` and a
+    // left-canonical QR factor at every later site. Reverse the path so that
+    // the requested center is the recurrence's actual center; otherwise the
+    // recorded canonical center and edge directions describe the opposite
+    // endpoint.
+    chain.reverse();
     if !tn_a.same_topology(tn_b) {
         anyhow::bail!("contract_src: networks have incompatible topologies");
     }
@@ -253,7 +260,7 @@ where
     } else {
         let rooted_edges = chain
             .windows(2)
-            .map(|sites| (sites[0].clone(), sites[1].clone()))
+            .map(|sites| (sites[1].clone(), sites[0].clone()))
             .collect::<Vec<_>>();
         mark_result_canonical(&mut result, center, &rooted_edges)?;
     }
@@ -430,7 +437,7 @@ where
     } else {
         let rooted_edges = chain
             .windows(2)
-            .map(|sites| (sites[0].clone(), sites[1].clone()))
+            .map(|sites| (sites[1].clone(), sites[0].clone()))
             .collect::<Vec<_>>();
         mark_result_canonical(&mut result, center, &rooted_edges)?;
     }

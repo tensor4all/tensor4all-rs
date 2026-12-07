@@ -1,0 +1,1 @@
+- `tensor4all-core`: explicit-session contractions now accept diagonal and structured tensors while keeping their payloads compact. TreeTN Fit can contract site-free Steiner gaps, and certified identity application follows session admission and dtype promotion.

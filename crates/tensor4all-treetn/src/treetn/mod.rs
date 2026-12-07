@@ -70,13 +70,13 @@ pub use fit::{contract_fit, contract_fit_from_initial, low_rank_initializer_tree
 // Re-export local update types
 pub use localupdate::{
     apply_local_update_sweep, get_boundary_edges, BoundaryEdge, LocalUpdateStep,
-    LocalUpdateSweepPlan, LocalUpdater, TruncateUpdater,
+    LocalUpdateSweepPlan, LocalUpdater, SessionTruncateUpdater, TruncateUpdater,
 };
 
 // Re-export the variational sum-fit entry point and its contraction options alias.
 pub use fit::{
-    contract_fit_in, fit_sum, fit_sum_with_report, FitContractionOptions as FitOptions,
-    FitSumResult, FitTruncation,
+    contract_fit_in, fit_sum, fit_sum_with_report, fit_sum_with_report_on_session,
+    FitContractionOptions as FitOptions, FitSumResult, FitTruncation,
 };
 
 // Re-export partial contraction types
@@ -2707,8 +2707,13 @@ where
     /// target assignment cannot produce a valid schedule (for example an unknown
     /// target index), when any operand tensor touched by canonicalization,
     /// transport, contraction, or factorization is not admitted by the explicit
-    /// session (such as an AD-tracked, device-resident, diagonal, or structured
-    /// payload; 0-step metadata paths do not enter `session`), or when
+    /// session (such as an AD-tracked or device-resident payload, or a diagonal
+    /// or structured payload whose values are not all equal, or two such
+    /// factors meeting without a dense neighbour; a uniform one is a scaled
+    /// Kronecker delta and is contracted into its dense neighbour as an exact
+    /// identity, but a factorization of such a factor still needs a dense
+    /// operand; 0-step
+    /// metadata paths do not enter `session`), or when
     /// canonicalization, transport, or a per-edge swap fails on `session`.
     ///
     /// # Examples

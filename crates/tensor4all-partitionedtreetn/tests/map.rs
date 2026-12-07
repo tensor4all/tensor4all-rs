@@ -296,19 +296,27 @@ fn try_map_patches_keeps_coverage_when_projectors_unchanged() {
 }
 
 #[test]
-fn try_map_patches_drops_coverage_when_projectors_change() {
+fn try_map_patches_errors_when_site_space_changes_under_coverage() {
     let (site, partition, _cover) = partition_with_coverage();
     let new_site = DynIndex::new_dyn(2);
-    let mapped = partition
-        .try_map_patches(|patch| {
-            let data = patch.data().replaceind(&site, &new_site).unwrap();
-            let val = patch.projector().get(&site).unwrap();
-            SubDomainTreeTN::new(
-                data,
-                Projector::from_pairs([(new_site.clone(), val)]).unwrap(),
-            )
-        })
-        .unwrap();
+    let relabel = |patch: &SubDomainTreeTN<usize>| {
+        let data = patch.data().replaceind(&site, &new_site).unwrap();
+        let val = patch.projector().get(&site).unwrap();
+        SubDomainTreeTN::new(
+            data,
+            Projector::from_pairs([(new_site.clone(), val)]).unwrap(),
+        )
+    };
+    let mapped_err = partition.try_map_patches(relabel).unwrap_err();
+    assert!(
+        matches!(mapped_err, PartitionedTreeTNError::CoverageSiteSpaceChanged),
+        "expected CoverageSiteSpaceChanged, got {mapped_err:?}"
+    );
+
+    // Clearing coverage first opts out explicitly.
+    let cleared = partition.clear_coverage();
+    assert_eq!(cleared.coverage(), None);
+    let mapped = cleared.try_map_patches(relabel).unwrap();
     assert_eq!(mapped.coverage(), None);
 }
 
@@ -428,7 +436,7 @@ fn try_map_patches_preserves_coverage_within_cov_and_rejects_widening() {
         .unwrap();
     assert_eq!(empty_mapped.coverage(), empty_with_cov.coverage());
 
-    // 5. Contracting out an unprojected site referenced by coverage drops coverage to None
+    // 5. Contracting out an unprojected site referenced by coverage returns CoverageSiteSpaceChanged
     // even when stored patch projectors remain unchanged.
     let partial_unprojected = PartitionedTreeTN::from_subdomains(vec![make_patch(
         Projector::from_pairs([(site_a.clone(), 0)]).unwrap(),
@@ -448,13 +456,19 @@ fn try_map_patches_preserves_coverage_within_cov_and_rejects_widening() {
         ],
     )
     .unwrap();
-    let reduced = partial_unprojected
+    let reduced_err = partial_unprojected
         .try_map_patches(|patch| {
             let dense = patch.data().to_dense().unwrap();
             let contracted = dense.contract_pair(&ones_b).unwrap();
             let new_tree = TreeTN::from_tensors(vec![contracted], vec![0usize]).unwrap();
             SubDomainTreeTN::new(new_tree, patch.projector().clone())
         })
-        .unwrap();
-    assert_eq!(reduced.coverage(), None);
+        .unwrap_err();
+    assert!(
+        matches!(
+            reduced_err,
+            PartitionedTreeTNError::CoverageSiteSpaceChanged
+        ),
+        "expected CoverageSiteSpaceChanged, got {reduced_err:?}"
+    );
 }

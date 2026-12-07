@@ -21,6 +21,7 @@ use tensor4all_partitionedtreetn::{
 use tensor4all_quanticstransform::{
     quantics_fourier_operator, quantics_fourier_operator_multiaxis, AxisBit, FourierOptions,
 };
+use tensor4all_tensorbackend::CpuEngine;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -183,8 +184,10 @@ fn main() -> Result<()> {
                 .ok_or_else(|| "zero input leaf".into())
         })
         .collect::<Result<Vec<_>>>()?;
-    let target =
-        ReconstructionTarget::from_partition(&PartitionedTreeTN::from_subdomains(leaves)?)?;
+    let target = ReconstructionTarget::from_partition(
+        &PartitionedTreeTN::from_subdomains(leaves)?,
+        &mut CpuEngine::serial(),
+    )?;
     let operator = if axes.len() == 1 {
         quantics_fourier_operator(6, FourierOptions::default())?
     } else {
@@ -225,6 +228,7 @@ fn main() -> Result<()> {
             atol: 0.0,
         },
         &options,
+        &mut CpuEngine::serial(),
     )?;
     let seconds = start.map(|t| t.elapsed().as_secs_f64());
     let peak = if measure { Some(peak_rss_kib()?) } else { None };

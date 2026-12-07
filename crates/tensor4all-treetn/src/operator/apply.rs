@@ -201,6 +201,19 @@ impl<V> Default for ApplyOptions<V> {
 }
 
 impl<V> ApplyOptions<V> {
+    fn into_contraction_options(self) -> ContractionOptions {
+        ContractionOptions {
+            method: self.method,
+            max_bond_dim: self.max_bond_dim,
+            svd_policy: self.svd_policy,
+            qr_rtol: self.qr_rtol,
+            nfullsweeps: self.nfullsweeps,
+            convergence_tol: self.convergence_tol,
+            src_options: self.src_options,
+            ..ContractionOptions::default()
+        }
+    }
+
     /// Create options with ZipUp method (default).
     pub fn zipup() -> Self {
         Self::default()
@@ -483,17 +496,6 @@ where
 
     // 3. Contract state with operator MPO
 
-    let contraction_options = ContractionOptions {
-        method: options.method,
-        max_bond_dim: options.max_bond_dim,
-        svd_policy: options.svd_policy,
-        qr_rtol: options.qr_rtol,
-        nfullsweeps: options.nfullsweeps,
-        convergence_tol: options.convergence_tol,
-        src_options: options.src_options,
-        ..Default::default()
-    };
-
     let contracted = if options.method == ContractionMethod::Naive {
         contract_local_exact(
             &transformed_state,
@@ -517,7 +519,7 @@ where
             &transformed_state,
             full_operator.mpo(),
             &center,
-            contraction_options,
+            options.into_contraction_options(),
         )
         .context("Failed to contract state with operator")?
     };
@@ -597,6 +599,16 @@ where
                 session,
             )
             .context("Failed to contract state with operator on session")?,
+        ContractionMethod::Fit => {
+            crate::treetn::contraction::contract_fit_on_session_with_identity_nodes(
+                &transformed_state,
+                full_operator.mpo(),
+                &center,
+                options.into_contraction_options(),
+                &identity_nodes,
+                session,
+            )?
+        }
         ContractionMethod::Src => crate::treetn::contraction::contract_on_session(
             &transformed_state,
             full_operator.mpo(),
@@ -611,11 +623,6 @@ where
             },
             session,
         )?,
-        other => {
-            return Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
-                "apply_linear_operator_on_session supports ApplyOptions::naive(), ApplyOptions::zipup(), and ApplyOptions::src(); got {other:?}"
-            )));
-        }
     };
 
     let result = transform_output_to_true(&full_operator, contracted)?;
@@ -781,8 +788,13 @@ where
 ///
 /// Mirrors [`apply_linear_operator_to_indices`] without entering the
 /// process-global execution backend. Supports `ApplyOptions::naive()`,
-/// `ApplyOptions::zipup()`, and `ApplyOptions::src()`. SRC uses the dense host
-/// operand contract of [`contract_on_session`](crate::contraction::contract_on_session).
+/// `ApplyOptions::zipup()`, `ApplyOptions::fit()` and `ApplyOptions::src()`,
+/// including operators that cover only part of the state: the compact
+/// identities filling spectator and gap nodes are applied exactly, by index
+/// renaming. Other compact (diagonal or structured) tensors in the operator
+/// or the state are refused rather than densified. SRC uses the dense host
+/// operand contract of
+/// [`contract_on_session`](crate::contraction::contract_on_session).
 ///
 /// # Arguments
 /// * `operator` - Operator to rebind and apply.
@@ -797,8 +809,8 @@ where
 /// Returns [`LinearOperatorIndexApplyError::BindIndices`] when rebinding the
 /// true indices fails (see [`bind_linear_operator_indices`]), and
 /// [`LinearOperatorIndexApplyError::ApplyFailed`] when the rebound operator
-/// cannot be applied to `state` on `session`, including when SRC encounters
-/// compact identities from an operator that covers only part of the state.
+/// cannot be applied to `state` on `session`, including when the operator or
+/// the state holds a compact tensor other than a spectator or gap identity.
 ///
 /// # Examples
 /// ```
@@ -1222,7 +1234,7 @@ where
 
 // INVARIANT: matches `extend_operator_to_full_space`'s return tuple `(LinearOperator, IdentityNodes)`.
 #[allow(clippy::type_complexity)]
-fn extend_operator_to_full_space_on_session<V>(
+pub(super) fn extend_operator_to_full_space_on_session<V>(
     operator: &LinearOperator<tensor4all_core::IdxTensor, V>,
     state: &TreeTN<tensor4all_core::IdxTensor, V>,
     session: &mut tensor4all_tensorbackend::explicit::Session<'_>,

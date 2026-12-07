@@ -44,7 +44,7 @@ use tensor4all_core::{
 
 use num_complex::Complex64;
 
-use super::contraction::{GlobalLeaves, LeafOps, SessionLeaves};
+use super::contraction::{GlobalLeaves, IdentityNodes, LeafOps, SessionLeaves};
 use super::localupdate::{LocalUpdateStep, LocalUpdateSweepPlan, LocalUpdater};
 use super::TreeTN;
 
@@ -786,8 +786,10 @@ where
     // A site-free endpoint leaves one side of the split empty; the shared
     // helper keeps the requested left-canonical form in that case, so the
     // norm ends up on `node_v` together with the canonical center.
-    let factorize_result =
-        super::factorize_allowing_empty_side(&local_optimum, &left_inds, |tensor, left| {
+    let factorize_result = super::factorize_allowing_empty_side_with(
+        &local_optimum,
+        &left_inds,
+        |tensor, left| {
             let result = if options.alg == FactorizeAlg::RSVD {
                 execution
                     .leaves
@@ -796,7 +798,10 @@ where
                 execution.leaves.factorize(tensor, left, &options)
             };
             result.map_err(|e| anyhow::anyhow!("factorization failed: {e}"))
-        })?;
+        },
+        |tensor, index, axis| execution.leaves.stack_new_index(tensor, index, axis),
+        |tensor, index, position| execution.leaves.select_position(tensor, index, position),
+    )?;
     if let Some(factorize_started) = factorize_started {
         with_fit_profile(|profile| {
             profile.factorize_time += factorize_started.elapsed();
@@ -808,14 +813,18 @@ where
             &[&factorize_result.left, &factorize_result.right],
             execution.leaves,
         )?;
-        *discarded_norm = local_optimum
+        let residual = execution
+            .leaves
             .axpby(
+                &local_optimum,
                 AnyScalar::new_real(1.0),
                 &reconstructed,
                 AnyScalar::new_real(-1.0),
             )
-            .map_err(|e| anyhow::anyhow!("fit truncation residual failed: {e}"))?
-            .norm()
+            .map_err(|e| anyhow::anyhow!("fit truncation residual failed: {e}"))?;
+        *discarded_norm = execution
+            .leaves
+            .tensor_norm(&residual)
             .map_err(|e| anyhow::anyhow!("fit truncation norm failed: {e}"))?;
     }
 
@@ -1251,7 +1260,7 @@ fn finish_fit_profile(entry_point: &str) {
 }
 
 #[derive(Debug)]
-struct SumFitUpdater<T, V>
+struct SumFitUpdater<'a, T, V>
 where
     T: TensorLike,
     V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
@@ -1261,9 +1270,10 @@ where
     factorize_config: FitFactorizeConfig,
     rng: rand_chacha::ChaCha8Rng,
     truncations: Option<Vec<FitTruncation<V>>>,
+    leaves: &'a dyn LeafOps<T>,
 }
 
-impl<T, V> SumFitUpdater<T, V>
+impl<'a, T, V> SumFitUpdater<'a, T, V>
 where
     T: TensorLike,
     <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
@@ -1275,6 +1285,7 @@ where
         svd_policy: Option<SvdTruncationPolicy>,
         qr_rtol: Option<f64>,
         factorize_alg: FactorizeAlg,
+        leaves: &'a dyn LeafOps<T>,
     ) -> Self {
         let envs = targets.iter().map(|_| SumFitEnvironment::new()).collect();
         Self {
@@ -1282,6 +1293,7 @@ where
             targets,
             envs,
             truncations: None,
+            leaves,
             factorize_config: FitFactorizeConfig {
                 max_bond_dim,
                 svd_policy,
@@ -1296,11 +1308,7 @@ where
         for (target_index, (target, env)) in
             self.targets.iter().zip(self.envs.iter_mut()).enumerate()
         {
-            // `SumFitUpdater` has no leaf strategy of its own: `fit_sum`'s
-            // public entry has no caller-owned context route, so this driver
-            // always runs on the process-global route (unlike `FitUpdater`,
-            // which carries `self.leaves`).
-            env.prepare(target, psi, &GlobalLeaves).map_err(|error| {
+            env.prepare(target, psi, self.leaves).map_err(|error| {
                 anyhow::anyhow!(
                     "fit_sum: target {target_index} initial environment construction failed: {error}"
                 )
@@ -1310,7 +1318,7 @@ where
     }
 }
 
-impl<T, V> LocalUpdater<T, V> for SumFitUpdater<T, V>
+impl<T, V> LocalUpdater<T, V> for SumFitUpdater<'_, T, V>
 where
     T: TensorLike,
     <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
@@ -1374,7 +1382,7 @@ where
             for neighbor in &u_neighbors {
                 if neighbor != node_v {
                     env_tensors.push(
-                        env.get_or_compute(neighbor, node_u, target, full_treetn, &GlobalLeaves)
+                        env.get_or_compute(neighbor, node_u, target, full_treetn, self.leaves)
                             .map_err(|error| {
                                 anyhow::anyhow!(
                                     "fit_sum: target {target_index} environment contraction failed: {error}"
@@ -1386,7 +1394,7 @@ where
             for neighbor in &v_neighbors {
                 if neighbor != node_u {
                     env_tensors.push(
-                        env.get_or_compute(neighbor, node_v, target, full_treetn, &GlobalLeaves)
+                        env.get_or_compute(neighbor, node_v, target, full_treetn, self.leaves)
                             .map_err(|error| {
                                 anyhow::anyhow!(
                                     "fit_sum: target {target_index} environment contraction failed: {error}"
@@ -1400,7 +1408,7 @@ where
             let mut tensor_refs = vec![target_u, target_v];
             tensor_refs.extend(env_tensors.iter());
             let contribution =
-                contract_fit_tensor_refs(&tensor_refs, &GlobalLeaves).map_err(|error| {
+                contract_fit_tensor_refs(&tensor_refs, self.leaves).map_err(|error| {
                     anyhow::anyhow!(
                     "fit_sum: target {target_index} local contribution contraction failed: {error}"
                 )
@@ -1413,8 +1421,10 @@ where
 
             local_sum = Some(match local_sum {
                 None => contribution,
-                Some(accumulated) => accumulated
+                Some(accumulated) => self
+                    .leaves
                     .axpby(
+                        &accumulated,
                         AnyScalar::new_real(1.0),
                         &contribution,
                         AnyScalar::new_real(1.0),
@@ -1437,7 +1447,7 @@ where
             &left_bond_indices,
             self.factorize_config,
             FitExecution {
-                leaves: &GlobalLeaves,
+                leaves: self.leaves,
                 rng: &mut self.rng,
                 discarded_norm: self.truncations.as_ref().map(|_| &mut discarded_norm),
             },
@@ -1704,7 +1714,23 @@ where
     <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
-    fit_sum_impl(targets, initial, center, options, None)
+    fit_sum_impl(
+        targets,
+        initial,
+        center,
+        options,
+        None,
+        FitRoute::new(
+            &GlobalLeaves,
+            |psi, center: &V| {
+                psi.canonicalize_mut(
+                    std::iter::once(center.clone()),
+                    crate::options::CanonicalizationOptions::forced(),
+                )
+            },
+            |tn| tn.log_norm().map_err(anyhow::Error::from),
+        ),
+    )
 }
 
 /// Truncation loss at one two-node update of [`fit_sum_with_report`].
@@ -1758,7 +1784,7 @@ where
 /// Fit all `targets` from `initial`, reporting the loss of every local split.
 ///
 /// Arguments and validation are those of [`fit_sum`]. `initial` can come from
-/// any seed builder; [`TreeTN::pairwise_sum_fit`] constructs a cheap pairwise
+/// any seed builder; [`TreeTN::fit_sum_with_pairwise_seed`] constructs a cheap pairwise
 /// seed. The same seed, topology insertion order and options give deterministic
 /// results and ranks on the same backend; cross-backend bitwise equality is
 /// not promised.
@@ -1804,25 +1830,175 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
     let mut truncations = Vec::new();
-    let network = fit_sum_impl(targets, initial, center, options, Some(&mut truncations))?;
+    let network = fit_sum_impl(
+        targets,
+        initial,
+        center,
+        options,
+        Some(&mut truncations),
+        FitRoute::new(
+            &GlobalLeaves,
+            |psi, center: &V| {
+                psi.canonicalize_mut(
+                    std::iter::once(center.clone()),
+                    crate::options::CanonicalizationOptions::forced(),
+                )
+            },
+            |tn| tn.log_norm().map_err(anyhow::Error::from),
+        ),
+    )?;
     Ok(FitSumResult {
         network,
         truncations,
     })
 }
 
-fn fit_sum_impl<T, V>(
+/// Fit all `targets` from `initial` on a caller-owned explicit
+/// [`Session`](tensor4all_tensorbackend::explicit::Session), reporting the
+/// loss of every local split.
+///
+/// Identical to [`fit_sum_with_report`] except that canonicalization,
+/// environment contractions, tensor accumulation, local factorizations,
+/// residual norms, and convergence log-norm checks all run on `session`
+/// instead of entering the process-global execution backend.
+///
+/// # Arguments
+///
+/// * `targets` - Non-empty target networks with the same named topology and
+///   per-node site dimensions as `initial`.
+/// * `initial` - The required initial approximation and output topology.
+/// * `center` - The node at which canonicalization and the Euler-tour sweeps
+///   start.
+/// * `options` - Fit sweep, factorization, truncation, and convergence options.
+/// * `session` - Caller-owned explicit execution session.
+///
+/// # Returns
+///
+/// The fitted network and local truncation reports in sweep order.
+///
+/// # Errors
+///
+/// Returns [`TreeTNOperationError`] under the same validation and numerical
+/// failure conditions as [`fit_sum_with_report`], or when a session operation
+/// fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+/// use tensor4all_treetn::{fit_sum_with_report_on_session, FitOptions, TreeTN};
+///
+/// let term = TreeTN::<IdxTensor, usize>::from_tensors(
+///     vec![IdxTensor::from_dense(vec![DynIndex::new_dyn(2)], vec![1.0_f64, 2.0])?],
+///     vec![0],
+/// )?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let result = fit_sum_with_report_on_session(
+///     &[term.clone(), term.clone()],
+///     &term,
+///     &0,
+///     FitOptions::new(1),
+///     &mut session,
+/// )?;
+/// assert_eq!(result.network.to_dense()?.to_vec::<f64>()?, vec![2.0, 4.0]);
+/// assert!(result.truncations.is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn fit_sum_with_report_on_session<V>(
+    targets: &[TreeTN<IdxTensor, V>],
+    initial: &TreeTN<IdxTensor, V>,
+    center: &V,
+    options: FitContractionOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<FitSumResult<IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let session_cell = std::cell::RefCell::new(session);
+    let leaves = super::contraction::SharedSessionLeaves::new(&session_cell);
+    let mut truncations = Vec::new();
+    let network = fit_sum_impl(
+        targets,
+        initial,
+        center,
+        options,
+        Some(&mut truncations),
+        FitRoute::new(
+            &leaves,
+            |psi, center: &V| {
+                psi.canonicalize_mut_on_session(
+                    std::iter::once(center.clone()),
+                    crate::options::CanonicalizationOptions::forced(),
+                    &mut session_cell.borrow_mut(),
+                )
+            },
+            |tn| {
+                tn.log_norm_on_session(&mut session_cell.borrow_mut())
+                    .map_err(anyhow::Error::from)
+            },
+        ),
+    )?;
+    Ok(FitSumResult {
+        network,
+        truncations,
+    })
+}
+
+/// The execution-route pieces of [`fit_sum_impl`]: the process-global route and the
+/// explicit-session route differ only in these three.
+struct FitRoute<'a, T, CanonFn, LogNormFn>
+where
+    T: TensorLike,
+{
+    /// Per-leaf contraction/factorization strategy.
+    leaves: &'a dyn LeafOps<T>,
+    /// Canonicalizes the seed towards the center node.
+    canonicalize: CanonFn,
+    /// Log-norm used by the sweep convergence check.
+    log_norm: LogNormFn,
+}
+
+impl<'a, T, CanonFn, LogNormFn> FitRoute<'a, T, CanonFn, LogNormFn>
+where
+    T: TensorLike,
+{
+    /// Bundle the leaves strategy with the canonicalization and log-norm callbacks of one route.
+    fn new<V>(leaves: &'a dyn LeafOps<T>, canonicalize: CanonFn, log_norm: LogNormFn) -> Self
+    where
+        V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
+        CanonFn: FnOnce(&mut TreeTN<T, V>, &V) -> std::result::Result<(), TreeTNOperationError>,
+        LogNormFn: FnMut(&mut TreeTN<T, V>) -> Result<f64>,
+    {
+        Self {
+            leaves,
+            canonicalize,
+            log_norm,
+        }
+    }
+}
+
+fn fit_sum_impl<T, V, CanonFn, LogNormFn>(
     targets: &[TreeTN<T, V>],
     initial: &TreeTN<T, V>,
     center: &V,
     options: FitContractionOptions,
     truncations: Option<&mut Vec<FitTruncation<V>>>,
+    route: FitRoute<'_, T, CanonFn, LogNormFn>,
 ) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>
 where
     T: TensorLike,
     <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    CanonFn: FnOnce(&mut TreeTN<T, V>, &V) -> std::result::Result<(), TreeTNOperationError>,
+    LogNormFn: FnMut(&mut TreeTN<T, V>) -> Result<f64>,
 {
+    let FitRoute {
+        leaves,
+        canonicalize: canonicalize_fn,
+        log_norm: log_norm_fn,
+    } = route;
     let profile_enabled = fit_profile_enabled();
     if profile_enabled {
         fit_profile_reset();
@@ -1881,8 +2057,13 @@ where
                 .with_context(|| format!("fit_sum: target {target_index} tensor lookup failed"))?;
             local_sum = Some(match local_sum {
                 None => tensor.clone(),
-                Some(accumulated) => accumulated
-                    .axpby(AnyScalar::new_real(1.0), tensor, AnyScalar::new_real(1.0))
+                Some(accumulated) => leaves
+                    .axpby(
+                        &accumulated,
+                        AnyScalar::new_real(1.0),
+                        tensor,
+                        AnyScalar::new_real(1.0),
+                    )
                     .with_context(|| {
                         format!("fit_sum: target {target_index} tensor accumulation failed")
                     })?,
@@ -1903,11 +2084,7 @@ where
 
     let canonicalize_started = profile_enabled.then(Instant::now);
     let mut psi = initial.clone();
-    psi.canonicalize_mut(
-        std::iter::once(center.clone()),
-        crate::options::CanonicalizationOptions::forced(),
-    )
-    .context("fit_sum: failed to canonicalize initial TreeTN")?;
+    canonicalize_fn(&mut psi, center).context("fit_sum: failed to canonicalize initial TreeTN")?;
     if let Some(canonicalize_started) = canonicalize_started {
         with_fit_profile(|profile| {
             profile.canonicalize_time += canonicalize_started.elapsed();
@@ -1920,6 +2097,7 @@ where
         options.svd_policy,
         options.qr_rtol,
         options.factorize_alg,
+        leaves,
     );
     updater.factorize_config.randomized = options.randomized;
     updater.rng = <rand_chacha::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(options.rsvd_seed);
@@ -1929,12 +2107,13 @@ where
         .context("fit_sum: failed to build initial target environments")?;
     let plan = LocalUpdateSweepPlan::from_treetn(&psi, center, 2)
         .ok_or_else(|| anyhow::anyhow!("fit_sum: failed to create two-site sweep plan"))?;
-    run_fit_sweeps(
+    run_fit_sweeps_with_log_norm(
         &mut psi,
         &plan,
         &mut updater,
         options.nfullsweeps,
         options.convergence_tol,
+        log_norm_fn,
     )?;
     finish_fit_profile("fit_sum");
     if let (Some(output), Some(reports)) = (truncations, updater.truncations) {
@@ -2074,6 +2253,27 @@ pub(super) fn contract_fit_on_session<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
+    contract_fit_on_session_with_identity_nodes(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        &IdentityNodes::new(),
+        session,
+    )
+}
+
+pub(super) fn contract_fit_on_session_with_identity_nodes<V>(
+    tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
+    tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
+    center: &V,
+    options: FitContractionOptions,
+    identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<tensor4all_core::IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
     let session_cell = std::cell::RefCell::new(session);
     let shared = super::contraction::SharedSessionLeaves::new(&session_cell);
     contract_fit_on_session_with_leaves(
@@ -2081,17 +2281,20 @@ where
         tn_b,
         center,
         options,
+        identity_nodes,
         Box::new(shared),
         &shared,
         &session_cell,
     )
 }
 
+#[allow(clippy::too_many_arguments)] // The identity-node set scopes the partial-operator path.
 pub(super) fn contract_fit_on_session_with_leaves<'a, 'b, 'session, V>(
     tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
     tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
     center: &V,
     options: FitContractionOptions,
+    identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
     leaves: Box<dyn LeafOps<tensor4all_core::IdxTensor> + 'a>,
     center_ops: &dyn super::contraction::ZipupCenterOps<tensor4all_core::IdxTensor, V>,
     session_cell: &'a std::cell::RefCell<
@@ -2127,7 +2330,7 @@ where
         options.svd_policy,
         options.start_max_bond_dim(),
         super::contraction::ContractionTopology::PreserveInputTopology,
-        &super::contraction::IdentityNodes::new(),
+        identity_nodes,
         leaves.as_ref(),
         center_ops,
     )?;

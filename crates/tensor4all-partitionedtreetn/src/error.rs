@@ -108,6 +108,21 @@ pub enum PartitionedTreeTNError {
         reason: &'static str,
     },
 
+    /// `LinsolveOptions::residual_check` holds invalid `RandomProbe` parameters.
+    ///
+    /// The typed cause is the `source`: match on it for `ZeroRank`,
+    /// `ZeroSamples` or `InvalidTol { tol }` (the rejected value is kept).
+    /// Rejected before routing, so every route gives the same diagnosis as
+    /// `square_linsolve`.
+    #[error("invalid {operation} options: {source}")]
+    InvalidResidualCheck {
+        /// Operation whose options were rejected.
+        operation: &'static str,
+        /// Why the residual check was rejected.
+        #[source]
+        source: tensor4all_treetn::ResidualCheckError,
+    },
+
     /// An operation is not supported on a patch with implicit-identity nodes.
     #[error("{operation} does not support implicit-identity patches: {reason}")]
     ImplicitIdentityUnsupported {
@@ -266,6 +281,21 @@ pub enum PartitionedTreeTNError {
         /// First offending projector that lies outside the defined coverage.
         projector: Projector,
     },
+
+    /// A mapping changed the site space so the partition's explicit coverage can
+    /// no longer be transported.
+    ///
+    /// Coverage is never dropped silently (dropping it would turn unknown
+    /// regions into exact zeros). Call
+    /// [`PartitionedTreeTN::clear_coverage`](crate::PartitionedTreeTN::clear_coverage)
+    /// before mapping, then re-attach a coverage with
+    /// [`PartitionedTreeTN::with_coverage`](crate::PartitionedTreeTN::with_coverage)
+    /// if needed.
+    #[error(
+        "the mapping changed the site space so the partition's explicit coverage cannot be \
+         transported; call clear_coverage() first and re-attach coverage with with_coverage()"
+    )]
+    CoverageSiteSpaceChanged,
 
     /// An operation read a region recorded as derived rather than stored.
     ///

@@ -68,8 +68,12 @@ use tensor4all_treetn::{
 /// are absorbed by exact local contractions following the same topology plan
 /// as compressed Zipup; Fit and SRC retain the input topology. Exact and
 /// compressed contributions therefore share one output tree in a mixed call.
-/// Pairs where both operands have a link dimension
-/// above one use the requested contraction method as usual.
+/// Pairs where both operands are full (neither carrying implicit-identity
+/// nodes) and have a link dimension above one use the requested contraction
+/// method as usual. When either operand carries implicit-identity nodes,
+/// touched nodes are contracted exactly and only the touched edges are
+/// truncated under `contraction`'s `max_bond_dim` and `svd_policy` (`method`
+/// is not consulted).
 ///
 /// # Scalar-prefactor patches
 ///
@@ -485,6 +489,31 @@ where
     /// ```
     pub fn coverage(&self) -> Option<&[Projector]> {
         self.coverage.as_deref()
+    }
+
+    /// Remove any explicit coverage, so absent patches read as exact zeros
+    /// everywhere (`coverage()` becomes `None`).
+    ///
+    /// Use this before a mapping that changes the site space, which otherwise
+    /// returns [`PartitionedTreeTNError::CoverageSiteSpaceChanged`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::DynIndex;
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector};
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let p0 = Projector::from_pairs([(site, 0)])?;
+    /// let covered = PartitionedTreeTN::<usize>::new().with_coverage(vec![p0])?;
+    /// assert!(covered.coverage().is_some());
+    /// assert_eq!(covered.clear_coverage().coverage(), None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn clear_coverage(mut self) -> Self {
+        self.coverage = None;
+        self
     }
 
     /// Attach a canonicalized coverage list without re-validating.

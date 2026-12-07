@@ -75,9 +75,10 @@ where
     /// mapped site space, `cov` is preserved and every output projector must
     /// lie inside `cov`; any output projector reaching outside `cov` returns
     /// [`PartitionedTreeTNError::OutsideCoverage`]. If `f` removes or changes
-    /// a site index referenced by `cov` so `cov` cannot be transported, the
-    /// result carries no coverage (`None`, meaning absent patches read as
-    /// exact zeros everywhere); re-attach one with [`Self::with_coverage`].
+    /// a site index referenced by `cov` so `cov` cannot be transported, returns
+    /// [`PartitionedTreeTNError::CoverageSiteSpaceChanged`]; call
+    /// [`Self::clear_coverage`] first to opt out, then re-attach one with
+    /// [`Self::with_coverage`].
     /// On any error, `self` is left untouched.
     ///
     /// # Arguments
@@ -161,8 +162,7 @@ where
         if !projectors_preserved {
             ensure_no_derived_regions(self.derived_regions())?;
         }
-        let result =
-            Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())?;
+        let result = Self::from_subdomains(mapped)?.transport_coverage_strict(self.coverage())?;
         super::derived::preserve_derived_regions_after_map(result, self.derived_regions())
     }
 
@@ -279,9 +279,10 @@ where
     /// mapped site space, `cov` is preserved and every output projector must
     /// lie inside `cov`; any output projector reaching outside `cov` returns
     /// [`PartitionedTreeTNError::OutsideCoverage`]. If `f` removes or changes
-    /// a site index referenced by `cov` so `cov` cannot be transported, the
-    /// result carries no coverage (`None`, meaning absent patches read as
-    /// exact zeros everywhere); re-attach one with [`Self::with_coverage`].
+    /// a site index referenced by `cov` so `cov` cannot be transported, returns
+    /// [`PartitionedTreeTNError::CoverageSiteSpaceChanged`]; call
+    /// [`Self::clear_coverage`] first to opt out, then re-attach one with
+    /// [`Self::with_coverage`].
     /// On any error, `self` is left untouched.
     ///
     /// # Arguments
@@ -414,6 +415,6 @@ where
         }
         let mapped = collector.into_mapped();
 
-        Self::from_subdomains(mapped)?.preserve_compatible_coverage(self.coverage())
+        Self::from_subdomains(mapped)?.transport_coverage_strict(self.coverage())
     }
 }

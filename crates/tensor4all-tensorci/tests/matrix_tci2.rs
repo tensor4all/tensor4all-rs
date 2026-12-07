@@ -274,7 +274,7 @@ fn folded_conversions<T: TestScalar>(
         chain_links[1..l].iter().copied().max().unwrap_or(1)
     );
     for (k, &d) in physical.iter().enumerate() {
-        assert_eq!(folded.site_dim(k), d);
+        assert_eq!(folded.site_dim(k).unwrap(), d);
         assert_eq!(folded.site_tensor(k).dim(1), d);
     }
 

@@ -132,7 +132,7 @@ engine section of `docs/design/partitioned-treetn.md` carries the measurement
 conditions and the full table.
 
 For a cheap seed followed by variational refinement, use
-`TreeTN::pairwise_sum_fit(&terms, order, per_add, FitOptions::new(1))`.
+`TreeTN::fit_sum_with_pairwise_seed(&terms, order, per_add, FitOptions::new(1))`.
 The pairwise cutoff and cap control only the seed; fit options independently
 control the sweeps over **all original summands**. Give the fit a larger bond
 cap or an SVD policy to grow beyond the seed. The result contains `network`
@@ -528,8 +528,9 @@ site/edge ordering. `site_space` remains a set with unspecified iteration order.
 
 Use `reconstruction::reconstruct` when approximation must be measured against
 one immutable target, rather than the local discarded-weight `cutoff` used
-above. `ReconstructionTarget::from_partition` validates and snapshots disjoint
-patches and pins their combined L2 norm. `ReconstructionTolerance { rtol, atol }`
+above. `ReconstructionTarget::from_partition(&partition, exec)` validates and
+snapshots disjoint patches and pins their combined L2 norm, computed on the
+caller's host engine `exec` (for example `&mut CpuEngine::serial()`). `ReconstructionTolerance { rtol, atol }`
 sets the fixed allowance `max(atol, rtol * reference_scale)`.
 
 The rank goal is soft: a split must improve rank, and a pairwise merge must
@@ -543,6 +544,7 @@ This example is included directly from the checked executable source:
 ```rust
 # use tensor4all_core::{DynIndex, IdxTensor};
 # use tensor4all_partitionedtreetn::{reconstruction::*, PartitionedTreeTN, PatchSplitStrategy, SubDomainTreeTN, TreeTN};
+# use tensor4all_tensorbackend::CpuEngine;
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 {{#include ../../../../crates/tensor4all-partitionedtreetn/examples/reconstruct.rs:reconstruction}}
 # Ok(())
@@ -611,7 +613,8 @@ output bit-reversal permutation. For contiguous output patches, supply
 ### Level-coupled merge-refine scheduling
 
 `reconstruction::schedule_merge_refine(&preimage, &center, &operator, &selection,
-&subset, tolerance, &MergeRefineOptions)` instead runs the complementary
+&subset, tolerance, &MergeRefineOptions, exec)` instead runs, on the caller's host
+engine `exec`, the complementary
 input-merge/output-refine trajectory of the patched Fourier algorithm. The
 preimage must already be the dyadic input leaves of the `d` selected binary
 indices. Different spectator constraints are supported: already disjoint groups
@@ -704,6 +707,7 @@ same selected indices.
 # use std::collections::HashMap;
 # use tensor4all_core::{DynIndex, IdxTensor};
 # use tensor4all_partitionedtreetn::{reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN, TreeTN};
+# use tensor4all_tensorbackend::CpuEngine;
 # use tensor4all_treetn::{IndexMapping, LinearOperator};
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 {{#include ../../../../crates/tensor4all-partitionedtreetn/examples/merge_refine.rs:merge_refine}}

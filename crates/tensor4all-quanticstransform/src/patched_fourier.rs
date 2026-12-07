@@ -1,9 +1,10 @@
 //! Fourier-specific preparation for the lazy merge-refine scheduler.
 
-use crate::multiaxis_fourier::invalid;
-use crate::{quantics_fourier_operator_multiaxis, AxisBit, FourierOptions, QuanticsTransformError};
+use crate::multiaxis_fourier::{invalid, quantics_fourier_operator_multiaxis_on_session};
+use crate::{AxisBit, FourierOptions, QuanticsTransformError};
 use std::{
     collections::{HashMap, HashSet},
+    convert::Infallible,
     fmt::Debug,
     hash::Hash,
 };
@@ -14,8 +15,9 @@ use tensor4all_partitionedtreetn::{
         MergeRefineOptions, MergeRefineResult, ReconstructionTarget, ReconstructionTolerance,
         SubsetOperatorOptions, UniformMergeRefineOptions,
     },
-    PartitionedTreeTN, TenferroLanes,
+    PartitionedTreeTN, PartitionedTreeTNError, TenferroLanes,
 };
+use tensor4all_tensorbackend::{explicit::Session, ExecutionEngine};
 use tensor4all_treetn::SiteIndexNetwork;
 
 /// Reconstruction accuracy and schedule policy for [`patched_fourier_transform`].
@@ -74,7 +76,13 @@ impl<V> Default for PatchedFourierOptions<V> {
 ///
 /// The front end derives physical path order and coordinate groups, builds the
 /// exact layout product of the per-axis operators specified by `options` (see
-/// [`quantics_fourier_operator_multiaxis`]), and delegates to the merge-refine scheduler. It never globally sums patches.
+/// [`quantics_fourier_operator_multiaxis`](crate::quantics_fourier_operator_multiaxis)),
+/// and delegates to the merge-refine scheduler. It never globally sums patches.
+/// The caller's host engine `exec` computes the input scale, constructs the
+/// operator, and drives the entire schedule; the process-global backend is
+/// never entered. The state must contain untracked tensors. All merge policies
+/// are supported, and the scheduler's
+/// [`schedule_merge_refine`] entry lists the supported application methods.
 /// A region can retain several terms, so `into_partition()` can fail. Requested
 /// `output_regions` select intersecting schedule cells, which can be coarser
 /// than the request. The front end derives one coordinate group per element of
@@ -123,7 +131,9 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// # Errors
 /// Returns [`QuanticsTransformError::InvalidConfiguration`] for empty/short
 /// axes, duplicate/unknown/nonbinary indices, a missing center, an empty state,
-/// branching selections, or caller-supplied coordinate groups. Construction and
+/// branching selections, or caller-supplied coordinate groups, and
+/// [`QuanticsTransformError::Reconstruction`] for a device engine or tracked
+/// tensors. Construction and
 /// restructuring failures retain their operation source; scheduler validation,
 /// coverage, derived-region (`PartitionedTreeTNError::DerivedRegion`), resource and backend failures are preserved by
 /// [`QuanticsTransformError::Reconstruction`], including repair guidance and
@@ -135,7 +145,9 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// use tensor4all_treetn::TreeTN;
 /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, SubDomainTreeTN};
 /// use tensor4all_quanticstransform::{patched_fourier_transform, FourierOptions, MergePolicy, PatchedFourierOptions};
+/// use tensor4all_tensorbackend::CpuEngine;
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut engine = CpuEngine::serial();
 /// let bits = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
 /// // Both selected bits share a named node. Flat payloads are column-major.
 /// let tree = TreeTN::from_tensors(
@@ -145,7 +157,7 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// policy.merge_refine.merge_policy = MergePolicy::RankGoal(4_usize.try_into()?);
 /// policy.merge_refine.output_depth = Some(2);
 /// let result = patched_fourier_transform(&state, &"site", &[bits],
-///     FourierOptions::forward(), &policy)?;
+///     FourierOptions::forward(), &policy, &mut engine)?;
 /// // A normalized four-point DFT maps the constant function to 2 at zero.
 /// let partition = result.into_partition()?;
 /// assert!((partition.norm()? - 2.0).abs() < 1e-10);
@@ -158,28 +170,25 @@ pub fn patched_fourier_transform<V>(
     axes: &[Vec<DynIndex>],
     options: FourierOptions,
     patched: &PatchedFourierOptions<V>,
+    exec: &mut dyn ExecutionEngine,
 ) -> Result<MergeRefineResult<V>, QuanticsTransformError>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    if patched.merge_refine.coordinate_groups.is_some() {
-        return Err(invalid(
-            "coordinate_groups is derived from Fourier axes; leave it unset",
-        ));
+    if exec.target().allocation_domain().is_some() {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "patched_fourier_transform",
+            reason: "requires a host execution engine",
+        }
+        .into());
     }
-    let patch = state.values().next().ok_or_else(|| {
-        invalid(
-        "patched Fourier transform needs a state with site indices; provide a nonempty partition")
-    })?;
-    let network = patch.data().site_index_network();
-    if !network.has_node(center) {
-        return Err(invalid(
-            "Fourier center is absent from the state; choose an existing node",
-        ));
-    }
-    let (selection, layout) = path_layout(network, axes)?;
-    let operator = quantics_fourier_operator_multiaxis(&layout, options.clone())?;
-    let preimage = ReconstructionTarget::from_partition(state)?;
+    let (selection, layout) = patched_path_layout(state, center, axes, &patched.merge_refine)?;
+    let preimage = ReconstructionTarget::from_partition(state, exec)?;
+    let operator = quantics_fourier_operator_multiaxis_on_session(
+        &layout,
+        options.clone(),
+        &mut Session::new(exec),
+    )?;
     let mut schedule = patched.merge_refine.clone();
     schedule.coordinate_groups = Some(axes.iter().cloned().map(CoordinateGroup::new).collect());
     Ok(schedule_merge_refine(
@@ -192,6 +201,7 @@ where
         },
         patched.tolerance,
         &schedule,
+        exec,
     )?)
 }
 
@@ -269,7 +279,8 @@ where
 /// Transform selected quantics axes using the fixed-output-layout uniform
 /// butterfly schedule in parallel on caller-owned scheduler `lanes`.
 ///
-/// Mirrors [`patched_fourier_transform_uniform`], computing preimage norms via
+/// Mirrors [`patched_fourier_transform_uniform`], building the Fourier operator
+/// on one of `lanes`, computing preimage norms via
 /// [`ReconstructionTarget::from_partition_on_lanes`] and running Stage 0 and
 /// all butterfly levels on `lanes` via
 /// [`schedule_merge_refine_uniform_on_lanes`]. Results are bit-for-bit
@@ -331,30 +342,24 @@ pub fn patched_fourier_transform_uniform_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    if uniform.merge_refine.coordinate_groups.is_some() {
-        return Err(invalid(
-            "coordinate_groups is derived from Fourier axes; leave it unset",
-        ));
-    }
-    let patch = state.values().next().ok_or_else(|| {
-        invalid(
-            "patched Fourier transform needs a state with site indices; provide a nonempty partition",
-        )
-    })?;
-    let network = patch.data().site_index_network();
-    if !network.has_node(center) {
-        return Err(invalid(
-            "Fourier center is absent from the state; choose an existing node",
-        ));
-    }
-    let (selection, layout) = path_layout(network, axes)?;
-    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
-    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
-    let operator = crate::multiaxis_fourier::quantics_fourier_operator_multiaxis_on_session(
-        &layout,
-        options.clone(),
-        &mut session,
-    )?;
+    let (selection, layout) = patched_path_layout(state, center, axes, &uniform.merge_refine)?;
+    // Build the operator on one of the caller's lanes, like every other step of
+    // this entry, rather than on an engine the caller did not supply.
+    let operator = hataori::map_in_lanes(lanes, vec![()], |(), engine| {
+        let mut session = Session::new(engine);
+        Ok::<_, Infallible>(quantics_fourier_operator_multiaxis_on_session(
+            &layout,
+            options.clone(),
+            &mut session,
+        ))
+    })
+    .map_err(|err| QuanticsTransformError::Operation {
+        source: anyhow::Error::from(err),
+    })?
+    .pop()
+    .ok_or_else(|| QuanticsTransformError::Operation {
+        source: anyhow::anyhow!("operator construction on the caller's lanes produced no result"),
+    })??;
     let preimage = ReconstructionTarget::from_partition_on_lanes(lanes, state)?;
     let mut schedule = uniform.clone();
     schedule.merge_refine.coordinate_groups =
@@ -370,6 +375,34 @@ where
         },
         &schedule,
     )?)
+}
+
+fn patched_path_layout<V>(
+    state: &PartitionedTreeTN<V>,
+    center: &V,
+    axes: &[Vec<DynIndex>],
+    options: &MergeRefineOptions<V>,
+) -> Result<(Vec<DynIndex>, Vec<AxisBit>), QuanticsTransformError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if options.coordinate_groups.is_some() {
+        return Err(invalid(
+            "coordinate_groups is derived from Fourier axes; leave it unset",
+        ));
+    }
+    let patch = state.values().next().ok_or_else(|| {
+        invalid(
+            "patched Fourier transform needs a state with site indices; provide a nonempty partition",
+        )
+    })?;
+    let network = patch.data().site_index_network();
+    if !network.has_node(center) {
+        return Err(invalid(
+            "Fourier center is absent from the state; choose an existing node",
+        ));
+    }
+    path_layout(network, axes)
 }
 
 fn path_layout<V>(

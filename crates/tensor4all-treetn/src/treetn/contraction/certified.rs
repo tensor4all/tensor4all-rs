@@ -17,13 +17,17 @@ use std::hash::Hash;
 
 use anyhow::Context;
 use tensor4all_core::{
-    Canonical, FactorizeAlg, FactorizeOptions, IndexLike, SvdTruncationPolicy, TensorLike,
+    FactorizeAlg, FactorizeOptions, IdxTensor, IndexLike, SvdTruncationPolicy, TensorLike,
 };
+use tensor4all_tensorbackend::explicit::Session;
 
-use crate::algorithm::CanonicalForm;
 use crate::error::{CertifiedApplyError, TreeTNOperationError};
 
+use self::leaves::CertifiedLeaves;
 use super::super::TreeTN;
+use super::{GlobalLeaves, SessionViewLeaves};
+
+mod leaves;
 
 /// The default memory limit of a certified application: 4 GiB.
 pub(crate) const DEFAULT_MEMORY_LIMIT: usize = 4 << 30;
@@ -155,6 +159,17 @@ where
         budget: f64,
         memory_limit: usize,
     ) -> Result<CertifiedChain<T, V>, CertifiedApplyError> {
+        self.contract_certified_chain_using(mpo, center, budget, memory_limit, &GlobalLeaves)
+    }
+
+    fn contract_certified_chain_using(
+        &self,
+        mpo: &Self,
+        center: &V,
+        budget: f64,
+        memory_limit: usize,
+        leaves: &impl CertifiedLeaves<T, V>,
+    ) -> Result<CertifiedChain<T, V>, CertifiedApplyError> {
         let unsupported = |reason: String| CertifiedApplyError::UnsupportedTopology { reason };
         let chain = self.chain_order(center).ok_or_else(|| {
             unsupported(
@@ -261,12 +276,14 @@ where
                     .cloned()
                     .ok_or_else(|| anyhow::anyhow!("certified zip-up: tensor of {node:?} missing"))
             };
-            let product = T::contract(&[
-                &tensor(self).map_err(operation)?,
-                &tensor(mpo).map_err(operation)?,
-            ])
-            .context("certified zip-up: single-site product")
-            .map_err(operation)?;
+            let product = leaves
+                .site_block(
+                    &tensor(self).map_err(operation)?,
+                    &tensor(mpo).map_err(operation)?,
+                    None,
+                )
+                .context("certified zip-up: single-site product")
+                .map_err(operation)?;
             let mut network = TreeTN::new();
             network
                 .add_tensor(node.clone(), product)
@@ -292,6 +309,7 @@ where
             element_bytes,
             estimated_bytes,
             memory_limit,
+            leaves,
         )
         .map_err(|error| match error.downcast::<CertifiedApplyError>() {
             Ok(error) => error,
@@ -299,6 +317,7 @@ where
         })
     }
 
+    // INVARIANT: the estimates and numerical route are fixed before entering the sweep.
     #[allow(clippy::too_many_arguments)]
     fn certified_sweep(
         &self,
@@ -310,25 +329,29 @@ where
         element_bytes: usize,
         build_estimate: usize,
         memory_limit: usize,
+        leaves: &impl CertifiedLeaves<T, V>,
     ) -> anyhow::Result<CertifiedChain<T, V>> {
         let mut estimated_bytes = build_estimate;
         let node_count = chain.len();
         let cuts = node_count - 1;
 
-        // Exact QR form at the first sweep site, as in the plain zip-up, and
-        // fresh bond indices so that the operands cannot share one.
+        // Gauge the dense operands at the first sweep site. Fresh bond indices
+        // keep the two operands' internal legs distinct.
         let mut state = self.clone();
         let mut operator = mpo.clone();
-        state.canonicalize_impl(
-            [chain[0].clone()],
-            CanonicalForm::Unitary,
-            "certified zip-up: state QR",
-        )?;
-        operator.canonicalize_impl(
-            [chain[0].clone()],
-            CanonicalForm::Unitary,
-            "certified zip-up: operator QR",
-        )?;
+        leaves.canonicalize(&mut state, &chain[0], "certified zip-up: state QR")?;
+        // Gap identities stay in compact form on the explicit route. The
+        // unswept factors are built by exact QR in the operator's input gauge
+        // when a gap is present, so the certificate uses that same gauge.
+        // A prior MPO QR is not required by the weighted error identity.
+        if !operator
+            .node_indices()
+            .into_iter()
+            .filter_map(|node| operator.tensor(node))
+            .any(|tensor| leaves.structured_delta_classes(tensor).is_some())
+        {
+            leaves.canonicalize(&mut operator, &chain[0], "certified zip-up: operator QR")?;
+        }
         let state = state.sim_internal_inds();
         let operator = operator.sim_internal_inds();
 
@@ -374,14 +397,16 @@ where
         let mut factor_sizes = vec![0_usize; cuts];
         let mut factor_bytes = 0_usize;
         for k in (0..cuts).rev() {
-            let site_product = match &factors.get(k + 1).and_then(Option::as_ref) {
-                Some(previous) => T::contract(&[previous, &states[k + 1], &operators[k + 1]]),
-                None => T::contract(&[&states[k + 1], &operators[k + 1]]),
-            }
-            .context("certified zip-up: factor contraction")?;
+            let site_product = leaves
+                .site_block(
+                    &states[k + 1],
+                    &operators[k + 1],
+                    factors.get(k + 1).and_then(Option::as_ref),
+                )
+                .context("certified zip-up: factor contraction")?;
             let columns = all_but(&site_product, &joint_bonds[k]);
-            let qr = site_product
-                .factorize_full_rank(&columns, FactorizeAlg::QR, Canonical::Left)
+            let qr = leaves
+                .full_rank(&site_product, &columns, FactorizeAlg::QR)
                 .context("certified zip-up: factor QR")?;
             factor_sizes[k] = element_count(&qr.right).saturating_mul(element_bytes);
             factor_bytes = factor_bytes.saturating_add(factor_sizes[k]);
@@ -472,19 +497,18 @@ where
                 }
                 .into());
             }
-            let block = match &remainder {
-                Some(remainder) => T::contract(&[remainder, &states[k], &operators[k]]),
-                None => T::contract(&[&states[k], &operators[k]]),
-            }
-            .context("certified zip-up: block contraction")?;
+            let block = leaves
+                .site_block(&states[k], &operators[k], remainder.as_ref())
+                .context("certified zip-up: block contraction")?;
             let left = all_but(&block, &joint_bonds[k]);
-            let weighted =
-                T::contract(&[&block, &factor]).context("certified zip-up: weighted block")?;
+            let weighted = leaves
+                .contract(&[&block, &factor])
+                .context("certified zip-up: weighted block")?;
             // Only the singular values are used: the full SVD's left and right
             // factors are dropped at the end of this block, before the rank loop.
             let singular_values = {
-                let full = weighted
-                    .factorize_full_rank(&left, FactorizeAlg::SVD, Canonical::Left)
+                let full = leaves
+                    .full_rank(&weighted, &left, FactorizeAlg::SVD)
                     .context("certified zip-up: weighted block SVD")?;
                 full.singular_values.unwrap_or_default()
             };
@@ -496,8 +520,8 @@ where
                 .sqrt();
             let inner = joint_bonds[k].iter().map(IndexLike::dim).product::<usize>();
             let product_entries = element_count(&weighted);
-            let block_norm = rounding.norm_upper(block.norm()?, element_count(&block));
-            let factor_norm = rounding.norm_upper(factor.norm()?, element_count(&factor));
+            let block_norm = rounding.norm_upper(leaves.norm(&block)?, element_count(&block));
+            let factor_norm = rounding.norm_upper(leaves.norm(&factor)?, element_count(&factor));
             let margin_scale = rounding.gamma(2 * inner + 2) * factor_norm;
 
             // Smallest rank whose predicted certificate fits; the prediction
@@ -519,21 +543,24 @@ where
                 let options = FactorizeOptions::svd()
                     .with_svd_policy(SvdTruncationPolicy::new(0.0))
                     .with_max_bond_dim(rank);
-                let kept = weighted
-                    .factorize(&left, &options)
+                let kept = leaves
+                    .factorize(&weighted, &left, &options)
                     .context("certified zip-up: truncated SVD")?
                     .left;
-                let next =
-                    T::contract(&[&kept.conj(), &block]).context("certified zip-up: remainder")?;
-                let projected =
-                    T::contract(&[&kept, &next]).context("certified zip-up: projection")?;
-                let discarded = block.sub(&projected)?;
-                let weighted_discarded = T::contract(&[&discarded, &factor])
+                let next = leaves
+                    .contract(&[&leaves.conj(&kept)?, &block])
+                    .context("certified zip-up: remainder")?;
+                let projected = leaves
+                    .contract(&[&kept, &next])
+                    .context("certified zip-up: projection")?;
+                let discarded = leaves.subtract(&block, &projected)?;
+                let weighted_discarded = leaves
+                    .contract(&[&discarded, &factor])
                     .context("certified zip-up: weighted discarded block")?;
-                let step_bound = weighted_discarded.norm()?
+                let step_bound = leaves.norm(&weighted_discarded)?
                     * (1.0 + rounding.gamma(2 * element_count(&weighted_discarded) + 2))
                     + margin_scale
-                        * rounding.norm_upper(discarded.norm()?, element_count(&discarded));
+                        * rounding.norm_upper(leaves.norm(&discarded)?, element_count(&discarded));
                 if step_bound <= share {
                     break (kept, next, step_bound);
                 }
@@ -564,11 +591,9 @@ where
         }
 
         // Closing step: nothing is discarded here, so the bound stays valid.
-        let last = match &remainder {
-            Some(remainder) => T::contract(&[remainder, &states[cuts], &operators[cuts]]),
-            None => T::contract(&[&states[cuts], &operators[cuts]]),
-        }
-        .context("certified zip-up: closing block")?;
+        let last = leaves
+            .site_block(&states[cuts], &operators[cuts], remainder.as_ref())
+            .context("certified zip-up: closing block")?;
         result_tensors.push(last);
 
         let bound = step_bounds
@@ -580,11 +605,7 @@ where
         let mut network = TreeTN::from_tensors(result_tensors, chain.to_vec())?;
         // The kept factors are isometries towards the sweep end; one exact QR
         // pass records the canonical form at the requested centre.
-        network.canonicalize_impl(
-            [center.clone()],
-            CanonicalForm::Unitary,
-            "certified zip-up: canonical centre",
-        )?;
+        leaves.canonicalize(&mut network, center, "certified zip-up: canonical centre")?;
         Ok(CertifiedChain {
             network,
             step_bounds,
@@ -592,6 +613,28 @@ where
             estimated_bytes,
             factor_bytes,
         })
+    }
+}
+
+impl<V> TreeTN<IdxTensor, V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    pub(crate) fn contract_certified_chain_on_session(
+        &self,
+        mpo: &Self,
+        center: &V,
+        budget: f64,
+        memory_limit: usize,
+        session: &mut Session<'_>,
+    ) -> Result<CertifiedChain<IdxTensor, V>, CertifiedApplyError> {
+        self.contract_certified_chain_using(
+            mpo,
+            center,
+            budget,
+            memory_limit,
+            &SessionViewLeaves::new(session),
+        )
     }
 }
 

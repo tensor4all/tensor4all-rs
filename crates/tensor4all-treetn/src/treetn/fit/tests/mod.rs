@@ -1290,3 +1290,109 @@ fn partial_contract_fit_repeats_bitwise_identically() {
         );
     }
 }
+
+/// Delegates to [`GlobalLeaves`] but counts the singleton-boundary moves, so a
+/// test can pin that the fit routes them through its `LeafOps` instead of a
+/// hard-wired process-global helper. A lock held on the global backend cannot
+/// tell the two apart: those moves are runtime-free on compact storage.
+struct CountingLeaves {
+    stacks: Cell<usize>,
+    selects: Cell<usize>,
+}
+
+impl LeafOps<IdxTensor> for CountingLeaves {
+    fn contract_pair(&self, lhs: &IdxTensor, rhs: &IdxTensor) -> Result<IdxTensor> {
+        LeafOps::<IdxTensor>::contract_pair(&GlobalLeaves, lhs, rhs)
+    }
+    fn contract_list(&self, tensors: &[IdxTensor]) -> Result<IdxTensor> {
+        LeafOps::<IdxTensor>::contract_list(&GlobalLeaves, tensors)
+    }
+    fn contract_refs(&self, tensors: &[&IdxTensor]) -> Result<IdxTensor> {
+        LeafOps::<IdxTensor>::contract_refs(&GlobalLeaves, tensors)
+    }
+    fn outer_product(&self, lhs: &IdxTensor, rhs: &IdxTensor) -> Result<IdxTensor> {
+        LeafOps::<IdxTensor>::outer_product(&GlobalLeaves, lhs, rhs)
+    }
+    fn factorize(
+        &self,
+        tensor: &IdxTensor,
+        left_inds: &[DynIndex],
+        options: &FactorizeOptions,
+    ) -> Result<tensor4all_core::FactorizeResult<IdxTensor>> {
+        LeafOps::<IdxTensor>::factorize(&GlobalLeaves, tensor, left_inds, options)
+    }
+    fn factorize_auto(
+        &self,
+        tensor: &IdxTensor,
+        left_inds: &[DynIndex],
+        options: &FactorizeOptions,
+    ) -> Result<tensor4all_core::FactorizeResult<IdxTensor>> {
+        LeafOps::<IdxTensor>::factorize_auto(&GlobalLeaves, tensor, left_inds, options)
+    }
+    fn stack_new_index(
+        &self,
+        tensor: &IdxTensor,
+        index: DynIndex,
+        axis: isize,
+    ) -> Result<IdxTensor> {
+        self.stacks.set(self.stacks.get() + 1);
+        LeafOps::<IdxTensor>::stack_new_index(&GlobalLeaves, tensor, index, axis)
+    }
+    fn select_position(
+        &self,
+        tensor: &IdxTensor,
+        index: &DynIndex,
+        position: usize,
+    ) -> Result<IdxTensor> {
+        self.selects.set(self.selects.get() + 1);
+        LeafOps::<IdxTensor>::select_position(&GlobalLeaves, tensor, index, position)
+    }
+}
+
+#[test]
+fn fit_empty_side_singleton_moves_go_through_the_leaf_ops() {
+    // Node 1 has no site index: the two-site split of (0, 1) has an empty
+    // right side, which needs singleton-boundary stack/select moves.
+    let site = DynIndex::new_dyn(2);
+    let term = |scale: f64| {
+        let bond = DynIndex::new_dyn(2);
+        TreeTN::<IdxTensor, usize>::from_tensors(
+            vec![
+                IdxTensor::from_dense(
+                    vec![site.clone(), bond.clone()],
+                    vec![scale, 0.5, -1.0, 2.0],
+                )
+                .unwrap(),
+                IdxTensor::from_dense(vec![bond], vec![1.0_f64, 0.25]).unwrap(),
+            ],
+            vec![0, 1],
+        )
+        .unwrap()
+    };
+    let targets = vec![term(1.0), term(2.0)];
+    let leaves = CountingLeaves {
+        stacks: Cell::new(0),
+        selects: Cell::new(0),
+    };
+    let options = FitContractionOptions::new(2).with_max_bond_dim(2);
+    fit_sum_impl(
+        &targets,
+        &targets[0],
+        &0,
+        options,
+        None,
+        FitRoute::new(
+            &leaves,
+            |psi, center: &usize| {
+                psi.canonicalize_mut(
+                    std::iter::once(*center),
+                    crate::options::CanonicalizationOptions::forced(),
+                )
+            },
+            |tn| tn.log_norm().map_err(anyhow::Error::from),
+        ),
+    )
+    .unwrap();
+    assert!(leaves.stacks.get() > 0, "stack moves bypassed the leaves");
+    assert!(leaves.selects.get() > 0, "select moves bypassed the leaves");
+}

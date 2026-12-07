@@ -1,4 +1,5 @@
 mod identity_metadata;
+mod spectator_geometries;
 
 use super::*;
 use crate::random::{random_treetn, LinkSpace};
@@ -233,6 +234,39 @@ fn build_chain_state() -> (TreeTN<IdxTensor, String>, Vec<(String, DynIndex)>) {
             ("site2".to_string(), s2),
             ("site3".to_string(), s3),
         ],
+    )
+}
+
+fn build_chain_state_with_site_free_gap() -> (TreeTN<IdxTensor, String>, Vec<(String, DynIndex)>) {
+    let s0 = make_index(2);
+    let s2 = make_index(2);
+    let s3 = make_index(2);
+    let b01 = make_index(2);
+    let b12 = make_index(2);
+    let b23 = make_index(2);
+    let state = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0.clone(), b01.clone()], vec![1.0, -0.5, 0.25, 2.0])
+                .unwrap(),
+            IdxTensor::from_dense(vec![b01, b12.clone()], vec![0.5, 1.0, -1.5, 2.0]).unwrap(),
+            IdxTensor::from_dense(
+                vec![b12, s2.clone(), b23.clone()],
+                vec![1.0, -0.25, 0.5, 2.0, -1.0, 0.75, 1.5, -0.5],
+            )
+            .unwrap(),
+            IdxTensor::from_dense(vec![b23, s3.clone()], vec![0.5, 1.25, -0.75, 2.0]).unwrap(),
+        ],
+        vec![
+            "site0".to_string(),
+            "site1".to_string(),
+            "site2".to_string(),
+            "site3".to_string(),
+        ],
+    )
+    .unwrap();
+    (
+        state,
+        vec![("site0".to_string(), s0), ("site2".to_string(), s2)],
     )
 }
 
@@ -2680,6 +2714,94 @@ fn apply_zipup_leaves_a_chain_partial_apply_on_the_chain_schedule() {
     assert!(
         deviation < 1.0e-12,
         "the zipup result deviates from the exact local apply by {deviation:e}"
+    );
+}
+
+#[test]
+fn apply_linear_operator_to_indices_on_session_supports_fit_and_src_with_spectators() {
+    let (state, operator) = build_chain_state_and_operator();
+    let input_pairs: Vec<_> = operator
+        .input_mappings()
+        .values()
+        .flatten()
+        .map(|mapping| (mapping.true_index.clone(), mapping.true_index.clone()))
+        .collect();
+    let output_pairs: Vec<_> = operator
+        .output_mappings()
+        .values()
+        .flatten()
+        .map(|mapping| (mapping.true_index.clone(), mapping.true_index.clone()))
+        .collect();
+    for (name, options) in [
+        ("Fit", ApplyOptions::fit().with_max_bond_dim(6)),
+        ("SRC", ApplyOptions::src().with_max_bond_dim(6)),
+    ] {
+        let serial = apply_linear_operator_to_indices(
+            &operator,
+            &state,
+            &input_pairs,
+            &output_pairs,
+            options.clone(),
+        )
+        .unwrap();
+
+        let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+        let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+        let explicit = apply_linear_operator_to_indices_on_session(
+            &operator,
+            &state,
+            &input_pairs,
+            &output_pairs,
+            options,
+            &mut session,
+        )
+        .unwrap();
+
+        let difference = explicit
+            .to_dense()
+            .unwrap()
+            .sub(&serial.to_dense().unwrap())
+            .unwrap()
+            .norm()
+            .unwrap();
+        let scale = serial.to_dense().unwrap().norm().unwrap();
+        assert!(
+            difference <= 1e-10 * scale,
+            "{name} session difference {difference:e}"
+        );
+    }
+}
+
+#[test]
+fn session_fit_contracts_a_compact_identity_across_a_site_free_steiner_gap() {
+    use crate::operator::apply_linear_operator;
+
+    let (state, supported_sites) = build_chain_state_with_site_free_gap();
+    // The operator's dimension-three virtual bond crosses both the interior
+    // site-free Steiner node and the outer site-free gap at site3.
+    let operator = build_redundant_bonded_identity_operator(&supported_sites, 3);
+    let expected = apply_linear_operator(&operator, &state, ApplyOptions::naive()).unwrap();
+    let options = ApplyOptions {
+        center: Some("site1".to_string()),
+        ..ApplyOptions::fit().with_max_bond_dim(8)
+    };
+
+    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+    let actual = apply_linear_operator_to_indices_on_session(
+        &operator,
+        &state,
+        &[],
+        &[],
+        options,
+        &mut session,
+    )
+    .unwrap();
+
+    let difference = dense_deviation(&actual, &expected);
+    assert!(
+        difference < 1e-11,
+        "Fit across the site-free Steiner gap differs from the dense reference by {difference:e}"
     );
 }
 

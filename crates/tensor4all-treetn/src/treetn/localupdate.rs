@@ -717,13 +717,59 @@ where
 
 /// Two-site truncation updater bound to a caller-owned explicit `Session`.
 ///
-/// Delegates to [`truncate_two_site_step_with`] while routing every QR, SVD,
-/// pairwise contraction, and singleton-axis stack/select through `session` so
-/// no call enters the process-global execution backend.
-pub(crate) struct SessionTruncateUpdater<'a, 'b> {
+/// The explicit-session counterpart of [`TruncateUpdater`]: delegates to the
+/// same two-site SVD truncation step while routing every QR, SVD, pairwise
+/// contraction, and singleton-axis stack/select through `session` so no call
+/// enters the process-global execution backend.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+/// use tensor4all_treetn::{
+///     apply_local_update_sweep, CanonicalizationOptions, LocalUpdateSweepPlan,
+///     SessionTruncateUpdater, TreeTN,
+/// };
+///
+/// let s0 = DynIndex::new_dyn(2);
+/// let s1 = DynIndex::new_dyn(2);
+/// let bond = DynIndex::new_dyn(2);
+/// let mut tn = TreeTN::from_tensors(
+///     vec![
+///         IdxTensor::from_dense(vec![s0, bond.clone()], vec![1.0, 0.0, 0.0, 1.0])?,
+///         IdxTensor::from_dense(vec![bond, s1], vec![1.0, 0.0, 0.0, 1.0])?,
+///     ],
+///     vec![0usize, 1usize],
+/// )?;
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// tn.canonicalize_mut_on_session([0usize], CanonicalizationOptions::default(), &mut session)?;
+/// let plan = LocalUpdateSweepPlan::from_treetn(&tn, &0usize, 2).unwrap();
+/// let mut updater = SessionTruncateUpdater::new(Some(1), None, &mut session);
+/// apply_local_update_sweep(&mut tn, &plan, &mut updater)?;
+/// assert_eq!(tn.link_dims(), vec![1]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub struct SessionTruncateUpdater<'a, 'b> {
     pub(crate) max_bond_dim: Option<usize>,
     pub(crate) svd_policy: Option<SvdTruncationPolicy>,
     pub(crate) session: &'a mut tensor4all_tensorbackend::explicit::Session<'b>,
+}
+
+impl<'a, 'b> SessionTruncateUpdater<'a, 'b> {
+    /// Create a new explicit-session two-site truncation updater.
+    pub fn new(
+        max_bond_dim: Option<usize>,
+        svd_policy: Option<SvdTruncationPolicy>,
+        session: &'a mut tensor4all_tensorbackend::explicit::Session<'b>,
+    ) -> Self {
+        Self {
+            max_bond_dim,
+            svd_policy,
+            session,
+        }
+    }
 }
 
 impl<V> LocalUpdater<tensor4all_core::IdxTensor, V> for SessionTruncateUpdater<'_, '_>
