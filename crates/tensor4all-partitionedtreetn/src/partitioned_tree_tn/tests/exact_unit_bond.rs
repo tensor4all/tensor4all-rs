@@ -641,18 +641,21 @@ fn single_unit_bond_contribution_truncates_when_max_bond_dim_exceeded() {
 
 #[test]
 fn single_unit_bond_implicit_identity_contribution_truncates_touched_edge_when_cap_exceeded() {
-    // 3-node chain 0 - 1 - 2. State has bond dim 4 on (0,1) and (1,2).
+    // 4-node chain 0 - 1 - 2 - 3. State has bond dim 4 on (0,1), (1,2), (2,3).
     // Operator has unit bonds (max_bond_dim == 1), explicit on nodes 0 and 1,
-    // and implicit-identity on node 2.
+    // and implicit-identity on nodes 2 and 3.
     let s0 = DynIndex::new_dyn(4);
     let s1 = DynIndex::new_dyn(4);
-    let s2 = DynIndex::new_dyn(2);
+    let s2 = DynIndex::new_dyn(4);
+    let s3 = DynIndex::new_dyn(4);
     let s0_out = s0.prime();
     let s1_out = s1.prime();
     let b01 = DynIndex::new_dyn(4);
     let b12 = DynIndex::new_dyn(4);
+    let b23 = DynIndex::new_dyn(4);
     let u01 = DynIndex::new_dyn(1);
     let u12 = DynIndex::new_dyn(1);
+    let u23 = DynIndex::new_dyn(1);
 
     let state = TreeTN::from_tensors(
         vec![
@@ -667,32 +670,38 @@ fn single_unit_bond_implicit_identity_contribution_truncates_touched_edge_when_c
             )
             .unwrap(),
             IdxTensor::from_dense(
-                vec![b12, s2],
-                (0..8).map(|i| ((i + 5) as f64).sin()).collect(),
+                vec![b12, s2, b23.clone()],
+                (0..64).map(|i| ((i + 5) as f64).sin()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b23, s3],
+                (0..16).map(|i| ((i + 7) as f64).cos()).collect(),
             )
             .unwrap(),
         ],
-        vec![0, 1, 2],
+        vec![0, 1, 2, 3],
     )
     .unwrap();
 
     let op_data: Vec<f64> = (0..16)
         .map(|i| if i % 5 == 0 { 1.0 } else { 0.1 * (i as f64) })
         .collect();
-    let id2 = IdxTensor::from_dense(vec![u12.clone()], vec![1.0]).unwrap();
     let op_tree = TreeTN::from_tensors(
         vec![
             IdxTensor::from_dense(vec![s0, s0_out, u01.clone()], op_data.clone()).unwrap(),
-            IdxTensor::from_dense(vec![u01, s1, s1_out, u12], op_data).unwrap(),
-            id2,
+            IdxTensor::from_dense(vec![u01, s1, s1_out, u12.clone()], op_data).unwrap(),
+            IdxTensor::from_dense(vec![u12, u23.clone()], vec![1.0]).unwrap(),
+            IdxTensor::from_dense(vec![u23], vec![1.0]).unwrap(),
         ],
-        vec![0, 1, 2],
+        vec![0, 1, 2, 3],
     )
     .unwrap();
 
     let left = partition(state);
     let right_patch =
-        SubDomainTreeTN::with_implicit_identity_nodes(op_tree, Projector::new(), [2usize]).unwrap();
+        SubDomainTreeTN::with_implicit_identity_nodes(op_tree, Projector::new(), [2usize, 3usize])
+            .unwrap();
     let right = PartitionedTreeTN::from_subdomain(right_patch).unwrap();
     let key = Projector::new();
     let cap = 2;
@@ -700,7 +709,7 @@ fn single_unit_bond_implicit_identity_contribution_truncates_touched_edge_when_c
         .with_max_bond_dim(cap)
         .with_svd_policy(SvdTruncationPolicy::new(1e-12));
 
-    let res = left.contract(&right, &0, options).unwrap();
+    let res = left.contract(&right, &0, options.clone()).unwrap();
     let patch = res.get(&key).unwrap();
     let touched_edge = patch.data().edge_between(&0, &1).unwrap();
     let touched_dim = patch.data().bond_index(touched_edge).unwrap().dim;
@@ -708,4 +717,95 @@ fn single_unit_bond_implicit_identity_contribution_truncates_touched_edge_when_c
         touched_dim <= cap,
         "touched edge (0,1) must be truncated to <= {cap}, got {touched_dim}"
     );
+    // Untouched edge (2,3) must remain at dim 4.
+    let untouched_edge = patch.data().edge_between(&2, &3).unwrap();
+    let untouched_dim = patch.data().bond_index(untouched_edge).unwrap().dim;
+    assert_eq!(
+        untouched_dim, 4,
+        "untouched edge (2,3) must stay at 4, got {untouched_dim}"
+    );
+    // Compare against an independently truncated exact reference (with cap=2 on (0,1) only,
+    // which is what standalone SubDomainTreeTN::contract produces).
+    let ref_patch = left
+        .get(&key)
+        .unwrap()
+        .contract(right.get(&key).unwrap(), &0, options.clone())
+        .unwrap()
+        .unwrap();
+    assert_dense(patch.data(), &ref_patch.data().to_dense().unwrap());
+
+    // Multi-contribution check: `contract_pairs` must NOT pre-truncate unit-bond
+    // implicit-identity pairs before group summation.
+    let pairs = left.contract_pairs(&right, &0, &options, None).unwrap();
+    assert_eq!(pairs.len(), 1);
+    let raw_touched_edge = pairs[0].2.data().edge_between(&0, &1).unwrap();
+    assert_eq!(
+        pairs[0].2.data().bond_index(raw_touched_edge).unwrap().dim,
+        4,
+        "contract_pairs must keep unit-bond implicit-identity pair exact before group sum"
+    );
+
+    // Case (c): d_touched (2) <= cap (3) < d_untouched (4) must stay zero-SVD.
+    let s0b = DynIndex::new_dyn(2);
+    let s1b = DynIndex::new_dyn(2);
+    let s2b = DynIndex::new_dyn(4);
+    let s0b_out = s0b.prime();
+    let s1b_out = s1b.prime();
+    let b01_small = DynIndex::new_dyn(2);
+    let b12_large = DynIndex::new_dyn(4);
+    let u01b = DynIndex::new_dyn(1);
+    let u12b = DynIndex::new_dyn(1);
+    let state_b = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(
+                vec![s0b.clone(), b01_small.clone()],
+                vec![1.0, 2.0, 3.0, 5.0],
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b01_small, s1b.clone(), b12_large.clone()],
+                (0..16).map(|i| ((i + 1) as f64).cos()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b12_large, s2b],
+                (0..16).map(|i| ((i + 3) as f64).sin()).collect(),
+            )
+            .unwrap(),
+        ],
+        vec![0, 1, 2],
+    )
+    .unwrap();
+    let op_b = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0b, s0b_out, u01b.clone()], vec![1.0, 0.2, -0.3, 1.0])
+                .unwrap(),
+            IdxTensor::from_dense(
+                vec![u01b, s1b, s1b_out, u12b.clone()],
+                vec![1.0, -0.1, 0.4, 1.0],
+            )
+            .unwrap(),
+            IdxTensor::from_dense(vec![u12b], vec![1.0]).unwrap(),
+        ],
+        vec![0, 1, 2],
+    )
+    .unwrap();
+    let left_b = partition(state_b);
+    let right_b = PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::with_implicit_identity_nodes(op_b, Projector::new(), [2usize]).unwrap(),
+    )
+    .unwrap();
+    let opts_b = ContractionOptions::new(ContractionMethod::Zipup)
+        .with_max_bond_dim(3)
+        .with_svd_policy(SvdTruncationPolicy::new(0.25));
+    let res_b = left_b.contract(&right_b, &0, opts_b).unwrap();
+    let patch_b = res_b.get(&key).unwrap();
+    assert!(
+        patch_b.data().canonical_region().is_empty(),
+        "d_touched <= cap < d_untouched must stay zero-SVD"
+    );
+    let e01 = patch_b.data().edge_between(&0, &1).unwrap();
+    let e12 = patch_b.data().edge_between(&1, &2).unwrap();
+    assert_eq!(patch_b.data().bond_index(e01).unwrap().dim, 2);
+    assert_eq!(patch_b.data().bond_index(e12).unwrap().dim, 4);
 }

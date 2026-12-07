@@ -1288,13 +1288,16 @@ fn single_unit_bond_implicit_identity_truncates_on_lanes_when_cap_exceeded() {
 
     let s0 = DynIndex::new_dyn(4);
     let s1 = DynIndex::new_dyn(4);
-    let s2 = DynIndex::new_dyn(2);
+    let s2 = DynIndex::new_dyn(4);
+    let s3 = DynIndex::new_dyn(4);
     let s0_out = s0.prime();
     let s1_out = s1.prime();
     let b01 = DynIndex::new_dyn(4);
     let b12 = DynIndex::new_dyn(4);
+    let b23 = DynIndex::new_dyn(4);
     let u01 = DynIndex::new_dyn(1);
     let u12 = DynIndex::new_dyn(1);
+    let u23 = DynIndex::new_dyn(1);
 
     let state = TreeTN::from_tensors(
         vec![
@@ -1309,33 +1312,39 @@ fn single_unit_bond_implicit_identity_truncates_on_lanes_when_cap_exceeded() {
             )
             .unwrap(),
             IdxTensor::from_dense(
-                vec![b12, s2],
-                (0..8).map(|i| ((i + 5) as f64).sin()).collect(),
+                vec![b12, s2, b23.clone()],
+                (0..64).map(|i| ((i + 5) as f64).sin()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b23, s3],
+                (0..16).map(|i| ((i + 7) as f64).cos()).collect(),
             )
             .unwrap(),
         ],
-        vec![0, 1, 2],
+        vec![0, 1, 2, 3],
     )
     .unwrap();
 
     let op_data: Vec<f64> = (0..16)
         .map(|i| if i % 5 == 0 { 1.0 } else { 0.1 * (i as f64) })
         .collect();
-    let id2 = IdxTensor::from_dense(vec![u12.clone()], vec![1.0]).unwrap();
     let op_tree = TreeTN::from_tensors(
         vec![
             IdxTensor::from_dense(vec![s0, s0_out, u01.clone()], op_data.clone()).unwrap(),
-            IdxTensor::from_dense(vec![u01, s1, s1_out, u12], op_data).unwrap(),
-            id2,
+            IdxTensor::from_dense(vec![u01, s1, s1_out, u12.clone()], op_data).unwrap(),
+            IdxTensor::from_dense(vec![u12, u23.clone()], vec![1.0]).unwrap(),
+            IdxTensor::from_dense(vec![u23], vec![1.0]).unwrap(),
         ],
-        vec![0, 1, 2],
+        vec![0, 1, 2, 3],
     )
     .unwrap();
 
     let left =
         PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state).unwrap()).unwrap();
     let right_patch =
-        SubDomainTreeTN::with_implicit_identity_nodes(op_tree, Projector::new(), [2usize]).unwrap();
+        SubDomainTreeTN::with_implicit_identity_nodes(op_tree, Projector::new(), [2usize, 3usize])
+            .unwrap();
     let right = PartitionedTreeTN::from_subdomain(right_patch).unwrap();
     let key = Projector::new();
     let cap = 2;
@@ -1344,6 +1353,9 @@ fn single_unit_bond_implicit_identity_truncates_on_lanes_when_cap_exceeded() {
         .with_svd_policy(SvdTruncationPolicy::new(1e-12));
 
     let mut lanes = make_lanes(2);
+    let res_serial = left.contract(&right, &0, options.clone()).unwrap();
+    let serial_dense = res_serial.get(&key).unwrap().data().to_dense().unwrap();
+
     let res = left
         .contract_on_lanes(&right, &0, options, None, &mut lanes)
         .unwrap();
@@ -1353,5 +1365,23 @@ fn single_unit_bond_implicit_identity_truncates_on_lanes_when_cap_exceeded() {
     assert!(
         touched_dim <= cap,
         "touched edge (0,1) on lanes must be truncated to <= {cap}, got {touched_dim}"
+    );
+    let untouched_edge = patch.data().edge_between(&2, &3).unwrap();
+    let untouched_dim = patch.data().bond_index(untouched_edge).unwrap().dim;
+    assert_eq!(
+        untouched_dim, 4,
+        "untouched edge (2,3) on lanes must stay at 4, got {untouched_dim}"
+    );
+    let err = patch
+        .data()
+        .to_dense()
+        .unwrap()
+        .sub(&serial_dense)
+        .unwrap()
+        .maxabs()
+        .unwrap();
+    assert!(
+        err < 1e-11,
+        "implicit-identity lanes vs serial dense error: {err:e}"
     );
 }

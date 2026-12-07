@@ -2375,19 +2375,20 @@ where
         // Group the pairwise contributions by output projector. Pairs come in
         // logical patch-key order, with content digests breaking metadata ties,
         // so the order is independent of the input HashMap iteration order.
-        type Contribution<V> = (bool, SubDomainTreeTN<V>);
-        let mut groups: Vec<(Projector, Vec<Contribution<V>>)> = Vec::new();
+        type Contribution<'a, V> = (
+            &'a SubDomainTreeTN<V>,
+            &'a SubDomainTreeTN<V>,
+            SubDomainTreeTN<V>,
+        );
+        let mut groups: Vec<(Projector, Vec<Contribution<'_, V>>)> = Vec::new();
         let mut positions: HashMap<Projector, usize> = HashMap::new();
         for (left, right, contracted) in self.contract_pairs(other, center, &options, wanted)? {
-            let is_exact_unit_bond = !left.has_implicit_identity_nodes()
-                && !right.has_implicit_identity_nodes()
-                && (left.max_bond_dim() == 1 || right.max_bond_dim() == 1);
             let projector = contracted.projector().clone();
             match positions.get(&projector) {
-                Some(&position) => groups[position].1.push((is_exact_unit_bond, contracted)),
+                Some(&position) => groups[position].1.push((left, right, contracted)),
                 None => {
                     positions.insert(projector.clone(), groups.len());
-                    groups.push((projector, vec![(is_exact_unit_bond, contracted)]));
+                    groups.push((projector, vec![(left, right, contracted)]));
                 }
             }
         }
@@ -2402,34 +2403,49 @@ where
             &mut groups,
             |(_, left), (_, right)| {
                 left.first()
-                    .map(|(_, s)| s.patch_order_key())
-                    .cmp(&right.first().map(|(_, s)| s.patch_order_key()))
+                    .map(|(_, _, s)| s.patch_order_key())
+                    .cmp(&right.first().map(|(_, _, s)| s.patch_order_key()))
             },
-            |(_, contributions)| contributions.first().and_then(|(_, s)| s.content_digest()),
+            |(_, contributions)| {
+                contributions
+                    .first()
+                    .and_then(|(_, _, s)| s.content_digest())
+            },
         );
         // Check every group against the limit before building any sum, so a
         // refused group costs no sum or truncation of the groups before it.
         for (_, contributions) in &groups {
-            let terms: Vec<_> = contributions.iter().map(|(_, s)| s).collect();
+            let terms: Vec<_> = contributions.iter().map(|(_, _, s)| s).collect();
             SubDomainTreeTN::ensure_exact_sum_within(&terms, group_sum_limit_bytes, "contract")?;
         }
         let duplicate_options = truncation_options_from_contraction(&options);
         let mut subdomains = Vec::with_capacity(groups.len());
         for (_, mut contributions) in groups {
             if contributions.len() == 1 {
-                if let Some((is_exact_unit_bond, mut single)) = contributions.pop() {
-                    if is_exact_unit_bond
-                        && options
+                if let Some((left, right, mut single)) = contributions.pop() {
+                    if left.max_bond_dim() == 1 || right.max_bond_dim() == 1 {
+                        if left.has_implicit_identity_nodes() || right.has_implicit_identity_nodes()
+                        {
+                            crate::subdomain_tree_tn::implicit_identity::truncate_single_unit_bond_implicit_identity(
+                                &mut single,
+                                left,
+                                right,
+                                center,
+                                &options,
+                                None,
+                            )?;
+                        } else if options
                             .max_bond_dim
                             .is_some_and(|cap| single.max_bond_dim() > cap)
-                    {
-                        single.truncate(center, duplicate_options)?;
+                        {
+                            single.truncate(center, duplicate_options)?;
+                        }
                     }
                     subdomains.push(single);
                 }
                 continue;
             }
-            let terms: Vec<_> = contributions.iter().map(|(_, s)| s).collect();
+            let terms: Vec<_> = contributions.iter().map(|(_, _, s)| s).collect();
             let mut combined = SubDomainTreeTN::exact_sum_checked(&terms, sum_engine)?;
             combined.truncate(center, duplicate_options)?;
             subdomains.push(combined);
