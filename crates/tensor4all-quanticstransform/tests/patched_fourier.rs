@@ -1842,3 +1842,136 @@ fn patched_fourier_refuses_derived_regions() {
         &UniformMergeRefineOptions::default(),
     ));
 }
+
+#[test]
+fn uniform_stage0_leaf_qft_respects_truncation_bound() {
+    use tensor4all_core::SvdTruncationPolicy;
+    use tensor4all_treetn::TruncationOptions;
+
+    // 2D state with R = 3 bits per axis (6 sites total), patched on the MSB of
+    // each axis (patch_depth = 1), leaving m = 2 free bits per axis (2m = 4
+    // free sites per patch).
+    let sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let axis0 = vec![sites[0].clone(), sites[1].clone(), sites[2].clone()];
+    let axis1 = vec![sites[3].clone(), sites[4].clone(), sites[5].clone()];
+    let axes = vec![axis0.clone(), axis1.clone()];
+
+    // Non-trivial smooth-ish 2D signal so both exact QFT and truncated QFT are
+    // well-conditioned while exact Stage 0 leaf MPO application inflates bonds
+    // well above `cap = 4`.
+    let n = 1usize << 6;
+    let data: Vec<Complex64> = (0..n)
+        .map(|idx| {
+            let x = (idx & 0b111) as f64 / 8.0;
+            let y = ((idx >> 3) & 0b111) as f64 / 8.0;
+            let re = (2.0 * std::f64::consts::PI * (x + 0.3 * y)).cos()
+                + 0.4 * (4.0 * std::f64::consts::PI * x * y).sin()
+                + 0.25 * (x - y).powi(2);
+            let im = 0.5 * (2.0 * std::f64::consts::PI * (y - 0.2 * x)).sin();
+            Complex64::new(re, im)
+        })
+        .collect();
+    let names: Vec<usize> = (0..6).collect();
+    let tree = chain(&sites, &data, &names);
+
+    let mut prefixes = Vec::new();
+    for b0 in 0..2 {
+        for b1 in 0..2 {
+            prefixes.push(vec![(axis0[0].clone(), b0), (axis1[0].clone(), b1)]);
+        }
+    }
+    let state = partition(&tree, &prefixes);
+
+    let cap = 4usize;
+    let policy = SvdTruncationPolicy::new(1e-12)
+        .with_squared_values()
+        .with_discarded_tail_sum();
+    let trunc = TruncationOptions::default()
+        .with_svd_policy(policy)
+        .with_max_bond_dim(cap);
+
+    // (a) Stage 0 only (output_depth = 0): leaf QFT MPO application must stay
+    // bounded by `cap` on both serial and `_on_lanes`.
+    let stage0_opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_depth: Some(0),
+            ..Default::default()
+        },
+        truncation: trunc,
+        ..Default::default()
+    };
+    let stage0_serial = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &stage0_opts,
+    )
+    .unwrap();
+    assert!(
+        stage0_serial.report().max_bond_dim <= cap,
+        "Stage 0 leaf QFT exceeded max_bond_dim={cap}: got {}",
+        stage0_serial.report().max_bond_dim
+    );
+
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let stage0_lanes = patched_fourier_transform_uniform_on_lanes(
+        &mut lanes,
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &stage0_opts,
+    )
+    .unwrap();
+    assert!(
+        stage0_lanes.report().max_bond_dim <= cap,
+        "Stage 0 leaf QFT (_on_lanes) exceeded max_bond_dim={cap}: got {}",
+        stage0_lanes.report().max_bond_dim
+    );
+    assert_eq!(
+        stage0_serial.report().max_bond_dim,
+        stage0_lanes.report().max_bond_dim
+    );
+
+    // (b) Full transform accuracy vs uncapped exact QFT reference and (c) serial
+    // vs `_on_lanes` parity.
+    let exact_ref = constructed_reference(&tree, &sites, &axes, FourierOptions::forward());
+    let accurate_trunc = TruncationOptions::default()
+        .with_svd_policy(policy)
+        .with_max_bond_dim(16);
+    let full_opts = UniformMergeRefineOptions {
+        truncation: accurate_trunc,
+        ..Default::default()
+    };
+    let full_serial =
+        patched_fourier_transform_uniform(&state, &0, &axes, FourierOptions::forward(), &full_opts)
+            .unwrap();
+    let full_lanes = patched_fourier_transform_uniform_on_lanes(
+        &mut lanes,
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &full_opts,
+    )
+    .unwrap();
+    assert!(full_serial.report().max_bond_dim <= 16);
+    assert_eq!(
+        full_serial.report().max_bond_dim,
+        full_lanes.report().max_bond_dim
+    );
+
+    let dense_serial = result_dense(&full_serial);
+    let dense_lanes = result_dense(&full_lanes);
+    let rel_err = dense_serial.sub(&exact_ref).unwrap().norm().unwrap() / exact_ref.norm().unwrap();
+    assert!(
+        rel_err < 1e-8,
+        "bounded uniform patched Fourier relative error too large: {rel_err}"
+    );
+    let parity_diff = dense_serial.sub(&dense_lanes).unwrap().norm().unwrap();
+    assert!(
+        parity_diff == 0.0,
+        "serial vs _on_lanes parity diff expected 0.0, got {parity_diff}"
+    );
+}

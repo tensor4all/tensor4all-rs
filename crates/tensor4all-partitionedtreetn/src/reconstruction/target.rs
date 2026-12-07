@@ -13,7 +13,7 @@ use tensor4all_treetn::{
     apply_linear_operator_certified_to_indices_on_session, apply_linear_operator_to_indices,
     apply_linear_operator_to_indices_on_session, contraction::ContractionOptions, partial_contract,
     ApplyOptions, LinearOperator, PartialContractionSpec, RestructureOptions, SiteIndexNetwork,
-    TreeTN,
+    TreeTN, TruncationOptions,
 };
 
 use super::application::{certified_failure, LeafApplication, PreparedLeafApplication};
@@ -1129,13 +1129,21 @@ where
     pub(super) amplification: f64,
 }
 
-pub(super) fn apply_exact_subset_term_on_session<V>(
+pub(super) struct SubsetTermBinding<'a, V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    pub(super) operator: &'a LinearOperator<IdxTensor, V>,
+    pub(super) input_pairs: &'a [(DynIndex, DynIndex)],
+    pub(super) output_pairs: &'a [(DynIndex, DynIndex)],
+    pub(super) selection: &'a [DynIndex],
+}
+
+pub(super) fn apply_subset_term_with_truncation_on_session<V>(
     term: &SubDomainTreeTN<V>,
     center: Option<V>,
-    operator: &LinearOperator<IdxTensor, V>,
-    input_pairs: &[(DynIndex, DynIndex)],
-    output_pairs: &[(DynIndex, DynIndex)],
-    selection: &[DynIndex],
+    binding: &SubsetTermBinding<'_, V>,
+    truncation: &TruncationOptions,
     session: &mut Session<'_>,
 ) -> Result<SubDomainTreeTN<V>>
 where
@@ -1143,17 +1151,31 @@ where
 {
     let data = apply_subset_term_on_session(
         term.data(),
-        operator,
-        input_pairs,
-        output_pairs,
-        exact_apply_options(center),
+        binding.operator,
+        binding.input_pairs,
+        binding.output_pairs,
+        stage0_apply_options(center, truncation),
         session,
     )?;
     SubDomainTreeTN::new_on_session(
         data,
-        spectator_projector(term.projector(), selection),
+        spectator_projector(term.projector(), binding.selection),
         session,
     )
+}
+
+fn stage0_apply_options<V>(center: Option<V>, truncation: &TruncationOptions) -> ApplyOptions<V> {
+    if truncation.svd_policy().is_none() && truncation.max_bond_dim().is_none() {
+        return exact_apply_options(center);
+    }
+    ApplyOptions {
+        svd_policy: truncation
+            .svd_policy()
+            .or(Some(SvdTruncationPolicy::new(0.0))),
+        max_bond_dim: truncation.max_bond_dim(),
+        center,
+        ..ApplyOptions::zipup()
+    }
 }
 
 fn exact_apply_options<V>(center: Option<V>) -> ApplyOptions<V> {
