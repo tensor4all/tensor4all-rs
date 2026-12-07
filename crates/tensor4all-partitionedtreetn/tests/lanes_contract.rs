@@ -1170,3 +1170,76 @@ fn lane_contract_is_independent_of_dyn_index_allocation_order() {
         }
     }
 }
+
+#[test]
+fn single_unit_bond_contribution_truncates_on_lanes_when_max_bond_dim_exceeded() {
+    use tensor4all_core::SvdTruncationPolicy;
+
+    let s0 = DynIndex::new_dyn(4);
+    let s1 = DynIndex::new_dyn(4);
+    let s0_out = s0.prime();
+    let s1_out = s1.prime();
+    let bond = DynIndex::new_dyn(4);
+    let unit = DynIndex::new_dyn(1);
+
+    let state = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(
+                vec![s0.clone(), bond.clone()],
+                (0..16).map(|i| ((i + 1) as f64).sin()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![bond, s1.clone()],
+                (0..16).map(|i| ((i + 3) as f64).cos()).collect(),
+            )
+            .unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+
+    let op_data: Vec<f64> = (0..16)
+        .map(|i| if i % 5 == 0 { 1.0 } else { 0.1 * (i as f64) })
+        .collect();
+    let op = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0, s0_out, unit.clone()], op_data.clone()).unwrap(),
+            IdxTensor::from_dense(vec![s1, s1_out, unit], op_data).unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+
+    let left =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state).unwrap()).unwrap();
+    let right =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(op).unwrap()).unwrap();
+    let key = Projector::new();
+    let wanted = vec![key.clone()];
+    let cap = 2;
+    let options = ContractionOptions::zipup()
+        .with_max_bond_dim(cap)
+        .with_svd_policy(SvdTruncationPolicy::new(1e-12));
+
+    let mut lanes = make_lanes(2);
+    let res_lanes = left
+        .contract_on_lanes(&right, &0, options.clone(), None, &mut lanes)
+        .unwrap();
+    let patch_lanes = res_lanes.get(&key).unwrap();
+    assert!(
+        patch_lanes.max_bond_dim() <= cap,
+        "contract_on_lanes: expected max_bond_dim <= {cap}, got {}",
+        patch_lanes.max_bond_dim()
+    );
+
+    let res_selected_lanes = left
+        .contract_selected_on_lanes(&right, &0, options, &wanted, None, &mut lanes)
+        .unwrap();
+    let patch_selected_lanes = res_selected_lanes.get(&key).unwrap();
+    assert!(
+        patch_selected_lanes.max_bond_dim() <= cap,
+        "contract_selected_on_lanes: expected max_bond_dim <= {cap}, got {}",
+        patch_selected_lanes.max_bond_dim()
+    );
+}

@@ -537,9 +537,6 @@ fn exact_unit_bond_valid_compatible_empty_selection_does_not_contract_a_pair() {
 
 #[test]
 fn single_unit_bond_contribution_truncates_when_max_bond_dim_exceeded() {
-    use hataori_tenferro::TenferroLanes;
-    use tenferro_cpu::CpuEngine;
-
     let s0 = DynIndex::new_dyn(4);
     let s1 = DynIndex::new_dyn(4);
     let s0_out = s0.prime();
@@ -604,27 +601,6 @@ fn single_unit_bond_contribution_truncates_when_max_bond_dim_exceeded() {
         patch_selected.max_bond_dim() <= cap,
         "contract_selected: expected max_bond_dim <= {cap}, got {}",
         patch_selected.max_bond_dim()
-    );
-
-    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
-    let res_lanes = left
-        .contract_on_lanes(&right, &0, options.clone(), None, &mut lanes)
-        .unwrap();
-    let patch_lanes = res_lanes.get(&key).unwrap();
-    assert!(
-        patch_lanes.max_bond_dim() <= cap,
-        "contract_on_lanes: expected max_bond_dim <= {cap}, got {}",
-        patch_lanes.max_bond_dim()
-    );
-
-    let res_selected_lanes = left
-        .contract_selected_on_lanes(&right, &0, options.clone(), &wanted, None, &mut lanes)
-        .unwrap();
-    let patch_selected_lanes = res_selected_lanes.get(&key).unwrap();
-    assert!(
-        patch_selected_lanes.max_bond_dim() <= cap,
-        "contract_selected_on_lanes: expected max_bond_dim <= {cap}, got {}",
-        patch_selected_lanes.max_bond_dim()
     );
 
     // Already-bounded unit-bond contraction (cap >= D_in) stays exact without SVD.
