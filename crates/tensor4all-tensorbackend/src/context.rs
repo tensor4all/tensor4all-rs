@@ -1364,7 +1364,12 @@ impl EngineOwner {
     /// lock without holding the guard too. [`CpuExecutionContext::with_backend`]
     /// is the one remaining locking entry, and it installs the same guard
     /// without being able to report the rejection.
+    #[track_caller]
     fn begin_session(&self) -> Result<EngineEntry<'_>, CpuExecutionContextError> {
+        #[cfg(feature = "global-defaults")]
+        if self.is_process_global {
+            crate::lane_scope::assert_not_in_lane_scope("default_context().begin_session");
+        }
         let guard = self.enter_session()?;
         Ok(EngineEntry {
             state: self.lock_engine(),

@@ -44,7 +44,7 @@ mod global_defaults_tests {
 
     #[test]
     fn global_backend_entries_panic_inside_lane_scope_and_recover_after_unwind() {
-        let entries: [(&str, fn()); 4] = [
+        let entries: [(&str, fn()); 5] = [
             ("with_default_backend", || {
                 let _ = with_default_backend(|backend| backend.num_threads());
             }),
@@ -56,6 +56,9 @@ mod global_defaults_tests {
             }),
             ("default_context().with_session", || {
                 let _ = default_context().with_session(|_engine| ());
+            }),
+            ("default_context().begin_session", || {
+                let _ = crate::default_cpu_execution_context().graph_cache_stats();
             }),
         ];
 
