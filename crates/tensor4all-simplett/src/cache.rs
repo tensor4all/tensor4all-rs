@@ -153,7 +153,14 @@ impl<T: TTScalar> TTCache<T> {
 
     /// Create a new TTCache with custom site dimensions
     ///
-    /// This allows treating a single tensor site as multiple logical indices.
+    /// Each entry records the logical dimensions that were flattened into the
+    /// corresponding tensor site. Their product must match the site dimension.
+    ///
+    /// Evaluation still takes **one flat index per site**; the cache does not
+    /// map a multi-index to a flat index. A caller that wants to evaluate a
+    /// site as several logical indices must flatten the index itself, in
+    /// row-major order over the matching [`Self::site_dims`] entry.
+    ///
     /// # Errors
     ///
     /// Returns [`SimpleTensorTrainError::InvalidOperation`] when `site_dims` has
