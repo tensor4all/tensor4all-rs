@@ -391,13 +391,13 @@ fn projector_insert_failure_is_transactional() {
 }
 
 #[test]
-fn from_treetn_rebuilds_without_storing_projector_metadata_as_canonical_state() {
+fn from_treetn_with_empty_projector_preserves_canonical_metadata() {
     let (tree, site0, _) = one_node_f64();
     let mut tree = tree;
     tree.set_canonical_region(["root".to_string()]).unwrap();
     let subdomain = SubDomainTreeTN::from_treetn(tree).unwrap();
     assert!(subdomain.projector().is_empty());
-    assert!(subdomain.data().canonical_region().is_empty());
+    assert!(subdomain.data().canonical_region().contains("root"));
     assert_eq!(subdomain.max_bond_dim(), 1);
     assert!(!subdomain.is_empty());
     assert!(subdomain.all_indices().contains(&site0));
