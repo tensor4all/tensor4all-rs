@@ -692,6 +692,8 @@ where
     };
 
     // Apply truncation per `options` when not exempt as a unit-bond partition pair.
+    // `options.method` is intentionally not consulted on this implicit-identity path:
+    // touched nodes are contracted exactly and truncated under `max_bond_dim`/`svd_policy`.
     let needs_truncation =
         !exact_unit_bonds || (left.max_bond_dim() > 1 && right.max_bond_dim() > 1);
     if needs_truncation

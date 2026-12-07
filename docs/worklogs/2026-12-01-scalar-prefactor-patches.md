@@ -31,17 +31,23 @@
   and disconnected explicit supports), freshening right-hand internal bond IDs
   to avoid self-contraction collisions and applying `options` truncation whenever
   both operands have `max_bond_dim() > 1`.
-- Corrigendum and targeted truncation (#1649, 2026-12-06): the implicit-identity
-  contraction path contracts touched nodes exactly and does not consult
-  `ContractionOptions::method`; the rustdocs on `SubDomainTreeTN::contract` and
-  `PartitionedContractionOptions` were corrected to state this explicitly.
-  Instead of a whole-tree `truncate_mut` sweep, contracting a full state with an
-  implicit-identity operand now runs one QR pass over the minimal connected hull
-  of the existing unitary canonical region and the touched region, followed by a
-  two-site `LocalUpdateSweepPlan` / `apply_local_update_sweep` truncation sweep
-  (`TruncateUpdater` / `SessionTruncateUpdater`) restricted strictly to the
-  touched edges under `max_bond_dim` / `svd_policy`, leaving untouched nodes
-  outside that hull byte-identical to the input state.
+- Corrigendum and targeted truncation (2026-12-06, PR #1653): the
+  implicit-identity contraction path contracts touched nodes exactly and does
+  not consult `ContractionOptions::method`; the rustdocs on
+  `SubDomainTreeTN::contract` and `PartitionedContractionOptions` were corrected
+  to state this explicitly. Instead of a whole-tree `truncate_mut` sweep,
+  contracting a full state with an implicit-identity operand now runs one QR
+  pass over the minimal connected hull of the existing unitary canonical region
+  and the touched region, followed by a two-site `LocalUpdateSweepPlan` /
+  `apply_local_update_sweep` truncation sweep (`TruncateUpdater` /
+  `SessionTruncateUpdater`) restricted strictly to the touched edges under
+  `max_bond_dim` / `svd_policy`, leaving untouched nodes outside that hull
+  byte-identical to the input state. PR #1653 covers skipping untouched nodes in
+  truncation plus the rustdoc corrigendum, while in-contraction compression
+  (bounding the product bond during touched-region contraction) stays open for
+  a follow-up issue.
+
+  Refs tensor4all/tensor4all-rs#1649
 - On explicit-session lanes, a single shared `admits_on_session` helper checks
   all target node tensors and all explicit prefactor tensors, skipping implicit
   nodes and falling back cleanly to the exact session path when admission returns
