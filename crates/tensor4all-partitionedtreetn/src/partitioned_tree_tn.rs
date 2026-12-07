@@ -59,15 +59,19 @@ use tensor4all_treetn::{
 /// # Exact patch pairs
 ///
 /// When every link of either operand of a patch pair has dimension one, that
-/// pair is contracted locally and exactly, without factorization or truncation,
-/// regardless of `contraction`'s rank cap or truncation policy. This includes
-/// trees without links. The site tensors are arbitrary: signs, phases, dense
-/// local matrices, singular projectors, and copy tensors need no identity,
-/// unitarity, or invertibility assumption. The pair inherits the other
-/// operand's dimensions on every retained link. With Zipup, site-free subtrees
-/// are absorbed by exact local contractions following the same topology plan
-/// as compressed Zipup; Fit and SRC retain the input topology. Exact and
-/// compressed contributions therefore share one output tree in a mixed call.
+/// pair is contracted locally and exactly, without factorization or truncation.
+/// This includes trees without links. The site tensors are arbitrary: signs,
+/// phases, dense local matrices, singular projectors, and copy tensors need no
+/// identity, unitarity, or invertibility assumption. The pair inherits the
+/// other operand's dimensions on every retained link. With Zipup, site-free
+/// subtrees are absorbed by exact local contractions following the same
+/// topology plan as compressed Zipup; Fit and SRC retain the input topology.
+/// Exact and compressed contributions therefore share one output tree in a
+/// mixed call. If a single contribution to an output projector exceeds
+/// `contraction.max_bond_dim`, it is truncated once with `contraction`'s
+/// truncation settings before returning; already-bounded single contributions
+/// (`max_bond_dim() <= cap`, or `max_bond_dim: None`) are returned without
+/// further factorization or truncation.
 /// Pairs where both operands are full (neither carrying implicit-identity
 /// nodes) and have a link dimension above one use the requested contraction
 /// method as usual. When either operand carries implicit-identity nodes,
@@ -105,9 +109,11 @@ use tensor4all_treetn::{
 /// (`contract_adaptive*`) keep their compressed-pair policy rather than taking
 /// this partition fast path.
 ///
-/// A single contribution is returned without further truncation. Multiple
-/// contributions to one output projector are still summed exactly and
-/// truncated once with `contraction`'s policy, including exact patch pairs.
+/// A single contribution is returned without further truncation unless its bond
+/// dimension exceeds `contraction.max_bond_dim`, in which case it is truncated
+/// once with `contraction`'s policy. Multiple contributions to one output
+/// projector are still summed exactly and truncated once with `contraction`'s
+/// policy, including exact patch pairs.
 ///
 /// # Summing contributions
 ///
@@ -2366,51 +2372,61 @@ where
         // Group the pairwise contributions by output projector. Pairs come in
         // logical patch-key order, with content digests breaking metadata ties,
         // so the order is independent of the input HashMap iteration order.
-        let mut groups: Vec<(Projector, Vec<SubDomainTreeTN<V>>)> = Vec::new();
+        type Contribution<V> = (bool, SubDomainTreeTN<V>);
+        let mut groups: Vec<(Projector, Vec<Contribution<V>>)> = Vec::new();
         let mut positions: HashMap<Projector, usize> = HashMap::new();
-        for (_, _, contracted) in self.contract_pairs(other, center, &options, wanted)? {
+        for (left, right, contracted) in self.contract_pairs(other, center, &options, wanted)? {
+            let is_exact_unit_bond = !left.has_implicit_identity_nodes()
+                && !right.has_implicit_identity_nodes()
+                && (left.max_bond_dim() == 1 || right.max_bond_dim() == 1);
             let projector = contracted.projector().clone();
             match positions.get(&projector) {
-                Some(&position) => groups[position].1.push(contracted),
+                Some(&position) => groups[position].1.push((is_exact_unit_bond, contracted)),
                 None => {
                     positions.insert(projector.clone(), groups.len());
-                    groups.push((projector, vec![contracted]));
+                    groups.push((projector, vec![(is_exact_unit_bond, contracted)]));
                 }
             }
         }
 
         // Exact-add each completed group with strict TreeTN addition, then
         // truncate the group once (a single contribution is already the
-        // per-pair contraction result). This replaces repeated
-        // add-and-truncate, which was order dependent and re-approximated the
-        // sum at every contribution.
+        // per-pair contraction result, except an exact unit-bond pair whose
+        // bond dimension exceeds `options.max_bond_dim`). This replaces
+        // repeated add-and-truncate, which was order dependent and
+        // re-approximated the sum at every contribution.
         sort_by_patch_order(
             &mut groups,
             |(_, left), (_, right)| {
                 left.first()
-                    .map(SubDomainTreeTN::patch_order_key)
-                    .cmp(&right.first().map(SubDomainTreeTN::patch_order_key))
+                    .map(|(_, s)| s.patch_order_key())
+                    .cmp(&right.first().map(|(_, s)| s.patch_order_key()))
             },
-            |(_, contributions)| {
-                contributions
-                    .first()
-                    .and_then(SubDomainTreeTN::content_digest)
-            },
+            |(_, contributions)| contributions.first().and_then(|(_, s)| s.content_digest()),
         );
         // Check every group against the limit before building any sum, so a
         // refused group costs no sum or truncation of the groups before it.
         for (_, contributions) in &groups {
-            let terms: Vec<_> = contributions.iter().collect();
+            let terms: Vec<_> = contributions.iter().map(|(_, s)| s).collect();
             SubDomainTreeTN::ensure_exact_sum_within(&terms, group_sum_limit_bytes, "contract")?;
         }
         let duplicate_options = truncation_options_from_contraction(&options);
         let mut subdomains = Vec::with_capacity(groups.len());
         for (_, mut contributions) in groups {
             if contributions.len() == 1 {
-                subdomains.extend(contributions.pop());
+                if let Some((is_exact_unit_bond, mut single)) = contributions.pop() {
+                    if is_exact_unit_bond
+                        && options
+                            .max_bond_dim
+                            .is_some_and(|cap| single.max_bond_dim() > cap)
+                    {
+                        single.truncate(center, duplicate_options)?;
+                    }
+                    subdomains.push(single);
+                }
                 continue;
             }
-            let terms: Vec<_> = contributions.iter().collect();
+            let terms: Vec<_> = contributions.iter().map(|(_, s)| s).collect();
             let mut combined = SubDomainTreeTN::exact_sum_checked(&terms, sum_engine)?;
             combined.truncate(center, duplicate_options)?;
             subdomains.push(combined);

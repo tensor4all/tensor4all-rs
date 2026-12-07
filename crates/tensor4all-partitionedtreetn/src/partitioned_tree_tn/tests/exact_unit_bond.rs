@@ -1,4 +1,5 @@
-//! Exact local patch pairs retain their bonds even under a truncating policy.
+//! Exact local patch pairs retain their bonds when already within `max_bond_dim`,
+//! and truncate single contributions when `max_bond_dim` is exceeded.
 
 use super::*;
 use num_complex::Complex64;
@@ -102,10 +103,14 @@ fn local_pair<T: TensorElement>(value: impl Fn(f64) -> T) {
             ] {
                 for (a, b) in [(&left, &right), (&right, &left)] {
                     for selected in [false, true] {
+                        let exact_opts = ContractionOptions {
+                            max_bond_dim: Some(2),
+                            ..truncating(method)
+                        };
                         let result = if selected {
-                            a.contract_selected(b, &0, truncating(method), &[Projector::new()])
+                            a.contract_selected(b, &0, exact_opts, &[Projector::new()])
                         } else {
-                            a.contract(b, &0, truncating(method))
+                            a.contract(b, &0, exact_opts)
                         }
                         .unwrap();
                         let patch = result.get(&Projector::new()).unwrap();
@@ -158,8 +163,12 @@ fn exact_unit_bond_three_leg_copy_tensor() {
         .unwrap()
         .contract_pair(&op.to_dense().unwrap())
         .unwrap();
+    let exact_opts = ContractionOptions {
+        max_bond_dim: Some(2),
+        ..truncating(ContractionMethod::Zipup)
+    };
     let result = partition(state)
-        .contract(&partition(op), &0, truncating(ContractionMethod::Zipup))
+        .contract(&partition(op), &0, exact_opts)
         .unwrap();
     let patch = result.get(&Projector::new()).unwrap();
     assert_eq!(patch.data().link_dims(), vec![2]);
@@ -252,12 +261,17 @@ fn exact_unit_bond_pairs_sum_exactly_then_truncate_once() {
             assert_eq!(summed.max_bond_dim(), 1);
             assert_dense(summed.data(), &expected.data().to_dense().unwrap());
             let single = result.get(&keys[1]).unwrap();
-            assert_eq!(single.max_bond_dim(), 2);
-            let exact = pairs
+            assert_eq!(single.max_bond_dim(), 1);
+            let mut exact = pairs
                 .iter()
                 .find(|(_, _, c)| c.projector() == &keys[1])
+                .unwrap()
+                .2
+                .clone();
+            exact
+                .truncate(&0, truncation_options_from_contraction(&options))
                 .unwrap();
-            assert_dense(single.data(), &exact.2.data().to_dense().unwrap());
+            assert_dense(single.data(), &exact.data().to_dense().unwrap());
         }
     }
 }
@@ -519,4 +533,114 @@ fn exact_unit_bond_valid_compatible_empty_selection_does_not_contract_a_pair() {
         count_pairs(|| single.contract_selected(&single, &1, ContractionOptions::default(), &[]));
     assert!(matches!(result, Err(PartitionedTreeTNError::InvalidCenter)));
     assert_eq!(attempts, 0);
+}
+
+#[test]
+fn single_unit_bond_contribution_truncates_when_max_bond_dim_exceeded() {
+    use hataori_tenferro::TenferroLanes;
+    use tenferro_cpu::CpuEngine;
+
+    let s0 = DynIndex::new_dyn(4);
+    let s1 = DynIndex::new_dyn(4);
+    let s0_out = s0.prime();
+    let s1_out = s1.prime();
+    let bond = DynIndex::new_dyn(4);
+    let unit = DynIndex::new_dyn(1);
+
+    // State with bond dim 4 (> cap = 2).
+    let state = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(
+                vec![s0.clone(), bond.clone()],
+                (0..16).map(|i| ((i + 1) as f64).sin()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![bond, s1.clone()],
+                (0..16).map(|i| ((i + 3) as f64).cos()).collect(),
+            )
+            .unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+
+    // Unit-bond operator (max_bond_dim == 1).
+    let op_data: Vec<f64> = (0..16)
+        .map(|i| if i % 5 == 0 { 1.0 } else { 0.1 * (i as f64) })
+        .collect();
+    let op = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0, s0_out, unit.clone()], op_data.clone()).unwrap(),
+            IdxTensor::from_dense(vec![s1, s1_out, unit], op_data).unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+
+    let left = partition(state);
+    let right = partition(op);
+    let key = Projector::new();
+    let wanted = vec![key.clone()];
+
+    let cap = 2;
+    let options = ContractionOptions::new(ContractionMethod::Zipup)
+        .with_max_bond_dim(cap)
+        .with_svd_policy(SvdTruncationPolicy::new(1e-12));
+
+    let res_contract = left.contract(&right, &0, options.clone()).unwrap();
+    let patch_contract = res_contract.get(&key).unwrap();
+    assert!(
+        patch_contract.max_bond_dim() <= cap,
+        "contract: expected max_bond_dim <= {cap}, got {}",
+        patch_contract.max_bond_dim()
+    );
+
+    let res_selected = left
+        .contract_selected(&right, &0, options.clone(), &wanted)
+        .unwrap();
+    let patch_selected = res_selected.get(&key).unwrap();
+    assert!(
+        patch_selected.max_bond_dim() <= cap,
+        "contract_selected: expected max_bond_dim <= {cap}, got {}",
+        patch_selected.max_bond_dim()
+    );
+
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let res_lanes = left
+        .contract_on_lanes(&right, &0, options.clone(), None, &mut lanes)
+        .unwrap();
+    let patch_lanes = res_lanes.get(&key).unwrap();
+    assert!(
+        patch_lanes.max_bond_dim() <= cap,
+        "contract_on_lanes: expected max_bond_dim <= {cap}, got {}",
+        patch_lanes.max_bond_dim()
+    );
+
+    let res_selected_lanes = left
+        .contract_selected_on_lanes(&right, &0, options.clone(), &wanted, None, &mut lanes)
+        .unwrap();
+    let patch_selected_lanes = res_selected_lanes.get(&key).unwrap();
+    assert!(
+        patch_selected_lanes.max_bond_dim() <= cap,
+        "contract_selected_on_lanes: expected max_bond_dim <= {cap}, got {}",
+        patch_selected_lanes.max_bond_dim()
+    );
+
+    // Already-bounded unit-bond contraction (cap >= D_in) stays exact without SVD.
+    let bounded_options = ContractionOptions::new(ContractionMethod::Zipup)
+        .with_max_bond_dim(4)
+        .with_svd_policy(SvdTruncationPolicy::new(0.25));
+    let res_bounded = left.contract(&right, &0, bounded_options).unwrap();
+    let patch_bounded = res_bounded.get(&key).unwrap();
+    assert_eq!(patch_bounded.max_bond_dim(), 4);
+    assert!(patch_bounded.data().canonical_region().is_empty());
+
+    // max_bond_dim: None also stays exact without SVD.
+    let unbounded_options = ContractionOptions::new(ContractionMethod::Zipup)
+        .with_svd_policy(SvdTruncationPolicy::new(0.25));
+    let res_unbounded = left.contract(&right, &0, unbounded_options).unwrap();
+    let patch_unbounded = res_unbounded.get(&key).unwrap();
+    assert_eq!(patch_unbounded.max_bond_dim(), 4);
+    assert!(patch_unbounded.data().canonical_region().is_empty());
 }

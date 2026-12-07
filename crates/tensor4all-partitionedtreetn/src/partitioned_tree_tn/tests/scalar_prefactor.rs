@@ -25,6 +25,15 @@ fn partition(data: TreeTN<IdxTensor, usize>) -> PartitionedTreeTN {
     PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(data).unwrap()).unwrap()
 }
 
+fn exact_bounded(method: ContractionMethod) -> ContractionOptions {
+    ContractionOptions {
+        method,
+        max_bond_dim: Some(2),
+        svd_policy: Some(SvdTruncationPolicy::new(0.25)),
+        ..Default::default()
+    }
+}
+
 fn truncating(method: ContractionMethod) -> ContractionOptions {
     ContractionOptions {
         method,
@@ -132,9 +141,9 @@ fn check_scalar_prefactor_contract<T: TensorElement>(
             for selected in [false, true] {
                 let before = serial_fast_paths();
                 let result = if selected {
-                    a.contract_selected(b, &0, truncating(method), &[Projector::new()])
+                    a.contract_selected(b, &0, exact_bounded(method), &[Projector::new()])
                 } else {
-                    a.contract(b, &0, truncating(method))
+                    a.contract(b, &0, exact_bounded(method))
                 }
                 .unwrap();
                 let after = serial_fast_paths();
@@ -285,7 +294,7 @@ fn scalar_prefactor_two_prefactors_yield_prefactor() {
         .contract_pair(&expected_p12)
         .unwrap();
     let full_out = state
-        .contract(&p12, &0, truncating(ContractionMethod::Zipup))
+        .contract(&p12, &0, exact_bounded(ContractionMethod::Zipup))
         .unwrap();
     let after = serial_fast_paths();
     assert!(
@@ -729,7 +738,7 @@ fn scalar_prefactor_preserves_eager_masking_and_reversed_active_in_leg_order() {
 
     let before = serial_fast_paths();
     let out = target
-        .contract(&prefactor, &0, truncating(ContractionMethod::Zipup))
+        .contract(&prefactor, &0, exact_bounded(ContractionMethod::Zipup))
         .unwrap();
     let after = serial_fast_paths();
     assert_eq!(

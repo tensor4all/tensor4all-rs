@@ -565,6 +565,9 @@ where
                             }
                             #[cfg(test)]
                             LANE_CONTRACTED_PAIRS.fetch_add(1, Ordering::Relaxed);
+                            let is_exact_unit_bond = !left.has_implicit_identity_nodes()
+                                && !right.has_implicit_identity_nodes()
+                                && (left.max_bond_dim() == 1 || right.max_bond_dim() == 1);
                             let Some(contribution) = left.contract_partition_pair_on_session(
                                 right,
                                 center,
@@ -579,16 +582,29 @@ where
                                 &expected_output,
                                 "predicted output projector differs from the contracted pair's"
                             );
-                            contributions.push(contribution);
+                            contributions.push((is_exact_unit_bond, contribution));
                         }
                         if contributions.is_empty() {
                             continue;
                         }
                         if contributions.len() == 1 {
-                            item_subdomains.extend(contributions.pop());
+                            if let Some((is_exact_unit_bond, mut single)) = contributions.pop() {
+                                if is_exact_unit_bond
+                                    && options
+                                        .max_bond_dim
+                                        .is_some_and(|cap| single.max_bond_dim() > cap)
+                                {
+                                    single.truncate_on_session(
+                                        center,
+                                        duplicate_options,
+                                        &mut session,
+                                    )?;
+                                }
+                                item_subdomains.push(single);
+                            }
                             continue;
                         }
-                        let terms: Vec<_> = contributions.iter().collect();
+                        let terms: Vec<_> = contributions.iter().map(|(_, s)| s).collect();
                         SubDomainTreeTN::ensure_exact_sum_within(
                             &terms,
                             group_sum_limit_bytes,
