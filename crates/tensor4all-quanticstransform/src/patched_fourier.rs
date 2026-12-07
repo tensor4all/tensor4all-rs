@@ -346,12 +346,14 @@ where
     // Build the operator on one of the caller's lanes, like every other step of
     // this entry, rather than on an engine the caller did not supply.
     let operator = hataori::map_in_lanes(lanes, vec![()], |(), engine| {
-        let mut session = Session::new(engine);
-        Ok::<_, Infallible>(quantics_fourier_operator_multiaxis_on_session(
-            &layout,
-            options.clone(),
-            &mut session,
-        ))
+        tensor4all_tensorbackend::with_lane_scope(|| {
+            let mut session = Session::new(engine);
+            Ok::<_, Infallible>(quantics_fourier_operator_multiaxis_on_session(
+                &layout,
+                options.clone(),
+                &mut session,
+            ))
+        })
     })
     .map_err(|err| QuanticsTransformError::Operation {
         source: anyhow::Error::from(err),

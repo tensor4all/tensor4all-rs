@@ -143,6 +143,27 @@ where
     ))
 }
 
+pub(crate) fn adjoint_operator_on_session<V>(
+    operator: &LinearOperator<IdxTensor, V>,
+    session: &mut Session<'_>,
+) -> Result<LinearOperator<IdxTensor, V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut mpo = operator.mpo().clone();
+    for node in mpo.node_indices() {
+        let tensor = mpo
+            .tensor_mut(node)
+            .context("random probe: adjoint operator node has no tensor")?;
+        *tensor = tensor4all_core::conj_on_session(session, tensor)?;
+    }
+    Ok(LinearOperator::new_multi(
+        mpo,
+        operator.output_mappings().clone(),
+        operator.input_mappings().clone(),
+    ))
+}
+
 /// Draw one random probe state `z` with bond dimension `rank`.
 ///
 /// The state uses the exact site indices of `solution`, so it can be
@@ -425,7 +446,7 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     probe_operator_matches_state(operator, solution)?;
-    let adjoint = adjoint_operator(operator)?;
+    let adjoint = adjoint_operator_on_session(operator, session)?;
     let mut backend = SessionProbe { session };
     probe_values(&mut backend, &adjoint, solution, rhs, &a0, &a1, spec)
 }

@@ -251,35 +251,37 @@ where
         Mutex::new((0..indexed_keys.len()).map(|_| None).collect());
 
     let norm_outcome = map_in_lanes(lanes, indexed_keys, |(item_idx, projector), lane| {
-        let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
-        let record_err = |err: PartitionedTreeTNError| -> String {
-            let msg = err.to_string();
-            if let Ok(mut slots) = norm_errors.lock()
-                && let Some(slot) = slots.get_mut(item_idx)
+        tensor4all_tensorbackend::with_lane_scope(|| {
+            let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
+            let record_err = |err: PartitionedTreeTNError| -> String {
+                let msg = err.to_string();
+                if let Ok(mut slots) = norm_errors.lock()
+                    && let Some(slot) = slots.get_mut(item_idx)
+                {
+                    *slot = Some(err);
+                }
+                msg
+            };
+            let Some(subdomain) = partitioned.data.get(&projector) else {
+                return Ok(None);
+            };
+            let volume = match subdomain_volume(subdomain) {
+                Ok(v) => v,
+                Err(err) => return Err(record_err(err)),
+            };
+            let mut data = subdomain.data().clone();
+            let norm_squared = match data
+                .norm_squared_on_session(&mut session)
+                .map_err(PartitionedTreeTNError::from)
             {
-                *slot = Some(err);
+                Ok(ns) => ns,
+                Err(err) => return Err(record_err(err)),
+            };
+            if !norm_squared.is_finite() {
+                return Err(record_err(PartitionedTreeTNError::NonFiniteAdaptiveValue));
             }
-            msg
-        };
-        let Some(subdomain) = partitioned.data.get(&projector) else {
-            return Ok(None);
-        };
-        let volume = match subdomain_volume(subdomain) {
-            Ok(v) => v,
-            Err(err) => return Err(record_err(err)),
-        };
-        let mut data = subdomain.data().clone();
-        let norm_squared = match data
-            .norm_squared_on_session(&mut session)
-            .map_err(PartitionedTreeTNError::from)
-        {
-            Ok(ns) => ns,
-            Err(err) => return Err(record_err(err)),
-        };
-        if !norm_squared.is_finite() {
-            return Err(record_err(PartitionedTreeTNError::NonFiniteAdaptiveValue));
-        }
-        Ok(Some((projector, volume, norm_squared)))
+            Ok(Some((projector, volume, norm_squared)))
+        })
     });
     let stats: Vec<(Projector, usize, f64)> = extract_lane_error(norm_outcome, norm_errors)?
         .into_iter()
@@ -332,33 +334,35 @@ where
         lanes,
         indexed_work,
         |(item_idx, projector, local_cutoff_squared), lane| {
-            let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
-            let record_err = |err: PartitionedTreeTNError| -> String {
-                let msg = err.to_string();
-                if let Ok(mut slots) = trunc_errors.lock()
-                    && let Some(slot) = slots.get_mut(item_idx)
-                {
-                    *slot = Some(err);
+            tensor4all_tensorbackend::with_lane_scope(|| {
+                let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
+                let record_err = |err: PartitionedTreeTNError| -> String {
+                    let msg = err.to_string();
+                    if let Ok(mut slots) = trunc_errors.lock()
+                        && let Some(slot) = slots.get_mut(item_idx)
+                    {
+                        *slot = Some(err);
+                    }
+                    msg
+                };
+                let Some(subdomain) = partitioned.data.get(&projector) else {
+                    return Ok(None);
+                };
+                let mut patch = subdomain.clone();
+                let policy = SvdTruncationPolicy::new(local_cutoff_squared)
+                    .with_squared_values()
+                    .with_discarded_tail_sum()
+                    .with_absolute();
+                let options = truncation_options(policy, max_bond_dim);
+                if let Err(err) = patch.truncate_on_session(center, options, &mut session) {
+                    return Err(record_err(err));
                 }
-                msg
-            };
-            let Some(subdomain) = partitioned.data.get(&projector) else {
-                return Ok(None);
-            };
-            let mut patch = subdomain.clone();
-            let policy = SvdTruncationPolicy::new(local_cutoff_squared)
-                .with_squared_values()
-                .with_discarded_tail_sum()
-                .with_absolute();
-            let options = truncation_options(policy, max_bond_dim);
-            if let Err(err) = patch.truncate_on_session(center, options, &mut session) {
-                return Err(record_err(err));
-            }
-            let patch = match patch.with_budget_squared(local_cutoff_squared) {
-                Ok(p) => p,
-                Err(err) => return Err(record_err(err)),
-            };
-            Ok(Some((projector, patch)))
+                let patch = match patch.with_budget_squared(local_cutoff_squared) {
+                    Ok(p) => p,
+                    Err(err) => return Err(record_err(err)),
+                };
+                Ok(Some((projector, patch)))
+            })
         },
     );
     let results = extract_lane_error(trunc_outcome, trunc_errors)?;
@@ -395,35 +399,37 @@ where
     let options = truncation_options(policy, max_bond_dim);
 
     let outcome = map_in_lanes(lanes, indexed_keys, |(item_idx, projector), lane| {
-        let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
-        let record_err = |err: PartitionedTreeTNError| -> String {
-            let msg = err.to_string();
-            if let Ok(mut slots) = errors.lock()
-                && let Some(slot) = slots.get_mut(item_idx)
+        tensor4all_tensorbackend::with_lane_scope(|| {
+            let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
+            let record_err = |err: PartitionedTreeTNError| -> String {
+                let msg = err.to_string();
+                if let Ok(mut slots) = errors.lock()
+                    && let Some(slot) = slots.get_mut(item_idx)
+                {
+                    *slot = Some(err);
+                }
+                msg
+            };
+            let Some(subdomain) = partitioned.data.get(&projector) else {
+                return Ok(None);
+            };
+            let mut patch = subdomain.clone();
+            let mut data = patch.data().clone();
+            let norm_squared = match data
+                .norm_squared_on_session(&mut session)
+                .map_err(PartitionedTreeTNError::from)
             {
-                *slot = Some(err);
+                Ok(ns) => ns,
+                Err(err) => return Err(record_err(err)),
+            };
+            if !norm_squared.is_finite() {
+                return Err(record_err(PartitionedTreeTNError::NonFiniteAdaptiveValue));
             }
-            msg
-        };
-        let Some(subdomain) = partitioned.data.get(&projector) else {
-            return Ok(None);
-        };
-        let mut patch = subdomain.clone();
-        let mut data = patch.data().clone();
-        let norm_squared = match data
-            .norm_squared_on_session(&mut session)
-            .map_err(PartitionedTreeTNError::from)
-        {
-            Ok(ns) => ns,
-            Err(err) => return Err(record_err(err)),
-        };
-        if !norm_squared.is_finite() {
-            return Err(record_err(PartitionedTreeTNError::NonFiniteAdaptiveValue));
-        }
-        if let Err(err) = patch.truncate_on_session(center, options, &mut session) {
-            return Err(record_err(err));
-        }
-        Ok(Some((projector, patch.without_budget_squared())))
+            if let Err(err) = patch.truncate_on_session(center, options, &mut session) {
+                return Err(record_err(err));
+            }
+            Ok(Some((projector, patch.without_budget_squared())))
+        })
     });
     let results = extract_lane_error(outcome, errors)?;
 

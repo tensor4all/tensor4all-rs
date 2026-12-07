@@ -603,82 +603,91 @@ where
     let patch_indices: Vec<usize> = (0..patches.len()).collect();
     let first_error_idx = AtomicUsize::new(usize::MAX);
 
+    let inv_a0 = if options.a0.is_zero() {
+        None
+    } else {
+        Some(AnyScalar::new_real(1.0) / options.a0.clone())
+    };
     let outcome = map_in_lanes(
         lanes,
         patch_indices,
         |patch_idx, lane| -> std::result::Result<Option<Result<PatchSolveOutput<V>>>, String> {
-            if patch_idx > first_error_idx.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            let (proj, rhs_patch) = patches[patch_idx];
-            let mut session = Session::new(lane);
+            tensor4all_tensorbackend::with_lane_scope(|| {
+                if patch_idx > first_error_idx.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let (proj, rhs_patch) = patches[patch_idx];
+                let mut session = Session::new(lane);
 
-            let mut solve_one = || -> Result<PatchSolveOutput<V>> {
-                let bp_norm = rhs_patch
-                    .data()
-                    .clone()
-                    .norm_on_session(&mut session)
-                    .map_err(PartitionedTreeTNError::from)?;
-                if let Some(op_patch) = diag_blocks.get(proj) {
-                    let init_tree = match init.get(proj) {
-                        Some(p) => p.data().clone(),
-                        None => rhs_patch
-                            .data()
-                            .scale_on_session(AnyScalar::new_real(0.0), &mut session)
-                            .map_err(PartitionedTreeTNError::from)?,
-                    };
-                    let res = square_linsolve_on_session(
-                        op_patch.data(),
-                        rhs_patch.data(),
-                        init_tree,
-                        center,
-                        options.clone(),
-                        input_mapping.clone(),
-                        output_mapping.clone(),
-                        &mut session,
-                    )
-                    .map_err(PartitionedTreeTNError::from)?;
-                    let subdomain =
-                        SubDomainTreeTN::new_on_session(res.solution, proj.clone(), &mut session)?;
-                    Ok(PatchSolveOutput {
-                        bp_norm,
-                        patch_res: res.residual,
-                        sweeps: res.sweeps,
-                        converged: res.converged,
-                        subdomain,
-                    })
-                } else {
-                    if options.a0.is_zero() {
-                        return Err(PartitionedTreeTNError::InvalidOptions {
-                            operation: "partitioned_linsolve_on_lanes",
-                            reason:
-                                "a0 is zero on a patch with no operator block; system is singular",
-                        });
-                    }
-                    let inv_a0 = AnyScalar::new_real(1.0) / options.a0.clone();
-                    let sol_tree = rhs_patch
+                let mut solve_one = || -> Result<PatchSolveOutput<V>> {
+                    let bp_norm = rhs_patch
                         .data()
-                        .scale_on_session(inv_a0, &mut session)
+                        .clone()
+                        .norm_on_session(&mut session)
                         .map_err(PartitionedTreeTNError::from)?;
-                    let subdomain =
-                        SubDomainTreeTN::new_on_session(sol_tree, proj.clone(), &mut session)?;
-                    Ok(PatchSolveOutput {
-                        bp_norm,
-                        patch_res: Some(0.0),
-                        sweeps: 0,
-                        converged: true,
-                        subdomain,
-                    })
-                }
-            };
+                    if let Some(op_patch) = diag_blocks.get(proj) {
+                        let init_tree = match init.get(proj) {
+                            Some(p) => p.data().clone(),
+                            None => rhs_patch
+                                .data()
+                                .scale_on_session(AnyScalar::new_real(0.0), &mut session)
+                                .map_err(PartitionedTreeTNError::from)?,
+                        };
+                        let res = square_linsolve_on_session(
+                            op_patch.data(),
+                            rhs_patch.data(),
+                            init_tree,
+                            center,
+                            options.clone(),
+                            input_mapping.clone(),
+                            output_mapping.clone(),
+                            &mut session,
+                        )
+                        .map_err(PartitionedTreeTNError::from)?;
+                        let subdomain = SubDomainTreeTN::new_on_session(
+                            res.solution,
+                            proj.clone(),
+                            &mut session,
+                        )?;
+                        Ok(PatchSolveOutput {
+                            bp_norm,
+                            patch_res: res.residual,
+                            sweeps: res.sweeps,
+                            converged: res.converged,
+                            subdomain,
+                        })
+                    } else {
+                        let Some(inv_a0) = inv_a0.as_ref() else {
+                            return Err(PartitionedTreeTNError::InvalidOptions {
+                                operation: "partitioned_linsolve_on_lanes",
+                                reason:
+                                    "a0 is zero on a patch with no operator block; system is singular",
+                            });
+                        };
+                        let sol_tree = rhs_patch
+                            .data()
+                            .scale_on_session(inv_a0.clone(), &mut session)
+                            .map_err(PartitionedTreeTNError::from)?;
+                        let subdomain =
+                            SubDomainTreeTN::new_on_session(sol_tree, proj.clone(), &mut session)?;
+                        Ok(PatchSolveOutput {
+                            bp_norm,
+                            patch_res: Some(0.0),
+                            sweeps: 0,
+                            converged: true,
+                            subdomain,
+                        })
+                    }
+                };
 
-            match solve_one() {
-                Ok(result) => Ok(Some(Ok(result))),
-                Err(err) => {
-                    first_error_idx.fetch_min(patch_idx, Ordering::AcqRel);
-                    Ok(Some(Err(err)))
+                match solve_one() {
+                    Ok(result) => Ok(Some(Ok(result))),
+                    Err(err) => {
+                        first_error_idx.fetch_min(patch_idx, Ordering::AcqRel);
+                        Ok(Some(Err(err)))
+                    }
                 }
-            }
+            })
         },
     );
 

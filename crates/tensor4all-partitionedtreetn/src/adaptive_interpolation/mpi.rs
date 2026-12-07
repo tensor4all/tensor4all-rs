@@ -963,24 +963,26 @@ where
         };
         let shared = Shared(evaluate);
         let outcome = pmap_lanes(world, lanes, options, items, |wire: WirePatch<T>, lane| {
-            let patch = decode_patch(&plan.layout, wire).map_err(|error| error.to_string())?;
-            let mut local = decode_references(&start);
-            let pins = if root_wave {
-                Pins::Root(&mut local)
-            } else {
-                Pins::Later(&local)
-            };
-            let mut ctx = EvalContext::new(
-                tensor4all_tensorbackend::explicit::Session::new(lane),
-                Parallelism::Serial,
-            );
-            match super::patch_outcome(plan, pins, &shared, patch, &mut ctx)
-                .and_then(|run| encode_outcome(plan, run))
-            {
-                Ok(outcome) => Ok(outcome),
-                // The typed detail stays on the rank that produced it; the scheduler carries the message.
-                Err(error) => Err(error.to_string()),
-            }
+            tensor4all_tensorbackend::with_lane_scope(|| {
+                let patch = decode_patch(&plan.layout, wire).map_err(|error| error.to_string())?;
+                let mut local = decode_references(&start);
+                let pins = if root_wave {
+                    Pins::Root(&mut local)
+                } else {
+                    Pins::Later(&local)
+                };
+                let mut ctx = EvalContext::new(
+                    tensor4all_tensorbackend::explicit::Session::new(lane),
+                    Parallelism::Serial,
+                );
+                match super::patch_outcome(plan, pins, &shared, patch, &mut ctx)
+                    .and_then(|run| encode_outcome(plan, run))
+                {
+                    Ok(outcome) => Ok(outcome),
+                    // The typed detail stays on the rank that produced it; the scheduler carries the message.
+                    Err(error) => Err(error.to_string()),
+                }
+            })
         });
         let outcomes = outcome.map_err(|error| PatchedInterpolationError::FanOut {
             message: format!("the MPI scheduler failed: {error}"),

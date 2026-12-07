@@ -271,11 +271,12 @@ fn try_map_patches_on_lanes_coverage_preservation_rejection_and_drop() {
     // 1. Coarsening within cov preserves cov and keeps omitted cell outside coverage.
     let coarsened = partition
         .try_map_patches_on_lanes(
-            |patch, _session| {
+            |patch, session| {
                 if patch.projector().get(&site_a) == Some(0) {
-                    SubDomainTreeTN::new(
+                    SubDomainTreeTN::new_on_session(
                         patch.data().clone(),
                         Projector::from_pairs([(site_a.clone(), 0)])?,
+                        session,
                     )
                 } else {
                     Ok(patch.clone())
@@ -297,11 +298,12 @@ fn try_map_patches_on_lanes_coverage_preservation_rejection_and_drop() {
     // 2. Widening outside cov fails with OutsideCoverage.
     let widen_err = partition
         .try_map_patches_on_lanes(
-            |patch, _session| {
+            |patch, session| {
                 if patch.projector().get(&site_a) == Some(1) {
-                    SubDomainTreeTN::new(
+                    SubDomainTreeTN::new_on_session(
                         patch.data().clone(),
                         Projector::from_pairs([(site_a.clone(), 1)])?,
+                        session,
                     )
                 } else {
                     Ok(patch.clone())
@@ -322,16 +324,17 @@ fn try_map_patches_on_lanes_coverage_preservation_rejection_and_drop() {
     let new_site_a = DynIndex::new_dyn(2);
     let relabeled_err = partition
         .try_map_patches_on_lanes(
-            |patch, _session| {
+            |patch, session| {
                 let data = patch
                     .data()
                     .replaceind(&site_a, &new_site_a)
                     .map_err(PartitionedTreeTNError::from)?;
                 let a_val = patch.projector().get(&site_a).unwrap();
                 let b_val = patch.projector().get(&site_b).unwrap();
-                SubDomainTreeTN::new(
+                SubDomainTreeTN::new_on_session(
                     data,
                     Projector::from_pairs([(new_site_a.clone(), a_val), (site_b.clone(), b_val)])?,
+                    session,
                 )
             },
             &mut lanes,
@@ -364,13 +367,25 @@ fn try_map_patches_on_lanes_coverage_preservation_rejection_and_drop() {
         Projector::from_pairs([(site_a.clone(), 1), (site_b.clone(), 0)]).unwrap(),
     ])
     .unwrap();
+    let reduced_tree = {
+        let dense = partial_unprojected
+            .values()
+            .next()
+            .unwrap()
+            .data()
+            .to_dense()
+            .unwrap();
+        let contracted = dense.contract_pair(&ones_b).unwrap();
+        TreeTN::from_tensors(vec![contracted], vec![0usize]).unwrap()
+    };
     let reduced_err = partial_unprojected
         .try_map_patches_on_lanes(
-            |patch, _session| {
-                let dense = patch.data().to_dense().unwrap();
-                let contracted = dense.contract_pair(&ones_b).unwrap();
-                let new_tree = TreeTN::from_tensors(vec![contracted], vec![0usize]).unwrap();
-                SubDomainTreeTN::new(new_tree, patch.projector().clone())
+            |patch, session| {
+                SubDomainTreeTN::new_on_session(
+                    reduced_tree.clone(),
+                    patch.projector().clone(),
+                    session,
+                )
             },
             &mut lanes,
         )
@@ -425,7 +440,7 @@ fn try_map_patches_on_lanes_preserves_first_typed_error_and_leaves_input_untouch
         // Validation errors from from_subdomains.
         let topo_err = original
             .try_map_patches_on_lanes(
-                |patch, _session| {
+                |patch, session| {
                     if patch.projector().get(&k) == Some(1) && patch.projector().get(&s) == Some(1)
                     {
                         let single = IdxTensor::from_dense(
@@ -434,7 +449,11 @@ fn try_map_patches_on_lanes_preserves_first_typed_error_and_leaves_input_untouch
                         )
                         .unwrap();
                         let tree = TreeTN::from_tensors(vec![single], vec![0usize]).unwrap();
-                        SubDomainTreeTN::new(tree, Projector::from_pairs([(k.clone(), 1)])?)
+                        SubDomainTreeTN::new_on_session(
+                            tree,
+                            Projector::from_pairs([(k.clone(), 1)])?,
+                            session,
+                        )
                     } else {
                         Ok(patch.clone())
                     }
@@ -450,14 +469,18 @@ fn try_map_patches_on_lanes_preserves_first_typed_error_and_leaves_input_untouch
         let other_x = DynIndex::new_dyn(2);
         let site_err = original
             .try_map_patches_on_lanes(
-                |patch, _session| {
+                |patch, session| {
                     if patch.projector().get(&k) == Some(1) && patch.projector().get(&s) == Some(1)
                     {
                         let new_tree = patch
                             .data()
                             .replaceind(&x, &other_x)
                             .map_err(PartitionedTreeTNError::from)?;
-                        SubDomainTreeTN::new(new_tree, patch.projector().clone())
+                        SubDomainTreeTN::new_on_session(
+                            new_tree,
+                            patch.projector().clone(),
+                            session,
+                        )
                     } else {
                         Ok(patch.clone())
                     }
@@ -472,10 +495,14 @@ fn try_map_patches_on_lanes_preserves_first_typed_error_and_leaves_input_untouch
 
         let overlap_err = original
             .try_map_patches_on_lanes(
-                |patch, _session| {
+                |patch, session| {
                     if patch.projector().get(&k) == Some(1) && patch.projector().get(&s) == Some(1)
                     {
-                        SubDomainTreeTN::new(patch.data().clone(), Projector::new())
+                        SubDomainTreeTN::new_on_session(
+                            patch.data().clone(),
+                            Projector::new(),
+                            session,
+                        )
                     } else {
                         Ok(patch.clone())
                     }
@@ -545,7 +572,8 @@ fn try_map_patch_groups_on_lanes_matches_serial_merge_and_truncate() {
                             .add(patch.data())
                             .map_err(PartitionedTreeTNError::from)?;
                     }
-                    let mut merged = SubDomainTreeTN::new(sum, group_proj.clone())?;
+                    let mut merged =
+                        SubDomainTreeTN::new_on_session(sum, group_proj.clone(), session)?;
                     merged.truncate_on_session(&0, trunc_opts, session)?;
                     Ok(vec![merged])
                 },
@@ -812,14 +840,18 @@ fn try_map_patch_groups_on_lanes_coverage_preservation_rejection_and_drop() {
     let merged = partition
         .try_map_patch_groups_on_lanes(
             std::slice::from_ref(&site_g),
-            |group_proj, group, _session| {
+            |group_proj, group, session| {
                 let mut sum = group[0].data().clone();
                 for patch in &group[1..] {
                     sum = sum
                         .add(patch.data())
                         .map_err(PartitionedTreeTNError::from)?;
                 }
-                Ok(vec![SubDomainTreeTN::new(sum, group_proj.clone())?])
+                Ok(vec![SubDomainTreeTN::new_on_session(
+                    sum,
+                    group_proj.clone(),
+                    session,
+                )?])
             },
             &mut lanes,
         )
@@ -854,12 +886,16 @@ fn try_map_patch_groups_on_lanes_coverage_preservation_rejection_and_drop() {
     let widen_err = partial_g0
         .try_map_patch_groups_on_lanes(
             std::slice::from_ref(&site_g),
-            |group_proj, group, _session| {
+            |group_proj, group, session| {
                 let sum = group[0]
                     .data()
                     .add(group[1].data())
                     .map_err(PartitionedTreeTNError::from)?;
-                Ok(vec![SubDomainTreeTN::new(sum, group_proj.clone())?])
+                Ok(vec![SubDomainTreeTN::new_on_session(
+                    sum,
+                    group_proj.clone(),
+                    session,
+                )?])
             },
             &mut lanes,
         )
@@ -906,16 +942,19 @@ fn try_map_patch_groups_on_lanes_coverage_preservation_rejection_and_drop() {
         ],
     )
     .unwrap();
+    let reduced_group_tree = {
+        let dense = partial.values().next().unwrap().data().to_dense().unwrap();
+        let contracted = dense.contract_pair(&ones_s).unwrap();
+        TreeTN::from_tensors(vec![contracted], vec![0usize]).unwrap()
+    };
     let reduced_err = partial
         .try_map_patch_groups_on_lanes(
             std::slice::from_ref(&site_g),
-            |_, group, _session| {
-                let dense = group[0].data().to_dense().unwrap();
-                let contracted = dense.contract_pair(&ones_s).unwrap();
-                let new_tree = TreeTN::from_tensors(vec![contracted], vec![0usize]).unwrap();
-                Ok(vec![SubDomainTreeTN::new(
-                    new_tree,
+            |_, group, session| {
+                Ok(vec![SubDomainTreeTN::new_on_session(
+                    reduced_group_tree.clone(),
                     group[0].projector().clone(),
+                    session,
                 )?])
             },
             &mut lanes,
@@ -952,11 +991,15 @@ fn try_map_patch_groups_on_lanes_preserves_typed_errors_and_leaves_input_untouch
         let disagree_err = partition
             .try_map_patch_groups_on_lanes(
                 std::slice::from_ref(&k),
-                |group_proj, group, _session| {
+                |group_proj, group, session| {
                     if group_proj.get(&k) == Some(0) {
                         let wrong =
                             Projector::from_pairs([(k.clone(), 1), (s.clone(), 0)]).unwrap();
-                        Ok(vec![SubDomainTreeTN::new(group[0].data().clone(), wrong)?])
+                        Ok(vec![SubDomainTreeTN::new_on_session(
+                            group[0].data().clone(),
+                            wrong,
+                            session,
+                        )?])
                     } else {
                         Ok(group.iter().map(|&p| p.clone()).collect())
                     }
@@ -974,11 +1017,15 @@ fn try_map_patch_groups_on_lanes_preserves_typed_errors_and_leaves_input_untouch
         let precedence_err = partition
             .try_map_patch_groups_on_lanes(
                 std::slice::from_ref(&k),
-                |group_proj, group, _session| {
+                |group_proj, group, session| {
                     if group_proj.get(&k) == Some(0) {
                         let wrong =
                             Projector::from_pairs([(k.clone(), 1), (s.clone(), 0)]).unwrap();
-                        Ok(vec![SubDomainTreeTN::new(group[0].data().clone(), wrong)?])
+                        Ok(vec![SubDomainTreeTN::new_on_session(
+                            group[0].data().clone(),
+                            wrong,
+                            session,
+                        )?])
                     } else {
                         Err(PartitionedTreeTNError::InvalidCenter)
                     }
@@ -1008,7 +1055,7 @@ fn try_map_patch_groups_on_lanes_preserves_typed_errors_and_leaves_input_untouch
         let topo_err = partition
             .try_map_patch_groups_on_lanes(
                 std::slice::from_ref(&k),
-                |group_proj, group, _session| {
+                |group_proj, group, session| {
                     if group_proj.get(&k) == Some(1) {
                         let single = IdxTensor::from_dense(
                             vec![k.clone()],
@@ -1016,7 +1063,11 @@ fn try_map_patch_groups_on_lanes_preserves_typed_errors_and_leaves_input_untouch
                         )
                         .unwrap();
                         let tree = TreeTN::from_tensors(vec![single], vec![0usize]).unwrap();
-                        Ok(vec![SubDomainTreeTN::new(tree, group_proj.clone())?])
+                        Ok(vec![SubDomainTreeTN::new_on_session(
+                            tree,
+                            group_proj.clone(),
+                            session,
+                        )?])
                     } else {
                         Ok(group.iter().map(|&p| p.clone()).collect())
                     }
@@ -1034,13 +1085,17 @@ fn try_map_patch_groups_on_lanes_preserves_typed_errors_and_leaves_input_untouch
         let site_err = partition
             .try_map_patch_groups_on_lanes(
                 std::slice::from_ref(&k),
-                |group_proj, group, _session| {
+                |group_proj, group, session| {
                     if group_proj.get(&k) == Some(1) {
                         let new_tree = group[0]
                             .data()
                             .replaceind(&x, &other_x)
                             .map_err(PartitionedTreeTNError::from)?;
-                        Ok(vec![SubDomainTreeTN::new(new_tree, group_proj.clone())?])
+                        Ok(vec![SubDomainTreeTN::new_on_session(
+                            new_tree,
+                            group_proj.clone(),
+                            session,
+                        )?])
                     } else {
                         Ok(group.iter().map(|&p| p.clone()).collect())
                     }
@@ -1187,98 +1242,109 @@ fn subdomain_new_and_project_on_session_parity_and_errors() {
         diag_idx_tensor(vec![diag_a.clone(), diag_b.clone()], vec![1.0_f64, 2.0]).unwrap();
     let diag_tree = TreeTN::from_tensors(vec![diag_tensor], vec![0usize]).unwrap();
     let diag_proj_a = Projector::from_pairs([(diag_a.clone(), 0)]).unwrap();
+    let expected_new_diag = SubDomainTreeTN::new(diag_tree.clone(), diag_proj_a.clone()).unwrap();
 
     // Run all on_session paths while holding the process-global default backend.
-    let (actual_new_f64, actual_proj_f64, actual_new_c64, actual_proj_c64) =
-        with_default_backend(|_global| {
-            let mut engine = CpuEngine::serial();
-            let mut session = Session::new(&mut engine);
+    let (
+        actual_new_f64,
+        actual_proj_f64,
+        actual_new_c64,
+        actual_proj_c64,
+        actual_new_diag,
+        actual_proj_diag,
+    ) = with_default_backend(|_global| {
+        let mut engine = CpuEngine::serial();
+        let mut session = Session::new(&mut engine);
 
-            let actual_new_f64 =
-                SubDomainTreeTN::new_on_session(f64_tree.clone(), proj_k0.clone(), &mut session)
-                    .unwrap();
-            let actual_proj_f64 = actual_new_f64
-                .project_on_session(&proj_s2, &mut session)
-                .unwrap()
+        let actual_new_f64 =
+            SubDomainTreeTN::new_on_session(f64_tree.clone(), proj_k0.clone(), &mut session)
                 .unwrap();
+        let actual_proj_f64 = actual_new_f64
+            .project_on_session(&proj_s2, &mut session)
+            .unwrap()
+            .unwrap();
 
-            // Conflicting projector returns Ok(None).
-            assert!(actual_new_f64
-                .project_on_session(&proj_k1, &mut session)
-                .unwrap()
-                .is_none());
+        // Conflicting projector returns Ok(None).
+        assert!(actual_new_f64
+            .project_on_session(&proj_k1, &mut session)
+            .unwrap()
+            .is_none());
 
-            // Complex64 multi-node parity.
-            let actual_new_c64 =
-                SubDomainTreeTN::new_on_session(c64_tree.clone(), proj_k0.clone(), &mut session)
-                    .unwrap();
-            let actual_proj_c64 = actual_new_c64
-                .project_on_session(&proj_s2, &mut session)
-                .unwrap()
+        // Complex64 multi-node parity.
+        let actual_new_c64 =
+            SubDomainTreeTN::new_on_session(c64_tree.clone(), proj_k0.clone(), &mut session)
                 .unwrap();
+        let actual_proj_c64 = actual_new_c64
+            .project_on_session(&proj_s2, &mut session)
+            .unwrap()
+            .unwrap();
 
-            // Error paths on session: Empty tree, ProjectorIndexNotFound, and session-refused diagonal tensor.
-            let empty_tree: TreeTN<IdxTensor, usize> = TreeTN::new();
-            let empty_err =
-                SubDomainTreeTN::new_on_session(empty_tree, Projector::new(), &mut session)
-                    .unwrap_err();
-            assert!(matches!(empty_err, PartitionedTreeTNError::Empty));
-
-            let absent_proj = Projector::from_pairs([(absent.clone(), 0)]).unwrap();
-            let missing_new_err = SubDomainTreeTN::new_on_session(
-                f64_tree.clone(),
-                absent_proj.clone(),
-                &mut session,
-            )
+        // Error paths on session: Empty tree, ProjectorIndexNotFound, and session-refused diagonal tensor.
+        let empty_tree: TreeTN<IdxTensor, usize> = TreeTN::new();
+        let empty_err = SubDomainTreeTN::new_on_session(empty_tree, Projector::new(), &mut session)
             .unwrap_err();
-            assert!(matches!(
-                missing_new_err,
-                PartitionedTreeTNError::ProjectorIndexNotFound { .. }
-            ));
-            let missing_proj_err = actual_new_f64
-                .project_on_session(&absent_proj, &mut session)
-                .unwrap_err();
-            assert!(matches!(
-                missing_proj_err,
-                PartitionedTreeTNError::ProjectorIndexNotFound { .. }
-            ));
+        assert!(matches!(empty_err, PartitionedTreeTNError::Empty));
 
-            // Session admission refuses structured diagonal tensors, preserving the typed IdxTensorError source.
-            let diag_new_err = SubDomainTreeTN::new_on_session(
-                diag_tree.clone(),
-                diag_proj_a.clone(),
-                &mut session,
-            )
+        let absent_proj = Projector::from_pairs([(absent.clone(), 0)]).unwrap();
+        let missing_new_err =
+            SubDomainTreeTN::new_on_session(f64_tree.clone(), absent_proj.clone(), &mut session)
+                .unwrap_err();
+        assert!(matches!(
+            missing_new_err,
+            PartitionedTreeTNError::ProjectorIndexNotFound { .. }
+        ));
+        let missing_proj_err = actual_new_f64
+            .project_on_session(&absent_proj, &mut session)
             .unwrap_err();
-            assert!(
-                matches!(
-                    diag_new_err,
-                    PartitionedTreeTNError::TensorConstruction { ref source }
-                        if source.downcast_ref::<IdxTensorError>().is_some()
-                ),
-                "expected TensorConstruction with IdxTensorError source, got {diag_new_err:?}"
-            );
-            let diag_unprojected =
-                SubDomainTreeTN::new_on_session(diag_tree, Projector::new(), &mut session).unwrap();
-            let diag_proj_err = diag_unprojected
-                .project_on_session(&diag_proj_a, &mut session)
-                .unwrap_err();
-            assert!(
-                matches!(
-                    diag_proj_err,
-                    PartitionedTreeTNError::TensorConstruction { ref source }
-                        if source.downcast_ref::<IdxTensorError>().is_some()
-                ),
-                "expected TensorConstruction with IdxTensorError source, got {diag_proj_err:?}"
-            );
+        assert!(matches!(
+            missing_proj_err,
+            PartitionedTreeTNError::ProjectorIndexNotFound { .. }
+        ));
 
-            (
-                actual_new_f64,
-                actual_proj_f64,
-                actual_new_c64,
-                actual_proj_c64,
-            )
-        });
+        // Structured diagonal tensors work on_session without entering the default backend.
+        let actual_new_diag =
+            SubDomainTreeTN::new_on_session(diag_tree.clone(), diag_proj_a.clone(), &mut session)
+                .unwrap();
+        let diag_unprojected =
+            SubDomainTreeTN::new_on_session(diag_tree, Projector::new(), &mut session).unwrap();
+        let actual_proj_diag = diag_unprojected
+            .project_on_session(&diag_proj_a, &mut session)
+            .unwrap()
+            .unwrap();
+
+        (
+            actual_new_f64,
+            actual_proj_f64,
+            actual_new_c64,
+            actual_proj_c64,
+            actual_new_diag,
+            actual_proj_diag,
+        )
+    });
+
+    assert_eq!(actual_new_diag.projector(), expected_new_diag.projector());
+    assert_eq!(actual_proj_diag.projector(), expected_new_diag.projector());
+    let expected_diag_bits: Vec<u64> = expected_new_diag
+        .data()
+        .tensor(expected_new_diag.data().node_index(&0).unwrap())
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap()
+        .into_iter()
+        .map(f64::to_bits)
+        .collect();
+    for actual in [&actual_new_diag, &actual_proj_diag] {
+        let actual_bits: Vec<u64> = actual
+            .data()
+            .tensor(actual.data().node_index(&0).unwrap())
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap()
+            .into_iter()
+            .map(f64::to_bits)
+            .collect();
+        assert_eq!(actual_bits, expected_diag_bits);
+    }
 
     assert_eq!(actual_new_f64.projector(), expected_new_f64.projector());
     let actual_f64_vals = actual_new_f64
@@ -1584,4 +1650,84 @@ fn subdomain_new_and_project_on_session_c32_parity_and_ad_refusal() {
             .map(|v| (v.re.to_bits(), v.im.to_bits()))
             .collect::<Vec<_>>(),
     );
+}
+
+#[test]
+fn lane_callback_entering_global_backend_panics_and_normal_paths_succeed() {
+    use tensor4all_tensorbackend::default_eager_ctx;
+
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(msg) = payload.downcast_ref::<String>() {
+            msg.clone()
+        } else if let Some(msg) = payload.downcast_ref::<&str>() {
+            (*msg).to_owned()
+        } else {
+            String::new()
+        }
+    }
+
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+    let p0 = Projector::from_pairs([(k.clone(), 0)]).unwrap();
+    let p1 = Projector::from_pairs([(k.clone(), 1)]).unwrap();
+    let sub0 = SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 2, 0.4), p0).unwrap();
+    let sub1 = SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 2, 1.1), p1).unwrap();
+    let partition = PartitionedTreeTN::from_subdomains(vec![sub0, sub1]).unwrap();
+
+    for lane_count in [1usize, 2usize] {
+        // (a) Calling `with_default_backend` inside a lane callback must panic immediately.
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut lanes = make_lanes(lane_count);
+            let _ = partition.try_map_patches_on_lanes(
+                |patch, _session| {
+                    let _ = with_default_backend(|backend| backend.num_threads());
+                    Ok(patch.clone())
+                },
+                &mut lanes,
+            );
+        }))
+        .expect_err("lane callback calling with_default_backend must panic");
+        let msg = panic_message(err);
+        assert!(
+            msg.contains("lane worker thread")
+                && msg.contains("with_default_backend")
+                && msg.contains("*_on_session"),
+            "unexpected panic message for lane_count={lane_count}: {msg}"
+        );
+
+        // (b) Calling `default_eager_ctx` inside a lane callback does NOT panic
+        // because it is a lock-free `OnceLock` read.
+        let mut lanes = make_lanes(lane_count);
+        let eager_mapped = partition
+            .try_map_patches_on_lanes(
+                |patch, _session| {
+                    assert!(default_eager_ctx().is_ok());
+                    Ok(patch.clone())
+                },
+                &mut lanes,
+            )
+            .expect("lane callback calling default_eager_ctx must succeed");
+        assert_partitions_bit_identical(&eager_mapped, &partition);
+
+        // (c) Normal non-lane calls still succeed after unwinding.
+        assert!(with_default_backend(|backend| backend.num_threads()) >= 1);
+        assert!(default_eager_ctx().is_ok());
+
+        // (d) Normal lane path using the explicit Session still passes.
+        let mut lanes = make_lanes(lane_count);
+        let mapped = partition
+            .try_map_patches_on_lanes(
+                |patch, session| {
+                    let scaled = patch
+                        .data()
+                        .scale_on_session(AnyScalar::new_real(1.0), session)
+                        .map_err(PartitionedTreeTNError::from)?;
+                    SubDomainTreeTN::new_on_session(scaled, patch.projector().clone(), session)
+                },
+                &mut lanes,
+            )
+            .expect("normal lane path must succeed");
+        assert_partitions_bit_identical(&mapped, &partition);
+    }
 }
