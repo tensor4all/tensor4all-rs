@@ -277,6 +277,12 @@ fn session_zipup_matches_the_implicit_route_across_a_spectator_identity() {
                 vec![0, 3],
             ),
             (
+                "chain, identity leaf behind a dense source",
+                vec![1, 1, 1, 1],
+                chain_edges(4),
+                vec![0, 2],
+            ),
+            (
                 "star, spectator hub",
                 vec![1, 1, 1, 1],
                 star.to_vec(),
@@ -340,5 +346,46 @@ fn the_session_sweep_keeps_the_spectator_identity_compact() {
             .collect();
         assert_eq!(bonds.len(), 2);
         assert_eq!(bonds[0], bonds[1]);
+    }
+}
+
+/// A dense source whose sweep edge leads to an identity that is not a
+/// degree-two chain (here an identity leaf) is still factorized toward it. The
+/// final Zip-up result cannot show this (the bond to the leaf has dimension
+/// one), so the sweep is checked directly: the gauge of the dense source must
+/// move onto the edge into the identity leaf.
+#[test]
+fn the_session_sweep_still_canonicalizes_a_dense_source_next_to_an_identity_leaf() {
+    for complex in [false, true] {
+        let (state, site_indices) = tree(&[1, 1, 1, 1], &chain_edges(4), 7, complex);
+        let operator = operator(&[0, 2], &site_indices, 11);
+        let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+        let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+        let (extended, identity_nodes) =
+            super::super::extend_operator_to_full_space_on_session(&operator, &state, &mut session)
+                .unwrap();
+        assert!(identity_nodes.contains_key("n3"), "n3 is the identity leaf");
+        let mut mpo = extended.mpo.clone();
+        let before = mpo.to_dense().unwrap();
+        mpo.canonicalize_impl_on_session_skipping_nodes(
+            ["n3".to_string()],
+            crate::algorithm::CanonicalForm::Unitary,
+            "test",
+            &identity_nodes,
+            &mut session,
+        )
+        .unwrap();
+        let after = mpo.to_dense().unwrap();
+        assert!(after.sub(&before).unwrap().norm().unwrap() <= 1e-12 * before.norm().unwrap());
+
+        // The dense source n2 was factorized toward the identity leaf n3.
+        let edge = mpo
+            .edge_between(&"n2".to_string(), &"n3".to_string())
+            .unwrap();
+        assert_eq!(
+            mpo.ortho_towards_node(edge),
+            Some(&"n3".to_string()),
+            "complex={complex}: the dense source next to the identity leaf was not swept"
+        );
     }
 }

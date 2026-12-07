@@ -448,8 +448,10 @@ where
     /// dense node behind the chain, and every identity of the chain is rebuilt
     /// as a compact identity on the new bond. The gauge therefore propagates
     /// across the spectator exactly as in the dense sweep, and no dense
-    /// identity is formed. Edges that cannot be handled this way (an identity
-    /// leaf, or one of degree above two) are skipped.
+    /// identity is formed. When no such chain exists behind a dense source (an
+    /// identity leaf, or an identity of degree above two), the source is swept
+    /// as usual and only the identity is not factorized; an identity source is
+    /// a pure relabelling and is skipped.
     pub(crate) fn canonicalize_impl_on_session_skipping_nodes(
         &mut self,
         canonical_region: impl IntoIterator<Item = V>,
@@ -500,8 +502,11 @@ where
                         context_name,
                         session,
                     )?;
+                    continue;
                 }
-                continue;
+                // No compact chain behind `dst` (an identity leaf, an identity
+                // of degree above two, or a chain leaving the sweep): the dense
+                // source is factorized as usual below.
             }
             self.sweep_edge_with_on_session(
                 src,
