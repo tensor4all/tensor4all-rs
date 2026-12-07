@@ -1257,9 +1257,15 @@ where
         .unwrap_or_else(|| center.clone())
 }
 
-/// Populate `ortho_towards` on every edge of `tree` to point toward `root`,
-/// without reading or reallocating any node tensor.
-fn populate_ortho_towards_root<V>(tree: &mut TreeTN<IdxTensor, V>, root: &V) -> Result<()>
+/// Populate `ortho_towards` on the edges of `tree` to point toward `root`,
+/// without reading or reallocating any node tensor. With `scope = Some(set)`
+/// only edges with both endpoints in `set` are visited (`set` must contain
+/// `root`); with `None` the whole tree is walked.
+fn populate_ortho_towards_root<V>(
+    tree: &mut TreeTN<IdxTensor, V>,
+    root: &V,
+    scope: Option<&BTreeSet<V>>,
+) -> Result<()>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
@@ -1270,7 +1276,7 @@ where
     let mut edges_to_set: Vec<(V, V)> = Vec::new();
     while let Some(curr) = queue.pop_front() {
         for nb in tree.site_index_network().neighbors(&curr) {
-            if visited.insert(nb.clone()) {
+            if scope.is_none_or(|set| set.contains(&nb)) && visited.insert(nb.clone()) {
                 edges_to_set.push((curr.clone(), nb.clone()));
                 queue.push_back(nb);
             }
@@ -1289,9 +1295,10 @@ where
 /// `full_state` with an implicit-identity operator whose explicit support is
 /// `touched`.
 ///
-/// Untouched nodes outside the convex hull of `full_state`'s existing
-/// unitary canonical region and `touched` are never read, factorized, or
-/// reallocated. When `full_state` is already unitary-canonicalized, one QR
+/// Nodes inside the convex hull of `full_state`'s existing unitary canonical
+/// region and `touched` are re-canonicalized and written back as a whole, so
+/// hull nodes the target selection never touched may be rewritten. Nodes
+/// outside that hull are never read, factorized, or reallocated. When `full_state` is already unitary-canonicalized, one QR
 /// pass over that minimal convex hull establishes a single canonical center
 /// inside each touched component, followed by a two-site `LocalUpdateSweepPlan`
 /// truncation sweep restricted strictly to that component's internal edges.
@@ -1349,16 +1356,18 @@ where
             full_state.canonical_region().iter().cloned().collect()
         } else {
             // Input state is not unitary-canonicalized: establish a single
-            // unitary center at the first touched component with one QR pass.
+            // unitary center at the first touched component with one forced QR
+            // pass (a non-forced pass may skip on a matching form tag and leave
+            // a non-isometric center).
             let initial_root = closest_node_in_component(tree, center, &active_components[0]);
             match session.as_deref_mut() {
                 Some(sess) => tree.canonicalize_mut_on_session(
                     [initial_root.clone()],
-                    CanonicalizationOptions::default(),
+                    CanonicalizationOptions::forced(),
                     sess,
                 )?,
                 None => tree
-                    .canonicalize_mut([initial_root.clone()], CanonicalizationOptions::default())?,
+                    .canonicalize_mut([initial_root.clone()], CanonicalizationOptions::forced())?,
             }
             [initial_root].into_iter().collect()
         };
@@ -1384,11 +1393,11 @@ where
             match session.as_deref_mut() {
                 Some(sess) => sub.canonicalize_mut_on_session(
                     [local_root.clone()],
-                    CanonicalizationOptions::default(),
+                    CanonicalizationOptions::forced(),
                     sess,
                 )?,
                 None => {
-                    sub.canonicalize_mut([local_root.clone()], CanonicalizationOptions::default())?
+                    sub.canonicalize_mut([local_root.clone()], CanonicalizationOptions::forced())?
                 }
             }
             tree.replace_subtree(&hull_nodes, &sub)?;
@@ -1396,7 +1405,10 @@ where
 
         tree.set_canonical_region([local_root.clone()])?;
         tree.set_canonical_form(Some(CanonicalForm::Unitary));
-        populate_ortho_towards_root(tree, &local_root)?;
+        // Scoped to the hull (which contains `comp` and `local_root`): the
+        // sweep only needs the component's edges, so no per-component
+        // whole-tree walk.
+        populate_ortho_towards_root(tree, &local_root, Some(&hull))?;
 
         let comp_nodes: Vec<V> = comp.iter().cloned().collect();
         let comp_sub = tree.extract_subtree(&comp_nodes)?;
@@ -1419,6 +1431,13 @@ where
         }
 
         current_region = [local_root].into_iter().collect();
+    }
+
+    // Nodes outside every hull are original input nodes that were already
+    // isometric toward the old region, hence toward the final center; record
+    // that once for the whole tree (metadata only, no tensor access).
+    if let Some(final_root) = current_region.iter().next() {
+        populate_ortho_towards_root(tree, final_root, None)?;
     }
 
     Ok(())

@@ -2773,3 +2773,30 @@ fn targeted_truncation_left_implicit_and_non_unitary_states() {
         }
     }
 }
+
+#[test]
+fn empty_projector_subdomain_keeps_accurate_canonical_metadata() {
+    // The empty-projector path returns a faithful copy of the input tensors,
+    // so the canonical metadata it carries describes exactly those tensors.
+    let sites: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let canonical = build_canonical_chain_state(&sites, 3, Some(1));
+    let sub = SubDomainTreeTN::from_treetn(canonical.clone()).unwrap();
+    let data = sub.data();
+    assert_eq!(
+        data.canonical_form(),
+        Some(tensor4all_treetn::CanonicalForm::Unitary)
+    );
+    assert_eq!(data.canonical_region(), canonical.canonical_region());
+    data.validate_ortho_consistency().unwrap();
+    for node in 0..4usize {
+        assert_node_byte_and_storage_identical(&canonical, data, node);
+    }
+
+    // A non-empty projector rebuilds the tensors and clears the metadata.
+    let masked = SubDomainTreeTN::new(
+        canonical,
+        Projector::from_pairs([(sites[0].clone(), 0)]).unwrap(),
+    )
+    .unwrap();
+    assert!(masked.data().canonical_region().is_empty());
+}

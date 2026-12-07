@@ -1204,9 +1204,10 @@ where
     /// truncation policy, including dimension-one operands. When either
     /// operand carries implicit-identity nodes, touched nodes are contracted
     /// exactly and only the touched edges are truncated under `max_bond_dim`
-    /// and `svd_policy` (`method` is not consulted), leaving untouched nodes
-    /// outside the canonical-center-to-touched hull byte-identical to the
-    /// input state. By contrast, [`crate::PartitionedTreeTN::contract`] and
+    /// and `svd_policy` (`method` is not consulted). Nodes inside the
+    /// canonical-center-to-touched hull are re-canonicalized and rewritten as
+    /// a whole; only nodes outside that hull stay byte-identical to the input
+    /// state. By contrast, [`crate::PartitionedTreeTN::contract`] and
     /// `contract_selected` contract dimension-one patch pairs exactly before
     /// any output-group truncation.
     ///
