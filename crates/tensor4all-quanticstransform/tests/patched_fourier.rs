@@ -1934,6 +1934,31 @@ fn uniform_stage0_leaf_qft_respects_truncation_bound() {
         stage0_lanes.report().max_bond_dim
     );
 
+    // (a2) Stage 0 with `svd_policy` only (`max_bond_dim: None`): verify that
+    // `truncation.svd_policy()` alone bounds Stage 0 leaf QFT rank below the
+    // uncapped rank (8).
+    let policy_only_opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_depth: Some(0),
+            ..Default::default()
+        },
+        truncation: TruncationOptions::default().with_svd_policy(SvdTruncationPolicy::new(1e-1)),
+        ..Default::default()
+    };
+    let stage0_policy_only = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &policy_only_opts,
+    )
+    .unwrap();
+    assert!(
+        stage0_policy_only.report().max_bond_dim < 8,
+        "Stage 0 leaf QFT with svd_policy-only (max_bond_dim: None) did not truncate below uncapped rank 8: got {}",
+        stage0_policy_only.report().max_bond_dim
+    );
+
     // (b) Full transform accuracy vs uncapped exact QFT reference and (c) serial
     // vs `_on_lanes` parity.
     let exact_ref = constructed_reference(&tree, &sites, &axes, FourierOptions::forward());

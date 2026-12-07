@@ -214,8 +214,11 @@ where
 /// Every level deterministically drops one input bit and fixes one output bit
 /// per active axis (filtered by `uniform.merge_refine.output_regions` when
 /// set), so no adaptive split probes or unsplit baselines are constructed
-/// (`stopped_regions == 0`). The returned `report().error_bound` is the
-/// accumulated truncation error (`0.0` when `uniform.truncation` is exact).
+/// (`stopped_regions == 0`). The returned `report().error_bound` tracks only
+/// the accumulated butterfly merge-level truncation error (`0.0` when no
+/// butterfly truncation runs) and does not include unmeasured Stage 0 leaf
+/// operator application truncation (so it can be `0.0` at
+/// `output_depth = Some(0)` even when Stage 0 truncates).
 ///
 /// Leave `uniform.merge_refine.coordinate_groups` unset: the front end derives
 /// one [`CoordinateGroup`] per element of `axes`. For parallel lane execution,
@@ -286,8 +289,10 @@ where
 /// [`schedule_merge_refine_uniform_on_lanes`]. Results are bit-for-bit
 /// invariant across lane counts when every lane runs a deterministic serial
 /// engine (such as `CpuEngine::serial()`), and the returned
-/// `report().error_bound` is the accumulated truncation error (`0.0` when
-/// `uniform.truncation` is exact).
+/// `report().error_bound` tracks only the accumulated butterfly merge-level
+/// truncation error (`0.0` when no butterfly truncation runs), excluding
+/// unmeasured Stage 0 leaf operator application truncation (so it can be `0.0`
+/// at `output_depth = Some(0)` even when Stage 0 truncates).
 ///
 /// # Errors
 ///
