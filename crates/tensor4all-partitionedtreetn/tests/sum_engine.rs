@@ -4,8 +4,8 @@
 
 use tensor4all_core::{contract, DynIndex, IdxTensor, IndexLike};
 use tensor4all_partitionedtreetn::{
-    add_with_patching, contract_adaptive, PartitionedContractionOptions, PartitionedTreeTN,
-    PartitionedTreeTNError, PatchingOptions, Projector, SubDomainTreeTN,
+    add_with_patching, contract_adaptive, GroupSum, PartitionedContractionOptions,
+    PartitionedTreeTN, PartitionedTreeTNError, PatchingOptions, Projector, SubDomainTreeTN,
 };
 use tensor4all_treetn::{contraction::ContractionOptions, SumEngine, TreeTN};
 
@@ -80,7 +80,7 @@ fn contract_gives_the_same_result_with_every_engine() {
     assert!(dense(&plain).distance(&reference).unwrap() < 1e-10);
     for sum_engine in ENGINES {
         let options = PartitionedContractionOptions {
-            sum_engine,
+            group_sum: GroupSum::Exact(sum_engine),
             ..ContractionOptions::default().into()
         };
         let result = left.contract(&right, &0, options.clone()).unwrap();

@@ -230,7 +230,7 @@ fn exact_unit_bond_pairs_sum_exactly_then_truncate_once() {
     for engine in [SumEngine::Binary, SumEngine::Nary] {
         for selected in [false, true] {
             let opts = PartitionedContractionOptions {
-                sum_engine: engine,
+                group_sum: crate::GroupSum::Exact(engine),
                 ..options.clone().into()
             };
             let result = if selected {

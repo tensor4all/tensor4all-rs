@@ -549,11 +549,11 @@ where
             options.contraction.group_sum_limit_bytes,
             "uniform merge-refine",
         )?;
-        SubDomainTreeTN::exact_sum_checked_on_session(
-            &refs,
-            options.contraction.sum_engine,
-            session,
-        )?
+        let engine = match options.contraction.resolved_group_sum() {
+            crate::GroupSum::Exact(engine) => engine,
+            _ => crate::SumEngine::default(),
+        };
+        SubDomainTreeTN::exact_sum_checked_on_session(&refs, engine, session)?
     };
     let transient = value.max_bond_dim();
     let mut compression_attempts = 0usize;

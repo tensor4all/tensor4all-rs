@@ -19,7 +19,7 @@ use tensor4all_partitionedtreetn::{
         ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
         UniformMergeRefineOptions,
     },
-    PartitionedContractionOptions, PartitionedTreeTN, PartitionedTreeTNError, Projector,
+    GroupSum, PartitionedContractionOptions, PartitionedTreeTN, PartitionedTreeTNError, Projector,
     SubDomainTreeTN, SumEngine, TreeTN,
 };
 use tensor4all_tensorbackend::with_default_backend;
@@ -333,7 +333,7 @@ fn uniform_exact_matches_merge_policy_exact_f64_and_c64() {
                     ..Default::default()
                 },
                 contraction: PartitionedContractionOptions {
-                    sum_engine,
+                    group_sum: GroupSum::Exact(sum_engine),
                     ..Default::default()
                 },
                 truncation: TruncationOptions::default(),
@@ -433,7 +433,7 @@ fn uniform_truncated_within_bound_across_sum_engines() {
                 ..Default::default()
             },
             contraction: PartitionedContractionOptions {
-                sum_engine,
+                group_sum: GroupSum::Exact(sum_engine),
                 ..Default::default()
             },
             truncation: trunc,
@@ -536,7 +536,7 @@ fn uniform_periodic_symmetric_2d_with_2x30_spectator_bits() {
                 ..Default::default()
             },
             contraction: PartitionedContractionOptions {
-                sum_engine: SumEngine::Nary,
+                group_sum: GroupSum::Exact(SumEngine::Nary),
                 ..Default::default()
             },
             truncation: TruncationOptions::default()
@@ -622,7 +622,7 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
                     ..Default::default()
                 },
                 contraction: PartitionedContractionOptions {
-                    sum_engine: SumEngine::Nary,
+                    group_sum: GroupSum::Exact(SumEngine::Nary),
                     ..Default::default()
                 },
                 truncation,
@@ -701,7 +701,7 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
                     ..Default::default()
                 },
                 contraction: PartitionedContractionOptions {
-                    sum_engine: SumEngine::Binary,
+                    group_sum: GroupSum::Exact(SumEngine::Binary),
                     ..Default::default()
                 },
                 truncation,
@@ -1078,7 +1078,7 @@ fn uniform_lanes_zero_global_engine_entry() {
             ..Default::default()
         },
         contraction: PartitionedContractionOptions {
-            sum_engine: SumEngine::Nary,
+            group_sum: GroupSum::Exact(SumEngine::Nary),
             ..Default::default()
         },
         truncation: TruncationOptions::default()
@@ -1201,7 +1201,7 @@ fn uniform_canonical_input_key_summation_order_is_pinned() {
             ..Default::default()
         },
         contraction: PartitionedContractionOptions {
-            sum_engine: SumEngine::Binary,
+            group_sum: GroupSum::Exact(SumEngine::Binary),
             ..Default::default()
         },
         truncation: TruncationOptions::default(),

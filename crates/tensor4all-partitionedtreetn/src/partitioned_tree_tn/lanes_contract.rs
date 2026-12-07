@@ -12,9 +12,8 @@ use tensor4all_tensorbackend::explicit::Session;
 
 use super::{
     derive_contraction_coverage, ensure_covered, ensure_refinement_within, fixed_projector_indices,
-    grid_len, has_overlapping_pair, nonempty_templates, prepare_contraction,
-    truncation_options_from_contraction, value_grid, PartitionedContractionOptions,
-    PartitionedTreeTN, ProjectorIndex, AUTOMATIC_REFINEMENT_LIMIT,
+    grid_len, has_overlapping_pair, nonempty_templates, prepare_contraction, value_grid,
+    PartitionedContractionOptions, PartitionedTreeTN, ProjectorIndex, AUTOMATIC_REFINEMENT_LIMIT,
 };
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
@@ -474,11 +473,9 @@ where
         item_sites: Option<&[DynIndex]>,
         lanes: &mut TenferroLanes,
     ) -> Result<Self> {
-        let PartitionedContractionOptions {
-            contraction: options,
-            sum_engine,
-            group_sum_limit_bytes,
-        } = options;
+        let group_sum = options.resolved_group_sum();
+        let group_sum_limit_bytes = options.group_sum_limit_bytes;
+        let options = options.contraction;
         validate_session_contraction_options(&options)?;
         self.validate_contents()?;
         other.validate_contents()?;
@@ -538,7 +535,6 @@ where
         let items = group_output_items(&site_positions, groups, item_sites)?;
         let indexed_items: Vec<(usize, Vec<OutputGroup<'_, V>>)> =
             items.into_iter().enumerate().collect();
-        let duplicate_options = truncation_options_from_contraction(&options);
         let first_error_idx = AtomicUsize::new(usize::MAX);
 
         let outcome = map_in_lanes(
@@ -595,14 +591,11 @@ where
                                 group_sum_limit_bytes,
                                 "contract",
                             )?;
-                            let mut combined = SubDomainTreeTN::exact_sum_checked_on_session(
+                            let combined = SubDomainTreeTN::sum_group_checked_on_session(
                                 &terms,
-                                sum_engine,
-                                &mut session,
-                            )?;
-                            combined.truncate_on_session(
                                 center,
-                                duplicate_options,
+                                group_sum,
+                                &options,
                                 &mut session,
                             )?;
                             item_subdomains.push(combined);

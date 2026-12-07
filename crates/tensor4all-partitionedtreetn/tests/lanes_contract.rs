@@ -23,10 +23,12 @@ use std::time::Duration;
 use hataori_tenferro::TenferroLanes;
 use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
-use tensor4all_core::{DynIndex, IdxTensor, IndexLike, Scalar, TagSet, TensorElement};
+use tensor4all_core::{
+    DynIndex, IdxTensor, IndexLike, Scalar, SvdTruncationPolicy, TagSet, TensorElement,
+};
 use tensor4all_partitionedtreetn::{
-    PartitionedContractionOptions, PartitionedTreeTN, PartitionedTreeTNError, Projector,
-    SubDomainTreeTN,
+    GroupSum, PairwiseSumOrder, PartitionedContractionOptions, PartitionedTreeTN,
+    PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::contraction::{ContractionMethod, ContractionOptions};
@@ -478,7 +480,7 @@ fn lane_contract_sum_engines_binary_balanced_nary_nary_within() {
     for engine in engines {
         let p_opts = PartitionedContractionOptions {
             contraction: base_opts.clone(),
-            sum_engine: engine,
+            group_sum: GroupSum::Exact(engine),
             ..PartitionedContractionOptions::default()
         };
         let serial = left
@@ -563,7 +565,7 @@ fn lane_contract_never_enters_global_backend() {
                 let mut lanes = make_lanes(2);
                 let zipup_opts = PartitionedContractionOptions {
                     contraction: ContractionOptions::zipup().with_max_bond_dim(4),
-                    sum_engine: SumEngine::Binary,
+                    group_sum: GroupSum::Exact(SumEngine::Binary),
                     ..PartitionedContractionOptions::default()
                 };
                 let zipup_res = left.contract_on_lanes(&right, &0, zipup_opts, None, &mut lanes);
@@ -573,7 +575,7 @@ fn lane_contract_never_enters_global_backend() {
                         .with_max_bond_dim(4)
                         .with_nfullsweeps(2)
                         .with_convergence_tol(1e-10),
-                    sum_engine: SumEngine::Nary,
+                    group_sum: GroupSum::Exact(SumEngine::Nary),
                     ..PartitionedContractionOptions::default()
                 };
                 let fit_res = left.contract_on_lanes(
@@ -586,7 +588,7 @@ fn lane_contract_never_enters_global_backend() {
 
                 let nary_opts = PartitionedContractionOptions {
                     contraction: ContractionOptions::zipup().with_max_bond_dim(4),
-                    sum_engine: SumEngine::Nary,
+                    group_sum: GroupSum::Exact(SumEngine::Nary),
                     ..PartitionedContractionOptions::default()
                 };
                 let nary_res = left.contract_on_lanes(&right, &0, nary_opts, None, &mut lanes);
@@ -1017,7 +1019,7 @@ fn lane_contract_preserves_canonical_pair_summation_order_vs_serial() {
     let right = PartitionedTreeTN::from_subdomains(right_patches).expect("right");
     let opts = PartitionedContractionOptions {
         contraction: ContractionOptions::zipup(),
-        sum_engine: SumEngine::Binary,
+        group_sum: GroupSum::Exact(SumEngine::Binary),
         ..PartitionedContractionOptions::default()
     };
 
@@ -1168,5 +1170,97 @@ fn lane_contract_is_independent_of_dyn_index_allocation_order() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn lane_contract_approximate_group_sum_matches_serial() {
+    let (left, right, x, _y, _k0, _k1, z, _w) = make_contract_fixture::<f64>(2);
+    let policy = SvdTruncationPolicy::new(1e-8)
+        .with_relative()
+        .with_squared_values()
+        .with_discarded_tail_sum();
+    let base_contraction = ContractionOptions::zipup()
+        .with_svd_policy(policy)
+        .with_max_bond_dim(8);
+
+    for group_sum in [
+        GroupSum::Pairwise {
+            order: PairwiseSumOrder::Sequential,
+        },
+        GroupSum::Pairwise {
+            order: PairwiseSumOrder::Balanced,
+        },
+        GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential),
+        GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Balanced),
+    ] {
+        let opts = PartitionedContractionOptions {
+            contraction: base_contraction.clone(),
+            group_sum,
+            ..PartitionedContractionOptions::default()
+        };
+        let serial = left.contract(&right, &0, opts.clone()).expect("serial");
+        let mut lanes = make_lanes(2);
+        let on_lanes = left
+            .contract_on_lanes(&right, &0, opts.clone(), None, &mut lanes)
+            .expect("contract_on_lanes");
+        let serial_dense = serial.to_treetn().unwrap().to_dense().unwrap();
+        let lanes_dense = on_lanes.to_treetn().unwrap().to_dense().unwrap();
+        let rel = lanes_dense.distance(&serial_dense).unwrap() / serial_dense.norm().unwrap();
+        assert!(
+            rel < 1e-10,
+            "group_sum={group_sum:?}: lanes vs serial relative error {rel}"
+        );
+
+        let wanted = vec![Projector::from_pairs([(x.clone(), 0), (z.clone(), 0)]).unwrap()];
+        let selected_serial = left
+            .contract_selected(&right, &0, opts.clone(), &wanted)
+            .expect("serial selected");
+        let selected_lanes = left
+            .contract_selected_on_lanes(&right, &0, opts, &wanted, None, &mut lanes)
+            .expect("lanes selected");
+        let s_dense = selected_serial
+            .get(&wanted[0])
+            .unwrap()
+            .data()
+            .to_dense()
+            .unwrap();
+        let l_dense = selected_lanes
+            .get(&wanted[0])
+            .unwrap()
+            .data()
+            .to_dense()
+            .unwrap();
+        let s_rel = l_dense.distance(&s_dense).unwrap() / s_dense.norm().unwrap();
+        assert!(
+            s_rel < 1e-10,
+            "group_sum={group_sum:?} (selected): lanes vs serial relative error {s_rel}"
+        );
+    }
+}
+
+#[test]
+fn lane_contract_group_sum_limit_refuses_approximate_methods() {
+    let (left, right, _x, _y, _k0, _k1, _z, _w) = make_contract_fixture::<f64>(2);
+
+    for group_sum in [
+        GroupSum::Pairwise {
+            order: PairwiseSumOrder::Balanced,
+        },
+        GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential),
+    ] {
+        let opts = PartitionedContractionOptions {
+            group_sum,
+            group_sum_limit_bytes: 1,
+            ..PartitionedContractionOptions::default()
+        };
+        let mut lanes = make_lanes(2);
+        let err = left
+            .contract_on_lanes(&right, &0, opts, None, &mut lanes)
+            .unwrap_err();
+        assert!(
+            matches!(err, PartitionedTreeTNError::GroupSumLimit { .. }),
+            "expected GroupSumLimit on lanes for {group_sum:?}, got {err:?}"
+        );
     }
 }
