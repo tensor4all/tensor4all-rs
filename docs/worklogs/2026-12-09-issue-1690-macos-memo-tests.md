@@ -1,0 +1,34 @@
+# Issue #1690: macOS nightly failure in `treetci` `evaluation_memo` tests
+
+## Decisions
+
+- **Root cause (Stage-2 `floating_zone_walk` rounding noise, same mechanism as `#1447` / `#1452`)**:
+  All four continued-memo tests in `crates/tensor4all-treetci/tests/evaluation_memo.rs` run the same 7-site rank-8 comb fixture (`local_dims = [1, 4, 2, 4, 2, 4, 2]`, 512 grid points, `enable_global_pivots: true`, `nsearch: 8`, `tolerance: 1e-13`, `StopRule::PerBond`) in two stages: Stage 1 capped at `max_bond_dim = Some(4)` and Stage 2 uncapped (`max_bond_dim = None`).
+  - **Stage 1 is host-independent.** At rank 4, the comb approximation has an `O(1)` residual (`1.2162254068116722`), eleven orders of magnitude above `early_stop_tol = 10 * tol_margin * tolerance * max_sample_value = 2e-11`. In iterations 0 and 1, every one of the 8 `floating_zone_walk` calls crosses `early_stop_tol` on sweep 1 (`8 * (1 + 12) = 104` points) and yields `nglobal_pivots = 5`, so fallback walks and Stage-3 enumeration never execute. Iteration 2 saturates the bond cap (`ranks = [4, 4, 4]`, `ncheck_history = 3`) and skips global search before calling `find_global_pivots_erased`. All Stage-1 counts (`5120` requests / `461` 64-KiB misses / `2177` 6-KiB misses for `f64`; `5112` requests / `458` 64-KiB misses for `Complex64`) are therefore identical across architectures.
+  - **Stage 2 enters `O(1e-16)` contraction readout rounding noise.** Local sweeps immediately reach exact rank 8 (`ranks = [8, 8, 8]`, `nglobal_pivots = [0, 0, 0]`, `state.max_bond_error() == 0.0`). Under `StopRule::PerBond`, `result.errors` records only the local bond error (`0.0`); inspecting the same Stage-2 runs with `StopRule::Sampled` exposes `search.max_error = [4.996e-16, 5.551e-16, 4.996e-16]` (normalized by `max_sample_value = 2.0`). Because no point crosses `abs_tol = 2e-13`, `best` stays empty in all three Stage-2 iterations and all three search stages execute: `8` random + `3` retained + `8` subtree-anchored restart walks (`19` walks/iteration, `57` walks total) plus Stage-3 enumeration.
+  - **Exact sweep-multiple shift (`12` points per sweep).** Each `floating_zone_walk` sweep evaluates `sum_i (local_dims[i] - 1) = 0 + 3 + 1 + 3 + 1 + 3 + 1 = 12` points and terminates on exact `f64` equality `max_error == prev_max_error` (`crates/tensor4all-core/src/floating_zone.rs`). Cross-architecture contraction rounding differences at `O(1e-16)` therefore change `s2.evaluation.requested_points` by an exact integer multiple of `12`, while all fixed Stage-2 contributions (`9816` local sweeps + `3 * 920 = 2760` global-search materializations + `57` initial walk points + Stage-3 enumeration) stay identical (`s2_req % 12 == 3`).
+  - **Why 64 KiB distinct-evaluation counts stay exact while 6 KiB evicting misses shift.** Under `64 KiB`, `MemoTable` holds all 512 grid points with zero evictions (`17_424` B for `f64`), so Stage 2 visits every grid point regardless of walk sweep count (`512` standalone misses, `51` warm `f64` misses, `54` warm `Complex64` misses, `0` materialization misses). Under `6 KiB`, `MemoTable<u64, f64>` (`17` B/bucket + constant `GROUP_WIDTH = 16` B) alternates two generations of capacities `224` (`256` buckets, `4368` B) and `56` (`64` buckets, `1104` B), holding at most `280 < 512` entries. Shifting the Stage-2 walk stream shifts generation-rotation boundaries and which entries remain resident when `to_treetn` runs (reproduced on x86_64 by varying only the Stage-2 walk stream by `-36 = -3 * 12` requests via caller RNG: `s_evals_2: 7139 -> 6947`, `m_evals_2: 6642 -> 6450`, `m_mat_evals: 405 -> 370`, `cached_entries: 264 -> 93`, `evicted_entries: 8960 -> 8904`). However, `(cached_entries, evicted_entries, retained_bytes)` remain exact closed-form functions of `evaluated_points` for every `N > 280` with `dropped_inserts == 0` (period `280 = 224 + 56`).
+- **Chosen assertion contract**:
+  - Keep all Stage-1 counts, standalone materialization counts (`920`), 64-KiB distinct-evaluation counts (`461`/`512`/`51`/`0` for `f64`, `458`/`512`/`54`/`0` for `Complex64`), bit-identical `TreeTN` / `errors.to_bits()` / `ranks` / `nglobal_pivots`, and same-host standalone-vs-memo request parity pinned exact across all four comb tests.
+  - Pin Stage-2 `requested_points` via exact mod-12 congruence (`% 12 == 3`) plus a `±5%` band around the x86_64 baseline (matching the `#1452` pattern in `globalpivot/tests.rs`).
+  - In the 6 KiB evicting test, keep `cached_entries`, `evicted_entries`, and `retained_bytes` pinned to exact single integers/bytes via `MemoTable`'s closed-form `(224, 56)` two-generation accounting, band `s_evals_2` (`7139 ± 10%`) and `m_evals_2` (`6642 ± 10%`), and assert strict warm-start (`m_evals_2 < s_evals_2`) and partial materialization reuse (`0 < m_mat_evals < 920`).
+- **Rejected alternatives**:
+  - Disabling `enable_global_pivots` in the comb tests would stop exercising global-pivot evaluation memoization across continued calls.
+  - Weakening `cached_entries` and `evicted_entries` to `> 0` / `< 512` (the earlier draft in PR `#1691`) unnecessarily dropped deterministic `MemoTable` generation accounting.
+  - Loosening numerical tolerances (`assert_treetn_bit_identical` or its `1e-12` direct-sum residual) is unrelated to the failure and remains untouched.
+
+## Verification conclusions and constraints
+
+| Fixture / quantity | x86_64 Linux (`5b392a54`) | aarch64 macOS (run `48165041500` on `5b392a54`) | Difference |
+| --- | ---: | ---: | --- |
+| `f64` Stage 1 requests (`s_evals_1`, `None`) | `5120` | `5120` (passed) | `0` |
+| `f64` Stage 1 misses (`64 KiB` / `6 KiB`) | `461` / `2177` | `461` / `2177` (passed) | `0` / `0` |
+| `Complex64` Stage 1 & 2 (`64 KiB`, `s1`/`s2`/`m2`/`mat`) | `458` / `512` / `54` / `920` | `458` / `512` / `54` / `920` (passed) | `0` |
+| `f64` Stage 2 requests (`use_rng = false`) | `14_319` (`% 12 == 3`) | `14_127` (`% 12 == 3`) | `-192 = -16 * 12` (`-1.34%`) |
+| `f64` `64 KiB` total `stats.requested_points` (`use_rng = false`) | `21_279` | `21_087` | `-192 = -16 * 12` |
+| `f64` `6 KiB` Stage 2 misses (`s_evals_2`) | `7139` | `6936` | `-203` (`-2.84%`) |
+| `f64` standalone materialization (`root0` / `root3`) | `920` / `920` | `920` / `920` (passed) | `0` |
+
+- Local x86_64 Linux confirms all exact invariants, mod-12 congruences, bands, and exact `MemoTable` `(224, 56)` accounting across all four comb tests.
+- Cross-architecture confirmation on aarch64 macOS comes from dispatching `.github/workflows/macos-nightly.yml` on the PR head (PR CI is Linux-only).
+- Constraint: the `±5%` Stage-2 request band and `±10%` evicting Stage-2 miss band guard against gross search/eviction regressions and non-sweep-multiple drift (`% 12 == 3`), while intentionally tolerating small cross-architecture `floating_zone_walk` sweep-count shifts on `O(1e-16)` rounding noise.
