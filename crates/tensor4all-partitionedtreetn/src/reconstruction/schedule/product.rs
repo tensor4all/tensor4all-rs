@@ -1,0 +1,149 @@
+//! Multi-factor certified subset-operator product scheduling.
+
+use std::{collections::HashSet, fmt::Debug, hash::Hash};
+
+use tensor4all_core::{DynIndex, IdxTensor};
+use tensor4all_tensorbackend::ExecutionEngine;
+use tensor4all_treetn::LinearOperator;
+
+use super::super::engine::{ensure_untracked_tree, host_session};
+use super::super::{invalid, SubsetOperatorOptions};
+use super::{
+    schedule_merge_refine_on_session, MergeRefineOptions, MergeRefineResult, OperatorApplication,
+    ReconstructionTarget, ReconstructionTolerance, SubsetOperators,
+};
+use crate::Result;
+
+/// Schedule a sequence of square subset operators under certified leaf applications.
+///
+/// `factors` are applied in order to each input patch without forming the product
+/// MPO, preserving the original state topology between passes. Each pair
+/// contains an operator and its selected state indices in sorted operator-node
+/// order, as in [`super::schedule_merge_refine`]. Their selections must be
+/// nonempty and disjoint, and their union must equal `selection`. Each factor
+/// must also have one input and one output mapping per node with matching
+/// internal dimensions.
+///
+/// `options.application` must be [`OperatorApplication::Certified`]. Before
+/// processing any leaf, the scheduler computes a safe upper bound
+/// `M_k >= ||A_k||_2` for each constructed factor `A_k` (using the `A_k^H A_k -
+/// alpha I` defect when it fits within memory limits and falling back to `||A_k||_F`
+/// otherwise). When pass `k` finishes with certified error `e_k`, later passes
+/// amplify it by `W_k = prod_{j > k} M_j`, so the leaf contribution is
+/// `sum_k W_k e_k`. Each pass divides the remaining leaf budget in final-output
+/// units equally across the remaining passes and scales the local pass budget
+/// down by `W_k`.
+///
+/// `subset.unitary` selects whether `reference_scale` keeps `preimage.reference_scale()`
+/// (`true`) or multiplies it by `prod_k M_k` (`false`); the propagated factor
+/// bounds `M_k` are always enforced regardless of `subset.unitary`.
+///
+/// `center`, `selection`, `tolerance`, `options`, and `exec` otherwise have the
+/// same meaning as in [`super::schedule_merge_refine`]. Operator construction
+/// error and backend roundoff beyond the norm-bound margins are excluded.
+///
+/// # Errors
+///
+/// Returns [`crate::PartitionedTreeTNError::InvalidOptions`] for fewer than two
+/// factors, invalid or overlapping selections, mismatched per-node input/output
+/// dimensions, a non-certified application, or the invalid options documented on
+/// [`super::schedule_merge_refine`]. Also propagates topology, memory, operator,
+/// and backend errors.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     reconstruction::*, PartitionedTreeTN, SubDomainTreeTN,
+/// };
+/// use tensor4all_tensorbackend::CpuEngine;
+/// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let sites = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
+/// let tree = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(sites.clone(), vec![1.0, 2.0, 3.0, 4.0])?],
+///     vec![0usize],
+/// )?;
+/// let state = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
+/// let mut engine = CpuEngine::serial();
+/// let preimage = ReconstructionTarget::from_partition(&state, &mut engine)?;
+/// let scale_op = |site: &DynIndex, factor: f64| -> Result<_, Box<dyn std::error::Error>> {
+///     let input = DynIndex::new_dyn(2);
+///     let output = DynIndex::new_dyn(2);
+///     let mpo = TreeTN::from_tensors(vec![IdxTensor::from_dense(
+///         vec![input.clone(), output.clone()], vec![factor, 0.0, 0.0, factor],
+///     )?], vec![0usize])?;
+///     Ok(LinearOperator::new(mpo,
+///         [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
+///         [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into()))
+/// };
+/// let (left, right) = (scale_op(&sites[0], 1.0)?, scale_op(&sites[1], 2.0)?);
+/// let factors = [(&left, &sites[0..1]), (&right, &sites[1..2])];
+/// let options = MergeRefineOptions {
+///     application: OperatorApplication::certified(0.5), ..Default::default()
+/// };
+/// let result = schedule_merge_refine_certified_product(
+///     &preimage, &0, &factors, &sites, &SubsetOperatorOptions { unitary: true },
+///     ReconstructionTolerance { rtol: 1e-8, atol: 0.0 }, &options, &mut engine,
+/// )?;
+/// assert!(result.report().application_error_bound <= 0.5 * result.report().absolute_tolerance);
+/// assert!((result.into_partition()?.norm()? - 2.0 * 30.0_f64.sqrt()).abs() < 1e-10);
+/// # Ok(())
+/// # }
+/// ```
+#[allow(clippy::too_many_arguments)] // Mirrors `schedule_merge_refine` with `factors`.
+pub fn schedule_merge_refine_certified_product<V, OperatorV>(
+    preimage: &ReconstructionTarget<V>,
+    center: &V,
+    factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
+    selection: &[DynIndex],
+    subset: &SubsetOperatorOptions,
+    tolerance: ReconstructionTolerance,
+    options: &MergeRefineOptions<V>,
+    exec: &mut dyn ExecutionEngine,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if factors.len() < 2 {
+        return Err(invalid(
+            "a certified operator product requires at least two factors",
+        ));
+    }
+    if !matches!(options.application, OperatorApplication::Certified { .. }) {
+        return Err(invalid(
+            "a certified operator product requires certified application",
+        ));
+    }
+    let selected: HashSet<_> = selection.iter().collect();
+    let mut covered = HashSet::with_capacity(selection.len());
+    if selected.len() != selection.len()
+        || factors.iter().any(|(_, indices)| {
+            indices.is_empty()
+                || indices
+                    .iter()
+                    .any(|index| !selected.contains(index) || !covered.insert(index))
+        })
+        || covered.len() != selected.len()
+    {
+        return Err(invalid(
+            "factor selections must be nonempty, disjoint, and cover the selected indices exactly",
+        ));
+    }
+    let mut session = host_session(exec)?;
+    preimage.ensure_untracked()?;
+    for (operator, _) in factors {
+        ensure_untracked_tree(operator.mpo())?;
+    }
+    schedule_merge_refine_on_session(
+        preimage,
+        center,
+        SubsetOperators::CertifiedProduct(factors, subset),
+        selection,
+        tolerance,
+        options,
+        &mut session,
+    )
+}

@@ -1170,3 +1170,244 @@ fn lane_contract_is_independent_of_dyn_index_allocation_order() {
         }
     }
 }
+
+#[test]
+fn single_unit_bond_contribution_truncates_on_lanes_when_max_bond_dim_exceeded() {
+    use tensor4all_core::SvdTruncationPolicy;
+
+    let s0 = DynIndex::new_dyn(4);
+    let s1 = DynIndex::new_dyn(4);
+    let s0_out = s0.prime();
+    let s1_out = s1.prime();
+    let bond = DynIndex::new_dyn(4);
+    let unit = DynIndex::new_dyn(1);
+
+    let state = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(
+                vec![s0.clone(), bond.clone()],
+                (0..16).map(|i| ((i + 1) as f64).sin()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![bond, s1.clone()],
+                (0..16).map(|i| ((i + 3) as f64).cos()).collect(),
+            )
+            .unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+
+    let op_data: Vec<f64> = (0..16)
+        .map(|i| if i % 5 == 0 { 1.0 } else { 0.1 * (i as f64) })
+        .collect();
+    let op = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0, s0_out, unit.clone()], op_data.clone()).unwrap(),
+            IdxTensor::from_dense(vec![s1, s1_out, unit], op_data).unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+
+    let left =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state).unwrap()).unwrap();
+    let right =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(op).unwrap()).unwrap();
+    let key = Projector::new();
+    let wanted = vec![key.clone()];
+    let cap = 2;
+    let options = ContractionOptions::zipup()
+        .with_max_bond_dim(cap)
+        .with_svd_policy(SvdTruncationPolicy::new(1e-12));
+
+    let mut lanes = make_lanes(2);
+    let res_serial = left.contract(&right, &0, options.clone()).unwrap();
+    let serial_dense = res_serial.get(&key).unwrap().data().to_dense().unwrap();
+
+    let res_lanes = left
+        .contract_on_lanes(&right, &0, options.clone(), None, &mut lanes)
+        .unwrap();
+    let patch_lanes = res_lanes.get(&key).unwrap();
+    assert!(
+        patch_lanes.max_bond_dim() <= cap,
+        "contract_on_lanes: expected max_bond_dim <= {cap}, got {}",
+        patch_lanes.max_bond_dim()
+    );
+    let lanes_err = patch_lanes
+        .data()
+        .to_dense()
+        .unwrap()
+        .sub(&serial_dense)
+        .unwrap()
+        .maxabs()
+        .unwrap();
+    assert!(
+        lanes_err < 1e-11,
+        "contract_on_lanes vs serial dense error: {lanes_err:e}"
+    );
+
+    let res_selected_lanes = left
+        .contract_selected_on_lanes(&right, &0, options, &wanted, None, &mut lanes)
+        .unwrap();
+    let patch_selected_lanes = res_selected_lanes.get(&key).unwrap();
+    assert!(
+        patch_selected_lanes.max_bond_dim() <= cap,
+        "contract_selected_on_lanes: expected max_bond_dim <= {cap}, got {}",
+        patch_selected_lanes.max_bond_dim()
+    );
+    let selected_err = patch_selected_lanes
+        .data()
+        .to_dense()
+        .unwrap()
+        .sub(&serial_dense)
+        .unwrap()
+        .maxabs()
+        .unwrap();
+    assert!(
+        selected_err < 1e-11,
+        "contract_selected_on_lanes vs serial dense error: {selected_err:e}"
+    );
+
+    // Already-bounded unit-bond contraction (cap == D_in) stays exact without SVD on lanes.
+    let bounded_options = ContractionOptions::zipup()
+        .with_max_bond_dim(4)
+        .with_svd_policy(SvdTruncationPolicy::new(0.25));
+    let res_bounded = left
+        .contract_on_lanes(&right, &0, bounded_options, None, &mut lanes)
+        .unwrap();
+    let patch_bounded = res_bounded.get(&key).unwrap();
+    assert_eq!(patch_bounded.max_bond_dim(), 4);
+    assert!(patch_bounded.data().canonical_region().is_empty());
+}
+
+#[test]
+fn single_unit_bond_implicit_identity_truncates_on_lanes_when_cap_exceeded() {
+    use tensor4all_core::SvdTruncationPolicy;
+
+    let s0 = DynIndex::new_dyn(4);
+    let s1 = DynIndex::new_dyn(4);
+    let s2 = DynIndex::new_dyn(4);
+    let s3 = DynIndex::new_dyn(4);
+    let s0_out = s0.prime();
+    let s1_out = s1.prime();
+    let b01 = DynIndex::new_dyn(4);
+    let b12 = DynIndex::new_dyn(4);
+    let b23 = DynIndex::new_dyn(4);
+    let u01 = DynIndex::new_dyn(1);
+    let u12 = DynIndex::new_dyn(1);
+    let u23 = DynIndex::new_dyn(1);
+
+    let state = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(
+                vec![s0.clone(), b01.clone()],
+                (0..16).map(|i| ((i + 1) as f64).sin()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b01, s1.clone(), b12.clone()],
+                (0..64).map(|i| ((i + 2) as f64).cos()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b12, s2, b23.clone()],
+                (0..64).map(|i| ((i + 5) as f64).sin()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b23, s3],
+                (0..16).map(|i| ((i + 7) as f64).cos()).collect(),
+            )
+            .unwrap(),
+        ],
+        vec![0, 1, 2, 3],
+    )
+    .unwrap();
+
+    let op_data: Vec<f64> = (0..16)
+        .map(|i| if i % 5 == 0 { 1.0 } else { 0.1 * (i as f64) })
+        .collect();
+    let op_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0, s0_out.clone(), u01.clone()], op_data.clone()).unwrap(),
+            IdxTensor::from_dense(vec![u01, s1, s1_out, u12.clone()], op_data).unwrap(),
+            IdxTensor::from_dense(vec![u12, u23.clone()], vec![1.0]).unwrap(),
+            IdxTensor::from_dense(vec![u23], vec![1.0]).unwrap(),
+        ],
+        vec![0, 1, 2, 3],
+    )
+    .unwrap();
+
+    let left =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state).unwrap()).unwrap();
+    let proj = Projector::from_pairs([(s0_out.clone(), 0)]).unwrap();
+    let right_patch =
+        SubDomainTreeTN::with_implicit_identity_nodes(op_tree, proj.clone(), [2usize, 3usize])
+            .unwrap();
+    let right = PartitionedTreeTN::from_subdomain(right_patch).unwrap();
+    let key = proj;
+    let cap = 2;
+    let options = ContractionOptions::zipup()
+        .with_max_bond_dim(cap)
+        .with_svd_policy(SvdTruncationPolicy::new(1e-12));
+
+    let mut lanes = make_lanes(2);
+    let res_serial = left.contract(&right, &0, options.clone()).unwrap();
+    let serial_dense = res_serial.get(&key).unwrap().data().to_dense().unwrap();
+
+    let res = left
+        .contract_on_lanes(&right, &0, options, None, &mut lanes)
+        .unwrap();
+    let patch = res.get(&key).unwrap();
+    assert!(
+        patch.data().canonical_region().is_empty(),
+        "masked lanes output patch must have empty canonical_region after re-masking"
+    );
+    let node0 = patch
+        .data()
+        .tensor(patch.data().node_index(&0).unwrap())
+        .unwrap();
+    let node0_vals = node0.to_vec::<f64>().unwrap();
+    let s0_axis = node0
+        .indices()
+        .iter()
+        .position(|idx| idx == &s0_out)
+        .unwrap();
+    let s0_dim = node0.indices()[s0_axis].dim;
+    let stride: usize = node0.indices()[..s0_axis].iter().map(|i| i.dim).product();
+    for (flat, &val) in node0_vals.iter().enumerate() {
+        let coord = (flat / stride) % s0_dim;
+        if coord != 0 {
+            assert_eq!(
+                val, 0.0,
+                "lanes off-projector entry at coord {coord} must be exact 0.0, got {val}"
+            );
+        }
+    }
+    let touched_edge = patch.data().edge_between(&0, &1).unwrap();
+    let touched_dim = patch.data().bond_index(touched_edge).unwrap().dim;
+    assert!(
+        touched_dim <= cap,
+        "touched edge (0,1) on lanes must be truncated to <= {cap}, got {touched_dim}"
+    );
+    let untouched_edge = patch.data().edge_between(&2, &3).unwrap();
+    let untouched_dim = patch.data().bond_index(untouched_edge).unwrap().dim;
+    assert_eq!(
+        untouched_dim, 4,
+        "untouched edge (2,3) on lanes must stay at 4, got {untouched_dim}"
+    );
+    let err = patch
+        .data()
+        .to_dense()
+        .unwrap()
+        .sub(&serial_dense)
+        .unwrap()
+        .maxabs()
+        .unwrap();
+    assert!(
+        err < 1e-11,
+        "implicit-identity lanes vs serial dense error: {err:e}"
+    );
+}

@@ -5,8 +5,9 @@ use std::{fmt::Debug, hash::Hash};
 use anyhow::Result;
 use tensor4all_core::{
     axpby_on_session, contract_with_options_on_session, factorize_full_rank_on_session,
-    norm_on_session, AnyScalar, Canonical, ContractionOptions, DynIndex, FactorizeAlg,
-    FactorizeResult, IdxTensor, IndexLike, TensorLike,
+    factorize_svd_with_rank_on_session, norm_on_session, AnyScalar, Canonical, ContractionOptions,
+    DynIndex, FactorizeAlg, FactorizeOptions, FactorizeResult, IdxTensor, IndexLike,
+    SvdTruncationPolicy, TensorLike, TensorVectorSpace,
 };
 
 use crate::TreeTN;
@@ -28,6 +29,15 @@ where
         tensor: &T,
         left: &[T::Index],
         alg: FactorizeAlg,
+    ) -> Result<FactorizeResult<T>>;
+
+    /// Run full SVD once and retain only `rank_of(&singular_values)` left
+    /// singular directions without running a second decomposition.
+    fn svd_with_rank(
+        &self,
+        tensor: &T,
+        left: &[T::Index],
+        rank_of: impl FnOnce(&[f64]) -> usize,
     ) -> Result<FactorizeResult<T>>;
 
     fn norm(&self, tensor: &T) -> Result<f64>;
@@ -78,6 +88,21 @@ where
         Ok(tensor.factorize_full_rank(left, alg, Canonical::Left)?)
     }
 
+    fn svd_with_rank(
+        &self,
+        tensor: &T,
+        left: &[T::Index],
+        rank_of: impl FnOnce(&[f64]) -> usize,
+    ) -> Result<FactorizeResult<T>> {
+        let full = tensor.factorize_full_rank(left, FactorizeAlg::SVD, Canonical::Left)?;
+        let values = full.singular_values.as_deref().unwrap_or(&[]);
+        let rank = rank_of(values);
+        let options = FactorizeOptions::svd()
+            .with_svd_policy(SvdTruncationPolicy::new(0.0))
+            .with_max_bond_dim(rank);
+        self.factorize(tensor, left, &options)
+    }
+
     fn norm(&self, tensor: &T) -> Result<f64> {
         Ok(tensor.norm()?)
     }
@@ -116,6 +141,22 @@ where
         )?)
     }
 
+    fn svd_with_rank(
+        &self,
+        tensor: &IdxTensor,
+        left: &[DynIndex],
+        rank_of: impl FnOnce(&[f64]) -> usize,
+    ) -> Result<FactorizeResult<IdxTensor>> {
+        let mut session = self.session.borrow_mut();
+        Ok(factorize_svd_with_rank_on_session(
+            &mut session,
+            tensor,
+            left,
+            Canonical::Left,
+            rank_of,
+        )?)
+    }
+
     fn norm(&self, tensor: &IdxTensor) -> Result<f64> {
         let mut session = self.session.borrow_mut();
         Ok(norm_on_session(&mut session, tensor)?)
@@ -149,6 +190,22 @@ where
         operator: &IdxTensor,
         carried: Option<&IdxTensor>,
     ) -> Result<IdxTensor> {
+        // `apply_structured_delta_block` promotes real->complex via `scale`, which
+        // does not widen `f32`/`c32` payload precision to `f64`/`c64`, so keep
+        // precision-widening gap contractions on `contract_refs`.
+        match self.structured_delta_classes(operator) {
+            Some(classes) if operator.is_single_precision() || !state.is_single_precision() => {
+                return apply_structured_delta_block(
+                    carried.cloned().into_iter().collect(),
+                    state.clone(),
+                    operator,
+                    &classes,
+                    &[],
+                    self,
+                );
+            }
+            _ => {}
+        }
         match carried {
             Some(carried) => self.contract_refs(&[carried, state, operator]),
             None => self.contract_refs(&[state, operator]),

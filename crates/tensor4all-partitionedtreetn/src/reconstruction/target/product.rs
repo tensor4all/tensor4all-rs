@@ -1,0 +1,368 @@
+//! Multi-factor certified product preparation and operator spectral bounds.
+
+use std::{collections::HashMap, fmt::Debug, hash::Hash};
+
+use num_complex::Complex64;
+use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, IndexLike, TensorIndex};
+use tensor4all_tensorbackend::explicit::Session;
+use tensor4all_treetn::{
+    apply_linear_operator_certified_to_indices_on_session, bind_linear_operator_indices,
+    contraction::{contract_local_exact_on_session, ContractionTopology},
+    LinearOperator, TreeTN, TreeTNOperationError,
+};
+
+use super::super::application::{
+    certified_failure, remaining_budget, scale_down_budget, scaled_product_upper, LeafApplication,
+    PreparedLeafApplication,
+};
+use super::super::engine::MergeExecution;
+use super::super::{absolute_allowance, finite, invalid, SubsetOperatorOptions};
+use super::{merging, spectator_projector, PreparedImage, PreparedImages, ReconstructionTarget};
+use crate::{PartitionedTreeTNError, Result, SubDomainTreeTN};
+
+/// Default memory budget for forming `A^H A - alpha I` when tightening a
+/// factor's spectral-norm upper bound beyond its Frobenius norm.
+const DEFAULT_DEFECT_MEMORY_LIMIT: usize = 512 << 20;
+
+/// Conservative relative/scale margin covering IEEE `f64` contraction and
+/// canonicalization roundoff when turning computed norms into upper bounds.
+const NORM_ROUNDOFF_MARGIN: f64 = 1e-11;
+
+fn identity_site_tensor(
+    s_row: DynIndex,
+    s_col: DynIndex,
+    bonds: Vec<DynIndex>,
+    complex: bool,
+) -> Result<IdxTensor> {
+    let dim = s_row.dim();
+    let mut indices = Vec::with_capacity(2 + bonds.len());
+    indices.push(s_row);
+    indices.push(s_col);
+    indices.extend(bonds);
+    let len = dim
+        .checked_mul(dim)
+        .ok_or_else(|| invalid("operator site identity dimension overflows usize"))?;
+    let tensor = if complex {
+        let mut data = vec![Complex64::new(0.0, 0.0); len];
+        for i in 0..dim {
+            data[i * (dim + 1)] = Complex64::new(1.0, 0.0);
+        }
+        IdxTensor::from_dense(indices, data)
+    } else {
+        let mut data = vec![0.0_f64; len];
+        for i in 0..dim {
+            data[i * (dim + 1)] = 1.0;
+        }
+        IdxTensor::from_dense(indices, data)
+    };
+    tensor.map_err(|error| PartitionedTreeTNError::tree(error.to_string()))
+}
+
+fn estimate_defect_bytes<OperatorV>(
+    mpo: &TreeTN<IdxTensor, OperatorV>,
+    site_dims: &HashMap<OperatorV, usize>,
+) -> usize
+where
+    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let complex = mpo
+        .node_indices()
+        .into_iter()
+        .filter_map(|node| mpo.tensor(node))
+        .any(IdxTensor::is_complex);
+    let elem_bytes: u128 = if complex { 16 } else { 8 };
+    let mut total: u128 = 0;
+    let mut max_diff: u128 = 0;
+    for node_name in mpo.node_names() {
+        let d = site_dims.get(&node_name).copied().unwrap_or(1) as u128;
+        let d2 = d.saturating_mul(d);
+        let mut gram_bond: u128 = 1;
+        let mut diff_bond: u128 = 1;
+        for neighbor in mpo.site_index_network().neighbors(&node_name) {
+            let b = mpo
+                .edge_between(&node_name, &neighbor)
+                .and_then(|edge| mpo.bond_index(edge))
+                .map_or(1, IndexLike::dim) as u128;
+            let b2 = b.saturating_mul(b);
+            gram_bond = gram_bond.saturating_mul(b2);
+            diff_bond = diff_bond.saturating_mul(b2.saturating_add(1));
+        }
+        let gram_bytes = d2.saturating_mul(gram_bond).saturating_mul(elem_bytes);
+        let diff_bytes = d2.saturating_mul(diff_bond).saturating_mul(elem_bytes);
+        total = total.saturating_add(gram_bytes).saturating_add(diff_bytes);
+        max_diff = max_diff.max(diff_bytes);
+    }
+    let peak = total.saturating_add(max_diff.saturating_mul(4));
+    usize::try_from(peak).unwrap_or(usize::MAX)
+}
+
+/// Compute a certified upper bound `M >= ||A||_2` on the spectral norm of `operator`.
+///
+/// Always verifies `||A||_F` first. When `||A||_F > 1` and exact evaluation of
+/// `A^H A - alpha I` fits within `memory_limit.min(DEFAULT_DEFECT_MEMORY_LIMIT)`,
+/// computes `min(||A||_F, sqrt(alpha + ||A^H A - alpha I||_F))` with
+/// `alpha = ||A||_F^2 / N` plus a conservative floating-point roundoff margin.
+/// Falls back to `||A||_F` if the exact defect contraction exceeds the cap.
+pub(super) fn operator_spectral_norm_bound_on_session<OperatorV>(
+    operator: &LinearOperator<IdxTensor, OperatorV>,
+    memory_limit: usize,
+    session: &mut Session<'_>,
+) -> Result<f64>
+where
+    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mpo = operator.mpo();
+    let mut nodes = mpo.node_names();
+    nodes.sort();
+    let Some(center) = nodes.first().cloned() else {
+        return Err(invalid("operator must contain at least one node"));
+    };
+
+    let mut site_dims = HashMap::with_capacity(nodes.len());
+    let mut dim_prod = 1.0_f64;
+    let mut node_sites = Vec::with_capacity(nodes.len());
+    for node in &nodes {
+        let inputs = operator
+            .get_input_mappings(node)
+            .ok_or_else(|| invalid("every operator node needs exactly one input mapping"))?;
+        let outputs = operator
+            .get_output_mappings(node)
+            .ok_or_else(|| invalid("every operator node needs exactly one output mapping"))?;
+        let ([input], [output]) = (inputs, outputs) else {
+            return Err(invalid(
+                "subset operators must carry one input and one output mapping per node",
+            ));
+        };
+        let d_in = input.internal_index.dim();
+        let d_out = output.internal_index.dim();
+        if d_in != d_out {
+            return Err(invalid(
+                "sequential product factors must have matching internal input and output dimensions at every node",
+            ));
+        }
+        site_dims.insert(node.clone(), d_in);
+        dim_prod *= d_in as f64;
+        node_sites.push((node.clone(), input.internal_index.clone(), d_in));
+    }
+
+    let frob = finite(mpo.clone().norm_on_session(session).map_err(merging)?)?;
+    if frob == 0.0 {
+        return Ok(0.0);
+    }
+    let frob_upper = finite(frob * (1.0 + NORM_ROUNDOFF_MARGIN))?;
+    if frob_upper <= 1.0 {
+        return Ok(frob_upper);
+    }
+
+    let defect_limit = memory_limit.min(DEFAULT_DEFECT_MEMORY_LIMIT);
+    let est_bytes = estimate_defect_bytes(mpo, &site_dims);
+    if est_bytes > defect_limit || !dim_prod.is_finite() || dim_prod <= 0.0 {
+        return Ok(frob_upper);
+    }
+
+    let alpha = finite((frob * frob) / dim_prod)?;
+    let mut a_rhs = mpo.sim_link_indices().map_err(merging)?;
+    let mut a_lhs = mpo.sim_link_indices().map_err(merging)?;
+    let mut row_col_sites: HashMap<OperatorV, (DynIndex, DynIndex, bool)> =
+        HashMap::with_capacity(nodes.len());
+
+    for (node, s_in, _) in node_sites {
+        let s_col = s_in.sim();
+        let s_row = s_in.sim();
+        a_rhs = a_rhs.replaceind(&s_in, &s_col).map_err(merging)?;
+        let node_idx = a_lhs
+            .node_index(&node)
+            .ok_or_else(|| invalid("operator node missing from conjugate copy"))?;
+        let tensor = a_lhs
+            .tensor(node_idx)
+            .ok_or_else(|| invalid("operator tensor missing from conjugate copy"))?
+            .clone();
+        let complex = tensor.is_complex();
+        let conj_tensor = tensor4all_core::conj_on_session(session, &tensor)
+            .map_err(TreeTNOperationError::from)
+            .map_err(merging)?;
+        let replaced = conj_tensor
+            .replaceind(&s_in, &s_row)
+            .map_err(TreeTNOperationError::from)
+            .map_err(merging)?;
+        a_lhs.replace_tensor(node_idx, replaced).map_err(merging)?;
+        row_col_sites.insert(node, (s_row, s_col, complex));
+    }
+
+    let gram = contract_local_exact_on_session(
+        &a_lhs,
+        &a_rhs,
+        &center,
+        ContractionTopology::PreserveInputTopology,
+        session,
+    )
+    .map_err(merging)?;
+
+    let edges: Vec<(OperatorV, OperatorV, DynIndex)> = mpo
+        .site_index_network()
+        .edges()
+        .map(|(u, v)| (u, v, DynIndex::new_dyn(1)))
+        .collect();
+    let mut node_bonds: HashMap<OperatorV, Vec<DynIndex>> = HashMap::with_capacity(nodes.len());
+    for (u, v, bond) in &edges {
+        node_bonds.entry(u.clone()).or_default().push(bond.clone());
+        node_bonds.entry(v.clone()).or_default().push(bond.clone());
+    }
+
+    let mut id = TreeTN::<IdxTensor, OperatorV>::new();
+    for node in &nodes {
+        let (s_row, s_col, complex) = row_col_sites
+            .get(node)
+            .ok_or_else(|| invalid("missing row/column indices for identity operator"))?
+            .clone();
+        let bonds = node_bonds.remove(node).unwrap_or_default();
+        let tensor = identity_site_tensor(s_row, s_col, bonds, complex)?;
+        id.add_tensor(node.clone(), tensor).map_err(merging)?;
+    }
+    for (u, v, bond) in edges {
+        let u_idx = id
+            .node_index(&u)
+            .ok_or_else(|| invalid("missing left node in identity operator"))?;
+        let v_idx = id
+            .node_index(&v)
+            .ok_or_else(|| invalid("missing right node in identity operator"))?;
+        id.connect(u_idx, &bond, v_idx, &bond).map_err(merging)?;
+    }
+    let scaled_id = id
+        .scale_on_session(AnyScalar::new_real(alpha), session)
+        .map_err(merging)?;
+
+    let defect = MergeExecution::Session(session).difference_norm(&gram, &scaled_id)?;
+    let defect_upper = finite(
+        defect * (1.0 + NORM_ROUNDOFF_MARGIN)
+            + NORM_ROUNDOFF_MARGIN * (frob * frob + alpha * dim_prod.sqrt()),
+    )?;
+    let defect_bound = finite((alpha + defect_upper).sqrt())?;
+    Ok(frob_upper.min(defect_bound))
+}
+
+impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
+    /// Apply a sequence of square subset operators without forming their product MPO,
+    /// bounding each factor's amplification and reporting propagated certified errors.
+    pub(in super::super) fn prepare_certified_product_images_on_session<OperatorV>(
+        &self,
+        center: &V,
+        factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
+        selection: &[DynIndex],
+        subset: &SubsetOperatorOptions,
+        application: LeafApplication<'_, V>,
+        session: &mut Session<'_>,
+    ) -> Result<PreparedImages<V>>
+    where
+        OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    {
+        let LeafApplication::Certified {
+            share,
+            memory_limit,
+            tolerance,
+        } = application
+        else {
+            return Err(invalid(
+                "a certified operator product requires certified application",
+            ));
+        };
+
+        let mut spectral_bounds = Vec::with_capacity(factors.len());
+        for (position, (operator, _)) in factors.iter().enumerate() {
+            if position == 0 && subset.unitary {
+                // Factor 0's norm does not amplify any earlier pass error, and
+                // `subset.unitary` preserves `self.scale`.
+                spectral_bounds.push(1.0);
+            } else {
+                let bound =
+                    operator_spectral_norm_bound_on_session(operator, memory_limit, session)?;
+                spectral_bounds.push(bound);
+            }
+        }
+
+        let mut weights = vec![1.0_f64; factors.len()];
+        for position in (0..factors.len().saturating_sub(1)).rev() {
+            weights[position] = finite(scaled_product_upper(
+                weights[position + 1],
+                spectral_bounds[position + 1],
+            ))?;
+        }
+
+        let scale = if subset.unitary {
+            self.scale
+        } else {
+            let mut total_amp = 1.0_f64;
+            for &bound in &spectral_bounds {
+                total_amp = finite(scaled_product_upper(total_amp, bound))?;
+            }
+            finite(total_amp * self.scale)?
+        };
+
+        let terms = self.materialize_terms_on_session(center, session)?;
+        let mut prepared_factors = Vec::with_capacity(factors.len());
+        for (operator, indices) in factors {
+            let plan = Self::plan_subset_operator(self, operator, indices)?;
+            let fused = operator
+                .fuse_to_on_session(&plan.target, session)
+                .map_err(merging)?;
+            let bound = bind_linear_operator_indices(&fused, &plan.input_pairs, &plan.output_pairs)
+                .map_err(|error| PartitionedTreeTNError::tree(error.to_string()))?;
+            prepared_factors.push(bound);
+        }
+
+        let application_budget = finite(share * absolute_allowance(tolerance, scale)?)?;
+        let PreparedLeafApplication::Certified(options) =
+            application.prepare(scale, terms.len())?
+        else {
+            return Err(invalid(
+                "a certified operator product requires certified application",
+            ));
+        };
+
+        let mut images = Vec::with_capacity(terms.len());
+        let mut total_error = 0.0;
+        for term in terms {
+            let source = term.projector().clone();
+            let mut data = term.into_data();
+            let mut error = 0.0;
+            let leaf_budget = options
+                .budget
+                .min(remaining_budget(application_budget, total_error));
+            for (position, operator) in prepared_factors.iter().enumerate() {
+                let remaining = remaining_budget(leaf_budget, error);
+                let rem_passes = (prepared_factors.len() - position) as f64;
+                let weight = weights[position];
+                let budget = scale_down_budget(remaining / rem_passes, weight);
+                let certified = apply_linear_operator_certified_to_indices_on_session(
+                    operator,
+                    &data,
+                    &[],
+                    &[],
+                    tensor4all_treetn::CertifiedApplyOptions::new(budget)
+                        .with_memory_limit(options.memory_limit),
+                    session,
+                )
+                .map_err(certified_failure)?;
+                let propagated = finite(scaled_product_upper(weight, certified.bound()))?;
+                error = finite(error + propagated)?;
+                data = certified.into_network();
+            }
+            total_error = finite(total_error + error)?;
+            if error > leaf_budget || total_error > application_budget {
+                return Err(invalid(
+                    "the propagated sum of certified factor errors exceeds the leaf budget",
+                ));
+            }
+            images.push(PreparedImage {
+                image: SubDomainTreeTN::new_on_session(
+                    data,
+                    spectator_projector(&source, selection),
+                    session,
+                )?,
+                source,
+                error,
+            });
+        }
+        Ok(PreparedImages { images, scale })
+    }
+}

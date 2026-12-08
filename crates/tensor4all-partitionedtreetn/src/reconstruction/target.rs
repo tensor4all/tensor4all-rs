@@ -17,6 +17,7 @@ use tensor4all_treetn::{
 };
 
 use super::application::{certified_failure, LeafApplication, PreparedLeafApplication};
+mod product;
 use super::engine::{ensure_untracked_tree, host_session, MergeExecution};
 use super::{finite, invalid, SubsetOperatorOptions};
 use crate::subdomain_tree_tn::{

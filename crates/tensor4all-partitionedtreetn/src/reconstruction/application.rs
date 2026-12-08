@@ -64,6 +64,63 @@ impl<'a, V> LeafApplication<'a, V> {
     }
 }
 
+/// A conservative remainder for distributing an absolute error budget.
+pub(super) fn remaining_budget(budget: f64, spent: f64) -> f64 {
+    if spent == 0.0 {
+        return budget;
+    }
+    let mut remaining = (budget - spent).max(0.0);
+    if remaining == 0.0 {
+        return 0.0;
+    }
+    // INVARIANT: both inputs are finite and nonnegative. Step down by one
+    // representable `f64` and ensure `spent + remaining <= budget` even when
+    // `budget - spent` has a smaller exponent than `budget`.
+    remaining = f64::from_bits(remaining.to_bits() - 1);
+    while remaining > 0.0 && spent + remaining > budget {
+        remaining = f64::from_bits(remaining.to_bits() - 1);
+    }
+    remaining
+}
+
+/// Conservatively scale a nonnegative remaining final-output target down into
+/// a factor's local budget so `weight * local_budget <= target`.
+pub(super) fn scale_down_budget(target: f64, weight: f64) -> f64 {
+    if target <= 0.0 {
+        return 0.0;
+    }
+    if weight == 0.0 || weight == 1.0 {
+        return target;
+    }
+    let mut local = target / weight;
+    if !local.is_finite() || local <= 0.0 {
+        return if local == f64::INFINITY {
+            f64::MAX
+        } else {
+            0.0
+        };
+    }
+    // Step down one ULP so rounding in `target / weight` never overshoots.
+    local = f64::from_bits(local.to_bits() - 1);
+    local
+}
+
+/// Conservatively round `weight * bound` up by one ULP when `weight != 1.0`.
+pub(super) fn scaled_product_upper(weight: f64, bound: f64) -> f64 {
+    if weight == 0.0 || bound == 0.0 {
+        return 0.0;
+    }
+    if weight == 1.0 {
+        return bound;
+    }
+    let product = weight * bound;
+    if product.is_finite() && product > 0.0 {
+        f64::from_bits(product.to_bits() + 1)
+    } else {
+        product
+    }
+}
+
 /// Map a certified-application failure to the scheduler's error kinds.
 pub(super) fn certified_failure(error: CertifiedApplyError) -> PartitionedTreeTNError {
     const OPERATION: &str = "certified operator application";
