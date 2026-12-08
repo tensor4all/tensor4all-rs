@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use num_complex::Complex64;
-use tensor4all_core::krylov::HermitianKrylovExpmOptions;
+use tensor4all_core::krylov::{HermitianKrylovExpmOptions, KrylovError};
 use tensor4all_core::{
     DynIndex, FactorizeOptions, IdxTensor, IndexLike, SvdTruncationPolicy, TensorContractionLike,
     TensorIndex,
@@ -755,6 +755,25 @@ fn tdvp_options_set_sweeps_and_krylov_options() {
     assert_eq!(options.nsweeps, 2);
     assert_eq!(options.krylov.max_iter, 7);
     assert_eq!(options.krylov.tol, 1.0e-11);
+}
+
+#[test]
+fn tdvp_preserves_invalid_krylov_error_in_source_chain() {
+    let (state, sites) = chain_state();
+    let operator = identity_operator(&sites, &["site0", "site1"], &[("site0", "site1")]);
+    let options = TdvpOptions::default().with_krylov_options(HermitianKrylovExpmOptions {
+        tol: f64::NAN,
+        ..Default::default()
+    });
+    let error = tdvp(&operator, state, &"site0", options).unwrap_err();
+    match error {
+        TdvpError::Algorithm { source, .. } => assert!(source.chain().any(|cause| matches!(
+            cause.downcast_ref::<KrylovError>(),
+            Some(KrylovError::InvalidOptions { solver: "hermitian_krylov_expm_multiply", reason })
+                if reason == "tol must be finite and non-negative"
+        ))),
+        other => panic!("expected a Krylov algorithm error, got {other:?}"),
+    }
 }
 
 #[test]
