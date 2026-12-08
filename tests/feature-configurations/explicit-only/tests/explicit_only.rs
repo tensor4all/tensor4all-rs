@@ -276,3 +276,6 @@ fn aci_context_entry_runs_without_the_global_route() {
         assert!((value - 6.0).abs() < 1e-12, "{index:?}: {value}");
     }
 }
+
+#[path = "explicit_only/hermitian_refusal.rs"]
+mod hermitian_refusal;

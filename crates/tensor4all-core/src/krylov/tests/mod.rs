@@ -10,6 +10,7 @@ use std::sync::Mutex;
 mod bicgstab;
 mod cg;
 mod expm_retries;
+mod hermitian_errors;
 
 fn with_gmres_profile<R>(f: impl FnOnce() -> R) -> R {
     crate::diagnostics::with_test_diagnostics(|config| config.gmres_profile = true, f)

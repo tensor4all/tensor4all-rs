@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use num_complex::Complex64;
+use tensor4all_core::krylov::{HermitianLanczosOptions, KrylovError};
 use tensor4all_core::{DynIndex, FactorizeOptions, IdxTensor};
 use tensor4all_treetn::{
     dmrg, dmrg_with_treetn_operator, DmrgError, DmrgOptions, IndexMapping, LinearOperator, TreeTN,
@@ -485,6 +486,25 @@ fn dmrg_rejects_one_site_option() {
             supported: 2
         }
     ));
+}
+
+#[test]
+fn dmrg_preserves_invalid_lanczos_error_in_source_chain() {
+    let (state, sites) = two_site_state(&[0.3, 0.4, 0.5, 0.6]);
+    let operator = diagonal_two_site_operator(&sites, [1.0, 2.0, 3.0, 4.0]);
+    let options = DmrgOptions::default().with_lanczos_options(HermitianLanczosOptions {
+        rtol: f64::NAN,
+        ..Default::default()
+    });
+    let error = dmrg(&operator, state, &"site0", options).unwrap_err();
+    match error {
+        DmrgError::Algorithm { source, .. } => assert!(source.chain().any(|cause| matches!(
+            cause.downcast_ref::<KrylovError>(),
+            Some(KrylovError::InvalidOptions { solver: "hermitian_lanczos_lowest_eigenpair", reason })
+                if reason == "rtol must be finite and non-negative"
+        ))),
+        other => panic!("expected a Lanczos algorithm error, got {other:?}"),
+    }
 }
 
 #[test]
