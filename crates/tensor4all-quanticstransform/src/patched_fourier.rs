@@ -123,7 +123,10 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// `options.max_bond_dim` limits per-axis construction, not exact layout
 /// restructuring. No total exact-DFT error bound is promised.
 /// Tolerance-driven merges do not impose a hard peak-memory ceiling: the default
-/// leaf application is exact, and candidates can still have large transient bonds.
+/// leaf application is exact (for the uniform scheduler, Stage 0 leaf
+/// application is exact when `uniform.truncation` is
+/// `TruncationOptions::default()`), and candidates can still have large
+/// transient bonds.
 ///
 /// # Input partition
 ///

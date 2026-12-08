@@ -1892,6 +1892,31 @@ fn uniform_stage0_leaf_qft_respects_truncation_bound() {
         .with_svd_policy(policy)
         .with_max_bond_dim(cap);
 
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+
+    // Negative control: default `TruncationOptions::default()` keeps Stage 0
+    // leaf QFT exact (uncapped rank 8 on this 2D R = 3, m = 2 fixture).
+    let stage0_exact_opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_depth: Some(0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let stage0_exact = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &stage0_exact_opts,
+    )
+    .unwrap();
+    assert_eq!(
+        stage0_exact.report().max_bond_dim,
+        8,
+        "expected exact default Stage 0 leaf QFT rank 8"
+    );
+
     // (a) Stage 0 only (output_depth = 0): leaf QFT MPO application must stay
     // bounded by `cap` on both serial and `_on_lanes`.
     let stage0_opts = UniformMergeRefineOptions {
@@ -1916,7 +1941,6 @@ fn uniform_stage0_leaf_qft_respects_truncation_bound() {
         stage0_serial.report().max_bond_dim
     );
 
-    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
     let stage0_lanes = patched_fourier_transform_uniform_on_lanes(
         &mut lanes,
         &state,
@@ -1936,9 +1960,32 @@ fn uniform_stage0_leaf_qft_respects_truncation_bound() {
         stage0_lanes.report().max_bond_dim
     );
 
+    // (a1) Stage 0 with `max_bond_dim` only (`svd_policy: None`).
+    let cap_only_opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_depth: Some(0),
+            ..Default::default()
+        },
+        truncation: TruncationOptions::default().with_max_bond_dim(cap),
+        ..Default::default()
+    };
+    let stage0_cap_only = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &cap_only_opts,
+    )
+    .unwrap();
+    assert!(
+        stage0_cap_only.report().max_bond_dim <= cap,
+        "Stage 0 leaf QFT with max_bond_dim-only exceeded {cap}: got {}",
+        stage0_cap_only.report().max_bond_dim
+    );
+
     // (a2) Stage 0 with `svd_policy` only (`max_bond_dim: None`): verify that
     // `truncation.svd_policy()` alone bounds Stage 0 leaf QFT rank below the
-    // uncapped rank (8).
+    // uncapped rank (8) on both serial and `_on_lanes`.
     let policy_only_opts = UniformMergeRefineOptions {
         merge_refine: MergeRefineOptions {
             output_depth: Some(0),
@@ -1955,15 +2002,38 @@ fn uniform_stage0_leaf_qft_respects_truncation_bound() {
         &policy_only_opts,
     )
     .unwrap();
+    let stage0_policy_only_lanes = patched_fourier_transform_uniform_on_lanes(
+        &mut lanes,
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &policy_only_opts,
+    )
+    .unwrap();
     assert!(
         stage0_policy_only.report().max_bond_dim < 8,
         "Stage 0 leaf QFT with svd_policy-only (max_bond_dim: None) did not truncate below uncapped rank 8: got {}",
         stage0_policy_only.report().max_bond_dim
     );
+    assert_eq!(
+        stage0_policy_only.report().max_bond_dim,
+        stage0_policy_only_lanes.report().max_bond_dim
+    );
 
-    // (b) Full transform accuracy vs uncapped exact QFT reference and (c) serial
-    // vs `_on_lanes` parity.
-    let exact_ref = constructed_reference(&tree, &sites, &axes, FourierOptions::forward());
+    // (b) Full transform accuracy vs exact uncapped uniform reference on the
+    // same `state`, plus (c) serial vs `_on_lanes` parity.
+    let exact_uniform = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions::default(),
+    )
+    .unwrap();
+    let exact_ref = result_dense(&exact_uniform);
+    let exact_ref_norm = exact_ref.norm().unwrap();
+
     let accurate_trunc = TruncationOptions::default()
         .with_svd_policy(policy)
         .with_max_bond_dim(16);
@@ -1991,14 +2061,61 @@ fn uniform_stage0_leaf_qft_respects_truncation_bound() {
 
     let dense_serial = result_dense(&full_serial);
     let dense_lanes = result_dense(&full_lanes);
-    let rel_err = dense_serial.sub(&exact_ref).unwrap().norm().unwrap() / exact_ref.norm().unwrap();
+    let rel_err = dense_serial.sub(&exact_ref).unwrap().norm().unwrap() / exact_ref_norm;
     assert!(
-        rel_err < 1e-8,
+        rel_err < 1e-10,
         "bounded uniform patched Fourier relative error too large: {rel_err}"
     );
     let parity_diff = dense_serial.sub(&dense_lanes).unwrap().norm().unwrap();
     assert!(
         parity_diff == 0.0,
         "serial vs _on_lanes parity diff expected 0.0, got {parity_diff}"
+    );
+
+    // Tightly capped full-depth run (`max_bond_dim = 4`): stays bounded,
+    // preserves bit-for-bit serial vs `_on_lanes` parity, and stays within
+    // a finite relative deviation of the exact uncapped uniform reference.
+    let tight_opts = UniformMergeRefineOptions {
+        truncation: trunc,
+        ..Default::default()
+    };
+    let tight_serial = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &tight_opts,
+    )
+    .unwrap();
+    let tight_lanes = patched_fourier_transform_uniform_on_lanes(
+        &mut lanes,
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &tight_opts,
+    )
+    .unwrap();
+    assert!(tight_serial.report().max_bond_dim <= cap);
+    assert_eq!(
+        tight_serial.report().max_bond_dim,
+        tight_lanes.report().max_bond_dim
+    );
+    let tight_dense_serial = result_dense(&tight_serial);
+    let tight_dense_lanes = result_dense(&tight_lanes);
+    let tight_rel_err =
+        tight_dense_serial.sub(&exact_ref).unwrap().norm().unwrap() / exact_ref_norm;
+    assert!(
+        tight_rel_err.is_finite() && tight_rel_err < 1.0,
+        "tightly capped uniform patched Fourier relative error out of range: {tight_rel_err}"
+    );
+    assert_eq!(
+        tight_dense_serial
+            .sub(&tight_dense_lanes)
+            .unwrap()
+            .norm()
+            .unwrap(),
+        0.0,
+        "tightly capped serial vs _on_lanes parity diff expected 0.0"
     );
 }

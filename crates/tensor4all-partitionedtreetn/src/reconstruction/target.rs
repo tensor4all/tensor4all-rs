@@ -1165,6 +1165,11 @@ where
     )
 }
 
+/// Build zip-up `ApplyOptions` for Stage 0 leaf operator application.
+///
+/// When `truncation` sets a `max_bond_dim` without an `svd_policy`, keep
+/// exactness up to that cap via an explicit `0.0` threshold because
+/// `svd_policy: None` would resolve to the global default SVD cutoff.
 fn stage0_apply_options<V>(center: Option<V>, truncation: &TruncationOptions) -> ApplyOptions<V> {
     if truncation.svd_policy().is_none() && truncation.max_bond_dim().is_none() {
         return exact_apply_options(center);
