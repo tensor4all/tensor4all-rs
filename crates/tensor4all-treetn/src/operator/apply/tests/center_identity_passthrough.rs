@@ -728,3 +728,134 @@ fn truncating_zipup_with_center_inside_untouched_branch_and_on_untouched_leaf() 
         "untouched leaf center b1 deviates from full path by {b1_diff:e}"
     );
 }
+
+#[test]
+fn truncating_zipup_skips_untouched_leaves_under_site_free_gap_center_with_cap() {
+    // 4-node star `op -- gap_hub`, `gap_hub -- leaf_a`, `gap_hub -- leaf_b`:
+    // `gap_hub` is a site-free gap node of the untouched region (0 site indices),
+    // the operator acts only on `op`, and `leaf_a`/`leaf_b` carry rank-2 signal
+    // embedded in dim-3 bonds (`diag(1.0, 0.5, 0.0)`).
+    // With `center = gap_hub`, `svd_policy = Some(1e-6)`, `max_bond_dim = Some(2)`:
+    // - both untouched leaves are skipped (2 skips) and keep bond dim 3 (> cap 2);
+    // - the independent full path (0 skips) cuts both untouched bonds down to dim 2;
+    // - both paths agree densely within 1e-12.
+    let mut values = CombValues(0x1682_9a90);
+    let s_op = make_index(2);
+    let s_a = make_index(3);
+    let s_b = make_index(3);
+    let b_op_hub = make_index(2);
+    let b_hub_a = make_index(3);
+    let b_hub_b = make_index(3);
+
+    let t_op = IdxTensor::from_dense(vec![s_op.clone(), b_op_hub.clone()], values.take(4)).unwrap();
+    // Site-free gap hub over [b_op_hub, b_hub_a, b_hub_b] with dims [2, 3, 3].
+    let t_gap_hub = IdxTensor::from_dense(
+        vec![b_op_hub.clone(), b_hub_a.clone(), b_hub_b.clone()],
+        values.take(18),
+    )
+    .unwrap();
+    // Column-major 3x3 diagonal `diag(1.0, 0.5, 0.0)` over [site, bond]: stored
+    // bond dim is 3 (above cap 2), while rank is 2 so the capped full path cuts
+    // the bond to dim 2 without altering the dense tensor.
+    let leaf_diag = vec![1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0];
+    let t_leaf_a =
+        IdxTensor::from_dense(vec![s_a.clone(), b_hub_a.clone()], leaf_diag.clone()).unwrap();
+    let t_leaf_b = IdxTensor::from_dense(vec![s_b.clone(), b_hub_b.clone()], leaf_diag).unwrap();
+
+    let state = TreeTN::from_tensors(
+        vec![t_op, t_gap_hub, t_leaf_a, t_leaf_b],
+        vec![
+            "op".to_string(),
+            "gap_hub".to_string(),
+            "leaf_a".to_string(),
+            "leaf_b".to_string(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        state.node_site_indices(&"gap_hub".to_string()),
+        Some(Vec::new()),
+        "gap_hub must be a site-free gap node"
+    );
+
+    let in_op = make_index(2);
+    let out_op = make_index(2);
+    let mpo = TreeTN::from_tensors(
+        vec![IdxTensor::from_dense(
+            vec![out_op.clone(), in_op.clone()],
+            vec![0.5, 1.0, -0.75, 1.5],
+        )
+        .unwrap()],
+        vec!["op".to_string()],
+    )
+    .unwrap();
+    let mut input_mapping = HashMap::new();
+    input_mapping.insert(
+        "op".to_string(),
+        IndexMapping {
+            true_index: s_op.clone(),
+            internal_index: in_op,
+        },
+    );
+    let mut output_mapping = HashMap::new();
+    output_mapping.insert(
+        "op".to_string(),
+        IndexMapping {
+            true_index: s_op,
+            internal_index: out_op,
+        },
+    );
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+
+    let options = ApplyOptions {
+        center: Some("gap_hub".to_string()),
+        svd_policy: Some(SvdTruncationPolicy::new(1.0e-6)),
+        max_bond_dim: Some(2),
+        ..ApplyOptions::zipup()
+    };
+
+    let skipped_before = zipup_identity_node_skips();
+    let result = apply_linear_operator(&operator, &state, options.clone()).unwrap();
+    assert_eq!(
+        zipup_identity_node_skips() - skipped_before,
+        2,
+        "both untouched leaves hanging directly on site-free gap center must be skipped"
+    );
+    for name in ["leaf_a", "leaf_b"] {
+        assert_node_passed_through(&result, &state, name);
+    }
+
+    let full_path = apply_full_path_reference(&operator, &state, "gap_hub", &options);
+
+    for leaf in ["leaf_a", "leaf_b"] {
+        let out_edge = result
+            .edge_between(&"gap_hub".to_string(), &leaf.to_string())
+            .unwrap();
+        let ref_edge = full_path
+            .edge_between(&"gap_hub".to_string(), &leaf.to_string())
+            .unwrap();
+        assert_eq!(
+            result.bond_index(out_edge).unwrap().dim(),
+            3,
+            "pass-through keeps untouched bond gap_hub-{leaf} at input dim 3 above max_bond_dim = 2"
+        );
+        assert_eq!(
+            full_path.bond_index(ref_edge).unwrap().dim(),
+            2,
+            "full path cuts untouched bond gap_hub-{leaf} down to max_bond_dim = 2"
+        );
+    }
+    let op_edge = result
+        .edge_between(&"op".to_string(), &"gap_hub".to_string())
+        .unwrap();
+    assert!(
+        result.bond_index(op_edge).unwrap().dim() <= 2,
+        "operator bond op-gap_hub still respects max_bond_dim = 2"
+    );
+
+    let diff = dense_deviation(&result, &full_path);
+    assert!(
+        diff <= 1.0e-12,
+        "site-free gap center pass-through deviates from full path by {diff:e}"
+    );
+}

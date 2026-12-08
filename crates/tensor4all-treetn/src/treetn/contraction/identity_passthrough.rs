@@ -21,9 +21,11 @@ mod tests;
 ///
 /// A child `c` of `center` (and all of `c`'s descendants) is marked iff every
 /// node in `c`'s subtree is present in `identity_nodes` with non-empty site
-/// index pairs. Because the marked subtree is all-identity and every node in it
-/// is emitted without factorization, none of its interior bonds is cut and its
-/// root bond reaching `center` alters no truncation decision (issue #1682).
+/// index pairs. Every node in a marked subtree is emitted unchanged without
+/// factorization, so the untouched region keeps its input bond dimensions —
+/// including bonds a truncating zip-up would otherwise have cut or capped
+/// (such as under a gap `center` or inside a marked subtree with more than one
+/// bond leaving it; issue #1682).
 pub(super) fn center_hanging_identity_subtree_nodes<I, V>(
     edges: &[(V, V)],
     center: &V,

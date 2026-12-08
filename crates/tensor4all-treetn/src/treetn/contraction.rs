@@ -2488,12 +2488,13 @@ where
             //    issue #1197), so no parent cutoff can drop a direction.
             // 2. `form == CanonicalForm::Unitary` and the node lies in an
             //    untouched identity subtree hanging directly on `center`
-            //    (`center_identity_subtree_nodes`, issue #1682): because the
-            //    marked subtree is all-identity, every node in it is emitted
-            //    without factorization and its root bond reaching `center`
-            //    (which the zip-up contracts without factorizing) alters no
-            //    truncation decision at any cutoff or `max_bond_dim`, even
-            //    when the operator acts on `center` or on other branches.
+            //    (`center_identity_subtree_nodes`, issue #1682): every node in
+            //    the marked subtree is emitted unchanged without factorization,
+            //    so the untouched region keeps its input bond dimensions —
+            //    including bonds a truncating zip-up would otherwise have cut
+            //    or capped (for example, under a gap `center` or inside a
+            //    marked subtree with more than one bond leaving it) — while
+            //    factorizations on the operator's region remain unaffected.
             //
             // Otherwise — an untouched subtree under a node that is cut —
             // skipping a node whose remainder is not unitary hands the parent's
