@@ -459,6 +459,8 @@ pub struct HermitianLanczosResult<T> {
 #[derive(Debug, Clone)]
 pub struct HermitianKrylovExpmOptions {
     /// Maximum Krylov subspace dimension for one exponential application.
+    /// During retries, the initial basis can be retained alongside the basis
+    /// of another substep, requiring storage for up to two such bases.
     pub max_iter: usize,
     /// Maximum number of equal time splits attempted after non-convergence.
     pub max_time_splits: usize,
@@ -506,7 +508,11 @@ pub struct HermitianKrylovExpmResult<T> {
     pub output: T,
     /// Total Krylov iterations over all accepted substeps.
     pub iterations: usize,
-    /// Total matrix-vector products over all accepted substeps.
+    /// Krylov operator applications represented by the accepted substeps.
+    ///
+    /// A reused basis column counts toward its accepted substep even when it
+    /// was computed during an earlier attempt. Applications used only by
+    /// rejected attempts are excluded, so this is not the callback count.
     pub matvecs: usize,
     /// Maximum Krylov residual estimate over accepted substeps.
     pub error_estimate: f64,
@@ -689,20 +695,19 @@ where
 /// forms the full matrix for `A`, so it can be used by tensor-network local
 /// solvers whose operator application is available as a closure.
 /// # Arguments
-/// * `apply_a` - Matrix-free Hermitian operator application.
+/// * `apply_a` - Application of the same matrix-free Hermitian operator
+///   throughout the call. Its initial Krylov basis is reused across retries.
 /// * `exponent` - Scalar exponent, for example `-im * dt` for real-time TDVP.
 /// * `initial` - Initial vector.
 /// * `options` - Krylov dimension, tolerance, and Hermitian validation options.
 /// # Returns
 /// A [`HermitianKrylovExpmResult`] containing the evolved vector and diagnostics.
 /// # Errors
-/// Returns [`KrylovError::NonHermitian`] when the projected operator is not
-/// Hermitian, [`KrylovError::InvalidOptions`] when an option is invalid
-/// (including a `max_iter` whose Krylov workspace cannot be allocated),
-/// [`KrylovError::ZeroInitialVector`] when `initial` is numerically zero, and
-/// [`KrylovError::Operation`] when an operator application or backend call
-/// fails. Non-convergence is reported through
-/// [`HermitianKrylovExpmResult::converged`] and does not produce an error.
+/// Returns [`KrylovError::InvalidOptions`] if a Krylov workspace cannot be
+/// allocated for `max_iter`. Other invalid options, a non-Hermitian projected
+/// operator, operator or backend failures, and exhaustion of all allowed
+/// time-split schedules return [`KrylovError::Operation`]. An initial vector
+/// below the breakdown threshold is returned unchanged.
 /// # Examples
 /// ```
 /// use num_complex::Complex64;
@@ -789,6 +794,9 @@ where
         });
     }
 
+    // Every schedule starts from the same vector, so its first substep can
+    // reuse the Krylov basis even if a later substep forces another retry.
+    let mut initial_workspace = None;
     let mut splits = 1usize;
     loop {
         let step_exponent = exponent / splits as f64;
@@ -798,17 +806,33 @@ where
         let mut max_error = 0.0_f64;
         let mut converged = true;
 
-        for _ in 0..splits {
-            let result =
-                hermitian_krylov_expm_multiply_once(&mut apply_a, step_exponent, &output, options)?;
+        for step in 0..splits {
+            let mut step_workspace = None;
+            let workspace = if step == 0 {
+                &mut initial_workspace
+            } else {
+                &mut step_workspace
+            };
+            let Some(result) = hermitian_krylov_expm_multiply_once(
+                &mut apply_a,
+                step_exponent,
+                &output,
+                options,
+                workspace,
+            )?
+            else {
+                converged = false;
+                break;
+            };
+            if step == 0 && splits == options.max_time_splits {
+                // There cannot be another retry; release the retained basis
+                // before allocating a workspace for the remaining substeps.
+                initial_workspace = None;
+            }
             iterations += result.iterations;
             matvecs += result.matvecs;
             max_error = max_error.max(result.error_estimate);
             output = result.output;
-            if !result.converged {
-                converged = false;
-                break;
-            }
         }
 
         if converged {
@@ -838,75 +862,111 @@ where
     }
 }
 
+// Scoped to one input vector and one operator. Keeping the last orthogonalized
+// residual lets a later retry extend a basis that previously converged early,
+// without scaling an unused vector on the ordinary successful path.
+struct HermitianExpmWorkspace<T> {
+    initial_norm: f64,
+    basis: Vec<T>,
+    h_cols: Vec<Vec<Complex64>>,
+    residual: Option<T>,
+}
+
 fn hermitian_krylov_expm_multiply_once<T, F>(
     apply_a: &mut F,
     exponent: Complex64,
     initial: &T,
     options: &HermitianKrylovExpmOptions,
-) -> Result<HermitianKrylovExpmResult<T>>
+    workspace: &mut Option<HermitianExpmWorkspace<T>>,
+) -> Result<Option<HermitianKrylovExpmResult<T>>>
 where
     T: TensorVectorSpace,
     F: FnMut(&T) -> Result<T>,
 {
-    let initial_norm = initial.norm()?;
-    if initial_norm <= options.breakdown_tol {
-        return Ok(HermitianKrylovExpmResult {
-            output: initial.clone(),
-            iterations: 0,
-            matvecs: 0,
-            error_estimate: 0.0,
-            converged: true,
-            time_splits: 1,
-        });
-    }
+    let workspace = match workspace {
+        Some(workspace) => workspace,
+        slot @ None => {
+            let initial_norm = initial.norm()?;
+            if initial_norm <= options.breakdown_tol {
+                return Ok(Some(HermitianKrylovExpmResult {
+                    output: initial.clone(),
+                    iterations: 0,
+                    matvecs: 0,
+                    error_estimate: 0.0,
+                    converged: true,
+                    time_splits: 1,
+                }));
+            }
 
-    let basis_capacity =
-        checked_krylov_capacity(options.max_iter, "hermitian_krylov_expm_multiply")?;
-    let mut basis = krylov_workspace(basis_capacity, "hermitian_krylov_expm_multiply")?;
-    basis.push(initial.scale(AnyScalar::new_real(1.0 / initial_norm))?);
-    let mut h_cols: Vec<Vec<Complex64>> =
-        krylov_workspace(options.max_iter, "hermitian_krylov_expm_multiply")?;
-    let mut last_coefficients: Option<Vec<Complex64>> = None;
-    let mut last_error_estimate = f64::INFINITY;
-    let mut last_subspace_dim = 0usize;
-    let threshold = options.tol * initial_norm.max(1.0);
+            let basis_capacity =
+                checked_krylov_capacity(options.max_iter, "hermitian_krylov_expm_multiply")?;
+            let mut basis = krylov_workspace(basis_capacity, "hermitian_krylov_expm_multiply")?;
+            basis.push(initial.scale(AnyScalar::new_real(1.0 / initial_norm))?);
+            let h_cols = krylov_workspace(options.max_iter, "hermitian_krylov_expm_multiply")?;
+            slot.insert(HermitianExpmWorkspace {
+                initial_norm,
+                basis,
+                h_cols,
+                residual: None,
+            })
+        }
+    };
+    let threshold = options.tol * workspace.initial_norm.max(1.0);
 
     for j in 0..options.max_iter {
-        let w = apply_a(&basis[j])?;
-        if j == 0 {
-            w.validate()?;
-        }
-        let mut w_orth = w;
-        let mut h_col = krylov_workspace(j + 2, "hermitian_krylov_expm_multiply")?;
+        if j == workspace.h_cols.len() {
+            if j > 0 {
+                let residual = workspace.residual.take().ok_or_else(|| {
+                    anyhow::anyhow!("missing residual while extending Hermitian Krylov basis")
+                })?;
+                let previous_beta = workspace.h_cols[j - 1][j].re;
+                workspace
+                    .basis
+                    .push(residual.scale(AnyScalar::new_real(1.0 / previous_beta))?);
+            }
 
-        for v_i in basis.iter().take(j + 1) {
-            let h_ij = v_i.inner_product(&w_orth)?;
-            h_col.push(any_scalar_to_complex(&h_ij));
-            let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
-            w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
-        }
+            let w = apply_a(&workspace.basis[j])?;
+            if j == 0 {
+                w.validate()?;
+            }
+            let mut w_orth = w;
+            let mut h_col = krylov_workspace(j + 2, "hermitian_krylov_expm_multiply")?;
 
-        for (i, v_i) in basis.iter().take(j + 1).enumerate() {
-            let correction = v_i.inner_product(&w_orth)?;
-            h_col[i] += any_scalar_to_complex(&correction);
-            let neg_correction = AnyScalar::new_real(0.0) - correction;
-            w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_correction)?;
-        }
+            for v_i in workspace.basis.iter().take(j + 1) {
+                let h_ij = v_i.inner_product(&w_orth)?;
+                h_col.push(any_scalar_to_complex(&h_ij));
+                let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
+                w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
+            }
 
-        let beta_next = w_orth.norm()?;
-        h_col.push(Complex64::new(beta_next, 0.0));
-        h_cols.push(h_col);
+            for (i, v_i) in workspace.basis.iter().take(j + 1).enumerate() {
+                let correction = v_i.inner_product(&w_orth)?;
+                h_col[i] += any_scalar_to_complex(&correction);
+                let neg_correction = AnyScalar::new_real(0.0) - correction;
+                w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_correction)?;
+            }
+
+            let beta_next = w_orth.norm()?;
+            h_col.push(Complex64::new(beta_next, 0.0));
+            workspace.h_cols.push(h_col);
+            // A full basis cannot be extended on any later retry.
+            workspace.residual = (j + 1 < options.max_iter).then_some(w_orth);
+        }
 
         let subspace_dim = j + 1;
-        let projected =
-            projected_matrix_from_columns(&h_cols, subspace_dim, "hermitian_krylov_expm_multiply")?;
+        let beta_next = workspace.h_cols[j][subspace_dim].re;
+        let projected = projected_matrix_from_columns(
+            &workspace.h_cols,
+            subspace_dim,
+            "hermitian_krylov_expm_multiply",
+        )?;
         let coefficients =
             hermitian_exponential_first_column(&projected, exponent, options.hermitian_tol)
                 .map_err(|err| anyhow::anyhow!("projected operator is not Hermitian: {err}"))?;
         let error_estimate = if beta_next <= options.breakdown_tol {
             0.0
         } else {
-            initial_norm * beta_next * coefficients[subspace_dim - 1].norm()
+            workspace.initial_norm * beta_next * coefficients[subspace_dim - 1].norm()
         };
         let converged = beta_next <= options.breakdown_tol || error_estimate <= threshold;
 
@@ -919,41 +979,22 @@ where
 
         if converged {
             let output = finalize_hermitian_krylov_expm_output(
-                &basis[..subspace_dim],
+                &workspace.basis[..subspace_dim],
                 &coefficients,
-                initial_norm,
+                workspace.initial_norm,
             )?;
-            return Ok(HermitianKrylovExpmResult {
+            return Ok(Some(HermitianKrylovExpmResult {
                 output,
                 iterations: subspace_dim,
                 matvecs: subspace_dim,
                 error_estimate,
                 converged: true,
                 time_splits: 1,
-            });
+            }));
         }
-        last_coefficients = Some(coefficients);
-        last_error_estimate = error_estimate;
-        last_subspace_dim = subspace_dim;
-        basis.push(w_orth.scale(AnyScalar::new_real(1.0 / beta_next))?);
     }
 
-    let coefficients = last_coefficients.ok_or_else(|| {
-        anyhow::anyhow!("hermitian_krylov_expm_multiply: max_iter must be greater than zero")
-    })?;
-    let output = finalize_hermitian_krylov_expm_output(
-        &basis[..last_subspace_dim],
-        &coefficients,
-        initial_norm,
-    )?;
-    Ok(HermitianKrylovExpmResult {
-        output,
-        iterations: last_subspace_dim,
-        matvecs: last_subspace_dim,
-        error_estimate: last_error_estimate,
-        converged: false,
-        time_splits: 1,
-    })
+    Ok(None)
 }
 
 fn finalize_hermitian_krylov_expm_output<T>(
