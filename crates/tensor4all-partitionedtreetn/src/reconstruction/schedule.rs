@@ -71,7 +71,7 @@
 //! module never pads a space or changes a transform length.
 
 use std::{
-    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fmt::Debug,
     hash::Hash,
     num::NonZeroUsize,
@@ -1734,126 +1734,6 @@ where
     )
 }
 
-/// Schedule a product of unitary subset operators with certified leaf applications.
-///
-/// `factors` are applied in order to each input patch. Each pair contains an
-/// operator and its selected state indices in sorted operator-node order, as in
-/// [`schedule_merge_refine`]. Their selections must be nonempty and disjoint,
-/// and their union must equal `selection`. The caller promises each factor is
-/// unitary; this is not checked. `options.application` must be
-/// [`OperatorApplication::Certified`]. Its per-leaf allowance is shared across
-/// the factors, with unused allowance passed to later factors. Their certified
-/// bounds add by the triangle inequality, since later factors are unitary.
-/// The returned report charges that sum once per input leaf.
-///
-/// `center`, `selection`, `tolerance`, `options` and `exec` otherwise have the
-/// same meaning as in [`schedule_merge_refine`]. This avoids constructing the
-/// product operator and preserves the original state topology between passes.
-/// Operator construction error and backend roundoff are excluded from the bound.
-///
-/// # Errors
-///
-/// Returns [`PartitionedTreeTNError::InvalidOptions`] for fewer than two factors,
-/// invalid or overlapping selections, a non-certified application, or the
-/// invalid options documented on [`schedule_merge_refine`]. Also propagates
-/// the scheduler's topology, memory, operator and backend errors.
-///
-/// # Examples
-///
-/// ```
-/// use tensor4all_core::{DynIndex, IdxTensor};
-/// use tensor4all_partitionedtreetn::{
-///     reconstruction::*, PartitionedTreeTN, SubDomainTreeTN,
-/// };
-/// use tensor4all_tensorbackend::CpuEngine;
-/// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
-/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let sites = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
-/// let tree = TreeTN::from_tensors(
-///     vec![IdxTensor::from_dense(sites.clone(), vec![1.0, 2.0, 3.0, 4.0])?],
-///     vec![0usize],
-/// )?;
-/// let state = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
-/// let mut engine = CpuEngine::serial();
-/// let preimage = ReconstructionTarget::from_partition(&state, &mut engine)?;
-/// let identity = |site: &DynIndex| -> Result<_, Box<dyn std::error::Error>> {
-///     let input = DynIndex::new_dyn(2);
-///     let output = DynIndex::new_dyn(2);
-///     let mpo = TreeTN::from_tensors(vec![IdxTensor::from_dense(
-///         vec![input.clone(), output.clone()], vec![1.0, 0.0, 0.0, 1.0],
-///     )?], vec![0usize])?;
-///     Ok(LinearOperator::new(mpo,
-///         [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
-///         [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into()))
-/// };
-/// let (left, right) = (identity(&sites[0])?, identity(&sites[1])?);
-/// let factors = [(&left, &sites[0..1]), (&right, &sites[1..2])];
-/// let options = MergeRefineOptions {
-///     application: OperatorApplication::certified(0.5), ..Default::default()
-/// };
-/// let result = schedule_merge_refine_unitary_product(
-///     &preimage, &0, &factors, &sites,
-///     ReconstructionTolerance { rtol: 1e-8, atol: 0.0 }, &options, &mut engine,
-/// )?;
-/// assert!(result.report().application_error_bound <= 0.5 * result.report().absolute_tolerance);
-/// assert!((result.into_partition()?.norm()? - 30.0_f64.sqrt()).abs() < 1e-10);
-/// # Ok(())
-/// # }
-/// ```
-pub fn schedule_merge_refine_unitary_product<V, OperatorV>(
-    preimage: &ReconstructionTarget<V>,
-    center: &V,
-    factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
-    selection: &[DynIndex],
-    tolerance: ReconstructionTolerance,
-    options: &MergeRefineOptions<V>,
-    exec: &mut dyn ExecutionEngine,
-) -> Result<MergeRefineResult<V>>
-where
-    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
-    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
-{
-    if factors.len() < 2 {
-        return Err(invalid(
-            "a unitary operator product requires at least two factors",
-        ));
-    }
-    if !matches!(options.application, OperatorApplication::Certified { .. }) {
-        return Err(invalid(
-            "a unitary operator product requires certified application",
-        ));
-    }
-    let selected: HashSet<_> = selection.iter().collect();
-    let mut covered = HashSet::with_capacity(selection.len());
-    if selected.len() != selection.len()
-        || factors.iter().any(|(_, indices)| {
-            indices.is_empty()
-                || indices
-                    .iter()
-                    .any(|index| !selected.contains(index) || !covered.insert(index))
-        })
-        || covered.len() != selected.len()
-    {
-        return Err(invalid(
-            "factor selections must be nonempty, disjoint, and cover the selected indices exactly",
-        ));
-    }
-    let mut session = host_session(exec)?;
-    preimage.ensure_untracked()?;
-    for (operator, _) in factors {
-        ensure_untracked_tree(operator.mpo())?;
-    }
-    schedule_merge_refine_on_session(
-        preimage,
-        center,
-        SubsetOperators::UnitaryProduct(factors),
-        selection,
-        tolerance,
-        options,
-        &mut session,
-    )
-}
-
 enum SubsetOperators<'a, OperatorV>
 where
     OperatorV: Clone + Hash + Eq + Send + Sync + Debug,
@@ -1862,7 +1742,10 @@ where
         &'a LinearOperator<IdxTensor, OperatorV>,
         &'a SubsetOperatorOptions,
     ),
-    UnitaryProduct(&'a [(&'a LinearOperator<IdxTensor, OperatorV>, &'a [DynIndex])]),
+    CertifiedProduct(
+        &'a [(&'a LinearOperator<IdxTensor, OperatorV>, &'a [DynIndex])],
+        &'a SubsetOperatorOptions,
+    ),
 }
 
 #[allow(clippy::too_many_arguments)] // The session follows the schedule arguments.
@@ -1989,11 +1872,12 @@ where
             application,
             session,
         )?,
-        SubsetOperators::UnitaryProduct(factors) => preimage
-            .prepare_unitary_product_images_on_session(
+        SubsetOperators::CertifiedProduct(factors, subset) => preimage
+            .prepare_certified_product_images_on_session(
                 center,
                 factors,
                 selection,
+                subset,
                 application,
                 session,
             )?,
@@ -2873,9 +2757,12 @@ where
     }
 }
 
+mod product;
 mod spectators;
 mod tolerance;
 mod uniform;
+
+pub use product::schedule_merge_refine_certified_product;
 
 pub use uniform::{
     schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes,

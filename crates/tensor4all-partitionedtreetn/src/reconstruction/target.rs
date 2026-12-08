@@ -16,11 +16,10 @@ use tensor4all_treetn::{
     TreeTN,
 };
 
-use super::application::{
-    certified_failure, remaining_budget, LeafApplication, PreparedLeafApplication,
-};
+use super::application::{certified_failure, LeafApplication, PreparedLeafApplication};
+mod product;
 use super::engine::{ensure_untracked_tree, host_session, MergeExecution};
-use super::{absolute_allowance, finite, invalid, SubsetOperatorOptions};
+use super::{finite, invalid, SubsetOperatorOptions};
 use crate::subdomain_tree_tn::{
     ensure_center, ensure_same_dtype, ensure_same_topology, ensure_same_tree_structure,
     sort_by_patch_order, PatchOrderKey,
@@ -858,92 +857,6 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
                     (apply_with(exact_apply_options(term_center), session)?, 0.0)
                 }
             };
-            images.push(PreparedImage {
-                image: SubDomainTreeTN::new_on_session(
-                    data,
-                    spectator_projector(&source, selection),
-                    session,
-                )?,
-                source,
-                error,
-            });
-        }
-        Ok(PreparedImages { images, scale })
-    }
-
-    /// Apply a product of unitary subset operators without forming the product MPO.
-    pub(super) fn prepare_unitary_product_images_on_session<OperatorV>(
-        &self,
-        center: &V,
-        factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
-        selection: &[DynIndex],
-        application: LeafApplication<'_, V>,
-        session: &mut Session<'_>,
-    ) -> Result<PreparedImages<V>>
-    where
-        OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
-    {
-        let terms = self.materialize_terms_on_session(center, session)?;
-        let mut prepared_factors = Vec::with_capacity(factors.len());
-        for (operator, indices) in factors {
-            let plan = Self::plan_subset_operator(self, operator, indices)?;
-            let operator = operator
-                .fuse_to_on_session(&plan.target, session)
-                .map_err(merging)?;
-            prepared_factors.push((operator, plan.input_pairs, plan.output_pairs));
-        }
-
-        let scale = self.scale;
-        let application_budget = match application {
-            LeafApplication::Certified {
-                share, tolerance, ..
-            } => finite(share * absolute_allowance(tolerance, scale)?)?,
-            _ => {
-                return Err(invalid(
-                    "a unitary operator product requires certified application",
-                ))
-            }
-        };
-        let PreparedLeafApplication::Certified(options) =
-            application.prepare(scale, terms.len())?
-        else {
-            return Err(invalid(
-                "a unitary operator product requires certified application",
-            ));
-        };
-        let mut images = Vec::with_capacity(terms.len());
-        let mut total_error = 0.0;
-        for term in terms {
-            let source = term.projector().clone();
-            let mut data = term.into_data();
-            let mut error = 0.0;
-            let leaf_budget = options
-                .budget
-                .min(remaining_budget(application_budget, total_error));
-            for (position, (operator, inputs, outputs)) in prepared_factors.iter().enumerate() {
-                // Later factors preserve the previous error norm. Divide the
-                // remaining leaf allowance equally among the remaining passes.
-                let remaining = remaining_budget(leaf_budget, error);
-                let budget = remaining / (prepared_factors.len() - position) as f64;
-                let certified = apply_linear_operator_certified_to_indices_on_session(
-                    operator,
-                    &data,
-                    inputs,
-                    outputs,
-                    tensor4all_treetn::CertifiedApplyOptions::new(budget)
-                        .with_memory_limit(options.memory_limit),
-                    session,
-                )
-                .map_err(certified_failure)?;
-                error = finite(error + certified.bound())?;
-                data = certified.into_network();
-            }
-            total_error = finite(total_error + error)?;
-            if error > leaf_budget || total_error > application_budget {
-                return Err(invalid(
-                    "the sum of certified factor errors exceeds the leaf budget",
-                ));
-            }
             images.push(PreparedImage {
                 image: SubDomainTreeTN::new_on_session(
                     data,

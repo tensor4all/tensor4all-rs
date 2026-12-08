@@ -226,7 +226,7 @@ fn sequential_certificates_match_individual_passes_and_dense_dft() {
                         .iter()
                         .any(|bounds| bounds[1] > initial_axis_budget);
                     assert!(
-                        (bound - sum).abs() <= 1e-12 * (1.0 + sum),
+                        bound + 1e-12 >= sum && (bound - sum).abs() <= 1e-9 * (1.0 + sum),
                         "{bound:e} != {sum:e}, {certificates:?}"
                     );
                     let expected = IdxTensor::from_dense(
@@ -298,7 +298,12 @@ fn three_axis_certified_product_matches_dense_dft() {
         FourierOptions::forward(),
         0.5 * result.report().absolute_tolerance,
     );
-    assert!((result.report().application_error_bound - sum).abs() < 1e-12);
+    assert!(
+        (result.report().application_error_bound - sum).abs() < 1e-9 * (1.0 + sum),
+        "bound={:e}, sum={:e}",
+        result.report().application_error_bound,
+        sum
+    );
     assert_dense(
         &result_dense(&result),
         &sites,
@@ -446,6 +451,173 @@ fn normalization_does_not_make_an_aggressively_compressed_operator_unitary() {
     assert!(
         norm_difference > 1e-3,
         "norm difference={norm_difference:e}"
+    );
+}
+
+#[test]
+fn compressed_fourier_certified_product_bounds_constructed_operator() {
+    for (k, max_bond_dim) in [(2, Some(1)), (6, Some(3))] {
+        let fourier = FourierOptions {
+            k,
+            max_bond_dim,
+            ..FourierOptions::forward()
+        };
+        let sites: Vec<_> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+        let axes = vec![
+            vec![sites[0].clone(), sites[2].clone(), sites[4].clone()],
+            vec![sites[1].clone(), sites[3].clone(), sites[5].clone()],
+        ];
+        let tree = chain(&sites, &values(6), &[0, 1, 2, 3, 4, 5]);
+        let state = patch_first_bits(&tree, &axes);
+        let preimage_scale = state.norm().unwrap();
+        let expected = constructed_reference(&tree, &sites, &axes, fourier.clone());
+
+        for merge_policy in [MergePolicy::Exact, MergePolicy::Tolerance] {
+            let mut options = PatchedFourierOptions::default();
+            options.tolerance.rtol = 0.25;
+            options.merge_refine.application = OperatorApplication::certified(0.5);
+            options.merge_refine.merge_policy = merge_policy;
+            if merge_policy == MergePolicy::Exact {
+                options.merge_refine.output_depth = Some(0);
+            }
+            let result = patched_fourier_transform(
+                &state,
+                &0,
+                &axes,
+                fourier.clone(),
+                &options,
+                &mut CpuEngine::serial(),
+            )
+            .unwrap();
+            let report = result.report();
+            assert!((report.reference_scale - preimage_scale).abs() < ROUND_OFF);
+            assert!(report.application_error_bound <= 0.5 * report.absolute_tolerance);
+            assert!(report.error_bound <= report.absolute_tolerance);
+            let error = result_dense(&result)
+                .sub(&expected)
+                .unwrap()
+                .norm()
+                .unwrap();
+            assert!(
+                error <= report.error_bound + ROUND_OFF,
+                "k={k}, cap={max_bond_dim:?}, policy={merge_policy:?}: error={error:e} > bound={:e}",
+                report.error_bound
+            );
+        }
+    }
+}
+
+#[test]
+fn three_axis_compressed_fourier_certified_product_bounds_constructed_operator() {
+    let fourier = FourierOptions {
+        k: 2,
+        max_bond_dim: Some(1),
+        ..FourierOptions::forward()
+    };
+    let sites: Vec<_> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let axes: Vec<_> = (0..3)
+        .map(|axis| vec![sites[axis].clone(), sites[axis + 3].clone()])
+        .collect();
+    let tree = chain(&sites, &values(6), &[0, 1, 2, 3, 4, 5]);
+    let state = patch_first_bits(&tree, &axes);
+    let expected = constructed_reference(&tree, &sites, &axes, fourier.clone());
+    let mut options = PatchedFourierOptions::default();
+    options.tolerance.rtol = 0.3;
+    options.merge_refine.application = OperatorApplication::certified(0.5);
+    options.merge_refine.merge_policy = MergePolicy::Tolerance;
+    let result = patched_fourier_transform(
+        &state,
+        &0,
+        &axes,
+        fourier,
+        &options,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    let report = result.report();
+    assert!(report.application_error_bound <= 0.5 * report.absolute_tolerance);
+    assert!(report.error_bound <= report.absolute_tolerance);
+    let error = result_dense(&result)
+        .sub(&expected)
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(
+        error <= report.error_bound + ROUND_OFF,
+        "3-axis error={error:e} > bound={:e}",
+        report.error_bound
+    );
+}
+
+#[test]
+fn large_bond_axis_falls_back_to_fused_and_tight_memory_limit_fires() {
+    // R = 10 per axis with uncompressed k = 25 produces a 1D bond dim (~26) whose
+    // exact A^H A defect exceeds the 512 MiB cap, so the front end falls back
+    // cleanly to the fused path rather than falling back to Frobenius scaling.
+    let sites: Vec<_> = (0..20).map(|_| DynIndex::new_dyn(2)).collect();
+    let axes = vec![
+        sites.iter().step_by(2).cloned().collect::<Vec<_>>(),
+        sites.iter().skip(1).step_by(2).cloned().collect::<Vec<_>>(),
+    ];
+    let bonds: Vec<_> = (1..sites.len()).map(|_| DynIndex::new_dyn(1)).collect();
+    let chain_tensors: Vec<_> = sites
+        .iter()
+        .enumerate()
+        .map(|(i, site)| {
+            let mut indices = vec![site.clone()];
+            if i > 0 {
+                indices.push(bonds[i - 1].clone());
+            }
+            if i + 1 < sites.len() {
+                indices.push(bonds[i].clone());
+            }
+            IdxTensor::from_dense(indices, vec![1.0, 1.0]).unwrap()
+        })
+        .collect();
+    let tree = TreeTN::from_tensors(chain_tensors, (0..sites.len()).collect()).unwrap();
+    let state = partition(&tree, &[vec![]]);
+    let fourier = FourierOptions {
+        k: 25,
+        max_bond_dim: None,
+        ..FourierOptions::forward()
+    };
+    let mut options = PatchedFourierOptions::default();
+    options.tolerance.rtol = 1e-4;
+    options.merge_refine.application = OperatorApplication::certified(0.5);
+    options.merge_refine.output_depth = Some(1);
+    let result = patched_fourier_transform(
+        &state,
+        &0,
+        &axes,
+        fourier.clone(),
+        &options,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    assert!(result.report().application_error_bound <= 0.5 * result.report().absolute_tolerance);
+
+    // Caller-supplied CertifiedMemoryLimit must propagate rather than falling back.
+    options.merge_refine.application = OperatorApplication::Certified {
+        share: 0.5,
+        memory_limit: 1,
+    };
+    let error = patched_fourier_transform(
+        &state,
+        &0,
+        &axes,
+        fourier,
+        &options,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            tensor4all_quanticstransform::QuanticsTransformError::Reconstruction {
+                source: PartitionedTreeTNError::CertifiedMemoryLimit { limit_bytes: 1, .. }
+            }
+        ),
+        "{error}"
     );
 }
 

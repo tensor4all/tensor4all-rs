@@ -11,8 +11,8 @@ use std::{
 use tensor4all_core::{DynIndex, IndexLike};
 use tensor4all_partitionedtreetn::{
     reconstruction::{
-        schedule_merge_refine, schedule_merge_refine_uniform_on_lanes,
-        schedule_merge_refine_unitary_product, CoordinateGroup, MergeRefineOptions,
+        schedule_merge_refine, schedule_merge_refine_certified_product,
+        schedule_merge_refine_uniform_on_lanes, CoordinateGroup, MergeRefineOptions,
         MergeRefineResult, OperatorApplication, ReconstructionTarget, ReconstructionTolerance,
         SubsetOperatorOptions, UniformMergeRefineOptions,
     },
@@ -114,10 +114,12 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// `options.normalize` selects the scheduler's unitary scaling convention.
 /// `report().error_bound` covers reconstruction of the constructed operator;
 /// it excludes its Fourier approximation error and floating-point roundoff.
-/// Sequential certified application assumes the constructed axis operators are
-/// unitary. Normalization alone does not certify that assumption: Fourier
-/// interpolation and compression can introduce nonunitarity, and the bound
-/// excludes any resulting amplification of earlier application errors.
+/// Sequential certified application bounds each constructed axis factor's
+/// spectral norm `M_k >= ||A_k||_2`, propagates earlier pass errors through
+/// all later factors (`W_k = prod_{j > k} M_j`), and allocates pass budgets in
+/// final-output units. When a tight factor bound cannot be obtained within
+/// memory limits or amplification makes a pass budget unreachable, the front
+/// end falls back to the single fused operator.
 /// `options.max_bond_dim` limits per-axis construction, not exact layout
 /// restructuring. No total exact-DFT error bound is promised.
 /// Tolerance-driven merges do not impose a hard peak-memory ceiling: the default
@@ -196,7 +198,7 @@ where
     schedule.coordinate_groups = Some(axes.iter().cloned().map(CoordinateGroup::new).collect());
     if axes.len() >= 2
         && options.normalize
-        && matches!(schedule.application, OperatorApplication::Certified { .. })
+        && let OperatorApplication::Certified { memory_limit, .. } = schedule.application
     {
         let mut axis_selections = vec![Vec::new(); axes.len()];
         let mut axis_layouts = vec![Vec::new(); axes.len()];
@@ -216,20 +218,46 @@ where
                 &mut session,
             )?);
         }
-        let factors: Vec<_> = operators
-            .iter()
-            .zip(&axis_selections)
-            .map(|(operator, indices)| (operator, indices.as_slice()))
-            .collect();
-        return Ok(schedule_merge_refine_unitary_product(
-            &preimage,
-            center,
-            &factors,
-            &selection,
-            patched.tolerance,
-            &schedule,
-            exec,
-        )?);
+        // Only take the sequential route when the defect bound for every later
+        // factor fits comfortably within the defect budget (~512 MiB for chain
+        // defect contraction) or the caller set a tighter memory limit that
+        // should still fire normally.
+        let economical_bounds = memory_limit < (512 << 20)
+            || operators[1..]
+                .iter()
+                .zip(&axis_layouts[1..])
+                .all(|(operator, axis_layout)| {
+                    let b = operator.mpo().link_dims().into_iter().max().unwrap_or(1) as u128;
+                    let b2 = b.saturating_mul(b).saturating_add(1);
+                    let est = (axis_layout.len() as u128)
+                        .saturating_mul(128)
+                        .saturating_mul(b2.saturating_mul(b2));
+                    est <= (512 << 20)
+                });
+        if economical_bounds {
+            let factors: Vec<_> = operators
+                .iter()
+                .zip(&axis_selections)
+                .map(|(operator, indices)| (operator, indices.as_slice()))
+                .collect();
+            let subset = SubsetOperatorOptions {
+                unitary: options.normalize,
+            };
+            match schedule_merge_refine_certified_product(
+                &preimage,
+                center,
+                &factors,
+                &selection,
+                &subset,
+                patched.tolerance,
+                &schedule,
+                exec,
+            ) {
+                Ok(result) => return Ok(result),
+                Err(PartitionedTreeTNError::InvalidOptions { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
     let operator = quantics_fourier_operator_multiaxis_on_session(
         &layout,

@@ -222,10 +222,14 @@ Repeated exact transforms can grow intermediate bonds substantially. A rank
 goal is soft and does not bound the initial operator application, which is
 exact by default: its bonds are the input bond times the operator bond. Select
 `merge_refine.application` for measured or certified leaf truncation. For a
-normalized multi-axis transform, certified application performs one axis at a
-time, sharing each leaf's allowance between passes and charging the sum of their
-certificates. Exact, measured, unnormalized and one-axis applications retain the
-single-operator path.
+normalized multi-axis transform, certified application checks whether the
+constructed per-axis operators can be tightly bounded within memory limits and,
+when economical, applies them one axis at a time, bounding each factor's
+spectral norm (`||A_k||_2`) and propagating earlier pass errors through all
+later passes (`sum_k W_k e_k`). If tight factor bounds are unavailable or make a
+pass budget unreachable, it falls back to the single fused operator. Exact,
+measured, unnormalized and one-axis applications retain the single-operator
+path.
 For large transforms set an appropriate output depth/region selection and a
 merge policy. The defaults preserve exact behavior and should not
 be treated as a scalable memory policy. The small round-trip example uses a
@@ -246,9 +250,9 @@ operator, excluding operator construction error and backend roundoff. Test
 reconstruction with a stated roundoff allowance, and compare to a direct DFT
 separately. Neither `FourierOptions::tolerance` nor `normalize` certifies an
 exact-DFT error bound for the approximated operator. The sequential certified
-bound assumes the constructed axis operators are unitary; interpolation and
-compression can break unitarity, and the bound excludes any consequent
-amplification of earlier application errors.
+bound instead accounts for operator construction nonunitarity by computing a
+certified upper bound `M_k >= ||A_k||_2` per factor and weighting earlier pass
+errors by `prod_{j > k} M_j`.
 
 The runnable example transforms six k-space patches into 2D r-space
 regions, checks all sixteen values against a direct DFT, and verifies the
