@@ -11,17 +11,19 @@ mod tests;
 /// Return all nodes belonging to untouched identity subtrees that hang directly
 /// on `center`.
 ///
-/// Each element of `edges` is a directed `(child, parent)` edge of the tree
-/// rooted at `center`. The traversal builds a `parent -> children` adjacency
-/// map and explores each direct child `c` of `center`, so the result is
-/// completely independent of the order in which `edges` are listed.
+/// `edges` is a slice of directed `(child, parent)` tree edges oriented toward
+/// `center` (as produced by `edges_to_canonicalize_by_names(center)`). It takes
+/// directed `(child, parent)` pairs `&[(V, V)]` rather than an undirected edge
+/// set so each node's parent toward `center` is explicit without re-rooting the
+/// graph, while building a `parent -> children` adjacency map so the result is
+/// completely independent of the order in which `edges` are listed (it does not
+/// assume post-order).
 ///
 /// A child `c` of `center` (and all of `c`'s descendants) is marked iff every
 /// node in `c`'s subtree is present in `identity_nodes` with non-empty site
-/// index pairs. Every node in a marked subtree is passed through without
-/// factorization, so its internal bonds stay inside the skipped subtree and the
-/// subtree's root bond enters only `center`, which is never factorized by the
-/// zip-up (issue #1682).
+/// index pairs. Because the marked subtree is all-identity and every node in it
+/// is emitted without factorization, none of its interior bonds is cut and its
+/// root bond reaching `center` alters no truncation decision (issue #1682).
 pub(super) fn center_hanging_identity_subtree_nodes<I, V>(
     edges: &[(V, V)],
     center: &V,

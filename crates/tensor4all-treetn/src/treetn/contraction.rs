@@ -2425,9 +2425,10 @@ where
         let mut canonical_certified = true;
 
         // Untouched identity subtrees hanging directly on `center` (issue #1682).
-        // Derived fresh from the current `center`-rooted `edges` on every call
-        // (independent of edge listing order) so changing `ApplyOptions::center`
-        // never leaves stale marks.
+        // `edges` is the directed `(child, parent)` tree orientation toward
+        // `root_name` (from `edges_to_canonicalize_by_names`); the helper builds
+        // its own adjacency map, so it does not rely on post-order and derives
+        // fresh marks on every call when `ApplyOptions::center` changes.
         let center_identity_subtree_nodes = if form == CanonicalForm::Unitary {
             identity_passthrough::center_hanging_identity_subtree_nodes(
                 &edges,
@@ -2487,13 +2488,12 @@ where
             //    issue #1197), so no parent cutoff can drop a direction.
             // 2. `form == CanonicalForm::Unitary` and the node lies in an
             //    untouched identity subtree hanging directly on `center`
-            //    (`center_identity_subtree_nodes`, issue #1682): every node in
-            //    the marked subtree is skipped without factorization, so its
-            //    internal bonds stay inside the skipped subtree and the
-            //    subtree's root bond enters only `center`, which is never
-            //    factorized by the zip-up (`result_tensors.insert(root_name,
-            //    root_result)`). Thus no truncation decision sees a skipped
-            //    bond at any cutoff or `max_bond_dim`.
+            //    (`center_identity_subtree_nodes`, issue #1682): because the
+            //    marked subtree is all-identity, every node in it is emitted
+            //    without factorization and its root bond reaching `center`
+            //    (which the zip-up contracts without factorizing) alters no
+            //    truncation decision at any cutoff or `max_bond_dim`, even
+            //    when the operator acts on `center` or on other branches.
             //
             // Otherwise — an untouched subtree under a node that is cut —
             // skipping a node whose remainder is not unitary hands the parent's

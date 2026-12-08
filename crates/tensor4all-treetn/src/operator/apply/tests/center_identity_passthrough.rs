@@ -628,4 +628,103 @@ fn truncating_zipup_skips_single_child_untouched_subtree_under_leaf_center() {
         diff <= 1.0e-12,
         "leaf-center single-child subtree pass-through deviates from exact naive apply by {diff:e}"
     );
+
+    // Without a cap, the independent full-path reference (0 skips) agrees too.
+    let uncapped_options = ApplyOptions {
+        center: Some("site1".to_string()),
+        svd_policy: Some(SvdTruncationPolicy::new(1.0e-6)),
+        max_bond_dim: None,
+        ..ApplyOptions::zipup()
+    };
+    let uncapped_before = zipup_identity_node_skips();
+    let uncapped_result =
+        apply_linear_operator(&operator, &state, uncapped_options.clone()).unwrap();
+    assert_eq!(zipup_identity_node_skips() - uncapped_before, 3);
+    let full_ref = apply_full_path_reference(&operator, &state, "site1", &uncapped_options);
+    let ref_diff = dense_deviation(&uncapped_result, &full_ref);
+    assert!(
+        ref_diff <= 1.0e-12,
+        "leaf-center single-child subtree pass-through deviates from full path by {ref_diff:e}"
+    );
+}
+
+#[test]
+fn truncating_zipup_with_center_inside_untouched_branch_and_on_untouched_leaf() {
+    // Place `center` inside what is an untouched branch when rooted at `hub`,
+    // under `CanonicalForm::Unitary`, `svd_policy = Some(1e-6)`, `max_bond_dim = Some(2)`:
+    // 1. `center = "b0"` (interior untouched node): only its all-identity child
+    //    `b1` hangs directly on `center` (1 skip); `hub`, `d0`, `d1` lie behind
+    //    the operator-bearing child `hub` and are NOT skipped.
+    // 2. `center = "b1"` (untouched leaf with one child `b0`): its sole child
+    //    `b0` contains the operator branch via `hub`, so 0 skips fire.
+    let (raw_state, sites) = build_comb_state();
+    let operator = build_branch_operator(&sites);
+
+    let b0_options = ApplyOptions {
+        center: Some("b0".to_string()),
+        svd_policy: Some(SvdTruncationPolicy::new(1.0e-6)),
+        max_bond_dim: Some(2),
+        ..ApplyOptions::zipup()
+    };
+
+    // Canonicalized comb (bond b0-b1 has dim 2 <= cap 2): 1 skip (`b1` only),
+    // `b1` passes through unchanged, and dense matches the independent full path.
+    let canonical_state = raw_state
+        .clone()
+        .canonicalize(["a2".to_string()], Default::default())
+        .unwrap();
+    let b0_before = zipup_identity_node_skips();
+    let b0_canonical =
+        apply_linear_operator(&operator, &canonical_state, b0_options.clone()).unwrap();
+    assert_eq!(
+        zipup_identity_node_skips() - b0_before,
+        1,
+        "center = b0 skips only its direct all-identity child b1"
+    );
+    assert_node_passed_through(&b0_canonical, &canonical_state, "b1");
+    let b0_canonical_ref =
+        apply_full_path_reference(&operator, &canonical_state, "b0", &b0_options);
+    let b0_diff = dense_deviation(&b0_canonical, &b0_canonical_ref);
+    assert!(
+        b0_diff <= 1.0e-12,
+        "center = b0 canonical dense result deviates from full path by {b0_diff:e}"
+    );
+
+    // Non-canonical comb (bond b0-b1 has input dim 3 > cap 2): `b1` is still
+    // skipped and keeps its input bond dimension 3 above `max_bond_dim = Some(2)`.
+    let b0_raw_before = zipup_identity_node_skips();
+    let b0_raw = apply_linear_operator(&operator, &raw_state, b0_options).unwrap();
+    assert_eq!(zipup_identity_node_skips() - b0_raw_before, 1);
+    assert_node_passed_through(&b0_raw, &raw_state, "b1");
+    let b0_b1_edge = b0_raw
+        .edge_between(&"b0".to_string(), &"b1".to_string())
+        .unwrap();
+    assert_eq!(
+        b0_raw.bond_index(b0_b1_edge).unwrap().dim(),
+        3,
+        "skipped bond b0-b1 keeps dim 3 above max_bond_dim = 2"
+    );
+
+    // `center = "b1"` (leaf of the untouched branch with one child `b0`): the
+    // sole child subtree contains the operator, so 0 skips fire and the result
+    // matches the full path.
+    let b1_options = ApplyOptions {
+        center: Some("b1".to_string()),
+        svd_policy: Some(SvdTruncationPolicy::new(1.0e-6)),
+        max_bond_dim: Some(2),
+        ..ApplyOptions::zipup()
+    };
+    let b1_before = zipup_identity_node_skips();
+    let b1_result = apply_linear_operator(&operator, &canonical_state, b1_options.clone()).unwrap();
+    assert_eq!(
+        zipup_identity_node_skips() - b1_before,
+        0,
+        "untouched leaf center b1 has no all-identity child subtree"
+    );
+    let b1_ref = apply_full_path_reference(&operator, &canonical_state, "b1", &b1_options);
+    let b1_diff = dense_deviation(&b1_result, &b1_ref);
+    assert!(
+        b1_diff <= 1.0e-12,
+        "untouched leaf center b1 deviates from full path by {b1_diff:e}"
+    );
 }
