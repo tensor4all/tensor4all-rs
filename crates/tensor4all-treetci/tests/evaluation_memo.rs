@@ -596,6 +596,126 @@ fn assert_treetn_bit_identical<T: ScalarBits>(
     );
 }
 
+/// Relative band around recorded x86_64 Stage-2 request counts on the 7-site
+/// comb fixture (`#1690`, same mechanism as `#1447` / `#1452`).
+const COMB_STAGE2_REQUESTED_BAND: f64 = 0.05;
+
+/// Relative band around recorded x86_64 Stage-2 evicting-cache miss counts
+/// under the 6 KiB budget (`#1690`).
+const COMB_STAGE2_EVICTING_BAND: f64 = 0.10;
+
+/// Bytes of the evicting-budget comb fixture (`6 KiB`).
+const COMB_TIGHT_BUDGET_BYTES: usize = 6 * 1024;
+
+/// Assert Stage-2 request counts on the 7-site comb fixture (`[1, 4, 2, 4, 2, 4, 2]`).
+///
+/// Stage 2 reaches exact rank 8 on its first sweep (`ranks = [8, 8, 8]`,
+/// `nglobal_pivots = [0, 0, 0]`, `state.max_bond_error() == 0.0`), so its
+/// three `find_global_pivots_erased` passes compare `O(1e-16)` contraction
+/// readout rounding noise and never cross `abs_tol = 2e-13`. All three search
+/// stages therefore run (`8` random + `3` retained + `8` restart walks = `19`
+/// walks/iteration, `57` walks total, plus Stage-3 enumeration). Each
+/// `floating_zone_walk` sweep evaluates
+/// `sum_i (local_dims[i] - 1) = 0 + 3 + 1 + 3 + 1 + 3 + 1 = 12` points and
+/// stops on exact `f64` equality `max_error == prev_max_error`
+/// (`crates/tensor4all-core/src/floating_zone.rs`), so cross-architecture
+/// readout rounding shifts the total request count by an integer multiple of
+/// `12` while keeping all fixed Stage-2 contributions (`9816` local + `2760`
+/// materialization + `57` initial walk points + Stage-3 enumeration) identical:
+/// measured `14_319` on x86_64 Linux vs `14_127` (`-192 = -16 * 12`, `-1.34%`)
+/// on aarch64 macOS (run `48165041500`).
+fn assert_comb_stage2_requested_points(requested_points: usize, recorded_x86_64: usize) {
+    assert_eq!(
+        requested_points % 12,
+        recorded_x86_64 % 12,
+        "Stage-2 request count {requested_points} is not congruent mod 12 to x86_64 \
+         baseline {recorded_x86_64} (one floating_zone_walk sweep on [1,4,2,4,2,4,2] is 12 points)"
+    );
+    let recorded = recorded_x86_64 as f64;
+    assert!(
+        (requested_points as f64 - recorded).abs() <= COMB_STAGE2_REQUESTED_BAND * recorded,
+        "Stage-2 request count {requested_points} outside ±{COMB_STAGE2_REQUESTED_BAND} band \
+         around x86_64 baseline {recorded_x86_64}"
+    );
+}
+
+/// Exact `MemoTable<u64, f64>` accounting under [`COMB_TIGHT_BUDGET_BYTES`].
+///
+/// `MemoTable` (`crates/tensor4all-core/src/cached_function/memo_table.rs`)
+/// accounts `buckets * (size_of::<(u64, f64)>() + 1) + 16 = buckets * 17 + 16`
+/// bytes per allocated generation on every 64-bit architecture (`GROUP_WIDTH = 16`
+/// is constant). Under `6144` bytes, the two generations alternate between
+/// capacities `224` (`256` buckets, `4368` B) and `56` (`64` buckets, `1104` B)
+/// because `4368 + 1104 = 5472 <= 6144` while `4368 + 2192 = 6560 > 6144` and
+/// `8720 > 6144`. For any `evaluated_points > 280` with `dropped_inserts == 0`,
+/// `cached_entries`, `evicted_entries`, and `retained_bytes` are therefore exact
+/// deterministic functions of `evaluated_points`.
+fn assert_tight_budget_f64_memo_accounting(
+    stats: &tensor4all_treetci::TreeTciEvaluationStats,
+    evaluated_points: usize,
+) {
+    fn buckets_for_len(len: usize) -> usize {
+        match len {
+            0 => 0,
+            1..=3 => 4,
+            4..=7 => 8,
+            8..=14 => 16,
+            15..=28 => 32,
+            29..=56 => 64,
+            57..=112 => 128,
+            113..=224 => 256,
+            other => panic!("unexpected generation length {other} under 6 KiB f64 budget"),
+        }
+    }
+    fn table_bytes(buckets: usize) -> usize {
+        if buckets == 0 {
+            0
+        } else {
+            buckets * (std::mem::size_of::<(u64, f64)>() + 1) + 16
+        }
+    }
+
+    assert!(
+        evaluated_points > 280,
+        "expected evicting run with > 280 misses, got {evaluated_points}"
+    );
+    let q = (evaluated_points - 1) / 280;
+    let rem = (evaluated_points - 1) % 280 + 1;
+    let (expected_evicted, expected_cached, expected_retained_bytes) = if rem <= 224 {
+        (
+            (q - 1) * 280 + 224,
+            56 + rem,
+            table_bytes(64) + table_bytes(buckets_for_len(rem)),
+        )
+    } else {
+        (
+            q * 280,
+            rem,
+            table_bytes(256) + table_bytes(buckets_for_len(rem - 224)),
+        )
+    };
+
+    assert_eq!(stats.evaluated_points, evaluated_points);
+    // Fixture property: `evaluation_cache_bytes` is `Some(6 KiB)` (large enough
+    // for individual entries, so `dropped_inserts == 0`), meaning every miss
+    // triggers one evaluation. With caching disabled (`None`), `cache_misses` is 0.
+    assert_eq!(stats.cache_misses, stats.evaluated_points);
+    assert_eq!(
+        stats.cache_hits + stats.cache_misses,
+        stats.requested_points
+    );
+    assert_eq!(stats.cached_entries, expected_cached);
+    assert_eq!(stats.evicted_entries, expected_evicted);
+    assert_eq!(stats.dropped_inserts, 0);
+    assert_eq!(stats.retained_byte_limit, Some(COMB_TIGHT_BUDGET_BYTES));
+    assert_eq!(stats.retained_bytes, expected_retained_bytes);
+    assert!(stats.retained_bytes <= COMB_TIGHT_BUDGET_BYTES);
+    assert_eq!(
+        stats.evaluated_points,
+        stats.cached_entries + stats.evicted_entries + stats.dropped_inserts
+    );
+}
+
 #[test]
 fn continued_memo_eliminates_materialization_and_warm_starts_second_call_f64() {
     use rand::SeedableRng;
@@ -752,6 +872,11 @@ fn continued_memo_eliminates_materialization_and_warm_starts_second_call_f64() {
         let memo_mat_evals_root3 =
             memo_count.get() - memo_evals_1 - memo_evals_2 - memo_mat_evals_root0;
 
+        assert_eq!(standalone_opt1.ranks, vec![4, 4, 4]);
+        assert_eq!(standalone_opt1.nglobal_pivots, vec![5, 5, 0]);
+        assert_eq!(standalone_opt2.ranks, vec![8, 8, 8]);
+        assert_eq!(standalone_opt2.nglobal_pivots, vec![0, 0, 0]);
+
         assert_eq!(memo_opt1.ranks, standalone_opt1.ranks);
         assert_eq!(
             memo_opt1
@@ -785,10 +910,13 @@ fn continued_memo_eliminates_materialization_and_warm_starts_second_call_f64() {
         assert_eq!(memo_opt2.termination, standalone_opt2.termination);
 
         // Exact evaluation counts on the fixed 7-site comb fixture (512 grid points).
-        // Stage 1 is capped at rank 4 where residuals are O(1), so its 461 misses
-        // are platform-independent; Stage 2 visits the full 512-point grid (51 new
-        // misses in the warm memo), and materialization requests 920 pivot entries
-        // (0 misses in the warm memo).
+        // Stage 1 is capped at rank 4 where residuals are O(1) (~1.216 >> early_stop_tol),
+        // so every walk stops on sweep 1 and iter 2 skips global search; its 5120 requests
+        // and 461 misses are host-independent. Under the non-evicting 64 KiB budget,
+        // Stage 2 visits every point of the 512-point grid regardless of Stage-2 walk count
+        // (512 standalone misses, 51 new misses in the warm memo), and materialization
+        // requests 920 pivot entries (0 misses in the warm memo).
+        assert_eq!(standalone_opt1.evaluation.requested_points, 5120);
         assert_eq!(standalone_evals_1, 461);
         assert_eq!(standalone_evals_2, 512);
         assert_eq!(standalone_mat_evals_root0, 920);
@@ -802,15 +930,15 @@ fn continued_memo_eliminates_materialization_and_warm_starts_second_call_f64() {
         assert_treetn_bit_identical::<f64>(&memo_tn_root0, &standalone_tn_root0, 7);
         assert_treetn_bit_identical::<f64>(&memo_tn_root3, &standalone_tn_root3, 7);
 
-        // Once Stage 2 reaches exact rank 8, `floating_zone_walk` compares
-        // O(1e-16) readout rounding noise and stops on exact equality of the
-        // running maximum, so the Stage 2 request count varies by multiples of
-        // 12 (one sweep) across architectures (#1447, #1690). The memo must
-        // still see the exact same request stream as standalone on every host.
         assert_eq!(memo_opt1.evaluation, standalone_opt1.evaluation);
         assert_eq!(
             memo_opt2.evaluation.requested_points,
             standalone_opt2.evaluation.requested_points
+        );
+        let recorded_stage2_req = if use_rng { 14_283 } else { 14_319 };
+        assert_comb_stage2_requested_points(
+            standalone_opt2.evaluation.requested_points,
+            recorded_stage2_req,
         );
         let expected_requested = standalone_opt1.evaluation.requested_points
             + standalone_opt2.evaluation.requested_points
@@ -820,10 +948,12 @@ fn continued_memo_eliminates_materialization_and_warm_starts_second_call_f64() {
         assert_eq!(stats.requested_points, expected_requested);
         assert_eq!(stats.evaluated_points, 512);
         assert_eq!(stats.cache_hits, expected_requested - 512);
+        // Fixture property: 64 KiB holds all 512 entries with `dropped_inserts == 0`.
         assert_eq!(stats.cache_misses, 512);
         assert_eq!(stats.cached_entries, 512);
         assert_eq!(stats.evicted_entries, 0);
         assert_eq!(stats.dropped_inserts, 0);
+        assert_eq!(stats.retained_bytes, 17_424);
         assert_eq!(stats.retained_byte_limit, Some(64 * 1024));
         assert_eq!(memo_opt1.evaluation.evaluated_points, 461);
         assert_eq!(memo_opt2.evaluation.evaluated_points, 51);
@@ -917,10 +1047,35 @@ fn continued_memo_matches_standalone_bit_for_bit_for_complex64() {
     let memo_tn = memo.to_treetn(&memo_state, &mut memo_eval, None).unwrap();
     let m_mat_evals = memo_count.get() - m_evals_1 - m_evals_2;
 
+    assert_eq!(s1.ranks, vec![4, 4, 4]);
+    assert_eq!(s1.nglobal_pivots, vec![5, 5, 0]);
+    assert_eq!(s2.ranks, vec![8, 8, 8]);
+    assert_eq!(s2.nglobal_pivots, vec![0, 0, 0]);
     assert_eq!(m1.termination, TreeTciTermination::MaxBondDimension);
     assert_eq!(m2.termination, TreeTciTermination::Converged);
-    // The 458/54 split documents observed warm-start candidate ordering rather
-    // than an API contract.
+    assert_eq!(m1.ranks, s1.ranks);
+    assert_eq!(m2.ranks, s2.ranks);
+    assert_eq!(
+        m1.errors.iter().map(|e| e.to_bits()).collect::<Vec<_>>(),
+        s1.errors.iter().map(|e| e.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        m2.errors.iter().map(|e| e.to_bits()).collect::<Vec<_>>(),
+        s2.errors.iter().map(|e| e.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(m1.nglobal_pivots, s1.nglobal_pivots);
+    assert_eq!(m2.nglobal_pivots, s2.nglobal_pivots);
+    assert_eq!(m1.evaluation, s1.evaluation);
+    assert_eq!(
+        m2.evaluation.requested_points,
+        s2.evaluation.requested_points
+    );
+    // Stage 1 is capped at rank 4 (O(1) residual, every walk stops on sweep 1);
+    // under the non-evicting 64 KiB budget, Stage 2 visits every point of the
+    // 512-point grid regardless of Stage-2 walk sweep count, so the 458/512/54/0
+    // distinct-evaluation counts are host-independent.
+    assert_eq!(s1.evaluation.requested_points, 5112);
+    assert_comb_stage2_requested_points(s2.evaluation.requested_points, 14_295);
     assert_eq!(s_evals_1, 458);
     assert_eq!(s_evals_2, 512);
     assert_eq!(s_mat_evals, 920);
@@ -928,6 +1083,18 @@ fn continued_memo_matches_standalone_bit_for_bit_for_complex64() {
     assert_eq!(m_evals_2, 54);
     assert_eq!(m_mat_evals, 0);
     assert_treetn_bit_identical::<Complex64>(&memo_tn, &standalone_tn, 7);
+
+    let expected_requested =
+        s1.evaluation.requested_points + s2.evaluation.requested_points + s_mat_evals;
+    let stats = memo.stats();
+    assert_eq!(stats.requested_points, expected_requested);
+    assert_eq!(stats.evaluated_points, 512);
+    assert_eq!(stats.cache_hits, expected_requested - 512);
+    assert_eq!(stats.cache_misses, 512);
+    assert_eq!(stats.cached_entries, 512);
+    assert_eq!(stats.evicted_entries, 0);
+    assert_eq!(stats.dropped_inserts, 0);
+    assert_eq!(stats.retained_byte_limit, Some(64 * 1024));
 }
 
 #[test]
@@ -938,7 +1105,7 @@ fn continued_memo_with_evicting_budget_reduces_evaluations_and_stays_bit_identic
     };
 
     // Large enough to retain a subset of the 512-point grid, small enough to evict.
-    let tight_budget = 6 * 1024;
+    let tight_budget = COMB_TIGHT_BUDGET_BYTES;
     let capped_opts = TreeTciOptions {
         tolerance: 1e-13,
         max_iter: 12,
@@ -1011,6 +1178,10 @@ fn continued_memo_with_evicting_budget_reduces_evaluations_and_stays_bit_identic
     let memo_tn = memo.to_treetn(&memo_state, &mut memo_eval, None).unwrap();
     let m_mat_evals = memo_count.get() - m_evals_1 - m_evals_2;
 
+    assert_eq!(s1.ranks, vec![4, 4, 4]);
+    assert_eq!(s1.nglobal_pivots, vec![5, 5, 0]);
+    assert_eq!(s2.ranks, vec![8, 8, 8]);
+    assert_eq!(s2.nglobal_pivots, vec![0, 0, 0]);
     assert_eq!(m1.termination, TreeTciTermination::MaxBondDimension);
     assert_eq!(m2.termination, TreeTciTermination::Converged);
     assert_eq!(m1.ranks, s1.ranks);
@@ -1030,15 +1201,35 @@ fn continued_memo_with_evicting_budget_reduces_evaluations_and_stays_bit_identic
         m2.evaluation.requested_points,
         s2.evaluation.requested_points
     );
+    // Stage 1 is capped at rank 4 (O(1) residual, every walk stops on sweep 1),
+    // so its 5120 requests, 2177 misses, 273 cached entries, and 1904 evictions
+    // are exact on every host.
+    assert_eq!(s1.evaluation.requested_points, 5120);
     assert_eq!(s_evals_1, 2177);
     assert_eq!(m_evals_1, s_evals_1);
+    assert_tight_budget_f64_memo_accounting(&m1.evaluation, 2177);
+    assert_eq!(m1.evaluation.cached_entries, 273);
+    assert_eq!(m1.evaluation.evicted_entries, 1904);
+    assert_eq!(m1.evaluation.retained_bytes, 5472);
     assert_eq!(s_mat_evals, 920);
-    // Stage 2 global-search walks after reaching exact rank 8 follow O(1e-16)
-    // readout rounding noise across architectures (#1447, #1690), changing
-    // both request and eviction counts. Assert the host-independent invariants:
-    // warm-starting strictly reduces Stage 2 and materialization misses while
-    // eviction still forces some materialization misses and preserves bit-exact
-    // outputs.
+
+    // Stage 2 walk sweeps shift by multiples of 12 across architectures (#1690),
+    // which shifts two-generation eviction phase under the 6 KiB budget
+    // (x86_64: s_evals_2 = 7139, m_evals_2 = 6642, m_mat_evals = 405;
+    //  aarch64 run 48165041500: s_evals_2 = 6936, -2.84%).
+    // Pin Stage-2 request congruence + band, band Stage-2 misses, enforce strict
+    // warm-start and partial materialization reuse, and pin MemoTable's exact
+    // two-generation (224, 56) cached/evicted/retained_bytes accounting.
+    assert_comb_stage2_requested_points(s2.evaluation.requested_points, 14_319);
+    assert_tight_budget_f64_memo_accounting(&s2.evaluation, s_evals_2);
+    assert!(
+        (s_evals_2 as f64 - 7139.0).abs() <= COMB_STAGE2_EVICTING_BAND * 7139.0,
+        "s_evals_2={s_evals_2} outside ±{COMB_STAGE2_EVICTING_BAND} band around 7139"
+    );
+    assert!(
+        (m_evals_2 as f64 - 6642.0).abs() <= COMB_STAGE2_EVICTING_BAND * 6642.0,
+        "m_evals_2={m_evals_2} outside ±{COMB_STAGE2_EVICTING_BAND} band around 6642"
+    );
     assert!(
         m_evals_2 < s_evals_2,
         "m_evals_2={m_evals_2}, s_evals_2={s_evals_2}"
@@ -1054,23 +1245,9 @@ fn continued_memo_with_evicting_budget_reduces_evaluations_and_stays_bit_identic
         s1.evaluation.requested_points + s2.evaluation.requested_points + s_mat_evals;
     let stats = memo.stats();
     assert_eq!(stats.requested_points, expected_requested);
-    assert_eq!(stats.evaluated_points, memo_count.get());
     assert_eq!(stats.evaluated_points, m_evals_1 + m_evals_2 + m_mat_evals);
-    assert_eq!(
-        stats.cache_hits + stats.cache_misses,
-        stats.requested_points
-    );
-    assert_eq!(stats.cache_misses, stats.evaluated_points);
     assert!(stats.cache_hits > 0);
-    assert!(stats.cached_entries > 0 && stats.cached_entries < 512);
-    assert!(stats.evicted_entries > 0);
-    assert_eq!(stats.dropped_inserts, 0);
-    assert_eq!(stats.retained_byte_limit, Some(tight_budget));
-    assert!(stats.retained_bytes <= tight_budget);
-    assert_eq!(
-        stats.evaluated_points,
-        stats.cached_entries + stats.evicted_entries + stats.dropped_inserts
-    );
+    assert_tight_budget_f64_memo_accounting(&stats, memo_count.get());
 }
 
 #[test]
@@ -1150,6 +1327,10 @@ fn continued_memo_without_evaluation_cache_bytes_is_unchanged() {
     let memo_tn = memo.to_treetn(&memo_state, &mut memo_eval, None).unwrap();
     let m_mat_evals = memo_count.get() - m_evals_1 - m_evals_2;
 
+    assert_eq!(s1.ranks, vec![4, 4, 4]);
+    assert_eq!(s1.nglobal_pivots, vec![5, 5, 0]);
+    assert_eq!(s2.ranks, vec![8, 8, 8]);
+    assert_eq!(s2.nglobal_pivots, vec![0, 0, 0]);
     assert_eq!(s1.termination, TreeTciTermination::MaxBondDimension);
     assert_eq!(s2.termination, TreeTciTermination::Converged);
     assert_eq!(m1.termination, s1.termination);
@@ -1169,11 +1350,8 @@ fn continued_memo_without_evaluation_cache_bytes_is_unchanged() {
     assert_eq!(m1.evaluation, s1.evaluation);
     assert_eq!(m2.evaluation, s2.evaluation);
     assert_eq!(s_evals_1, 5120);
-    // Stage 2 global-search walk count depends on O(1e-16) readout rounding
-    // across architectures (#1447, #1690); with caching disabled, the memo
-    // path must still issue the exact same evaluation count as standalone.
     assert_eq!(s_evals_2, s2.evaluation.requested_points);
-    assert!(s_evals_2 > 0);
+    assert_comb_stage2_requested_points(s_evals_2, 14_319);
     assert_eq!(s_mat_evals, 920);
     assert_eq!(m_evals_1, s_evals_1);
     assert_eq!(m_evals_2, s_evals_2);
