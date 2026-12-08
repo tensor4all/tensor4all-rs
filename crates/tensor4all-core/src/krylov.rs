@@ -922,7 +922,6 @@ where
                 &basis[..subspace_dim],
                 &coefficients,
                 initial_norm,
-                options.hermitian_tol,
             )?;
             return Ok(HermitianKrylovExpmResult {
                 output,
@@ -946,7 +945,6 @@ where
         &basis[..last_subspace_dim],
         &coefficients,
         initial_norm,
-        options.hermitian_tol,
     )?;
     Ok(HermitianKrylovExpmResult {
         output,
@@ -962,7 +960,6 @@ fn finalize_hermitian_krylov_expm_output<T>(
     basis: &[T],
     coefficients: &[Complex64],
     initial_norm: f64,
-    hermitian_tol: f64,
 ) -> Result<T>
 where
     T: TensorVectorSpace,
@@ -970,7 +967,6 @@ where
     let unit_output = combine_basis_with_complex_coefficients(
         basis,
         coefficients,
-        hermitian_tol,
         "hermitian_krylov_expm_multiply",
     )?;
     unit_output
@@ -3116,11 +3112,46 @@ fn any_scalar_to_complex(value: &AnyScalar) -> Complex64 {
         .unwrap_or_else(|| Complex64::new(value.real(), 0.0))
 }
 
-fn any_scalar_from_complex(value: Complex64, tolerance: f64) -> Result<AnyScalar> {
-    if value.im.abs() <= tolerance {
-        Ok(AnyScalar::new_real(value.re))
+/// Relative imaginary-part threshold for collapsing complex Krylov combination
+/// coefficients to real scalars.
+///
+/// This is a floating-point rounding criterion scaled by the coefficient
+/// vector's Euclidean norm, independent of `hermitian_tol` (which validates
+/// Hermiticity of the projected matrix).
+const REAL_COEFFICIENT_IMAG_TOL_FACTOR: f64 = 64.0 * f64::EPSILON;
+
+fn complex_coefficients_norm(coefficients: &[Complex64]) -> f64 {
+    let max_abs = coefficients
+        .iter()
+        .map(|value| value.norm())
+        .fold(0.0_f64, f64::max);
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        return max_abs;
+    }
+    let scaled_sq_sum: f64 = coefficients
+        .iter()
+        .map(|value| {
+            let scaled = value.norm() / max_abs;
+            scaled * scaled
+        })
+        .sum();
+    max_abs * scaled_sq_sum.sqrt()
+}
+
+fn real_coefficient_imag_tol(coefficients: &[Complex64]) -> f64 {
+    let scale = complex_coefficients_norm(coefficients);
+    if scale.is_finite() {
+        REAL_COEFFICIENT_IMAG_TOL_FACTOR * scale
     } else {
-        Ok(AnyScalar::new_complex(value.re, value.im))
+        0.0
+    }
+}
+
+fn any_scalar_from_complex(value: Complex64, imag_tol: f64) -> AnyScalar {
+    if value.im == 0.0 || (value.im.is_finite() && value.im.abs() <= imag_tol) {
+        AnyScalar::new_real(value.re)
+    } else {
+        AnyScalar::new_complex(value.re, value.im)
     }
 }
 
@@ -3153,7 +3184,7 @@ where
     T: TensorVectorSpace,
     F: Fn(&T) -> Result<T>,
 {
-    let eigenvector = combine_basis_with_coefficients(basis, &ritz.coefficients, options)?;
+    let eigenvector = combine_basis_with_coefficients(basis, &ritz.coefficients)?;
     let residual_norm = hermitian_true_residual_norm(apply_a, &eigenvector, ritz.eigenvalue)?;
     let threshold = hermitian_lanczos_threshold(ritz.eigenvalue, options);
     let converged = residual_norm <= threshold;
@@ -3174,43 +3205,20 @@ where
     })
 }
 
-fn combine_basis_with_coefficients<T>(
-    basis: &[T],
-    coefficients: &[Complex64],
-    options: &HermitianLanczosOptions,
-) -> Result<T>
+fn combine_basis_with_coefficients<T>(basis: &[T], coefficients: &[Complex64]) -> Result<T>
 where
     T: TensorVectorSpace,
 {
-    anyhow::ensure!(
-        !basis.is_empty(),
-        "hermitian_lanczos_lowest_eigenpair: empty Krylov basis"
-    );
-    anyhow::ensure!(
-        basis.len() == coefficients.len(),
-        "hermitian_lanczos_lowest_eigenpair: coefficient length {} does not match basis length {}",
-        coefficients.len(),
-        basis.len()
-    );
-
-    let mut result = basis[0].scale(any_scalar_from_complex(
-        coefficients[0],
-        options.hermitian_tol,
-    )?)?;
-    for (basis_vector, coefficient) in basis.iter().zip(coefficients.iter()).skip(1) {
-        result = result.axpby(
-            AnyScalar::new_real(1.0),
-            basis_vector,
-            any_scalar_from_complex(*coefficient, options.hermitian_tol)?,
-        )?;
-    }
-    Ok(result)
+    combine_basis_with_complex_coefficients(
+        basis,
+        coefficients,
+        "hermitian_lanczos_lowest_eigenpair",
+    )
 }
 
 fn combine_basis_with_complex_coefficients<T>(
     basis: &[T],
     coefficients: &[Complex64],
-    hermitian_tol: f64,
     context: &'static str,
 ) -> Result<T>
 where
@@ -3224,12 +3232,13 @@ where
         basis.len()
     );
 
-    let mut result = basis[0].scale(any_scalar_from_complex(coefficients[0], hermitian_tol)?)?;
+    let imag_tol = real_coefficient_imag_tol(coefficients);
+    let mut result = basis[0].scale(any_scalar_from_complex(coefficients[0], imag_tol))?;
     for (basis_vector, coefficient) in basis.iter().zip(coefficients.iter()).skip(1) {
         result = result.axpby(
             AnyScalar::new_real(1.0),
             basis_vector,
-            any_scalar_from_complex(*coefficient, hermitian_tol)?,
+            any_scalar_from_complex(*coefficient, imag_tol),
         )?;
     }
     Ok(result)
