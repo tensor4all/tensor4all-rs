@@ -39,6 +39,14 @@ pub(super) enum PreparedLeafApplication<'a, V> {
     Certified(CertifiedApplyOptions),
 }
 
+impl<V> Clone for PreparedLeafApplication<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<V> Copy for PreparedLeafApplication<'_, V> {}
+
 impl<'a, V> LeafApplication<'a, V> {
     pub(super) fn prepare(
         self,

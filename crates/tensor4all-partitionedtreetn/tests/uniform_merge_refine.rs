@@ -677,6 +677,18 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
                 &opts,
             )
             .unwrap();
+            let mut bounded_opts = opts.clone();
+            bounded_opts.merge_refine.max_parallel_leaf_applications = NonZeroUsize::new(1);
+            let bounded = schedule_merge_refine_uniform_on_lanes(
+                &mut l4,
+                &preimage,
+                &0,
+                &op,
+                &selection,
+                &SubsetOperatorOptions { unitary: true },
+                &bounded_opts,
+            )
+            .unwrap();
 
             let ss = result_bit_signature_f64(&rs);
             let s1 = result_bit_signature_f64(&r1);
@@ -685,6 +697,11 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
             assert_eq!(ss, s1, "f64 serial vs 1-lane bit mismatch");
             assert_eq!(s1, s2, "f64 1-lane vs 2-lane bit mismatch");
             assert_eq!(s1, s4, "f64 1-lane vs 4-lane bit mismatch");
+            assert_eq!(s1, result_bit_signature_f64(&bounded));
+            assert_eq!(
+                format!("{:?}", r1.report()),
+                format!("{:?}", bounded.report())
+            );
             assert_eq!(r1.report().region_count, r2.report().region_count);
             assert_eq!(r1.report().additions, r4.report().additions);
             assert_eq!(

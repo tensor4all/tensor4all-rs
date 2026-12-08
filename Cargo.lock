@@ -2435,6 +2435,7 @@ dependencies = [
  "tenferro-tensor",
  "tensor4all-core",
  "tensor4all-hdf5",
+ "tensor4all-interpolativeqtt",
  "tensor4all-itensorlike",
  "tensor4all-partitionedtreetn",
  "tensor4all-quanticstransform",

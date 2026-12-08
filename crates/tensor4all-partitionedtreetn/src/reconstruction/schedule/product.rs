@@ -2,15 +2,18 @@
 
 use std::{collections::HashSet, fmt::Debug, hash::Hash};
 
+use hataori_tenferro::TenferroLanes;
 use tensor4all_core::{DynIndex, IdxTensor};
 use tensor4all_tensorbackend::ExecutionEngine;
 use tensor4all_treetn::LinearOperator;
 
 use super::super::engine::{ensure_untracked_tree, host_session};
+use super::super::lanes::{ensure_serial_cpu_lanes, run_on_one_lane};
 use super::super::{invalid, SubsetOperatorOptions};
 use super::{
-    schedule_merge_refine_on_session, MergeRefineOptions, MergeRefineResult, OperatorApplication,
-    ReconstructionTarget, ReconstructionTolerance, SubsetOperators,
+    schedule_merge_refine_on_session, schedule_merge_refine_with_execution, MergeRefineOptions,
+    MergeRefineResult, OperatorApplication, ReconstructionTarget, ReconstructionTolerance,
+    ScheduleExecution, SubsetOperators,
 };
 use crate::Result;
 
@@ -107,12 +110,41 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    validate_factors(
+        factors,
+        selection,
+        matches!(options.application, OperatorApplication::Certified { .. }),
+    )?;
+    let mut session = host_session(exec)?;
+    preimage.ensure_untracked()?;
+    for (operator, _) in factors {
+        ensure_untracked_tree(operator.mpo())?;
+    }
+    schedule_merge_refine_on_session(
+        preimage,
+        center,
+        SubsetOperators::CertifiedProduct(factors, subset),
+        selection,
+        tolerance,
+        options,
+        &mut session,
+    )
+}
+
+fn validate_factors<OperatorV>(
+    factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
+    selection: &[DynIndex],
+    certified: bool,
+) -> Result<()>
+where
+    OperatorV: Clone + Hash + Eq + Send + Sync + Debug,
+{
     if factors.len() < 2 {
         return Err(invalid(
             "a certified operator product requires at least two factors",
         ));
     }
-    if !matches!(options.application, OperatorApplication::Certified { .. }) {
+    if !certified {
         return Err(invalid(
             "a certified operator product requires certified application",
         ));
@@ -132,18 +164,110 @@ where
             "factor selections must be nonempty, disjoint, and cover the selected indices exactly",
         ));
     }
-    let mut session = host_session(exec)?;
+    Ok(())
+}
+
+/// Apply a certified product independently to input leaves on caller-owned CPU lanes.
+///
+/// This is the lane counterpart of [`schedule_merge_refine_certified_product`]:
+/// it retains the same ordered error accounting and serial merge-refine trajectory.
+/// A single lane executes the serial path. Multi-lane engines must be serial;
+/// [`MergeRefineOptions::max_parallel_leaf_applications`] limits concurrent leaf
+/// work and each leaf retains its certified memory limit.
+///
+/// # Errors
+/// Returns [`crate::PartitionedTreeTNError::InvalidOptions`] for non-serial
+/// engines in a multi-lane executor, and [`crate::PartitionedTreeTNError::LaneFanOut`]
+/// for lane failures. Also returns the errors documented by
+/// [`schedule_merge_refine_certified_product`].
+///
+/// # Examples
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     reconstruction::*, PartitionedTreeTN, SubDomainTreeTN,
+/// };
+/// use tensor4all_tensorbackend::CpuEngine;
+/// use tensor4all_partitionedtreetn::TenferroLanes;
+/// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let sites = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
+/// let tree = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(sites.clone(), vec![1.0, 2.0, 3.0, 4.0])?],
+///     vec![0usize],
+/// )?;
+/// let state = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
+/// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+/// let preimage = ReconstructionTarget::from_partition_on_lanes(&mut lanes, &state)?;
+/// let scale_op = |site: &DynIndex, factor: f64| -> Result<_, Box<dyn std::error::Error>> {
+///     let input = DynIndex::new_dyn(2);
+///     let output = DynIndex::new_dyn(2);
+///     let mpo = TreeTN::from_tensors(vec![IdxTensor::from_dense(
+///         vec![input.clone(), output.clone()], vec![factor, 0.0, 0.0, factor],
+///     )?], vec![0usize])?;
+///     Ok(LinearOperator::new(mpo,
+///         [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
+///         [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into()))
+/// };
+/// let (left, right) = (scale_op(&sites[0], 1.0)?, scale_op(&sites[1], 2.0)?);
+/// let factors = [(&left, &sites[0..1]), (&right, &sites[1..2])];
+/// let options = MergeRefineOptions {
+///     application: OperatorApplication::certified(0.5), ..Default::default()
+/// };
+/// let result = schedule_merge_refine_certified_product_on_lanes(
+///     &mut lanes, &preimage, &0, &factors, &sites, &SubsetOperatorOptions { unitary: true },
+///     ReconstructionTolerance { rtol: 1e-8, atol: 0.0 }, &options,
+/// )?;
+/// assert!(result.report().application_error_bound <= 0.5 * result.report().absolute_tolerance);
+/// assert!((result.into_partition()?.norm()? - 2.0 * 30.0_f64.sqrt()).abs() < 1e-10);
+/// # Ok(())
+/// # }
+/// ```
+#[allow(clippy::too_many_arguments)] // INVARIANT: mirrors the serial API and adds the executor.
+pub fn schedule_merge_refine_certified_product_on_lanes<V, OperatorV>(
+    lanes: &mut TenferroLanes,
+    preimage: &ReconstructionTarget<V>,
+    center: &V,
+    factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
+    selection: &[DynIndex],
+    subset: &SubsetOperatorOptions,
+    tolerance: ReconstructionTolerance,
+    options: &MergeRefineOptions<V>,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    validate_factors(
+        factors,
+        selection,
+        matches!(options.application, OperatorApplication::Certified { .. }),
+    )?;
+    ensure_serial_cpu_lanes(lanes, "schedule_merge_refine_certified_product_on_lanes")?;
     preimage.ensure_untracked()?;
     for (operator, _) in factors {
         ensure_untracked_tree(operator.mpo())?;
     }
-    schedule_merge_refine_on_session(
+    if lanes.lane_count() == 1 {
+        return run_on_one_lane(lanes, |session| {
+            schedule_merge_refine_on_session(
+                preimage,
+                center,
+                SubsetOperators::CertifiedProduct(factors, subset),
+                selection,
+                tolerance,
+                options,
+                session,
+            )
+        });
+    }
+    schedule_merge_refine_with_execution(
         preimage,
         center,
         SubsetOperators::CertifiedProduct(factors, subset),
         selection,
         tolerance,
         options,
-        &mut session,
+        &mut ScheduleExecution::Lanes(lanes),
     )
 }
