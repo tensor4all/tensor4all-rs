@@ -196,6 +196,59 @@ fn sum_out_identity_legs<T: TensorLike>(
 /// Empty for every other contract caller.
 pub(crate) type IdentityNodes<I, V> = HashMap<V, Vec<(I, I)>>;
 
+/// Nodes in untouched identity subtrees hanging directly on `center`.
+///
+/// Given the `center`-rooted post-order `(child, parent)` `edges`, a child `c`
+/// of `center` defines a marked subtree when every node in `c`'s subtree
+/// (including `c`) is in `identity_nodes` with non-empty site index pairs.
+/// Because `center` is never factorized by the zip-up, skipping those nodes
+/// never alters any truncation decision (issue #1682).
+fn center_hanging_identity_subtree_nodes<I, V>(
+    edges: &[(V, V)],
+    center: &V,
+    identity_nodes: &IdentityNodes<I, V>,
+) -> HashSet<V>
+where
+    V: Clone + Hash + Eq,
+{
+    if identity_nodes.is_empty() || edges.is_empty() {
+        return HashSet::new();
+    }
+
+    // Bottom-up pass (post-order): a non-root node's subtree is all-identity
+    // iff the node itself is a skippable identity node and all of its children
+    // have all-identity subtrees.
+    let mut subtree_is_all_identity: HashMap<&V, bool> = HashMap::with_capacity(edges.len());
+    for (child, parent) in edges {
+        let child_is_skippable = identity_nodes
+            .get(child)
+            .is_some_and(|pairs| !pairs.is_empty());
+        let child_all_identity =
+            child_is_skippable && *subtree_is_all_identity.get(child).unwrap_or(&true);
+        subtree_is_all_identity.insert(child, child_all_identity);
+        if parent != center {
+            let entry = subtree_is_all_identity.entry(parent).or_insert(true);
+            *entry &= child_all_identity;
+        }
+    }
+
+    // Top-down pass (reverse post-order): mark every child `c` of `center`
+    // whose whole subtree is all-identity, and every descendant of `c`.
+    let mut marked = HashSet::new();
+    for (child, parent) in edges.iter().rev() {
+        let in_marked_subtree = if parent == center {
+            *subtree_is_all_identity.get(child).unwrap_or(&false)
+        } else {
+            marked.contains(parent)
+        };
+        if in_marked_subtree {
+            marked.insert(child.clone());
+        }
+    }
+
+    marked
+}
+
 fn zipup_factorize_options(
     alg: FactorizeAlg,
     canonical: Canonical,
@@ -2423,6 +2476,15 @@ where
         // towards its parent. Otherwise leave all canonical metadata unset.
         let mut canonical_certified = true;
 
+        // Untouched identity subtrees hanging directly on `center` (issue #1682).
+        // Derived fresh from the current `center`-rooted `edges` on every call
+        // so changing `ApplyOptions::center` never leaves stale marks.
+        let center_identity_subtree_nodes = if form == CanonicalForm::Unitary {
+            center_hanging_identity_subtree_nodes(&edges, &root_name, identity_nodes)
+        } else {
+            HashSet::new()
+        };
+
         // 8. Process edges from leaves towards root
         for (source_name, destination_name) in &edges {
             // Get tensors from both networks
@@ -2467,20 +2529,33 @@ where
             // remainder over a bond that is the state's own, because an identity
             // factor adds no rank.
             //
-            // That is only a relabeling of the parent's view where the
-            // factorization it replaces was exact (issue #1197). Skipping a node
-            // whose remainder is not unitary hands the parent's cutoff a
-            // differently scaled matrix and can drop a direction the untouched
-            // subtree makes dominant — a leaf with `diag(1e-8, 1e8)` under a hub
-            // with `diag(1, 1e-8)` then loses an amplitude of 1 at `rtol = 1e-6`.
-            // `zipup_is_exact` decides; a node it rejects keeps the ordinary
-            // contraction and factorization, as does a node that receives a
-            // remainder from an operator-bearing child.
+            // That is safe in two cases:
+            // 1. The factorization it replaces was exact (`zipup_is_exact`,
+            //    issue #1197), so no parent cutoff can drop a direction.
+            // 2. `form == CanonicalForm::Unitary` and the node lies in an
+            //    untouched identity subtree hanging directly on `center`
+            //    (`center_identity_subtree_nodes`, issue #1682): its bond
+            //    enters only `center`, which is never factorized by the zip-up,
+            //    so no truncation decision sees a skipped bond at any cutoff or
+            //    `max_bond_dim`.
+            //
+            // Otherwise — an untouched subtree under a node that is cut —
+            // skipping a node whose remainder is not unitary hands the parent's
+            // cutoff a differently scaled matrix and can drop a direction the
+            // untouched subtree makes dominant: a leaf with `diag(1e-8, 1e8)`
+            // under a hub with `diag(1, 1e-8)` then loses an amplitude of 1 at
+            // `rtol = 1e-6`. Such nodes keep the ordinary contraction and
+            // factorization, as does any node that receives a remainder from an
+            // operator-bearing child.
             //
             // The parent's copy of the emitted node's identity bond is left
             // without a partner, so it is recorded and summed out when the parent
             // is processed.
-            if is_leaf && zipup_is_exact(form, svd_policy, max_bond_dim) {
+            if is_leaf
+                && (zipup_is_exact(form, svd_policy, max_bond_dim)
+                    || (form == CanonicalForm::Unitary
+                        && center_identity_subtree_nodes.contains(source_name)))
+            {
                 if let Some(pairs) = identity_nodes
                     .get(source_name)
                     .filter(|pairs| !pairs.is_empty())

@@ -327,18 +327,22 @@ impl<V> ApplyOptions<V> {
 /// emits the bond the state already has there; the skip keeps that bond instead
 /// of rebuilding it.
 ///
-/// The pass-through is an opt-in for exactness and nothing else. It happens only
-/// when `options.svd_policy` is `Some(policy)` with `policy.threshold == 0.0`
-/// (so no factorization in the zip-up can drop a direction) and
-/// `options.max_bond_dim` is `None`; a zero threshold under either scaling
-/// qualifies. An absent policy does **not** qualify: it resolves to the
-/// process-wide default cutoff, which is a mutable global, so reading silence as
-/// "no truncation" would let the skip change a caller's numerics without them
-/// asking. A non-zero threshold does not qualify either, even on a node the state
-/// certifies as isometric toward the centre: the isometry argument holds for that
-/// node, but it is not a property the caller requested. The same exact request
-/// also makes the zip-up factorize every node it does not pass through by
-/// untruncated QR instead of SVD, on both schedules.
+/// The pass-through fires in two cases on the general tree schedule:
+///
+/// - **Exact request**: `options.svd_policy` is `Some(policy)` with
+///   `policy.threshold == 0.0` (so no factorization in the zip-up can drop a
+///   direction) and `options.max_bond_dim` is `None`; a zero threshold under
+///   either scaling qualifies. An absent policy does **not** qualify as exact:
+///   it resolves to the process-wide default cutoff, which is a mutable global.
+///   The same exact request also makes the zip-up factorize every node it does
+///   not pass through by untruncated QR instead of SVD, on both schedules.
+/// - **Untouched subtrees hanging directly on `center`**: for any `svd_policy`
+///   and any `max_bond_dim`, any child of the zip-up `center` (in the
+///   center-rooted orientation) whose entire subtree consists of identity gap
+///   nodes is passed through. Its bond enters only `center`, which is never
+///   factorized by the zip-up, so no truncation decision sees a skipped bond
+///   (#1682). An untouched subtree under a node that is cut still requires an
+///   exact request.
 ///
 /// A passed-through tensor retains its input canonical certificate only when
 /// the state records the unitary form and its bond points towards the requested
