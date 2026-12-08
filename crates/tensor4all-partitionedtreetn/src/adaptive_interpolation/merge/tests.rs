@@ -689,7 +689,10 @@ fn without_a_merge_the_error_is_the_runs_and_reassembles_bit_for_bit() {
     assert_eq!(reassembled, before);
 
     let patches = result.partition.len();
-    let merged = merge_siblings(result, &0, &SiblingMergeOptions::new()).unwrap();
+    // Cap at 1 so every nonzero sibling sum is rejected by cap (max_bond_dim >= 1)
+    // and this test exercises the zero-merge path deterministically.
+    let merged =
+        merge_siblings(result, &0, &SiblingMergeOptions::new().with_max_bond_dim(1)).unwrap();
     assert!(merged.merge.merges.is_empty());
     assert!(merged.merge.rejected_by_cap > 0);
     assert_eq!(merged.partition.len(), patches);
