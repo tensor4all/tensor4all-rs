@@ -1,0 +1,1 @@
+- `tensor4all-partitionedtreetn`: `PartitionedTreeTN::contract`, `contract_selected`, `contract_on_lanes`, and `contract_selected_on_lanes` now truncate a single exact unit-bond contribution when its bond dimension exceeds `ContractionOptions::max_bond_dim`, while keeping already-bounded single contributions on the zero-SVD exact fast path (#1666).
