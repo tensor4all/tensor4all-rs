@@ -864,6 +864,16 @@ where
         Self::build_exact_sum(first, terms, engine)
     }
 
+    /// Validate and build an exact sum on the caller's explicit session.
+    pub(crate) fn exact_sum_on_session(
+        terms: &[&Self],
+        engine: SumEngine,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<Self> {
+        Self::validate_sum_terms(terms)?;
+        Self::exact_sum_checked_on_session(terms, engine, session)
+    }
+
     /// [`exact_sum`](Self::exact_sum), refused before anything is allocated
     /// when [`ensure_exact_sum_within`](Self::ensure_exact_sum_within) refuses
     /// it.
