@@ -6,7 +6,7 @@ use num_complex::Complex64;
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, IndexLike, TensorIndex};
 use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_treetn::{
-    apply_linear_operator_certified_to_indices_on_session,
+    apply_linear_operator_certified_to_indices_on_session, bind_linear_operator_indices,
     contraction::{contract_local_exact_on_session, ContractionTopology},
     LinearOperator, TreeTN, TreeTNOperationError,
 };
@@ -305,7 +305,9 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             let fused = operator
                 .fuse_to_on_session(&plan.target, session)
                 .map_err(merging)?;
-            prepared_factors.push((fused, plan.input_pairs, plan.output_pairs));
+            let bound = bind_linear_operator_indices(&fused, &plan.input_pairs, &plan.output_pairs)
+                .map_err(|error| PartitionedTreeTNError::tree(error.to_string()))?;
+            prepared_factors.push(bound);
         }
 
         let application_budget = finite(share * absolute_allowance(tolerance, scale)?)?;
@@ -326,7 +328,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             let leaf_budget = options
                 .budget
                 .min(remaining_budget(application_budget, total_error));
-            for (position, (operator, inputs, outputs)) in prepared_factors.iter().enumerate() {
+            for (position, operator) in prepared_factors.iter().enumerate() {
                 let remaining = remaining_budget(leaf_budget, error);
                 let rem_passes = (prepared_factors.len() - position) as f64;
                 let weight = weights[position];
@@ -334,8 +336,8 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
                 let certified = apply_linear_operator_certified_to_indices_on_session(
                     operator,
                     &data,
-                    inputs,
-                    outputs,
+                    &[],
+                    &[],
                     tensor4all_treetn::CertifiedApplyOptions::new(budget)
                         .with_memory_limit(options.memory_limit),
                     session,

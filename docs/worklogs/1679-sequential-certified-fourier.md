@@ -27,6 +27,24 @@
   single fused operator rather than publishing a loose or unreachable sequential
   certificate.
 
+- Pre-bind each per-axis factor operator's site indices once before the leaf
+  loop in `prepare_certified_product_images_on_session`.
+- Replace the forward sweep's two full dense SVDs (`full_rank` +
+  `factorize`) in `certified_sweep` with a single `svd_with_rank` pass
+  (`factorize_svd_with_rank_on_session`), keeping a fallback retry loop if a
+  rounding retry would exceed `share`, and route compact structured-delta gap
+  contractions in `SessionViewLeaves::site_block` through
+  `apply_structured_delta_block` when no single-to-double precision promotion
+  is needed.
+- Analysis of the remaining `step_y` cost: after the first Fourier axis
+  transform (`step_x`), intermediate bond dimensions grow before the second
+  pass (`step_y`), and ~70–85% of `certified_sweep` time sits in the backward
+  exact QR pass (`tenferro::Session::qr`, which materializes both `Q` and `R`).
+  Eliminating the redundant second forward SVD reduced per-sweep forward SVD
+  work (`R = 14`: `7.486s -> 7.292s`; `R = 20`: `9.288s -> 9.032s`); further
+  large reductions in `step_y` would require R-only QR / rank-revealing QR
+  support in the `tenferro` backend rather than TT-layer changes.
+
 ## Verification conclusions and constraints
 
 - Unit and dense-reference regression tests verify exact unitarity, scaled
@@ -36,9 +54,12 @@
   3D with `MergePolicy::Exact` and `MergePolicy::Tolerance`, and fused fallback.
 - Release-mode measurements (`cargo run --release --example patched_fourier_large --features partitioned`):
   - 2D interleaved `R = 10`, `certified(0.5)`: fused `287.670s` vs sequential
-    `3.453s` (`83.3×` speedup), `sample_error = 2.556e-9 <= bound = 1.026e-6`,
-    peak RSS `2.2 GiB`.
-  - 2D interleaved `R = 14`, `certified(0.5)`: sequential `7.486s`,
-    `sample_error = 8.444e-11 <= bound = 1.072e-6`, peak RSS `0.1 GiB`.
-  - 2D interleaved `R = 20`, `certified(0.5)`: sequential `9.288s`,
-    `sample_error = 1.420e-11 <= bound = 1.117e-6`, peak RSS `0.2 GiB`.
+    `3.453s` (`83.3×` speedup, `frontend-only` sequential `3.469s`, peak RSS
+    `0.1 GiB`), `sample_error = 2.556e-9 <= bound = 1.026e-6`, paired peak RSS
+    `2.2 GiB`.
+  - 2D interleaved `R = 14`, `certified(0.5)`: sequential `7.292s` (improved
+    from `7.486s`), `sample_error = 8.444e-11 <= bound = 1.072e-6`, peak RSS
+    `0.1 GiB`.
+  - 2D interleaved `R = 20`, `certified(0.5)`: sequential `9.032s` (improved
+    from `9.288s`), `sample_error = 1.420e-11 <= bound = 1.117e-6`, peak RSS
+    `0.2 GiB`.
