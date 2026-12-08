@@ -468,7 +468,9 @@ pub struct TreeTciOptions {
     /// construction with `CacheKeyError::Overflow`. Callback errors and wrong
     /// output lengths are never cached. The cache belongs to this run, is
     /// shared across updates/searches/final materialization, and is dropped
-    /// at return. Bytes count the retained tables (buckets, entries, control
+    /// at return; use [`crate::TreeTciEvaluationMemo`] to keep it across
+    /// continued optimization calls and a following materialization. Bytes count
+    /// the retained tables (buckets, entries, control
     /// bytes): the limit bounds those tables, not the transient per-call batch
     /// buffers (which grow with the points of one call), and not RSS overall.
     pub evaluation_cache_bytes: Option<usize>,
@@ -663,6 +665,11 @@ where
 /// including the final-iteration global-search skip. It need not match one
 /// longer run. A failing evaluator can leave a partially updated state.
 ///
+/// Any cache configured by [`TreeTciOptions::evaluation_cache_bytes`] belongs to
+/// this call and is dropped on return; drive continued calls and final
+/// materialization through [`crate::TreeTciEvaluationMemo`] to keep one memo
+/// warm across calls and into [`crate::TreeTciEvaluationMemo::to_treetn`].
+///
 /// # Errors
 ///
 /// Returns [`TreeTciError::InvalidConfiguration`](crate::TreeTciError::InvalidConfiguration)
@@ -841,6 +848,11 @@ where
 /// including the final-iteration global-search skip. It need not match one
 /// longer run. A failing evaluator can leave a partially updated state.
 ///
+/// Any cache configured by [`TreeTciOptions::evaluation_cache_bytes`] belongs to
+/// this call and is dropped on return; drive continued calls and final
+/// materialization through [`crate::TreeTciEvaluationMemo`] to keep one memo
+/// warm across calls and into [`crate::TreeTciEvaluationMemo::to_treetn`].
+///
 /// # Errors
 /// Returns [`TreeTciError::InvalidConfiguration`](crate::TreeTciError::InvalidConfiguration)
 /// for invalid options, and [`TreeTciError::Operation`](crate::TreeTciError::Operation)
@@ -962,7 +974,7 @@ impl RandomStreams<'_> {
 /// `TreeTciOptions::validate` is shape-independent; this check needs the
 /// state's local dimensions. It runs before any sweep, so an invalid start
 /// fails without evaluating the target.
-fn validate_global_search_starts(
+pub(crate) fn validate_global_search_starts(
     options: &TreeTciOptions,
     local_dims: &[usize],
 ) -> TreeTciResult<()> {

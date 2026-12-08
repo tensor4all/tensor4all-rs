@@ -1726,22 +1726,34 @@ where
     schedule_merge_refine_on_session(
         preimage,
         center,
-        operator,
+        SubsetOperators::Single(operator, subset),
         selection,
-        subset,
         tolerance,
         options,
         &mut session,
     )
 }
 
+enum SubsetOperators<'a, OperatorV>
+where
+    OperatorV: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    Single(
+        &'a LinearOperator<IdxTensor, OperatorV>,
+        &'a SubsetOperatorOptions,
+    ),
+    CertifiedProduct(
+        &'a [(&'a LinearOperator<IdxTensor, OperatorV>, &'a [DynIndex])],
+        &'a SubsetOperatorOptions,
+    ),
+}
+
 #[allow(clippy::too_many_arguments)] // The session follows the schedule arguments.
 fn schedule_merge_refine_on_session<V, OperatorV>(
     preimage: &ReconstructionTarget<V>,
     center: &V,
-    operator: &LinearOperator<IdxTensor, OperatorV>,
+    operators: SubsetOperators<'_, OperatorV>,
     selection: &[DynIndex],
-    subset: &SubsetOperatorOptions,
     tolerance: ReconstructionTolerance,
     options: &MergeRefineOptions<V>,
     session: &mut Session<'_>,
@@ -1851,14 +1863,25 @@ where
             tolerance,
         },
     };
-    let prepared = preimage.prepare_subset_images_on_session(
-        center,
-        operator,
-        selection,
-        subset,
-        application,
-        session,
-    )?;
+    let prepared = match operators {
+        SubsetOperators::Single(operator, subset) => preimage.prepare_subset_images_on_session(
+            center,
+            operator,
+            selection,
+            subset,
+            application,
+            session,
+        )?,
+        SubsetOperators::CertifiedProduct(factors, subset) => preimage
+            .prepare_certified_product_images_on_session(
+                center,
+                factors,
+                selection,
+                subset,
+                application,
+                session,
+            )?,
+    };
     let execution = &mut MergeExecution::Session(session);
     let super::target::PreparedImages { images, scale } = prepared;
     let allowance = absolute_allowance(tolerance, scale)?;
@@ -2734,9 +2757,12 @@ where
     }
 }
 
+mod product;
 mod spectators;
 mod tolerance;
 mod uniform;
+
+pub use product::schedule_merge_refine_certified_product;
 
 pub use uniform::{
     schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes,

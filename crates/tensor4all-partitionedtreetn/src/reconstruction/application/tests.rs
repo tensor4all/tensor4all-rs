@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn remaining_budget_never_overspends_and_handles_zero() {
+    assert_eq!(remaining_budget(1.0, 0.0), 1.0);
+    assert_eq!(remaining_budget(1.0, 1.0), 0.0);
+    assert_eq!(remaining_budget(1.0, 2.0), 0.0);
+    assert_eq!(remaining_budget(f64::from_bits(1), f64::from_bits(1)), 0.0);
+    for (budget, spent) in [(1.0, 0.1), (1e-200, 1e-201), (1e200, 1e199)] {
+        let remaining = remaining_budget(budget, spent);
+        assert!(spent + remaining <= budget);
+        assert!(remaining < budget - spent);
+    }
+}
+
+#[test]
 fn certified_failures_map_to_the_scheduler_error_kinds() {
     let memory = certified_failure(CertifiedApplyError::MemoryLimit {
         estimated_bytes: 9_705_853_056,

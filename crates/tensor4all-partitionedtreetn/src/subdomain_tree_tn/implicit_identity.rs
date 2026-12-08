@@ -694,6 +694,9 @@ where
     // Apply truncation per `options` when not exempt as a unit-bond partition pair.
     // `options.method` is intentionally not consulted on this implicit-identity path:
     // touched nodes are contracted exactly and truncated under `max_bond_dim`/`svd_policy`.
+    // Single unit-bond contributions exceeding `max_bond_dim` on touched/explicit
+    // internal edges are truncated in group accumulation so multi-contribution
+    // groups are never double-truncated before summation.
     let needs_truncation =
         !exact_unit_bonds || (left.max_bond_dim() > 1 && right.max_bond_dim() > 1);
     if needs_truncation
@@ -742,6 +745,136 @@ where
     }
 
     Ok(Some((tree, out_implicit_opt)))
+}
+
+/// Check whether any internal edge with both endpoints in `region` has bond
+/// dimension strictly greater than `cap`.
+fn region_exceeds_cap<V>(tree: &TreeTN<IdxTensor, V>, region: &BTreeSet<V>, cap: usize) -> bool
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug + Ord,
+{
+    for u in region {
+        for v in region {
+            if u < v {
+                if let Some(edge) = tree.edge_between(u, v) {
+                    if let Some(bond) = tree.bond_index(edge) {
+                        if bond.dim > cap {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Apply targeted implicit-identity truncation to a single unit-bond
+/// contribution when any touched/explicit internal edge exceeds
+/// `options.max_bond_dim`, leaving already-bounded touched edges zero-SVD
+/// even when untouched edges exceed `max_bond_dim`.
+pub(crate) fn truncate_single_unit_bond_implicit_identity<V>(
+    single: &mut SubDomainTreeTN<V>,
+    left: &SubDomainTreeTN<V>,
+    right: &SubDomainTreeTN<V>,
+    center: &V,
+    options: &ContractionOptions,
+    mut session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
+) -> Result<()>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug + Ord,
+{
+    let Some(cap) = options.max_bond_dim else {
+        return Ok(());
+    };
+    let remask = |tree: TreeTN<IdxTensor, V>,
+                  projector: &Projector,
+                  session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>|
+     -> Result<TreeTN<IdxTensor, V>> {
+        if projector.is_empty() {
+            return Ok(tree);
+        }
+        match session {
+            Some(sess) => super::rebuild_masked_tree_on_session(&tree, projector, sess),
+            None => super::rebuild_masked_tree(&tree, projector),
+        }
+    };
+    let trunc_opts = truncation_options_from_contraction(options);
+    if let Some(imp_set) = single.implicit_identity_nodes().cloned() {
+        let explicit: BTreeSet<V> = single
+            .data()
+            .node_names()
+            .into_iter()
+            .filter(|n| !imp_set.contains(n))
+            .collect();
+        if !region_exceeds_cap(single.data(), &explicit, cap) {
+            return Ok(());
+        }
+        let tree = truncate_explicit_components(
+            single.data(),
+            &imp_set,
+            center,
+            trunc_opts,
+            session.as_deref_mut(),
+            "contract",
+        )?;
+        let tree = remask(tree, single.projector(), session)?;
+        single.replace_data_preserving_implicit(tree)?;
+        return Ok(());
+    }
+    if !left.has_implicit_identity_nodes() && right.has_implicit_identity_nodes() {
+        let touched: BTreeSet<V> = single
+            .data()
+            .node_names()
+            .into_iter()
+            .filter(|n| !right.is_implicit_identity(n))
+            .collect();
+        if !region_exceeds_cap(single.data(), &touched, cap) {
+            return Ok(());
+        }
+        let mut tree = single.data().clone();
+        truncate_touched_region(
+            &mut tree,
+            left.data(),
+            &touched,
+            center,
+            trunc_opts,
+            session.as_deref_mut(),
+        )?;
+        let tree = remask(tree, single.projector(), session)?;
+        single.replace_data_preserving_implicit(tree)?;
+        return Ok(());
+    }
+    if left.has_implicit_identity_nodes() && !right.has_implicit_identity_nodes() {
+        let touched: BTreeSet<V> = single
+            .data()
+            .node_names()
+            .into_iter()
+            .filter(|n| !left.is_implicit_identity(n))
+            .collect();
+        if !region_exceeds_cap(single.data(), &touched, cap) {
+            return Ok(());
+        }
+        let mut tree = single.data().clone();
+        truncate_touched_region(
+            &mut tree,
+            right.data(),
+            &touched,
+            center,
+            trunc_opts,
+            session.as_deref_mut(),
+        )?;
+        let tree = remask(tree, single.projector(), session)?;
+        single.replace_data_preserving_implicit(tree)?;
+        return Ok(());
+    }
+    if single.max_bond_dim() > cap {
+        match session {
+            Some(sess) => single.truncate_on_session(center, trunc_opts, sess)?,
+            None => single.truncate(center, trunc_opts)?,
+        }
+    }
+    Ok(())
 }
 
 /// Build an identity matrix tensor of `kind` on `(s0, s1)` with the given dim-1 bonds.

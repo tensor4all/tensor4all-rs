@@ -265,4 +265,288 @@ fn a_certified_application_on_a_branched_state_is_rejected() {
             if reason.contains("chain")),
         "{error}"
     );
+    let left = random_operator(&selection[..1], real, &mut random);
+    let right = random_operator(&selection[1..], real, &mut random);
+    let factors = [(&left, &selection[..1]), (&right, &selection[1..])];
+    let error = schedule_merge_refine_certified_product(
+        &preimage,
+        &0,
+        &factors,
+        &selection,
+        &SubsetOperatorOptions { unitary: true },
+        ReconstructionTolerance {
+            rtol: 1e-3,
+            atol: 0.0,
+        },
+        &MergeRefineOptions {
+            application: OperatorApplication::certified(0.5),
+            ..Default::default()
+        },
+        &mut CpuEngine::serial(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, PartitionedTreeTNError::InvalidOptions { reason, .. }
+        if reason.contains("chain")),
+        "{error}"
+    );
+}
+
+#[test]
+fn certified_product_rejects_invalid_factors_and_application_modes() {
+    let case = case(real);
+    let selected = &case.selection;
+    let operator = &case.operator;
+    let other = DynIndex::new_dyn(2);
+    let unknown = [other];
+    let subset = SubsetOperatorOptions { unitary: true };
+    let options = MergeRefineOptions {
+        application: OperatorApplication::certified(0.5),
+        ..Default::default()
+    };
+    let tolerance = ReconstructionTolerance {
+        rtol: 0.1,
+        atol: 0.0,
+    };
+    let invalid_sets: Vec<Vec<_>> = vec![
+        vec![],
+        vec![(operator, selected.as_slice())],
+        vec![(operator, &selected[..2]), (operator, &selected[1..])],
+        vec![(operator, &selected[..1]), (operator, &selected[1..3])],
+        vec![(operator, &selected[..]), (operator, &[])],
+        vec![(operator, &selected[..]), (operator, &unknown)],
+    ];
+    for factors in invalid_sets {
+        let error = schedule_merge_refine_certified_product(
+            &case.preimage,
+            &0,
+            &factors,
+            selected,
+            &subset,
+            tolerance,
+            &options,
+            &mut CpuEngine::serial(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, PartitionedTreeTNError::InvalidOptions { .. }),
+            "{error}"
+        );
+    }
+    let factors = [(operator, &selected[..2]), (operator, &selected[2..])];
+    for application in [
+        OperatorApplication::Exact,
+        OperatorApplication::Measured(ApplyOptions::zipup()),
+    ] {
+        let options = MergeRefineOptions {
+            application,
+            ..Default::default()
+        };
+        let error = schedule_merge_refine_certified_product(
+            &case.preimage,
+            &0,
+            &factors,
+            selected,
+            &subset,
+            tolerance,
+            &options,
+            &mut CpuEngine::serial(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, PartitionedTreeTNError::InvalidOptions { reason, .. }
+            if reason.contains("certified")),
+            "{error}"
+        );
+    }
+    let duplicate = [selected[0].clone(), selected[0].clone()];
+    let error = schedule_merge_refine_certified_product(
+        &case.preimage,
+        &0,
+        &factors,
+        &duplicate,
+        &subset,
+        tolerance,
+        &options,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, PartitionedTreeTNError::InvalidOptions { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn certified_product_preserves_the_certified_memory_limit() {
+    let case = case(real);
+    let selected = &case.selection;
+    let mut random = ChaCha8Rng::seed_from_u64(0x1679);
+    let left = random_operator(&selected[..2], real, &mut random);
+    let right = random_operator(&selected[2..], real, &mut random);
+    let factors = [(&left, &selected[..2]), (&right, &selected[2..])];
+    let options = MergeRefineOptions {
+        application: OperatorApplication::Certified {
+            share: 0.5,
+            memory_limit: 1,
+        },
+        ..Default::default()
+    };
+    let error = schedule_merge_refine_certified_product(
+        &case.preimage,
+        &0,
+        &factors,
+        selected,
+        &SubsetOperatorOptions { unitary: true },
+        ReconstructionTolerance {
+            rtol: 0.1,
+            atol: 0.0,
+        },
+        &options,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, PartitionedTreeTNError::CertifiedMemoryLimit {
+        estimated_bytes, limit_bytes: 1, ..
+    } if estimated_bytes > 1),
+        "{error}"
+    );
+}
+
+fn sequential_dense_reference(
+    factors: &[(
+        &tensor4all_treetn::LinearOperator<IdxTensor, usize>,
+        &[DynIndex],
+    )],
+    state: &TreeTN<IdxTensor, usize>,
+) -> IdxTensor {
+    let mut dense_state = state.to_dense().unwrap();
+    for &(operator, slice) in factors {
+        let mut dense_op = operator.mpo().to_dense().unwrap();
+        let mut outputs = Vec::with_capacity(slice.len());
+        for (node, site) in slice.iter().enumerate() {
+            let input = &operator.get_input_mapping(&node).unwrap().internal_index;
+            let output = &operator.get_output_mapping(&node).unwrap().internal_index;
+            let fresh = DynIndex::new_dyn(site.dim);
+            dense_op = dense_op
+                .replaceind(input, site)
+                .unwrap()
+                .replaceind(output, &fresh)
+                .unwrap();
+            outputs.push(fresh);
+        }
+        dense_state = tensor4all_core::contract(&[&dense_state, &dense_op]).unwrap();
+        for (fresh, site) in outputs.iter().zip(slice) {
+            dense_state = dense_state.replaceind(fresh, site).unwrap();
+        }
+    }
+    dense_state
+}
+
+#[test]
+fn certified_product_bounds_amplification_from_dense_non_unitary_operators() {
+    let case = case(complex);
+    let selected = &case.selection;
+    let mut random = ChaCha8Rng::seed_from_u64(0x2026_1679);
+    let left = random_operator(&selected[..2], complex, &mut random);
+    // Scale the second factor above norm 1 so any pass-0 truncation is amplified.
+    let mut right = random_operator(&selected[2..], complex, &mut random);
+    let scaled_mpo = right.mpo().scale(AnyScalar::new_real(3.5)).unwrap();
+    let right_node_count = right.mpo().node_count();
+    let mut in_map = std::collections::HashMap::new();
+    let mut out_map = std::collections::HashMap::new();
+    for node in 0..right_node_count {
+        in_map.insert(node, right.get_input_mapping(&node).unwrap().clone());
+        out_map.insert(node, right.get_output_mapping(&node).unwrap().clone());
+    }
+    right = tensor4all_treetn::LinearOperator::new(scaled_mpo, in_map, out_map);
+
+    let factors = [(&left, &selected[..2]), (&right, &selected[2..])];
+    let expected = sequential_dense_reference(&factors, &case.state);
+    let scale = expected.norm().unwrap();
+
+    // Check both preimage scale preservation (`unitary: true`) and factor-amplified
+    // scale (`unitary: false`), including tolerance-driven merges.
+    for (unitary, merge_policy) in [
+        (true, MergePolicy::Exact),
+        (true, MergePolicy::Tolerance),
+        (false, MergePolicy::Tolerance),
+    ] {
+        let mut exact_engine = CpuEngine::serial();
+        let exact = schedule_merge_refine_certified_product(
+            &case.preimage,
+            &0,
+            &factors,
+            selected,
+            &SubsetOperatorOptions { unitary },
+            ReconstructionTolerance {
+                rtol: 0.4,
+                atol: 0.0,
+            },
+            &MergeRefineOptions {
+                application: OperatorApplication::certified(0.5),
+                merge_policy,
+                ..Default::default()
+            },
+            &mut exact_engine,
+        )
+        .unwrap();
+        let report = exact.report();
+        if unitary {
+            assert!((report.reference_scale - case.preimage.reference_scale()).abs() < 1e-12);
+        } else {
+            assert!(report.reference_scale >= case.preimage.reference_scale());
+        }
+        assert!(report.application_error_bound <= 0.5 * report.absolute_tolerance);
+        assert!(report.application_error_bound > 0.0);
+        assert!(report.error_bound <= report.absolute_tolerance);
+        let error = dense_result(&exact, &case.state)
+            .sub(&expected)
+            .unwrap()
+            .norm()
+            .unwrap();
+        assert!(
+            error <= report.error_bound + 1e-12 * scale,
+            "true error {error:e} exceeded certified bound {:e} (unitary={unitary}, policy={merge_policy:?})",
+            report.error_bound
+        );
+    }
+}
+
+#[test]
+fn certified_product_handles_zero_and_contractive_factors() {
+    let case = case(real);
+    let selected = &case.selection;
+    let mut random = ChaCha8Rng::seed_from_u64(0x9999);
+    let left = random_operator(&selected[..2], real, &mut random);
+    let mut zero = random_operator(&selected[2..], real, &mut random);
+    let zero_mpo = zero.mpo().scale(AnyScalar::new_real(0.0)).unwrap();
+    let mut in_map = std::collections::HashMap::new();
+    let mut out_map = std::collections::HashMap::new();
+    for node in 0..zero.mpo().node_count() {
+        in_map.insert(node, zero.get_input_mapping(&node).unwrap().clone());
+        out_map.insert(node, zero.get_output_mapping(&node).unwrap().clone());
+    }
+    zero = tensor4all_treetn::LinearOperator::new(zero_mpo, in_map, out_map);
+    let factors = [(&left, &selected[..2]), (&zero, &selected[2..])];
+    let result = schedule_merge_refine_certified_product(
+        &case.preimage,
+        &0,
+        &factors,
+        selected,
+        &SubsetOperatorOptions { unitary: true },
+        ReconstructionTolerance {
+            rtol: 0.2,
+            atol: 0.0,
+        },
+        &MergeRefineOptions {
+            application: OperatorApplication::certified(0.5),
+            ..Default::default()
+        },
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    assert_eq!(result.report().application_error_bound, 0.0);
+    assert!(dense_result(&result, &case.state).norm().unwrap() < 1e-12);
 }

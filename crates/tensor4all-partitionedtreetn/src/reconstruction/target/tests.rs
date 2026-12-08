@@ -156,3 +156,87 @@ fn the_refusal_applies_only_above_the_limit() {
         Err(PartitionedTreeTNError::ResourceLimit { value: 72, .. })
     ));
 }
+
+fn chain_diagonal_operator(
+    factors: &[(f64, f64)],
+) -> tensor4all_treetn::LinearOperator<tensor4all_core::IdxTensor, usize> {
+    use std::collections::HashMap;
+    use tensor4all_core::IdxTensor;
+    use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+
+    let bonds: Vec<DynIndex> = (1..factors.len()).map(|_| DynIndex::new_dyn(1)).collect();
+    let mut tensors = Vec::with_capacity(factors.len());
+    let mut input_map = HashMap::new();
+    let mut output_map = HashMap::new();
+    for (node, &(d0, d1)) in factors.iter().enumerate() {
+        let s_in = DynIndex::new_dyn(2);
+        let s_out = DynIndex::new_dyn(2);
+        let mut indices = vec![s_in.clone(), s_out.clone()];
+        if node > 0 {
+            indices.push(bonds[node - 1].clone());
+        }
+        if node + 1 < factors.len() {
+            indices.push(bonds[node].clone());
+        }
+        tensors.push(IdxTensor::from_dense(indices, vec![d0, 0.0, 0.0, d1]).unwrap());
+        let site = DynIndex::new_dyn(2);
+        input_map.insert(
+            node,
+            IndexMapping {
+                true_index: site.clone(),
+                internal_index: s_in,
+            },
+        );
+        output_map.insert(
+            node,
+            IndexMapping {
+                true_index: site,
+                internal_index: s_out,
+            },
+        );
+    }
+    let mpo = TreeTN::from_tensors(tensors, (0..factors.len()).collect()).unwrap();
+    LinearOperator::new(mpo, input_map, output_map)
+}
+
+#[test]
+fn spectral_norm_bound_is_tight_for_unitary_scaled_and_non_unitary_operators() {
+    use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
+
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+
+    // 4-qubit unitary (||A||_2 = 1, ||A||_F = 4).
+    let unitary = chain_diagonal_operator(&[(1.0, -1.0); 4]);
+    let bound =
+        super::product::operator_spectral_norm_bound_on_session(&unitary, usize::MAX, &mut session)
+            .unwrap();
+    assert!((1.0..=1.0 + 1e-8).contains(&bound), "unitary bound={bound}");
+
+    // Scaled unitary 3.5 * U (||A||_2 = 3.5, ||A||_F = 14).
+    let scaled = chain_diagonal_operator(&[(3.5, -3.5), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]);
+    let bound =
+        super::product::operator_spectral_norm_bound_on_session(&scaled, usize::MAX, &mut session)
+            .unwrap();
+    assert!((3.5..=3.5 + 1e-8).contains(&bound), "scaled bound={bound}");
+
+    // Non-unitary diagonal operator with ||A||_2 = 4.0 and ||A||_F = sqrt(17 * 8) > 11.6.
+    let diag = chain_diagonal_operator(&[(4.0, 1.0), (1.0, 1.0), (1.0, 1.0), (1.0, 1.0)]);
+    let frob = diag.mpo().clone().norm_on_session(&mut session).unwrap();
+    let bound =
+        super::product::operator_spectral_norm_bound_on_session(&diag, usize::MAX, &mut session)
+            .unwrap();
+    assert!(bound >= 4.0 && bound < frob, "bound={bound}, frob={frob}");
+
+    // Tight defect memory cap falls back cleanly to ||A||_F.
+    let fallback =
+        super::product::operator_spectral_norm_bound_on_session(&unitary, 1, &mut session).unwrap();
+    assert!((4.0..=4.0 * (1.0 + 1e-9)).contains(&fallback));
+
+    // Contractive operator (||A||_F <= 1) returns ||A||_F directly without defect work.
+    let contractive = chain_diagonal_operator(&[(0.25, 0.25), (1.0, 0.0)]);
+    let bound =
+        super::product::operator_spectral_norm_bound_on_session(&contractive, 1, &mut session)
+            .unwrap();
+    assert!((0.25..=0.5).contains(&bound));
+}

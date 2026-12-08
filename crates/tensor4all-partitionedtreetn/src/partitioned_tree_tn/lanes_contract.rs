@@ -580,16 +580,41 @@ where
                                     &expected_output,
                                     "predicted output projector differs from the contracted pair's"
                                 );
-                                contributions.push(contribution);
+                                contributions.push((left, right, contribution));
                             }
                             if contributions.is_empty() {
                                 continue;
                             }
                             if contributions.len() == 1 {
-                                item_subdomains.extend(contributions.pop());
+                                if let Some((left, right, mut single)) = contributions.pop() {
+                                    if left.max_bond_dim() == 1 || right.max_bond_dim() == 1 {
+                                        if left.has_implicit_identity_nodes()
+                                            || right.has_implicit_identity_nodes()
+                                        {
+                                            crate::subdomain_tree_tn::implicit_identity::truncate_single_unit_bond_implicit_identity(
+                                                &mut single,
+                                                left,
+                                                right,
+                                                center,
+                                                &options,
+                                                Some(&mut session),
+                                            )?;
+                                        } else if options
+                                            .max_bond_dim
+                                            .is_some_and(|cap| single.max_bond_dim() > cap)
+                                        {
+                                            single.truncate_on_session(
+                                                center,
+                                                duplicate_options,
+                                                &mut session,
+                                            )?;
+                                        }
+                                    }
+                                    item_subdomains.push(single);
+                                }
                                 continue;
                             }
-                            let terms: Vec<_> = contributions.iter().collect();
+                            let terms: Vec<_> = contributions.iter().map(|(_, _, s)| s).collect();
                             SubDomainTreeTN::ensure_exact_sum_within(
                                 &terms,
                                 group_sum_limit_bytes,

@@ -31,6 +31,9 @@ use tensor4all_treetn::TreeTN;
 /// zero threshold. Accuracy depends on the state's pivot sets and the solve.
 ///
 /// This function is called internally by [`crossinterpolate2`](crate::crossinterpolate2).
+/// To reuse the target memo populated by continued optimization calls instead
+/// of re-evaluating `evaluate` at the pivot tensors, materialize through
+/// [`TreeTciEvaluationMemo::to_treetn`](crate::TreeTciEvaluationMemo::to_treetn).
 /// # Errors
 ///
 /// Returns [`TreeTciError::IndexOutOfBounds`] when `center_site` is out of

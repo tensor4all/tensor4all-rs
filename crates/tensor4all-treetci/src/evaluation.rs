@@ -1,18 +1,22 @@
 //! Run-owned target evaluation, execution routing and optional bounded memoization.
 
+use crate::assemble::MultiIndex;
+use crate::batch::{assemble_candidate_points, candidate_entries};
 use crate::{GlobalIndexBatch, TreeTciResult};
 use tensor4all_core::{ColMajorArrayRef, LeftSide, MultiIndexCache, RightSide, SideKeys};
 use tensor4all_tensorbackend::{BackendLinalgError, FullPivLuScalar};
 use tensor4all_treetn::interpolation::EvalContext;
 
-use crate::assemble::MultiIndex;
-use crate::batch::{assemble_candidate_points, candidate_entries};
+mod memo;
+pub use memo::TreeTciEvaluationMemo;
 
-/// Target evaluation and memo accounting for one TreeTCI run.
+/// Target evaluation and memo accounting for one TreeTCI run or cumulative memo.
 ///
 /// Counts oracle requests and successful evaluations, not FLOPs or avoided
 /// contractions. Memo bytes are those of its hash tables, excluding allocator
-/// overhead. Continued optimization starts a new run cache.
+/// overhead. Standalone continued calls start a fresh cache; pass a
+/// [`TreeTciEvaluationMemo`] to share one across continued calls and final
+/// materialization.
 ///
 /// # Examples
 /// ```
@@ -37,7 +41,7 @@ pub struct TreeTciEvaluationStats {
     pub cache_hits: usize,
     /// Persistent cache lookups without a retained value, including cold-batch duplicates.
     pub cache_misses: usize,
-    /// Entries retained at the end of this call, before the run cache is dropped.
+    /// Entries retained in the memo at the end of this call (for standalone calls, before the run cache is dropped).
     pub cached_entries: usize,
     /// Bytes of the memo's hash tables at the end of this call, excluding allocator overhead.
     pub retained_bytes: usize,
@@ -262,6 +266,59 @@ where
     }
 }
 
+pub(crate) fn build_cache<T>(
+    local_dims: &[usize],
+    bytes: usize,
+) -> TreeTciResult<MultiIndexCache<T>>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    let cache =
+        MultiIndexCache::with_retained_byte_limit(local_dims, bytes).map_err(anyhow::Error::new)?;
+    // Edge candidate matrices are served through cache-owned side keys, and
+    // only u64/u128 caches build them. Fail here rather than part-way
+    // through a run, and never fall back to whole-point lookups.
+    if !cache.supports_side_keys() {
+        return Err(
+            anyhow::Error::new(tensor4all_core::CacheKeyError::SideKeyUnsupported {
+                key_type: cache.key_type(),
+            })
+            .into(),
+        );
+    }
+    Ok(cache)
+}
+
+enum CacheStorage<'c, T>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    None,
+    Owned(MultiIndexCache<T>),
+    Borrowed(&'c mut MultiIndexCache<T>),
+}
+
+impl<T> CacheStorage<'_, T>
+where
+    T: Clone + Send + Sync + 'static,
+{
+    fn as_ref(&self) -> Option<&MultiIndexCache<T>> {
+        match self {
+            Self::None => None,
+            Self::Owned(cache) => Some(cache),
+            Self::Borrowed(cache) => Some(cache),
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut MultiIndexCache<T>> {
+        match self {
+            Self::None => None,
+            Self::Owned(cache) => Some(cache),
+            Self::Borrowed(cache) => Some(cache),
+        }
+    }
+}
+
 /// One run's target evaluation over a [`BatchExecution`], with optional bounded
 /// memoization.
 ///
@@ -272,9 +329,13 @@ where
     T: FullPivLuScalar + Clone + Send + Sync + 'static,
 {
     source: &'a mut dyn BatchExecution<T>,
-    cache: Option<MultiIndexCache<T>>,
+    cache: CacheStorage<'a, T>,
     requested: usize,
     evaluated: usize,
+    base_hits: usize,
+    base_misses: usize,
+    base_dropped: usize,
+    base_evicted: usize,
 }
 
 impl<'a, T> CachedExecution<'a, T>
@@ -286,34 +347,51 @@ where
         local_dims: &[usize],
         limit: Option<usize>,
     ) -> TreeTciResult<Self> {
-        let cache = limit
-            .map(|bytes| MultiIndexCache::with_retained_byte_limit(local_dims, bytes))
-            .transpose()
-            .map_err(anyhow::Error::new)?;
-        // Edge candidate matrices are served through cache-owned side keys, and
-        // only u64/u128 caches build them. Fail here rather than part-way
-        // through a run, and never fall back to whole-point lookups.
-        if let Some(cache) = cache.as_ref().filter(|cache| !cache.supports_side_keys()) {
-            return Err(
-                anyhow::Error::new(tensor4all_core::CacheKeyError::SideKeyUnsupported {
-                    key_type: cache.key_type(),
-                })
-                .into(),
-            );
-        }
+        let cache = match limit {
+            Some(bytes) => CacheStorage::Owned(build_cache(local_dims, bytes)?),
+            None => CacheStorage::None,
+        };
         Ok(Self {
             source,
             cache,
             requested: 0,
             evaluated: 0,
+            base_hits: 0,
+            base_misses: 0,
+            base_dropped: 0,
+            base_evicted: 0,
         })
     }
-}
 
-impl<T> CachedExecution<'_, T>
-where
-    T: FullPivLuScalar + Clone + Send + Sync + 'static,
-{
+    pub(crate) fn with_borrowed(
+        source: &'a mut dyn BatchExecution<T>,
+        cache: Option<&'a mut MultiIndexCache<T>>,
+    ) -> Self {
+        let (base_hits, base_misses, base_dropped, base_evicted) = match &cache {
+            Some(cache) => (
+                cache.hits(),
+                cache.misses(),
+                cache.dropped_inserts(),
+                cache.evicted_entries(),
+            ),
+            None => (0, 0, 0, 0),
+        };
+        let cache = match cache {
+            Some(cache) => CacheStorage::Borrowed(cache),
+            None => CacheStorage::None,
+        };
+        Self {
+            source,
+            cache,
+            requested: 0,
+            evaluated: 0,
+            base_hits,
+            base_misses,
+            base_dropped,
+            base_evicted,
+        }
+    }
+
     /// Forward one already-counted evaluator call to the run's owner and add the
     /// points it actually evaluated.
     fn evaluate_and_count(&mut self, batch: GlobalIndexBatch<'_>) -> anyhow::Result<Vec<T>> {
@@ -466,13 +544,13 @@ where
             evaluated_points: self.evaluated,
             ..Default::default()
         };
-        if let Some(cache) = &self.cache {
-            stats.cache_hits = cache.hits();
-            stats.cache_misses = cache.misses();
+        if let Some(cache) = self.cache.as_ref() {
+            stats.cache_hits = cache.hits().saturating_sub(self.base_hits);
+            stats.cache_misses = cache.misses().saturating_sub(self.base_misses);
             stats.cached_entries = cache.len();
             stats.retained_bytes = cache.retained_bytes();
-            stats.dropped_inserts = cache.dropped_inserts();
-            stats.evicted_entries = cache.evicted_entries();
+            stats.dropped_inserts = cache.dropped_inserts().saturating_sub(self.base_dropped);
+            stats.evicted_entries = cache.evicted_entries().saturating_sub(self.base_evicted);
             stats.retained_byte_limit = Some(cache.retained_byte_limit());
         }
         stats
