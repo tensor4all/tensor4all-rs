@@ -265,4 +265,145 @@ fn a_certified_application_on_a_branched_state_is_rejected() {
             if reason.contains("chain")),
         "{error}"
     );
+    let left = random_operator(&selection[..1], real, &mut random);
+    let right = random_operator(&selection[1..], real, &mut random);
+    let factors = [(&left, &selection[..1]), (&right, &selection[1..])];
+    let error = schedule_merge_refine_unitary_product(
+        &preimage,
+        &0,
+        &factors,
+        &selection,
+        ReconstructionTolerance {
+            rtol: 1e-3,
+            atol: 0.0,
+        },
+        &MergeRefineOptions {
+            application: OperatorApplication::certified(0.5),
+            ..Default::default()
+        },
+        &mut CpuEngine::serial(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, PartitionedTreeTNError::InvalidOptions { reason, .. }
+        if reason.contains("chain")),
+        "{error}"
+    );
+}
+
+#[test]
+fn unitary_product_rejects_invalid_factors_and_application_modes() {
+    let case = case(real);
+    let selected = &case.selection;
+    let operator = &case.operator;
+    let other = DynIndex::new_dyn(2);
+    let unknown = [other];
+    let options = MergeRefineOptions {
+        application: OperatorApplication::certified(0.5),
+        ..Default::default()
+    };
+    let tolerance = ReconstructionTolerance {
+        rtol: 0.1,
+        atol: 0.0,
+    };
+    let invalid_sets: Vec<Vec<_>> = vec![
+        vec![],
+        vec![(operator, selected.as_slice())],
+        vec![(operator, &selected[..2]), (operator, &selected[1..])],
+        vec![(operator, &selected[..1]), (operator, &selected[1..3])],
+        vec![(operator, &selected[..]), (operator, &[])],
+        vec![(operator, &selected[..]), (operator, &unknown)],
+    ];
+    for factors in invalid_sets {
+        let error = schedule_merge_refine_unitary_product(
+            &case.preimage,
+            &0,
+            &factors,
+            selected,
+            tolerance,
+            &options,
+            &mut CpuEngine::serial(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, PartitionedTreeTNError::InvalidOptions { .. }),
+            "{error}"
+        );
+    }
+    let factors = [(operator, &selected[..2]), (operator, &selected[2..])];
+    for application in [
+        OperatorApplication::Exact,
+        OperatorApplication::Measured(ApplyOptions::zipup()),
+    ] {
+        let options = MergeRefineOptions {
+            application,
+            ..Default::default()
+        };
+        let error = schedule_merge_refine_unitary_product(
+            &case.preimage,
+            &0,
+            &factors,
+            selected,
+            tolerance,
+            &options,
+            &mut CpuEngine::serial(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, PartitionedTreeTNError::InvalidOptions { reason, .. }
+            if reason.contains("certified")),
+            "{error}"
+        );
+    }
+    let duplicate = [selected[0].clone(), selected[0].clone()];
+    let error = schedule_merge_refine_unitary_product(
+        &case.preimage,
+        &0,
+        &factors,
+        &duplicate,
+        tolerance,
+        &options,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, PartitionedTreeTNError::InvalidOptions { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn unitary_product_preserves_the_certified_memory_limit() {
+    let case = case(real);
+    let selected = &case.selection;
+    let mut random = ChaCha8Rng::seed_from_u64(0x1679);
+    let left = random_operator(&selected[..2], real, &mut random);
+    let right = random_operator(&selected[2..], real, &mut random);
+    let factors = [(&left, &selected[..2]), (&right, &selected[2..])];
+    let options = MergeRefineOptions {
+        application: OperatorApplication::Certified {
+            share: 0.5,
+            memory_limit: 1,
+        },
+        ..Default::default()
+    };
+    let error = schedule_merge_refine_unitary_product(
+        &case.preimage,
+        &0,
+        &factors,
+        selected,
+        ReconstructionTolerance {
+            rtol: 0.1,
+            atol: 0.0,
+        },
+        &options,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, PartitionedTreeTNError::CertifiedMemoryLimit {
+        estimated_bytes, limit_bytes: 1, ..
+    } if estimated_bytes > 1),
+        "{error}"
+    );
 }

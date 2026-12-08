@@ -64,6 +64,21 @@ impl<'a, V> LeafApplication<'a, V> {
     }
 }
 
+/// A conservative remainder for distributing an absolute error budget.
+pub(super) fn remaining_budget(budget: f64, spent: f64) -> f64 {
+    if spent == 0.0 {
+        return budget;
+    }
+    let remaining = (budget - spent).max(0.0);
+    if remaining == 0.0 {
+        0.0
+    } else {
+        // INVARIANT: both inputs are finite and nonnegative. One representable
+        // step down prevents a rounded-up subtraction from overspending.
+        f64::from_bits(remaining.to_bits() - 1)
+    }
+}
+
 /// Map a certified-application failure to the scheduler's error kinds.
 pub(super) fn certified_failure(error: CertifiedApplyError) -> PartitionedTreeTNError {
     const OPERATION: &str = "certified operator application";
