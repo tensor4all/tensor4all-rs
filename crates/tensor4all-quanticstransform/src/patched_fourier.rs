@@ -288,7 +288,8 @@ where
 /// per active axis (filtered by `uniform.merge_refine.output_regions` when
 /// set), so no adaptive split probes or unsplit baselines are constructed
 /// (`stopped_regions == 0`). The returned `report().error_bound` is the
-/// accumulated truncation error (`0.0` when `uniform.truncation` is exact).
+/// accumulated truncation error (`0.0` when `uniform.truncation` is exact or
+/// `uniform.compute_error_bound` is `false`).
 ///
 /// Leave `uniform.merge_refine.coordinate_groups` unset: the front end derives
 /// one [`CoordinateGroup`] per element of `axes`. For parallel lane execution,

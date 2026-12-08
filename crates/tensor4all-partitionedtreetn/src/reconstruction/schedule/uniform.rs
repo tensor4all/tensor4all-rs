@@ -578,22 +578,17 @@ where
     let mut residual = 0.0_f64;
     if options.is_truncating() {
         compression_attempts = 1;
-        if options.compute_error_bound {
-            let before = value.clone();
-            value.truncate_on_session(center, options.truncation, session)?;
-            if value.max_bond_dim() < transient {
-                compressions = 1;
-            }
+        let before = options.compute_error_bound.then(|| value.clone());
+        value.truncate_on_session(center, options.truncation, session)?;
+        if value.max_bond_dim() < transient {
+            compressions = 1;
+        }
+        if let Some(before) = before {
             // Measure the exact local truncation residual `‖before − value‖_F` on
             // the lane's explicit session so `report().error_bound` reports a
             // genuine finite L2 bound whenever truncation ran.
             residual =
                 MergeExecution::Session(session).difference_norm(before.data(), value.data())?;
-        } else {
-            value.truncate_on_session(center, options.truncation, session)?;
-            if value.max_bond_dim() < transient {
-                compressions = 1;
-            }
         }
     }
     Ok(ButterflyOutcome {
@@ -763,7 +758,8 @@ where
 /// within `options.contraction.group_sum_limit_bytes`. When `options.truncation`
 /// sets a policy or bond cap, each merge is truncated once at `center` and
 /// [`MergeRefineReport::error_bound`] reports the accumulated truncation error
-/// (`0.0` when no truncation runs).
+/// (`0.0` when no truncation runs or when `options.compute_error_bound` is
+/// `false`).
 ///
 /// For caller-owned parallel lanes, call
 /// [`schedule_merge_refine_uniform_on_lanes`]. For adaptive error-budgeted
@@ -883,7 +879,8 @@ where
 /// serial engine (such as `CpuEngine::serial()`), and errors are reported in
 /// canonical job order with cooperative cancellation of later jobs.
 /// [`MergeRefineReport::error_bound`] reports the accumulated truncation error
-/// (`0.0` when no truncation runs).
+/// (`0.0` when no truncation runs or when `options.compute_error_bound` is
+/// `false`).
 ///
 /// # Errors
 ///
@@ -899,7 +896,9 @@ where
 /// [`PartitionedTreeTNError::RefinementTooLarge`] when spectator refinement
 /// exceeds `max_work_items` or `max_terms`;
 /// [`PartitionedTreeTNError::ResourceLimit`] when live work items or retained
-/// terms exceed their limits, or when an exact zip-up block on a non-chain tree
+/// terms exceed their limits (under spectator-group batching, `value` is the
+/// accumulated per-level count at the batch that tripped the limit), or when an
+/// exact zip-up block on a non-chain tree
 /// exceeds `2^28` elements; [`PartitionedTreeTNError::GroupSumLimit`] when a
 /// butterfly group's estimated exact sum exceeds
 /// `options.contraction.group_sum_limit_bytes`;

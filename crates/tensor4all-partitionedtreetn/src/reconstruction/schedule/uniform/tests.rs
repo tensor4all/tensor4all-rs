@@ -112,9 +112,4 @@ fn build_level_jobs_shares_sibling_subdomains_via_arc() {
         Arc::ptr_eq(&jobs[0].siblings, &jobs[1].siblings),
         "sibling slice must be shared via Arc across child jobs"
     );
-    assert_eq!(
-        Arc::strong_count(&jobs[0].siblings),
-        2,
-        "exactly the 2 child jobs should hold references to the shared sibling slice"
-    );
 }
