@@ -504,16 +504,6 @@ where
             let weighted = leaves
                 .contract(&[&block, &factor])
                 .context("certified zip-up: weighted block")?;
-            // Only the singular values are used: the full SVD's left and right
-            // factors are dropped at the end of this block, before the rank loop.
-            let singular_values = {
-                let full = leaves
-                    .full_rank(&weighted, &left, FactorizeAlg::SVD)
-                    .context("certified zip-up: weighted block SVD")?;
-                full.singular_values.unwrap_or_default()
-            };
-            let max_rank = singular_values.len().max(1);
-
             let remaining_steps = (cuts - k) as f64;
             let share = ((effective_budget * effective_budget - spent_squared).max(0.0)
                 / remaining_steps)
@@ -524,29 +514,47 @@ where
             let factor_norm = rounding.norm_upper(leaves.norm(&factor)?, element_count(&factor));
             let margin_scale = rounding.gamma(2 * inner + 2) * factor_norm;
 
-            // Smallest rank whose predicted certificate fits; the prediction
-            // uses the exact-arithmetic tail and `||D_k|| <= ||C_k||`.
-            let mut tails = vec![0.0_f64; max_rank + 1];
-            for rank in (0..max_rank).rev() {
-                let value = singular_values.get(rank).copied().unwrap_or(0.0);
-                tails[rank] = (tails[rank + 1] * tails[rank + 1] + value * value).sqrt();
-            }
-            let mut rank = (1..=max_rank)
-                .find(|&rank| {
-                    tails[rank] * (1.0 + rounding.gamma(2 * product_entries + 2))
-                        + margin_scale * block_norm
-                        <= share
+            // Choose the rank from the full SVD spectrum and extract only the
+            // kept left factor in a single decomposition; fall back to higher
+            // ranks only if the a posteriori rounding check exceeds `share`.
+            let mut max_rank = 1usize;
+            let mut chosen_rank = 1usize;
+            let first = leaves
+                .svd_with_rank(&weighted, &left, |singular_values| {
+                    let count = singular_values.len().max(1);
+                    max_rank = count;
+                    let mut tails = vec![0.0_f64; count + 1];
+                    for r in (0..count).rev() {
+                        let value = singular_values.get(r).copied().unwrap_or(0.0);
+                        tails[r] = (tails[r + 1] * tails[r + 1] + value * value).sqrt();
+                    }
+                    let selected = (1..=count)
+                        .find(|&r| {
+                            tails[r] * (1.0 + rounding.gamma(2 * product_entries + 2))
+                                + margin_scale * block_norm
+                                <= share
+                        })
+                        .unwrap_or(count);
+                    chosen_rank = selected;
+                    selected
                 })
-                .unwrap_or(max_rank);
+                .context("certified zip-up: weighted block SVD")?;
 
+            let mut rank = chosen_rank;
+            let mut candidate = Some(first.left);
             let (kept, next, step_bound) = loop {
-                let options = FactorizeOptions::svd()
-                    .with_svd_policy(SvdTruncationPolicy::new(0.0))
-                    .with_max_bond_dim(rank);
-                let kept = leaves
-                    .factorize(&weighted, &left, &options)
-                    .context("certified zip-up: truncated SVD")?
-                    .left;
+                let kept = match candidate.take() {
+                    Some(kept) => kept,
+                    None => {
+                        let options = FactorizeOptions::svd()
+                            .with_svd_policy(SvdTruncationPolicy::new(0.0))
+                            .with_max_bond_dim(rank);
+                        leaves
+                            .factorize(&weighted, &left, &options)
+                            .context("certified zip-up: truncated SVD")?
+                            .left
+                    }
+                };
                 let next = leaves
                     .contract(&[&leaves.conj(&kept)?, &block])
                     .context("certified zip-up: remainder")?;
