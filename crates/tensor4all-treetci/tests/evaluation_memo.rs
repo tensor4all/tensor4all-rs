@@ -401,92 +401,199 @@ fn make_comb_state<T: Scalar>(phase: T) -> tensor4all_treetci::TreeTCI2<T> {
     state
 }
 
-fn assert_treetn_bit_identical_f64(
-    actual: &tensor4all_treetn::TreeTN<IdxTensor, usize>,
-    expected: &tensor4all_treetn::TreeTN<IdxTensor, usize>,
-    n_sites: usize,
-) {
-    for site in 0..n_sites {
-        let actual_tensor = actual.tensor(actual.node_index(&site).unwrap()).unwrap();
-        let expected_tensor = expected
-            .tensor(expected.node_index(&site).unwrap())
-            .unwrap();
-        assert_eq!(actual_tensor.dims(), expected_tensor.dims(), "site {site}");
-        let actual_bits: Vec<u64> = actual_tensor
-            .to_vec::<f64>()
-            .unwrap()
-            .into_iter()
-            .map(f64::to_bits)
-            .collect();
-        let expected_bits: Vec<u64> = expected_tensor
-            .to_vec::<f64>()
-            .unwrap()
-            .into_iter()
-            .map(f64::to_bits)
-            .collect();
-        assert_eq!(actual_bits, expected_bits, "site {site} tensor bits differ");
-    }
-    let actual_dense_bits: Vec<u64> = actual
-        .contract_to_tensor()
-        .unwrap()
-        .to_vec::<f64>()
-        .unwrap()
-        .into_iter()
-        .map(f64::to_bits)
-        .collect();
-    let expected_dense_bits: Vec<u64> = expected
-        .contract_to_tensor()
-        .unwrap()
-        .to_vec::<f64>()
-        .unwrap()
-        .into_iter()
-        .map(f64::to_bits)
-        .collect();
-    assert_eq!(actual_dense_bits, expected_dense_bits);
+trait ScalarBits: Scalar + TensorElement {
+    type Bits: PartialEq + std::fmt::Debug;
+
+    fn to_bits(self) -> Self::Bits;
 }
 
-fn assert_treetn_bit_identical_c64(
+impl ScalarBits for f64 {
+    type Bits = u64;
+
+    fn to_bits(self) -> Self::Bits {
+        f64::to_bits(self)
+    }
+}
+
+impl ScalarBits for Complex64 {
+    type Bits = (u64, u64);
+
+    fn to_bits(self) -> Self::Bits {
+        (self.re.to_bits(), self.im.to_bits())
+    }
+}
+
+fn make_comb_evaluator<'a, T: Scalar>(
+    count: &'a std::cell::Cell<usize>,
+    phase: T,
+) -> impl Fn(GlobalIndexBatch<'_>) -> Result<Vec<T>> + 'a {
+    move |batch: GlobalIndexBatch<'_>| -> Result<Vec<T>> {
+        count.set(count.get() + batch.n_points());
+        let mut point = [0usize; 7];
+        let mut values = Vec::with_capacity(batch.n_points());
+        for p in 0..batch.n_points() {
+            for (site, slot) in point.iter_mut().enumerate() {
+                *slot = batch.get(site, p).unwrap();
+            }
+            values.push(comb_value(&point, phase));
+        }
+        Ok(values)
+    }
+}
+
+/// Build a fixed, scalable probe set of multi-indices for `TreeTN::evaluate`.
+///
+/// The set is `O(sum(dims) + 32)` and never materializes the full index space:
+/// - the origin `[0, ..., 0]` and max corner `[d_0 - 1, ..., d_{n-1} - 1]`;
+/// - every single-site coordinate value swept from both corners (exercising every
+///   physical slice of every site tensor); and
+/// - 32 deterministic multi-branch combinations via SplitMix64 mixing so all
+///   branches vary simultaneously (spanning all 8 residue classes `(x + y + z) % 8`
+///   of the rank-8 comb fixture, and all 4 points of the 2x2 fixture).
+fn fixed_probe_points(dims: &[usize]) -> Vec<Vec<usize>> {
+    use std::collections::BTreeSet;
+
+    let mut seen = BTreeSet::new();
+    let mut points = Vec::new();
+    let mut push = |point: Vec<usize>| {
+        if seen.insert(point.clone()) {
+            points.push(point);
+        }
+    };
+
+    let origin = vec![0usize; dims.len()];
+    let max_corner: Vec<usize> = dims.iter().map(|&d| d.saturating_sub(1)).collect();
+    push(origin.clone());
+    push(max_corner.clone());
+
+    for (site, &dim) in dims.iter().enumerate() {
+        for coord in 0..dim {
+            let mut from_origin = origin.clone();
+            from_origin[site] = coord;
+            push(from_origin);
+
+            let mut from_max = max_corner.clone();
+            from_max[site] = coord;
+            push(from_max);
+        }
+    }
+
+    for k in 0..32u64 {
+        let mut h = k.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let point: Vec<usize> = dims
+            .iter()
+            .enumerate()
+            .map(|(site, &dim)| {
+                h = h
+                    .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                    .wrapping_add((site as u64).wrapping_add(1));
+                ((h >> 32) as usize) % dim
+            })
+            .collect();
+        push(point);
+    }
+
+    points
+}
+
+fn assert_treetn_bit_identical<T: ScalarBits>(
     actual: &tensor4all_treetn::TreeTN<IdxTensor, usize>,
     expected: &tensor4all_treetn::TreeTN<IdxTensor, usize>,
     n_sites: usize,
 ) {
+    use tensor4all_core::{AnyScalar, ColMajorArrayRef, IndexLike, TensorIndex};
+
+    assert!(actual.same_topology(expected), "TreeTN topologies differ");
+
+    let mut actual_site_indices = Vec::with_capacity(n_sites);
+    let mut expected_site_indices = Vec::with_capacity(n_sites);
+    let mut site_dims = Vec::with_capacity(n_sites);
     for site in 0..n_sites {
         let actual_tensor = actual.tensor(actual.node_index(&site).unwrap()).unwrap();
         let expected_tensor = expected
             .tensor(expected.node_index(&site).unwrap())
             .unwrap();
         assert_eq!(actual_tensor.dims(), expected_tensor.dims(), "site {site}");
-        let actual_bits: Vec<(u64, u64)> = actual_tensor
-            .to_vec::<Complex64>()
+        let actual_bits: Vec<T::Bits> = actual_tensor
+            .to_vec::<T>()
             .unwrap()
             .into_iter()
-            .map(|v| (v.re.to_bits(), v.im.to_bits()))
+            .map(ScalarBits::to_bits)
             .collect();
-        let expected_bits: Vec<(u64, u64)> = expected_tensor
-            .to_vec::<Complex64>()
+        let expected_bits: Vec<T::Bits> = expected_tensor
+            .to_vec::<T>()
             .unwrap()
             .into_iter()
-            .map(|v| (v.re.to_bits(), v.im.to_bits()))
+            .map(ScalarBits::to_bits)
             .collect();
         assert_eq!(actual_bits, expected_bits, "site {site} tensor bits differ");
+
+        let actual_site = actual.node_site_indices(&site).unwrap();
+        let expected_site = expected.node_site_indices(&site).unwrap();
+        assert_eq!(actual_site.len(), 1, "site {site} expected one site index");
+        assert_eq!(
+            expected_site.len(),
+            1,
+            "site {site} expected one site index"
+        );
+        assert_eq!(actual_site[0].dim(), expected_site[0].dim(), "site {site}");
+        site_dims.push(actual_site[0].dim());
+        actual_site_indices.push(actual_site[0].clone());
+        expected_site_indices.push(expected_site[0].clone());
     }
-    let actual_dense_bits: Vec<(u64, u64)> = actual
-        .contract_to_tensor()
-        .unwrap()
-        .to_vec::<Complex64>()
+
+    // Scalable bit-identical check on the fixed multi-index probe set: because
+    // both networks share identical topology and bit-identical site tensors,
+    // TreeTN::evaluate executes identical scalar contractions and matches bit-for-bit.
+    let probes = fixed_probe_points(&site_dims);
+    let mut probe_data = Vec::with_capacity(n_sites * probes.len());
+    for point in &probes {
+        probe_data.extend_from_slice(point);
+    }
+    let probe_shape = [n_sites, probes.len()];
+    let probe_array = ColMajorArrayRef::new(&probe_data, &probe_shape).unwrap();
+    let actual_eval_bits: Vec<(u64, u64)> = actual
+        .evaluate(&actual_site_indices, probe_array)
         .unwrap()
         .into_iter()
-        .map(|v| (v.re.to_bits(), v.im.to_bits()))
+        .map(|v| (v.real().to_bits(), v.imag().to_bits()))
         .collect();
-    let expected_dense_bits: Vec<(u64, u64)> = expected
-        .contract_to_tensor()
-        .unwrap()
-        .to_vec::<Complex64>()
+    let expected_eval_bits: Vec<(u64, u64)> = expected
+        .evaluate(&expected_site_indices, probe_array)
         .unwrap()
         .into_iter()
-        .map(|v| (v.re.to_bits(), v.im.to_bits()))
+        .map(|v| (v.real().to_bits(), v.imag().to_bits()))
         .collect();
-    assert_eq!(actual_dense_bits, expected_dense_bits);
+    assert_eq!(
+        actual_eval_bits, expected_eval_bits,
+        "TreeTN::evaluate bits differ on fixed probe set"
+    );
+
+    // Scalable global check via uncompressed direct-sum difference and TN norm.
+    // TreeTN::norm canonicalizes the direct-sum network via floating-point QR,
+    // so cancellation can leave O(eps) rounding noise rather than exact 0.0.
+    let expected_aligned = expected
+        .replace_indices(&expected_site_indices, &actual_site_indices)
+        .unwrap();
+    let mut diff = actual
+        .axpby(
+            AnyScalar::new_real(1.0),
+            &expected_aligned,
+            AnyScalar::new_real(-1.0),
+        )
+        .unwrap();
+    let diff_norm = diff.norm().unwrap();
+    let mut reference = expected.clone();
+    let ref_norm = reference.norm().unwrap();
+    let rel_err = if ref_norm > 0.0 {
+        diff_norm / ref_norm
+    } else {
+        diff_norm
+    };
+    assert!(
+        rel_err < 1e-12,
+        "TreeTN direct-sum residual too large: diff.norm() / reference.norm() = {rel_err:e} (diff_norm = {diff_norm:e}, ref_norm = {ref_norm:e})"
+    );
 }
 
 #[test]
@@ -518,18 +625,7 @@ fn continued_memo_eliminates_materialization_and_warm_starts_second_call_f64() {
         // Standalone path (current behavior): each optimize_* call owns a fresh
         // cache and drops it on return, and to_treetn re-evaluates all pivot tensors.
         let standalone_count = Cell::new(0usize);
-        let standalone_eval = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
-            standalone_count.set(standalone_count.get() + batch.n_points());
-            let mut point = [0usize; 7];
-            let mut values = Vec::with_capacity(batch.n_points());
-            for p in 0..batch.n_points() {
-                for (site, slot) in point.iter_mut().enumerate() {
-                    *slot = batch.get(site, p).unwrap();
-                }
-                values.push(comb_value(&point, 1.0_f64));
-            }
-            Ok(values)
-        };
+        let standalone_eval = make_comb_evaluator(&standalone_count, 1.0_f64);
 
         let mut standalone_state = make_comb_state(1.0_f64);
         let mut standalone_rng = ChaCha8Rng::seed_from_u64(7);
@@ -586,10 +682,10 @@ fn continued_memo_eliminates_materialization_and_warm_starts_second_call_f64() {
         assert_eq!(standalone_opt2.termination, TreeTciTermination::Converged);
         assert_eq!(standalone_state.max_bond_dim(), 8);
 
-        let standalone_tn_root0 = to_treetn(&standalone_state, standalone_eval, None).unwrap();
+        let standalone_tn_root0 = to_treetn(&standalone_state, &standalone_eval, None).unwrap();
         let standalone_mat_evals_root0 =
             standalone_count.get() - standalone_evals_1 - standalone_evals_2;
-        let standalone_tn_root3 = to_treetn(&standalone_state, standalone_eval, Some(3)).unwrap();
+        let standalone_tn_root3 = to_treetn(&standalone_state, &standalone_eval, Some(3)).unwrap();
         let standalone_mat_evals_root3 = standalone_count.get()
             - standalone_evals_1
             - standalone_evals_2
@@ -598,18 +694,7 @@ fn continued_memo_eliminates_materialization_and_warm_starts_second_call_f64() {
         // Shared caller-owned memo path:
         let mut memo = TreeTciEvaluationMemo::<f64>::new();
         let memo_count = Cell::new(0usize);
-        let mut memo_eval = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
-            memo_count.set(memo_count.get() + batch.n_points());
-            let mut point = [0usize; 7];
-            let mut values = Vec::with_capacity(batch.n_points());
-            for p in 0..batch.n_points() {
-                for (site, slot) in point.iter_mut().enumerate() {
-                    *slot = batch.get(site, p).unwrap();
-                }
-                values.push(comb_value(&point, 1.0_f64));
-            }
-            Ok(values)
-        };
+        let mut memo_eval = make_comb_evaluator(&memo_count, 1.0_f64);
 
         let mut memo_state = make_comb_state(1.0_f64);
         let mut memo_rng = ChaCha8Rng::seed_from_u64(7);
@@ -700,6 +785,8 @@ fn continued_memo_eliminates_materialization_and_warm_starts_second_call_f64() {
         assert_eq!(memo_opt2.termination, standalone_opt2.termination);
 
         // Exact evaluation counts on the fixed 7-site comb fixture (512 grid points).
+        // The 461/51 split documents observed warm-start candidate ordering rather
+        // than an API contract.
         assert_eq!(standalone_evals_1, 461);
         assert_eq!(standalone_evals_2, 512);
         assert_eq!(standalone_mat_evals_root0, 920);
@@ -710,8 +797,8 @@ fn continued_memo_eliminates_materialization_and_warm_starts_second_call_f64() {
         assert_eq!(memo_mat_evals_root0, 0);
         assert_eq!(memo_mat_evals_root3, 0);
 
-        assert_treetn_bit_identical_f64(&memo_tn_root0, &standalone_tn_root0, 7);
-        assert_treetn_bit_identical_f64(&memo_tn_root3, &standalone_tn_root3, 7);
+        assert_treetn_bit_identical::<f64>(&memo_tn_root0, &standalone_tn_root0, 7);
+        assert_treetn_bit_identical::<f64>(&memo_tn_root3, &standalone_tn_root3, 7);
 
         let expected_requested = if use_rng { 21_243 } else { 21_279 };
         let stats = memo.stats();
@@ -753,18 +840,7 @@ fn continued_memo_matches_standalone_bit_for_bit_for_complex64() {
     };
 
     let standalone_count = Cell::new(0usize);
-    let standalone_eval = |batch: GlobalIndexBatch<'_>| -> Result<Vec<Complex64>> {
-        standalone_count.set(standalone_count.get() + batch.n_points());
-        let mut point = [0usize; 7];
-        let mut values = Vec::with_capacity(batch.n_points());
-        for p in 0..batch.n_points() {
-            for (site, slot) in point.iter_mut().enumerate() {
-                *slot = batch.get(site, p).unwrap();
-            }
-            values.push(comb_value(&point, phase));
-        }
-        Ok(values)
-    };
+    let standalone_eval = make_comb_evaluator(&standalone_count, phase);
     let mut standalone_state = make_comb_state(phase);
     let mut standalone_rng = ChaCha8Rng::seed_from_u64(7);
     let s1 = optimize_with_proposer_with_rng(
@@ -794,18 +870,7 @@ fn continued_memo_matches_standalone_bit_for_bit_for_complex64() {
 
     let mut memo = TreeTciEvaluationMemo::<Complex64>::new();
     let memo_count = Cell::new(0usize);
-    let mut memo_eval = |batch: GlobalIndexBatch<'_>| -> Result<Vec<Complex64>> {
-        memo_count.set(memo_count.get() + batch.n_points());
-        let mut point = [0usize; 7];
-        let mut values = Vec::with_capacity(batch.n_points());
-        for p in 0..batch.n_points() {
-            for (site, slot) in point.iter_mut().enumerate() {
-                *slot = batch.get(site, p).unwrap();
-            }
-            values.push(comb_value(&point, phase));
-        }
-        Ok(values)
-    };
+    let mut memo_eval = make_comb_evaluator(&memo_count, phase);
     let mut memo_state = make_comb_state(phase);
     let mut memo_rng = ChaCha8Rng::seed_from_u64(7);
     let m1 = memo
@@ -835,13 +900,15 @@ fn continued_memo_matches_standalone_bit_for_bit_for_complex64() {
 
     assert_eq!(m1.termination, TreeTciTermination::MaxBondDimension);
     assert_eq!(m2.termination, TreeTciTermination::Converged);
+    // The 458/54 split documents observed warm-start candidate ordering rather
+    // than an API contract.
     assert_eq!(s_evals_1, 458);
     assert_eq!(s_evals_2, 512);
     assert_eq!(s_mat_evals, 920);
     assert_eq!(m_evals_1, 458);
     assert_eq!(m_evals_2, 54);
     assert_eq!(m_mat_evals, 0);
-    assert_treetn_bit_identical_c64(&memo_tn, &standalone_tn, 7);
+    assert_treetn_bit_identical::<Complex64>(&memo_tn, &standalone_tn, 7);
 }
 
 #[test]
@@ -869,18 +936,7 @@ fn continued_memo_with_evicting_budget_reduces_evaluations_and_stays_bit_identic
     };
 
     let standalone_count = Cell::new(0usize);
-    let standalone_eval = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
-        standalone_count.set(standalone_count.get() + batch.n_points());
-        let mut point = [0usize; 7];
-        let mut values = Vec::with_capacity(batch.n_points());
-        for p in 0..batch.n_points() {
-            for (site, slot) in point.iter_mut().enumerate() {
-                *slot = batch.get(site, p).unwrap();
-            }
-            values.push(comb_value(&point, 1.0_f64));
-        }
-        Ok(values)
-    };
+    let standalone_eval = make_comb_evaluator(&standalone_count, 1.0_f64);
     let mut standalone_state = make_comb_state(1.0_f64);
     let s1 = optimize_with_proposer(
         &mut standalone_state,
@@ -902,25 +958,14 @@ fn continued_memo_with_evicting_budget_reduces_evaluations_and_stays_bit_identic
     )
     .unwrap();
     let s_evals_2 = standalone_count.get() - s_evals_1;
-    let standalone_tn = to_treetn(&standalone_state, standalone_eval, None).unwrap();
+    let standalone_tn = to_treetn(&standalone_state, &standalone_eval, None).unwrap();
     let s_mat_evals = standalone_count.get() - s_evals_1 - s_evals_2;
     assert_eq!(s1.termination, TreeTciTermination::MaxBondDimension);
     assert_eq!(s2.termination, TreeTciTermination::Converged);
 
     let mut memo = TreeTciEvaluationMemo::<f64>::new();
     let memo_count = Cell::new(0usize);
-    let mut memo_eval = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
-        memo_count.set(memo_count.get() + batch.n_points());
-        let mut point = [0usize; 7];
-        let mut values = Vec::with_capacity(batch.n_points());
-        for p in 0..batch.n_points() {
-            for (site, slot) in point.iter_mut().enumerate() {
-                *slot = batch.get(site, p).unwrap();
-            }
-            values.push(comb_value(&point, 1.0_f64));
-        }
-        Ok(values)
-    };
+    let mut memo_eval = make_comb_evaluator(&memo_count, 1.0_f64);
     let mut memo_state = make_comb_state(1.0_f64);
     let m1 = memo
         .optimize_with_proposer(
@@ -955,7 +1000,7 @@ fn continued_memo_with_evicting_budget_reduces_evaluations_and_stays_bit_identic
     assert_eq!(m_evals_1, 2177);
     assert_eq!(m_evals_2, 6642);
     assert_eq!(m_mat_evals, 405);
-    assert_treetn_bit_identical_f64(&memo_tn, &standalone_tn, 7);
+    assert_treetn_bit_identical::<f64>(&memo_tn, &standalone_tn, 7);
 
     let stats = memo.stats();
     assert_eq!(stats.requested_points, 20_359);
@@ -996,18 +1041,7 @@ fn continued_memo_without_evaluation_cache_bytes_is_unchanged() {
     };
 
     let standalone_count = Cell::new(0usize);
-    let standalone_eval = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
-        standalone_count.set(standalone_count.get() + batch.n_points());
-        let mut point = [0usize; 7];
-        let mut values = Vec::with_capacity(batch.n_points());
-        for p in 0..batch.n_points() {
-            for (site, slot) in point.iter_mut().enumerate() {
-                *slot = batch.get(site, p).unwrap();
-            }
-            values.push(comb_value(&point, 1.0_f64));
-        }
-        Ok(values)
-    };
+    let standalone_eval = make_comb_evaluator(&standalone_count, 1.0_f64);
     let mut standalone_state = make_comb_state(1.0_f64);
     let s1 = optimize_with_proposer(
         &mut standalone_state,
@@ -1029,23 +1063,12 @@ fn continued_memo_without_evaluation_cache_bytes_is_unchanged() {
     )
     .unwrap();
     let s_evals_2 = standalone_count.get() - s_evals_1;
-    let standalone_tn = to_treetn(&standalone_state, standalone_eval, None).unwrap();
+    let standalone_tn = to_treetn(&standalone_state, &standalone_eval, None).unwrap();
     let s_mat_evals = standalone_count.get() - s_evals_1 - s_evals_2;
 
     let mut memo = TreeTciEvaluationMemo::<f64>::new();
     let memo_count = Cell::new(0usize);
-    let mut memo_eval = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
-        memo_count.set(memo_count.get() + batch.n_points());
-        let mut point = [0usize; 7];
-        let mut values = Vec::with_capacity(batch.n_points());
-        for p in 0..batch.n_points() {
-            for (site, slot) in point.iter_mut().enumerate() {
-                *slot = batch.get(site, p).unwrap();
-            }
-            values.push(comb_value(&point, 1.0_f64));
-        }
-        Ok(values)
-    };
+    let mut memo_eval = make_comb_evaluator(&memo_count, 1.0_f64);
     let mut memo_state = make_comb_state(1.0_f64);
     let m1 = memo
         .optimize_with_proposer(
@@ -1084,7 +1107,7 @@ fn continued_memo_without_evaluation_cache_bytes_is_unchanged() {
     assert_eq!(m_evals_1, 5120);
     assert_eq!(m_evals_2, 14_319);
     assert_eq!(m_mat_evals, 920);
-    assert_treetn_bit_identical_f64(&memo_tn, &standalone_tn, 7);
+    assert_treetn_bit_identical::<f64>(&memo_tn, &standalone_tn, 7);
 
     let stats = memo.stats();
     assert_eq!(stats.requested_points, memo_count.get());
@@ -1166,7 +1189,7 @@ fn evaluation_memo_enforces_invalidation_clear_unbound_and_callback_error_contra
         .unwrap();
     let standalone_tn = to_treetn(&state_2x2, |b| Ok(vec![2.0; b.n_points()]), None).unwrap();
     assert_eq!(unbound_evals, 5);
-    assert_treetn_bit_identical_f64(&unbound_tn, &standalone_tn, 2);
+    assert_treetn_bit_identical::<f64>(&unbound_tn, &standalone_tn, 2);
     assert_eq!(memo.stats().requested_points, 5);
     assert_eq!(memo.stats().evaluated_points, 5);
     assert_eq!(memo.stats().retained_byte_limit, None);
