@@ -339,10 +339,11 @@ impl<V> ApplyOptions<V> {
 /// - **Untouched subtrees hanging directly on `center`**: for any `svd_policy`
 ///   and any `max_bond_dim`, any child of the zip-up `center` (in the
 ///   center-rooted orientation) whose entire subtree consists of identity gap
-///   nodes is passed through. Its bond enters only `center`, which is never
-///   factorized by the zip-up, so no truncation decision sees a skipped bond
-///   (#1682). An untouched subtree under a node that is cut still requires an
-///   exact request.
+///   nodes is passed through. Every node in that subtree is emitted without
+///   factorization, and the subtree's root bond enters only `center`, which is
+///   never factorized by the zip-up, so no truncation decision sees a skipped
+///   bond (#1682). An untouched subtree under a node that is cut still requires
+///   an exact request.
 ///
 /// A passed-through tensor retains its input canonical certificate only when
 /// the state records the unitary form and its bond points towards the requested

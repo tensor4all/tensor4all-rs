@@ -5,6 +5,25 @@ use super::*;
 use crate::treetn::contraction::zipup_identity_node_skips;
 use crate::CanonicalForm;
 
+/// Run the full (unskipped) zip-up reference and assert that it genuinely fires
+/// zero identity-node skips so dense comparisons against it are independent of
+/// the pass-through path.
+fn apply_full_path_reference(
+    operator: &LinearOperator<IdxTensor, String>,
+    state: &TreeTN<IdxTensor, String>,
+    center: &str,
+    options: &ApplyOptions<String>,
+) -> TreeTN<IdxTensor, String> {
+    let before = zipup_identity_node_skips();
+    let result = apply_without_identity_skip(operator, state, center, options);
+    assert_eq!(
+        zipup_identity_node_skips() - before,
+        0,
+        "full-path reference must not take the identity pass-through"
+    );
+    result
+}
+
 /// Assert that two results agree on the operator branch `a0-a1-a2`: same bond
 /// dimensions along the branch and matching per-node tensors once fresh
 /// internal bond IDs are aligned.
@@ -172,7 +191,7 @@ fn truncating_zipup_skips_untouched_branches_hanging_on_center_for_canonical_com
     );
     assert_eq!(result.canonical_form(), Some(CanonicalForm::Unitary));
 
-    let full_path = apply_without_identity_skip(&operator, &state, "hub", &options);
+    let full_path = apply_full_path_reference(&operator, &state, "hub", &options);
     let deviation = dense_deviation(&result, &full_path);
     assert!(
         deviation <= 1.0e-12,
@@ -268,7 +287,7 @@ fn truncating_zipup_skips_untouched_branches_hanging_on_center_for_non_canonical
     assert!(result.ortho_towards.is_empty());
     result.validate_ortho_consistency().unwrap();
 
-    let full_path = apply_without_identity_skip(&operator, &state, "hub", &options);
+    let full_path = apply_full_path_reference(&operator, &state, "hub", &options);
     assert_operator_branch_matches(&result, &full_path);
 
     let deviation = dense_deviation(&result, &full_path);
@@ -297,7 +316,7 @@ fn truncating_zipup_does_not_skip_case_b_counterexample_under_cut_hub() {
         "case (b): untouched leaf under a cut hub must not be skipped"
     );
 
-    let reference = apply_without_identity_skip(&operator, &state, "site1", &options);
+    let reference = apply_full_path_reference(&operator, &state, "site1", &options);
     let deviation_to_reference = dense_deviation(&result, &reference);
     assert!(
         deviation_to_reference <= 1.0e-12,
@@ -361,24 +380,27 @@ fn non_unitary_zipup_forms_do_not_use_center_identity_passthrough() {
     let transformed = transform_state_to_input(&full_operator, &state).unwrap();
 
     for form in [CanonicalForm::LU, CanonicalForm::CI] {
-        let skipped_before = zipup_identity_node_skips();
-        let _ = transformed
-            .contract_zipup_impl(
-                full_operator.mpo(),
-                &"hub".to_string(),
-                form,
-                None,
-                None,
-                crate::treetn::contraction::ContractionTopology::PruneScalarSubtrees,
-                &identity_nodes,
-                &crate::treetn::contraction::GlobalLeaves,
-            )
-            .unwrap();
-        assert_eq!(
-            zipup_identity_node_skips() - skipped_before,
-            0,
-            "{form:?} must not trigger center-subtree identity pass-through"
-        );
+        for max_bond_dim in [None, Some(2)] {
+            let skipped_before = zipup_identity_node_skips();
+            let _ = transformed
+                .contract_zipup_impl(
+                    full_operator.mpo(),
+                    &"hub".to_string(),
+                    form,
+                    None,
+                    max_bond_dim,
+                    crate::treetn::contraction::ContractionTopology::PruneScalarSubtrees,
+                    &identity_nodes,
+                    &crate::treetn::contraction::GlobalLeaves,
+                )
+                .unwrap();
+            assert_eq!(
+                zipup_identity_node_skips() - skipped_before,
+                0,
+                "{form:?} with cap={max_bond_dim:?} must not trigger \
+                 center-subtree identity pass-through"
+            );
+        }
     }
 }
 
@@ -484,10 +506,126 @@ fn site_free_gap_child_of_center_does_not_mark_its_identity_leaf_for_truncating_
     );
     assert_node_passed_through(&result, &state, "other");
 
-    let reference = apply_without_identity_skip(&operator, &state, "hub", &options);
+    let reference = apply_full_path_reference(&operator, &state, "hub", &options);
     let diff = dense_deviation(&result, &reference);
     assert!(
         diff <= 1.0e-12,
         "result behind site-free gap differs from full path by {diff:e}"
+    );
+}
+
+#[test]
+fn truncating_zipup_skips_single_child_untouched_subtree_under_leaf_center() {
+    // 4-node star `site1 -- hub`, `hub -- b0`, `hub -- b1` (non-chain because
+    // `hub` has degree 3). Operator acts only on the leaf `site1` and
+    // `center = "site1"`, so `site1` has a single child `hub` whose entire
+    // 3-node subtree `{hub, b0, b1}` is untouched. All three are skipped even
+    // at nonzero threshold and `max_bond_dim = Some(2)` (below the input bond
+    // dimension 3), and `site1` takes the zero-remainder root contraction path.
+    let mut values = CombValues(0x1682_1eaf);
+    let s_site1 = make_index(3);
+    let s_hub = make_index(2);
+    let s_b0 = make_index(3);
+    let s_b1 = make_index(3);
+    let b_s1_hub = make_index(3);
+    let b_hub_b0 = make_index(3);
+    let b_hub_b1 = make_index(3);
+
+    let state = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s_site1.clone(), b_s1_hub.clone()], values.take(9)).unwrap(),
+            IdxTensor::from_dense(
+                vec![
+                    b_s1_hub.clone(),
+                    s_hub.clone(),
+                    b_hub_b0.clone(),
+                    b_hub_b1.clone(),
+                ],
+                values.take(54),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(vec![b_hub_b0.clone(), s_b0.clone()], values.take(9)).unwrap(),
+            IdxTensor::from_dense(vec![b_hub_b1.clone(), s_b1.clone()], values.take(9)).unwrap(),
+        ],
+        vec![
+            "site1".to_string(),
+            "hub".to_string(),
+            "b0".to_string(),
+            "b1".to_string(),
+        ],
+    )
+    .unwrap();
+    let state = state
+        .canonicalize(["site1".to_string()], Default::default())
+        .unwrap();
+
+    let in_s1 = make_index(3);
+    let out_s1 = make_index(3);
+    let mpo = TreeTN::from_tensors(
+        vec![IdxTensor::from_dense(
+            vec![out_s1.clone(), in_s1.clone()],
+            vec![0.5, 1.0, -0.25, -0.75, 1.5, 0.25, 0.75, -0.5, 1.25],
+        )
+        .unwrap()],
+        vec!["site1".to_string()],
+    )
+    .unwrap();
+    let mut input_mapping = HashMap::new();
+    input_mapping.insert(
+        "site1".to_string(),
+        IndexMapping {
+            true_index: s_site1.clone(),
+            internal_index: in_s1,
+        },
+    );
+    let mut output_mapping = HashMap::new();
+    output_mapping.insert(
+        "site1".to_string(),
+        IndexMapping {
+            true_index: s_site1,
+            internal_index: out_s1,
+        },
+    );
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+
+    let options = ApplyOptions {
+        center: Some("site1".to_string()),
+        svd_policy: Some(SvdTruncationPolicy::new(1.0e-6)),
+        max_bond_dim: Some(2),
+        ..ApplyOptions::zipup()
+    };
+
+    let skipped_before = zipup_identity_node_skips();
+    let result = apply_linear_operator(&operator, &state, options).unwrap();
+    assert_eq!(
+        zipup_identity_node_skips() - skipped_before,
+        3,
+        "all three untouched nodes under leaf center `site1` must be skipped"
+    );
+    for name in ["hub", "b0", "b1"] {
+        assert_node_passed_through(&result, &state, name);
+    }
+    for (left, right) in [("site1", "hub"), ("hub", "b0"), ("hub", "b1")] {
+        let edge = result
+            .edge_between(&left.to_string(), &right.to_string())
+            .unwrap();
+        assert_eq!(
+            result.bond_index(edge).unwrap().dim(),
+            3,
+            "untouched bond {left}-{right} keeps its dimension 3 under max_bond_dim = 2"
+        );
+    }
+    result.validate_ortho_consistency().unwrap();
+    assert_eq!(
+        result.canonical_region(),
+        &["site1".to_string()].into_iter().collect()
+    );
+    assert_eq!(result.canonical_form(), Some(CanonicalForm::Unitary));
+
+    let exact = apply_linear_operator(&operator, &state, ApplyOptions::naive()).unwrap();
+    let diff = dense_deviation(&result, &exact);
+    assert!(
+        diff <= 1.0e-12,
+        "leaf-center single-child subtree pass-through deviates from exact naive apply by {diff:e}"
     );
 }
