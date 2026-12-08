@@ -60,6 +60,7 @@ use super::TreeTN;
 
 mod exact_local;
 pub use exact_local::{contract_local_exact, contract_local_exact_on_session, ContractionTopology};
+mod identity_passthrough;
 
 pub(super) mod randomized;
 pub use randomized::{contract_with_rng, contract_with_rng_in};
@@ -2423,6 +2424,21 @@ where
         // towards its parent. Otherwise leave all canonical metadata unset.
         let mut canonical_certified = true;
 
+        // Untouched identity subtrees hanging directly on `center` (issue #1682).
+        // `edges` is the directed `(child, parent)` tree orientation toward
+        // `root_name` (from `edges_to_canonicalize_by_names`); the helper builds
+        // its own adjacency map, so it does not rely on post-order and derives
+        // fresh marks on every call when `ApplyOptions::center` changes.
+        let center_identity_subtree_nodes = if form == CanonicalForm::Unitary {
+            identity_passthrough::center_hanging_identity_subtree_nodes(
+                &edges,
+                &root_name,
+                identity_nodes,
+            )
+        } else {
+            HashSet::new()
+        };
+
         // 8. Process edges from leaves towards root
         for (source_name, destination_name) in &edges {
             // Get tensors from both networks
@@ -2467,20 +2483,36 @@ where
             // remainder over a bond that is the state's own, because an identity
             // factor adds no rank.
             //
-            // That is only a relabeling of the parent's view where the
-            // factorization it replaces was exact (issue #1197). Skipping a node
-            // whose remainder is not unitary hands the parent's cutoff a
-            // differently scaled matrix and can drop a direction the untouched
-            // subtree makes dominant — a leaf with `diag(1e-8, 1e8)` under a hub
-            // with `diag(1, 1e-8)` then loses an amplitude of 1 at `rtol = 1e-6`.
-            // `zipup_is_exact` decides; a node it rejects keeps the ordinary
-            // contraction and factorization, as does a node that receives a
-            // remainder from an operator-bearing child.
+            // That is safe in two cases:
+            // 1. The factorization it replaces was exact (`zipup_is_exact`,
+            //    issue #1197), so no parent cutoff can drop a direction.
+            // 2. `form == CanonicalForm::Unitary` and the node lies in an
+            //    untouched identity subtree hanging directly on `center`
+            //    (`center_identity_subtree_nodes`, issue #1682): every node in
+            //    the marked subtree is emitted unchanged without factorization,
+            //    so the untouched region keeps its input bond dimensions —
+            //    including bonds a truncating zip-up would otherwise have cut
+            //    or capped (for example, under a gap `center` or inside a
+            //    marked subtree with more than one bond leaving it) — while
+            //    factorizations on the operator's region remain unaffected.
+            //
+            // Otherwise — an untouched subtree under a node that is cut —
+            // skipping a node whose remainder is not unitary hands the parent's
+            // cutoff a differently scaled matrix and can drop a direction the
+            // untouched subtree makes dominant: a leaf with `diag(1e-8, 1e8)`
+            // under a hub with `diag(1, 1e-8)` then loses an amplitude of 1 at
+            // `rtol = 1e-6`. Such nodes keep the ordinary contraction and
+            // factorization, as does any node that receives a remainder from an
+            // operator-bearing child.
             //
             // The parent's copy of the emitted node's identity bond is left
             // without a partner, so it is recorded and summed out when the parent
             // is processed.
-            if is_leaf && zipup_is_exact(form, svd_policy, max_bond_dim) {
+            if is_leaf
+                && (zipup_is_exact(form, svd_policy, max_bond_dim)
+                    || (form == CanonicalForm::Unitary
+                        && center_identity_subtree_nodes.contains(source_name)))
+            {
                 if let Some(pairs) = identity_nodes
                     .get(source_name)
                     .filter(|pairs| !pairs.is_empty())
