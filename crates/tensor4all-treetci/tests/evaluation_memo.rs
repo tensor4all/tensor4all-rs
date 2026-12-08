@@ -363,3 +363,1035 @@ fn memo_rejects_index_spaces_wider_than_its_side_keys() {
     );
     assert!(result.is_ok(), "{result:?}");
 }
+
+fn comb_graph() -> TreeTciGraph {
+    TreeTciGraph::new(
+        7,
+        &[
+            TreeTciEdge::new(0, 1),
+            TreeTciEdge::new(1, 2),
+            TreeTciEdge::new(0, 3),
+            TreeTciEdge::new(3, 4),
+            TreeTciEdge::new(0, 5),
+            TreeTciEdge::new(5, 6),
+        ],
+    )
+    .unwrap()
+}
+
+fn comb_dims() -> Vec<usize> {
+    vec![1, 4, 2, 4, 2, 4, 2]
+}
+
+fn comb_value<T: Scalar>(point: &[usize], phase: T) -> T {
+    let x = point[1] + 4 * point[2];
+    let y = point[3] + 4 * point[4];
+    let z = point[5] + 4 * point[6];
+    let s = (x + y + z) % 8;
+    <T as Scalar>::from_f64([2.0, 0.125, 0.5, -0.25, 0.875, 0.375, -0.625, 1.25][s]) * phase
+}
+
+fn make_comb_state<T: Scalar>(phase: T) -> tensor4all_treetci::TreeTCI2<T> {
+    let mut state = tensor4all_treetci::TreeTCI2::<T>::new(comb_dims(), comb_graph()).unwrap();
+    let pivots: Vec<_> = (0..4)
+        .flat_map(|x| (0..4).flat_map(move |y| (0..4).map(move |z| vec![0, x, 0, y, 0, z, 0])))
+        .collect();
+    state.add_global_pivots(&pivots).unwrap();
+    state.set_max_sample_value(comb_value(&[0; 7], phase).abs_val());
+    state
+}
+
+trait ScalarBits: Scalar + TensorElement {
+    type Bits: PartialEq + std::fmt::Debug;
+
+    fn to_bits(self) -> Self::Bits;
+}
+
+impl ScalarBits for f64 {
+    type Bits = u64;
+
+    fn to_bits(self) -> Self::Bits {
+        f64::to_bits(self)
+    }
+}
+
+impl ScalarBits for Complex64 {
+    type Bits = (u64, u64);
+
+    fn to_bits(self) -> Self::Bits {
+        (self.re.to_bits(), self.im.to_bits())
+    }
+}
+
+fn make_comb_evaluator<'a, T: Scalar>(
+    count: &'a std::cell::Cell<usize>,
+    phase: T,
+) -> impl Fn(GlobalIndexBatch<'_>) -> Result<Vec<T>> + 'a {
+    move |batch: GlobalIndexBatch<'_>| -> Result<Vec<T>> {
+        count.set(count.get() + batch.n_points());
+        let mut point = [0usize; 7];
+        let mut values = Vec::with_capacity(batch.n_points());
+        for p in 0..batch.n_points() {
+            for (site, slot) in point.iter_mut().enumerate() {
+                *slot = batch.get(site, p).unwrap();
+            }
+            values.push(comb_value(&point, phase));
+        }
+        Ok(values)
+    }
+}
+
+/// Build a fixed, scalable probe set of multi-indices for `TreeTN::evaluate`.
+///
+/// The set is `O(sum(dims) + 32)` and never materializes the full index space:
+/// - the origin `[0, ..., 0]` and max corner `[d_0 - 1, ..., d_{n-1} - 1]`;
+/// - every single-site coordinate value swept from both corners (exercising every
+///   physical slice of every site tensor); and
+/// - 32 deterministic multi-branch combinations via SplitMix64 mixing so all
+///   branches vary simultaneously (spanning all 8 residue classes `(x + y + z) % 8`
+///   of the rank-8 comb fixture, and all 4 points of the 2x2 fixture).
+fn fixed_probe_points(dims: &[usize]) -> Vec<Vec<usize>> {
+    use std::collections::BTreeSet;
+
+    let mut seen = BTreeSet::new();
+    let mut points = Vec::new();
+    let mut push = |point: Vec<usize>| {
+        if seen.insert(point.clone()) {
+            points.push(point);
+        }
+    };
+
+    let origin = vec![0usize; dims.len()];
+    let max_corner: Vec<usize> = dims.iter().map(|&d| d.saturating_sub(1)).collect();
+    push(origin.clone());
+    push(max_corner.clone());
+
+    for (site, &dim) in dims.iter().enumerate() {
+        for coord in 0..dim {
+            let mut from_origin = origin.clone();
+            from_origin[site] = coord;
+            push(from_origin);
+
+            let mut from_max = max_corner.clone();
+            from_max[site] = coord;
+            push(from_max);
+        }
+    }
+
+    for k in 0..32u64 {
+        let mut h = k.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let point: Vec<usize> = dims
+            .iter()
+            .enumerate()
+            .map(|(site, &dim)| {
+                h = h
+                    .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                    .wrapping_add((site as u64).wrapping_add(1));
+                ((h >> 32) as usize) % dim
+            })
+            .collect();
+        push(point);
+    }
+
+    points
+}
+
+fn assert_treetn_bit_identical<T: ScalarBits>(
+    actual: &tensor4all_treetn::TreeTN<IdxTensor, usize>,
+    expected: &tensor4all_treetn::TreeTN<IdxTensor, usize>,
+    n_sites: usize,
+) {
+    use tensor4all_core::{AnyScalar, ColMajorArrayRef, IndexLike, TensorIndex};
+
+    assert!(actual.same_topology(expected), "TreeTN topologies differ");
+
+    let mut actual_site_indices = Vec::with_capacity(n_sites);
+    let mut expected_site_indices = Vec::with_capacity(n_sites);
+    let mut site_dims = Vec::with_capacity(n_sites);
+    for site in 0..n_sites {
+        let actual_tensor = actual.tensor(actual.node_index(&site).unwrap()).unwrap();
+        let expected_tensor = expected
+            .tensor(expected.node_index(&site).unwrap())
+            .unwrap();
+        assert_eq!(actual_tensor.dims(), expected_tensor.dims(), "site {site}");
+        let actual_bits: Vec<T::Bits> = actual_tensor
+            .to_vec::<T>()
+            .unwrap()
+            .into_iter()
+            .map(ScalarBits::to_bits)
+            .collect();
+        let expected_bits: Vec<T::Bits> = expected_tensor
+            .to_vec::<T>()
+            .unwrap()
+            .into_iter()
+            .map(ScalarBits::to_bits)
+            .collect();
+        assert_eq!(actual_bits, expected_bits, "site {site} tensor bits differ");
+
+        let actual_site = actual.node_site_indices(&site).unwrap();
+        let expected_site = expected.node_site_indices(&site).unwrap();
+        assert_eq!(actual_site.len(), 1, "site {site} expected one site index");
+        assert_eq!(
+            expected_site.len(),
+            1,
+            "site {site} expected one site index"
+        );
+        assert_eq!(actual_site[0].dim(), expected_site[0].dim(), "site {site}");
+        site_dims.push(actual_site[0].dim());
+        actual_site_indices.push(actual_site[0].clone());
+        expected_site_indices.push(expected_site[0].clone());
+    }
+
+    // Scalable bit-identical check on the fixed multi-index probe set: because
+    // both networks share identical topology and bit-identical site tensors,
+    // TreeTN::evaluate executes identical scalar contractions and matches bit-for-bit.
+    let probes = fixed_probe_points(&site_dims);
+    let mut probe_data = Vec::with_capacity(n_sites * probes.len());
+    for point in &probes {
+        probe_data.extend_from_slice(point);
+    }
+    let probe_shape = [n_sites, probes.len()];
+    let probe_array = ColMajorArrayRef::new(&probe_data, &probe_shape).unwrap();
+    let actual_eval_bits: Vec<(u64, u64)> = actual
+        .evaluate(&actual_site_indices, probe_array)
+        .unwrap()
+        .into_iter()
+        .map(|v| (v.real().to_bits(), v.imag().to_bits()))
+        .collect();
+    let expected_eval_bits: Vec<(u64, u64)> = expected
+        .evaluate(&expected_site_indices, probe_array)
+        .unwrap()
+        .into_iter()
+        .map(|v| (v.real().to_bits(), v.imag().to_bits()))
+        .collect();
+    assert_eq!(
+        actual_eval_bits, expected_eval_bits,
+        "TreeTN::evaluate bits differ on fixed probe set"
+    );
+
+    // Scalable global check via uncompressed direct-sum difference and TN norm.
+    // TreeTN::norm canonicalizes the direct-sum network via floating-point QR,
+    // so cancellation can leave O(eps) rounding noise rather than exact 0.0.
+    let expected_aligned = expected
+        .replace_indices(&expected_site_indices, &actual_site_indices)
+        .unwrap();
+    let mut diff = actual
+        .axpby(
+            AnyScalar::new_real(1.0),
+            &expected_aligned,
+            AnyScalar::new_real(-1.0),
+        )
+        .unwrap();
+    let diff_norm = diff.norm().unwrap();
+    let mut reference = expected.clone();
+    let ref_norm = reference.norm().unwrap();
+    let rel_err = if ref_norm > 0.0 {
+        diff_norm / ref_norm
+    } else {
+        diff_norm
+    };
+    assert!(
+        rel_err < 1e-12,
+        "TreeTN direct-sum residual too large: diff.norm() / reference.norm() = {rel_err:e} (diff_norm = {diff_norm:e}, ref_norm = {ref_norm:e})"
+    );
+}
+
+#[test]
+fn continued_memo_eliminates_materialization_and_warm_starts_second_call_f64() {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+    use std::cell::Cell;
+    use tensor4all_treetci::{
+        optimize_with_proposer, optimize_with_proposer_with_rng, to_treetn, TreeTciEvaluationMemo,
+        TreeTciTermination,
+    };
+
+    for use_rng in [false, true] {
+        let capped_opts = TreeTciOptions {
+            tolerance: 1e-13,
+            max_iter: 12,
+            max_bond_dim: Some(4),
+            enable_global_pivots: true,
+            nsearch: 8,
+            seed: Some(7),
+            evaluation_cache_bytes: Some(64 * 1024),
+            ..Default::default()
+        };
+        let uncapped_opts = TreeTciOptions {
+            max_bond_dim: None,
+            ..capped_opts.clone()
+        };
+
+        // Standalone path (current behavior): each optimize_* call owns a fresh
+        // cache and drops it on return, and to_treetn re-evaluates all pivot tensors.
+        let standalone_count = Cell::new(0usize);
+        let standalone_eval = make_comb_evaluator(&standalone_count, 1.0_f64);
+
+        let mut standalone_state = make_comb_state(1.0_f64);
+        let mut standalone_rng = ChaCha8Rng::seed_from_u64(7);
+        let standalone_opt1 = if use_rng {
+            optimize_with_proposer_with_rng(
+                &mut standalone_state,
+                &standalone_eval,
+                &capped_opts,
+                &DefaultProposer,
+                &mut (),
+                &mut standalone_rng,
+            )
+            .unwrap()
+        } else {
+            optimize_with_proposer(
+                &mut standalone_state,
+                &standalone_eval,
+                &capped_opts,
+                &DefaultProposer,
+                &AllEdges,
+                &mut (),
+            )
+            .unwrap()
+        };
+        let standalone_evals_1 = standalone_count.get();
+        assert_eq!(
+            standalone_opt1.termination,
+            TreeTciTermination::MaxBondDimension
+        );
+        assert_eq!(standalone_state.max_bond_dim(), 4);
+
+        let standalone_opt2 = if use_rng {
+            optimize_with_proposer_with_rng(
+                &mut standalone_state,
+                &standalone_eval,
+                &uncapped_opts,
+                &DefaultProposer,
+                &mut (),
+                &mut standalone_rng,
+            )
+            .unwrap()
+        } else {
+            optimize_with_proposer(
+                &mut standalone_state,
+                &standalone_eval,
+                &uncapped_opts,
+                &DefaultProposer,
+                &AllEdges,
+                &mut (),
+            )
+            .unwrap()
+        };
+        let standalone_evals_2 = standalone_count.get() - standalone_evals_1;
+        assert_eq!(standalone_opt2.termination, TreeTciTermination::Converged);
+        assert_eq!(standalone_state.max_bond_dim(), 8);
+
+        let standalone_tn_root0 = to_treetn(&standalone_state, &standalone_eval, None).unwrap();
+        let standalone_mat_evals_root0 =
+            standalone_count.get() - standalone_evals_1 - standalone_evals_2;
+        let standalone_tn_root3 = to_treetn(&standalone_state, &standalone_eval, Some(3)).unwrap();
+        let standalone_mat_evals_root3 = standalone_count.get()
+            - standalone_evals_1
+            - standalone_evals_2
+            - standalone_mat_evals_root0;
+
+        // Shared caller-owned memo path:
+        let mut memo = TreeTciEvaluationMemo::<f64>::new();
+        let memo_count = Cell::new(0usize);
+        let mut memo_eval = make_comb_evaluator(&memo_count, 1.0_f64);
+
+        let mut memo_state = make_comb_state(1.0_f64);
+        let mut memo_rng = ChaCha8Rng::seed_from_u64(7);
+        let memo_opt1 = if use_rng {
+            memo.optimize_with_proposer_with_rng(
+                &mut memo_state,
+                &mut memo_eval,
+                &capped_opts,
+                &DefaultProposer,
+                &mut (),
+                &mut memo_rng,
+            )
+            .unwrap()
+        } else {
+            memo.optimize_with_proposer(
+                &mut memo_state,
+                &mut memo_eval,
+                &capped_opts,
+                &DefaultProposer,
+                &AllEdges,
+                &mut (),
+            )
+            .unwrap()
+        };
+        let memo_evals_1 = memo_count.get();
+
+        let memo_opt2 = if use_rng {
+            memo.optimize_with_proposer_with_rng(
+                &mut memo_state,
+                &mut memo_eval,
+                &uncapped_opts,
+                &DefaultProposer,
+                &mut (),
+                &mut memo_rng,
+            )
+            .unwrap()
+        } else {
+            memo.optimize_with_proposer(
+                &mut memo_state,
+                &mut memo_eval,
+                &uncapped_opts,
+                &DefaultProposer,
+                &AllEdges,
+                &mut (),
+            )
+            .unwrap()
+        };
+        let memo_evals_2 = memo_count.get() - memo_evals_1;
+
+        let memo_tn_root0 = memo.to_treetn(&memo_state, &mut memo_eval, None).unwrap();
+        let memo_mat_evals_root0 = memo_count.get() - memo_evals_1 - memo_evals_2;
+        let memo_tn_root3 = memo
+            .to_treetn(&memo_state, &mut memo_eval, Some(3))
+            .unwrap();
+        let memo_mat_evals_root3 =
+            memo_count.get() - memo_evals_1 - memo_evals_2 - memo_mat_evals_root0;
+
+        assert_eq!(memo_opt1.ranks, standalone_opt1.ranks);
+        assert_eq!(
+            memo_opt1
+                .errors
+                .iter()
+                .map(|e| e.to_bits())
+                .collect::<Vec<_>>(),
+            standalone_opt1
+                .errors
+                .iter()
+                .map(|e| e.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(memo_opt1.nglobal_pivots, standalone_opt1.nglobal_pivots);
+        assert_eq!(memo_opt1.termination, standalone_opt1.termination);
+
+        assert_eq!(memo_opt2.ranks, standalone_opt2.ranks);
+        assert_eq!(
+            memo_opt2
+                .errors
+                .iter()
+                .map(|e| e.to_bits())
+                .collect::<Vec<_>>(),
+            standalone_opt2
+                .errors
+                .iter()
+                .map(|e| e.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(memo_opt2.nglobal_pivots, standalone_opt2.nglobal_pivots);
+        assert_eq!(memo_opt2.termination, standalone_opt2.termination);
+
+        // Exact evaluation counts on the fixed 7-site comb fixture (512 grid points).
+        // The 461/51 split documents observed warm-start candidate ordering rather
+        // than an API contract.
+        assert_eq!(standalone_evals_1, 461);
+        assert_eq!(standalone_evals_2, 512);
+        assert_eq!(standalone_mat_evals_root0, 920);
+        assert_eq!(standalone_mat_evals_root3, 920);
+
+        assert_eq!(memo_evals_1, 461);
+        assert_eq!(memo_evals_2, 51);
+        assert_eq!(memo_mat_evals_root0, 0);
+        assert_eq!(memo_mat_evals_root3, 0);
+
+        assert_treetn_bit_identical::<f64>(&memo_tn_root0, &standalone_tn_root0, 7);
+        assert_treetn_bit_identical::<f64>(&memo_tn_root3, &standalone_tn_root3, 7);
+
+        let expected_requested = if use_rng { 21_243 } else { 21_279 };
+        let stats = memo.stats();
+        assert_eq!(stats.requested_points, expected_requested);
+        assert_eq!(stats.evaluated_points, 512);
+        assert_eq!(stats.cache_hits, expected_requested - 512);
+        assert_eq!(stats.cache_misses, 512);
+        assert_eq!(stats.cached_entries, 512);
+        assert_eq!(stats.evicted_entries, 0);
+        assert_eq!(stats.dropped_inserts, 0);
+        assert_eq!(stats.retained_byte_limit, Some(64 * 1024));
+        assert_eq!(memo_opt1.evaluation.evaluated_points, 461);
+        assert_eq!(memo_opt2.evaluation.evaluated_points, 51);
+    }
+}
+
+#[test]
+fn continued_memo_matches_standalone_bit_for_bit_for_complex64() {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+    use std::cell::Cell;
+    use tensor4all_treetci::{
+        optimize_with_proposer_with_rng, to_treetn, TreeTciEvaluationMemo, TreeTciTermination,
+    };
+
+    let phase = Complex64::new(1.0, -0.25);
+    let capped_opts = TreeTciOptions {
+        tolerance: 1e-13,
+        max_iter: 12,
+        max_bond_dim: Some(4),
+        enable_global_pivots: true,
+        nsearch: 8,
+        evaluation_cache_bytes: Some(64 * 1024),
+        ..Default::default()
+    };
+    let uncapped_opts = TreeTciOptions {
+        max_bond_dim: None,
+        ..capped_opts.clone()
+    };
+
+    let standalone_count = Cell::new(0usize);
+    let standalone_eval = make_comb_evaluator(&standalone_count, phase);
+    let mut standalone_state = make_comb_state(phase);
+    let mut standalone_rng = ChaCha8Rng::seed_from_u64(7);
+    let s1 = optimize_with_proposer_with_rng(
+        &mut standalone_state,
+        &standalone_eval,
+        &capped_opts,
+        &DefaultProposer,
+        &mut (),
+        &mut standalone_rng,
+    )
+    .unwrap();
+    let s_evals_1 = standalone_count.get();
+    let s2 = optimize_with_proposer_with_rng(
+        &mut standalone_state,
+        &standalone_eval,
+        &uncapped_opts,
+        &DefaultProposer,
+        &mut (),
+        &mut standalone_rng,
+    )
+    .unwrap();
+    let s_evals_2 = standalone_count.get() - s_evals_1;
+    let standalone_tn = to_treetn(&standalone_state, standalone_eval, None).unwrap();
+    let s_mat_evals = standalone_count.get() - s_evals_1 - s_evals_2;
+    assert_eq!(s1.termination, TreeTciTermination::MaxBondDimension);
+    assert_eq!(s2.termination, TreeTciTermination::Converged);
+
+    let mut memo = TreeTciEvaluationMemo::<Complex64>::new();
+    let memo_count = Cell::new(0usize);
+    let mut memo_eval = make_comb_evaluator(&memo_count, phase);
+    let mut memo_state = make_comb_state(phase);
+    let mut memo_rng = ChaCha8Rng::seed_from_u64(7);
+    let m1 = memo
+        .optimize_with_proposer_with_rng(
+            &mut memo_state,
+            &mut memo_eval,
+            &capped_opts,
+            &DefaultProposer,
+            &mut (),
+            &mut memo_rng,
+        )
+        .unwrap();
+    let m_evals_1 = memo_count.get();
+    let m2 = memo
+        .optimize_with_proposer_with_rng(
+            &mut memo_state,
+            &mut memo_eval,
+            &uncapped_opts,
+            &DefaultProposer,
+            &mut (),
+            &mut memo_rng,
+        )
+        .unwrap();
+    let m_evals_2 = memo_count.get() - m_evals_1;
+    let memo_tn = memo.to_treetn(&memo_state, &mut memo_eval, None).unwrap();
+    let m_mat_evals = memo_count.get() - m_evals_1 - m_evals_2;
+
+    assert_eq!(m1.termination, TreeTciTermination::MaxBondDimension);
+    assert_eq!(m2.termination, TreeTciTermination::Converged);
+    // The 458/54 split documents observed warm-start candidate ordering rather
+    // than an API contract.
+    assert_eq!(s_evals_1, 458);
+    assert_eq!(s_evals_2, 512);
+    assert_eq!(s_mat_evals, 920);
+    assert_eq!(m_evals_1, 458);
+    assert_eq!(m_evals_2, 54);
+    assert_eq!(m_mat_evals, 0);
+    assert_treetn_bit_identical::<Complex64>(&memo_tn, &standalone_tn, 7);
+}
+
+#[test]
+fn continued_memo_with_evicting_budget_reduces_evaluations_and_stays_bit_identical() {
+    use std::cell::Cell;
+    use tensor4all_treetci::{
+        optimize_with_proposer, to_treetn, TreeTciEvaluationMemo, TreeTciTermination,
+    };
+
+    // Large enough to retain a subset of the 512-point grid, small enough to evict.
+    let tight_budget = 6 * 1024;
+    let capped_opts = TreeTciOptions {
+        tolerance: 1e-13,
+        max_iter: 12,
+        max_bond_dim: Some(4),
+        enable_global_pivots: true,
+        nsearch: 8,
+        seed: Some(7),
+        evaluation_cache_bytes: Some(tight_budget),
+        ..Default::default()
+    };
+    let uncapped_opts = TreeTciOptions {
+        max_bond_dim: None,
+        ..capped_opts.clone()
+    };
+
+    let standalone_count = Cell::new(0usize);
+    let standalone_eval = make_comb_evaluator(&standalone_count, 1.0_f64);
+    let mut standalone_state = make_comb_state(1.0_f64);
+    let s1 = optimize_with_proposer(
+        &mut standalone_state,
+        &standalone_eval,
+        &capped_opts,
+        &DefaultProposer,
+        &AllEdges,
+        &mut (),
+    )
+    .unwrap();
+    let s_evals_1 = standalone_count.get();
+    let s2 = optimize_with_proposer(
+        &mut standalone_state,
+        &standalone_eval,
+        &uncapped_opts,
+        &DefaultProposer,
+        &AllEdges,
+        &mut (),
+    )
+    .unwrap();
+    let s_evals_2 = standalone_count.get() - s_evals_1;
+    let standalone_tn = to_treetn(&standalone_state, &standalone_eval, None).unwrap();
+    let s_mat_evals = standalone_count.get() - s_evals_1 - s_evals_2;
+    assert_eq!(s1.termination, TreeTciTermination::MaxBondDimension);
+    assert_eq!(s2.termination, TreeTciTermination::Converged);
+
+    let mut memo = TreeTciEvaluationMemo::<f64>::new();
+    let memo_count = Cell::new(0usize);
+    let mut memo_eval = make_comb_evaluator(&memo_count, 1.0_f64);
+    let mut memo_state = make_comb_state(1.0_f64);
+    let m1 = memo
+        .optimize_with_proposer(
+            &mut memo_state,
+            &mut memo_eval,
+            &capped_opts,
+            &DefaultProposer,
+            &AllEdges,
+            &mut (),
+        )
+        .unwrap();
+    let m_evals_1 = memo_count.get();
+    let m2 = memo
+        .optimize_with_proposer(
+            &mut memo_state,
+            &mut memo_eval,
+            &uncapped_opts,
+            &DefaultProposer,
+            &AllEdges,
+            &mut (),
+        )
+        .unwrap();
+    let m_evals_2 = memo_count.get() - m_evals_1;
+    let memo_tn = memo.to_treetn(&memo_state, &mut memo_eval, None).unwrap();
+    let m_mat_evals = memo_count.get() - m_evals_1 - m_evals_2;
+
+    assert_eq!(m1.termination, TreeTciTermination::MaxBondDimension);
+    assert_eq!(m2.termination, TreeTciTermination::Converged);
+    assert_eq!(s_evals_1, 2177);
+    assert_eq!(s_evals_2, 7139);
+    assert_eq!(s_mat_evals, 920);
+    assert_eq!(m_evals_1, 2177);
+    assert_eq!(m_evals_2, 6642);
+    assert_eq!(m_mat_evals, 405);
+    assert_treetn_bit_identical::<f64>(&memo_tn, &standalone_tn, 7);
+
+    let stats = memo.stats();
+    assert_eq!(stats.requested_points, 20_359);
+    assert_eq!(stats.evaluated_points, 9224);
+    assert_eq!(stats.cache_hits, 11_135);
+    assert_eq!(stats.cache_misses, 9224);
+    assert_eq!(stats.cached_entries, 264);
+    assert_eq!(stats.evicted_entries, 8960);
+    assert_eq!(stats.dropped_inserts, 0);
+    assert!(stats.retained_bytes <= tight_budget);
+    assert_eq!(
+        stats.evaluated_points,
+        stats.cached_entries + stats.evicted_entries + stats.dropped_inserts
+    );
+    assert_eq!(stats.evaluated_points, memo_count.get());
+}
+
+#[test]
+fn continued_memo_without_evaluation_cache_bytes_is_unchanged() {
+    use std::cell::Cell;
+    use tensor4all_treetci::{
+        optimize_with_proposer, to_treetn, TreeTciEvaluationMemo, TreeTciTermination,
+    };
+
+    let capped_opts = TreeTciOptions {
+        tolerance: 1e-13,
+        max_iter: 12,
+        max_bond_dim: Some(4),
+        enable_global_pivots: true,
+        nsearch: 8,
+        seed: Some(7),
+        evaluation_cache_bytes: None,
+        ..Default::default()
+    };
+    let uncapped_opts = TreeTciOptions {
+        max_bond_dim: None,
+        ..capped_opts.clone()
+    };
+
+    let standalone_count = Cell::new(0usize);
+    let standalone_eval = make_comb_evaluator(&standalone_count, 1.0_f64);
+    let mut standalone_state = make_comb_state(1.0_f64);
+    let s1 = optimize_with_proposer(
+        &mut standalone_state,
+        &standalone_eval,
+        &capped_opts,
+        &DefaultProposer,
+        &AllEdges,
+        &mut (),
+    )
+    .unwrap();
+    let s_evals_1 = standalone_count.get();
+    let s2 = optimize_with_proposer(
+        &mut standalone_state,
+        &standalone_eval,
+        &uncapped_opts,
+        &DefaultProposer,
+        &AllEdges,
+        &mut (),
+    )
+    .unwrap();
+    let s_evals_2 = standalone_count.get() - s_evals_1;
+    let standalone_tn = to_treetn(&standalone_state, &standalone_eval, None).unwrap();
+    let s_mat_evals = standalone_count.get() - s_evals_1 - s_evals_2;
+
+    let mut memo = TreeTciEvaluationMemo::<f64>::new();
+    let memo_count = Cell::new(0usize);
+    let mut memo_eval = make_comb_evaluator(&memo_count, 1.0_f64);
+    let mut memo_state = make_comb_state(1.0_f64);
+    let m1 = memo
+        .optimize_with_proposer(
+            &mut memo_state,
+            &mut memo_eval,
+            &capped_opts,
+            &DefaultProposer,
+            &AllEdges,
+            &mut (),
+        )
+        .unwrap();
+    let m_evals_1 = memo_count.get();
+    let m2 = memo
+        .optimize_with_proposer(
+            &mut memo_state,
+            &mut memo_eval,
+            &uncapped_opts,
+            &DefaultProposer,
+            &AllEdges,
+            &mut (),
+        )
+        .unwrap();
+    let m_evals_2 = memo_count.get() - m_evals_1;
+    let memo_tn = memo.to_treetn(&memo_state, &mut memo_eval, None).unwrap();
+    let m_mat_evals = memo_count.get() - m_evals_1 - m_evals_2;
+
+    assert_eq!(s1.termination, TreeTciTermination::MaxBondDimension);
+    assert_eq!(s2.termination, TreeTciTermination::Converged);
+    assert_eq!(m1.termination, s1.termination);
+    assert_eq!(m2.termination, s2.termination);
+    assert_eq!(m1.evaluation, s1.evaluation);
+    assert_eq!(m2.evaluation, s2.evaluation);
+    assert_eq!(s_evals_1, 5120);
+    assert_eq!(s_evals_2, 14_319);
+    assert_eq!(s_mat_evals, 920);
+    assert_eq!(m_evals_1, 5120);
+    assert_eq!(m_evals_2, 14_319);
+    assert_eq!(m_mat_evals, 920);
+    assert_treetn_bit_identical::<f64>(&memo_tn, &standalone_tn, 7);
+
+    let stats = memo.stats();
+    assert_eq!(stats.requested_points, memo_count.get());
+    assert_eq!(stats.evaluated_points, memo_count.get());
+    assert_eq!(stats.cache_hits, 0);
+    assert_eq!(stats.cache_misses, 0);
+    assert_eq!(stats.cached_entries, 0);
+    assert_eq!(stats.retained_bytes, 0);
+    assert_eq!(stats.retained_byte_limit, None);
+}
+
+#[test]
+fn evaluation_memo_enforces_invalidation_clear_unbound_and_callback_error_contracts() {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+    use std::error::Error as _;
+    use tensor4all_treetci::{to_treetn, TreeTCI2, TreeTciError, TreeTciEvaluationMemo};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct CustomEvalError(usize);
+    impl std::fmt::Display for CustomEvalError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "custom callback failure {}", self.0)
+        }
+    }
+    impl std::error::Error for CustomEvalError {}
+
+    let make_2x2 = || {
+        let mut state =
+            TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2).unwrap()).unwrap();
+        state.add_global_pivots(&[vec![0, 0]]).unwrap();
+        state.set_max_sample_value(2.0);
+        state
+    };
+    let make_3x2 = || {
+        let mut state =
+            TreeTCI2::<f64>::new(vec![3, 2], TreeTciGraph::linear_chain(2).unwrap()).unwrap();
+        state.add_global_pivots(&[vec![0, 0]]).unwrap();
+        state.set_max_sample_value(2.0);
+        state
+    };
+
+    let cached_opts = TreeTciOptions {
+        max_iter: 1,
+        evaluation_cache_bytes: Some(1024),
+        ..Default::default()
+    };
+    let uncached_opts = TreeTciOptions {
+        max_iter: 1,
+        evaluation_cache_bytes: None,
+        ..Default::default()
+    };
+
+    // 1. Unbound memo: out-of-bounds center_site fails without binding; valid
+    //    to_treetn runs uncached, matches standalone to_treetn bit-for-bit, and
+    //    binds to (local_dims, None).
+    let mut memo = TreeTciEvaluationMemo::<f64>::new();
+    let state_2x2 = make_2x2();
+    let err = memo
+        .to_treetn(
+            &state_2x2,
+            |batch: GlobalIndexBatch<'_>| Ok::<_, anyhow::Error>(vec![2.0; batch.n_points()]),
+            Some(2),
+        )
+        .unwrap_err();
+    assert!(matches!(err, TreeTciError::IndexOutOfBounds { .. }));
+    assert_eq!(memo.stats().requested_points, 0);
+
+    let mut unbound_evals = 0usize;
+    let unbound_tn = memo
+        .to_treetn(
+            &state_2x2,
+            |batch: GlobalIndexBatch<'_>| {
+                unbound_evals += batch.n_points();
+                Ok::<_, anyhow::Error>(vec![2.0; batch.n_points()])
+            },
+            None,
+        )
+        .unwrap();
+    let standalone_tn = to_treetn(&state_2x2, |b| Ok(vec![2.0; b.n_points()]), None).unwrap();
+    assert_eq!(unbound_evals, 5);
+    assert_treetn_bit_identical::<f64>(&unbound_tn, &standalone_tn, 2);
+    assert_eq!(memo.stats().requested_points, 5);
+    assert_eq!(memo.stats().evaluated_points, 5);
+    assert_eq!(memo.stats().retained_byte_limit, None);
+
+    // Now bound to (vec![2, 2], None): switching to Some(1024) or vec![3, 2] fails.
+    let mut s = make_2x2();
+    let err = memo
+        .optimize_with_proposer(
+            &mut s,
+            |b: GlobalIndexBatch<'_>| Ok::<_, anyhow::Error>(vec![2.0; b.n_points()]),
+            &cached_opts,
+            &DefaultProposer,
+            &AllEdges,
+            &mut (),
+        )
+        .unwrap_err();
+    assert!(matches!(err, TreeTciError::InvalidConfiguration { .. }));
+    let mut s3 = make_3x2();
+    let err = memo
+        .optimize_with_proposer(
+            &mut s3,
+            |b: GlobalIndexBatch<'_>| Ok::<_, anyhow::Error>(vec![2.0; b.n_points()]),
+            &uncached_opts,
+            &DefaultProposer,
+            &AllEdges,
+            &mut (),
+        )
+        .unwrap_err();
+    assert!(matches!(err, TreeTciError::InvalidConfiguration { .. }));
+
+    // 2. clear() unbinds, drops retained tables, and resets stats.
+    memo.clear();
+    assert_eq!(
+        memo.stats(),
+        tensor4all_treetci::TreeTciEvaluationStats::default()
+    );
+
+    let mut s = make_2x2();
+    memo.optimize_with_proposer(
+        &mut s,
+        |b: GlobalIndexBatch<'_>| Ok::<_, anyhow::Error>(vec![2.0; b.n_points()]),
+        &cached_opts,
+        &DefaultProposer,
+        &AllEdges,
+        &mut (),
+    )
+    .unwrap();
+    assert_eq!(memo.stats().cached_entries, 4);
+
+    // Mismatched byte limit or local_dims on cached memo returns InvalidConfiguration.
+    let other_limit_opts = TreeTciOptions {
+        evaluation_cache_bytes: Some(2048),
+        ..cached_opts.clone()
+    };
+    let err = memo
+        .optimize_with_proposer(
+            &mut s,
+            |b: GlobalIndexBatch<'_>| Ok::<_, anyhow::Error>(vec![2.0; b.n_points()]),
+            &other_limit_opts,
+            &DefaultProposer,
+            &AllEdges,
+            &mut (),
+        )
+        .unwrap_err();
+    assert!(matches!(err, TreeTciError::InvalidConfiguration { .. }));
+    let err = memo
+        .optimize_with_proposer(
+            &mut s,
+            |b: GlobalIndexBatch<'_>| Ok::<_, anyhow::Error>(vec![2.0; b.n_points()]),
+            &uncached_opts,
+            &DefaultProposer,
+            &AllEdges,
+            &mut (),
+        )
+        .unwrap_err();
+    assert!(matches!(err, TreeTciError::InvalidConfiguration { .. }));
+    let err = memo
+        .optimize_with_proposer(
+            &mut s3,
+            |b: GlobalIndexBatch<'_>| Ok::<_, anyhow::Error>(vec![2.0; b.n_points()]),
+            &cached_opts,
+            &DefaultProposer,
+            &AllEdges,
+            &mut (),
+        )
+        .unwrap_err();
+    assert!(matches!(err, TreeTciError::InvalidConfiguration { .. }));
+    let err = memo
+        .to_treetn(
+            &s3,
+            |b: GlobalIndexBatch<'_>| Ok::<_, anyhow::Error>(vec![2.0; b.n_points()]),
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, TreeTciError::InvalidConfiguration { .. }));
+
+    // After clear(), switching to a different target function on the same index
+    // space evaluates the new target instead of returning stale values.
+    memo.clear();
+    let mut s_new = make_2x2();
+    s_new.set_max_sample_value(5.0);
+    memo.optimize_with_proposer(
+        &mut s_new,
+        |b: GlobalIndexBatch<'_>| Ok::<_, anyhow::Error>(vec![5.0; b.n_points()]),
+        &cached_opts,
+        &DefaultProposer,
+        &AllEdges,
+        &mut (),
+    )
+    .unwrap();
+    let tn_new = memo
+        .to_treetn(
+            &s_new,
+            |_: GlobalIndexBatch<'_>| -> std::result::Result<Vec<f64>, CustomEvalError> {
+                panic!("all points must be served from the refreshed memo")
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        tn_new
+            .contract_to_tensor()
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap(),
+        vec![5.0; 4]
+    );
+
+    // 3. Setup failure (side-key unsupported) leaves an unbound memo unbound.
+    memo.clear();
+    let mut wide =
+        TreeTCI2::<f64>::new(vec![2; 129], TreeTciGraph::linear_chain(129).unwrap()).unwrap();
+    wide.add_global_pivots(&[vec![0; 129]]).unwrap();
+    wide.set_max_sample_value(1.0);
+    let err = memo
+        .optimize_with_proposer(
+            &mut wide,
+            |b: GlobalIndexBatch<'_>| Ok::<_, anyhow::Error>(vec![1.0; b.n_points()]),
+            &cached_opts,
+            &DefaultProposer,
+            &AllEdges,
+            &mut (),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("no side-key support"));
+    // Because the failed setup did not bind the memo, an uncached call succeeds without clear().
+    memo.optimize_with_proposer(
+        &mut wide,
+        |b: GlobalIndexBatch<'_>| Ok::<_, anyhow::Error>(vec![1.0; b.n_points()]),
+        &uncached_opts,
+        &DefaultProposer,
+        &AllEdges,
+        &mut (),
+    )
+    .unwrap();
+
+    // 4. Custom callback error type survives all three memo entry points.
+    memo.clear();
+    let mut s_err = make_2x2();
+    let err = memo
+        .optimize_with_proposer(
+            &mut s_err,
+            |_: GlobalIndexBatch<'_>| Err::<Vec<f64>, _>(CustomEvalError(1)),
+            &cached_opts,
+            &DefaultProposer,
+            &AllEdges,
+            &mut (),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.source()
+            .and_then(|s| s.downcast_ref::<CustomEvalError>()),
+        Some(&CustomEvalError(1))
+    );
+
+    let mut rng = ChaCha8Rng::seed_from_u64(0);
+    let err = memo
+        .optimize_with_proposer_with_rng(
+            &mut s_err,
+            |_: GlobalIndexBatch<'_>| Err::<Vec<f64>, _>(CustomEvalError(2)),
+            &cached_opts,
+            &DefaultProposer,
+            &mut (),
+            &mut rng,
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.source()
+            .and_then(|s| s.downcast_ref::<CustomEvalError>()),
+        Some(&CustomEvalError(2))
+    );
+
+    let err = memo
+        .to_treetn(
+            &s_err,
+            |_: GlobalIndexBatch<'_>| Err::<Vec<f64>, _>(CustomEvalError(3)),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.source()
+            .and_then(|s| s.downcast_ref::<CustomEvalError>()),
+        Some(&CustomEvalError(3))
+    );
+}
