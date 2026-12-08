@@ -110,7 +110,7 @@ pub use api::{
 pub use assemble::MultiIndex;
 pub use batch::GlobalIndexBatch;
 pub use error::{Result as TreeTciResult, TreeTciError};
-pub use evaluation::TreeTciEvaluationStats;
+pub use evaluation::{TreeTciEvaluationMemo, TreeTciEvaluationStats};
 pub use globalpivot::{find_global_pivots, find_global_pivots_with_rng};
 pub use graph::{TreeTciEdge, TreeTciGraph};
 pub use interpolator::TreeTciInterpolator;

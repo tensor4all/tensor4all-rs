@@ -18,6 +18,7 @@ Computes tensor cross interpolation on tree-structured graphs, producing TreeTN 
 - `TreeTciTermination` — `Converged`, `MaxBondDimension`, `MaxIterations`,
   `DegenerateCandidateSet`, or `LocalThresholdFloor` (`StopRule::Sampled` only)
 - `TreeTciEvaluationStats` — oracle requests, successful evaluations and memo payload accounting
+- `TreeTciEvaluationMemo` — caller-owned target memo shared across continued optimization calls and materialization
 
 The entry points return named results rather than tuples. `Converged` means
 the stopping criterion of `TreeTciOptions::stop_rule` passed: by default
@@ -105,6 +106,9 @@ at the limit (evaluated again if requested); `dropped_inserts` counts values not
 retained because the limit is below the smallest table. Small or cheap targets can
 cost more with memoization; no speedup is assumed merely from fewer calls.
 
-The cache is dropped when the call returns. Continued optimization starts a
-fresh cache, and a later standalone `to_treetn` does not share the optimizer's
-cache. Use the high-level `crossinterpolate2` to share through materialization.
+For standalone calls, the cache is dropped when the call returns: continued
+calls to `optimize_with_proposer*` start a fresh cache, and a later standalone
+`to_treetn` does not share the optimizer's cache. Use `crossinterpolate2` for a
+single-call run, or create a `TreeTciEvaluationMemo` and drive continued
+`optimize_with_proposer*` calls and `to_treetn` through it to share one memo
+across continued runs and final materialization.
