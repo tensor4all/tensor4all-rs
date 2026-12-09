@@ -930,7 +930,7 @@ fn scalar_prefactor_add_and_mixed_sum_behavior() {
             &right,
             &0,
             PartitionedContractionOptions {
-                sum_engine: SumEngine::Binary,
+                group_sum: crate::GroupSum::Exact(SumEngine::Binary),
                 ..options.into()
             },
         )

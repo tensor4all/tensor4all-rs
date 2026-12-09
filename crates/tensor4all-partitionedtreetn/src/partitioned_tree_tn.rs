@@ -40,7 +40,8 @@ use crate::projector::{canonical_index_cmp, Projector};
 use crate::subdomain_tree_tn::{
     contraction_output_site_indices, ensure_center, ensure_same_dtype, ensure_same_topology,
     ensure_same_tree_structure, sort_by_patch_order, validate_contraction_options,
-    validate_contraction_site_assignment, validate_truncation_options, SubDomainTreeTN,
+    validate_contraction_site_assignment, validate_group_sum_options, validate_truncation_options,
+    SubDomainTreeTN,
 };
 use tensor4all_core::{
     AnyScalar, DynIndex, TensorIndex, TensorVectorSpace, TensorVectorSpaceError,
@@ -54,7 +55,8 @@ use tensor4all_treetn::{
 /// contracted, and how the contributions to one output projector are summed.
 ///
 /// A plain [`ContractionOptions`] converts into this type with
-/// [`SumEngine::Binary`] and [`DEFAULT_GROUP_SUM_LIMIT_BYTES`].
+/// [`GroupSum::Exact(SumEngine::Binary)`](GroupSum::Exact) and
+/// [`DEFAULT_GROUP_SUM_LIMIT_BYTES`].
 ///
 /// # Exact patch pairs
 ///
@@ -112,69 +114,103 @@ use tensor4all_treetn::{
 /// A single contribution is returned without further truncation unless its bond
 /// dimension exceeds `contraction.max_bond_dim`, in which case it is truncated
 /// once with `contraction`'s policy. Multiple contributions to one output
-/// projector are still summed exactly and truncated once with `contraction`'s
-/// policy, including exact patch pairs.
+/// projector are summed according to [`Self::group_sum`] (default:
+/// [`GroupSum::Exact(SumEngine::Binary)`](GroupSum::Exact), which sums exactly
+/// and truncates once with `contraction`'s policy), including exact patch pairs.
 ///
 /// # Summing contributions
 ///
 /// Several patch pairs can contribute to the same output projector. Their
-/// exact sum is refused when its estimated size exceeds
-/// `group_sum_limit_bytes`, and otherwise built with `sum_engine` and then
-/// truncated once with the truncation settings of `contraction`. The default,
-/// [`SumEngine::Binary`], adds the contributions one by one; it assumes few
-/// contributions per output projector, where the add chain is cheap.
-/// [`SumEngine::Nary`] builds the sum
-/// in one pass, which is much faster for many contributions, and
-/// [`SumEngine::NaryWithin`] does so only while the estimated size of the
-/// built sum fits `limit_bytes`. The estimate is
-/// [`ExactSum::estimated_nary_bytes`](tensor4all_treetn::ExactSum::estimated_nary_bytes):
-/// for every node, the product of its site dimensions and of its summed bond
-/// dimensions, times 16 bytes.
+/// sum is controlled by [`Self::group_sum`] (default:
+/// [`GroupSum::Exact(SumEngine::Binary)`](GroupSum::Exact)).
 ///
-/// A `NaryWithin` fallback to the add chain is not reported by the
-/// contraction routines. To see which method a given sum takes, measure it
-/// with [`TreeTN::exact_sum`] or [`PartitionedTreeTN::to_treetn_with`]. A
-/// reporting variant of the routines may be added when a caller needs it.
+/// - Under [`GroupSum::Exact`], the contributions are summed exactly with the
+///   chosen [`SumEngine`] and then truncated once with the truncation settings
+///   of `contraction`.
+/// - Under [`GroupSum::Pairwise`], the contributions are reduced pairwise in
+///   the chosen [`PairwiseSumOrder`](tensor4all_treetn::PairwiseSumOrder),
+///   truncating after each add with the cutoff and `max_bond_dim` of
+///   `contraction`. The cutoff bounds each individual add, not the total sum.
+/// - Under [`GroupSum::FitWithPairwiseSeed`], a truncated pairwise reduction
+///   builds the seed and variational fit sweeps refine it against all original
+///   contributions using the cutoff and `max_bond_dim` of `contraction`.
+///
+/// Before building any group sum, every group of two or more contributions is
+/// checked against `group_sum_limit_bytes`. A single contribution is returned
+/// unchanged regardless of `group_sum`.
 ///
 /// # Examples
 ///
 /// ```
 /// use tensor4all_partitionedtreetn::{
-///     PartitionedContractionOptions, DEFAULT_GROUP_SUM_LIMIT_BYTES,
+///     GroupSum, PairwiseSumOrder, PartitionedContractionOptions, DEFAULT_GROUP_SUM_LIMIT_BYTES,
 /// };
 /// use tensor4all_treetn::{contraction::ContractionOptions, SumEngine};
 ///
 /// let default = PartitionedContractionOptions::default();
-/// assert_eq!(default.sum_engine, SumEngine::Binary);
+/// assert_eq!(default.group_sum, GroupSum::Exact(SumEngine::Binary));
 /// assert_eq!(default.group_sum_limit_bytes, DEFAULT_GROUP_SUM_LIMIT_BYTES);
 /// let plain = PartitionedContractionOptions::from(ContractionOptions::default());
-/// assert_eq!(plain.sum_engine, SumEngine::Binary);
+/// assert_eq!(plain.group_sum, GroupSum::Exact(SumEngine::Binary));
 /// assert_eq!(plain.group_sum_limit_bytes, default.group_sum_limit_bytes);
 ///
 /// let nary = PartitionedContractionOptions {
-///     sum_engine: SumEngine::Nary,
+///     group_sum: GroupSum::Exact(SumEngine::Nary),
 ///     ..ContractionOptions::default().into()
 /// };
-/// assert_eq!(nary.sum_engine, SumEngine::Nary);
+/// assert_eq!(nary.group_sum, GroupSum::Exact(SumEngine::Nary));
+///
+/// let approx = PartitionedContractionOptions {
+///     group_sum: GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Balanced),
+///     ..ContractionOptions::default().into()
+/// };
+/// assert_eq!(
+///     approx.group_sum,
+///     GroupSum::FitWithPairwiseSeed {
+///         order: PairwiseSumOrder::Balanced,
+///         sweeps: 1,
+///     }
+/// );
 /// ```
 #[derive(Debug, Clone)]
 pub struct PartitionedContractionOptions {
     /// How pairs without an all-dimension-one operand are contracted, the
     /// truncation of any single unit-bond contribution whose bond dimension
     /// exceeds `max_bond_dim` (full truncation for full pairs; targeted
-    /// truncation for implicit-identity pairs), and the truncation of every
-    /// output projector with multiple contributions.
+    /// truncation for implicit-identity pairs), and the truncation settings
+    /// applied when summing multiple contributions to one output projector.
     pub contraction: ContractionOptions,
-    /// How the contributions to one output projector are summed. Default:
-    /// [`SumEngine::Binary`].
-    pub sum_engine: SumEngine,
-    /// Largest estimated size, in bytes, of the exact sum of the contributions
-    /// to one output projector.
+    /// Deprecated: use [`Self::group_sum`] instead.
     ///
-    /// The estimate is [`TreeTN::estimate_exact_sum_bytes`]. Every group is
-    /// checked after the pairwise contractions and before any sum is built; a
-    /// larger sum returns [`PartitionedTreeTNError::GroupSumLimit`]. A group of
-    /// one contribution is never checked. `usize::MAX` disables the check.
+    /// When [`Self::group_sum`] is left at its default
+    /// (`GroupSum::Exact(SumEngine::Binary)`) and `sum_engine` is set to a
+    /// non-default [`SumEngine`], that exact engine is used for backwards
+    /// compatibility.
+    #[deprecated(note = "use `group_sum` instead")]
+    pub sum_engine: SumEngine,
+    /// How multiple contributions to one output projector are summed.
+    ///
+    /// Defaults to [`GroupSum::Exact(SumEngine::Binary)`](GroupSum::Exact).
+    /// The single-contribution fast path (a group of one contribution) is
+    /// unaffected by this setting.
+    pub group_sum: GroupSum,
+    /// Largest estimated size, in bytes, of the group sum (or pairwise seed)
+    /// for one output projector.
+    ///
+    /// The estimate is [`TreeTN::estimate_exact_sum_bytes`]. Every group of
+    /// two or more contributions is checked after the pairwise contractions
+    /// and before any sum is built; a larger estimate returns
+    /// [`PartitionedTreeTNError::GroupSumLimit`]. A group of one contribution
+    /// is never checked. `usize::MAX` disables the check.
+    ///
+    /// - Under [`GroupSum::Exact`], this bounds the exact sum built before the
+    ///   single group truncation.
+    /// - Under [`GroupSum::Pairwise`] and [`GroupSum::FitWithPairwiseSeed`],
+    ///   this bounds the pairwise seed (whose bond dimension is at most the
+    ///   sum of the contribution bond dimensions); a group whose seed estimate
+    ///   exceeds the limit is refused with
+    ///   [`PartitionedTreeTNError::GroupSumLimit`] rather than falling back to
+    ///   an exact sum.
     ///
     /// The limit bounds the built sum, not peak memory. With a
     /// [`SumEngine::NaryWithin`] limit at or above this one, every sum within
@@ -186,6 +222,115 @@ pub struct PartitionedContractionOptions {
     pub group_sum_limit_bytes: usize,
 }
 
+/// How multiple contributions to one output projector are summed in
+/// [`PartitionedTreeTN::contract`], [`PartitionedTreeTN::contract_selected`],
+/// and their `_on_lanes` variants.
+///
+/// The single-contribution fast path (a group of one contribution) is
+/// unaffected by this setting and returns that contribution unchanged. Groups
+/// containing implicit-identity nodes fall back to exact summation followed by
+/// truncation.
+///
+/// # Cost and accuracy
+///
+/// - [`Self::Exact`] builds the untruncated direct sum (bond up to the sum of
+///   contribution bonds) and truncates once.
+/// - [`Self::Pairwise`] keeps intermediate bonds bounded by truncating after
+///   each add; the cutoff bounds one add, not the total sum.
+/// - [`Self::FitWithPairwiseSeed`] builds a truncated pairwise seed and refines
+///   it against all original contributions with variational sweeps; it is the
+///   recommended approximate path when summing many contributions.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_partitionedtreetn::{GroupSum, PairwiseSumOrder, SumEngine};
+///
+/// assert_eq!(GroupSum::default(), GroupSum::Exact(SumEngine::Binary));
+/// let fit = GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Balanced);
+/// assert_eq!(
+///     fit,
+///     GroupSum::FitWithPairwiseSeed {
+///         order: PairwiseSumOrder::Balanced,
+///         sweeps: 1,
+///     }
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupSum {
+    /// Exact sum followed by a single truncation.
+    ///
+    /// This is the default (`GroupSum::Exact(SumEngine::default())`),
+    /// preserving existing behavior.
+    Exact(SumEngine),
+    /// Pairwise reduction that truncates after each add using the cutoff and
+    /// `max_bond_dim` from [`PartitionedContractionOptions::contraction`].
+    ///
+    /// The cutoff bounds each individual add, not the total sum.
+    Pairwise {
+        /// Reduction order (`Sequential` or `Balanced`).
+        order: tensor4all_treetn::PairwiseSumOrder,
+    },
+    /// Pairwise truncated seed followed by variational fit sweeps against all
+    /// original contributions, using the cutoff and `max_bond_dim` from
+    /// [`PartitionedContractionOptions::contraction`].
+    FitWithPairwiseSeed {
+        /// Reduction order for the initial pairwise seed.
+        order: tensor4all_treetn::PairwiseSumOrder,
+        /// Number of full fit sweeps (default: `1` via
+        /// [`Self::fit_with_pairwise_seed`]).
+        sweeps: usize,
+    },
+}
+
+impl Default for GroupSum {
+    fn default() -> Self {
+        Self::Exact(SumEngine::default())
+    }
+}
+
+impl From<SumEngine> for GroupSum {
+    fn from(engine: SumEngine) -> Self {
+        Self::Exact(engine)
+    }
+}
+
+impl GroupSum {
+    /// Recommended approximate group sum: pairwise seed in `order` followed by
+    /// one variational fit sweep (`sweeps = 1`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_partitionedtreetn::{GroupSum, PairwiseSumOrder};
+    ///
+    /// assert_eq!(
+    ///     GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential),
+    ///     GroupSum::FitWithPairwiseSeed {
+    ///         order: PairwiseSumOrder::Sequential,
+    ///         sweeps: 1,
+    ///     }
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn fit_with_pairwise_seed(order: tensor4all_treetn::PairwiseSumOrder) -> Self {
+        Self::FitWithPairwiseSeed { order, sweeps: 1 }
+    }
+}
+
+impl PartitionedContractionOptions {
+    /// Resolve the effective [`GroupSum`], honoring a non-default deprecated
+    /// `sum_engine` when `group_sum` is left at its default.
+    #[allow(deprecated)]
+    pub(crate) fn resolved_group_sum(&self) -> GroupSum {
+        if self.group_sum == GroupSum::default() && self.sum_engine != SumEngine::default() {
+            GroupSum::Exact(self.sum_engine)
+        } else {
+            self.group_sum
+        }
+    }
+}
+
 impl Default for PartitionedContractionOptions {
     fn default() -> Self {
         ContractionOptions::default().into()
@@ -193,10 +338,12 @@ impl Default for PartitionedContractionOptions {
 }
 
 impl From<ContractionOptions> for PartitionedContractionOptions {
+    #[allow(deprecated)]
     fn from(contraction: ContractionOptions) -> Self {
         Self {
             contraction,
             sum_engine: SumEngine::Binary,
+            group_sum: GroupSum::default(),
             group_sum_limit_bytes: DEFAULT_GROUP_SUM_LIMIT_BYTES,
         }
     }
@@ -2272,7 +2419,7 @@ where
     /// [`PartitionedTreeTNError::InvalidOptions`],
     /// [`PartitionedTreeTNError::OverlappingProjectors`] for overlapping wanted
     /// output layouts, [`PartitionedTreeTNError::GroupSumLimit`] when a wanted
-    /// output's exact sum would exceed the configured limit,
+    /// output's group sum would exceed the configured limit,
     /// [`PartitionedTreeTNError::OutsideCoverage`] when either operand's
     /// coverage constrains a contracted index (conservative rule) or when any
     /// projector in `wanted` lies outside the operands' derived output
@@ -2335,12 +2482,11 @@ where
         options: PartitionedContractionOptions,
         wanted: Option<&HashSet<Projector>>,
     ) -> Result<Self> {
-        let PartitionedContractionOptions {
-            contraction: options,
-            sum_engine,
-            group_sum_limit_bytes,
-        } = options;
+        let group_sum = options.resolved_group_sum();
+        let group_sum_limit_bytes = options.group_sum_limit_bytes;
+        let options = options.contraction;
         validate_contraction_options(&options)?;
+        validate_group_sum_options(group_sum, &options)?;
         self.validate_contents()?;
         other.validate_contents()?;
         nonempty_templates(self, other)?;
@@ -2416,7 +2562,13 @@ where
         // refused group costs no sum or truncation of the groups before it.
         for (_, contributions) in &groups {
             let terms: Vec<_> = contributions.iter().map(|(_, _, s)| s).collect();
-            SubDomainTreeTN::ensure_exact_sum_within(&terms, group_sum_limit_bytes, "contract")?;
+            SubDomainTreeTN::ensure_group_sum_within(
+                &terms,
+                group_sum,
+                &options,
+                group_sum_limit_bytes,
+                "contract",
+            )?;
         }
         let duplicate_options = truncation_options_from_contraction(&options);
         let mut subdomains = Vec::with_capacity(groups.len());
@@ -2446,8 +2598,7 @@ where
                 continue;
             }
             let terms: Vec<_> = contributions.iter().map(|(_, _, s)| s).collect();
-            let mut combined = SubDomainTreeTN::exact_sum_checked(&terms, sum_engine)?;
-            combined.truncate(center, duplicate_options)?;
+            let combined = SubDomainTreeTN::sum_group_checked(&terms, center, group_sum, &options)?;
             subdomains.push(combined);
         }
 
@@ -3196,3 +3347,75 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod resolved_group_sum_tests {
+    use super::{GroupSum, PartitionedContractionOptions};
+    use tensor4all_treetn::{PairwiseSumOrder, SumEngine};
+
+    #[test]
+    fn resolved_group_sum_honors_deprecated_sum_engine_and_explicit_precedence() {
+        let default_opts = PartitionedContractionOptions::default();
+        assert_eq!(
+            default_opts.resolved_group_sum(),
+            GroupSum::Exact(SumEngine::Binary)
+        );
+
+        #[allow(deprecated)]
+        let legacy_balanced = PartitionedContractionOptions {
+            sum_engine: SumEngine::Balanced,
+            ..PartitionedContractionOptions::default()
+        };
+        assert_eq!(
+            legacy_balanced.resolved_group_sum(),
+            GroupSum::Exact(SumEngine::Balanced)
+        );
+
+        #[allow(deprecated)]
+        let legacy_nary = PartitionedContractionOptions {
+            sum_engine: SumEngine::Nary,
+            ..PartitionedContractionOptions::default()
+        };
+        assert_eq!(
+            legacy_nary.resolved_group_sum(),
+            GroupSum::Exact(SumEngine::Nary)
+        );
+
+        #[allow(deprecated)]
+        let explicit_exact_wins = PartitionedContractionOptions {
+            sum_engine: SumEngine::Balanced,
+            group_sum: GroupSum::Exact(SumEngine::Nary),
+            ..PartitionedContractionOptions::default()
+        };
+        assert_eq!(
+            explicit_exact_wins.resolved_group_sum(),
+            GroupSum::Exact(SumEngine::Nary)
+        );
+
+        #[allow(deprecated)]
+        let explicit_pairwise_wins = PartitionedContractionOptions {
+            sum_engine: SumEngine::Nary,
+            group_sum: GroupSum::Pairwise {
+                order: PairwiseSumOrder::Balanced,
+            },
+            ..PartitionedContractionOptions::default()
+        };
+        assert_eq!(
+            explicit_pairwise_wins.resolved_group_sum(),
+            GroupSum::Pairwise {
+                order: PairwiseSumOrder::Balanced,
+            }
+        );
+
+        #[allow(deprecated)]
+        let explicit_fit_wins = PartitionedContractionOptions {
+            sum_engine: SumEngine::Balanced,
+            group_sum: GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential),
+            ..PartitionedContractionOptions::default()
+        };
+        assert_eq!(
+            explicit_fit_wins.resolved_group_sum(),
+            GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential)
+        );
+    }
+}

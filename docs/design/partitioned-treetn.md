@@ -224,20 +224,36 @@ measurements on real data first.
 
 | routine | sum | engine from |
 |---|---|---|
-| `contract`, `contract_selected` | contributions to one output projector, before the group truncation | `PartitionedContractionOptions::sum_engine` |
+| `contract`, `contract_selected`, and `_on_lanes` | contributions to one output projector | `PartitionedContractionOptions::group_sum` (`GroupSum`) |
 | `contract_adaptive`, `contract_adaptive_selected` | contributions to one output projector, before the probe truncation | `PatchingOptions::sum_engine` |
 | `add_with_patching` | input patches with an equal projector key | `PatchingOptions::sum_engine` |
 | `to_treetn_with` | every patch | its argument; `to_treetn` uses `Binary` |
 
 `PartitionedContractionOptions` wraps treetn's `ContractionOptions`, which
-gains no field: a single treetn contraction never sums. A plain
-`ContractionOptions` converts into it with `Binary` and
-`DEFAULT_GROUP_SUM_LIMIT_BYTES` (4 GiB) as `group_sum_limit_bytes`, the default
-`PatchingOptions` shares. This limit applies to the estimated size of the exact
-sum for a group with multiple contributions. Every group is checked after the
-pairwise contractions and before any group sum is built, so a refusal costs the
-contractions but no sum or truncation. The engine changes only how a sum is
-built; truncation and the split rule are unaffected.
+gains no field: a single treetn contraction never sums. Its `group_sum` field
+takes a `GroupSum` (default: `GroupSum::Exact(SumEngine::Binary)`; the older
+`sum_engine: SumEngine` field is deprecated for one release and still honored
+when `group_sum` is left at its default):
+
+- `GroupSum::Exact(SumEngine)`: builds the exact sum with the chosen
+  `SumEngine`, then truncates once.
+- `GroupSum::Pairwise { order }`: reduces pairwise in `order`
+  (`PairwiseSumOrder`), truncating after each add with `contraction`'s cutoff
+  and `max_bond_dim`.
+- `GroupSum::FitWithPairwiseSeed { order, sweeps }`: builds a truncated
+  pairwise seed in `order` and runs `sweeps` variational fit sweeps (default
+  `1` via `GroupSum::fit_with_pairwise_seed`) against all original
+  contributions.
+
+A plain `ContractionOptions` converts into `PartitionedContractionOptions` with
+`GroupSum::Exact(SumEngine::Binary)` and `DEFAULT_GROUP_SUM_LIMIT_BYTES`
+(4 GiB) as `group_sum_limit_bytes`, the default `PatchingOptions` shares. This
+limit applies to the estimated size of the exact sum (under `GroupSum::Exact`)
+or the pairwise seed upper bound (under `GroupSum::Pairwise` and
+`GroupSum::FitWithPairwiseSeed`) for a group with multiple contributions; a
+group exceeding the limit is refused with `PartitionedTreeTNError::GroupSumLimit`
+before any group sum is built. A group of one contribution is returned
+unchanged regardless of `group_sum`.
 
 The routines that return a partition do not report a `NaryWithin` fallback;
 `to_treetn_with` and `TreeTN::exact_sum` do, through `ExactSum::used_nary`

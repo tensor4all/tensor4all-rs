@@ -21,6 +21,7 @@ mod builder;
 mod coverage;
 mod dense_restrict_coverage;
 mod derived_regions;
+mod group_sum;
 mod groups;
 mod heavy_adaptive_l2_corner_miss;
 mod heavy_project_first_add;

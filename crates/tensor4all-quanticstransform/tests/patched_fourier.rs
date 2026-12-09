@@ -1484,7 +1484,7 @@ fn patched_fourier_uniform_matches_exact_and_lanes_bit_identical() {
 
     let uniform_opts = UniformMergeRefineOptions {
         contraction: PartitionedContractionOptions {
-            sum_engine: SumEngine::Nary,
+            group_sum: tensor4all_partitionedtreetn::GroupSum::Exact(SumEngine::Nary),
             ..Default::default()
         },
         ..Default::default()
