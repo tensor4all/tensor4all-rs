@@ -1,5 +1,7 @@
 #![cfg(feature = "partitioned")]
 use tensor4all_partitionedtreetn::reconstruction::MergePolicy;
+#[path = "patched_fourier/certified.rs"]
+mod certified;
 mod support;
 use num_complex::Complex64;
 use std::{

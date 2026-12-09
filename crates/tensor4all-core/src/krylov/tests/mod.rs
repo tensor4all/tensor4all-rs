@@ -9,6 +9,8 @@ use std::sync::Mutex;
 
 mod bicgstab;
 mod cg;
+mod expm_retries;
+mod hermitian_errors;
 
 fn with_gmres_profile<R>(f: impl FnOnce() -> R) -> R {
     crate::diagnostics::with_test_diagnostics(|config| config.gmres_profile = true, f)
@@ -344,6 +346,223 @@ fn hermitian_krylov_expm_multiply_real_tensor_promotes_complex_evolution() {
     let actual = result.output.to_vec::<Complex64>().unwrap();
     assert!((actual[0] - Complex64::new(0.5_f64.cos(), 0.0)).norm() < 1.0e-10);
     assert!((actual[1] - Complex64::new(0.0, -0.5_f64.sin())).norm() < 1.0e-10);
+}
+
+#[test]
+fn hermitian_krylov_expm_multiply_preserves_small_imaginary_phase_below_hermitian_tol() {
+    let v = IdxTensor::from_dense(vec![DynIndex::new_dyn(1)], vec![1.0_f64]).unwrap();
+    let exponent = Complex64::new(0.0, -2e-11);
+    let options = HermitianKrylovExpmOptions::default();
+    let result = hermitian_krylov_expm_multiply(
+        |x| Ok(x.clone()), // A = I
+        exponent,
+        &v,
+        &options,
+    )
+    .unwrap();
+    let actual = Complex64::from(result.output.only().unwrap());
+    let expected = exponent.exp();
+    let error = (actual - expected).norm();
+    assert!(result.converged);
+    assert!(result.output.is_complex());
+    assert!(
+        error <= options.tol,
+        "output={actual:?}, expected={expected:?}, error={error:e}, tol={:e}",
+        options.tol
+    );
+    assert!(
+        (actual.im - expected.im).abs() <= 1.0e-15,
+        "output={actual:?}, expected={expected:?}"
+    );
+
+    // Raising hermitian_tol must not collapse valid small complex amplitudes.
+    let loose_options = HermitianKrylovExpmOptions {
+        hermitian_tol: 1.0e-2,
+        ..HermitianKrylovExpmOptions::default()
+    };
+    let loose_result =
+        hermitian_krylov_expm_multiply(|x| Ok(x.clone()), exponent, &v, &loose_options).unwrap();
+    let loose_actual = Complex64::from(loose_result.output.only().unwrap());
+    assert!(loose_result.output.is_complex());
+    assert!((loose_actual - expected).norm() <= loose_options.tol);
+}
+
+#[test]
+fn hermitian_krylov_expm_multiply_keeps_genuinely_real_output_real_across_scales() {
+    let idx = DynIndex::new_dyn(2);
+    let initial = make_vector_with_index(vec![1.0, 0.5], &idx);
+    let symmetric = [1.0, 0.3, 0.3, 2.0];
+    let options = HermitianKrylovExpmOptions::default();
+
+    let result = hermitian_krylov_expm_multiply(
+        |x: &IdxTensor| apply_matrix2_f64(x, &symmetric),
+        Complex64::new(-0.5, 0.0),
+        &initial,
+        &options,
+    )
+    .unwrap();
+    assert!(result.converged);
+    assert!(
+        !result.output.is_complex(),
+        "real Hermitian imaginary-time evolution should remain real-typed"
+    );
+
+    // Very small and very large real exponential scales must remain real,
+    // while small complex phases relative to the scaled magnitude are preserved.
+    let unit = IdxTensor::from_dense(vec![DynIndex::new_dyn(1)], vec![1.0_f64]).unwrap();
+    for real_exponent in [-80.0_f64, 80.0_f64] {
+        let real_result = hermitian_krylov_expm_multiply(
+            |x| Ok(x.clone()),
+            Complex64::new(real_exponent, 0.0),
+            &unit,
+            &options,
+        )
+        .unwrap();
+        assert!(real_result.converged);
+        assert!(
+            !real_result.output.is_complex(),
+            "real evolution at exponent={real_exponent} should remain real-typed"
+        );
+        let actual_real = real_result.output.only().unwrap().real();
+        let expected_real = real_exponent.exp();
+        assert!(
+            (actual_real - expected_real).abs() <= 1.0e-12 * expected_real.abs(),
+            "exponent={real_exponent}: actual={actual_real:e}, expected={expected_real:e}"
+        );
+
+        let complex_exponent = Complex64::new(real_exponent, -2.0e-11);
+        let complex_result =
+            hermitian_krylov_expm_multiply(|x| Ok(x.clone()), complex_exponent, &unit, &options)
+                .unwrap();
+        assert!(complex_result.converged);
+        assert!(
+            complex_result.output.is_complex(),
+            "complex phase at exponent={complex_exponent:?} must be preserved"
+        );
+        let actual = Complex64::from(complex_result.output.only().unwrap());
+        let expected = complex_exponent.exp();
+        assert!(
+            (actual - expected).norm() <= options.tol * expected.norm(),
+            "exponent={complex_exponent:?}: actual={actual:?}, expected={expected:?}"
+        );
+    }
+}
+
+#[test]
+fn hermitian_krylov_expm_multiply_respects_hermitian_tol_for_non_hermitian_operators() {
+    let idx = DynIndex::new_dyn(2);
+    let initial = make_vector_with_index(vec![1.0, 0.5], &idx);
+    let strongly_non_hermitian = [0.0, 1.0 + 1.0e-8, 1.0, 0.0];
+
+    let err = hermitian_krylov_expm_multiply(
+        |x: &IdxTensor| apply_matrix2_f64(x, &strongly_non_hermitian),
+        Complex64::new(0.0, -0.25),
+        &initial,
+        &HermitianKrylovExpmOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not Hermitian"), "{err}");
+
+    // Asymmetry of 1e-11 is accepted by the default hermitian_tol = 1e-10
+    // (confirming the Hermitian check threshold was not lowered) and rejected
+    // when the caller tightens hermitian_tol to 1e-12.
+    let slightly_non_hermitian = [0.0, 1.0 + 1.0e-11, 1.0, 0.0];
+    let accepted = hermitian_krylov_expm_multiply(
+        |x: &IdxTensor| apply_matrix2_f64(x, &slightly_non_hermitian),
+        Complex64::new(0.0, -0.25),
+        &initial,
+        &HermitianKrylovExpmOptions::default(),
+    )
+    .unwrap();
+    assert!(accepted.converged);
+
+    let strict_err = hermitian_krylov_expm_multiply(
+        |x: &IdxTensor| apply_matrix2_f64(x, &slightly_non_hermitian),
+        Complex64::new(0.0, -0.25),
+        &initial,
+        &HermitianKrylovExpmOptions {
+            hermitian_tol: 1.0e-12,
+            ..HermitianKrylovExpmOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        strict_err.to_string().contains("not Hermitian"),
+        "{strict_err}"
+    );
+}
+
+#[test]
+fn hermitian_lanczos_preserves_small_imaginary_eigenvector_component_below_hermitian_tol() {
+    let idx = DynIndex::new_dyn(2);
+    let initial = make_vector_c64(
+        vec![Complex64::new(1.0, 0.0), Complex64::new(0.0, 0.0)],
+        &idx,
+    );
+    let eps = 2.0e-11;
+    let apply = |x: &IdxTensor| -> Result<IdxTensor> {
+        let data = x.to_vec::<Complex64>()?;
+        let y0 = Complex64::new(0.0, -eps) * data[1];
+        let y1 = Complex64::new(0.0, eps) * data[0] + data[1];
+        IdxTensor::from_dense(vec![idx.clone()], vec![y0, y1]).map_err(anyhow::Error::from)
+    };
+
+    let options = HermitianLanczosOptions {
+        max_iter: 4,
+        rtol: 1.0e-12,
+        atol: 1.0e-12,
+        ..HermitianLanczosOptions::default()
+    };
+    let result = hermitian_lanczos_lowest_eigenpair(apply, &initial, &options).unwrap();
+    assert!(result.converged, "residual_norm={:e}", result.residual_norm);
+    assert!(
+        result.residual_norm <= 1.0e-12,
+        "residual_norm={:e}",
+        result.residual_norm
+    );
+    let v = result.eigenvector.to_vec::<Complex64>().unwrap();
+    let ratio = v[1] / v[0];
+    let expected_ratio = Complex64::new(0.0, -eps);
+    assert!(
+        (ratio - expected_ratio).norm() <= 1.0e-14,
+        "ratio={ratio:?}, expected={expected_ratio:?}"
+    );
+}
+
+#[test]
+fn krylov_coefficient_conversion_collapses_rounding_noise_and_preserves_signal() {
+    let idx = DynIndex::new_dyn(2);
+    let basis = [
+        make_vector_with_index(vec![1.0, 0.0], &idx),
+        make_vector_with_index(vec![0.0, 1.0], &idx),
+    ];
+
+    // Rounding-level imaginary parts (including on a zero-valued component)
+    // collapse to real scalars across small and large vector scales.
+    for scale in [1.0e-200_f64, 1.0, 1.0e200] {
+        let noisy = [
+            Complex64::new(scale, 4.0 * f64::EPSILON * scale),
+            Complex64::new(0.0, -4.0 * f64::EPSILON * scale),
+        ];
+        let combined = combine_basis_with_complex_coefficients(
+            &basis,
+            &noisy,
+            "hermitian_krylov_expm_multiply",
+        )
+        .unwrap();
+        assert!(
+            !combined.is_complex(),
+            "rounding noise at scale={scale:e} should collapse to real"
+        );
+    }
+
+    // A genuine small imaginary amplitude relative to the vector scale is preserved.
+    let signal = [Complex64::new(1.0, 0.0), Complex64::new(0.0, -2.0e-11)];
+    let combined = combine_basis_with_coefficients(&basis, &signal).unwrap();
+    assert!(combined.is_complex());
+    let values = combined.to_vec::<Complex64>().unwrap();
+    assert_eq!(values[0], Complex64::new(1.0, 0.0));
+    assert_eq!(values[1], Complex64::new(0.0, -2.0e-11));
 }
 
 #[test]
@@ -2104,9 +2323,7 @@ fn krylov_basis_combinations_reject_an_empty_basis_or_mismatched_coefficients() 
     let basis = [make_vector_with_index(vec![1.0, 0.0], &idx)];
     let too_many = [Complex64::new(1.0, 0.0), Complex64::new(0.5, 0.0)];
 
-    let lanczos =
-        combine_basis_with_coefficients(&basis, &too_many, &HermitianLanczosOptions::default())
-            .unwrap_err();
+    let lanczos = combine_basis_with_coefficients(&basis, &too_many).unwrap_err();
     assert!(
         lanczos
             .to_string()
@@ -2117,7 +2334,6 @@ fn krylov_basis_combinations_reject_an_empty_basis_or_mismatched_coefficients() 
     let expm = combine_basis_with_complex_coefficients(
         &basis,
         &too_many,
-        1.0e-10,
         "hermitian_krylov_expm_multiply",
     )
     .unwrap_err();
@@ -2127,15 +2343,13 @@ fn krylov_basis_combinations_reject_an_empty_basis_or_mismatched_coefficients() 
         "{expm}"
     );
 
-    let empty: Result<IdxTensor> =
-        combine_basis_with_coefficients::<IdxTensor>(&[], &[], &HermitianLanczosOptions::default());
+    let empty: Result<IdxTensor> = combine_basis_with_coefficients::<IdxTensor>(&[], &[]);
     let empty = empty.unwrap_err();
     assert!(empty.to_string().contains("empty Krylov basis"), "{empty}");
 
     let empty: Result<IdxTensor> = combine_basis_with_complex_coefficients::<IdxTensor>(
         &[],
         &[],
-        1.0e-10,
         "hermitian_krylov_expm_multiply",
     );
     let empty = empty.unwrap_err();

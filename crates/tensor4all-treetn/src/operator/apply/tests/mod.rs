@@ -1,3 +1,4 @@
+mod center_identity_passthrough;
 mod identity_metadata;
 mod spectator_geometries;
 

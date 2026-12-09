@@ -165,8 +165,8 @@ For each compatible projector pair, the ordinary partition operations
 
 The dimension-one rule depends only on links; local tensors may be arbitrary,
 including singular maps, phases and multi-leg copy tensors. The exact pair
-inherits the other operand's dimensions on every retained link and ignores the
-rank cap and truncation threshold. Its topology follows the selected method:
+inherits the other operand's dimensions on every retained link without
+factorization during pair contraction. Its topology follows the selected method:
 Zipup uses `ContractionTopology::PruneScalarSubtrees`; Fit and SRC use
 `PreserveInputTopology`. The exact and compressed Zipup paths share a metadata
 plan for rooted-tree pruning and chain final-block emission. Exact cleanup
@@ -179,9 +179,12 @@ including directed bra/ket spaces whose sets differ but fully contract.
 
 Options are still validated before this shortcut through the owning
 `ContractionOptions::validate` seam. Exact local contraction establishes no
-orthogonal gauge, so it returns empty canonical metadata. An output with one
-contribution is returned unchanged; multiple contributions are summed exactly
-and truncated once under the call's policy. The adaptive probe/outcome adapter
+orthogonal gauge, so it returns empty canonical metadata when already within
+`max_bond_dim`. An output with one contribution is returned unchanged unless its
+bond dimension exceeds `contraction.max_bond_dim`, in which case it is truncated
+once under the call's policy (targeted truncation on touched/explicit edges for
+implicit-identity pairs); multiple contributions are summed exactly and
+truncated once under the call's policy. The adaptive probe/outcome adapter
 continues to use its requested contraction algorithm and stopping policy.
 Standalone `SubDomainTreeTN::contract` likewise retains its requested compressed
 pair policy. Invalid common partition options use `InvalidOptions`; owner

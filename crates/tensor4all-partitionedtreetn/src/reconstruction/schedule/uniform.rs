@@ -150,9 +150,9 @@ struct ValidatedUniformPlan {
 }
 
 /// One independent butterfly job at a given level: restrict `siblings` (already
-/// in canonical `InputKey` order) to `child_projector`, sum them using
-/// `contraction.sum_engine` within `contraction.group_sum_limit_bytes`, and
-/// optionally truncate once at `center`.
+/// in canonical `InputKey` order) to `child_projector`, sum them using the
+/// resolved [`GroupSum::Exact`] engine in `contraction` within
+/// `contraction.group_sum_limit_bytes`, and optionally truncate once at `center`.
 struct ButterflyJob<V>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
@@ -765,8 +765,9 @@ where
 /// (filtered by `options.merge_refine.output_regions` when set), so the
 /// butterfly plan and target layout are unique and nothing is ever sized to an
 /// unsplit network (`stopped_regions == 0`). Each butterfly sibling group is
-/// summed in canonical `InputKey` order using `options.contraction.sum_engine`
-/// within `options.contraction.group_sum_limit_bytes`. When `options.truncation`
+/// summed in canonical `InputKey` order using the resolved [`GroupSum::Exact`]
+/// engine in `options.contraction` within
+/// `options.contraction.group_sum_limit_bytes`. When `options.truncation`
 /// sets a policy or bond cap, each merge is truncated once at `center` and
 /// [`MergeRefineReport::error_bound`] reports the accumulated truncation error
 /// (`0.0` when no truncation runs).

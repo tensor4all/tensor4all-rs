@@ -12,12 +12,15 @@ use tensor4all_tensorbackend::explicit::Session;
 
 use super::{
     derive_contraction_coverage, ensure_covered, ensure_refinement_within, fixed_projector_indices,
-    grid_len, has_overlapping_pair, nonempty_templates, prepare_contraction, value_grid,
-    PartitionedContractionOptions, PartitionedTreeTN, ProjectorIndex, AUTOMATIC_REFINEMENT_LIMIT,
+    grid_len, has_overlapping_pair, nonempty_templates, prepare_contraction,
+    truncation_options_from_contraction, value_grid, PartitionedContractionOptions,
+    PartitionedTreeTN, ProjectorIndex, AUTOMATIC_REFINEMENT_LIMIT,
 };
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
-use crate::subdomain_tree_tn::{validate_session_contraction_options, SubDomainTreeTN};
+use crate::subdomain_tree_tn::{
+    validate_group_sum_options, validate_session_contraction_options, SubDomainTreeTN,
+};
 
 #[cfg(test)]
 pub(super) static LANE_CONTRACTED_PAIRS: AtomicUsize = AtomicUsize::new(0);
@@ -161,9 +164,9 @@ where
     /// This is the lanes counterpart of [`Self::contract`]: it performs the
     /// same validation, automatic operand refinement when needed (via
     /// explicit-session projection on `lanes`), compatible pair grouping by
-    /// output projector, exact per-group summation in canonical pair order,
-    /// single per-group truncation, and derived coverage propagation, while
-    /// executing every tensor contraction, exact sum, truncation, and
+    /// output projector, per-group summation in canonical pair order according
+    /// to `options.group_sum`, and derived coverage propagation, while
+    /// executing every tensor contraction, group sum, truncation, and
     /// refinement projection on each lane's explicit [`Session`] so no stage
     /// enters the process-global execution backend.
     ///
@@ -477,6 +480,7 @@ where
         let group_sum_limit_bytes = options.group_sum_limit_bytes;
         let options = options.contraction;
         validate_session_contraction_options(&options)?;
+        validate_group_sum_options(group_sum, &options)?;
         self.validate_contents()?;
         other.validate_contents()?;
         nonempty_templates(self, other)?;
@@ -535,6 +539,7 @@ where
         let items = group_output_items(&site_positions, groups, item_sites)?;
         let indexed_items: Vec<(usize, Vec<OutputGroup<'_, V>>)> =
             items.into_iter().enumerate().collect();
+        let duplicate_options = truncation_options_from_contraction(&options);
         let first_error_idx = AtomicUsize::new(usize::MAX);
 
         let outcome = map_in_lanes(
@@ -576,16 +581,41 @@ where
                                     &expected_output,
                                     "predicted output projector differs from the contracted pair's"
                                 );
-                                contributions.push(contribution);
+                                contributions.push((left, right, contribution));
                             }
                             if contributions.is_empty() {
                                 continue;
                             }
                             if contributions.len() == 1 {
-                                item_subdomains.extend(contributions.pop());
+                                if let Some((left, right, mut single)) = contributions.pop() {
+                                    if left.max_bond_dim() == 1 || right.max_bond_dim() == 1 {
+                                        if left.has_implicit_identity_nodes()
+                                            || right.has_implicit_identity_nodes()
+                                        {
+                                            crate::subdomain_tree_tn::implicit_identity::truncate_single_unit_bond_implicit_identity(
+                                                &mut single,
+                                                left,
+                                                right,
+                                                center,
+                                                &options,
+                                                Some(&mut session),
+                                            )?;
+                                        } else if options
+                                            .max_bond_dim
+                                            .is_some_and(|cap| single.max_bond_dim() > cap)
+                                        {
+                                            single.truncate_on_session(
+                                                center,
+                                                duplicate_options,
+                                                &mut session,
+                                            )?;
+                                        }
+                                    }
+                                    item_subdomains.push(single);
+                                }
                                 continue;
                             }
-                            let terms: Vec<_> = contributions.iter().collect();
+                            let terms: Vec<_> = contributions.iter().map(|(_, _, s)| s).collect();
                             SubDomainTreeTN::ensure_group_sum_within(
                                 &terms,
                                 group_sum,

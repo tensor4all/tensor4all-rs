@@ -385,6 +385,17 @@ where
     Ok(())
 }
 
+/// Maximum number of per-edge cutoff attempts in [`MergeExecution::truncate_toward_allowance`].
+///
+/// The first attempt budgets `allowance / sqrt(edges)` per edge, matching
+/// quadrature accumulation of canonical-sweep residuals across bonds. Each
+/// retry halves that local threshold (`local *= 0.5`, quartering the squared
+/// SVD cutoff). Six attempts (initial plus five halvings, down to
+/// `allowance / (32 * sqrt(edges))`) reach or beat the previous linear
+/// `allowance / (2 * edges)` per-edge bound for every tree with up to 256
+/// edges while keeping worst-case fallback cost strictly bounded.
+const MAX_TRUNCATION_ATTEMPTS: usize = 6;
+
 impl MergeExecution<'_, '_> {
     pub(super) fn project<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
         &mut self,
@@ -441,39 +452,56 @@ impl MergeExecution<'_, '_> {
         center: &V,
         allowance: f64,
     ) -> Result<(SubDomainTreeTN<V>, f64)> {
-        if allowance == 0.0 || source.max_bond_dim() == 1 {
-            return Ok((source.clone(), 0.0));
+        let (candidate, residual, _attempts) =
+            self.truncate_toward_allowance_with_attempts(source, center, allowance)?;
+        Ok((candidate, residual))
+    }
+
+    fn truncate_toward_allowance_with_attempts<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
+        &mut self,
+        source: &SubDomainTreeTN<V>,
+        center: &V,
+        allowance: f64,
+    ) -> Result<(SubDomainTreeTN<V>, f64, usize)> {
+        let edges = source.node_count().saturating_sub(1);
+        if !allowance.is_finite() || allowance <= 0.0 || edges == 0 || source.max_bond_dim() <= 1 {
+            return Ok((source.clone(), 0.0, 0));
         }
-        let edges = source.node_count() - 1;
-        let local = allowance / (2.0 * edges as f64);
-        let cutoff = local * local;
-        if !cutoff.is_finite() {
-            return Ok((source.clone(), 0.0));
-        }
-        let policy = SvdTruncationPolicy::new(cutoff)
-            .with_absolute()
-            .with_squared_values()
-            .with_discarded_tail_sum();
-        let options = TruncationOptions::default().with_svd_policy(policy);
-        let mut candidate = source.clone();
-        let candidate = match self {
-            Self::Legacy => {
-                candidate.truncate(center, options)?;
-                // Restore exact support zeros even if factorization introduced roundoff.
-                SubDomainTreeTN::new(candidate.into_data(), source.projector().clone())?
+        let mut local = allowance / (edges as f64).sqrt();
+        let mut prev_cutoff: Option<f64> = None;
+        let mut attempts = 0usize;
+        for _ in 0..MAX_TRUNCATION_ATTEMPTS {
+            let cutoff = local * local;
+            if !cutoff.is_finite() || prev_cutoff == Some(cutoff) {
+                break;
             }
-            Self::Session(session) => {
-                candidate.truncate_on_session(center, options, session)?;
-                // Session truncation restores support before publishing the candidate.
-                candidate.without_budget_squared()
+            prev_cutoff = Some(cutoff);
+            attempts += 1;
+            let policy = SvdTruncationPolicy::new(cutoff)
+                .with_absolute()
+                .with_squared_values()
+                .with_discarded_tail_sum();
+            let options = TruncationOptions::default().with_svd_policy(policy);
+            let mut candidate = source.clone();
+            let candidate = match self {
+                Self::Legacy => {
+                    candidate.truncate(center, options)?;
+                    // Restore exact support zeros even if factorization introduced roundoff.
+                    SubDomainTreeTN::new(candidate.into_data(), source.projector().clone())?
+                }
+                Self::Session(session) => {
+                    candidate.truncate_on_session(center, options, session)?;
+                    // Session truncation restores support before publishing the candidate.
+                    candidate.without_budget_squared()
+                }
+            };
+            let residual = self.difference_norm(source.data(), candidate.data())?;
+            if residual <= allowance {
+                return Ok((candidate, residual, attempts));
             }
-        };
-        let residual = self.difference_norm(source.data(), candidate.data())?;
-        if residual <= allowance {
-            Ok((candidate, residual))
-        } else {
-            Ok((source.clone(), 0.0))
+            local *= 0.5;
         }
+        Ok((source.clone(), 0.0, attempts))
     }
 }
 
@@ -504,3 +532,6 @@ pub(super) fn parameter_count<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
         checked_add(total, crate::patching::logical_parameter_count(term)?)
     })
 }
+
+#[cfg(test)]
+mod tests;

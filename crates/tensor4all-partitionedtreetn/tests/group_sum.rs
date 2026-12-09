@@ -238,28 +238,35 @@ fn group_sum_pairwise_and_fit_bound_rank_and_match_exact() {
 fn group_sum_limit_bytes_refuses_approximate_methods() {
     let (left, right) = many_contribution_case(4, 4, 2);
 
-    for group_sum in [
-        GroupSum::Exact(SumEngine::Binary),
-        GroupSum::Pairwise {
-            order: PairwiseSumOrder::Balanced,
-        },
-        GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential),
-    ] {
-        let err = left
-            .contract(
-                &right,
-                &1,
-                PartitionedContractionOptions {
-                    group_sum,
-                    group_sum_limit_bytes: 1,
-                    ..PartitionedContractionOptions::default()
-                },
-            )
-            .unwrap_err();
-        assert!(
-            matches!(err, PartitionedTreeTNError::GroupSumLimit { .. }),
-            "expected GroupSumLimit for {group_sum:?}, got {err:?}"
-        );
+    for max_bond_dim in [None, Some(2)] {
+        let mut contraction = ContractionOptions::zipup();
+        if let Some(cap) = max_bond_dim {
+            contraction = contraction.with_max_bond_dim(cap);
+        }
+        for group_sum in [
+            GroupSum::Exact(SumEngine::Binary),
+            GroupSum::Pairwise {
+                order: PairwiseSumOrder::Balanced,
+            },
+            GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential),
+        ] {
+            let err = left
+                .contract(
+                    &right,
+                    &1,
+                    PartitionedContractionOptions {
+                        contraction: contraction.clone(),
+                        group_sum,
+                        group_sum_limit_bytes: 1,
+                        ..PartitionedContractionOptions::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, PartitionedTreeTNError::GroupSumLimit { .. }),
+                "expected GroupSumLimit for {group_sum:?} (max_bond_dim={max_bond_dim:?}), got {err:?}"
+            );
+        }
     }
 }
 
@@ -296,20 +303,184 @@ fn group_sum_default_and_value_policy_precision_and_absolute_rejection() {
         );
     }
 
-    // Absolute threshold scaling must be rejected explicitly rather than
-    // silently reinterpreted as relative squared tail weight.
-    let abs_opts = PartitionedContractionOptions {
-        contraction: ContractionOptions::zipup()
-            .with_svd_policy(SvdTruncationPolicy::new(1e-8).with_absolute()),
-        group_sum: GroupSum::Pairwise {
-            order: PairwiseSumOrder::Sequential,
+    // Construct a 2-node sum with exact singular values [1.0, 1e-8, 1e-10]
+    // (two values in (1e-11, 1e-7)): under Value policy 1e-12, squaring to
+    // 1e-24 preserves both (relative error < 1e-11), whereas unsquared 1e-12
+    // (singular-value cutoff 1e-6) would drop both (relative error >= 1e-8).
+    let k = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(3);
+    let y = DynIndex::new_dyn(3);
+    let b_l = DynIndex::new_dyn(3);
+    let b_r = DynIndex::new_dyn(1);
+    let z = DynIndex::new_dyn(1);
+
+    // left[ik=0] = diag(1.0, 0.0, 0.0), left[ik=1] = diag(0.0, 1e-8, 1e-10)
+    let mut t0_data = vec![0.0; 2 * 3 * 3];
+    // index order: [k, x, b_l] (column-major: k + 2 * (x + 3 * b_l))
+    let idx = |ik: usize, ix: usize, ib: usize| ik + 2 * (ix + 3 * ib);
+    t0_data[idx(0, 0, 0)] = 1.0;
+    t0_data[idx(1, 1, 1)] = 1e-8;
+    t0_data[idx(1, 2, 2)] = 1e-10;
+    let mut t1_data = vec![0.0; 3 * 3];
+    // identity on [b_l, y]
+    for i in 0..3 {
+        t1_data[i + 3 * i] = 1.0;
+    }
+    let sv_left_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![k.clone(), x.clone(), b_l.clone()], t0_data).unwrap(),
+            IdxTensor::from_dense(vec![b_l, y.clone()], t1_data).unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+    let sv_right_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![k.clone(), b_r.clone()], vec![1.0; 2]).unwrap(),
+            IdxTensor::from_dense(vec![b_r, z], vec![1.0]).unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+    let sv_left = split_on(&sv_left_tree, &k);
+    let sv_right = split_on(&sv_right_tree, &k);
+    let sv_exact = sv_left
+        .contract(&sv_right, &1, PartitionedContractionOptions::default())
+        .unwrap();
+
+    for group_sum in [
+        GroupSum::Pairwise {
+            order: PairwiseSumOrder::Balanced,
         },
-        ..PartitionedContractionOptions::default()
-    };
-    let err = left.contract(&right, &1, abs_opts).unwrap_err();
+        GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Balanced),
+    ] {
+        let res = sv_left
+            .contract(
+                &sv_right,
+                &1,
+                PartitionedContractionOptions {
+                    group_sum,
+                    ..PartitionedContractionOptions::default()
+                },
+            )
+            .unwrap();
+        let err = relative_error(&res, &sv_exact);
+        assert!(
+            err < 1e-11,
+            "{group_sum:?} with default Value(1e-12) policy dropped singular values in (1e-11, 1e-7): rel_err={err}"
+        );
+    }
+
+    // Absolute threshold scaling must be rejected up front (even for a
+    // 1-contribution group) rather than silently reinterpreted.
+    let (single_left, single_right) = many_contribution_case(4, 1, 2);
+    for (l, r) in [(&left, &right), (&single_left, &single_right)] {
+        let abs_opts = PartitionedContractionOptions {
+            contraction: ContractionOptions::zipup()
+                .with_svd_policy(SvdTruncationPolicy::new(1e-8).with_absolute()),
+            group_sum: GroupSum::Pairwise {
+                order: PairwiseSumOrder::Sequential,
+            },
+            ..PartitionedContractionOptions::default()
+        };
+        let err = l.contract(r, &1, abs_opts).unwrap_err();
+        assert!(
+            matches!(err, PartitionedTreeTNError::InvalidOptions { .. }),
+            "expected InvalidOptions for absolute policy, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn group_sum_fit_with_pairwise_seed_recovers_rank_under_default_options() {
+    // 3 contributions in Sequential order under ContractionOptions::default():
+    //   c0 = diag(1e13, 0, 0)
+    //   c1 = diag(0, 1.0, 1.0)
+    //   c2 = diag(-1e13, 0, 0)
+    // In Sequential pairwise addition, c0 + c1 truncates away the O(1) entries
+    // relative to 1e13 (1e-13 < 1e-12), and then + c2 cancels to 0 (rank 1).
+    // FitWithPairwiseSeed starts from that rank-collapsed seed and recovers the
+    // full rank-2 true sum diag(0, 1.0, 1.0).
+    let k = DynIndex::new_dyn(3);
+    let x = DynIndex::new_dyn(3);
+    let y = DynIndex::new_dyn(3);
+    let b_l = DynIndex::new_dyn(3);
+    let b_r = DynIndex::new_dyn(1);
+    let z = DynIndex::new_dyn(1);
+
+    let mut t0_data = vec![0.0; 3 * 3 * 3];
+    // [k, x, b_l] column-major: k + 3 * (x + 3 * b_l)
+    let idx = |ik: usize, ix: usize, ib: usize| ik + 3 * (ix + 3 * ib);
+    t0_data[idx(0, 0, 0)] = 1e13;
+    t0_data[idx(1, 1, 1)] = 1.0;
+    t0_data[idx(1, 2, 2)] = 1.0;
+    t0_data[idx(2, 0, 0)] = -1e13;
+
+    let mut t1_data = vec![0.0; 3 * 3];
+    for i in 0..3 {
+        t1_data[i + 3 * i] = 1.0;
+    }
+
+    let left_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![k.clone(), x.clone(), b_l.clone()], t0_data).unwrap(),
+            IdxTensor::from_dense(vec![b_l, y.clone()], t1_data).unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+    let right_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![k.clone(), b_r.clone()], vec![1.0; 3]).unwrap(),
+            IdxTensor::from_dense(vec![b_r, z], vec![1.0]).unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+
+    let left = split_on(&left_tree, &k);
+    let right = split_on(&right_tree, &k);
+
+    let exact_ref = left
+        .contract(&right, &1, PartitionedContractionOptions::default())
+        .unwrap();
+
+    let pairwise = left
+        .contract(
+            &right,
+            &1,
+            PartitionedContractionOptions {
+                group_sum: GroupSum::Pairwise {
+                    order: PairwiseSumOrder::Sequential,
+                },
+                ..PartitionedContractionOptions::default()
+            },
+        )
+        .unwrap();
     assert!(
-        matches!(err, PartitionedTreeTNError::InvalidOptions { .. }),
-        "expected InvalidOptions for absolute policy, got {err:?}"
+        relative_error(&pairwise, &exact_ref) > 0.5,
+        "expected pairwise seed to collapse under cancellation"
+    );
+
+    let fit = left
+        .contract(
+            &right,
+            &1,
+            PartitionedContractionOptions {
+                group_sum: GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential),
+                ..PartitionedContractionOptions::default()
+            },
+        )
+        .unwrap();
+    let fit_err = relative_error(&fit, &exact_ref);
+    assert!(
+        fit_err < 1e-10,
+        "FitWithPairwiseSeed failed to recover from collapsed seed under default options: rel_err={fit_err}"
+    );
+    assert_eq!(
+        fit.iter().next().unwrap().1.max_bond_dim(),
+        2,
+        "FitWithPairwiseSeed should recover full true sum rank 2"
     );
 }
 

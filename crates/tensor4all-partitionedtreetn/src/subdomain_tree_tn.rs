@@ -1261,12 +1261,13 @@ where
     }
 
     fn group_sum_fit_options(options: &ContractionOptions, sweeps: usize) -> FitOptions {
-        let mut fit = FitOptions::new(sweeps);
+        let mut fit = FitOptions::new(sweeps).with_svd_policy(
+            options
+                .svd_policy
+                .unwrap_or_else(default_svd_truncation_policy),
+        );
         if let Some(max_bond_dim) = options.max_bond_dim {
             fit = fit.with_max_bond_dim(max_bond_dim);
-        }
-        if let Some(policy) = options.svd_policy {
-            fit = fit.with_svd_policy(policy);
         }
         fit
     }
@@ -2268,6 +2269,24 @@ pub(crate) fn validate_truncation_options(options: &TruncationOptions) -> Result
             }
         }
     })
+}
+
+pub(crate) fn validate_group_sum_options(
+    group_sum: GroupSum,
+    options: &ContractionOptions,
+) -> Result<()> {
+    if !matches!(group_sum, GroupSum::Exact(_)) {
+        let policy = options
+            .svd_policy
+            .unwrap_or_else(default_svd_truncation_policy);
+        if policy.scale == ThresholdScale::Absolute {
+            return Err(PartitionedTreeTNError::InvalidOptions {
+                operation: "contract",
+                reason: "approximate GroupSum (Pairwise / FitWithPairwiseSeed) requires a relative SvdTruncationPolicy; absolute threshold scaling is not supported",
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_contraction_options(options: &ContractionOptions) -> Result<()> {

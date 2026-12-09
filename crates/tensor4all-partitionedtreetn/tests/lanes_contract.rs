@@ -1174,6 +1174,247 @@ fn lane_contract_is_independent_of_dyn_index_allocation_order() {
 }
 
 #[test]
+fn single_unit_bond_contribution_truncates_on_lanes_when_max_bond_dim_exceeded() {
+    use tensor4all_core::SvdTruncationPolicy;
+
+    let s0 = DynIndex::new_dyn(4);
+    let s1 = DynIndex::new_dyn(4);
+    let s0_out = s0.prime();
+    let s1_out = s1.prime();
+    let bond = DynIndex::new_dyn(4);
+    let unit = DynIndex::new_dyn(1);
+
+    let state = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(
+                vec![s0.clone(), bond.clone()],
+                (0..16).map(|i| ((i + 1) as f64).sin()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![bond, s1.clone()],
+                (0..16).map(|i| ((i + 3) as f64).cos()).collect(),
+            )
+            .unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+
+    let op_data: Vec<f64> = (0..16)
+        .map(|i| if i % 5 == 0 { 1.0 } else { 0.1 * (i as f64) })
+        .collect();
+    let op = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0, s0_out, unit.clone()], op_data.clone()).unwrap(),
+            IdxTensor::from_dense(vec![s1, s1_out, unit], op_data).unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+
+    let left =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state).unwrap()).unwrap();
+    let right =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(op).unwrap()).unwrap();
+    let key = Projector::new();
+    let wanted = vec![key.clone()];
+    let cap = 2;
+    let options = ContractionOptions::zipup()
+        .with_max_bond_dim(cap)
+        .with_svd_policy(SvdTruncationPolicy::new(1e-12));
+
+    let mut lanes = make_lanes(2);
+    let res_serial = left.contract(&right, &0, options.clone()).unwrap();
+    let serial_dense = res_serial.get(&key).unwrap().data().to_dense().unwrap();
+
+    let res_lanes = left
+        .contract_on_lanes(&right, &0, options.clone(), None, &mut lanes)
+        .unwrap();
+    let patch_lanes = res_lanes.get(&key).unwrap();
+    assert!(
+        patch_lanes.max_bond_dim() <= cap,
+        "contract_on_lanes: expected max_bond_dim <= {cap}, got {}",
+        patch_lanes.max_bond_dim()
+    );
+    let lanes_err = patch_lanes
+        .data()
+        .to_dense()
+        .unwrap()
+        .sub(&serial_dense)
+        .unwrap()
+        .maxabs()
+        .unwrap();
+    assert!(
+        lanes_err < 1e-11,
+        "contract_on_lanes vs serial dense error: {lanes_err:e}"
+    );
+
+    let res_selected_lanes = left
+        .contract_selected_on_lanes(&right, &0, options, &wanted, None, &mut lanes)
+        .unwrap();
+    let patch_selected_lanes = res_selected_lanes.get(&key).unwrap();
+    assert!(
+        patch_selected_lanes.max_bond_dim() <= cap,
+        "contract_selected_on_lanes: expected max_bond_dim <= {cap}, got {}",
+        patch_selected_lanes.max_bond_dim()
+    );
+    let selected_err = patch_selected_lanes
+        .data()
+        .to_dense()
+        .unwrap()
+        .sub(&serial_dense)
+        .unwrap()
+        .maxabs()
+        .unwrap();
+    assert!(
+        selected_err < 1e-11,
+        "contract_selected_on_lanes vs serial dense error: {selected_err:e}"
+    );
+
+    // Already-bounded unit-bond contraction (cap == D_in) stays exact without SVD on lanes.
+    let bounded_options = ContractionOptions::zipup()
+        .with_max_bond_dim(4)
+        .with_svd_policy(SvdTruncationPolicy::new(0.25));
+    let res_bounded = left
+        .contract_on_lanes(&right, &0, bounded_options, None, &mut lanes)
+        .unwrap();
+    let patch_bounded = res_bounded.get(&key).unwrap();
+    assert_eq!(patch_bounded.max_bond_dim(), 4);
+    assert!(patch_bounded.data().canonical_region().is_empty());
+}
+
+#[test]
+fn single_unit_bond_implicit_identity_truncates_on_lanes_when_cap_exceeded() {
+    use tensor4all_core::SvdTruncationPolicy;
+
+    let s0 = DynIndex::new_dyn(4);
+    let s1 = DynIndex::new_dyn(4);
+    let s2 = DynIndex::new_dyn(4);
+    let s3 = DynIndex::new_dyn(4);
+    let s0_out = s0.prime();
+    let s1_out = s1.prime();
+    let b01 = DynIndex::new_dyn(4);
+    let b12 = DynIndex::new_dyn(4);
+    let b23 = DynIndex::new_dyn(4);
+    let u01 = DynIndex::new_dyn(1);
+    let u12 = DynIndex::new_dyn(1);
+    let u23 = DynIndex::new_dyn(1);
+
+    let state = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(
+                vec![s0.clone(), b01.clone()],
+                (0..16).map(|i| ((i + 1) as f64).sin()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b01, s1.clone(), b12.clone()],
+                (0..64).map(|i| ((i + 2) as f64).cos()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b12, s2, b23.clone()],
+                (0..64).map(|i| ((i + 5) as f64).sin()).collect(),
+            )
+            .unwrap(),
+            IdxTensor::from_dense(
+                vec![b23, s3],
+                (0..16).map(|i| ((i + 7) as f64).cos()).collect(),
+            )
+            .unwrap(),
+        ],
+        vec![0, 1, 2, 3],
+    )
+    .unwrap();
+
+    let op_data: Vec<f64> = (0..16)
+        .map(|i| if i % 5 == 0 { 1.0 } else { 0.1 * (i as f64) })
+        .collect();
+    let op_tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0, s0_out.clone(), u01.clone()], op_data.clone()).unwrap(),
+            IdxTensor::from_dense(vec![u01, s1, s1_out, u12.clone()], op_data).unwrap(),
+            IdxTensor::from_dense(vec![u12, u23.clone()], vec![1.0]).unwrap(),
+            IdxTensor::from_dense(vec![u23], vec![1.0]).unwrap(),
+        ],
+        vec![0, 1, 2, 3],
+    )
+    .unwrap();
+
+    let left =
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(state).unwrap()).unwrap();
+    let proj = Projector::from_pairs([(s0_out.clone(), 0)]).unwrap();
+    let right_patch =
+        SubDomainTreeTN::with_implicit_identity_nodes(op_tree, proj.clone(), [2usize, 3usize])
+            .unwrap();
+    let right = PartitionedTreeTN::from_subdomain(right_patch).unwrap();
+    let key = proj;
+    let cap = 2;
+    let options = ContractionOptions::zipup()
+        .with_max_bond_dim(cap)
+        .with_svd_policy(SvdTruncationPolicy::new(1e-12));
+
+    let mut lanes = make_lanes(2);
+    let res_serial = left.contract(&right, &0, options.clone()).unwrap();
+    let serial_dense = res_serial.get(&key).unwrap().data().to_dense().unwrap();
+
+    let res = left
+        .contract_on_lanes(&right, &0, options, None, &mut lanes)
+        .unwrap();
+    let patch = res.get(&key).unwrap();
+    assert!(
+        patch.data().canonical_region().is_empty(),
+        "masked lanes output patch must have empty canonical_region after re-masking"
+    );
+    let node0 = patch
+        .data()
+        .tensor(patch.data().node_index(&0).unwrap())
+        .unwrap();
+    let node0_vals = node0.to_vec::<f64>().unwrap();
+    let s0_axis = node0
+        .indices()
+        .iter()
+        .position(|idx| idx == &s0_out)
+        .unwrap();
+    let s0_dim = node0.indices()[s0_axis].dim;
+    let stride: usize = node0.indices()[..s0_axis].iter().map(|i| i.dim).product();
+    for (flat, &val) in node0_vals.iter().enumerate() {
+        let coord = (flat / stride) % s0_dim;
+        if coord != 0 {
+            assert_eq!(
+                val, 0.0,
+                "lanes off-projector entry at coord {coord} must be exact 0.0, got {val}"
+            );
+        }
+    }
+    let touched_edge = patch.data().edge_between(&0, &1).unwrap();
+    let touched_dim = patch.data().bond_index(touched_edge).unwrap().dim;
+    assert!(
+        touched_dim <= cap,
+        "touched edge (0,1) on lanes must be truncated to <= {cap}, got {touched_dim}"
+    );
+    let untouched_edge = patch.data().edge_between(&2, &3).unwrap();
+    let untouched_dim = patch.data().bond_index(untouched_edge).unwrap().dim;
+    assert_eq!(
+        untouched_dim, 4,
+        "untouched edge (2,3) on lanes must stay at 4, got {untouched_dim}"
+    );
+    let err = patch
+        .data()
+        .to_dense()
+        .unwrap()
+        .sub(&serial_dense)
+        .unwrap()
+        .maxabs()
+        .unwrap();
+    assert!(
+        err < 1e-11,
+        "implicit-identity lanes vs serial dense error: {err:e}"
+    );
+}
+
+#[test]
 fn lane_contract_approximate_group_sum_matches_serial() {
     let (left, right, x, _y, _k0, _k1, z, _w) = make_contract_fixture::<f64>(2);
     let policy = SvdTruncationPolicy::new(1e-8)
@@ -1212,6 +1453,36 @@ fn lane_contract_approximate_group_sum_matches_serial() {
             "group_sum={group_sum:?}: lanes vs serial relative error {rel}"
         );
 
+        // Verify non-empty projector patches clear canonical_region and keep
+        // off-projector slices exact 0.0 on lanes.
+        for (proj, patch) in on_lanes.iter() {
+            assert!(!proj.is_empty());
+            assert!(
+                patch.data().canonical_region().is_empty(),
+                "group_sum={group_sum:?}: non-empty projector on lanes must clear canonical_region"
+            );
+            let dense = patch.data().to_dense().unwrap();
+            let indices = dense.indices();
+            let vals = dense.to_vec::<f64>().unwrap();
+            for (proj_idx, &proj_coord) in proj.iter() {
+                let axis = indices
+                    .iter()
+                    .position(|idx| idx == proj_idx)
+                    .expect("projected index present in dense tensor");
+                let stride: usize = indices[..axis].iter().map(|idx| idx.dim()).product();
+                let dim = proj_idx.dim();
+                for (flat, &val) in vals.iter().enumerate() {
+                    let coord = (flat / stride) % dim;
+                    if coord != proj_coord {
+                        assert_eq!(
+                            val, 0.0,
+                            "group_sum={group_sum:?}: off-projector entry at coord {coord} != {proj_coord} must be exact 0.0, got {val}"
+                        );
+                    }
+                }
+            }
+        }
+
         let wanted = vec![Projector::from_pairs([(x.clone(), 0), (z.clone(), 0)]).unwrap()];
         let selected_serial = left
             .contract_selected(&right, &0, opts.clone(), &wanted)
@@ -1243,37 +1514,46 @@ fn lane_contract_approximate_group_sum_matches_serial() {
 fn lane_contract_group_sum_limit_refuses_approximate_methods() {
     let (left, right, _x, _y, _k0, _k1, _z, _w) = make_contract_fixture::<f64>(2);
 
-    for group_sum in [
-        GroupSum::Pairwise {
-            order: PairwiseSumOrder::Balanced,
-        },
-        GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential),
-    ] {
-        let opts = PartitionedContractionOptions {
-            group_sum,
-            group_sum_limit_bytes: 1,
-            ..PartitionedContractionOptions::default()
-        };
-        let mut lanes = make_lanes(2);
-        let err = left
-            .contract_on_lanes(&right, &0, opts, None, &mut lanes)
-            .unwrap_err();
-        assert!(
-            matches!(err, PartitionedTreeTNError::GroupSumLimit { .. }),
-            "expected GroupSumLimit on lanes for {group_sum:?}, got {err:?}"
-        );
+    for max_bond_dim in [None, Some(2)] {
+        let mut contraction = ContractionOptions::zipup();
+        if let Some(cap) = max_bond_dim {
+            contraction = contraction.with_max_bond_dim(cap);
+        }
+        for group_sum in [
+            GroupSum::Pairwise {
+                order: PairwiseSumOrder::Balanced,
+            },
+            GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential),
+        ] {
+            let opts = PartitionedContractionOptions {
+                contraction: contraction.clone(),
+                group_sum,
+                group_sum_limit_bytes: 1,
+                ..PartitionedContractionOptions::default()
+            };
+            let mut lanes = make_lanes(2);
+            let err = left
+                .contract_on_lanes(&right, &0, opts, None, &mut lanes)
+                .unwrap_err();
+            assert!(
+                matches!(err, PartitionedTreeTNError::GroupSumLimit { .. }),
+                "expected GroupSumLimit on lanes for {group_sum:?} (max_bond_dim={max_bond_dim:?}), got {err:?}"
+            );
+        }
     }
 }
 
 #[test]
 fn lane_contract_sixteen_contributions_approximate_matches_serial() {
+    // 6-node chains, bond 3 -> contribution bond <= 9; 16 patches all sum into
+    // one output patch. Use a binding max_bond_dim = 4 (< 9) so truncation is
+    // genuinely exercised on every add.
+    let n_nodes = 6;
+    let bond_dim = 3;
+    let cap = 4;
     let k = DynIndex::new_dyn(16);
-    let x = DynIndex::new_dyn(2);
-    let y = DynIndex::new_dyn(2);
-    let z = DynIndex::new_dyn(2);
-    let w = DynIndex::new_dyn(2);
-    let b_l = DynIndex::new_dyn(2);
-    let b_r = DynIndex::new_dyn(2);
+    let left_sites: Vec<DynIndex> = (0..n_nodes - 1).map(|_| DynIndex::new_dyn(2)).collect();
+    let right_sites: Vec<DynIndex> = (0..n_nodes - 1).map(|_| DynIndex::new_dyn(2)).collect();
 
     let vals = |len: usize, seed: usize| -> Vec<f64> {
         (0..len)
@@ -1281,22 +1561,43 @@ fn lane_contract_sixteen_contributions_approximate_matches_serial() {
             .collect()
     };
 
-    let left_tree = TreeTN::from_tensors(
-        vec![
-            IdxTensor::from_dense(vec![k.clone(), x.clone(), b_l.clone()], vals(64, 1)).unwrap(),
-            IdxTensor::from_dense(vec![b_l, y.clone()], vals(4, 2)).unwrap(),
-        ],
-        vec![0, 1],
-    )
-    .unwrap();
-    let right_tree = TreeTN::from_tensors(
-        vec![
-            IdxTensor::from_dense(vec![k.clone(), z.clone(), b_r.clone()], vals(64, 3)).unwrap(),
-            IdxTensor::from_dense(vec![b_r, w.clone()], vals(4, 4)).unwrap(),
-        ],
-        vec![0, 1],
-    )
-    .unwrap();
+    let make_chain = |sites: &[DynIndex], seed: usize| -> TreeTN<IdxTensor, usize> {
+        let bonds: Vec<DynIndex> = (0..n_nodes - 1)
+            .map(|_| DynIndex::new_dyn(bond_dim))
+            .collect();
+        let mut tensors = Vec::with_capacity(n_nodes);
+        let mut nodes = Vec::with_capacity(n_nodes);
+        tensors.push(
+            IdxTensor::from_dense(
+                vec![k.clone(), bonds[0].clone()],
+                vals(k.dim() * bond_dim, seed),
+            )
+            .unwrap(),
+        );
+        nodes.push(0);
+        for i in 1..n_nodes - 1 {
+            let len = bond_dim * sites[i - 1].dim() * bond_dim;
+            tensors.push(
+                IdxTensor::from_dense(
+                    vec![bonds[i - 1].clone(), sites[i - 1].clone(), bonds[i].clone()],
+                    vals(len, seed + i * 13),
+                )
+                .unwrap(),
+            );
+            nodes.push(i);
+        }
+        let last = n_nodes - 1;
+        let len = bond_dim * sites[last - 1].dim();
+        tensors.push(
+            IdxTensor::from_dense(
+                vec![bonds[last - 1].clone(), sites[last - 1].clone()],
+                vals(len, seed + last * 13),
+            )
+            .unwrap(),
+        );
+        nodes.push(last);
+        TreeTN::from_tensors(tensors, nodes).unwrap()
+    };
 
     let split = |tree: &TreeTN<IdxTensor, usize>| -> PartitionedTreeTN<usize> {
         PartitionedTreeTN::from_subdomains(
@@ -1309,10 +1610,11 @@ fn lane_contract_sixteen_contributions_approximate_matches_serial() {
         )
         .unwrap()
     };
-    let left = split(&left_tree);
-    let right = split(&right_tree);
 
-    let base_contraction = ContractionOptions::zipup().with_max_bond_dim(4);
+    let left = split(&make_chain(&left_sites, 1));
+    let right = split(&make_chain(&right_sites, 100));
+
+    let base_contraction = ContractionOptions::zipup().with_max_bond_dim(cap);
     for group_sum in [
         GroupSum::Pairwise {
             order: PairwiseSumOrder::Sequential,
@@ -1320,6 +1622,7 @@ fn lane_contract_sixteen_contributions_approximate_matches_serial() {
         GroupSum::Pairwise {
             order: PairwiseSumOrder::Balanced,
         },
+        GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential),
         GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Balanced),
     ] {
         let opts = PartitionedContractionOptions {
@@ -1327,17 +1630,44 @@ fn lane_contract_sixteen_contributions_approximate_matches_serial() {
             group_sum,
             ..PartitionedContractionOptions::default()
         };
-        let serial = left.contract(&right, &0, opts.clone()).expect("serial");
+        let serial = left.contract(&right, &1, opts.clone()).expect("serial");
         let mut lanes = make_lanes(2);
         let on_lanes = left
-            .contract_on_lanes(&right, &0, opts, None, &mut lanes)
+            .contract_on_lanes(&right, &1, opts.clone(), None, &mut lanes)
             .expect("lanes");
+        assert_eq!(on_lanes.len(), 1);
+        let max_bond = on_lanes.iter().next().unwrap().1.max_bond_dim();
+        assert!(
+            max_bond <= cap,
+            "16-contribution {group_sum:?} on lanes exceeded cap {cap}: {max_bond}"
+        );
         let s_dense = serial.to_treetn().unwrap().to_dense().unwrap();
         let l_dense = on_lanes.to_treetn().unwrap().to_dense().unwrap();
         let rel = l_dense.distance(&s_dense).unwrap() / s_dense.norm().unwrap();
         assert!(
             rel < 1e-10,
             "16-contribution {group_sum:?}: lanes vs serial relative error {rel}"
+        );
+
+        let wanted = vec![Projector::new()];
+        let selected_serial = left
+            .contract_selected(&right, &1, opts.clone(), &wanted)
+            .expect("serial selected");
+        let selected_lanes = left
+            .contract_selected_on_lanes(&right, &1, opts, &wanted, None, &mut lanes)
+            .expect("lanes selected");
+        assert_eq!(selected_lanes.len(), 1);
+        let sel_max_bond = selected_lanes.iter().next().unwrap().1.max_bond_dim();
+        assert!(
+            sel_max_bond <= cap,
+            "16-contribution selected {group_sum:?} on lanes exceeded cap {cap}: {sel_max_bond}"
+        );
+        let ss_dense = selected_serial.to_treetn().unwrap().to_dense().unwrap();
+        let sl_dense = selected_lanes.to_treetn().unwrap().to_dense().unwrap();
+        let sel_rel = sl_dense.distance(&ss_dense).unwrap() / ss_dense.norm().unwrap();
+        assert!(
+            sel_rel < 1e-10,
+            "16-contribution selected {group_sum:?}: lanes vs serial relative error {sel_rel}"
         );
     }
 }
