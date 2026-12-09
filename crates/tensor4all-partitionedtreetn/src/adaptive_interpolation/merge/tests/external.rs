@@ -1,5 +1,8 @@
 //! Tests of merge_sibling_patches: patches from outside the driver, with given bounds.
 
+use hataori_tenferro::TenferroLanes;
+use tenferro_cpu::CpuEngine;
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -37,6 +40,275 @@ fn rank_two(s: &[DynIndex], eps: f64) -> TreeTN<IdxTensor, usize> {
 
 fn certified(s: &[DynIndex], fixed: &[usize], rms: f64) -> PatchErrorBound {
     PatchErrorBound::new(projector(s, fixed), rms).with_certified(true)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ToleranceNotMetBasisBits {
+    ExactOrExhaustive {
+        rounding_allowance_rms: Option<u64>,
+        rounding_limited: Option<bool>,
+        relative_error_bound: Option<u64>,
+    },
+    Audited {
+        mean_square_rel_std_error: u64,
+        relative_bound_estimate: Option<u64>,
+    },
+    AcceptanceOnly,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GlobalL2ErrorBits {
+    Certified {
+        rms_error: u64,
+        rounding_allowance_rms: Option<u64>,
+        rounding_limited: Option<bool>,
+        relative_error_bound: Option<u64>,
+    },
+    Audited {
+        rms_error_estimate: u64,
+        mean_square_rel_std_error: u64,
+        relative_bound_estimate: Option<u64>,
+    },
+    AcceptanceOnly {
+        acceptance_statistic_rms: u64,
+    },
+    ToleranceNotMet {
+        measured_rms: u64,
+        unmet_fraction: u64,
+        basis: ToleranceNotMetBasisBits,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct L2ErrorReportBits {
+    domain_points: u64,
+    global: GlobalL2ErrorBits,
+    certified_fraction: u64,
+    approximation_rms: Option<u64>,
+}
+
+fn optional_f64_bits(value: Option<f64>) -> Option<u64> {
+    value.map(f64::to_bits)
+}
+
+fn tolerance_not_met_basis_bits(
+    basis: &crate::adaptive_interpolation::ToleranceNotMetBasis,
+) -> ToleranceNotMetBasisBits {
+    use crate::adaptive_interpolation::ToleranceNotMetBasis;
+
+    match basis {
+        ToleranceNotMetBasis::ExactOrExhaustive {
+            rounding_allowance_rms,
+            rounding_limited,
+            relative_error_bound,
+        } => ToleranceNotMetBasisBits::ExactOrExhaustive {
+            rounding_allowance_rms: optional_f64_bits(*rounding_allowance_rms),
+            rounding_limited: *rounding_limited,
+            relative_error_bound: optional_f64_bits(*relative_error_bound),
+        },
+        ToleranceNotMetBasis::Audited {
+            mean_square_rel_std_error,
+            relative_bound_estimate,
+        } => ToleranceNotMetBasisBits::Audited {
+            mean_square_rel_std_error: mean_square_rel_std_error.to_bits(),
+            relative_bound_estimate: optional_f64_bits(*relative_bound_estimate),
+        },
+        ToleranceNotMetBasis::AcceptanceOnly => ToleranceNotMetBasisBits::AcceptanceOnly,
+    }
+}
+
+fn global_l2_error_bits(error: &crate::adaptive_interpolation::GlobalL2Error) -> GlobalL2ErrorBits {
+    use crate::adaptive_interpolation::GlobalL2Error;
+
+    match error {
+        GlobalL2Error::Certified {
+            rms_error,
+            rounding_allowance_rms,
+            rounding_limited,
+            relative_error_bound,
+        } => GlobalL2ErrorBits::Certified {
+            rms_error: rms_error.to_bits(),
+            rounding_allowance_rms: optional_f64_bits(*rounding_allowance_rms),
+            rounding_limited: *rounding_limited,
+            relative_error_bound: optional_f64_bits(*relative_error_bound),
+        },
+        GlobalL2Error::Audited {
+            rms_error_estimate,
+            mean_square_rel_std_error,
+            relative_bound_estimate,
+        } => GlobalL2ErrorBits::Audited {
+            rms_error_estimate: rms_error_estimate.to_bits(),
+            mean_square_rel_std_error: mean_square_rel_std_error.to_bits(),
+            relative_bound_estimate: optional_f64_bits(*relative_bound_estimate),
+        },
+        GlobalL2Error::AcceptanceOnly {
+            acceptance_statistic_rms,
+        } => GlobalL2ErrorBits::AcceptanceOnly {
+            acceptance_statistic_rms: acceptance_statistic_rms.to_bits(),
+        },
+        GlobalL2Error::ToleranceNotMet {
+            measured_rms,
+            unmet_fraction,
+            basis,
+        } => GlobalL2ErrorBits::ToleranceNotMet {
+            measured_rms: measured_rms.to_bits(),
+            unmet_fraction: unmet_fraction.to_bits(),
+            basis: tolerance_not_met_basis_bits(basis),
+        },
+    }
+}
+
+fn l2_error_report_bits(error: &crate::adaptive_interpolation::L2ErrorReport) -> L2ErrorReportBits {
+    L2ErrorReportBits {
+        domain_points: error.domain_points.to_bits(),
+        global: global_l2_error_bits(&error.global),
+        certified_fraction: error.certified_fraction.to_bits(),
+        approximation_rms: optional_f64_bits(error.approximation_rms),
+    }
+}
+
+fn partition_dense_bits(partition: &PartitionedTreeTN<usize>) -> Vec<u64> {
+    partition
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap()
+        .into_iter()
+        .map(f64::to_bits)
+        .collect()
+}
+
+fn assert_merge_result_bits_equal(
+    expected: &SiblingPatchMergeResult<usize>,
+    actual: &SiblingPatchMergeResult<usize>,
+) {
+    let expected_projectors: Vec<_> = expected
+        .partition
+        .iter()
+        .map(|(projector, _)| projector.clone())
+        .collect();
+    let actual_projectors: Vec<_> = actual
+        .partition
+        .iter()
+        .map(|(projector, _)| projector.clone())
+        .collect();
+    assert_eq!(actual_projectors, expected_projectors);
+    assert_eq!(
+        partition_dense_bits(&actual.partition),
+        partition_dense_bits(&expected.partition)
+    );
+
+    assert_eq!(actual.patch_errors.len(), expected.patch_errors.len());
+    for (actual, expected) in actual.patch_errors.iter().zip(&expected.patch_errors) {
+        assert_eq!(actual.projector, expected.projector);
+        assert_eq!(actual.rms.to_bits(), expected.rms.to_bits());
+        assert_eq!(actual.certified, expected.certified);
+    }
+
+    assert_eq!(actual.merge.max_bond_dim, expected.merge.max_bond_dim);
+    assert_eq!(actual.merge.rejected_by_cap, expected.merge.rejected_by_cap);
+    assert_eq!(
+        actual.merge.rejected_by_status,
+        expected.merge.rejected_by_status
+    );
+    assert_eq!(actual.merge.merges.len(), expected.merge.merges.len());
+    for (actual, expected) in actual.merge.merges.iter().zip(&expected.merge.merges) {
+        assert_eq!(actual.region, expected.region);
+        assert_eq!(actual.members, expected.members);
+        assert_eq!(actual.members_rms.to_bits(), expected.members_rms.to_bits());
+        assert_eq!(
+            actual.truncation_rms.to_bits(),
+            expected.truncation_rms.to_bits()
+        );
+        assert_eq!(actual.max_bond_dim, expected.max_bond_dim);
+    }
+    assert_eq!(
+        l2_error_report_bits(&actual.merge.error),
+        l2_error_report_bits(&expected.merge.error)
+    );
+    assert_eq!(actual.truncated_leaves, expected.truncated_leaves);
+}
+
+fn assert_lane_counts_match_serial(
+    partition: PartitionedTreeTN<usize>,
+    patch_errors: Vec<PatchErrorBound>,
+    patch_order: &[DynIndex],
+    tau: f64,
+    center: &usize,
+    options: &SiblingPatchMergeOptions,
+) -> SiblingPatchMergeResult<usize> {
+    let serial = merge_sibling_patches(
+        partition.clone(),
+        patch_errors.clone(),
+        patch_order,
+        tau,
+        center,
+        options,
+    )
+    .unwrap();
+
+    for lane_count in [1, 2, 4] {
+        let engines = (0..lane_count).map(|_| CpuEngine::serial()).collect();
+        let mut lanes = TenferroLanes::new(engines).unwrap();
+        let on_lanes = merge_sibling_patches_on_lanes(
+            &mut lanes,
+            partition.clone(),
+            patch_errors.clone(),
+            patch_order,
+            tau,
+            center,
+            options,
+        )
+        .unwrap();
+        assert_merge_result_bits_equal(&serial, &on_lanes);
+    }
+    serial
+}
+
+#[test]
+fn external_merge_matches_serial_bitwise_across_lane_counts() {
+    let s = sites();
+    let keys: [&[usize]; 4] = [&[0, 0], &[0, 1], &[1, 0], &[1, 1]];
+    let tau = 1e-2;
+    let input_rms = 0.1 * tau;
+    let partition = PartitionedTreeTN::from_subdomains(
+        keys.iter()
+            .map(|key| patch(&s, key, rank_two(&s, 1e-4)))
+            .collect(),
+    )
+    .unwrap();
+    let bounds = keys
+        .iter()
+        .map(|key| certified(&s, key, input_rms))
+        .collect();
+    let options = SiblingPatchMergeOptions::new(4).with_leaf_slack_share(0.5);
+    let merged = assert_lane_counts_match_serial(partition, bounds, &s, tau, &0, &options);
+
+    assert_eq!(merged.truncated_leaves, 4);
+    assert_eq!(merged.merge.merges.len(), 3);
+    assert_eq!(merged.merge.rejected_by_cap, 0);
+    assert_eq!(merged.merge.rejected_by_status, 0);
+    assert_eq!(merged.merge.merges.last().unwrap().region, Projector::new());
+}
+
+#[test]
+fn external_merge_rejections_match_serial_across_lane_counts() {
+    let s = sites();
+    let partition = PartitionedTreeTN::from_subdomains(vec![
+        patch(&s, &[0], product(&s, A)),
+        patch(&s, &[1], product(&s, A)),
+    ])
+    .unwrap();
+    let bounds = vec![certified(&s, &[0], 2e-8), certified(&s, &[1], 0.0)];
+    let options = SiblingPatchMergeOptions::new(2).with_leaf_slack_share(1.0);
+    let merged = assert_lane_counts_match_serial(partition, bounds, &s, 1e-8, &0, &options);
+
+    assert!(merged.merge.merges.is_empty());
+    assert_eq!(merged.merge.rejected_by_cap, 0);
+    assert_eq!(merged.merge.rejected_by_status, 1);
+    assert_eq!(merged.truncated_leaves, 0);
 }
 
 #[test]

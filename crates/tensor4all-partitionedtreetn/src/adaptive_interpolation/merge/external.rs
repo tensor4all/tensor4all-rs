@@ -552,7 +552,8 @@ where
         match map_in_lanes(lanes, jobs, |job, lane| {
             tensor4all_tensorbackend::with_lane_scope(|| {
                 let mut session = Session::new(lane);
-                Ok::<_, String>(finish_leaf_job(job, center, tau, Some(&mut session)))
+                finish_leaf_job(job, center, tau, Some(&mut session))
+                    .map_err(|error| error.to_string())
             })
         }) {
             Ok(completed) => completed,
@@ -570,11 +571,11 @@ where
     } else {
         jobs.into_iter()
             .map(|job| finish_leaf_job(job, center, tau, None))
-            .collect::<Vec<_>>()
+            .collect::<Result<Vec<_>, _>>()?
     };
     let mut leaves = BTreeMap::new();
     let mut truncated_leaves = 0;
-    for (leaf, truncated) in completed.into_iter().collect::<Result<Vec<_>, _>>()? {
+    for (leaf, truncated) in completed {
         if truncated {
             truncated_leaves += 1;
         }
