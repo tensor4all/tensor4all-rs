@@ -20,6 +20,7 @@ use super::{
     insert_leaf, merge_leaves, merge_leaves_on_lanes, partition_from_leaves, Leaf, MergeConfig,
     SiblingMergeReport,
 };
+use crate::lpt::{reorder_for_lpt, restore_canonical_order_with_err, WorkCost};
 use crate::reconstruction::{truncate_toward_allowance, truncate_toward_allowance_on_session};
 use crate::{DynIndex, PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN};
 
@@ -549,14 +550,22 @@ where
     }
 
     let completed = if let Some(lanes) = lanes.as_deref_mut() {
-        match map_in_lanes(lanes, jobs, |job, lane| {
+        let (dispatch_jobs, dispatch_order) = reorder_for_lpt(lanes.lane_count(), jobs, |job| {
+            job.network
+                .as_ref()
+                .map_or(WorkCost::ZERO, WorkCost::of_subdomain)
+        });
+        let raw_completed = match map_in_lanes(lanes, dispatch_jobs, |job, lane| {
             tensor4all_tensorbackend::with_lane_scope(|| {
                 let mut session = Session::new(lane);
-                finish_leaf_job(job, center, tau, Some(&mut session))
-                    .map_err(|error| error.to_string())
+                Ok::<_, String>(finish_leaf_job(job, center, tau, Some(&mut session)))
             })
         }) {
-            Ok(completed) => completed,
+            Ok(completed) => {
+                restore_canonical_order_with_err(dispatch_order, completed, |message| {
+                    PatchedInterpolationError::FanOut { message }
+                })?
+            }
             Err(MapInError::Callback(error)) => {
                 return Err(PatchedInterpolationError::FanOut {
                     message: format!("a leaf truncation lane callback failed: {error}"),
@@ -567,7 +576,15 @@ where
                     message: format!("the leaf truncation lane executor failed: {error}"),
                 });
             }
-        }
+        };
+        raw_completed
+            .into_iter()
+            .map(|res| {
+                res.map_err(|error| PatchedInterpolationError::FanOut {
+                    message: format!("a leaf truncation lane callback failed: {error}"),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?
     } else {
         jobs.into_iter()
             .map(|job| finish_leaf_job(job, center, tau, None))

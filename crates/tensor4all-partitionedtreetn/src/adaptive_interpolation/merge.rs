@@ -39,6 +39,7 @@ use tensor4all_treetn::SumEngine;
 use super::report::{L2ErrorReport, NormReport, PatchStatus, PatchedInterpolationReport};
 use super::verify::{approximation_rms, global_error_of_terms, Contribution, Term};
 use super::{internal, invalid, PatchedInterpolationError, PatchedInterpolationResult};
+use crate::lpt::{reorder_for_lpt, restore_canonical_order_with_err, WorkCost};
 use crate::reconstruction::{truncate_toward_allowance, truncate_toward_allowance_on_session};
 use crate::subdomain_tree_tn::ScalarKind;
 use crate::{DynIndex, PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN};
@@ -519,9 +520,17 @@ where
             continue;
         }
 
-        // Jobs and their results are kept in canonical parent order. Completed
-        // accepted jobs drop their input leaves before the next level starts.
-        let outcome = map_in_lanes(lanes, jobs, |(parent, keys, members), lane| {
+        // Dispatch heaviest sibling groups first on multi-lane runs while
+        // restoring canonical parent order before assembling the next level.
+        let (dispatch_jobs, dispatch_order) =
+            reorder_for_lpt(lanes.lane_count(), jobs, |(_, _, members)| {
+                members.iter().fold(WorkCost::ZERO, |acc, leaf| {
+                    leaf.network
+                        .as_ref()
+                        .map_or(acc, |net| acc.add(WorkCost::of_subdomain(net)))
+                })
+            });
+        let outcome = map_in_lanes(lanes, dispatch_jobs, |(parent, keys, members), lane| {
             tensor4all_tensorbackend::with_lane_scope(|| {
                 let group: Vec<&Leaf<V>> = members.iter().collect();
                 let mut session = Session::new(lane);
@@ -538,7 +547,11 @@ where
             })
         });
         let outcomes = match outcome {
-            Ok(outcomes) => outcomes,
+            Ok(outcomes) => {
+                restore_canonical_order_with_err(dispatch_order, outcomes, |message| {
+                    PatchedInterpolationError::FanOut { message }
+                })?
+            }
             Err(error) => {
                 return Err(PatchedInterpolationError::FanOut {
                     message: format!("the sibling merge lane executor failed: {error}"),

@@ -38,6 +38,7 @@ pub mod adaptive_interpolation;
 mod error;
 mod error_norm;
 mod linsolve;
+mod lpt;
 mod partitioned_tree_tn;
 mod patching;
 mod projector;

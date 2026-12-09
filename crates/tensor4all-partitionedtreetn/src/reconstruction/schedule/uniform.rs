@@ -44,6 +44,7 @@ use super::{
     MergeRefineRegion, MergeRefineReport, MergeRefineResult, OperatorApplication, OutputKey,
     OutputRegion, ScheduleGeometry,
 };
+use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
 use crate::patching::logical_parameter_count;
 use crate::subdomain_tree_tn::{validate_contraction_options, validate_truncation_options};
 use crate::{
@@ -538,6 +539,95 @@ where
 
     let results = match outcome {
         Ok(results) => results,
+        Err(MapInError::Callback(error)) => {
+            return Err(PartitionedTreeTNError::LaneFanOut {
+                message: format!("a lane callback failed unexpectedly: {error}"),
+            });
+        }
+        Err(error) => {
+            return Err(PartitionedTreeTNError::LaneFanOut {
+                message: format!("the lane executor failed: {error}"),
+            });
+        }
+    };
+
+    if first_failed.load(Ordering::Relaxed) != usize::MAX {
+        let first_err = errors
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .next();
+        return match first_err {
+            Some(err) => Err(err),
+            None => Err(PartitionedTreeTNError::LaneFanOut {
+                message: "a lane job failed without a recorded error".to_string(),
+            }),
+        };
+    }
+
+    let mut collected = Vec::with_capacity(n_jobs);
+    for item in results {
+        let Some(value) = item else {
+            return Err(PartitionedTreeTNError::LaneFanOut {
+                message: "a lane job produced no output without recording an error".to_string(),
+            });
+        };
+        collected.push(value);
+    }
+    Ok(collected)
+}
+
+/// Run `jobs` in parallel across `lanes` in LPT order when more than one lane
+/// is available, returning outputs in canonical job order and reporting the
+/// **first** typed error in canonical job order while cooperatively cancelling
+/// any job with canonical index greater than the lowest failing index observed.
+fn run_jobs_on_lanes_lpt<Job, Out, CostFn, F>(
+    lanes: &mut TenferroLanes,
+    jobs: Vec<Job>,
+    mut cost_fn: CostFn,
+    f: F,
+) -> Result<Vec<Out>>
+where
+    Job: Send,
+    Out: Send,
+    CostFn: FnMut(&Job) -> WorkCost,
+    F: Fn(Job, &mut Session<'_>) -> Result<Out> + Sync,
+{
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n_jobs = jobs.len();
+    let indexed_jobs: Vec<(usize, Job)> = jobs.into_iter().enumerate().collect();
+    let (dispatch_jobs, dispatch_order) =
+        reorder_for_lpt(lanes.lane_count(), indexed_jobs, |(_, job)| cost_fn(job));
+    let first_failed = AtomicUsize::new(usize::MAX);
+    let errors: Mutex<Vec<Option<PartitionedTreeTNError>>> =
+        Mutex::new((0..n_jobs).map(|_| None).collect());
+
+    let outcome = map_in_lanes(lanes, dispatch_jobs, |(job_idx, job), lane| {
+        tensor4all_tensorbackend::with_lane_scope(|| {
+            if job_idx > first_failed.load(Ordering::Relaxed) {
+                return Ok::<Option<Out>, String>(None);
+            }
+            let mut session = Session::new(lane);
+            match f(job, &mut session) {
+                Ok(out) => Ok(Some(out)),
+                Err(err) => {
+                    first_failed.fetch_min(job_idx, Ordering::Relaxed);
+                    if let Ok(mut slots) = errors.lock()
+                        && let Some(slot) = slots.get_mut(job_idx)
+                    {
+                        *slot = Some(err);
+                    }
+                    Ok(None)
+                }
+            }
+        })
+    });
+
+    let results = match outcome {
+        Ok(results) => restore_canonical_order(dispatch_order, results)?,
         Err(MapInError::Callback(error)) => {
             return Err(PartitionedTreeTNError::LaneFanOut {
                 message: format!("a lane callback failed unexpectedly: {error}"),
@@ -1215,15 +1305,20 @@ where
         output_pairs: &output_pairs,
         selection,
     };
-    let stage0_outcomes = run_jobs_on_lanes(lanes, stage0_jobs, |job, session| {
-        execute_stage0_job_on_session(
-            job,
-            &stage0_binding,
-            &plan.geometry,
-            &options.truncation,
-            session,
-        )
-    })?;
+    let stage0_outcomes = run_jobs_on_lanes_lpt(
+        lanes,
+        stage0_jobs,
+        |job| WorkCost::of_subdomain(&job.term),
+        |job, session| {
+            execute_stage0_job_on_session(
+                job,
+                &stage0_binding,
+                &plan.geometry,
+                &options.truncation,
+                session,
+            )
+        },
+    )?;
 
     let mut level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> = BTreeMap::new();
     let mut normalization_projections = 0usize;
@@ -1296,9 +1391,12 @@ where
                     &plan.filter,
                     &mut counters,
                 )?;
-                let outcomes = run_jobs_on_lanes(lanes, jobs, |job, session| {
-                    execute_butterfly_job_on_session(job, center, options, session)
-                })?;
+                let outcomes = run_jobs_on_lanes_lpt(
+                    lanes,
+                    jobs,
+                    |job| WorkCost::sum_subdomains(job.siblings.iter()),
+                    |job, session| execute_butterfly_job_on_session(job, center, options, session),
+                )?;
                 let assembled = assemble_level(outcomes, &mut counters)?;
                 let slot = level_index - 1;
                 *level_work_items = checked_add(*level_work_items, assembled.live_items)?;

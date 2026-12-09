@@ -14,12 +14,13 @@ use tensor4all_core::{
 };
 use tensor4all_treetn::{SumEngine, TreeTN, TreeTNOperationError};
 
-use super::lanes_map::run_in_lanes;
+use super::lanes_map::run_in_lanes_lpt;
 use super::{
     ensure_covered, ensure_no_derived_regions, ensure_refinement_within, ensure_union_disjoint,
     nonempty_templates, PartitionedTreeTN, AUTOMATIC_REFINEMENT_LIMIT,
 };
 use crate::error::{PartitionedTreeTNError, Result};
+use crate::lpt::WorkCost;
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::{
     ensure_same_dtype, ensure_same_tree_structure, ScalarKind, SubDomainTreeTN,
@@ -279,11 +280,16 @@ where
         ensure_covered(&Projector::new(), self.coverage())?;
         ensure_no_derived_regions(self.derived_regions())?;
         let patches = self.ordered_patches();
-        let squared_norms = run_in_lanes(lanes, patches, |patch, session| {
-            let mut data = patch.data().clone();
-            data.norm_squared_on_session(session)
-                .map_err(PartitionedTreeTNError::from)
-        })?;
+        let squared_norms = run_in_lanes_lpt(
+            lanes,
+            patches,
+            |patch| WorkCost::of_subdomain(patch),
+            |patch, session| {
+                let mut data = patch.data().clone();
+                data.norm_squared_on_session(session)
+                    .map_err(PartitionedTreeTNError::from)
+            },
+        )?;
         squared_norms
             .into_iter()
             .try_fold(0.0_f64, |sum, sq| Ok(sum + sq?))
@@ -354,11 +360,16 @@ where
         ensure_covered(&Projector::new(), self.coverage())?;
         ensure_no_derived_regions(self.derived_regions())?;
         let patches = self.ordered_patches();
-        let norms = run_in_lanes(lanes, patches, |patch, session| {
-            let mut data = patch.data().clone();
-            data.norm_on_session(session)
-                .map_err(PartitionedTreeTNError::from)
-        })?;
+        let norms = run_in_lanes_lpt(
+            lanes,
+            patches,
+            |patch| WorkCost::of_subdomain(patch),
+            |patch, session| {
+                let mut data = patch.data().clone();
+                data.norm_on_session(session)
+                    .map_err(PartitionedTreeTNError::from)
+            },
+        )?;
         norms
             .into_iter()
             .try_fold(0.0_f64, |acc, norm| Ok(acc.hypot(norm?)))
@@ -424,11 +435,16 @@ where
         ensure_no_derived_regions(self.derived_regions())?;
         self.ensure_no_implicit_identity("patch_norms_on_lanes")?;
         let items: Vec<(&Projector, &SubDomainTreeTN<V>)> = self.iter().collect();
-        let results = run_in_lanes(lanes, items, |(projector, patch), session| {
-            let mut data = patch.data().clone();
-            let norm = data.norm_on_session(session)?;
-            Ok((projector.clone(), norm))
-        })?;
+        let results = run_in_lanes_lpt(
+            lanes,
+            items,
+            |(_, patch)| WorkCost::of_subdomain(patch),
+            |(projector, patch), session| {
+                let mut data = patch.data().clone();
+                let norm = data.norm_on_session(session)?;
+                Ok((projector.clone(), norm))
+            },
+        )?;
         results.into_iter().collect()
     }
 
@@ -557,9 +573,12 @@ where
             pairs.push((projector, left_patch, right_patch));
         }
 
-        let results = run_in_lanes(
+        let results = run_in_lanes_lpt(
             lanes,
             pairs,
+            |(_, left_patch, right_patch)| {
+                WorkCost::of_subdomain(left_patch).add(WorkCost::of_subdomain(right_patch))
+            },
             |(projector, left_patch, right_patch), session| {
                 let neg_right = right_patch
                     .data()
@@ -684,9 +703,14 @@ where
             });
         }
 
-        let results = run_in_lanes(lanes, pairs, |(left, right), session| {
-            treetn_inner_scalar_on_session(left.data(), right.data(), scalar_kind, session)
-        })?;
+        let results = run_in_lanes_lpt(
+            lanes,
+            pairs,
+            |(left, right)| WorkCost::of_subdomain(left).add(WorkCost::of_subdomain(right)),
+            |(left, right), session| {
+                treetn_inner_scalar_on_session(left.data(), right.data(), scalar_kind, session)
+            },
+        )?;
 
         let mut total: Option<AnyScalar> = None;
         for result in results {
