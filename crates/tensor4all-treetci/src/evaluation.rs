@@ -401,6 +401,32 @@ where
         }
         Ok(values)
     }
+
+    /// Evaluate a caller-given batch through this run's memo and return one
+    /// value per point, in the order of `points`.
+    ///
+    /// The start batch of `crossinterpolate2` and
+    /// [`TreeTciEvaluationMemo::evaluate_batch`] both go through here, so a
+    /// hand-driven run evaluates its start points exactly as the one-call run.
+    /// `caller` and `noun` word the value-count error as "`caller` returned N
+    /// values for M `noun`", so each entry point keeps its own diagnostic.
+    pub(crate) fn evaluate_given(
+        &mut self,
+        points: GlobalIndexBatch<'_>,
+        caller: &str,
+        noun: &str,
+    ) -> TreeTciResult<Vec<T>> {
+        let values = self.call(points)?;
+        if values.len() != points.n_points() {
+            return Err(anyhow::anyhow!(
+                "{caller} returned {} values for {} {noun}",
+                values.len(),
+                points.n_points()
+            )
+            .into());
+        }
+        Ok(values)
+    }
 }
 
 impl<T> BatchExecution<T> for CachedExecution<'_, T>

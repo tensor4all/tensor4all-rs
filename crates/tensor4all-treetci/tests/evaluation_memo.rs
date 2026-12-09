@@ -1645,3 +1645,404 @@ fn evaluation_memo_enforces_invalidation_clear_unbound_and_callback_error_contra
         Some(&CustomEvalError(3))
     );
 }
+
+/// Options of the hand-driven replay tests: global pivots on, a memo large
+/// enough never to evict, and a fixed seed.
+fn replay_options() -> TreeTciOptions {
+    TreeTciOptions {
+        tolerance: 1e-13,
+        max_iter: 12,
+        enable_global_pivots: true,
+        nsearch: 8,
+        seed: Some(7),
+        evaluation_cache_bytes: Some(1 << 20),
+        ..Default::default()
+    }
+}
+
+/// Three start pivots of the comb fixture: a start batch smaller than any edge's
+/// first candidate matrix, so the start points get other batch neighbours there.
+fn comb_start_pivots() -> Vec<Vec<usize>> {
+    vec![
+        vec![0; 7],
+        vec![0, 1, 0, 2, 0, 3, 0],
+        vec![0, 3, 1, 0, 0, 2, 1],
+    ]
+}
+
+/// The comb target plus a term of order eps that depends on the composition of
+/// the batch a point is evaluated in (its size and its points in order), as a
+/// batched contraction may.
+fn batch_dependent_comb_value(batch: GlobalIndexBatch<'_>) -> Result<Vec<f64>> {
+    let composition: usize = batch.n_points()
+        + batch
+            .data()
+            .chunks_exact(batch.n_sites())
+            .enumerate()
+            .map(|(position, point)| (position + 1) * point.iter().sum::<usize>())
+            .sum::<usize>();
+    let term = 1e-15 * (composition % 7 + 1) as f64;
+    Ok(batch
+        .data()
+        .chunks_exact(batch.n_sites())
+        .map(|point| comb_value(point, 1.0_f64) + term)
+        .collect())
+}
+
+/// A hand-driven `crossinterpolate2` through a caller-owned memo:
+/// `TreeTCI2::new`, `add_global_pivots`, the start batch, `set_max_sample_value`,
+/// `optimize_with_proposer` and `to_treetn`.
+///
+/// With `start_through_memo` the start batch goes through
+/// `TreeTciEvaluationMemo::evaluate_batch`; without it, it is evaluated outside
+/// the memo, as was the only option before that method existed.
+fn hand_replay(
+    target: &dyn Fn(GlobalIndexBatch<'_>) -> Result<Vec<f64>>,
+    start_through_memo: bool,
+) -> (
+    tensor4all_treetn::TreeTN<IdxTensor, usize>,
+    tensor4all_treetci::TreeTciOptimizationResult,
+    tensor4all_treetci::TreeTciEvaluationStats,
+    usize,
+) {
+    use std::cell::Cell;
+    use tensor4all_treetci::{TreeTCI2, TreeTciEvaluationMemo};
+
+    let calls = Cell::new(0usize);
+    let evaluate = |batch: GlobalIndexBatch<'_>| {
+        calls.set(calls.get() + batch.n_points());
+        target(batch)
+    };
+    let options = replay_options();
+    let start = comb_start_pivots();
+    let mut state = TreeTCI2::<f64>::new(comb_dims(), comb_graph()).unwrap();
+    state.add_global_pivots(&start).unwrap();
+
+    let flat = start.concat();
+    let points = GlobalIndexBatch::new(&flat, comb_dims().len(), start.len()).unwrap();
+    let mut memo = TreeTciEvaluationMemo::<f64>::new();
+    let values = if start_through_memo {
+        memo.evaluate_batch(&state, evaluate, points, &options)
+            .unwrap()
+    } else {
+        evaluate(points).unwrap()
+    };
+    state.set_max_sample_value(values.iter().map(|v| v.abs()).fold(0.0, f64::max));
+
+    let opt = memo
+        .optimize_with_proposer(
+            &mut state,
+            evaluate,
+            &options,
+            &DefaultProposer,
+            &AllEdges,
+            &mut (),
+        )
+        .unwrap();
+    let treetn = memo.to_treetn(&state, evaluate, None).unwrap();
+    (treetn, opt, memo.stats(), calls.get())
+}
+
+/// Assert that the hand-driven replay reproduces `crossinterpolate2` bit for bit:
+/// TreeTN, ranks, errors, global pivots, termination, threshold factor,
+/// evaluation stats and target calls.
+fn assert_replay_matches_crossinterpolate2(
+    target: &dyn Fn(GlobalIndexBatch<'_>) -> Result<Vec<f64>>,
+) {
+    let mut reference_calls = 0usize;
+    let reference = crossinterpolate2::<f64, _, _, _, _>(
+        |batch: GlobalIndexBatch<'_>| {
+            reference_calls += batch.n_points();
+            target(batch)
+        },
+        comb_dims(),
+        comb_graph(),
+        comb_start_pivots(),
+        replay_options(),
+        None,
+        &DefaultProposer,
+        &mut (),
+    )
+    .unwrap();
+
+    let (treetn, opt, stats, calls) = hand_replay(target, true);
+    assert_treetn_bit_identical::<f64>(&treetn, &reference.treetn, comb_dims().len());
+    assert_eq!(opt.ranks, reference.ranks);
+    let bits = |errors: &[f64]| errors.iter().map(|e| e.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&opt.errors), bits(&reference.errors));
+    assert_eq!(opt.nglobal_pivots, reference.nglobal_pivots);
+    assert_eq!(opt.termination, reference.termination);
+    assert_eq!(
+        opt.local_threshold_factor.to_bits(),
+        reference.local_threshold_factor.to_bits()
+    );
+    assert_eq!(stats, reference.evaluation);
+    assert_eq!(calls, reference_calls);
+}
+
+#[test]
+fn memo_evaluate_batch_replays_crossinterpolate2_bitwise_for_a_batch_dependent_target() {
+    // Fixture check: the target does depend on its batch, so a replay that
+    // evaluates the start batch outside the memo stores other start values and
+    // ends on other TreeTN bits.
+    let (outside, _, _, _) = hand_replay(&batch_dependent_comb_value, false);
+    let (through, _, _, _) = hand_replay(&batch_dependent_comb_value, true);
+    let site_bits = |tn: &tensor4all_treetn::TreeTN<IdxTensor, usize>| {
+        (0..comb_dims().len())
+            .map(|site| {
+                tn.tensor(tn.node_index(&site).unwrap())
+                    .unwrap()
+                    .to_vec::<f64>()
+                    .unwrap()
+                    .into_iter()
+                    .map(f64::to_bits)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_ne!(site_bits(&outside), site_bits(&through));
+
+    assert_replay_matches_crossinterpolate2(&batch_dependent_comb_value);
+}
+
+#[test]
+fn memo_evaluate_batch_replays_crossinterpolate2_bitwise_for_a_batch_independent_target() {
+    let count = std::cell::Cell::new(0usize);
+    let comb = make_comb_evaluator(&count, 1.0_f64);
+    assert_replay_matches_crossinterpolate2(&comb);
+}
+
+#[test]
+fn memo_evaluate_batch_binds_like_optimize_and_serves_points_in_order() {
+    use std::error::Error as _;
+    use tensor4all_treetci::{TreeTCI2, TreeTciError, TreeTciEvaluationMemo};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct CustomEvalError(usize);
+    impl std::fmt::Display for CustomEvalError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "custom callback failure {}", self.0)
+        }
+    }
+    impl std::error::Error for CustomEvalError {}
+
+    let make_state = |dims: Vec<usize>| {
+        let n = dims.len();
+        let mut state = TreeTCI2::<f64>::new(dims, TreeTciGraph::linear_chain(n).unwrap()).unwrap();
+        state.add_global_pivots(&[vec![0; n]]).unwrap();
+        state.set_max_sample_value(1.0);
+        state
+    };
+    let s22 = make_state(vec![2, 2]);
+    let s32 = make_state(vec![3, 2]);
+    let cached = TreeTciOptions {
+        max_iter: 1,
+        evaluation_cache_bytes: Some(1024),
+        ..Default::default()
+    };
+    let uncached = TreeTciOptions {
+        evaluation_cache_bytes: None,
+        ..cached.clone()
+    };
+    let other_limit = TreeTciOptions {
+        evaluation_cache_bytes: Some(2048),
+        ..cached.clone()
+    };
+    // Target value 1 + i0 + 10 i1, so values identify their points.
+    let value = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
+        Ok(batch
+            .data()
+            .chunks_exact(batch.n_sites())
+            .map(|p| (1 + p[0] + 10 * p[1]) as f64)
+            .collect())
+    };
+    let never = |_: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
+        panic!("this call must not reach the target")
+    };
+    let p00_p11 = [0, 0, 1, 1];
+    let batch_22 = GlobalIndexBatch::new(&p00_p11, 2, 2).unwrap();
+
+    // 1. Invalid input fails before binding: wrong options, wrong site count,
+    //    out-of-range coordinate. The memo stays unbound and its stats zero.
+    let mut memo = TreeTciEvaluationMemo::<f64>::new();
+    let bad_options = TreeTciOptions {
+        max_iter: 0,
+        ..cached.clone()
+    };
+    let err = memo
+        .evaluate_batch(&s22, never, batch_22, &bad_options)
+        .unwrap_err();
+    assert!(matches!(err, TreeTciError::InvalidConfiguration { .. }));
+    let three_sites = [0, 0, 0];
+    let err = memo
+        .evaluate_batch(
+            &s22,
+            never,
+            GlobalIndexBatch::new(&three_sites, 3, 1).unwrap(),
+            &cached,
+        )
+        .unwrap_err();
+    assert!(matches!(err, TreeTciError::InvalidConfiguration { .. }));
+    let out_of_range = [0, 0, 2, 1];
+    let err = memo
+        .evaluate_batch(
+            &s22,
+            never,
+            GlobalIndexBatch::new(&out_of_range, 2, 2).unwrap(),
+            &cached,
+        )
+        .unwrap_err();
+    assert!(matches!(err, TreeTciError::IndexOutOfBounds { .. }));
+    assert_eq!(
+        memo.stats(),
+        tensor4all_treetci::TreeTciEvaluationStats::default()
+    );
+
+    // 2. An empty batch binds the memo without calling the target, exactly as
+    //    a first optimization call: a later call with another cache limit, cache
+    //    mode or index space is refused, by both entry points.
+    let empty = GlobalIndexBatch::new(&[], 2, 0).unwrap();
+    assert_eq!(
+        memo.evaluate_batch(&s22, never, empty, &cached).unwrap(),
+        Vec::<f64>::new()
+    );
+    assert_eq!(memo.stats().requested_points, 0);
+    assert_eq!(memo.stats().retained_byte_limit, Some(1024));
+    for options in [&other_limit, &uncached] {
+        let err = memo
+            .evaluate_batch(&s22, never, batch_22, options)
+            .unwrap_err();
+        assert!(matches!(err, TreeTciError::InvalidConfiguration { .. }));
+        let mut s = s22.clone();
+        let err = memo
+            .optimize_with_proposer(&mut s, never, options, &DefaultProposer, &AllEdges, &mut ())
+            .unwrap_err();
+        assert!(matches!(err, TreeTciError::InvalidConfiguration { .. }));
+    }
+    let err = memo
+        .evaluate_batch(
+            &s32,
+            never,
+            GlobalIndexBatch::new(&[2, 1], 2, 1).unwrap(),
+            &cached,
+        )
+        .unwrap_err();
+    assert!(matches!(err, TreeTciError::InvalidConfiguration { .. }));
+
+    // 3. Hits are served, misses evaluated once and stored, values in input order.
+    let mut evaluated = 0usize;
+    let values = memo
+        .evaluate_batch(
+            &s22,
+            |b: GlobalIndexBatch<'_>| {
+                evaluated += b.n_points();
+                value(b)
+            },
+            batch_22,
+            &cached,
+        )
+        .unwrap();
+    assert_eq!(values, vec![1.0, 12.0]);
+    assert_eq!(evaluated, 2);
+    let mixed = [1, 0, 1, 1, 0, 0, 1, 0];
+    let values = memo
+        .evaluate_batch(
+            &s22,
+            |b: GlobalIndexBatch<'_>| {
+                evaluated += b.n_points();
+                value(b)
+            },
+            GlobalIndexBatch::new(&mixed, 2, 4).unwrap(),
+            &cached,
+        )
+        .unwrap();
+    assert_eq!(values, vec![2.0, 12.0, 1.0, 2.0]);
+    assert_eq!(
+        evaluated, 3,
+        "only the new point [1, 0] reaches the target, once"
+    );
+    let stats = memo.stats();
+    assert_eq!(stats.requested_points, 6);
+    assert_eq!(stats.evaluated_points, 3);
+    assert_eq!(stats.cached_entries, 3);
+    // The optimization call that follows finds the stored points.
+    let mut s = s22.clone();
+    let opt = memo
+        .optimize_with_proposer(&mut s, value, &cached, &DefaultProposer, &AllEdges, &mut ())
+        .unwrap();
+    assert_eq!(
+        opt.evaluation.evaluated_points, 1,
+        "only [0, 1] was not stored yet"
+    );
+
+    // 4. Without a cache every call evaluates its whole batch.
+    memo.clear();
+    let mut evaluated = 0usize;
+    for _ in 0..2 {
+        memo.evaluate_batch(
+            &s22,
+            |b: GlobalIndexBatch<'_>| {
+                evaluated += b.n_points();
+                value(b)
+            },
+            batch_22,
+            &uncached,
+        )
+        .unwrap();
+    }
+    assert_eq!(evaluated, 4);
+    assert_eq!(memo.stats().evaluated_points, 4);
+    assert_eq!(memo.stats().retained_byte_limit, None);
+
+    // 5. Callback failures: the custom error type survives, a wrong value count
+    //    is refused, with and without a cache.
+    for options in [&cached, &uncached] {
+        memo.clear();
+        let err = memo
+            .evaluate_batch(
+                &s22,
+                |_: GlobalIndexBatch<'_>| Err::<Vec<f64>, _>(CustomEvalError(1)),
+                batch_22,
+                options,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.source()
+                .and_then(|s| s.downcast_ref::<CustomEvalError>()),
+            Some(&CustomEvalError(1))
+        );
+        let err = memo
+            .evaluate_batch(
+                &s22,
+                |_: GlobalIndexBatch<'_>| Ok::<_, anyhow::Error>(vec![1.0]),
+                batch_22,
+                options,
+            )
+            .unwrap_err();
+        assert!(matches!(err, TreeTciError::Operation { .. }));
+        assert!(
+            err.to_string()
+                .contains("target function returned 1 values"),
+            "{err}"
+        );
+    }
+
+    // 6. A cache that cannot be built leaves the memo unbound, as for optimization.
+    memo.clear();
+    let wide = make_state(vec![2; 129]);
+    let zeros = vec![0; 129];
+    let wide_point = GlobalIndexBatch::new(&zeros, 129, 1).unwrap();
+    let err = memo
+        .evaluate_batch(&wide, never, wide_point, &cached)
+        .unwrap_err();
+    assert!(err.to_string().contains("no side-key support"));
+    let values = memo
+        .evaluate_batch(
+            &wide,
+            |b: GlobalIndexBatch<'_>| Ok::<_, anyhow::Error>(vec![1.0; b.n_points()]),
+            wide_point,
+            &uncached,
+        )
+        .unwrap();
+    assert_eq!(values, vec![1.0]);
+}

@@ -485,15 +485,7 @@ where
         flat.extend_from_slice(pivot);
     }
     let batch = GlobalIndexBatch::new(&flat, n_sites, pivots.len())?;
-    let init_vals = evaluator.call(batch)?;
-    if init_vals.len() != pivots.len() {
-        return Err(anyhow::anyhow!(
-            "initial evaluator returned {} values for {} pivots",
-            init_vals.len(),
-            pivots.len()
-        )
-        .into());
-    }
+    let init_vals = evaluator.evaluate_given(batch, "initial evaluator", "pivots")?;
     tci.max_sample_value = init_vals
         .iter()
         .map(|v| CommonScalar::abs_val(*v))
