@@ -12,7 +12,8 @@ use num_complex::{Complex32, Complex64};
 use tenferro_cpu::CpuEngine;
 use tensor4all_core::{DynId, DynIndex, IdxTensor};
 use tensor4all_partitionedtreetn::{
-    truncate_adaptive, truncate_adaptive_on_lanes, BudgetAllocation, PartitionedTreeTN,
+    truncate_adaptive, truncate_adaptive_on_lanes, truncate_adaptive_with_reference,
+    truncate_adaptive_with_reference_on_lanes, BudgetAllocation, PartitionedTreeTN,
     PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
 use tensor4all_tensorbackend::with_default_backend;
@@ -917,6 +918,222 @@ fn lane_truncation_rejects_invalid_item_sites() {
         assert!(
             matches!(err, PartitionedTreeTNError::SiteIndexMismatch),
             "expected SiteIndexMismatch, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn truncate_adaptive_with_reference_matches_whole_partition_across_disjoint_pieces() {
+    let k = DynIndex::new_dyn(3);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(4);
+
+    // 4 disjoint patches with heterogeneous volumes and norms so some are
+    // dropped and some are retained & truncated.
+    let p0 = SubDomainTreeTN::new(
+        make_complex_chain(&k, &s, &x, 3, 1.0, 10.0),
+        Projector::from_pairs([(k.clone(), 0), (s.clone(), 0)]).unwrap(),
+    )
+    .unwrap();
+    let p1 = SubDomainTreeTN::new(
+        make_complex_chain(&k, &s, &x, 3, 2.0, 1.0e-4),
+        Projector::from_pairs([(k.clone(), 0), (s.clone(), 1)]).unwrap(),
+    )
+    .unwrap();
+    let p2 = SubDomainTreeTN::new(
+        make_complex_chain(&k, &s, &x, 3, 3.0, 5.0),
+        Projector::from_pairs([(k.clone(), 1)]).unwrap(),
+    )
+    .unwrap();
+    let p3 = SubDomainTreeTN::new(
+        make_complex_chain(&k, &s, &x, 3, 4.0, 1.0e-5),
+        Projector::from_pairs([(k.clone(), 2)]).unwrap(),
+    )
+    .unwrap();
+
+    let whole =
+        PartitionedTreeTN::from_subdomains(vec![p0.clone(), p1.clone(), p2.clone(), p3.clone()])
+            .unwrap();
+    let cutoff = 1.0e-3;
+    let max_bond_dim = Some(2);
+    let expected =
+        truncate_adaptive(&whole, &0, cutoff, BudgetAllocation::Volume, max_bond_dim).unwrap();
+    assert_eq!(
+        expected.len(),
+        2,
+        "expected 2 surviving patches and 2 dropped patches"
+    );
+
+    let ref_norm_sq = whole.norm_squared().unwrap();
+    // Volumes: p0=4, p1=4, p2=8, p3=8 => total_volume = 24.
+    let total_volume = 24.0;
+
+    let piece_a = PartitionedTreeTN::from_subdomains(vec![p0.clone(), p1.clone()]).unwrap();
+    let piece_b = PartitionedTreeTN::from_subdomains(vec![p2.clone()]).unwrap();
+    let piece_c = PartitionedTreeTN::from_subdomains(vec![p3.clone()]).unwrap();
+
+    let mut reassembled_serial = Vec::new();
+    for piece in [&piece_a, &piece_b, &piece_c] {
+        let t = truncate_adaptive_with_reference(
+            piece,
+            &0,
+            cutoff,
+            ref_norm_sq,
+            total_volume,
+            max_bond_dim,
+        )
+        .unwrap();
+        reassembled_serial.extend(t.values().cloned());
+    }
+    let serial_combined = PartitionedTreeTN::from_subdomains(reassembled_serial).unwrap();
+    assert_partitions_bit_identical(&serial_combined, &expected);
+
+    // Verify _on_lanes parity across lane counts and item_sites groupings.
+    for n_lanes in [1, 2, 4] {
+        for item_sites in [None, Some(std::slice::from_ref(&k))] {
+            let mut lanes = make_lanes(n_lanes);
+            let mut reassembled_lanes = Vec::new();
+            for piece in [&piece_a, &piece_b, &piece_c] {
+                let t = truncate_adaptive_with_reference_on_lanes(
+                    &mut lanes,
+                    piece,
+                    &0,
+                    cutoff,
+                    ref_norm_sq,
+                    total_volume,
+                    max_bond_dim,
+                    item_sites,
+                )
+                .unwrap();
+                reassembled_lanes.extend(t.values().cloned());
+            }
+            let lanes_combined = PartitionedTreeTN::from_subdomains(reassembled_lanes).unwrap();
+            assert_partitions_bit_identical(&lanes_combined, &expected);
+        }
+    }
+}
+
+#[test]
+fn truncate_adaptive_with_reference_zero_volume_and_empty_partition() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+    // p0 projects k=0, leaving s (dim 2) and x (dim 2) free => patch volume = 4.
+    let p0 = SubDomainTreeTN::new(
+        make_complex_chain(&k, &s, &x, 2, 1.0, 1.0),
+        Projector::from_pairs([(k.clone(), 0)]).unwrap(),
+    )
+    .unwrap();
+    let partition = PartitionedTreeTN::from_subdomains(vec![p0]).unwrap();
+    let mut lanes = make_lanes(2);
+
+    // Empty input partition + total_volume == 0.0 (and > 0.0) returns empty partition.
+    let empty: PartitionedTreeTN<usize> = PartitionedTreeTN::new();
+    for (ref_norm_sq, total_vol) in [(0.0, 0.0), (1.0, 0.0), (1.0, 4.0)] {
+        let serial_empty =
+            truncate_adaptive_with_reference(&empty, &0, 1e-6, ref_norm_sq, total_vol, None)
+                .unwrap();
+        assert!(serial_empty.is_empty());
+        let lanes_empty = truncate_adaptive_with_reference_on_lanes(
+            &mut lanes,
+            &empty,
+            &0,
+            1e-6,
+            ref_norm_sq,
+            total_vol,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(lanes_empty.is_empty());
+    }
+
+    // Non-empty piece + total_volume == 0.0 OR undersized total_volume (< 4.0) returns InvalidOptions.
+    for (ref_norm_sq, total_vol) in [(0.0, 0.0), (1.0, 0.0), (1.0, 0.5), (1.0, 3.0)] {
+        let err =
+            truncate_adaptive_with_reference(&partition, &0, 1e-6, ref_norm_sq, total_vol, None)
+                .expect_err("non-empty piece with undersized or zero total_volume must fail");
+        assert!(
+            matches!(err, PartitionedTreeTNError::InvalidOptions { .. }),
+            "serial ({ref_norm_sq}, {total_vol}) returned {err:?}"
+        );
+
+        let err = truncate_adaptive_with_reference_on_lanes(
+            &mut lanes,
+            &partition,
+            &0,
+            1e-6,
+            ref_norm_sq,
+            total_vol,
+            None,
+            None,
+        )
+        .expect_err("lanes non-empty piece with undersized or zero total_volume must fail");
+        assert!(
+            matches!(err, PartitionedTreeTNError::InvalidOptions { .. }),
+            "lanes ({ref_norm_sq}, {total_vol}) returned {err:?}"
+        );
+    }
+}
+
+#[test]
+fn truncate_adaptive_with_reference_rejects_invalid_options() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+    let p0 = SubDomainTreeTN::new(
+        make_complex_chain(&k, &s, &x, 2, 1.0, 1.0),
+        Projector::from_pairs([(k.clone(), 0)]).unwrap(),
+    )
+    .unwrap();
+    let partition = PartitionedTreeTN::from_subdomains(vec![p0]).unwrap();
+    let mut lanes = make_lanes(2);
+
+    let invalid_cases = [
+        // reference_norm_squared <= 0 or non-finite with non-zero total_volume
+        (1e-6, 0.0, 4.0),
+        (1e-6, -1.0, 4.0),
+        (1e-6, f64::NAN, 4.0),
+        (1e-6, f64::INFINITY, 4.0),
+        (1e-6, f64::NEG_INFINITY, 4.0),
+        // total_volume < 0 or non-finite
+        (1e-6, 1.0, -1.0),
+        (1e-6, 1.0, f64::NAN),
+        (1e-6, 1.0, f64::INFINITY),
+        (1e-6, 1.0, f64::NEG_INFINITY),
+        // negative/non-finite reference_norm_squared even with zero total_volume
+        (1e-6, -1.0, 0.0),
+        (1e-6, f64::NAN, 0.0),
+        (1e-6, f64::INFINITY, 0.0),
+        // invalid cutoff
+        (-1.0, 1.0, 4.0),
+        (f64::NAN, 1.0, 4.0),
+        (f64::INFINITY, 1.0, 4.0),
+    ];
+
+    for (cutoff, ref_norm_sq, total_vol) in invalid_cases {
+        let err =
+            truncate_adaptive_with_reference(&partition, &0, cutoff, ref_norm_sq, total_vol, None)
+                .expect_err("expected InvalidOptions for serial");
+        assert!(
+            matches!(err, PartitionedTreeTNError::InvalidOptions { .. }),
+            "serial ({cutoff}, {ref_norm_sq}, {total_vol}) returned {err:?}"
+        );
+
+        let err = truncate_adaptive_with_reference_on_lanes(
+            &mut lanes,
+            &partition,
+            &0,
+            cutoff,
+            ref_norm_sq,
+            total_vol,
+            None,
+            None,
+        )
+        .expect_err("expected InvalidOptions for lanes");
+        assert!(
+            matches!(err, PartitionedTreeTNError::InvalidOptions { .. }),
+            "lanes ({cutoff}, {ref_norm_sq}, {total_vol}) returned {err:?}"
         );
     }
 }

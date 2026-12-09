@@ -18,7 +18,7 @@ mod restrict;
 mod summaries;
 
 pub use derived::{DerivationKind, DerivedRegion, DerivedTag};
-pub use lanes_truncate::truncate_adaptive_on_lanes;
+pub use lanes_truncate::{truncate_adaptive_on_lanes, truncate_adaptive_with_reference_on_lanes};
 
 pub(crate) use coverage::{
     canonicalize_coverage, derive_contraction_coverage, disjoint_cover, ensure_covered,

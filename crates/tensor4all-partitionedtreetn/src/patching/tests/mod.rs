@@ -522,3 +522,45 @@ fn norm_truncation_clears_inherited_absolute_budgets() {
     let volume = truncate_adaptive(&partition, &0, 0.1, BudgetAllocation::Volume, None).unwrap();
     assert!(volume.values().next().unwrap().budget_squared().is_some());
 }
+
+#[test]
+fn truncate_adaptive_with_reference_assigns_exact_volume_budgets() {
+    let site_a = DynIndex::new_dyn(2);
+    let site_b = DynIndex::new_dyn(3);
+    let make = |values: Vec<f64>, proj: Projector| {
+        let tensor = IdxTensor::from_dense(vec![site_a.clone(), site_b.clone()], values).unwrap();
+        let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
+        SubDomainTreeTN::new(tree, proj).unwrap()
+    };
+    let p0 = make(
+        vec![10.0, 0.0, 2.0, 0.0, 3.0, 0.0],
+        Projector::from_pairs([(site_a.clone(), 0)]).unwrap(),
+    );
+    let p1 = make(
+        vec![0.0, 0.01, 0.0, 0.0, 0.0, 0.0],
+        Projector::from_pairs([(site_a.clone(), 1), (site_b.clone(), 0)]).unwrap(),
+    );
+    let p2 = make(
+        vec![0.0, 0.0, 0.0, 5.0, 0.0, 0.0],
+        Projector::from_pairs([(site_a.clone(), 1), (site_b.clone(), 1)]).unwrap(),
+    );
+    let whole =
+        PartitionedTreeTN::from_subdomains(vec![p0.clone(), p1.clone(), p2.clone()]).unwrap();
+    let expected = truncate_adaptive(&whole, &0, 0.1, BudgetAllocation::Volume, None).unwrap();
+    let ref_norm_sq = whole.norm_squared().unwrap();
+    // Volumes: p0=3, p1=1, p2=1 => total_volume = 5.
+    let total_volume = 5.0;
+
+    let piece0 = PartitionedTreeTN::from_subdomains(vec![p0]).unwrap();
+    let piece12 = PartitionedTreeTN::from_subdomains(vec![p1, p2]).unwrap();
+    let t0 = truncate_adaptive_with_reference(&piece0, &0, 0.1, ref_norm_sq, total_volume, None)
+        .unwrap();
+    let t12 = truncate_adaptive_with_reference(&piece12, &0, 0.1, ref_norm_sq, total_volume, None)
+        .unwrap();
+
+    assert_eq!(t0.len() + t12.len(), expected.len());
+    for (proj, exp_patch) in expected.iter() {
+        let got_patch = t0.get(proj).or_else(|| t12.get(proj)).unwrap();
+        assert_eq!(got_patch.budget_squared(), exp_patch.budget_squared());
+    }
+}
