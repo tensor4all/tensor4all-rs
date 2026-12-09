@@ -819,6 +819,9 @@ fn test_from_arrays_valid() {
     let opts = QtciOptions::default()
         .with_tolerance(1e-10)
         .with_nrandominitpivot(3)
+        // f is zero at the origin pivot; pin the random pivots so they cannot
+        // all land there (unseeded, this failed about once in 4,000 runs).
+        .with_rng_seed(0)
         .with_unfoldingscheme(UnfoldingScheme::Fused);
 
     let result = quanticscrossinterpolate_from_arrays_batch::<f64, _>(
