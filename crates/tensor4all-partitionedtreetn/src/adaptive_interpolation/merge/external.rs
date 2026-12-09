@@ -8,12 +8,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 use std::hash::Hash;
 
+use hataori::{map_in_lanes, MapInError};
+use hataori_tenferro::TenferroLanes;
+use tensor4all_tensorbackend::explicit::Session;
+
 use super::super::verify::{AuditedTerm, Term};
 use super::super::{invalid, PatchedInterpolationError};
 #[cfg(doc)]
 use super::merge_siblings;
-use super::{insert_leaf, merge_leaves, partition_from_leaves, Leaf, SiblingMergeReport};
-use crate::reconstruction::truncate_toward_allowance;
+use super::{
+    insert_leaf, merge_leaves, merge_leaves_on_lanes, partition_from_leaves, Leaf, MergeConfig,
+    SiblingMergeReport,
+};
+use crate::reconstruction::{truncate_toward_allowance, truncate_toward_allowance_on_session};
 use crate::{DynIndex, PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN};
 
 /// The L2 error of one patch produced outside
@@ -287,6 +294,155 @@ pub fn merge_sibling_patches<V>(
 where
     V: Clone + Hash + Eq + Ord + Debug + Send + Sync,
 {
+    merge_sibling_patches_impl(
+        partition,
+        patch_errors,
+        patch_order,
+        tau,
+        center,
+        options,
+        None,
+    )
+}
+
+/// Merge external patches on caller-owned scheduler lanes.
+///
+/// This has the same inputs, error contract, and result as
+/// [`merge_sibling_patches`]. It distributes independent leaf truncations
+/// across the lanes, then distributes complete sibling groups at each depth
+/// while keeping the level order and each level's canonical patch order.
+///
+/// When every lane uses a serial CPU engine of the same kind, the partition,
+/// per-patch error bounds, merge report, and `truncated_leaves` match the
+/// serial entry bit for bit across lane counts.
+///
+/// # Arguments
+///
+/// * `lanes` - Caller-owned scheduler lanes. Each leaf truncation and sibling
+///   merge uses the explicit session of the lane that runs it.
+/// * `partition` - Non-derived partition containing the nonzero patches. Its
+///   networks must share one tree topology and site-index placement.
+/// * `patch_errors` - One finite, nonnegative RMS error bound for each patch
+///   and each zero region needed to cover the domain. Bounds use the full
+///   projector and site identities in `partition` and `patch_order`.
+/// * `patch_order` - The ordered physical site indices whose prefixes identify
+///   the patch regions. Each listed index must match the patches' full site
+///   identity, including its dimension.
+/// * `tau` - Finite, nonnegative RMS error allowance for the complete domain.
+/// * `center` - Existing node name shared by the patch trees, used as the
+///   canonical center for truncation.
+/// * `options` - Positive maximum bond dimension and a leaf-slack share in
+///   `[0, 1]`; zero (the default) keeps input patches unchanged before merge.
+///
+/// # Returns
+///
+/// The same merged partition, error bounds, and report as
+/// [`merge_sibling_patches`], collected in canonical order.
+///
+/// # Errors
+///
+/// Returns [`PatchedInterpolationError::InvalidInput`] for an invalid
+/// tolerance, bond cap, slack share, patch bound, site, or incomplete patch
+/// cover; [`PatchedInterpolationError::Partition`] wrapping
+/// [`PartitionedTreeTNError::DerivedRegion`],
+/// [`PartitionedTreeTNError::InvalidCenter`], or a TreeTN/partition failure
+/// from truncation, summing, or result assembly; or
+/// [`PatchedInterpolationError::FanOut`] if the lane executor fails.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::ColMajorArray;
+/// use tensor4all_partitionedtreetn::adaptive_interpolation::{
+///     merge_sibling_patches_on_lanes, PatchErrorBound, SiblingPatchMergeOptions,
+/// };
+/// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+/// use tensor4all_treetn::TreeTN;
+/// use hataori_tenferro::TenferroLanes;
+/// use tenferro_cpu::CpuEngine;
+///
+/// let core = |a: f64, b: f64| ColMajorArray::new(vec![a, b], vec![1, 2, 1]).unwrap();
+/// let (tree, sites) = TreeTN::from_chain_cores(vec![
+///     core(1.0, 2.0),
+///     core(3.0, 4.0),
+///     core(5.0, 6.0),
+/// ])?;
+/// let whole = SubDomainTreeTN::from_treetn(tree)?;
+/// let mut patches = Vec::new();
+/// let mut bounds = Vec::new();
+/// for first in 0..2 {
+///     for second in 0..2 {
+///         let projector = Projector::from_pairs([
+///             (sites[0].clone(), first),
+///             (sites[1].clone(), second),
+///         ])?;
+///         patches.push(whole.project(&projector)?.ok_or("empty patch")?);
+///         bounds.push(PatchErrorBound::new(projector, 0.0).with_certified(true));
+///     }
+/// }
+/// let partition = PartitionedTreeTN::from_subdomains(patches)?;
+/// let options = SiblingPatchMergeOptions::new(4);
+/// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+/// let merged = merge_sibling_patches_on_lanes(
+///     &mut lanes,
+///     partition,
+///     bounds,
+///     &sites,
+///     1e-10,
+///     &0,
+///     &options,
+/// )?;
+/// assert_eq!(merged.partition.len(), 1);
+/// assert_eq!(merged.merge.merges.len(), 3);
+/// assert!(merged.patch_errors[0].certified);
+/// assert!((merged.partition.norm()? - (5.0_f64 * 25.0 * 61.0).sqrt()).abs() < 1e-10);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn merge_sibling_patches_on_lanes<V>(
+    lanes: &mut TenferroLanes,
+    partition: PartitionedTreeTN<V>,
+    patch_errors: Vec<PatchErrorBound>,
+    patch_order: &[DynIndex],
+    tau: f64,
+    center: &V,
+    options: &SiblingPatchMergeOptions,
+) -> Result<SiblingPatchMergeResult<V>, PatchedInterpolationError>
+where
+    V: Clone + Hash + Eq + Ord + Debug + Send + Sync,
+{
+    merge_sibling_patches_impl(
+        partition,
+        patch_errors,
+        patch_order,
+        tau,
+        center,
+        options,
+        Some(lanes),
+    )
+}
+
+struct LeafTruncationJob<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    bound: PatchErrorBound,
+    network: Option<SubDomainTreeTN<V>>,
+    patch_points: f64,
+    slack: f64,
+}
+
+fn merge_sibling_patches_impl<V>(
+    partition: PartitionedTreeTN<V>,
+    patch_errors: Vec<PatchErrorBound>,
+    patch_order: &[DynIndex],
+    tau: f64,
+    center: &V,
+    options: &SiblingPatchMergeOptions,
+    mut lanes: Option<&mut TenferroLanes>,
+) -> Result<SiblingPatchMergeResult<V>, PatchedInterpolationError>
+where
+    V: Clone + Hash + Eq + Ord + Debug + Send + Sync,
+{
     if !(tau.is_finite() && tau >= 0.0) {
         return Err(invalid(format!(
             "tau must be finite and nonnegative, got {tau}"
@@ -360,8 +516,7 @@ where
     }
 
     let mut patches: HashMap<Projector, SubDomainTreeTN<V>> = partition.into_iter().collect();
-    let mut leaves = BTreeMap::new();
-    let mut truncated_leaves = 0;
+    let mut jobs = Vec::with_capacity(patch_errors.len());
     for bound in patch_errors {
         if !(bound.rms.is_finite() && bound.rms >= 0.0) {
             return Err(invalid(format!(
@@ -378,64 +533,80 @@ where
             .map(|(index, _)| index.dim as f64)
             .product();
         let patch_points = domain_points / fixed;
-        let mut network = patches.remove(&bound.projector);
-        // Optional truncation of the patch toward its share of its own slack;
-        // the measured residual adds to the patch's error.
-        let mut rms = bound.rms;
         let slack = leaf_slack_share * (tau - bound.rms) * patch_points.sqrt();
-        if let Some(source) = network
-            .as_ref()
-            .filter(|_| slack > 0.0 && slack.is_finite())
-        {
-            let (candidate, residual) = truncate_toward_allowance(source, center, slack)?;
-            if residual > 0.0 {
-                rms += residual / patch_points.sqrt();
-                network = Some(candidate);
-                truncated_leaves += 1;
-            }
-        }
-        let audited = bound.certified.then_some(AuditedTerm {
-            rms,
-            variance_rms: rms,
-            mean_square_rel_std_error: 0.0,
-        });
-        let term = Term {
-            patch_points,
-            rms,
-            certified: bound.certified,
-            audited,
-            within_tolerance: bound.rms <= tau,
-        };
-        let log_norm = match &network {
-            Some(network) => {
-                let mut data = network.data().clone();
-                data.log_norm().ok().filter(|value| !value.is_nan())
-            }
-            None => Some(f64::NEG_INFINITY),
-        };
-        let leaf = Leaf {
-            projector: bound.projector,
+        let network = patches.remove(&bound.projector);
+        jobs.push(LeafTruncationJob {
+            bound,
             network,
-            term,
-            log_norm,
-        };
-        insert_leaf(&mut leaves, leaf, patch_order)?;
+            patch_points,
+            slack,
+        });
     }
     if !patches.is_empty() {
         return Err(invalid(
             "the partition has patches without a PatchErrorBound",
         ));
     }
+
+    let completed = if let Some(lanes) = lanes.as_deref_mut() {
+        match map_in_lanes(lanes, jobs, |job, lane| {
+            tensor4all_tensorbackend::with_lane_scope(|| {
+                let mut session = Session::new(lane);
+                finish_leaf_job(job, center, tau, Some(&mut session))
+                    .map_err(|error| error.to_string())
+            })
+        }) {
+            Ok(completed) => completed,
+            Err(MapInError::Callback(error)) => {
+                return Err(PatchedInterpolationError::FanOut {
+                    message: format!("a leaf truncation lane callback failed: {error}"),
+                });
+            }
+            Err(error) => {
+                return Err(PatchedInterpolationError::FanOut {
+                    message: format!("the leaf truncation lane executor failed: {error}"),
+                });
+            }
+        }
+    } else {
+        jobs.into_iter()
+            .map(|job| finish_leaf_job(job, center, tau, None))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut leaves = BTreeMap::new();
+    let mut truncated_leaves = 0;
+    for (leaf, truncated) in completed {
+        if truncated {
+            truncated_leaves += 1;
+        }
+        insert_leaf(&mut leaves, leaf, patch_order)?;
+    }
     let all_certified = leaves.values().all(|leaf| leaf.term.certified);
-    let (leaves, merge) = merge_leaves(
-        leaves,
-        patch_order,
-        center,
-        tau,
-        max_bond_dim,
-        domain_points,
-        None,
-    )?;
+    let (leaves, merge) = match lanes {
+        Some(lanes) => merge_leaves_on_lanes(
+            leaves,
+            patch_order,
+            center,
+            MergeConfig {
+                tau,
+                cap: max_bond_dim,
+                domain_points,
+                initial_error: None,
+            },
+            lanes,
+        )?,
+        None => merge_leaves(
+            leaves,
+            patch_order,
+            center,
+            MergeConfig {
+                tau,
+                cap: max_bond_dim,
+                domain_points,
+                initial_error: None,
+            },
+        )?,
+    };
     let patch_errors = leaves
         .iter()
         .map(|leaf| PatchErrorBound {
@@ -454,6 +625,73 @@ where
         merge,
         truncated_leaves,
     })
+}
+
+fn finish_leaf_job<V>(
+    job: LeafTruncationJob<V>,
+    center: &V,
+    tau: f64,
+    mut session: Option<&mut Session<'_>>,
+) -> Result<(Leaf<V>, bool), PatchedInterpolationError>
+where
+    V: Clone + Hash + Eq + Ord + Debug + Send + Sync,
+{
+    let LeafTruncationJob {
+        bound,
+        mut network,
+        patch_points,
+        slack,
+    } = job;
+    // Optional truncation spends only this patch's share of its own slack.
+    // Its measured residual is added to the patch's original error bound.
+    let mut rms = bound.rms;
+    let mut truncated = false;
+    if let Some(source) = network
+        .as_ref()
+        .filter(|_| slack > 0.0 && slack.is_finite())
+    {
+        let (candidate, residual) = match session.as_deref_mut() {
+            Some(session) => truncate_toward_allowance_on_session(source, center, slack, session)?,
+            None => truncate_toward_allowance(source, center, slack)?,
+        };
+        if residual > 0.0 {
+            rms += residual / patch_points.sqrt();
+            network = Some(candidate);
+            truncated = true;
+        }
+    }
+    let audited = bound.certified.then_some(AuditedTerm {
+        rms,
+        variance_rms: rms,
+        mean_square_rel_std_error: 0.0,
+    });
+    let term = Term {
+        patch_points,
+        rms,
+        certified: bound.certified,
+        audited,
+        within_tolerance: bound.rms <= tau,
+    };
+    let log_norm = match &network {
+        Some(network) => {
+            let mut data = network.data().clone();
+            match session {
+                Some(session) => data
+                    .log_norm_on_session(session)
+                    .ok()
+                    .filter(|value| !value.is_nan()),
+                None => data.log_norm().ok().filter(|value| !value.is_nan()),
+            }
+        }
+        None => Some(f64::NEG_INFINITY),
+    };
+    let leaf = Leaf {
+        projector: bound.projector,
+        network,
+        term,
+        log_norm,
+    };
+    Ok((leaf, truncated))
 }
 
 /// The physical dimension of `site`, rejecting an index that only differs from

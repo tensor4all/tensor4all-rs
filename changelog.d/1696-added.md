@@ -1,0 +1,1 @@
+- `tensor4all-partitionedtreetn`: add `merge_sibling_patches_on_lanes` to run patch truncation and sibling merging on caller-owned `TenferroLanes` (#1681).
