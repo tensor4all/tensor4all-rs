@@ -7,7 +7,9 @@ use std::hash::Hash;
 use tensor4all_core::{DynIndex, IdxTensor, TensorElement, TensorIndex};
 use tensor4all_treetn::TreeTN;
 
-use super::{ensure_covered, ensure_no_derived_regions, PartitionedTreeTN};
+use super::{
+    ensure_covered, ensure_no_derived_regions, extract_ordered_site_indices, PartitionedTreeTN,
+};
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::{ensure_same_dtype, scalar_kind_of, SubDomainTreeTN};
@@ -144,8 +146,11 @@ where
     /// tensor's leg order, matching [`TreeTN::to_dense`]. When the partition is
     /// empty and carries recorded site-index metadata (for example after
     /// adaptive truncation drops all patches or a restriction leaves no stored
-    /// patches), this returns an all-zero dense tensor over those site indices
-    /// with scalar type `T`. When the partition is empty and has no recorded
+    /// patches, including from an implicit-identity partition), this returns an
+    /// all-zero dense tensor over those site indices with scalar type `T`.
+    /// Operations that can change the site space (such as [`Self::map_subdomains`]
+    /// and [`Self::contract`]) do not carry over source site-index metadata onto
+    /// an empty result. When the partition is empty and has no recorded
     /// site-index metadata (such as [`Self::new`]), this returns a rank-0 zero
     /// tensor of scalar type `T`.
     ///
@@ -222,14 +227,7 @@ where
         }
         ensure_same_dtype(Some(expected_kind), first_patch.scalar_kind()?)?;
 
-        let mut node_names = first_patch.data().node_names();
-        node_names.sort();
-        let mut full_indices: Vec<DynIndex> = Vec::new();
-        for name in &node_names {
-            if let Some(site_indices) = first_patch.data().node_site_indices(name) {
-                full_indices.extend(site_indices);
-            }
-        }
+        let full_indices = extract_ordered_site_indices(first_patch);
 
         let mut full_strides = Vec::with_capacity(full_indices.len());
         let mut total_len = 1usize;

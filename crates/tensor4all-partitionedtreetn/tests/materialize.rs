@@ -3,10 +3,10 @@ use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorIndex};
 use tensor4all_partitionedtreetn::{
-    truncate_adaptive, truncate_adaptive_on_lanes, BudgetAllocation, PartitionedTreeTN, Projector,
-    SubDomainTreeTN,
+    truncate_adaptive, truncate_adaptive_on_lanes, BudgetAllocation, PartitionedTreeTN,
+    PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
-use tensor4all_treetn::TreeTN;
+use tensor4all_treetn::{TreeTN, TruncationOptions};
 
 fn assert_c64_slice_close(actual: &[Complex64], expected: &[Complex64], tol: f64) {
     assert_eq!(
@@ -693,5 +693,208 @@ fn empty_partition_from_restrict_and_metadata_preserving_ops() {
     assert_eq!(
         renamed_dense.to_vec::<f64>().unwrap(),
         vec![0.0_f64; total_len]
+    );
+}
+
+#[test]
+fn insert_and_append_validate_and_adopt_site_indices_metadata() {
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(3);
+    let other_s0 = DynIndex::new_dyn(2);
+    let other_s1 = DynIndex::new_dyn(3);
+
+    let make_patch = |a: &DynIndex, b: &DynIndex, coord: usize| {
+        let t = IdxTensor::from_dense(vec![a.clone(), b.clone()], vec![1.0_f64; a.dim * b.dim])
+            .unwrap();
+        let tree = TreeTN::from_tensors(vec![t], vec![0usize]).unwrap();
+        SubDomainTreeTN::new(tree, Projector::from_pairs([(a.clone(), coord)]).unwrap()).unwrap()
+    };
+
+    let patch_a0 = make_patch(&s0, &s1, 0);
+    let patch_a1 = make_patch(&s0, &s1, 1);
+    let patch_other = make_patch(&other_s0, &other_s1, 0);
+
+    let base = PartitionedTreeTN::from_subdomain(patch_a0).unwrap();
+    let mut emptied =
+        truncate_adaptive(&base, &0usize, 1.0, BudgetAllocation::Volume, None).unwrap();
+    assert!(emptied.is_empty());
+
+    // Inserting a patch over different site indices into an emptied partition must fail.
+    assert!(matches!(
+        emptied.insert(patch_other.clone()),
+        Err(PartitionedTreeTNError::SiteIndexMismatch)
+    ));
+    assert!(emptied.is_empty());
+
+    // Inserting a compatible patch succeeds and keeps the expected site indices.
+    emptied.insert(patch_a1).unwrap();
+    assert_eq!(emptied.len(), 1);
+    assert_eq!(
+        emptied.to_dense::<f64>().unwrap().external_indices(),
+        vec![s0.clone(), s1.clone()]
+    );
+
+    // Appending an empty-with-metadata partition into `PartitionedTreeTN::new()` adopts its metadata.
+    let emptied_again =
+        truncate_adaptive(&base, &0usize, 1.0, BudgetAllocation::Volume, None).unwrap();
+    let mut fresh = PartitionedTreeTN::<usize>::new();
+    fresh.append(emptied_again).unwrap();
+    assert!(fresh.is_empty());
+    let fresh_dense = fresh.to_dense::<f64>().unwrap();
+    assert_eq!(fresh_dense.external_indices(), vec![s0.clone(), s1.clone()]);
+    assert_eq!(fresh_dense.to_vec::<f64>().unwrap(), vec![0.0_f64; 6]);
+
+    // Appending a mismatched empty-with-metadata partition must fail.
+    let other_base = PartitionedTreeTN::from_subdomain(patch_other).unwrap();
+    let other_emptied =
+        truncate_adaptive(&other_base, &0usize, 1.0, BudgetAllocation::Volume, None).unwrap();
+    assert!(matches!(
+        fresh.append(other_emptied),
+        Err(PartitionedTreeTNError::SiteIndexMismatch)
+    ));
+}
+
+#[test]
+fn canonical_patch_order_matches_between_non_empty_and_emptied_to_dense() {
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(3);
+
+    // Two patches on the same single node with opposite leg orders `[s0, s1]` vs `[s1, s0]`.
+    let t_a = IdxTensor::from_dense(vec![s0.clone(), s1.clone()], vec![1.0_f64; 6]).unwrap();
+    let patch_a = SubDomainTreeTN::new(
+        TreeTN::from_tensors(vec![t_a], vec![0usize]).unwrap(),
+        Projector::from_pairs([(s0.clone(), 0)]).unwrap(),
+    )
+    .unwrap();
+
+    let t_b = IdxTensor::from_dense(vec![s1.clone(), s0.clone()], vec![1.0_f64; 6]).unwrap();
+    let patch_b = SubDomainTreeTN::new(
+        TreeTN::from_tensors(vec![t_b], vec![0usize]).unwrap(),
+        Projector::from_pairs([(s0.clone(), 1)]).unwrap(),
+    )
+    .unwrap();
+
+    // Insert in non-canonical order `[patch_b, patch_a]`.
+    let partition = PartitionedTreeTN::from_subdomains(vec![patch_b, patch_a]).unwrap();
+    let non_empty_axes = partition.to_dense::<f64>().unwrap().external_indices();
+    let emptied =
+        truncate_adaptive(&partition, &0usize, 1.0, BudgetAllocation::Volume, None).unwrap();
+    assert!(emptied.is_empty());
+    assert_eq!(
+        emptied.to_dense::<f64>().unwrap().external_indices(),
+        non_empty_axes
+    );
+}
+
+#[test]
+fn empty_partition_metadata_preserved_across_algebra_and_norm_truncation() {
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(3);
+    let expected_axes = vec![s0.clone(), s1.clone()];
+
+    let t = IdxTensor::from_dense(vec![s0.clone(), s1.clone()], vec![1.0_f64; 6]).unwrap();
+    let patch = SubDomainTreeTN::new(
+        TreeTN::from_tensors(vec![t], vec![0usize]).unwrap(),
+        Projector::from_pairs([(s0.clone(), 0)]).unwrap(),
+    )
+    .unwrap();
+    let base = PartitionedTreeTN::from_subdomain(patch).unwrap();
+    let emptied = truncate_adaptive(&base, &0usize, 1.0, BudgetAllocation::Volume, None).unwrap();
+
+    // `add`, `add_truncated`, `axpby_truncated`, and their lanes counterparts preserve
+    // site-index metadata on their outputs (verified by emptying each result).
+    let added = base.add(&base).unwrap();
+    let added_empty =
+        truncate_adaptive(&added, &0usize, 1.0, BudgetAllocation::Volume, None).unwrap();
+    assert_eq!(
+        added_empty.to_dense::<f64>().unwrap().external_indices(),
+        expected_axes
+    );
+
+    let added_trunc = base
+        .add_truncated(&base, &0usize, TruncationOptions::default())
+        .unwrap();
+    let added_trunc_empty =
+        truncate_adaptive(&added_trunc, &0usize, 1.0, BudgetAllocation::Volume, None).unwrap();
+    assert_eq!(
+        added_trunc_empty
+            .to_dense::<f64>()
+            .unwrap()
+            .external_indices(),
+        expected_axes
+    );
+
+    let axpby = base
+        .axpby_truncated(
+            AnyScalar::new_real(2.0),
+            &base,
+            AnyScalar::new_real(3.0),
+            &0usize,
+            TruncationOptions::default(),
+        )
+        .unwrap();
+    let axpby_empty =
+        truncate_adaptive(&axpby, &0usize, 1.0, BudgetAllocation::Volume, None).unwrap();
+    assert_eq!(
+        axpby_empty.to_dense::<f64>().unwrap().external_indices(),
+        expected_axes
+    );
+
+    // Lanes counterparts preserve metadata too.
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let added_lanes = base.add_on_lanes(&base, None, &mut lanes).unwrap();
+    let added_lanes_empty =
+        truncate_adaptive(&added_lanes, &0usize, 1.0, BudgetAllocation::Volume, None).unwrap();
+    assert_eq!(
+        added_lanes_empty
+            .to_dense::<f64>()
+            .unwrap()
+            .external_indices(),
+        expected_axes
+    );
+    let axpby_lanes = base
+        .axpby_truncated_on_lanes(
+            AnyScalar::new_real(2.0),
+            &base,
+            AnyScalar::new_real(3.0),
+            &0usize,
+            TruncationOptions::default(),
+            None,
+            &mut lanes,
+        )
+        .unwrap();
+    let axpby_lanes_empty =
+        truncate_adaptive(&axpby_lanes, &0usize, 1.0, BudgetAllocation::Volume, None).unwrap();
+    assert_eq!(
+        axpby_lanes_empty
+            .to_dense::<f64>()
+            .unwrap()
+            .external_indices(),
+        expected_axes
+    );
+
+    // `BudgetAllocation::Norm` on an empty-with-metadata partition preserves metadata.
+    let norm_empty =
+        truncate_adaptive(&emptied, &0usize, 0.1, BudgetAllocation::Norm, None).unwrap();
+    assert_eq!(
+        norm_empty.to_dense::<f64>().unwrap().external_indices(),
+        expected_axes
+    );
+    let norm_empty_lanes = truncate_adaptive_on_lanes(
+        &mut lanes,
+        &emptied,
+        &0usize,
+        0.1,
+        BudgetAllocation::Norm,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        norm_empty_lanes
+            .to_dense::<f64>()
+            .unwrap()
+            .external_indices(),
+        expected_axes
     );
 }
