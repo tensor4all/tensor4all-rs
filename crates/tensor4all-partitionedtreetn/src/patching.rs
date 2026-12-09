@@ -1304,6 +1304,122 @@ where
     truncate_adaptive_reporting(partitioned, center, cutoff, allocation, max_bond_dim, None)
 }
 
+/// Truncate every patch with volume-proportional budgets against an external reference.
+///
+/// This is the caller-supplied-reference counterpart of [`truncate_adaptive`] with
+/// [`BudgetAllocation::Volume`]. Instead of computing the total squared norm and
+/// total volume from `partitioned`, it assigns each patch the squared-tail budget
+/// `cutoff * reference_norm_squared * (patch_volume / total_volume)`, drops any
+/// patch whose squared norm is at or below its budget, truncates retained patches
+/// with the absolute squared-tail policy, and records each retained patch's
+/// `budget_squared`.
+///
+/// Truncating a partition in disjoint pieces against the whole partition's
+/// `(reference_norm_squared, total_volume)` assigns every patch the same budget,
+/// retains the same patches, and drops the same patches as a single
+/// `truncate_adaptive(..., BudgetAllocation::Volume, ...)` call on the whole
+/// partition.
+///
+/// When `total_volume == 0.0`, this returns an empty partition (preserving
+/// coverage metadata), matching [`truncate_adaptive`].
+///
+/// # Errors
+///
+/// Returns [`PartitionedTreeTNError::DerivedRegion`] when `partitioned` carries
+/// derived regions, [`PartitionedTreeTNError::InvalidOptions`] for a negative or
+/// non-finite `cutoff`, `max_bond_dim == Some(0)`, a negative or non-finite
+/// `total_volume`, a negative or non-finite `reference_norm_squared`, a zero
+/// `reference_norm_squared` with a non-zero `total_volume`, or a zero-dimension
+/// site index, [`PartitionedTreeTNError::OverlappingProjectors`],
+/// [`PartitionedTreeTNError::TopologyMismatch`],
+/// [`PartitionedTreeTNError::SiteIndexMismatch`], or
+/// [`PartitionedTreeTNError::DTypeMismatch`] when the stored partition is
+/// invalid, [`PartitionedTreeTNError::InvalidCenter`] for a center absent from
+/// the topology, [`PartitionedTreeTNError::VolumeOverflow`] when a patch volume
+/// overflows `usize`, [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] for a
+/// non-finite norm or budget, and typed TreeTN/backend errors for truncation
+/// failures.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     truncate_adaptive, truncate_adaptive_with_reference, BudgetAllocation,
+///     PartitionedTreeTN, Projector, SubDomainTreeTN,
+/// };
+/// use tensor4all_treetn::TreeTN;
+///
+/// let site = DynIndex::new_dyn(2);
+/// let make = |values, coordinate| -> Result<_, Box<dyn std::error::Error>> {
+///     let tensor = IdxTensor::from_dense(vec![site.clone()], values)?;
+///     let tree = TreeTN::from_tensors(vec![tensor], vec![0usize])?;
+///     Ok(SubDomainTreeTN::new(
+///         tree,
+///         Projector::from_pairs([(site.clone(), coordinate)])?,
+///     )?)
+/// };
+/// let p0 = make(vec![10.0_f64, 0.0], 0)?;
+/// let p1 = make(vec![0.0, 0.01], 1)?;
+/// let whole = PartitionedTreeTN::from_subdomains(vec![p0.clone(), p1.clone()])?;
+/// let expected = truncate_adaptive(&whole, &0, 0.1, BudgetAllocation::Volume, Some(2))?;
+///
+/// let ref_norm_sq = whole.norm_squared()?;
+/// let total_vol = 2.0;
+/// let piece0 = PartitionedTreeTN::from_subdomains(vec![p0])?;
+/// let piece1 = PartitionedTreeTN::from_subdomains(vec![p1])?;
+/// let t0 = truncate_adaptive_with_reference(&piece0, &0, 0.1, ref_norm_sq, total_vol, Some(2))?;
+/// let t1 = truncate_adaptive_with_reference(&piece1, &0, 0.1, ref_norm_sq, total_vol, Some(2))?;
+///
+/// assert_eq!(t0.len(), 1);
+/// assert_eq!(t1.len(), 0);
+/// assert_eq!(expected.len(), 1);
+/// assert!(t0.contains(&Projector::from_pairs([(site.clone(), 0)])?));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn truncate_adaptive_with_reference<V>(
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    reference_norm_squared: f64,
+    total_volume: f64,
+    max_bond_dim: Option<usize>,
+) -> Result<PartitionedTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    crate::partitioned_tree_tn::ensure_no_derived_regions(partitioned.derived_regions())?;
+    validate_adaptive_truncation_options(cutoff, max_bond_dim)?;
+    validate_reference_truncation_options(reference_norm_squared, total_volume)?;
+    partitioned.validate_contents()?;
+    let coverage = partitioned.coverage().map(|cov| cov.to_vec());
+    if partitioned.is_empty() {
+        return Ok(PartitionedTreeTN::new().with_canonical_coverage(coverage));
+    }
+
+    let template = partitioned
+        .values()
+        .next()
+        .ok_or(PartitionedTreeTNError::Empty)?;
+    ensure_center(template.data(), center)?;
+
+    if total_volume == 0.0 {
+        return Ok(PartitionedTreeTN::new().with_canonical_coverage(coverage));
+    }
+
+    let stats = patch_stats(partitioned)?;
+    let truncated = truncate_adaptive_volume_with_stats(
+        stats,
+        center,
+        cutoff,
+        reference_norm_squared,
+        total_volume,
+        max_bond_dim,
+        None,
+    )?;
+    Ok(truncated.with_canonical_coverage(coverage))
+}
+
 /// [`truncate_adaptive`] with an optional sink for what the cap truncated.
 ///
 /// `records` is `Some` only for the `_with_report` entry points. For every
@@ -1352,25 +1468,47 @@ fn truncate_adaptive_volume<V>(
     center: &V,
     cutoff: f64,
     max_bond_dim: Option<usize>,
-    mut records: Option<&mut CapRecords<V>>,
+    records: Option<&mut CapRecords<V>>,
 ) -> Result<PartitionedTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let (stats, total_volume, total_norm_squared) = patch_stats_and_totals(partitioned)?;
-    if total_volume == 0 {
+    truncate_adaptive_volume_with_stats(
+        stats,
+        center,
+        cutoff,
+        total_norm_squared,
+        total_volume as f64,
+        max_bond_dim,
+        records,
+    )
+}
+
+fn truncate_adaptive_volume_with_stats<V>(
+    stats: Vec<PatchStats<V>>,
+    center: &V,
+    cutoff: f64,
+    reference_norm_squared: f64,
+    total_volume: f64,
+    max_bond_dim: Option<usize>,
+    mut records: Option<&mut CapRecords<V>>,
+) -> Result<PartitionedTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if total_volume == 0.0 {
         return Ok(PartitionedTreeTN::new());
     }
 
-    let global_cutoff_squared = cutoff * total_norm_squared;
+    let global_cutoff_squared = cutoff * reference_norm_squared;
     if !global_cutoff_squared.is_finite() {
         return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
     }
 
     let mut retained = Vec::with_capacity(stats.len());
     for stat in stats {
-        let local_cutoff_squared =
-            global_cutoff_squared * (stat.volume as f64 / total_volume as f64);
+        let local_cutoff_squared = global_cutoff_squared * (stat.volume as f64 / total_volume);
         if !local_cutoff_squared.is_finite() {
             return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
         }
@@ -1544,6 +1682,31 @@ pub(crate) fn validate_adaptive_truncation_options(
             reason: "max_bond_dim must be at least 1",
         }
     })?;
+    Ok(())
+}
+
+pub(crate) fn validate_reference_truncation_options(
+    reference_norm_squared: f64,
+    total_volume: f64,
+) -> Result<()> {
+    if !total_volume.is_finite() || total_volume < 0.0 {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "patching",
+            reason: "total_volume must be finite and non-negative",
+        });
+    }
+    if !reference_norm_squared.is_finite() || reference_norm_squared < 0.0 {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "patching",
+            reason: "reference_norm_squared must be finite and non-negative",
+        });
+    }
+    if total_volume > 0.0 && reference_norm_squared <= 0.0 {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "patching",
+            reason: "reference_norm_squared must be positive when total_volume is non-zero",
+        });
+    }
     Ok(())
 }
 
