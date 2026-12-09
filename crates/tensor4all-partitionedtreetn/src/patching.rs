@@ -1309,40 +1309,67 @@ where
 /// This is the caller-supplied-reference counterpart of [`truncate_adaptive`] with
 /// [`BudgetAllocation::Volume`]. Instead of computing the total squared norm and
 /// total volume from `partitioned`, it assigns each patch the squared-tail budget
-/// `cutoff * reference_norm_squared * (patch_volume / total_volume)`, drops any
-/// patch whose squared norm is at or below its budget, truncates retained patches
-/// with the absolute squared-tail policy, and records each retained patch's
-/// `budget_squared`.
+/// `cutoff * reference_norm_squared * (patch_volume / total_volume)`, where
+/// `patch_volume` is the product of the dimensions of the site indices the
+/// patch's projector leaves free. Any patch whose squared norm is at or below its
+/// budget is dropped; retained patches are truncated with the absolute
+/// squared-tail policy and record their `budget_squared`.
 ///
 /// Truncating a partition in disjoint pieces against the whole partition's
 /// `(reference_norm_squared, total_volume)` assigns every patch the same budget,
 /// retains the same patches, and drops the same patches as a single
 /// `truncate_adaptive(..., BudgetAllocation::Volume, ...)` call on the whole
-/// partition.
+/// partition. A `reference_norm_squared` smaller than the piece's own squared
+/// norm is accepted: budgets shrink proportionally and fewer patches are dropped.
 ///
-/// When `total_volume == 0.0`, this returns an empty partition (preserving
-/// coverage metadata), matching [`truncate_adaptive`].
+/// When `partitioned` is empty and `total_volume == 0.0`, this returns an empty
+/// partition (preserving coverage metadata). For a non-empty partition,
+/// `total_volume` must be at least the sum of the patch volumes in `partitioned`.
+///
+/// # Arguments
+///
+/// * `partitioned` - Partition (or disjoint piece of a partition) to truncate.
+/// * `center` - Node of the shared topology that each truncated patch's TreeTN
+///   is canonicalized towards.
+/// * `cutoff` - Non-negative finite squared discarded-weight cutoff.
+/// * `reference_norm_squared` - External reference squared norm (finite and
+///   positive when `total_volume > 0.0`; finite and non-negative when
+///   `total_volume == 0.0`).
+/// * `total_volume` - External reference total volume (finite, non-negative,
+///   and at least the sum of patch volumes in `partitioned`).
+/// * `max_bond_dim` - Optional positive upper bound on every internal bond
+///   dimension.
+///
+/// # Returns
+///
+/// A new [`PartitionedTreeTN`] containing the retained truncated patches (with
+/// their assigned `budget_squared` metadata) and the input's coverage metadata.
 ///
 /// # Errors
 ///
 /// Returns [`PartitionedTreeTNError::DerivedRegion`] when `partitioned` carries
 /// derived regions, [`PartitionedTreeTNError::InvalidOptions`] for a negative or
 /// non-finite `cutoff`, `max_bond_dim == Some(0)`, a negative or non-finite
-/// `total_volume`, a negative or non-finite `reference_norm_squared`, a zero
+/// `total_volume`, a `total_volume` smaller than the sum of patch volumes in
+/// `partitioned`, a negative or non-finite `reference_norm_squared`, a zero
 /// `reference_norm_squared` with a non-zero `total_volume`, or a zero-dimension
 /// site index, [`PartitionedTreeTNError::OverlappingProjectors`],
 /// [`PartitionedTreeTNError::TopologyMismatch`],
 /// [`PartitionedTreeTNError::SiteIndexMismatch`], or
 /// [`PartitionedTreeTNError::DTypeMismatch`] when the stored partition is
 /// invalid, [`PartitionedTreeTNError::InvalidCenter`] for a center absent from
-/// the topology, [`PartitionedTreeTNError::VolumeOverflow`] when a patch volume
-/// overflows `usize`, [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] for a
+/// the topology, [`PartitionedTreeTNError::VolumeOverflow`] when patch volumes
+/// overflow `usize`, [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] for a
 /// non-finite norm or budget, and typed TreeTN/backend errors for truncation
 /// failures.
 ///
 /// # Examples
 ///
+/// Note: `whole.norm_squared()` below requires full coverage and returns an
+/// error on a partition with partial coverage.
+///
 /// ```
+/// use std::collections::HashSet;
 /// use tensor4all_core::{DynIndex, IdxTensor};
 /// use tensor4all_partitionedtreetn::{
 ///     truncate_adaptive, truncate_adaptive_with_reference, BudgetAllocation,
@@ -1371,10 +1398,10 @@ where
 /// let t0 = truncate_adaptive_with_reference(&piece0, &0, 0.1, ref_norm_sq, total_vol, Some(2))?;
 /// let t1 = truncate_adaptive_with_reference(&piece1, &0, 0.1, ref_norm_sq, total_vol, Some(2))?;
 ///
-/// assert_eq!(t0.len(), 1);
+/// let got_keys: HashSet<_> = t0.projectors().chain(t1.projectors()).cloned().collect();
+/// let exp_keys: HashSet<_> = expected.projectors().cloned().collect();
+/// assert_eq!(got_keys, exp_keys);
 /// assert_eq!(t1.len(), 0);
-/// assert_eq!(expected.len(), 1);
-/// assert!(t0.contains(&Projector::from_pairs([(site.clone(), 0)])?));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn truncate_adaptive_with_reference<V>(
@@ -1388,26 +1415,30 @@ pub fn truncate_adaptive_with_reference<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    crate::partitioned_tree_tn::ensure_no_derived_regions(partitioned.derived_regions())?;
-    validate_adaptive_truncation_options(cutoff, max_bond_dim)?;
-    validate_reference_truncation_options(reference_norm_squared, total_volume)?;
-    partitioned.validate_contents()?;
-    let coverage = partitioned.coverage().map(|cov| cov.to_vec());
-    if partitioned.is_empty() {
-        return Ok(PartitionedTreeTN::new().with_canonical_coverage(coverage));
-    }
-
-    let template = partitioned
-        .values()
-        .next()
-        .ok_or(PartitionedTreeTNError::Empty)?;
-    ensure_center(template.data(), center)?;
-
-    if total_volume == 0.0 {
-        return Ok(PartitionedTreeTN::new().with_canonical_coverage(coverage));
-    }
+    let coverage = match prepare_adaptive_truncation(
+        partitioned,
+        center,
+        cutoff,
+        max_bond_dim,
+        Some((reference_norm_squared, total_volume)),
+    )? {
+        TruncationPrep::Empty(empty) => return Ok(empty),
+        TruncationPrep::Ready { coverage } => coverage,
+    };
 
     let stats = patch_stats(partitioned)?;
+    let piece_volume = stats.iter().try_fold(0usize, |total, stat| {
+        total
+            .checked_add(stat.volume)
+            .ok_or(PartitionedTreeTNError::VolumeOverflow)
+    })?;
+    if total_volume < piece_volume as f64 {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "patching",
+            reason: "total_volume must be at least the sum of patch volumes in the partition",
+        });
+    }
+
     let truncated = truncate_adaptive_volume_with_stats(
         stats,
         center,
@@ -1683,6 +1714,45 @@ pub(crate) fn validate_adaptive_truncation_options(
         }
     })?;
     Ok(())
+}
+
+pub(crate) enum TruncationPrep<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    Empty(PartitionedTreeTN<V>),
+    Ready { coverage: Option<Vec<Projector>> },
+}
+
+pub(crate) fn prepare_adaptive_truncation<V>(
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    max_bond_dim: Option<usize>,
+    reference: Option<(f64, f64)>,
+) -> Result<TruncationPrep<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    validate_adaptive_truncation_options(cutoff, max_bond_dim)?;
+    if let Some((reference_norm_squared, total_volume)) = reference {
+        validate_reference_truncation_options(reference_norm_squared, total_volume)?;
+    }
+    partitioned.validate_contents()?;
+    crate::partitioned_tree_tn::ensure_no_derived_regions(partitioned.derived_regions())?;
+    let coverage = partitioned.coverage().map(|cov| cov.to_vec());
+    if partitioned.is_empty() {
+        return Ok(TruncationPrep::Empty(
+            PartitionedTreeTN::new().with_canonical_coverage(coverage),
+        ));
+    }
+
+    let template = partitioned
+        .values()
+        .next()
+        .ok_or(PartitionedTreeTNError::Empty)?;
+    ensure_center(template.data(), center)?;
+    Ok(TruncationPrep::Ready { coverage })
 }
 
 pub(crate) fn validate_reference_truncation_options(

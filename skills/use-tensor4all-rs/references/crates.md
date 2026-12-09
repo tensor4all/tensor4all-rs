@@ -328,7 +328,9 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
 - `truncate_adaptive(&partition, &center, cutoff, allocation, max_bond_dim)` —
   apply the selected allocation; `Volume` assigns volume-proportional absolute
   local cutoffs and drops patches at/below theirs, `Norm` truncates every patch
-  relative to itself.
+  relative to itself. `truncate_adaptive_with_reference(&partition, &center, cutoff, reference_norm_squared, total_volume, max_bond_dim)`
+  and `truncate_adaptive_with_reference_on_lanes(&mut lanes, &partition, &center, cutoff, reference_norm_squared, total_volume, max_bond_dim, item_sites)`
+  apply the `Volume` rule against caller-supplied `(reference_norm_squared, total_volume)` so disjoint pieces truncate identically to a single whole-partition call.
 - `contract_adaptive(&left, &right, &center, &contract_options, &patching_options)` —
   contract and retruncate against the corrected output norm. Pairs are grouped
   by predicted output projector first; unequal overlapping outputs are refined

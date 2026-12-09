@@ -1018,6 +1018,7 @@ fn truncate_adaptive_with_reference_zero_volume_and_empty_partition() {
     let k = DynIndex::new_dyn(2);
     let s = DynIndex::new_dyn(2);
     let x = DynIndex::new_dyn(2);
+    // p0 projects k=0, leaving s (dim 2) and x (dim 2) free => patch volume = 4.
     let p0 = SubDomainTreeTN::new(
         make_complex_chain(&k, &s, &x, 2, 1.0, 1.0),
         Projector::from_pairs([(k.clone(), 0)]).unwrap(),
@@ -1026,35 +1027,53 @@ fn truncate_adaptive_with_reference_zero_volume_and_empty_partition() {
     let partition = PartitionedTreeTN::from_subdomains(vec![p0]).unwrap();
     let mut lanes = make_lanes(2);
 
-    // total_volume == 0.0 returns an empty partition (both reference_norm_squared == 0.0 and > 0.0).
-    for ref_norm_sq in [0.0, 1.0] {
-        let serial_zero =
-            truncate_adaptive_with_reference(&partition, &0, 1e-6, ref_norm_sq, 0.0, None).unwrap();
-        assert!(serial_zero.is_empty());
+    // Empty input partition + total_volume == 0.0 (and > 0.0) returns empty partition.
+    let empty: PartitionedTreeTN<usize> = PartitionedTreeTN::new();
+    for (ref_norm_sq, total_vol) in [(0.0, 0.0), (1.0, 0.0), (1.0, 4.0)] {
+        let serial_empty =
+            truncate_adaptive_with_reference(&empty, &0, 1e-6, ref_norm_sq, total_vol, None)
+                .unwrap();
+        assert!(serial_empty.is_empty());
+        let lanes_empty = truncate_adaptive_with_reference_on_lanes(
+            &mut lanes,
+            &empty,
+            &0,
+            1e-6,
+            ref_norm_sq,
+            total_vol,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(lanes_empty.is_empty());
+    }
 
-        let lanes_zero = truncate_adaptive_with_reference_on_lanes(
+    // Non-empty piece + total_volume == 0.0 OR undersized total_volume (< 4.0) returns InvalidOptions.
+    for (ref_norm_sq, total_vol) in [(0.0, 0.0), (1.0, 0.0), (1.0, 0.5), (1.0, 3.0)] {
+        let err =
+            truncate_adaptive_with_reference(&partition, &0, 1e-6, ref_norm_sq, total_vol, None)
+                .expect_err("non-empty piece with undersized or zero total_volume must fail");
+        assert!(
+            matches!(err, PartitionedTreeTNError::InvalidOptions { .. }),
+            "serial ({ref_norm_sq}, {total_vol}) returned {err:?}"
+        );
+
+        let err = truncate_adaptive_with_reference_on_lanes(
             &mut lanes,
             &partition,
             &0,
             1e-6,
             ref_norm_sq,
-            0.0,
+            total_vol,
             None,
             None,
         )
-        .unwrap();
-        assert!(lanes_zero.is_empty());
+        .expect_err("lanes non-empty piece with undersized or zero total_volume must fail");
+        assert!(
+            matches!(err, PartitionedTreeTNError::InvalidOptions { .. }),
+            "lanes ({ref_norm_sq}, {total_vol}) returned {err:?}"
+        );
     }
-
-    // Empty input partition returns empty partition.
-    let empty: PartitionedTreeTN<usize> = PartitionedTreeTN::new();
-    let serial_empty = truncate_adaptive_with_reference(&empty, &0, 1e-6, 1.0, 4.0, None).unwrap();
-    assert!(serial_empty.is_empty());
-    let lanes_empty = truncate_adaptive_with_reference_on_lanes(
-        &mut lanes, &empty, &0, 1e-6, 1.0, 4.0, None, None,
-    )
-    .unwrap();
-    assert!(lanes_empty.is_empty());
 }
 
 #[test]
