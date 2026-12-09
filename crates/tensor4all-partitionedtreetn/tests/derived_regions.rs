@@ -795,6 +795,7 @@ fn refuses_inner_adaptive_groups_map_rename_and_linsolve() {
             1e-12,
             BudgetAllocation::Norm,
             None,
+            None,
         ),
         &p1_s10,
         DerivedTag(88),
