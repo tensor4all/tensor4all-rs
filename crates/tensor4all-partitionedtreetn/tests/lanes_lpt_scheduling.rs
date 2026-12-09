@@ -1,15 +1,19 @@
-//! Tests for longest-processing-time-first (LPT) patch scheduling in
-//! `*_on_lanes` dispatchers (#1700).
+//! Public-API tests for longest-processing-time-first (LPT) patch scheduling in
+//! `PartitionedTreeTN::try_map_patches_on_lanes`,
+//! `truncate_adaptive_on_lanes`,
+//! `PartitionedTreeTN::contract_selected_on_lanes`, and
+//! `partitioned_linsolve_on_lanes` (#1700, #1701).
 
 use std::collections::HashMap;
-use std::sync::{Barrier, Mutex};
+use std::sync::Mutex;
 
 use hataori_tenferro::TenferroLanes;
 use tenferro_cpu::CpuEngine;
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, IndexLike};
 use tensor4all_partitionedtreetn::{
     partitioned_linsolve, partitioned_linsolve_on_lanes, truncate_adaptive,
-    truncate_adaptive_on_lanes, BudgetAllocation, PartitionedTreeTN, Projector, SubDomainTreeTN,
+    truncate_adaptive_on_lanes, BudgetAllocation, LinsolveRoute, PartitionedTreeTN, Projector,
+    SubDomainTreeTN,
 };
 use tensor4all_treetn::contraction::ContractionOptions;
 use tensor4all_treetn::{IndexMapping, LinsolveOptions, TreeTN};
@@ -46,6 +50,55 @@ fn two_site_patch(
     patch
 }
 
+/// Build a 3-node chain `TreeTN` on `(s0, s1, s2)` with independent bond
+/// dimensions `(b01_dim, b12_dim)` so patches can share `max_bond_dim` while
+/// differing in total tensor parameter count.
+fn three_site_patch(
+    s0: &DynIndex,
+    s1: &DynIndex,
+    s2: &DynIndex,
+    b01_dim: usize,
+    b12_dim: usize,
+    scale: f64,
+    proj: Projector,
+) -> SubDomainTreeTN<usize> {
+    let b01 = DynIndex::new_dyn(b01_dim);
+    let b12 = DynIndex::new_dyn(b12_dim);
+    let d0 = s0.dim();
+    let d1 = s1.dim();
+    let d2 = s2.dim();
+
+    let mut data0 = vec![0.0_f64; d0 * b01_dim];
+    for i in 0..d0 {
+        for b in 0..b01_dim {
+            data0[i * b01_dim + b] = scale * ((i + 1) as f64 + 0.1 * (b + 1) as f64);
+        }
+    }
+    let mut data1 = vec![0.0_f64; b01_dim * d1 * b12_dim];
+    for bl in 0..b01_dim {
+        for m in 0..d1 {
+            for br in 0..b12_dim {
+                data1[(bl * d1 + m) * b12_dim + br] =
+                    0.5 + 0.1 * (bl + 1) as f64 + 0.2 * (m + 1) as f64 + 0.05 * (br + 1) as f64;
+            }
+        }
+    }
+    let mut data2 = vec![0.0_f64; b12_dim * d2];
+    for b in 0..b12_dim {
+        for j in 0..d2 {
+            data2[b * d2 + j] = ((b + 1) as f64) * 0.25 + (j + 1) as f64;
+        }
+    }
+
+    let t0 = IdxTensor::from_dense(vec![s0.clone(), b01.clone()], data0).unwrap();
+    let t1 = IdxTensor::from_dense(vec![b01, s1.clone(), b12.clone()], data1).unwrap();
+    let t2 = IdxTensor::from_dense(vec![b12, s2.clone()], data2).unwrap();
+    let tree = TreeTN::from_tensors(vec![t0, t1, t2], vec![0usize, 1usize, 2usize]).unwrap();
+    let patch = SubDomainTreeTN::new(tree, proj).unwrap();
+    assert_eq!(patch.max_bond_dim(), b01_dim.max(b12_dim));
+    patch
+}
+
 fn heterogeneous_partition(bond_dims: &[usize]) -> (DynIndex, DynIndex, PartitionedTreeTN<usize>) {
     let s0 = DynIndex::new_dyn(bond_dims.len().max(1));
     let s1 = DynIndex::new_dyn(2);
@@ -61,6 +114,93 @@ fn heterogeneous_partition(bond_dims: &[usize]) -> (DynIndex, DynIndex, Partitio
     (s0, s1, pttn)
 }
 
+/// Assert that `observed` callback arrival order is consistent with a
+/// `lane_count`-lane pull-queue executor dispatching items in
+/// `expected_dispatch` order, without requiring any blocking synchronization
+/// inside lane callbacks.
+///
+/// In a pull-queue executor with `lane_count` worker threads (`map_in_lanes`),
+/// before any lane can claim item `dispatch_idx`, all `dispatch_idx` earlier
+/// items have been claimed and at most `lane_count - 1` of them can still be
+/// in flight on the other lanes; therefore at least
+/// `dispatch_idx.saturating_sub(lane_count - 1)` earlier items must have
+/// already completed their callback and recorded themselves in `observed`.
+/// For `lane_count == 1` this reduces to exact equality `observed == expected_dispatch`.
+fn assert_respects_lane_dispatch_order<T: Eq + std::fmt::Debug>(
+    observed: &[T],
+    expected_dispatch: &[T],
+    lane_count: usize,
+    context: &str,
+) {
+    assert!(lane_count >= 1, "{context}: lane_count must be >= 1");
+    assert_eq!(
+        observed.len(),
+        expected_dispatch.len(),
+        "{context}: item count mismatch (observed={observed:?}, expected={expected_dispatch:?})"
+    );
+    for (dispatch_idx, item) in expected_dispatch.iter().enumerate() {
+        let obs_pos = observed
+            .iter()
+            .position(|seen| seen == item)
+            .unwrap_or_else(|| {
+                panic!("{context}: expected item {item:?} missing from observed order {observed:?}")
+            });
+        let min_obs_pos = dispatch_idx.saturating_sub(lane_count - 1);
+        assert!(
+            obs_pos >= min_obs_pos,
+            "{context}: item {item:?} at expected dispatch index {dispatch_idx} \
+             was observed at position {obs_pos}, earlier than the {lane_count}-lane \
+             lower bound {min_obs_pos} (observed={observed:?}, expected={expected_dispatch:?})"
+        );
+    }
+}
+
+/// Assert bit-for-bit parity of two `f64` `PartitionedTreeTN` results:
+/// canonical projector order, coverage, `link_dims`, and every tensor entry's
+/// IEEE-754 bit pattern.
+fn assert_partitions_bit_identical(
+    actual: &PartitionedTreeTN<usize>,
+    expected: &PartitionedTreeTN<usize>,
+    label: &str,
+) {
+    assert_eq!(actual.len(), expected.len(), "{label}: patch count");
+    assert_eq!(actual.coverage(), expected.coverage(), "{label}: coverage");
+    for ((a_proj, a_patch), (e_proj, e_patch)) in actual.iter().zip(expected.iter()) {
+        assert_eq!(a_proj, e_proj, "{label}: canonical projector order");
+        assert_eq!(
+            a_patch.data().link_dims(),
+            e_patch.data().link_dims(),
+            "{label}: link_dims for {e_proj:?}"
+        );
+        let mut nodes = e_patch.data().node_names();
+        nodes.sort();
+        for node in nodes {
+            let a_idx = a_patch.data().node_index(&node).unwrap();
+            let e_idx = e_patch.data().node_index(&node).unwrap();
+            let a_vals = a_patch
+                .data()
+                .tensor(a_idx)
+                .unwrap()
+                .to_vec::<f64>()
+                .unwrap();
+            let e_vals = e_patch
+                .data()
+                .tensor(e_idx)
+                .unwrap()
+                .to_vec::<f64>()
+                .unwrap();
+            assert_eq!(a_vals.len(), e_vals.len(), "{label}: tensor len");
+            for (i, (av, ev)) in a_vals.iter().zip(e_vals.iter()).enumerate() {
+                assert_eq!(
+                    av.to_bits(),
+                    ev.to_bits(),
+                    "{label}: bit mismatch at patch {e_proj:?} node {node} entry {i}: {av} vs {ev}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn try_map_patches_on_lanes_dispatches_heavy_patches_first() {
     // Canonical order of patches has bond dims [1, 4, 2, 4, 3].
@@ -71,24 +211,12 @@ fn try_map_patches_on_lanes_dispatches_heavy_patches_first() {
     let (s0, _s1, pttn) = heterogeneous_partition(&[1, 4, 2, 4, 3]);
     let mut two_lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
     let seen = Mutex::new(Vec::new());
-    let wave1 = Barrier::new(2);
-    let wave2 = Barrier::new(2);
 
     let mapped = pttn
         .try_map_patches_on_lanes(
             |patch, session| {
                 let val = patch.projector().get(&s0).unwrap();
-                let slot = {
-                    let mut guard = seen.lock().unwrap();
-                    let pos = guard.len();
-                    guard.push((val, patch.max_bond_dim()));
-                    pos
-                };
-                if slot < 2 {
-                    wave1.wait();
-                } else if slot < 4 {
-                    wave2.wait();
-                }
+                seen.lock().unwrap().push((val, patch.max_bond_dim()));
                 let scaled = patch
                     .data()
                     .scale_on_session(AnyScalar::new_real(2.0), session)?;
@@ -99,37 +227,27 @@ fn try_map_patches_on_lanes_dispatches_heavy_patches_first() {
         .unwrap();
 
     let dispatch_order = seen.into_inner().unwrap();
-    assert_eq!(dispatch_order.len(), 5);
-    let mut first_wave = dispatch_order[0..2].to_vec();
-    first_wave.sort_unstable();
-    assert_eq!(
-        first_wave,
-        vec![(1, 4), (3, 4)],
-        "the two heaviest patches must be dispatched in the first wave across 2 lanes"
+    let expected_lpt = vec![(1, 4), (3, 4), (4, 3), (2, 2), (0, 1)];
+    assert_respects_lane_dispatch_order(
+        &dispatch_order,
+        &expected_lpt,
+        2,
+        "heterogeneous [1, 4, 2, 4, 3] on 2 lanes",
     );
-    let mut second_wave = dispatch_order[2..4].to_vec();
-    second_wave.sort_unstable();
-    assert_eq!(
-        second_wave,
-        vec![(2, 2), (4, 3)],
-        "middle-weight patches must be dispatched in the second wave"
-    );
-    assert_eq!(
-        dispatch_order[4],
-        (0, 1),
-        "the lightest patch must be dispatched last"
+    assert!(
+        matches!(dispatch_order[0], (1, 4) | (3, 4)),
+        "first observed patch on 2 lanes must be one of the two heaviest patches, got {:?}",
+        dispatch_order[0]
     );
 
-    // Output must match serial try_map_patches in projector order and dense values.
+    // Output must match serial try_map_patches bit-identically and in dense values.
     let serial = pttn
         .try_map_patches(|patch| {
             let scaled = patch.data().scale(AnyScalar::new_real(2.0))?;
             SubDomainTreeTN::new(scaled, patch.projector().clone())
         })
         .unwrap();
-    let lane_projs: Vec<Projector> = mapped.iter().map(|(p, _)| p.clone()).collect();
-    let serial_projs: Vec<Projector> = serial.iter().map(|(p, _)| p.clone()).collect();
-    assert_eq!(lane_projs, serial_projs);
+    assert_partitions_bit_identical(&mapped, &serial, "try_map_patches 2 lanes vs serial");
     assert_eq!(
         mapped
             .to_treetn()
@@ -147,45 +265,66 @@ fn try_map_patches_on_lanes_dispatches_heavy_patches_first() {
             .unwrap()
     );
 
-    // Three-way heaviest tie [1, 4, 2, 4, 4]: LPT order with deterministic
-    // ascending tie-breaking is [(1, 4), (3, 4), (4, 4), (2, 2), (0, 1)], so
-    // wave 1 on 2 lanes must pick (1, 4) and (3, 4) before (4, 4).
-    let (s0_tie, _s1_tie, tied) = heterogeneous_partition(&[1, 4, 2, 4, 4]);
+    // Four-way heaviest tie [1, 4, 2, 4, 4, 4]: ascending canonical tie-breaking
+    // gives [(1, 4), (3, 4), (4, 4), (5, 4), (2, 2), (0, 1)]. On 2 lanes the
+    // first observed patch must be (1, 4) or (3, 4), never (4, 4) or (5, 4),
+    // which rules out descending tie-breaking under every OS schedule.
+    let (s0_tie, _s1_tie, tied) = heterogeneous_partition(&[1, 4, 2, 4, 4, 4]);
     let seen_tie = Mutex::new(Vec::new());
-    let tie_wave1 = Barrier::new(2);
-    let tie_wave2 = Barrier::new(2);
     let _ = tied
         .try_map_patches_on_lanes(
             |patch, _| {
                 let val = patch.projector().get(&s0_tie).unwrap();
-                let slot = {
-                    let mut guard = seen_tie.lock().unwrap();
-                    let pos = guard.len();
-                    guard.push((val, patch.max_bond_dim()));
-                    pos
-                };
-                if slot < 2 {
-                    tie_wave1.wait();
-                } else if slot < 4 {
-                    tie_wave2.wait();
-                }
+                seen_tie.lock().unwrap().push((val, patch.max_bond_dim()));
                 Ok(patch.clone())
             },
             &mut two_lanes,
         )
         .unwrap();
     let tie_order = seen_tie.into_inner().unwrap();
-    let mut tie_first = tie_order[0..2].to_vec();
-    tie_first.sort_unstable();
-    assert_eq!(
-        tie_first,
-        vec![(1, 4), (3, 4)],
-        "tied heaviest patches must break ties by ascending canonical index"
+    assert_respects_lane_dispatch_order(
+        &tie_order,
+        &[(1, 4), (3, 4), (4, 4), (5, 4), (2, 2), (0, 1)],
+        2,
+        "4-way heaviest tie [1, 4, 2, 4, 4, 4] on 2 lanes",
     );
-    let mut tie_second = tie_order[2..4].to_vec();
-    tie_second.sort_unstable();
-    assert_eq!(tie_second, vec![(2, 2), (4, 4)]);
-    assert_eq!(tie_order[4], (0, 1));
+
+    // Equal max_bond_dim (4), differing param_count: 3-node patches with bond
+    // pairs [(4, 1), (4, 1), (4, 4), (4, 4)] have strictly larger param_count
+    // on patches 2 and 3, so LPT dispatches [2, 3, 0, 1]. On 2 lanes the first
+    // observed patch must be 2 or 3 (disjoint from canonical {0, 1}).
+    let ps0 = DynIndex::new_dyn(4);
+    let ps1 = DynIndex::new_dyn(2);
+    let ps2 = DynIndex::new_dyn(2);
+    let param_patches: Vec<SubDomainTreeTN<usize>> = [(4usize, 1usize), (4, 1), (4, 4), (4, 4)]
+        .iter()
+        .enumerate()
+        .map(|(val, &(b01, b12))| {
+            let proj = Projector::from_pairs([(ps0.clone(), val)]).unwrap();
+            three_site_patch(&ps0, &ps1, &ps2, b01, b12, (val + 1) as f64, proj)
+        })
+        .collect();
+    let param_pttn = PartitionedTreeTN::from_subdomains(param_patches).unwrap();
+    let seen_param = Mutex::new(Vec::new());
+    let _ = param_pttn
+        .try_map_patches_on_lanes(
+            |patch, _| {
+                seen_param
+                    .lock()
+                    .unwrap()
+                    .push(patch.projector().get(&ps0).unwrap());
+                Ok(patch.clone())
+            },
+            &mut two_lanes,
+        )
+        .unwrap();
+    let param_order = seen_param.into_inner().unwrap();
+    assert_respects_lane_dispatch_order(
+        &param_order,
+        &[2, 3, 0, 1],
+        2,
+        "equal max_bond_dim secondary param_count tie-break on 2 lanes",
+    );
 
     // Single-lane bypass (#1701): 1 lane preserves canonical order and matches serial.
     let mut one_lane = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
@@ -208,22 +347,7 @@ fn try_map_patches_on_lanes_dispatches_heavy_patches_first() {
         vec![(0, 1), (1, 4), (2, 2), (3, 4), (4, 3)],
         "single-lane dispatch must preserve canonical patch order"
     );
-    assert_eq!(
-        mapped_one
-            .to_treetn()
-            .unwrap()
-            .to_dense()
-            .unwrap()
-            .to_vec::<f64>()
-            .unwrap(),
-        serial
-            .to_treetn()
-            .unwrap()
-            .to_dense()
-            .unwrap()
-            .to_vec::<f64>()
-            .unwrap()
-    );
+    assert_partitions_bit_identical(&mapped_one, &serial, "try_map_patches 1 lane vs serial");
 }
 
 #[test]
@@ -243,6 +367,7 @@ fn try_map_patches_on_lanes_edge_cases_empty_single_and_equal_rank() {
         .try_map_patches_on_lanes(|p, _| Ok(p.clone()), &mut lanes)
         .unwrap();
     assert_eq!(single_out.len(), 1);
+    assert_partitions_bit_identical(&single_out, &single, "single patch identity map");
     assert_eq!(
         single_out
             .to_treetn()
@@ -278,31 +403,25 @@ fn try_map_patches_on_lanes_edge_cases_empty_single_and_equal_rank() {
     assert_eq!(seen.into_inner().unwrap(), vec![0, 1, 2, 3]);
 
     let seen_two = Mutex::new(Vec::new());
-    let equal_wave1 = Barrier::new(2);
     let _ = equal
         .try_map_patches_on_lanes(
             |patch, _| {
-                let slot = {
-                    let mut guard = seen_two.lock().unwrap();
-                    let pos = guard.len();
-                    guard.push(patch.projector().get(&s0).unwrap());
-                    pos
-                };
-                if slot < 2 {
-                    equal_wave1.wait();
-                }
+                seen_two
+                    .lock()
+                    .unwrap()
+                    .push(patch.projector().get(&s0).unwrap());
                 Ok(patch.clone())
             },
             &mut lanes,
         )
         .unwrap();
     let equal_order = seen_two.into_inner().unwrap();
-    let mut equal_first = equal_order[0..2].to_vec();
-    equal_first.sort_unstable();
-    let mut equal_second = equal_order[2..4].to_vec();
-    equal_second.sort_unstable();
-    assert_eq!(equal_first, vec![0, 1]);
-    assert_eq!(equal_second, vec![2, 3]);
+    assert_respects_lane_dispatch_order(
+        &equal_order,
+        &[0, 1, 2, 3],
+        2,
+        "equal-rank [2, 2, 2, 2] on 2 lanes",
+    );
 }
 
 #[test]
@@ -323,9 +442,17 @@ fn truncate_adaptive_on_lanes_matches_serial_with_heterogeneous_ranks() {
                 None,
             )
             .unwrap();
-            let serial_projs: Vec<Projector> = serial.iter().map(|(p, _)| p.clone()).collect();
-            let lane_projs: Vec<Projector> = on_lanes.iter().map(|(p, _)| p.clone()).collect();
-            assert_eq!(lane_projs, serial_projs);
+            for (_proj, patch) in on_lanes.iter() {
+                assert!(
+                    patch.max_bond_dim() <= 2,
+                    "truncate_adaptive_on_lanes({allocation:?}) lanes={n_lanes} exceeded max_bond_dim cap 2"
+                );
+            }
+            assert_partitions_bit_identical(
+                &on_lanes,
+                &serial,
+                &format!("truncate_adaptive({allocation:?}) lanes={n_lanes}"),
+            );
             assert_eq!(
                 on_lanes
                     .to_treetn()
@@ -344,6 +471,58 @@ fn truncate_adaptive_on_lanes_matches_serial_with_heterogeneous_ranks() {
             );
         }
     }
+
+    // Exercise the BudgetAllocation::Volume patch-dropping path on heterogeneous
+    // ranks where one patch has tiny norm relative to the global cutoff.
+    let s0 = DynIndex::new_dyn(5);
+    let s1 = DynIndex::new_dyn(2);
+    let drop_specs = [
+        (1usize, 1.0e-9_f64),
+        (4, 2.0),
+        (2, 1.0e-9),
+        (4, 4.0),
+        (3, 5.0),
+    ];
+    let drop_patches: Vec<SubDomainTreeTN<usize>> = drop_specs
+        .iter()
+        .enumerate()
+        .map(|(val, &(bd, scale))| {
+            let proj = Projector::from_pairs([(s0.clone(), val)]).unwrap();
+            two_site_patch(&s0, &s1, bd, scale, proj)
+        })
+        .collect();
+    let drop_pttn = PartitionedTreeTN::from_subdomains(drop_patches).unwrap();
+    let serial_drop = truncate_adaptive(
+        &drop_pttn,
+        &0usize,
+        1.0e-4,
+        BudgetAllocation::Volume,
+        Some(2),
+    )
+    .unwrap();
+    assert!(
+        serial_drop.len() < drop_pttn.len(),
+        "Volume allocation fixture must drop at least one tiny-norm patch"
+    );
+    for n_lanes in [1usize, 2] {
+        let mut lanes =
+            TenferroLanes::new((0..n_lanes).map(|_| CpuEngine::serial()).collect()).unwrap();
+        let on_lanes = truncate_adaptive_on_lanes(
+            &mut lanes,
+            &drop_pttn,
+            &0usize,
+            1.0e-4,
+            BudgetAllocation::Volume,
+            Some(2),
+            None,
+        )
+        .unwrap();
+        assert_partitions_bit_identical(
+            &on_lanes,
+            &serial_drop,
+            &format!("truncate_adaptive(Volume, patch-drop) lanes={n_lanes}"),
+        );
+    }
 }
 
 #[test]
@@ -351,6 +530,8 @@ fn contract_selected_on_lanes_matches_serial_with_heterogeneous_ranks() {
     let (s0, s1, left) = heterogeneous_partition(&[1, 4, 2, 3]);
     let s2 = DynIndex::new_dyn(2);
     // Project right on `s1` (node 1, matching `left`'s node 1) with heterogeneous bond dims.
+    // Each wanted output projector on `s0` overlaps both right patches (`s1 = 0` and `s1 = 1`),
+    // so every output item exercises multi-contribution GroupSum accumulation.
     let right_patches: Vec<SubDomainTreeTN<usize>> = [2usize, 3]
         .iter()
         .enumerate()
@@ -364,41 +545,51 @@ fn contract_selected_on_lanes_matches_serial_with_heterogeneous_ranks() {
     let wanted: Vec<Projector> = (0..4)
         .map(|val| Projector::from_pairs([(s0.clone(), val)]).unwrap())
         .collect();
-    let serial = left
-        .contract_selected(&right, &0usize, ContractionOptions::default(), &wanted)
-        .unwrap();
-    for n_lanes in [1usize, 2] {
-        let mut lanes =
-            TenferroLanes::new((0..n_lanes).map(|_| CpuEngine::serial()).collect()).unwrap();
-        let on_lanes = left
-            .contract_selected_on_lanes(
-                &right,
-                &0usize,
-                ContractionOptions::default(),
-                &wanted,
-                None,
-                &mut lanes,
-            )
+    for (label, opts) in [
+        ("default", ContractionOptions::default()),
+        (
+            "zipup-cap3",
+            ContractionOptions::zipup().with_max_bond_dim(3),
+        ),
+    ] {
+        let serial = left
+            .contract_selected(&right, &0usize, opts.clone(), &wanted)
             .unwrap();
-        let serial_projs: Vec<Projector> = serial.iter().map(|(p, _)| p.clone()).collect();
-        let lane_projs: Vec<Projector> = on_lanes.iter().map(|(p, _)| p.clone()).collect();
-        assert_eq!(lane_projs, serial_projs);
-        assert_eq!(
-            on_lanes
-                .to_treetn()
-                .unwrap()
-                .to_dense()
-                .unwrap()
-                .to_vec::<f64>()
-                .unwrap(),
-            serial
-                .to_treetn()
-                .unwrap()
-                .to_dense()
-                .unwrap()
-                .to_vec::<f64>()
-                .unwrap()
-        );
+        for n_lanes in [1usize, 2] {
+            let mut lanes =
+                TenferroLanes::new((0..n_lanes).map(|_| CpuEngine::serial()).collect()).unwrap();
+            let on_lanes = left
+                .contract_selected_on_lanes(
+                    &right,
+                    &0usize,
+                    opts.clone(),
+                    &wanted,
+                    None,
+                    &mut lanes,
+                )
+                .unwrap();
+            assert_partitions_bit_identical(
+                &on_lanes,
+                &serial,
+                &format!("contract_selected({label}) lanes={n_lanes}"),
+            );
+            assert_eq!(
+                on_lanes
+                    .to_treetn()
+                    .unwrap()
+                    .to_dense()
+                    .unwrap()
+                    .to_vec::<f64>()
+                    .unwrap(),
+                serial
+                    .to_treetn()
+                    .unwrap()
+                    .to_dense()
+                    .unwrap()
+                    .to_vec::<f64>()
+                    .unwrap()
+            );
+        }
     }
 }
 
@@ -489,6 +680,7 @@ fn partitioned_linsolve_on_lanes_matches_serial_with_heterogeneous_ranks() {
         Some(out_map.clone()),
     )
     .unwrap();
+    assert_eq!(serial.route, LinsolveRoute::PatchLocal);
 
     for n_lanes in [1usize, 2] {
         let mut lanes =
@@ -505,9 +697,32 @@ fn partitioned_linsolve_on_lanes_matches_serial_with_heterogeneous_ranks() {
             None,
         )
         .unwrap();
-        let serial_projs: Vec<Projector> = serial.solution.iter().map(|(p, _)| p.clone()).collect();
-        let lane_projs: Vec<Projector> = on_lanes.solution.iter().map(|(p, _)| p.clone()).collect();
-        assert_eq!(lane_projs, serial_projs);
+        assert_eq!(on_lanes.route, LinsolveRoute::PatchLocal);
+        assert_eq!(on_lanes.converged, serial.converged);
+        assert_eq!(on_lanes.sweeps, serial.sweeps);
+        assert_eq!(
+            on_lanes.residual.map(f64::to_bits),
+            serial.residual.map(f64::to_bits),
+            "linsolve residual bits mismatch lanes={n_lanes}"
+        );
+        assert_eq!(
+            on_lanes
+                .patch_residuals
+                .iter()
+                .map(|(p, r)| (p.clone(), r.map(f64::to_bits)))
+                .collect::<Vec<_>>(),
+            serial
+                .patch_residuals
+                .iter()
+                .map(|(p, r)| (p.clone(), r.map(f64::to_bits)))
+                .collect::<Vec<_>>(),
+            "linsolve patch_residuals bits mismatch lanes={n_lanes}"
+        );
+        assert_partitions_bit_identical(
+            &on_lanes.solution,
+            &serial.solution,
+            &format!("partitioned_linsolve lanes={n_lanes}"),
+        );
         assert_eq!(
             on_lanes
                 .solution
