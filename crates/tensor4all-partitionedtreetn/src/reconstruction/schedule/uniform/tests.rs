@@ -114,3 +114,18 @@ fn build_level_jobs_shares_sibling_subdomains_via_arc() {
         "sibling slice must be shared via Arc across child jobs"
     );
 }
+
+#[test]
+fn dynamic_spectator_batch_packing_saturates_lanes_on_triangular_work() {
+    // Triangular row work: 1, 2, 3, ..., 8 (36 total).
+    let triangular: Vec<usize> = (1..=8).collect();
+    // With 16 lanes, tip rows 1+2+3+4+5 = 15 pack into one batch of 5 spectators,
+    // whereas full rows of 8 pack only 2 spectators per batch.
+    assert_eq!(next_spectator_batch_len(&triangular, 16), 5);
+    assert_eq!(next_spectator_batch_len(&[8, 8, 8, 8], 16), 2);
+    // With 32 lanes, tip rows 1..=7 (28 work) pack into 7 spectators.
+    assert_eq!(next_spectator_batch_len(&triangular, 32), 7);
+    // Single spectator exceeding budget still advances by 1.
+    assert_eq!(next_spectator_batch_len(&[64, 1], 16), 1);
+    assert_eq!(next_spectator_batch_len(&[], 16), 0);
+}

@@ -1694,9 +1694,14 @@ fn uniform_output_regions_by_spectator_triangular_pruning_and_lane_parity() {
         .unwrap();
 
         assert_eq!(tri_serial.report().region_count, expected_triangular);
+        let expected_work_per_level: Vec<usize> = if depth == 2 {
+            vec![8, 6, 10]
+        } else {
+            vec![16, 12, 20, 36]
+        };
         assert_eq!(
-            *tri_serial.report().work_items_per_level.last().unwrap(),
-            expected_triangular
+            tri_serial.report().work_items_per_level,
+            expected_work_per_level
         );
         assert!(
             tri_serial.report().peak_work_items < full_box,
@@ -1736,7 +1741,7 @@ fn uniform_output_regions_by_spectator_triangular_pruning_and_lane_parity() {
             .into_iter()
             .map(f64::to_bits)
             .collect();
-        for n_lanes in [1usize, 2, 4] {
+        for n_lanes in [1usize, 2, 4, 8, 16] {
             let mut lanes = make_lanes(n_lanes);
             let tri_lanes = schedule_merge_refine_uniform_on_lanes(
                 &mut lanes,
@@ -1754,6 +1759,10 @@ fn uniform_output_regions_by_spectator_triangular_pruning_and_lane_parity() {
             );
             assert_eq!(tri_lanes.report().region_count, expected_triangular);
             assert_eq!(tri_lanes.report().pruned_regions, tri_report.pruned_regions);
+            assert_eq!(
+                tri_lanes.report().error_bound.to_bits(),
+                tri_report.error_bound.to_bits()
+            );
             let lane_part = tri_lanes.into_partition().unwrap();
             let lane_bits: Vec<u64> = sum_partition_dense(&lane_part)
                 .to_vec::<f64>()
@@ -1767,6 +1776,45 @@ fn uniform_output_regions_by_spectator_triangular_pruning_and_lane_parity() {
             );
         }
     }
+
+    // Full-depth-split active input axis (depth = 3, all 3 active bits + 3 spectator bits
+    // split => 64 Stage-0 leaves) must prune strictly at every level: [64, 48, 40, 36].
+    let depth = 3usize;
+    let n_p = 1usize << depth;
+    let sites: Vec<DynIndex> = (0..(2 * depth)).map(|_| DynIndex::new_dyn(2)).collect();
+    let tree = build_chain_state::<f64>(&sites, 2);
+    let partition = uniform_partition(&tree, &sites);
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let op = build_hadamard_mpo::<f64>(depth);
+    let selection = &sites[0..depth];
+    let mut by_spectator: HashMap<Projector, Vec<OutputRegion>> = HashMap::new();
+    for p0 in 0..n_p {
+        let mut spec_pairs = Vec::with_capacity(depth);
+        for bit_pos in 0..depth {
+            let bit = (p0 >> (depth - 1 - bit_pos)) & 1;
+            spec_pairs.push((sites[depth + bit_pos].clone(), bit));
+        }
+        let spec_proj = Projector::from_pairs(spec_pairs).unwrap();
+        let regions: Vec<OutputRegion> = (p0..n_p).map(|p1| OutputRegion::new(depth, p1)).collect();
+        by_spectator.insert(spec_proj, regions);
+    }
+    let tri_full_split = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            output_regions_by_spectator: Some(by_spectator),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        tri_full_split.report().work_items_per_level,
+        vec![64, 48, 40, 36]
+    );
 }
 
 #[test]
@@ -1802,6 +1850,7 @@ fn uniform_output_regions_by_spectator_edge_cases_and_validation() {
     assert_eq!(res_empty_spec.report().region_count, 0);
     assert_eq!(res_empty_spec.report().applied_operator_count, 0);
     assert_eq!(res_empty_spec.report().work_items_per_level[0], 0);
+    assert_eq!(res_empty_spec.report().pruned_regions, 2);
 
     // 2. output_depth == Some(0) keeps only spectators with non-empty region lists.
     let mut keep_spec1 = HashMap::new();
@@ -1824,6 +1873,7 @@ fn uniform_output_regions_by_spectator_edge_cases_and_validation() {
     )
     .unwrap();
     assert_eq!(res_depth0.report().region_count, 1);
+    assert_eq!(res_depth0.report().pruned_regions, 1);
     assert_eq!(res_depth0.regions().next().unwrap().0, &spec1);
 
     // 3. Setting both merge_refine.output_regions and output_regions_by_spectator is rejected.

@@ -2216,10 +2216,7 @@ fn patched_fourier_transform_uniform_separable_triangular_spectator_filter() {
     )
     .unwrap();
     assert_eq!(tri_serial.report().region_count, expected_triangular);
-    assert_eq!(
-        *tri_serial.report().work_items_per_level.last().unwrap(),
-        expected_triangular
-    );
+    assert_eq!(tri_serial.report().work_items_per_level, vec![4, 6, 10]);
     assert!(tri_serial.report().peak_work_items < n_p * n_p);
 
     let full_restricted_part = full_pass2

@@ -8,7 +8,8 @@
 //!   and restricts each image to its disjoint spectator cells.
 //! - **Levels `1..=output_depth`** deterministically drop one input bit and fix
 //!   one output bit per active axis at every level (filtered by
-//!   `options.merge_refine.output_regions` when set). Because every active axis
+//!   `options.merge_refine.output_regions` or
+//!   `options.output_regions_by_spectator` when set). Because every active axis
 //!   advances by exactly one input bit and one output bit per level, the
 //!   butterfly plan and target output layout are unique. Nothing is ever sized
 //!   to an unsplit network (`stopped_regions == 0`), and every
@@ -195,6 +196,69 @@ impl OutputFilter {
     }
 }
 
+/// Estimate the peak number of live butterfly work items across levels
+/// `0..=output_depth` for a single spectator group under `filter`.
+fn estimate_spectator_peak_work(
+    geometry: &ScheduleGeometry,
+    output_depth: usize,
+    filter: &OutputFilter,
+    spectator: usize,
+    stage0_items: usize,
+) -> usize {
+    let mut peak = stage0_items.max(1);
+    let wanted = filter.wanted_for(spectator);
+    let mut keys = vec![geometry.root_output(spectator)];
+    let mut input_items = stage0_items.max(1);
+    for level_index in 1..=output_depth {
+        let active_axes: Vec<usize> = geometry
+            .axes
+            .iter()
+            .enumerate()
+            .filter(|(_, axis)| level_index <= axis.outputs.len())
+            .map(|(axis_index, _)| axis_index)
+            .collect();
+        let mut next_keys = Vec::new();
+        for key in &keys {
+            if let Ok(children) =
+                geometry.child_keys(key, &active_axes, wanted, (usize::MAX, "max_work_items"))
+            {
+                next_keys.extend(children);
+            }
+        }
+        let divisor = 1usize
+            .checked_shl(active_axes.len() as u32)
+            .unwrap_or(usize::MAX);
+        input_items = input_items.div_ceil(divisor).max(1);
+        let level_work = next_keys.len().saturating_mul(input_items);
+        peak = peak.max(level_work);
+        keys = next_keys;
+        if keys.is_empty() {
+            break;
+        }
+    }
+    peak
+}
+
+/// Return how many contiguous spectators from the front of `work_per_spectator`
+/// fit within `lane_budget` (always at least 1 when non-empty).
+fn next_spectator_batch_len(work_per_spectator: &[usize], lane_budget: usize) -> usize {
+    if work_per_spectator.is_empty() {
+        return 0;
+    }
+    let budget = lane_budget.max(1);
+    let mut count = 1usize;
+    let mut acc = work_per_spectator[0].max(1);
+    while count < work_per_spectator.len() {
+        let next = work_per_spectator[count].max(1);
+        if acc.saturating_add(next) > budget {
+            break;
+        }
+        acc = acc.saturating_add(next);
+        count += 1;
+    }
+    count
+}
+
 /// Validated metadata shared by serial and lane-parallel uniform butterfly runs.
 struct ValidatedUniformPlan {
     geometry: ScheduleGeometry,
@@ -292,39 +356,40 @@ where
             "output_depth must not exceed the longest coordinate group",
         ));
     }
-    if options.merge_refine.output_regions.is_some()
-        && options.output_regions_by_spectator.is_some()
-    {
-        return Err(invalid(
-            "cannot set both merge_refine.output_regions and output_regions_by_spectator",
-        ));
+    enum RawFilter {
+        All,
+        Uniform(Vec<InputKey>),
+        BySpectator(HashMap<Projector, Vec<InputKey>>),
     }
-    let uniform_wanted: Option<Vec<InputKey>> = match options.merge_refine.output_regions.as_deref()
-    {
-        None => None,
-        Some([]) => {
+    let raw_filter = match (
+        options.merge_refine.output_regions.as_deref(),
+        &options.output_regions_by_spectator,
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(invalid(
+                "cannot set both merge_refine.output_regions and output_regions_by_spectator",
+            ));
+        }
+        (Some([]), None) => {
             return Err(invalid(
                 "output_regions must name at least one region when specified",
-            ))
+            ));
         }
-        Some(regions) => Some(
+        (Some(regions), None) => RawFilter::Uniform(
             regions
                 .iter()
                 .map(|region| geometry.output_prefix(region))
                 .collect::<Result<Vec<_>>>()?,
         ),
-    };
-    let validated_by_spectator: Option<HashMap<Projector, Vec<InputKey>>> = match &options
-        .output_regions_by_spectator
-    {
-        None => None,
-        Some(map) => {
-            let mut validated = HashMap::with_capacity(map.len());
-            for (spectator_proj, regions) in map {
+        (None, Some(map)) => {
+            let mut entries: Vec<(&Projector, &Vec<OutputRegion>)> = map.iter().collect();
+            entries.sort_by(|(left, _), (right, _)| left.canonical_cmp(right));
+            let mut validated = HashMap::with_capacity(entries.len());
+            for (spectator_proj, regions) in entries {
                 if geometry.spectator_part(spectator_proj) != *spectator_proj {
                     return Err(invalid(
-                            "spectator keys in output_regions_by_spectator must not constrain selected axes",
-                        ));
+                        "spectator keys in output_regions_by_spectator must not constrain selected axes",
+                    ));
                 }
                 let prefixes = regions
                     .iter()
@@ -332,8 +397,9 @@ where
                     .collect::<Result<Vec<_>>>()?;
                 validated.insert(spectator_proj.clone(), prefixes);
             }
-            Some(validated)
+            RawFilter::BySpectator(validated)
         }
+        (None, None) => RawFilter::All,
     };
     let input_count = preimage.patch_projectors().count();
     if input_count > options.merge_refine.max_work_items {
@@ -348,9 +414,10 @@ where
         options.merge_refine.max_work_items,
         options.merge_refine.max_terms,
     )?;
-    let filter = match (uniform_wanted, validated_by_spectator) {
-        (Some(wanted), None) => OutputFilter::Uniform(wanted),
-        (None, Some(map)) => {
+    let filter = match raw_filter {
+        RawFilter::All => OutputFilter::All,
+        RawFilter::Uniform(wanted) => OutputFilter::Uniform(wanted),
+        RawFilter::BySpectator(map) => {
             let by_spectator = geometry
                 .spectators
                 .iter()
@@ -358,8 +425,6 @@ where
                 .collect();
             OutputFilter::BySpectator(by_spectator)
         }
-        (None, None) => OutputFilter::All,
-        (Some(_), Some(_)) => unreachable!("checked mutually exclusive above"),
     };
     let is_empty = preimage.patch_projectors().next().is_none();
     Ok(ValidatedUniformPlan {
@@ -852,7 +917,8 @@ where
 /// Stage 0 applies `operator` once per input patch and restricts each image to
 /// its disjoint spectator cells. Levels `1..=output_depth` deterministically
 /// drop one input bit and fix one output bit per active coordinate axis
-/// (filtered by `options.merge_refine.output_regions` when set), so the
+/// (filtered by `options.merge_refine.output_regions` or
+/// `options.output_regions_by_spectator` when set), so the
 /// butterfly plan and target layout are unique and nothing is ever sized to an
 /// unsplit network (`stopped_regions == 0`). Each butterfly sibling group is
 /// summed in canonical `InputKey` order using the resolved [`GroupSum::Exact`]
@@ -974,7 +1040,8 @@ where
 /// `lanes` via explicit `Session` handles and restricts each image to its
 /// disjoint spectator cells. Levels `1..=output_depth` deterministically drop
 /// one input bit and fix one output bit per active axis (filtered by
-/// `options.merge_refine.output_regions` when set), running every
+/// `options.merge_refine.output_regions` or
+/// `options.output_regions_by_spectator` when set), running every
 /// `(spectator_cell, output_prefix, input_parent_key)` butterfly group as an
 /// independent lane job with zero process-global backend re-entry.
 ///
@@ -1152,9 +1219,13 @@ where
     }
 
     let stage0_live_items: usize = level.values().map(BTreeMap::len).sum();
+    let stage0_pruned_spectators = (0..plan.geometry.spectators.len())
+        .filter(|&group| !plan.filter.spectator_is_wanted(group))
+        .count();
     let mut counters = MergeCounters {
         peak_work_items: stage0_live_items,
         projections: normalization_projections,
+        pruned_regions: stage0_pruned_spectators,
         ..MergeCounters::default()
     };
     let mut work_items_per_level = vec![0usize; plan.output_depth + 1];
@@ -1167,23 +1238,31 @@ where
     let final_level = if plan.output_depth == 0 {
         level
     } else {
-        // Stream independent spectator groups in batches sized to saturate
-        // `lanes` without keeping all spectators' intermediate levels resident
-        // simultaneously.
+        // Stream independent spectator groups in contiguous batches sized by
+        // each spectator's estimated peak filtered work across levels, so
+        // non-uniform filters (such as triangular regions) pack small
+        // spectators together to saturate `lanes` while bounding peak memory.
         let mut pending_spectators: Vec<(OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>)> =
             level.into_iter().collect();
-        let patches_per_spectator = pending_spectators
+        let mut pending_work: Vec<usize> = pending_spectators
             .iter()
-            .map(|(_, items)| items.len())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let batch_size = (lanes.lane_count().max(1) / patches_per_spectator).max(1);
+            .map(|(key, items)| {
+                estimate_spectator_peak_work(
+                    &plan.geometry,
+                    plan.output_depth,
+                    &plan.filter,
+                    key.spectator,
+                    items.len(),
+                )
+            })
+            .collect();
+        let lane_budget = lanes.lane_count().max(1);
 
         let mut assembled_final: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> =
             BTreeMap::new();
         while !pending_spectators.is_empty() {
-            let take = batch_size.min(pending_spectators.len());
+            let take = next_spectator_batch_len(&pending_work, lane_budget);
+            pending_work.drain(..take);
             let mut batch_level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> =
                 pending_spectators.drain(..take).collect();
 
