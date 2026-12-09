@@ -1,0 +1,1 @@
+- `tensor4all-partitionedtreetn`: `truncate_adaptive_on_lanes` now takes a required `item_sites: Option<&[DynIndex]>` parameter to group patches sharing projected coordinates into deterministic lane items while preserving bit-identical results across lane counts and groupings; existing callers should pass `None` for the previous one-patch-per-item behavior.
