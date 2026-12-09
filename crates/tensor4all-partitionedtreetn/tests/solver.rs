@@ -460,6 +460,7 @@ fn routes_and_global_residual() {
         probe_options,
         Some(input_mapping.clone()),
         Some(output_mapping.clone()),
+        None,
     )
     .unwrap();
     for (entry, probe) in [("serial", &serial_probe), ("lanes", &lanes_probe)] {
@@ -499,6 +500,7 @@ fn routes_and_global_residual() {
             bad,
             Some(input_mapping.clone()),
             Some(output_mapping.clone()),
+            None,
         )
         .unwrap_err();
         let expected = bad_check.validate().unwrap_err();
@@ -692,6 +694,7 @@ fn patch_local_honours_check_residual_false_and_truncated_residual() {
         opts_no_res,
         Some(input_mapping.clone()),
         Some(output_mapping.clone()),
+        None,
     )
     .unwrap();
     assert_eq!(lanes_no_res.route, LinsolveRoute::PatchLocal);
@@ -800,6 +803,7 @@ fn patch_local_honours_check_residual_false_and_truncated_residual() {
         opts_zipup,
         Some(input_mapping.clone()),
         Some(output_mapping.clone()),
+        None,
     )
     .unwrap();
     let r_serial_zipup = serial_zipup.residual.expect("zipup serial residual");
@@ -863,6 +867,7 @@ fn patch_local_honours_check_residual_false_and_truncated_residual() {
         opts_probe,
         Some(input_mapping.clone()),
         Some(output_mapping.clone()),
+        None,
     )
     .unwrap();
     assert_eq!(lanes_probe.route, LinsolveRoute::PatchLocal);
@@ -1015,6 +1020,7 @@ fn partitioned_linsolve_rejects_invalid_random_probe_options_on_patch_local_rout
             options,
             Some(input_mapping.clone()),
             Some(output_mapping.clone()),
+            None,
         )
         .expect_err("lanes entry point must reject invalid probe options");
         match error {

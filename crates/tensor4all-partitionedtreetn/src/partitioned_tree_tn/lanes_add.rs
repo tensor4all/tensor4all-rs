@@ -26,7 +26,7 @@ type LogicalKey<V> = Vec<(V, usize, usize)>;
 
 /// Map every site index in `template` to its logical `(node_name, axis, dim)`
 /// position, independent of `DynIndex` allocation IDs.
-pub(super) fn template_site_positions<V>(template: &TreeTN<IdxTensor, V>) -> SitePositions<V>
+pub(crate) fn template_site_positions<V>(template: &TreeTN<IdxTensor, V>) -> SitePositions<V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
@@ -106,7 +106,7 @@ where
 ///   key (independent of `sites` order and `DynIndex` allocation IDs), and
 ///   patches within each group keep their logical `(node_name, axis, coord)`
 ///   order.
-pub(super) fn group_patch_keys<V>(
+pub(crate) fn group_patch_keys<V>(
     site_positions: &SitePositions<V>,
     mut keys: Vec<Projector>,
     item_sites: Option<&[DynIndex]>,

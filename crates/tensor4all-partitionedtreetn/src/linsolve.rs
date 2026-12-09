@@ -25,7 +25,7 @@ use tensor4all_treetn::{
 
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::partitioned_tree_tn::coverage::ensure_covered;
-use crate::partitioned_tree_tn::PartitionedTreeTN;
+use crate::partitioned_tree_tn::{group_patch_keys, template_site_positions, PartitionedTreeTN};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
 
@@ -427,6 +427,25 @@ where
 /// `rhs.coverage()` when compatible (`None` stays `None`, and full-domain
 /// explicit coverage is carried onto the returned solution).
 ///
+/// # Grouping and deterministic order
+///
+/// `item_sites` wraps `&[DynIndex]` in `Option` so callers can distinguish
+/// ungrouped per-patch dispatch from grouped dispatch on
+/// [`LinsolveRoute::PatchLocal`] without changing the mathematical result:
+///
+/// - `None` schedules one lane item per patch without grouping.
+/// - `Some(sites)` groups patches that agree on the projected coordinates of
+///   `sites` into one lane item; every site in `sites` must belong to `rhs`'s
+///   shared site space with matching dimension and be projected by every patch
+///   in `rhs`. Groups are ordered by their sorted `(node_name, axis, coord)`
+///   key (independent of `sites` order and `DynIndex` allocation IDs), and
+///   patches within each group keep their logical `(node_name, axis, coord)`
+///   order. Each lane executes its item's patches sequentially on an explicit
+///   [`Session`], with no `lanes.len() == 1` special case.
+/// - `item_sites` is validated on both routes before execution so an invalid
+///   site is never silently ignored even when routing selects
+///   [`LinsolveRoute::GlobalKrylov`].
+///
 /// # Arguments
 ///
 /// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
@@ -437,6 +456,7 @@ where
 /// * `options` - Linear solver options.
 /// * `input_mapping` - Optional per-node mapping from state site index to operator input index.
 /// * `output_mapping` - Optional per-node mapping from state site index to operator output index.
+/// * `item_sites` - Optional subset of universally projected site indices used to group patches into lane items on [`LinsolveRoute::PatchLocal`].
 ///
 /// # Errors
 ///
@@ -446,6 +466,11 @@ where
 /// [`PartitionedTreeTNError::OutsideCoverage`] when `rhs` carries a partial
 /// coverage that does not cover the full domain (matching
 /// [`PartitionedTreeTN::norm`]),
+/// [`PartitionedTreeTNError::InvalidItemSites`] when `item_sites` contains a
+/// site outside `rhs`'s shared site space or not projected by every patch in
+/// `rhs`,
+/// [`PartitionedTreeTNError::SiteIndexMismatch`] when a site in `item_sites`
+/// has a different dimension than the corresponding site in `rhs`,
 /// [`PartitionedTreeTNError::InvalidResidualCheck`] when
 /// [`ResidualCheck::RandomProbe`](tensor4all_treetn::ResidualCheck::RandomProbe)
 /// has `rank = 0`, `samples = 0`, or a negative or non-finite `tol` (the typed
@@ -519,12 +544,13 @@ where
 ///     opts,
 ///     Some(in_map),
 ///     Some(out_map),
+///     None,
 /// )?;
 /// assert_eq!(res.route, LinsolveRoute::PatchLocal);
 /// assert!(res.residual.expect("residual computed") < 1.0e-8);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[allow(clippy::too_many_arguments)] // INVARIANT: mirrors partitioned_linsolve with lanes prepended.
+#[allow(clippy::too_many_arguments)] // INVARIANT: mirrors partitioned_linsolve with lanes and item_sites added.
 pub fn partitioned_linsolve_on_lanes<V>(
     lanes: &mut TenferroLanes,
     operator: &PartitionedTreeTN<V>,
@@ -534,18 +560,29 @@ pub fn partitioned_linsolve_on_lanes<V>(
     options: LinsolveOptions,
     input_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
     output_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
+    item_sites: Option<&[DynIndex]>,
 ) -> Result<PartitionedLinsolveResult<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug + 'static,
 {
     validate_residual_check(&options, "partitioned_linsolve_on_lanes")?;
-    match analyze_route(
+    let route_plan = analyze_route(
         "partitioned_linsolve_on_lanes",
         operator,
         rhs,
         input_mapping.as_ref(),
         output_mapping.as_ref(),
-    )? {
+    )?;
+    let first_rhs_patch = rhs
+        .iter()
+        .next()
+        .ok_or(PartitionedTreeTNError::Empty)?
+        .1
+        .data();
+    let site_positions = template_site_positions(first_rhs_patch);
+    let rhs_keys: Vec<Projector> = rhs.iter().map(|(proj, _)| proj.clone()).collect();
+    let groups = group_patch_keys(&site_positions, rhs_keys, item_sites)?;
+    match route_plan {
         RoutePlan::PatchLocal { diag_blocks } => solve_patch_local_on_lanes(
             lanes,
             &diag_blocks,
@@ -555,6 +592,7 @@ where
             options,
             input_mapping,
             output_mapping,
+            groups,
         ),
         RoutePlan::GlobalKrylov {
             rhs_projectors,
@@ -584,7 +622,7 @@ where
     subdomain: SubDomainTreeTN<V>,
 }
 
-// INVARIANT: internal patch-local lane dispatcher mirrors `solve_patch_local` with `lanes` added.
+// INVARIANT: internal patch-local lane dispatcher mirrors `solve_patch_local` with `lanes` and `groups` added.
 #[allow(clippy::too_many_arguments)]
 fn solve_patch_local_on_lanes<V>(
     lanes: &mut TenferroLanes,
@@ -595,12 +633,26 @@ fn solve_patch_local_on_lanes<V>(
     options: LinsolveOptions,
     input_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
     output_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
+    groups: Vec<Vec<Projector>>,
 ) -> Result<PartitionedLinsolveResult<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug + 'static,
 {
     let patches: Vec<(&Projector, &SubDomainTreeTN<V>)> = rhs.iter().collect();
-    let patch_indices: Vec<usize> = (0..patches.len()).collect();
+    let patch_index_by_proj: HashMap<&Projector, usize> = patches
+        .iter()
+        .enumerate()
+        .map(|(idx, (proj, _))| (*proj, idx))
+        .collect();
+    let grouped_indices: Vec<Vec<usize>> = groups
+        .into_iter()
+        .map(|group| {
+            group
+                .into_iter()
+                .map(|proj| patch_index_by_proj[&proj])
+                .collect()
+        })
+        .collect();
     let first_error_idx = AtomicUsize::new(usize::MAX);
 
     let inv_a0 = if options.a0.is_zero() {
@@ -608,90 +660,99 @@ where
     } else {
         Some(AnyScalar::new_real(1.0) / options.a0.clone())
     };
+    type PatchSlot<V> = (usize, Option<Result<PatchSolveOutput<V>>>);
     let outcome = map_in_lanes(
         lanes,
-        patch_indices,
-        |patch_idx, lane| -> std::result::Result<Option<Result<PatchSolveOutput<V>>>, String> {
+        grouped_indices,
+        |group_patch_indices, lane| -> std::result::Result<Vec<PatchSlot<V>>, String> {
             tensor4all_tensorbackend::with_lane_scope(|| {
-                if patch_idx > first_error_idx.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                let (proj, rhs_patch) = patches[patch_idx];
                 let mut session = Session::new(lane);
-
-                let mut solve_one = || -> Result<PatchSolveOutput<V>> {
-                    let bp_norm = rhs_patch
-                        .data()
-                        .clone()
-                        .norm_on_session(&mut session)
-                        .map_err(PartitionedTreeTNError::from)?;
-                    if let Some(op_patch) = diag_blocks.get(proj) {
-                        let init_tree = match init.get(proj) {
-                            Some(p) => p.data().clone(),
-                            None => rhs_patch
-                                .data()
-                                .scale_on_session(AnyScalar::new_real(0.0), &mut session)
-                                .map_err(PartitionedTreeTNError::from)?,
-                        };
-                        let res = square_linsolve_on_session(
-                            op_patch.data(),
-                            rhs_patch.data(),
-                            init_tree,
-                            center,
-                            options.clone(),
-                            input_mapping.clone(),
-                            output_mapping.clone(),
-                            &mut session,
-                        )
-                        .map_err(PartitionedTreeTNError::from)?;
-                        let subdomain = SubDomainTreeTN::new_on_session(
-                            res.solution,
-                            proj.clone(),
-                            &mut session,
-                        )?;
-                        Ok(PatchSolveOutput {
-                            bp_norm,
-                            patch_res: res.residual,
-                            sweeps: res.sweeps,
-                            converged: res.converged,
-                            subdomain,
-                        })
-                    } else {
-                        let Some(inv_a0) = inv_a0.as_ref() else {
-                            return Err(PartitionedTreeTNError::InvalidOptions {
-                                operation: "partitioned_linsolve_on_lanes",
-                                reason:
-                                    "a0 is zero on a patch with no operator block; system is singular",
-                            });
-                        };
-                        let sol_tree = rhs_patch
-                            .data()
-                            .scale_on_session(inv_a0.clone(), &mut session)
-                            .map_err(PartitionedTreeTNError::from)?;
-                        let subdomain =
-                            SubDomainTreeTN::new_on_session(sol_tree, proj.clone(), &mut session)?;
-                        Ok(PatchSolveOutput {
-                            bp_norm,
-                            patch_res: Some(0.0),
-                            sweeps: 0,
-                            converged: true,
-                            subdomain,
-                        })
+                let mut group_results = Vec::with_capacity(group_patch_indices.len());
+                for patch_idx in group_patch_indices {
+                    if patch_idx > first_error_idx.load(Ordering::Acquire) {
+                        group_results.push((patch_idx, None));
+                        continue;
                     }
-                };
+                    let (proj, rhs_patch) = patches[patch_idx];
 
-                match solve_one() {
-                    Ok(result) => Ok(Some(Ok(result))),
-                    Err(err) => {
-                        first_error_idx.fetch_min(patch_idx, Ordering::AcqRel);
-                        Ok(Some(Err(err)))
+                    let mut solve_one = || -> Result<PatchSolveOutput<V>> {
+                        let bp_norm = rhs_patch
+                            .data()
+                            .clone()
+                            .norm_on_session(&mut session)
+                            .map_err(PartitionedTreeTNError::from)?;
+                        if let Some(op_patch) = diag_blocks.get(proj) {
+                            let init_tree = match init.get(proj) {
+                                Some(p) => p.data().clone(),
+                                None => rhs_patch
+                                    .data()
+                                    .scale_on_session(AnyScalar::new_real(0.0), &mut session)
+                                    .map_err(PartitionedTreeTNError::from)?,
+                            };
+                            let res = square_linsolve_on_session(
+                                op_patch.data(),
+                                rhs_patch.data(),
+                                init_tree,
+                                center,
+                                options.clone(),
+                                input_mapping.clone(),
+                                output_mapping.clone(),
+                                &mut session,
+                            )
+                            .map_err(PartitionedTreeTNError::from)?;
+                            let subdomain = SubDomainTreeTN::new_on_session(
+                                res.solution,
+                                proj.clone(),
+                                &mut session,
+                            )?;
+                            Ok(PatchSolveOutput {
+                                bp_norm,
+                                patch_res: res.residual,
+                                sweeps: res.sweeps,
+                                converged: res.converged,
+                                subdomain,
+                            })
+                        } else {
+                            let Some(inv_a0) = inv_a0.as_ref() else {
+                                return Err(PartitionedTreeTNError::InvalidOptions {
+                                    operation: "partitioned_linsolve_on_lanes",
+                                    reason:
+                                        "a0 is zero on a patch with no operator block; system is singular",
+                                });
+                            };
+                            let sol_tree = rhs_patch
+                                .data()
+                                .scale_on_session(inv_a0.clone(), &mut session)
+                                .map_err(PartitionedTreeTNError::from)?;
+                            let subdomain = SubDomainTreeTN::new_on_session(
+                                sol_tree,
+                                proj.clone(),
+                                &mut session,
+                            )?;
+                            Ok(PatchSolveOutput {
+                                bp_norm,
+                                patch_res: Some(0.0),
+                                sweeps: 0,
+                                converged: true,
+                                subdomain,
+                            })
+                        }
+                    };
+
+                    match solve_one() {
+                        Ok(result) => group_results.push((patch_idx, Some(Ok(result)))),
+                        Err(err) => {
+                            first_error_idx.fetch_min(patch_idx, Ordering::AcqRel);
+                            group_results.push((patch_idx, Some(Err(err))));
+                        }
                     }
                 }
+                Ok(group_results)
             })
         },
     );
 
-    let per_patch = match outcome {
+    let per_group = match outcome {
         Ok(results) => results,
         Err(error) => {
             return Err(PartitionedTreeTNError::LaneFanOut {
@@ -699,6 +760,14 @@ where
             });
         }
     };
+
+    let mut per_patch: Vec<Option<Result<PatchSolveOutput<V>>>> =
+        (0..patches.len()).map(|_| None).collect();
+    for group_results in per_group {
+        for (patch_idx, slot) in group_results {
+            per_patch[patch_idx] = slot;
+        }
+    }
 
     let mut solution_patches = Vec::with_capacity(patches.len());
     let mut patch_residuals = Vec::with_capacity(patches.len());
