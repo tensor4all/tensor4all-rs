@@ -325,9 +325,15 @@
   comment that names the missing check and states why the override is
   justified. `mergedBy` names the credential's account, not the person who
   decided, and GitHub records no override entry in the repository, so the
-  label and comment are the only in-repo audit trail.
+  label and comment are the only in-repo audit trail. GitHub's audit log, not
+  the repository, is the only place an override is recorded, and it is not
+  readable from the PR; without the label and the comment, "it was red but I
+  merged" is unattributable.
 - Add the label and comment before merging, and keep them after. An override
   does not change branch protection, so the same refusal returns for the next
   PR in the same state; do not reuse an earlier override as justification.
+- Whether to merge an override is the owner's decision. Agents and maintainers
+  preparing the merge record the evidence above and do not decide an override
+  themselves.
 - This section is a merge procedure that a maintainer owns. It is routed as
   human-only in `scripts/repository-rules-review.py`.
