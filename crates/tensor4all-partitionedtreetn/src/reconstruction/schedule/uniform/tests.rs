@@ -106,7 +106,8 @@ fn build_level_jobs_shares_sibling_subdomains_via_arc() {
     }
 
     let mut counters = MergeCounters::default();
-    let jobs = build_level_jobs(level, &geometry, 1, None, &mut counters).expect("build jobs");
+    let jobs = build_level_jobs(level, &geometry, 1, &OutputFilter::All, &mut counters)
+        .expect("build jobs");
     assert_eq!(jobs.len(), 2, "1D level 1 splits into 2 child output keys");
     assert!(
         Arc::ptr_eq(&jobs[0].siblings, &jobs[1].siblings),
