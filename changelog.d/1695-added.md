@@ -1,0 +1,1 @@
+- Add `UniformMergeRefineOptions::output_regions_by_spectator` to support spectator-aware output-region filtering in the uniform merge-refine schedule and `patched_fourier_transform_uniform*`, pruning unneeded branches at Stage 0 and every butterfly merge level.

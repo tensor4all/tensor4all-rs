@@ -330,7 +330,11 @@ impl<V> OperatorApplication<V> {
 pub enum CoverageContract {
     /// The dyadic input leaves must cover the whole input domain: their Kraft sum
     /// is exactly one, so every coordinate assignment belongs to exactly one leaf.
-    /// A preimage that omits or repeats an assignment is rejected.
+    /// A preimage that omits or repeats an assignment is rejected. In
+    /// [`schedule_merge_refine_uniform`](super::schedule_merge_refine_uniform)
+    /// with `UniformMergeRefineOptions::output_regions_by_spectator`, input
+    /// coverage is still validated against the preimage before Stage 0 skips
+    /// leaves whose spectator cells are all pruned.
     #[default]
     Complete,
     /// Present dyadic input leaves must still fix every selected index exactly
@@ -492,7 +496,10 @@ pub struct MergeRefineReport {
     /// Number of executed level transitions.
     pub level_count: usize,
     /// Complete-transform applications, one per original input patch, before
-    /// restricting images into disjoint spectator cells.
+    /// restricting images into disjoint spectator cells. Under
+    /// [`UniformMergeRefineOptions::output_regions_by_spectator`], input patches
+    /// whose spectator cells are all pruned are skipped in Stage 0 and not
+    /// counted.
     pub applied_operator_count: usize,
     /// Pairwise additions performed by level transitions.
     pub additions: usize,
@@ -536,12 +543,16 @@ pub struct MergeRefineReport {
     /// [`MergeRefineResult::regions`].
     pub stopped_regions: usize,
     /// Child regions of the refinements this run carried out that
-    /// [`MergeRefineOptions::output_regions`] excluded, so they were never
-    /// computed. Each pruned child is counted once, at the level where it was cut,
-    /// not once per descendant. It is `2^(refined axes)` minus the children the
-    /// selected split kept, per counted [`Self::refined_regions`] decision, so a
-    /// counted decision whose child keys the selection cut entirely contributes
-    /// all `2^(refined axes)` of them. Only refinements that were kept count: a rank-goal
+    /// [`MergeRefineOptions::output_regions`] or
+    /// [`UniformMergeRefineOptions::output_regions_by_spectator`] excluded, so
+    /// they were never computed. Each pruned child is counted once, at the level
+    /// where it was cut, not once per descendant. It is `2^(refined axes)` minus
+    /// the children the selected split kept, per counted [`Self::refined_regions`]
+    /// decision, so a counted decision whose child keys the selection cut entirely
+    /// contributes all `2^(refined axes)` of them. Under
+    /// [`UniformMergeRefineOptions::output_regions_by_spectator`], whole spectator
+    /// cells pruned at Stage 0 (before any refinement decision) are also counted
+    /// once each. Only refinements that were kept count: a rank-goal
     /// probe that was discarded, or an axis that stopped, refined nothing and cuts
     /// nothing, and a region that stopped refining keeps its unsplit prefix. This is a coverage count and is kept apart from
     /// [`Self::error_bound`], which says nothing about regions that were never

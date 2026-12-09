@@ -1616,3 +1616,366 @@ fn uniform_multi_spectator_streaming_matches_across_lane_counts_and_single_spect
         );
     }
 }
+
+#[test]
+fn uniform_output_regions_by_spectator_triangular_pruning_and_lane_parity() {
+    use std::collections::HashMap;
+    use tensor4all_partitionedtreetn::reconstruction::OutputRegion;
+
+    // Test both n_p = 4 (depth 2: 10 triangular vs 16 full) and
+    // n_p = 8 (depth 3: 36 triangular vs 64 full).
+    for depth in [2usize, 3usize] {
+        let n_p = 1usize << depth;
+        let expected_triangular = n_p * (n_p + 1) / 2;
+        let full_box = n_p * n_p;
+
+        // `depth` active bits (sites[0..depth]) + `depth` spectator bits (sites[depth..2*depth]).
+        let sites: Vec<DynIndex> = (0..(2 * depth)).map(|_| DynIndex::new_dyn(2)).collect();
+        let tree = build_chain_state::<f64>(&sites, 2);
+        // Split on the MSB of the active axis and all spectator bits.
+        let mut split_sites = vec![sites[0].clone()];
+        split_sites.extend(sites[depth..].iter().cloned());
+        let partition = uniform_partition(&tree, &split_sites);
+        let preimage =
+            ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+        let op = build_hadamard_mpo::<f64>(depth);
+        let selection = &sites[0..depth];
+
+        // Full-box reference transform.
+        let full_res = schedule_merge_refine_uniform(
+            &preimage,
+            &0,
+            &op,
+            selection,
+            &SubsetOperatorOptions { unitary: true },
+            &UniformMergeRefineOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(full_res.report().region_count, full_box);
+
+        // Build spectator-keyed triangular filter: for spectator p_0 in 0..n_p,
+        // keep output prefixes p_1 in p_0..n_p (0 <= p_0 <= p_1 < n_p).
+        let mut by_spectator: HashMap<Projector, Vec<OutputRegion>> = HashMap::new();
+        let mut triangular_projectors: Vec<Projector> = Vec::new();
+        for p0 in 0..n_p {
+            let mut spec_pairs = Vec::with_capacity(depth);
+            for bit_pos in 0..depth {
+                let bit = (p0 >> (depth - 1 - bit_pos)) & 1;
+                spec_pairs.push((sites[depth + bit_pos].clone(), bit));
+            }
+            let spec_proj = Projector::from_pairs(spec_pairs.clone()).unwrap();
+            let regions: Vec<OutputRegion> =
+                (p0..n_p).map(|p1| OutputRegion::new(depth, p1)).collect();
+            by_spectator.insert(spec_proj, regions);
+
+            // Output bits of selection are reversed: selection[depth - 1 - bit_pos].
+            for p1 in p0..n_p {
+                let mut full_pairs = spec_pairs.clone();
+                for bit_pos in 0..depth {
+                    let bit = (p1 >> (depth - 1 - bit_pos)) & 1;
+                    full_pairs.push((selection[depth - 1 - bit_pos].clone(), bit));
+                }
+                triangular_projectors.push(Projector::from_pairs(full_pairs).unwrap());
+            }
+        }
+
+        let opts = UniformMergeRefineOptions {
+            output_regions_by_spectator: Some(by_spectator),
+            ..Default::default()
+        };
+        let tri_serial = schedule_merge_refine_uniform(
+            &preimage,
+            &0,
+            &op,
+            selection,
+            &SubsetOperatorOptions { unitary: true },
+            &opts,
+        )
+        .unwrap();
+
+        assert_eq!(tri_serial.report().region_count, expected_triangular);
+        let expected_work_per_level: Vec<usize> = if depth == 2 {
+            vec![8, 6, 10]
+        } else {
+            vec![16, 12, 20, 36]
+        };
+        assert_eq!(
+            tri_serial.report().work_items_per_level,
+            expected_work_per_level
+        );
+        assert!(
+            tri_serial.report().peak_work_items < full_box,
+            "expected peak_work_items ({}) < full_box ({full_box}) for depth={depth}",
+            tri_serial.report().peak_work_items
+        );
+        assert!(tri_serial.report().pruned_regions > 0);
+
+        let sum_partition_dense = |part: &PartitionedTreeTN<usize>| -> IdxTensor {
+            part.iter()
+                .map(|(_, sd)| sd.data().to_dense().unwrap())
+                .reduce(|acc, t| acc.add(&t).unwrap())
+                .unwrap()
+        };
+        let full_restricted_part = full_res
+            .into_partition()
+            .unwrap()
+            .restrict(&triangular_projectors)
+            .unwrap();
+        let full_restricted_dense = sum_partition_dense(&full_restricted_part);
+        let tri_report = tri_serial.report().clone();
+        let tri_part = tri_serial.into_partition().unwrap();
+        let tri_dense = sum_partition_dense(&tri_part);
+        let diff = tri_dense
+            .sub(&full_restricted_dense)
+            .unwrap()
+            .norm()
+            .unwrap();
+        assert!(
+            diff < 1e-12,
+            "triangular filtered transform diverged from restricted full-box: diff={diff}"
+        );
+
+        let ref_bits: Vec<u64> = tri_dense
+            .to_vec::<f64>()
+            .unwrap()
+            .into_iter()
+            .map(f64::to_bits)
+            .collect();
+        for n_lanes in [1usize, 2, 4, 8, 16] {
+            let mut lanes = make_lanes(n_lanes);
+            let tri_lanes = schedule_merge_refine_uniform_on_lanes(
+                &mut lanes,
+                &preimage,
+                &0,
+                &op,
+                selection,
+                &SubsetOperatorOptions { unitary: true },
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(
+                tri_lanes.report().work_items_per_level,
+                tri_report.work_items_per_level
+            );
+            assert_eq!(tri_lanes.report().region_count, expected_triangular);
+            assert_eq!(tri_lanes.report().pruned_regions, tri_report.pruned_regions);
+            assert_eq!(
+                tri_lanes.report().error_bound.to_bits(),
+                tri_report.error_bound.to_bits()
+            );
+            let lane_part = tri_lanes.into_partition().unwrap();
+            let lane_bits: Vec<u64> = sum_partition_dense(&lane_part)
+                .to_vec::<f64>()
+                .unwrap()
+                .into_iter()
+                .map(f64::to_bits)
+                .collect();
+            assert_eq!(
+                lane_bits, ref_bits,
+                "lane parity mismatch for n_lanes={n_lanes}"
+            );
+        }
+    }
+
+    // Full-depth-split active input axis (depth = 3, all 3 active bits + 3 spectator bits
+    // split => 64 Stage-0 leaves) must prune strictly at every level: [64, 48, 40, 36].
+    let depth = 3usize;
+    let n_p = 1usize << depth;
+    let sites: Vec<DynIndex> = (0..(2 * depth)).map(|_| DynIndex::new_dyn(2)).collect();
+    let tree = build_chain_state::<f64>(&sites, 2);
+    let partition = uniform_partition(&tree, &sites);
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let op = build_hadamard_mpo::<f64>(depth);
+    let selection = &sites[0..depth];
+    let mut by_spectator: HashMap<Projector, Vec<OutputRegion>> = HashMap::new();
+    for p0 in 0..n_p {
+        let mut spec_pairs = Vec::with_capacity(depth);
+        for bit_pos in 0..depth {
+            let bit = (p0 >> (depth - 1 - bit_pos)) & 1;
+            spec_pairs.push((sites[depth + bit_pos].clone(), bit));
+        }
+        let spec_proj = Projector::from_pairs(spec_pairs).unwrap();
+        let regions: Vec<OutputRegion> = (p0..n_p).map(|p1| OutputRegion::new(depth, p1)).collect();
+        by_spectator.insert(spec_proj, regions);
+    }
+    let tri_full_split = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            output_regions_by_spectator: Some(by_spectator),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        tri_full_split.report().work_items_per_level,
+        vec![64, 48, 40, 36]
+    );
+}
+
+#[test]
+fn uniform_output_regions_by_spectator_edge_cases_and_validation() {
+    use std::collections::HashMap;
+    use tensor4all_partitionedtreetn::reconstruction::{MergeRefineOptions, OutputRegion};
+
+    let sites: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let tree = build_chain_state::<f64>(&sites, 2);
+    let partition = uniform_partition(&tree, &[sites[0].clone(), sites[2].clone()]);
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let op = build_hadamard_mpo::<f64>(2);
+    let selection = &sites[0..2];
+    let spec0 = Projector::from_pairs([(sites[2].clone(), 0)]).unwrap();
+    let spec1 = Projector::from_pairs([(sites[2].clone(), 1)]).unwrap();
+
+    // 1. Spectator with empty region list and missing spectator are both pruned.
+    let mut partial = HashMap::new();
+    partial.insert(spec0.clone(), vec![]);
+    let res_empty_spec = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            output_regions_by_spectator: Some(partial),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res_empty_spec.report().region_count, 0);
+    assert_eq!(res_empty_spec.report().applied_operator_count, 0);
+    assert_eq!(res_empty_spec.report().work_items_per_level[0], 0);
+    assert_eq!(res_empty_spec.report().pruned_regions, 2);
+
+    // 2. output_depth == Some(0) keeps only spectators with non-empty region lists.
+    let mut keep_spec1 = HashMap::new();
+    keep_spec1.insert(spec0.clone(), vec![]);
+    keep_spec1.insert(spec1.clone(), vec![OutputRegion::new(1, 0)]);
+    let res_depth0 = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                output_depth: Some(0),
+                ..Default::default()
+            },
+            output_regions_by_spectator: Some(keep_spec1.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res_depth0.report().region_count, 1);
+    assert_eq!(res_depth0.report().pruned_regions, 1);
+    assert_eq!(res_depth0.regions().next().unwrap().0, &spec1);
+
+    // 3. Setting both merge_refine.output_regions and output_regions_by_spectator is rejected.
+    let err_both = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                output_regions: Some(vec![OutputRegion::new(1, 0)]),
+                ..Default::default()
+            },
+            output_regions_by_spectator: Some(keep_spec1),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        err_both,
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
+
+    // 4. Spectator key constraining a selected axis index is rejected.
+    let mut bad_key = HashMap::new();
+    bad_key.insert(
+        Projector::from_pairs([(sites[0].clone(), 0)]).unwrap(),
+        vec![OutputRegion::new(1, 0)],
+    );
+    let err_key = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            output_regions_by_spectator: Some(bad_key),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        err_key,
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
+
+    // 5. Invalid OutputRegion inside output_regions_by_spectator is rejected.
+    let mut bad_region = HashMap::new();
+    bad_region.insert(spec0, vec![OutputRegion::new(3, 0)]);
+    let err_region = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            output_regions_by_spectator: Some(bad_region),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        err_region,
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
+
+    // 6. Unknown spectator key (unrelated index or mismatched cell) is rejected.
+    let unrelated = DynIndex::new_dyn(2);
+    let mut unknown_site_key = HashMap::new();
+    unknown_site_key.insert(
+        Projector::from_pairs([(unrelated, 0)]).unwrap(),
+        vec![OutputRegion::new(1, 0)],
+    );
+    let err_unknown_site = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            output_regions_by_spectator: Some(unknown_site_key),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        err_unknown_site,
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
+
+    let mut bare_key = HashMap::new();
+    bare_key.insert(Projector::new(), vec![OutputRegion::new(1, 0)]);
+    let err_bare_key = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            output_regions_by_spectator: Some(bare_key),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        err_bare_key,
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
+}

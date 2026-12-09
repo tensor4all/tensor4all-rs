@@ -1,0 +1,1 @@
+- `MergeRefineReport::pruned_regions` now also counts whole spectator cells pruned at Stage 0 when `UniformMergeRefineOptions::output_regions_by_spectator` is set (so `pruned_regions` can be nonzero even when `merge_refine.output_regions` is `None`).

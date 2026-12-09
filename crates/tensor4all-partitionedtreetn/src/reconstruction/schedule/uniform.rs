@@ -8,7 +8,8 @@
 //!   and restricts each image to its disjoint spectator cells.
 //! - **Levels `1..=output_depth`** deterministically drop one input bit and fix
 //!   one output bit per active axis at every level (filtered by
-//!   `options.merge_refine.output_regions` when set). Because every active axis
+//!   `options.merge_refine.output_regions` or
+//!   `options.output_regions_by_spectator` when set). Because every active axis
 //!   advances by exactly one input bit and one output bit per level, the
 //!   butterfly plan and target output layout are unique. Nothing is ever sized
 //!   to an unsplit network (`stopped_regions == 0`), and every
@@ -17,7 +18,7 @@
 //!   with zero process-global backend re-entry.
 
 use std::{
-    collections::{btree_map::Entry, BTreeMap},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap},
     fmt::Debug,
     hash::Hash,
     sync::{
@@ -41,7 +42,7 @@ use super::super::{finite, invalid, ReconstructionTarget, SubsetOperatorOptions}
 use super::{
     spectators, InputKey, MergeCounters, MergePolicy, MergeRefineLevelReport, MergeRefineOptions,
     MergeRefineRegion, MergeRefineReport, MergeRefineResult, OperatorApplication, OutputKey,
-    ScheduleGeometry,
+    OutputRegion, ScheduleGeometry,
 };
 use crate::patching::logical_parameter_count;
 use crate::subdomain_tree_tn::{validate_contraction_options, validate_truncation_options};
@@ -113,6 +114,7 @@ use crate::{
 /// assert!(options.truncation.svd_policy().is_none());
 /// assert!(options.truncation.max_bond_dim().is_none());
 /// assert!(options.compute_error_bound);
+/// assert!(options.output_regions_by_spectator.is_none());
 /// ```
 #[derive(Debug, Clone)]
 pub struct UniformMergeRefineOptions<V> {
@@ -139,6 +141,20 @@ pub struct UniformMergeRefineOptions<V> {
     /// `difference_norm` contraction, reducing transient memory and compute
     /// when callers do not inspect `error_bound` (which then stays `0.0`).
     pub compute_error_bound: bool,
+    /// Optional per-spectator output-region filter.
+    ///
+    /// When `Some(map)`, each disjoint spectator cell is looked up in `map` by
+    /// its exact spectator [`Projector`]. Only output branches overlapping one
+    /// of that spectator's [`OutputRegion`] entries are materialized at every
+    /// merge level. Spectators absent from `map` or mapped to an empty `Vec`
+    /// are pruned completely (including in Stage 0).
+    ///
+    /// Mutually exclusive with `merge_refine.output_regions`: setting both
+    /// returns [`PartitionedTreeTNError::InvalidOptions`]. Every key must
+    /// constrain only spectator indices and match one of the realized disjoint
+    /// spectator cells of the preimage; unknown or selected-axis keys return
+    /// [`PartitionedTreeTNError::InvalidOptions`].
+    pub output_regions_by_spectator: Option<HashMap<Projector, Vec<OutputRegion>>>,
 }
 
 impl<V> Default for UniformMergeRefineOptions<V> {
@@ -148,6 +164,7 @@ impl<V> Default for UniformMergeRefineOptions<V> {
             contraction: PartitionedContractionOptions::default(),
             truncation: TruncationOptions::default(),
             compute_error_bound: true,
+            output_regions_by_spectator: None,
         }
     }
 }
@@ -158,12 +175,106 @@ impl<V> UniformMergeRefineOptions<V> {
     }
 }
 
+/// Resolved output-region filter for a uniform butterfly run.
+enum OutputFilter {
+    All,
+    Uniform(Vec<InputKey>),
+    BySpectator(Vec<Vec<InputKey>>),
+}
+
+impl OutputFilter {
+    fn wanted_for(&self, spectator: usize) -> Option<&[InputKey]> {
+        match self {
+            Self::All => None,
+            Self::Uniform(wanted) => Some(wanted.as_slice()),
+            Self::BySpectator(by_spectator) => Some(by_spectator[spectator].as_slice()),
+        }
+    }
+
+    fn spectator_is_wanted(&self, spectator: usize) -> bool {
+        match self {
+            Self::All | Self::Uniform(_) => true,
+            Self::BySpectator(by_spectator) => !by_spectator[spectator].is_empty(),
+        }
+    }
+}
+
+/// Estimate the number of live butterfly work items at each level
+/// `1..=output_depth` for a single spectator group under `filter`.
+fn estimate_spectator_level_work<'a>(
+    geometry: &ScheduleGeometry,
+    output_depth: usize,
+    filter: &OutputFilter,
+    spectator: usize,
+    stage0_input_keys: impl IntoIterator<Item = &'a InputKey>,
+) -> Vec<usize> {
+    let mut per_level = Vec::with_capacity(output_depth);
+    let wanted = filter.wanted_for(spectator);
+    let mut keys = vec![geometry.root_output(spectator)];
+    let mut input_keys: BTreeSet<InputKey> = stage0_input_keys.into_iter().cloned().collect();
+    for level_index in 1..=output_depth {
+        let active_axes: Vec<usize> = geometry
+            .axes
+            .iter()
+            .enumerate()
+            .filter(|(_, axis)| level_index <= axis.outputs.len())
+            .map(|(axis_index, _)| axis_index)
+            .collect();
+        let mut next_keys = Vec::new();
+        for key in &keys {
+            if let Ok(children) =
+                geometry.child_keys(key, &active_axes, wanted, (usize::MAX, "max_work_items"))
+            {
+                next_keys.extend(children);
+            }
+        }
+        input_keys = input_keys
+            .iter()
+            .map(ScheduleGeometry::input_parent)
+            .collect();
+        per_level.push(next_keys.len().saturating_mul(input_keys.len()));
+        keys = next_keys;
+    }
+    per_level
+}
+
+/// Return how many contiguous spectators from the front of `work_per_spectator`
+/// to pack into the next batch (always at least 1 when non-empty).
+///
+/// Invariant: each added spectator after the first keeps every level's
+/// accumulated work `<= 2 * lane_budget.max(1)` (`cap`), and packing stops as
+/// soon as every level has reached at least `lane_budget.max(1)` or the next
+/// spectator would push any level above `cap`.
+fn next_spectator_batch_len(work_per_spectator: &[Vec<usize>], lane_budget: usize) -> usize {
+    if work_per_spectator.is_empty() {
+        return 0;
+    }
+    let budget = lane_budget.max(1);
+    let cap = budget.saturating_mul(2);
+    let mut count = 1usize;
+    let mut batch_levels = work_per_spectator[0].clone();
+    while count < work_per_spectator.len() && batch_levels.iter().any(|&w| w < budget) {
+        let next_levels = &work_per_spectator[count];
+        if !batch_levels
+            .iter()
+            .zip(next_levels)
+            .all(|(&a, &b)| a.saturating_add(b) <= cap)
+        {
+            break;
+        }
+        for (acc, &next) in batch_levels.iter_mut().zip(next_levels) {
+            *acc = acc.saturating_add(next);
+        }
+        count += 1;
+    }
+    count
+}
+
 /// Validated metadata shared by serial and lane-parallel uniform butterfly runs.
 struct ValidatedUniformPlan {
     geometry: ScheduleGeometry,
     output_depth: usize,
-    wanted: Option<Vec<InputKey>>,
-    leaf_count: usize,
+    filter: OutputFilter,
     is_empty: bool,
 }
 
@@ -256,19 +367,50 @@ where
             "output_depth must not exceed the longest coordinate group",
         ));
     }
-    let wanted: Option<Vec<InputKey>> = match options.merge_refine.output_regions.as_deref() {
-        None => None,
-        Some([]) => {
+    enum RawFilter {
+        All,
+        Uniform(Vec<InputKey>),
+        BySpectator(HashMap<Projector, Vec<InputKey>>),
+    }
+    let raw_filter = match (
+        options.merge_refine.output_regions.as_deref(),
+        &options.output_regions_by_spectator,
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(invalid(
+                "cannot set both merge_refine.output_regions and output_regions_by_spectator",
+            ));
+        }
+        (Some([]), None) => {
             return Err(invalid(
                 "output_regions must name at least one region when specified",
-            ))
+            ));
         }
-        Some(regions) => Some(
+        (Some(regions), None) => RawFilter::Uniform(
             regions
                 .iter()
                 .map(|region| geometry.output_prefix(region))
                 .collect::<Result<Vec<_>>>()?,
         ),
+        (None, Some(map)) => {
+            let mut entries: Vec<(&Projector, &Vec<OutputRegion>)> = map.iter().collect();
+            entries.sort_by(|(left, _), (right, _)| left.canonical_cmp(right));
+            let mut validated = HashMap::with_capacity(entries.len());
+            for (spectator_proj, regions) in entries {
+                if geometry.spectator_part(spectator_proj) != *spectator_proj {
+                    return Err(invalid(
+                        "spectator keys in output_regions_by_spectator must not constrain selected axes",
+                    ));
+                }
+                let prefixes = regions
+                    .iter()
+                    .map(|region| geometry.output_prefix(region))
+                    .collect::<Result<Vec<_>>>()?;
+                validated.insert(spectator_proj.clone(), prefixes);
+            }
+            RawFilter::BySpectator(validated)
+        }
+        (None, None) => RawFilter::All,
     };
     let input_count = preimage.patch_projectors().count();
     if input_count > options.merge_refine.max_work_items {
@@ -276,19 +418,39 @@ where
             "max_work_items must cover every present input leaf; raise the limit or reduce the selection",
         ));
     }
-    let leaf_count = spectators::prepare(
+    let _leaf_count = spectators::prepare(
         preimage.patch_projectors(),
         &mut geometry,
         options.merge_refine.coverage,
         options.merge_refine.max_work_items,
         options.merge_refine.max_terms,
     )?;
+    let filter = match raw_filter {
+        RawFilter::All => OutputFilter::All,
+        RawFilter::Uniform(wanted) => OutputFilter::Uniform(wanted),
+        RawFilter::BySpectator(map) => {
+            let mut keys: Vec<&Projector> = map.keys().collect();
+            keys.sort_by(|left, right| left.canonical_cmp(right));
+            for key in keys {
+                if !geometry.spectators.contains(key) {
+                    return Err(invalid(
+                        "every key in output_regions_by_spectator must match a realized spectator cell of the preimage",
+                    ));
+                }
+            }
+            let by_spectator = geometry
+                .spectators
+                .iter()
+                .map(|cell| map.get(cell).cloned().unwrap_or_default())
+                .collect();
+            OutputFilter::BySpectator(by_spectator)
+        }
+    };
     let is_empty = preimage.patch_projectors().next().is_none();
     Ok(ValidatedUniformPlan {
         geometry,
         output_depth,
-        wanted,
-        leaf_count,
+        filter,
         is_empty,
     })
 }
@@ -419,6 +581,7 @@ fn build_stage0_jobs<V>(
     terms: Vec<SubDomainTreeTN<V>>,
     centers: Vec<Option<V>>,
     geometry: &ScheduleGeometry,
+    filter: &OutputFilter,
 ) -> Result<Vec<Stage0Job<V>>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -426,6 +589,14 @@ where
     let mut jobs = Vec::with_capacity(terms.len());
     for ((term, term_center), groups) in terms.into_iter().zip(centers).zip(&geometry.source_groups)
     {
+        let spectator_groups: Vec<usize> = groups
+            .iter()
+            .copied()
+            .filter(|&group| filter.spectator_is_wanted(group))
+            .collect();
+        if spectator_groups.is_empty() {
+            continue;
+        }
         let leaf_key = geometry.input_prefix(term.projector()).ok_or_else(|| {
             invalid(
                 "every preimage patch must fix a contiguous prefix of the selected indices and leave the trailing selected indices free",
@@ -435,7 +606,7 @@ where
             term,
             term_center,
             leaf_key,
-            spectator_groups: groups.clone(),
+            spectator_groups,
         });
     }
     Ok(jobs)
@@ -483,7 +654,7 @@ fn build_level_jobs<V>(
     level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
     geometry: &ScheduleGeometry,
     level_index: usize,
-    wanted: Option<&[InputKey]>,
+    filter: &OutputFilter,
     counters: &mut MergeCounters,
 ) -> Result<Vec<ButterflyJob<V>>>
 where
@@ -502,6 +673,7 @@ where
 
     let mut jobs = Vec::new();
     for (region, items) in level {
+        let wanted = filter.wanted_for(region.spectator);
         let child_keys = geometry.child_keys(
             &region,
             &active_axes,
@@ -765,7 +937,8 @@ where
 /// Stage 0 applies `operator` once per input patch and restricts each image to
 /// its disjoint spectator cells. Levels `1..=output_depth` deterministically
 /// drop one input bit and fix one output bit per active coordinate axis
-/// (filtered by `options.merge_refine.output_regions` when set), so the
+/// (filtered by `options.merge_refine.output_regions` or
+/// `options.output_regions_by_spectator` when set), so the
 /// butterfly plan and target layout are unique and nothing is ever sized to an
 /// unsplit network (`stopped_regions == 0`). Each butterfly sibling group is
 /// summed in canonical `InputKey` order using the resolved [`GroupSum::Exact`]
@@ -887,7 +1060,8 @@ where
 /// `lanes` via explicit `Session` handles and restricts each image to its
 /// disjoint spectator cells. Levels `1..=output_depth` deterministically drop
 /// one input bit and fix one output bit per active axis (filtered by
-/// `options.merge_refine.output_regions` when set), running every
+/// `options.merge_refine.output_regions` or
+/// `options.output_regions_by_spectator` when set), running every
 /// `(spectator_cell, output_prefix, input_parent_key)` butterfly group as an
 /// independent lane job with zero process-global backend re-entry.
 ///
@@ -908,7 +1082,9 @@ where
 /// `options.merge_refine.application` is not [`OperatorApplication::Exact`],
 /// for invalid truncation or contraction options, a non-binary or empty
 /// selection, an `output_depth` above the longest coordinate group, invalid
-/// `coordinate_groups` or `output_regions`, `max_work_items` below the
+/// `coordinate_groups`, `output_regions`, or `output_regions_by_spectator`
+/// (including setting both `output_regions` and `output_regions_by_spectator`,
+/// or a spectator key constraining selected axes), `max_work_items` below the
 /// input-leaf count, or a preimage whose leaves do not satisfy
 /// `options.merge_refine.coverage`; [`PartitionedTreeTNError::InvalidCenter`]
 /// when `center` is absent from the preimage topology;
@@ -1031,7 +1207,7 @@ where
     let centers = ReconstructionTarget::validate_exact_zipup_centers(&terms, &fused_operator)?;
     let scale = finite(amplification * preimage.reference_scale())?;
 
-    let stage0_jobs = build_stage0_jobs(terms, centers, &plan.geometry)?;
+    let stage0_jobs = build_stage0_jobs(terms, centers, &plan.geometry, &plan.filter)?;
     let applied_operator_count = stage0_jobs.len();
     let stage0_binding = SubsetTermBinding {
         operator: &fused_operator,
@@ -1062,13 +1238,18 @@ where
         }
     }
 
+    let stage0_live_items: usize = level.values().map(BTreeMap::len).sum();
+    let stage0_pruned_spectators = (0..plan.geometry.spectators.len())
+        .filter(|&group| !plan.filter.spectator_is_wanted(group))
+        .count();
     let mut counters = MergeCounters {
-        peak_work_items: plan.leaf_count,
+        peak_work_items: stage0_live_items,
         projections: normalization_projections,
+        pruned_regions: stage0_pruned_spectators,
         ..MergeCounters::default()
     };
     let mut work_items_per_level = vec![0usize; plan.output_depth + 1];
-    work_items_per_level[0] = plan.leaf_count;
+    work_items_per_level[0] = stage0_live_items;
     let mut level_additions = vec![0usize; plan.output_depth];
     let mut level_compression_attempts = vec![0usize; plan.output_depth];
     let mut level_compressions = vec![0usize; plan.output_depth];
@@ -1077,23 +1258,31 @@ where
     let final_level = if plan.output_depth == 0 {
         level
     } else {
-        // Stream independent spectator groups in batches sized to saturate
-        // `lanes` without keeping all spectators' intermediate levels resident
-        // simultaneously.
+        // Stream independent spectator groups in contiguous batches sized by
+        // each spectator's estimated peak filtered work across levels, so
+        // non-uniform filters (such as triangular regions) pack small
+        // spectators together to saturate `lanes` while bounding peak memory.
         let mut pending_spectators: Vec<(OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>)> =
             level.into_iter().collect();
-        let patches_per_spectator = pending_spectators
+        let mut pending_work: Vec<Vec<usize>> = pending_spectators
             .iter()
-            .map(|(_, items)| items.len())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let batch_size = (lanes.lane_count().max(1) / patches_per_spectator).max(1);
+            .map(|(key, items)| {
+                estimate_spectator_level_work(
+                    &plan.geometry,
+                    plan.output_depth,
+                    &plan.filter,
+                    key.spectator,
+                    items.keys(),
+                )
+            })
+            .collect();
+        let lane_budget = lanes.lane_count().max(1);
 
         let mut assembled_final: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> =
             BTreeMap::new();
         while !pending_spectators.is_empty() {
-            let take = batch_size.min(pending_spectators.len());
+            let take = next_spectator_batch_len(&pending_work, lane_budget);
+            pending_work.drain(..take);
             let mut batch_level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> =
                 pending_spectators.drain(..take).collect();
 
@@ -1104,7 +1293,7 @@ where
                     std::mem::take(&mut batch_level),
                     &plan.geometry,
                     level_index,
-                    plan.wanted.as_deref(),
+                    &plan.filter,
                     &mut counters,
                 )?;
                 let outcomes = run_jobs_on_lanes(lanes, jobs, |job, session| {

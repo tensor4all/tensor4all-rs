@@ -288,9 +288,9 @@ where
 /// operator construction, delegating to
 /// [`patched_fourier_transform_uniform_on_lanes`] on a single serial lane.
 /// Every level deterministically drops one input bit and fixes one output bit
-/// per active axis (filtered by `uniform.merge_refine.output_regions` when
-/// set), so no adaptive split probes or unsplit baselines are constructed
-/// (`stopped_regions == 0`). The returned `report().error_bound` tracks only
+/// per active axis (filtered by `uniform.merge_refine.output_regions` or
+/// `uniform.output_regions_by_spectator` when set), so no adaptive split
+/// probes or unsplit baselines are constructed (`stopped_regions == 0`). The returned `report().error_bound` tracks only
 /// the accumulated butterfly merge-level truncation error (`0.0` when no
 /// butterfly truncation runs or when `uniform.compute_error_bound` is `false`)
 /// and does not include unmeasured Stage 0 leaf operator application truncation

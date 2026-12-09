@@ -106,10 +106,103 @@ fn build_level_jobs_shares_sibling_subdomains_via_arc() {
     }
 
     let mut counters = MergeCounters::default();
-    let jobs = build_level_jobs(level, &geometry, 1, None, &mut counters).expect("build jobs");
+    let jobs = build_level_jobs(level, &geometry, 1, &OutputFilter::All, &mut counters)
+        .expect("build jobs");
     assert_eq!(jobs.len(), 2, "1D level 1 splits into 2 child output keys");
     assert!(
         Arc::ptr_eq(&jobs[0].siblings, &jobs[1].siblings),
         "sibling slice must be shared via Arc across child jobs"
     );
+}
+
+#[test]
+fn dynamic_spectator_batch_packing_packs_more_small_spectators_than_full_rows_in_triangular_fixture(
+) {
+    // 3-bit active axis => n_p = 8 output prefixes; 8 spectator groups where
+    // spectator s (0..8) keeps triangular-tip prefixes 0..=s (1..=8 outputs).
+    let depth = 3usize;
+    let n_p = 1usize << depth;
+    let selection: Vec<DynIndex> = (0..depth).map(|_| DynIndex::new_dyn(2)).collect();
+    let mut geometry = ScheduleGeometry::new(&selection, None).expect("geometry");
+    geometry.spectators = (0..n_p).map(|_| Projector::new()).collect();
+
+    let by_spectator: Vec<Vec<InputKey>> = (0..n_p)
+        .map(|s| (0..=s).map(|p| vec![(depth, p)]).collect())
+        .collect();
+    let tri_filter = OutputFilter::BySpectator(by_spectator);
+    let full_filter = OutputFilter::All;
+
+    // Test both unsplit active input (stage0_items = 1) and full-depth-split
+    // active input (stage0_items = 8).
+    let unsplit_keys: Vec<InputKey> = vec![vec![(0, 0)]];
+    let full_split_keys: Vec<InputKey> = (0..n_p).map(|i| vec![(depth, i)]).collect();
+
+    for (label, stage0_keys) in [
+        ("unsplit", &unsplit_keys),
+        ("full_depth_split", &full_split_keys),
+    ] {
+        let tri_work: Vec<Vec<usize>> = (0..n_p)
+            .map(|s| {
+                estimate_spectator_level_work(&geometry, depth, &tri_filter, s, stage0_keys.iter())
+            })
+            .collect();
+        let full_work: Vec<Vec<usize>> = (0..n_p)
+            .map(|s| {
+                estimate_spectator_level_work(&geometry, depth, &full_filter, s, stage0_keys.iter())
+            })
+            .collect();
+
+        // With 16 lanes, triangular-tip rows pack strictly more spectators than
+        // full rows even when the active input axis is split to full depth.
+        let tri_batch = next_spectator_batch_len(&tri_work, 16);
+        let full_batch = next_spectator_batch_len(&full_work, 16);
+        assert!(
+            tri_batch > full_batch,
+            "{label}: expected triangular tip batch ({tri_batch}) > full batch ({full_batch}); tri_work={tri_work:?}, full_work={full_work:?}"
+        );
+
+        // Estimate-vs-actual loop: sum of per-spectator estimates across all
+        // spectators matches the exact live butterfly item count at each level.
+        let estimated_totals: Vec<usize> = (0..depth)
+            .map(|lvl| tri_work.iter().map(|w| w[lvl]).sum())
+            .collect();
+        let expected_totals: Vec<usize> = if label == "unsplit" {
+            vec![12, 20, 36]
+        } else {
+            vec![48, 40, 36]
+        };
+        assert_eq!(
+            estimated_totals, expected_totals,
+            "{label}: estimate totals must match exact per-level work"
+        );
+    }
+
+    // Reversed-direction pin: at lane_budget = 4, smaller uniform rows ([2, 2])
+    // pack more spectators (2) than a heavy leading row ([8, 8]) (1).
+    assert_eq!(
+        next_spectator_batch_len(&[vec![2, 2], vec![2, 2], vec![2, 2]], 4),
+        2
+    );
+    assert_eq!(next_spectator_batch_len(&[vec![8, 8], vec![1, 1]], 4), 1);
+
+    // Mixed over-budget and under-budget rows drain cleanly to completion with
+    // batch = 1 for over-budget spectators.
+    let mut mixed = vec![
+        vec![64, 64],
+        vec![2, 2],
+        vec![2, 2],
+        vec![32, 32],
+        vec![1, 1],
+    ];
+    let mut batches = Vec::new();
+    while !mixed.is_empty() {
+        let take = next_spectator_batch_len(&mixed, 4);
+        assert!(take >= 1);
+        batches.push(take);
+        mixed.drain(..take);
+    }
+    assert_eq!(batches, vec![1, 2, 1, 1]);
+
+    // Empty pending list returns 0.
+    assert_eq!(next_spectator_batch_len(&[], 16), 0);
 }

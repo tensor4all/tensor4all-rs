@@ -2119,3 +2119,145 @@ fn uniform_stage0_leaf_qft_respects_truncation_bound() {
         "tightly capped serial vs _on_lanes parity diff expected 0.0"
     );
 }
+
+#[test]
+fn patched_fourier_transform_uniform_separable_triangular_spectator_filter() {
+    use std::collections::HashMap;
+    use tensor4all_quanticstransform::OutputRegion;
+
+    // 2D state with 3 bits per axis: axis 0 = sites[0..3], axis 1 = sites[3..6].
+    // Pass 1 transforms axis 0 with output_depth = 2 (n_p = 4 patches on axis 0).
+    // Pass 2 transforms axis 1 with output_depth = 2 and a spectator-keyed filter
+    // selecting the triangular region 0 <= p_0 <= p_1 < 4 (10 patches vs 16 full).
+    let sites: Vec<_> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let input = values(6);
+    let tree = chain(&sites, &input, &[0, 1, 2, 3, 4, 5]);
+    let state = partition(
+        &tree,
+        &[vec![(sites[0].clone(), 0)], vec![(sites[0].clone(), 1)]],
+    );
+    let axis0 = sites[0..3].to_vec();
+    let axis1 = sites[3..6].to_vec();
+    let depth = 2usize;
+    let n_p = 1usize << depth;
+    let expected_triangular = n_p * (n_p + 1) / 2;
+
+    let pass1_opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_depth: Some(depth),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let pass1 = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        std::slice::from_ref(&axis0),
+        FourierOptions::forward(),
+        &pass1_opts,
+    )
+    .unwrap()
+    .into_partition()
+    .unwrap();
+    assert_eq!(pass1.len(), n_p);
+
+    // Full-box pass 2 reference (16 patches).
+    let full_pass2 = patched_fourier_transform_uniform(
+        &pass1,
+        &0,
+        std::slice::from_ref(&axis1),
+        FourierOptions::forward(),
+        &pass1_opts,
+    )
+    .unwrap();
+    assert_eq!(full_pass2.report().region_count, n_p * n_p);
+
+    // Build spectator-keyed triangular filter over axis 0's reversed output bits
+    // (axis0[2] is MSB of p_0, axis0[1] is next bit).
+    let mut by_spectator: HashMap<Projector, Vec<OutputRegion>> = HashMap::new();
+    let mut triangular_projectors: Vec<Projector> = Vec::new();
+    for p0 in 0..n_p {
+        let b0 = (p0 >> 1) & 1;
+        let b1 = p0 & 1;
+        let spec_proj =
+            Projector::from_pairs([(axis0[2].clone(), b0), (axis0[1].clone(), b1)]).unwrap();
+        let regions: Vec<OutputRegion> = (p0..n_p).map(|p1| OutputRegion::new(depth, p1)).collect();
+        by_spectator.insert(spec_proj, regions);
+
+        for p1 in p0..n_p {
+            let c0 = (p1 >> 1) & 1;
+            let c1 = p1 & 1;
+            triangular_projectors.push(
+                Projector::from_pairs([
+                    (axis0[2].clone(), b0),
+                    (axis0[1].clone(), b1),
+                    (axis1[2].clone(), c0),
+                    (axis1[1].clone(), c1),
+                ])
+                .unwrap(),
+            );
+        }
+    }
+
+    let tri_opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_depth: Some(depth),
+            ..Default::default()
+        },
+        output_regions_by_spectator: Some(by_spectator),
+        ..Default::default()
+    };
+    let tri_serial = patched_fourier_transform_uniform(
+        &pass1,
+        &0,
+        std::slice::from_ref(&axis1),
+        FourierOptions::forward(),
+        &tri_opts,
+    )
+    .unwrap();
+    assert_eq!(tri_serial.report().region_count, expected_triangular);
+    assert_eq!(tri_serial.report().work_items_per_level, vec![4, 6, 10]);
+    assert!(tri_serial.report().peak_work_items < n_p * n_p);
+
+    let full_restricted_part = full_pass2
+        .into_partition()
+        .unwrap()
+        .restrict(&triangular_projectors)
+        .unwrap();
+    let full_restricted = full_restricted_part
+        .iter()
+        .map(|(_, sd)| sd.data().to_dense().unwrap())
+        .reduce(|acc, t| acc.add(&t).unwrap())
+        .unwrap();
+    let tri_dense = result_dense(&tri_serial);
+    let diff = tri_dense.sub(&full_restricted).unwrap().norm().unwrap();
+    assert!(
+        diff < 1e-12,
+        "separable triangular patched Fourier diverged from restricted full-box: diff={diff}"
+    );
+
+    for n_lanes in [1usize, 2, 4] {
+        let mut lanes =
+            TenferroLanes::new((0..n_lanes).map(|_| CpuEngine::serial()).collect()).unwrap();
+        let tri_lanes = patched_fourier_transform_uniform_on_lanes(
+            &mut lanes,
+            &pass1,
+            &0,
+            std::slice::from_ref(&axis1),
+            FourierOptions::forward(),
+            &tri_opts,
+        )
+        .unwrap();
+        assert_eq!(tri_lanes.report().region_count, expected_triangular);
+        assert_eq!(
+            tri_lanes.report().work_items_per_level,
+            tri_serial.report().work_items_per_level
+        );
+        let lane_dense = result_dense(&tri_lanes);
+        assert_eq!(
+            tri_dense.sub(&lane_dense).unwrap().norm().unwrap(),
+            0.0,
+            "lane parity mismatch for n_lanes={n_lanes}"
+        );
+    }
+}
