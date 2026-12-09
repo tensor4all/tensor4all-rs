@@ -292,9 +292,10 @@ where
 /// set), so no adaptive split probes or unsplit baselines are constructed
 /// (`stopped_regions == 0`). The returned `report().error_bound` tracks only
 /// the accumulated butterfly merge-level truncation error (`0.0` when no
-/// butterfly truncation runs) and does not include unmeasured Stage 0 leaf
-/// operator application truncation (so it can be `0.0` at
-/// `output_depth = Some(0)` even when Stage 0 truncates).
+/// butterfly truncation runs or when `uniform.compute_error_bound` is `false`)
+/// and does not include unmeasured Stage 0 leaf operator application truncation
+/// (so it can be `0.0` at `output_depth = Some(0)` even when Stage 0
+/// truncates).
 ///
 /// Leave `uniform.merge_refine.coordinate_groups` unset: the front end derives
 /// one [`CoordinateGroup`] per element of `axes`. For parallel lane execution,
