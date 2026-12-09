@@ -1,0 +1,2 @@
+- `tensor4all-partitionedtreetn`: add `item_sites: Option<&[DynIndex]>` grouping parameter to `partitioned_linsolve_on_lanes` (#1694).
+  Reuses `group_patch_keys` to group `LinsolveRoute::PatchLocal` patches into deterministic lane items by universally projected site coordinates, validates `item_sites` on both `PatchLocal` and `GlobalKrylov` routes with `InvalidItemSites`/`SiteIndexMismatch` errors, and preserves bit-for-bit parity with serial `partitioned_linsolve` across lane counts.
