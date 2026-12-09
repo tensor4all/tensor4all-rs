@@ -34,7 +34,8 @@ use tensor4all_treetn::{LinearOperator, TruncationOptions};
 
 use super::super::engine::{checked_add, MergeExecution};
 use super::super::target::{
-    apply_exact_subset_term_on_session, PreparedSubsetOperator, SubsetOperatorPlan,
+    apply_subset_term_with_truncation_on_session, PreparedSubsetOperator, SubsetOperatorPlan,
+    SubsetTermBinding,
 };
 use super::super::{finite, invalid, ReconstructionTarget, SubsetOperatorOptions};
 use super::{
@@ -65,16 +66,19 @@ use crate::{
 ///   max_bond_dim().is_none()`) keeps exact sums without SVD truncation, so
 ///   [`MergeRefineReport::error_bound`] stays `0.0`.
 /// - Setting `.with_svd_policy(...)` and/or `.with_max_bond_dim(...)` on
-///   `truncation` truncates each butterfly merge once towards `center` on the
-///   lane's explicit session and records the accumulated truncation error
-///   `‖sum − truncated‖_F` in [`MergeRefineReport::error_bound`] (combined in
+///   `truncation` bounds both Stage 0 leaf operator application and each
+///   butterfly merge towards `center` on the lane's explicit session.
+///   [`MergeRefineReport::error_bound`] records only the accumulated
+///   butterfly merge-level truncation error `‖sum − truncated‖_F` (combined in
 ///   L2 across disjoint output regions within each level and summed across
-///   levels by the triangle inequality).
+///   levels by the triangle inequality); Stage 0 leaf application truncation is
+///   unmeasured, so `error_bound` can be `0.0` at `output_depth = Some(0)` even
+///   when Stage 0 truncates.
 /// - `contraction.sum_engine` and `contraction.group_sum_limit_bytes` govern
 ///   exact sibling summation in each butterfly group. `contraction.contraction`
-///   is validated upfront and otherwise unused because Stage 0 applies the
-///   operator exactly and butterfly merges use `contraction.sum_engine` and
-///   `truncation`.
+///   is validated upfront and otherwise unused because Stage 0 uses zip-up
+///   application bounded by `truncation` and butterfly merges use
+///   `contraction.sum_engine` and `truncation`.
 /// - `merge_refine.merge_policy` must be [`MergePolicy::Exact`] and
 ///   `merge_refine.application` must be [`OperatorApplication::Exact`]; any
 ///   other value is rejected as invalid configuration.
@@ -115,9 +119,10 @@ pub struct UniformMergeRefineOptions<V> {
     /// Group-summation controls (`sum_engine` and `group_sum_limit_bytes`).
     /// `contraction.contraction` is validated upfront and otherwise unused.
     pub contraction: PartitionedContractionOptions,
-    /// Per-butterfly-group SVD truncation applied once at `center` after
-    /// summing siblings. [`TruncationOptions::default()`] means exact sum (no
-    /// SVD truncation).
+    /// SVD truncation applied during Stage 0 leaf operator application and
+    /// once at `center` after summing butterfly siblings.
+    /// [`TruncationOptions::default()`] means exact application and exact sums
+    /// (no SVD truncation).
     pub truncation: TruncationOptions,
     /// Whether to compute the local truncation residual `‖before − value‖_F`
     /// after each truncated butterfly merge and accumulate it into
@@ -425,23 +430,19 @@ where
 
 fn execute_stage0_job_on_session<V>(
     job: Stage0Job<V>,
-    operator: &LinearOperator<IdxTensor, V>,
-    input_pairs: &[(DynIndex, DynIndex)],
-    output_pairs: &[(DynIndex, DynIndex)],
-    selection: &[DynIndex],
+    binding: &SubsetTermBinding<'_, V>,
     geometry: &ScheduleGeometry,
+    truncation: &TruncationOptions,
     session: &mut Session<'_>,
 ) -> Result<Stage0Outcome<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let image = apply_exact_subset_term_on_session(
+    let image = apply_subset_term_with_truncation_on_session(
         &job.term,
         job.term_center,
-        operator,
-        input_pairs,
-        output_pairs,
-        selection,
+        binding,
+        truncation,
         session,
     )?;
 
@@ -756,10 +757,12 @@ where
 /// unsplit network (`stopped_regions == 0`). Each butterfly sibling group is
 /// summed in canonical `InputKey` order using `options.contraction.sum_engine`
 /// within `options.contraction.group_sum_limit_bytes`. When `options.truncation`
-/// sets a policy or bond cap, each merge is truncated once at `center` and
-/// [`MergeRefineReport::error_bound`] reports the accumulated truncation error
-/// (`0.0` when no truncation runs or when `options.compute_error_bound` is
-/// `false`).
+/// sets a policy or bond cap, it bounds both Stage 0 leaf operator application
+/// and each butterfly merge at `center`. [`MergeRefineReport::error_bound`]
+/// reports only the accumulated butterfly merge-level truncation error (`0.0`
+/// when no butterfly truncation runs or when `options.compute_error_bound` is
+/// `false`); Stage 0 leaf application truncation is unmeasured, so `error_bound`
+/// can be `0.0` at `output_depth = Some(0)` even when Stage 0 truncates.
 ///
 /// For caller-owned parallel lanes, call
 /// [`schedule_merge_refine_uniform_on_lanes`]. For adaptive error-budgeted
@@ -878,9 +881,11 @@ where
 /// [`schedule_merge_refine_uniform`]) when every lane runs a deterministic
 /// serial engine (such as `CpuEngine::serial()`), and errors are reported in
 /// canonical job order with cooperative cancellation of later jobs.
-/// [`MergeRefineReport::error_bound`] reports the accumulated truncation error
-/// (`0.0` when no truncation runs or when `options.compute_error_bound` is
-/// `false`).
+/// [`MergeRefineReport::error_bound`] reports only the accumulated butterfly
+/// merge-level truncation error (`0.0` when no butterfly truncation runs or
+/// when `options.compute_error_bound` is `false`); Stage 0 leaf application
+/// truncation is unmeasured, so `error_bound` can be `0.0` at
+/// `output_depth = Some(0)` even when Stage 0 truncates.
 ///
 /// # Errors
 ///
@@ -1014,14 +1019,18 @@ where
 
     let stage0_jobs = build_stage0_jobs(terms, centers, &plan.geometry)?;
     let applied_operator_count = stage0_jobs.len();
+    let stage0_binding = SubsetTermBinding {
+        operator: &fused_operator,
+        input_pairs: &input_pairs,
+        output_pairs: &output_pairs,
+        selection,
+    };
     let stage0_outcomes = run_jobs_on_lanes(lanes, stage0_jobs, |job, session| {
         execute_stage0_job_on_session(
             job,
-            &fused_operator,
-            &input_pairs,
-            &output_pairs,
-            selection,
+            &stage0_binding,
             &plan.geometry,
+            &options.truncation,
             session,
         )
     })?;

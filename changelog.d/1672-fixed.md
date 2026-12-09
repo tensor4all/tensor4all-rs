@@ -1,0 +1,1 @@
+- Bound Stage 0 leaf operator application in `schedule_merge_refine_uniform` and `schedule_merge_refine_uniform_on_lanes` using `options.truncation` (`svd_policy` and `max_bond_dim`) while keeping exact application when `TruncationOptions::default()` is used.
