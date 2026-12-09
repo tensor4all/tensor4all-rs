@@ -94,6 +94,7 @@ where
                 data: HashMap::new(),
                 coverage: self.coverage.clone(),
                 derived_regions: self.derived_regions.clone(),
+                site_indices: self.site_indices.clone(),
             });
         };
 
@@ -184,6 +185,7 @@ where
             data,
             coverage: self.coverage.clone(),
             derived_regions: self.derived_regions.clone(),
+            site_indices: self.site_indices.clone(),
         })
     }
 
@@ -609,6 +611,10 @@ where
             data,
             coverage: result_coverage,
             derived_regions: Vec::new(),
+            site_indices: self
+                .site_indices
+                .clone()
+                .or_else(|| other.site_indices.clone()),
         })
     }
 }

@@ -153,6 +153,8 @@ where
         } else {
             intersect_coverages(Some(selection), self.coverage())
         };
-        Ok(Self::from_subdomains(projected_patches)?.with_canonical_coverage(coverage))
+        Ok(Self::from_subdomains(projected_patches)?
+            .with_canonical_coverage(coverage)
+            .with_site_indices_if_none(self.site_indices_opt()))
     }
 }

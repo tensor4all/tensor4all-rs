@@ -537,6 +537,22 @@ where
     data: HashMap<Projector, SubDomainTreeTN<V>>,
     coverage: Option<Vec<Projector>>,
     derived_regions: Vec<DerivedRegion>,
+    site_indices: Option<Vec<DynIndex>>,
+}
+
+pub(crate) fn extract_ordered_site_indices<V>(patch: &SubDomainTreeTN<V>) -> Vec<DynIndex>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut node_names = patch.data().node_names();
+    node_names.sort();
+    let mut full_indices = Vec::new();
+    for name in &node_names {
+        if let Some(site_indices) = patch.data().node_site_indices(name) {
+            full_indices.extend(site_indices);
+        }
+    }
+    full_indices
 }
 
 impl<V> PartitionedTreeTN<V>
@@ -558,7 +574,21 @@ where
             data: HashMap::new(),
             coverage: None,
             derived_regions: Vec::new(),
+            site_indices: None,
         }
+    }
+
+    pub(crate) fn site_indices_opt(&self) -> Option<&[DynIndex]> {
+        self.site_indices.as_deref()
+    }
+
+    pub(crate) fn with_site_indices_if_none(mut self, site_indices: Option<&[DynIndex]>) -> Self {
+        if self.site_indices.is_none()
+            && let Some(indices) = site_indices
+        {
+            self.site_indices = Some(indices.to_vec());
+        }
+        self
     }
 
     /// Return the canonicalized derived-region records attached to this partition.
@@ -990,6 +1020,7 @@ where
         let references: Vec<_> = subdomains.iter().collect();
         validate_candidate_set(&references)?;
 
+        let site_indices = subdomains.first().map(extract_ordered_site_indices);
         let mut data = HashMap::with_capacity(subdomains.len());
         for subdomain in subdomains {
             let projector = subdomain.projector().clone();
@@ -1000,6 +1031,7 @@ where
             data,
             coverage: None,
             derived_regions: Vec::new(),
+            site_indices,
         })
     }
 
@@ -1038,6 +1070,7 @@ where
             ),
             "from_disjoint_subdomains requires pairwise disjoint projectors"
         );
+        let site_indices = subdomains.first().map(extract_ordered_site_indices);
         let data = subdomains
             .into_iter()
             .map(|subdomain| (subdomain.projector().clone(), subdomain))
@@ -1046,6 +1079,7 @@ where
             data,
             coverage: None,
             derived_regions: Vec::new(),
+            site_indices,
         })
     }
 
@@ -1772,6 +1806,7 @@ where
             data,
             coverage: self.coverage.clone(),
             derived_regions: self.derived_regions.clone(),
+            site_indices: self.site_indices.clone(),
         })
     }
 
@@ -2082,6 +2117,10 @@ where
             data,
             coverage: result_coverage,
             derived_regions: Vec::new(),
+            site_indices: self
+                .site_indices
+                .clone()
+                .or_else(|| other.site_indices.clone()),
         })
     }
 
@@ -2212,6 +2251,10 @@ where
             data,
             coverage: result_coverage,
             derived_regions: Vec::new(),
+            site_indices: self
+                .site_indices
+                .clone()
+                .or_else(|| other.site_indices.clone()),
         })
     }
 
@@ -3140,6 +3183,7 @@ where
         self.ordered_patches()
             .first()
             .map(|patch| patch.data().external_indices())
+            .or_else(|| self.site_indices.clone())
             .unwrap_or_default()
     }
 
@@ -3217,10 +3261,23 @@ where
             });
         }
         let derived_regions = canonicalize_derived_regions(derived_regions);
+        let site_indices = self.site_indices.as_ref().map(|indices| {
+            indices
+                .iter()
+                .map(|idx| {
+                    if idx == old_index {
+                        new_index.clone()
+                    } else {
+                        idx.clone()
+                    }
+                })
+                .collect()
+        });
         Ok(Self {
             data,
             coverage,
             derived_regions,
+            site_indices,
         })
     }
 

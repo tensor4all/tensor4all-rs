@@ -1,6 +1,11 @@
+use hataori_tenferro::TenferroLanes;
 use num_complex::Complex64;
-use tensor4all_core::{DynIndex, IdxTensor, TensorIndex};
-use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+use tenferro_cpu::CpuEngine;
+use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorIndex};
+use tensor4all_partitionedtreetn::{
+    truncate_adaptive, truncate_adaptive_on_lanes, BudgetAllocation, PartitionedTreeTN, Projector,
+    SubDomainTreeTN,
+};
 use tensor4all_treetn::TreeTN;
 
 fn assert_c64_slice_close(actual: &[Complex64], expected: &[Complex64], tol: f64) {
@@ -546,4 +551,147 @@ fn random_partitions_with_multiple_projected_sites_match_to_treetn_to_dense() {
             1e-11,
         );
     }
+}
+
+#[test]
+fn empty_partition_without_metadata_returns_rank_0_zero() {
+    let empty_new = PartitionedTreeTN::<usize>::new();
+    let d_f64 = empty_new.to_dense::<f64>().unwrap();
+    assert!(d_f64.external_indices().is_empty());
+    assert!(d_f64.dims().is_empty());
+    assert_eq!(d_f64.to_vec::<f64>().unwrap(), vec![0.0]);
+
+    let d_c64 = empty_new.to_dense::<Complex64>().unwrap();
+    assert!(d_c64.external_indices().is_empty());
+    assert!(d_c64.dims().is_empty());
+    assert_eq!(
+        d_c64.to_vec::<Complex64>().unwrap(),
+        vec![Complex64::new(0.0, 0.0)]
+    );
+
+    let empty_from_vec = PartitionedTreeTN::<usize>::from_subdomains(Vec::new()).unwrap();
+    let d_vec = empty_from_vec.to_dense::<f64>().unwrap();
+    assert!(d_vec.external_indices().is_empty());
+    assert!(d_vec.dims().is_empty());
+    assert_eq!(d_vec.to_vec::<f64>().unwrap(), vec![0.0]);
+}
+
+#[test]
+fn empty_partition_from_truncate_adaptive_preserves_site_indices_and_shape() {
+    let s0 = DynIndex::new_dyn(2);
+    let s1a = DynIndex::new_dyn(2);
+    let s1b = DynIndex::new_dyn(3);
+    let s2 = DynIndex::new_dyn(2);
+    let expected_axes = vec![s0.clone(), s1a.clone(), s1b.clone(), s2.clone()];
+    let total_len = 2 * 2 * 3 * 2;
+
+    let tree = build_complex_three_node_chain(
+        &s0,
+        &s1a,
+        &s1b,
+        &s2,
+        Complex64::new(1.0, 0.0),
+        Complex64::new(1.0, 0.0),
+    );
+    let patch =
+        SubDomainTreeTN::new(tree, Projector::from_pairs([(s1b.clone(), 0)]).unwrap()).unwrap();
+    let partition = PartitionedTreeTN::from_subdomain(patch).unwrap();
+
+    // Volume allocation with cutoff = 1.0 drops all patches, producing an empty
+    // partition that still knows its full site-index layout.
+    let emptied =
+        truncate_adaptive(&partition, &0usize, 1.0, BudgetAllocation::Volume, None).unwrap();
+    assert!(emptied.is_empty());
+    assert_eq!(emptied.external_indices(), expected_axes);
+
+    let dense_c64 = emptied.to_dense::<Complex64>().unwrap();
+    assert_eq!(dense_c64.external_indices(), expected_axes);
+    assert_eq!(dense_c64.dims(), vec![2, 2, 3, 2]);
+    assert_eq!(
+        dense_c64.to_vec::<Complex64>().unwrap(),
+        vec![Complex64::new(0.0, 0.0); total_len]
+    );
+
+    let dense_f64 = emptied.to_dense::<f64>().unwrap();
+    assert_eq!(dense_f64.external_indices(), expected_axes);
+    assert_eq!(dense_f64.dims(), vec![2, 2, 3, 2]);
+    assert_eq!(dense_f64.to_vec::<f64>().unwrap(), vec![0.0_f64; total_len]);
+
+    // Lanes counterpart also preserves site-index metadata when all patches drop.
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let emptied_lanes = truncate_adaptive_on_lanes(
+        &mut lanes,
+        &partition,
+        &0usize,
+        1.0,
+        BudgetAllocation::Volume,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(emptied_lanes.is_empty());
+    let dense_lanes = emptied_lanes.to_dense::<f64>().unwrap();
+    assert_eq!(dense_lanes.external_indices(), expected_axes);
+    assert_eq!(
+        dense_lanes.to_vec::<f64>().unwrap(),
+        vec![0.0_f64; total_len]
+    );
+}
+
+#[test]
+fn empty_partition_from_restrict_and_metadata_preserving_ops() {
+    let s0 = DynIndex::new_dyn(2);
+    let s1a = DynIndex::new_dyn(2);
+    let s1b = DynIndex::new_dyn(3);
+    let s2 = DynIndex::new_dyn(2);
+    let expected_axes = vec![s0.clone(), s1a.clone(), s1b.clone(), s2.clone()];
+    let total_len = 2 * 2 * 3 * 2;
+
+    let tree = build_complex_three_node_chain(
+        &s0,
+        &s1a,
+        &s1b,
+        &s2,
+        Complex64::new(1.0, -0.5),
+        Complex64::new(0.5, 0.25),
+    );
+    let patch =
+        SubDomainTreeTN::new(tree, Projector::from_pairs([(s1b.clone(), 0)]).unwrap()).unwrap();
+    let partition = PartitionedTreeTN::from_subdomain(patch).unwrap();
+
+    // Restricting to a disjoint coordinate leaves no stored patches; clearing
+    // partial coverage declares the whole domain known-zero while keeping metadata.
+    let restricted = partition
+        .restrict(&[Projector::from_pairs([(s1b.clone(), 1)]).unwrap()])
+        .unwrap();
+    assert!(restricted.is_empty());
+    let full_zero = restricted.clear_coverage();
+    let dense = full_zero.to_dense::<f64>().unwrap();
+    assert_eq!(dense.external_indices(), expected_axes);
+    assert_eq!(dense.to_vec::<f64>().unwrap(), vec![0.0_f64; total_len]);
+
+    // `scale`, `scale_on_lanes`, and `replaceind` preserve/update recorded metadata.
+    let scaled = full_zero.scale(AnyScalar::new_real(3.0)).unwrap();
+    assert_eq!(
+        scaled.to_dense::<f64>().unwrap().external_indices(),
+        expected_axes
+    );
+
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let scaled_lanes = full_zero
+        .scale_on_lanes(AnyScalar::new_real(3.0), &mut lanes)
+        .unwrap();
+    assert_eq!(
+        scaled_lanes.to_dense::<f64>().unwrap().external_indices(),
+        expected_axes
+    );
+
+    let s2_new = DynIndex::new_dyn(2);
+    let renamed = full_zero.replaceind(&s2, &s2_new).unwrap();
+    let renamed_dense = renamed.to_dense::<f64>().unwrap();
+    assert_eq!(renamed_dense.external_indices(), vec![s0, s1a, s1b, s2_new]);
+    assert_eq!(
+        renamed_dense.to_vec::<f64>().unwrap(),
+        vec![0.0_f64; total_len]
+    );
 }

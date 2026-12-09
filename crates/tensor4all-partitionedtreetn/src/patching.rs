@@ -1326,7 +1326,9 @@ where
     partitioned.validate_contents()?;
     let coverage = partitioned.coverage().map(|cov| cov.to_vec());
     if partitioned.is_empty() {
-        return Ok(PartitionedTreeTN::new().with_canonical_coverage(coverage));
+        return Ok(PartitionedTreeTN::new()
+            .with_canonical_coverage(coverage)
+            .with_site_indices_if_none(partitioned.site_indices_opt()));
     }
 
     let template = partitioned
@@ -1343,7 +1345,9 @@ where
             truncate_adaptive_norm(partitioned, center, cutoff, max_bond_dim, records)?
         }
     };
-    Ok(truncated.with_canonical_coverage(coverage))
+    Ok(truncated
+        .with_canonical_coverage(coverage)
+        .with_site_indices_if_none(partitioned.site_indices_opt()))
 }
 
 /// Volume allocation: absolute, volume-proportional squared-tail budgets.
