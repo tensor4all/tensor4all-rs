@@ -114,6 +114,7 @@ use crate::{
 /// assert!(options.truncation.svd_policy().is_none());
 /// assert!(options.truncation.max_bond_dim().is_none());
 /// assert!(options.compute_error_bound);
+/// assert!(options.output_regions_by_spectator.is_none());
 /// ```
 #[derive(Debug, Clone)]
 pub struct UniformMergeRefineOptions<V> {
@@ -149,8 +150,10 @@ pub struct UniformMergeRefineOptions<V> {
     /// are pruned completely (including in Stage 0).
     ///
     /// Mutually exclusive with `merge_refine.output_regions`: setting both
-    /// returns [`PartitionedTreeTNError::InvalidOptions`]. Keys must constrain
-    /// only spectator indices (no selected axis indices).
+    /// returns [`PartitionedTreeTNError::InvalidOptions`]. Every key must
+    /// constrain only spectator indices and match one of the realized disjoint
+    /// spectator cells of the preimage; unknown or selected-axis keys return
+    /// [`PartitionedTreeTNError::InvalidOptions`].
     pub output_regions_by_spectator: Option<HashMap<Projector, Vec<OutputRegion>>>,
 }
 
@@ -236,9 +239,12 @@ fn estimate_spectator_level_work<'a>(
 }
 
 /// Return how many contiguous spectators from the front of `work_per_spectator`
-/// to pack into the next batch (always at least 1 when non-empty): keep adding
-/// spectators while at least one level is below `lane_budget` and no level
-/// exceeds `2 * lane_budget`.
+/// to pack into the next batch (always at least 1 when non-empty).
+///
+/// Invariant: each added spectator after the first keeps every level's
+/// accumulated work `<= 2 * lane_budget.max(1)` (`cap`), and packing stops as
+/// soon as every level has reached at least `lane_budget.max(1)` or the next
+/// spectator would push any level above `cap`.
 fn next_spectator_batch_len(work_per_spectator: &[Vec<usize>], lane_budget: usize) -> usize {
     if work_per_spectator.is_empty() {
         return 0;
@@ -423,6 +429,15 @@ where
         RawFilter::All => OutputFilter::All,
         RawFilter::Uniform(wanted) => OutputFilter::Uniform(wanted),
         RawFilter::BySpectator(map) => {
+            let mut keys: Vec<&Projector> = map.keys().collect();
+            keys.sort_by(|left, right| left.canonical_cmp(right));
+            for key in keys {
+                if !geometry.spectators.contains(key) {
+                    return Err(invalid(
+                        "every key in output_regions_by_spectator must match a realized spectator cell of the preimage",
+                    ));
+                }
+            }
             let by_spectator = geometry
                 .spectators
                 .iter()

@@ -116,7 +116,8 @@ fn build_level_jobs_shares_sibling_subdomains_via_arc() {
 }
 
 #[test]
-fn dynamic_spectator_batch_packing_saturates_lanes_on_triangular_work() {
+fn dynamic_spectator_batch_packing_packs_more_small_spectators_than_full_rows_in_triangular_fixture(
+) {
     // 3-bit active axis => n_p = 8 output prefixes; 8 spectator groups where
     // spectator s (0..8) keeps triangular-tip prefixes 0..=s (1..=8 outputs).
     let depth = 3usize;
@@ -159,9 +160,49 @@ fn dynamic_spectator_batch_packing_saturates_lanes_on_triangular_work() {
             tri_batch > full_batch,
             "{label}: expected triangular tip batch ({tri_batch}) > full batch ({full_batch}); tri_work={tri_work:?}, full_work={full_work:?}"
         );
+
+        // Estimate-vs-actual loop: sum of per-spectator estimates across all
+        // spectators matches the exact live butterfly item count at each level.
+        let estimated_totals: Vec<usize> = (0..depth)
+            .map(|lvl| tri_work.iter().map(|w| w[lvl]).sum())
+            .collect();
+        let expected_totals: Vec<usize> = if label == "unsplit" {
+            vec![12, 20, 36]
+        } else {
+            vec![48, 40, 36]
+        };
+        assert_eq!(
+            estimated_totals, expected_totals,
+            "{label}: estimate totals must match exact per-level work"
+        );
     }
 
-    // Edge cases: empty pending list and single spectator exceeding budget.
+    // Reversed-direction pin: at lane_budget = 4, smaller uniform rows ([2, 2])
+    // pack more spectators (2) than a heavy leading row ([8, 8]) (1).
+    assert_eq!(
+        next_spectator_batch_len(&[vec![2, 2], vec![2, 2], vec![2, 2]], 4),
+        2
+    );
+    assert_eq!(next_spectator_batch_len(&[vec![8, 8], vec![1, 1]], 4), 1);
+
+    // Mixed over-budget and under-budget rows drain cleanly to completion with
+    // batch = 1 for over-budget spectators.
+    let mut mixed = vec![
+        vec![64, 64],
+        vec![2, 2],
+        vec![2, 2],
+        vec![32, 32],
+        vec![1, 1],
+    ];
+    let mut batches = Vec::new();
+    while !mixed.is_empty() {
+        let take = next_spectator_batch_len(&mixed, 4);
+        assert!(take >= 1);
+        batches.push(take);
+        mixed.drain(..take);
+    }
+    assert_eq!(batches, vec![1, 2, 1, 1]);
+
+    // Empty pending list returns 0.
     assert_eq!(next_spectator_batch_len(&[], 16), 0);
-    assert_eq!(next_spectator_batch_len(&[vec![64, 64], vec![1, 1]], 16), 1);
 }

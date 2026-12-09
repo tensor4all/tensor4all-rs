@@ -1937,4 +1937,45 @@ fn uniform_output_regions_by_spectator_edge_cases_and_validation() {
         err_region,
         Err(PartitionedTreeTNError::InvalidOptions { .. })
     ));
+
+    // 6. Unknown spectator key (unrelated index or mismatched cell) is rejected.
+    let unrelated = DynIndex::new_dyn(2);
+    let mut unknown_site_key = HashMap::new();
+    unknown_site_key.insert(
+        Projector::from_pairs([(unrelated, 0)]).unwrap(),
+        vec![OutputRegion::new(1, 0)],
+    );
+    let err_unknown_site = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            output_regions_by_spectator: Some(unknown_site_key),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        err_unknown_site,
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
+
+    let mut bare_key = HashMap::new();
+    bare_key.insert(Projector::new(), vec![OutputRegion::new(1, 0)]);
+    let err_bare_key = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            output_regions_by_spectator: Some(bare_key),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        err_bare_key,
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
 }
