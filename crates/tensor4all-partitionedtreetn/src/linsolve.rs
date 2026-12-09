@@ -24,6 +24,7 @@ use tensor4all_treetn::{
 };
 
 use crate::error::{PartitionedTreeTNError, Result};
+use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
 use crate::partitioned_tree_tn::coverage::ensure_covered;
 use crate::partitioned_tree_tn::{group_patch_keys, template_site_positions, PartitionedTreeTN};
 use crate::projector::Projector;
@@ -653,6 +654,23 @@ where
                 .collect()
         })
         .collect();
+    let (dispatch_groups, dispatch_order) =
+        reorder_for_lpt(lanes.lane_count(), grouped_indices, |group| {
+            group.iter().fold(WorkCost::ZERO, |acc, &patch_idx| {
+                let Some(&(proj, rhs_patch)) = patches.get(patch_idx) else {
+                    return acc;
+                };
+                let op_cost = diag_blocks
+                    .get(proj)
+                    .map_or(WorkCost::ZERO, |op| WorkCost::of_subdomain(op));
+                let init_cost = init
+                    .get(proj)
+                    .map_or(WorkCost::ZERO, WorkCost::of_subdomain);
+                acc.add(op_cost)
+                    .add(WorkCost::of_subdomain(rhs_patch))
+                    .add(init_cost)
+            })
+        });
     let first_error_idx = AtomicUsize::new(usize::MAX);
 
     let inv_a0 = if options.a0.is_zero() {
@@ -663,7 +681,7 @@ where
     type PatchSlot<V> = (usize, Option<Result<PatchSolveOutput<V>>>);
     let outcome = map_in_lanes(
         lanes,
-        grouped_indices,
+        dispatch_groups,
         |group_patch_indices, lane| -> std::result::Result<Vec<PatchSlot<V>>, String> {
             tensor4all_tensorbackend::with_lane_scope(|| {
                 let mut session = Session::new(lane);
@@ -753,7 +771,7 @@ where
     );
 
     let per_group = match outcome {
-        Ok(results) => results,
+        Ok(results) => restore_canonical_order(dispatch_order, results)?,
         Err(error) => {
             return Err(PartitionedTreeTNError::LaneFanOut {
                 message: format!("the lane executor failed: {error}"),

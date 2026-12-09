@@ -17,6 +17,7 @@ use super::{
     PartitionedTreeTN, ProjectorIndex, AUTOMATIC_REFINEMENT_LIMIT,
 };
 use crate::error::{PartitionedTreeTNError, Result};
+use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::{
     validate_group_sum_options, validate_session_contraction_options, SubDomainTreeTN,
@@ -539,12 +540,23 @@ where
         let items = group_output_items(&site_positions, groups, item_sites)?;
         let indexed_items: Vec<(usize, Vec<OutputGroup<'_, V>>)> =
             items.into_iter().enumerate().collect();
+        let (dispatch_items, dispatch_order) =
+            reorder_for_lpt(lanes.lane_count(), indexed_items, |(_, output_groups)| {
+                output_groups
+                    .iter()
+                    .fold(WorkCost::ZERO, |acc, (_, pairs)| {
+                        pairs.iter().fold(acc, |acc, (left, right)| {
+                            acc.add(WorkCost::of_subdomain(left))
+                                .add(WorkCost::of_subdomain(right))
+                        })
+                    })
+            });
         let duplicate_options = truncation_options_from_contraction(&options);
         let first_error_idx = AtomicUsize::new(usize::MAX);
 
         let outcome = map_in_lanes(
             lanes,
-            indexed_items,
+            dispatch_items,
             |(item_idx, output_groups),
              lane|
              -> std::result::Result<Option<Result<Vec<SubDomainTreeTN<V>>>>, String> {
@@ -648,7 +660,7 @@ where
         );
 
         let per_item = match outcome {
-            Ok(results) => results,
+            Ok(results) => restore_canonical_order(dispatch_order, results)?,
             Err(error) => {
                 return Err(PartitionedTreeTNError::LaneFanOut {
                     message: format!("the lane executor failed: {error}"),

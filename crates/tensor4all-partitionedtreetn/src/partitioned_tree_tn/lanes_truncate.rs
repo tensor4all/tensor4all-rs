@@ -3,16 +3,16 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::sync::Mutex;
 
-use hataori::{map_in_lanes, MapInError};
 use hataori_tenferro::TenferroLanes;
 use tensor4all_core::{DynIndex, SvdTruncationPolicy};
 use tensor4all_treetn::TruncationOptions;
 
 use super::lanes_add::{group_patch_keys, patch_logical_key, template_site_positions};
+use super::lanes_map::run_in_lanes_lpt;
 use super::{ensure_center, PartitionedTreeTN};
 use crate::error::{PartitionedTreeTNError, Result};
+use crate::lpt::WorkCost;
 use crate::patching::{
     checked_finite_sum, subdomain_volume, validate_adaptive_truncation_options, BudgetAllocation,
 };
@@ -30,32 +30,6 @@ fn truncation_options(
         options = options.with_max_bond_dim(cap);
     }
     options
-}
-
-fn extract_lane_error<T>(
-    outcome: std::result::Result<T, MapInError>,
-    errors: Mutex<Vec<Option<PartitionedTreeTNError>>>,
-) -> Result<T> {
-    match outcome {
-        Ok(results) => Ok(results),
-        Err(MapInError::Callback(error)) => {
-            let stored = errors
-                .into_inner()
-                .unwrap_or_default()
-                .into_iter()
-                .flatten()
-                .next();
-            match stored {
-                Some(err) => Err(err),
-                None => Err(PartitionedTreeTNError::LaneFanOut {
-                    message: format!("a lane callback failed without a recorded error: {error}"),
-                }),
-            }
-        }
-        Err(error) => Err(PartitionedTreeTNError::LaneFanOut {
-            message: format!("the lane executor failed: {error}"),
-        }),
-    }
 }
 
 /// Truncate every patch adaptively on caller-owned scheduler lanes.
@@ -228,49 +202,40 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     // Phase 1: compute per-patch volume and norm_squared on lanes.
-    let indexed_groups: Vec<(usize, Vec<Projector>)> = groups.into_iter().enumerate().collect();
-    let norm_errors: Mutex<Vec<Option<PartitionedTreeTNError>>> =
-        Mutex::new((0..indexed_groups.len()).map(|_| None).collect());
-
-    let norm_outcome = map_in_lanes(lanes, indexed_groups, |(group_idx, keys), lane| {
-        tensor4all_tensorbackend::with_lane_scope(|| {
-            let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
-            let record_err = |err: PartitionedTreeTNError| -> String {
-                let msg = err.to_string();
-                if let Ok(mut slots) = norm_errors.lock()
-                    && let Some(slot) = slots.get_mut(group_idx)
-                {
-                    *slot = Some(err);
-                }
-                msg
-            };
+    let norm_results = run_in_lanes_lpt(
+        lanes,
+        groups,
+        |keys| {
+            keys.iter().fold(WorkCost::ZERO, |acc, projector| {
+                acc.add(
+                    partitioned
+                        .data
+                        .get(projector)
+                        .map_or(WorkCost::ZERO, WorkCost::of_subdomain),
+                )
+            })
+        },
+        |keys, session| {
             let mut group_stats: Vec<(Projector, usize, f64)> = Vec::with_capacity(keys.len());
             for projector in keys {
                 let Some(subdomain) = partitioned.data.get(&projector) else {
                     continue;
                 };
-                let volume = match subdomain_volume(subdomain) {
-                    Ok(v) => v,
-                    Err(err) => return Err(record_err(err)),
-                };
+                let volume = subdomain_volume(subdomain)?;
                 let mut data = subdomain.data().clone();
-                let norm_squared = match data
-                    .norm_squared_on_session(&mut session)
-                    .map_err(PartitionedTreeTNError::from)
-                {
-                    Ok(ns) => ns,
-                    Err(err) => return Err(record_err(err)),
-                };
+                let norm_squared = data
+                    .norm_squared_on_session(session)
+                    .map_err(PartitionedTreeTNError::from)?;
                 if !norm_squared.is_finite() {
-                    return Err(record_err(PartitionedTreeTNError::NonFiniteAdaptiveValue));
+                    return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
                 }
                 group_stats.push((projector, volume, norm_squared));
             }
             Ok(group_stats)
-        })
-    });
+        },
+    )?;
     let grouped_stats: Vec<Vec<(Projector, usize, f64)>> =
-        extract_lane_error(norm_outcome, norm_errors)?;
+        norm_results.into_iter().collect::<Result<Vec<_>>>()?;
 
     // Sort a flat view by `patch_logical_key` so `total_norm_squared` is
     // summed in the exact same order regardless of lane count, `item_sites`
@@ -319,23 +284,20 @@ where
     }
 
     // Phase 2: truncate retained patches on lanes, keeping the same `item_sites` grouping.
-    let indexed_work: Vec<(usize, Vec<(Projector, f64)>)> =
-        work_groups.into_iter().enumerate().collect();
-    let trunc_errors: Mutex<Vec<Option<PartitionedTreeTNError>>> =
-        Mutex::new((0..indexed_work.len()).map(|_| None).collect());
-
-    let trunc_outcome = map_in_lanes(lanes, indexed_work, |(group_idx, items), lane| {
-        tensor4all_tensorbackend::with_lane_scope(|| {
-            let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
-            let record_err = |err: PartitionedTreeTNError| -> String {
-                let msg = err.to_string();
-                if let Ok(mut slots) = trunc_errors.lock()
-                    && let Some(slot) = slots.get_mut(group_idx)
-                {
-                    *slot = Some(err);
-                }
-                msg
-            };
+    let trunc_results = run_in_lanes_lpt(
+        lanes,
+        work_groups,
+        |items| {
+            items.iter().fold(WorkCost::ZERO, |acc, (projector, _)| {
+                acc.add(
+                    partitioned
+                        .data
+                        .get(projector)
+                        .map_or(WorkCost::ZERO, WorkCost::of_subdomain),
+                )
+            })
+        },
+        |items, session| {
             let mut results: Vec<(Projector, SubDomainTreeTN<V>)> = Vec::with_capacity(items.len());
             for (projector, local_cutoff_squared) in items {
                 let Some(subdomain) = partitioned.data.get(&projector) else {
@@ -347,19 +309,14 @@ where
                     .with_discarded_tail_sum()
                     .with_absolute();
                 let options = truncation_options(policy, max_bond_dim);
-                if let Err(err) = patch.truncate_on_session(center, options, &mut session) {
-                    return Err(record_err(err));
-                }
-                let patch = match patch.with_budget_squared(local_cutoff_squared) {
-                    Ok(p) => p,
-                    Err(err) => return Err(record_err(err)),
-                };
+                patch.truncate_on_session(center, options, session)?;
+                let patch = patch.with_budget_squared(local_cutoff_squared)?;
                 results.push((projector, patch));
             }
             Ok(results)
-        })
-    });
-    let results = extract_lane_error(trunc_outcome, trunc_errors)?;
+        },
+    )?;
+    let results = trunc_results.into_iter().collect::<Result<Vec<_>>>()?;
 
     let mut data = HashMap::with_capacity(partitioned.data.len());
     for (projector, patch) in results.into_iter().flatten() {
@@ -383,27 +340,26 @@ fn truncate_adaptive_norm_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let indexed_groups: Vec<(usize, Vec<Projector>)> = groups.into_iter().enumerate().collect();
-    let errors: Mutex<Vec<Option<PartitionedTreeTNError>>> =
-        Mutex::new((0..indexed_groups.len()).map(|_| None).collect());
     let policy = SvdTruncationPolicy::new(cutoff)
         .with_squared_values()
         .with_discarded_tail_sum()
         .with_relative();
     let options = truncation_options(policy, max_bond_dim);
 
-    let outcome = map_in_lanes(lanes, indexed_groups, |(group_idx, keys), lane| {
-        tensor4all_tensorbackend::with_lane_scope(|| {
-            let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
-            let record_err = |err: PartitionedTreeTNError| -> String {
-                let msg = err.to_string();
-                if let Ok(mut slots) = errors.lock()
-                    && let Some(slot) = slots.get_mut(group_idx)
-                {
-                    *slot = Some(err);
-                }
-                msg
-            };
+    let outcome = run_in_lanes_lpt(
+        lanes,
+        groups,
+        |keys| {
+            keys.iter().fold(WorkCost::ZERO, |acc, projector| {
+                acc.add(
+                    partitioned
+                        .data
+                        .get(projector)
+                        .map_or(WorkCost::ZERO, WorkCost::of_subdomain),
+                )
+            })
+        },
+        |keys, session| {
             let mut results: Vec<(Projector, SubDomainTreeTN<V>)> = Vec::with_capacity(keys.len());
             for projector in keys {
                 let Some(subdomain) = partitioned.data.get(&projector) else {
@@ -411,25 +367,19 @@ where
                 };
                 let mut patch = subdomain.clone();
                 let mut data = patch.data().clone();
-                let norm_squared = match data
-                    .norm_squared_on_session(&mut session)
-                    .map_err(PartitionedTreeTNError::from)
-                {
-                    Ok(ns) => ns,
-                    Err(err) => return Err(record_err(err)),
-                };
+                let norm_squared = data
+                    .norm_squared_on_session(session)
+                    .map_err(PartitionedTreeTNError::from)?;
                 if !norm_squared.is_finite() {
-                    return Err(record_err(PartitionedTreeTNError::NonFiniteAdaptiveValue));
+                    return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
                 }
-                if let Err(err) = patch.truncate_on_session(center, options, &mut session) {
-                    return Err(record_err(err));
-                }
+                patch.truncate_on_session(center, options, session)?;
                 results.push((projector, patch.without_budget_squared()));
             }
             Ok(results)
-        })
-    });
-    let results = extract_lane_error(outcome, errors)?;
+        },
+    )?;
+    let results = outcome.into_iter().collect::<Result<Vec<_>>>()?;
 
     let mut data = HashMap::with_capacity(partitioned.data.len());
     for (projector, patch) in results.into_iter().flatten() {

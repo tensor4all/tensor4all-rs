@@ -20,6 +20,7 @@ use super::application::{certified_failure, LeafApplication, PreparedLeafApplica
 mod product;
 use super::engine::{ensure_untracked_tree, host_session, MergeExecution};
 use super::{finite, invalid, SubsetOperatorOptions};
+use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
 use crate::subdomain_tree_tn::{
     ensure_center, ensure_same_dtype, ensure_same_topology, ensure_same_tree_structure,
     sort_by_patch_order, PatchOrderKey,
@@ -249,14 +250,18 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         for patch in &patches {
             patch.ensure_norm_supported()?;
         }
-        let outcome = map_in_lanes(lanes, patches.clone(), |patch, lane| {
+        let (dispatch_patches, dispatch_order) =
+            reorder_for_lpt(lanes.lane_count(), patches.clone(), |patch| {
+                WorkCost::of_subdomain(patch)
+            });
+        let outcome = map_in_lanes(lanes, dispatch_patches, |patch, lane| {
             tensor4all_tensorbackend::with_lane_scope(|| {
                 let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
                 Ok::<_, String>(patch.norm_on_session(&mut session).and_then(finite))
             })
         });
         let norms: Vec<Result<f64>> = match outcome {
-            Ok(results) => results,
+            Ok(results) => restore_canonical_order(dispatch_order, results)?,
             Err(MapInError::Callback(error)) => {
                 return Err(PartitionedTreeTNError::LaneFanOut {
                     message: format!("a lane callback failed unexpectedly: {error}"),
