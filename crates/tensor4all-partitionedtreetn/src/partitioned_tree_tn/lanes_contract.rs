@@ -18,7 +18,9 @@ use super::{
 };
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
-use crate::subdomain_tree_tn::{validate_session_contraction_options, SubDomainTreeTN};
+use crate::subdomain_tree_tn::{
+    validate_group_sum_options, validate_session_contraction_options, SubDomainTreeTN,
+};
 
 #[cfg(test)]
 pub(super) static LANE_CONTRACTED_PAIRS: AtomicUsize = AtomicUsize::new(0);
@@ -162,9 +164,9 @@ where
     /// This is the lanes counterpart of [`Self::contract`]: it performs the
     /// same validation, automatic operand refinement when needed (via
     /// explicit-session projection on `lanes`), compatible pair grouping by
-    /// output projector, exact per-group summation in canonical pair order,
-    /// single per-group truncation, and derived coverage propagation, while
-    /// executing every tensor contraction, exact sum, truncation, and
+    /// output projector, per-group summation in canonical pair order according
+    /// to `options.group_sum`, and derived coverage propagation, while
+    /// executing every tensor contraction, group sum, truncation, and
     /// refinement projection on each lane's explicit [`Session`] so no stage
     /// enters the process-global execution backend.
     ///
@@ -474,12 +476,11 @@ where
         item_sites: Option<&[DynIndex]>,
         lanes: &mut TenferroLanes,
     ) -> Result<Self> {
-        let PartitionedContractionOptions {
-            contraction: options,
-            sum_engine,
-            group_sum_limit_bytes,
-        } = options;
+        let group_sum = options.resolved_group_sum();
+        let group_sum_limit_bytes = options.group_sum_limit_bytes;
+        let options = options.contraction;
         validate_session_contraction_options(&options)?;
+        validate_group_sum_options(group_sum, &options)?;
         self.validate_contents()?;
         other.validate_contents()?;
         nonempty_templates(self, other)?;
@@ -615,19 +616,18 @@ where
                                 continue;
                             }
                             let terms: Vec<_> = contributions.iter().map(|(_, _, s)| s).collect();
-                            SubDomainTreeTN::ensure_exact_sum_within(
+                            SubDomainTreeTN::ensure_group_sum_within(
                                 &terms,
+                                group_sum,
+                                &options,
                                 group_sum_limit_bytes,
                                 "contract",
                             )?;
-                            let mut combined = SubDomainTreeTN::exact_sum_checked_on_session(
+                            let combined = SubDomainTreeTN::sum_group_checked_on_session(
                                 &terms,
-                                sum_engine,
-                                &mut session,
-                            )?;
-                            combined.truncate_on_session(
                                 center,
-                                duplicate_options,
+                                group_sum,
+                                &options,
                                 &mut session,
                             )?;
                             item_subdomains.push(combined);

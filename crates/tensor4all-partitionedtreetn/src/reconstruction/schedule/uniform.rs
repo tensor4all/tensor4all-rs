@@ -74,11 +74,12 @@ use crate::{
 ///   levels by the triangle inequality); Stage 0 leaf application truncation is
 ///   unmeasured, so `error_bound` can be `0.0` at `output_depth = Some(0)` even
 ///   when Stage 0 truncates.
-/// - `contraction.sum_engine` and `contraction.group_sum_limit_bytes` govern
-///   exact sibling summation in each butterfly group. `contraction.contraction`
-///   is validated upfront and otherwise unused because Stage 0 uses zip-up
-///   application bounded by `truncation` and butterfly merges use
-///   `contraction.sum_engine` and `truncation`.
+/// - `contraction.group_sum` (must be [`GroupSum::Exact`](crate::GroupSum::Exact))
+///   and `contraction.group_sum_limit_bytes` govern exact sibling summation in
+///   each butterfly group. `contraction.contraction` is validated upfront and
+///   otherwise unused because Stage 0 uses zip-up application bounded by
+///   `truncation` and butterfly merges use `contraction.group_sum` and
+///   `truncation`.
 /// - `merge_refine.merge_policy` must be [`MergePolicy::Exact`] and
 ///   `merge_refine.application` must be [`OperatorApplication::Exact`]; any
 ///   other value is rejected as invalid configuration.
@@ -90,7 +91,7 @@ use crate::{
 ///     reconstruction::{
 ///         CoverageContract, MergePolicy, OperatorApplication, UniformMergeRefineOptions,
 ///     },
-///     SumEngine, DEFAULT_GROUP_SUM_LIMIT_BYTES,
+///     GroupSum, SumEngine, DEFAULT_GROUP_SUM_LIMIT_BYTES,
 /// };
 ///
 /// let options = UniformMergeRefineOptions::<usize>::default();
@@ -101,7 +102,10 @@ use crate::{
 ///     OperatorApplication::Exact
 /// ));
 /// assert_eq!(options.merge_refine.coverage, CoverageContract::Complete);
-/// assert_eq!(options.contraction.sum_engine, SumEngine::Binary);
+/// assert_eq!(
+///     options.contraction.group_sum,
+///     GroupSum::Exact(SumEngine::Binary)
+/// );
 /// assert_eq!(
 ///     options.contraction.group_sum_limit_bytes,
 ///     DEFAULT_GROUP_SUM_LIMIT_BYTES
@@ -116,7 +120,8 @@ pub struct UniformMergeRefineOptions<V> {
     /// limits. `merge_policy` must be [`MergePolicy::Exact`] and `application`
     /// must be [`OperatorApplication::Exact`].
     pub merge_refine: MergeRefineOptions<V>,
-    /// Group-summation controls (`sum_engine` and `group_sum_limit_bytes`).
+    /// Group-summation controls (`group_sum` and `group_sum_limit_bytes`).
+    /// `group_sum` must be [`GroupSum::Exact`](crate::GroupSum::Exact);
     /// `contraction.contraction` is validated upfront and otherwise unused.
     pub contraction: PartitionedContractionOptions,
     /// SVD truncation applied during Stage 0 leaf operator application and
@@ -199,9 +204,9 @@ struct ValidatedUniformPlan {
 }
 
 /// One independent butterfly job at a given level: restrict `siblings` (already
-/// in canonical `InputKey` order) to `child_projector`, sum them using
-/// `contraction.sum_engine` within `contraction.group_sum_limit_bytes`, and
-/// optionally truncate once at `center`.
+/// in canonical `InputKey` order) to `child_projector`, sum them using the
+/// resolved [`GroupSum::Exact`] engine in `contraction` within
+/// `contraction.group_sum_limit_bytes`, and optionally truncate once at `center`.
 struct ButterflyJob<V>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
@@ -265,6 +270,14 @@ where
     if !matches!(options.merge_refine.application, OperatorApplication::Exact) {
         return Err(invalid(
             "uniform merge-refine requires OperatorApplication::Exact; use schedule_merge_refine for measured or certified operator applications",
+        ));
+    }
+    if !matches!(
+        options.contraction.resolved_group_sum(),
+        crate::GroupSum::Exact(_)
+    ) {
+        return Err(invalid(
+            "uniform merge-refine requires GroupSum::Exact; approximate group sums are not supported",
         ));
     }
     validate_contraction_options(&options.contraction.contraction)?;
@@ -654,11 +667,11 @@ where
             options.contraction.group_sum_limit_bytes,
             "uniform merge-refine",
         )?;
-        SubDomainTreeTN::exact_sum_checked_on_session(
-            &refs,
-            options.contraction.sum_engine,
-            session,
-        )?
+        let engine = match options.contraction.resolved_group_sum() {
+            crate::GroupSum::Exact(engine) => engine,
+            _ => crate::SumEngine::default(),
+        };
+        SubDomainTreeTN::exact_sum_checked_on_session(&refs, engine, session)?
     };
     let transient = value.max_bond_dim();
     let mut compression_attempts = 0usize;
@@ -842,8 +855,9 @@ where
 /// (filtered by `options.merge_refine.output_regions` when set), so the
 /// butterfly plan and target layout are unique and nothing is ever sized to an
 /// unsplit network (`stopped_regions == 0`). Each butterfly sibling group is
-/// summed in canonical `InputKey` order using `options.contraction.sum_engine`
-/// within `options.contraction.group_sum_limit_bytes`. When `options.truncation`
+/// summed in canonical `InputKey` order using the resolved [`GroupSum::Exact`]
+/// engine in `options.contraction` within
+/// `options.contraction.group_sum_limit_bytes`. When `options.truncation`
 /// sets a policy or bond cap, it bounds both Stage 0 leaf operator application
 /// and each butterfly merge at `center`. [`MergeRefineReport::error_bound`]
 /// reports only the accumulated butterfly merge-level truncation error (`0.0`
