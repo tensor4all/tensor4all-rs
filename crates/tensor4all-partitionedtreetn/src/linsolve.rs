@@ -600,7 +600,25 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug + 'static,
 {
     let patches: Vec<(&Projector, &SubDomainTreeTN<V>)> = rhs.iter().collect();
-    let patch_indices: Vec<usize> = (0..patches.len()).collect();
+    let weights: Vec<usize> = patches
+        .iter()
+        .map(|(proj, rhs_patch)| {
+            let rhs_bd = rhs_patch.max_bond_dim();
+            match diag_blocks.get(proj) {
+                Some(op_patch) => {
+                    let state_bd =
+                        rhs_bd.max(init.get(proj).map_or(0, SubDomainTreeTN::max_bond_dim));
+                    op_patch
+                        .max_bond_dim()
+                        .saturating_mul(state_bd.max(1))
+                        .saturating_add(rhs_bd)
+                }
+                None => rhs_bd,
+            }
+        })
+        .collect();
+    let order = crate::partitioned_tree_tn::lanes_map::lpt_order(&weights);
+    let patch_indices: Vec<usize> = order.clone();
     let first_error_idx = AtomicUsize::new(usize::MAX);
 
     let inv_a0 = if options.a0.is_zero() {
@@ -692,7 +710,9 @@ where
     );
 
     let per_patch = match outcome {
-        Ok(results) => results,
+        Ok(results) => {
+            crate::partitioned_tree_tn::lanes_map::restore_canonical_order(&order, results)
+        }
         Err(error) => {
             return Err(PartitionedTreeTNError::LaneFanOut {
                 message: format!("the lane executor failed: {error}"),

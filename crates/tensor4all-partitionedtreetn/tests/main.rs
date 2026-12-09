@@ -32,6 +32,7 @@ mod lanes_contract;
 mod lanes_evaluate;
 mod lanes_inner;
 mod lanes_linsolve;
+mod lanes_lpt_scheduling;
 mod lanes_map;
 mod lanes_refine_restrict;
 mod lanes_scale_axpby;

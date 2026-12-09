@@ -16,6 +16,24 @@ use crate::partitioned_tree_tn::{ensure_no_derived_regions, PartitionedTreeTN};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
 
+/// Return canonical indices `0..weights.len()` ordered by descending work
+/// estimate (longest-processing-time-first, LPT), breaking ties by ascending
+/// original index so scheduling is deterministic.
+pub(crate) fn lpt_order(weights: &[usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
+    order
+}
+
+/// Reorder `dispatched_results` (produced in `order` sequence) back into
+/// canonical `0..order.len()` order.
+pub(crate) fn restore_canonical_order<T>(order: &[usize], dispatched_results: Vec<T>) -> Vec<T> {
+    debug_assert_eq!(order.len(), dispatched_results.len());
+    let mut paired: Vec<(usize, T)> = order.iter().copied().zip(dispatched_results).collect();
+    paired.sort_by_key(|(orig_idx, _)| *orig_idx);
+    paired.into_iter().map(|(_, val)| val).collect()
+}
+
 /// Distribute `items` over `lanes`, opening an explicit [`Session`] per lane
 /// item, and return every item's own result in input item order.
 ///
@@ -152,7 +170,11 @@ where
         let patches: Vec<&SubDomainTreeTN<V>> = self.iter().map(|(_, patch)| patch).collect();
         let input_projectors: Vec<Projector> =
             patches.iter().map(|p| p.projector().clone()).collect();
-        let mapped = run_in_lanes(lanes, patches, |patch, session| f(patch, session))?
+        let weights: Vec<usize> = patches.iter().map(|p| p.max_bond_dim()).collect();
+        let order = lpt_order(&weights);
+        let ordered_patches: Vec<&SubDomainTreeTN<V>> = order.iter().map(|&i| patches[i]).collect();
+        let dispatched = run_in_lanes(lanes, ordered_patches, |patch, session| f(patch, session))?;
+        let mapped = restore_canonical_order(&order, dispatched)
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
         let projectors_preserved = input_projectors
@@ -416,5 +438,38 @@ where
         let mapped = collector.into_mapped();
 
         Self::from_subdomains(mapped)?.transport_coverage_strict(self.coverage())
+    }
+}
+
+#[cfg(test)]
+mod lpt_tests {
+    use super::{lpt_order, restore_canonical_order};
+
+    #[test]
+    fn lpt_order_empty_and_single() {
+        assert_eq!(lpt_order(&[]), Vec::<usize>::new());
+        assert_eq!(
+            restore_canonical_order::<usize>(&[], vec![]),
+            Vec::<usize>::new()
+        );
+
+        assert_eq!(lpt_order(&[7]), vec![0]);
+        assert_eq!(restore_canonical_order(&[0], vec!["only"]), vec!["only"]);
+    }
+
+    #[test]
+    fn lpt_order_breaks_ties_by_ascending_index() {
+        assert_eq!(lpt_order(&[3, 3, 3, 3]), vec![0, 1, 2, 3]);
+        assert_eq!(lpt_order(&[1, 5, 2, 5, 3, 2]), vec![1, 3, 4, 2, 5, 0]);
+    }
+
+    #[test]
+    fn restore_canonical_order_roundtrips_heterogeneous_weights() {
+        let weights = [1, 8, 2, 8, 4, 1];
+        let order = lpt_order(&weights);
+        assert_eq!(order, vec![1, 3, 4, 2, 0, 5]);
+        let dispatched: Vec<usize> = order.iter().map(|&idx| idx * 10).collect();
+        let restored = restore_canonical_order(&order, dispatched);
+        assert_eq!(restored, vec![0, 10, 20, 30, 40, 50]);
     }
 }

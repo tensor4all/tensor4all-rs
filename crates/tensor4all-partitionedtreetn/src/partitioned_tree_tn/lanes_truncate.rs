@@ -16,6 +16,7 @@ use crate::patching::{
     checked_finite_sum, subdomain_volume, validate_adaptive_truncation_options, BudgetAllocation,
 };
 use crate::projector::Projector;
+use crate::SubDomainTreeTN;
 
 type SitePositions<V> = HashMap<DynIndex, (V, usize, usize)>;
 type LogicalKey<V> = Vec<(V, usize, usize)>;
@@ -245,8 +246,22 @@ fn truncate_adaptive_volume_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    // Phase 1: compute per-patch volume and norm_squared on lanes.
-    let indexed_keys: Vec<(usize, Projector)> = keys.into_iter().enumerate().collect();
+    // Phase 1: compute per-patch volume and norm_squared on lanes (LPT-ordered).
+    let phase1_weights: Vec<usize> = keys
+        .iter()
+        .map(|proj| {
+            partitioned
+                .data
+                .get(proj)
+                .map_or(0, SubDomainTreeTN::max_bond_dim)
+        })
+        .collect();
+    let phase1_order = super::lanes_map::lpt_order(&phase1_weights);
+    let mut key_slots: Vec<Option<Projector>> = keys.into_iter().map(Some).collect();
+    let indexed_keys: Vec<(usize, Projector)> = phase1_order
+        .iter()
+        .filter_map(|&orig_idx| key_slots[orig_idx].take().map(|p| (orig_idx, p)))
+        .collect();
     let norm_errors: Mutex<Vec<Option<PartitionedTreeTNError>>> =
         Mutex::new((0..indexed_keys.len()).map(|_| None).collect());
 
@@ -283,10 +298,13 @@ where
             Ok(Some((projector, volume, norm_squared)))
         })
     });
-    let stats: Vec<(Projector, usize, f64)> = extract_lane_error(norm_outcome, norm_errors)?
-        .into_iter()
-        .flatten()
-        .collect();
+    let stats: Vec<(Projector, usize, f64)> = super::lanes_map::restore_canonical_order(
+        &phase1_order,
+        extract_lane_error(norm_outcome, norm_errors)?,
+    )
+    .into_iter()
+    .flatten()
+    .collect();
 
     // `map_in_lanes` preserves input item order, which is already sorted by
     // `patch_logical_key`, so `total_norm_squared` is independent of lane count
@@ -321,11 +339,25 @@ where
         return Ok(PartitionedTreeTN::new());
     }
 
-    // Phase 2: truncate retained patches on lanes.
-    let indexed_work: Vec<(usize, Projector, f64)> = work_items
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (p, budget))| (idx, p, budget))
+    // Phase 2: truncate retained patches on lanes (LPT-ordered).
+    let phase2_weights: Vec<usize> = work_items
+        .iter()
+        .map(|(proj, _)| {
+            partitioned
+                .data
+                .get(proj)
+                .map_or(0, SubDomainTreeTN::max_bond_dim)
+        })
+        .collect();
+    let phase2_order = super::lanes_map::lpt_order(&phase2_weights);
+    let mut work_slots: Vec<Option<(Projector, f64)>> = work_items.into_iter().map(Some).collect();
+    let indexed_work: Vec<(usize, Projector, f64)> = phase2_order
+        .iter()
+        .filter_map(|&orig_idx| {
+            work_slots[orig_idx]
+                .take()
+                .map(|(p, budget)| (orig_idx, p, budget))
+        })
         .collect();
     let trunc_errors: Mutex<Vec<Option<PartitionedTreeTNError>>> =
         Mutex::new((0..indexed_work.len()).map(|_| None).collect());
@@ -389,7 +421,21 @@ fn truncate_adaptive_norm_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let indexed_keys: Vec<(usize, Projector)> = keys.into_iter().enumerate().collect();
+    let weights: Vec<usize> = keys
+        .iter()
+        .map(|proj| {
+            partitioned
+                .data
+                .get(proj)
+                .map_or(0, SubDomainTreeTN::max_bond_dim)
+        })
+        .collect();
+    let order = super::lanes_map::lpt_order(&weights);
+    let mut key_slots: Vec<Option<Projector>> = keys.into_iter().map(Some).collect();
+    let indexed_keys: Vec<(usize, Projector)> = order
+        .iter()
+        .filter_map(|&orig_idx| key_slots[orig_idx].take().map(|p| (orig_idx, p)))
+        .collect();
     let errors: Mutex<Vec<Option<PartitionedTreeTNError>>> =
         Mutex::new((0..indexed_keys.len()).map(|_| None).collect());
     let policy = SvdTruncationPolicy::new(cutoff)

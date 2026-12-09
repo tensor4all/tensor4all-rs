@@ -537,8 +537,24 @@ where
         })?;
 
         let items = group_output_items(&site_positions, groups, item_sites)?;
-        let indexed_items: Vec<(usize, Vec<OutputGroup<'_, V>>)> =
-            items.into_iter().enumerate().collect();
+        let weights: Vec<usize> = items
+            .iter()
+            .map(|output_groups| {
+                output_groups
+                    .iter()
+                    .flat_map(|(_, pairs)| pairs.iter())
+                    .fold(0usize, |acc, (left, right)| {
+                        acc.saturating_add(left.max_bond_dim().saturating_mul(right.max_bond_dim()))
+                    })
+            })
+            .collect();
+        let order = super::lanes_map::lpt_order(&weights);
+        let mut item_slots: Vec<Option<Vec<OutputGroup<'_, V>>>> =
+            items.into_iter().map(Some).collect();
+        let indexed_items: Vec<(usize, Vec<OutputGroup<'_, V>>)> = order
+            .iter()
+            .filter_map(|&orig_idx| item_slots[orig_idx].take().map(|groups| (orig_idx, groups)))
+            .collect();
         let duplicate_options = truncation_options_from_contraction(&options);
         let first_error_idx = AtomicUsize::new(usize::MAX);
 
@@ -648,7 +664,7 @@ where
         );
 
         let per_item = match outcome {
-            Ok(results) => results,
+            Ok(results) => super::lanes_map::restore_canonical_order(&order, results),
             Err(error) => {
                 return Err(PartitionedTreeTNError::LaneFanOut {
                     message: format!("the lane executor failed: {error}"),
