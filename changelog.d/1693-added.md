@@ -1,0 +1,1 @@
+- `tensor4all-partitionedtreetn`: add sliced-`data().to_dense()` parity and randomized multi-projected-site partition acceptance tests for `SubDomainTreeTN::to_dense` and `PartitionedTreeTN::to_dense` (#1693).
