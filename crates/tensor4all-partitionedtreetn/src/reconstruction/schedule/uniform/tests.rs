@@ -117,15 +117,51 @@ fn build_level_jobs_shares_sibling_subdomains_via_arc() {
 
 #[test]
 fn dynamic_spectator_batch_packing_saturates_lanes_on_triangular_work() {
-    // Triangular row work: 1, 2, 3, ..., 8 (36 total).
-    let triangular: Vec<usize> = (1..=8).collect();
-    // With 16 lanes, tip rows 1+2+3+4+5 = 15 pack into one batch of 5 spectators,
-    // whereas full rows of 8 pack only 2 spectators per batch.
-    assert_eq!(next_spectator_batch_len(&triangular, 16), 5);
-    assert_eq!(next_spectator_batch_len(&[8, 8, 8, 8], 16), 2);
-    // With 32 lanes, tip rows 1..=7 (28 work) pack into 7 spectators.
-    assert_eq!(next_spectator_batch_len(&triangular, 32), 7);
-    // Single spectator exceeding budget still advances by 1.
-    assert_eq!(next_spectator_batch_len(&[64, 1], 16), 1);
+    // 3-bit active axis => n_p = 8 output prefixes; 8 spectator groups where
+    // spectator s (0..8) keeps triangular-tip prefixes 0..=s (1..=8 outputs).
+    let depth = 3usize;
+    let n_p = 1usize << depth;
+    let selection: Vec<DynIndex> = (0..depth).map(|_| DynIndex::new_dyn(2)).collect();
+    let mut geometry = ScheduleGeometry::new(&selection, None).expect("geometry");
+    geometry.spectators = (0..n_p).map(|_| Projector::new()).collect();
+
+    let by_spectator: Vec<Vec<InputKey>> = (0..n_p)
+        .map(|s| (0..=s).map(|p| vec![(depth, p)]).collect())
+        .collect();
+    let tri_filter = OutputFilter::BySpectator(by_spectator);
+    let full_filter = OutputFilter::All;
+
+    // Test both unsplit active input (stage0_items = 1) and full-depth-split
+    // active input (stage0_items = 8).
+    let unsplit_keys: Vec<InputKey> = vec![vec![(0, 0)]];
+    let full_split_keys: Vec<InputKey> = (0..n_p).map(|i| vec![(depth, i)]).collect();
+
+    for (label, stage0_keys) in [
+        ("unsplit", &unsplit_keys),
+        ("full_depth_split", &full_split_keys),
+    ] {
+        let tri_work: Vec<Vec<usize>> = (0..n_p)
+            .map(|s| {
+                estimate_spectator_level_work(&geometry, depth, &tri_filter, s, stage0_keys.iter())
+            })
+            .collect();
+        let full_work: Vec<Vec<usize>> = (0..n_p)
+            .map(|s| {
+                estimate_spectator_level_work(&geometry, depth, &full_filter, s, stage0_keys.iter())
+            })
+            .collect();
+
+        // With 16 lanes, triangular-tip rows pack strictly more spectators than
+        // full rows even when the active input axis is split to full depth.
+        let tri_batch = next_spectator_batch_len(&tri_work, 16);
+        let full_batch = next_spectator_batch_len(&full_work, 16);
+        assert!(
+            tri_batch > full_batch,
+            "{label}: expected triangular tip batch ({tri_batch}) > full batch ({full_batch}); tri_work={tri_work:?}, full_work={full_work:?}"
+        );
+    }
+
+    // Edge cases: empty pending list and single spectator exceeding budget.
     assert_eq!(next_spectator_batch_len(&[], 16), 0);
+    assert_eq!(next_spectator_batch_len(&[vec![64, 64], vec![1, 1]], 16), 1);
 }

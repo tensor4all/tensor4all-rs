@@ -18,7 +18,7 @@
 //!   with zero process-global backend re-entry.
 
 use std::{
-    collections::{btree_map::Entry, BTreeMap, HashMap},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap},
     fmt::Debug,
     hash::Hash,
     sync::{
@@ -196,19 +196,19 @@ impl OutputFilter {
     }
 }
 
-/// Estimate the peak number of live butterfly work items across levels
-/// `0..=output_depth` for a single spectator group under `filter`.
-fn estimate_spectator_peak_work(
+/// Estimate the number of live butterfly work items at each level
+/// `1..=output_depth` for a single spectator group under `filter`.
+fn estimate_spectator_level_work<'a>(
     geometry: &ScheduleGeometry,
     output_depth: usize,
     filter: &OutputFilter,
     spectator: usize,
-    stage0_items: usize,
-) -> usize {
-    let mut peak = stage0_items.max(1);
+    stage0_input_keys: impl IntoIterator<Item = &'a InputKey>,
+) -> Vec<usize> {
+    let mut per_level = Vec::with_capacity(output_depth);
     let wanted = filter.wanted_for(spectator);
     let mut keys = vec![geometry.root_output(spectator)];
-    let mut input_items = stage0_items.max(1);
+    let mut input_keys: BTreeSet<InputKey> = stage0_input_keys.into_iter().cloned().collect();
     for level_index in 1..=output_depth {
         let active_axes: Vec<usize> = geometry
             .axes
@@ -225,35 +225,40 @@ fn estimate_spectator_peak_work(
                 next_keys.extend(children);
             }
         }
-        let divisor = 1usize
-            .checked_shl(active_axes.len() as u32)
-            .unwrap_or(usize::MAX);
-        input_items = input_items.div_ceil(divisor).max(1);
-        let level_work = next_keys.len().saturating_mul(input_items);
-        peak = peak.max(level_work);
+        input_keys = input_keys
+            .iter()
+            .map(ScheduleGeometry::input_parent)
+            .collect();
+        per_level.push(next_keys.len().saturating_mul(input_keys.len()));
         keys = next_keys;
-        if keys.is_empty() {
-            break;
-        }
     }
-    peak
+    per_level
 }
 
 /// Return how many contiguous spectators from the front of `work_per_spectator`
-/// fit within `lane_budget` (always at least 1 when non-empty).
-fn next_spectator_batch_len(work_per_spectator: &[usize], lane_budget: usize) -> usize {
+/// to pack into the next batch (always at least 1 when non-empty): keep adding
+/// spectators while at least one level is below `lane_budget` and no level
+/// exceeds `2 * lane_budget`.
+fn next_spectator_batch_len(work_per_spectator: &[Vec<usize>], lane_budget: usize) -> usize {
     if work_per_spectator.is_empty() {
         return 0;
     }
     let budget = lane_budget.max(1);
+    let cap = budget.saturating_mul(2);
     let mut count = 1usize;
-    let mut acc = work_per_spectator[0].max(1);
-    while count < work_per_spectator.len() {
-        let next = work_per_spectator[count].max(1);
-        if acc.saturating_add(next) > budget {
+    let mut batch_levels = work_per_spectator[0].clone();
+    while count < work_per_spectator.len() && batch_levels.iter().any(|&w| w < budget) {
+        let next_levels = &work_per_spectator[count];
+        if !batch_levels
+            .iter()
+            .zip(next_levels)
+            .all(|(&a, &b)| a.saturating_add(b) <= cap)
+        {
             break;
         }
-        acc = acc.saturating_add(next);
+        for (acc, &next) in batch_levels.iter_mut().zip(next_levels) {
+            *acc = acc.saturating_add(next);
+        }
         count += 1;
     }
     count
@@ -1244,15 +1249,15 @@ where
         // spectators together to saturate `lanes` while bounding peak memory.
         let mut pending_spectators: Vec<(OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>)> =
             level.into_iter().collect();
-        let mut pending_work: Vec<usize> = pending_spectators
+        let mut pending_work: Vec<Vec<usize>> = pending_spectators
             .iter()
             .map(|(key, items)| {
-                estimate_spectator_peak_work(
+                estimate_spectator_level_work(
                     &plan.geometry,
                     plan.output_depth,
                     &plan.filter,
                     key.spectator,
-                    items.len(),
+                    items.keys(),
                 )
             })
             .collect();
