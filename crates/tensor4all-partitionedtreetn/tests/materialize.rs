@@ -335,3 +335,215 @@ fn dense_partition_scatter_handles_differing_patch_leg_orders() {
         1e-12,
     );
 }
+
+/// Simple deterministic PRNG (xorshift64*) for reproducible random partition tests.
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        let bits = (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
+        2.0 * bits - 1.0
+    }
+}
+
+fn build_random_f64_three_node_chain(
+    rng: &mut XorShift64,
+    s0: &DynIndex,
+    s1a: &DynIndex,
+    s1b: &DynIndex,
+    s2: &DynIndex,
+    chi: usize,
+) -> TreeTN<IdxTensor, usize> {
+    let b01 = DynIndex::new_dyn(chi);
+    let b12 = DynIndex::new_dyn(chi);
+
+    let t0_data: Vec<f64> = (0..s0.dim * chi).map(|_| rng.next_f64()).collect();
+    let t0 = IdxTensor::from_dense(vec![s0.clone(), b01.clone()], t0_data).unwrap();
+
+    let t1_data: Vec<f64> = (0..chi * s1a.dim * s1b.dim * chi)
+        .map(|_| rng.next_f64())
+        .collect();
+    let t1 = IdxTensor::from_dense(
+        vec![b01.clone(), s1a.clone(), s1b.clone(), b12.clone()],
+        t1_data,
+    )
+    .unwrap();
+
+    let t2_data: Vec<f64> = (0..chi * s2.dim).map(|_| rng.next_f64()).collect();
+    let t2 = IdxTensor::from_dense(vec![b12.clone(), s2.clone()], t2_data).unwrap();
+
+    // Insert nodes in non-sorted order [2, 0, 1] to verify fixed sorted-node-name order.
+    TreeTN::from_tensors(vec![t2, t0, t1], vec![2usize, 0usize, 1usize]).unwrap()
+}
+
+fn assert_patch_matches_sliced_data_f64(
+    patch: &SubDomainTreeTN<usize>,
+    proj_pairs: &[(DynIndex, usize)],
+    tol: f64,
+) {
+    let actual = patch.to_dense::<f64>().unwrap();
+    let full = patch.data().to_dense().unwrap();
+    let expected = if proj_pairs.is_empty() {
+        full
+    } else {
+        let indices: Vec<DynIndex> = proj_pairs.iter().map(|(idx, _)| idx.clone()).collect();
+        let values: Vec<usize> = proj_pairs.iter().map(|(_, val)| *val).collect();
+        full.select_indices(&indices, &values).unwrap()
+    };
+    assert_eq!(actual.external_indices(), expected.external_indices());
+    assert_f64_slice_close(
+        &actual.to_vec::<f64>().unwrap(),
+        &expected.to_vec::<f64>().unwrap(),
+        tol,
+    );
+}
+
+#[test]
+fn subdomain_to_dense_matches_sliced_data_to_dense_across_projections() {
+    let s0 = DynIndex::new_dyn(2);
+    let s1a = DynIndex::new_dyn(2);
+    let s1b = DynIndex::new_dyn(3);
+    let s2 = DynIndex::new_dyn(2);
+    let mut rng = XorShift64::new(0x51a0_1519_0001);
+
+    let cases: Vec<Vec<(DynIndex, usize)>> = vec![
+        // No projected sites.
+        vec![],
+        // Single leading, middle, and trailing projected sites.
+        vec![(s0.clone(), 1)],
+        vec![(s1b.clone(), 2)],
+        vec![(s2.clone(), 0)],
+        // Multiple projected sites spanning nodes.
+        vec![(s0.clone(), 0), (s1b.clone(), 1)],
+        vec![(s1a.clone(), 1), (s1b.clone(), 0), (s2.clone(), 1)],
+        // All sites projected -> rank-0 tensor.
+        vec![
+            (s0.clone(), 1),
+            (s1a.clone(), 0),
+            (s1b.clone(), 2),
+            (s2.clone(), 1),
+        ],
+    ];
+
+    for pairs in cases {
+        let tree = build_random_f64_three_node_chain(&mut rng, &s0, &s1a, &s1b, &s2, 2);
+        let projector = Projector::from_pairs(pairs.clone()).unwrap();
+        let patch = SubDomainTreeTN::new(tree, projector).unwrap();
+        assert_patch_matches_sliced_data_f64(&patch, &pairs, 1e-12);
+        if pairs.len() == 4 {
+            let dense = patch.to_dense::<f64>().unwrap();
+            assert!(dense.external_indices().is_empty());
+            assert!(dense.dims().is_empty());
+            assert_eq!(dense.to_vec::<f64>().unwrap().len(), 1);
+        }
+    }
+
+    // All-projected complex multi-node patch -> rank-0 Complex64 tensor.
+    let c_tree = build_complex_three_node_chain(
+        &s0,
+        &s1a,
+        &s1b,
+        &s2,
+        Complex64::new(0.7, -0.4),
+        Complex64::new(-0.3, 1.1),
+    );
+    let all_pairs = [
+        (s0.clone(), 0),
+        (s1a.clone(), 1),
+        (s1b.clone(), 1),
+        (s2.clone(), 0),
+    ];
+    let c_patch =
+        SubDomainTreeTN::new(c_tree, Projector::from_pairs(all_pairs.clone()).unwrap()).unwrap();
+    let c_dense = c_patch.to_dense::<Complex64>().unwrap();
+    assert!(c_dense.external_indices().is_empty());
+    assert!(c_dense.dims().is_empty());
+    let c_sliced = c_patch
+        .data()
+        .to_dense()
+        .unwrap()
+        .select_indices(&[s0, s1a, s1b, s2], &[0, 1, 1, 0])
+        .unwrap();
+    assert_c64_slice_close(
+        &c_dense.to_vec::<Complex64>().unwrap(),
+        &c_sliced.to_vec::<Complex64>().unwrap(),
+        1e-12,
+    );
+}
+
+#[test]
+fn random_partitions_with_multiple_projected_sites_match_to_treetn_to_dense() {
+    let s0 = DynIndex::new_dyn(2);
+    let s1a = DynIndex::new_dyn(2);
+    let s1b = DynIndex::new_dyn(3);
+    let s2 = DynIndex::new_dyn(2);
+    let expected_axes = vec![s0.clone(), s1a.clone(), s1b.clone(), s2.clone()];
+
+    // Several disjoint partition shapes combining 1, 2, 3, and 4 projected sites
+    // (including uncovered coordinates that must materialize as zeros).
+    let partition_specs: Vec<Vec<Vec<(DynIndex, usize)>>> = vec![
+        // Disjoint branches on s1b with varying extra projected sites.
+        vec![
+            vec![(s1b.clone(), 0), (s0.clone(), 0)],
+            vec![(s1b.clone(), 0), (s0.clone(), 1), (s2.clone(), 1)],
+            vec![(s1b.clone(), 1), (s1a.clone(), 1), (s2.clone(), 0)],
+            vec![
+                (s1b.clone(), 2),
+                (s0.clone(), 1),
+                (s1a.clone(), 0),
+                (s2.clone(), 1),
+            ],
+        ],
+        // Mixed-depth disjoint tree splitting s0 first, then s1a/s1b/s2.
+        vec![
+            vec![(s0.clone(), 0), (s1a.clone(), 0), (s1b.clone(), 0)],
+            vec![(s0.clone(), 0), (s1a.clone(), 0), (s1b.clone(), 2)],
+            vec![(s0.clone(), 0), (s1a.clone(), 1), (s2.clone(), 0)],
+            vec![(s0.clone(), 1), (s1b.clone(), 1), (s2.clone(), 1)],
+        ],
+        // Full cover of (s0, s2) with two projected sites per patch.
+        vec![
+            vec![(s0.clone(), 0), (s2.clone(), 0)],
+            vec![(s0.clone(), 0), (s2.clone(), 1)],
+            vec![(s0.clone(), 1), (s2.clone(), 0)],
+            vec![(s0.clone(), 1), (s2.clone(), 1)],
+        ],
+    ];
+
+    for (seed_offset, spec) in partition_specs.into_iter().enumerate() {
+        let mut rng = XorShift64::new(0x1519_cafe_0001 + seed_offset as u64);
+        let mut patches = Vec::with_capacity(spec.len());
+        for pairs in spec {
+            let tree = build_random_f64_three_node_chain(&mut rng, &s0, &s1a, &s1b, &s2, 2);
+            let patch =
+                SubDomainTreeTN::new(tree, Projector::from_pairs(pairs.clone()).unwrap()).unwrap();
+            assert_patch_matches_sliced_data_f64(&patch, &pairs, 1e-12);
+            patches.push(patch);
+        }
+
+        let partition = PartitionedTreeTN::from_subdomains(patches).unwrap();
+        let dense = partition.to_dense::<f64>().unwrap();
+        let via_treetn = partition.to_treetn().unwrap().to_dense().unwrap();
+
+        assert_eq!(dense.external_indices(), expected_axes);
+        assert_eq!(via_treetn.external_indices(), expected_axes);
+        assert_f64_slice_close(
+            &dense.to_vec::<f64>().unwrap(),
+            &via_treetn.to_vec::<f64>().unwrap(),
+            1e-11,
+        );
+    }
+}
