@@ -94,7 +94,9 @@ fn assert_partitions_bit_identical(
             e_patch.data().link_dims(),
             "link_dims mismatch for {key:?}"
         );
-        for node in 0..3usize {
+        let mut nodes = e_patch.data().node_names();
+        nodes.sort();
+        for node in nodes {
             let a_idx = a_patch.data().node_index(&node).unwrap();
             let e_idx = e_patch.data().node_index(&node).unwrap();
             let a_vals = a_patch
@@ -230,9 +232,16 @@ fn lane_truncation_keeps_budget() {
         let serial_layout: HashSet<Projector> = serial.projectors().cloned().collect();
 
         let mut lanes_ref = make_lanes(1);
-        let uncapped =
-            truncate_adaptive_on_lanes(&mut lanes_ref, &partition, &0, 1e-14, allocation, None)
-                .unwrap();
+        let uncapped = truncate_adaptive_on_lanes(
+            &mut lanes_ref,
+            &partition,
+            &0,
+            1e-14,
+            allocation,
+            None,
+            None,
+        )
+        .unwrap();
         let uncapped_largest_bond = uncapped
             .values()
             .flat_map(|patch| patch.data().link_dims())
@@ -249,6 +258,7 @@ fn lane_truncation_keeps_budget() {
             1e-14,
             allocation,
             Some(configured_cap),
+            None,
         )
         .unwrap();
         let capped_tight_largest_bond = capped_tight
@@ -268,6 +278,7 @@ fn lane_truncation_keeps_budget() {
             cutoff,
             allocation,
             Some(configured_cap),
+            None,
         )
         .unwrap();
         assert_partitions_close_to_serial(&lane1_ref, &serial, 1e-12);
@@ -281,6 +292,7 @@ fn lane_truncation_keeps_budget() {
                 cutoff,
                 allocation,
                 Some(configured_cap),
+                None,
             )
             .unwrap();
             let lane_layout: HashSet<Projector> = lane_res.projectors().cloned().collect();
@@ -337,6 +349,7 @@ fn lane_truncation_volume_drops_small_patches_and_preserves_coverage() {
         1e-3,
         BudgetAllocation::Volume,
         Some(2),
+        None,
     )
     .unwrap();
     assert_eq!(vol_lanes.len(), 2, "Volume should drop the tiny p01 patch");
@@ -354,6 +367,7 @@ fn lane_truncation_volume_drops_small_patches_and_preserves_coverage() {
         1e-3,
         BudgetAllocation::Norm,
         Some(2),
+        None,
     )
     .unwrap();
     assert_eq!(norm_lanes.len(), 3, "Norm must not drop any nonzero patch");
@@ -369,6 +383,7 @@ fn lane_truncation_volume_drops_small_patches_and_preserves_coverage() {
         10.0,
         BudgetAllocation::Volume,
         Some(2),
+        None,
     )
     .unwrap();
     assert!(drop_all.is_empty());
@@ -385,6 +400,7 @@ fn lane_truncation_volume_drops_small_patches_and_preserves_coverage() {
         &0,
         1e-6,
         BudgetAllocation::Volume,
+        None,
         None,
     )
     .unwrap();
@@ -426,9 +442,11 @@ fn lane_truncation_is_independent_of_index_allocation_order() {
 
     for allocation in [BudgetAllocation::Volume, BudgetAllocation::Norm] {
         let res_a =
-            truncate_adaptive_on_lanes(&mut lanes, &part_a, &0, 1e-6, allocation, Some(2)).unwrap();
+            truncate_adaptive_on_lanes(&mut lanes, &part_a, &0, 1e-6, allocation, Some(2), None)
+                .unwrap();
         let res_b =
-            truncate_adaptive_on_lanes(&mut lanes, &part_b, &0, 1e-6, allocation, Some(2)).unwrap();
+            truncate_adaptive_on_lanes(&mut lanes, &part_b, &0, 1e-6, allocation, Some(2), None)
+                .unwrap();
 
         for ik in 0..2usize {
             for is in 0..2usize {
@@ -514,6 +532,7 @@ fn lane_truncation_is_independent_of_index_allocation_order() {
         cutoff,
         BudgetAllocation::Volume,
         None,
+        None,
     )
     .unwrap();
     let na_res_b = truncate_adaptive_on_lanes(
@@ -523,10 +542,23 @@ fn lane_truncation_is_independent_of_index_allocation_order() {
         cutoff,
         BudgetAllocation::Volume,
         None,
+        None,
+    )
+    .unwrap();
+    let na_res_s_grouped = truncate_adaptive_on_lanes(
+        &mut lanes,
+        &na_a,
+        &0,
+        cutoff,
+        BudgetAllocation::Volume,
+        None,
+        Some(std::slice::from_ref(&s_na_a)),
     )
     .unwrap();
     assert_eq!(na_res_a.len(), 8);
     assert_eq!(na_res_b.len(), 8);
+    assert_eq!(na_res_s_grouped.len(), 8);
+    assert_partitions_bit_identical(&na_res_s_grouped, &na_res_a);
 }
 
 #[test]
@@ -550,6 +582,7 @@ fn lane_truncation_rejects_invalid_options_and_center() {
             -1.0,
             BudgetAllocation::Volume,
             None,
+            None,
         ),
         Err(PartitionedTreeTNError::InvalidOptions { .. })
     ));
@@ -560,6 +593,7 @@ fn lane_truncation_rejects_invalid_options_and_center() {
             &0,
             f64::NAN,
             BudgetAllocation::Norm,
+            None,
             None,
         ),
         Err(PartitionedTreeTNError::InvalidOptions { .. })
@@ -572,6 +606,7 @@ fn lane_truncation_rejects_invalid_options_and_center() {
             1e-6,
             BudgetAllocation::Volume,
             Some(0),
+            None,
         ),
         Err(PartitionedTreeTNError::InvalidOptions { .. })
     ));
@@ -583,14 +618,22 @@ fn lane_truncation_rejects_invalid_options_and_center() {
             1e-6,
             BudgetAllocation::Volume,
             None,
+            None,
         ),
         Err(PartitionedTreeTNError::InvalidCenter)
     ));
 
     let empty = PartitionedTreeTN::<usize>::new();
-    let empty_res =
-        truncate_adaptive_on_lanes(&mut lanes, &empty, &0, 1e-6, BudgetAllocation::Volume, None)
-            .unwrap();
+    let empty_res = truncate_adaptive_on_lanes(
+        &mut lanes,
+        &empty,
+        &0,
+        1e-6,
+        BudgetAllocation::Volume,
+        None,
+        None,
+    )
+    .unwrap();
     assert!(empty_res.is_empty());
 }
 
@@ -649,6 +692,7 @@ fn lane_truncation_zero_global_engine_entry_multi_and_single_node_f32_c32() {
                 1e-5,
                 BudgetAllocation::Volume,
                 Some(1),
+                None,
             )
             .unwrap();
             let f32_n = truncate_adaptive_on_lanes(
@@ -658,6 +702,7 @@ fn lane_truncation_zero_global_engine_entry_multi_and_single_node_f32_c32() {
                 1e-5,
                 BudgetAllocation::Norm,
                 Some(1),
+                None,
             )
             .unwrap();
             let c32_v = truncate_adaptive_on_lanes(
@@ -667,6 +712,7 @@ fn lane_truncation_zero_global_engine_entry_multi_and_single_node_f32_c32() {
                 1e-5,
                 BudgetAllocation::Volume,
                 None,
+                None,
             )
             .unwrap();
             let c32_n = truncate_adaptive_on_lanes(
@@ -675,6 +721,7 @@ fn lane_truncation_zero_global_engine_entry_multi_and_single_node_f32_c32() {
                 &0,
                 1e-5,
                 BudgetAllocation::Norm,
+                None,
                 None,
             )
             .unwrap();
@@ -709,5 +756,167 @@ fn lane_truncation_zero_global_engine_entry_multi_and_single_node_f32_c32() {
             .tensor(patch.data().node_index(&0).unwrap())
             .unwrap()
             .is_c32());
+    }
+}
+
+#[test]
+fn lane_truncation_item_sites_grouping_bit_identical_to_serial() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(3);
+    let x = DynIndex::new_dyn(3);
+
+    // Uneven groups: k=0 has 3 patches (including one negligible patch dropped
+    // under Volume), while k=1 has 1 patch.
+    let p00 = Projector::from_pairs([(k.clone(), 0), (s.clone(), 0)]).unwrap();
+    let p01 = Projector::from_pairs([(k.clone(), 0), (s.clone(), 1)]).unwrap();
+    let p02 = Projector::from_pairs([(k.clone(), 0), (s.clone(), 2)]).unwrap();
+    let p10 = Projector::from_pairs([(k.clone(), 1), (s.clone(), 0)]).unwrap();
+
+    let partition = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 3, 1.0, 5.0), p00.clone()).unwrap(),
+        SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 3, 2.0, 1e-5), p01.clone()).unwrap(),
+        SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 3, 3.0, 2.0), p02.clone()).unwrap(),
+        SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 3, 4.0, 3.0), p10.clone()).unwrap(),
+    ])
+    .unwrap();
+
+    let groupings: Vec<Option<Vec<DynIndex>>> = vec![
+        None,
+        Some(vec![]),
+        Some(vec![k.clone()]),
+        Some(vec![s.clone()]),
+        Some(vec![k.clone(), s.clone()]),
+        Some(vec![s.clone(), k.clone()]),
+        Some(vec![k.clone(), k.clone()]),
+    ];
+
+    let cutoff = 1e-3;
+    let max_bond_dim = Some(2);
+
+    for allocation in [BudgetAllocation::Volume, BudgetAllocation::Norm] {
+        let serial = truncate_adaptive(&partition, &0, cutoff, allocation, max_bond_dim).unwrap();
+        let mut lanes_ref = make_lanes(1);
+        let lane1_ref = truncate_adaptive_on_lanes(
+            &mut lanes_ref,
+            &partition,
+            &0,
+            cutoff,
+            allocation,
+            max_bond_dim,
+            None,
+        )
+        .unwrap();
+        assert_partitions_close_to_serial(&lane1_ref, &serial, 1e-12);
+        if allocation == BudgetAllocation::Volume {
+            assert_eq!(lane1_ref.len(), 3, "Volume must drop the tiny p01 patch");
+            assert!(!lane1_ref.contains(&p01));
+        } else {
+            assert_eq!(lane1_ref.len(), 4, "Norm must retain all 4 patches");
+        }
+
+        for lane_count in [1usize, 2, 4] {
+            let mut lanes = make_lanes(lane_count);
+            for item_sites in &groupings {
+                let res = truncate_adaptive_on_lanes(
+                    &mut lanes,
+                    &partition,
+                    &0,
+                    cutoff,
+                    allocation,
+                    max_bond_dim,
+                    item_sites.as_deref(),
+                )
+                .unwrap();
+                assert_partitions_bit_identical(&res, &lane1_ref);
+                assert_partitions_close_to_serial(&res, &serial, 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn lane_truncation_rejects_invalid_item_sites() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+    let foreign = DynIndex::new_dyn(2);
+    let k_wrong_dim = DynIndex::new(k.id, 3);
+
+    // Patch p00 projects both k and s; patch p1 only projects k (not s).
+    let p00 = Projector::from_pairs([(k.clone(), 0), (s.clone(), 0)]).unwrap();
+    let p1 = Projector::from_pairs([(k.clone(), 1)]).unwrap();
+
+    let partition = PartitionedTreeTN::from_subdomains(vec![
+        SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 2, 1.0, 1.0), p00).unwrap(),
+        SubDomainTreeTN::new(make_complex_chain(&k, &s, &x, 2, 2.0, 1.0), p1).unwrap(),
+    ])
+    .unwrap();
+
+    let mut lanes = make_lanes(2);
+
+    for allocation in [BudgetAllocation::Volume, BudgetAllocation::Norm] {
+        // Outside-layout site -> InvalidItemSites.
+        let err = truncate_adaptive_on_lanes(
+            &mut lanes,
+            &partition,
+            &0,
+            1e-6,
+            allocation,
+            None,
+            Some(std::slice::from_ref(&foreign)),
+        )
+        .expect_err("outside-layout item_sites must fail");
+        assert!(
+            matches!(err, PartitionedTreeTNError::InvalidItemSites { ref index } if index == &foreign),
+            "expected InvalidItemSites(foreign), got {err:?}"
+        );
+
+        // Unprojected site in layout -> InvalidItemSites.
+        let err = truncate_adaptive_on_lanes(
+            &mut lanes,
+            &partition,
+            &0,
+            1e-6,
+            allocation,
+            None,
+            Some(std::slice::from_ref(&x)),
+        )
+        .expect_err("unprojected layout site in item_sites must fail");
+        assert!(
+            matches!(err, PartitionedTreeTNError::InvalidItemSites { ref index } if index == &x),
+            "expected InvalidItemSites(x), got {err:?}"
+        );
+
+        // Site projected by only a subset of patches -> InvalidItemSites.
+        let err = truncate_adaptive_on_lanes(
+            &mut lanes,
+            &partition,
+            &0,
+            1e-6,
+            allocation,
+            None,
+            Some(std::slice::from_ref(&s)),
+        )
+        .expect_err("non-universally-projected site in item_sites must fail");
+        assert!(
+            matches!(err, PartitionedTreeTNError::InvalidItemSites { ref index } if index == &s),
+            "expected InvalidItemSites(s), got {err:?}"
+        );
+
+        // Same-ID site with mismatched dimension -> SiteIndexMismatch.
+        let err = truncate_adaptive_on_lanes(
+            &mut lanes,
+            &partition,
+            &0,
+            1e-6,
+            allocation,
+            None,
+            Some(std::slice::from_ref(&k_wrong_dim)),
+        )
+        .expect_err("dimension mismatch in item_sites must fail");
+        assert!(
+            matches!(err, PartitionedTreeTNError::SiteIndexMismatch),
+            "expected SiteIndexMismatch, got {err:?}"
+        );
     }
 }
