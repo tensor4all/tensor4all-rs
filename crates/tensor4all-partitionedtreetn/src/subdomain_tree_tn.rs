@@ -8,14 +8,16 @@ use std::hash::Hash;
 pub(crate) mod implicit_identity;
 
 use crate::error::{PartitionedTreeTNError, Result};
+use crate::partitioned_tree_tn::GroupSum;
 use crate::projector::Projector;
 use tensor4all_core::{
-    validate_svd_truncation_options, AnyScalar, DynIndex, IdxTensor, IndexLike,
-    SvdTruncationOptionsError, TagSetLike, TensorElement, TensorIndex,
+    default_svd_truncation_policy, validate_svd_truncation_options, AnyScalar, DynIndex, IdxTensor,
+    IndexLike, SingularValueMeasure, SvdTruncationOptionsError, TagSetLike, TensorElement,
+    TensorIndex, ThresholdScale,
 };
 use tensor4all_treetn::{
     contraction::{self, ContractionMethod, ContractionOptions, ContractionTopology},
-    SiteIndexNetwork, SumEngine, TreeTN, TruncationOptions,
+    FitOptions, PerAddCutoff, SiteIndexNetwork, SumEngine, TreeTN, TruncationOptions,
 };
 
 /// A TreeTN together with the projector defining its subdomain.
@@ -862,6 +864,16 @@ where
         Self::build_exact_sum(first, terms, engine)
     }
 
+    /// Validate and build an exact sum on the caller's explicit session.
+    pub(crate) fn exact_sum_on_session(
+        terms: &[&Self],
+        engine: SumEngine,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<Self> {
+        Self::validate_sum_terms(terms)?;
+        Self::exact_sum_checked_on_session(terms, engine, session)
+    }
+
     /// [`exact_sum`](Self::exact_sum), refused before anything is allocated
     /// when [`ensure_exact_sum_within`](Self::ensure_exact_sum_within) refuses
     /// it.
@@ -950,6 +962,194 @@ where
         Self::from_masked_data(network, first.projector.clone(), first.budget_squared)
     }
 
+    /// Return [`PartitionedTreeTNError::GroupSumLimit`] when the estimated
+    /// size of the group sum (or pairwise seed) of `terms` exceeds
+    /// `limit_bytes`.
+    pub(crate) fn ensure_group_sum_within(
+        terms: &[&Self],
+        group_sum: GroupSum,
+        contraction: &ContractionOptions,
+        limit_bytes: usize,
+        operation: &'static str,
+    ) -> Result<()> {
+        if terms.len() < 2 {
+            return Ok(());
+        }
+        Self::validate_sum_terms(terms)?;
+        match (group_sum, contraction.max_bond_dim) {
+            (GroupSum::Exact(_), _) | (_, None) => {
+                Self::check_sum_size(terms, limit_bytes, operation)
+            }
+            (GroupSum::Pairwise { .. } | GroupSum::FitWithPairwiseSeed { .. }, Some(cap)) => {
+                if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
+                    return Self::check_sum_size(terms, limit_bytes, operation);
+                }
+                Self::check_pairwise_seed_size(terms, cap, limit_bytes, operation)
+            }
+        }
+    }
+
+    /// Estimate the peak per-step pairwise seed size in bytes when every
+    /// intermediate add is truncated to at most `max_bond_dim`.
+    fn check_pairwise_seed_size(
+        terms: &[&Self],
+        max_bond_dim: usize,
+        limit_bytes: usize,
+        operation: &'static str,
+    ) -> Result<()> {
+        let first = &terms[0].data;
+        let mut estimated_bytes = 0usize;
+        for node_name in first.node_names() {
+            let site_prod: usize = first
+                .site_space(&node_name)
+                .map(|sites| {
+                    sites
+                        .iter()
+                        .fold(1usize, |acc, idx| acc.saturating_mul(idx.dim()))
+                })
+                .unwrap_or(1);
+            let mut bond_prod = 1usize;
+            for neighbor in first.site_index_network().neighbors(&node_name) {
+                let mut sum_bond = 0usize;
+                let mut max_term_bond = 0usize;
+                for term in terms {
+                    let dim = term
+                        .data
+                        .edge_between(&node_name, &neighbor)
+                        .and_then(|e| term.data.bond_index(e))
+                        .map(|idx| idx.dim())
+                        .unwrap_or(1);
+                    sum_bond = sum_bond.saturating_add(dim);
+                    max_term_bond = max_term_bond.max(dim);
+                }
+                let bounded_bond = sum_bond.min(max_bond_dim.max(max_term_bond).saturating_mul(2));
+                bond_prod = bond_prod.saturating_mul(bounded_bond);
+            }
+            let node_bytes = site_prod.saturating_mul(bond_prod).saturating_mul(16);
+            estimated_bytes = estimated_bytes.saturating_add(node_bytes);
+        }
+        if estimated_bytes > limit_bytes {
+            return Err(PartitionedTreeTNError::GroupSumLimit {
+                operation,
+                terms: terms.len(),
+                estimated_bytes,
+                limit_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Sum validated `terms` using `group_sum` and `contraction`'s truncation
+    /// settings (serial path).
+    pub(crate) fn sum_group_checked(
+        terms: &[&Self],
+        center: &V,
+        group_sum: GroupSum,
+        contraction: &ContractionOptions,
+    ) -> Result<Self> {
+        let truncation = Self::group_sum_truncation(contraction);
+        match group_sum {
+            GroupSum::Exact(engine) => {
+                let mut combined = Self::exact_sum_checked(terms, engine)?;
+                combined.truncate(center, truncation)?;
+                Ok(combined)
+            }
+            GroupSum::Pairwise { order } => {
+                let first = terms.first().ok_or(PartitionedTreeTNError::Empty)?;
+                if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
+                    let mut combined = Self::exact_sum_checked(terms, SumEngine::Binary)?;
+                    combined.truncate(center, truncation)?;
+                    return Ok(combined);
+                }
+                let data: Vec<_> = terms.iter().map(|term| &term.data).collect();
+                let per_add = Self::group_sum_per_add(center, contraction)?;
+                let network = TreeTN::pairwise_sum(&data, order, Some(per_add))
+                    .map_err(PartitionedTreeTNError::from)?;
+                ensure_same_tree_structure(&first.data, &network)?;
+                let masked = rebuild_masked_tree(&network, &first.projector)?;
+                Self::from_masked_data(masked, first.projector.clone(), first.budget_squared)
+            }
+            GroupSum::FitWithPairwiseSeed { order, sweeps } => {
+                let first = terms.first().ok_or(PartitionedTreeTNError::Empty)?;
+                if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
+                    let mut combined = Self::exact_sum_checked(terms, SumEngine::Binary)?;
+                    combined.truncate(center, truncation)?;
+                    return Ok(combined);
+                }
+                let owned_data: Vec<_> = terms.iter().map(|term| term.data.clone()).collect();
+                let per_add = Self::group_sum_per_add(center, contraction)?;
+                let fit_opts = Self::group_sum_fit_options(contraction, sweeps);
+                let network =
+                    TreeTN::fit_sum_with_pairwise_seed(&owned_data, order, per_add, fit_opts)
+                        .map_err(PartitionedTreeTNError::from)?
+                        .network;
+                ensure_same_tree_structure(&first.data, &network)?;
+                let masked = rebuild_masked_tree(&network, &first.projector)?;
+                Self::from_masked_data(masked, first.projector.clone(), first.budget_squared)
+            }
+        }
+    }
+
+    /// [`sum_group_checked`](Self::sum_group_checked) executed on a
+    /// caller-owned explicit [`Session`](tensor4all_tensorbackend::explicit::Session)
+    /// so no operation enters the process-global backend.
+    pub(crate) fn sum_group_checked_on_session(
+        terms: &[&Self],
+        center: &V,
+        group_sum: GroupSum,
+        contraction: &ContractionOptions,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<Self> {
+        let truncation = Self::group_sum_truncation(contraction);
+        match group_sum {
+            GroupSum::Exact(engine) => {
+                let mut combined = Self::exact_sum_checked_on_session(terms, engine, session)?;
+                combined.truncate_on_session(center, truncation, session)?;
+                Ok(combined)
+            }
+            GroupSum::Pairwise { order } => {
+                let first = terms.first().ok_or(PartitionedTreeTNError::Empty)?;
+                if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
+                    let mut combined =
+                        Self::exact_sum_checked_on_session(terms, SumEngine::Binary, session)?;
+                    combined.truncate_on_session(center, truncation, session)?;
+                    return Ok(combined);
+                }
+                let data: Vec<_> = terms.iter().map(|term| &term.data).collect();
+                let per_add = Self::group_sum_per_add(center, contraction)?;
+                let network = TreeTN::pairwise_sum_on_session(&data, order, Some(per_add), session)
+                    .map_err(PartitionedTreeTNError::from)?;
+                ensure_same_tree_structure(&first.data, &network)?;
+                let masked = rebuild_masked_tree_on_session(&network, &first.projector, session)?;
+                Self::from_masked_data(masked, first.projector.clone(), first.budget_squared)
+            }
+            GroupSum::FitWithPairwiseSeed { order, sweeps } => {
+                let first = terms.first().ok_or(PartitionedTreeTNError::Empty)?;
+                if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
+                    let mut combined =
+                        Self::exact_sum_checked_on_session(terms, SumEngine::Binary, session)?;
+                    combined.truncate_on_session(center, truncation, session)?;
+                    return Ok(combined);
+                }
+                let owned_data: Vec<_> = terms.iter().map(|term| term.data.clone()).collect();
+                let per_add = Self::group_sum_per_add(center, contraction)?;
+                let fit_opts = Self::group_sum_fit_options(contraction, sweeps);
+                let network = TreeTN::fit_sum_with_pairwise_seed_on_session(
+                    &owned_data,
+                    order,
+                    per_add,
+                    fit_opts,
+                    session,
+                )
+                .map_err(PartitionedTreeTNError::from)?
+                .network;
+                ensure_same_tree_structure(&first.data, &network)?;
+                let masked = rebuild_masked_tree_on_session(&network, &first.projector, session)?;
+                Self::from_masked_data(masked, first.projector.clone(), first.budget_squared)
+            }
+        }
+    }
+
     /// Compare the estimated size of the exact sum of validated `terms` with
     /// `limit_bytes`.
     fn check_sum_size(terms: &[&Self], limit_bytes: usize, operation: &'static str) -> Result<()> {
@@ -1033,6 +1233,53 @@ where
             .network;
         ensure_same_tree_structure(&first.data, &network)?;
         Self::from_masked_data(network, first.projector.clone(), first.budget_squared)
+    }
+
+    fn group_sum_truncation(options: &ContractionOptions) -> TruncationOptions {
+        let mut truncation = TruncationOptions::default();
+        if let Some(max_bond_dim) = options.max_bond_dim {
+            truncation = truncation.with_max_bond_dim(max_bond_dim);
+        }
+        if let Some(policy) = options.svd_policy {
+            truncation = truncation.with_svd_policy(policy);
+        }
+        truncation
+    }
+
+    fn group_sum_per_add<'a>(
+        center: &'a V,
+        options: &ContractionOptions,
+    ) -> Result<PerAddCutoff<'a, V>> {
+        let policy = options
+            .svd_policy
+            .unwrap_or_else(default_svd_truncation_policy);
+        if policy.scale == ThresholdScale::Absolute {
+            return Err(PartitionedTreeTNError::InvalidOptions {
+                operation: "contract",
+                reason: "approximate GroupSum (Pairwise / FitWithPairwiseSeed) requires a relative SvdTruncationPolicy; absolute threshold scaling is not supported",
+            });
+        }
+        let cutoff = match policy.measure {
+            SingularValueMeasure::SquaredValue => policy.threshold,
+            SingularValueMeasure::Value => policy.threshold * policy.threshold,
+        };
+        Ok(PerAddCutoff {
+            center,
+            cutoff,
+            max_bond_dim: options.max_bond_dim,
+        })
+    }
+
+    fn group_sum_fit_options(options: &ContractionOptions, sweeps: usize) -> FitOptions {
+        let mut fit = FitOptions::new(sweeps).with_svd_policy(
+            options
+                .svd_policy
+                .unwrap_or_else(default_svd_truncation_policy),
+        );
+        if let Some(max_bond_dim) = options.max_bond_dim {
+            fit = fit.with_max_bond_dim(max_bond_dim);
+        }
+        fit
     }
 
     /// Truncate this eagerly masked subdomain towards an explicit TreeTN center.
@@ -2032,6 +2279,24 @@ pub(crate) fn validate_truncation_options(options: &TruncationOptions) -> Result
             }
         }
     })
+}
+
+pub(crate) fn validate_group_sum_options(
+    group_sum: GroupSum,
+    options: &ContractionOptions,
+) -> Result<()> {
+    if !matches!(group_sum, GroupSum::Exact(_)) {
+        let policy = options
+            .svd_policy
+            .unwrap_or_else(default_svd_truncation_policy);
+        if policy.scale == ThresholdScale::Absolute {
+            return Err(PartitionedTreeTNError::InvalidOptions {
+                operation: "contract",
+                reason: "approximate GroupSum (Pairwise / FitWithPairwiseSeed) requires a relative SvdTruncationPolicy; absolute threshold scaling is not supported",
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_contraction_options(options: &ContractionOptions) -> Result<()> {

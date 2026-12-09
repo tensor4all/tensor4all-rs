@@ -31,12 +31,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::hash::Hash;
 
+use hataori::map_in_lanes;
+use hataori_tenferro::TenferroLanes;
+use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_treetn::SumEngine;
 
 use super::report::{L2ErrorReport, NormReport, PatchStatus, PatchedInterpolationReport};
 use super::verify::{approximation_rms, global_error_of_terms, Contribution, Term};
 use super::{internal, invalid, PatchedInterpolationError, PatchedInterpolationResult};
-use crate::reconstruction::truncate_toward_allowance;
+use crate::reconstruction::{truncate_toward_allowance, truncate_toward_allowance_on_session};
 use crate::subdomain_tree_tn::ScalarKind;
 use crate::{DynIndex, PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN};
 
@@ -182,6 +185,14 @@ where
     term: Term,
     /// `ln ||g||`; `-inf` for a zero region.
     log_norm: Option<f64>,
+}
+
+/// Shared bounds and error accounting for serial and lane-based merge walks.
+pub(super) struct MergeConfig {
+    pub(super) tau: f64,
+    pub(super) cap: usize,
+    pub(super) domain_points: f64,
+    pub(super) initial_error: Option<L2ErrorReport>,
 }
 
 /// Merge complete groups of sibling patches of a patched interpolation result
@@ -367,10 +378,12 @@ where
         leaves,
         &report.patch_order,
         center,
-        tau,
-        cap,
-        domain_points,
-        Some(error.clone()),
+        MergeConfig {
+            tau,
+            cap,
+            domain_points,
+            initial_error: Some(error.clone()),
+        },
     )?;
     Ok(SiblingMergeResult {
         partition: partition_from_leaves(leaves)?,
@@ -388,14 +401,17 @@ fn merge_leaves<V>(
     mut leaves: BTreeMap<Vec<usize>, Leaf<V>>,
     patch_order: &[DynIndex],
     center: &V,
-    tau: f64,
-    cap: usize,
-    domain_points: f64,
-    initial_error: Option<L2ErrorReport>,
+    config: MergeConfig,
 ) -> Result<(Vec<Leaf<V>>, SiblingMergeReport), PatchedInterpolationError>
 where
     V: Clone + Hash + Eq + Ord + Debug + Send + Sync,
 {
+    let MergeConfig {
+        tau,
+        cap,
+        domain_points,
+        initial_error,
+    } = config;
     validate_cut(&leaves, patch_order)?;
     let mut merges = Vec::new();
     let (mut rejected_by_cap, mut rejected_by_status) = (0, 0);
@@ -421,7 +437,7 @@ where
                 .iter()
                 .map(|key| leaves.get(key).ok_or_else(missing_leaf))
                 .collect::<Result<_, _>>()?;
-            match try_merge(&group, site, center, tau, cap)? {
+            match try_merge(&group, site, center, tau, cap, None)? {
                 Attempt::Accepted(accepted) => {
                     let Accepted { leaf, record } = *accepted;
                     for key in &keys {
@@ -439,6 +455,119 @@ where
     // The canonical order (lexicographic over the split path) is the order
     // of the value keys, because every patch fixes a prefix of the same split
     // order.
+    let leaves: Vec<Leaf<V>> = leaves.into_values().collect();
+    let error = match initial_error {
+        Some(error) if merges.is_empty() => error,
+        _ => merged_error(&leaves, domain_points, tau)?,
+    };
+    let merge = SiblingMergeReport {
+        max_bond_dim: cap,
+        merges,
+        rejected_by_cap,
+        rejected_by_status,
+        error,
+    };
+    Ok((leaves, merge))
+}
+
+/// Merge complete sibling groups at each depth on caller-owned scheduler lanes.
+fn merge_leaves_on_lanes<V>(
+    mut leaves: BTreeMap<Vec<usize>, Leaf<V>>,
+    patch_order: &[DynIndex],
+    center: &V,
+    config: MergeConfig,
+    lanes: &mut TenferroLanes,
+) -> Result<(Vec<Leaf<V>>, SiblingMergeReport), PatchedInterpolationError>
+where
+    V: Clone + Hash + Eq + Ord + Debug + Send + Sync,
+{
+    let MergeConfig {
+        tau,
+        cap,
+        domain_points,
+        initial_error,
+    } = config;
+    validate_cut(&leaves, patch_order)?;
+    let mut merges = Vec::new();
+    let (mut rejected_by_cap, mut rejected_by_status) = (0, 0);
+    let deepest = leaves.keys().map(Vec::len).max().unwrap_or(0);
+    for depth in (1..=deepest).rev() {
+        let site = &patch_order[depth - 1];
+        let mut groups: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
+        for key in leaves.keys().filter(|key| key.len() == depth) {
+            *groups.entry(key[..depth - 1].to_vec()).or_default() += 1;
+        }
+        let mut jobs = Vec::new();
+        for (parent, members) in groups {
+            if members != site.dim {
+                continue;
+            }
+            let keys: Vec<Vec<usize>> = (0..site.dim)
+                .map(|value| {
+                    let mut key = parent.clone();
+                    key.push(value);
+                    key
+                })
+                .collect();
+            let members = keys
+                .iter()
+                .map(|key| leaves.remove(key).ok_or_else(missing_leaf))
+                .collect::<Result<Vec<_>, _>>()?;
+            jobs.push((parent, keys, members));
+        }
+        if jobs.is_empty() {
+            continue;
+        }
+
+        // Jobs and their results are kept in canonical parent order. Completed
+        // accepted jobs drop their input leaves before the next level starts.
+        let outcome = map_in_lanes(lanes, jobs, |(parent, keys, members), lane| {
+            tensor4all_tensorbackend::with_lane_scope(|| {
+                let group: Vec<&Leaf<V>> = members.iter().collect();
+                let mut session = Session::new(lane);
+                let attempt = try_merge(&group, site, center, tau, cap, Some(&mut session));
+                let (members, attempt) = match attempt {
+                    Ok(Attempt::Accepted(accepted)) => {
+                        drop(members);
+                        (Vec::new(), Ok(Attempt::Accepted(accepted)))
+                    }
+                    Ok(rejected) => (members, Ok(rejected)),
+                    Err(error) => (Vec::new(), Err(error)),
+                };
+                Ok::<_, String>((parent, keys, members, attempt))
+            })
+        });
+        let outcomes = match outcome {
+            Ok(outcomes) => outcomes,
+            Err(error) => {
+                return Err(PatchedInterpolationError::FanOut {
+                    message: format!("the sibling merge lane executor failed: {error}"),
+                });
+            }
+        };
+        for (parent, keys, members, attempt) in outcomes {
+            match attempt? {
+                Attempt::Accepted(accepted) => {
+                    let Accepted { leaf, record } = *accepted;
+                    leaves.insert(parent, leaf);
+                    merges.push(record);
+                }
+                Attempt::RejectedByCap => {
+                    rejected_by_cap += 1;
+                    for (key, leaf) in keys.into_iter().zip(members) {
+                        leaves.insert(key, leaf);
+                    }
+                }
+                Attempt::RejectedByStatus => {
+                    rejected_by_status += 1;
+                    for (key, leaf) in keys.into_iter().zip(members) {
+                        leaves.insert(key, leaf);
+                    }
+                }
+            }
+        }
+    }
+
     let leaves: Vec<Leaf<V>> = leaves.into_values().collect();
     let error = match initial_error {
         Some(error) if merges.is_empty() => error,
@@ -644,6 +773,7 @@ fn try_merge<V>(
     center: &V,
     tau: f64,
     cap: usize,
+    mut session: Option<&mut Session<'_>>,
 ) -> Result<Attempt<V>, PatchedInterpolationError>
 where
     V: Clone + Hash + Eq + Ord + Debug + Send + Sync,
@@ -685,12 +815,13 @@ where
     }
 
     let terms: Vec<&SubDomainTreeTN<V>> = networks.iter().collect();
-    let sum = SubDomainTreeTN::exact_sum(
-        &terms,
-        SumEngine::NaryWithin {
-            limit_bytes: SumEngine::DEFAULT_NARY_LIMIT_BYTES,
-        },
-    )?;
+    let sum_engine = SumEngine::NaryWithin {
+        limit_bytes: SumEngine::DEFAULT_NARY_LIMIT_BYTES,
+    };
+    let sum = match session.as_deref_mut() {
+        Some(session) => SubDomainTreeTN::exact_sum_on_session(&terms, sum_engine, session)?,
+        None => SubDomainTreeTN::exact_sum(&terms, sum_engine)?,
+    };
     let root_points = combined.patch_points.sqrt();
     // The slack in L2 units, against the larger of the combined acceptance
     // and the combined audit: the truncation adds to both, so either may
@@ -701,7 +832,10 @@ where
         .map_or(combined.rms, |audit| audit.rms.max(combined.rms));
     let slack = (tau - spent) * root_points;
     let (merged, residual) = if slack > 0.0 && slack.is_finite() {
-        truncate_toward_allowance(&sum, center, slack)?
+        match session.as_deref_mut() {
+            Some(session) => truncate_toward_allowance_on_session(&sum, center, slack, session)?,
+            None => truncate_toward_allowance(&sum, center, slack)?,
+        }
     } else {
         (sum, 0.0)
     };
@@ -715,7 +849,13 @@ where
         0.0
     };
     let mut data = merged.data().clone();
-    let log_norm = data.log_norm().ok().filter(|value| !value.is_nan());
+    let log_norm = match session {
+        Some(session) => data
+            .log_norm_on_session(session)
+            .ok()
+            .filter(|value| !value.is_nan()),
+        None => data.log_norm().ok().filter(|value| !value.is_nan()),
+    };
     let record = SiblingMergeRecord {
         region: region.clone(),
         members: member_projectors,
@@ -772,7 +912,8 @@ fn missing_leaf() -> PatchedInterpolationError {
 mod external;
 
 pub use external::{
-    merge_sibling_patches, PatchErrorBound, SiblingPatchMergeOptions, SiblingPatchMergeResult,
+    merge_sibling_patches, merge_sibling_patches_on_lanes, PatchErrorBound,
+    SiblingPatchMergeOptions, SiblingPatchMergeResult,
 };
 
 #[cfg(test)]

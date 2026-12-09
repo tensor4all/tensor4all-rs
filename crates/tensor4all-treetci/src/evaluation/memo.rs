@@ -353,6 +353,111 @@ where
         Ok(())
     }
 
+    /// Evaluate a given batch of points through the memo and return their
+    /// values in the order of `points`.
+    ///
+    /// Binds the memo as the first optimization call does (to
+    /// `state.local_dims()` and `options.evaluation_cache_bytes`). With an
+    /// active cache, retained points are served from it, the misses are
+    /// evaluated as one call of `evaluate` and stored; without one, the whole
+    /// batch is evaluated directly. [`crate::crossinterpolate2`] evaluates its
+    /// start pivots through the same path, so a hand-driven run that calls
+    /// this on its start pivots, then [`TreeTCI2::set_max_sample_value`],
+    /// [`Self::optimize_with_proposer`] and [`Self::to_treetn`] with the same
+    /// options and seed reproduces that run bit for bit, even when the
+    /// target's last bits depend on the batch a point is evaluated in. The
+    /// call counts in [`Self::stats`]. An empty batch binds the memo and
+    /// returns no values without calling `evaluate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTciError::InvalidConfiguration`] when `options` are
+    /// invalid, when `points.n_sites()` differs from the number of sites of
+    /// `state`, or when `state.local_dims()` or
+    /// `options.evaluation_cache_bytes` disagrees with an earlier call on this
+    /// memo; [`TreeTciError::IndexOutOfBounds`] when a coordinate is out of
+    /// range for its site. These checks run before the memo is bound. Returns
+    /// [`TreeTciError::Operation`] when cache construction fails (such as
+    /// `CacheKeyError::SideKeyUnsupported`), or when `evaluate` fails or
+    /// returns the wrong number of values.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::cell::Cell;
+    /// use tensor4all_treetci::{
+    ///     AllEdges, DefaultProposer, GlobalIndexBatch, TreeTCI2, TreeTciEvaluationMemo,
+    ///     TreeTciGraph, TreeTciOptions,
+    /// };
+    ///
+    /// let start = vec![vec![0, 0], vec![1, 1]];
+    /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
+    /// state.add_global_pivots(&start)?;
+    ///
+    /// let evals = Cell::new(0usize);
+    /// let mut evaluate = |batch: GlobalIndexBatch<'_>| -> anyhow::Result<Vec<f64>> {
+    ///     evals.set(evals.get() + batch.n_points());
+    ///     Ok((0..batch.n_points())
+    ///         .map(|p| if batch.get(0, p) == batch.get(1, p) { 1.0 } else { 0.0 })
+    ///         .collect())
+    /// };
+    /// let options = TreeTciOptions {
+    ///     max_iter: 2,
+    ///     evaluation_cache_bytes: Some(1024),
+    ///     ..Default::default()
+    /// };
+    ///
+    /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
+    /// let flat: Vec<usize> = start.concat();
+    /// let values = memo.evaluate_batch(
+    ///     &state,
+    ///     &mut evaluate,
+    ///     GlobalIndexBatch::new(&flat, 2, start.len())?,
+    ///     &options,
+    /// )?;
+    /// assert_eq!(values, vec![1.0, 1.0]);
+    /// state.set_max_sample_value(values.iter().map(|v| v.abs()).fold(0.0, f64::max));
+    ///
+    /// // The start points are served from the memo: each of the 4 points is evaluated once.
+    /// memo.optimize_with_proposer(&mut state, &mut evaluate, &options, &DefaultProposer, &AllEdges, &mut ())?;
+    /// assert_eq!(evals.get(), 4);
+    /// assert_eq!(memo.stats().evaluated_points, 4);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn evaluate_batch<F, E>(
+        &mut self,
+        state: &TreeTCI2<T>,
+        mut evaluate: F,
+        points: GlobalIndexBatch<'_>,
+        options: &TreeTciOptions,
+    ) -> TreeTciResult<Vec<T>>
+    where
+        T: FullPivLuScalar,
+        F: FnMut(GlobalIndexBatch<'_>) -> std::result::Result<Vec<T>, E>,
+        E: Into<anyhow::Error>,
+    {
+        options.validate()?;
+        check_batch_in_space(points, &state.local_dims)?;
+        self.prepare_for_optimize(&state.local_dims, options.evaluation_cache_bytes)?;
+        if points.n_points() == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut adapted = |batch: GlobalIndexBatch<'_>| -> anyhow::Result<Vec<T>> {
+            evaluate(batch).map_err(Into::into)
+        };
+        let mut execution = Compatibility::new(&mut adapted);
+        let (outcome, stats) = {
+            let mut cached = CachedExecution::with_borrowed(&mut execution, self.cache_mut());
+            let outcome = cached.evaluate_given(points, "target function", "given points");
+            let stats = cached.stats();
+            (outcome, stats)
+        };
+        self.total_requested = self.total_requested.saturating_add(stats.requested_points);
+        self.total_evaluated = self.total_evaluated.saturating_add(stats.evaluated_points);
+        outcome
+    }
+
     /// Optimize a TreeTCI state with a caller-supplied proposer and edge
     /// visitor, retaining target evaluations in `self` across calls.
     ///
@@ -686,4 +791,37 @@ where
         result.evaluation = stats;
         Ok(result)
     }
+}
+
+/// Check that every point of `points` lies in the index space `local_dims`.
+fn check_batch_in_space(points: GlobalIndexBatch<'_>, local_dims: &[usize]) -> TreeTciResult<()> {
+    if points.n_sites() != local_dims.len() {
+        return Err(TreeTciError::InvalidConfiguration {
+            message: format!(
+                "batch points have {} sites but the state has {}; pass one coordinate per site",
+                points.n_sites(),
+                local_dims.len()
+            ),
+        });
+    }
+    // An empty site list makes `chunks_exact(0)` panic; such a batch has no coordinates to check.
+    if local_dims.is_empty() {
+        return Ok(());
+    }
+    for (index, point) in points.data().chunks_exact(local_dims.len()).enumerate() {
+        if let Some((site, (&coordinate, &dimension))) = point
+            .iter()
+            .zip(local_dims)
+            .enumerate()
+            .find(|&(_, (&coordinate, &dimension))| coordinate >= dimension)
+        {
+            return Err(TreeTciError::IndexOutOfBounds {
+                message: format!(
+                    "batch point {index} has coordinate {coordinate} at site {site}, out of range \
+                     for local dimension {dimension}; pass coordinates below each site's dimension"
+                ),
+            });
+        }
+    }
+    Ok(())
 }

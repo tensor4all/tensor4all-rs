@@ -19,7 +19,7 @@ use tensor4all_partitionedtreetn::{
         ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
         UniformMergeRefineOptions,
     },
-    PartitionedContractionOptions, PartitionedTreeTN, PartitionedTreeTNError, Projector,
+    GroupSum, PartitionedContractionOptions, PartitionedTreeTN, PartitionedTreeTNError, Projector,
     SubDomainTreeTN, SumEngine, TreeTN,
 };
 use tensor4all_tensorbackend::with_default_backend;
@@ -333,10 +333,11 @@ fn uniform_exact_matches_merge_policy_exact_f64_and_c64() {
                     ..Default::default()
                 },
                 contraction: PartitionedContractionOptions {
-                    sum_engine,
+                    group_sum: GroupSum::Exact(sum_engine),
                     ..Default::default()
                 },
                 truncation: TruncationOptions::default(),
+                ..Default::default()
             };
             let result = schedule_merge_refine_uniform(
                 &preimage,
@@ -433,10 +434,11 @@ fn uniform_truncated_within_bound_across_sum_engines() {
                 ..Default::default()
             },
             contraction: PartitionedContractionOptions {
-                sum_engine,
+                group_sum: GroupSum::Exact(sum_engine),
                 ..Default::default()
             },
             truncation: trunc,
+            ..Default::default()
         };
         let res = schedule_merge_refine_uniform(
             &preimage,
@@ -536,7 +538,7 @@ fn uniform_periodic_symmetric_2d_with_2x30_spectator_bits() {
                 ..Default::default()
             },
             contraction: PartitionedContractionOptions {
-                sum_engine: SumEngine::Nary,
+                group_sum: GroupSum::Exact(SumEngine::Nary),
                 ..Default::default()
             },
             truncation: TruncationOptions::default()
@@ -546,6 +548,7 @@ fn uniform_periodic_symmetric_2d_with_2x30_spectator_bits() {
                         .with_discarded_tail_sum(),
                 )
                 .with_max_bond_dim(2),
+            ..Default::default()
         };
 
         let mut lanes = make_lanes(4);
@@ -622,10 +625,11 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
                     ..Default::default()
                 },
                 contraction: PartitionedContractionOptions {
-                    sum_engine: SumEngine::Nary,
+                    group_sum: GroupSum::Exact(SumEngine::Nary),
                     ..Default::default()
                 },
                 truncation,
+                ..Default::default()
             };
             let rs = schedule_merge_refine_uniform(
                 &preimage,
@@ -701,10 +705,11 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
                     ..Default::default()
                 },
                 contraction: PartitionedContractionOptions {
-                    sum_engine: SumEngine::Binary,
+                    group_sum: GroupSum::Exact(SumEngine::Binary),
                     ..Default::default()
                 },
                 truncation,
+                ..Default::default()
             };
             let rs = schedule_merge_refine_uniform(
                 &preimage,
@@ -996,6 +1001,26 @@ fn uniform_rejects_ignored_adaptive_knobs() {
     )
     .unwrap_err();
     assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+
+    // Reject approximate GroupSum inside PartitionedContractionOptions
+    let err = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            contraction: PartitionedContractionOptions {
+                group_sum: GroupSum::fit_with_pairwise_seed(
+                    tensor4all_partitionedtreetn::PairwiseSumOrder::Balanced,
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
 }
 
 #[test]
@@ -1078,7 +1103,7 @@ fn uniform_lanes_zero_global_engine_entry() {
             ..Default::default()
         },
         contraction: PartitionedContractionOptions {
-            sum_engine: SumEngine::Nary,
+            group_sum: GroupSum::Exact(SumEngine::Nary),
             ..Default::default()
         },
         truncation: TruncationOptions::default()
@@ -1088,6 +1113,7 @@ fn uniform_lanes_zero_global_engine_entry() {
                     .with_discarded_tail_sum(),
             )
             .with_max_bond_dim(4),
+        ..Default::default()
     };
 
     let mut lanes = make_lanes(2);
@@ -1201,10 +1227,11 @@ fn uniform_canonical_input_key_summation_order_is_pinned() {
             ..Default::default()
         },
         contraction: PartitionedContractionOptions {
-            sum_engine: SumEngine::Binary,
+            group_sum: GroupSum::Exact(SumEngine::Binary),
             ..Default::default()
         },
         truncation: TruncationOptions::default(),
+        ..Default::default()
     };
 
     for n_lanes in [1usize, 2, 4] {
@@ -1343,4 +1370,249 @@ fn uniform_lanes_zero_global_engine_entry_with_spectators_steiner_gap_and_produc
         (res_prod.into_partition().unwrap().norm().unwrap() - (5.0_f64 * 25.0).sqrt()).abs()
             < 1e-10
     );
+}
+
+#[test]
+fn uniform_compute_error_bound_false_matches_true_and_skips_bound() {
+    let sites: Vec<DynIndex> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let tree = build_chain_state::<f64>(&sites, 3);
+    let partition = uniform_partition(&tree, &[sites[0].clone(), sites[1].clone()]);
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let op = build_hadamard_mpo::<f64>(4);
+
+    let trunc = TruncationOptions::default().with_max_bond_dim(1);
+    let opts_with_bound = UniformMergeRefineOptions {
+        truncation: trunc,
+        compute_error_bound: true,
+        ..Default::default()
+    };
+    let opts_without_bound = UniformMergeRefineOptions {
+        truncation: trunc,
+        compute_error_bound: false,
+        ..Default::default()
+    };
+
+    let res_true_serial = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &opts_with_bound,
+    )
+    .unwrap();
+    let res_false_serial = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &opts_without_bound,
+    )
+    .unwrap();
+
+    let mut lanes = make_lanes(2);
+    let res_false_lanes = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes,
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &opts_without_bound,
+    )
+    .unwrap();
+
+    assert!(res_true_serial.report().error_bound > 0.0);
+    assert_eq!(res_false_serial.report().error_bound, 0.0);
+    assert_eq!(res_false_lanes.report().error_bound, 0.0);
+    assert!(res_false_serial
+        .report()
+        .levels
+        .iter()
+        .all(|l| l.error_bound == 0.0));
+    assert_eq!(
+        res_true_serial.report().compressions,
+        res_false_serial.report().compressions
+    );
+    assert_eq!(
+        res_true_serial.report().compression_attempts,
+        res_false_serial.report().compression_attempts
+    );
+    assert_eq!(
+        res_true_serial.report().max_bond_dim,
+        res_false_serial.report().max_bond_dim
+    );
+
+    let d_true = res_true_serial
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let d_false_serial = res_false_serial
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let d_false_lanes = res_false_lanes
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+
+    let bits = |v: &[f64]| -> Vec<u64> { v.iter().map(|x| x.to_bits()).collect() };
+    assert_eq!(bits(&d_true), bits(&d_false_serial));
+    assert_eq!(bits(&d_true), bits(&d_false_lanes));
+}
+
+#[test]
+fn uniform_multi_spectator_streaming_matches_across_lane_counts_and_single_spectator() {
+    // 5-site chain: 3 active sites (selection = sites[0..3]) + 2 spectator sites
+    // (sites[3], sites[4]) => 4 independent spectator groups, each with 2 input
+    // patches (split on sites[0]).
+    // - n_lanes = 1, 2 => patches_per_spectator >= n_lanes => batch_size = 1 (4 batches)
+    // - n_lanes = 4    => patches_per_spectator <  n_lanes => batch_size = 2 (2 batches)
+    // - n_lanes = 8    => patches_per_spectator <  n_lanes => batch_size = 4 (1 batch)
+    let sites: Vec<DynIndex> = (0..5).map(|_| DynIndex::new_dyn(2)).collect();
+    let tree = build_chain_state::<f64>(&sites, 2);
+    let partition = uniform_partition(
+        &tree,
+        &[sites[0].clone(), sites[3].clone(), sites[4].clone()],
+    );
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let op = build_hadamard_mpo::<f64>(3);
+    let selection = &sites[0..3];
+
+    for trunc in [
+        TruncationOptions::default(),
+        TruncationOptions::default().with_max_bond_dim(1),
+    ] {
+        let opts = UniformMergeRefineOptions {
+            truncation: trunc,
+            ..Default::default()
+        };
+        let rs = schedule_merge_refine_uniform(
+            &preimage,
+            &0,
+            &op,
+            selection,
+            &SubsetOperatorOptions { unitary: true },
+            &opts,
+        )
+        .unwrap();
+        let ref_report = rs.report().clone();
+        let ref_dense = rs
+            .into_partition()
+            .unwrap()
+            .to_treetn()
+            .unwrap()
+            .to_dense()
+            .unwrap();
+        let ref_bits: Vec<u64> = ref_dense
+            .to_vec::<f64>()
+            .unwrap()
+            .into_iter()
+            .map(f64::to_bits)
+            .collect();
+
+        for n_lanes in [1usize, 2, 4, 8] {
+            let mut lanes = make_lanes(n_lanes);
+            let rl = schedule_merge_refine_uniform_on_lanes(
+                &mut lanes,
+                &preimage,
+                &0,
+                &op,
+                selection,
+                &SubsetOperatorOptions { unitary: true },
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(
+                rl.report().error_bound.to_bits(),
+                ref_report.error_bound.to_bits(),
+                "error_bound mismatch for n_lanes={n_lanes}"
+            );
+            assert_eq!(
+                rl.report().work_items_per_level,
+                ref_report.work_items_per_level
+            );
+            assert_eq!(rl.report().peak_work_items, ref_report.peak_work_items);
+            assert_eq!(rl.report().additions, ref_report.additions);
+            assert_eq!(rl.report().projections, ref_report.projections);
+            assert_eq!(rl.report().compressions, ref_report.compressions);
+            assert_eq!(rl.report().region_count, ref_report.region_count);
+
+            let dense = rl
+                .into_partition()
+                .unwrap()
+                .to_treetn()
+                .unwrap()
+                .to_dense()
+                .unwrap();
+            let bits: Vec<u64> = dense
+                .to_vec::<f64>()
+                .unwrap()
+                .into_iter()
+                .map(f64::to_bits)
+                .collect();
+            assert_eq!(bits, ref_bits, "dense mismatch for n_lanes={n_lanes}");
+        }
+
+        // Verify exact match against running each spectator cell independently.
+        let mut single_spectator_sum: Option<IdxTensor> = None;
+        for s3 in 0..2usize {
+            for s4 in 0..2usize {
+                let spec_proj =
+                    Projector::from_pairs([(sites[3].clone(), s3), (sites[4].clone(), s4)])
+                        .unwrap();
+                let sub_part = partition.restrict(&[spec_proj]).unwrap();
+                let sub_preimage =
+                    ReconstructionTarget::from_partition(&sub_part, &mut CpuEngine::serial())
+                        .unwrap();
+                let sub_res = schedule_merge_refine_uniform(
+                    &sub_preimage,
+                    &0,
+                    &op,
+                    selection,
+                    &SubsetOperatorOptions { unitary: true },
+                    &opts,
+                )
+                .unwrap();
+                let sub_dense = sub_res
+                    .into_partition()
+                    .unwrap()
+                    .to_treetn()
+                    .unwrap()
+                    .to_dense()
+                    .unwrap();
+                single_spectator_sum = Some(match single_spectator_sum {
+                    None => sub_dense,
+                    Some(acc) => acc.add(&sub_dense).unwrap(),
+                });
+            }
+        }
+        let diff = ref_dense
+            .sub(&single_spectator_sum.unwrap())
+            .unwrap()
+            .norm()
+            .unwrap();
+        assert!(
+            diff < 1e-12,
+            "multi-spectator streaming diverged from single-spectator runs: diff={diff}"
+        );
+    }
 }

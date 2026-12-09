@@ -356,6 +356,17 @@ pub(crate) fn truncate_toward_allowance<V: Clone + Hash + Eq + Ord + Send + Sync
     MergeExecution::Legacy.truncate_toward_allowance(source, center, allowance)
 }
 
+pub(crate) fn truncate_toward_allowance_on_session<
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+>(
+    source: &SubDomainTreeTN<V>,
+    center: &V,
+    allowance: f64,
+    session: &mut Session<'_>,
+) -> Result<(SubDomainTreeTN<V>, f64)> {
+    MergeExecution::Session(session).truncate_toward_allowance(source, center, allowance)
+}
+
 /// Numerical route selected by the reconstruction driver for an entire trial.
 pub(super) enum MergeExecution<'a, 'engine> {
     Legacy,
