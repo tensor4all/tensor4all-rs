@@ -274,3 +274,127 @@ fn is_chain_network_accepts_chains_and_rejects_branched_trees() {
     }
     assert!(!is_chain_network(&star));
 }
+
+#[test]
+fn merge_plan_verifier_enforces_exact_unit_correspondence_and_rejects_drops_or_duplicates() {
+    let r0 = OutputKey {
+        spectator: 0,
+        prefix: vec![(1, 0)],
+    };
+    let r1 = OutputKey {
+        spectator: 1,
+        prefix: vec![(1, 1)],
+    };
+    let r_unplanned = OutputKey {
+        spectator: 2,
+        prefix: vec![(1, 0)],
+    };
+    let p0: InputKey = vec![(0, 0)];
+    let p_unplanned: InputKey = vec![(1, 1)];
+
+    let plan = MergeAllowancePlan {
+        merge_allowance: 1.0,
+        level_allocations: vec![1.0],
+        region_allocations: vec![equal_l2_share(1.0, 2)],
+        planned_spectators: BTreeSet::from([0, 1]),
+        planned_regions: vec![BTreeSet::from([r0.clone(), r1.clone()])],
+        planned_parent_inputs: HashMap::from([
+            (0usize, vec![BTreeSet::from([p0.clone()])]),
+            (1usize, vec![BTreeSet::from([p0.clone()])]),
+        ]),
+        planned_job_counts: vec![2],
+    };
+
+    // Unplanned region / sibling group rejected by `job_allowance`.
+    assert!(plan.job_allowance(0, &r_unplanned, &p0).is_err());
+    assert!(plan.job_allowance(0, &r0, &p_unplanned).is_err());
+    assert!(plan.job_allowance(1, &r0, &p0).is_err());
+    assert!(plan.job_allowance(0, &r0, &p0).is_ok());
+
+    // Exact 1-to-1 correspondence across two spectator batches passes.
+    let mut ok_verifier = MergePlanVerifier::new(&plan);
+    ok_verifier.record_spectator_batch([0]).unwrap();
+    ok_verifier
+        .record_planned_unit(0, r0.clone(), p0.clone())
+        .unwrap();
+    ok_verifier
+        .record_level_regions(
+            0,
+            &BTreeSet::from([r0.clone()]),
+            &[(r0.clone(), 0.1)],
+            false,
+        )
+        .unwrap();
+    ok_verifier.record_spectator_batch([1]).unwrap();
+    ok_verifier
+        .record_planned_unit(0, r1.clone(), p0.clone())
+        .unwrap();
+    ok_verifier
+        .record_level_regions(
+            0,
+            &BTreeSet::from([r1.clone()]),
+            &[(r1.clone(), 0.1)],
+            false,
+        )
+        .unwrap();
+    ok_verifier.finish().unwrap();
+
+    // Dropped spectator batch is caught by `finish`.
+    let mut dropped_spectator = MergePlanVerifier::new(&plan);
+    dropped_spectator.record_spectator_batch([0]).unwrap();
+    dropped_spectator
+        .record_planned_unit(0, r0.clone(), p0.clone())
+        .unwrap();
+    dropped_spectator
+        .record_level_regions(0, &BTreeSet::from([r0.clone()]), &[], false)
+        .unwrap();
+    assert!(dropped_spectator.finish().is_err());
+
+    // Duplicated spectator batch is rejected immediately.
+    let mut dup_spectator = MergePlanVerifier::new(&plan);
+    dup_spectator.record_spectator_batch([0]).unwrap();
+    assert!(dup_spectator.record_spectator_batch([0]).is_err());
+
+    // Duplicated planned unit is rejected immediately.
+    let mut dup_unit = MergePlanVerifier::new(&plan);
+    dup_unit.record_spectator_batch([0, 1]).unwrap();
+    dup_unit
+        .record_planned_unit(0, r0.clone(), p0.clone())
+        .unwrap();
+    assert!(dup_unit
+        .record_planned_unit(0, r0.clone(), p0.clone())
+        .is_err());
+
+    // Duplicated summed region across batches is rejected immediately.
+    let mut dup_region = MergePlanVerifier::new(&plan);
+    dup_region.record_spectator_batch([0]).unwrap();
+    dup_region
+        .record_level_regions(0, &BTreeSet::from([r0.clone()]), &[], false)
+        .unwrap();
+    assert!(dup_region
+        .record_level_regions(0, &BTreeSet::from([r0.clone()]), &[], false)
+        .is_err());
+
+    // Dropped job (both spectators visited, only 1 of 2 jobs run) is caught by `finish`.
+    let mut dropped_job = MergePlanVerifier::new(&plan);
+    dropped_job.record_spectator_batch([0, 1]).unwrap();
+    dropped_job
+        .record_planned_unit(0, r0.clone(), p0.clone())
+        .unwrap();
+    dropped_job
+        .record_level_regions(0, &BTreeSet::from([r0.clone()]), &[], false)
+        .unwrap();
+    assert!(dropped_job.finish().is_err());
+
+    // Over-budget region residual is rejected immediately.
+    let mut over_budget = MergePlanVerifier::new(&plan);
+    over_budget.record_spectator_batch([0]).unwrap();
+    assert!(over_budget
+        .record_level_regions(
+            0,
+            &BTreeSet::from([r0.clone()]),
+            &[(r0, plan.region_allocations[0] + 1e-6)],
+            false,
+        )
+        .is_err());
+}

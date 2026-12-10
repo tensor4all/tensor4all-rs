@@ -2126,14 +2126,16 @@ fn assert_report_bit_identical(left: &MergeRefineReport, right: &MergeRefineRepo
         left.absolute_tolerance.to_bits(),
         right.absolute_tolerance.to_bits()
     );
+    assert_eq!(left.error_bound.to_bits(), right.error_bound.to_bits());
+    assert_eq!(left.merge_policy, right.merge_policy);
     assert_eq!(
         left.application_error_bound.to_bits(),
         right.application_error_bound.to_bits()
     );
-    assert_eq!(left.error_bound.to_bits(), right.error_bound.to_bits());
     assert_eq!(left.levels.len(), right.levels.len());
     for (l, r) in left.levels.iter().zip(&right.levels) {
         assert_eq!(l.level, r.level);
+        assert_eq!(l.merging_levels_left, r.merging_levels_left);
         assert_eq!(l.allocated_error.to_bits(), r.allocated_error.to_bits());
         assert_eq!(l.error_bound.to_bits(), r.error_bound.to_bits());
         assert_eq!(l.remaining_before.to_bits(), r.remaining_before.to_bits());
@@ -2143,12 +2145,26 @@ fn assert_report_bit_identical(left: &MergeRefineReport, right: &MergeRefineRepo
         assert_eq!(l.additions, r.additions);
         assert_eq!(l.compression_attempts, r.compression_attempts);
         assert_eq!(l.compressions, r.compressions);
+        assert_eq!(l.dropped_terms, r.dropped_terms);
     }
+    assert_eq!(left.level_count, right.level_count);
     assert_eq!(left.applied_operator_count, right.applied_operator_count);
+    assert_eq!(left.additions, right.additions);
+    assert_eq!(left.projections, right.projections);
+    assert_eq!(left.dropped_terms, right.dropped_terms);
+    assert_eq!(left.dropped_error.to_bits(), right.dropped_error.to_bits());
+    assert_eq!(left.compression_attempts, right.compression_attempts);
+    assert_eq!(left.compressions, right.compressions);
+    assert_eq!(left.work_items_per_level, right.work_items_per_level);
+    assert_eq!(left.peak_work_items, right.peak_work_items);
+    assert_eq!(left.refined_regions, right.refined_regions);
+    assert_eq!(left.stopped_regions, right.stopped_regions);
+    assert_eq!(left.pruned_regions, right.pruned_regions);
     assert_eq!(left.region_count, right.region_count);
     assert_eq!(left.term_count, right.term_count);
     assert_eq!(left.max_bond_dim, right.max_bond_dim);
     assert_eq!(left.max_transient_bond_dim, right.max_transient_bond_dim);
+    assert_eq!(left.logical_parameters, right.logical_parameters);
 }
 
 fn assert_certified_budget_accounting(report: &MergeRefineReport, share: f64) {
@@ -2493,6 +2509,314 @@ fn uniform_certified_rejects_non_chain_leaves_with_general_scheduler_error() {
     }
     assert_eq!(serial_err.to_string(), general_err.to_string());
     assert_eq!(lanes_err.to_string(), general_err.to_string());
+
+    // Even when `output_regions_by_spectator` prunes all spectators (so Stage 0
+    // runs zero operator applications), non-chain leaves must still be rejected.
+    let pruned_opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            application: OperatorApplication::certified(0.5),
+            ..Default::default()
+        },
+        output_regions_by_spectator: Some(HashMap::new()),
+        tolerance: Some(tol),
+        ..Default::default()
+    };
+    let pruned_err = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        &pruned_opts,
+    )
+    .unwrap_err();
+    assert_eq!(pruned_err.to_string(), general_err.to_string());
+}
+
+#[test]
+fn uniform_certified_truncation_fallback_enforces_allowance() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x1719_0004);
+    // 7-node chain: 3 selected sites (0..3) + 4 spectator sites (3..7).
+    // Split on selection[0..2] (4 input patches) and sites[3] (2 spectators),
+    // leaving 3 free spectator sites (4..7) so full-depth merged regions have
+    // genuine bond dimension > 1 and `max_bond_dim(1)` must trigger fallback.
+    let sites: Vec<Vec<DynIndex>> = (0..7).map(|_| vec![DynIndex::new_dyn(2)]).collect();
+    let edges: Vec<(usize, usize)> = (1..7).map(|node| (node - 1, node)).collect();
+    let state = random_tree(&sites, &edges, real, &mut rng);
+    let selection: Vec<DynIndex> = sites[..3].iter().map(|s| s[0].clone()).collect();
+    let operator = random_operator(&selection, real, &mut rng);
+    let partition_sites = vec![
+        selection[0].clone(),
+        selection[1].clone(),
+        sites[3][0].clone(),
+    ];
+    let partition = uniform_partition(&state, &partition_sites);
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let expected = dense_reference(&operator, &state, &selection);
+    let expected_norm = expected.norm().unwrap();
+
+    // First verify that `max_bond_dim(1)` under `Exact` mode incurs a merge
+    // error strictly larger than our tight certified allowance, proving that
+    // `options.truncation` alone would violate the budget.
+    let uncapped_exact = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        &UniformMergeRefineOptions {
+            truncation: TruncationOptions::default().with_max_bond_dim(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        uncapped_exact.report().error_bound > 0.0,
+        "expected aggressive max_bond_dim(1) merge truncation to incur positive error"
+    );
+
+    // Choose a global tolerance strictly smaller than `uncapped_exact.error_bound`
+    // so `options.truncation` (`max_bond_dim(1)`) exceeds `job_budget` and
+    // forces `MergeExecution::truncate_toward_allowance`.
+    let tight_atol = 0.25 * uncapped_exact.report().error_bound;
+    let share = 0.4;
+    let certified_opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            application: OperatorApplication::certified(share),
+            ..Default::default()
+        },
+        tolerance: Some(ReconstructionTolerance {
+            rtol: 0.0,
+            atol: tight_atol,
+        }),
+        truncation: TruncationOptions::default().with_max_bond_dim(1),
+        ..Default::default()
+    };
+
+    let serial = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        &certified_opts,
+    )
+    .unwrap();
+    let mut lanes1 = make_lanes(1);
+    let on_1 = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes1,
+        &preimage,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        &certified_opts,
+    )
+    .unwrap();
+    let mut lanes2 = make_lanes(2);
+    let on_2 = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes2,
+        &preimage,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        &certified_opts,
+    )
+    .unwrap();
+    let mut lanes4 = make_lanes(4);
+    let on_4 = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes4,
+        &preimage,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        &certified_opts,
+    )
+    .unwrap();
+
+    let serial_bits = result_items_bit_signature::<f64>(&serial);
+    for (lanes_label, other) in [("1-lane", &on_1), ("2-lane", &on_2), ("4-lane", &on_4)] {
+        assert_report_bit_identical(serial.report(), other.report());
+        assert_eq!(
+            serial_bits,
+            result_items_bit_signature::<f64>(other),
+            "fallback run: serial vs {lanes_label} must be bit-identical"
+        );
+    }
+
+    assert_certified_budget_accounting(serial.report(), share);
+    assert!(
+        serial.report().compression_attempts > 0,
+        "expected merge compression attempts to run"
+    );
+    assert!(
+        serial.report().max_bond_dim > 1,
+        "expected truncate_toward_allowance fallback to retain bond_dim > 1 rather than accepting max_bond_dim(1)"
+    );
+    assert!(
+        serial.report().application_error_bound <= tight_atol,
+        "application_error_bound={:e} exceeded atol={:e}",
+        serial.report().application_error_bound,
+        tight_atol
+    );
+    assert!(
+        serial.report().error_bound <= tight_atol,
+        "error_bound={:e} exceeded atol={:e}",
+        serial.report().error_bound,
+        tight_atol
+    );
+    let full_err = sum_result_dense(&serial, &state)
+        .sub(&expected)
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(
+        full_err <= serial.report().error_bound + 1e-12 * expected_norm,
+        "fallback full dense error {full_err:e} exceeded error_bound {:e}",
+        serial.report().error_bound
+    );
+    assert!(
+        full_err <= tight_atol + 1e-12 * expected_norm,
+        "fallback full dense error {full_err:e} exceeded atol {tight_atol:e}"
+    );
+}
+
+#[test]
+fn uniform_certified_filtered_spectators_batched_lanes_match_serial() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x1719_0005);
+    // 6-node chain: 3 selected sites (0..3) + 3 spectator sites (3..6).
+    // Split on selection[0..2] (4 input patches) and spectator sites[3..5]
+    // (4 spectator cells) with asymmetric per-spectator output filters so
+    // spectator batching differs across 1, 2, and 4 lanes.
+    let sites: Vec<Vec<DynIndex>> = (0..6).map(|_| vec![DynIndex::new_dyn(2)]).collect();
+    let edges: Vec<(usize, usize)> = (1..6).map(|node| (node - 1, node)).collect();
+    let state = random_tree(&sites, &edges, real, &mut rng);
+    let selection: Vec<DynIndex> = sites[..3].iter().map(|s| s[0].clone()).collect();
+    let operator = random_operator(&selection, real, &mut rng);
+    let spec_a = sites[3][0].clone();
+    let spec_b = sites[4][0].clone();
+    let partition_sites = vec![
+        selection[0].clone(),
+        selection[1].clone(),
+        spec_a.clone(),
+        spec_b.clone(),
+    ];
+    let partition = uniform_partition(&state, &partition_sites);
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+
+    // 4 spectator cells: (0,0) gets 1 depth-2 region, (0,1) gets 2 asymmetric
+    // regions, (1,0) gets the full output space (depth 0), (1,1) is pruned.
+    let cell = |a, b| Projector::from_pairs([(spec_a.clone(), a), (spec_b.clone(), b)]).unwrap();
+    let mut by_spectator = HashMap::new();
+    by_spectator.insert(cell(0, 0), vec![OutputRegion::new(2, 1)]);
+    by_spectator.insert(
+        cell(0, 1),
+        vec![OutputRegion::new(1, 0), OutputRegion::new(2, 2)],
+    );
+    by_spectator.insert(cell(1, 0), vec![OutputRegion::new(0, 0)]);
+    // cell(1, 1) omitted -> pruned at Stage 0.
+
+    let share = 0.5;
+    let certified_opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            application: OperatorApplication::certified(share),
+            ..Default::default()
+        },
+        output_regions_by_spectator: Some(by_spectator.clone()),
+        tolerance: Some(ReconstructionTolerance {
+            rtol: 0.2,
+            atol: 0.0,
+        }),
+        truncation: TruncationOptions::default().with_max_bond_dim(1),
+        ..Default::default()
+    };
+
+    let exact_ref = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        &UniformMergeRefineOptions {
+            output_regions_by_spectator: Some(by_spectator),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let exact_ref_dense = sum_result_dense(&exact_ref, &state);
+    let exact_ref_norm = exact_ref_dense.norm().unwrap();
+
+    let serial = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        &certified_opts,
+    )
+    .unwrap();
+    let mut lanes1 = make_lanes(1);
+    let on_1 = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes1,
+        &preimage,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        &certified_opts,
+    )
+    .unwrap();
+    let mut lanes2 = make_lanes(2);
+    let on_2 = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes2,
+        &preimage,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        &certified_opts,
+    )
+    .unwrap();
+    let mut lanes4 = make_lanes(4);
+    let on_4 = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes4,
+        &preimage,
+        &0,
+        &operator,
+        &selection,
+        &SubsetOperatorOptions::default(),
+        &certified_opts,
+    )
+    .unwrap();
+
+    // 3 of 4 spectators executed × 4 input patches = 12 applied Stage 0 leaves.
+    assert_eq!(serial.report().applied_operator_count, 12);
+    assert_certified_budget_accounting(serial.report(), share);
+
+    let serial_bits = result_items_bit_signature::<f64>(&serial);
+    for (lanes_label, other) in [("1-lane", &on_1), ("2-lane", &on_2), ("4-lane", &on_4)] {
+        assert_report_bit_identical(serial.report(), other.report());
+        assert_eq!(
+            serial_bits,
+            result_items_bit_signature::<f64>(other),
+            "filtered multi-spectator certified run: serial vs {lanes_label} must be bit-identical"
+        );
+    }
+
+    let err = sum_result_dense(&serial, &state)
+        .sub(&exact_ref_dense)
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(
+        err <= serial.report().error_bound + 1e-12 * exact_ref_norm,
+        "filtered multi-spectator certified dense error {err:e} exceeded error_bound {:e}",
+        serial.report().error_bound
+    );
 }
 
 #[test]

@@ -475,25 +475,240 @@ fn equal_l2_share(budget: f64, count: usize) -> f64 {
     share
 }
 
+/// Merge-truncation error-budget mode for one butterfly job.
+///
+/// Separates unbudgeted [`OperatorApplication::Exact`] runs from budgeted
+/// [`OperatorApplication::Certified`] runs at the type level so a certified
+/// butterfly job can never bypass the budget check via a missing (`None`)
+/// allowance.
+#[derive(Debug, Clone, Copy)]
+enum MergeBudgetMode {
+    /// `OperatorApplication::Exact`: apply `options.truncation` directly and
+    /// measure the residual when `options.compute_error_bound` is `true`.
+    Exact,
+    /// `OperatorApplication::Certified`: every executed job carries a
+    /// non-negative budget guaranteed by [`MergeAllowancePlan`]; any truncation
+    /// whose measured residual exceeds `budget` falls back to
+    /// [`MergeExecution::truncate_toward_allowance`].
+    Certified { budget: f64 },
+}
+
 /// Static, lane-independent merge-allowance split across levels, disjoint
 /// output regions, and per-region sibling groups.
 struct MergeAllowancePlan {
     merge_allowance: f64,
     level_allocations: Vec<f64>,
     region_allocations: Vec<f64>,
-    spectator_parent_counts: HashMap<usize, Vec<usize>>,
+    planned_spectators: BTreeSet<usize>,
+    planned_regions: Vec<BTreeSet<OutputKey>>,
+    planned_parent_inputs: HashMap<usize, Vec<BTreeSet<InputKey>>>,
+    planned_job_counts: Vec<usize>,
 }
 
 impl MergeAllowancePlan {
-    fn job_allowance(&self, slot: usize, spectator: usize) -> f64 {
-        let region_budget = self.region_allocations.get(slot).copied().unwrap_or(0.0);
-        let parent_count = self
-            .spectator_parent_counts
-            .get(&spectator)
-            .and_then(|counts| counts.get(slot))
+    fn job_allowance(
+        &self,
+        slot: usize,
+        child_key: &OutputKey,
+        parent_input: &InputKey,
+    ) -> Result<f64> {
+        let Some(planned_regions) = self.planned_regions.get(slot) else {
+            return Err(invalid(
+                "executed butterfly merge level exceeds the certified merge allowance plan",
+            ));
+        };
+        if !planned_regions.contains(child_key) {
+            return Err(invalid(
+                "executed butterfly output region was not planned in the certified merge allowance",
+            ));
+        }
+        let Some(parents) = self
+            .planned_parent_inputs
+            .get(&child_key.spectator)
+            .and_then(|per_slot| per_slot.get(slot))
+        else {
+            return Err(invalid(
+                "executed butterfly spectator was not planned in the certified merge allowance",
+            ));
+        };
+        if !parents.contains(parent_input) {
+            return Err(invalid(
+                "executed butterfly sibling group was not planned in the certified merge allowance",
+            ));
+        }
+        let region_budget = self.region_allocations.get(slot).copied().ok_or_else(|| {
+            invalid("missing certified merge region allowance for executed level")
+        })?;
+        Ok(equal_l1_share(region_budget, parents.len()))
+    }
+}
+
+/// Runtime correspondence verifier ensuring that executed spectator batches,
+/// butterfly jobs, and summed output regions match [`MergeAllowancePlan`]
+/// without dropping, duplicating, or exceeding any planned unit.
+struct MergePlanVerifier<'a> {
+    plan: &'a MergeAllowancePlan,
+    visited_spectators: BTreeSet<usize>,
+    executed_jobs: Vec<BTreeSet<(OutputKey, InputKey)>>,
+    executed_regions: Vec<BTreeSet<OutputKey>>,
+    summed_regions: Vec<BTreeSet<OutputKey>>,
+    first_empty_projection_slot: Option<usize>,
+}
+
+impl<'a> MergePlanVerifier<'a> {
+    fn new(plan: &'a MergeAllowancePlan) -> Self {
+        let depth = plan.planned_regions.len();
+        Self {
+            plan,
+            visited_spectators: BTreeSet::new(),
+            executed_jobs: vec![BTreeSet::new(); depth],
+            executed_regions: vec![BTreeSet::new(); depth],
+            summed_regions: vec![BTreeSet::new(); depth],
+            first_empty_projection_slot: None,
+        }
+    }
+
+    fn record_spectator_batch(
+        &mut self,
+        spectators: impl IntoIterator<Item = usize>,
+    ) -> Result<()> {
+        for spectator in spectators {
+            if !self.plan.planned_spectators.contains(&spectator) {
+                return Err(invalid(
+                    "spectator batch contained an unplanned spectator under certified merge allowance",
+                ));
+            }
+            if !self.visited_spectators.insert(spectator) {
+                return Err(invalid(
+                    "spectator batch processed a planned spectator more than once under certified merge allowance",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_level_budgets<V>(
+        &mut self,
+        slot: usize,
+        jobs: &[ButterflyJob<V>],
+    ) -> Result<Vec<f64>>
+    where
+        V: Clone + Hash + Eq + Send + Sync + Debug,
+    {
+        let mut budgets = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let budget = self
+                .plan
+                .job_allowance(slot, &job.child_key, &job.parent_input)?;
+            self.record_planned_unit(slot, job.child_key.clone(), job.parent_input.clone())?;
+            budgets.push(budget);
+        }
+        Ok(budgets)
+    }
+
+    fn record_planned_unit(
+        &mut self,
+        slot: usize,
+        child_key: OutputKey,
+        parent_input: InputKey,
+    ) -> Result<()> {
+        let executed_slot = self.executed_jobs.get_mut(slot).ok_or_else(|| {
+            invalid("executed butterfly merge level exceeds the certified merge allowance plan")
+        })?;
+        if !executed_slot.insert((child_key.clone(), parent_input)) {
+            return Err(invalid(
+                "planned butterfly merge unit was executed more than once",
+            ));
+        }
+        self.executed_regions[slot].insert(child_key);
+        Ok(())
+    }
+
+    fn record_level_regions(
+        &mut self,
+        slot: usize,
+        batch_regions: &BTreeSet<OutputKey>,
+        region_errors: &[(OutputKey, f64)],
+        had_empty_projection: bool,
+    ) -> Result<()> {
+        let Some(planned_regions) = self.plan.planned_regions.get(slot) else {
+            return Err(invalid(
+                "assembled butterfly merge level exceeds the certified merge allowance plan",
+            ));
+        };
+        let region_budget = self
+            .plan
+            .region_allocations
+            .get(slot)
             .copied()
-            .unwrap_or(0);
-        equal_l1_share(region_budget, parent_count)
+            .ok_or_else(|| {
+                invalid("missing certified merge region allowance for assembled level")
+            })?;
+        for child_key in batch_regions {
+            if !planned_regions.contains(child_key) {
+                return Err(invalid(
+                    "assembled butterfly output region was not planned in the certified merge allowance",
+                ));
+            }
+            if !self.summed_regions[slot].insert(child_key.clone()) {
+                return Err(invalid(
+                    "planned butterfly output region was summed more than once across spectator batches",
+                ));
+            }
+        }
+        for (child_key, region_err) in region_errors {
+            if !planned_regions.contains(child_key) {
+                return Err(invalid(
+                    "charged butterfly output region was not planned in the certified merge allowance",
+                ));
+            }
+            if *region_err > region_budget {
+                return Err(invalid(
+                    "assembled butterfly output region error exceeded its planned certified region allowance",
+                ));
+            }
+        }
+        if had_empty_projection {
+            self.first_empty_projection_slot = Some(
+                self.first_empty_projection_slot
+                    .map_or(slot, |first| first.min(slot)),
+            );
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<()> {
+        if self.visited_spectators != self.plan.planned_spectators {
+            return Err(invalid(
+                "spectator batching dropped or altered planned spectators under certified merge allowance",
+            ));
+        }
+        for slot in 0..self.plan.planned_regions.len() {
+            let executed_count = self.executed_jobs[slot].len();
+            let planned_count = self.plan.planned_job_counts[slot];
+            if executed_count > planned_count {
+                return Err(invalid(
+                    "executed butterfly merge jobs exceeded planned certified merge units",
+                ));
+            }
+            if self
+                .first_empty_projection_slot
+                .is_none_or(|first| slot <= first)
+                && executed_count != planned_count
+            {
+                return Err(invalid(
+                    "spectator batching dropped planned butterfly merge units under certified merge allowance",
+                ));
+            }
+            if self.executed_regions[slot].len() > self.plan.planned_regions[slot].len()
+                || self.summed_regions[slot].len() > self.plan.planned_regions[slot].len()
+            {
+                return Err(invalid(
+                    "executed or summed butterfly output regions exceeded planned certified regions",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -506,21 +721,24 @@ fn plan_merge_allowances<V>(
     filter: &OutputFilter,
     stage0_level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
     merge_allowance: f64,
-) -> MergeAllowancePlan
+) -> Result<MergeAllowancePlan>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
-    let mut level_region_counts = vec![0usize; output_depth];
-    let mut spectator_parent_counts: HashMap<usize, Vec<usize>> =
+    let mut planned_spectators = BTreeSet::new();
+    let mut planned_regions = vec![BTreeSet::new(); output_depth];
+    let mut planned_job_counts = vec![0usize; output_depth];
+    let mut planned_parent_inputs: HashMap<usize, Vec<BTreeSet<InputKey>>> =
         HashMap::with_capacity(stage0_level.len());
 
     for (root_key, items) in stage0_level {
         let spectator = root_key.spectator;
+        planned_spectators.insert(spectator);
         let wanted = filter.wanted_for(spectator);
         let mut keys = vec![root_key.clone()];
         let mut input_keys: BTreeSet<InputKey> = items.keys().cloned().collect();
-        let mut parent_counts = Vec::with_capacity(output_depth);
-        for (slot, level_regions) in level_region_counts.iter_mut().enumerate() {
+        let mut per_slot_parents = Vec::with_capacity(output_depth);
+        for slot in 0..output_depth {
             let level_index = slot + 1;
             let active_axes: Vec<usize> = geometry
                 .axes
@@ -531,30 +749,40 @@ where
                 .collect();
             let mut next_keys = Vec::new();
             for key in &keys {
-                if let Ok(children) =
-                    geometry.child_keys(key, &active_axes, wanted, (usize::MAX, "max_work_items"))
-                {
-                    next_keys.extend(children);
-                }
+                let children = geometry.child_keys(
+                    key,
+                    &active_axes,
+                    wanted,
+                    (usize::MAX, "max_work_items"),
+                )?;
+                next_keys.extend(children);
             }
             let parent_inputs: BTreeSet<InputKey> = input_keys
                 .iter()
                 .map(ScheduleGeometry::input_parent)
                 .collect();
             if !next_keys.is_empty() && !parent_inputs.is_empty() {
-                *level_regions = level_regions.saturating_add(next_keys.len());
+                for child_key in &next_keys {
+                    planned_regions[slot].insert(child_key.clone());
+                }
+                let added_jobs = next_keys
+                    .len()
+                    .checked_mul(parent_inputs.len())
+                    .ok_or(PartitionedTreeTNError::LogicalParameterCountOverflow)?;
+                planned_job_counts[slot] = checked_add(planned_job_counts[slot], added_jobs)?;
             }
-            parent_counts.push(parent_inputs.len());
+            per_slot_parents.push(parent_inputs.clone());
             keys = next_keys;
             input_keys = parent_inputs;
         }
-        spectator_parent_counts.insert(spectator, parent_counts);
+        planned_parent_inputs.insert(spectator, per_slot_parents);
     }
 
-    let active_levels = level_region_counts.iter().filter(|&&r| r > 0).count();
+    let active_levels = planned_regions.iter().filter(|r| !r.is_empty()).count();
     let mut level_allocations = Vec::with_capacity(output_depth);
     let mut region_allocations = Vec::with_capacity(output_depth);
-    for &region_count in &level_region_counts {
+    for regions in &planned_regions {
+        let region_count = regions.len();
         if region_count > 0 {
             let level_budget = equal_l1_share(merge_allowance, active_levels);
             let region_budget = equal_l2_share(level_budget, region_count);
@@ -566,12 +794,15 @@ where
         }
     }
 
-    MergeAllowancePlan {
+    Ok(MergeAllowancePlan {
         merge_allowance,
         level_allocations,
         region_allocations,
-        spectator_parent_counts,
-    }
+        planned_spectators,
+        planned_regions,
+        planned_parent_inputs,
+        planned_job_counts,
+    })
 }
 
 /// Validated metadata shared by serial and lane-parallel uniform butterfly runs.
@@ -676,17 +907,6 @@ where
                 return Err(invalid(
                     "uniform merge-refine with OperatorApplication::Certified and merge truncation requires compute_error_bound = true",
                 ));
-            }
-            if let Some(network) = &preimage.network {
-                if !is_chain_network(network) {
-                    return Err(certified_failure(
-                        CertifiedApplyError::UnsupportedTopology {
-                            reason:
-                                "the state is not a chain; certified application supports chains only"
-                                    .into(),
-                        },
-                    ));
-                }
             }
             UniformApplication::Certified {
                 share: *share,
@@ -1184,7 +1404,7 @@ fn execute_butterfly_job_on_session<V>(
     job: ButterflyJob<V>,
     center: &V,
     options: &UniformMergeRefineOptions<V>,
-    job_allowance: Option<f64>,
+    budget_mode: MergeBudgetMode,
     session: &mut Session<'_>,
 ) -> Result<ButterflyOutcome<V>>
 where
@@ -1232,34 +1452,37 @@ where
     let mut residual = 0.0_f64;
     if options.is_truncating() {
         compression_attempts = 1;
-        if let Some(budget) = job_allowance {
-            let before = value.clone();
-            value.truncate_on_session(center, options.truncation, session)?;
-            let measured =
-                MergeExecution::Session(session).difference_norm(before.data(), value.data())?;
-            if measured <= budget {
-                residual = measured;
-            } else {
-                let (fallback, fallback_residual) = MergeExecution::Session(session)
-                    .truncate_toward_allowance(&before, center, budget)?;
-                value = fallback;
-                residual = fallback_residual;
-            }
-            if value.max_bond_dim() < transient {
-                compressions = 1;
-            }
-        } else {
-            let before = options.compute_error_bound.then(|| value.clone());
-            value.truncate_on_session(center, options.truncation, session)?;
-            if value.max_bond_dim() < transient {
-                compressions = 1;
-            }
-            if let Some(before) = before {
-                // Measure the exact local truncation residual `‖before − value‖_F` on
-                // the lane's explicit session so `report().error_bound` reports a
-                // genuine finite L2 bound whenever truncation ran.
-                residual = MergeExecution::Session(session)
+        match budget_mode {
+            MergeBudgetMode::Certified { budget } => {
+                let before = value.clone();
+                value.truncate_on_session(center, options.truncation, session)?;
+                let measured = MergeExecution::Session(session)
                     .difference_norm(before.data(), value.data())?;
+                if measured <= budget {
+                    residual = measured;
+                } else {
+                    let (fallback, fallback_residual) = MergeExecution::Session(session)
+                        .truncate_toward_allowance(&before, center, budget)?;
+                    value = fallback;
+                    residual = fallback_residual;
+                }
+                if value.max_bond_dim() < transient {
+                    compressions = 1;
+                }
+            }
+            MergeBudgetMode::Exact => {
+                let before = options.compute_error_bound.then(|| value.clone());
+                value.truncate_on_session(center, options.truncation, session)?;
+                if value.max_bond_dim() < transient {
+                    compressions = 1;
+                }
+                if let Some(before) = before {
+                    // Measure the exact local truncation residual `‖before − value‖_F` on
+                    // the lane's explicit session so `report().error_bound` reports a
+                    // genuine finite L2 bound whenever truncation ran.
+                    residual = MergeExecution::Session(session)
+                        .difference_norm(before.data(), value.data())?;
+                }
             }
         }
     }
@@ -1285,7 +1508,9 @@ where
     additions: usize,
     compression_attempts: usize,
     compressions: usize,
-    region_errors: Vec<f64>,
+    batch_regions: BTreeSet<OutputKey>,
+    region_errors: Vec<(OutputKey, f64)>,
+    had_empty_projection: bool,
 }
 
 fn assemble_level<V>(
@@ -1296,10 +1521,12 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let mut next: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> = BTreeMap::new();
+    let mut batch_regions: BTreeSet<OutputKey> = BTreeSet::new();
     let mut region_errors: BTreeMap<OutputKey, f64> = BTreeMap::new();
     let mut level_additions = 0usize;
     let mut level_compression_attempts = 0usize;
     let mut level_compressions = 0usize;
+    let mut had_empty_projection = false;
     for outcome in outcomes {
         counters.projections = checked_add(counters.projections, outcome.projections)?;
         counters.additions = checked_add(counters.additions, outcome.additions)?;
@@ -1313,6 +1540,7 @@ where
         level_compression_attempts =
             checked_add(level_compression_attempts, outcome.compression_attempts)?;
         level_compressions = checked_add(level_compressions, outcome.compressions)?;
+        batch_regions.insert(outcome.child_key.clone());
         if outcome.residual > 0.0 {
             let entry = region_errors
                 .entry(outcome.child_key.clone())
@@ -1323,6 +1551,8 @@ where
             next.entry(outcome.child_key)
                 .or_default()
                 .insert(outcome.parent_input, value);
+        } else {
+            had_empty_projection = true;
         }
     }
     let live_items: usize = next.values().map(BTreeMap::len).sum();
@@ -1332,7 +1562,9 @@ where
         additions: level_additions,
         compression_attempts: level_compression_attempts,
         compressions: level_compressions,
-        region_errors: region_errors.into_values().collect(),
+        batch_regions,
+        region_errors: region_errors.into_iter().collect(),
+        had_empty_projection,
     })
 }
 
@@ -1770,7 +2002,26 @@ where
         UniformApplication::Exact => {
             ReconstructionTarget::validate_exact_zipup_centers(&terms, &fused_operator)?
         }
-        UniformApplication::Certified { .. } => vec![None; terms.len()],
+        UniformApplication::Certified { .. } => {
+            // INVARIANT: validate chain topology on every materialized leaf's
+            // `term.data().site_index_network()` — the exact `TreeTN` topology
+            // passed to `apply_linear_operator_certified_to_indices_on_session`
+            // in Stage 0 — rather than only `preimage.network`, so every leaf
+            // (including leaves pruned by `output_regions_by_spectator`) is
+            // validated on the exact object that certified apply checks.
+            for term in &terms {
+                if !is_chain_network(term.data().site_index_network()) {
+                    return Err(certified_failure(
+                        CertifiedApplyError::UnsupportedTopology {
+                            reason:
+                                "the state is not a chain; certified application supports chains only"
+                                    .into(),
+                        },
+                    ));
+                }
+            }
+            vec![None; terms.len()]
+        }
     };
     let scale = finite(amplification * preimage.reference_scale())?;
 
@@ -1849,7 +2100,7 @@ where
                 &plan.filter,
                 &level,
                 merge_allowance,
-            ))
+            )?)
         }
     };
 
@@ -1893,6 +2144,7 @@ where
             .collect();
         let lane_budget = lanes.lane_count().max(1);
 
+        let mut merge_plan_verifier = merge_allowance_plan.as_ref().map(MergePlanVerifier::new);
         let mut assembled_final: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> =
             BTreeMap::new();
         while !pending_spectators.is_empty() {
@@ -1900,6 +2152,9 @@ where
             pending_work.drain(..take);
             let mut batch_level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> =
                 pending_spectators.drain(..take).collect();
+            if let Some(verifier) = &mut merge_plan_verifier {
+                verifier.record_spectator_batch(batch_level.keys().map(|key| key.spectator))?;
+            }
 
             for (level_index, level_work_items) in
                 work_items_per_level.iter_mut().enumerate().skip(1)
@@ -1912,24 +2167,35 @@ where
                     &plan.filter,
                     &mut counters,
                 )?;
+                let budgeted_jobs: Vec<(ButterflyJob<V>, MergeBudgetMode)> =
+                    if let Some(verifier) = &mut merge_plan_verifier {
+                        let budgets = verifier.prepare_level_budgets(slot, &jobs)?;
+                        jobs.into_iter()
+                            .zip(budgets)
+                            .map(|(job, budget)| (job, MergeBudgetMode::Certified { budget }))
+                            .collect()
+                    } else {
+                        jobs.into_iter()
+                            .map(|job| (job, MergeBudgetMode::Exact))
+                            .collect()
+                    };
                 let outcomes = run_jobs_on_lanes_lpt(
                     lanes,
-                    jobs,
-                    |job| WorkCost::sum_subdomains(job.siblings.iter()),
-                    |job, session| {
-                        let job_allowance = merge_allowance_plan.as_ref().map(|allowance_plan| {
-                            allowance_plan.job_allowance(slot, job.child_key.spectator)
-                        });
-                        execute_butterfly_job_on_session(
-                            job,
-                            center,
-                            options,
-                            job_allowance,
-                            session,
-                        )
+                    budgeted_jobs,
+                    |(job, _)| WorkCost::sum_subdomains(job.siblings.iter()),
+                    |(job, budget_mode), session| {
+                        execute_butterfly_job_on_session(job, center, options, budget_mode, session)
                     },
                 )?;
                 let assembled = assemble_level(outcomes, &mut counters)?;
+                if let Some(verifier) = &mut merge_plan_verifier {
+                    verifier.record_level_regions(
+                        slot,
+                        &assembled.batch_regions,
+                        &assembled.region_errors,
+                        assembled.had_empty_projection,
+                    )?;
+                }
                 *level_work_items = checked_add(*level_work_items, assembled.live_items)?;
                 let total_live = *level_work_items;
                 if total_live > options.merge_refine.max_work_items {
@@ -1954,10 +2220,14 @@ where
                 )?;
                 level_compressions[slot] =
                     checked_add(level_compressions[slot], assembled.compressions)?;
-                level_region_errors[slot].extend(assembled.region_errors);
+                level_region_errors[slot]
+                    .extend(assembled.region_errors.into_iter().map(|(_, err)| err));
                 batch_level = assembled.next;
             }
             assembled_final.extend(batch_level);
+        }
+        if let Some(verifier) = &merge_plan_verifier {
+            verifier.finish()?;
         }
         assembled_final
     };
@@ -1980,7 +2250,14 @@ where
                     .level_allocations
                     .get(slot)
                     .copied()
-                    .unwrap_or(0.0);
+                    .ok_or_else(|| {
+                        invalid("missing certified merge level allocation for executed level")
+                    })?;
+                if level_error_bound > allocated {
+                    return Err(invalid(
+                        "certified butterfly merge level error exceeded its planned level allowance",
+                    ));
+                }
                 let before = remaining;
                 let spent = level_error_bound;
                 remaining = finite((before - spent).max(0.0))?;
@@ -2005,6 +2282,13 @@ where
         });
     }
     let total_error_bound = finite(application_error + merge_error_bound)?;
+    if let Some(allowance_plan) = &merge_allowance_plan {
+        if merge_error_bound > allowance_plan.merge_allowance || total_error_bound > allowance {
+            return Err(invalid(
+                "certified uniform merge-refine error bound exceeded the global allowance",
+            ));
+        }
+    }
 
     finalize_uniform_result(
         final_level,
