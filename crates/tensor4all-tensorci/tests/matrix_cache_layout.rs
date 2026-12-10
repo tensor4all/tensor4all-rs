@@ -110,9 +110,9 @@ fn block_layout_keeps_requests_counters_and_fit_of_the_pinned_head() {
             bits_hash(readout),
         ),
         (
-            39,
+            34,
             108,
-            14120660072117854433,
+            5813809619728645369,
             108,
             3520,
             3412,

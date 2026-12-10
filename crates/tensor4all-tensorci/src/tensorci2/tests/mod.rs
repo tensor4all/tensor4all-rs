@@ -1,7 +1,8 @@
 use super::*;
 use crate::error::TCIError;
+use crate::globalpivot::GlobalPivotSearchResult;
 use rand::Rng as _;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use tensor4all_simplett::AbstractTensorTrain;
 
@@ -509,18 +510,71 @@ fn test_crossinterpolate2_pivot_errors_match_diagonal_values() {
     }
 }
 
+/// Wraps the default finder and marks the time its batched search spends in
+/// the batch callback, so the callback can attribute each request to the
+/// search or to a sweep.
+struct SearchMarkingFinder {
+    inner: DefaultGlobalPivotFinder,
+    in_search: Rc<Cell<bool>>,
+}
+
+impl GlobalPivotFinder for SearchMarkingFinder {
+    fn find_global_pivots<T, F>(
+        &self,
+        input: &GlobalPivotSearchInput<T>,
+        f: &F,
+        abs_tol: f64,
+        rng: &mut dyn rand::RngCore,
+    ) -> Result<GlobalPivotSearchResult>
+    where
+        T: Scalar + TTScalar,
+        F: Fn(&MultiIndex) -> T,
+    {
+        self.inner.find_global_pivots(input, f, abs_tol, rng)
+    }
+
+    fn find_global_pivots_batched<T, F, B>(
+        &self,
+        input: &GlobalPivotSearchInput<T>,
+        f: &F,
+        batched: &B,
+        abs_tol: f64,
+        rng: &mut dyn rand::RngCore,
+    ) -> Result<GlobalPivotSearchResult>
+    where
+        T: Scalar + TTScalar,
+        F: Fn(&MultiIndex) -> T,
+        B: Fn(&[MultiIndex]) -> Vec<T>,
+    {
+        self.in_search.set(true);
+        let result = self
+            .inner
+            .find_global_pivots_batched(input, f, batched, abs_tol, rng);
+        self.in_search.set(false);
+        result
+    }
+}
+
 #[test]
 fn test_crossinterpolate2_rook_search_uses_partial_batch_requests() {
     for rank_cap in [1, 2] {
         let f = |idx: &MultiIndex| ((idx[0] + 1) * (idx[1] + 1)) as f64;
-        let max_batch = Rc::new(Cell::new(0usize));
-        let total_requested = Rc::new(Cell::new(0usize));
+        // Requests made while the global search runs, and all the others
+        // (the sweeps), one entry per batch.
+        let in_search = Rc::new(Cell::new(false));
+        let search_batches = Rc::new(RefCell::new(Vec::<Vec<MultiIndex>>::new()));
+        let sweep_batches = Rc::new(RefCell::new(Vec::<Vec<MultiIndex>>::new()));
         let batched_f = {
-            let max_batch = Rc::clone(&max_batch);
-            let total_requested = Rc::clone(&total_requested);
+            let in_search = Rc::clone(&in_search);
+            let search_batches = Rc::clone(&search_batches);
+            let sweep_batches = Rc::clone(&sweep_batches);
             move |indices: &[MultiIndex]| -> Vec<f64> {
-                max_batch.set(max_batch.get().max(indices.len()));
-                total_requested.set(total_requested.get() + indices.len());
+                let log = if in_search.get() {
+                    &search_batches
+                } else {
+                    &sweep_batches
+                };
+                log.borrow_mut().push(indices.to_vec());
                 indices
                     .iter()
                     .map(|idx| ((idx[0] + 1) * (idx[1] + 1)) as f64)
@@ -534,26 +588,80 @@ fn test_crossinterpolate2_rook_search_uses_partial_batch_requests() {
             max_iter: 1,
             max_bond_dim: Some(rank_cap),
             pivot_search: PivotSearchStrategy::Rook,
+            seed: Some(9),
             ..Default::default()
         };
 
+        // The same setup as `crossinterpolate2`, with a finder that marks the
+        // search; the guard below compares it with the plain run.
+        let finder = SearchMarkingFinder {
+            inner: DefaultGlobalPivotFinder::new(
+                options.nsearch,
+                options.max_nglobal_pivot,
+                options.tol_margin_global_search,
+            ),
+            in_search: Rc::clone(&in_search),
+        };
+        let mut rng = seeded_rng(options.seed);
         let crate::TCI2OptimizationResult {
-            tci,
-            ranks: _ranks,
-            errors: _errors,
-            ..
-        } = crossinterpolate2(f, Some(batched_f), local_dims, first_pivot, options).unwrap();
+            tci, ranks, errors, ..
+        } = crossinterpolate2_with_finder_linalg(
+            f,
+            Some(batched_f),
+            local_dims.clone(),
+            first_pivot.clone(),
+            options.clone(),
+            finder,
+            &mut rng,
+            &mut TciLinalg::Global,
+        )
+        .unwrap();
 
+        let plain = crossinterpolate2::<f64, _, fn(&[MultiIndex]) -> Vec<f64>>(
+            f,
+            None,
+            local_dims,
+            first_pivot,
+            options,
+        )
+        .unwrap();
+        assert_eq!(ranks, plain.ranks);
+        assert_eq!(errors, plain.errors);
+        let (values, _) = tci.to_tensor_train().unwrap().full_tensor().unwrap();
+        let (plain_values, _) = plain.tci.to_tensor_train().unwrap().full_tensor().unwrap();
+        assert_eq!(values, plain_values);
+
+        // The sweeps still request partial batches only.
+        let sweep_batches = sweep_batches.borrow();
+        let max_batch = sweep_batches.iter().map(Vec::len).max().unwrap_or(0);
+        let total_requested: usize = sweep_batches.iter().map(Vec::len).sum();
         assert!(
-            max_batch.get() < 64,
-            "rook search should request partial batches, got full batch of {} entries",
-            max_batch.get()
+            max_batch < 64,
+            "rook search should request partial batches, got full batch of {max_batch} entries",
         );
         // A rank cap reports the largest remaining residual, which evaluates
         // every unselected entry. Both caps can therefore touch all entries,
         // but only in partial batches.
-        assert!(total_requested.get() <= 64);
-        let (values, _) = tci.to_tensor_train().unwrap().full_tensor().unwrap();
+        assert!(total_requested <= 64);
+
+        // The global search's batches are a distinct set: every one is
+        // non-empty and is a walk start or one coordinate scan (all points
+        // equal but at one site, `8 - 1` of them).
+        let search_batches = search_batches.borrow();
+        assert!(!search_batches.is_empty());
+        for batch in search_batches.iter() {
+            assert!(!batch.is_empty());
+            if batch.len() == 1 {
+                continue;
+            }
+            assert_eq!(batch.len(), 7, "{batch:?}");
+            let varying: Vec<usize> = (0..2)
+                .filter(|&site| batch.iter().any(|p| p[site] != batch[0][site]))
+                .collect();
+            assert_eq!(varying.len(), 1, "{batch:?}");
+        }
+        assert!(search_batches.iter().any(|batch| batch.len() == 1));
+        assert!(search_batches.iter().any(|batch| batch.len() == 7));
         for (offset, value) in values.iter().enumerate() {
             let expected = ((offset % 8 + 1) * (offset / 8 + 1)) as f64;
             assert!((value - expected).abs() < 1e-12);
