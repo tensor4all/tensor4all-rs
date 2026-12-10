@@ -16,7 +16,8 @@ use tensor4all_core::{
     TensorIndex,
 };
 use tensor4all_partitionedtreetn::{
-    PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
+    truncate_adaptive_on_lanes, truncate_adaptive_on_session, BudgetAllocation, PartitionedTreeTN,
+    PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
 use tensor4all_tensorbackend::{explicit::Session, with_default_backend};
 use tensor4all_treetn::{TreeTN, TruncationOptions};
@@ -191,6 +192,20 @@ fn try_map_patches_on_lanes_matches_serial_with_truncate_on_session() {
             .unwrap();
         assert_partitions_bit_identical(&mapped, &serial);
     }
+
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let on_session = partition
+        .try_map_patches_on_session(
+            |patch, session| {
+                let mut out = patch.clone();
+                out.truncate_on_session(&0, trunc_opts, session)?;
+                Ok(out)
+            },
+            &mut session,
+        )
+        .unwrap();
+    assert_partitions_bit_identical(&on_session, &serial);
 }
 
 #[test]
@@ -582,6 +597,27 @@ fn try_map_patch_groups_on_lanes_matches_serial_merge_and_truncate() {
             .unwrap();
         assert_partitions_bit_identical(&mapped, &serial);
     }
+
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let on_session = partition
+        .try_map_patch_groups_on_session(
+            std::slice::from_ref(&k),
+            |group_proj, group, session| {
+                let mut sum = group[0].data().clone();
+                for patch in &group[1..] {
+                    sum = sum
+                        .add(patch.data())
+                        .map_err(PartitionedTreeTNError::from)?;
+                }
+                let mut merged = SubDomainTreeTN::new_on_session(sum, group_proj.clone(), session)?;
+                merged.truncate_on_session(&0, trunc_opts, session)?;
+                Ok(vec![merged])
+            },
+            &mut session,
+        )
+        .unwrap();
+    assert_partitions_bit_identical(&on_session, &serial);
 }
 
 #[test]
@@ -1729,5 +1765,118 @@ fn lane_callback_entering_global_backend_panics_and_normal_paths_succeed() {
             )
             .expect("normal lane path must succeed");
         assert_partitions_bit_identical(&mapped, &partition);
+    }
+}
+
+// ============================================================================
+// Dependent chains on the item session (`_on_session` forms)
+// ============================================================================
+
+/// Each patch group of `partition` runs a two-step dependent chain inside one
+/// `try_map_patch_groups_on_lanes` item, using only the item's session: a
+/// truncated linear combination, then an adaptive truncation of its result.
+fn chain_per_group_on_item_sessions(
+    partition: &PartitionedTreeTN<usize>,
+    group_by: &DynIndex,
+    lane_count: usize,
+) -> PartitionedTreeTN<usize> {
+    let combine_opts = TruncationOptions::default().with_max_bond_dim(3);
+    let mut lanes = make_lanes(lane_count);
+    partition
+        .try_map_patch_groups_on_lanes(
+            std::slice::from_ref(group_by),
+            |_group_proj, group, session| {
+                let group_part = PartitionedTreeTN::from_subdomains(
+                    group.iter().map(|p| (*p).clone()).collect(),
+                )?;
+                let combined = group_part.axpby_truncated_on_session(
+                    AnyScalar::new_real(2.0),
+                    &group_part,
+                    AnyScalar::new_complex(-0.5, 0.25),
+                    &0,
+                    combine_opts,
+                    session,
+                )?;
+                let truncated = truncate_adaptive_on_session(
+                    session,
+                    &combined,
+                    &0,
+                    1e-8,
+                    BudgetAllocation::Norm,
+                    Some(2),
+                )?;
+                Ok(truncated.values().cloned().collect())
+            },
+            &mut lanes,
+        )
+        .unwrap()
+}
+
+#[test]
+fn dependent_chain_per_group_on_item_session_matches_whole_partition_chain() {
+    let k = DynIndex::new_dyn(4);
+    let s = DynIndex::new_dyn(3);
+    let x = DynIndex::new_dyn(2);
+    let specs = [
+        (3, 1, 4, 8.0),
+        (1, 2, 5, 4.0),
+        (2, 0, 1, 5.0),
+        (0, 0, 3, 1.0),
+        (1, 0, 2, 2.0),
+        (3, 0, 2, 7.0),
+        (2, 1, 4, 6.0),
+        (1, 1, 3, 3.0),
+    ];
+    let partition = make_uneven_grouped_partition(&k, &s, &x, &specs);
+
+    // The same chain, step by step over the whole partition.
+    let mut lanes = make_lanes(2);
+    let combined = partition
+        .axpby_truncated_on_lanes(
+            AnyScalar::new_real(2.0),
+            &partition,
+            AnyScalar::new_complex(-0.5, 0.25),
+            &0,
+            TruncationOptions::default().with_max_bond_dim(3),
+            None,
+            &mut lanes,
+        )
+        .unwrap();
+    let expected = truncate_adaptive_on_lanes(
+        &mut lanes,
+        &combined,
+        &0,
+        1e-8,
+        BudgetAllocation::Norm,
+        Some(2),
+        None,
+    )
+    .unwrap();
+    assert!(
+        expected.values().any(|p| p.data().link_dims().contains(&2)),
+        "the bond cap must be active for the chain to test truncation"
+    );
+
+    // Holding the process-global backend makes any entry to it from a lane
+    // deadlock; the lane-scope guard turns it into a panic.
+    let worker_partition = partition.clone();
+    let worker_k = k.clone();
+    let per_group = with_default_backend(|_global| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let results: Vec<_> = [1usize, 3]
+                .into_iter()
+                .map(|lanes| chain_per_group_on_item_sessions(&worker_partition, &worker_k, lanes))
+                .collect();
+            let _ = tx.send(results);
+        });
+        let received = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("a dependent chain on an item session entered the process-global backend");
+        handle.join().expect("worker thread panicked");
+        received
+    });
+    for actual in &per_group {
+        assert_partitions_bit_identical(actual, &expected);
     }
 }
