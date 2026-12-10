@@ -206,3 +206,71 @@ fn dynamic_spectator_batch_packing_packs_more_small_spectators_than_full_rows_in
     // Empty pending list returns 0.
     assert_eq!(next_spectator_batch_len(&[], 16), 0);
 }
+
+#[test]
+fn equal_l1_and_l2_shares_never_overshoot_budget() {
+    for &budget in &[1.0, 0.3, 1e-7, 1e-12, f64::from_bits(1)] {
+        for &count in &[0usize, 1, 2, 3, 7, 17, 29, 49, 64, 4097] {
+            let l1 = equal_l1_share(budget, count);
+            assert!(l1.is_finite() && l1 >= 0.0);
+            let mut sum = 0.0_f64;
+            for _ in 0..count {
+                sum += l1;
+            }
+            assert!(
+                sum <= budget,
+                "L1 share overshoot for budget={budget:e} count={count}: sum={sum:e}"
+            );
+
+            let l2 = equal_l2_share(budget, count);
+            assert!(l2.is_finite() && l2 >= 0.0);
+            let mut acc = 0.0_f64;
+            for _ in 0..count {
+                acc = acc.hypot(l2);
+            }
+            assert!(
+                acc <= budget,
+                "L2 share overshoot for budget={budget:e} count={count}: acc={acc:e}"
+            );
+        }
+    }
+    assert_eq!(equal_l1_share(0.0, 4), 0.0);
+    assert_eq!(equal_l2_share(0.0, 4), 0.0);
+    assert_eq!(equal_l1_share(-1.0, 4), 0.0);
+    assert_eq!(equal_l2_share(f64::NAN, 4), 0.0);
+}
+
+#[test]
+fn is_chain_network_accepts_chains_and_rejects_branched_trees() {
+    use std::collections::HashSet;
+
+    // 1-node tree is a chain.
+    let mut single = SiteIndexNetwork::<usize, DynIndex>::new();
+    single
+        .add_node(0, HashSet::from([DynIndex::new_dyn(2)]))
+        .unwrap();
+    assert!(is_chain_network(&single));
+
+    // 4-node chain: 0 - 1 - 2 - 3.
+    let mut chain = SiteIndexNetwork::<usize, DynIndex>::new();
+    for node in 0..4usize {
+        chain
+            .add_node(node, HashSet::from([DynIndex::new_dyn(2)]))
+            .unwrap();
+    }
+    for (u, v) in [(0, 1), (1, 2), (2, 3)] {
+        chain.add_edge(&u, &v).unwrap();
+    }
+    assert!(is_chain_network(&chain));
+
+    // 4-node star: hub 0 connected to 1, 2, 3.
+    let mut star = SiteIndexNetwork::<usize, DynIndex>::new();
+    for node in 0..4usize {
+        star.add_node(node, HashSet::from([DynIndex::new_dyn(2)]))
+            .unwrap();
+    }
+    for leaf in 1..4usize {
+        star.add_edge(&0, &leaf).unwrap();
+    }
+    assert!(!is_chain_network(&star));
+}
