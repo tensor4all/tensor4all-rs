@@ -51,15 +51,16 @@ pub use linsolve::{
     partitioned_linsolve, partitioned_linsolve_on_lanes, LinsolveRoute, PartitionedLinsolveResult,
 };
 pub use partitioned_tree_tn::{
-    truncate_adaptive_on_lanes, truncate_adaptive_with_reference_on_lanes, DerivationKind,
-    DerivedRegion, DerivedTag, GroupSum, PartitionedContractionOptions, PartitionedTreeTN,
-    AUTOMATIC_REFINEMENT_LIMIT, DEFAULT_GROUP_SUM_LIMIT_BYTES,
+    truncate_adaptive_on_lanes, truncate_adaptive_with_budget_sites_on_lanes,
+    truncate_adaptive_with_reference_on_lanes, DerivationKind, DerivedRegion, DerivedTag, GroupSum,
+    PartitionedContractionOptions, PartitionedTreeTN, AUTOMATIC_REFINEMENT_LIMIT,
+    DEFAULT_GROUP_SUM_LIMIT_BYTES,
 };
 pub use patching::{
     add_with_patching, add_with_patching_with_report, contract_adaptive,
     contract_adaptive_selected, contract_adaptive_with_report, truncate_adaptive,
-    truncate_adaptive_with_reference, BudgetAllocation, PatchCapRecord, PatchSplitStrategy,
-    PatchingOptions, PatchingReport,
+    truncate_adaptive_with_budget_sites, truncate_adaptive_with_reference, BudgetAllocation,
+    PatchCapRecord, PatchSplitStrategy, PatchingOptions, PatchingReport,
 };
 pub use projector::Projector;
 pub use subdomain_tree_tn::SubDomainTreeTN;
