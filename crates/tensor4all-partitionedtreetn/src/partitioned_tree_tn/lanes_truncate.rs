@@ -557,39 +557,20 @@ where
         let mut retained_budgets: HashMap<Projector, f64> =
             HashMap::with_capacity(stats_by_projector.len());
         for group_keys in budget_groups {
-            let group_volume = group_keys.iter().try_fold(0usize, |total, projector| {
-                let Some(&(v, _)) = stats_by_projector.get(projector) else {
-                    return Ok(total);
-                };
-                total
-                    .checked_add(v)
-                    .ok_or(PartitionedTreeTNError::VolumeOverflow)
-            })?;
-            if group_volume == 0 {
-                continue;
-            }
-            let group_norm_squared = checked_finite_sum(
-                group_keys
-                    .iter()
-                    .filter_map(|projector| stats_by_projector.get(projector).map(|&(_, ns)| ns)),
-            )?;
-            let group_cutoff_squared = cutoff * group_norm_squared;
-            if !group_cutoff_squared.is_finite() {
-                return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
-            }
-            for projector in group_keys {
-                let Some(&(volume, norm_squared)) = stats_by_projector.get(&projector) else {
-                    continue;
-                };
-                let local_cutoff_squared =
-                    group_cutoff_squared * (volume as f64 / group_volume as f64);
-                if !local_cutoff_squared.is_finite() {
-                    return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
+            let present: Vec<(Projector, (usize, f64))> = group_keys
+                .into_iter()
+                .filter_map(|projector| {
+                    stats_by_projector
+                        .get(&projector)
+                        .map(|&stats| (projector, stats))
+                })
+                .collect();
+            let group_items: Vec<(usize, f64)> = present.iter().map(|&(_, stats)| stats).collect();
+            let budgets = crate::patching::volume_group_budgets(&group_items, cutoff)?;
+            for ((projector, _), budget) in present.into_iter().zip(budgets) {
+                if let Some(local_cutoff_squared) = budget {
+                    retained_budgets.insert(projector, local_cutoff_squared);
                 }
-                if norm_squared <= local_cutoff_squared {
-                    continue;
-                }
-                retained_budgets.insert(projector, local_cutoff_squared);
             }
         }
         let mut work_groups: Vec<Vec<(Projector, f64)>> = Vec::with_capacity(grouped_stats.len());

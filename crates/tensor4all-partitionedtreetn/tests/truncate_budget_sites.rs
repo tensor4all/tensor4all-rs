@@ -77,6 +77,11 @@ fn assert_partitions_bit_identical(
         expected.len(),
         "{label}: patch count mismatch"
     );
+    assert_eq!(
+        actual.coverage(),
+        expected.coverage(),
+        "{label}: coverage mismatch"
+    );
     for (proj, exp_patch) in expected.iter() {
         let act_patch = actual
             .get(proj)
@@ -327,6 +332,22 @@ fn budget_sites_none_and_empty_match_global_and_norm_is_unaffected() {
     )
     .unwrap();
     assert_partitions_bit_identical(&none_lanes, &global_lanes, "lanes Volume budget_sites=None");
+    let empty_lanes = truncate_adaptive_with_budget_sites_on_lanes(
+        &mut lanes,
+        &partition,
+        &0,
+        1e-2,
+        BudgetAllocation::Volume,
+        Some(3),
+        Some(outer_slice),
+        Some(&[]),
+    )
+    .unwrap();
+    assert_partitions_bit_identical(
+        &empty_lanes,
+        &global_lanes,
+        "lanes Volume budget_sites=Some(&[])",
+    );
 
     // Norm: unaffected by budget_sites.
     let norm_global =

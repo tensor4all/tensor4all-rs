@@ -1321,6 +1321,7 @@ where
 ///   bit for bit.
 /// - [`BudgetAllocation::Norm`] is per patch already and is unaffected by
 ///   `budget_sites` (though `budget_sites` is still validated).
+/// - Like [`truncate_adaptive`], this entry point reports no per-cap records.
 ///
 /// # Arguments
 ///
@@ -1429,6 +1430,7 @@ where
             center,
             cutoff,
             max_bond_dim,
+            None,
         )?,
         BudgetAllocation::Norm => {
             truncate_adaptive_norm(partitioned, center, cutoff, max_bond_dim, None)?
@@ -1626,6 +1628,45 @@ where
     Ok(truncated.with_canonical_coverage(coverage))
 }
 
+/// Compute per-patch Volume-allocated squared-tail budgets for one group of
+/// `(volume, norm_squared)` pairs.
+///
+/// Returns `None` for patches dropped by the group budget
+/// (`norm_squared <= local_cutoff_squared`) and `Some(local_cutoff_squared)`
+/// for retained patches.
+pub(crate) fn volume_group_budgets(
+    items: &[(usize, f64)],
+    cutoff: f64,
+) -> Result<Vec<Option<f64>>> {
+    let group_volume = items.iter().try_fold(0usize, |total, &(volume, _)| {
+        total
+            .checked_add(volume)
+            .ok_or(PartitionedTreeTNError::VolumeOverflow)
+    })?;
+    if group_volume == 0 {
+        return Ok(vec![None; items.len()]);
+    }
+    let group_norm_squared = checked_finite_sum(items.iter().map(|&(_, ns)| ns))?;
+    let group_cutoff_squared = cutoff * group_norm_squared;
+    if !group_cutoff_squared.is_finite() {
+        return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
+    }
+    items
+        .iter()
+        .map(|&(volume, norm_squared)| {
+            let local_cutoff_squared = group_cutoff_squared * (volume as f64 / group_volume as f64);
+            if !local_cutoff_squared.is_finite() {
+                return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
+            }
+            if norm_squared <= local_cutoff_squared {
+                Ok(None)
+            } else {
+                Ok(Some(local_cutoff_squared))
+            }
+        })
+        .collect()
+}
+
 /// Volume allocation with per-group `(total_norm_squared, total_volume)` budgets.
 fn truncate_adaptive_volume_grouped<V>(
     partitioned: &PartitionedTreeTN<V>,
@@ -1633,6 +1674,7 @@ fn truncate_adaptive_volume_grouped<V>(
     center: &V,
     cutoff: f64,
     max_bond_dim: Option<usize>,
+    mut records: Option<&mut CapRecords<V>>,
 ) -> Result<PartitionedTreeTN<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -1655,35 +1697,22 @@ where
                 norm_squared,
             });
         }
-        let group_volume = stats.iter().try_fold(0usize, |total, stat| {
-            total
-                .checked_add(stat.volume)
-                .ok_or(PartitionedTreeTNError::VolumeOverflow)
-        })?;
-        if group_volume == 0 {
-            continue;
-        }
-        let group_norm_squared = checked_finite_sum(stats.iter().map(|stat| stat.norm_squared))?;
-        let group_cutoff_squared = cutoff * group_norm_squared;
-        if !group_cutoff_squared.is_finite() {
-            return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
-        }
+        let group_items: Vec<(usize, f64)> = stats
+            .iter()
+            .map(|stat| (stat.volume, stat.norm_squared))
+            .collect();
+        let budgets = volume_group_budgets(&group_items, cutoff)?;
 
-        for stat in stats {
-            let local_cutoff_squared =
-                group_cutoff_squared * (stat.volume as f64 / group_volume as f64);
-            if !local_cutoff_squared.is_finite() {
-                return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
-            }
-            if stat.norm_squared <= local_cutoff_squared {
+        for (stat, budget) in stats.into_iter().zip(budgets) {
+            let Some(local_cutoff_squared) = budget else {
                 continue;
-            }
+            };
             let subdomain = truncate_patch_and_record(
                 stat.subdomain,
                 center,
                 PatchThreshold::AbsoluteSquared(local_cutoff_squared),
                 max_bond_dim,
-                None,
+                records.as_deref_mut(),
             )?;
             retained.push(subdomain.with_budget_squared(local_cutoff_squared)?);
         }
