@@ -16,8 +16,8 @@ use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, SvdTruncationPolicy, Tenso
 use tensor4all_partitionedtreetn::{
     reconstruction::{
         schedule_merge_refine, schedule_merge_refine_uniform,
-        schedule_merge_refine_uniform_on_lanes, CoordinateGroup, CoverageContract, MergePolicy,
-        MergeRefineOptions, MergeRefineReport, MergeRefineResult, OperatorApplication,
+        schedule_merge_refine_uniform_on_lanes, AxisOrder, CoordinateGroup, CoverageContract,
+        MergePolicy, MergeRefineOptions, MergeRefineReport, MergeRefineResult, OperatorApplication,
         OutputRegion, ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
         UniformMergeRefineOptions,
     },
@@ -1094,6 +1094,156 @@ fn uniform_rejects_ignored_adaptive_knobs() {
     )
     .unwrap_err();
     assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+
+    // Reject AxisOrder::Sequential in both schedule_merge_refine_uniform and _on_lanes.
+    let seq_opts = UniformMergeRefineOptions {
+        axis_order: AxisOrder::Sequential,
+        ..Default::default()
+    };
+    let err = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &seq_opts,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+
+    let mut lanes = make_lanes(2);
+    let err = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes,
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &seq_opts,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+}
+
+#[test]
+fn uniform_options_validate_for_axes_matches_scheduler_rules() {
+    let default_opts = UniformMergeRefineOptions::<usize>::default();
+    assert!(default_opts.validate_for_axes(&[3, 2]).is_ok());
+    assert!(matches!(
+        default_opts.validate_for_axes(&[]),
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
+
+    // Unequal-axis output_depth up to longest axis is valid; above longest axis is rejected.
+    let mut depth_opts = UniformMergeRefineOptions::<usize>::default();
+    depth_opts.merge_refine.output_depth = Some(3);
+    assert!(depth_opts.validate_for_axes(&[3, 2]).is_ok());
+    assert!(matches!(
+        depth_opts.validate_for_axes(&[2, 2]),
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
+
+    // output_regions validation: mutual exclusion, empty list, arity, depth, prefix range.
+    let both_filters = UniformMergeRefineOptions::<usize> {
+        merge_refine: MergeRefineOptions {
+            output_regions: Some(vec![OutputRegion::per_axis([(1, 0), (1, 0)])]),
+            ..Default::default()
+        },
+        output_regions_by_spectator: Some(HashMap::new()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        both_filters.validate_for_axes(&[3, 2]),
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
+
+    let empty_regions = UniformMergeRefineOptions::<usize> {
+        merge_refine: MergeRefineOptions {
+            output_regions: Some(vec![]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        empty_regions.validate_for_axes(&[3, 2]),
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
+
+    let wrong_arity = UniformMergeRefineOptions::<usize> {
+        merge_refine: MergeRefineOptions {
+            output_regions: Some(vec![OutputRegion::new(1, 0)]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        wrong_arity.validate_for_axes(&[3, 2]),
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
+
+    let depth_too_large = UniformMergeRefineOptions::<usize> {
+        merge_refine: MergeRefineOptions {
+            output_regions: Some(vec![OutputRegion::per_axis([(3, 0), (3, 0)])]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        depth_too_large.validate_for_axes(&[3, 2]),
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
+
+    let bad_prefix = UniformMergeRefineOptions::<usize> {
+        merge_refine: MergeRefineOptions {
+            output_regions: Some(vec![OutputRegion::per_axis([(1, 2), (1, 0)])]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        bad_prefix.validate_for_axes(&[3, 2]),
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
+
+    let valid_region = UniformMergeRefineOptions::<usize> {
+        merge_refine: MergeRefineOptions {
+            output_regions: Some(vec![OutputRegion::per_axis([(3, 7), (2, 3)])]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(valid_region.validate_for_axes(&[3, 2]).is_ok());
+
+    // Multi-axis schedule_merge_refine_uniform also rejects AxisOrder::Sequential.
+    let sites: Vec<DynIndex> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let groups = vec![
+        CoordinateGroup::new(vec![sites[0].clone(), sites[1].clone()]),
+        CoordinateGroup::new(vec![sites[2].clone(), sites[3].clone()]),
+    ];
+    let state = build_chain_state::<f64>(&sites, 1);
+    let op = build_hadamard_mpo::<f64>(4);
+    let partition = uniform_partition(&state, &sites);
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let multi_seq = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            coordinate_groups: Some(groups),
+            ..Default::default()
+        },
+        axis_order: AxisOrder::Sequential,
+        ..Default::default()
+    };
+    assert!(matches!(
+        schedule_merge_refine_uniform(
+            &preimage,
+            &0,
+            &op,
+            &sites,
+            &SubsetOperatorOptions { unitary: true },
+            &multi_seq,
+        ),
+        Err(PartitionedTreeTNError::InvalidOptions { .. })
+    ));
 }
 
 #[test]

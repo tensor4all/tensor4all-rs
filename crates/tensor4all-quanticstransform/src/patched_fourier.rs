@@ -294,15 +294,22 @@ where
 /// one [`CoordinateGroup`] per element of `axes`. For parallel lane execution,
 /// use [`patched_fourier_transform_uniform_on_lanes`].
 ///
-/// Setting `uniform.axis_order = AxisOrder::Sequential` on a multi-axis
-/// selection applies one per-axis uniform schedule at a time in the order of
-/// `axes`, treating the remaining axes as spectators during each pass. Under
-/// multi-axis `AxisOrder::Sequential`:
-/// - `report().error_bound` accumulates per-pass butterfly merge truncation
-///   error across passes (scaled by remaining axis amplification when
-///   `!options.normalize`), excluding unmeasured Stage 0 leaf truncation on
-///   each pass; `application_error_bound + Σ levels[*].error_bound` and other
-///   [`MergeRefineReport`](crate::MergeRefineReport) counters (including
+/// Setting `uniform.axis_order = AxisOrder::Sequential` applies one per-axis
+/// uniform schedule at a time in the order of `axes` on a multi-axis
+/// selection, treating the remaining axes as spectators during each pass.
+/// Under `AxisOrder::Sequential`:
+/// - `OperatorApplication::Certified` is not supported and is rejected up front
+///   with [`PartitionedTreeTNError::InvalidOptions`] (use `AxisOrder::Fused`
+///   for certified uniform application, or `OperatorApplication::Exact` with
+///   `AxisOrder::Sequential`).
+/// - Under multi-axis `AxisOrder::Sequential`, `report().error_bound`
+///   accumulates per-pass butterfly merge truncation error across passes
+///   (scaled by remaining axis amplification when `!options.normalize`),
+///   excluding unmeasured Stage 0 leaf truncation on each pass;
+///   `application_error_bound` (`None` when Stage 0 truncates unmeasured on the
+///   final pass, `Some(0.0)` otherwise),
+///   `application_error_bound.unwrap_or(0.0) + Σ levels[*].error_bound`, and
+///   other [`MergeRefineReport`](crate::MergeRefineReport) counters (including
 ///   `max_transient_bond_dim`) reflect the final pass only and need not equal
 ///   the accumulated `error_bound`.
 /// - `uniform.merge_refine.output_regions` must be a Cartesian product of
@@ -373,17 +380,21 @@ where
 /// Transform selected quantics axes using the fixed-output-layout uniform
 /// butterfly schedule in parallel on caller-owned scheduler `lanes`.
 ///
-/// Mirrors [`patched_fourier_transform_uniform`], building the Fourier operator
+/// Mirrors [`patched_fourier_transform_uniform`] (including all
+/// `AxisOrder::Sequential` restrictions, such as rejecting
+/// `OperatorApplication::Certified` up front with
+/// [`PartitionedTreeTNError::InvalidOptions`]), building the Fourier operator
 /// on one of `lanes`, computing preimage norms via
 /// [`ReconstructionTarget::from_partition_on_lanes`] and running Stage 0 and
 /// all butterfly levels on `lanes` via
 /// [`schedule_merge_refine_uniform_on_lanes`]. Results are bit-for-bit
 /// invariant across lane counts when every lane runs a deterministic serial
-/// engine (such as `CpuEngine::serial()`), and the returned
-/// `report().error_bound` tracks only the accumulated butterfly merge-level
-/// truncation error (`0.0` when no butterfly truncation runs), excluding
-/// unmeasured Stage 0 leaf operator application truncation (so it can be `0.0`
-/// at `output_depth = Some(0)` even when Stage 0 truncates).
+/// engine (such as `CpuEngine::serial()`), and under
+/// `OperatorApplication::Exact` the returned `report().error_bound` tracks only
+/// the accumulated butterfly merge-level truncation error (`0.0` when no
+/// butterfly truncation runs), excluding unmeasured Stage 0 leaf operator
+/// application truncation (so it can be `0.0` at `output_depth = Some(0)` even
+/// when Stage 0 truncates).
 ///
 /// # Errors
 ///
@@ -439,6 +450,20 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let (selection, layout) = patched_path_layout(state, center, axes, &uniform.merge_refine)?;
+    if uniform.axis_order == AxisOrder::Sequential
+        && matches!(
+            uniform.merge_refine.application,
+            OperatorApplication::Certified { .. }
+        )
+    {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "schedule_merge_refine",
+            reason: "OperatorApplication::Certified is not supported with AxisOrder::Sequential; use AxisOrder::Fused or OperatorApplication::Exact",
+        }
+        .into());
+    }
+    let axis_lengths: Vec<usize> = axes.iter().map(Vec::len).collect();
+    uniform.validate_for_axes(&axis_lengths)?;
     if uniform.axis_order == AxisOrder::Sequential && axes.len() >= 2 {
         return patched_fourier_transform_uniform_sequential_on_lanes(
             lanes, state, center, axes, &selection, &layout, options, uniform,
@@ -465,6 +490,7 @@ where
     })??;
     let preimage = ReconstructionTarget::from_partition_on_lanes(lanes, state)?;
     let mut schedule = uniform.clone();
+    schedule.axis_order = AxisOrder::Fused;
     schedule.merge_refine.coordinate_groups =
         Some(axes.iter().cloned().map(CoordinateGroup::new).collect());
     Ok(schedule_merge_refine_uniform_on_lanes(
@@ -494,15 +520,6 @@ fn patched_fourier_transform_uniform_sequential_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    if uniform.merge_refine.output_regions.is_some()
-        && uniform.output_regions_by_spectator.is_some()
-    {
-        return Err(PartitionedTreeTNError::InvalidOptions {
-            operation: "schedule_merge_refine",
-            reason: "cannot set both merge_refine.output_regions and output_regions_by_spectator",
-        }
-        .into());
-    }
     if uniform.output_regions_by_spectator.is_some() {
         return Err(PartitionedTreeTNError::InvalidOptions {
             operation: "schedule_merge_refine",
@@ -511,14 +528,6 @@ where
         .into());
     }
     if let Some(depth) = uniform.merge_refine.output_depth {
-        let max_axis_len = axes.iter().map(Vec::len).max().unwrap_or(0);
-        if depth > max_axis_len {
-            return Err(PartitionedTreeTNError::InvalidOptions {
-                operation: "schedule_merge_refine",
-                reason: "output_depth must not exceed the longest coordinate group",
-            }
-            .into());
-        }
         for axis in &axes[..axes.len() - 1] {
             let max_input_depth = state
                 .values()
@@ -541,23 +550,9 @@ where
     let per_axis_regions: Option<Vec<Vec<OutputRegion>>> = if let Some(regions) =
         uniform.merge_refine.output_regions.as_deref()
     {
-        if regions.is_empty() {
-            return Err(PartitionedTreeTNError::InvalidOptions {
-                operation: "schedule_merge_refine",
-                reason: "output_regions must name at least one region when specified",
-            }
-            .into());
-        }
         let mut unique_regions = BTreeSet::new();
         let mut by_axis = vec![BTreeSet::new(); axes.len()];
         for region in regions {
-            if region.axes().len() != axes.len() {
-                return Err(PartitionedTreeTNError::InvalidOptions {
-                        operation: "schedule_merge_refine",
-                        reason: "every output_region must specify one (depth, prefix) pair per coordinate group",
-                    }
-                    .into());
-            }
             unique_regions.insert(region.axes().to_vec());
             for (axis_idx, &(depth, prefix)) in region.axes().iter().enumerate() {
                 by_axis[axis_idx].insert((depth, prefix));
@@ -628,6 +623,7 @@ where
      -> Result<MergeRefineResult<V>, QuanticsTransformError> {
         let preimage = ReconstructionTarget::from_partition_on_lanes(lanes, state)?;
         let mut pass_schedule = uniform.clone();
+        pass_schedule.axis_order = AxisOrder::Fused;
         pass_schedule.merge_refine.coordinate_groups =
             Some(vec![CoordinateGroup::new(axes[axis_idx].clone())]);
         pass_schedule.merge_refine.output_depth = uniform
