@@ -107,7 +107,12 @@ where
         if !projectors_preserved {
             ensure_no_derived_regions(self.derived_regions())?;
         }
-        let result = Self::from_subdomains(mapped)?.transport_coverage_strict(self.coverage())?;
+        let result = if projectors_preserved {
+            Self::from_disjoint_subdomains(mapped)?
+        } else {
+            Self::from_subdomains(mapped)?
+        }
+        .transport_coverage_strict(self.coverage())?;
         super::derived::preserve_derived_regions_after_map(result, self.derived_regions())
     }
 

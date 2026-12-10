@@ -345,7 +345,7 @@ where
         }
         terms.extend(region_terms);
     }
-    PartitionedTreeTN::from_subdomains(terms)
+    PartitionedTreeTN::from_disjoint_subdomains(terms)
 }
 
 #[inline(never)]
