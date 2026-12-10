@@ -61,7 +61,7 @@ fn snapshot(result: &MergeRefineResult<usize>, groups: &[CoordinateGroup]) -> (S
         report.reference_scale,
         report.absolute_tolerance,
         report.error_bound,
-        report.application_error_bound,
+        report.application_error_bound.unwrap(),
         report.dropped_error,
     ];
     for level in &report.levels {
