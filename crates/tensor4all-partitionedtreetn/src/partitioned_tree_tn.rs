@@ -29,7 +29,9 @@ pub(crate) use derived::{
     ensure_disjoint_from_derived, ensure_no_derived_regions, validate_derived_regions,
 };
 pub(crate) use evaluate::PatchLocator;
-pub(crate) use lanes_add::{group_patch_keys, template_site_positions};
+pub(crate) use lanes_add::{
+    group_patch_keys, resolve_item_sites, template_site_positions, LogicalKey,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;

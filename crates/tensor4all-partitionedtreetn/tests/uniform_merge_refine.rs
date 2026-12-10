@@ -560,6 +560,7 @@ fn uniform_periodic_symmetric_2d_with_2x30_spectator_bits() {
             &selection,
             &SubsetOperatorOptions { unitary: true },
             &opts,
+            None,
         )
         .unwrap();
 
@@ -651,6 +652,7 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
                 &selection,
                 &SubsetOperatorOptions { unitary: true },
                 &opts,
+                None,
             )
             .unwrap();
             let r2 = schedule_merge_refine_uniform_on_lanes(
@@ -661,6 +663,7 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
                 &selection,
                 &SubsetOperatorOptions { unitary: true },
                 &opts,
+                None,
             )
             .unwrap();
             let r4 = schedule_merge_refine_uniform_on_lanes(
@@ -671,6 +674,7 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
                 &selection,
                 &SubsetOperatorOptions { unitary: true },
                 &opts,
+                None,
             )
             .unwrap();
 
@@ -731,6 +735,7 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
                 &selection,
                 &SubsetOperatorOptions { unitary: true },
                 &opts,
+                None,
             )
             .unwrap();
             let r2 = schedule_merge_refine_uniform_on_lanes(
@@ -741,6 +746,7 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
                 &selection,
                 &SubsetOperatorOptions { unitary: true },
                 &opts,
+                None,
             )
             .unwrap();
             let r4 = schedule_merge_refine_uniform_on_lanes(
@@ -751,6 +757,7 @@ fn uniform_lanes_bit_for_bit_invariance_f64_and_c64() {
                 &selection,
                 &SubsetOperatorOptions { unitary: true },
                 &opts,
+                None,
             )
             .unwrap();
 
@@ -829,6 +836,7 @@ fn uniform_output_regions_filter_and_validation() {
         &sites,
         &SubsetOperatorOptions { unitary: true },
         &filtered_opts,
+        None,
     )
     .unwrap();
 
@@ -1073,6 +1081,7 @@ fn uniform_canonical_first_error_across_lane_counts() {
             &sites,
             &SubsetOperatorOptions { unitary: true },
             &opts,
+            None,
         )
         .unwrap_err();
         assert_eq!(
@@ -1140,6 +1149,7 @@ fn uniform_lanes_zero_global_engine_entry() {
         &sites,
         &SubsetOperatorOptions { unitary: false },
         &opts,
+        None,
     )
     .unwrap();
     let elapsed = started.elapsed();
@@ -1244,6 +1254,7 @@ fn uniform_canonical_input_key_summation_order_is_pinned() {
             &[s0.clone(), s1.clone()],
             &SubsetOperatorOptions { unitary: false },
             &opts,
+            None,
         )
         .unwrap();
         let dense = res
@@ -1328,6 +1339,7 @@ fn uniform_lanes_zero_global_engine_entry_with_spectators_steiner_gap_and_produc
         &sites_leaf[0..4],
         &SubsetOperatorOptions { unitary: true },
         &UniformMergeRefineOptions::default(),
+        None,
     )
     .unwrap();
     let res_gap = schedule_merge_refine_uniform_on_lanes(
@@ -1338,6 +1350,7 @@ fn uniform_lanes_zero_global_engine_entry_with_spectators_steiner_gap_and_produc
         &[sites_gap[0].clone(), sites_gap[2].clone()],
         &SubsetOperatorOptions { unitary: true },
         &UniformMergeRefineOptions::default(),
+        None,
     )
     .unwrap();
     let res_prod = schedule_merge_refine_uniform_on_lanes(
@@ -1348,6 +1361,7 @@ fn uniform_lanes_zero_global_engine_entry_with_spectators_steiner_gap_and_produc
         &sites_prod,
         &SubsetOperatorOptions { unitary: true },
         &UniformMergeRefineOptions::default(),
+        None,
     )
     .unwrap();
 
@@ -1421,6 +1435,7 @@ fn uniform_compute_error_bound_false_matches_true_and_skips_bound() {
         &sites,
         &SubsetOperatorOptions { unitary: true },
         &opts_without_bound,
+        None,
     )
     .unwrap();
 
@@ -1539,6 +1554,7 @@ fn uniform_multi_spectator_streaming_matches_across_lane_counts_and_single_spect
                 selection,
                 &SubsetOperatorOptions { unitary: true },
                 &opts,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -1751,6 +1767,7 @@ fn uniform_output_regions_by_spectator_triangular_pruning_and_lane_parity() {
                 selection,
                 &SubsetOperatorOptions { unitary: true },
                 &opts,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -1978,4 +1995,288 @@ fn uniform_output_regions_by_spectator_edge_cases_and_validation() {
         err_bare_key,
         Err(PartitionedTreeTNError::InvalidOptions { .. })
     ));
+}
+
+fn sum_partition_dense(partition: &PartitionedTreeTN<usize>) -> IdxTensor {
+    partition
+        .iter()
+        .map(|(_, sd)| sd.data().to_dense().unwrap())
+        .reduce(|a, b| a.add(&b).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn uniform_on_lanes_item_sites_grouping_bit_identical_to_serial() {
+    let sites: Vec<DynIndex> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let tree = build_chain_state::<f64>(&sites, 3);
+    // Project transformed-axis prefix (sites[0]) and both spectator sites (sites[2], sites[3]).
+    let partition = uniform_partition(
+        &tree,
+        &[sites[0].clone(), sites[2].clone(), sites[3].clone()],
+    );
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let op = build_hadamard_mpo::<f64>(2);
+    let selection = &sites[0..2];
+
+    let exact_opts = UniformMergeRefineOptions::default();
+    let trunc_opts = UniformMergeRefineOptions {
+        truncation: TruncationOptions::default().with_max_bond_dim(2),
+        ..Default::default()
+    };
+
+    let groupings: Vec<(&str, Option<Vec<DynIndex>>)> = vec![
+        ("none", None),
+        ("single-spectator", Some(vec![sites[2].clone()])),
+        (
+            "two-spectators-reversed",
+            Some(vec![sites[3].clone(), sites[2].clone()]),
+        ),
+        (
+            "duplicate-spectator",
+            Some(vec![sites[2].clone(), sites[2].clone()]),
+        ),
+        ("empty-slice", Some(vec![])),
+    ];
+
+    for (mode, opts) in [("exact", &exact_opts), ("truncated", &trunc_opts)] {
+        let serial = schedule_merge_refine_uniform(
+            &preimage,
+            &0,
+            &op,
+            selection,
+            &SubsetOperatorOptions { unitary: true },
+            opts,
+        )
+        .unwrap();
+        let serial_report = serial.report().clone();
+        let serial_bits: Vec<u64> = sum_partition_dense(&serial.into_partition().unwrap())
+            .to_vec::<f64>()
+            .unwrap()
+            .into_iter()
+            .map(f64::to_bits)
+            .collect();
+
+        for n_lanes in [1usize, 2, 4] {
+            for (label, item_sites) in &groupings {
+                let mut lanes = make_lanes(n_lanes);
+                let result = schedule_merge_refine_uniform_on_lanes(
+                    &mut lanes,
+                    &preimage,
+                    &0,
+                    &op,
+                    selection,
+                    &SubsetOperatorOptions { unitary: true },
+                    opts,
+                    item_sites.as_deref(),
+                )
+                .unwrap();
+                assert_eq!(
+                    result.report().work_items_per_level,
+                    serial_report.work_items_per_level,
+                    "{mode}/{label}/lanes={n_lanes}: work_items_per_level mismatch"
+                );
+                assert_eq!(
+                    result.report().error_bound.to_bits(),
+                    serial_report.error_bound.to_bits(),
+                    "{mode}/{label}/lanes={n_lanes}: error_bound mismatch"
+                );
+                let bits: Vec<u64> = sum_partition_dense(&result.into_partition().unwrap())
+                    .to_vec::<f64>()
+                    .unwrap()
+                    .into_iter()
+                    .map(f64::to_bits)
+                    .collect();
+                assert_eq!(
+                    bits, serial_bits,
+                    "{mode}/{label}/lanes={n_lanes}: dense output not bit-identical to serial"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn uniform_on_lanes_item_sites_with_pruned_and_skewed_items() {
+    use std::collections::HashMap;
+    use tensor4all_partitionedtreetn::reconstruction::OutputRegion;
+
+    let sites: Vec<DynIndex> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let tree = build_chain_state::<f64>(&sites, 2);
+    let partition = uniform_partition(
+        &tree,
+        &[sites[0].clone(), sites[2].clone(), sites[3].clone()],
+    );
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let op = build_hadamard_mpo::<f64>(2);
+    let selection = &sites[0..2];
+
+    // Skewed work across spectator items:
+    // - sites[2] = 0, sites[3] = 0: completely pruned (empty)
+    // - sites[2] = 0, sites[3] = 1: 1 cheap region
+    // - sites[2] = 1, sites[3] = 0 & 1: all 4 regions
+    let mut by_spectator: HashMap<Projector, Vec<OutputRegion>> = HashMap::new();
+    let s00 = Projector::from_pairs([(sites[2].clone(), 0), (sites[3].clone(), 0)]).unwrap();
+    let s01 = Projector::from_pairs([(sites[2].clone(), 0), (sites[3].clone(), 1)]).unwrap();
+    let s10 = Projector::from_pairs([(sites[2].clone(), 1), (sites[3].clone(), 0)]).unwrap();
+    let s11 = Projector::from_pairs([(sites[2].clone(), 1), (sites[3].clone(), 1)]).unwrap();
+    by_spectator.insert(s00, vec![]);
+    by_spectator.insert(s01, vec![OutputRegion::new(2, 0)]);
+    let all_regions: Vec<OutputRegion> = (0..4).map(|p| OutputRegion::new(2, p)).collect();
+    by_spectator.insert(s10, all_regions.clone());
+    by_spectator.insert(s11, all_regions);
+
+    let opts = UniformMergeRefineOptions {
+        output_regions_by_spectator: Some(by_spectator),
+        ..Default::default()
+    };
+
+    let serial = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &opts,
+    )
+    .unwrap();
+    let serial_bits: Vec<u64> = sum_partition_dense(&serial.into_partition().unwrap())
+        .to_vec::<f64>()
+        .unwrap()
+        .into_iter()
+        .map(f64::to_bits)
+        .collect();
+
+    for n_lanes in [1usize, 2, 4] {
+        for item_sites in [None, Some(std::slice::from_ref(&sites[2]))] {
+            let mut lanes = make_lanes(n_lanes);
+            let res = schedule_merge_refine_uniform_on_lanes(
+                &mut lanes,
+                &preimage,
+                &0,
+                &op,
+                selection,
+                &SubsetOperatorOptions { unitary: true },
+                &opts,
+                item_sites,
+            )
+            .unwrap();
+            let bits: Vec<u64> = sum_partition_dense(&res.into_partition().unwrap())
+                .to_vec::<f64>()
+                .unwrap()
+                .into_iter()
+                .map(f64::to_bits)
+                .collect();
+            assert_eq!(
+                bits, serial_bits,
+                "skewed/pruned item_sites={item_sites:?} n_lanes={n_lanes} diverged from serial"
+            );
+        }
+    }
+}
+
+#[test]
+fn uniform_on_lanes_item_sites_validation_errors() {
+    let sites: Vec<DynIndex> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let tree = build_chain_state::<f64>(&sites, 2);
+    // Project sites[0] (transformed axis) and sites[2] (spectator); leave sites[3] unprojected.
+    let partition = uniform_partition(&tree, &[sites[0].clone(), sites[2].clone()]);
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let op = build_hadamard_mpo::<f64>(2);
+    let selection = &sites[0..2];
+    let opts = UniformMergeRefineOptions::default();
+
+    // 1. Transformed-axis site (projected by every patch) -> ItemSitesNotSpectators.
+    let mut lanes = make_lanes(2);
+    let err = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes,
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &opts,
+        Some(std::slice::from_ref(&sites[0])),
+    )
+    .expect_err("transformed-axis site in item_sites must fail");
+    assert!(
+        matches!(err, PartitionedTreeTNError::ItemSitesNotSpectators { ref index } if *index == sites[0]),
+        "expected ItemSitesNotSpectators(sites[0]), got {err:?}"
+    );
+
+    // 2. Outside-layout site -> InvalidItemSites.
+    let foreign = DynIndex::new_dyn(2);
+    let err = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes,
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &opts,
+        Some(std::slice::from_ref(&foreign)),
+    )
+    .expect_err("outside-layout site in item_sites must fail");
+    assert!(
+        matches!(err, PartitionedTreeTNError::InvalidItemSites { ref index } if *index == foreign),
+        "expected InvalidItemSites(foreign), got {err:?}"
+    );
+
+    // 3. Unprojected spectator site in layout -> InvalidItemSites.
+    let err = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes,
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &opts,
+        Some(std::slice::from_ref(&sites[3])),
+    )
+    .expect_err("unprojected spectator site in item_sites must fail");
+    assert!(
+        matches!(err, PartitionedTreeTNError::InvalidItemSites { ref index } if *index == sites[3]),
+        "expected InvalidItemSites(sites[3]), got {err:?}"
+    );
+
+    // 4. Partially projected spectator site -> InvalidItemSites.
+    let p_a = Projector::from_pairs([
+        (sites[0].clone(), 0),
+        (sites[2].clone(), 0),
+        (sites[3].clone(), 0),
+    ])
+    .unwrap();
+    let p_b = Projector::from_pairs([
+        (sites[0].clone(), 0),
+        (sites[2].clone(), 0),
+        (sites[3].clone(), 1),
+    ])
+    .unwrap();
+    let p_c = Projector::from_pairs([(sites[0].clone(), 1), (sites[2].clone(), 0)]).unwrap();
+    let full = SubDomainTreeTN::from_treetn(tree.clone()).unwrap();
+    let partial = PartitionedTreeTN::from_subdomains(vec![
+        full.project(&p_a).unwrap().unwrap(),
+        full.project(&p_b).unwrap().unwrap(),
+        full.project(&p_c).unwrap().unwrap(),
+    ])
+    .unwrap();
+    let partial_preimage =
+        ReconstructionTarget::from_partition(&partial, &mut CpuEngine::serial()).unwrap();
+    let err = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes,
+        &partial_preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &opts,
+        Some(std::slice::from_ref(&sites[3])),
+    )
+    .expect_err("partially projected spectator site in item_sites must fail");
+    assert!(
+        matches!(err, PartitionedTreeTNError::InvalidItemSites { ref index } if *index == sites[3]),
+        "expected InvalidItemSites(sites[3]), got {err:?}"
+    );
 }

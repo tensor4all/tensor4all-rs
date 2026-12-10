@@ -45,6 +45,7 @@ use super::{
     OutputRegion, ScheduleGeometry,
 };
 use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
+use crate::partitioned_tree_tn::{resolve_item_sites, LogicalKey};
 use crate::patching::logical_parameter_count;
 use crate::subdomain_tree_tn::{validate_contraction_options, validate_truncation_options};
 use crate::{
@@ -272,11 +273,12 @@ fn next_spectator_batch_len(work_per_spectator: &[Vec<usize>], lane_budget: usiz
 }
 
 /// Validated metadata shared by serial and lane-parallel uniform butterfly runs.
-struct ValidatedUniformPlan {
+struct ValidatedUniformPlan<V> {
     geometry: ScheduleGeometry,
     output_depth: usize,
     filter: OutputFilter,
     is_empty: bool,
+    resolved_item_sites: Option<Vec<(V, usize, DynIndex)>>,
 }
 
 /// One independent butterfly job at a given level: restrict `siblings` (already
@@ -330,11 +332,96 @@ where
     normalization_projections: usize,
 }
 
+fn validate_uniform_item_sites<V>(
+    preimage: &ReconstructionTarget<V>,
+    selection: &[DynIndex],
+    item_sites: Option<&[DynIndex]>,
+) -> Result<Option<Vec<(V, usize, DynIndex)>>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let Some(sites) = item_sites else {
+        return Ok(None);
+    };
+    let site_positions = preimage.site_positions();
+    if site_positions.is_empty() {
+        if let Some(site) = sites.first() {
+            if selection.contains(site) {
+                return Err(PartitionedTreeTNError::ItemSitesNotSpectators {
+                    index: site.clone(),
+                });
+            }
+            return Err(PartitionedTreeTNError::InvalidItemSites {
+                index: site.clone(),
+            });
+        }
+        return Ok(Some(Vec::new()));
+    }
+    let resolved = resolve_item_sites(&site_positions, sites)?;
+    for site in sites {
+        if selection.contains(site) {
+            return Err(PartitionedTreeTNError::ItemSitesNotSpectators {
+                index: site.clone(),
+            });
+        }
+    }
+    for projector in preimage.patch_projectors() {
+        for site in sites {
+            if projector.get(site).is_none() {
+                return Err(PartitionedTreeTNError::InvalidItemSites {
+                    index: site.clone(),
+                });
+            }
+        }
+    }
+    Ok(Some(resolved))
+}
+
+fn item_group_key<V>(
+    projector: &Projector,
+    resolved_item_sites: &[(V, usize, DynIndex)],
+) -> Result<LogicalKey<V>>
+where
+    V: Clone + Ord,
+{
+    let mut key = Vec::with_capacity(resolved_item_sites.len());
+    for (node, axis, site) in resolved_item_sites {
+        let Some(coord) = projector.get(site) else {
+            return Err(PartitionedTreeTNError::InvalidItemSites {
+                index: site.clone(),
+            });
+        };
+        key.push((node.clone(), *axis, coord));
+    }
+    Ok(key)
+}
+
+fn group_jobs_by_item_sites<V, Job, KeyFn>(
+    jobs: Vec<Job>,
+    resolved_item_sites: Option<&[(V, usize, DynIndex)]>,
+    mut key_of: KeyFn,
+) -> Result<Vec<Vec<Job>>>
+where
+    V: Clone + Ord,
+    KeyFn: FnMut(&Job, &[(V, usize, DynIndex)]) -> Result<LogicalKey<V>>,
+{
+    let Some(resolved) = resolved_item_sites else {
+        return Ok(jobs.into_iter().map(|job| vec![job]).collect());
+    };
+    let mut groups: BTreeMap<LogicalKey<V>, Vec<Job>> = BTreeMap::new();
+    for job in jobs {
+        let key = key_of(&job, resolved)?;
+        groups.entry(key).or_default().push(job);
+    }
+    Ok(groups.into_values().collect())
+}
+
 fn validate_uniform_plan<V>(
     preimage: &ReconstructionTarget<V>,
     selection: &[DynIndex],
     options: &UniformMergeRefineOptions<V>,
-) -> Result<ValidatedUniformPlan>
+    item_sites: Option<&[DynIndex]>,
+) -> Result<ValidatedUniformPlan<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
@@ -448,11 +535,13 @@ where
         }
     };
     let is_empty = preimage.patch_projectors().next().is_none();
+    let resolved_item_sites = validate_uniform_item_sites(preimage, selection, item_sites)?;
     Ok(ValidatedUniformPlan {
         geometry,
         output_depth,
         filter,
         is_empty,
+        resolved_item_sites,
     })
 }
 
@@ -1140,6 +1229,7 @@ where
         selection,
         operator_options,
         options,
+        None,
     )
 }
 
@@ -1165,9 +1255,25 @@ where
 /// truncation is unmeasured, so `error_bound` can be `0.0` at
 /// `output_depth = Some(0)` even when Stage 0 truncates.
 ///
+/// `item_sites` controls how Stage 0 patches and butterfly jobs are bundled
+/// into lane items:
+/// - `None` keeps the routine's own grouping (one Stage 0 patch or butterfly
+///   group per lane item), bit-identical to [`schedule_merge_refine_uniform`]
+///   for any lane count.
+/// - `Some(sites)` restricts `sites` to spectator projected sites carried by
+///   every preimage patch and bundles jobs sharing the same projected values on
+///   `sites` into one lane item, enumerated in deterministic sorted logical
+///   order while preserving canonical job order within each item.
+///
 /// # Errors
 ///
-/// Returns [`PartitionedTreeTNError::InvalidOptions`] when
+/// Returns [`PartitionedTreeTNError::ItemSitesNotSpectators`] when `item_sites`
+/// names a transformed-axis (`selection`) site;
+/// [`PartitionedTreeTNError::InvalidItemSites`] when `item_sites` names a site
+/// outside the layout or not projected by every preimage patch;
+/// [`PartitionedTreeTNError::SiteIndexMismatch`] when an `item_sites` index has
+/// a dimension different from the layout;
+/// [`PartitionedTreeTNError::InvalidOptions`] when
 /// `options.merge_refine.merge_policy` is not [`MergePolicy::Exact`], when
 /// `options.merge_refine.application` is not [`OperatorApplication::Exact`],
 /// for invalid truncation or contraction options, a non-binary or empty
@@ -1242,6 +1348,7 @@ where
 ///     std::slice::from_ref(&site),
 ///     &SubsetOperatorOptions { unitary: true },
 ///     &UniformMergeRefineOptions::default(),
+///     None,
 /// )?;
 /// assert_eq!(result.report().stopped_regions, 0);
 /// assert_eq!(result.report().region_count, 2);
@@ -1250,6 +1357,7 @@ where
 /// # Ok(())
 /// # }
 /// ```
+#[allow(clippy::too_many_arguments)] // INVARIANT: mirrors schedule_merge_refine_uniform with lanes and item_sites added.
 pub fn schedule_merge_refine_uniform_on_lanes<V, OperatorV>(
     lanes: &mut TenferroLanes,
     preimage: &ReconstructionTarget<V>,
@@ -1258,12 +1366,13 @@ pub fn schedule_merge_refine_uniform_on_lanes<V, OperatorV>(
     selection: &[DynIndex],
     operator_options: &SubsetOperatorOptions,
     options: &UniformMergeRefineOptions<V>,
+    item_sites: Option<&[DynIndex]>,
 ) -> Result<MergeRefineResult<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let plan = validate_uniform_plan(preimage, selection, options)?;
+    let plan = validate_uniform_plan(preimage, selection, options, item_sites)?;
     if plan.is_empty {
         return Ok(empty_uniform_result(preimage.reference_scale()));
     }
@@ -1305,20 +1414,37 @@ where
         output_pairs: &output_pairs,
         selection,
     };
-    let stage0_outcomes = run_jobs_on_lanes_lpt(
-        lanes,
+    let stage0_groups = group_jobs_by_item_sites(
         stage0_jobs,
-        |job| WorkCost::of_subdomain(&job.term),
-        |job, session| {
-            execute_stage0_job_on_session(
-                job,
-                &stage0_binding,
-                &plan.geometry,
-                &options.truncation,
-                session,
-            )
-        },
+        plan.resolved_item_sites.as_deref(),
+        |job, resolved| item_group_key(job.term.projector(), resolved),
     )?;
+    let stage0_outcomes: Vec<Stage0Outcome<V>> = run_jobs_on_lanes_lpt(
+        lanes,
+        stage0_groups,
+        |group| {
+            group.iter().fold(WorkCost::ZERO, |acc, job| {
+                acc.add(WorkCost::of_subdomain(&job.term))
+            })
+        },
+        |group, session| {
+            group
+                .into_iter()
+                .map(|job| {
+                    execute_stage0_job_on_session(
+                        job,
+                        &stage0_binding,
+                        &plan.geometry,
+                        &options.truncation,
+                        session,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()
+        },
+    )?
+    .into_iter()
+    .flatten()
+    .collect();
 
     let mut level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> = BTreeMap::new();
     let mut normalization_projections = 0usize;
@@ -1391,12 +1517,33 @@ where
                     &plan.filter,
                     &mut counters,
                 )?;
-                let outcomes = run_jobs_on_lanes_lpt(
-                    lanes,
+                let level_groups = group_jobs_by_item_sites(
                     jobs,
-                    |job| WorkCost::sum_subdomains(job.siblings.iter()),
-                    |job, session| execute_butterfly_job_on_session(job, center, options, session),
+                    plan.resolved_item_sites.as_deref(),
+                    |job, resolved| {
+                        item_group_key(&plan.geometry.spectators[job.child_key.spectator], resolved)
+                    },
                 )?;
+                let outcomes: Vec<ButterflyOutcome<V>> = run_jobs_on_lanes_lpt(
+                    lanes,
+                    level_groups,
+                    |group| {
+                        group.iter().fold(WorkCost::ZERO, |acc, job| {
+                            acc.add(WorkCost::sum_subdomains(job.siblings.iter()))
+                        })
+                    },
+                    |group, session| {
+                        group
+                            .into_iter()
+                            .map(|job| {
+                                execute_butterfly_job_on_session(job, center, options, session)
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    },
+                )?
+                .into_iter()
+                .flatten()
+                .collect();
                 let assembled = assemble_level(outcomes, &mut counters)?;
                 let slot = level_index - 1;
                 *level_work_items = checked_add(*level_work_items, assembled.live_items)?;
