@@ -141,12 +141,6 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// and `max_terms` before tensor operations. Raise those limits or limit the
 /// producer's patch order to selected indices if this refinement is too large.
 ///
-/// `item_sites` is forwarded to [`schedule_merge_refine_uniform_on_lanes`]:
-/// `None` uses the routine's own grouping, and `Some(sites)` bundles jobs by
-/// spectator projected sites carried by every patch (transformed-axis sites in
-/// `item_sites` return [`PartitionedTreeTNError::ItemSitesNotSpectators`] via
-/// [`QuanticsTransformError::Reconstruction`]).
-///
 /// # Errors
 /// Returns [`QuanticsTransformError::InvalidConfiguration`] for empty/short
 /// axes, duplicate/unknown/nonbinary indices, a missing center, an empty state,
@@ -306,12 +300,6 @@ where
 /// Leave `uniform.merge_refine.coordinate_groups` unset: the front end derives
 /// one [`CoordinateGroup`] per element of `axes`. For parallel lane execution,
 /// use [`patched_fourier_transform_uniform_on_lanes`].
-///
-/// `item_sites` is forwarded to [`schedule_merge_refine_uniform_on_lanes`]:
-/// `None` uses the routine's own grouping, and `Some(sites)` bundles jobs by
-/// spectator projected sites carried by every patch (transformed-axis sites in
-/// `item_sites` return [`PartitionedTreeTNError::ItemSitesNotSpectators`] via
-/// [`QuanticsTransformError::Reconstruction`]).
 ///
 /// # Errors
 ///
