@@ -293,7 +293,8 @@ where
     /// invalid, [`PartitionedTreeTNError::DerivedRegion`] when a derived region
     /// is present, [`PartitionedTreeTNError::UnknownNode`] if `center` is not a
     /// node of the partition's topology, or any error from
-    /// [`Self::conj_on_lanes`] or [`Self::axpby_truncated_on_lanes`].
+    /// [`Self::conj_on_lanes`] or [`Self::axpby_truncated_on_lanes`] (lanes
+    /// methods require dense storage and refuse structured/diagonal payloads).
     ///
     /// # Examples
     ///
@@ -364,7 +365,8 @@ where
     ///
     /// Results are bit-identical across lane counts. For a real-storage
     /// partition, returns an exact zero partition with the same coverage,
-    /// patch keys, and real dtype without forming a direct sum. For a
+    /// patch keys, and real dtype without forming a direct sum (requires finite
+    /// entries: scaling by `0.0` turns non-finite entries into `NaN`). For a
     /// complex-storage partition, conjugates on `lanes` and calls
     /// [`Self::axpby_truncated_on_lanes`].
     ///
@@ -376,7 +378,8 @@ where
     /// is present, [`PartitionedTreeTNError::UnknownNode`] if `center` is not a
     /// node of the partition's topology, or any error from
     /// [`Self::scale_on_lanes`], [`Self::conj_on_lanes`], or
-    /// [`Self::axpby_truncated_on_lanes`].
+    /// [`Self::axpby_truncated_on_lanes`] (lanes methods require dense storage
+    /// and refuse structured/diagonal payloads).
     ///
     /// # Examples
     ///

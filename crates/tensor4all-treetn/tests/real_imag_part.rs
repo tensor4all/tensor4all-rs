@@ -144,6 +144,27 @@ fn treetn_real_storage_shortcut_returns_unchanged_and_exact_zero() {
 }
 
 #[test]
+fn treetn_real_and_imag_part_apply_max_bond_dim_truncation_on_complex_input() {
+    let tn = make_random_complex_chain(606, 3);
+    assert!(tn.link_dims().iter().all(|&d| d == 3));
+
+    let capped = TruncationOptions::default().with_max_bond_dim(1);
+    let re = tn.real_part([0], capped).unwrap();
+    let im = tn.imag_part([0], capped).unwrap();
+
+    assert!(
+        re.link_dims().iter().all(|&d| d <= 1),
+        "expected real_part bond dims <= 1, got {:?}",
+        re.link_dims()
+    );
+    assert!(
+        im.link_dims().iter().all(|&d| d <= 1),
+        "expected imag_part bond dims <= 1, got {:?}",
+        im.link_dims()
+    );
+}
+
+#[test]
 fn treetn_real_and_imag_part_reject_empty_network() {
     let empty = TreeTN::<IdxTensor, usize>::new();
     assert!(empty.real_part([0], TruncationOptions::default()).is_err());

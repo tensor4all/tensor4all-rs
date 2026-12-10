@@ -185,7 +185,8 @@ where
     /// invalid, [`PartitionedTreeTNError::DerivedRegion`] when a derived region
     /// is present, [`PartitionedTreeTNError::UnknownNode`] if `center` is not a
     /// node of the partition's topology, or any error from [`Self::conj`] or
-    /// [`Self::axpby_truncated`].
+    /// [`Self::axpby_truncated`] (including eager truncation refusing
+    /// `Complex32` with a rank cap).
     ///
     /// # Examples
     ///
@@ -245,8 +246,9 @@ where
     /// keys.
     ///
     /// For a real-storage partition, returns an exact zero partition with the
-    /// same coverage, patch keys, and real dtype without forming a direct sum.
-    /// For a complex-storage partition, forms
+    /// same coverage, patch keys, and real dtype without forming a direct sum
+    /// (requires finite entries: scaling by `0.0` turns non-finite entries into
+    /// `NaN`). For a complex-storage partition, forms
     /// `axpby_truncated(-i/2, self, i/2, self.conj(), center, options)`.
     ///
     /// # Errors
@@ -256,7 +258,8 @@ where
     /// invalid, [`PartitionedTreeTNError::DerivedRegion`] when a derived region
     /// is present, [`PartitionedTreeTNError::UnknownNode`] if `center` is not a
     /// node of the partition's topology, or any error from [`Self::scale`],
-    /// [`Self::conj`], or [`Self::axpby_truncated`].
+    /// [`Self::conj`], or [`Self::axpby_truncated`] (including eager truncation
+    /// refusing `Complex32` with a rank cap).
     ///
     /// # Examples
     ///

@@ -408,7 +408,9 @@ where
     /// Every node tensor is replaced by its elementwise complex conjugate,
     /// leaving `self` untouched. Because conjugating isometric factors
     /// preserves orthogonality, any cached canonical region and orthogonality
-    /// directions remain valid.
+    /// directions remain valid. This assumes `T::conj` preserves index
+    /// identity; a custom [`TensorLike`] whose `conj` changes index IDs is
+    /// unsupported.
     ///
     /// # Examples
     ///
@@ -458,7 +460,8 @@ where
     ///
     /// Returns [`TreeTNOperationError`] if `self` is empty, if scaling or
     /// direct-sum addition fails, or if truncation fails (for example, an
-    /// invalid `canonical_region` or invalid truncation options).
+    /// invalid `canonical_region`, invalid truncation options, or eager
+    /// truncation of `Complex32` with a rank cap).
     ///
     /// # Examples
     ///
@@ -512,8 +515,9 @@ where
     /// materializing the dense tensor.
     ///
     /// For a real-storage network, returns an exact zero network with the same
-    /// topology, site spaces, and real dtype without forming a direct sum. For
-    /// a complex-storage network, forms
+    /// topology, site spaces, and real dtype without forming a direct sum
+    /// (requires finite entries: scaling by `0.0` turns non-finite entries into
+    /// `NaN`). For a complex-storage network, forms
     /// `axpby(-i/2, self, i/2, self.conj())` and truncates the result towards
     /// `canonical_region` with `options`.
     ///
@@ -525,7 +529,8 @@ where
     ///
     /// Returns [`TreeTNOperationError`] if `self` is empty, if scaling or
     /// direct-sum addition fails, or if truncation fails (for example, an
-    /// invalid `canonical_region` or invalid truncation options).
+    /// invalid `canonical_region`, invalid truncation options, or eager
+    /// truncation of `Complex32` with a rank cap).
     ///
     /// # Examples
     ///

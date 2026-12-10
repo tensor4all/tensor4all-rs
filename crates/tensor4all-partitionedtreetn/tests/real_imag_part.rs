@@ -240,13 +240,10 @@ fn partitioned_complex_on_lanes_is_bit_identical_across_lane_counts() {
     let im2 = ptn.imag_part_on_lanes(&0, options, &mut lanes2).unwrap();
     let im4 = ptn.imag_part_on_lanes(&0, options, &mut lanes4).unwrap();
 
-    let order = ptn
-        .to_treetn()
-        .unwrap()
-        .to_dense()
-        .unwrap()
-        .external_indices();
-    let dense_bits = |p: &PartitionedTreeTN<usize>| -> Vec<(u64, u64)> {
+    let dense_x = ptn.to_treetn().unwrap().to_dense().unwrap();
+    let order = dense_x.external_indices();
+    let expected_keys: Vec<_> = ptn.iter().map(|(k, _)| k.clone()).collect();
+    let dense_vals = |p: &PartitionedTreeTN<usize>| -> Vec<Complex64> {
         p.to_treetn()
             .unwrap()
             .to_dense()
@@ -255,15 +252,56 @@ fn partitioned_complex_on_lanes_is_bit_identical_across_lane_counts() {
             .unwrap()
             .to_vec::<Complex64>()
             .unwrap()
+    };
+    let dense_bits = |p: &PartitionedTreeTN<usize>| -> Vec<(u64, u64)> {
+        dense_vals(p)
             .into_iter()
             .map(|c| (c.re.to_bits(), c.im.to_bits()))
             .collect()
     };
 
+    // Compare output values against the complex dense reference and check patch keys & coverage.
+    let x_vals = dense_x.to_vec::<Complex64>().unwrap();
+    let re1_vals = dense_vals(&re1);
+    let im1_vals = dense_vals(&im1);
+    for ((&z, &r), &i) in x_vals.iter().zip(re1_vals.iter()).zip(im1_vals.iter()) {
+        assert!((r - Complex64::new(z.re, 0.0)).norm() < 1e-10);
+        assert!((i - Complex64::new(z.im, 0.0)).norm() < 1e-10);
+    }
+    for out in [&re1, &re2, &re4, &im1, &im2, &im4] {
+        assert_eq!(out.coverage(), ptn.coverage());
+        assert_eq!(
+            out.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+            expected_keys
+        );
+    }
+
     assert_eq!(dense_bits(&re1), dense_bits(&re2));
     assert_eq!(dense_bits(&re1), dense_bits(&re4));
     assert_eq!(dense_bits(&im1), dense_bits(&im2));
     assert_eq!(dense_bits(&im1), dense_bits(&im4));
+}
+
+#[test]
+fn partitioned_real_and_imag_part_apply_max_bond_dim_truncation_on_complex_input() {
+    let (ptn, _s0) = make_complex_partitioned_chain(1111);
+    let capped = TruncationOptions::default().with_max_bond_dim(1);
+
+    let re = ptn.real_part(&0, capped).unwrap();
+    let im = ptn.imag_part(&0, capped).unwrap();
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let re_lanes = ptn.real_part_on_lanes(&0, capped, &mut lanes).unwrap();
+    let im_lanes = ptn.imag_part_on_lanes(&0, capped, &mut lanes).unwrap();
+
+    for out in [&re, &im, &re_lanes, &im_lanes] {
+        for (_, patch) in out.iter() {
+            assert!(
+                patch.data().link_dims().iter().all(|&d| d <= 1),
+                "expected patch bond dims <= 1, got {:?}",
+                patch.data().link_dims()
+            );
+        }
+    }
 }
 
 #[test]
