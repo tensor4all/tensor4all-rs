@@ -192,7 +192,7 @@ where
             super::ensure_disjoint_from_derived(projector, self.derived_regions())?;
         }
         let patches = self.project_pairs_on_lanes(layout, lanes)?;
-        let result = Self::from_subdomains(patches)?;
+        let result = Self::from_disjoint_subdomains(patches)?;
         let result = result.with_canonical_coverage(refine_coverage(self.coverage(), layout));
         if self.coverage().is_none() && !self.derived_regions().is_empty() {
             Ok(result.with_canonical_derived_regions(self.derived_regions().to_vec()))
@@ -312,6 +312,6 @@ where
         } else {
             intersect_coverages(Some(selection), self.coverage())
         };
-        Ok(Self::from_subdomains(projected_patches)?.with_canonical_coverage(coverage))
+        Ok(Self::from_disjoint_subdomains(projected_patches)?.with_canonical_coverage(coverage))
     }
 }
