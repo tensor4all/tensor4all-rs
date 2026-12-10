@@ -498,8 +498,9 @@ fn certified_product_bounds_amplification_from_dense_non_unitary_operators() {
         } else {
             assert!(report.reference_scale >= case.preimage.reference_scale());
         }
-        assert!(report.application_error_bound <= 0.5 * report.absolute_tolerance);
-        assert!(report.application_error_bound > 0.0);
+        let app_bound = report.application_error_bound.unwrap();
+        assert!(app_bound <= 0.5 * report.absolute_tolerance);
+        assert!(app_bound > 0.0);
         assert!(report.error_bound <= report.absolute_tolerance);
         let error = dense_result(&exact, &case.state)
             .sub(&expected)
@@ -547,6 +548,6 @@ fn certified_product_handles_zero_and_contractive_factors() {
         &mut CpuEngine::serial(),
     )
     .unwrap();
-    assert_eq!(result.report().application_error_bound, 0.0);
+    assert_eq!(result.report().application_error_bound, Some(0.0));
     assert!(dense_result(&result, &case.state).norm().unwrap() < 1e-12);
 }

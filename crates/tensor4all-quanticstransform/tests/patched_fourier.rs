@@ -235,7 +235,7 @@ fn adaptive_patched_fourier_uses_only_the_supplied_engine() {
             let report = result.report();
             assert_eq!(report.applied_operator_count, 3);
             assert_eq!(report.work_items_per_level[0], 4);
-            assert_eq!(report.application_error_bound, 0.0);
+            assert_eq!(report.application_error_bound, Some(0.0));
             assert!(report.additions > 0);
             assert!(report.error_bound <= report.absolute_tolerance);
             let scale = if fourier.normalize {
@@ -320,8 +320,9 @@ fn measured_patched_fourier_uses_the_supplied_engine_for_both_applications_and_r
         let report = result.report();
         assert_eq!(report.applied_operator_count, 2);
         assert!(error > ROUND_OFF);
-        assert!(error <= report.application_error_bound + ROUND_OFF);
-        assert_eq!(report.error_bound, report.application_error_bound);
+        let app_bound = report.application_error_bound.unwrap();
+        assert!(error <= app_bound + ROUND_OFF);
+        assert_eq!(report.error_bound, app_bound);
         assert!(report.error_bound <= report.absolute_tolerance);
     }
 }
@@ -366,9 +367,10 @@ fn certified_patched_fourier_uses_the_supplied_engine_and_reports_its_certificat
         let report = result.report();
         assert_eq!(report.applied_operator_count, 2);
         assert!(error > ROUND_OFF);
-        assert!(error <= report.application_error_bound + ROUND_OFF);
-        assert_eq!(report.error_bound, report.application_error_bound);
-        assert!(report.application_error_bound <= 5.0);
+        let app_bound = report.application_error_bound.unwrap();
+        assert!(error <= app_bound + ROUND_OFF);
+        assert_eq!(report.error_bound, app_bound);
+        assert!(app_bound <= 5.0);
 
         options.merge_refine.application = OperatorApplication::Certified {
             share: 0.5,

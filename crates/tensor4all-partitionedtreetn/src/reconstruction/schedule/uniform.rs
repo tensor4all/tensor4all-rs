@@ -71,33 +71,40 @@ use crate::{
 ///
 /// # Defaults and exact vs. truncated mode
 ///
-/// - [`TruncationOptions::default()`] (`svd_policy().is_none() &&
-///   max_bond_dim().is_none()`) keeps exact sums without SVD truncation, so
-///   [`MergeRefineReport::error_bound`] stays `0.0`.
+/// - Under [`OperatorApplication::Exact`], [`TruncationOptions::default()`]
+///   (`svd_policy().is_none() && max_bond_dim().is_none()`) keeps exact sums
+///   without SVD truncation, so [`MergeRefineReport::error_bound`] stays `0.0`
+///   and [`MergeRefineReport::application_error_bound`] is `Some(0.0)`.
 /// - Under [`OperatorApplication::Exact`], setting `.with_svd_policy(...)`
 ///   and/or `.with_max_bond_dim(...)` on `truncation` bounds both Stage 0 leaf
 ///   operator application and each butterfly merge towards `center` on the
-///   lane's explicit session. [`MergeRefineReport::error_bound`] records only
-///   the accumulated butterfly merge-level truncation error
-///   `‖sum − truncated‖_F` (combined in L2 across disjoint output regions
-///   within each level and summed across levels by the triangle inequality);
-///   Stage 0 leaf application truncation is unmeasured, so `error_bound` can
+///   lane's explicit session. [`MergeRefineReport::error_bound`] covers the
+///   butterfly merges only: it records the accumulated butterfly merge-level
+///   truncation error `‖sum − truncated‖_F` (combined in L2 across disjoint
+///   output regions within each level and summed across levels by the triangle
+///   inequality). Stage 0 leaf application truncation is unmeasured, so
+///   [`MergeRefineReport::application_error_bound`] is `None` whenever Stage 0
+///   applies at least one leaf under active `truncation`, and `error_bound` can
 ///   be `0.0` at `output_depth = Some(0)` even when Stage 0 truncates.
 ///   Under [`OperatorApplication::Certified`], Stage 0 is governed by its
 ///   certified leaf budget instead of `truncation`, and
-///   [`MergeRefineReport::application_error_bound`] is included in
-///   `error_bound` (see below).
+///   [`MergeRefineReport::application_error_bound`] (`Some(bound)`) is
+///   included in `error_bound` (see below).
 /// - `contraction.group_sum` (must be [`GroupSum::Exact`](crate::GroupSum::Exact))
 ///   and `contraction.group_sum_limit_bytes` govern exact sibling summation in
 ///   each butterfly group. `contraction.contraction` is validated upfront and
 ///   otherwise unused because Stage 0 uses zip-up application bounded by
 ///   `truncation` and butterfly merges use `contraction.group_sum` and
 ///   `truncation`.
-/// - `merge_refine.merge_policy` must be [`MergePolicy::Exact`].
+/// - `merge_refine.merge_policy` is accepted for API uniformity; only
+///   [`MergePolicy::Exact`] is valid and it means no adaptive merge policy
+///   here (truncation is controlled by `truncation` or the certified budget).
 /// - `merge_refine.application` accepts [`OperatorApplication::Exact`] (with
-///   `tolerance: None`) or [`OperatorApplication::Certified`] (with
-///   `tolerance: Some(tolerance)`, on chain-shaped preimages only);
-///   [`OperatorApplication::Measured`] is rejected as invalid configuration.
+///   `tolerance: None`; no adaptive application-error budget here, Stage 0
+///   truncation is controlled by `truncation`) or
+///   [`OperatorApplication::Certified`] (with `tolerance: Some(tolerance)`, on
+///   chain-shaped preimages only); [`OperatorApplication::Measured`] is
+///   rejected as invalid configuration.
 ///
 /// # Allowance split under [`OperatorApplication::Certified`]
 ///
@@ -172,8 +179,9 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct UniformMergeRefineOptions<V> {
     /// Scheduler geometry, depth, output-region filter, coverage, and work/term
-    /// limits. `merge_policy` must be [`MergePolicy::Exact`]; `application`
-    /// accepts [`OperatorApplication::Exact`] or
+    /// limits. `merge_policy` is accepted for API uniformity (only
+    /// [`MergePolicy::Exact`] is valid and means no adaptive merge policy
+    /// here); `application` accepts [`OperatorApplication::Exact`] or
     /// [`OperatorApplication::Certified`] (chain preimages only).
     pub merge_refine: MergeRefineOptions<V>,
     /// Group-summation controls (`group_sum` and `group_sum_limit_bytes`).
@@ -1040,7 +1048,7 @@ where
             absolute_tolerance,
             error_bound: 0.0,
             merge_policy: MergePolicy::Exact,
-            application_error_bound: 0.0,
+            application_error_bound: Some(0.0),
             levels: Vec::new(),
             level_count: 0,
             applied_operator_count: 0,
@@ -1571,7 +1579,7 @@ where
 struct UniformRunSummary {
     scale: f64,
     absolute_tolerance: f64,
-    application_error_bound: f64,
+    application_error_bound: Option<f64>,
     error_bound: f64,
     output_depth: usize,
     applied_operator_count: usize,
@@ -1673,7 +1681,8 @@ where
 /// [`MergeRefineReport::error_bound`] reports only the accumulated butterfly
 /// merge-level truncation error (`0.0` when no butterfly truncation runs or
 /// when `options.compute_error_bound` is `false`), leaving Stage 0 leaf
-/// truncation unmeasured (`application_error_bound == 0.0`).
+/// truncation unmeasured (`application_error_bound == None` when Stage 0
+/// truncates, `Some(0.0)` when untruncated).
 ///
 /// Under [`OperatorApplication::Certified { share, memory_limit }`](OperatorApplication::Certified)
 /// (chain preimages only, with `options.tolerance = Some(tolerance)`), the
@@ -1823,7 +1832,8 @@ where
 /// [`MergeRefineReport::error_bound`] reports only the accumulated butterfly
 /// merge-level truncation error (`0.0` when no butterfly truncation runs or
 /// when `options.compute_error_bound` is `false`); Stage 0 leaf application
-/// truncation is unmeasured (`application_error_bound == 0.0`), so
+/// truncation is unmeasured (`application_error_bound == None` when Stage 0
+/// truncates, `Some(0.0)` when untruncated), so
 /// `error_bound` can be `0.0` at `output_depth = Some(0)` even when Stage 0
 /// truncates.
 ///
@@ -2296,7 +2306,16 @@ where
         UniformRunSummary {
             scale,
             absolute_tolerance: allowance,
-            application_error_bound: application_error,
+            application_error_bound: if matches!(
+                options.merge_refine.application,
+                OperatorApplication::Certified { .. }
+            ) {
+                Some(application_error)
+            } else if options.is_truncating() && applied_operator_count > 0 {
+                None
+            } else {
+                Some(0.0)
+            },
             error_bound: total_error_bound,
             output_depth: plan.output_depth,
             applied_operator_count,

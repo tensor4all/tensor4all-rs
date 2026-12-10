@@ -2129,8 +2129,8 @@ fn assert_report_bit_identical(left: &MergeRefineReport, right: &MergeRefineRepo
     assert_eq!(left.error_bound.to_bits(), right.error_bound.to_bits());
     assert_eq!(left.merge_policy, right.merge_policy);
     assert_eq!(
-        left.application_error_bound.to_bits(),
-        right.application_error_bound.to_bits()
+        left.application_error_bound.map(f64::to_bits),
+        right.application_error_bound.map(f64::to_bits)
     );
     assert_eq!(left.levels.len(), right.levels.len());
     for (l, r) in left.levels.iter().zip(&right.levels) {
@@ -2169,9 +2169,9 @@ fn assert_report_bit_identical(left: &MergeRefineReport, right: &MergeRefineRepo
 
 fn assert_certified_budget_accounting(report: &MergeRefineReport, share: f64) {
     assert!(
-        report.application_error_bound <= share * report.absolute_tolerance + 1e-15,
+        report.application_error_bound.unwrap() <= share * report.absolute_tolerance + 1e-15,
         "application_error_bound={:e} exceeded share*allowance={:e}",
-        report.application_error_bound,
+        report.application_error_bound.unwrap(),
         share * report.absolute_tolerance
     );
     assert!(
@@ -2203,7 +2203,7 @@ fn assert_certified_budget_accounting(report: &MergeRefineReport, share: f64) {
     }
     assert_eq!(
         report.error_bound,
-        report.application_error_bound + merge_sum
+        report.application_error_bound.unwrap() + merge_sum
     );
 }
 
@@ -2249,7 +2249,7 @@ fn run_uniform_certified_stage0_and_full_case<T: TensorElement>(
         },
     )
     .unwrap();
-    assert_eq!(exact_stage0.report().application_error_bound, 0.0);
+    assert_eq!(exact_stage0.report().application_error_bound, Some(0.0));
     assert_eq!(exact_stage0.report().error_bound, 0.0);
     let exact_stage0_dense = sum_result_dense(&exact_stage0, &state);
 
@@ -2297,12 +2297,12 @@ fn run_uniform_certified_stage0_and_full_case<T: TensorElement>(
     );
     assert_certified_budget_accounting(cert_stage0_serial.report(), stage0_share);
     assert!(
-        cert_stage0_serial.report().application_error_bound > 0.0,
+        cert_stage0_serial.report().application_error_bound.unwrap() > 0.0,
         "loose Stage 0 certified tolerance should truncate with positive bound"
     );
     assert_eq!(
         cert_stage0_serial.report().error_bound,
-        cert_stage0_serial.report().application_error_bound
+        cert_stage0_serial.report().application_error_bound.unwrap()
     );
     let measured_stage0_err = sum_result_dense(&cert_stage0_serial, &state)
         .sub(&exact_stage0_dense)
@@ -2311,9 +2311,9 @@ fn run_uniform_certified_stage0_and_full_case<T: TensorElement>(
         .unwrap();
     assert!(
         measured_stage0_err
-            <= cert_stage0_serial.report().application_error_bound + 1e-12 * expected_norm,
+            <= cert_stage0_serial.report().application_error_bound.unwrap() + 1e-12 * expected_norm,
         "measured Stage 0 error {measured_stage0_err:e} exceeded application_error_bound {:e}",
-        cert_stage0_serial.report().application_error_bound
+        cert_stage0_serial.report().application_error_bound.unwrap()
     );
 
     // 2. Full depth with Certified Stage 0 + exact merges (`TruncationOptions::default()`),
@@ -2394,13 +2394,13 @@ fn run_uniform_certified_stage0_and_full_case<T: TensorElement>(
 
         assert_certified_budget_accounting(serial.report(), share);
         assert!(
-            serial.report().application_error_bound > 0.0,
+            serial.report().application_error_bound.unwrap() > 0.0,
             "{label}: expected positive Stage 0 application_error_bound"
         );
         if label == "exact_merges" {
             assert_eq!(
                 serial.report().error_bound,
-                serial.report().application_error_bound
+                serial.report().application_error_bound.unwrap()
             );
         }
         let full_err = sum_result_dense(&serial, &state)
@@ -2657,9 +2657,9 @@ fn uniform_certified_truncation_fallback_enforces_allowance() {
         "expected truncate_toward_allowance fallback to retain bond_dim > 1 rather than accepting max_bond_dim(1)"
     );
     assert!(
-        serial.report().application_error_bound <= tight_atol,
+        serial.report().application_error_bound.unwrap() <= tight_atol,
         "application_error_bound={:e} exceeded atol={:e}",
-        serial.report().application_error_bound,
+        serial.report().application_error_bound.unwrap(),
         tight_atol
     );
     assert!(
@@ -2907,6 +2907,84 @@ fn uniform_certified_propagates_memory_limit_and_handles_empty_preimage() {
     )
     .unwrap();
     assert_eq!(empty_res.report().absolute_tolerance, 1e-4);
-    assert_eq!(empty_res.report().application_error_bound, 0.0);
+    assert_eq!(empty_res.report().application_error_bound, Some(0.0));
     assert_eq!(empty_res.report().error_bound, 0.0);
+}
+
+#[test]
+fn uniform_application_error_bound_is_none_when_stage0_truncates_and_some_zero_when_exact() {
+    let sites: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let state = build_chain_state::<f64>(&sites, 2);
+    let op = build_hadamard_mpo::<f64>(2);
+    let selection = &sites[..2];
+    let partition = uniform_partition(&state, selection);
+    let mut engine = CpuEngine::serial();
+    let preimage = ReconstructionTarget::from_partition(&partition, &mut engine).unwrap();
+
+    let exact = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(exact.report().application_error_bound, Some(0.0));
+    assert_eq!(exact.report().error_bound, 0.0);
+
+    let truncated_full = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            truncation: TruncationOptions::default().with_max_bond_dim(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(truncated_full.report().application_error_bound, None);
+
+    let truncated_stage0_only = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                output_depth: Some(0),
+                ..Default::default()
+            },
+            truncation: TruncationOptions::default().with_max_bond_dim(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(truncated_stage0_only.report().application_error_bound, None);
+    assert_eq!(truncated_stage0_only.report().error_bound, 0.0);
+
+    // When every spectator is pruned, Stage 0 applies zero operators so
+    // `application_error_bound` stays `Some(0.0)` even with active truncation.
+    let all_pruned_truncated = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            truncation: TruncationOptions::default().with_max_bond_dim(1),
+            output_regions_by_spectator: Some(HashMap::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(all_pruned_truncated.report().applied_operator_count, 0);
+    assert_eq!(
+        all_pruned_truncated.report().application_error_bound,
+        Some(0.0)
+    );
+    assert_eq!(all_pruned_truncated.report().error_bound, 0.0);
 }
