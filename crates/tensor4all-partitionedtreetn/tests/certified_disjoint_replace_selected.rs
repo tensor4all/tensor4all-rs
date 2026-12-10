@@ -1,8 +1,6 @@
 //! Equivalence, rejection, and scaling tests for `PartitionedTreeTN::from_disjoint_subdomains`
 //! and `PartitionedTreeTN::replace_selected`.
 
-use std::time::Instant;
-
 use hataori_tenferro::TenferroLanes;
 use num_complex::Complex64;
 use tenferro_cpu::CpuEngine;
@@ -264,24 +262,22 @@ fn replace_selected_rejects_invalid_inputs() {
 #[test]
 fn scaling_certified_disjoint_and_replace_selected_avoid_quadratic_overlap_check() {
     // 10 bits => N = 1024 disjoint patches.
+    // Note: avoidance of the overlap check and O(k) validation in
+    // `replace_selected` are asserted deterministically via internal counters
+    // in `partitioned_tree_tn::tests::certified_disjoint_replace_selected`,
+    // rather than wall-clock `Instant::now()` comparisons that race under
+    // concurrent nextest execution.
     let (_sites, patches) = make_n_bit_patches(10);
     assert_eq!(patches.len(), 1024);
 
-    let t0 = Instant::now();
     let base = PartitionedTreeTN::from_subdomains(patches.clone()).unwrap();
-    let dt_from_subdomains = t0.elapsed();
-
-    let t1 = Instant::now();
     let disjoint = PartitionedTreeTN::from_disjoint_subdomains(patches.clone()).unwrap();
-    let dt_from_disjoint = t1.elapsed();
     assert_eq!(disjoint.len(), base.len());
 
     let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
-    let t2 = Instant::now();
     let mapped = base
         .try_map_patches_on_lanes(|patch, _session| Ok(patch.clone()), &mut lanes)
         .unwrap();
-    let dt_map_lanes = t2.elapsed();
     assert_eq!(mapped.len(), base.len());
 
     let updates: Vec<(Projector, SubDomainTreeTN<usize>)> = patches
@@ -289,23 +285,13 @@ fn scaling_certified_disjoint_and_replace_selected_avoid_quadratic_overlap_check
         .take(4)
         .map(|p| (p.projector().clone(), p.clone()))
         .collect();
-    let t3 = Instant::now();
     let replaced = base.replace_selected(updates).unwrap();
-    let dt_replace = t3.elapsed();
     assert_eq!(replaced.len(), base.len());
 
-    eprintln!(
-        "N=1024 timings: from_subdomains={:?}, from_disjoint_subdomains={:?}, \
-         try_map_patches_on_lanes={:?}, replace_selected(k=4)={:?}",
-        dt_from_subdomains, dt_from_disjoint, dt_map_lanes, dt_replace
-    );
-
-    assert!(
-        dt_from_disjoint < dt_from_subdomains,
-        "expected from_disjoint_subdomains ({dt_from_disjoint:?}) < from_subdomains ({dt_from_subdomains:?})"
-    );
-    assert!(
-        dt_replace < dt_from_subdomains,
-        "expected replace_selected ({dt_replace:?}) < from_subdomains ({dt_from_subdomains:?})"
-    );
+    for patch in &patches {
+        let key = patch.projector();
+        assert!(disjoint.get(key).is_some());
+        assert!(mapped.get(key).is_some());
+        assert!(replaced.get(key).is_some());
+    }
 }
