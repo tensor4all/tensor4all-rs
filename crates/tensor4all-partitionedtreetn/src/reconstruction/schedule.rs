@@ -894,10 +894,10 @@ where
         &self.report
     }
 
-    /// Mutably borrow the run report (for example, to combine per-pass bounds
-    /// across sequential uniform transform passes).
-    pub fn report_mut(&mut self) -> &mut MergeRefineReport {
-        &mut self.report
+    /// Set the reported accumulated error bound (for example, when combining
+    /// per-pass bounds across sequential uniform transform passes).
+    pub fn set_error_bound(&mut self, error_bound: f64) {
+        self.report.error_bound = error_bound;
     }
 
     /// Consume a fully refined result as a strict partition.

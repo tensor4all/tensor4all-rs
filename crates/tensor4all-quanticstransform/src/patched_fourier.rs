@@ -301,6 +301,25 @@ where
 /// one [`CoordinateGroup`] per element of `axes`. For parallel lane execution,
 /// use [`patched_fourier_transform_uniform_on_lanes`].
 ///
+/// Setting `uniform.axis_order = AxisOrder::Sequential` on a multi-axis
+/// selection applies one per-axis uniform schedule at a time in the order of
+/// `axes`, treating the remaining axes as spectators during each pass. Under
+/// multi-axis `AxisOrder::Sequential`:
+/// - `report().error_bound` accumulates per-pass butterfly merge truncation
+///   error across passes (scaled by remaining axis amplification when
+///   `!options.normalize`), excluding unmeasured Stage 0 leaf truncation on
+///   each pass; other [`MergeRefineReport`](crate::MergeRefineReport) counters
+///   reflect the final pass only.
+/// - `uniform.merge_refine.output_regions` must be a Cartesian product of
+///   per-axis regions (non-Cartesian multi-region selections are rejected with
+///   [`PartitionedTreeTNError::InvalidOptions`]).
+/// - `uniform.output_regions_by_spectator` is rejected for multi-axis
+///   `AxisOrder::Sequential` (single-axis inputs fall through to the fused
+///   path and accept it).
+/// - `uniform.merge_refine.output_depth` must be `None` or at least each
+///   intermediate axis's maximum input prefix depth so intermediate passes
+///   collapse to a single term per output region.
+///
 /// # Errors
 ///
 /// Returns [`QuanticsTransformError::InvalidConfiguration`] for empty/short
@@ -505,6 +524,24 @@ where
             }
             .into());
         }
+        for axis in &axes[..axes.len() - 1] {
+            let max_input_depth = state
+                .values()
+                .map(|sd| {
+                    axis.iter()
+                        .filter(|idx| sd.projector().get(idx).is_some())
+                        .count()
+                })
+                .max()
+                .unwrap_or(0);
+            if depth < max_input_depth {
+                return Err(PartitionedTreeTNError::InvalidOptions {
+                    operation: "schedule_merge_refine",
+                    reason: "AxisOrder::Sequential requires output_depth to be at least each intermediate axis's input prefix depth (or None)",
+                }
+                .into());
+            }
+        }
     }
     let per_axis_regions: Option<Vec<Vec<OutputRegion>>> = if let Some(regions) =
         uniform.merge_refine.output_regions.as_deref()
@@ -516,6 +553,8 @@ where
             }
             .into());
         }
+        let mut unique_regions = BTreeSet::new();
+        let mut by_axis = vec![BTreeSet::new(); axes.len()];
         for region in regions {
             if region.axes().len() != axes.len() {
                 return Err(PartitionedTreeTNError::InvalidOptions {
@@ -524,12 +563,20 @@ where
                     }
                     .into());
             }
-        }
-        let mut by_axis = vec![BTreeSet::new(); axes.len()];
-        for region in regions {
+            unique_regions.insert(region.axes().to_vec());
             for (axis_idx, &(depth, prefix)) in region.axes().iter().enumerate() {
                 by_axis[axis_idx].insert((depth, prefix));
             }
+        }
+        let cartesian_len = by_axis
+            .iter()
+            .try_fold(1usize, |acc, set| acc.checked_mul(set.len()));
+        if cartesian_len != Some(unique_regions.len()) {
+            return Err(PartitionedTreeTNError::InvalidOptions {
+                operation: "schedule_merge_refine",
+                reason: "AxisOrder::Sequential requires output_regions to be a Cartesian product of per-axis regions; use AxisOrder::Fused for general multi-region selections",
+            }
+            .into());
         }
         Some(
             by_axis
@@ -619,7 +666,7 @@ where
         total_error_bound += pass_result.report().error_bound * amplification;
 
         if axis_idx + 1 == axes.len() || pass_result.regions().next().is_none() {
-            pass_result.report_mut().error_bound = total_error_bound;
+            pass_result.set_error_bound(total_error_bound);
             return Ok(pass_result);
         }
         current_state = pass_result.into_partition()?;
