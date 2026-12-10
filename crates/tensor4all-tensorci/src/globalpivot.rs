@@ -170,6 +170,12 @@ pub trait GlobalPivotFinder {
     /// it, instead of [`Self::find_global_pivots`], whenever the caller
     /// supplied a batch callback.
     ///
+    /// With [`crate::crossinterpolate2_matrix`], which always supplies a batch
+    /// callback, the values, pivots, error history and ranks are identical to
+    /// the point path. The counters `source_points`, `entry_requests` and
+    /// `cache_hits` of [`crate::MatrixSamplingStats`] may differ only when the
+    /// cache is at its byte limit.
+    ///
     /// # Arguments
     ///
     /// Same as [`Self::find_global_pivots`], with `batched` the batch form of
@@ -188,12 +194,6 @@ pub trait GlobalPivotFinder {
     /// message are the same as on the point path, which stops at the first
     /// non-finite residual of a scan; here the callback has already received
     /// the whole scan before the search aborts.
-    ///
-    /// With [`crate::crossinterpolate2_matrix`], which always supplies a batch
-    /// callback, the values, pivots, error history and ranks are identical to
-    /// the point path. The counters `source_points`, `entry_requests` and
-    /// `cache_hits` of [`crate::MatrixSamplingStats`] may differ only when the
-    /// cache is at its byte limit.
     ///
     /// # Examples
     ///

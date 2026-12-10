@@ -1783,7 +1783,11 @@ fn convergence_criterion(
 ///   pivot search's batches, as defined on
 ///   [`GlobalPivotFinder::find_global_pivots_batched`]. It must return `f`'s
 ///   values bit for bit for the results to be identical, and the caller may
-///   evaluate batches on any number of threads.
+///   evaluate batches on any number of threads. This changes how the target
+///   is called, not how fast the search is; through
+///   [`crossinterpolate2_matrix`], the `MatrixSamplingStats` counters
+///   `source_points`, `entry_requests` and `cache_hits` may differ from the
+///   point path only when the cache is at its byte limit.
 /// * `local_dims` -- Number of values each index can take. Must have at
 ///
 ///   least 2 elements (TCI requires at least 2 sites).
@@ -1873,7 +1877,13 @@ where
 /// When `batched_f` is supplied, it also receives the global pivot search's
 /// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
 /// For identical results it must return `f`'s values bit for bit, in input
-/// order; the caller may evaluate each batch on any number of threads.
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
 ///
 /// # Errors
 /// Returns [`TCIError::InvalidConfiguration`] for invalid algorithm options,
@@ -1939,7 +1949,13 @@ where
 /// When `batched_f` is supplied, it also receives the global pivot search's
 /// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
 /// For identical results it must return `f`'s values bit for bit, in input
-/// order; the caller may evaluate each batch on any number of threads.
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
 ///
 /// # Errors
 ///
@@ -2075,7 +2091,13 @@ pub(crate) fn seeded_rng(seed: Option<u64>) -> rand_chacha::ChaCha8Rng {
 /// When `batched_f` is supplied, it also receives the global pivot search's
 /// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
 /// For identical results it must return `f`'s values bit for bit, in input
-/// order; the caller may evaluate each batch on any number of threads.
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
 ///
 /// # Errors
 ///
@@ -2118,7 +2140,13 @@ where
 /// When `batched_f` is supplied, it also receives the global pivot search's
 /// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
 /// For identical results it must return `f`'s values bit for bit, in input
-/// order; the caller may evaluate each batch on any number of threads.
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
 ///
 /// # Errors
 ///
@@ -2162,7 +2190,13 @@ where
 /// When `batched_f` is supplied, it also receives the global pivot search's
 /// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
 /// For identical results it must return `f`'s values bit for bit, in input
-/// order; the caller may evaluate each batch on any number of threads.
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
 ///
 /// # Errors
 /// Returns [`TCIError::InvalidConfiguration`] for invalid algorithm options or
