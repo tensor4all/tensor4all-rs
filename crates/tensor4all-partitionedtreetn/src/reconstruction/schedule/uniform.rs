@@ -52,6 +52,17 @@ use crate::{
     SubDomainTreeTN,
 };
 
+/// Multi-axis execution order for uniform merge-refine transforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AxisOrder {
+    /// Apply a single fused multi-axis operator in one uniform schedule.
+    #[default]
+    Fused,
+    /// Apply one per-axis operator at a time in the order of `axes`, with
+    /// the remaining axes treated as spectators during each pass.
+    Sequential,
+}
+
 /// Configuration for the fixed-output-layout uniform butterfly schedulers
 /// [`schedule_merge_refine_uniform`] and
 /// [`schedule_merge_refine_uniform_on_lanes`].
@@ -156,6 +167,12 @@ pub struct UniformMergeRefineOptions<V> {
     /// spectator cells of the preimage; unknown or selected-axis keys return
     /// [`PartitionedTreeTNError::InvalidOptions`].
     pub output_regions_by_spectator: Option<HashMap<Projector, Vec<OutputRegion>>>,
+    /// Multi-axis execution order for uniform patched transforms.
+    ///
+    /// Defaults to [`AxisOrder::Fused`]. Setting [`AxisOrder::Sequential`]
+    /// applies one per-axis operator at a time in the order of `axes`, treating
+    /// the remaining axes as spectators during each pass.
+    pub axis_order: AxisOrder,
 }
 
 impl<V> Default for UniformMergeRefineOptions<V> {
@@ -166,6 +183,7 @@ impl<V> Default for UniformMergeRefineOptions<V> {
             truncation: TruncationOptions::default(),
             compute_error_bound: true,
             output_regions_by_spectator: None,
+            axis_order: AxisOrder::Fused,
         }
     }
 }

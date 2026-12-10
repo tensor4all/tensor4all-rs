@@ -22,9 +22,9 @@ use tensor4all_partitionedtreetn::{
 use tensor4all_quanticstransform::{
     patched_fourier_transform, patched_fourier_transform_uniform,
     patched_fourier_transform_uniform_on_lanes, quantics_fourier_operator,
-    quantics_fourier_operator_multiaxis, AxisBit, CoordinateGroup, FourierOptions,
+    quantics_fourier_operator_multiaxis, AxisBit, AxisOrder, CoordinateGroup, FourierOptions,
     MergeRefineOptions, PartitionedContractionOptions, PatchedFourierOptions,
-    QuanticsTransformError, SumEngine, TenferroLanes, UniformMergeRefineOptions,
+    QuanticsTransformError, SumEngine, TenferroLanes, TruncationOptions, UniformMergeRefineOptions,
 };
 use tensor4all_tensorbackend::{with_default_backend, CpuEngine};
 use tensor4all_treetn::{
@@ -2260,4 +2260,505 @@ fn patched_fourier_transform_uniform_separable_triangular_spectator_filter() {
             "lane parity mismatch for n_lanes={n_lanes}"
         );
     }
+}
+
+fn deterministic_complex_values(len: usize, seed: u64) -> Vec<Complex64> {
+    let mut state = seed;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
+        2.0 * bits - 1.0
+    };
+    (0..len).map(|_| Complex64::new(next(), next())).collect()
+}
+
+fn build_partitioned_chain(
+    sites: &[DynIndex],
+    prefixes: &[Vec<(DynIndex, usize)>],
+    seed: u64,
+) -> PartitionedTreeTN<usize> {
+    let n_entries = 1usize << sites.len();
+    let values = deterministic_complex_values(n_entries, seed);
+    let dense = IdxTensor::from_dense(sites.to_vec(), values).unwrap();
+    let tree = TreeTN::from_tensors(vec![dense], vec![0usize]).unwrap();
+    let base = SubDomainTreeTN::from_treetn(tree).unwrap();
+    let mut subdomains = Vec::with_capacity(prefixes.len());
+    for prefix in prefixes {
+        let proj = Projector::from_pairs(prefix.iter().cloned()).unwrap();
+        if let Some(sd) = base.project(&proj).unwrap() {
+            subdomains.push(sd);
+        }
+    }
+    PartitionedTreeTN::from_subdomains(subdomains).unwrap()
+}
+
+#[test]
+fn uniform_sequential_agrees_with_fused_two_and_three_axes_with_and_without_spectators() {
+    use tensor4all_core::SvdTruncationPolicy;
+
+    let cases: Vec<(&str, Vec<usize>, usize, u64)> = vec![
+        ("2d_no_spec", vec![3, 3], 0, 101),
+        ("2d_with_spec", vec![2, 3], 2, 202),
+        ("3d_no_spec", vec![2, 2, 2], 0, 303),
+        ("3d_with_spec", vec![2, 2, 2], 1, 404),
+    ];
+
+    for (label, axis_lens, n_spec, seed) in cases {
+        let mut all_sites = Vec::new();
+        let mut axes = Vec::new();
+        for &len in &axis_lens {
+            let axis: Vec<DynIndex> = (0..len).map(|_| DynIndex::new_dyn(2)).collect();
+            all_sites.extend(axis.iter().cloned());
+            axes.push(axis);
+        }
+        let spec_sites: Vec<DynIndex> = (0..n_spec).map(|_| DynIndex::new_dyn(2)).collect();
+        all_sites.extend(spec_sites.iter().cloned());
+
+        let mut prefixes = asym(&axes);
+        if n_spec > 0 {
+            let mut expanded = Vec::new();
+            for p in &prefixes {
+                for s_val in 0..2usize {
+                    let mut entry = p.clone();
+                    entry.push((spec_sites[0].clone(), s_val));
+                    expanded.push(entry);
+                }
+            }
+            prefixes = expanded;
+        }
+        let state = build_partitioned_chain(&all_sites, &prefixes, seed);
+
+        // Exact comparison: Fused vs Sequential.
+        let fused_exact = patched_fourier_transform_uniform(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &UniformMergeRefineOptions::default(),
+        )
+        .unwrap();
+        let seq_exact_opts = UniformMergeRefineOptions {
+            axis_order: AxisOrder::Sequential,
+            ..Default::default()
+        };
+        let seq_exact = patched_fourier_transform_uniform(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &seq_exact_opts,
+        )
+        .unwrap();
+        let diff_exact = result_dense(&fused_exact)
+            .sub(&result_dense(&seq_exact))
+            .unwrap()
+            .norm()
+            .unwrap();
+        assert!(
+            diff_exact < 1e-11,
+            "{label} exact Fused vs Sequential diverged: diff={diff_exact}"
+        );
+
+        // Truncated comparison: both agree within combined error bounds + roundoff.
+        let trunc = TruncationOptions::default()
+            .with_svd_policy(SvdTruncationPolicy::new(1e-6))
+            .with_max_bond_dim(8);
+        let fused_trunc = patched_fourier_transform_uniform(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &UniformMergeRefineOptions {
+                truncation: trunc,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seq_trunc = patched_fourier_transform_uniform(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &UniformMergeRefineOptions {
+                truncation: trunc,
+                axis_order: AxisOrder::Sequential,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let diff_trunc = result_dense(&fused_trunc)
+            .sub(&result_dense(&seq_trunc))
+            .unwrap()
+            .norm()
+            .unwrap();
+        let bound = fused_trunc.report().error_bound + seq_trunc.report().error_bound + 1e-10;
+        assert!(
+            diff_trunc <= bound,
+            "{label} truncated Fused vs Sequential exceeded bound: diff={diff_trunc}, bound={bound}"
+        );
+    }
+}
+
+#[test]
+fn uniform_sequential_output_regions_per_axis_matches_fused() {
+    let axis0: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let axis1: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let mut all_sites = Vec::new();
+    all_sites.extend(axis0.iter().cloned());
+    all_sites.extend(axis1.iter().cloned());
+    let axes = vec![axis0, axis1];
+    let prefixes = asym(&axes);
+    let state = build_partitioned_chain(&all_sites, &prefixes, 505);
+
+    let regions = vec![OutputRegion::per_axis([(1, 0), (2, 0b10)])];
+    let fused = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                output_regions: Some(regions.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let seq = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                output_regions: Some(regions),
+                ..Default::default()
+            },
+            axis_order: AxisOrder::Sequential,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 3 bits each -> full box has 64 regions; (1,0) x (2,0b10) has 4 * 2 = 8 regions.
+    assert_eq!(fused.report().region_count, 8);
+    assert_eq!(seq.report().region_count, 8);
+    let diff = result_dense(&fused)
+        .sub(&result_dense(&seq))
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(
+        diff < 1e-11,
+        "per-axis output_regions Fused vs Sequential diverged: diff={diff}"
+    );
+}
+
+#[test]
+fn uniform_sequential_on_lanes_bit_identical_across_lane_counts() {
+    use tensor4all_core::SvdTruncationPolicy;
+
+    let axis0: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let axis1: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let spec = DynIndex::new_dyn(2);
+    let mut all_sites = Vec::new();
+    all_sites.extend(axis0.iter().cloned());
+    all_sites.extend(axis1.iter().cloned());
+    all_sites.push(spec.clone());
+    let axes = vec![axis0, axis1];
+    let mut prefixes = Vec::new();
+    for p in asym(&axes) {
+        for s in 0..2usize {
+            let mut entry = p.clone();
+            entry.push((spec.clone(), s));
+            prefixes.push(entry);
+        }
+    }
+    let state = build_partitioned_chain(&all_sites, &prefixes, 707);
+    let opts = UniformMergeRefineOptions {
+        truncation: TruncationOptions::default()
+            .with_svd_policy(SvdTruncationPolicy::new(1e-6))
+            .with_max_bond_dim(8),
+        axis_order: AxisOrder::Sequential,
+        ..Default::default()
+    };
+
+    let mut lanes1 = TenferroLanes::new(vec![CpuEngine::serial()]).unwrap();
+    let ref_res = patched_fourier_transform_uniform_on_lanes(
+        &mut lanes1,
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &opts,
+    )
+    .unwrap();
+    let ref_dense = result_dense(&ref_res);
+
+    for n_lanes in [2usize, 4] {
+        let mut lanes =
+            TenferroLanes::new((0..n_lanes).map(|_| CpuEngine::serial()).collect()).unwrap();
+        let res = patched_fourier_transform_uniform_on_lanes(
+            &mut lanes,
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(res.report().region_count, ref_res.report().region_count);
+        assert_eq!(
+            res.report().error_bound.to_bits(),
+            ref_res.report().error_bound.to_bits(),
+            "error_bound not bit-identical for n_lanes={n_lanes}"
+        );
+        let diff = ref_dense.sub(&result_dense(&res)).unwrap().norm().unwrap();
+        assert_eq!(
+            diff, 0.0,
+            "sequential uniform on_lanes not bit-identical for n_lanes={n_lanes}"
+        );
+    }
+}
+
+#[test]
+fn uniform_sequential_validation_rejects_invalid_options() {
+    let axis0: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let axis1: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let mut all_sites = Vec::new();
+    all_sites.extend(axis0.iter().cloned());
+    all_sites.extend(axis1.iter().cloned());
+    let axes = vec![axis0, axis1];
+    let state = build_partitioned_chain(&all_sites, &asym(&axes), 808);
+
+    // Wrong number of axes in OutputRegion::new (1 instead of 2).
+    let bad_region = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_regions: Some(vec![OutputRegion::new(1, 0)]),
+            ..Default::default()
+        },
+        axis_order: AxisOrder::Sequential,
+        ..Default::default()
+    };
+    assert!(matches!(
+        patched_fourier_transform_uniform(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &bad_region
+        ),
+        Err(QuanticsTransformError::Reconstruction {
+            source: PartitionedTreeTNError::InvalidOptions { .. },
+        })
+    ));
+
+    // Empty output_regions.
+    let empty_regions = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_regions: Some(vec![]),
+            ..Default::default()
+        },
+        axis_order: AxisOrder::Sequential,
+        ..Default::default()
+    };
+    assert!(matches!(
+        patched_fourier_transform_uniform(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &empty_regions,
+        ),
+        Err(QuanticsTransformError::Reconstruction {
+            source: PartitionedTreeTNError::InvalidOptions { .. },
+        })
+    ));
+
+    // output_regions_by_spectator with Sequential is rejected.
+    let by_spec = UniformMergeRefineOptions {
+        output_regions_by_spectator: Some(HashMap::new()),
+        axis_order: AxisOrder::Sequential,
+        ..Default::default()
+    };
+    assert!(matches!(
+        patched_fourier_transform_uniform(&state, &0, &axes, FourierOptions::forward(), &by_spec),
+        Err(QuanticsTransformError::Reconstruction {
+            source: PartitionedTreeTNError::InvalidOptions { .. },
+        })
+    ));
+}
+
+#[test]
+#[ignore = "measurement benchmark for Fused vs Sequential two-axis uniform patched Fourier"]
+fn measure_uniform_two_axis_fused_vs_sequential() {
+    use std::time::Instant;
+    use tensor4all_core::SvdTruncationPolicy;
+
+    // 2 axes x 4 bits = 8 sites in a chain (one bit per site) so bond dims are non-trivial.
+    let r = 4usize;
+    let axis0: Vec<DynIndex> = (0..r).map(|_| DynIndex::new_dyn(2)).collect();
+    let axis1: Vec<DynIndex> = (0..r).map(|_| DynIndex::new_dyn(2)).collect();
+    let mut sites = Vec::with_capacity(2 * r);
+    for bit in 0..r {
+        sites.push(axis0[bit].clone());
+        sites.push(axis1[bit].clone());
+    }
+    let n_sites = sites.len();
+    let bond = 3usize;
+    let mut bonds = Vec::with_capacity(n_sites - 1);
+    for _ in 0..(n_sites - 1) {
+        bonds.push(DynIndex::new_dyn(bond));
+    }
+    let mut tensors = Vec::with_capacity(n_sites);
+    for i in 0..n_sites {
+        let mut inds = Vec::new();
+        if i > 0 {
+            inds.push(bonds[i - 1].clone());
+        }
+        inds.push(sites[i].clone());
+        if i + 1 < n_sites {
+            inds.push(bonds[i].clone());
+        }
+        let len: usize = inds.iter().map(|idx| idx.dim).product();
+        let vals = deterministic_complex_values(len, 1712 + i as u64);
+        tensors.push(IdxTensor::from_dense(inds, vals).unwrap());
+    }
+    let nodes: Vec<usize> = (0..n_sites).collect();
+    let tree = TreeTN::from_tensors(tensors, nodes).unwrap();
+    let base = SubDomainTreeTN::from_treetn(tree).unwrap();
+    let axes = vec![axis0.clone(), axis1.clone()];
+    let mut subdomains = Vec::new();
+    for p in asym(&axes) {
+        let proj = Projector::from_pairs(p).unwrap();
+        if let Some(sd) = base.project(&proj).unwrap() {
+            subdomains.push(sd);
+        }
+    }
+    let state = PartitionedTreeTN::from_subdomains(subdomains).unwrap();
+
+    let trunc = TruncationOptions::default().with_svd_policy(SvdTruncationPolicy::new(1e-8));
+
+    let max_link_dim = |res: &tensor4all_quanticstransform::MergeRefineResult<usize>| -> usize {
+        res.items()
+            .flat_map(|(_, _, sd)| sd.data().link_dims())
+            .max()
+            .unwrap_or(1)
+    };
+
+    // Measure peak intermediate bond dimension across output depths for Fused.
+    let mut fused_peak_bond = 1usize;
+    for depth in 0..=r {
+        let res = patched_fourier_transform_uniform(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &UniformMergeRefineOptions {
+                merge_refine: MergeRefineOptions {
+                    output_depth: Some(depth),
+                    ..Default::default()
+                },
+                truncation: trunc,
+                axis_order: AxisOrder::Fused,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fused_peak_bond = fused_peak_bond.max(max_link_dim(&res));
+    }
+
+    // Measure peak intermediate bond dimension across output depths for Sequential (pass 0 + pass 1).
+    let mut seq_peak_bond = 1usize;
+    for depth in 0..=r {
+        let res = patched_fourier_transform_uniform(
+            &state,
+            &0,
+            std::slice::from_ref(&axis0),
+            FourierOptions::forward(),
+            &UniformMergeRefineOptions {
+                merge_refine: MergeRefineOptions {
+                    output_depth: Some(depth),
+                    ..Default::default()
+                },
+                truncation: trunc,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        seq_peak_bond = seq_peak_bond.max(max_link_dim(&res));
+    }
+    let after_axis0 = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        std::slice::from_ref(&axis0),
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions {
+            truncation: trunc,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .into_partition()
+    .unwrap();
+    for depth in 0..=r {
+        let res = patched_fourier_transform_uniform(
+            &after_axis0,
+            &0,
+            std::slice::from_ref(&axis1),
+            FourierOptions::forward(),
+            &UniformMergeRefineOptions {
+                merge_refine: MergeRefineOptions {
+                    output_depth: Some(depth),
+                    ..Default::default()
+                },
+                truncation: trunc,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        seq_peak_bond = seq_peak_bond.max(max_link_dim(&res));
+    }
+
+    // Time full Fused vs Sequential.
+    let t0 = Instant::now();
+    let fused_full = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions {
+            truncation: trunc,
+            axis_order: AxisOrder::Fused,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fused_time = t0.elapsed();
+
+    let t1 = Instant::now();
+    let seq_full = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions {
+            truncation: trunc,
+            axis_order: AxisOrder::Sequential,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let seq_time = t1.elapsed();
+
+    eprintln!(
+        "2-axis (R={r}, interleaved 8-site chain, initial bond={bond}, svd_tol=1e-8): \
+         Fused peak_bond={fused_peak_bond} wall={fused_time:?} (regions={}); \
+         Sequential peak_bond={seq_peak_bond} wall={seq_time:?} (regions={})",
+        fused_full.report().region_count,
+        seq_full.report().region_count,
+    );
 }

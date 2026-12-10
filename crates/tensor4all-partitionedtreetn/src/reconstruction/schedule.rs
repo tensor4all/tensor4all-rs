@@ -894,6 +894,12 @@ where
         &self.report
     }
 
+    /// Mutably borrow the run report (for example, to combine per-pass bounds
+    /// across sequential uniform transform passes).
+    pub fn report_mut(&mut self) -> &mut MergeRefineReport {
+        &mut self.report
+    }
+
     /// Consume a fully refined result as a strict partition.
     ///
     /// # Errors
@@ -2779,7 +2785,7 @@ mod uniform;
 pub use product::schedule_merge_refine_certified_product;
 
 pub use uniform::{
-    schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes,
+    schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes, AxisOrder,
     UniformMergeRefineOptions,
 };
 

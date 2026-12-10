@@ -3,7 +3,7 @@
 use crate::multiaxis_fourier::{invalid, quantics_fourier_operator_multiaxis_on_session};
 use crate::{AxisBit, FourierOptions, QuanticsTransformError};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     convert::Infallible,
     fmt::Debug,
     hash::Hash,
@@ -12,9 +12,9 @@ use tensor4all_core::{DynIndex, IndexLike};
 use tensor4all_partitionedtreetn::{
     reconstruction::{
         schedule_merge_refine, schedule_merge_refine_certified_product,
-        schedule_merge_refine_uniform_on_lanes, CoordinateGroup, MergeRefineOptions,
-        MergeRefineResult, OperatorApplication, ReconstructionTarget, ReconstructionTolerance,
-        SubsetOperatorOptions, UniformMergeRefineOptions,
+        schedule_merge_refine_uniform_on_lanes, AxisOrder, CoordinateGroup, MergeRefineOptions,
+        MergeRefineResult, OperatorApplication, OutputRegion, ReconstructionTarget,
+        ReconstructionTolerance, SubsetOperatorOptions, UniformMergeRefineOptions,
     },
     PartitionedTreeTN, PartitionedTreeTNError, TenferroLanes,
 };
@@ -425,6 +425,11 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let (selection, layout) = patched_path_layout(state, center, axes, &uniform.merge_refine)?;
+    if uniform.axis_order == AxisOrder::Sequential && axes.len() >= 2 {
+        return patched_fourier_transform_uniform_sequential_on_lanes(
+            lanes, state, center, axes, &selection, &layout, options, uniform,
+        );
+    }
     // Build the operator on one of the caller's lanes, like every other step of
     // this entry, rather than on an engine the caller did not supply.
     let operator = hataori::map_in_lanes(lanes, vec![()], |(), engine| {
@@ -459,6 +464,167 @@ where
         },
         &schedule,
     )?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patched_fourier_transform_uniform_sequential_on_lanes<V>(
+    lanes: &mut TenferroLanes,
+    state: &PartitionedTreeTN<V>,
+    center: &V,
+    axes: &[Vec<DynIndex>],
+    selection: &[DynIndex],
+    layout: &[AxisBit],
+    options: FourierOptions,
+    uniform: &UniformMergeRefineOptions<V>,
+) -> Result<MergeRefineResult<V>, QuanticsTransformError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if uniform.merge_refine.output_regions.is_some()
+        && uniform.output_regions_by_spectator.is_some()
+    {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "schedule_merge_refine",
+            reason: "cannot set both merge_refine.output_regions and output_regions_by_spectator",
+        }
+        .into());
+    }
+    if uniform.output_regions_by_spectator.is_some() {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "schedule_merge_refine",
+            reason: "output_regions_by_spectator is not supported with AxisOrder::Sequential; use AxisOrder::Fused or merge_refine.output_regions",
+        }
+        .into());
+    }
+    if let Some(depth) = uniform.merge_refine.output_depth {
+        let max_axis_len = axes.iter().map(Vec::len).max().unwrap_or(0);
+        if depth > max_axis_len {
+            return Err(PartitionedTreeTNError::InvalidOptions {
+                operation: "schedule_merge_refine",
+                reason: "output_depth must not exceed the longest coordinate group",
+            }
+            .into());
+        }
+    }
+    let per_axis_regions: Option<Vec<Vec<OutputRegion>>> = if let Some(regions) =
+        uniform.merge_refine.output_regions.as_deref()
+    {
+        if regions.is_empty() {
+            return Err(PartitionedTreeTNError::InvalidOptions {
+                operation: "schedule_merge_refine",
+                reason: "output_regions must name at least one region when specified",
+            }
+            .into());
+        }
+        for region in regions {
+            if region.axes().len() != axes.len() {
+                return Err(PartitionedTreeTNError::InvalidOptions {
+                        operation: "schedule_merge_refine",
+                        reason: "every output_region must specify one (depth, prefix) pair per coordinate group",
+                    }
+                    .into());
+            }
+        }
+        let mut by_axis = vec![BTreeSet::new(); axes.len()];
+        for region in regions {
+            for (axis_idx, &(depth, prefix)) in region.axes().iter().enumerate() {
+                by_axis[axis_idx].insert((depth, prefix));
+            }
+        }
+        Some(
+            by_axis
+                .into_iter()
+                .map(|set| {
+                    set.into_iter()
+                        .map(|(depth, prefix)| OutputRegion::new(depth, prefix))
+                        .collect()
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let mut axis_selections = vec![Vec::new(); axes.len()];
+    let mut axis_layouts = vec![Vec::new(); axes.len()];
+    for (index, bit) in selection.iter().zip(layout) {
+        axis_selections[bit.axis].push(index.clone());
+        axis_layouts[bit.axis].push(AxisBit {
+            axis: 0,
+            bit: bit.bit,
+        });
+    }
+
+    let operators = hataori::map_in_lanes(lanes, vec![()], |(), engine| {
+        tensor4all_tensorbackend::with_lane_scope(|| {
+            let mut session = Session::new(engine);
+            let mut built = Vec::with_capacity(axis_layouts.len());
+            for axis_layout in &axis_layouts {
+                match quantics_fourier_operator_multiaxis_on_session(
+                    axis_layout,
+                    options.clone(),
+                    &mut session,
+                ) {
+                    Ok(op) => built.push(op),
+                    Err(err) => return Ok::<_, Infallible>(Err(err)),
+                }
+            }
+            Ok::<_, Infallible>(Ok(built))
+        })
+    })
+    .map_err(|err| QuanticsTransformError::Operation {
+        source: anyhow::Error::from(err),
+    })?
+    .pop()
+    .ok_or_else(|| QuanticsTransformError::Operation {
+        source: anyhow::anyhow!("operator construction on the caller's lanes produced no result"),
+    })??;
+
+    let subset = SubsetOperatorOptions {
+        unitary: options.normalize,
+    };
+    let mut current_state = state.clone();
+    let mut total_error_bound = 0.0_f64;
+
+    for (axis_idx, (operator, axis_selection)) in operators.iter().zip(&axis_selections).enumerate()
+    {
+        let preimage = ReconstructionTarget::from_partition_on_lanes(lanes, &current_state)?;
+        let mut pass_schedule = uniform.clone();
+        pass_schedule.merge_refine.coordinate_groups =
+            Some(vec![CoordinateGroup::new(axes[axis_idx].clone())]);
+        pass_schedule.merge_refine.output_depth = uniform
+            .merge_refine
+            .output_depth
+            .map(|d| d.min(axes[axis_idx].len()));
+        pass_schedule.merge_refine.output_regions =
+            per_axis_regions.as_ref().map(|all| all[axis_idx].clone());
+        pass_schedule.output_regions_by_spectator = None;
+
+        let mut pass_result = schedule_merge_refine_uniform_on_lanes(
+            lanes,
+            &preimage,
+            center,
+            operator,
+            axis_selection,
+            &subset,
+            &pass_schedule,
+        )?;
+
+        let amplification = if options.normalize {
+            1.0
+        } else {
+            let remaining_bits: usize = axes[axis_idx + 1..].iter().map(Vec::len).sum();
+            2.0_f64.powf(0.5 * remaining_bits as f64)
+        };
+        total_error_bound += pass_result.report().error_bound * amplification;
+
+        if axis_idx + 1 == axes.len() || pass_result.regions().next().is_none() {
+            pass_result.report_mut().error_bound = total_error_bound;
+            return Ok(pass_result);
+        }
+        current_state = pass_result.into_partition()?;
+    }
+    unreachable!("axes.len() >= 2 guarantees at least one pass")
 }
 
 fn patched_path_layout<V>(
