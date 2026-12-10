@@ -3,9 +3,7 @@
 
 use std::time::Instant;
 
-use hataori_tenferro::TenferroLanes;
 use num_complex::Complex64;
-use tenferro_cpu::CpuEngine;
 use tensor4all_core::{DynIndex, IdxTensor};
 use tensor4all_partitionedtreetn::{
     PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
@@ -263,49 +261,78 @@ fn replace_selected_rejects_invalid_inputs() {
 
 #[test]
 fn scaling_certified_disjoint_and_replace_selected_avoid_quadratic_overlap_check() {
-    // 10 bits => N = 1024 disjoint patches.
-    let (_sites, patches) = make_n_bit_patches(10);
-    assert_eq!(patches.len(), 1024);
+    fn best_of<F: FnMut() -> std::time::Duration>(mut f: F) -> std::time::Duration {
+        (0..5).map(|_| f()).min().unwrap()
+    }
 
-    let t0 = Instant::now();
-    let base = PartitionedTreeTN::from_subdomains(patches.clone()).unwrap();
-    let dt_from_subdomains = t0.elapsed();
+    fn measure(
+        bits: usize,
+    ) -> (
+        std::time::Duration,
+        std::time::Duration,
+        std::time::Duration,
+    ) {
+        let (_sites, patches) = make_n_bit_patches(bits);
+        // Warm the allocator and the code paths once before timing.
+        let _ = PartitionedTreeTN::from_subdomains(patches.clone()).unwrap();
+        let from_subdomains = best_of(|| {
+            let p = patches.clone();
+            let t = Instant::now();
+            let _ = PartitionedTreeTN::from_subdomains(p).unwrap();
+            t.elapsed()
+        });
+        let from_disjoint = best_of(|| {
+            let p = patches.clone();
+            let t = Instant::now();
+            let _ = PartitionedTreeTN::from_disjoint_subdomains(p).unwrap();
+            t.elapsed()
+        });
+        let base = PartitionedTreeTN::from_disjoint_subdomains(patches.clone()).unwrap();
+        let updates: Vec<(Projector, SubDomainTreeTN<usize>)> = patches
+            .iter()
+            .take(4)
+            .map(|p| (p.projector().clone(), p.clone()))
+            .collect();
+        let replace_selected = best_of(|| {
+            let t = Instant::now();
+            let replaced = base.replace_selected(updates.clone()).unwrap();
+            assert_eq!(replaced.len(), base.len());
+            t.elapsed()
+        });
+        (from_subdomains, from_disjoint, replace_selected)
+    }
 
-    let t1 = Instant::now();
-    let disjoint = PartitionedTreeTN::from_disjoint_subdomains(patches.clone()).unwrap();
-    let dt_from_disjoint = t1.elapsed();
-    assert_eq!(disjoint.len(), base.len());
-
-    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
-    let t2 = Instant::now();
-    let mapped = base
-        .try_map_patches_on_lanes(|patch, _session| Ok(patch.clone()), &mut lanes)
-        .unwrap();
-    let dt_map_lanes = t2.elapsed();
-    assert_eq!(mapped.len(), base.len());
-
-    let updates: Vec<(Projector, SubDomainTreeTN<usize>)> = patches
-        .iter()
-        .take(4)
-        .map(|p| (p.projector().clone(), p.clone()))
-        .collect();
-    let t3 = Instant::now();
-    let replaced = base.replace_selected(updates).unwrap();
-    let dt_replace = t3.elapsed();
-    assert_eq!(replaced.len(), base.len());
+    // 9 bits => N = 512 and 10 bits => N = 1024. Doubling the patch count
+    // doubles a linear pass and quadruples a quadratic one, so a generous
+    // 3.2x bound separates the two without depending on absolute wall-clock.
+    // The old direct `disjoint < from_subdomains` comparison had only a ~10%
+    // margin and flipped on a noisy macOS runner (tensor4all-rs#1730).
+    let (sub_512, disjoint_512, _) = measure(9);
+    let (sub_1024, disjoint_1024, replace_1024) = measure(10);
 
     eprintln!(
-        "N=1024 timings: from_subdomains={:?}, from_disjoint_subdomains={:?}, \
-         try_map_patches_on_lanes={:?}, replace_selected(k=4)={:?}",
-        dt_from_subdomains, dt_from_disjoint, dt_map_lanes, dt_replace
+        "N=1024: from_subdomains={sub_1024:?} (N=512: {sub_512:?}), \
+         from_disjoint_subdomains={disjoint_1024:?} (N=512: {disjoint_512:?}), \
+         replace_selected(k=4)={replace_1024:?}"
     );
 
+    let growth = |small: std::time::Duration, large: std::time::Duration| {
+        large.as_secs_f64() / small.as_secs_f64()
+    };
     assert!(
-        dt_from_disjoint < dt_from_subdomains,
-        "expected from_disjoint_subdomains ({dt_from_disjoint:?}) < from_subdomains ({dt_from_subdomains:?})"
+        growth(sub_512, sub_1024) < 3.2,
+        "from_subdomains grew {:.2}x when N doubled (512 -> 1024): {sub_512:?} -> {sub_1024:?}",
+        growth(sub_512, sub_1024)
     );
     assert!(
-        dt_replace < dt_from_subdomains,
-        "expected replace_selected ({dt_replace:?}) < from_subdomains ({dt_from_subdomains:?})"
+        growth(disjoint_512, disjoint_1024) < 3.2,
+        "from_disjoint_subdomains grew {:.2}x when N doubled (512 -> 1024): {disjoint_512:?} -> {disjoint_1024:?}",
+        growth(disjoint_512, disjoint_1024)
+    );
+    // `replace_selected` changes only 4 patches, so it must not rebuild the
+    // 1024-patch partition it is given.
+    assert!(
+        replace_1024 < sub_1024,
+        "expected replace_selected ({replace_1024:?}) < from_subdomains ({sub_1024:?})"
     );
 }
