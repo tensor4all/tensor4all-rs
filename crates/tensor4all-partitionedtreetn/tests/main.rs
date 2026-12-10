@@ -56,4 +56,5 @@ mod subset_operator_certified;
 mod subset_operator_exact;
 mod sum_engine;
 mod summaries;
+mod truncate_budget_sites;
 mod uniform_merge_refine;

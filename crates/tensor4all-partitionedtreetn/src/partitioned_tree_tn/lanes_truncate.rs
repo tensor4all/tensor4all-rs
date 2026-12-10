@@ -150,6 +150,124 @@ pub fn truncate_adaptive_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    truncate_adaptive_with_budget_sites_on_lanes(
+        lanes,
+        partitioned,
+        center,
+        cutoff,
+        allocation,
+        max_bond_dim,
+        item_sites,
+        None,
+    )
+}
+
+/// Truncate every patch adaptively on caller-owned scheduler lanes, optionally
+/// computing [`BudgetAllocation::Volume`] budgets independently per group of patches.
+///
+/// This is the lanes counterpart of [`crate::truncate_adaptive_with_budget_sites`]
+/// and extends [`truncate_adaptive_on_lanes`] with `budget_sites`:
+///
+/// - When `budget_sites` is `None`, behavior is identical to
+///   [`truncate_adaptive_on_lanes`] (one global norm and volume reference over
+///   the whole partition).
+/// - When `budget_sites` is `Some(sites)`, patches are partitioned by their
+///   projected coordinates on `sites`, and under [`BudgetAllocation::Volume`] each
+///   group computes its own squared norm `||F_g||²` and total volume `V_g`,
+///   assigning each patch `p` in group `g` the squared-tail budget
+///   `cutoff * ||F_g||² * (V_p / V_g)`.
+/// - [`BudgetAllocation::Norm`] is per patch already and is unaffected by
+///   `budget_sites` (though `budget_sites` is still validated).
+/// - `item_sites` controls lane scheduling independently of `budget_sites`
+///   (including `item_sites == budget_sites`, `item_sites = None`, or any other
+///   valid subset of projected sites). Results are bit-identical across lane
+///   counts, `item_sites` groupings, and slice orderings.
+///
+/// # Arguments
+///
+/// * `lanes` - Caller-owned lane executor (`TenferroLanes`).
+/// * `partitioned` - Partition to truncate.
+/// * `center` - Node of the shared topology that each truncated patch's
+///   TreeTN is canonicalized towards.
+/// * `cutoff` - Non-negative finite squared discarded-weight cutoff.
+/// * `allocation` - [`BudgetAllocation::Volume`] or [`BudgetAllocation::Norm`].
+/// * `max_bond_dim` - Optional positive upper bound on every internal bond
+///   dimension.
+/// * `item_sites` - Optional subset of projected sites carried by every
+///   patch; patches sharing the same projected coordinates on `item_sites` run
+///   sequentially in one lane item. Pass `None` for one patch per lane item.
+/// * `budget_sites` - Optional subset of projected sites carried by every
+///   patch that defines independent [`BudgetAllocation::Volume`] budget groups.
+///   Pass `None` for a single global reference across the whole partition.
+///
+/// # Errors
+///
+/// Returns the same errors as [`truncate_adaptive_on_lanes`], including
+/// [`PartitionedTreeTNError::InvalidItemSites`] when `item_sites` or
+/// `budget_sites` names a site outside the partition's layout or not projected
+/// by every patch, and [`PartitionedTreeTNError::SiteIndexMismatch`] when an
+/// index in `item_sites` or `budget_sites` has a dimension different from the
+/// partition's site space.
+///
+/// # Examples
+///
+/// ```
+/// use hataori_tenferro::TenferroLanes;
+/// use tenferro_cpu::CpuEngine;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     truncate_adaptive_with_budget_sites_on_lanes, BudgetAllocation, PartitionedTreeTN,
+///     Projector, SubDomainTreeTN,
+/// };
+/// use tensor4all_treetn::TreeTN;
+///
+/// let outer = DynIndex::new_dyn(2);
+/// let inner = DynIndex::new_dyn(2);
+/// let patch = |values: Vec<f64>, o: usize, i: usize| -> Result<_, Box<dyn std::error::Error>> {
+///     let tree = TreeTN::from_tensors(
+///         vec![IdxTensor::from_dense(vec![outer.clone(), inner.clone()], values)?],
+///         vec![0usize],
+///     )?;
+///     Ok(SubDomainTreeTN::new(
+///         tree,
+///         Projector::from_pairs([(outer.clone(), o), (inner.clone(), i)])?,
+///     )?)
+/// };
+/// let partition = PartitionedTreeTN::from_subdomains(vec![
+///     patch(vec![100.0; 4], 0, 0)?,
+///     patch(vec![100.0; 4], 0, 1)?,
+///     patch(vec![1e-3; 4], 1, 0)?,
+///     patch(vec![1e-3; 4], 1, 1)?,
+/// ])?;
+/// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+/// let outer_slice = std::slice::from_ref(&outer);
+/// let kept = truncate_adaptive_with_budget_sites_on_lanes(
+///     &mut lanes,
+///     &partition,
+///     &0,
+///     0.1,
+///     BudgetAllocation::Volume,
+///     None,
+///     Some(outer_slice),
+///     Some(outer_slice),
+/// )?;
+/// assert_eq!(kept.len(), 4);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn truncate_adaptive_with_budget_sites_on_lanes<V>(
+    lanes: &mut TenferroLanes,
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    allocation: BudgetAllocation,
+    max_bond_dim: Option<usize>,
+    item_sites: Option<&[DynIndex]>,
+    budget_sites: Option<&[DynIndex]>,
+) -> Result<PartitionedTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
     validate_adaptive_truncation_options(cutoff, max_bond_dim)?;
     partitioned.validate_contents()?;
     super::ensure_no_derived_regions(partitioned.derived_regions())?;
@@ -166,7 +284,11 @@ where
 
     let site_positions = template_site_positions(template.data());
     let keys: Vec<Projector> = partitioned.data.keys().cloned().collect();
-    let groups = group_patch_keys(&site_positions, keys, item_sites)?;
+    let groups = group_patch_keys(&site_positions, keys.clone(), item_sites)?;
+    let budget_groups = match budget_sites {
+        Some(sites) => Some(group_patch_keys(&site_positions, keys, Some(sites))?),
+        None => None,
+    };
 
     let truncated = match allocation {
         BudgetAllocation::Volume => truncate_adaptive_volume_on_lanes(
@@ -174,6 +296,7 @@ where
             partitioned,
             &site_positions,
             groups,
+            budget_groups,
             center,
             cutoff,
             None,
@@ -366,6 +489,7 @@ where
         partitioned,
         &site_positions,
         groups,
+        None,
         center,
         cutoff,
         Some((reference_norm_squared, total_volume)),
@@ -380,6 +504,7 @@ fn truncate_adaptive_volume_on_lanes<V>(
     partitioned: &PartitionedTreeTN<V>,
     site_positions: &SitePositions<V>,
     groups: Vec<Vec<Projector>>,
+    budget_groups: Option<Vec<Vec<Projector>>>,
     center: &V,
     cutoff: f64,
     reference: Option<(f64, f64)>,
@@ -424,69 +549,110 @@ where
     let grouped_stats: Vec<Vec<(Projector, usize, f64)>> =
         norm_results.into_iter().collect::<Result<Vec<_>>>()?;
 
-    let (reference_norm_squared, total_volume) = match reference {
-        Some((ref_norm_sq, ref_total_vol)) => {
-            let piece_volume = grouped_stats
-                .iter()
-                .flat_map(|group| group.iter())
-                .try_fold(0usize, |total, (_, v, _)| {
+    let work_groups: Vec<Vec<(Projector, f64)>> = if let Some(budget_groups) = budget_groups {
+        let stats_by_projector: HashMap<&Projector, (usize, f64)> = grouped_stats
+            .iter()
+            .flat_map(|group| group.iter().map(|(p, v, ns)| (p, (*v, *ns))))
+            .collect();
+        let mut retained_budgets: HashMap<Projector, f64> =
+            HashMap::with_capacity(stats_by_projector.len());
+        for group_keys in budget_groups {
+            let present: Vec<(Projector, (usize, f64))> = group_keys
+                .into_iter()
+                .filter_map(|projector| {
+                    stats_by_projector
+                        .get(&projector)
+                        .map(|&stats| (projector, stats))
+                })
+                .collect();
+            let group_items: Vec<(usize, f64)> = present.iter().map(|&(_, stats)| stats).collect();
+            let budgets = crate::patching::volume_group_budgets(&group_items, cutoff)?;
+            for ((projector, _), budget) in present.into_iter().zip(budgets) {
+                if let Some(local_cutoff_squared) = budget {
+                    retained_budgets.insert(projector, local_cutoff_squared);
+                }
+            }
+        }
+        let mut work_groups: Vec<Vec<(Projector, f64)>> = Vec::with_capacity(grouped_stats.len());
+        for group in grouped_stats {
+            let mut retained: Vec<(Projector, f64)> = Vec::with_capacity(group.len());
+            for (projector, _, _) in group {
+                if let Some(local_cutoff_squared) = retained_budgets.remove(&projector) {
+                    retained.push((projector, local_cutoff_squared));
+                }
+            }
+            if !retained.is_empty() {
+                work_groups.push(retained);
+            }
+        }
+        work_groups
+    } else {
+        let (reference_norm_squared, total_volume) = match reference {
+            Some((ref_norm_sq, ref_total_vol)) => {
+                let piece_volume = grouped_stats
+                    .iter()
+                    .flat_map(|group| group.iter())
+                    .try_fold(0usize, |total, (_, v, _)| {
+                        total
+                            .checked_add(*v)
+                            .ok_or(PartitionedTreeTNError::VolumeOverflow)
+                    })?;
+                if ref_total_vol < piece_volume as f64 {
+                    return Err(PartitionedTreeTNError::InvalidOptions {
+                        operation: "patching",
+                        reason:
+                            "total_volume must be at least the sum of patch volumes in the partition",
+                    });
+                }
+                (ref_norm_sq, ref_total_vol)
+            }
+            None => {
+                // Sort a flat view by `patch_logical_key` so `total_norm_squared` is
+                // summed in the exact same order regardless of lane count, `item_sites`
+                // grouping, or `DynIndex` allocation IDs.
+                let mut flat_stats: Vec<(&Projector, usize, f64)> = grouped_stats
+                    .iter()
+                    .flat_map(|group| group.iter().map(|(p, v, ns)| (p, *v, *ns)))
+                    .collect();
+                flat_stats.sort_by_key(|(p, _, _)| patch_logical_key(p, site_positions));
+
+                let total_volume = flat_stats.iter().try_fold(0usize, |total, (_, v, _)| {
                     total
                         .checked_add(*v)
                         .ok_or(PartitionedTreeTNError::VolumeOverflow)
                 })?;
-            if ref_total_vol < piece_volume as f64 {
-                return Err(PartitionedTreeTNError::InvalidOptions {
-                    operation: "patching",
-                    reason:
-                        "total_volume must be at least the sum of patch volumes in the partition",
-                });
+                if total_volume == 0 {
+                    return Ok(PartitionedTreeTN::new());
+                }
+                let total_norm_squared =
+                    checked_finite_sum(flat_stats.iter().map(|(_, _, ns)| *ns))?;
+                (total_norm_squared, total_volume as f64)
             }
-            (ref_norm_sq, ref_total_vol)
+        };
+        let global_cutoff_squared = cutoff * reference_norm_squared;
+        if !global_cutoff_squared.is_finite() {
+            return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
         }
-        None => {
-            // Sort a flat view by `patch_logical_key` so `total_norm_squared` is
-            // summed in the exact same order regardless of lane count, `item_sites`
-            // grouping, or `DynIndex` allocation IDs.
-            let mut flat_stats: Vec<(&Projector, usize, f64)> = grouped_stats
-                .iter()
-                .flat_map(|group| group.iter().map(|(p, v, ns)| (p, *v, *ns)))
-                .collect();
-            flat_stats.sort_by_key(|(p, _, _)| patch_logical_key(p, site_positions));
 
-            let total_volume = flat_stats.iter().try_fold(0usize, |total, (_, v, _)| {
-                total
-                    .checked_add(*v)
-                    .ok_or(PartitionedTreeTNError::VolumeOverflow)
-            })?;
-            if total_volume == 0 {
-                return Ok(PartitionedTreeTN::new());
+        let mut work_groups: Vec<Vec<(Projector, f64)>> = Vec::with_capacity(grouped_stats.len());
+        for group in grouped_stats {
+            let mut retained: Vec<(Projector, f64)> = Vec::with_capacity(group.len());
+            for (projector, volume, norm_squared) in group {
+                let local_cutoff_squared = global_cutoff_squared * (volume as f64 / total_volume);
+                if !local_cutoff_squared.is_finite() {
+                    return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
+                }
+                if norm_squared <= local_cutoff_squared {
+                    continue;
+                }
+                retained.push((projector, local_cutoff_squared));
             }
-            let total_norm_squared = checked_finite_sum(flat_stats.iter().map(|(_, _, ns)| *ns))?;
-            (total_norm_squared, total_volume as f64)
+            if !retained.is_empty() {
+                work_groups.push(retained);
+            }
         }
+        work_groups
     };
-    let global_cutoff_squared = cutoff * reference_norm_squared;
-    if !global_cutoff_squared.is_finite() {
-        return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
-    }
-
-    let mut work_groups: Vec<Vec<(Projector, f64)>> = Vec::with_capacity(grouped_stats.len());
-    for group in grouped_stats {
-        let mut retained: Vec<(Projector, f64)> = Vec::with_capacity(group.len());
-        for (projector, volume, norm_squared) in group {
-            let local_cutoff_squared = global_cutoff_squared * (volume as f64 / total_volume);
-            if !local_cutoff_squared.is_finite() {
-                return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
-            }
-            if norm_squared <= local_cutoff_squared {
-                continue;
-            }
-            retained.push((projector, local_cutoff_squared));
-        }
-        if !retained.is_empty() {
-            work_groups.push(retained);
-        }
-    }
 
     if work_groups.is_empty() {
         return Ok(PartitionedTreeTN::new());

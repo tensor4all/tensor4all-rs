@@ -102,3 +102,12 @@ pub enum TCIError {
     #[error("simple tensor train error: {0}")]
     SimpleTensorTrain(#[from] tensor4all_simplett::SimpleTensorTrainError),
 }
+
+/// The error for a batch callback that returned the wrong number of values.
+pub(crate) fn callback_length_mismatch(actual: usize, expected: usize) -> TCIError {
+    TCIError::InvalidOperation {
+        message: format!(
+            "batch callback returned {actual} values for {expected} requested entries"
+        ),
+    }
+}

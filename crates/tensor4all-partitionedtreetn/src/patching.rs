@@ -22,7 +22,9 @@ use std::fmt::Debug;
 use std::hash::Hash;
 
 use crate::error::{PartitionedTreeTNError, Result};
-use crate::partitioned_tree_tn::{PartitionedTreeTN, DEFAULT_GROUP_SUM_LIMIT_BYTES};
+use crate::partitioned_tree_tn::{
+    group_patch_keys, template_site_positions, PartitionedTreeTN, DEFAULT_GROUP_SUM_LIMIT_BYTES,
+};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::{
     contraction_output_site_indices, ensure_center, sort_by_patch_order,
@@ -30,7 +32,7 @@ use crate::subdomain_tree_tn::{
     SubDomainTreeTN,
 };
 use report::record_patch;
-use tensor4all_core::{validate_svd_truncation_options, SvdTruncationPolicy};
+use tensor4all_core::{validate_svd_truncation_options, DynIndex, SvdTruncationPolicy};
 use tensor4all_treetn::{contraction::ContractionOptions, SumEngine, TruncationOptions};
 
 mod contraction_plan;
@@ -1300,8 +1302,141 @@ pub fn truncate_adaptive<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    truncate_adaptive_with_budget_sites(partitioned, center, cutoff, allocation, max_bond_dim, None)
+}
+
+/// Truncate every patch adaptively, optionally computing [`BudgetAllocation::Volume`]
+/// budgets independently per group of patches.
+///
+/// This is the per-group-budget counterpart of [`truncate_adaptive`]:
+///
+/// - When `budget_sites` is `None`, behavior is identical to [`truncate_adaptive`]
+///   (one global norm and volume reference over the whole partition).
+/// - When `budget_sites` is `Some(sites)`, patches are partitioned by their
+///   projected coordinates on `sites`, and under [`BudgetAllocation::Volume`] each
+///   group computes its own squared norm `||F_g||²` and total volume `V_g`,
+///   assigning each patch `p` in group `g` the squared-tail budget
+///   `cutoff * ||F_g||² * (V_p / V_g)`. This matches splitting the partition by
+///   `sites`, calling [`truncate_adaptive`] on each piece, and joining the results,
+///   bit for bit.
+/// - [`BudgetAllocation::Norm`] is per patch already and is unaffected by
+///   `budget_sites` (though `budget_sites` is still validated).
+/// - Like [`truncate_adaptive`], this entry point reports no per-cap records.
+///
+/// # Arguments
+///
+/// * `partitioned` - Partition to truncate.
+/// * `center` - Node of the shared topology that each truncated patch's TreeTN
+///   is canonicalized towards.
+/// * `cutoff` - Non-negative finite squared discarded-weight cutoff.
+/// * `allocation` - [`BudgetAllocation::Volume`] or [`BudgetAllocation::Norm`].
+/// * `max_bond_dim` - Optional positive upper bound on every internal bond
+///   dimension.
+/// * `budget_sites` - Optional subset of projected sites carried by every patch
+///   that defines independent [`BudgetAllocation::Volume`] budget groups. Pass
+///   `None` for a single global reference across the whole partition.
+///
+/// # Errors
+///
+/// Returns the same errors as [`truncate_adaptive`], plus
+/// [`PartitionedTreeTNError::InvalidItemSites`] when `budget_sites` names a site
+/// outside the partition's layout or not projected by every patch, or
+/// [`PartitionedTreeTNError::SiteIndexMismatch`] when a `budget_sites` index has
+/// a dimension different from the partition's site space.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     truncate_adaptive_with_budget_sites, BudgetAllocation, PartitionedTreeTN, Projector,
+///     SubDomainTreeTN,
+/// };
+/// use tensor4all_treetn::TreeTN;
+///
+/// let outer = DynIndex::new_dyn(2);
+/// let inner = DynIndex::new_dyn(2);
+/// let make = |values, o, i| -> Result<_, Box<dyn std::error::Error>> {
+///     let tensor = IdxTensor::from_dense(vec![outer.clone(), inner.clone()], values)?;
+///     let tree = TreeTN::from_tensors(vec![tensor], vec![0usize])?;
+///     Ok(SubDomainTreeTN::new(
+///         tree,
+///         Projector::from_pairs([(outer.clone(), o), (inner.clone(), i)])?,
+///     )?)
+/// };
+/// // Group outer=0 has norm ~100; group outer=1 has norm ~1e-3.
+/// let partition = PartitionedTreeTN::from_subdomains(vec![
+///     make(vec![100.0_f64; 4], 0, 0)?,
+///     make(vec![100.0_f64; 4], 0, 1)?,
+///     make(vec![1e-3_f64; 4], 1, 0)?,
+///     make(vec![1e-3_f64; 4], 1, 1)?,
+/// ])?;
+/// // With budget_sites = Some(&[outer]), group outer=1 is judged against its own norm and kept.
+/// let kept = truncate_adaptive_with_budget_sites(
+///     &partition,
+///     &0,
+///     0.1,
+///     BudgetAllocation::Volume,
+///     None,
+///     Some(std::slice::from_ref(&outer)),
+/// )?;
+/// assert_eq!(kept.len(), 4);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn truncate_adaptive_with_budget_sites<V>(
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    allocation: BudgetAllocation,
+    max_bond_dim: Option<usize>,
+    budget_sites: Option<&[DynIndex]>,
+) -> Result<PartitionedTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
     crate::partitioned_tree_tn::ensure_no_derived_regions(partitioned.derived_regions())?;
-    truncate_adaptive_reporting(partitioned, center, cutoff, allocation, max_bond_dim, None)
+    let Some(sites) = budget_sites else {
+        return truncate_adaptive_reporting(
+            partitioned,
+            center,
+            cutoff,
+            allocation,
+            max_bond_dim,
+            None,
+        );
+    };
+
+    validate_adaptive_truncation_options(cutoff, max_bond_dim)?;
+    partitioned.validate_contents()?;
+    let coverage = partitioned.coverage().map(|cov| cov.to_vec());
+    if partitioned.is_empty() {
+        return Ok(PartitionedTreeTN::new().with_canonical_coverage(coverage));
+    }
+
+    let template = partitioned
+        .values()
+        .next()
+        .ok_or(PartitionedTreeTNError::Empty)?;
+    ensure_center(template.data(), center)?;
+
+    let site_positions = template_site_positions(template.data());
+    let keys: Vec<Projector> = partitioned.projectors().cloned().collect();
+    let budget_groups = group_patch_keys(&site_positions, keys, Some(sites))?;
+
+    let truncated = match allocation {
+        BudgetAllocation::Volume => truncate_adaptive_volume_grouped(
+            partitioned,
+            budget_groups,
+            center,
+            cutoff,
+            max_bond_dim,
+            None,
+        )?,
+        BudgetAllocation::Norm => {
+            truncate_adaptive_norm(partitioned, center, cutoff, max_bond_dim, None)?
+        }
+    };
+    Ok(truncated.with_canonical_coverage(coverage))
 }
 
 /// Truncate every patch with volume-proportional budgets against an external reference.
@@ -1491,6 +1626,98 @@ where
         }
     };
     Ok(truncated.with_canonical_coverage(coverage))
+}
+
+/// Compute per-patch Volume-allocated squared-tail budgets for one group of
+/// `(volume, norm_squared)` pairs.
+///
+/// Returns `None` for patches dropped by the group budget
+/// (`norm_squared <= local_cutoff_squared`) and `Some(local_cutoff_squared)`
+/// for retained patches.
+pub(crate) fn volume_group_budgets(
+    items: &[(usize, f64)],
+    cutoff: f64,
+) -> Result<Vec<Option<f64>>> {
+    let group_volume = items.iter().try_fold(0usize, |total, &(volume, _)| {
+        total
+            .checked_add(volume)
+            .ok_or(PartitionedTreeTNError::VolumeOverflow)
+    })?;
+    if group_volume == 0 {
+        return Ok(vec![None; items.len()]);
+    }
+    let group_norm_squared = checked_finite_sum(items.iter().map(|&(_, ns)| ns))?;
+    let group_cutoff_squared = cutoff * group_norm_squared;
+    if !group_cutoff_squared.is_finite() {
+        return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
+    }
+    items
+        .iter()
+        .map(|&(volume, norm_squared)| {
+            let local_cutoff_squared = group_cutoff_squared * (volume as f64 / group_volume as f64);
+            if !local_cutoff_squared.is_finite() {
+                return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
+            }
+            if norm_squared <= local_cutoff_squared {
+                Ok(None)
+            } else {
+                Ok(Some(local_cutoff_squared))
+            }
+        })
+        .collect()
+}
+
+/// Volume allocation with per-group `(total_norm_squared, total_volume)` budgets.
+fn truncate_adaptive_volume_grouped<V>(
+    partitioned: &PartitionedTreeTN<V>,
+    budget_groups: Vec<Vec<Projector>>,
+    center: &V,
+    cutoff: f64,
+    max_bond_dim: Option<usize>,
+    mut records: Option<&mut CapRecords<V>>,
+) -> Result<PartitionedTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut retained = Vec::with_capacity(partitioned.len());
+    for group_keys in budget_groups {
+        let mut stats = Vec::with_capacity(group_keys.len());
+        for projector in group_keys {
+            let Some(subdomain) = partitioned.get(&projector) else {
+                continue;
+            };
+            let volume = subdomain_volume(subdomain)?;
+            let norm_squared = subdomain.norm_squared()?;
+            if !norm_squared.is_finite() {
+                return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
+            }
+            stats.push(PatchStats {
+                subdomain: subdomain.clone(),
+                volume,
+                norm_squared,
+            });
+        }
+        let group_items: Vec<(usize, f64)> = stats
+            .iter()
+            .map(|stat| (stat.volume, stat.norm_squared))
+            .collect();
+        let budgets = volume_group_budgets(&group_items, cutoff)?;
+
+        for (stat, budget) in stats.into_iter().zip(budgets) {
+            let Some(local_cutoff_squared) = budget else {
+                continue;
+            };
+            let subdomain = truncate_patch_and_record(
+                stat.subdomain,
+                center,
+                PatchThreshold::AbsoluteSquared(local_cutoff_squared),
+                max_bond_dim,
+                records.as_deref_mut(),
+            )?;
+            retained.push(subdomain.with_budget_squared(local_cutoff_squared)?);
+        }
+    }
+    PartitionedTreeTN::from_subdomains(retained)
 }
 
 /// Volume allocation: absolute, volume-proportional squared-tail budgets.

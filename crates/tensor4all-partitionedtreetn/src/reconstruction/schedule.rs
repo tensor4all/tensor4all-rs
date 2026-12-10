@@ -434,7 +434,7 @@ pub struct MergeRefineLevelReport {
 ///     absolute_tolerance: 0.0,
 ///     error_bound: 0.0,
 ///     merge_policy: MergePolicy::Exact,
-///     application_error_bound: 0.0,
+///     application_error_bound: Some(0.0),
 ///     levels: vec![MergeRefineLevelReport { level: 1, ..Default::default() }],
 ///     level_count: 1,
 ///     applied_operator_count: 2,
@@ -481,15 +481,25 @@ pub struct MergeRefineReport {
     /// bound stays conservative. For [`OperatorApplication::Certified`] the
     /// application error is the sum of the leaves' certified bounds, so it is
     /// proved rather than measured; the rest of the bound is still measured.
-    /// The uniform scheduler leaves Stage 0 leaf operator truncation
-    /// unmeasured (`application_error_bound == 0.0`), so `error_bound` tracks
-    /// only butterfly merge-level truncation error there.
+    /// Under [`OperatorApplication::Exact`], the uniform scheduler leaves
+    /// Stage 0 leaf operator truncation unmeasured
+    /// (`application_error_bound == None` when Stage 0 truncates, `Some(0.0)`
+    /// when untruncated), so `error_bound` tracks only butterfly merge-level
+    /// truncation error there; under [`OperatorApplication::Certified`], the
+    /// uniform scheduler charges the canonical sum of per-leaf certified
+    /// bounds in `application_error_bound` (`Some(bound)`) and includes it in
+    /// `error_bound`.
     pub error_bound: f64,
     /// Policy selected for this run.
     pub merge_policy: MergePolicy,
     /// Original leaf-application bound, charged once before output restriction.
-    /// Together with the sum of `levels[*].error_bound`, gives `error_bound`.
-    pub application_error_bound: f64,
+    ///
+    /// - `Some(bound)` when the application error is measured, certified, or
+    ///   exact/untruncated (`Some(0.0)`). Together with the sum of
+    ///   `levels[*].error_bound`, this gives `error_bound`.
+    /// - `None` when Stage 0 truncates without measuring its application error
+    ///   (the uniform scheduler with active [`UniformMergeRefineOptions::truncation`]).
+    pub application_error_bound: Option<f64>,
     /// One record per executed level, in execution order. Exact mode records
     /// zero allocations; tolerance mode exposes unused allowance carried forward.
     pub levels: Vec<MergeRefineLevelReport>,
@@ -1835,7 +1845,7 @@ where
                 absolute_tolerance: absolute_allowance(tolerance, reference_scale)?,
                 error_bound: 0.0,
                 merge_policy: options.merge_policy,
-                application_error_bound: 0.0,
+                application_error_bound: Some(0.0),
                 levels: Vec::new(),
                 level_count: 0,
                 applied_operator_count: 0,
@@ -2264,7 +2274,7 @@ where
         absolute_tolerance: allowance,
         error_bound,
         merge_policy: options.merge_policy,
-        application_error_bound: application_error,
+        application_error_bound: Some(application_error),
         levels: level_reports,
         level_count: output_depth,
         applied_operator_count,

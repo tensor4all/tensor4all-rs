@@ -4,7 +4,9 @@
 //! more efficient convergence. It supports batch evaluation of function
 //! values through an explicit batch function parameter.
 
-use crate::error::{validate_nonnegative_finite, validate_positive, Result, TCIError};
+use crate::error::{
+    callback_length_mismatch, validate_nonnegative_finite, validate_positive, Result, TCIError,
+};
 use crate::globalpivot::{DefaultGlobalPivotFinder, GlobalPivotFinder, GlobalPivotSearchInput};
 use rand::SeedableRng;
 use rustc_hash::FxHasher;
@@ -1777,7 +1779,15 @@ fn convergence_criterion(
 /// * `batched_f` -- Optional batch evaluation function for efficiency.
 ///
 ///   Takes `&[Vec<usize>]` and returns `Vec<T>`. Pass `None` to use
-///   element-wise evaluation only.
+///   element-wise evaluation only. When supplied, it also receives the global
+///   pivot search's batches, as defined on
+///   [`GlobalPivotFinder::find_global_pivots_batched`]. It must return `f`'s
+///   values bit for bit for the results to be identical, and the caller may
+///   evaluate batches on any number of threads. This changes how the target
+///   is called, not how fast the search is; through
+///   [`crossinterpolate2_matrix`], the `MatrixSamplingStats` counters
+///   `source_points`, `entry_requests` and `cache_hits` may differ from the
+///   point path only when the cache is at its byte limit.
 /// * `local_dims` -- Number of values each index can take. Must have at
 ///
 ///   least 2 elements (TCI requires at least 2 sites).
@@ -1862,6 +1872,19 @@ where
 /// when the caller needs to control or reproduce the pivot trajectory, for
 /// example by passing a `ChaCha8Rng` with a fixed seed.
 ///
+/// # Batch callback
+///
+/// When `batched_f` is supplied, it also receives the global pivot search's
+/// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
+/// For identical results it must return `f`'s values bit for bit, in input
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
+///
 /// # Errors
 /// Returns [`TCIError::InvalidConfiguration`] for invalid algorithm options,
 /// [`TCIError::DimensionMismatch`] if `local_dims` has fewer than 2 elements,
@@ -1921,6 +1944,19 @@ where
 /// The lazy-block pivot path (`matrix_luci_factors_from_blocks`) still uses the compatibility route; a caller
 /// that must keep it off the global session can avoid it, or wait for its session-taking form.
 ///
+/// # Batch callback
+///
+/// When `batched_f` is supplied, it also receives the global pivot search's
+/// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
+/// For identical results it must return `f`'s values bit for bit, in input
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
+///
 /// # Errors
 ///
 /// Returns [`TCIError::InvalidConfiguration`] for invalid tolerances, history limits or search parameters,
@@ -1968,6 +2004,42 @@ where
     B: Fn(&[MultiIndex]) -> Vec<T>,
     R: rand::Rng + ?Sized,
 {
+    let finder = DefaultGlobalPivotFinder::new(
+        options.nsearch,
+        options.max_nglobal_pivot,
+        options.tol_margin_global_search,
+    );
+    crossinterpolate2_with_finder_linalg(
+        f,
+        batched_f,
+        local_dims,
+        initial_pivots,
+        options,
+        finder,
+        rng,
+        linalg,
+    )
+}
+
+/// [`crossinterpolate2_with_rng_linalg`] with the global pivot finder supplied.
+#[allow(clippy::too_many_arguments)]
+fn crossinterpolate2_with_finder_linalg<T, F, B, G, R>(
+    f: F,
+    batched_f: Option<B>,
+    local_dims: Vec<usize>,
+    initial_pivots: Vec<MultiIndex>,
+    options: TCI2Options,
+    finder: G,
+    rng: &mut R,
+    linalg: &mut TciLinalg<'_, '_>,
+) -> Result<TCI2OptimizationResult<T>>
+where
+    T: Scalar + TTScalar + Default + MatrixLuciScalar,
+    F: Fn(&MultiIndex) -> T,
+    B: Fn(&[MultiIndex]) -> Vec<T>,
+    G: GlobalPivotFinder,
+    R: rand::Rng + ?Sized,
+{
     options.validate()?;
     if local_dims.len() < 2 {
         return Err(TCIError::DimensionMismatch {
@@ -1999,12 +2071,6 @@ where
         });
     }
 
-    let finder = DefaultGlobalPivotFinder::new(
-        options.nsearch,
-        options.max_nglobal_pivot,
-        options.tol_margin_global_search,
-    );
-
     optimize_with_finder_with_rng_on_session(tci, f, batched_f, options, finder, rng, linalg)
 }
 
@@ -2019,6 +2085,19 @@ pub(crate) fn seeded_rng(seed: Option<u64>) -> rand_chacha::ChaCha8Rng {
 /// Optimize with a default finder and a caller-owned random stream.
 ///
 /// The compatibility entry: every factor assembly and solve runs through the process-global routes.
+///
+/// # Batch callback
+///
+/// When `batched_f` is supplied, it also receives the global pivot search's
+/// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
+/// For identical results it must return `f`'s values bit for bit, in input
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
 ///
 /// # Errors
 ///
@@ -2056,6 +2135,19 @@ where
 ///
 /// The compatibility entry: every factor assembly and solve runs through the process-global routes.
 ///
+/// # Batch callback
+///
+/// When `batched_f` is supplied, it also receives the global pivot search's
+/// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
+/// For identical results it must return `f`'s values bit for bit, in input
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
+///
 /// # Errors
 ///
 /// Returns [`TCIError::InvalidConfiguration`] for invalid tolerances, history limits or search parameters,
@@ -2092,6 +2184,19 @@ where
 /// Same as [`optimize_with_finder`], but consumes `rng` directly for the global
 /// pivot search instead of deriving a seed for a hidden generator, so a caller
 /// can pin or advance the stream itself.
+///
+/// # Batch callback
+///
+/// When `batched_f` is supplied, it also receives the global pivot search's
+/// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
+/// For identical results it must return `f`'s values bit for bit, in input
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
 ///
 /// # Errors
 /// Returns [`TCIError::InvalidConfiguration`] for invalid algorithm options or
@@ -2235,7 +2340,12 @@ where
         // Erase the caller's RNG type once, so the generic pipeline below the
         // public boundary is instantiated a single time.
         let mut stream: &mut R = &mut *rng;
-        let search = finder.find_global_pivots(&input, &f, abs_tol, &mut stream)?;
+        let search = match &batched_f {
+            Some(batched) => {
+                finder.find_global_pivots_batched(&input, &f, batched, abs_tol, &mut stream)?
+            }
+            None => finder.find_global_pivots(&input, &f, abs_tol, &mut stream)?,
+        };
         validate_nonnegative_finite("max_sampled_error", search.max_sampled_error)?;
 
         // Record the larger of the local bond errors and the residual the
@@ -2305,7 +2415,12 @@ where
             j_set: tci.j_set.clone(),
         };
         let mut stream: &mut R = &mut *rng;
-        let search = finder.find_global_pivots(&input, &f, abs_tol, &mut stream)?;
+        let search = match &batched_f {
+            Some(batched) => {
+                finder.find_global_pivots_batched(&input, &f, batched, abs_tol, &mut stream)?
+            }
+            None => finder.find_global_pivots(&input, &f, abs_tol, &mut stream)?,
+        };
         validate_nonnegative_finite("max_sampled_error", search.max_sampled_error)?;
         let measured = errors
             .last()
@@ -2599,14 +2714,6 @@ fn build_full_index(
     let mut full_idx = i_combined[row].clone();
     full_idx.extend(j_combined[col].iter().cloned());
     full_idx
-}
-
-fn callback_length_mismatch(actual: usize, expected: usize) -> TCIError {
-    TCIError::InvalidOperation {
-        message: format!(
-            "batch callback returned {actual} values for {expected} requested entries"
-        ),
-    }
 }
 
 type PanelCache<T> = HashMap<(usize, usize), T, BuildHasherDefault<FxHasher>>;
