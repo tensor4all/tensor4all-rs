@@ -481,10 +481,14 @@ pub struct MergeRefineReport {
     /// bound stays conservative. For [`OperatorApplication::Certified`] the
     /// application error is the sum of the leaves' certified bounds, so it is
     /// proved rather than measured; the rest of the bound is still measured.
-    /// The uniform scheduler leaves Stage 0 leaf operator truncation
-    /// unmeasured (`application_error_bound == None` when Stage 0 truncates),
-    /// so `error_bound` tracks only butterfly merge-level truncation error
-    /// there.
+    /// Under [`OperatorApplication::Exact`], the uniform scheduler leaves
+    /// Stage 0 leaf operator truncation unmeasured
+    /// (`application_error_bound == None` when Stage 0 truncates, `Some(0.0)`
+    /// when untruncated), so `error_bound` tracks only butterfly merge-level
+    /// truncation error there; under [`OperatorApplication::Certified`], the
+    /// uniform scheduler charges the canonical sum of per-leaf certified
+    /// bounds in `application_error_bound` (`Some(bound)`) and includes it in
+    /// `error_bound`.
     pub error_bound: f64,
     /// Policy selected for this run.
     pub merge_policy: MergePolicy,

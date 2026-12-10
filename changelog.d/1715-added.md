@@ -1,0 +1,1 @@
+- tensor4all-partitionedtreetn: Add `truncate_adaptive_with_budget_sites` and `truncate_adaptive_with_budget_sites_on_lanes` to compute per-group `BudgetAllocation::Volume` budgets over caller-named projected sites.
