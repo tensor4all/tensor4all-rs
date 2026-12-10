@@ -31,14 +31,21 @@ use hataori::{map_in_lanes, MapInError};
 use hataori_tenferro::TenferroLanes;
 use tensor4all_core::IdxTensor;
 use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
-use tensor4all_treetn::{LinearOperator, TruncationOptions};
+use tensor4all_treetn::{
+    apply_linear_operator_certified_to_indices_on_session, CertifiedApplyError,
+    CertifiedApplyOptions, LinearOperator, SiteIndexNetwork, TruncationOptions,
+};
 
+use super::super::application::{certified_failure, remaining_budget, scale_down_budget};
 use super::super::engine::{checked_add, MergeExecution};
 use super::super::target::{
     apply_subset_term_with_truncation_on_session, PreparedSubsetOperator, SubsetOperatorPlan,
     SubsetTermBinding,
 };
-use super::super::{finite, invalid, ReconstructionTarget, SubsetOperatorOptions};
+use super::super::{
+    absolute_allowance, finite, invalid, validate_tolerance, ReconstructionTarget,
+    ReconstructionTolerance, SubsetOperatorOptions,
+};
 use super::{
     spectators, InputKey, MergeCounters, MergePolicy, MergeRefineLevelReport, MergeRefineOptions,
     MergeRefineRegion, MergeRefineReport, MergeRefineResult, OperatorApplication, OutputKey,
@@ -67,24 +74,68 @@ use crate::{
 /// - [`TruncationOptions::default()`] (`svd_policy().is_none() &&
 ///   max_bond_dim().is_none()`) keeps exact sums without SVD truncation, so
 ///   [`MergeRefineReport::error_bound`] stays `0.0`.
-/// - Setting `.with_svd_policy(...)` and/or `.with_max_bond_dim(...)` on
-///   `truncation` bounds both Stage 0 leaf operator application and each
-///   butterfly merge towards `center` on the lane's explicit session.
-///   [`MergeRefineReport::error_bound`] records only the accumulated
-///   butterfly merge-level truncation error `‖sum − truncated‖_F` (combined in
-///   L2 across disjoint output regions within each level and summed across
-///   levels by the triangle inequality); Stage 0 leaf application truncation is
-///   unmeasured, so `error_bound` can be `0.0` at `output_depth = Some(0)` even
-///   when Stage 0 truncates.
+/// - Under [`OperatorApplication::Exact`], setting `.with_svd_policy(...)`
+///   and/or `.with_max_bond_dim(...)` on `truncation` bounds both Stage 0 leaf
+///   operator application and each butterfly merge towards `center` on the
+///   lane's explicit session. [`MergeRefineReport::error_bound`] records only
+///   the accumulated butterfly merge-level truncation error
+///   `‖sum − truncated‖_F` (combined in L2 across disjoint output regions
+///   within each level and summed across levels by the triangle inequality);
+///   Stage 0 leaf application truncation is unmeasured, so `error_bound` can
+///   be `0.0` at `output_depth = Some(0)` even when Stage 0 truncates.
+///   Under [`OperatorApplication::Certified`], Stage 0 is governed by its
+///   certified leaf budget instead of `truncation`, and
+///   [`MergeRefineReport::application_error_bound`] is included in
+///   `error_bound` (see below).
 /// - `contraction.group_sum` (must be [`GroupSum::Exact`](crate::GroupSum::Exact))
 ///   and `contraction.group_sum_limit_bytes` govern exact sibling summation in
 ///   each butterfly group. `contraction.contraction` is validated upfront and
 ///   otherwise unused because Stage 0 uses zip-up application bounded by
 ///   `truncation` and butterfly merges use `contraction.group_sum` and
 ///   `truncation`.
-/// - `merge_refine.merge_policy` must be [`MergePolicy::Exact`] and
-///   `merge_refine.application` must be [`OperatorApplication::Exact`]; any
-///   other value is rejected as invalid configuration.
+/// - `merge_refine.merge_policy` must be [`MergePolicy::Exact`].
+/// - `merge_refine.application` accepts [`OperatorApplication::Exact`] (with
+///   `tolerance: None`) or [`OperatorApplication::Certified`] (with
+///   `tolerance: Some(tolerance)`, on chain-shaped preimages only);
+///   [`OperatorApplication::Measured`] is rejected as invalid configuration.
+///
+/// # Allowance split under [`OperatorApplication::Certified`]
+///
+/// When `merge_refine.application` is
+/// [`OperatorApplication::Certified { share, memory_limit }`](OperatorApplication::Certified),
+/// `tolerance` must be `Some(tolerance)` and sets the pinned global L2
+/// allowance `A = max(atol, rtol * reference_scale)`:
+///
+/// 1. **Stage 0 (per-leaf certified application):** `share * A` is divided
+///    equally across the `N` executed Stage 0 leaves (`leaf_budget <= share * A / N`,
+///    rounded down conservatively so the canonical sum of `N` leaf bounds cannot
+///    overshoot `share * A`). Each leaf runs independently on its lane with
+///    `CertifiedApplyOptions::new(leaf_budget).with_memory_limit(memory_limit)`
+///    (ignoring `truncation` in Stage 0). Per-leaf proved bounds are summed in
+///    canonical preimage patch order into
+///    [`MergeRefineReport::application_error_bound`], independent of lane count
+///    or LPT completion order.
+/// 2. **Butterfly merges (Levels `1..=output_depth`):** the remaining allowance
+///    `M = remaining_budget(A, application_error_bound) >= (1 - share) * A`
+///    (carrying forward any unspent Stage 0 allowance) is split statically
+///    before spectator batching begins:
+///    - equally in L1 across the `K` active merge levels (`level_budget <= M / K`),
+///    - equally in L2 across the `R_t` planned disjoint output regions at level
+///      `t` (`region_budget <= level_budget / sqrt(R_t)`),
+///    - equally in L1 across the `J_{t,s}` planned `parent_input` sibling groups
+///      within each output region of spectator `s`
+///      (`job_budget <= region_budget / J_{t,s}`).
+///
+///    Because every per-leaf and per-job budget is fixed solely from the global
+///    allowance, canonical Stage 0 sum, and static schedule geometry (never from
+///    lane count or spectator batching), serial and `_on_lanes` runs produce
+///    bit-identical tensors and reports. When `truncation` is default, butterfly
+///    merges remain exact (`level.error_bound == 0.0`); when `truncation` sets a
+///    policy or bond cap (`compute_error_bound` must be `true`), each merge
+///    truncation is checked against `job_budget` and falls back to
+///    allowance-bounded truncation if `truncation` would exceed `job_budget`.
+///    [`MergeRefineReport::error_bound`] reports
+///    `application_error_bound + sum_t levels[t].error_bound <= absolute_tolerance`.
 ///
 /// # Examples
 ///
@@ -116,21 +167,27 @@ use crate::{
 /// assert!(options.truncation.max_bond_dim().is_none());
 /// assert!(options.compute_error_bound);
 /// assert!(options.output_regions_by_spectator.is_none());
+/// assert!(options.tolerance.is_none());
 /// ```
 #[derive(Debug, Clone)]
 pub struct UniformMergeRefineOptions<V> {
     /// Scheduler geometry, depth, output-region filter, coverage, and work/term
-    /// limits. `merge_policy` must be [`MergePolicy::Exact`] and `application`
-    /// must be [`OperatorApplication::Exact`].
+    /// limits. `merge_policy` must be [`MergePolicy::Exact`]; `application`
+    /// accepts [`OperatorApplication::Exact`] or
+    /// [`OperatorApplication::Certified`] (chain preimages only).
     pub merge_refine: MergeRefineOptions<V>,
     /// Group-summation controls (`group_sum` and `group_sum_limit_bytes`).
     /// `group_sum` must be [`GroupSum::Exact`](crate::GroupSum::Exact);
     /// `contraction.contraction` is validated upfront and otherwise unused.
     pub contraction: PartitionedContractionOptions,
-    /// SVD truncation applied during Stage 0 leaf operator application and
-    /// once at `center` after summing butterfly siblings.
-    /// [`TruncationOptions::default()`] means exact application and exact sums
-    /// (no SVD truncation).
+    /// SVD truncation applied during Stage 0 leaf operator application (in
+    /// [`OperatorApplication::Exact`] mode) and once at `center` after summing
+    /// butterfly siblings.
+    /// [`TruncationOptions::default()`] means exact application (in `Exact`
+    /// mode) and exact butterfly sums (no merge SVD truncation). Under
+    /// [`OperatorApplication::Certified`], Stage 0 is governed by the certified
+    /// leaf budget instead of `truncation`, while merge truncation respects
+    /// each job's share of the remaining merge allowance.
     pub truncation: TruncationOptions,
     /// Whether to compute the local truncation residual `‖before − value‖_F`
     /// after each truncated butterfly merge and accumulate it into
@@ -141,6 +198,8 @@ pub struct UniformMergeRefineOptions<V> {
     /// uncompressed summed `TreeTN` before truncation and skips the
     /// `difference_norm` contraction, reducing transient memory and compute
     /// when callers do not inspect `error_bound` (which then stays `0.0`).
+    /// Must remain `true` when both [`OperatorApplication::Certified`] and
+    /// merge `truncation` are active so each merge job can enforce its budget.
     pub compute_error_bound: bool,
     /// Optional per-spectator output-region filter.
     ///
@@ -156,6 +215,13 @@ pub struct UniformMergeRefineOptions<V> {
     /// spectator cells of the preimage; unknown or selected-axis keys return
     /// [`PartitionedTreeTNError::InvalidOptions`].
     pub output_regions_by_spectator: Option<HashMap<Projector, Vec<OutputRegion>>>,
+    /// Global L2 error tolerance (`max(atol, rtol * reference_scale)`), used
+    /// when `merge_refine.application` is [`OperatorApplication::Certified`].
+    ///
+    /// Defaults to `None`. Must be `Some(tolerance)` for
+    /// [`OperatorApplication::Certified`] and `None` for
+    /// [`OperatorApplication::Exact`].
+    pub tolerance: Option<ReconstructionTolerance>,
 }
 
 impl<V> Default for UniformMergeRefineOptions<V> {
@@ -166,6 +232,7 @@ impl<V> Default for UniformMergeRefineOptions<V> {
             truncation: TruncationOptions::default(),
             compute_error_bound: true,
             output_regions_by_spectator: None,
+            tolerance: None,
         }
     }
 }
@@ -271,11 +338,479 @@ fn next_spectator_batch_len(work_per_spectator: &[Vec<usize>], lane_budget: usiz
     count
 }
 
+/// Validated Stage 0 operator-application mode for a uniform butterfly run.
+#[derive(Debug, Clone, Copy)]
+enum UniformApplication {
+    Exact,
+    Certified {
+        share: f64,
+        memory_limit: usize,
+        tolerance: ReconstructionTolerance,
+    },
+}
+
+/// Prepared Stage 0 execution mode shared by all Stage 0 lane jobs.
+#[derive(Debug, Clone, Copy)]
+enum Stage0Mode<'a> {
+    Exact(&'a TruncationOptions),
+    Certified(CertifiedApplyOptions),
+}
+
+/// Return true when `network` is a single chain (at most one connected path,
+/// every node having degree at most 2).
+fn is_chain_network<V>(network: &SiteIndexNetwork<V, DynIndex>) -> bool
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let nodes = network.node_names();
+    let node_count = nodes.len();
+    if node_count <= 1 {
+        return true;
+    }
+    if network.edges().count() != node_count - 1 {
+        return false;
+    }
+    let mut first_endpoint: Option<&V> = None;
+    let mut endpoints = 0usize;
+    for &node in &nodes {
+        let degree = network.neighbors(node).count();
+        if degree == 0 || degree > 2 {
+            return false;
+        }
+        if degree == 1 {
+            endpoints += 1;
+            if first_endpoint.is_none() {
+                first_endpoint = Some(node);
+            }
+        }
+    }
+    if endpoints != 2 {
+        return false;
+    }
+    let Some(start) = first_endpoint else {
+        return false;
+    };
+    let mut visited = 1usize;
+    let mut prev: Option<V> = None;
+    let mut current = start.clone();
+    while visited < node_count {
+        let Some(next) = network
+            .neighbors(&current)
+            .find(|neighbor| prev.as_ref() != Some(neighbor))
+        else {
+            return false;
+        };
+        prev = Some(current);
+        current = next;
+        visited += 1;
+    }
+    true
+}
+
+/// Equal per-item L1 budget rounded down so the canonical left-to-right sum of
+/// `count` items each bounded by the returned share never exceeds `budget`.
+fn equal_l1_share(budget: f64, count: usize) -> f64 {
+    if !budget.is_finite() || budget <= 0.0 || count == 0 {
+        return 0.0;
+    }
+    if count == 1 {
+        return budget;
+    }
+    let mut share = scale_down_budget(budget, count as f64);
+    while share > 0.0 {
+        let mut sum = 0.0_f64;
+        for _ in 0..count {
+            sum += share;
+        }
+        if sum <= budget {
+            break;
+        }
+        let next = f64::from_bits(share.to_bits() - 1);
+        if sum.is_finite() {
+            let ratio = sum / budget;
+            if ratio.is_finite() && ratio > 1.0 {
+                let scaled = scale_down_budget(share, ratio);
+                if scaled > 0.0 {
+                    share = next.min(scaled);
+                    continue;
+                }
+            }
+        }
+        share = next;
+    }
+    share
+}
+
+/// Equal per-region L2 budget rounded down so folding `hypot` over `count`
+/// disjoint regions each bounded by the returned share never exceeds `budget`.
+fn equal_l2_share(budget: f64, count: usize) -> f64 {
+    if !budget.is_finite() || budget <= 0.0 || count == 0 {
+        return 0.0;
+    }
+    if count == 1 {
+        return budget;
+    }
+    let mut share = scale_down_budget(budget, (count as f64).sqrt());
+    while share > 0.0 {
+        let mut acc = 0.0_f64;
+        for _ in 0..count {
+            acc = acc.hypot(share);
+        }
+        if acc <= budget {
+            break;
+        }
+        let next = f64::from_bits(share.to_bits() - 1);
+        if acc.is_finite() {
+            let ratio = acc / budget;
+            if ratio.is_finite() && ratio > 1.0 {
+                let scaled = scale_down_budget(share, ratio);
+                if scaled > 0.0 {
+                    share = next.min(scaled);
+                    continue;
+                }
+            }
+        }
+        share = next;
+    }
+    share
+}
+
+/// Merge-truncation error-budget mode for one butterfly job.
+///
+/// Separates unbudgeted [`OperatorApplication::Exact`] runs from budgeted
+/// [`OperatorApplication::Certified`] runs at the type level so a certified
+/// butterfly job can never bypass the budget check via a missing (`None`)
+/// allowance.
+#[derive(Debug, Clone, Copy)]
+enum MergeBudgetMode {
+    /// `OperatorApplication::Exact`: apply `options.truncation` directly and
+    /// measure the residual when `options.compute_error_bound` is `true`.
+    Exact,
+    /// `OperatorApplication::Certified`: every executed job carries a
+    /// non-negative budget guaranteed by [`MergeAllowancePlan`]; any truncation
+    /// whose measured residual exceeds `budget` falls back to
+    /// [`MergeExecution::truncate_toward_allowance`].
+    Certified { budget: f64 },
+}
+
+/// Static, lane-independent merge-allowance split across levels, disjoint
+/// output regions, and per-region sibling groups.
+struct MergeAllowancePlan {
+    merge_allowance: f64,
+    level_allocations: Vec<f64>,
+    region_allocations: Vec<f64>,
+    planned_spectators: BTreeSet<usize>,
+    planned_regions: Vec<BTreeSet<OutputKey>>,
+    planned_parent_inputs: HashMap<usize, Vec<BTreeSet<InputKey>>>,
+    planned_job_counts: Vec<usize>,
+}
+
+impl MergeAllowancePlan {
+    fn job_allowance(
+        &self,
+        slot: usize,
+        child_key: &OutputKey,
+        parent_input: &InputKey,
+    ) -> Result<f64> {
+        let Some(planned_regions) = self.planned_regions.get(slot) else {
+            return Err(invalid(
+                "executed butterfly merge level exceeds the certified merge allowance plan",
+            ));
+        };
+        if !planned_regions.contains(child_key) {
+            return Err(invalid(
+                "executed butterfly output region was not planned in the certified merge allowance",
+            ));
+        }
+        let Some(parents) = self
+            .planned_parent_inputs
+            .get(&child_key.spectator)
+            .and_then(|per_slot| per_slot.get(slot))
+        else {
+            return Err(invalid(
+                "executed butterfly spectator was not planned in the certified merge allowance",
+            ));
+        };
+        if !parents.contains(parent_input) {
+            return Err(invalid(
+                "executed butterfly sibling group was not planned in the certified merge allowance",
+            ));
+        }
+        let region_budget = self.region_allocations.get(slot).copied().ok_or_else(|| {
+            invalid("missing certified merge region allowance for executed level")
+        })?;
+        Ok(equal_l1_share(region_budget, parents.len()))
+    }
+}
+
+/// Runtime correspondence verifier ensuring that executed spectator batches,
+/// butterfly jobs, and summed output regions match [`MergeAllowancePlan`]
+/// without dropping, duplicating, or exceeding any planned unit.
+struct MergePlanVerifier<'a> {
+    plan: &'a MergeAllowancePlan,
+    visited_spectators: BTreeSet<usize>,
+    executed_jobs: Vec<BTreeSet<(OutputKey, InputKey)>>,
+    executed_regions: Vec<BTreeSet<OutputKey>>,
+    summed_regions: Vec<BTreeSet<OutputKey>>,
+    first_empty_projection_slot: Option<usize>,
+}
+
+impl<'a> MergePlanVerifier<'a> {
+    fn new(plan: &'a MergeAllowancePlan) -> Self {
+        let depth = plan.planned_regions.len();
+        Self {
+            plan,
+            visited_spectators: BTreeSet::new(),
+            executed_jobs: vec![BTreeSet::new(); depth],
+            executed_regions: vec![BTreeSet::new(); depth],
+            summed_regions: vec![BTreeSet::new(); depth],
+            first_empty_projection_slot: None,
+        }
+    }
+
+    fn record_spectator_batch(
+        &mut self,
+        spectators: impl IntoIterator<Item = usize>,
+    ) -> Result<()> {
+        for spectator in spectators {
+            if !self.plan.planned_spectators.contains(&spectator) {
+                return Err(invalid(
+                    "spectator batch contained an unplanned spectator under certified merge allowance",
+                ));
+            }
+            if !self.visited_spectators.insert(spectator) {
+                return Err(invalid(
+                    "spectator batch processed a planned spectator more than once under certified merge allowance",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_level_budgets<V>(
+        &mut self,
+        slot: usize,
+        jobs: &[ButterflyJob<V>],
+    ) -> Result<Vec<f64>>
+    where
+        V: Clone + Hash + Eq + Send + Sync + Debug,
+    {
+        let mut budgets = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let budget = self
+                .plan
+                .job_allowance(slot, &job.child_key, &job.parent_input)?;
+            self.record_planned_unit(slot, job.child_key.clone(), job.parent_input.clone())?;
+            budgets.push(budget);
+        }
+        Ok(budgets)
+    }
+
+    fn record_planned_unit(
+        &mut self,
+        slot: usize,
+        child_key: OutputKey,
+        parent_input: InputKey,
+    ) -> Result<()> {
+        let executed_slot = self.executed_jobs.get_mut(slot).ok_or_else(|| {
+            invalid("executed butterfly merge level exceeds the certified merge allowance plan")
+        })?;
+        if !executed_slot.insert((child_key.clone(), parent_input)) {
+            return Err(invalid(
+                "planned butterfly merge unit was executed more than once",
+            ));
+        }
+        self.executed_regions[slot].insert(child_key);
+        Ok(())
+    }
+
+    fn record_level_regions(
+        &mut self,
+        slot: usize,
+        batch_regions: &BTreeSet<OutputKey>,
+        region_errors: &[(OutputKey, f64)],
+        had_empty_projection: bool,
+    ) -> Result<()> {
+        let Some(planned_regions) = self.plan.planned_regions.get(slot) else {
+            return Err(invalid(
+                "assembled butterfly merge level exceeds the certified merge allowance plan",
+            ));
+        };
+        let region_budget = self
+            .plan
+            .region_allocations
+            .get(slot)
+            .copied()
+            .ok_or_else(|| {
+                invalid("missing certified merge region allowance for assembled level")
+            })?;
+        for child_key in batch_regions {
+            if !planned_regions.contains(child_key) {
+                return Err(invalid(
+                    "assembled butterfly output region was not planned in the certified merge allowance",
+                ));
+            }
+            if !self.summed_regions[slot].insert(child_key.clone()) {
+                return Err(invalid(
+                    "planned butterfly output region was summed more than once across spectator batches",
+                ));
+            }
+        }
+        for (child_key, region_err) in region_errors {
+            if !planned_regions.contains(child_key) {
+                return Err(invalid(
+                    "charged butterfly output region was not planned in the certified merge allowance",
+                ));
+            }
+            if *region_err > region_budget {
+                return Err(invalid(
+                    "assembled butterfly output region error exceeded its planned certified region allowance",
+                ));
+            }
+        }
+        if had_empty_projection {
+            self.first_empty_projection_slot = Some(
+                self.first_empty_projection_slot
+                    .map_or(slot, |first| first.min(slot)),
+            );
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<()> {
+        if self.visited_spectators != self.plan.planned_spectators {
+            return Err(invalid(
+                "spectator batching dropped or altered planned spectators under certified merge allowance",
+            ));
+        }
+        for slot in 0..self.plan.planned_regions.len() {
+            let executed_count = self.executed_jobs[slot].len();
+            let planned_count = self.plan.planned_job_counts[slot];
+            if executed_count > planned_count {
+                return Err(invalid(
+                    "executed butterfly merge jobs exceeded planned certified merge units",
+                ));
+            }
+            if self
+                .first_empty_projection_slot
+                .is_none_or(|first| slot <= first)
+                && executed_count != planned_count
+            {
+                return Err(invalid(
+                    "spectator batching dropped planned butterfly merge units under certified merge allowance",
+                ));
+            }
+            if self.executed_regions[slot].len() > self.plan.planned_regions[slot].len()
+                || self.summed_regions[slot].len() > self.plan.planned_regions[slot].len()
+            {
+                return Err(invalid(
+                    "executed or summed butterfly output regions exceeded planned certified regions",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Plan static per-level (L1), per-output-region (L2), and per-job (L1) merge
+/// allowances purely from `geometry`, `filter`, and Stage 0 keys, independent
+/// of lane count and spectator batching.
+fn plan_merge_allowances<V>(
+    geometry: &ScheduleGeometry,
+    output_depth: usize,
+    filter: &OutputFilter,
+    stage0_level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
+    merge_allowance: f64,
+) -> Result<MergeAllowancePlan>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    let mut planned_spectators = BTreeSet::new();
+    let mut planned_regions = vec![BTreeSet::new(); output_depth];
+    let mut planned_job_counts = vec![0usize; output_depth];
+    let mut planned_parent_inputs: HashMap<usize, Vec<BTreeSet<InputKey>>> =
+        HashMap::with_capacity(stage0_level.len());
+
+    for (root_key, items) in stage0_level {
+        let spectator = root_key.spectator;
+        planned_spectators.insert(spectator);
+        let wanted = filter.wanted_for(spectator);
+        let mut keys = vec![root_key.clone()];
+        let mut input_keys: BTreeSet<InputKey> = items.keys().cloned().collect();
+        let mut per_slot_parents = Vec::with_capacity(output_depth);
+        for slot in 0..output_depth {
+            let level_index = slot + 1;
+            let active_axes: Vec<usize> = geometry
+                .axes
+                .iter()
+                .enumerate()
+                .filter(|(_, axis)| level_index <= axis.outputs.len())
+                .map(|(axis_index, _)| axis_index)
+                .collect();
+            let mut next_keys = Vec::new();
+            for key in &keys {
+                let children = geometry.child_keys(
+                    key,
+                    &active_axes,
+                    wanted,
+                    (usize::MAX, "max_work_items"),
+                )?;
+                next_keys.extend(children);
+            }
+            let parent_inputs: BTreeSet<InputKey> = input_keys
+                .iter()
+                .map(ScheduleGeometry::input_parent)
+                .collect();
+            if !next_keys.is_empty() && !parent_inputs.is_empty() {
+                for child_key in &next_keys {
+                    planned_regions[slot].insert(child_key.clone());
+                }
+                let added_jobs = next_keys
+                    .len()
+                    .checked_mul(parent_inputs.len())
+                    .ok_or(PartitionedTreeTNError::LogicalParameterCountOverflow)?;
+                planned_job_counts[slot] = checked_add(planned_job_counts[slot], added_jobs)?;
+            }
+            per_slot_parents.push(parent_inputs.clone());
+            keys = next_keys;
+            input_keys = parent_inputs;
+        }
+        planned_parent_inputs.insert(spectator, per_slot_parents);
+    }
+
+    let active_levels = planned_regions.iter().filter(|r| !r.is_empty()).count();
+    let mut level_allocations = Vec::with_capacity(output_depth);
+    let mut region_allocations = Vec::with_capacity(output_depth);
+    for regions in &planned_regions {
+        let region_count = regions.len();
+        if region_count > 0 {
+            let level_budget = equal_l1_share(merge_allowance, active_levels);
+            let region_budget = equal_l2_share(level_budget, region_count);
+            level_allocations.push(level_budget);
+            region_allocations.push(region_budget);
+        } else {
+            level_allocations.push(0.0);
+            region_allocations.push(0.0);
+        }
+    }
+
+    Ok(MergeAllowancePlan {
+        merge_allowance,
+        level_allocations,
+        region_allocations,
+        planned_spectators,
+        planned_regions,
+        planned_parent_inputs,
+        planned_job_counts,
+    })
+}
+
 /// Validated metadata shared by serial and lane-parallel uniform butterfly runs.
 struct ValidatedUniformPlan {
     geometry: ScheduleGeometry,
     output_depth: usize,
     filter: OutputFilter,
+    application: UniformApplication,
     is_empty: bool,
 }
 
@@ -328,6 +863,7 @@ where
 {
     entries: Vec<(OutputKey, InputKey, SubDomainTreeTN<V>)>,
     normalization_projections: usize,
+    application_error: f64,
 }
 
 fn validate_uniform_plan<V>(
@@ -343,11 +879,47 @@ where
             "uniform merge-refine requires MergePolicy::Exact; use schedule_merge_refine for adaptive merge policies",
         ));
     }
-    if !matches!(options.merge_refine.application, OperatorApplication::Exact) {
-        return Err(invalid(
-            "uniform merge-refine requires OperatorApplication::Exact; use schedule_merge_refine for measured or certified operator applications",
-        ));
-    }
+    let application = match &options.merge_refine.application {
+        OperatorApplication::Exact => {
+            if options.tolerance.is_some() {
+                return Err(invalid(
+                    "UniformMergeRefineOptions::tolerance is only used with OperatorApplication::Certified; use truncation for OperatorApplication::Exact",
+                ));
+            }
+            UniformApplication::Exact
+        }
+        OperatorApplication::Certified {
+            share,
+            memory_limit,
+        } => {
+            if !(*share > 0.0 && *share <= 1.0) {
+                return Err(invalid(
+                    "the certified application's share of the allowance must lie in (0, 1]",
+                ));
+            }
+            let Some(tolerance) = options.tolerance else {
+                return Err(invalid(
+                    "uniform merge-refine with OperatorApplication::Certified requires UniformMergeRefineOptions::tolerance",
+                ));
+            };
+            validate_tolerance(tolerance)?;
+            if options.is_truncating() && !options.compute_error_bound {
+                return Err(invalid(
+                    "uniform merge-refine with OperatorApplication::Certified and merge truncation requires compute_error_bound = true",
+                ));
+            }
+            UniformApplication::Certified {
+                share: *share,
+                memory_limit: *memory_limit,
+                tolerance,
+            }
+        }
+        OperatorApplication::Measured(_) => {
+            return Err(invalid(
+                "uniform merge-refine supports OperatorApplication::Exact and OperatorApplication::Certified; use schedule_merge_refine for OperatorApplication::Measured",
+            ));
+        }
+    };
     if !matches!(
         options.contraction.resolved_group_sum(),
         crate::GroupSum::Exact(_)
@@ -452,11 +1024,12 @@ where
         geometry,
         output_depth,
         filter,
+        application,
         is_empty,
     })
 }
 
-fn empty_uniform_result<V>(reference_scale: f64) -> MergeRefineResult<V>
+fn empty_uniform_result<V>(reference_scale: f64, absolute_tolerance: f64) -> MergeRefineResult<V>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
@@ -464,7 +1037,7 @@ where
         regions: Vec::new(),
         report: MergeRefineReport {
             reference_scale,
-            absolute_tolerance: 0.0,
+            absolute_tolerance,
             error_bound: 0.0,
             merge_policy: MergePolicy::Exact,
             application_error_bound: 0.0,
@@ -706,19 +1279,42 @@ fn execute_stage0_job_on_session<V>(
     job: Stage0Job<V>,
     binding: &SubsetTermBinding<'_, V>,
     geometry: &ScheduleGeometry,
-    truncation: &TruncationOptions,
+    mode: Stage0Mode<'_>,
     session: &mut Session<'_>,
 ) -> Result<Stage0Outcome<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let image = apply_subset_term_with_truncation_on_session(
-        &job.term,
-        job.term_center,
-        binding,
-        truncation,
-        session,
-    )?;
+    let (image, application_error) = match mode {
+        Stage0Mode::Exact(truncation) => (
+            apply_subset_term_with_truncation_on_session(
+                &job.term,
+                job.term_center,
+                binding,
+                truncation,
+                session,
+            )?,
+            0.0,
+        ),
+        Stage0Mode::Certified(certified_options) => {
+            let certified = apply_linear_operator_certified_to_indices_on_session(
+                binding.operator,
+                job.term.data(),
+                binding.input_pairs,
+                binding.output_pairs,
+                certified_options,
+                session,
+            )
+            .map_err(certified_failure)?;
+            let bound = finite(certified.bound())?;
+            let image = SubDomainTreeTN::new_on_session(
+                certified.into_network(),
+                geometry.spectator_part(job.term.projector()),
+                session,
+            )?;
+            (image, bound)
+        }
+    };
 
     let mut entries = Vec::with_capacity(job.spectator_groups.len());
     let mut normalization_projections = 0usize;
@@ -737,6 +1333,7 @@ where
     Ok(Stage0Outcome {
         entries,
         normalization_projections,
+        application_error,
     })
 }
 
@@ -807,6 +1404,7 @@ fn execute_butterfly_job_on_session<V>(
     job: ButterflyJob<V>,
     center: &V,
     options: &UniformMergeRefineOptions<V>,
+    budget_mode: MergeBudgetMode,
     session: &mut Session<'_>,
 ) -> Result<ButterflyOutcome<V>>
 where
@@ -854,17 +1452,38 @@ where
     let mut residual = 0.0_f64;
     if options.is_truncating() {
         compression_attempts = 1;
-        let before = options.compute_error_bound.then(|| value.clone());
-        value.truncate_on_session(center, options.truncation, session)?;
-        if value.max_bond_dim() < transient {
-            compressions = 1;
-        }
-        if let Some(before) = before {
-            // Measure the exact local truncation residual `‖before − value‖_F` on
-            // the lane's explicit session so `report().error_bound` reports a
-            // genuine finite L2 bound whenever truncation ran.
-            residual =
-                MergeExecution::Session(session).difference_norm(before.data(), value.data())?;
+        match budget_mode {
+            MergeBudgetMode::Certified { budget } => {
+                let before = value.clone();
+                value.truncate_on_session(center, options.truncation, session)?;
+                let measured = MergeExecution::Session(session)
+                    .difference_norm(before.data(), value.data())?;
+                if measured <= budget {
+                    residual = measured;
+                } else {
+                    let (fallback, fallback_residual) = MergeExecution::Session(session)
+                        .truncate_toward_allowance(&before, center, budget)?;
+                    value = fallback;
+                    residual = fallback_residual;
+                }
+                if value.max_bond_dim() < transient {
+                    compressions = 1;
+                }
+            }
+            MergeBudgetMode::Exact => {
+                let before = options.compute_error_bound.then(|| value.clone());
+                value.truncate_on_session(center, options.truncation, session)?;
+                if value.max_bond_dim() < transient {
+                    compressions = 1;
+                }
+                if let Some(before) = before {
+                    // Measure the exact local truncation residual `‖before − value‖_F` on
+                    // the lane's explicit session so `report().error_bound` reports a
+                    // genuine finite L2 bound whenever truncation ran.
+                    residual = MergeExecution::Session(session)
+                        .difference_norm(before.data(), value.data())?;
+                }
+            }
         }
     }
     Ok(ButterflyOutcome {
@@ -889,7 +1508,9 @@ where
     additions: usize,
     compression_attempts: usize,
     compressions: usize,
-    region_errors: Vec<f64>,
+    batch_regions: BTreeSet<OutputKey>,
+    region_errors: Vec<(OutputKey, f64)>,
+    had_empty_projection: bool,
 }
 
 fn assemble_level<V>(
@@ -900,10 +1521,12 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let mut next: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> = BTreeMap::new();
+    let mut batch_regions: BTreeSet<OutputKey> = BTreeSet::new();
     let mut region_errors: BTreeMap<OutputKey, f64> = BTreeMap::new();
     let mut level_additions = 0usize;
     let mut level_compression_attempts = 0usize;
     let mut level_compressions = 0usize;
+    let mut had_empty_projection = false;
     for outcome in outcomes {
         counters.projections = checked_add(counters.projections, outcome.projections)?;
         counters.additions = checked_add(counters.additions, outcome.additions)?;
@@ -917,6 +1540,7 @@ where
         level_compression_attempts =
             checked_add(level_compression_attempts, outcome.compression_attempts)?;
         level_compressions = checked_add(level_compressions, outcome.compressions)?;
+        batch_regions.insert(outcome.child_key.clone());
         if outcome.residual > 0.0 {
             let entry = region_errors
                 .entry(outcome.child_key.clone())
@@ -927,6 +1551,8 @@ where
             next.entry(outcome.child_key)
                 .or_default()
                 .insert(outcome.parent_input, value);
+        } else {
+            had_empty_projection = true;
         }
     }
     let live_items: usize = next.values().map(BTreeMap::len).sum();
@@ -936,12 +1562,16 @@ where
         additions: level_additions,
         compression_attempts: level_compression_attempts,
         compressions: level_compressions,
-        region_errors: region_errors.into_values().collect(),
+        batch_regions,
+        region_errors: region_errors.into_iter().collect(),
+        had_empty_projection,
     })
 }
 
 struct UniformRunSummary {
     scale: f64,
+    absolute_tolerance: f64,
+    application_error_bound: f64,
     error_bound: f64,
     output_depth: usize,
     applied_operator_count: usize,
@@ -960,6 +1590,8 @@ where
 {
     let UniformRunSummary {
         scale,
+        absolute_tolerance,
+        application_error_bound,
         error_bound,
         output_depth,
         applied_operator_count,
@@ -990,10 +1622,10 @@ where
     let term_count = regions.iter().map(|region| region.terms.len()).sum();
     let report = MergeRefineReport {
         reference_scale: scale,
-        absolute_tolerance: 0.0,
+        absolute_tolerance,
         error_bound,
         merge_policy: MergePolicy::Exact,
-        application_error_bound: 0.0,
+        application_error_bound,
         levels: level_reports,
         level_count: output_depth,
         applied_operator_count,
@@ -1033,13 +1665,34 @@ where
 /// unsplit network (`stopped_regions == 0`). Each butterfly sibling group is
 /// summed in canonical `InputKey` order using the resolved [`GroupSum::Exact`]
 /// engine in `options.contraction` within
-/// `options.contraction.group_sum_limit_bytes`. When `options.truncation`
-/// sets a policy or bond cap, it bounds both Stage 0 leaf operator application
-/// and each butterfly merge at `center`. [`MergeRefineReport::error_bound`]
-/// reports only the accumulated butterfly merge-level truncation error (`0.0`
-/// when no butterfly truncation runs or when `options.compute_error_bound` is
-/// `false`); Stage 0 leaf application truncation is unmeasured, so `error_bound`
-/// can be `0.0` at `output_depth = Some(0)` even when Stage 0 truncates.
+/// `options.contraction.group_sum_limit_bytes`.
+///
+/// Under [`OperatorApplication::Exact`] (`options.tolerance == None`), when
+/// `options.truncation` sets a policy or bond cap, it bounds both Stage 0 leaf
+/// operator application and each butterfly merge at `center`;
+/// [`MergeRefineReport::error_bound`] reports only the accumulated butterfly
+/// merge-level truncation error (`0.0` when no butterfly truncation runs or
+/// when `options.compute_error_bound` is `false`), leaving Stage 0 leaf
+/// truncation unmeasured (`application_error_bound == 0.0`).
+///
+/// Under [`OperatorApplication::Certified { share, memory_limit }`](OperatorApplication::Certified)
+/// (chain preimages only, with `options.tolerance = Some(tolerance)`), the
+/// global L2 allowance `A = max(atol, rtol * reference_scale)` is split
+/// deterministically between Stage 0 and the butterfly merges:
+///
+/// - **Stage 0:** `share * A` is divided equally across the `N` executed leaves
+///   (`leaf_budget <= share * A / N`, rounded down conservatively). Each leaf
+///   runs certified application independently with `leaf_budget` and
+///   `memory_limit`, and per-leaf proved bounds are summed in canonical patch
+///   order into [`MergeRefineReport::application_error_bound`].
+/// - **Butterfly merges:** the remaining allowance
+///   `M = remaining_budget(A, application_error_bound)` (carrying forward any
+///   unspent Stage 0 allowance) is split statically across active merge levels
+///   in L1, disjoint output regions per level in L2, and `parent_input` sibling
+///   groups per region in L1. When `options.truncation` is default, merges stay
+///   exact; when `options.truncation` is set, each merge is checked against its
+///   job allowance and falls back to allowance-bounded truncation if needed, so
+///   `report().error_bound = application_error_bound + sum_t levels[t].error_bound <= A`.
 ///
 /// For caller-owned parallel lanes, call
 /// [`schedule_merge_refine_uniform_on_lanes`]. For adaptive error-budgeted
@@ -1048,9 +1701,15 @@ where
 /// # Errors
 ///
 /// Returns [`PartitionedTreeTNError::InvalidOptions`] for unsupported adaptive
-/// knobs (`merge_policy != MergePolicy::Exact`, non-`Exact` `application`),
-/// invalid truncation/contraction/depth/region/coverage options,
+/// knobs (`merge_policy != MergePolicy::Exact`,
+/// [`OperatorApplication::Measured`]), invalid `Certified` options (`share`
+/// outside `(0, 1]`, missing/invalid `tolerance`, `tolerance` set with `Exact`,
+/// `compute_error_bound == false` with `Certified` merge truncation, non-chain
+/// preimage, or unreachable leaf budget), invalid
+/// truncation/contraction/depth/region/coverage options,
 /// [`PartitionedTreeTNError::InvalidCenter`] when `center` is absent,
+/// [`PartitionedTreeTNError::CertifiedMemoryLimit`] when a certified leaf
+/// exceeds `memory_limit`,
 /// [`PartitionedTreeTNError::RefinementTooLarge`] or
 /// [`PartitionedTreeTNError::ResourceLimit`] when spectator or live item/term
 /// limits are exceeded, [`PartitionedTreeTNError::GroupSumLimit`] when a
@@ -1159,17 +1818,51 @@ where
 /// [`schedule_merge_refine_uniform`]) when every lane runs a deterministic
 /// serial engine (such as `CpuEngine::serial()`), and errors are reported in
 /// canonical job order with cooperative cancellation of later jobs.
+///
+/// Under [`OperatorApplication::Exact`] (`options.tolerance == None`),
 /// [`MergeRefineReport::error_bound`] reports only the accumulated butterfly
 /// merge-level truncation error (`0.0` when no butterfly truncation runs or
 /// when `options.compute_error_bound` is `false`); Stage 0 leaf application
-/// truncation is unmeasured, so `error_bound` can be `0.0` at
-/// `output_depth = Some(0)` even when Stage 0 truncates.
+/// truncation is unmeasured (`application_error_bound == 0.0`), so
+/// `error_bound` can be `0.0` at `output_depth = Some(0)` even when Stage 0
+/// truncates.
+///
+/// Under [`OperatorApplication::Certified { share, memory_limit }`](OperatorApplication::Certified)
+/// (chain preimages only, with `options.tolerance = Some(tolerance)`), the
+/// global L2 allowance `A = max(atol, rtol * reference_scale)` is split
+/// deterministically and independently of lane count or completion order:
+///
+/// - **Stage 0:** each of the `N` executed leaves is pre-assigned an equal
+///   budget `leaf_budget <= share * A / N` (rounded down so the canonical sum
+///   of `N` leaf bounds cannot overshoot `share * A`) and runs certified
+///   application independently on its lane. Outcomes are restored to canonical
+///   preimage patch order before summing per-leaf proved bounds into
+///   [`MergeRefineReport::application_error_bound`].
+/// - **Butterfly merges:** the remaining allowance
+///   `M = remaining_budget(A, application_error_bound)` (carrying forward any
+///   unspent Stage 0 allowance) is split statically before spectator batching:
+///   equally in L1 across the `K` active merge levels, equally in L2 across
+///   the `R_t` planned disjoint output regions per level, and equally in L1
+///   across the `J_{t,s}` planned `parent_input` sibling groups per output
+///   region. Because this split depends only on `A`, canonical Stage 0 bounds,
+///   and static schedule geometry (never on lane count or spectator batch
+///   sizes), serial and multi-lane runs produce bit-identical results and
+///   reports. When `options.truncation` is default, merges remain exact; when
+///   `options.truncation` is set (`options.compute_error_bound` must be
+///   `true`), each butterfly merge is bounded by its job budget (falling back
+///   to allowance-bounded truncation when `options.truncation` would exceed
+///   it), so `report().error_bound = application_error_bound + sum_t levels[t].error_bound <= A`.
 ///
 /// # Errors
 ///
 /// Returns [`PartitionedTreeTNError::InvalidOptions`] when
 /// `options.merge_refine.merge_policy` is not [`MergePolicy::Exact`], when
-/// `options.merge_refine.application` is not [`OperatorApplication::Exact`],
+/// `options.merge_refine.application` is [`OperatorApplication::Measured`],
+/// when `options.tolerance` is set with [`OperatorApplication::Exact`] or
+/// omitted/invalid with [`OperatorApplication::Certified`], for a `Certified`
+/// `share` outside `(0, 1]`, when `compute_error_bound` is `false` with
+/// `Certified` merge truncation, when `Certified` is requested on a non-chain
+/// preimage or a leaf cannot meet its budget at full rank,
 /// for invalid truncation or contraction options, a non-binary or empty
 /// selection, an `output_depth` above the longest coordinate group, invalid
 /// `coordinate_groups`, `output_regions`, or `output_regions_by_spectator`
@@ -1178,6 +1871,8 @@ where
 /// input-leaf count, or a preimage whose leaves do not satisfy
 /// `options.merge_refine.coverage`; [`PartitionedTreeTNError::InvalidCenter`]
 /// when `center` is absent from the preimage topology;
+/// [`PartitionedTreeTNError::CertifiedMemoryLimit`] when a certified leaf
+/// exceeds `memory_limit`;
 /// [`PartitionedTreeTNError::RefinementTooLarge`] when spectator refinement
 /// exceeds `max_work_items` or `max_terms`;
 /// [`PartitionedTreeTNError::ResourceLimit`] when live work items or retained
@@ -1265,7 +1960,16 @@ where
 {
     let plan = validate_uniform_plan(preimage, selection, options)?;
     if plan.is_empty {
-        return Ok(empty_uniform_result(preimage.reference_scale()));
+        let absolute_tolerance = match plan.application {
+            UniformApplication::Exact => 0.0,
+            UniformApplication::Certified { tolerance, .. } => {
+                absolute_allowance(tolerance, preimage.reference_scale())?
+            }
+        };
+        return Ok(empty_uniform_result(
+            preimage.reference_scale(),
+            absolute_tolerance,
+        ));
     }
     let SubsetOperatorPlan {
         target,
@@ -1294,11 +1998,53 @@ where
             message: "operator preparation on lane 0 produced no result".to_string(),
         });
     };
-    let centers = ReconstructionTarget::validate_exact_zipup_centers(&terms, &fused_operator)?;
+    let centers = match plan.application {
+        UniformApplication::Exact => {
+            ReconstructionTarget::validate_exact_zipup_centers(&terms, &fused_operator)?
+        }
+        UniformApplication::Certified { .. } => {
+            // INVARIANT: validate chain topology on every materialized leaf's
+            // `term.data().site_index_network()` — the exact `TreeTN` topology
+            // passed to `apply_linear_operator_certified_to_indices_on_session`
+            // in Stage 0 — rather than only `preimage.network`, so every leaf
+            // (including leaves pruned by `output_regions_by_spectator`) is
+            // validated on the exact object that certified apply checks.
+            for term in &terms {
+                if !is_chain_network(term.data().site_index_network()) {
+                    return Err(certified_failure(
+                        CertifiedApplyError::UnsupportedTopology {
+                            reason:
+                                "the state is not a chain; certified application supports chains only"
+                                    .into(),
+                        },
+                    ));
+                }
+            }
+            vec![None; terms.len()]
+        }
+    };
     let scale = finite(amplification * preimage.reference_scale())?;
 
     let stage0_jobs = build_stage0_jobs(terms, centers, &plan.geometry, &plan.filter)?;
     let applied_operator_count = stage0_jobs.len();
+    let (allowance, stage0_mode) = match plan.application {
+        UniformApplication::Exact => (0.0, Stage0Mode::Exact(&options.truncation)),
+        UniformApplication::Certified {
+            share,
+            memory_limit,
+            tolerance,
+        } => {
+            let allowance = absolute_allowance(tolerance, scale)?;
+            let stage0_allowance = finite(share * allowance)?;
+            let leaf_budget = equal_l1_share(stage0_allowance, applied_operator_count);
+            (
+                allowance,
+                Stage0Mode::Certified(
+                    CertifiedApplyOptions::new(leaf_budget).with_memory_limit(memory_limit),
+                ),
+            )
+        }
+    };
     let stage0_binding = SubsetTermBinding {
         operator: &fused_operator,
         input_pairs: &input_pairs,
@@ -1314,7 +2060,7 @@ where
                 job,
                 &stage0_binding,
                 &plan.geometry,
-                &options.truncation,
+                stage0_mode,
                 session,
             )
         },
@@ -1322,7 +2068,12 @@ where
 
     let mut level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> = BTreeMap::new();
     let mut normalization_projections = 0usize;
+    let mut application_error = 0.0_f64;
+    // INVARIANT: `run_jobs_on_lanes_lpt` restores `stage0_outcomes` into
+    // canonical preimage patch order, so summing per-leaf bounds here is
+    // independent of lane count and LPT dispatch order.
     for out in stage0_outcomes {
+        application_error = finite(application_error + out.application_error)?;
         normalization_projections =
             checked_add(normalization_projections, out.normalization_projections)?;
         for (output_key, input_key, value) in out.entries {
@@ -1332,6 +2083,26 @@ where
                 .insert(input_key, value);
         }
     }
+    if matches!(plan.application, UniformApplication::Certified { .. })
+        && application_error > allowance
+    {
+        return Err(invalid(
+            "the certified application error exceeds the global allowance; relax the tolerance or reduce the number of patches",
+        ));
+    }
+    let merge_allowance_plan = match plan.application {
+        UniformApplication::Exact => None,
+        UniformApplication::Certified { .. } => {
+            let merge_allowance = remaining_budget(allowance, application_error);
+            Some(plan_merge_allowances(
+                &plan.geometry,
+                plan.output_depth,
+                &plan.filter,
+                &level,
+                merge_allowance,
+            )?)
+        }
+    };
 
     let stage0_live_items: usize = level.values().map(BTreeMap::len).sum();
     let stage0_pruned_spectators = (0..plan.geometry.spectators.len())
@@ -1373,6 +2144,7 @@ where
             .collect();
         let lane_budget = lanes.lane_count().max(1);
 
+        let mut merge_plan_verifier = merge_allowance_plan.as_ref().map(MergePlanVerifier::new);
         let mut assembled_final: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> =
             BTreeMap::new();
         while !pending_spectators.is_empty() {
@@ -1380,10 +2152,14 @@ where
             pending_work.drain(..take);
             let mut batch_level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> =
                 pending_spectators.drain(..take).collect();
+            if let Some(verifier) = &mut merge_plan_verifier {
+                verifier.record_spectator_batch(batch_level.keys().map(|key| key.spectator))?;
+            }
 
             for (level_index, level_work_items) in
                 work_items_per_level.iter_mut().enumerate().skip(1)
             {
+                let slot = level_index - 1;
                 let jobs = build_level_jobs(
                     std::mem::take(&mut batch_level),
                     &plan.geometry,
@@ -1391,14 +2167,35 @@ where
                     &plan.filter,
                     &mut counters,
                 )?;
+                let budgeted_jobs: Vec<(ButterflyJob<V>, MergeBudgetMode)> =
+                    if let Some(verifier) = &mut merge_plan_verifier {
+                        let budgets = verifier.prepare_level_budgets(slot, &jobs)?;
+                        jobs.into_iter()
+                            .zip(budgets)
+                            .map(|(job, budget)| (job, MergeBudgetMode::Certified { budget }))
+                            .collect()
+                    } else {
+                        jobs.into_iter()
+                            .map(|job| (job, MergeBudgetMode::Exact))
+                            .collect()
+                    };
                 let outcomes = run_jobs_on_lanes_lpt(
                     lanes,
-                    jobs,
-                    |job| WorkCost::sum_subdomains(job.siblings.iter()),
-                    |job, session| execute_butterfly_job_on_session(job, center, options, session),
+                    budgeted_jobs,
+                    |(job, _)| WorkCost::sum_subdomains(job.siblings.iter()),
+                    |(job, budget_mode), session| {
+                        execute_butterfly_job_on_session(job, center, options, budget_mode, session)
+                    },
                 )?;
                 let assembled = assemble_level(outcomes, &mut counters)?;
-                let slot = level_index - 1;
+                if let Some(verifier) = &mut merge_plan_verifier {
+                    verifier.record_level_regions(
+                        slot,
+                        &assembled.batch_regions,
+                        &assembled.region_errors,
+                        assembled.had_empty_projection,
+                    )?;
+                }
                 *level_work_items = checked_add(*level_work_items, assembled.live_items)?;
                 let total_live = *level_work_items;
                 if total_live > options.merge_refine.max_work_items {
@@ -1423,37 +2220,74 @@ where
                 )?;
                 level_compressions[slot] =
                     checked_add(level_compressions[slot], assembled.compressions)?;
-                level_region_errors[slot].extend(assembled.region_errors);
+                level_region_errors[slot]
+                    .extend(assembled.region_errors.into_iter().map(|(_, err)| err));
                 batch_level = assembled.next;
             }
             assembled_final.extend(batch_level);
+        }
+        if let Some(verifier) = &merge_plan_verifier {
+            verifier.finish()?;
         }
         assembled_final
     };
 
     let mut level_reports = Vec::with_capacity(plan.output_depth);
-    let mut total_error_bound = 0.0_f64;
+    let mut merge_error_bound = 0.0_f64;
+    let mut remaining = merge_allowance_plan
+        .as_ref()
+        .map_or(0.0, |allowance_plan| allowance_plan.merge_allowance);
     for slot in 0..plan.output_depth {
         let level_error_bound = level_region_errors[slot]
             .iter()
             .try_fold(0.0_f64, |total, &region_err| {
                 finite(total.hypot(region_err))
             })?;
-        total_error_bound = finite(total_error_bound + level_error_bound)?;
+        merge_error_bound = finite(merge_error_bound + level_error_bound)?;
+        let (allocated_error, remaining_before, remaining_after, budget_spent, unused_allocation) =
+            if let Some(allowance_plan) = &merge_allowance_plan {
+                let allocated = allowance_plan
+                    .level_allocations
+                    .get(slot)
+                    .copied()
+                    .ok_or_else(|| {
+                        invalid("missing certified merge level allocation for executed level")
+                    })?;
+                if level_error_bound > allocated {
+                    return Err(invalid(
+                        "certified butterfly merge level error exceeded its planned level allowance",
+                    ));
+                }
+                let before = remaining;
+                let spent = level_error_bound;
+                remaining = finite((before - spent).max(0.0))?;
+                let unused = finite((allocated - level_error_bound).max(0.0))?;
+                (allocated, before, remaining, spent, unused)
+            } else {
+                (0.0, 0.0, 0.0, 0.0, 0.0)
+            };
         level_reports.push(MergeRefineLevelReport {
             level: slot + 1,
             merging_levels_left: None,
-            allocated_error: 0.0,
+            allocated_error,
             error_bound: level_error_bound,
-            remaining_before: 0.0,
-            remaining_after: 0.0,
-            budget_spent: 0.0,
-            unused_allocation: 0.0,
+            remaining_before,
+            remaining_after,
+            budget_spent,
+            unused_allocation,
             additions: level_additions[slot],
             compression_attempts: level_compression_attempts[slot],
             compressions: level_compressions[slot],
             dropped_terms: 0,
         });
+    }
+    let total_error_bound = finite(application_error + merge_error_bound)?;
+    if let Some(allowance_plan) = &merge_allowance_plan {
+        if merge_error_bound > allowance_plan.merge_allowance || total_error_bound > allowance {
+            return Err(invalid(
+                "certified uniform merge-refine error bound exceeded the global allowance",
+            ));
+        }
     }
 
     finalize_uniform_result(
@@ -1461,6 +2295,8 @@ where
         &plan.geometry,
         UniformRunSummary {
             scale,
+            absolute_tolerance: allowance,
+            application_error_bound: application_error,
             error_bound: total_error_bound,
             output_depth: plan.output_depth,
             applied_operator_count,
