@@ -898,11 +898,59 @@ where
     /// per-pass bounds across sequential uniform transform passes).
     ///
     /// # Examples
-    /// ```no_run
-    /// # use tensor4all_partitionedtreetn::reconstruction::MergeRefineResult;
-    /// # fn update(result: &mut MergeRefineResult<usize>, total_bound: f64) {
-    /// result.set_error_bound(total_bound);
-    /// assert_eq!(result.report().error_bound, total_bound);
+    ///
+    /// ```
+    /// # use std::collections::HashMap;
+    /// # use tensor4all_core::{DynIndex, IdxTensor};
+    /// # use tensor4all_partitionedtreetn::{
+    /// #     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
+    /// # };
+    /// # use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+    /// # use tensor4all_tensorbackend::CpuEngine;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let mut result = one_bit_identity_result()?;
+    /// result.set_error_bound(1e-6);
+    /// assert_eq!(result.report().error_bound, 1e-6);
+    /// # Ok(())
+    /// # }
+    /// #
+    /// # fn one_bit_identity_result(
+    /// # ) -> Result<MergeRefineResult<usize>, Box<dyn std::error::Error>> {
+    /// # let site = DynIndex::new_dyn(2);
+    /// # let tree = TreeTN::from_tensors(
+    /// #     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0])?],
+    /// #     vec![0usize],
+    /// # )?;
+    /// # let leaf = |value: usize| -> Result<SubDomainTreeTN, Box<dyn std::error::Error>> {
+    /// #     Ok(SubDomainTreeTN::from_treetn(tree.clone())?
+    /// #         .project(&Projector::from_pairs([(site.clone(), value)])?)?
+    /// #         .ok_or("zero leaf")?)
+    /// # };
+    /// # let preimage = ReconstructionTarget::from_partition(
+    /// #     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+    /// #     &mut CpuEngine::serial(),
+    /// # )?;
+    /// # let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// # let mpo = TreeTN::from_tensors(
+    /// #     vec![IdxTensor::from_dense(
+    /// #         vec![internal_input.clone(), internal_output.clone()],
+    /// #         vec![1.0, 0.0, 0.0, 1.0],
+    /// #     )?],
+    /// #     vec![0usize],
+    /// # )?;
+    /// # let mut input = HashMap::new();
+    /// # input.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_input });
+    /// # let mut output = HashMap::new();
+    /// # output.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_output });
+    /// # Ok(schedule_merge_refine(
+    /// #     &preimage,
+    /// #     &0,
+    /// #     &LinearOperator::new(mpo, input, output),
+    /// #     std::slice::from_ref(&site),
+    /// #     &SubsetOperatorOptions { unitary: true },
+    /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
+    /// #     &MergeRefineOptions::default(), &mut CpuEngine::serial(),
+    /// # )?)
     /// # }
     /// ```
     pub fn set_error_bound(&mut self, error_bound: f64) {
