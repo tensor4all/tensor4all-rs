@@ -1,0 +1,1 @@
+- tensor4all-quanticstransform: add `AxisOrder::Sequential` to `UniformMergeRefineOptions` for row-column multi-axis execution in `patched_fourier_transform_uniform` and `patched_fourier_transform_uniform_on_lanes` (#1716).

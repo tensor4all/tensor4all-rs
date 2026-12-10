@@ -59,6 +59,30 @@ use crate::{
     SubDomainTreeTN,
 };
 
+/// Multi-axis execution order for uniform merge-refine transforms.
+///
+/// # Examples
+/// ```
+/// use tensor4all_partitionedtreetn::reconstruction::{AxisOrder, UniformMergeRefineOptions};
+///
+/// let options = UniformMergeRefineOptions::<usize>::default();
+/// assert_eq!(options.axis_order, AxisOrder::Fused);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AxisOrder {
+    /// Apply a single fused multi-axis operator in one uniform schedule.
+    #[default]
+    Fused,
+    /// Apply one per-axis operator at a time in the order of `axes`, with
+    /// the remaining axes treated as spectators during each pass.
+    ///
+    /// Under `Sequential`, `report().error_bound` accumulates per-pass
+    /// butterfly merge truncation error across passes, while
+    /// `application_error_bound + Σ levels[*].error_bound` and other
+    /// `MergeRefineReport` counters reflect the final pass only.
+    Sequential,
+}
+
 /// Configuration for the fixed-output-layout uniform butterfly schedulers
 /// [`schedule_merge_refine_uniform`] and
 /// [`schedule_merge_refine_uniform_on_lanes`].
@@ -230,6 +254,15 @@ pub struct UniformMergeRefineOptions<V> {
     /// [`OperatorApplication::Certified`] and `None` for
     /// [`OperatorApplication::Exact`].
     pub tolerance: Option<ReconstructionTolerance>,
+    /// Multi-axis execution order for uniform patched transforms.
+    ///
+    /// Defaults to [`AxisOrder::Fused`]. This option is read only by the two
+    /// patched-Fourier front ends (`patched_fourier_transform_uniform` and
+    /// `patched_fourier_transform_uniform_on_lanes`); the lower-level
+    /// [`schedule_merge_refine_uniform`] and
+    /// [`schedule_merge_refine_uniform_on_lanes`] entry points ignore it and
+    /// always run the single supplied operator as fused.
+    pub axis_order: AxisOrder,
 }
 
 impl<V> Default for UniformMergeRefineOptions<V> {
@@ -241,6 +274,7 @@ impl<V> Default for UniformMergeRefineOptions<V> {
             compute_error_bound: true,
             output_regions_by_spectator: None,
             tolerance: None,
+            axis_order: AxisOrder::Fused,
         }
     }
 }
