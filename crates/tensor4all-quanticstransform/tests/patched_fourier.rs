@@ -2762,6 +2762,64 @@ fn uniform_sequential_validation_rejects_invalid_options() {
 }
 
 #[test]
+fn uniform_sequential_differs_from_fused_under_truncation() {
+    use tensor4all_core::SvdTruncationPolicy;
+
+    let axis0: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let axis1: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let mut sites = Vec::with_capacity(6);
+    for bit in 0..3 {
+        sites.push(axis0[bit].clone());
+        sites.push(axis1[bit].clone());
+    }
+    let axes = vec![axis0, axis1];
+    let state = build_partitioned_chain(&sites, &asym(&axes), 909);
+
+    let trunc = TruncationOptions::default()
+        .with_svd_policy(SvdTruncationPolicy::new(1e-2))
+        .with_max_bond_dim(3);
+    let fused = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions {
+            truncation: trunc,
+            axis_order: AxisOrder::Fused,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let seq = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions {
+            truncation: trunc,
+            axis_order: AxisOrder::Sequential,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_ne!(
+        seq.report().error_bound.to_bits(),
+        fused.report().error_bound.to_bits(),
+        "Sequential and Fused must execute distinct schedules under truncation"
+    );
+    let diff = result_dense(&seq)
+        .sub(&result_dense(&fused))
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(
+        diff > 1e-12,
+        "Sequential and Fused truncated dense outputs should not be bit-identical (diff={diff})"
+    );
+}
+
+#[test]
 #[ignore = "measurement benchmark for Fused vs Sequential two-axis uniform patched Fourier"]
 fn measure_uniform_two_axis_fused_vs_sequential() {
     use std::time::Instant;

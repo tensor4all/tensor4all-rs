@@ -896,6 +896,15 @@ where
 
     /// Set the reported accumulated error bound (for example, when combining
     /// per-pass bounds across sequential uniform transform passes).
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # use tensor4all_partitionedtreetn::reconstruction::MergeRefineResult;
+    /// # fn update(result: &mut MergeRefineResult<usize>, total_bound: f64) {
+    /// result.set_error_bound(total_bound);
+    /// assert_eq!(result.report().error_bound, total_bound);
+    /// # }
+    /// ```
     pub fn set_error_bound(&mut self, error_bound: f64) {
         self.report.error_bound = error_bound;
     }

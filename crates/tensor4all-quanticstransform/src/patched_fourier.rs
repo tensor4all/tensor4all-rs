@@ -203,15 +203,8 @@ where
         && options.normalize
         && let OperatorApplication::Certified { memory_limit, .. } = schedule.application
     {
-        let mut axis_selections = vec![Vec::new(); axes.len()];
-        let mut axis_layouts = vec![Vec::new(); axes.len()];
-        for (index, bit) in selection.iter().zip(&layout) {
-            axis_selections[bit.axis].push(index.clone());
-            axis_layouts[bit.axis].push(AxisBit {
-                axis: 0,
-                bit: bit.bit,
-            });
-        }
+        let (axis_selections, axis_layouts) =
+            split_axis_selections_and_layouts(&selection, &layout, axes.len());
         let mut operators = Vec::with_capacity(axes.len());
         let mut session = Session::new(exec);
         for axis_layout in &axis_layouts {
@@ -308,8 +301,10 @@ where
 /// - `report().error_bound` accumulates per-pass butterfly merge truncation
 ///   error across passes (scaled by remaining axis amplification when
 ///   `!options.normalize`), excluding unmeasured Stage 0 leaf truncation on
-///   each pass; other [`MergeRefineReport`](crate::MergeRefineReport) counters
-///   reflect the final pass only.
+///   each pass; `application_error_bound + Σ levels[*].error_bound` and other
+///   [`MergeRefineReport`](crate::MergeRefineReport) counters (including
+///   `max_transient_bond_dim`) reflect the final pass only and need not equal
+///   the accumulated `error_bound`.
 /// - `uniform.merge_refine.output_regions` must be a Cartesian product of
 ///   per-axis regions (non-Cartesian multi-region selections are rejected with
 ///   [`PartitionedTreeTNError::InvalidOptions`]).
@@ -592,15 +587,8 @@ where
         None
     };
 
-    let mut axis_selections = vec![Vec::new(); axes.len()];
-    let mut axis_layouts = vec![Vec::new(); axes.len()];
-    for (index, bit) in selection.iter().zip(layout) {
-        axis_selections[bit.axis].push(index.clone());
-        axis_layouts[bit.axis].push(AxisBit {
-            axis: 0,
-            bit: bit.bit,
-        });
-    }
+    let (axis_selections, axis_layouts) =
+        split_axis_selections_and_layouts(selection, layout, axes.len());
 
     let operators = hataori::map_in_lanes(lanes, vec![()], |(), engine| {
         tensor4all_tensorbackend::with_lane_scope(|| {
@@ -632,10 +620,13 @@ where
     };
     let mut current_state = state.clone();
     let mut total_error_bound = 0.0_f64;
+    let last_idx = axes.len() - 1;
 
-    for (axis_idx, (operator, axis_selection)) in operators.iter().zip(&axis_selections).enumerate()
-    {
-        let preimage = ReconstructionTarget::from_partition_on_lanes(lanes, &current_state)?;
+    let run_pass = |lanes: &mut TenferroLanes,
+                    state: &PartitionedTreeTN<V>,
+                    axis_idx: usize|
+     -> Result<MergeRefineResult<V>, QuanticsTransformError> {
+        let preimage = ReconstructionTarget::from_partition_on_lanes(lanes, state)?;
         let mut pass_schedule = uniform.clone();
         pass_schedule.merge_refine.coordinate_groups =
             Some(vec![CoordinateGroup::new(axes[axis_idx].clone())]);
@@ -647,16 +638,19 @@ where
             per_axis_regions.as_ref().map(|all| all[axis_idx].clone());
         pass_schedule.output_regions_by_spectator = None;
 
-        let mut pass_result = schedule_merge_refine_uniform_on_lanes(
+        Ok(schedule_merge_refine_uniform_on_lanes(
             lanes,
             &preimage,
             center,
-            operator,
-            axis_selection,
+            &operators[axis_idx],
+            &axis_selections[axis_idx],
             &subset,
             &pass_schedule,
-        )?;
+        )?)
+    };
 
+    for axis_idx in 0..last_idx {
+        let mut pass_result = run_pass(lanes, &current_state, axis_idx)?;
         let amplification = if options.normalize {
             1.0
         } else {
@@ -665,13 +659,34 @@ where
         };
         total_error_bound += pass_result.report().error_bound * amplification;
 
-        if axis_idx + 1 == axes.len() || pass_result.regions().next().is_none() {
+        if pass_result.regions().next().is_none() {
             pass_result.set_error_bound(total_error_bound);
             return Ok(pass_result);
         }
         current_state = pass_result.into_partition()?;
     }
-    unreachable!("axes.len() >= 2 guarantees at least one pass")
+
+    let mut final_result = run_pass(lanes, &current_state, last_idx)?;
+    total_error_bound += final_result.report().error_bound;
+    final_result.set_error_bound(total_error_bound);
+    Ok(final_result)
+}
+
+fn split_axis_selections_and_layouts(
+    selection: &[DynIndex],
+    layout: &[AxisBit],
+    n_axes: usize,
+) -> (Vec<Vec<DynIndex>>, Vec<Vec<AxisBit>>) {
+    let mut axis_selections = vec![Vec::new(); n_axes];
+    let mut axis_layouts = vec![Vec::new(); n_axes];
+    for (index, bit) in selection.iter().zip(layout) {
+        axis_selections[bit.axis].push(index.clone());
+        axis_layouts[bit.axis].push(AxisBit {
+            axis: 0,
+            bit: bit.bit,
+        });
+    }
+    (axis_selections, axis_layouts)
 }
 
 fn patched_path_layout<V>(
