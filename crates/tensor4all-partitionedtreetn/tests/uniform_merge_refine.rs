@@ -1979,3 +1979,59 @@ fn uniform_output_regions_by_spectator_edge_cases_and_validation() {
         Err(PartitionedTreeTNError::InvalidOptions { .. })
     ));
 }
+
+#[test]
+fn uniform_application_error_bound_is_none_when_stage0_truncates_and_some_zero_when_exact() {
+    let sites: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let state = build_chain_state::<f64>(&sites, 2);
+    let op = build_hadamard_mpo::<f64>(2);
+    let selection = &sites[..2];
+    let partition = uniform_partition(&state, selection);
+    let mut engine = CpuEngine::serial();
+    let preimage = ReconstructionTarget::from_partition(&partition, &mut engine).unwrap();
+
+    let exact = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(exact.report().application_error_bound, Some(0.0));
+    assert_eq!(exact.report().error_bound, 0.0);
+
+    let truncated_full = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            truncation: TruncationOptions::default().with_max_bond_dim(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(truncated_full.report().application_error_bound, None);
+
+    let truncated_stage0_only = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                output_depth: Some(0),
+                ..Default::default()
+            },
+            truncation: TruncationOptions::default().with_max_bond_dim(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(truncated_stage0_only.report().application_error_bound, None);
+    assert_eq!(truncated_stage0_only.report().error_bound, 0.0);
+}
