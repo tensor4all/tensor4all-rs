@@ -7,15 +7,18 @@ use std::hash::Hash;
 
 use hataori::{map_in_lanes, MapInError};
 use hataori_tenferro::TenferroLanes;
-use tensor4all_core::DynIndex;
+use tensor4all_core::{AnyScalar, DynIndex};
 use tensor4all_tensorbackend::explicit::Session;
+use tensor4all_treetn::TruncationOptions;
 
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
 use crate::partitioned_tree_tn::groups::GroupOutputCollector;
-use crate::partitioned_tree_tn::{ensure_no_derived_regions, PartitionedTreeTN};
+use crate::partitioned_tree_tn::{
+    ensure_center, ensure_no_derived_regions, validate_truncation_options, PartitionedTreeTN,
+};
 use crate::projector::Projector;
-use crate::subdomain_tree_tn::SubDomainTreeTN;
+use crate::subdomain_tree_tn::{ScalarKind, SubDomainTreeTN};
 
 /// Distribute `items` over `lanes`, opening an explicit [`Session`] per lane
 /// item, and return every item's own result in input item order.
@@ -270,6 +273,170 @@ where
                 }
                 SubDomainTreeTN::new_on_session(data, patch.projector().clone(), session)
             },
+            lanes,
+        )
+    }
+
+    /// Return the elementwise real part of every patch on caller-owned
+    /// scheduler lanes without materializing the dense tensor, preserving
+    /// coverage and patch keys.
+    ///
+    /// Results are bit-identical across lane counts. For a real-storage
+    /// partition, returns a clone directly without forming a direct sum. For a
+    /// complex-storage partition, conjugates on `lanes` and calls
+    /// [`Self::axpby_truncated_on_lanes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::Empty`] if `self` has no patches,
+    /// [`PartitionedTreeTNError::InvalidTruncationOptions`] if `options` is
+    /// invalid, [`PartitionedTreeTNError::DerivedRegion`] when a derived region
+    /// is present, [`PartitionedTreeTNError::UnknownNode`] if `center` is not a
+    /// node of the partition's topology, or any error from
+    /// [`Self::conj_on_lanes`] or [`Self::axpby_truncated_on_lanes`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hataori_tenferro::TenferroLanes;
+    /// use num_complex::Complex64;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_treetn::{TreeTN, TruncationOptions};
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(
+    ///         vec![site.clone()],
+    ///         vec![Complex64::new(1.0, 2.0), Complex64::new(3.0, -4.0)],
+    ///     )?],
+    ///     vec![0usize],
+    /// )?;
+    /// let partition = PartitionedTreeTN::from_subdomains(vec![
+    ///     SubDomainTreeTN::new(tree.clone(), Projector::from_pairs([(site.clone(), 0)])?)?,
+    ///     SubDomainTreeTN::new(tree, Projector::from_pairs([(site.clone(), 1)])?)?,
+    /// ])?;
+    /// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+    ///
+    /// let re = partition.real_part_on_lanes(&0usize, TruncationOptions::default(), &mut lanes)?;
+    /// let vals = re.to_treetn()?.to_dense()?.to_vec::<Complex64>()?;
+    /// assert!((vals[0] - Complex64::new(1.0, 0.0)).norm() < 1e-12);
+    /// assert!((vals[1] - Complex64::new(3.0, 0.0)).norm() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn real_part_on_lanes(
+        &self,
+        center: &V,
+        options: TruncationOptions,
+        lanes: &mut TenferroLanes,
+    ) -> Result<Self> {
+        validate_truncation_options(&options)?;
+        self.validate_contents()?;
+        ensure_no_derived_regions(self.derived_regions())?;
+        let template = self
+            .data
+            .values()
+            .next()
+            .ok_or(PartitionedTreeTNError::Empty)?;
+        ensure_center(template.data(), center)?;
+        if matches!(
+            template.scalar_kind()?,
+            Some(ScalarKind::F32 | ScalarKind::F64)
+        ) {
+            return Ok(self.clone());
+        }
+        let conj = self.conj_on_lanes(lanes)?;
+        self.axpby_truncated_on_lanes(
+            AnyScalar::new_real(0.5),
+            &conj,
+            AnyScalar::new_real(0.5),
+            center,
+            options,
+            None,
+            lanes,
+        )
+    }
+
+    /// Return the elementwise imaginary part of every patch on caller-owned
+    /// scheduler lanes without materializing the dense tensor, preserving
+    /// coverage and patch keys.
+    ///
+    /// Results are bit-identical across lane counts. For a real-storage
+    /// partition, returns an exact zero partition with the same coverage,
+    /// patch keys, and real dtype without forming a direct sum. For a
+    /// complex-storage partition, conjugates on `lanes` and calls
+    /// [`Self::axpby_truncated_on_lanes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::Empty`] if `self` has no patches,
+    /// [`PartitionedTreeTNError::InvalidTruncationOptions`] if `options` is
+    /// invalid, [`PartitionedTreeTNError::DerivedRegion`] when a derived region
+    /// is present, [`PartitionedTreeTNError::UnknownNode`] if `center` is not a
+    /// node of the partition's topology, or any error from
+    /// [`Self::scale_on_lanes`], [`Self::conj_on_lanes`], or
+    /// [`Self::axpby_truncated_on_lanes`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hataori_tenferro::TenferroLanes;
+    /// use num_complex::Complex64;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_treetn::{TreeTN, TruncationOptions};
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(
+    ///         vec![site.clone()],
+    ///         vec![Complex64::new(1.0, 2.0), Complex64::new(3.0, -4.0)],
+    ///     )?],
+    ///     vec![0usize],
+    /// )?;
+    /// let partition = PartitionedTreeTN::from_subdomains(vec![
+    ///     SubDomainTreeTN::new(tree.clone(), Projector::from_pairs([(site.clone(), 0)])?)?,
+    ///     SubDomainTreeTN::new(tree, Projector::from_pairs([(site.clone(), 1)])?)?,
+    /// ])?;
+    /// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+    ///
+    /// let im = partition.imag_part_on_lanes(&0usize, TruncationOptions::default(), &mut lanes)?;
+    /// let vals = im.to_treetn()?.to_dense()?.to_vec::<Complex64>()?;
+    /// assert!((vals[0] - Complex64::new(2.0, 0.0)).norm() < 1e-12);
+    /// assert!((vals[1] - Complex64::new(-4.0, 0.0)).norm() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn imag_part_on_lanes(
+        &self,
+        center: &V,
+        options: TruncationOptions,
+        lanes: &mut TenferroLanes,
+    ) -> Result<Self> {
+        validate_truncation_options(&options)?;
+        self.validate_contents()?;
+        ensure_no_derived_regions(self.derived_regions())?;
+        let template = self
+            .data
+            .values()
+            .next()
+            .ok_or(PartitionedTreeTNError::Empty)?;
+        ensure_center(template.data(), center)?;
+        if matches!(
+            template.scalar_kind()?,
+            Some(ScalarKind::F32 | ScalarKind::F64)
+        ) {
+            return self.scale_on_lanes(AnyScalar::new_real(0.0), lanes);
+        }
+        let conj = self.conj_on_lanes(lanes)?;
+        self.axpby_truncated_on_lanes(
+            AnyScalar::new_complex(0.0, -0.5),
+            &conj,
+            AnyScalar::new_complex(0.0, 0.5),
+            center,
+            options,
+            None,
             lanes,
         )
     }

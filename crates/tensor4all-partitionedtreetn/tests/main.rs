@@ -48,6 +48,7 @@ mod partitioned_tree_tn;
 mod patch_order_determinism;
 mod patching;
 mod project_first_add;
+mod real_imag_part;
 mod reconstruction;
 mod restrict;
 mod solver;

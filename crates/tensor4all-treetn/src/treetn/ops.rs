@@ -403,6 +403,182 @@ where
         Ok(result)
     }
 
+    /// Return the elementwise complex conjugate of this `TreeTN`.
+    ///
+    /// Every node tensor is replaced by its elementwise complex conjugate,
+    /// leaving `self` untouched. Because conjugating isometric factors
+    /// preserves orthogonality, any cached canonical region and orthogonality
+    /// directions remain valid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use num_complex::Complex64;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let s = DynIndex::new_dyn(2);
+    /// let t = IdxTensor::from_dense(
+    ///     vec![s],
+    ///     vec![Complex64::new(1.0, 2.0), Complex64::new(3.0, -4.0)],
+    /// )
+    /// .unwrap();
+    /// let tn = TreeTN::<_, usize>::from_tensors(vec![t], vec![0]).unwrap();
+    ///
+    /// let conj = tn.conj();
+    /// let dense = conj.to_dense().unwrap();
+    /// assert_eq!(
+    ///     dense.to_vec::<Complex64>().unwrap(),
+    ///     vec![Complex64::new(1.0, -2.0), Complex64::new(3.0, 4.0)]
+    /// );
+    /// ```
+    pub fn conj(&self) -> Self {
+        let mut result = self.clone();
+        for node in result.node_indices() {
+            if let Some(tensor) = result.tensor_mut(node) {
+                *tensor = tensor.conj();
+            }
+        }
+        result
+    }
+
+    /// Return the elementwise real part of this `TreeTN` without materializing
+    /// the dense tensor.
+    ///
+    /// For a real-storage network, returns a clone directly without forming a
+    /// direct sum. For a complex-storage network, forms
+    /// `axpby(1/2, self, 1/2, self.conj())` and truncates the result towards
+    /// `canonical_region` with `options`.
+    ///
+    /// # Arguments
+    /// * `canonical_region` - Target canonical region for truncation
+    /// * `options` - Truncation options applied after the direct sum
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] if `self` is empty, if scaling or
+    /// direct-sum addition fails, or if truncation fails (for example, an
+    /// invalid `canonical_region` or invalid truncation options).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use num_complex::Complex64;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_treetn::{TreeTN, TruncationOptions};
+    ///
+    /// let s = DynIndex::new_dyn(2);
+    /// let t = IdxTensor::from_dense(
+    ///     vec![s],
+    ///     vec![Complex64::new(1.0, 2.0), Complex64::new(3.0, -4.0)],
+    /// )
+    /// .unwrap();
+    /// let tn = TreeTN::<_, usize>::from_tensors(vec![t], vec![0]).unwrap();
+    ///
+    /// let re = tn.real_part([0], TruncationOptions::default()).unwrap();
+    /// let vals = re.to_dense().unwrap().to_vec::<Complex64>().unwrap();
+    /// assert!((vals[0] - Complex64::new(1.0, 0.0)).norm() < 1e-12);
+    /// assert!((vals[1] - Complex64::new(3.0, 0.0)).norm() < 1e-12);
+    /// ```
+    pub fn real_part(
+        &self,
+        canonical_region: impl IntoIterator<Item = V>,
+        options: crate::TruncationOptions,
+    ) -> std::result::Result<Self, TreeTNOperationError>
+    where
+        V: Ord,
+        T::Index: Eq + Hash,
+        <T::Index as IndexLike>::Id:
+            Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    {
+        if self.node_count() == 0 {
+            return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
+                "real_part: network must have at least one node"
+            )));
+        }
+        let is_real = self
+            .node_indices()
+            .into_iter()
+            .all(|node| self.tensor(node).is_some_and(|t| !t.is_complex()));
+        if is_real {
+            return Ok(self.clone());
+        }
+        let conj = self.conj();
+        let sum = self.axpby(AnyScalar::new_real(0.5), &conj, AnyScalar::new_real(0.5))?;
+        sum.truncate(canonical_region, options)
+    }
+
+    /// Return the elementwise imaginary part of this `TreeTN` without
+    /// materializing the dense tensor.
+    ///
+    /// For a real-storage network, returns an exact zero network with the same
+    /// topology, site spaces, and real dtype without forming a direct sum. For
+    /// a complex-storage network, forms
+    /// `axpby(-i/2, self, i/2, self.conj())` and truncates the result towards
+    /// `canonical_region` with `options`.
+    ///
+    /// # Arguments
+    /// * `canonical_region` - Target canonical region for truncation
+    /// * `options` - Truncation options applied after the direct sum
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError`] if `self` is empty, if scaling or
+    /// direct-sum addition fails, or if truncation fails (for example, an
+    /// invalid `canonical_region` or invalid truncation options).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use num_complex::Complex64;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_treetn::{TreeTN, TruncationOptions};
+    ///
+    /// let s = DynIndex::new_dyn(2);
+    /// let t = IdxTensor::from_dense(
+    ///     vec![s],
+    ///     vec![Complex64::new(1.0, 2.0), Complex64::new(3.0, -4.0)],
+    /// )
+    /// .unwrap();
+    /// let tn = TreeTN::<_, usize>::from_tensors(vec![t], vec![0]).unwrap();
+    ///
+    /// let im = tn.imag_part([0], TruncationOptions::default()).unwrap();
+    /// let vals = im.to_dense().unwrap().to_vec::<Complex64>().unwrap();
+    /// assert!((vals[0] - Complex64::new(2.0, 0.0)).norm() < 1e-12);
+    /// assert!((vals[1] - Complex64::new(-4.0, 0.0)).norm() < 1e-12);
+    /// ```
+    pub fn imag_part(
+        &self,
+        canonical_region: impl IntoIterator<Item = V>,
+        options: crate::TruncationOptions,
+    ) -> std::result::Result<Self, TreeTNOperationError>
+    where
+        V: Ord,
+        T::Index: Eq + Hash,
+        <T::Index as IndexLike>::Id:
+            Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    {
+        if self.node_count() == 0 {
+            return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
+                "imag_part: network must have at least one node"
+            )));
+        }
+        let is_real = self
+            .node_indices()
+            .into_iter()
+            .all(|node| self.tensor(node).is_some_and(|t| !t.is_complex()));
+        if is_real {
+            return self.scale(AnyScalar::new_real(0.0));
+        }
+        let conj = self.conj();
+        let sum = self.axpby(
+            AnyScalar::new_complex(0.0, -0.5),
+            &conj,
+            AnyScalar::new_complex(0.0, 0.5),
+        )?;
+        sum.truncate(canonical_region, options)
+    }
+
     /// Compute the inner product of two TreeTNs.
     ///
     /// Computes `<self | other>` = sum over all indices of `conj(self) * other`.

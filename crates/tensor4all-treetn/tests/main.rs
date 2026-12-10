@@ -31,6 +31,7 @@ mod linsolve_one_site;
 mod ops;
 mod random_rng_stream;
 mod randomized_factorization;
+mod real_imag_part;
 mod repro_swap_truncation;
 mod session_cached_evaluator;
 mod session_factorization;
