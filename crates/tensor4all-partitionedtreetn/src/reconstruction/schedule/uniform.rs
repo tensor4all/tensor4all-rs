@@ -71,10 +71,10 @@ use crate::{
 ///
 /// # Defaults and exact vs. truncated mode
 ///
-/// - [`TruncationOptions::default()`] (`svd_policy().is_none() &&
-///   max_bond_dim().is_none()`) keeps exact sums without SVD truncation, so
-///   [`MergeRefineReport::error_bound`] stays `0.0` and
-///   [`MergeRefineReport::application_error_bound`] is `Some(0.0)`.
+/// - Under [`OperatorApplication::Exact`], [`TruncationOptions::default()`]
+///   (`svd_policy().is_none() && max_bond_dim().is_none()`) keeps exact sums
+///   without SVD truncation, so [`MergeRefineReport::error_bound`] stays `0.0`
+///   and [`MergeRefineReport::application_error_bound`] is `Some(0.0)`.
 /// - Under [`OperatorApplication::Exact`], setting `.with_svd_policy(...)`
 ///   and/or `.with_max_bond_dim(...)` on `truncation` bounds both Stage 0 leaf
 ///   operator application and each butterfly merge towards `center` on the

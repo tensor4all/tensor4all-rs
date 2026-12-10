@@ -2965,4 +2965,26 @@ fn uniform_application_error_bound_is_none_when_stage0_truncates_and_some_zero_w
     .unwrap();
     assert_eq!(truncated_stage0_only.report().application_error_bound, None);
     assert_eq!(truncated_stage0_only.report().error_bound, 0.0);
+
+    // When every spectator is pruned, Stage 0 applies zero operators so
+    // `application_error_bound` stays `Some(0.0)` even with active truncation.
+    let all_pruned_truncated = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            truncation: TruncationOptions::default().with_max_bond_dim(1),
+            output_regions_by_spectator: Some(HashMap::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(all_pruned_truncated.report().applied_operator_count, 0);
+    assert_eq!(
+        all_pruned_truncated.report().application_error_bound,
+        Some(0.0)
+    );
+    assert_eq!(all_pruned_truncated.report().error_bound, 0.0);
 }
