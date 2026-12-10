@@ -1,0 +1,1 @@
+- `tensor4all-partitionedtreetn`: expose `PartitionedTreeTN::from_disjoint_subdomains` publicly for callers whose patch projectors are certified pairwise disjoint, switch provably disjoint internal reassembly paths to it, and add `PartitionedTreeTN::replace_selected` to update existing patches without re-running quadratic pairwise overlap validation (#1726)
