@@ -106,6 +106,12 @@ thread_local! {
     /// that a refused group sum leaves no other group built first.
     pub(crate) static EXACT_SUMS_BUILT: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+
+    /// Calls to [`SubDomainTreeTN::validate_invariants`] on the current thread,
+    /// so tests can assert deterministically that `replace_selected` validates
+    /// only the replaced patches rather than the whole partition.
+    pub(crate) static VALIDATE_INVARIANTS_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Fixed seed of the patch digest fold.
@@ -305,6 +311,8 @@ where
     }
 
     pub(crate) fn validate_invariants(&self) -> Result<()> {
+        #[cfg(test)]
+        VALIDATE_INVARIANTS_CALLS.with(|count| count.set(count.get() + 1));
         validate_data(&self.data)?;
         self.validate_projector(&self.projector)?;
         if let Some(budget_squared) = self.budget_squared {

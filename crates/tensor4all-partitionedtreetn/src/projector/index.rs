@@ -133,12 +133,23 @@ impl ProjectorIndex {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Number of calls to [`has_overlapping_pair`] on the current thread, so
+    /// tests can assert deterministically that certified-disjoint paths skip
+    /// the whole-partition overlap check.
+    pub(crate) static OVERLAP_CHECK_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Whether two members at different positions of `projectors` overlap.
 ///
 /// With `allow_equal`, members with equal keys do not count as overlapping,
 /// as in a partition, where an equal key replaces the stored patch. Without
 /// it, equal keys overlap, as [`Projector::are_disjoint`] defines.
 pub(crate) fn has_overlapping_pair(projectors: &[&Projector], allow_equal: bool) -> bool {
+    #[cfg(test)]
+    OVERLAP_CHECK_CALLS.with(|count| count.set(count.get() + 1));
     let index = ProjectorIndex::new(projectors);
     projectors.iter().enumerate().any(|(position, projector)| {
         index
