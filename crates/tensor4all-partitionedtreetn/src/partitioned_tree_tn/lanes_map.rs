@@ -48,10 +48,7 @@ impl PatchRunner<'_, '_> {
         F: Fn(Item, &mut Session<'_>) -> Out + Sync,
     {
         match self {
-            Self::Session(session) => Ok(items
-                .into_iter()
-                .map(|item| f(item, &mut **session))
-                .collect()),
+            Self::Session(session) => Ok(items.into_iter().map(|item| f(item, session)).collect()),
             Self::Lanes(lanes) => {
                 let outcome = map_in_lanes(&mut **lanes, items, |item, lane| {
                     tensor4all_tensorbackend::with_lane_scope(|| {
