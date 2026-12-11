@@ -18,7 +18,7 @@
 //!   with zero process-global backend re-entry.
 
 use std::{
-    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Debug,
     hash::Hash,
     num::NonZeroUsize,
@@ -30,7 +30,7 @@ use std::{
 
 use hataori::{map_in_lanes, MapInError};
 use hataori_tenferro::TenferroLanes;
-use tensor4all_core::IdxTensor;
+use tensor4all_core::{IdxTensor, SvdTruncationPolicy};
 use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
 use tensor4all_treetn::{
     apply_linear_operator_certified_to_indices_on_session, CertifiedApplyError,
@@ -94,6 +94,79 @@ pub enum AxisOrder {
     Sequential,
 }
 
+/// How the butterfly merges of the uniform schedule truncate each merged tree
+/// under [`OperatorApplication::Exact`].
+///
+/// [`MergeBudget::Norm`] (the default) applies the `svd_policy` of
+/// [`UniformMergeRefineOptions::truncation`] to every merged tree, judging each
+/// tree on its own singular values. [`MergeBudget::Volume`] instead gives each
+/// child output region `r` of a level the absolute squared discarded-weight
+/// budget `B_r = cutoff · ‖F‖² · V_r / V` — the rule
+/// [`BudgetAllocation::Volume`](crate::BudgetAllocation::Volume) applies to
+/// assembled outputs — where `V_r` is the region's volume, `V` the total
+/// volume of the level's planned regions, and `‖F‖²` an a-priori reference:
+/// the caller-supplied `reference_norm_squared`, or the pinned
+/// [`MergeRefineReport::reference_scale`] squared (the preimage's reference
+/// scale times the operator amplification factor) when `None`. The regions of
+/// a level are disjoint, so their budgets sum to `cutoff · ‖F‖²` per level.
+///
+/// A region is built by one merged tree per parent sibling group, `J` of them;
+/// each truncates with the equal share `B_r / J` as its absolute discarded-tail
+/// squared threshold at every local SVD, with `max_bond_dim` as the hard cap
+/// applied after the budget, so a level's merged-tree budgets also sum to
+/// `cutoff · ‖F‖²`. The region is then dropped as negligible when the squared
+/// norm of the sum of its `J` truncated trees is at most `B_r`; a region whose
+/// trees each fit `B_r` but whose sum does not is kept. Like
+/// [`truncate_adaptive`](crate::truncate_adaptive), the rule is best effort:
+/// reusing the whole threshold across bonds bounds no global error.
+///
+/// Valid only with [`OperatorApplication::Exact`]; combining it with
+/// [`OperatorApplication::Certified`] is rejected with
+/// [`PartitionedTreeTNError::InvalidOptions`], because a certified run
+/// already carries its own absolute allowance split. Under
+/// [`AxisOrder::Sequential`] every per-axis pass applies the same rule to its
+/// own merges.
+///
+/// # Examples
+/// ```
+/// use tensor4all_partitionedtreetn::reconstruction::{
+///     MergeBudget, UniformMergeRefineOptions,
+/// };
+///
+/// assert_eq!(
+///     UniformMergeRefineOptions::<usize>::default().merge_budget,
+///     MergeBudget::Norm
+/// );
+/// let volume = MergeBudget::Volume {
+///     cutoff: 1.0e-12,
+///     reference_norm_squared: Some(4.0),
+/// };
+/// assert!(matches!(volume, MergeBudget::Volume { .. }));
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum MergeBudget {
+    /// Every merged tree truncates under the `svd_policy` of
+    /// [`UniformMergeRefineOptions::truncation`] judged on its own singular
+    /// values (today's behavior; the analogue of
+    /// [`BudgetAllocation::Norm`](crate::BudgetAllocation::Norm) for assembled
+    /// outputs).
+    #[default]
+    Norm,
+    /// Every output region `r` of a level gets the volume-weighted absolute
+    /// squared discarded-weight budget
+    /// `B_r = cutoff · reference_norm_squared · V_r / V`, split equally over
+    /// the merged trees that build it and judged on their sum.
+    Volume {
+        /// Finite non-negative dimensionless discarded-weight cutoff
+        /// distributed over the output regions of each level by volume share.
+        cutoff: f64,
+        /// A-priori reference squared norm `‖F‖²` of the total output, finite
+        /// and positive; `None` pins
+        /// `reference_scale² = (amplification · preimage reference scale)²`.
+        reference_norm_squared: Option<f64>,
+    },
+}
+
 /// Configuration for the fixed-output-layout uniform butterfly schedulers
 /// [`schedule_merge_refine_uniform`] and
 /// [`schedule_merge_refine_uniform_on_lanes`].
@@ -125,6 +198,15 @@ pub enum AxisOrder {
 ///   certified leaf budget instead of `truncation`, and
 ///   [`MergeRefineReport::application_error_bound`] (`Some(bound)`) is
 ///   included in `error_bound` (see below).
+/// - `merge_budget` selects how the butterfly merges truncate each merged tree
+///   under [`OperatorApplication::Exact`]: [`MergeBudget::Norm`] (the default)
+///   applies `truncation`'s `svd_policy` per tree, while [`MergeBudget::Volume`]
+///   applies the volume-weighted absolute budget `cutoff · ‖F‖² · V_r / V` per
+///   output region, split equally over the merged trees that build it, drops
+///   regions whose assembled sum is negligible, and keeps
+///   `truncation.max_bond_dim` as the hard cap (see [`MergeBudget`]). The
+///   per-level budget total `cutoff · ‖F‖²` is visible in
+///   [`MergeRefineLevelReport::allocated_error_squared`].
 /// - `contraction.group_sum` (must be [`GroupSum::Exact`](crate::GroupSum::Exact))
 ///   and `contraction.group_sum_limit_bytes` govern exact sibling summation in
 ///   each butterfly group. `contraction.contraction` is validated upfront and
@@ -188,7 +270,8 @@ pub enum AxisOrder {
 /// ```
 /// use tensor4all_partitionedtreetn::{
 ///     reconstruction::{
-///         CoverageContract, MergePolicy, OperatorApplication, UniformMergeRefineOptions,
+///         CoverageContract, MergeBudget, MergePolicy, OperatorApplication,
+///         UniformMergeRefineOptions,
 ///     },
 ///     GroupSum, SumEngine, DEFAULT_GROUP_SUM_LIMIT_BYTES,
 /// };
@@ -212,6 +295,7 @@ pub enum AxisOrder {
 /// assert!(options.truncation.svd_policy().is_none());
 /// assert!(options.truncation.max_bond_dim().is_none());
 /// assert!(options.compute_error_bound);
+/// assert_eq!(options.merge_budget, MergeBudget::Norm);
 /// assert!(options.output_regions_by_spectator.is_none());
 /// assert!(options.tolerance.is_none());
 /// ```
@@ -248,6 +332,18 @@ pub struct UniformMergeRefineOptions<V> {
     /// Must remain `true` when both [`OperatorApplication::Certified`] and
     /// merge `truncation` are active so each merge job can enforce its budget.
     pub compute_error_bound: bool,
+    /// How the butterfly merges truncate each merged tree under
+    /// [`OperatorApplication::Exact`]: the `svd_policy` of `truncation` judged
+    /// per tree ([`MergeBudget::Norm`], the default), or the volume-weighted
+    /// absolute budget `cutoff · ‖F‖² · V_r / V` per output region, split over
+    /// the merged trees that build it ([`MergeBudget::Volume`]); see
+    /// [`MergeBudget`]. Stage 0 always keeps `truncation`, and
+    /// `truncation.max_bond_dim` stays the hard cap of every budgeted merge.
+    /// Dropped negligible regions are counted in
+    /// [`MergeRefineReport::dropped_terms`] and charged to
+    /// [`MergeRefineReport::error_bound`] only when `compute_error_bound` is
+    /// `true`.
+    pub merge_budget: MergeBudget,
     /// Optional per-spectator output-region filter.
     ///
     /// When `Some(map)`, each disjoint spectator cell is looked up in `map` by
@@ -291,6 +387,7 @@ impl<V> Default for UniformMergeRefineOptions<V> {
             contraction: PartitionedContractionOptions::default(),
             truncation: TruncationOptions::default(),
             compute_error_bound: true,
+            merge_budget: MergeBudget::Norm,
             output_regions_by_spectator: None,
             tolerance: None,
             axis_order: AxisOrder::Fused,
@@ -581,6 +678,14 @@ enum MergeBudgetMode {
     /// whose measured residual exceeds `budget` falls back to
     /// [`MergeExecution::truncate_toward_allowance`].
     Certified { budget: f64 },
+    /// `OperatorApplication::Exact` with
+    /// [`MergeBudget::Volume`](super::MergeBudget::Volume): every executed job
+    /// carries its share `budget_squared = B_r / J` of its region's
+    /// volume-weighted absolute squared discarded-weight budget, and truncates
+    /// with it as the absolute discarded-tail squared threshold at every local
+    /// SVD, under `options.truncation.max_bond_dim` as the hard cap. The drop
+    /// of a negligible region is decided after assembly, on the region sum.
+    Volume { budget_squared: f64 },
 }
 
 /// Static, lane-independent merge-allowance split across levels, disjoint
@@ -802,16 +907,25 @@ impl<'a> MergePlanVerifier<'a> {
     }
 }
 
-/// Plan static per-level (L1), per-output-region (L2), and per-job (L1) merge
-/// allowances purely from `geometry`, `filter`, and Stage 0 keys, independent
-/// of lane count and spectator batching.
-fn plan_merge_allowances<V>(
+/// Static, lane-independent record of the planned butterfly regions, sibling
+/// groups, and job counts of every level, walked from `geometry`, `filter`, and
+/// the Stage 0 level map before any tensor operation.
+struct PlannedRegionWalk {
+    planned_spectators: BTreeSet<usize>,
+    planned_regions: Vec<BTreeSet<OutputKey>>,
+    planned_job_counts: Vec<usize>,
+    planned_parent_inputs: HashMap<usize, Vec<BTreeSet<InputKey>>>,
+}
+
+/// Walk every planned child output region, per-region sibling group, and job
+/// count of the schedule purely from `geometry`, `filter`, and the Stage 0
+/// level map, independent of lane count and spectator batching.
+fn walk_planned_regions<V>(
     geometry: &ScheduleGeometry,
     output_depth: usize,
     filter: &OutputFilter,
     stage0_level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
-    merge_allowance: f64,
-) -> Result<MergeAllowancePlan>
+) -> Result<PlannedRegionWalk>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
@@ -868,6 +982,35 @@ where
         planned_parent_inputs.insert(spectator, per_slot_parents);
     }
 
+    Ok(PlannedRegionWalk {
+        planned_spectators,
+        planned_regions,
+        planned_job_counts,
+        planned_parent_inputs,
+    })
+}
+
+/// Plan static per-level (L1), per-output-region (L2), and per-job (L1) merge
+/// allowances purely from `geometry`, `filter`, and Stage 0 keys, independent
+/// of lane count and spectator batching.
+fn plan_merge_allowances<V>(
+    geometry: &ScheduleGeometry,
+    output_depth: usize,
+    filter: &OutputFilter,
+    stage0_level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
+    merge_allowance: f64,
+) -> Result<MergeAllowancePlan>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    let walk = walk_planned_regions(geometry, output_depth, filter, stage0_level)?;
+    let PlannedRegionWalk {
+        planned_spectators,
+        planned_regions,
+        planned_job_counts,
+        planned_parent_inputs,
+    } = walk;
+
     let active_levels = planned_regions.iter().filter(|r| !r.is_empty()).count();
     let mut level_allocations = Vec::with_capacity(output_depth);
     let mut region_allocations = Vec::with_capacity(output_depth);
@@ -892,6 +1035,196 @@ where
         planned_regions,
         planned_parent_inputs,
         planned_job_counts,
+    })
+}
+
+/// Static, lane-independent volume-weighted merge budget plan for
+/// [`MergeBudget::Volume`] runs.
+///
+/// Every child region at a level fixes the same per-axis output prefix depth,
+/// so all planned regions at a level share one free-output-bit factor and the
+/// volume share of region `r` in spectator cell `s` reduces to
+/// `V_r / V = vol_s / Σ_{s'} count_{slot, s'} · vol_{s'}`, where
+/// `count_{slot, s'}` is the number of planned regions of cell `s'` at level
+/// `slot`. The regions at a level are disjoint, so their region budgets
+/// `B_r = cutoff · ‖F‖² · V_r / V` sum to the level total `cutoff · ‖F‖²`.
+/// Region `r` is built by one job per planned parent sibling group, and each of
+/// its `J` jobs gets the equal share `B_r / J`, the split the certified
+/// allowance uses, so the job budgets of a level also sum to `cutoff · ‖F‖²`.
+struct MergeVolumePlan {
+    /// `cutoff · ‖F‖²`: the per-level total budget the volume shares split.
+    global_budget_squared: f64,
+    /// Per level, the region budget `B_r` of each spectator cell's regions;
+    /// empty when the level plans no region.
+    region_budgets_squared: Vec<HashMap<usize, f64>>,
+    planned_regions: Vec<BTreeSet<OutputKey>>,
+    /// Per spectator cell and level, the planned parent sibling groups whose
+    /// jobs build each child region.
+    planned_parent_inputs: HashMap<usize, Vec<BTreeSet<InputKey>>>,
+}
+
+impl MergeVolumePlan {
+    /// The absolute squared discarded-weight budget `B_r` of the assembled
+    /// output region `child_key` at level `slot`, against which the region's
+    /// summed jobs are judged negligible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::InvalidOptions`] when the level or
+    /// child region was not planned, which cannot happen when the run and the
+    /// plan walk the same geometry and filter.
+    fn region_budget_squared(&self, slot: usize, child_key: &OutputKey) -> Result<f64> {
+        let Some(planned) = self.planned_regions.get(slot) else {
+            return Err(invalid(
+                "executed butterfly merge level exceeds the volume merge budget plan",
+            ));
+        };
+        if !planned.contains(child_key) {
+            return Err(invalid(
+                "executed butterfly output region was not planned in the volume merge budget",
+            ));
+        }
+        self.region_budgets_squared[slot]
+            .get(&child_key.spectator)
+            .copied()
+            .ok_or_else(|| {
+                invalid("executed butterfly spectator was not planned in the volume merge budget")
+            })
+    }
+
+    /// The truncation budget `B_r / J` of the job that builds region
+    /// `child_key` at level `slot` from parent sibling group `parent_input`,
+    /// where `J` is the number of planned parent sibling groups of the region.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::InvalidOptions`] when the level, child
+    /// region, or parent sibling group was not planned.
+    fn job_budget_squared(
+        &self,
+        slot: usize,
+        child_key: &OutputKey,
+        parent_input: &InputKey,
+    ) -> Result<f64> {
+        let region_budget = self.region_budget_squared(slot, child_key)?;
+        let Some(parents) = self
+            .planned_parent_inputs
+            .get(&child_key.spectator)
+            .and_then(|per_slot| per_slot.get(slot))
+        else {
+            return Err(invalid(
+                "executed butterfly spectator was not planned in the volume merge budget",
+            ));
+        };
+        if !parents.contains(parent_input) {
+            return Err(invalid(
+                "executed butterfly sibling group was not planned in the volume merge budget",
+            ));
+        }
+        Ok(equal_l1_share(region_budget, parents.len()))
+    }
+}
+
+/// Free-spectator volume of spectator cell `cell`, in floating point: the
+/// product of the dimensions of `image`'s site indices that are neither
+/// selected (an input or output index of any axis) nor fixed by `cell`.
+///
+/// The count is purely combinatorial, so a cell with more free binary sites
+/// than a machine word has bits needs no checked integer product; it fails only
+/// when the product leaves the finite `f64` range (beyond about 1023 free binary
+/// sites).
+fn free_spectator_volume<V>(
+    geometry: &ScheduleGeometry,
+    cell: &Projector,
+    image: &SubDomainTreeTN<V>,
+) -> Result<f64>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    let selected: HashSet<&DynIndex> = geometry
+        .axes
+        .iter()
+        .flat_map(|axis| axis.inputs.iter().chain(axis.outputs.iter()))
+        .collect();
+    let mut volume = 1.0_f64;
+    for index in image.all_indices() {
+        if selected.contains(&index) || cell.is_projected_at(&index) {
+            continue;
+        }
+        if index.dim == 0 {
+            return Err(invalid(
+                "every spectator site index must have a positive dimension; cannot derive the volume share of the volume merge budget",
+            ));
+        }
+        volume = finite(volume * index.dim as f64)?;
+    }
+    Ok(volume)
+}
+
+/// Plan the per-region and per-job volume-weighted budgets of a
+/// [`MergeBudget::Volume`] run from `geometry`, `filter`, the Stage 0 level
+/// map, and the caller's a-priori reference squared norm, independent of lane
+/// count and spectator batching.
+///
+/// A spectator cell's free-spectator volume is measured once from the site
+/// indices of any of its Stage 0 images and the cell projector
+/// ([`free_spectator_volume`]). No pass over any assembled output happens.
+fn plan_merge_volume_budgets<V>(
+    geometry: &ScheduleGeometry,
+    output_depth: usize,
+    filter: &OutputFilter,
+    stage0_level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
+    global_budget_squared: f64,
+) -> Result<MergeVolumePlan>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let walk = walk_planned_regions(geometry, output_depth, filter, stage0_level)?;
+    let mut spectator_volumes: HashMap<usize, f64> = HashMap::with_capacity(stage0_level.len());
+    for (root_key, items) in stage0_level {
+        if let Some(image) = items.values().next() {
+            let cell = geometry.spectators.get(root_key.spectator).ok_or_else(|| {
+                invalid("a Stage 0 spectator cell is missing from the schedule geometry")
+            })?;
+            spectator_volumes.insert(
+                root_key.spectator,
+                free_spectator_volume(geometry, cell, image)?,
+            );
+        }
+    }
+    let mut region_budgets_squared = Vec::with_capacity(output_depth);
+    for regions in &walk.planned_regions {
+        let mut per_cell_counts: BTreeMap<usize, f64> = BTreeMap::new();
+        for region in regions {
+            *per_cell_counts.entry(region.spectator).or_insert(0.0) += 1.0;
+        }
+        let mut cells: Vec<(usize, f64)> = Vec::with_capacity(per_cell_counts.len());
+        let mut total = 0.0_f64;
+        for (spectator, count) in &per_cell_counts {
+            let volume = spectator_volumes
+                .get(spectator)
+                .copied()
+                .ok_or_else(|| {
+                    invalid(
+                        "a planned butterfly spectator has no Stage 0 volume in the volume merge budget",
+                    )
+                })?;
+            total = finite(total + count * volume)?;
+            cells.push((*spectator, volume));
+        }
+        let mut budgets = HashMap::with_capacity(cells.len());
+        for (spectator, volume) in cells {
+            if total > 0.0 {
+                budgets.insert(spectator, finite(global_budget_squared * volume / total)?);
+            }
+        }
+        region_budgets_squared.push(budgets);
+    }
+    Ok(MergeVolumePlan {
+        global_budget_squared,
+        region_budgets_squared,
+        planned_regions: walk.planned_regions,
+        planned_parent_inputs: walk.planned_parent_inputs,
     })
 }
 
@@ -933,6 +1266,10 @@ where
     compression_attempts: usize,
     compressions: usize,
     residual: f64,
+    /// Measured norm of the output region the volume merge budget dropped as
+    /// negligible, carried by the region's first outcome; `None` when nothing
+    /// was dropped.
+    dropped_region_norm: Option<f64>,
 }
 
 /// Per-patch Stage 0 job: apply the operator to one preimage patch and restrict
@@ -1088,6 +1425,7 @@ fn validate_uniform_knobs<V>(options: &UniformMergeRefineOptions<V>) -> Result<U
             ));
         }
     };
+    validate_merge_budget(application, options)?;
     if !matches!(
         options.contraction.resolved_group_sum(),
         crate::GroupSum::Exact(_)
@@ -1099,6 +1437,41 @@ fn validate_uniform_knobs<V>(options: &UniformMergeRefineOptions<V>) -> Result<U
     validate_contraction_options(&options.contraction.contraction)?;
     validate_truncation_options(&options.truncation)?;
     Ok(application)
+}
+
+/// Validate [`UniformMergeRefineOptions::merge_budget`] against the resolved
+/// `application`: the volume budget is exact-application only, and its
+/// caller-supplied numbers must mirror `truncate_adaptive_with_reference`
+/// (finite non-negative `cutoff`, finite positive `reference_norm_squared`).
+fn validate_merge_budget<V>(
+    application: UniformApplication,
+    options: &UniformMergeRefineOptions<V>,
+) -> Result<()> {
+    let MergeBudget::Volume {
+        cutoff,
+        reference_norm_squared,
+    } = options.merge_budget
+    else {
+        return Ok(());
+    };
+    if !matches!(application, UniformApplication::Exact) {
+        return Err(invalid(
+            "MergeBudget::Volume requires OperatorApplication::Exact; the certified application already carries its own absolute merge allowance",
+        ));
+    }
+    if !cutoff.is_finite() || cutoff < 0.0 {
+        return Err(invalid(
+            "MergeBudget::Volume cutoff must be finite and non-negative; pass a cutoff >= 0",
+        ));
+    }
+    if let Some(reference) = reference_norm_squared
+        && (!reference.is_finite() || reference <= 0.0)
+    {
+        return Err(invalid(
+            "MergeBudget::Volume reference_norm_squared must be finite and positive; pass the a-priori squared norm of the total output",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_uniform_depth_and_regions<V>(
@@ -1675,6 +2048,7 @@ where
             compression_attempts: 0,
             compressions: 0,
             residual: 0.0,
+            dropped_region_norm: None,
         });
     };
     let additions = restricted.len().saturating_sub(1);
@@ -1697,7 +2071,7 @@ where
     let mut compression_attempts = 0usize;
     let mut compressions = 0usize;
     let mut residual = 0.0_f64;
-    if options.is_truncating() {
+    if options.is_truncating() || matches!(budget_mode, MergeBudgetMode::Volume { .. }) {
         compression_attempts = 1;
         match budget_mode {
             MergeBudgetMode::Certified { budget } => {
@@ -1715,6 +2089,32 @@ where
                 }
                 if value.max_bond_dim() < transient {
                     compressions = 1;
+                }
+            }
+            MergeBudgetMode::Volume { budget_squared } => {
+                // The job spends its share `B_r / J` of the region budget at
+                // every local SVD (best effort, no per-edge split). Whether the
+                // region is negligible is judged later on the assembled region
+                // sum, by `drop_negligible_region_on_session`.
+                let policy = SvdTruncationPolicy::new(budget_squared)
+                    .with_absolute()
+                    .with_squared_values()
+                    .with_discarded_tail_sum();
+                let mut budget_truncation = TruncationOptions::default().with_svd_policy(policy);
+                if let Some(max_bond_dim) = options.truncation.max_bond_dim() {
+                    budget_truncation = budget_truncation.with_max_bond_dim(max_bond_dim);
+                }
+                let before = options.compute_error_bound.then(|| value.clone());
+                value.truncate_on_session(center, budget_truncation, session)?;
+                if value.max_bond_dim() < transient {
+                    compressions = 1;
+                }
+                if let Some(before) = before {
+                    // Measure the exact local truncation residual `‖before − value‖_F` on
+                    // the lane's explicit session so `report().error_bound` reports a
+                    // genuine finite L2 bound whenever truncation ran.
+                    residual = MergeExecution::Session(session)
+                        .difference_norm(before.data(), value.data())?;
                 }
             }
             MergeBudgetMode::Exact => {
@@ -1743,7 +2143,112 @@ where
         compression_attempts,
         compressions,
         residual,
+        dropped_region_norm: None,
     })
+}
+
+/// Drop the output region assembled from `outcomes` when it is negligible
+/// under its volume budget `budget_squared` (`B_r`).
+///
+/// `outcomes` are the executed jobs of one child region, one per parent sibling
+/// group. The region is negligible when the squared norm of their sum, the
+/// region's contribution to the assembled output, is at most `B_r`: the rule
+/// [`BudgetAllocation::Volume`](crate::BudgetAllocation::Volume) applies to an
+/// assembled output, so a region whose parents each fit `B_r` but whose sum
+/// does not survives. The sum is measured after the jobs truncated; a dropped
+/// region's norm is carried by its first outcome (counted even when zero), and
+/// with `options.compute_error_bound` it is added to that outcome's residual,
+/// which then together with the jobs' truncation residuals bounds the norm of
+/// the untruncated region sum.
+///
+/// The norm is measured in place, without cloning a stored tree: a single tree
+/// is canonicalized where it stands, and several trees are first summed exactly
+/// into a temporary tree.
+fn drop_negligible_region_on_session<V>(
+    outcomes: &mut [ButterflyOutcome<V>],
+    budget_squared: f64,
+    options: &UniformMergeRefineOptions<V>,
+    session: &mut Session<'_>,
+) -> Result<()>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut values: Vec<&mut SubDomainTreeTN<V>> = outcomes
+        .iter_mut()
+        .filter_map(|outcome| outcome.value.as_mut())
+        .collect();
+    let norm_squared = match values.as_mut_slice() {
+        [] => return Ok(()),
+        [single] => single.norm_squared_on_session(session)?,
+        several => {
+            let refs: Vec<&SubDomainTreeTN<V>> = several.iter().map(|value| &**value).collect();
+            SubDomainTreeTN::ensure_exact_sum_within(
+                &refs,
+                options.contraction.group_sum_limit_bytes,
+                "uniform merge-refine volume budget",
+            )?;
+            let engine = match options.contraction.resolved_group_sum() {
+                crate::GroupSum::Exact(engine) => engine,
+                _ => crate::SumEngine::default(),
+            };
+            let mut sum = SubDomainTreeTN::exact_sum_checked_on_session(&refs, engine, session)?;
+            sum.norm_squared_on_session(session)?
+        }
+    };
+    if norm_squared > budget_squared {
+        return Ok(());
+    }
+    let dropped_norm = finite(norm_squared.sqrt())?;
+    for outcome in outcomes.iter_mut() {
+        outcome.value = None;
+    }
+    if let Some(first) = outcomes.first_mut() {
+        first.dropped_region_norm = Some(dropped_norm);
+        if options.compute_error_bound {
+            first.residual = finite(first.residual + dropped_norm)?;
+        }
+    }
+    Ok(())
+}
+
+/// Apply [`drop_negligible_region_on_session`] to every child region of one
+/// executed level across `lanes`, keeping `outcomes` in canonical order.
+fn drop_negligible_regions_on_lanes<V>(
+    lanes: &mut TenferroLanes,
+    outcomes: Vec<ButterflyOutcome<V>>,
+    volume: &MergeVolumePlan,
+    slot: usize,
+    options: &UniformMergeRefineOptions<V>,
+) -> Result<Vec<ButterflyOutcome<V>>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut regions: BTreeMap<OutputKey, Vec<ButterflyOutcome<V>>> = BTreeMap::new();
+    for outcome in outcomes {
+        regions
+            .entry(outcome.child_key.clone())
+            .or_default()
+            .push(outcome);
+    }
+    let region_jobs = regions
+        .into_iter()
+        .map(|(child_key, outcomes)| {
+            Ok((outcomes, volume.region_budget_squared(slot, &child_key)?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let judged = run_jobs_on_lanes_lpt(
+        lanes,
+        region_jobs,
+        None,
+        |(outcomes, _)| {
+            WorkCost::sum_subdomains(outcomes.iter().filter_map(|outcome| outcome.value.as_ref()))
+        },
+        |(mut outcomes, budget_squared), session| {
+            drop_negligible_region_on_session(&mut outcomes, budget_squared, options, session)?;
+            Ok(outcomes)
+        },
+    )?;
+    Ok(judged.into_iter().flatten().collect())
 }
 
 struct LevelAssembly<V>
@@ -1758,6 +2263,7 @@ where
     batch_regions: BTreeSet<OutputKey>,
     region_errors: Vec<(OutputKey, f64)>,
     had_empty_projection: bool,
+    dropped_terms: usize,
 }
 
 fn assemble_level<V>(
@@ -1773,6 +2279,7 @@ where
     let mut level_additions = 0usize;
     let mut level_compression_attempts = 0usize;
     let mut level_compressions = 0usize;
+    let mut level_dropped_terms = 0usize;
     let mut had_empty_projection = false;
     for outcome in outcomes {
         counters.projections = checked_add(counters.projections, outcome.projections)?;
@@ -1787,6 +2294,11 @@ where
         level_compression_attempts =
             checked_add(level_compression_attempts, outcome.compression_attempts)?;
         level_compressions = checked_add(level_compressions, outcome.compressions)?;
+        if let Some(dropped_norm) = outcome.dropped_region_norm {
+            counters.dropped_terms = checked_add(counters.dropped_terms, 1)?;
+            counters.dropped_error = finite(counters.dropped_error.hypot(dropped_norm))?;
+            level_dropped_terms = checked_add(level_dropped_terms, 1)?;
+        }
         batch_regions.insert(outcome.child_key.clone());
         if outcome.residual > 0.0 {
             let entry = region_errors
@@ -1812,6 +2324,7 @@ where
         batch_regions,
         region_errors: region_errors.into_iter().collect(),
         had_empty_projection,
+        dropped_terms: level_dropped_terms,
     })
 }
 
@@ -1878,8 +2391,8 @@ where
         applied_operator_count,
         additions: counters.additions,
         projections: counters.projections,
-        dropped_terms: 0,
-        dropped_error: 0.0,
+        dropped_terms: counters.dropped_terms,
+        dropped_error: counters.dropped_error,
         compression_attempts: counters.compression_attempts,
         compressions: counters.compressions,
         work_items_per_level,
@@ -1910,9 +2423,9 @@ where
 /// `options.output_regions_by_spectator` when set), so the
 /// butterfly plan and target layout are unique and nothing is ever sized to an
 /// unsplit network (`stopped_regions == 0`). Each butterfly sibling group is
-/// summed in canonical `InputKey` order using the resolved [`GroupSum::Exact`]
-/// engine in `options.contraction` within
-/// `options.contraction.group_sum_limit_bytes`.
+/// summed in canonical `InputKey` order using the resolved
+/// [`GroupSum::Exact`](crate::GroupSum::Exact) engine in `options.contraction`
+/// within `options.contraction.group_sum_limit_bytes`.
 ///
 /// Under [`OperatorApplication::Exact`] (`options.tolerance == None`), when
 /// `options.truncation` sets a policy or bond cap, it bounds both Stage 0 leaf
@@ -1921,7 +2434,12 @@ where
 /// merge-level truncation error (`0.0` when no butterfly truncation runs or
 /// when `options.compute_error_bound` is `false`), leaving Stage 0 leaf
 /// truncation unmeasured (`application_error_bound == None` when Stage 0
-/// truncates, `Some(0.0)` when untruncated).
+/// truncates, `Some(0.0)` when untruncated). With
+/// [`options.merge_budget`](UniformMergeRefineOptions::merge_budget) set to
+/// [`MergeBudget::Volume`] the butterfly merges instead truncate against their
+/// volume-weighted absolute budgets, drop negligible output regions, and leave
+/// Stage 0 and the `max_bond_dim` cap of `options.truncation` unchanged; see
+/// [`MergeBudget`].
 ///
 /// Under [`OperatorApplication::Certified { share, memory_limit }`](OperatorApplication::Certified)
 /// (chain preimages only, with `options.tolerance = Some(tolerance)`), the
@@ -2078,7 +2596,10 @@ where
 /// truncation is unmeasured (`application_error_bound == None` when Stage 0
 /// truncates, `Some(0.0)` when untruncated), so
 /// `error_bound` can be `0.0` at `output_depth = Some(0)` even when Stage 0
-/// truncates.
+/// truncates. With [`MergeBudget::Volume`] the butterfly merges truncate
+/// against volume-weighted absolute budgets and drop negligible output regions;
+/// see [`MergeBudget`] and
+/// [`UniformMergeRefineOptions::merge_budget`].
 ///
 /// Under [`OperatorApplication::Certified { share, memory_limit }`](OperatorApplication::Certified)
 /// (chain preimages only, with `options.tolerance = Some(tolerance)`), the
@@ -2396,6 +2917,40 @@ where
             )?)
         }
     };
+    // Volume merge budgets need only a-priori references: the caller-supplied
+    // reference squared norm, or the pinned reference scale squared. No pass
+    // over the total output happens mid-schedule; the volume shares come from
+    // the schedule geometry and the Stage 0 trees.
+    let volume_plan = match (&plan.application, options.merge_budget) {
+        (
+            UniformApplication::Exact,
+            MergeBudget::Volume {
+                cutoff,
+                reference_norm_squared,
+            },
+        ) => {
+            let reference = match reference_norm_squared {
+                Some(value) => value,
+                None => {
+                    let pinned = finite(scale * scale)?;
+                    if !pinned.is_finite() || pinned <= 0.0 {
+                        return Err(invalid(
+                            "MergeBudget::Volume needs a positive reference squared norm, but the pinned reference scale is zero; pass reference_norm_squared explicitly",
+                        ));
+                    }
+                    pinned
+                }
+            };
+            Some(plan_merge_volume_budgets(
+                &plan.geometry,
+                plan.output_depth,
+                &plan.filter,
+                &level,
+                finite(cutoff * reference)?,
+            )?)
+        }
+        _ => None,
+    };
 
     let stage0_live_items: usize = level.values().map(BTreeMap::len).sum();
     let stage0_pruned_spectators = (0..plan.geometry.spectators.len())
@@ -2412,6 +2967,7 @@ where
     let mut level_additions = vec![0usize; plan.output_depth];
     let mut level_compression_attempts = vec![0usize; plan.output_depth];
     let mut level_compressions = vec![0usize; plan.output_depth];
+    let mut level_dropped_terms = vec![0usize; plan.output_depth];
     let mut level_region_errors: Vec<Vec<f64>> = vec![Vec::new(); plan.output_depth];
 
     let final_level = if plan.output_depth == 0 {
@@ -2467,6 +3023,17 @@ where
                             .zip(budgets)
                             .map(|(job, budget)| (job, MergeBudgetMode::Certified { budget }))
                             .collect()
+                    } else if let Some(volume) = &volume_plan {
+                        jobs.into_iter()
+                            .map(|job| {
+                                let budget_squared = volume.job_budget_squared(
+                                    slot,
+                                    &job.child_key,
+                                    &job.parent_input,
+                                )?;
+                                Ok((job, MergeBudgetMode::Volume { budget_squared }))
+                            })
+                            .collect::<Result<Vec<_>>>()?
                     } else {
                         jobs.into_iter()
                             .map(|job| (job, MergeBudgetMode::Exact))
@@ -2506,6 +3073,12 @@ where
                 .into_iter()
                 .flatten()
                 .collect();
+                let outcomes = match &volume_plan {
+                    Some(volume) => {
+                        drop_negligible_regions_on_lanes(lanes, outcomes, volume, slot, options)?
+                    }
+                    None => outcomes,
+                };
                 let assembled = assemble_level(outcomes, &mut counters)?;
                 if let Some(verifier) = &mut merge_plan_verifier {
                     verifier.record_level_regions(
@@ -2539,6 +3112,8 @@ where
                 )?;
                 level_compressions[slot] =
                     checked_add(level_compressions[slot], assembled.compressions)?;
+                level_dropped_terms[slot] =
+                    checked_add(level_dropped_terms[slot], assembled.dropped_terms)?;
                 level_region_errors[slot]
                     .extend(assembled.region_errors.into_iter().map(|(_, err)| err));
                 batch_level = assembled.next;
@@ -2585,10 +3160,25 @@ where
             } else {
                 (0.0, 0.0, 0.0, 0.0, 0.0)
             };
+        // The volume budget splits its whole per-level total `cutoff · ‖F‖²`
+        // over the level's planned regions. It is a squared discarded-weight
+        // quantity, so it is reported apart from the L2 allowance fields.
+        let allocated_error_squared = match &volume_plan {
+            Some(volume)
+                if volume
+                    .region_budgets_squared
+                    .get(slot)
+                    .is_some_and(|budgets| !budgets.is_empty()) =>
+            {
+                volume.global_budget_squared
+            }
+            _ => 0.0,
+        };
         level_reports.push(MergeRefineLevelReport {
             level: slot + 1,
             merging_levels_left: None,
             allocated_error,
+            allocated_error_squared,
             error_bound: level_error_bound,
             remaining_before,
             remaining_after,
@@ -2597,7 +3187,7 @@ where
             additions: level_additions[slot],
             compression_attempts: level_compression_attempts[slot],
             compressions: level_compressions[slot],
-            dropped_terms: 0,
+            dropped_terms: level_dropped_terms[slot],
         });
     }
     let total_error_bound = finite(application_error + merge_error_bound)?;

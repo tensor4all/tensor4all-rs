@@ -469,3 +469,251 @@ fn merge_plan_verifier_enforces_exact_unit_correspondence_and_rejects_drops_or_d
         )
         .is_err());
 }
+
+#[test]
+fn merge_volume_plan_job_budget_looks_up_planned_regions_and_rejects_unplanned() {
+    let r0 = OutputKey {
+        spectator: 0,
+        prefix: vec![(1, 0)],
+    };
+    let r1 = OutputKey {
+        spectator: 1,
+        prefix: vec![(1, 1)],
+    };
+    let r_unplanned = OutputKey {
+        spectator: 2,
+        prefix: vec![(1, 0)],
+    };
+    let p0: InputKey = vec![(0, 0)];
+    let p1: InputKey = vec![(0, 1)];
+    let p_unplanned: InputKey = vec![(1, 1)];
+    let plan = MergeVolumePlan {
+        global_budget_squared: 1.0,
+        // Region volumes 1:3 over the two cells: cell 0 gets 1/4, cell 1 3/4.
+        region_budgets_squared: vec![HashMap::from([(0usize, 0.25), (1usize, 0.75)])],
+        planned_regions: vec![BTreeSet::from([r0.clone(), r1.clone()])],
+        // Cell 0 builds its region from one parent group, cell 1 from two.
+        planned_parent_inputs: HashMap::from([
+            (0usize, vec![BTreeSet::from([p0.clone()])]),
+            (1usize, vec![BTreeSet::from([p0.clone(), p1.clone()])]),
+        ]),
+    };
+    assert!((plan.region_budget_squared(0, &r0).unwrap() - 0.25).abs() < 1e-15);
+    assert!((plan.region_budget_squared(0, &r1).unwrap() - 0.75).abs() < 1e-15);
+    assert!((plan.job_budget_squared(0, &r0, &p0).unwrap() - 0.25).abs() < 1e-15);
+    assert!((plan.job_budget_squared(0, &r1, &p0).unwrap() - 0.375).abs() < 1e-15);
+    assert!((plan.job_budget_squared(0, &r1, &p1).unwrap() - 0.375).abs() < 1e-15);
+    // Unplanned spectator, region, level, and parent group are rejected.
+    assert!(plan.region_budget_squared(0, &r_unplanned).is_err());
+    assert!(plan.region_budget_squared(1, &r0).is_err());
+    assert!(plan.job_budget_squared(0, &r_unplanned, &p0).is_err());
+    assert!(plan.job_budget_squared(1, &r0, &p0).is_err());
+    assert!(plan.job_budget_squared(0, &r0, &p1).is_err());
+    assert!(plan.job_budget_squared(0, &r0, &p_unplanned).is_err());
+}
+
+/// A bond-dimension-one chain over `sites`, every site tensor `[1, 1]`.
+fn product_chain(sites: &[DynIndex]) -> SubDomainTreeTN<usize> {
+    use tensor4all_treetn::TreeTN;
+
+    let bonds: Vec<DynIndex> = (1..sites.len()).map(|_| DynIndex::new_dyn(1)).collect();
+    let tensors: Vec<IdxTensor> = sites
+        .iter()
+        .enumerate()
+        .map(|(position, site)| {
+            let mut indices = Vec::with_capacity(3);
+            if position > 0 {
+                indices.push(bonds[position - 1].clone());
+            }
+            indices.push(site.clone());
+            if position + 1 < sites.len() {
+                indices.push(bonds[position].clone());
+            }
+            IdxTensor::from_dense_compact(indices, vec![1.0, 1.0]).expect("site tensor")
+        })
+        .collect();
+    let tree = TreeTN::from_tensors(tensors, (0..sites.len()).collect()).expect("chain");
+    SubDomainTreeTN::from_treetn(tree).expect("free subdomain")
+}
+
+/// Stage 0 level of one free spectator cell over a one-axis, two-bit selection
+/// with four singleton input patches, each image carrying the two selected
+/// sites and `spectator_sites` free binary spectator sites.
+///
+/// Level 1 refines the root into two child regions and groups the four input
+/// keys into `J = 2` parent sibling groups; level 2 has four child regions and
+/// `J = 1`.
+fn two_bit_stage0_level(
+    spectator_sites: usize,
+) -> (
+    ScheduleGeometry,
+    BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<usize>>>,
+) {
+    let selection: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let mut geometry = ScheduleGeometry::new(&selection, None).expect("geometry");
+    geometry.spectators = vec![Projector::new()];
+    let sites: Vec<DynIndex> = selection
+        .iter()
+        .cloned()
+        .chain((0..spectator_sites).map(|_| DynIndex::new_dyn(2)))
+        .collect();
+    let image = product_chain(&sites);
+    let items: BTreeMap<InputKey, SubDomainTreeTN<usize>> = (0..4usize)
+        .map(|value| (vec![(2usize, value)], image.clone()))
+        .collect();
+    let level = BTreeMap::from([(geometry.root_output(0), items)]);
+    (geometry, level)
+}
+
+/// Sum of the planned volume job budgets of every `(child region, parent
+/// sibling group)` unit at each level, with the unit count.
+fn planned_job_budget_sums(
+    geometry: &ScheduleGeometry,
+    level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<usize>>>,
+    plan: &MergeVolumePlan,
+) -> Vec<(f64, usize)> {
+    let walk = walk_planned_regions(geometry, 2, &OutputFilter::All, level).expect("walk");
+    (0..2)
+        .map(|slot| {
+            let mut sum = 0.0_f64;
+            let mut units = 0usize;
+            for region in &walk.planned_regions[slot] {
+                for parent in &walk.planned_parent_inputs[&region.spectator][slot] {
+                    sum += plan
+                        .job_budget_squared(slot, region, parent)
+                        .expect("job budget");
+                    units += 1;
+                }
+            }
+            (sum, units)
+        })
+        .collect()
+}
+
+#[test]
+fn merge_volume_plan_splits_each_region_budget_over_its_parent_sibling_groups() {
+    let (geometry, level) = two_bit_stage0_level(0);
+    let global_budget_squared = 0.75;
+    let plan = plan_merge_volume_budgets(
+        &geometry,
+        2,
+        &OutputFilter::All,
+        &level,
+        global_budget_squared,
+    )
+    .expect("volume plan");
+    let sums = planned_job_budget_sums(&geometry, &level, &plan);
+    // Level 1: two regions x J = 2 parents; level 2: four regions x J = 1.
+    assert_eq!(
+        sums.iter().map(|&(_, units)| units).collect::<Vec<_>>(),
+        [4, 4]
+    );
+    for (slot, &(sum, _)) in sums.iter().enumerate() {
+        assert!(
+            sum <= global_budget_squared && global_budget_squared - sum <= 1e-15,
+            "level {} job budgets sum to {sum}, expected cutoff * ||F||^2 = {global_budget_squared}",
+            slot + 1
+        );
+    }
+}
+
+#[test]
+fn merge_volume_plan_measures_free_spectator_volume_beyond_64_binary_sites() {
+    // 66 free binary spectator sites: the volume 2^68 of every image overflows
+    // a machine word, so the share must be measured in floating point.
+    let (geometry, level) = two_bit_stage0_level(66);
+    let plan = plan_merge_volume_budgets(&geometry, 2, &OutputFilter::All, &level, 1.0)
+        .expect("volume plan beyond 64 free binary sites");
+    let sums = planned_job_budget_sums(&geometry, &level, &plan);
+    for (slot, &(sum, _)) in sums.iter().enumerate() {
+        assert!(
+            sum <= 1.0 && 1.0 - sum <= 1e-15,
+            "level {} job budgets sum to {sum}, expected 1",
+            slot + 1
+        );
+    }
+}
+
+/// One executed butterfly job of region `child_key` whose merged tree is the
+/// single-site vector `values` over `site`.
+fn butterfly_outcome(
+    child_key: &OutputKey,
+    parent: usize,
+    site: &DynIndex,
+    values: [f64; 2],
+) -> ButterflyOutcome<usize> {
+    use tensor4all_treetn::TreeTN;
+
+    let tensor = IdxTensor::from_dense_compact(vec![site.clone()], values.to_vec()).expect("site");
+    let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).expect("tree");
+    ButterflyOutcome {
+        child_key: child_key.clone(),
+        parent_input: vec![(1, parent)],
+        value: Some(SubDomainTreeTN::from_treetn(tree).expect("subdomain")),
+        projections: 1,
+        additions: 0,
+        max_transient_bond_dim: 1,
+        compression_attempts: 1,
+        compressions: 0,
+        residual: 0.0,
+        dropped_region_norm: None,
+    }
+}
+
+/// Run `drop_negligible_region_on_session` on one serial lane.
+fn drop_region(
+    outcomes: Vec<ButterflyOutcome<usize>>,
+    budget_squared: f64,
+) -> Vec<ButterflyOutcome<usize>> {
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).expect("single lane");
+    let options = UniformMergeRefineOptions::<usize>::default();
+    let mut processed = run_jobs_on_lanes(&mut lanes, vec![outcomes], |mut outcomes, session| {
+        drop_negligible_region_on_session(&mut outcomes, budget_squared, &options, session)?;
+        Ok(outcomes)
+    })
+    .expect("region drop");
+    processed.pop().expect("one region")
+}
+
+#[test]
+fn volume_region_drop_judges_the_assembled_region_sum_not_each_parent() {
+    let site = DynIndex::new_dyn(2);
+    let region = OutputKey {
+        spectator: 0,
+        prefix: vec![(1, 0)],
+    };
+    let budget_squared = 1.0;
+
+    // Four parents, each of squared norm 0.5 <= budget, add coherently to the
+    // region sum [2, 2] of squared norm 8 > budget: the region survives.
+    let kept = drop_region(
+        (0..4)
+            .map(|parent| butterfly_outcome(&region, parent, &site, [0.5, 0.5]))
+            .collect(),
+        budget_squared,
+    );
+    assert!(
+        kept.iter().all(|outcome| outcome.value.is_some()),
+        "a region whose sum exceeds its budget must survive although every parent fits it"
+    );
+    assert!(kept
+        .iter()
+        .all(|outcome| outcome.dropped_region_norm.is_none()));
+
+    // Two parents, each of squared norm 2 > budget, cancel to a zero region
+    // sum: the region is dropped, and the zero-norm drop is still counted.
+    let dropped = drop_region(
+        vec![
+            butterfly_outcome(&region, 0, &site, [1.0, 1.0]),
+            butterfly_outcome(&region, 1, &site, [-1.0, -1.0]),
+        ],
+        budget_squared,
+    );
+    assert!(dropped.iter().all(|outcome| outcome.value.is_none()));
+    assert_eq!(dropped[0].dropped_region_norm, Some(0.0));
+    let mut counters = MergeCounters::default();
+    let assembled = assemble_level(dropped, &mut counters).expect("assemble");
+    assert_eq!(assembled.dropped_terms, 1);
+    assert_eq!(counters.dropped_terms, 1);
+    assert_eq!(counters.dropped_error, 0.0);
+}
