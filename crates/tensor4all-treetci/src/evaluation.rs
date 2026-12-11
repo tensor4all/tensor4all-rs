@@ -2,7 +2,8 @@
 
 use crate::assemble::MultiIndex;
 use crate::batch::{assemble_candidate_points, candidate_entries};
-use crate::{GlobalIndexBatch, TreeTciResult};
+use crate::batch_evaluator::{CandidateEntries, CandidateRequest, CandidateSide};
+use crate::{GlobalIndexBatch, TreeTciBatchEvaluator, TreeTciResult};
 use tensor4all_core::{ColMajorArrayRef, LeftSide, MultiIndexCache, RightSide, SideKeys};
 use tensor4all_tensorbackend::{BackendLinalgError, FullPivLuScalar};
 use tensor4all_treetn::interpolation::EvalContext;
@@ -121,9 +122,29 @@ pub(crate) trait BatchExecution<T: FullPivLuScalar> {
         let CandidateSides::Points { buffer } = sides else {
             anyhow::bail!("this execution cannot serve keyed candidate entries");
         };
+        if self.serves_candidates() {
+            return call_candidate_range(self, n_sites, left, right, start, count);
+        }
         let entries = candidate_entries(start, count, left.1.len());
         let data = assemble_candidate_points(buffer, n_sites, left, right, entries, count)?;
         self.call(GlobalIndexBatch::new(data, n_sites, count)?)
+    }
+
+    /// Whether candidate matrices go to [`Self::call_candidates`] as requests
+    /// rather than as assembled points.
+    ///
+    /// Only the structured route does; with the memo off, a matrix is then one
+    /// [`CandidateEntries::All`] request instead of 65,536-point chunks.
+    fn serves_candidates(&self) -> bool {
+        false
+    }
+
+    /// Evaluate the entries of one candidate matrix named by `request`.
+    ///
+    /// The default assembles the points and calls [`Self::call`], as
+    /// [`CandidateRequest::evaluate_as_points`] does.
+    fn call_candidates(&mut self, request: CandidateRequest<'_>) -> anyhow::Result<Vec<T>> {
+        request.evaluate_as_points(|batch| self.call(batch))
     }
 
     /// Solve `T * P = Pi1` for the materialization, on this owner's route.
@@ -197,6 +218,113 @@ impl<T: FullPivLuScalar> BatchExecution<T> for Compatibility<'_, T> {
     fn session(&mut self) -> Option<&mut dyn tenferro_tensor::Engine> {
         None
     }
+}
+
+/// The structured route: a caller's [`TreeTciBatchEvaluator`] and the
+/// process-global solve.
+///
+/// Flat batches go to [`TreeTciBatchEvaluator::evaluate_points`], candidate
+/// matrices to [`TreeTciBatchEvaluator::evaluate_candidates`]; the solve is the
+/// compatibility route, as for the flat context-free entries.
+pub(crate) struct Structured<'a, E> {
+    evaluator: &'a mut E,
+}
+
+impl<'a, E> Structured<'a, E> {
+    pub(crate) fn new(evaluator: &'a mut E) -> Self {
+        Self { evaluator }
+    }
+}
+
+impl<T, E> BatchExecution<T> for Structured<'_, E>
+where
+    T: FullPivLuScalar,
+    E: TreeTciBatchEvaluator<T>,
+{
+    fn call(&mut self, batch: GlobalIndexBatch<'_>) -> anyhow::Result<Vec<T>> {
+        self.evaluator.evaluate_points(batch).map_err(Into::into)
+    }
+
+    fn serves_candidates(&self) -> bool {
+        true
+    }
+
+    fn call_candidates(&mut self, request: CandidateRequest<'_>) -> anyhow::Result<Vec<T>> {
+        self.evaluator
+            .evaluate_candidates(request)
+            .map_err(Into::into)
+    }
+
+    fn solve_right_full_piv_lu(
+        &mut self,
+        lhs_values: &[T],
+        lhs_rows: usize,
+        lhs_cols: usize,
+        pivot_values: &[T],
+        pivot_rows: usize,
+        pivot_cols: usize,
+    ) -> std::result::Result<Vec<T>, BackendLinalgError> {
+        tensor4all_core::legacy::solve_right_full_piv_lu(
+            lhs_values,
+            lhs_rows,
+            lhs_cols,
+            pivot_values,
+            pivot_rows,
+            pivot_cols,
+        )
+    }
+
+    fn session(&mut self) -> Option<&mut dyn tenferro_tensor::Engine> {
+        None
+    }
+}
+
+/// The two sides of an edge candidate matrix as a structured request's sides.
+fn candidate_sides_of<'a>(
+    left: (&'a [usize], &'a [MultiIndex]),
+    right: (&'a [usize], &'a [MultiIndex]),
+) -> (CandidateSide<'a>, CandidateSide<'a>) {
+    (
+        CandidateSide {
+            sites: left.0,
+            candidates: left.1,
+        },
+        CandidateSide {
+            sites: right.0,
+            candidates: right.1,
+        },
+    )
+}
+
+/// Request `count` consecutive entries of a candidate matrix from a structured
+/// execution: the whole matrix as [`CandidateEntries::All`], any other range as
+/// its pairs.
+fn call_candidate_range<T, X>(
+    execution: &mut X,
+    n_sites: usize,
+    left: (&[usize], &[MultiIndex]),
+    right: (&[usize], &[MultiIndex]),
+    start: usize,
+    count: usize,
+) -> anyhow::Result<Vec<T>>
+where
+    T: FullPivLuScalar,
+    X: BatchExecution<T> + ?Sized,
+{
+    let (left_side, right_side) = candidate_sides_of(left, right);
+    let whole = start == 0 && Some(count) == left.1.len().checked_mul(right.1.len());
+    if whole {
+        let request = CandidateRequest::new(n_sites, left_side, right_side, CandidateEntries::All);
+        return execution.call_candidates(request);
+    }
+    let pairs: Vec<(usize, usize)> = candidate_entries(start, count, left.1.len()).collect();
+    let request = CandidateRequest::new(
+        n_sites,
+        left_side,
+        right_side,
+        CandidateEntries::Pairs(&pairs),
+    );
+    execution.call_candidates(request)
 }
 
 /// The explicit route: a caller-owned [`EvalContext`] and a context-taking evaluator.
@@ -492,6 +620,16 @@ where
     ) -> anyhow::Result<Vec<T>> {
         self.requested = self.requested.saturating_add(count);
         match sides {
+            // No memo, structured source: the chunk (the whole matrix, see
+            // `evaluate_candidate_matrix`) as one request.
+            CandidateSides::Points { .. } if self.source.serves_candidates() => {
+                let values =
+                    call_candidate_range(&mut *self.source, n_sites, left, right, start, count)?;
+                if values.len() == count {
+                    self.evaluated = self.evaluated.saturating_add(count);
+                }
+                Ok(values)
+            }
             // No memo: assemble the chunk and evaluate it as one batch.
             CandidateSides::Points { buffer } => {
                 let entries = candidate_entries(start, count, left.1.len());
@@ -510,27 +648,42 @@ where
                 };
                 let requests: Vec<(usize, usize)> =
                     candidate_entries(start, count, left_keys.len()).collect();
+                let n_matrix = left.1.len().checked_mul(right.1.len());
                 let source = &mut self.source;
                 let evaluated = &mut self.evaluated;
                 cache
                     .evaluate_keyed(left_keys, right_keys, &requests, |misses| {
-                        let data = assemble_candidate_points(
-                            buffer,
-                            n_sites,
-                            left,
-                            right,
-                            misses.iter().copied(),
-                            misses.len(),
-                        )?;
-                        let batch = GlobalIndexBatch::new(data, n_sites, misses.len())?;
-                        let values = source.call(batch)?;
+                        let values = if source.serves_candidates() {
+                            // The distinct misses, in first-occurrence order. When
+                            // every entry of the matrix missed, they are the whole
+                            // matrix in left-fastest order, so the request is `All`.
+                            let (left_side, right_side) = candidate_sides_of(left, right);
+                            let entries = if Some(misses.len()) == n_matrix {
+                                CandidateEntries::All
+                            } else {
+                                CandidateEntries::Pairs(misses)
+                            };
+                            source.call_candidates(CandidateRequest::new(
+                                n_sites, left_side, right_side, entries,
+                            ))?
+                        } else {
+                            let data = assemble_candidate_points(
+                                buffer,
+                                n_sites,
+                                left,
+                                right,
+                                misses.iter().copied(),
+                                misses.len(),
+                            )?;
+                            source.call(GlobalIndexBatch::new(data, n_sites, misses.len())?)?
+                        };
                         anyhow::ensure!(
-                            values.len() == batch.n_points(),
+                            values.len() == misses.len(),
                             "target function returned {} values for {} evaluated points",
                             values.len(),
-                            batch.n_points()
+                            misses.len()
                         );
-                        *evaluated = evaluated.saturating_add(batch.n_points());
+                        *evaluated = evaluated.saturating_add(misses.len());
                         Ok(values)
                     })
                     .map_err(|error| match error {
@@ -562,6 +715,14 @@ where
 
     fn session(&mut self) -> Option<&mut dyn tenferro_tensor::Engine> {
         self.source.session()
+    }
+
+    fn serves_candidates(&self) -> bool {
+        self.source.serves_candidates()
+    }
+
+    fn call_candidates(&mut self, request: CandidateRequest<'_>) -> anyhow::Result<Vec<T>> {
+        self.source.call_candidates(request)
     }
 
     fn stats(&self) -> TreeTciEvaluationStats {

@@ -77,6 +77,8 @@ pub mod api;
 pub mod assemble;
 /// Batch views for global site-order evaluation.
 pub mod batch;
+/// Structured evaluation of candidate matrices.
+pub mod batch_evaluator;
 pub mod error;
 mod evaluation;
 /// Automatic global pivot search for the optimization loop.
@@ -104,11 +106,14 @@ pub mod visitor;
 mod test_support;
 
 pub use api::{
-    crossinterpolate2, crossinterpolate2_in, crossinterpolate2_with_rng,
-    crossinterpolate2_with_rng_in, TreeTciRunResult,
+    crossinterpolate2, crossinterpolate2_in, crossinterpolate2_with_evaluator,
+    crossinterpolate2_with_rng, crossinterpolate2_with_rng_in, TreeTciRunResult,
 };
 pub use assemble::MultiIndex;
 pub use batch::GlobalIndexBatch;
+pub use batch_evaluator::{
+    CandidateEntries, CandidateRequest, CandidateSide, TreeTciBatchEvaluator,
+};
 pub use error::{Result as TreeTciResult, TreeTciError};
 pub use evaluation::{TreeTciEvaluationMemo, TreeTciEvaluationStats};
 pub use globalpivot::{find_global_pivots, find_global_pivots_with_rng};
