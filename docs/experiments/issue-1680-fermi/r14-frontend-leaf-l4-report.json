@@ -1,0 +1,30 @@
+{
+  "mode": "measure",
+  "cmd": "env RAYON_NUM_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 BLAS_NUM_THREADS=1 HDF5_USE_FILE_LOCKING=FALSE target/release/examples/benchmark_fermi_lanes bench target/fermi-1680-validation/r14 4 frontend-leaf target/fermi-1680-validation/r14-frontend-leaf-l4.sig",
+  "label": null,
+  "cpus": "8-15",
+  "mem_limit": 8589934592,
+  "started": "2026-12-08T20:38:24+0100",
+  "pre_guard": {
+    "ok": true,
+    "mean_busy": 0.0017,
+    "peak_busy": 0.02
+  },
+  "exit": 0,
+  "wall_sec": 93.01,
+  "mem_peak": 2827841536,
+  "mem_peak_anon_sampled": 1646034944,
+  "oom_kills": 0,
+  "verdict": "CLEAN",
+  "reasons": [],
+  "job_cpu_sec": 330.38,
+  "foreign_cpu_sec_on_measure_cpus": 0.59,
+  "foreign_frac": 0.0008,
+  "others_busy_cpus": 0.28,
+  "mem_stall_frac": 0.0,
+  "thresholds": {
+    "foreign_frac": 0.03,
+    "others_busy_cpus": 1.0,
+    "mem_stall_frac": 0.01
+  }
+}

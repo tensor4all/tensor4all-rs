@@ -1,6 +1,77 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Barrier,
+    },
+};
 use tenferro_cpu::CpuEngine;
+use tensor4all_treetn::TreeTN;
+
+#[test]
+fn run_jobs_on_lanes_lpt_respects_parallel_limit_and_restores_canonical_order() {
+    let mut lanes = TenferroLanes::new((0..4).map(|_| CpuEngine::serial()).collect())
+        .expect("four serial lanes");
+    let rendezvous = Arc::new(Barrier::new(2));
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+
+    let results = run_jobs_on_lanes_lpt(
+        &mut lanes,
+        vec![0, 1, 2, 3],
+        NonZeroUsize::new(2),
+        |_| WorkCost::ZERO,
+        |index, _| {
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(current, Ordering::SeqCst);
+            rendezvous.wait();
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok(index * index)
+        },
+    )
+    .expect("bounded LPT dispatch");
+
+    assert_eq!(results, vec![0, 1, 4, 9]);
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn run_jobs_on_lanes_lpt_keeps_first_error_canonical_across_batches() {
+    let mut lanes = TenferroLanes::new((0..2).map(|_| CpuEngine::serial()).collect())
+        .expect("two serial lanes");
+    let jobs = [(0, 1), (1, 2), (2, 8), (3, 9)]
+        .into_iter()
+        .map(|(index, dimension)| {
+            let site = DynIndex::new_dyn(dimension);
+            let tensor = IdxTensor::from_dense(vec![site], vec![1.0; dimension])
+                .expect("valid work estimate tensor");
+            let tree =
+                TreeTN::from_tensors(vec![tensor], vec![0usize]).expect("valid one-node tree");
+            (
+                index,
+                SubDomainTreeTN::from_treetn(tree).expect("valid subdomain"),
+            )
+        })
+        .collect();
+
+    let error = run_jobs_on_lanes_lpt(
+        &mut lanes,
+        jobs,
+        NonZeroUsize::new(2),
+        |(_, term)| WorkCost::of_subdomain(term),
+        |(index, _), _| match index {
+            3 => Err(PartitionedTreeTNError::Empty),
+            0 => Err(invalid("canonical-item-0-wins")),
+            _ => Ok(index),
+        },
+    )
+    .expect_err("the lowest canonical error must win across bounded batches");
+
+    assert!(
+        matches!(error, PartitionedTreeTNError::InvalidOptions { reason, .. } if reason.contains("canonical-item-0-wins"))
+    );
+}
 
 #[test]
 fn run_jobs_on_lanes_cooperatively_cancels_later_items_after_first_error() {

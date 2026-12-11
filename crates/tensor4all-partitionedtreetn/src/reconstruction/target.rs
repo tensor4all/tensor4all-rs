@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
     hash::Hash,
+    num::NonZeroUsize,
 };
 
 use hataori::{map_in_lanes, MapInError};
@@ -19,6 +20,7 @@ use tensor4all_treetn::{
 use super::application::{certified_failure, LeafApplication, PreparedLeafApplication};
 mod product;
 use super::engine::{ensure_untracked_tree, host_session, MergeExecution};
+use super::lanes::{run_bounded_jobs_on_lanes, run_on_one_lane};
 use super::{finite, invalid, SubsetOperatorOptions};
 use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
 use crate::subdomain_tree_tn::{
@@ -826,52 +828,72 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         let application = application.prepare(scale, terms.len())?;
         let mut images = Vec::with_capacity(terms.len());
         for (term, term_center) in terms.into_iter().zip(centers) {
-            let source = term.projector().clone();
-            let apply_with = |options, session: &mut Session<'_>| {
-                apply_subset_term_on_session(
-                    term.data(),
+            images.push(apply_subset_image_on_session(
+                term,
+                term_center,
+                &operator,
+                &input_pairs,
+                &output_pairs,
+                selection,
+                application,
+                session,
+            )?);
+        }
+        Ok(PreparedImages { images, scale })
+    }
+
+    // INVARIANT: this private lane route mirrors the serial preparation arguments
+    // and adds only the caller's concurrency cap and executor.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_subset_images_on_lanes<OperatorV>(
+        &self,
+        center: &V,
+        operator: &LinearOperator<IdxTensor, OperatorV>,
+        selection: &[DynIndex],
+        options: &SubsetOperatorOptions,
+        application: LeafApplication<'_, V>,
+        limit: Option<NonZeroUsize>,
+        lanes: &mut TenferroLanes,
+    ) -> Result<PreparedImages<V>>
+    where
+        OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    {
+        let SubsetOperatorPlan {
+            target,
+            input_pairs,
+            output_pairs,
+        } = Self::plan_subset_operator(self, operator, selection)?;
+        let PreparedSubsetOperator {
+            terms,
+            operator,
+            amplification,
+        } = run_on_one_lane(lanes, |session| {
+            self.prepare_subset_operator_on_session(center, operator, &target, options, session)
+        })?;
+        let centers = Self::exact_term_centers(
+            &terms,
+            &operator,
+            !matches!(application, LeafApplication::Certified { .. }),
+        )?;
+        let scale = finite(amplification * self.scale)?;
+        let application = application.prepare(scale, terms.len())?;
+        let images = run_bounded_jobs_on_lanes(
+            lanes,
+            terms.into_iter().zip(centers).collect(),
+            limit,
+            |(term, term_center), session| {
+                apply_subset_image_on_session(
+                    term,
+                    term_center,
                     &operator,
                     &input_pairs,
                     &output_pairs,
-                    options,
+                    selection,
+                    application,
                     session,
                 )
-            };
-            let (data, error) = match application {
-                PreparedLeafApplication::Certified(options) => {
-                    let certified = apply_linear_operator_certified_to_indices_on_session(
-                        &operator,
-                        term.data(),
-                        &input_pairs,
-                        &output_pairs,
-                        options,
-                        session,
-                    )
-                    .map_err(certified_failure)?;
-                    let bound = certified.bound();
-                    (certified.into_network(), bound)
-                }
-                PreparedLeafApplication::Measured(requested) => {
-                    let exact = apply_with(exact_apply_options(term_center), session)?;
-                    let approximate = apply_with(requested.clone(), session)?;
-                    let error =
-                        MergeExecution::Session(session).difference_norm(&exact, &approximate)?;
-                    (approximate, error)
-                }
-                PreparedLeafApplication::Exact => {
-                    (apply_with(exact_apply_options(term_center), session)?, 0.0)
-                }
-            };
-            images.push(PreparedImage {
-                image: SubDomainTreeTN::new_on_session(
-                    data,
-                    spectator_projector(&source, selection),
-                    session,
-                )?,
-                source,
-                error,
-            });
-        }
+            },
+        )?;
         Ok(PreparedImages { images, scale })
     }
 
@@ -1170,11 +1192,12 @@ where
     )
 }
 
-/// Build zip-up `ApplyOptions` for Stage 0 leaf operator application.
+/// Build zip-up apply options for Stage 0 leaf operator application.
 ///
-/// When `truncation` sets a `max_bond_dim` without an `svd_policy`, keep
-/// exactness up to that cap via an explicit `0.0` threshold because
-/// `svd_policy: None` would resolve to the global default SVD cutoff.
+/// When a bond cap is set without an SVD policy, an explicit zero threshold
+/// preserves singular values until the cap requires truncation. Leaving the
+/// policy unset would apply the global default SVD cutoff before reaching the
+/// requested bond cap.
 fn stage0_apply_options<V>(center: Option<V>, truncation: &TruncationOptions) -> ApplyOptions<V> {
     if truncation.svd_policy().is_none() && truncation.max_bond_dim().is_none() {
         return exact_apply_options(center);
@@ -1187,6 +1210,67 @@ fn stage0_apply_options<V>(center: Option<V>, truncation: &TruncationOptions) ->
         center,
         ..ApplyOptions::zipup()
     }
+}
+
+// INVARIANT: the prepared operator and its bindings are shared by all leaves.
+#[allow(clippy::too_many_arguments)]
+fn apply_subset_image_on_session<V>(
+    term: SubDomainTreeTN<V>,
+    term_center: Option<V>,
+    operator: &LinearOperator<IdxTensor, V>,
+    input_pairs: &[(DynIndex, DynIndex)],
+    output_pairs: &[(DynIndex, DynIndex)],
+    selection: &[DynIndex],
+    application: PreparedLeafApplication<'_, V>,
+    session: &mut Session<'_>,
+) -> Result<PreparedImage<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let source = term.projector().clone();
+    let apply_with = |options, session: &mut Session<'_>| {
+        apply_subset_term_on_session(
+            term.data(),
+            operator,
+            input_pairs,
+            output_pairs,
+            options,
+            session,
+        )
+    };
+    let (data, error) = match application {
+        PreparedLeafApplication::Certified(options) => {
+            let certified = apply_linear_operator_certified_to_indices_on_session(
+                operator,
+                term.data(),
+                input_pairs,
+                output_pairs,
+                options,
+                session,
+            )
+            .map_err(certified_failure)?;
+            let bound = certified.bound();
+            (certified.into_network(), bound)
+        }
+        PreparedLeafApplication::Measured(requested) => {
+            let exact = apply_with(exact_apply_options(term_center), session)?;
+            let approximate = apply_with(requested.clone(), session)?;
+            let error = MergeExecution::Session(session).difference_norm(&exact, &approximate)?;
+            (approximate, error)
+        }
+        PreparedLeafApplication::Exact => {
+            (apply_with(exact_apply_options(term_center), session)?, 0.0)
+        }
+    };
+    Ok(PreparedImage {
+        image: SubDomainTreeTN::new_on_session(
+            data,
+            spectator_projector(&source, selection),
+            session,
+        )?,
+        source,
+        error,
+    })
 }
 
 fn exact_apply_options<V>(center: Option<V>) -> ApplyOptions<V> {
