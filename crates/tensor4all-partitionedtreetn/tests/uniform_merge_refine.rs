@@ -17,9 +17,9 @@ use tensor4all_partitionedtreetn::{
     reconstruction::{
         schedule_merge_refine, schedule_merge_refine_uniform,
         schedule_merge_refine_uniform_on_lanes, AxisOrder, CoordinateGroup, CoverageContract,
-        MergePolicy, MergeRefineOptions, MergeRefineReport, MergeRefineResult, OperatorApplication,
-        OutputRegion, ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
-        UniformMergeRefineOptions,
+        MergeBudget, MergePolicy, MergeRefineOptions, MergeRefineReport, MergeRefineResult,
+        OperatorApplication, OutputRegion, ReconstructionTarget, ReconstructionTolerance,
+        SubsetOperatorOptions, UniformMergeRefineOptions,
     },
     GroupSum, PartitionedContractionOptions, PartitionedTreeTN, PartitionedTreeTNError, Projector,
     SubDomainTreeTN, SumEngine, TreeTN,
@@ -27,7 +27,8 @@ use tensor4all_partitionedtreetn::{
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::{
     contraction::{ContractionMethod, ContractionOptions},
-    ApplyOptions, IndexMapping, LinearOperator, TruncationOptions,
+    ApplyOptions, IndexMapping, LinearOperator, RestructureOptions, SiteIndexNetwork,
+    TruncationOptions,
 };
 
 use crate::subset_operator_exact::{complex, dense_reference, random_operator, random_tree, real};
@@ -3154,4 +3155,497 @@ fn uniform_application_error_bound_is_none_when_stage0_truncates_and_some_zero_w
         Some(0.0)
     );
     assert_eq!(all_pruned_truncated.report().error_bound, 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Volume-weighted merge budget (`UniformMergeRefineOptions::merge_budget`)
+// ---------------------------------------------------------------------------
+
+/// Build a dense-valued state restructured onto a chain with one selected site
+/// per node, so the subset-operator node order matches `selection`.
+fn chain_from_dense(sites: &[DynIndex], values: &[f64]) -> TreeTN<IdxTensor, usize> {
+    let dense = IdxTensor::from_dense(sites.to_vec(), values.to_vec()).unwrap();
+    let tree = TreeTN::from_tensors(vec![dense], vec![0usize]).unwrap();
+    let mut target = SiteIndexNetwork::new();
+    let names: Vec<usize> = (0..sites.len()).collect();
+    for (site, name) in sites.iter().zip(&names) {
+        target
+            .add_node(*name, std::collections::HashSet::from([site.clone()]))
+            .unwrap();
+    }
+    for pair in names.windows(2) {
+        target.add_edge(&pair[0], &pair[1]).unwrap();
+    }
+    tree.restructure_to(&target, &RestructureOptions::default())
+        .unwrap()
+}
+
+/// A diagonal bond-1 subset operator: each output site copies its input site,
+/// so the transformed output of a patch is the patch itself and peaked inputs
+/// stay peaked while background inputs stay negligible.
+fn build_diagonal_mpo(n_sites: usize) -> LinearOperator<IdxTensor, usize> {
+    let bonds: Vec<DynIndex> = (0..n_sites.saturating_sub(1))
+        .map(|_| DynIndex::new_dyn(1))
+        .collect();
+    let mut tensors = Vec::with_capacity(n_sites);
+    let mut input_mapping = HashMap::new();
+    let mut output_mapping = HashMap::new();
+    for i in 0..n_sites {
+        let in_int = DynIndex::new_dyn(2);
+        let out_int = DynIndex::new_dyn(2);
+        let in_true = DynIndex::new_dyn(2);
+        let out_true = DynIndex::new_dyn(2);
+        let mut inds = Vec::new();
+        if i > 0 {
+            inds.push(bonds[i - 1].clone());
+        }
+        inds.push(in_int.clone());
+        inds.push(out_int.clone());
+        if i + 1 < n_sites {
+            inds.push(bonds[i].clone());
+        }
+        // Column-major over [left, in, out, right]: identity on the site pair.
+        let data = vec![1.0_f64, 0.0, 0.0, 1.0];
+        tensors.push(IdxTensor::from_dense(inds, data).unwrap());
+        input_mapping.insert(
+            i,
+            IndexMapping {
+                true_index: in_true,
+                internal_index: in_int,
+            },
+        );
+        output_mapping.insert(
+            i,
+            IndexMapping {
+                true_index: out_true,
+                internal_index: out_int,
+            },
+        );
+    }
+    let mpo = TreeTN::from_tensors(tensors, (0..n_sites).collect()).unwrap();
+    LinearOperator::new(mpo, input_mapping, output_mapping)
+}
+
+/// Two-axis fixture with one sharp peak and a broad low-amplitude background:
+/// the selected sites are `[a0, a1, b0, b1]` (two bits per axis), the state is
+/// partitioned into singleton patches, and the diagonal operator keeps the
+/// peak/background contrast in the output, so merged trees feeding output
+/// regions without the peak are negligible.
+fn peak_background_fixture() -> (
+    ReconstructionTarget,
+    LinearOperator<IdxTensor, usize>,
+    Vec<DynIndex>,
+    Vec<CoordinateGroup>,
+) {
+    let sites: Vec<DynIndex> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let selection = sites.clone();
+    let groups = vec![
+        CoordinateGroup::new(vec![sites[0].clone(), sites[1].clone()]),
+        CoordinateGroup::new(vec![sites[2].clone(), sites[3].clone()]),
+    ];
+    // Column-major over [a0, a1, b0, b1]: peak at (a1,b1) = (1,1), background elsewhere.
+    let mut values = Vec::with_capacity(16);
+    for b1 in 0..2usize {
+        for b0 in 0..2usize {
+            for a1 in 0..2usize {
+                for a0 in 0..2usize {
+                    let index = a0 + 2 * a1 + 4 * b0 + 8 * b1;
+                    let peak = a1 == 1 && b1 == 1;
+                    let background = 1.0e-8 * (1.0 + 0.5 * ((index as f64) * 0.7).cos());
+                    values.push(if peak { 1.0 + background } else { background });
+                }
+            }
+        }
+    }
+    let state = chain_from_dense(&sites, &values);
+    let partition = uniform_partition(&state, &selection);
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let op = build_diagonal_mpo(4);
+    (preimage, op, selection, groups)
+}
+
+/// Relative squared discarded-tail policy at `cutoff`, the per-tree baseline
+/// the volume budget replaces.
+fn relative_tail_policy(cutoff: f64) -> TruncationOptions {
+    TruncationOptions::default().with_svd_policy(
+        SvdTruncationPolicy::new(cutoff)
+            .with_squared_values()
+            .with_discarded_tail_sum(),
+    )
+}
+
+fn result_dense_norm(result: &MergeRefineResult<usize>) -> (IdxTensor, f64) {
+    let dense = result
+        .clone()
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap();
+    let norm = dense.norm().unwrap();
+    (dense, norm)
+}
+
+fn mean_result_bond(result: &MergeRefineResult<usize>) -> f64 {
+    let regions = result.regions();
+    let mut total = 0usize;
+    let mut count = 0usize;
+    for (_, terms) in regions {
+        for term in terms {
+            total += term.max_bond_dim();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        total as f64 / count as f64
+    }
+}
+
+#[test]
+fn uniform_merge_budget_default_and_explicit_norm_are_bit_identical() {
+    let (preimage, op, selection, groups) = peak_background_fixture();
+    let base = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            coordinate_groups: Some(groups.clone()),
+            ..Default::default()
+        },
+        truncation: relative_tail_policy(1e-10),
+        ..Default::default()
+    };
+    let default_run = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &selection,
+        &SubsetOperatorOptions { unitary: true },
+        &base,
+    )
+    .unwrap();
+    let explicit_norm = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_budget: MergeBudget::Norm,
+            ..base.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        result_bit_signature_f64(&default_run),
+        result_bit_signature_f64(&explicit_norm)
+    );
+    assert_eq!(
+        default_run.report().max_bond_dim,
+        explicit_norm.report().max_bond_dim
+    );
+    assert_eq!(
+        default_run.report().error_bound,
+        explicit_norm.report().error_bound
+    );
+}
+
+#[test]
+fn uniform_volume_merge_budget_drops_negligible_merges_within_baseline_error_and_bond() {
+    let (preimage, op, selection, groups) = peak_background_fixture();
+    let cutoff = 1.0e-10;
+    // The bond cap makes both runs genuinely truncate (the way a real capped
+    // workload does), so the errors are comparable: the same `truncation`
+    // governs Stage 0 in both runs, and only the merge policy differs.
+    let cap = 2usize;
+    let knobs = MergeRefineOptions {
+        coordinate_groups: Some(groups.clone()),
+        ..Default::default()
+    };
+    let exact = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: knobs.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (exact_dense, exact_norm) = result_dense_norm(&exact);
+
+    // Baseline: every merged tree truncates under its own relative policy.
+    let baseline = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: knobs.clone(),
+            truncation: relative_tail_policy(cutoff).with_max_bond_dim(cap),
+            compute_error_bound: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (baseline_dense, _) = result_dense_norm(&baseline);
+    let baseline_error = baseline_dense.sub(&exact_dense).unwrap().norm().unwrap();
+
+    // Volume budget: each merged tree gets `cutoff * ||F||^2 * V_p / V`.
+    let volume = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: knobs,
+            merge_budget: MergeBudget::Volume {
+                cutoff,
+                reference_norm_squared: None,
+            },
+            truncation: relative_tail_policy(cutoff).with_max_bond_dim(cap),
+            compute_error_bound: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (volume_dense, _) = result_dense_norm(&volume);
+    let volume_error = volume_dense.sub(&exact_dense).unwrap().norm().unwrap();
+
+    assert!(
+        volume.report().dropped_terms > 0,
+        "expected the volume budget to drop negligible merged trees, dropped={}",
+        volume.report().dropped_terms
+    );
+    assert!(
+        volume.report().region_count < baseline.report().region_count,
+        "volume region_count={} not below baseline={}",
+        volume.report().region_count,
+        baseline.report().region_count
+    );
+    // Same final error bound: both runs stay within the common cutoff bound
+    // `sqrt(cutoff) * ||F||`, and each reported bound covers its actual error.
+    let common_bound = cutoff.sqrt() * exact_norm;
+    assert!(
+        volume_error <= common_bound,
+        "volume error {volume_error:e} exceeded the common bound {common_bound:e}"
+    );
+    assert!(
+        baseline_error <= common_bound,
+        "baseline error {baseline_error:e} exceeded the common bound {common_bound:e}"
+    );
+    let bound = volume.report().error_bound;
+    assert!(
+        volume_error <= bound + 1e-12,
+        "volume error {volume_error:e} exceeded reported bound {bound:e}"
+    );
+    assert!(
+        baseline_error <= baseline.report().error_bound + 1e-12,
+        "baseline error {baseline_error:e} exceeded its reported bound"
+    );
+    // Equal or lower mean and peak bond dimension, and strictly less storage.
+    let baseline_mean = mean_result_bond(&baseline);
+    let volume_mean = mean_result_bond(&volume);
+    assert!(
+        volume_mean <= baseline_mean,
+        "volume mean bond {volume_mean} exceeded baseline {baseline_mean}"
+    );
+    assert!(
+        volume.report().max_bond_dim <= baseline.report().max_bond_dim,
+        "volume max bond {} exceeded baseline {}",
+        volume.report().max_bond_dim,
+        baseline.report().max_bond_dim
+    );
+    assert!(
+        volume.report().logical_parameters < baseline.report().logical_parameters,
+        "volume logical parameters {} not below baseline {}",
+        volume.report().logical_parameters,
+        baseline.report().logical_parameters
+    );
+    // The per-level squared budget stays visible in the level reports, in its
+    // own squared-units field; no L2 allowance is reserved.
+    let reference_squared = exact.report().reference_scale * exact.report().reference_scale;
+    for level in &volume.report().levels {
+        let expected = cutoff * reference_squared;
+        assert!(
+            (level.allocated_error_squared - expected).abs() <= 1e-12 * expected,
+            "level {} allocated_error_squared {} differs from cutoff*||F||^2 = {expected}",
+            level.level,
+            level.allocated_error_squared
+        );
+        assert_eq!(level.allocated_error, 0.0);
+    }
+    for level in &baseline.report().levels {
+        assert_eq!(level.allocated_error_squared, 0.0);
+    }
+}
+
+#[test]
+fn uniform_volume_merge_budget_respects_max_bond_dim_cap() {
+    let (preimage, op, selection, groups) = peak_background_fixture();
+    let res = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                coordinate_groups: Some(groups),
+                ..Default::default()
+            },
+            merge_budget: MergeBudget::Volume {
+                cutoff: 1.0e-10,
+                reference_norm_squared: None,
+            },
+            truncation: TruncationOptions::default().with_max_bond_dim(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(res.report().max_bond_dim <= 1);
+    assert!(res.report().max_transient_bond_dim >= res.report().max_bond_dim);
+}
+
+#[test]
+fn uniform_volume_merge_budget_rejects_invalid_options() {
+    let (preimage, op, selection, groups) = peak_background_fixture();
+    let knobs = MergeRefineOptions {
+        coordinate_groups: Some(groups),
+        ..Default::default()
+    };
+    let volume_options = |merge_budget: MergeBudget| UniformMergeRefineOptions {
+        merge_refine: knobs.clone(),
+        merge_budget,
+        ..Default::default()
+    };
+    let run = |options: &UniformMergeRefineOptions<usize>| {
+        schedule_merge_refine_uniform(
+            &preimage,
+            &0,
+            &op,
+            &selection,
+            &SubsetOperatorOptions { unitary: true },
+            options,
+        )
+    };
+    for bad in [
+        MergeBudget::Volume {
+            cutoff: -1.0e-10,
+            reference_norm_squared: None,
+        },
+        MergeBudget::Volume {
+            cutoff: f64::NAN,
+            reference_norm_squared: None,
+        },
+        MergeBudget::Volume {
+            cutoff: 1.0e-10,
+            reference_norm_squared: Some(-1.0),
+        },
+        MergeBudget::Volume {
+            cutoff: 1.0e-10,
+            reference_norm_squared: Some(f64::INFINITY),
+        },
+        MergeBudget::Volume {
+            cutoff: 1.0e-10,
+            reference_norm_squared: Some(0.0),
+        },
+    ] {
+        let error = run(&volume_options(bad)).unwrap_err();
+        assert!(
+            matches!(error, PartitionedTreeTNError::InvalidOptions { .. }),
+            "expected InvalidOptions for {bad:?}, got {error:?}"
+        );
+    }
+    // The volume budget composes with `OperatorApplication::Exact` only.
+    let certified = run(&UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            application: OperatorApplication::Certified {
+                share: 0.5,
+                memory_limit: 1 << 20,
+            },
+            ..knobs.clone()
+        },
+        tolerance: Some(ReconstructionTolerance {
+            rtol: 1e-6,
+            atol: 1e-9,
+        }),
+        merge_budget: MergeBudget::Volume {
+            cutoff: 1.0e-10,
+            reference_norm_squared: None,
+        },
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(
+        matches!(certified, PartitionedTreeTNError::InvalidOptions { .. }),
+        "expected InvalidOptions for volume budget with certified application, got {certified:?}"
+    );
+}
+
+#[test]
+fn uniform_volume_merge_budget_runs_beyond_64_free_binary_spectator_sites() {
+    // Two selected sites and 66 free binary spectator sites: every Stage 0
+    // image has volume 2^68, beyond a machine word, so the volume shares must
+    // be measured in floating point.
+    let selection: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let sites: Vec<DynIndex> = selection
+        .iter()
+        .cloned()
+        .chain((0..66).map(|_| DynIndex::new_dyn(2)))
+        .collect();
+    // Product state: selected sites [1, 2], spectator sites [0.6, 0.8] of unit
+    // norm, so the identity-like diagonal operator keeps `||F|| = 5`.
+    let bonds: Vec<DynIndex> = (1..sites.len()).map(|_| DynIndex::new_dyn(1)).collect();
+    let tensors: Vec<IdxTensor> = sites
+        .iter()
+        .enumerate()
+        .map(|(position, site)| {
+            let mut indices = Vec::with_capacity(3);
+            if position > 0 {
+                indices.push(bonds[position - 1].clone());
+            }
+            indices.push(site.clone());
+            if position + 1 < sites.len() {
+                indices.push(bonds[position].clone());
+            }
+            let values = if position < selection.len() {
+                vec![1.0, 2.0]
+            } else {
+                vec![0.6, 0.8]
+            };
+            IdxTensor::from_dense(indices, values).unwrap()
+        })
+        .collect();
+    let state = TreeTN::from_tensors(tensors, (0..sites.len()).collect()).unwrap();
+    let partition = uniform_partition(&state, &selection);
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let op = build_diagonal_mpo(selection.len());
+    let result = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_budget: MergeBudget::Volume {
+                cutoff: 1.0e-12,
+                reference_norm_squared: None,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.report().dropped_terms, 0);
+    let norm = result.clone().into_partition().unwrap().norm().unwrap();
+    assert!(
+        (norm - 5.0).abs() <= 1.0e-10,
+        "result norm {norm}, expected 5"
+    );
 }

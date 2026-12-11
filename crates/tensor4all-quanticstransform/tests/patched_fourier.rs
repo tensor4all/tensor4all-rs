@@ -3418,3 +3418,277 @@ fn measure_uniform_two_axis_fused_vs_sequential() {
         seq_full.report().region_count,
     );
 }
+
+// ---------------------------------------------------------------------------
+// Volume-weighted merge budget on the uniform butterfly merges (#1738)
+// ---------------------------------------------------------------------------
+
+/// Broad two-axis Gaussian plus a low-amplitude background: the transform's
+/// output concentrates in a few dominant cells while the remaining cells stay
+/// small, so a per-output-cell volume budget can spend less bond on them than a
+/// per-tree relative policy.
+fn peak_background_partition_two_axes(
+    bits_per_axis: usize,
+    patch_bits: usize,
+    background: f64,
+) -> (Vec<DynIndex>, Vec<Vec<DynIndex>>, PartitionedTreeTN<usize>) {
+    let n = 2 * bits_per_axis;
+    let sites: Vec<DynIndex> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let axes = vec![
+        sites[0..bits_per_axis].to_vec(),
+        sites[bits_per_axis..n].to_vec(),
+    ];
+    let len = 1usize << n;
+    let mut values = Vec::with_capacity(len);
+    for flat in 0..len {
+        let bit = |k: usize| ((flat >> k) & 1) as f64;
+        let mut x = 0.0;
+        let mut y = 0.0;
+        for k in 0..bits_per_axis {
+            x += bit(k) * 2f64.powi(k as i32);
+            y += bit(bits_per_axis + k) * 2f64.powi(k as i32);
+        }
+        let center = 2f64.powi(bits_per_axis as i32 - 1) - 0.5;
+        // A broad, non-separable input dome (the cross term couples the axes,
+        // so the merge trees carry genuine tensor-train rank) transforms to a
+        // sharp output peak with rapidly decaying far cells, the regime a
+        // per-output-cell budget targets.
+        let radius = 3.0 * bits_per_axis as f64;
+        let dx = x - center;
+        let dy = y - center;
+        let gaussian = f64::exp(-(dx * dx + dy * dy + 0.8 * dx * dy) / (2.0 * radius * radius));
+        let ripple = 1.0 + 0.5 * (0.9 * flat as f64).cos();
+        values.push(Complex64::new(gaussian + background * ripple, 0.0));
+    }
+    let names: Vec<usize> = (0..n).collect();
+    let tree = chain(&sites, &values, &names);
+    // Patches fix the leading `patch_bits` sites of each axis, so each patch
+    // holds `2^patch_bits x 2^patch_bits` points and the output cells at
+    // `output_depth = patch_bits` carry real tensor-train structure.
+    let mut keys = Vec::new();
+    for code in 0..(1usize << (2 * patch_bits)) {
+        let mut key: Vec<(DynIndex, usize)> = Vec::new();
+        for (axis_index, axis_sites) in axes.iter().enumerate() {
+            for (bit, site) in axis_sites.iter().take(patch_bits).enumerate() {
+                let value = (code >> (axis_index * patch_bits + bit)) & 1;
+                key.push((site.clone(), value));
+            }
+        }
+        keys.push(key);
+    }
+    (sites, axes, partition(&tree, &keys))
+}
+
+/// Per-output-cell dense sums of a uniform result, keyed by region projector.
+fn region_dense_sums(
+    result: &tensor4all_quanticstransform::MergeRefineResult<usize>,
+) -> std::collections::HashMap<Projector, IdxTensor> {
+    let mut sums = std::collections::HashMap::new();
+    for (projector, terms) in result.regions() {
+        let dense = terms
+            .iter()
+            .map(|term| term.data().to_dense().unwrap())
+            .reduce(|a, b| a.add(&b).unwrap())
+            .expect("nonempty region");
+        sums.insert(projector.clone(), dense);
+    }
+    sums
+}
+
+/// The largest per-output-cell L2 error against `reference`, counting regions
+/// the run dropped as fully erroneous, plus the total L2 error.
+fn per_cell_and_total_errors(
+    result: &tensor4all_quanticstransform::MergeRefineResult<usize>,
+    reference: &std::collections::HashMap<Projector, IdxTensor>,
+) -> (f64, f64) {
+    let cells = region_dense_sums(result);
+    let mut worst = 0.0_f64;
+    let mut total = 0.0_f64;
+    for (projector, expected) in reference {
+        let err = match cells.get(projector) {
+            Some(actual) => actual.sub(expected).unwrap().norm().unwrap(),
+            None => expected.norm().unwrap(),
+        };
+        worst = worst.max(err);
+        total += err * err;
+    }
+    (worst, total.sqrt())
+}
+
+fn mean_result_bond_dim(result: &tensor4all_quanticstransform::MergeRefineResult<usize>) -> f64 {
+    let mut total = 0usize;
+    let mut count = 0usize;
+    for (_, terms) in result.regions() {
+        for term in terms {
+            total += term.max_bond_dim();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        total as f64 / count as f64
+    }
+}
+
+#[test]
+fn patched_fourier_uniform_volume_merge_budget_keeps_error_at_lower_bond() {
+    use tensor4all_core::SvdTruncationPolicy;
+    use tensor4all_partitionedtreetn::reconstruction::MergeBudget;
+
+    let (_sites, axes, state) = peak_background_partition_two_axes(4, 2, 1.0e-6);
+    let cutoff = 1.0e-8;
+    let cap = 4usize;
+    let policy = SvdTruncationPolicy::new(cutoff)
+        .with_squared_values()
+        .with_discarded_tail_sum();
+    let trunc = TruncationOptions::default()
+        .with_svd_policy(policy)
+        .with_max_bond_dim(cap);
+    let knobs = MergeRefineOptions {
+        output_depth: Some(2),
+        ..Default::default()
+    };
+
+    let exact = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions {
+            merge_refine: knobs.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(exact.report().region_count, 16);
+    let reference = region_dense_sums(&exact);
+    let total_norm = reference
+        .values()
+        .map(|dense| dense.norm().unwrap())
+        .map(|n| n * n)
+        .sum::<f64>()
+        .sqrt();
+
+    let baseline = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions {
+            merge_refine: knobs.clone(),
+            truncation: trunc,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let volume = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions {
+            merge_refine: knobs,
+            truncation: trunc,
+            merge_budget: MergeBudget::Volume {
+                cutoff,
+                reference_norm_squared: None,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let (baseline_cell, baseline_total) = per_cell_and_total_errors(&baseline, &reference);
+    let (volume_cell, volume_total) = per_cell_and_total_errors(&volume, &reference);
+    // The same final error: both runs agree per output cell and in total norm
+    // (the errors are dominated by the shared dominant-cell truncation), while
+    // the volume budget spends strictly less bond to reach it.
+    assert!(
+        volume_total <= baseline_total * (1.0 + 1.0e-3),
+        "volume total error {volume_total:e} exceeded baseline {baseline_total:e} (norm {total_norm:e})"
+    );
+    assert!(
+        volume_cell <= baseline_cell * (1.0 + 1.0e-3),
+        "volume per-cell error {volume_cell:e} exceeded baseline {baseline_cell:e} (norm {total_norm:e})"
+    );
+    let baseline_mean = mean_result_bond_dim(&baseline);
+    let volume_mean = mean_result_bond_dim(&volume);
+    assert!(
+        volume_mean < baseline_mean,
+        "volume mean bond {volume_mean} not below baseline {baseline_mean}"
+    );
+    assert!(
+        volume.report().max_bond_dim <= baseline.report().max_bond_dim,
+        "volume max bond {} exceeded baseline {}",
+        volume.report().max_bond_dim,
+        baseline.report().max_bond_dim
+    );
+    assert!(
+        volume.report().logical_parameters < baseline.report().logical_parameters,
+        "volume logical parameters {} not below baseline {}",
+        volume.report().logical_parameters,
+        baseline.report().logical_parameters
+    );
+}
+
+#[test]
+fn patched_fourier_uniform_volume_merge_budget_matches_fused_and_sequential() {
+    use tensor4all_core::SvdTruncationPolicy;
+    use tensor4all_partitionedtreetn::reconstruction::MergeBudget;
+
+    let (_sites, axes, state) = peak_background_partition_two_axes(2, 1, 1.0e-3);
+    let cutoff = 1.0e-10;
+    let policy = SvdTruncationPolicy::new(cutoff)
+        .with_squared_values()
+        .with_discarded_tail_sum();
+    let trunc = TruncationOptions::default()
+        .with_svd_policy(policy)
+        .with_max_bond_dim(3);
+    let volume = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_depth: Some(1),
+            ..Default::default()
+        },
+        truncation: trunc,
+        merge_budget: MergeBudget::Volume {
+            cutoff,
+            reference_norm_squared: None,
+        },
+        ..Default::default()
+    };
+    let fused =
+        patched_fourier_transform_uniform(&state, &0, &axes, FourierOptions::forward(), &volume)
+            .unwrap();
+    let sequential = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions {
+            axis_order: AxisOrder::Sequential,
+            ..volume.clone()
+        },
+    )
+    .unwrap();
+    assert!(
+        fused.report().error_bound > 0.0,
+        "expected nonzero fused error_bound under the volume budget"
+    );
+    assert!(
+        sequential.report().error_bound > 0.0,
+        "expected nonzero sequential error_bound under the volume budget"
+    );
+    let fused_dense = result_dense(&fused);
+    let reference_norm = fused_dense.norm().unwrap();
+    let diff = fused_dense
+        .sub(&result_dense(&sequential))
+        .unwrap()
+        .norm()
+        .unwrap();
+    let bound = fused.report().error_bound + sequential.report().error_bound + 0.1 * reference_norm;
+    assert!(
+        diff <= bound,
+        "volume-budget Fused vs Sequential diverged: diff={diff:e}, bound={bound:e}"
+    );
+}
