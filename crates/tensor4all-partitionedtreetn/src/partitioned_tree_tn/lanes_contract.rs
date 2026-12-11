@@ -5,11 +5,11 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hataori::map_in_lanes;
 use hataori_tenferro::TenferroLanes;
 use tensor4all_core::DynIndex;
 use tensor4all_tensorbackend::explicit::Session;
 
+use super::lanes_map::PatchRunner;
 use super::{
     derive_contraction_coverage, ensure_covered, ensure_refinement_within, fixed_projector_indices,
     grid_len, has_overlapping_pair, nonempty_templates, prepare_contraction,
@@ -389,6 +389,94 @@ where
         )
     }
 
+    /// Contract only the requested output projector keys, one output after
+    /// another on the caller's `session`.
+    ///
+    /// This is the session counterpart of [`Self::contract_selected_on_lanes`],
+    /// for a caller that already holds a [`Session`] (for example inside a
+    /// lane item) and must not enter the process-global backend. It plans the
+    /// same pairs, sums contributions in the same order and returns the same
+    /// patches as [`Self::contract_selected_on_lanes`], bit for bit.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - Right operand partition.
+    /// * `center` - Node of the shared topology each output patch is
+    ///   canonicalized towards.
+    /// * `options` - Pairwise contraction and group-sum options.
+    /// * `wanted` - Exact output projector keys to form (duplicates ignored;
+    ///   empty slice returns an empty partition with empty canonical coverage).
+    /// * `session` - Explicit session every output runs on.
+    ///
+    /// # Returns
+    ///
+    /// A new partition holding at most one patch per wanted key, with coverage
+    /// set to the canonicalized `wanted` projectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::contract_selected_on_lanes`] except
+    /// [`PartitionedTreeTNError::InvalidItemSites`] and
+    /// [`PartitionedTreeTNError::LaneFanOut`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_tensorbackend::explicit::Session;
+    /// use tensor4all_treetn::{contraction::ContractionOptions, TreeTN};
+    ///
+    /// let x = DynIndex::new_dyn(2);
+    /// let k = DynIndex::new_dyn(2);
+    /// let matrix = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![x.clone(), k.clone()], vec![1.0_f64, 2.0, 3.0, 4.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let rows = PartitionedTreeTN::from_subdomains(vec![
+    ///     SubDomainTreeTN::new(matrix.clone(), Projector::from_pairs([(x.clone(), 0)])?)?,
+    ///     SubDomainTreeTN::new(matrix, Projector::from_pairs([(x.clone(), 1)])?)?,
+    /// ])?;
+    /// let ones = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(
+    ///     TreeTN::from_tensors(vec![IdxTensor::from_dense(vec![k], vec![1.0_f64, 1.0])?], vec![0usize])?,
+    /// )?)?;
+    /// let row1 = Projector::from_pairs([(x, 1)])?;
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    ///
+    /// let selected = rows.contract_selected_on_session(
+    ///     &ones,
+    ///     &0,
+    ///     ContractionOptions::default(),
+    ///     &[row1.clone()],
+    ///     &mut session,
+    /// )?;
+    /// assert_eq!(selected.len(), 1);
+    /// let patch = selected.get(&row1).ok_or("missing row 1")?;
+    /// // Row 1 of the column-major matrix is (2, 4); summed over `k` it gives 6.
+    /// assert_eq!(patch.data().to_dense()?.to_vec::<f64>()?, vec![0.0, 6.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn contract_selected_on_session(
+        &self,
+        other: &Self,
+        center: &V,
+        options: impl Into<PartitionedContractionOptions>,
+        wanted: &[Projector],
+        session: &mut Session<'_>,
+    ) -> Result<Self> {
+        let wanted: HashSet<Projector> = wanted.iter().cloned().collect();
+        self.contract_with_selection_with(
+            other,
+            center,
+            options.into(),
+            Some(&wanted),
+            None,
+            &mut PatchRunner::Session(session),
+        )
+    }
+
     /// Explicit-session counterpart of [`Self::refined_for_contract`]: detects
     /// overlapping non-identical pair output projectors from metadata alone,
     /// then refines both operands on `lanes` via `project_on_session` so no
@@ -477,6 +565,25 @@ where
         item_sites: Option<&[DynIndex]>,
         lanes: &mut TenferroLanes,
     ) -> Result<Self> {
+        self.contract_with_selection_with(
+            other,
+            center,
+            options,
+            wanted,
+            item_sites,
+            &mut PatchRunner::Lanes(lanes),
+        )
+    }
+
+    fn contract_with_selection_with(
+        &self,
+        other: &Self,
+        center: &V,
+        options: PartitionedContractionOptions,
+        wanted: Option<&HashSet<Projector>>,
+        item_sites: Option<&[DynIndex]>,
+        runner: &mut PatchRunner<'_, '_>,
+    ) -> Result<Self> {
         let group_sum = options.resolved_group_sum();
         let group_sum_limit_bytes = options.group_sum_limit_bytes;
         let options = options.contraction;
@@ -541,7 +648,7 @@ where
         let indexed_items: Vec<(usize, Vec<OutputGroup<'_, V>>)> =
             items.into_iter().enumerate().collect();
         let (dispatch_items, dispatch_order) =
-            reorder_for_lpt(lanes.lane_count(), indexed_items, |(_, output_groups)| {
+            reorder_for_lpt(runner.lane_count(), indexed_items, |(_, output_groups)| {
                 output_groups
                     .iter()
                     .fold(WorkCost::ZERO, |acc, (_, pairs)| {
@@ -554,17 +661,13 @@ where
         let duplicate_options = truncation_options_from_contraction(&options);
         let first_error_idx = AtomicUsize::new(usize::MAX);
 
-        let outcome = map_in_lanes(
-            lanes,
+        let outcome = runner.map_items(
             dispatch_items,
-            |(item_idx, output_groups),
-             lane|
-             -> std::result::Result<Option<Result<Vec<SubDomainTreeTN<V>>>>, String> {
-                tensor4all_tensorbackend::with_lane_scope(|| {
+            |(item_idx, output_groups), session| -> Option<Result<Vec<SubDomainTreeTN<V>>>> {
+                {
                     if item_idx > first_error_idx.load(Ordering::Acquire) {
-                        return Ok(None);
+                        return None;
                     }
-                    let mut session = Session::new(lane);
                     let mut item_subdomains = Vec::with_capacity(output_groups.len());
 
                     let run_item = || -> Result<Option<Vec<SubDomainTreeTN<V>>>> {
@@ -583,7 +686,7 @@ where
                                     right,
                                     center,
                                     options.clone(),
-                                    &mut session,
+                                    session,
                                 )?
                                 else {
                                     continue;
@@ -610,7 +713,7 @@ where
                                                 right,
                                                 center,
                                                 &options,
-                                                Some(&mut session),
+                                                Some(&mut *session),
                                             )?;
                                         } else if options
                                             .max_bond_dim
@@ -619,7 +722,7 @@ where
                                             single.truncate_on_session(
                                                 center,
                                                 duplicate_options,
-                                                &mut session,
+                                                session,
                                             )?;
                                         }
                                     }
@@ -640,7 +743,7 @@ where
                                 center,
                                 group_sum,
                                 &options,
-                                &mut session,
+                                session,
                             )?;
                             item_subdomains.push(combined);
                         }
@@ -648,25 +751,17 @@ where
                     };
 
                     match run_item() {
-                        Ok(Some(subdomains)) => Ok(Some(Ok(subdomains))),
-                        Ok(None) => Ok(None),
+                        Ok(Some(subdomains)) => Some(Ok(subdomains)),
+                        Ok(None) => None,
                         Err(err) => {
                             first_error_idx.fetch_min(item_idx, Ordering::AcqRel);
-                            Ok(Some(Err(err)))
+                            Some(Err(err))
                         }
                     }
-                })
+                }
             },
-        );
-
-        let per_item = match outcome {
-            Ok(results) => restore_canonical_order(dispatch_order, results)?,
-            Err(error) => {
-                return Err(PartitionedTreeTNError::LaneFanOut {
-                    message: format!("the lane executor failed: {error}"),
-                });
-            }
-        };
+        )?;
+        let per_item = restore_canonical_order(dispatch_order, outcome)?;
 
         let mut subdomains = Vec::new();
         for (item_idx, slot) in per_item.into_iter().enumerate() {

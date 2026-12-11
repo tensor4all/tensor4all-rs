@@ -17,44 +17,94 @@ use crate::partitioned_tree_tn::{ensure_no_derived_regions, PartitionedTreeTN};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
 
-/// Distribute `items` over `lanes`, opening an explicit [`Session`] per lane
-/// item, and return every item's own result in input item order.
+/// Where the per-item work of a partitioned operation runs: spread over
+/// caller-owned scheduler lanes, or one item after another on one
+/// caller-held [`Session`].
 ///
-/// Callback errors are returned as data, never short-circuited, so callers can
-/// apply the shared "first fault in group order wins" rule (see
-/// `GroupOutputCollector`) over callback results and output validation
-/// together. Only an executor failure is an `Err` here.
-pub(crate) fn run_in_lanes<Item, Out, F>(
-    lanes: &mut TenferroLanes,
-    items: Vec<Item>,
-    f: F,
-) -> Result<Vec<Result<Out>>>
-where
-    Item: Send,
-    Out: Send,
-    F: Fn(Item, &mut Session<'_>) -> Result<Out> + Sync,
-{
-    let outcome = map_in_lanes(lanes, items, |item, lane| {
-        tensor4all_tensorbackend::with_lane_scope(|| {
-            let mut session = Session::new(lane);
-            Ok::<_, String>(f(item, &mut session))
-        })
-    });
+/// The `_on_lanes` and `_on_session` forms of an operation share one body
+/// written against this runner, so both forms produce the same patches.
+pub(crate) enum PatchRunner<'r, 's> {
+    /// One explicit [`Session`] per lane item, on the caller's lanes.
+    Lanes(&'r mut TenferroLanes),
+    /// Every item on this session, in input order.
+    Session(&'r mut Session<'s>),
+}
 
-    match outcome {
-        Ok(results) => Ok(results),
-        Err(MapInError::Callback(error)) => Err(PartitionedTreeTNError::LaneFanOut {
-            message: format!("a lane callback failed unexpectedly: {error}"),
-        }),
-        Err(error) => Err(PartitionedTreeTNError::LaneFanOut {
-            message: format!("the lane executor failed: {error}"),
-        }),
+impl PatchRunner<'_, '_> {
+    /// Number of items that can run at once (1 for a session).
+    pub(crate) fn lane_count(&self) -> usize {
+        match self {
+            Self::Lanes(lanes) => lanes.lane_count(),
+            Self::Session(_) => 1,
+        }
+    }
+
+    /// Run `f` on every item, handing it an explicit [`Session`], and return
+    /// the outputs in input item order. Only an executor failure is an `Err`.
+    pub(crate) fn map_items<Item, Out, F>(&mut self, items: Vec<Item>, f: F) -> Result<Vec<Out>>
+    where
+        Item: Send,
+        Out: Send,
+        F: Fn(Item, &mut Session<'_>) -> Out + Sync,
+    {
+        match self {
+            Self::Session(session) => Ok(items.into_iter().map(|item| f(item, session)).collect()),
+            Self::Lanes(lanes) => {
+                let outcome = map_in_lanes(&mut **lanes, items, |item, lane| {
+                    tensor4all_tensorbackend::with_lane_scope(|| {
+                        let mut session = Session::new(lane);
+                        Ok::<_, String>(f(item, &mut session))
+                    })
+                });
+                match outcome {
+                    Ok(results) => Ok(results),
+                    Err(MapInError::Callback(error)) => Err(PartitionedTreeTNError::LaneFanOut {
+                        message: format!("a lane callback failed unexpectedly: {error}"),
+                    }),
+                    Err(error) => Err(PartitionedTreeTNError::LaneFanOut {
+                        message: format!("the lane executor failed: {error}"),
+                    }),
+                }
+            }
+        }
+    }
+
+    /// [`Self::map_items`] for fallible items: callback errors are returned
+    /// as data, never short-circuited, so callers can apply the shared "first
+    /// fault in group order wins" rule (see `GroupOutputCollector`) over
+    /// callback results and output validation together.
+    pub(crate) fn run<Item, Out, F>(&mut self, items: Vec<Item>, f: F) -> Result<Vec<Result<Out>>>
+    where
+        Item: Send,
+        Out: Send,
+        F: Fn(Item, &mut Session<'_>) -> Result<Out> + Sync,
+    {
+        self.map_items(items, f)
+    }
+
+    /// [`Self::run`] in longest-processing-time-first (LPT) order when more
+    /// than one item can run at once, returning every item's result in the
+    /// original canonical input order.
+    pub(crate) fn run_lpt<Item, Out, CostFn, F>(
+        &mut self,
+        items: Vec<Item>,
+        cost_fn: CostFn,
+        f: F,
+    ) -> Result<Vec<Result<Out>>>
+    where
+        Item: Send,
+        Out: Send,
+        CostFn: FnMut(&Item) -> WorkCost,
+        F: Fn(Item, &mut Session<'_>) -> Result<Out> + Sync,
+    {
+        let (dispatch_items, order) = reorder_for_lpt(self.lane_count(), items, cost_fn);
+        let results = self.run(dispatch_items, f)?;
+        restore_canonical_order(order, results)
     }
 }
 
-/// Distribute `items` over `lanes` in longest-processing-time-first (LPT)
-/// order when more than one lane is present, returning every item's result in
-/// the original canonical input order.
+/// Distribute `items` over `lanes` in LPT order ([`PatchRunner::run_lpt`] on
+/// lanes).
 pub(crate) fn run_in_lanes_lpt<Item, Out, CostFn, F>(
     lanes: &mut TenferroLanes,
     items: Vec<Item>,
@@ -67,9 +117,7 @@ where
     CostFn: FnMut(&Item) -> WorkCost,
     F: Fn(Item, &mut Session<'_>) -> Result<Out> + Sync,
 {
-    let (dispatch_items, order) = reorder_for_lpt(lanes.lane_count(), items, cost_fn);
-    let results = run_in_lanes(lanes, dispatch_items, f)?;
-    restore_canonical_order(order, results)
+    PatchRunner::Lanes(lanes).run_lpt(items, cost_fn, f)
 }
 
 impl<V> PartitionedTreeTN<V>
@@ -170,17 +218,94 @@ where
     where
         F: Fn(&SubDomainTreeTN<V>, &mut Session<'_>) -> Result<SubDomainTreeTN<V>> + Sync,
     {
+        self.try_map_patches_with(f, &mut PatchRunner::Lanes(lanes))
+    }
+
+    /// Apply `f` to every patch, one after another on the caller's `session`,
+    /// and collect the results into a validated partition.
+    ///
+    /// This is the session counterpart of [`Self::try_map_patches_on_lanes`],
+    /// for a caller that already holds a [`Session`] (for example inside a
+    /// lane item of [`Self::try_map_patch_groups_on_lanes`]) and must not
+    /// enter the process-global backend. `f` is handed the same `session` for
+    /// every patch. The result equals that of [`Self::try_map_patches`] and
+    /// [`Self::try_map_patches_on_lanes`] for the same `f`.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Per-patch mapping callback taking a patch and `session`.
+    /// * `session` - Explicit session every patch runs on.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::try_map_patches_on_lanes`] except
+    /// [`PartitionedTreeTNError::LaneFanOut`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_tensorbackend::explicit::Session;
+    /// use tensor4all_treetn::{TreeTN, TruncationOptions};
+    ///
+    /// let k = DynIndex::new_dyn(2);
+    /// let a = DynIndex::new_dyn(2);
+    /// let bond = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![
+    ///         IdxTensor::from_dense(vec![k.clone(), bond.clone()], vec![1.0_f64, 2.0, 3.0, 5.0])?,
+    ///         IdxTensor::from_dense(vec![bond, a], vec![1.0_f64, 0.0, 0.0, 1.0])?,
+    ///     ],
+    ///     vec![0usize, 1],
+    /// )?;
+    /// let p0 = Projector::from_pairs([(k.clone(), 0)])?;
+    /// let p1 = Projector::from_pairs([(k, 1)])?;
+    /// let partition = PartitionedTreeTN::from_subdomains(vec![
+    ///     SubDomainTreeTN::new(tree.clone(), p0.clone())?,
+    ///     SubDomainTreeTN::new(tree, p1.clone())?,
+    /// ])?;
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    /// let opts = TruncationOptions::default().with_max_bond_dim(1);
+    ///
+    /// let mapped = partition.try_map_patches_on_session(
+    ///     |patch, session| {
+    ///         let mut out = patch.clone();
+    ///         out.truncate_on_session(&0, opts, session)?;
+    ///         Ok(out)
+    ///     },
+    ///     &mut session,
+    /// )?;
+    ///
+    /// assert_eq!(mapped.len(), 2);
+    /// assert_eq!(mapped.get(&p0).ok_or("missing p0")?.data().link_dims(), vec![1]);
+    /// assert_eq!(mapped.get(&p1).ok_or("missing p1")?.data().link_dims(), vec![1]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn try_map_patches_on_session<F>(&self, f: F, session: &mut Session<'_>) -> Result<Self>
+    where
+        F: Fn(&SubDomainTreeTN<V>, &mut Session<'_>) -> Result<SubDomainTreeTN<V>> + Sync,
+    {
+        self.try_map_patches_with(f, &mut PatchRunner::Session(session))
+    }
+
+    fn try_map_patches_with<F>(&self, f: F, runner: &mut PatchRunner<'_, '_>) -> Result<Self>
+    where
+        F: Fn(&SubDomainTreeTN<V>, &mut Session<'_>) -> Result<SubDomainTreeTN<V>> + Sync,
+    {
         let patches: Vec<&SubDomainTreeTN<V>> = self.iter().map(|(_, patch)| patch).collect();
         let input_projectors: Vec<Projector> =
             patches.iter().map(|p| p.projector().clone()).collect();
-        let mapped = run_in_lanes_lpt(
-            lanes,
-            patches,
-            |patch| WorkCost::of_subdomain(patch),
-            |patch, session| f(patch, session),
-        )?
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+        let mapped = runner
+            .run_lpt(
+                patches,
+                |patch| WorkCost::of_subdomain(patch),
+                |patch, session| f(patch, session),
+            )?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
         let projectors_preserved = input_projectors
             .iter()
             .zip(&mapped)
@@ -416,6 +541,118 @@ where
             ) -> Result<Vec<SubDomainTreeTN<V>>>
             + Sync,
     {
+        self.try_map_patch_groups_with(group_by, f, &mut PatchRunner::Lanes(lanes))
+    }
+
+    /// Group patches by their projected values on `group_by` and map each
+    /// group with `f`, one group after another on the caller's `session`.
+    ///
+    /// This is the session counterpart of
+    /// [`Self::try_map_patch_groups_on_lanes`]; `f` is handed the same
+    /// `session` for every group, and the result equals that of
+    /// [`Self::try_map_patch_groups`] for the same `f`.
+    ///
+    /// # Arguments
+    ///
+    /// * `group_by` - Projected site indices whose coordinates define each
+    ///   group.
+    /// * `f` - Per-group callback taking the group's shared projector, the
+    ///   group's patches in canonical [`Self::iter`] order, and `session`.
+    /// * `session` - Explicit session every group runs on.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::try_map_patch_groups_on_lanes`]
+    /// except [`PartitionedTreeTNError::LaneFanOut`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{
+    ///     PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
+    /// };
+    /// use tensor4all_tensorbackend::explicit::Session;
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site_g = DynIndex::new_dyn(2);
+    /// let site_s = DynIndex::new_dyn(2);
+    /// let bond = DynIndex::new_dyn(1);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![
+    ///         IdxTensor::from_dense(vec![site_g.clone(), bond.clone()], vec![1.0_f64, 2.0])?,
+    ///         IdxTensor::from_dense(vec![bond, site_s.clone()], vec![3.0_f64, 4.0])?,
+    ///     ],
+    ///     vec![0usize, 1usize],
+    /// )?;
+    /// let partition = PartitionedTreeTN::from_subdomains(vec![
+    ///     SubDomainTreeTN::new(
+    ///         tree.clone(),
+    ///         Projector::from_pairs([(site_g.clone(), 0), (site_s.clone(), 0)])?,
+    ///     )?,
+    ///     SubDomainTreeTN::new(
+    ///         tree.clone(),
+    ///         Projector::from_pairs([(site_g.clone(), 0), (site_s.clone(), 1)])?,
+    ///     )?,
+    ///     SubDomainTreeTN::new(
+    ///         tree,
+    ///         Projector::from_pairs([(site_g.clone(), 1), (site_s.clone(), 0)])?,
+    ///     )?,
+    /// ])?;
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    ///
+    /// let merged = partition.try_map_patch_groups_on_session(
+    ///     std::slice::from_ref(&site_g),
+    ///     |group_proj, group, session| {
+    ///         let mut sum = group[0].data().clone();
+    ///         for patch in &group[1..] {
+    ///             sum = sum
+    ///                 .add(patch.data())
+    ///                 .map_err(PartitionedTreeTNError::from)?;
+    ///         }
+    ///         Ok(vec![SubDomainTreeTN::new_on_session(sum, group_proj.clone(), session)?])
+    ///     },
+    ///     &mut session,
+    /// )?;
+    ///
+    /// assert_eq!(merged.len(), 2);
+    /// assert!(merged.contains(&Projector::from_pairs([(site_g.clone(), 0)])?));
+    /// assert!(merged.contains(&Projector::from_pairs([(site_g, 1)])?));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn try_map_patch_groups_on_session<F>(
+        &self,
+        group_by: &[DynIndex],
+        f: F,
+        session: &mut Session<'_>,
+    ) -> Result<Self>
+    where
+        F: Fn(
+                &Projector,
+                &[&SubDomainTreeTN<V>],
+                &mut Session<'_>,
+            ) -> Result<Vec<SubDomainTreeTN<V>>>
+            + Sync,
+    {
+        self.try_map_patch_groups_with(group_by, f, &mut PatchRunner::Session(session))
+    }
+
+    fn try_map_patch_groups_with<F>(
+        &self,
+        group_by: &[DynIndex],
+        f: F,
+        runner: &mut PatchRunner<'_, '_>,
+    ) -> Result<Self>
+    where
+        F: Fn(
+                &Projector,
+                &[&SubDomainTreeTN<V>],
+                &mut Session<'_>,
+            ) -> Result<Vec<SubDomainTreeTN<V>>>
+            + Sync,
+    {
         ensure_no_derived_regions(self.derived_regions())?;
         let mut groups: HashMap<Projector, Vec<&SubDomainTreeTN<V>>> = HashMap::new();
         for (projector, patch) in self.iter() {
@@ -431,8 +668,7 @@ where
             .iter()
             .map(|(proj, _)| proj.clone())
             .collect();
-        let group_results = run_in_lanes_lpt(
-            lanes,
+        let group_results = runner.run_lpt(
             ordered_groups,
             |(_, group_patches)| WorkCost::sum_subdomains(group_patches.iter().copied()),
             |(group_proj, group_patches), session| f(&group_proj, &group_patches, session),

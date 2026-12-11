@@ -13,6 +13,7 @@ use tensor4all_partitionedtreetn::{
     DerivationKind, DerivedRegion, DerivedTag, PartitionedTreeTN, PartitionedTreeTNError,
     Projector, SubDomainTreeTN,
 };
+use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::{TreeTN, TruncationOptions};
 
@@ -658,6 +659,19 @@ fn axpby_truncated_on_lanes_parity_and_lane_invariance() {
         )
         .unwrap();
     assert_partitions_close_to_serial_c64(&ref_c64, &serial_c64, 1e-12);
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let on_session_c64 = left_c64
+        .axpby_truncated_on_session(
+            a_c64.clone(),
+            &right_c64,
+            b_c64.clone(),
+            &0,
+            trunc_opts,
+            &mut session,
+        )
+        .unwrap();
+    assert_partitions_bit_identical_c64(&on_session_c64, &ref_c64);
 
     // 2. f64 with real scalars, zero coefficients, and complex scalars.
     let left_f64 = PartitionedTreeTN::from_subdomains(vec![
