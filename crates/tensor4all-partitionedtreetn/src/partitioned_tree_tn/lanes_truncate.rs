@@ -79,9 +79,9 @@ fn truncation_options(
 /// space), or [`PartitionedTreeTNError::DTypeMismatch`] when the stored
 /// partition is invalid, [`PartitionedTreeTNError::InvalidCenter`] for a
 /// center absent from the topology,
-/// [`PartitionedTreeTNError::VolumeOverflow`] when the total patch volume
-/// overflows `usize`, [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when
-/// a patch norm or budget is non-finite,
+/// [`PartitionedTreeTNError::VolumeOverflow`] when a patch volume exceeds the
+/// finite `f64` range, [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when
+/// a patch norm, volume sum, or budget is non-finite,
 /// [`PartitionedTreeTNError::LaneFanOut`] when the lane executor fails, or a
 /// typed TreeTN error for norm or truncation.
 ///
@@ -376,9 +376,9 @@ where
 /// index has a dimension different from the partition's site space), or
 /// [`PartitionedTreeTNError::DTypeMismatch`] when the stored partition is
 /// invalid, [`PartitionedTreeTNError::InvalidCenter`] for a center absent from
-/// the topology, [`PartitionedTreeTNError::VolumeOverflow`] when patch volumes
-/// overflow `usize`, [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when a
-/// patch norm or budget is non-finite, [`PartitionedTreeTNError::LaneFanOut`]
+/// the topology, [`PartitionedTreeTNError::VolumeOverflow`] when a patch volume
+/// exceeds the finite `f64` range, [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when a
+/// patch norm, volume sum, or budget is non-finite, [`PartitionedTreeTNError::LaneFanOut`]
 /// when the lane executor fails, or a typed TreeTN error for norm or truncation.
 ///
 /// # Examples
@@ -528,7 +528,7 @@ where
             })
         },
         |keys, session| {
-            let mut group_stats: Vec<(Projector, usize, f64)> = Vec::with_capacity(keys.len());
+            let mut group_stats: Vec<(Projector, f64, f64)> = Vec::with_capacity(keys.len());
             for projector in keys {
                 let Some(subdomain) = partitioned.data.get(&projector) else {
                     continue;
@@ -546,18 +546,18 @@ where
             Ok(group_stats)
         },
     )?;
-    let grouped_stats: Vec<Vec<(Projector, usize, f64)>> =
+    let grouped_stats: Vec<Vec<(Projector, f64, f64)>> =
         norm_results.into_iter().collect::<Result<Vec<_>>>()?;
 
     let work_groups: Vec<Vec<(Projector, f64)>> = if let Some(budget_groups) = budget_groups {
-        let stats_by_projector: HashMap<&Projector, (usize, f64)> = grouped_stats
+        let stats_by_projector: HashMap<&Projector, (f64, f64)> = grouped_stats
             .iter()
             .flat_map(|group| group.iter().map(|(p, v, ns)| (p, (*v, *ns))))
             .collect();
         let mut retained_budgets: HashMap<Projector, f64> =
             HashMap::with_capacity(stats_by_projector.len());
         for group_keys in budget_groups {
-            let present: Vec<(Projector, (usize, f64))> = group_keys
+            let present: Vec<(Projector, (f64, f64))> = group_keys
                 .into_iter()
                 .filter_map(|projector| {
                     stats_by_projector
@@ -565,7 +565,7 @@ where
                         .map(|&stats| (projector, stats))
                 })
                 .collect();
-            let group_items: Vec<(usize, f64)> = present.iter().map(|&(_, stats)| stats).collect();
+            let group_items: Vec<(f64, f64)> = present.iter().map(|&(_, stats)| stats).collect();
             let budgets = crate::patching::volume_group_budgets(&group_items, cutoff)?;
             for ((projector, _), budget) in present.into_iter().zip(budgets) {
                 if let Some(local_cutoff_squared) = budget {
@@ -589,15 +589,18 @@ where
     } else {
         let (reference_norm_squared, total_volume) = match reference {
             Some((ref_norm_sq, ref_total_vol)) => {
-                let piece_volume = grouped_stats
+                // Sort a flat view by `patch_logical_key` so `piece_volume` is
+                // summed in the exact same order regardless of lane count,
+                // `item_sites` grouping, or `DynIndex` allocation IDs.
+                let mut flat_stats: Vec<(&Projector, f64, f64)> = grouped_stats
                     .iter()
-                    .flat_map(|group| group.iter())
-                    .try_fold(0usize, |total, (_, v, _)| {
-                        total
-                            .checked_add(*v)
-                            .ok_or(PartitionedTreeTNError::VolumeOverflow)
-                    })?;
-                if ref_total_vol < piece_volume as f64 {
+                    .flat_map(|group| group.iter().map(|(p, v, ns)| (p, *v, *ns)))
+                    .collect();
+                flat_stats.sort_by_key(|(p, _, _)| patch_logical_key(p, site_positions));
+
+                let piece_volume =
+                    checked_finite_sum(flat_stats.iter().map(|(_, volume, _)| *volume))?;
+                if ref_total_vol < piece_volume {
                     return Err(PartitionedTreeTNError::InvalidOptions {
                         operation: "patching",
                         reason:
@@ -610,23 +613,20 @@ where
                 // Sort a flat view by `patch_logical_key` so `total_norm_squared` is
                 // summed in the exact same order regardless of lane count, `item_sites`
                 // grouping, or `DynIndex` allocation IDs.
-                let mut flat_stats: Vec<(&Projector, usize, f64)> = grouped_stats
+                let mut flat_stats: Vec<(&Projector, f64, f64)> = grouped_stats
                     .iter()
                     .flat_map(|group| group.iter().map(|(p, v, ns)| (p, *v, *ns)))
                     .collect();
                 flat_stats.sort_by_key(|(p, _, _)| patch_logical_key(p, site_positions));
 
-                let total_volume = flat_stats.iter().try_fold(0usize, |total, (_, v, _)| {
-                    total
-                        .checked_add(*v)
-                        .ok_or(PartitionedTreeTNError::VolumeOverflow)
-                })?;
-                if total_volume == 0 {
+                let total_volume =
+                    checked_finite_sum(flat_stats.iter().map(|(_, volume, _)| *volume))?;
+                if total_volume == 0.0 {
                     return Ok(PartitionedTreeTN::new());
                 }
                 let total_norm_squared =
                     checked_finite_sum(flat_stats.iter().map(|(_, _, ns)| *ns))?;
-                (total_norm_squared, total_volume as f64)
+                (total_norm_squared, total_volume)
             }
         };
         let global_cutoff_squared = cutoff * reference_norm_squared;
@@ -638,7 +638,7 @@ where
         for group in grouped_stats {
             let mut retained: Vec<(Projector, f64)> = Vec::with_capacity(group.len());
             for (projector, volume, norm_squared) in group {
-                let local_cutoff_squared = global_cutoff_squared * (volume as f64 / total_volume);
+                let local_cutoff_squared = global_cutoff_squared * (volume / total_volume);
                 if !local_cutoff_squared.is_finite() {
                     return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
                 }
