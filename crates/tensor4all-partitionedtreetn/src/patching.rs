@@ -316,7 +316,9 @@ impl Default for PatchingOptions {
 /// [`PartitionedTreeTNError::DTypeMismatch`] for inconsistent inputs;
 /// [`PartitionedTreeTNError::VolumeOverflow`] or
 /// [`PartitionedTreeTNError::LogicalParameterCountOverflow`] for a volume or
-/// logical parameter count outside its representable range; and typed
+/// logical parameter count outside its representable range;
+/// [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when a patch norm,
+/// volume sum, or truncation budget is not finite; and typed
 /// TreeTN/backend errors for masking or
 /// truncation failures. No input patch is mutated.
 ///
@@ -2148,9 +2150,13 @@ where
 /// `usize` product would overflow on any patch with more unprojected bits
 /// than the word width (64+ binary sites) while every consumer converts to
 /// `f64` anyway. Powers of two, the dimensions of binary sites, are exact in
-/// `f64`; a product of other dimensions rounds with no more relative error
-/// than the ratio it feeds. A product beyond the finite `f64` range (roughly
-/// 1024 binary sites) is still an error, not a silent infinity.
+/// `f64`; a product of other dimensions instead accumulates sequential `f64`
+/// rounding — up to one unit roundoff (`2^-53`) per factor once the running
+/// product exceeds `2^53` — so a budget ratio computed from such a volume
+/// can drift a few units in the last place (ULPs) from the exactly rounded
+/// product and flip a boundary keep/drop decision. A product beyond the
+/// finite `f64` range (roughly 1024 binary sites) is still an error, not a
+/// silent infinity.
 pub(crate) fn subdomain_volume<V>(subdomain: &SubDomainTreeTN<V>) -> Result<f64>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -2447,7 +2453,7 @@ where
 ///
 /// One patch that projects `k` of these sites leaves `n - k` unprojected binary
 /// sites, so its volume is `2^(n - k)` and its squared norm is a product of
-/// per-site `(3.0 + 1.0)` factors. `n` beyond 63 therefore makes the volume
+/// per-site `(3.0^2 + 1.0^2)` factors. `n` beyond 63 therefore makes the volume
 /// unrepresentable in `usize` while every tensor of the chain stays rank one.
 #[cfg(test)]
 pub(crate) fn binary_site_chain(

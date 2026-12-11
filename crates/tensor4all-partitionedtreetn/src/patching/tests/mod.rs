@@ -567,9 +567,10 @@ fn truncate_adaptive_with_reference_assigns_exact_volume_budgets() {
 
 #[test]
 fn truncate_adaptive_volume_survives_many_binary_sites_per_patch() {
-    // 70 unprojected binary sites per patch: the volume product 2^69 and the
-    // volume sum 3 * 2^68 both overflow usize, so this truncation fails on
-    // any representation that keeps patch volumes in usize.
+    // The two patches leave 69 and 68 of the 70 binary sites unprojected:
+    // the volume product 2^69 and the volume sum 3 * 2^68 both overflow
+    // usize, so this truncation fails on any representation that keeps
+    // patch volumes in usize.
     let (sites, big) = crate::patching::binary_site_chain_partition(70);
     let (small_sites, small) = crate::patching::binary_site_chain_partition(6);
 
@@ -662,4 +663,20 @@ fn truncate_adaptive_with_reference_volume_survives_many_binary_sites() {
         let want = expected_patch.budget_squared().unwrap();
         assert!((got - want).abs() <= 1.0e-12 * want);
     }
+}
+
+#[test]
+fn subdomain_volume_overflows_at_1024_unprojected_binary_sites() {
+    // 2^1024 exceeds f64::MAX, so the volume product of a patch leaving 1024
+    // binary sites unprojected overflows even the f64 representation.
+    let (sites, tree) = crate::patching::binary_site_chain(1025);
+    let subdomain = SubDomainTreeTN::new(
+        tree,
+        Projector::from_pairs([(sites[0].clone(), 0)]).expect("site 0 has coordinate 0"),
+    )
+    .expect("projecting one site of a chain leaves a chain");
+    assert!(matches!(
+        crate::patching::subdomain_volume(&subdomain),
+        Err(PartitionedTreeTNError::VolumeOverflow)
+    ));
 }

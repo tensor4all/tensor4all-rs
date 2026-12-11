@@ -589,12 +589,17 @@ where
     } else {
         let (reference_norm_squared, total_volume) = match reference {
             Some((ref_norm_sq, ref_total_vol)) => {
-                let piece_volume = checked_finite_sum(
-                    grouped_stats
-                        .iter()
-                        .flat_map(|group| group.iter())
-                        .map(|(_, volume, _)| *volume),
-                )?;
+                // Sort a flat view by `patch_logical_key` so `piece_volume` is
+                // summed in the exact same order regardless of lane count,
+                // `item_sites` grouping, or `DynIndex` allocation IDs.
+                let mut flat_stats: Vec<(&Projector, f64, f64)> = grouped_stats
+                    .iter()
+                    .flat_map(|group| group.iter().map(|(p, v, ns)| (p, *v, *ns)))
+                    .collect();
+                flat_stats.sort_by_key(|(p, _, _)| patch_logical_key(p, site_positions));
+
+                let piece_volume =
+                    checked_finite_sum(flat_stats.iter().map(|(_, volume, _)| *volume))?;
                 if ref_total_vol < piece_volume {
                     return Err(PartitionedTreeTNError::InvalidOptions {
                         operation: "patching",
