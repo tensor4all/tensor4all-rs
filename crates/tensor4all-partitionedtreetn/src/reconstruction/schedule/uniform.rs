@@ -293,6 +293,7 @@ pub enum MergeBudget {
 ///
 /// let options = UniformMergeRefineOptions::<usize>::default();
 /// assert_eq!(options.merge_refine.output_depth, None);
+/// assert_eq!(options.merge_refine.output_split_depth, None);
 /// assert_eq!(options.merge_refine.merge_policy, MergePolicy::Exact);
 /// assert!(matches!(
 ///     options.merge_refine.application,
@@ -317,7 +318,9 @@ pub enum MergeBudget {
 #[derive(Debug, Clone)]
 pub struct UniformMergeRefineOptions<V> {
     /// Scheduler geometry, depth, output-region filter, coverage, and work/term
-    /// limits. `merge_policy` is accepted for API uniformity (only
+    /// limits. `output_split_depth`, when present, caps how far output axes
+    /// split while input siblings continue merging through `output_depth`.
+    /// `merge_policy` is accepted for API uniformity (only
     /// [`MergePolicy::Exact`] is valid and means no adaptive merge policy
     /// here); `application` accepts [`OperatorApplication::Exact`] or
     /// [`OperatorApplication::Certified`] (chain preimages only).
@@ -1000,6 +1003,7 @@ struct PlannedRegionWalk {
 fn walk_planned_regions<V>(
     geometry: &ScheduleGeometry,
     output_depth: usize,
+    output_split_depth: Option<usize>,
     filter: &OutputFilter,
     stage0_level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
 ) -> Result<PlannedRegionWalk>
@@ -1025,7 +1029,10 @@ where
                 .axes
                 .iter()
                 .enumerate()
-                .filter(|(_, axis)| level_index <= axis.outputs.len())
+                .filter(|(_, axis)| {
+                    level_index <= axis.outputs.len()
+                        && output_split_depth.is_none_or(|cap| level_index <= cap)
+                })
                 .map(|(axis_index, _)| axis_index)
                 .collect();
             let mut next_keys = Vec::new();
@@ -1073,6 +1080,7 @@ where
 fn plan_merge_allowances<V>(
     geometry: &ScheduleGeometry,
     output_depth: usize,
+    output_split_depth: Option<usize>,
     filter: &OutputFilter,
     stage0_level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
     merge_allowance: f64,
@@ -1080,7 +1088,13 @@ fn plan_merge_allowances<V>(
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
-    let walk = walk_planned_regions(geometry, output_depth, filter, stage0_level)?;
+    let walk = walk_planned_regions(
+        geometry,
+        output_depth,
+        output_split_depth,
+        filter,
+        stage0_level,
+    )?;
     let PlannedRegionWalk {
         planned_spectators,
         planned_regions,
@@ -1341,6 +1355,7 @@ impl VolumeBudgetGroups {
 fn plan_merge_volume_budgets<V>(
     geometry: &ScheduleGeometry,
     output_depth: usize,
+    output_split_depth: Option<usize>,
     filter: &OutputFilter,
     stage0_level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
     groups: &VolumeBudgetGroups,
@@ -1348,7 +1363,13 @@ fn plan_merge_volume_budgets<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let walk = walk_planned_regions(geometry, output_depth, filter, stage0_level)?;
+    let walk = walk_planned_regions(
+        geometry,
+        output_depth,
+        output_split_depth,
+        filter,
+        stage0_level,
+    )?;
     let mut spectator_volumes: HashMap<usize, f64> = HashMap::with_capacity(stage0_level.len());
     for (root_key, items) in stage0_level {
         if let Some(image) = items.values().next() {
@@ -1700,6 +1721,13 @@ fn validate_uniform_depth_and_regions<V>(
     {
         return Err(invalid(
             "output_depth must not exceed the longest coordinate group",
+        ));
+    }
+    if let Some(depth) = options.merge_refine.output_split_depth
+        && depth > max_axis_len
+    {
+        return Err(invalid(
+            "output_split_depth must not exceed the longest coordinate group",
         ));
     }
     match (
@@ -2185,6 +2213,7 @@ fn build_level_jobs<V>(
     level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
     geometry: &ScheduleGeometry,
     level_index: usize,
+    output_split_depth: Option<usize>,
     filter: &OutputFilter,
     counters: &mut MergeCounters,
 ) -> Result<Vec<ButterflyJob<V>>>
@@ -2192,13 +2221,16 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     // Deterministically advance every axis that still has an output bit at
-    // `level_index`. One input bit is dropped and one output bit is fixed per
-    // active axis; no axis ever stops early.
+    // `level_index`, capped by the requested output split depth. Input bits
+    // keep merging after an axis reaches the cap.
     let active_axes: Vec<usize> = geometry
         .axes
         .iter()
         .enumerate()
-        .filter(|(_, axis)| level_index <= axis.outputs.len())
+        .filter(|(_, axis)| {
+            level_index <= axis.outputs.len()
+                && output_split_depth.is_none_or(|cap| level_index <= cap)
+        })
         .map(|(axis_index, _)| axis_index)
         .collect();
 
@@ -2211,7 +2243,9 @@ where
             wanted,
             (usize::MAX, "max_work_items"),
         )?;
-        counters.record_refinement(active_axes.len(), child_keys.len())?;
+        if !active_axes.is_empty() {
+            counters.record_refinement(active_axes.len(), child_keys.len())?;
+        }
 
         // Group sibling input items by their parent input key. Because `items`
         // is a `BTreeMap<InputKey, _>`, siblings inside each group are in
@@ -3503,6 +3537,7 @@ where
             Some(plan_merge_allowances(
                 &plan.geometry,
                 plan.output_depth,
+                options.merge_refine.output_split_depth,
                 &plan.filter,
                 &level,
                 merge_allowance,
@@ -3551,6 +3586,7 @@ where
             Some(plan_merge_volume_budgets(
                 &plan.geometry,
                 plan.output_depth,
+                options.merge_refine.output_split_depth,
                 &plan.filter,
                 &level,
                 &groups,
@@ -3620,6 +3656,7 @@ where
                     std::mem::take(&mut batch_level),
                     &plan.geometry,
                     level_index,
+                    options.merge_refine.output_split_depth,
                     &plan.filter,
                     &mut counters,
                 )?;

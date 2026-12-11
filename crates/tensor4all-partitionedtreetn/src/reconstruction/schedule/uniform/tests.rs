@@ -177,7 +177,7 @@ fn build_level_jobs_shares_sibling_subdomains_via_arc() {
     }
 
     let mut counters = MergeCounters::default();
-    let jobs = build_level_jobs(level, &geometry, 1, &OutputFilter::All, &mut counters)
+    let jobs = build_level_jobs(level, &geometry, 1, None, &OutputFilter::All, &mut counters)
         .expect("build jobs");
     assert_eq!(jobs.len(), 2, "1D level 1 splits into 2 child output keys");
     assert!(
@@ -572,7 +572,7 @@ fn planned_job_budget_sums(
     level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<usize>>>,
     plan: &MergeVolumePlan,
 ) -> Vec<(f64, usize)> {
-    let walk = walk_planned_regions(geometry, 2, &OutputFilter::All, level).expect("walk");
+    let walk = walk_planned_regions(geometry, 2, None, &OutputFilter::All, level).expect("walk");
     (0..2)
         .map(|slot| {
             let mut sum = 0.0_f64;
@@ -597,6 +597,7 @@ fn merge_volume_plan_splits_each_region_budget_over_its_parent_sibling_groups() 
     let plan = plan_merge_volume_budgets(
         &geometry,
         2,
+        None,
         &OutputFilter::All,
         &level,
         &VolumeBudgetGroups::whole_output(geometry.spectators.len(), global_budget_squared),
@@ -646,9 +647,9 @@ fn merge_volume_plan_splits_each_budget_group_over_its_own_regions() {
         group_of_spectator: vec![0, 0, 1],
         budgets_squared: vec![0.6, 0.3],
     };
-    let plan = plan_merge_volume_budgets(&geometry, 2, &OutputFilter::All, &level, &groups)
+    let plan = plan_merge_volume_budgets(&geometry, 2, None, &OutputFilter::All, &level, &groups)
         .expect("volume plan");
-    let walk = walk_planned_regions(&geometry, 2, &OutputFilter::All, &level).expect("walk");
+    let walk = walk_planned_regions(&geometry, 2, None, &OutputFilter::All, &level).expect("walk");
     for slot in 0..2 {
         let mut group_sums = [0.0_f64; 2];
         for region in &walk.planned_regions[slot] {
@@ -677,6 +678,7 @@ fn merge_volume_plan_measures_free_spectator_volume_beyond_64_binary_sites() {
     let plan = plan_merge_volume_budgets(
         &geometry,
         2,
+        None,
         &OutputFilter::All,
         &level,
         &VolumeBudgetGroups::whole_output(geometry.spectators.len(), 1.0),
