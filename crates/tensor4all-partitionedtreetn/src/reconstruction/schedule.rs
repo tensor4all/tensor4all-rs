@@ -390,6 +390,11 @@ pub struct MergeRefineLevelReport {
     /// `Some` only in tolerance mode; other policies do not use this forecast.
     pub merging_levels_left: Option<usize>,
     /// Absolute error allowance reserved for this level; zero in exact mode.
+    /// Under the uniform scheduler's volume merge budget
+    /// ([`MergeBudget::Volume`]) it instead carries that level's total
+    /// absolute discarded-weight budget `cutoff · ‖F‖²` — a squared-weight
+    /// quantity, not an L2 allowance, so `remaining_before`/`remaining_after`
+    /// stay zero there.
     pub allocated_error: f64,
     /// Retained measured components combined over disjoint output regions in L2.
     pub error_bound: f64,
@@ -412,6 +417,9 @@ pub struct MergeRefineLevelReport {
     /// candidates not finally retained. Only kept residuals enter `error_bound`.
     pub compressions: usize,
     /// Negligible contributions dropped in executed candidates, including probes.
+    /// Under the uniform scheduler's volume merge budget this counts the
+    /// merged trees whose measured squared norm fit their volume share and were
+    /// dropped as negligible.
     pub dropped_terms: usize,
 }
 
@@ -2852,7 +2860,7 @@ mod uniform;
 pub use product::schedule_merge_refine_certified_product;
 
 pub use uniform::{
-    schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes, AxisOrder,
+    schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes, AxisOrder, MergeBudget,
     UniformMergeRefineOptions,
 };
 

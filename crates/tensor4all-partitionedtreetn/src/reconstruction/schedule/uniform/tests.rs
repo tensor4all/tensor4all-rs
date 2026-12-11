@@ -398,3 +398,30 @@ fn merge_plan_verifier_enforces_exact_unit_correspondence_and_rejects_drops_or_d
         )
         .is_err());
 }
+
+#[test]
+fn merge_volume_plan_job_budget_looks_up_planned_regions_and_rejects_unplanned() {
+    let r0 = OutputKey {
+        spectator: 0,
+        prefix: vec![(1, 0)],
+    };
+    let r1 = OutputKey {
+        spectator: 1,
+        prefix: vec![(1, 1)],
+    };
+    let r_unplanned = OutputKey {
+        spectator: 2,
+        prefix: vec![(1, 0)],
+    };
+    let plan = MergeVolumePlan {
+        global_budget_squared: 1.0,
+        // Region volumes 1:3 over the two cells: cell 0 gets 1/4, cell 1 3/4.
+        level_budgets: vec![HashMap::from([(0usize, 0.25), (1usize, 0.75)])],
+        planned_regions: vec![BTreeSet::from([r0.clone(), r1.clone()])],
+    };
+    assert!((plan.job_budget_squared(0, &r0).unwrap() - 0.25).abs() < 1e-15);
+    assert!((plan.job_budget_squared(0, &r1).unwrap() - 0.75).abs() < 1e-15);
+    // Unplanned spectator, region, and level are rejected.
+    assert!(plan.job_budget_squared(0, &r_unplanned).is_err());
+    assert!(plan.job_budget_squared(1, &r0).is_err());
+}

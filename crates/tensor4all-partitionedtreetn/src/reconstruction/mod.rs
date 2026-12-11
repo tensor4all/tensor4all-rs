@@ -33,8 +33,8 @@ pub(crate) use engine::{truncate_toward_allowance, truncate_toward_allowance_on_
 pub use schedule::{
     schedule_merge_refine, schedule_merge_refine_certified_product, schedule_merge_refine_uniform,
     schedule_merge_refine_uniform_on_lanes, AxisOrder, CoordinateGroup, CoverageContract,
-    MergePolicy, MergeRefineLevelReport, MergeRefineOptions, MergeRefineReport, MergeRefineResult,
-    OperatorApplication, OutputRegion, UniformMergeRefineOptions,
+    MergeBudget, MergePolicy, MergeRefineLevelReport, MergeRefineOptions, MergeRefineReport,
+    MergeRefineResult, OperatorApplication, OutputRegion, UniformMergeRefineOptions,
 };
 pub use target::ReconstructionTarget;
 

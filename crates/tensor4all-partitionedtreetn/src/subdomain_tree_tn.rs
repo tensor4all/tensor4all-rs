@@ -1911,6 +1911,26 @@ where
             .map_err(PartitionedTreeTNError::from)
     }
 
+    /// Compute the squared Frobenius norm on a caller-owned explicit `Session`.
+    ///
+    /// Matches [`Self::norm_squared`] on dense host tensors without gradient
+    /// tracking, and refuses implicit-identity patches like it does.
+    pub(crate) fn norm_squared_on_session(
+        &self,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<f64> {
+        if self.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "norm_squared",
+                reason: "cannot compute norm_squared of an implicit-identity patch without explicit site dimensions",
+            });
+        }
+        self.data
+            .clone()
+            .norm_squared_on_session(session)
+            .map_err(PartitionedTreeTNError::from)
+    }
+
     /// Compute the Frobenius norm without mutating the stored TreeTN.
     ///
     /// This clones the TreeTN wrapper and allows the clone to canonicalize
