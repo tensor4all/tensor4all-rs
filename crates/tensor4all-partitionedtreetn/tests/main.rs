@@ -18,6 +18,7 @@ mod adaptive_m2_golden;
 mod adaptive_patch_size;
 mod adaptive_rounding_calibration;
 mod builder;
+mod certified_disjoint_replace_selected;
 mod coverage;
 mod dense_restrict_coverage;
 mod derived_regions;

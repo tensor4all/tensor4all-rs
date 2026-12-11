@@ -60,6 +60,39 @@ use crate::{
     SubDomainTreeTN,
 };
 
+/// Multi-axis execution order for uniform merge-refine transforms.
+///
+/// # Examples
+/// ```
+/// use tensor4all_partitionedtreetn::reconstruction::{AxisOrder, UniformMergeRefineOptions};
+///
+/// let options = UniformMergeRefineOptions::<usize>::default();
+/// assert_eq!(options.axis_order, AxisOrder::Fused);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AxisOrder {
+    /// Apply a single fused multi-axis operator in one uniform schedule.
+    #[default]
+    Fused,
+    /// Apply one per-axis operator at a time in the order of `axes`, with
+    /// the remaining axes treated as spectators during each pass.
+    ///
+    /// Supported by the patched-Fourier uniform front ends with
+    /// [`OperatorApplication::Exact`] only; [`OperatorApplication::Certified`]
+    /// is rejected with [`PartitionedTreeTNError::InvalidOptions`], and the
+    /// lower-level [`schedule_merge_refine_uniform`] and
+    /// [`schedule_merge_refine_uniform_on_lanes`] entry points reject
+    /// `Sequential` outright because they execute a single supplied operator.
+    ///
+    /// Under multi-axis `Sequential`, `report().error_bound` accumulates
+    /// per-pass butterfly merge truncation error across passes, while
+    /// `application_error_bound` (`None` when Stage 0 truncates unmeasured on
+    /// the final pass, `Some(0.0)` otherwise),
+    /// `application_error_bound.unwrap_or(0.0) + Σ levels[*].error_bound`, and
+    /// other `MergeRefineReport` counters reflect the final pass only.
+    Sequential,
+}
+
 /// Configuration for the fixed-output-layout uniform butterfly schedulers
 /// [`schedule_merge_refine_uniform`] and
 /// [`schedule_merge_refine_uniform_on_lanes`].
@@ -103,16 +136,19 @@ use crate::{
 /// - `merge_refine.application` accepts [`OperatorApplication::Exact`] (with
 ///   `tolerance: None`; no adaptive application-error budget here, Stage 0
 ///   truncation is controlled by `truncation`) or
-///   [`OperatorApplication::Certified`] (with `tolerance: Some(tolerance)`, on
-///   chain-shaped preimages only); [`OperatorApplication::Measured`] is
-///   rejected as invalid configuration.
+///   [`OperatorApplication::Certified`] (with `tolerance: Some(tolerance)` and
+///   `axis_order: AxisOrder::Fused`, on chain-shaped preimages only; rejected
+///   with [`PartitionedTreeTNError::InvalidOptions`] under
+///   [`AxisOrder::Sequential`]); [`OperatorApplication::Measured`] is rejected
+///   as invalid configuration.
 ///
 /// # Allowance split under [`OperatorApplication::Certified`]
 ///
 /// When `merge_refine.application` is
 /// [`OperatorApplication::Certified { share, memory_limit }`](OperatorApplication::Certified),
-/// `tolerance` must be `Some(tolerance)` and sets the pinned global L2
-/// allowance `A = max(atol, rtol * reference_scale)`:
+/// `axis_order` must be [`AxisOrder::Fused`] and `tolerance` must be
+/// `Some(tolerance)`, setting the pinned global L2 allowance
+/// `A = max(atol, rtol * reference_scale)`:
 ///
 /// 1. **Stage 0 (per-leaf certified application):** `share * A` is divided
 ///    equally across the `N` executed Stage 0 leaves (`leaf_budget <= share * A / N`,
@@ -121,12 +157,12 @@ use crate::{
 ///    `CertifiedApplyOptions::new(leaf_budget).with_memory_limit(memory_limit)`
 ///    (ignoring `truncation` in Stage 0). Per-leaf proved bounds are summed in
 ///    canonical preimage patch order into
-///    [`MergeRefineReport::application_error_bound`], independent of lane count
-///    or LPT completion order.
+///    [`MergeRefineReport::application_error_bound`] as `Some(app_bound)`,
+///    independent of lane count or LPT completion order.
 /// 2. **Butterfly merges (Levels `1..=output_depth`):** the remaining allowance
-///    `M = remaining_budget(A, application_error_bound) >= (1 - share) * A`
-///    (carrying forward any unspent Stage 0 allowance) is split statically
-///    before spectator batching begins:
+///    `M = remaining_budget(A, app_bound) >= (1 - share) * A` (carrying forward
+///    any unspent Stage 0 allowance) is split statically before spectator
+///    batching begins:
 ///    - equally in L1 across the `K` active merge levels (`level_budget <= M / K`),
 ///    - equally in L2 across the `R_t` planned disjoint output regions at level
 ///      `t` (`region_budget <= level_budget / sqrt(R_t)`),
@@ -143,7 +179,8 @@ use crate::{
 ///    truncation is checked against `job_budget` and falls back to
 ///    allowance-bounded truncation if `truncation` would exceed `job_budget`.
 ///    [`MergeRefineReport::error_bound`] reports
-///    `application_error_bound + sum_t levels[t].error_bound <= absolute_tolerance`.
+///    `app_bound + sum_t levels[t].error_bound <= absolute_tolerance` (where
+///    `application_error_bound == Some(app_bound)`).
 ///
 /// # Examples
 ///
@@ -231,6 +268,19 @@ pub struct UniformMergeRefineOptions<V> {
     /// [`OperatorApplication::Certified`] and `None` for
     /// [`OperatorApplication::Exact`].
     pub tolerance: Option<ReconstructionTolerance>,
+    /// Multi-axis execution order for uniform patched transforms.
+    ///
+    /// Defaults to [`AxisOrder::Fused`]. Supported by the two patched-Fourier
+    /// front ends (`patched_fourier_transform_uniform` and
+    /// `patched_fourier_transform_uniform_on_lanes`) with
+    /// [`OperatorApplication::Exact`] only; combining [`AxisOrder::Sequential`]
+    /// with [`OperatorApplication::Certified`] is rejected with
+    /// [`PartitionedTreeTNError::InvalidOptions`]. The lower-level
+    /// [`schedule_merge_refine_uniform`] and
+    /// [`schedule_merge_refine_uniform_on_lanes`] entry points execute a single
+    /// supplied operator and reject [`AxisOrder::Sequential`] with
+    /// [`PartitionedTreeTNError::InvalidOptions`].
+    pub axis_order: AxisOrder,
 }
 
 impl<V> Default for UniformMergeRefineOptions<V> {
@@ -242,6 +292,7 @@ impl<V> Default for UniformMergeRefineOptions<V> {
             compute_error_bound: true,
             output_regions_by_spectator: None,
             tolerance: None,
+            axis_order: AxisOrder::Fused,
         }
     }
 }
@@ -249,6 +300,35 @@ impl<V> Default for UniformMergeRefineOptions<V> {
 impl<V> UniformMergeRefineOptions<V> {
     fn is_truncating(&self) -> bool {
         self.truncation.svd_policy().is_some() || self.truncation.max_bond_dim().is_some()
+    }
+
+    /// Validate uniform-schedule options that depend only on `self` and the
+    /// per-axis bit lengths `axis_lengths`.
+    ///
+    /// Checks `merge_refine.merge_policy`, `merge_refine.application` /
+    /// `tolerance` / `compute_error_bound`, `contraction`, `truncation`,
+    /// `merge_refine.output_depth`, and `merge_refine.output_regions`
+    /// (including mutual exclusion with `output_regions_by_spectator`). Does
+    /// not inspect `axis_order` or any preimage/spectator geometry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::InvalidOptions`] when `axis_lengths`
+    /// is empty or any uniform-schedule option is invalid for `axis_lengths`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_partitionedtreetn::reconstruction::UniformMergeRefineOptions;
+    ///
+    /// let mut options = UniformMergeRefineOptions::<usize>::default();
+    /// options.merge_refine.output_depth = Some(3);
+    /// assert!(options.validate_for_axes(&[3, 2]).is_ok());
+    /// assert!(options.validate_for_axes(&[2, 2]).is_err());
+    /// ```
+    pub fn validate_for_axes(&self, axis_lengths: &[usize]) -> Result<()> {
+        let _ = validate_uniform_knobs(self)?;
+        validate_uniform_depth_and_regions(self, axis_lengths)
     }
 }
 
@@ -960,15 +1040,7 @@ where
     Ok(groups.into_values().collect())
 }
 
-fn validate_uniform_plan<V>(
-    preimage: &ReconstructionTarget<V>,
-    selection: &[DynIndex],
-    options: &UniformMergeRefineOptions<V>,
-    item_sites: Option<&[DynIndex]>,
-) -> Result<ValidatedUniformPlan<V>>
-where
-    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
-{
+fn validate_uniform_knobs<V>(options: &UniformMergeRefineOptions<V>) -> Result<UniformApplication> {
     if options.merge_refine.merge_policy != MergePolicy::Exact {
         return Err(invalid(
             "uniform merge-refine requires MergePolicy::Exact; use schedule_merge_refine for adaptive merge policies",
@@ -1025,22 +1097,27 @@ where
     }
     validate_contraction_options(&options.contraction.contraction)?;
     validate_truncation_options(&options.truncation)?;
+    Ok(application)
+}
 
-    let mut geometry =
-        ScheduleGeometry::new(selection, options.merge_refine.coordinate_groups.as_deref())?;
-    let levels = geometry.level_count();
-    let output_depth = options.merge_refine.output_depth.unwrap_or(levels);
-    if output_depth > levels {
+fn validate_uniform_depth_and_regions<V>(
+    options: &UniformMergeRefineOptions<V>,
+    axis_lengths: &[usize],
+) -> Result<()> {
+    if axis_lengths.is_empty() {
+        return Err(invalid(
+            "the merge-refine schedule needs at least one coordinate group",
+        ));
+    }
+    let max_axis_len = axis_lengths.iter().copied().max().unwrap_or(0);
+    if let Some(depth) = options.merge_refine.output_depth
+        && depth > max_axis_len
+    {
         return Err(invalid(
             "output_depth must not exceed the longest coordinate group",
         ));
     }
-    enum RawFilter {
-        All,
-        Uniform(Vec<InputKey>),
-        BySpectator(HashMap<Projector, Vec<InputKey>>),
-    }
-    let raw_filter = match (
+    match (
         options.merge_refine.output_regions.as_deref(),
         &options.output_regions_by_spectator,
     ) {
@@ -1054,31 +1131,89 @@ where
                 "output_regions must name at least one region when specified",
             ));
         }
-        (Some(regions), None) => RawFilter::Uniform(
+        (Some(regions), None) => {
+            for region in regions {
+                if region.axes().len() != axis_lengths.len() {
+                    return Err(invalid(
+                        "a requested output region must give one (depth, prefix) pair per coordinate group",
+                    ));
+                }
+                for (&axis_len, &(depth, prefix)) in axis_lengths.iter().zip(region.axes()) {
+                    if depth > axis_len {
+                        return Err(invalid(
+                            "a requested output region must not fix more bits than its coordinate group has output indices",
+                        ));
+                    }
+                    if depth < usize::BITS as usize && (prefix >> depth) != 0 {
+                        return Err(invalid(
+                            "a requested output region's prefix must be smaller than 2^depth",
+                        ));
+                    }
+                }
+            }
+        }
+        (None, Some(_)) | (None, None) => {}
+    }
+    Ok(())
+}
+
+fn validate_uniform_plan<V>(
+    preimage: &ReconstructionTarget<V>,
+    selection: &[DynIndex],
+    options: &UniformMergeRefineOptions<V>,
+    item_sites: Option<&[DynIndex]>,
+) -> Result<ValidatedUniformPlan<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if options.axis_order != AxisOrder::Fused {
+        return Err(invalid(
+            "AxisOrder::Sequential is not supported by schedule_merge_refine_uniform; use AxisOrder::Fused or patched_fourier_transform_uniform",
+        ));
+    }
+    let application = validate_uniform_knobs(options)?;
+
+    let mut geometry =
+        ScheduleGeometry::new(selection, options.merge_refine.coordinate_groups.as_deref())?;
+    let axis_lengths: Vec<usize> = geometry
+        .axes
+        .iter()
+        .map(|axis| axis.outputs.len())
+        .collect();
+    validate_uniform_depth_and_regions(options, &axis_lengths)?;
+    let levels = geometry.level_count();
+    let output_depth = options.merge_refine.output_depth.unwrap_or(levels);
+    enum RawFilter {
+        All,
+        Uniform(Vec<InputKey>),
+        BySpectator(HashMap<Projector, Vec<InputKey>>),
+    }
+    let raw_filter = if let Some(regions) = options.merge_refine.output_regions.as_deref() {
+        RawFilter::Uniform(
             regions
                 .iter()
                 .map(|region| geometry.output_prefix(region))
                 .collect::<Result<Vec<_>>>()?,
-        ),
-        (None, Some(map)) => {
-            let mut entries: Vec<(&Projector, &Vec<OutputRegion>)> = map.iter().collect();
-            entries.sort_by(|(left, _), (right, _)| left.canonical_cmp(right));
-            let mut validated = HashMap::with_capacity(entries.len());
-            for (spectator_proj, regions) in entries {
-                if geometry.spectator_part(spectator_proj) != *spectator_proj {
-                    return Err(invalid(
-                        "spectator keys in output_regions_by_spectator must not constrain selected axes",
-                    ));
-                }
-                let prefixes = regions
-                    .iter()
-                    .map(|region| geometry.output_prefix(region))
-                    .collect::<Result<Vec<_>>>()?;
-                validated.insert(spectator_proj.clone(), prefixes);
+        )
+    } else if let Some(map) = &options.output_regions_by_spectator {
+        let mut entries: Vec<(&Projector, &Vec<OutputRegion>)> = map.iter().collect();
+        entries.sort_by(|(left, _), (right, _)| left.canonical_cmp(right));
+        let mut validated = HashMap::with_capacity(entries.len());
+        for (spectator_proj, regions) in entries {
+            if geometry.spectator_part(spectator_proj) != *spectator_proj {
+                return Err(invalid(
+                    "spectator keys in output_regions_by_spectator must not constrain selected axes",
+                ));
             }
-            RawFilter::BySpectator(validated)
+            let prefixes = regions
+                .iter()
+                .map(|region| geometry.output_prefix(region))
+                .collect::<Result<Vec<_>>>()?;
+            validated.insert(spectator_proj.clone(), prefixes);
         }
-        (None, None) => RawFilter::All,
+        RawFilter::BySpectator(validated)
+    } else {
+        RawFilter::All
     };
     let input_count = preimage.patch_projectors().count();
     if input_count > options.merge_refine.max_work_items {
@@ -1782,15 +1917,17 @@ where
 ///   (`leaf_budget <= share * A / N`, rounded down conservatively). Each leaf
 ///   runs certified application independently with `leaf_budget` and
 ///   `memory_limit`, and per-leaf proved bounds are summed in canonical patch
-///   order into [`MergeRefineReport::application_error_bound`].
+///   order into [`MergeRefineReport::application_error_bound`] as
+///   `Some(app_bound)`.
 /// - **Butterfly merges:** the remaining allowance
-///   `M = remaining_budget(A, application_error_bound)` (carrying forward any
-///   unspent Stage 0 allowance) is split statically across active merge levels
-///   in L1, disjoint output regions per level in L2, and `parent_input` sibling
-///   groups per region in L1. When `options.truncation` is default, merges stay
-///   exact; when `options.truncation` is set, each merge is checked against its
-///   job allowance and falls back to allowance-bounded truncation if needed, so
-///   `report().error_bound = application_error_bound + sum_t levels[t].error_bound <= A`.
+///   `M = remaining_budget(A, app_bound)` (carrying forward any unspent Stage 0
+///   allowance) is split statically across active merge levels in L1, disjoint
+///   output regions per level in L2, and `parent_input` sibling groups per
+///   region in L1. When `options.truncation` is default, merges stay exact;
+///   when `options.truncation` is set, each merge is checked against its job
+///   allowance and falls back to allowance-bounded truncation if needed, so
+///   `report().error_bound = app_bound + sum_t levels[t].error_bound <= A`
+///   (with `application_error_bound == Some(app_bound)`).
 ///
 /// For caller-owned parallel lanes, call
 /// [`schedule_merge_refine_uniform_on_lanes`]. For adaptive error-budgeted
@@ -1798,13 +1935,14 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`PartitionedTreeTNError::InvalidOptions`] for unsupported adaptive
-/// knobs (`merge_policy != MergePolicy::Exact`,
-/// [`OperatorApplication::Measured`]), invalid `Certified` options (`share`
-/// outside `(0, 1]`, missing/invalid `tolerance`, `tolerance` set with `Exact`,
-/// `compute_error_bound == false` with `Certified` merge truncation, non-chain
-/// preimage, or unreachable leaf budget), invalid
-/// truncation/contraction/depth/region/coverage options,
+/// Returns [`PartitionedTreeTNError::InvalidOptions`] for
+/// `options.axis_order != AxisOrder::Fused` ([`AxisOrder::Sequential`] is not
+/// supported here), unsupported adaptive knobs
+/// (`merge_policy != MergePolicy::Exact`, [`OperatorApplication::Measured`]),
+/// invalid `Certified` options (`share` outside `(0, 1]`, missing/invalid
+/// `tolerance`, `tolerance` set with `Exact`, `compute_error_bound == false`
+/// with `Certified` merge truncation, non-chain preimage, or unreachable leaf
+/// budget), invalid truncation/contraction/depth/region/coverage options,
 /// [`PartitionedTreeTNError::InvalidCenter`] when `center` is absent,
 /// [`PartitionedTreeTNError::CertifiedMemoryLimit`] when a certified leaf
 /// exceeds `memory_limit`,
@@ -1937,21 +2075,22 @@ where
 ///   of `N` leaf bounds cannot overshoot `share * A`) and runs certified
 ///   application independently on its lane. Outcomes are restored to canonical
 ///   preimage patch order before summing per-leaf proved bounds into
-///   [`MergeRefineReport::application_error_bound`].
+///   [`MergeRefineReport::application_error_bound`] as `Some(app_bound)`.
 /// - **Butterfly merges:** the remaining allowance
-///   `M = remaining_budget(A, application_error_bound)` (carrying forward any
-///   unspent Stage 0 allowance) is split statically before spectator batching:
-///   equally in L1 across the `K` active merge levels, equally in L2 across
-///   the `R_t` planned disjoint output regions per level, and equally in L1
-///   across the `J_{t,s}` planned `parent_input` sibling groups per output
-///   region. Because this split depends only on `A`, canonical Stage 0 bounds,
-///   and static schedule geometry (never on lane count or spectator batch
-///   sizes), serial and multi-lane runs produce bit-identical results and
-///   reports. When `options.truncation` is default, merges remain exact; when
+///   `M = remaining_budget(A, app_bound)` (carrying forward any unspent Stage 0
+///   allowance) is split statically before spectator batching: equally in L1
+///   across the `K` active merge levels, equally in L2 across the `R_t` planned
+///   disjoint output regions per level, and equally in L1 across the `J_{t,s}`
+///   planned `parent_input` sibling groups per output region. Because this
+///   split depends only on `A`, canonical Stage 0 bounds, and static schedule
+///   geometry (never on lane count or spectator batch sizes), serial and
+///   multi-lane runs produce bit-identical results and reports. When
+///   `options.truncation` is default, merges remain exact; when
 ///   `options.truncation` is set (`options.compute_error_bound` must be
 ///   `true`), each butterfly merge is bounded by its job budget (falling back
 ///   to allowance-bounded truncation when `options.truncation` would exceed
-///   it), so `report().error_bound = application_error_bound + sum_t levels[t].error_bound <= A`.
+///   it), so `report().error_bound = app_bound + sum_t levels[t].error_bound <= A`
+///   (with `application_error_bound == Some(app_bound)`).
 ///
 /// `item_sites` controls how Stage 0 patches and butterfly jobs are bundled
 /// into lane items:
@@ -1972,7 +2111,9 @@ where
 /// [`PartitionedTreeTNError::SiteIndexMismatch`] when an `item_sites` index has
 /// a dimension different from the layout;
 /// [`PartitionedTreeTNError::InvalidOptions`] when
-/// `options.merge_refine.merge_policy` is not [`MergePolicy::Exact`], when
+/// `options.axis_order != AxisOrder::Fused` ([`AxisOrder::Sequential`] is not
+/// supported here), when `options.merge_refine.merge_policy` is not
+/// [`MergePolicy::Exact`], when
 /// `options.merge_refine.application` is [`OperatorApplication::Measured`],
 /// when `options.tolerance` is set with [`OperatorApplication::Exact`] or
 /// omitted/invalid with [`OperatorApplication::Certified`], for a `Certified`
