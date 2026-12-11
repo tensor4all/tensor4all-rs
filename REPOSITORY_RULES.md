@@ -61,9 +61,11 @@
   green checks do not cover the new head, and a review must be taken again at
   the new head.
 
-After a merge, the maintainer watches the push CI on `main` for that merge
-commit; if it fails, the same maintainer fixes it at once and reverts the merge
-if `main` is not green again within one hour.
+After a merge, the maintainer watches the post-merge checks on `main` — an
+on-demand `CI_rs` dispatch for the merge commit, the 22:00 UTC scheduled
+`CI_rs` run, and `Deploy Documentation` when triggered; if any fails, the same
+maintainer fixes it at once and reverts the merged commit if `main` is not
+green again within one hour.
 
 ## File Growth Dry Run
 
