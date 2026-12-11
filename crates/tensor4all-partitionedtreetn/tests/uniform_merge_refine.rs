@@ -1128,6 +1128,7 @@ fn uniform_rejects_ignored_adaptive_knobs() {
         &sites,
         &SubsetOperatorOptions { unitary: true },
         &seq_opts,
+        None,
     )
     .unwrap_err();
     assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
