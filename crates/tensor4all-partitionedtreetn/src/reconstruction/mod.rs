@@ -25,16 +25,19 @@ use crate::{
 
 mod application;
 mod engine;
+mod lanes;
 mod schedule;
 mod target;
 
 pub use engine::reconstruct;
 pub(crate) use engine::{truncate_toward_allowance, truncate_toward_allowance_on_session};
 pub use schedule::{
-    schedule_merge_refine, schedule_merge_refine_certified_product, schedule_merge_refine_uniform,
-    schedule_merge_refine_uniform_on_lanes, AxisOrder, CoordinateGroup, CoverageContract,
-    MergeBudget, MergePolicy, MergeRefineLevelReport, MergeRefineOptions, MergeRefineReport,
-    MergeRefineResult, OperatorApplication, OutputRegion, UniformMergeRefineOptions,
+    schedule_merge_refine, schedule_merge_refine_certified_product,
+    schedule_merge_refine_certified_product_on_lanes, schedule_merge_refine_on_lanes,
+    schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes, AxisOrder,
+    CoordinateGroup, CoverageContract, MergeBudget, MergePolicy, MergeRefineLevelReport,
+    MergeRefineOptions, MergeRefineReport, MergeRefineResult, OperatorApplication, OutputRegion,
+    UniformMergeRefineOptions,
 };
 pub use target::ReconstructionTarget;
 

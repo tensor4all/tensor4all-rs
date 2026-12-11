@@ -21,7 +21,8 @@
 //! previously carried `k_(d+1-j)`, matching the subset-operator output placement
 //! (no bit-reversal permutation is applied). Spectator indices are unchanged.
 //!
-//! The trajectory is deterministic and serial. It applies the complete transform
+//! The trajectory is deterministic. Its leaf applications may run on caller-owned
+//! lanes; later levels are serial. It applies the complete transform
 //! once per input leaf, keeps each region's retained terms as an explicit
 //! superposition, compresses a merged item only against a measured residual that
 //! fits that item's share of the global allowance, and drops a contribution only
@@ -247,6 +248,12 @@ pub struct MergeRefineOptions<V> {
     /// [`OperatorApplication::Exact`]. See [`OperatorApplication`] for what each
     /// choice charges to the error budget.
     pub application: OperatorApplication<V>,
+    /// Maximum simultaneous leaf applications on scheduler lanes.
+    /// `None` (default) uses all supplied lanes. Set this to a smaller nonzero
+    /// value to fit concurrent leaf workspaces into the caller's memory budget.
+    /// For certified applications, `memory_limit` applies separately to each
+    /// leaf; it is not an aggregate limit. Serial schedules ignore this field.
+    pub max_parallel_leaf_applications: Option<NonZeroUsize>,
 }
 
 /// How [`schedule_merge_refine`] applies the operator to each input leaf, and
@@ -354,6 +361,7 @@ impl<V> Default for MergeRefineOptions<V> {
             max_terms: 1 << 20,
             coverage: CoverageContract::default(),
             application: OperatorApplication::Exact,
+            max_parallel_leaf_applications: None,
         }
     }
 }
@@ -1863,6 +1871,32 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    schedule_merge_refine_with_execution(
+        preimage,
+        center,
+        operators,
+        selection,
+        tolerance,
+        options,
+        &mut ScheduleExecution::Session(session),
+    )
+}
+
+// INVARIANT: serial and lane routes share this single scheduler implementation.
+#[allow(clippy::too_many_arguments)]
+fn schedule_merge_refine_with_execution<V, OperatorV>(
+    preimage: &ReconstructionTarget<V>,
+    center: &V,
+    operators: SubsetOperators<'_, OperatorV>,
+    selection: &[DynIndex],
+    tolerance: ReconstructionTolerance,
+    options: &MergeRefineOptions<V>,
+    execution_route: &mut ScheduleExecution<'_, '_>,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
     validate_tolerance(tolerance)?;
     if let OperatorApplication::Certified { share, .. } = options.application {
         if !(share > 0.0 && share <= 1.0) {
@@ -1964,25 +1998,92 @@ where
             tolerance,
         },
     };
-    let prepared = match operators {
-        SubsetOperators::Single(operator, subset) => preimage.prepare_subset_images_on_session(
+    let prepared = match (&mut *execution_route, operators) {
+        (ScheduleExecution::Session(session), SubsetOperators::Single(operator, subset)) => {
+            preimage.prepare_subset_images_on_session(
+                center,
+                operator,
+                selection,
+                subset,
+                application,
+                session,
+            )?
+        }
+        (
+            ScheduleExecution::Session(session),
+            SubsetOperators::CertifiedProduct(factors, subset),
+        ) => preimage.prepare_certified_product_images_on_session(
             center,
-            operator,
+            factors,
             selection,
             subset,
             application,
             session,
         )?,
-        SubsetOperators::CertifiedProduct(factors, subset) => preimage
-            .prepare_certified_product_images_on_session(
+        (ScheduleExecution::Lanes(lanes), SubsetOperators::Single(operator, subset)) => preimage
+            .prepare_subset_images_on_lanes(
+                center,
+                operator,
+                selection,
+                subset,
+                application,
+                options.max_parallel_leaf_applications,
+                lanes,
+            )?,
+        (ScheduleExecution::Lanes(lanes), SubsetOperators::CertifiedProduct(factors, subset)) => {
+            preimage.prepare_certified_product_images_on_lanes(
                 center,
                 factors,
                 selection,
                 subset,
                 application,
-                session,
-            )?,
+                options.max_parallel_leaf_applications,
+                lanes,
+            )?
+        }
     };
+    let finish = ScheduleFinish {
+        prepared,
+        geometry,
+        wanted,
+        leaf_count,
+        output_depth,
+        tolerance_plans,
+    };
+    execution_route
+        .on_session(move |session| finish_merge_refine(finish, center, tolerance, options, session))
+}
+
+struct ScheduleFinish<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    prepared: super::target::PreparedImages<V>,
+    geometry: ScheduleGeometry,
+    wanted: Option<Vec<InputKey>>,
+    leaf_count: usize,
+    output_depth: usize,
+    tolerance_plans: Option<Vec<tolerance::Plan>>,
+}
+
+fn finish_merge_refine<V>(
+    finish: ScheduleFinish<V>,
+    center: &V,
+    tolerance: ReconstructionTolerance,
+    options: &MergeRefineOptions<V>,
+    session: &mut Session<'_>,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let ScheduleFinish {
+        prepared,
+        geometry,
+        wanted,
+        leaf_count,
+        output_depth,
+        tolerance_plans,
+    } = finish;
     let execution = &mut MergeExecution::Session(session);
     let super::target::PreparedImages { images, scale } = prepared;
     let allowance = absolute_allowance(tolerance, scale)?;
@@ -2859,12 +2960,18 @@ where
     }
 }
 
+mod parallel;
 mod product;
 mod spectators;
 mod tolerance;
 mod uniform;
 
-pub use product::schedule_merge_refine_certified_product;
+pub use parallel::schedule_merge_refine_on_lanes;
+use parallel::ScheduleExecution;
+
+pub use product::{
+    schedule_merge_refine_certified_product, schedule_merge_refine_certified_product_on_lanes,
+};
 
 pub use uniform::{
     schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes, AxisOrder, MergeBudget,

@@ -366,6 +366,21 @@ counters, including the refinement stops. Exact scheduling
 algebra is shared with any operator, while Fourier-specific rank and performance
 expectations are not claimed for arbitrary operators.
 
+`schedule_merge_refine_on_lanes` and `patched_fourier_transform_on_lanes` run
+the independent level-zero leaf applications on caller-owned CPU lanes, then
+perform the remaining trajectory serially. A single lane follows the serial
+implementation, and multiple lanes require serial CPU engines. Prepared images
+and errors are assembled in canonical input order. For a certified product,
+the rare leaf whose rounded remaining allowance is smaller than its nominal
+share is reapplied with that remainder before it is committed. This preserves
+the serial budget and report across lane counts.
+
+`max_parallel_leaf_applications` caps in-flight leaf work independently of the
+number of lanes. Each certified `memory_limit` still covers one application,
+not the aggregate of all lanes or the retained input/output tensors. Callers
+choose a concurrency cap appropriate for their overall workspace; exact and
+measured applications have no certified per-leaf memory bound.
+
 Tolerance-driven refinement and its level allocation/reporting follow the
 [merge policy contract](partitioned-treetn.md#merge-refine-tolerance-mode-1130).
 The rank-goal policy below keeps its existing behavior.

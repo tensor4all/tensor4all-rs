@@ -1,6 +1,8 @@
 //! Multi-factor certified product preparation and operator spectral bounds.
 
-use std::{collections::HashMap, fmt::Debug, hash::Hash};
+use std::{collections::HashMap, fmt::Debug, hash::Hash, num::NonZeroUsize};
+
+use hataori_tenferro::TenferroLanes;
 
 use num_complex::Complex64;
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, IndexLike, TensorIndex};
@@ -8,7 +10,7 @@ use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_treetn::{
     apply_linear_operator_certified_to_indices_on_session, bind_linear_operator_indices,
     contraction::{contract_local_exact_on_session, ContractionTopology},
-    LinearOperator, TreeTN, TreeTNOperationError,
+    CertifiedApplyOptions, LinearOperator, TreeTN, TreeTNOperationError,
 };
 
 use super::super::application::{
@@ -16,6 +18,7 @@ use super::super::application::{
     PreparedLeafApplication,
 };
 use super::super::engine::MergeExecution;
+use super::super::lanes::{run_bounded_jobs_on_lanes, run_on_one_lane};
 use super::super::{absolute_allowance, finite, invalid, SubsetOperatorOptions};
 use super::{merging, spectator_projector, PreparedImage, PreparedImages, ReconstructionTarget};
 use crate::{PartitionedTreeTNError, Result, SubDomainTreeTN};
@@ -244,15 +247,14 @@ where
 impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     /// Apply a sequence of square subset operators without forming their product MPO,
     /// bounding each factor's amplification and reporting propagated certified errors.
-    pub(in super::super) fn prepare_certified_product_images_on_session<OperatorV>(
+    fn prepare_certified_product_on_session<OperatorV>(
         &self,
         center: &V,
         factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
-        selection: &[DynIndex],
         subset: &SubsetOperatorOptions,
         application: LeafApplication<'_, V>,
         session: &mut Session<'_>,
-    ) -> Result<PreparedImages<V>>
+    ) -> Result<PreparedCertifiedProduct<V>>
     where
         OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     {
@@ -319,50 +321,205 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             ));
         };
 
-        let mut images = Vec::with_capacity(terms.len());
+        Ok(PreparedCertifiedProduct {
+            terms,
+            prepared_factors,
+            weights,
+            scale,
+            application_budget,
+            options,
+        })
+    }
+
+    pub(in super::super) fn prepare_certified_product_images_on_session<OperatorV>(
+        &self,
+        center: &V,
+        factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
+        selection: &[DynIndex],
+        subset: &SubsetOperatorOptions,
+        application: LeafApplication<'_, V>,
+        session: &mut Session<'_>,
+    ) -> Result<PreparedImages<V>>
+    where
+        OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    {
+        let mut plan = self.prepare_certified_product_on_session(
+            center,
+            factors,
+            subset,
+            application,
+            session,
+        )?;
+        let mut images = Vec::with_capacity(plan.terms.len());
         let mut total_error = 0.0;
-        for term in terms {
-            let source = term.projector().clone();
-            let mut data = term.into_data();
-            let mut error = 0.0;
-            let leaf_budget = options
+        for term in std::mem::take(&mut plan.terms) {
+            let leaf_budget = plan
+                .options
                 .budget
-                .min(remaining_budget(application_budget, total_error));
-            for (position, operator) in prepared_factors.iter().enumerate() {
-                let remaining = remaining_budget(leaf_budget, error);
-                let rem_passes = (prepared_factors.len() - position) as f64;
-                let weight = weights[position];
-                let budget = scale_down_budget(remaining / rem_passes, weight);
-                let certified = apply_linear_operator_certified_to_indices_on_session(
-                    operator,
-                    &data,
-                    &[],
-                    &[],
-                    tensor4all_treetn::CertifiedApplyOptions::new(budget)
-                        .with_memory_limit(options.memory_limit),
-                    session,
-                )
-                .map_err(certified_failure)?;
-                let propagated = finite(scaled_product_upper(weight, certified.bound()))?;
-                error = finite(error + propagated)?;
-                data = certified.into_network();
-            }
-            total_error = finite(total_error + error)?;
-            if error > leaf_budget || total_error > application_budget {
-                return Err(invalid(
-                    "the propagated sum of certified factor errors exceeds the leaf budget",
-                ));
-            }
-            images.push(PreparedImage {
-                image: SubDomainTreeTN::new_on_session(
-                    data,
-                    spectator_projector(&source, selection),
-                    session,
-                )?,
-                source,
-                error,
-            });
+                .min(remaining_budget(plan.application_budget, total_error));
+            let image = apply_certified_product_leaf(term, selection, &plan, leaf_budget, session)?;
+            total_error = checked_product_error(
+                total_error,
+                image.error,
+                leaf_budget,
+                plan.application_budget,
+            )?;
+            images.push(image);
         }
-        Ok(PreparedImages { images, scale })
+        Ok(PreparedImages {
+            images,
+            scale: plan.scale,
+        })
+    }
+
+    // INVARIANT: the lane route mirrors serial product preparation and adds
+    // only the caller's concurrency cap and executor.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn prepare_certified_product_images_on_lanes<OperatorV>(
+        &self,
+        center: &V,
+        factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
+        selection: &[DynIndex],
+        subset: &SubsetOperatorOptions,
+        application: LeafApplication<'_, V>,
+        limit: Option<NonZeroUsize>,
+        lanes: &mut TenferroLanes,
+    ) -> Result<PreparedImages<V>>
+    where
+        OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    {
+        let plan = run_on_one_lane(lanes, |session| {
+            self.prepare_certified_product_on_session(center, factors, subset, application, session)
+        })?;
+        // A final rounded remainder can be smaller than the nominal leaf budget.
+        // Keep each candidate's source and defer its error until canonical replay.
+        // INVARIANT: each job owns its input, while the retained source permits
+        // replay if canonical accounting narrows that leaf's allowance.
+        let candidates = run_bounded_jobs_on_lanes(
+            lanes,
+            (0..plan.terms.len()).collect(),
+            limit,
+            |index, session| {
+                Ok(apply_certified_product_leaf(
+                    plan.terms[index].clone(),
+                    selection,
+                    &plan,
+                    plan.options.budget,
+                    session,
+                ))
+            },
+        )?;
+        let images = assemble_product_candidates(
+            candidates,
+            plan.options.budget,
+            plan.application_budget,
+            |index, leaf_budget| {
+                run_on_one_lane(lanes, |session| {
+                    apply_certified_product_leaf(
+                        plan.terms[index].clone(),
+                        selection,
+                        &plan,
+                        leaf_budget,
+                        session,
+                    )
+                })
+            },
+        )?;
+        Ok(PreparedImages {
+            images,
+            scale: plan.scale,
+        })
     }
 }
+
+fn assemble_product_candidates<V>(
+    candidates: Vec<Result<PreparedImage<V>>>,
+    nominal_budget: f64,
+    application_budget: f64,
+    mut replay: impl FnMut(usize, f64) -> Result<PreparedImage<V>>,
+) -> Result<Vec<PreparedImage<V>>>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    let mut images = Vec::with_capacity(candidates.len());
+    let mut total_error = 0.0;
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        let leaf_budget = nominal_budget.min(remaining_budget(application_budget, total_error));
+        let image = if leaf_budget < nominal_budget {
+            replay(index, leaf_budget)?
+        } else {
+            candidate?
+        };
+        total_error =
+            checked_product_error(total_error, image.error, leaf_budget, application_budget)?;
+        images.push(image);
+    }
+    Ok(images)
+}
+
+struct PreparedCertifiedProduct<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    terms: Vec<SubDomainTreeTN<V>>,
+    prepared_factors: Vec<LinearOperator<IdxTensor, V>>,
+    weights: Vec<f64>,
+    scale: f64,
+    application_budget: f64,
+    options: CertifiedApplyOptions,
+}
+
+fn apply_certified_product_leaf<V>(
+    term: SubDomainTreeTN<V>,
+    selection: &[DynIndex],
+    plan: &PreparedCertifiedProduct<V>,
+    leaf_budget: f64,
+    session: &mut Session<'_>,
+) -> Result<PreparedImage<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let source = term.projector().clone();
+    let mut data = term.into_data();
+    let mut error = 0.0;
+    for (position, operator) in plan.prepared_factors.iter().enumerate() {
+        let remaining = remaining_budget(leaf_budget, error);
+        let rem_passes = (plan.prepared_factors.len() - position) as f64;
+        let weight = plan.weights[position];
+        let budget = scale_down_budget(remaining / rem_passes, weight);
+        let certified = apply_linear_operator_certified_to_indices_on_session(
+            operator,
+            &data,
+            &[],
+            &[],
+            CertifiedApplyOptions::new(budget).with_memory_limit(plan.options.memory_limit),
+            session,
+        )
+        .map_err(certified_failure)?;
+        let propagated = finite(scaled_product_upper(weight, certified.bound()))?;
+        error = finite(error + propagated)?;
+        data = certified.into_network();
+    }
+    Ok(PreparedImage {
+        image: SubDomainTreeTN::new_on_session(
+            data,
+            spectator_projector(&source, selection),
+            session,
+        )?,
+        source,
+        error,
+    })
+}
+
+fn checked_product_error(total: f64, error: f64, leaf_budget: f64, budget: f64) -> Result<f64> {
+    let total = finite(total + error)?;
+    if error > leaf_budget || total > budget {
+        return Err(invalid(
+            "the propagated sum of certified factor errors exceeds the leaf budget",
+        ));
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests;
