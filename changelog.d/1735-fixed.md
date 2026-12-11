@@ -1,0 +1,1 @@
+- `tensor4all-partitionedtreetn`: patch volumes are computed and summed in `f64`, so `BudgetAllocation::Volume` truncations no longer fail with `PartitionedTreeTNError::VolumeOverflow` on partitions whose patches leave more unprojected bits than the word width (a rank-one chain of 70 binary sites sufficed); only a volume beyond the finite `f64` range still errors (#1735).
