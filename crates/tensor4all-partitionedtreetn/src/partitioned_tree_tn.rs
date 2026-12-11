@@ -18,7 +18,10 @@ mod restrict;
 mod summaries;
 
 pub use derived::{DerivationKind, DerivedRegion, DerivedTag};
-pub use lanes_truncate::truncate_adaptive_on_lanes;
+pub use lanes_truncate::{
+    truncate_adaptive_on_lanes, truncate_adaptive_with_budget_sites_on_lanes,
+    truncate_adaptive_with_reference_on_lanes,
+};
 
 pub(crate) use coverage::{
     canonicalize_coverage, derive_contraction_coverage, disjoint_cover, ensure_covered,
@@ -1051,41 +1054,39 @@ where
         Ok(partition)
     }
 
-    /// Construct a partition from patches whose projectors are pairwise
-    /// disjoint by construction, such as the leaves of one split tree.
+    /// Construct a partition from patches whose projectors are certified
+    /// pairwise disjoint by the caller, such as the leaves of one split tree
+    /// or the output of a projector-preserving map.
     ///
-    /// Each patch must already satisfy its own invariants (for example built
-    /// with [`SubDomainTreeTN::from_masked_data`]). Topology, site-space, and
-    /// dtype consistency are checked against the first patch, which is linear
-    /// in the patch count; the quadratic pairwise overlap check of
-    /// [`Self::from_subdomains`] is skipped and kept only as a debug assertion.
-    pub(crate) fn from_disjoint_subdomains(subdomains: Vec<SubDomainTreeTN<V>>) -> Result<Self> {
-        if let Some(template) = subdomains.first() {
-            let dtype = template.scalar_kind()?;
-            let any_implicit = subdomains
-                .iter()
-                .any(SubDomainTreeTN::has_implicit_identity_nodes);
-            for candidate in subdomains.iter().skip(1) {
-                if any_implicit {
-                    crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
-                        template, candidate,
-                    )?;
-                } else {
-                    ensure_same_tree_structure(template.data(), candidate.data())?;
-                }
-                ensure_same_dtype(dtype, candidate.scalar_kind()?)?;
-            }
-        }
-        debug_assert!(
-            !has_overlapping_pair(
-                &subdomains
-                    .iter()
-                    .map(SubDomainTreeTN::projector)
-                    .collect::<Vec<_>>(),
-                false
-            ),
-            "from_disjoint_subdomains requires pairwise disjoint projectors"
-        );
+    /// # Caller contract
+    ///
+    /// The caller certifies that all projectors in `subdomains` are distinct
+    /// and pairwise disjoint. Unlike [`Self::from_subdomains`], this
+    /// constructor skips the quadratic pairwise overlap check. Passing
+    /// overlapping or duplicate projectors violates this contract and may
+    /// produce an invalid partition.
+    ///
+    /// # What is still checked
+    ///
+    /// Every patch is still validated in linear time:
+    /// - per-patch invariants (tensor-network data validity, projector indices
+    ///   present in the site space with in-bounds coordinates, and any budget
+    ///   or implicit-identity invariants),
+    /// - common named topology and site-index placement across all patches,
+    /// - common scalar dtype across all patches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::TopologyMismatch`],
+    /// [`PartitionedTreeTNError::SiteIndexMismatch`],
+    /// [`PartitionedTreeTNError::DTypeMismatch`],
+    /// [`PartitionedTreeTNError::ProjectorIndexNotFound`],
+    /// [`PartitionedTreeTNError::ProjectorCoordinateOutOfBounds`], or another
+    /// per-patch validation error if any patch or pair of patches violates the
+    /// checked invariants above.
+    pub fn from_disjoint_subdomains(subdomains: Vec<SubDomainTreeTN<V>>) -> Result<Self> {
+        let references: Vec<_> = subdomains.iter().collect();
+        validate_candidate_structure_and_dtype(&references)?;
         let data = subdomains
             .into_iter()
             .map(|subdomain| (subdomain.projector().clone(), subdomain))
@@ -1101,6 +1102,80 @@ where
             .first()
             .map(|(_, p)| extract_ordered_site_indices(p));
         Ok(partition)
+    }
+
+    /// Return a new partition with the specified existing patches replaced,
+    /// without re-checking pairwise disjointness across the whole partition.
+    ///
+    /// Every `(key, patch)` pair in `changed` must refer to a projector key
+    /// that already exists in `self`, and `patch.projector()` must equal
+    /// `key`. Duplicate keys in `changed` are rejected. Each replacement patch
+    /// is validated in $O(1)$ against its own invariants and against the
+    /// existing patch it replaces (topology, site-index placement, and scalar
+    /// dtype), so validation scales with the number of changed patches rather
+    /// than quadratically with the total patch count.
+    ///
+    /// Because the set of projector keys is unchanged, [`Self::coverage`] is
+    /// preserved. `self` is left untouched on any error.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`PartitionedTreeTNError::DerivedRegion`] when `self` carries derived
+    ///   regions;
+    /// - [`PartitionedTreeTNError::LayoutMismatch`] when a key in `changed`
+    ///   does not exist in `self`;
+    /// - [`PartitionedTreeTNError::OverlappingProjectors`] when `changed`
+    ///   contains duplicate keys;
+    /// - [`PartitionedTreeTNError::ProjectorMismatch`] when a replacement
+    ///   patch's projector does not equal its key;
+    /// - [`PartitionedTreeTNError::TopologyMismatch`],
+    ///   [`PartitionedTreeTNError::SiteIndexMismatch`],
+    ///   [`PartitionedTreeTNError::DTypeMismatch`], or a per-patch validation
+    ///   error when a replacement patch is incompatible with the partition.
+    pub fn replace_selected(
+        &self,
+        changed: impl IntoIterator<Item = (Projector, SubDomainTreeTN<V>)>,
+    ) -> Result<Self> {
+        ensure_no_derived_regions(self.derived_regions())?;
+        let mut seen = HashSet::new();
+        let mut updates = Vec::new();
+        for (key, patch) in changed {
+            let Some(existing) = self.data.get(&key) else {
+                return Err(PartitionedTreeTNError::LayoutMismatch { projector: key });
+            };
+            if !seen.insert(key.clone()) {
+                return Err(PartitionedTreeTNError::OverlappingProjectors);
+            }
+            if patch.projector() != &key {
+                return Err(PartitionedTreeTNError::ProjectorMismatch);
+            }
+            patch.validate_invariants()?;
+            if !existing.has_implicit_identity_nodes() && !patch.has_implicit_identity_nodes() {
+                ensure_same_tree_structure(existing.data(), patch.data())?;
+            } else {
+                crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                    existing, &patch,
+                )?;
+            }
+            ensure_same_dtype(existing.scalar_kind()?, patch.scalar_kind()?)?;
+            updates.push((key, patch));
+        }
+
+        let mut data = self.data.clone();
+        for (key, patch) in updates {
+            data.insert(key, patch);
+        }
+        let mut result = Self {
+            data,
+            coverage: self.coverage.clone(),
+            derived_regions: Vec::new(),
+            site_indices: self.site_indices.clone(),
+        };
+        if let Some((_, patch)) = result.ordered_entries().first() {
+            result.site_indices = Some(extract_ordered_site_indices(patch));
+        }
+        Ok(result)
     }
 
     /// Construct a partition containing one patch.
@@ -1474,7 +1549,7 @@ where
                 patches.push(projected);
             }
         }
-        let result = Self::from_subdomains(patches)?;
+        let result = Self::from_disjoint_subdomains(patches)?;
         let result = result.with_canonical_coverage(refine_coverage(self.coverage(), layout));
         if self.coverage().is_none() && !self.derived_regions().is_empty() {
             Ok(result.with_canonical_derived_regions(self.derived_regions().to_vec()))
@@ -2924,7 +2999,7 @@ where
     }
 }
 
-fn validate_candidate_set<V>(candidates: &[&SubDomainTreeTN<V>]) -> Result<()>
+fn validate_candidate_structure_and_dtype<V>(candidates: &[&SubDomainTreeTN<V>]) -> Result<()>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
@@ -2978,6 +3053,14 @@ where
             }
         }
     }
+    Ok(())
+}
+
+fn validate_candidate_set<V>(candidates: &[&SubDomainTreeTN<V>]) -> Result<()>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    validate_candidate_structure_and_dtype(candidates)?;
 
     let projectors: Vec<&Projector> = candidates.iter().map(|c| c.projector()).collect();
     if has_overlapping_pair(&projectors, true) {

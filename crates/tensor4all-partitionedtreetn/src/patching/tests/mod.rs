@@ -28,7 +28,7 @@ fn adaptive_budgets_are_volume_proportional() {
     let a = make(Projector::from_pairs([(site0.clone(), 0)]).unwrap());
     let b = make(Projector::from_pairs([(site1.clone(), 1)]).unwrap());
 
-    let budgets = assign_volume_budgets(vec![a, b], 0.1, 25.0, 5).unwrap();
+    let budgets = assign_volume_budgets(vec![a, b], 0.1, 25.0, 5.0).unwrap();
     let a_budget = budgets[0].budget_squared().unwrap();
     let b_budget = budgets[1].budget_squared().unwrap();
 
@@ -45,12 +45,12 @@ fn local_cutoff_budget_of_zero_leaves_only_the_hard_cap() {
     let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
     let subdomain = SubDomainTreeTN::from_treetn(tree).unwrap();
 
-    let budgets = assign_volume_budgets(vec![subdomain], 0.0, 1.25, 2).unwrap();
+    let budgets = assign_volume_budgets(vec![subdomain], 0.0, 1.25, 2.0).unwrap();
     assert_eq!(budgets[0].budget_squared(), Some(0.0));
 }
 
 #[test]
-fn checked_volume_and_parameter_count_arithmetic_is_fallible() {
+fn checked_product_reports_its_overflow_callback() {
     let volume = checked_product([Ok(usize::MAX), Ok(2)], || {
         PartitionedTreeTNError::VolumeOverflow
     });
@@ -510,7 +510,7 @@ fn norm_truncation_clears_inherited_absolute_budgets() {
     let tensor = IdxTensor::from_dense(vec![site.clone()], vec![1.0_f64, 10.0]).unwrap();
     let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
     let subdomain = SubDomainTreeTN::from_treetn(tree).unwrap();
-    let budgets = assign_volume_budgets(vec![subdomain], 0.1, 101.0, 2).unwrap();
+    let budgets = assign_volume_budgets(vec![subdomain], 0.1, 101.0, 2.0).unwrap();
     let inherited = budgets[0].budget_squared().unwrap();
     assert!((inherited - 10.1).abs() < 1.0e-12);
 
@@ -521,4 +521,207 @@ fn norm_truncation_clears_inherited_absolute_budgets() {
 
     let volume = truncate_adaptive(&partition, &0, 0.1, BudgetAllocation::Volume, None).unwrap();
     assert!(volume.values().next().unwrap().budget_squared().is_some());
+}
+
+#[test]
+fn truncate_adaptive_with_reference_assigns_exact_volume_budgets() {
+    let site_a = DynIndex::new_dyn(2);
+    let site_b = DynIndex::new_dyn(3);
+    let make = |values: Vec<f64>, proj: Projector| {
+        let tensor = IdxTensor::from_dense(vec![site_a.clone(), site_b.clone()], values).unwrap();
+        let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
+        SubDomainTreeTN::new(tree, proj).unwrap()
+    };
+    let p0 = make(
+        vec![10.0, 0.0, 2.0, 0.0, 3.0, 0.0],
+        Projector::from_pairs([(site_a.clone(), 0)]).unwrap(),
+    );
+    let p1 = make(
+        vec![0.0, 0.01, 0.0, 0.0, 0.0, 0.0],
+        Projector::from_pairs([(site_a.clone(), 1), (site_b.clone(), 0)]).unwrap(),
+    );
+    let p2 = make(
+        vec![0.0, 0.0, 0.0, 5.0, 0.0, 0.0],
+        Projector::from_pairs([(site_a.clone(), 1), (site_b.clone(), 1)]).unwrap(),
+    );
+    let whole =
+        PartitionedTreeTN::from_subdomains(vec![p0.clone(), p1.clone(), p2.clone()]).unwrap();
+    let expected = truncate_adaptive(&whole, &0, 0.1, BudgetAllocation::Volume, None).unwrap();
+    let ref_norm_sq = whole.norm_squared().unwrap();
+    // Volumes: p0=3, p1=1, p2=1 => total_volume = 5.
+    let total_volume = 5.0;
+
+    let piece0 = PartitionedTreeTN::from_subdomains(vec![p0]).unwrap();
+    let piece12 = PartitionedTreeTN::from_subdomains(vec![p1, p2]).unwrap();
+    let t0 = truncate_adaptive_with_reference(&piece0, &0, 0.1, ref_norm_sq, total_volume, None)
+        .unwrap();
+    let t12 = truncate_adaptive_with_reference(&piece12, &0, 0.1, ref_norm_sq, total_volume, None)
+        .unwrap();
+
+    assert_eq!(t0.len() + t12.len(), expected.len());
+    for (proj, exp_patch) in expected.iter() {
+        let got_patch = t0.get(proj).or_else(|| t12.get(proj)).unwrap();
+        assert_eq!(got_patch.budget_squared(), exp_patch.budget_squared());
+    }
+}
+
+#[test]
+fn truncate_adaptive_volume_survives_many_binary_sites_per_patch() {
+    // The two patches leave 69 and 68 of the 70 binary sites unprojected:
+    // the volume product 2^69 and the volume sum 3 * 2^68 both overflow
+    // usize, so this truncation fails on any representation that keeps
+    // patch volumes in usize.
+    let (sites, big) = crate::patching::binary_site_chain_partition(70);
+    let (small_sites, small) = crate::patching::binary_site_chain_partition(6);
+
+    let big = truncate_adaptive(&big, &0, 0.01, BudgetAllocation::Volume, None).unwrap();
+    let small = truncate_adaptive(&small, &0, 0.01, BudgetAllocation::Volume, None).unwrap();
+    assert_eq!(big.len(), 2);
+    assert_eq!(small.len(), 2);
+    crate::patching::assert_binary_chain_budgets_scale(&sites, &big, &small_sites, &small);
+
+    // The volumes 2^69 and 2^68 of the total 3 * 2^68 split the global
+    // budget of the squared-norm total 9 * 10^69 + 10^68 in the ratio 2:1.
+    let a = Projector::from_pairs([(sites[0].clone(), 0)]).unwrap();
+    let b = Projector::from_pairs([(sites[0].clone(), 1), (sites[1].clone(), 1)]).unwrap();
+    let a_budget = big.get(&a).unwrap().budget_squared().unwrap();
+    let b_budget = big.get(&b).unwrap().budget_squared().unwrap();
+    assert!((a_budget / b_budget - 2.0).abs() <= 1.0e-9);
+    assert!((a_budget - 0.01 * 9.1e69 * (2.0 / 3.0)).abs() <= 1.0e-9 * a_budget);
+    assert!((b_budget - 0.01 * 9.1e69 * (1.0 / 3.0)).abs() <= 1.0e-9 * b_budget);
+}
+
+#[test]
+fn truncate_adaptive_with_budget_sites_volume_survives_many_binary_sites() {
+    // Budget groups split by site 0, one patch per group, so each patch's
+    // budget is `cutoff * ||F_p||^2`: the volume ratio inside a one-patch
+    // group is 1, but the per-patch volume product still overflows usize.
+    let (sites, big) = crate::patching::binary_site_chain_partition(70);
+    let (small_sites, small) = crate::patching::binary_site_chain_partition(6);
+
+    let big = truncate_adaptive_with_budget_sites(
+        &big,
+        &0,
+        0.01,
+        BudgetAllocation::Volume,
+        None,
+        Some(std::slice::from_ref(&sites[0])),
+    )
+    .unwrap();
+    let small = truncate_adaptive_with_budget_sites(
+        &small,
+        &0,
+        0.01,
+        BudgetAllocation::Volume,
+        None,
+        Some(std::slice::from_ref(&small_sites[0])),
+    )
+    .unwrap();
+    assert_eq!(big.len(), 2);
+    assert_eq!(small.len(), 2);
+    crate::patching::assert_binary_chain_budgets_scale(&sites, &big, &small_sites, &small);
+
+    let a = Projector::from_pairs([(sites[0].clone(), 0)]).unwrap();
+    let b = Projector::from_pairs([(sites[0].clone(), 1), (sites[1].clone(), 1)]).unwrap();
+    let a_budget = big.get(&a).unwrap().budget_squared().unwrap();
+    let b_budget = big.get(&b).unwrap().budget_squared().unwrap();
+    assert!((a_budget - 0.01 * 9.0e69).abs() <= 1.0e-9 * a_budget);
+    assert!((b_budget - 0.01 * 1.0e68).abs() <= 1.0e-9 * b_budget);
+}
+
+#[test]
+fn truncate_adaptive_with_reference_volume_survives_many_binary_sites() {
+    let (sites, big) = crate::patching::binary_site_chain_partition(70);
+    let (small_sites, small) = crate::patching::binary_site_chain_partition(6);
+    let cutoff = 0.01;
+    let expected = truncate_adaptive(&big, &0, cutoff, BudgetAllocation::Volume, None).unwrap();
+
+    // The external reference of the whole partition: squared-norm total
+    // 9 * 10^69 + 10^68 and volume total 3 * 2^68.
+    let with_reference =
+        truncate_adaptive_with_reference(&big, &0, cutoff, 9.1e69, 3.0 * 2f64.powi(68), None)
+            .unwrap();
+    let small =
+        truncate_adaptive_with_reference(&small, &0, cutoff, 9.1e5, 3.0 * 2f64.powi(4), None)
+            .unwrap();
+    assert_eq!(with_reference.len(), 2);
+    crate::patching::assert_binary_chain_budgets_scale(
+        &sites,
+        &with_reference,
+        &small_sites,
+        &small,
+    );
+    // The external reference passes the rounded literal totals, the internal
+    // one the computed sums, so the two entry points agree to their
+    // floating-point rounding, not bit for bit.
+    for (projector, expected_patch) in expected.iter() {
+        let got = with_reference
+            .get(projector)
+            .unwrap()
+            .budget_squared()
+            .unwrap();
+        let want = expected_patch.budget_squared().unwrap();
+        assert!((got - want).abs() <= 1.0e-12 * want);
+    }
+}
+
+#[test]
+fn subdomain_volume_overflows_at_1024_unprojected_binary_sites() {
+    // 2^1024 exceeds f64::MAX, so the volume product of a patch leaving 1024
+    // binary sites unprojected overflows even the f64 representation.
+    let (sites, tree) = crate::patching::binary_site_chain(1025);
+    let subdomain = SubDomainTreeTN::new(
+        tree,
+        Projector::from_pairs([(sites[0].clone(), 0)]).expect("site 0 has coordinate 0"),
+    )
+    .expect("projecting one site of a chain leaves a chain");
+    assert!(matches!(
+        crate::patching::subdomain_volume(&subdomain),
+        Err(PartitionedTreeTNError::VolumeOverflow)
+    ));
+}
+
+#[test]
+fn grouped_volume_budget_splits_large_patch_volumes() {
+    let (sites, partition) = crate::patching::binary_site_chain_partition(70);
+    let result = truncate_adaptive_with_budget_sites(
+        &partition,
+        &0,
+        0.01,
+        BudgetAllocation::Volume,
+        None,
+        Some(&[]),
+    )
+    .unwrap();
+    let a = Projector::from_pairs([(sites[0].clone(), 0)]).unwrap();
+    let b = Projector::from_pairs([(sites[0].clone(), 1), (sites[1].clone(), 1)]).unwrap();
+    let a_budget = result.get(&a).unwrap().budget_squared().unwrap();
+    let b_budget = result.get(&b).unwrap().budget_squared().unwrap();
+    assert!((a_budget / b_budget - 2.0).abs() <= 1.0e-9);
+    assert!((a_budget - 0.01 * 9.1e69 * (2.0 / 3.0)).abs() <= 1.0e-9 * a_budget);
+}
+
+#[test]
+fn adaptive_volume_sum_overflow_with_finite_patch_norms() {
+    let (sites, tree) = crate::patching::binary_site_chain_with_entries(1024, [1.0, 0.0]);
+    let a = SubDomainTreeTN::new(
+        tree.clone(),
+        Projector::from_pairs([(sites[0].clone(), 0)]).unwrap(),
+    )
+    .unwrap();
+    let b = SubDomainTreeTN::new(
+        tree,
+        Projector::from_pairs([(sites[0].clone(), 1)]).unwrap(),
+    )
+    .unwrap();
+    let partition = PartitionedTreeTN::from_subdomains(vec![a, b]).unwrap();
+    let stats = patch_stats(&partition).unwrap();
+    assert_eq!(stats.len(), 2);
+    assert!(stats
+        .iter()
+        .all(|stat| stat.norm_squared.is_finite() && stat.volume.is_finite()));
+    assert!(matches!(
+        truncate_adaptive(&partition, &0, 0.01, BudgetAllocation::Volume, None),
+        Err(PartitionedTreeTNError::NonFiniteAdaptiveValue)
+    ));
 }

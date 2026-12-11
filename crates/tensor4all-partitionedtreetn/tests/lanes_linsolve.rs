@@ -1442,6 +1442,7 @@ fn patch_local_item_sites_grouping_bit_identical_to_serial() {
     .unwrap();
     let init = rhs.scale(AnyScalar::new_real(0.0)).unwrap();
 
+    let tol = 1e-9;
     let options = LinsolveOptions::default()
         .with_coefficients(
             AnyScalar::new_complex(a0.re, a0.im),
@@ -1449,7 +1450,7 @@ fn patch_local_item_sites_grouping_bit_identical_to_serial() {
         )
         .with_nfullsweeps(6)
         .with_gmres_tol(1e-11)
-        .with_convergence_tol(1e-9);
+        .with_convergence_tol(tol);
 
     let serial_res = partitioned_linsolve(
         &op,
@@ -1463,6 +1464,71 @@ fn patch_local_item_sites_grouping_bit_identical_to_serial() {
     .unwrap();
     assert_eq!(serial_res.route, LinsolveRoute::PatchLocal);
     assert!(serial_res.converged);
+
+    // Compare the explicit-session 1-lane reference against the legacy eager
+    // serial solver within numerical tolerance (matching the other PatchLocal
+    // lane tests across the ~1 ULP eager vs explicit-session rounding boundary
+    // on Complex64), then verify every lane count and item_sites grouping is
+    // bit-for-bit identical to the 1-lane explicit-session reference.
+    let mut ref_lanes = make_lanes(1);
+    let ref_lane1 = partitioned_linsolve_on_lanes(
+        &mut ref_lanes,
+        &op,
+        &rhs,
+        init.clone(),
+        &0usize,
+        options.clone(),
+        Some(in_map.clone()),
+        Some(out_map.clone()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(ref_lane1.route, serial_res.route);
+    assert_eq!(ref_lane1.converged, serial_res.converged);
+    assert_eq!(ref_lane1.krylov_iterations, serial_res.krylov_iterations);
+    assert_eq!(ref_lane1.sweeps, serial_res.sweeps);
+    assert_eq!(
+        ref_lane1.solution.coverage(),
+        serial_res.solution.coverage()
+    );
+    assert_eq!(ref_lane1.solution.len(), serial_res.solution.len());
+    let lane1_residual = ref_lane1.residual.expect("lane1 residual computed");
+    let serial_residual = serial_res.residual.expect("serial residual computed");
+    assert!(
+        lane1_residual <= 10.0 * tol && (lane1_residual - serial_residual).abs() <= 10.0 * tol,
+        "lane1 residual mismatch vs serial: lane1={lane1_residual:e}, serial={serial_residual:e}"
+    );
+    assert_eq!(
+        ref_lane1.patch_residuals.len(),
+        serial_res.patch_residuals.len()
+    );
+    for ((lp, lr), (sp, sr)) in ref_lane1
+        .patch_residuals
+        .iter()
+        .zip(serial_res.patch_residuals.iter())
+    {
+        assert_eq!(lp, sp);
+        let lr = lr.expect("lane1 patch residual computed");
+        let sr = sr.expect("serial patch residual computed");
+        assert!(
+            lr <= 10.0 * tol && (lr - sr).abs() <= 10.0 * tol,
+            "patch {lp:?} residual mismatch vs serial: lane1={lr:e}, serial={sr:e}"
+        );
+    }
+    let err_vs_serial = ref_lane1
+        .solution
+        .axpby(
+            AnyScalar::new_real(1.0),
+            &serial_res.solution,
+            AnyScalar::new_real(-1.0),
+        )
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(
+        err_vs_serial <= 10.0 * tol,
+        "lane1 solution diverged from serial: {err_vs_serial:e}"
+    );
 
     let g_s0 = [s0.clone()];
     let g_s1 = [s1.clone()];
@@ -1495,7 +1561,7 @@ fn patch_local_item_sites_grouping_bit_identical_to_serial() {
                 item_sites,
             )
             .unwrap_or_else(|e| panic!("lane_count={lane_count}, {label}: {e:?}"));
-            assert_results_bit_identical(&res, &serial_res, 3);
+            assert_results_bit_identical(&res, &ref_lane1, 3);
         }
     }
 }

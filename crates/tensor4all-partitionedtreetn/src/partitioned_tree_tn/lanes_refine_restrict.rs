@@ -6,12 +6,13 @@ use std::hash::Hash;
 
 use hataori_tenferro::TenferroLanes;
 
-use super::lanes_map::run_in_lanes;
+use super::lanes_map::run_in_lanes_lpt;
 use super::{
     ensure_covered, intersect_coverages, projector_covered_by, refine_coverage, validate_coverage,
     PartitionedTreeTN,
 };
 use crate::error::{PartitionedTreeTNError, Result};
+use crate::lpt::WorkCost;
 use crate::projector::index::ProjectorIndex;
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::{validate_projector_against_data, SubDomainTreeTN};
@@ -67,9 +68,12 @@ where
                 pairs.push((first_patch, valid_refs[pos]));
             }
             if !pairs.is_empty() {
-                let results = run_in_lanes(lanes, pairs, |(patch, projector), session| {
-                    patch.project_on_session(projector, session)
-                })?;
+                let results = run_in_lanes_lpt(
+                    lanes,
+                    pairs,
+                    |(patch, _)| WorkCost::of_subdomain(patch),
+                    |(patch, projector), session| patch.project_on_session(projector, session),
+                )?;
                 for result in results {
                     let _ = result?;
                 }
@@ -82,9 +86,12 @@ where
                 pairs.push((patch, valid_refs[pos]));
             }
         }
-        let results = run_in_lanes(lanes, pairs, |(patch, projector), session| {
-            patch.project_on_session(projector, session)
-        })?;
+        let results = run_in_lanes_lpt(
+            lanes,
+            pairs,
+            |(patch, _)| WorkCost::of_subdomain(patch),
+            |(patch, projector), session| patch.project_on_session(projector, session),
+        )?;
         let mut projected_patches = Vec::with_capacity(results.len());
         for result in results {
             if let Some(projected) = result? {
@@ -185,7 +192,7 @@ where
             super::ensure_disjoint_from_derived(projector, self.derived_regions())?;
         }
         let patches = self.project_pairs_on_lanes(layout, lanes)?;
-        let result = Self::from_subdomains(patches)?;
+        let result = Self::from_disjoint_subdomains(patches)?;
         let result = result.with_canonical_coverage(refine_coverage(self.coverage(), layout));
         if self.coverage().is_none() && !self.derived_regions().is_empty() {
             Ok(result.with_canonical_derived_regions(self.derived_regions().to_vec()))
@@ -305,7 +312,7 @@ where
         } else {
             intersect_coverages(Some(selection), self.coverage())
         };
-        Ok(Self::from_subdomains(projected_patches)?
+        Ok(Self::from_disjoint_subdomains(projected_patches)?
             .with_canonical_coverage(coverage)
             .with_site_indices_if_none(self.site_indices_opt()))
     }

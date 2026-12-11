@@ -1,4 +1,5 @@
 use super::*;
+use crate::globalpivot::{GlobalPivotSearchInput, GlobalPivotSearchResult};
 use std::cell::{Cell, RefCell};
 
 const SHAPE: MatrixShape = MatrixShape { rows: 2, cols: 3 };
@@ -568,6 +569,101 @@ fn a_fit_under_a_tiny_budget_matches_the_default_budget_fit() {
     assert!(tiny_stats.retained_bytes <= limit);
     assert!(tiny_stats.source_points > reference_stats.source_points);
     assert_eq!(tiny_stats.entry_requests, reference_stats.entry_requests);
+}
+
+/// Implements only the point entry, so the optimizer reaches the provided
+/// default of `find_global_pivots_batched`: today's behaviour of the matrix fit.
+struct PointOnlyFinder(DefaultGlobalPivotFinder);
+
+impl GlobalPivotFinder for PointOnlyFinder {
+    fn find_global_pivots<T, F>(
+        &self,
+        input: &GlobalPivotSearchInput<T>,
+        f: &F,
+        abs_tol: f64,
+        rng: &mut dyn rand::RngCore,
+    ) -> Result<GlobalPivotSearchResult>
+    where
+        T: Scalar + TTScalar,
+        F: Fn(&MultiIndex) -> T,
+    {
+        self.0.find_global_pivots(input, f, abs_tol, rng)
+    }
+}
+
+#[test]
+fn the_batched_global_search_matches_the_point_search_below_the_byte_limit() {
+    let dims = vec![6, 6, 6, 6];
+    let source = |points: &[MultiIndex], out: &mut [f64]| {
+        for (p, x) in points.iter().enumerate() {
+            let s: f64 = x.iter().map(|&c| 1.0 + 0.5 * c as f64).sum();
+            let t: f64 = x.iter().map(|&c| 1.0 / (1.0 + c as f64)).product();
+            for j in 0..3 {
+                for i in 0..2 {
+                    out[p * 6 + i + 2 * j] = (1 + i + 2 * j) as f64 * s + (1 + i) as f64 * t;
+                }
+            }
+        }
+    };
+    for seed in [5, 6, 7] {
+        let options = || TCI2Options {
+            seed: Some(seed),
+            tolerance: 1e-10,
+            ..TCI2Options::default()
+        };
+        let finder = DefaultGlobalPivotFinder::new(
+            options().nsearch,
+            options().max_nglobal_pivot,
+            options().tol_margin_global_search,
+        );
+        // The default finder takes the batched entry of the fit's wrapper; the
+        // point-only finder takes its scalar wrapper, as the fit did before.
+        let mut rng = seeded_rng(Some(seed));
+        let batched = fit_with_state_and_finder(
+            SourceState::new(source, SHAPE, &dims).unwrap(),
+            SHAPE,
+            dims.clone(),
+            vec![],
+            options(),
+            finder.clone(),
+            &mut rng,
+        )
+        .unwrap();
+        let mut rng = seeded_rng(Some(seed));
+        let point = fit_with_state_and_finder(
+            SourceState::new(source, SHAPE, &dims).unwrap(),
+            SHAPE,
+            dims.clone(),
+            vec![],
+            options(),
+            PointOnlyFinder(finder),
+            &mut rng,
+        )
+        .unwrap();
+
+        // Far below the byte limit, so every counter agrees too.
+        assert_eq!(batched.sampling_stats(), point.sampling_stats());
+        assert!(batched.sampling_stats().source_points > 0);
+        assert_eq!(batched.result.ranks, point.result.ranks);
+        assert!(batched.result.ranks.iter().any(|&rank| rank >= 2));
+        let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&batched.result.errors),
+            bits(&point.result.errors),
+            "seed {seed}"
+        );
+        let train_values = |fit: &MatrixTCI2Result<f64>| {
+            let (values, _) = fit
+                .result
+                .tci
+                .to_tensor_train()
+                .unwrap()
+                .full_tensor()
+                .unwrap();
+            bits(&values)
+        };
+        assert_eq!(train_values(&batched), train_values(&point), "seed {seed}");
+    }
 }
 
 /// Fit of `F(x)[i, j] = value(x, i, j)`-like data on `dims`, exactly low rank.

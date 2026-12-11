@@ -10,7 +10,9 @@ use rand::{Rng, RngCore};
 use tensor4all_core::{floating_zone_walk, MultiIndex, Scalar};
 use tensor4all_simplett::{AbstractTensorTrain, SimpleTensorTrain, TTCache, TTScalar, Tensor3Ops};
 
-use crate::error::{floating_zone_error, validate_nonnegative_finite, Result, TCIError};
+use crate::error::{
+    callback_length_mismatch, floating_zone_error, validate_nonnegative_finite, Result, TCIError,
+};
 
 /// Snapshot of the current TCI state, passed to [`GlobalPivotFinder`].
 pub struct GlobalPivotSearchInput<T: Scalar + TTScalar> {
@@ -141,6 +143,106 @@ pub trait GlobalPivotFinder {
     where
         T: Scalar + TTScalar,
         F: Fn(&MultiIndex) -> T;
+
+    /// Find multi-indices with high interpolation error, with the target also
+    /// available as a batch callback.
+    ///
+    /// `batched` receives the candidate points of one evaluation step, exactly
+    /// as [`Self::find_global_pivots`] would evaluate them with `f`, in the
+    /// same order, with no lookahead and no reordering. A walk's start point
+    /// is a one-point batch, and each later batch is one coordinate scan.
+    ///
+    /// The caller may evaluate a batch on any number of threads, and must
+    /// return one value per point, in input order. The finder consumes the
+    /// values in point order and does not touch the RNG during evaluation.
+    ///
+    /// The result (pivots, `max_sampled_error`, and the RNG stream position) is
+    /// bit-identical to the one of [`Self::find_global_pivots`] if and only if
+    /// `batched(points)[k] == f(&points[k])` bit for bit for every `k`. Without
+    /// that equality, nothing is promised about the two results.
+    ///
+    /// This method changes how the target is called, not how fast the search
+    /// is.
+    ///
+    /// The default implementation ignores `batched` and calls
+    /// [`Self::find_global_pivots`], so existing finders compile and behave as
+    /// before. [`DefaultGlobalPivotFinder`] overrides it. The optimizer calls
+    /// it, instead of [`Self::find_global_pivots`], whenever the caller
+    /// supplied a batch callback.
+    ///
+    /// With [`crate::crossinterpolate2_matrix`], which always supplies a batch
+    /// callback, the values, pivots, error history and ranks are identical to
+    /// the point path. The counters `source_points`, `entry_requests` and
+    /// `cache_hits` of [`crate::MatrixSamplingStats`] may differ only when the
+    /// cache is at its byte limit.
+    ///
+    /// # Arguments
+    ///
+    /// Same as [`Self::find_global_pivots`], with `batched` the batch form of
+    /// `f`.
+    ///
+    /// # Returns
+    ///
+    /// A [`GlobalPivotSearchResult`], as for [`Self::find_global_pivots`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::find_global_pivots`]. In addition, the default finder
+    /// returns [`TCIError::InvalidOperation`] (the batch callback length
+    /// message) when `batched` returns a number of values different from the
+    /// number of points. For a non-finite residual the error variant and
+    /// message are the same as on the point path, which stops at the first
+    /// non-finite residual of a scan; here the callback has already received
+    /// the whole scan before the search aborts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rand::SeedableRng;
+    /// use tensor4all_tensorci::{DefaultGlobalPivotFinder, GlobalPivotFinder,
+    ///     GlobalPivotSearchInput};
+    /// use tensor4all_simplett::SimpleTensorTrain;
+    ///
+    /// let input = GlobalPivotSearchInput {
+    ///     local_dims: vec![4, 4],
+    ///     current_tt: SimpleTensorTrain::<f64>::constant(&[4, 4], 0.0),
+    ///     max_sample_value: 9.0,
+    ///     i_set: vec![vec![vec![]], vec![vec![0]]],
+    ///     j_set: vec![vec![vec![0]], vec![vec![]]],
+    /// };
+    /// let finder = DefaultGlobalPivotFinder::default();
+    /// let f = |idx: &Vec<usize>| (idx[0] + idx[1]) as f64;
+    /// let batched = |points: &[Vec<usize>]| -> Vec<f64> {
+    ///     points.iter().map(|idx| (idx[0] + idx[1]) as f64).collect()
+    /// };
+    ///
+    /// let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0);
+    /// let search = finder.find_global_pivots_batched(&input, &f, &batched, 0.5, &mut rng)?;
+    /// assert_eq!(search.pivots, vec![vec![3, 3]; 5]);
+    /// assert_eq!(search.max_sampled_error, 6.0);
+    ///
+    /// // The point path gives the same result.
+    /// let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0);
+    /// let point = finder.find_global_pivots(&input, &f, 0.5, &mut rng)?;
+    /// assert_eq!(search, point);
+    /// # Ok::<(), tensor4all_tensorci::TCIError>(())
+    /// ```
+    fn find_global_pivots_batched<T, F, B>(
+        &self,
+        input: &GlobalPivotSearchInput<T>,
+        f: &F,
+        batched: &B,
+        abs_tol: f64,
+        rng: &mut dyn RngCore,
+    ) -> Result<GlobalPivotSearchResult>
+    where
+        T: Scalar + TTScalar,
+        F: Fn(&MultiIndex) -> T,
+        B: Fn(&[MultiIndex]) -> Vec<T>,
+    {
+        let _ = batched;
+        self.find_global_pivots(input, f, abs_tol, rng)
+    }
 }
 
 /// Default global pivot finder using random search with local optimization.
@@ -163,6 +265,10 @@ pub trait GlobalPivotFinder {
 ///    adds nothing.
 /// 5. Return at most `max_nglobal_pivot` results, together with the largest
 ///    residual measured over all walks.
+///
+/// [`GlobalPivotFinder::find_global_pivots_batched`] runs the same search and
+/// hands each evaluation step to the batch callback as one call instead of
+/// evaluating the points one at a time.
 ///
 /// The walk and stopping thresholds follow TensorCrossInterpolation.jl's
 /// default floating-zone search; step 4 and the `abs_tol` fallback in step 3
@@ -233,6 +339,72 @@ impl GlobalPivotFinder for DefaultGlobalPivotFinder {
         T: Scalar + TTScalar,
         F: Fn(&MultiIndex) -> T,
     {
+        // Point by point, stopping at the first non-finite residual.
+        self.search(input, abs_tol, rng, |points, tt_values| {
+            points
+                .iter()
+                .zip(tt_values)
+                .map(|(point, tt_value)| residual(point, f(point), tt_value))
+                .collect()
+        })
+    }
+
+    fn find_global_pivots_batched<T, F, B>(
+        &self,
+        input: &GlobalPivotSearchInput<T>,
+        _f: &F,
+        batched: &B,
+        abs_tol: f64,
+        rng: &mut dyn RngCore,
+    ) -> Result<GlobalPivotSearchResult>
+    where
+        T: Scalar + TTScalar,
+        F: Fn(&MultiIndex) -> T,
+        B: Fn(&[MultiIndex]) -> Vec<T>,
+    {
+        // One call per evaluation step; the train values were computed before
+        // it, and residuals are folded in point order.
+        self.search(input, abs_tol, rng, |points, tt_values| {
+            let values = batched(points);
+            if values.len() != points.len() {
+                return Err(callback_length_mismatch(values.len(), points.len()));
+            }
+            points
+                .iter()
+                .zip(values)
+                .zip(tt_values)
+                .map(|((point, value), tt_value)| residual(point, value, tt_value))
+                .collect()
+        })
+    }
+}
+
+/// Residual magnitude `|value - tt_value|` at `point`, rejecting a non-finite one.
+fn residual<T: Scalar>(point: &MultiIndex, value: T, tt_value: T) -> Result<f64> {
+    let error = Scalar::abs_val(value - tt_value);
+    if !error.is_finite() {
+        return Err(TCIError::InvalidOperation {
+            message: format!("non-finite global pivot residual at {point:?}"),
+        });
+    }
+    Ok(error)
+}
+
+impl DefaultGlobalPivotFinder {
+    /// The search shared by both trait entries. `residuals` maps one
+    /// evaluation step (its points and the train's values there) to the
+    /// residual magnitudes, in point order.
+    fn search<T, R>(
+        &self,
+        input: &GlobalPivotSearchInput<T>,
+        abs_tol: f64,
+        rng: &mut dyn RngCore,
+        mut residuals: R,
+    ) -> Result<GlobalPivotSearchResult>
+    where
+        T: Scalar + TTScalar,
+        R: FnMut(&[MultiIndex], Vec<T>) -> Result<Vec<f64>>,
+    {
         validate_nonnegative_finite("abs_tol", abs_tol)?;
         validate_nonnegative_finite("tol_margin", self.tol_margin)?;
         let threshold = abs_tol * self.tol_margin;
@@ -289,21 +461,7 @@ impl GlobalPivotFinder for DefaultGlobalPivotFinder {
                 10.0 * threshold,
                 |_site, points| {
                     let tt_values = tt_cache.evaluate_many(points, None)?;
-                    points
-                        .iter()
-                        .zip(tt_values)
-                        .map(|(point, tt_value)| {
-                            let error = Scalar::abs_val(f(point) - tt_value);
-                            if !error.is_finite() {
-                                return Err(TCIError::InvalidOperation {
-                                    message: format!(
-                                        "non-finite global pivot residual at {point:?}"
-                                    ),
-                                });
-                            }
-                            Ok(error)
-                        })
-                        .collect::<Result<Vec<_>>>()
+                    residuals(points, tt_values)
                 },
             )
             .map_err(floating_zone_error)

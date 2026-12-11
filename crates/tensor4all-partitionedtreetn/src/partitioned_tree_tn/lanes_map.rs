@@ -11,6 +11,7 @@ use tensor4all_core::DynIndex;
 use tensor4all_tensorbackend::explicit::Session;
 
 use crate::error::{PartitionedTreeTNError, Result};
+use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
 use crate::partitioned_tree_tn::groups::GroupOutputCollector;
 use crate::partitioned_tree_tn::{ensure_no_derived_regions, PartitionedTreeTN};
 use crate::projector::Projector;
@@ -49,6 +50,26 @@ where
             message: format!("the lane executor failed: {error}"),
         }),
     }
+}
+
+/// Distribute `items` over `lanes` in longest-processing-time-first (LPT)
+/// order when more than one lane is present, returning every item's result in
+/// the original canonical input order.
+pub(crate) fn run_in_lanes_lpt<Item, Out, CostFn, F>(
+    lanes: &mut TenferroLanes,
+    items: Vec<Item>,
+    cost_fn: CostFn,
+    f: F,
+) -> Result<Vec<Result<Out>>>
+where
+    Item: Send,
+    Out: Send,
+    CostFn: FnMut(&Item) -> WorkCost,
+    F: Fn(Item, &mut Session<'_>) -> Result<Out> + Sync,
+{
+    let (dispatch_items, order) = reorder_for_lpt(lanes.lane_count(), items, cost_fn);
+    let results = run_in_lanes(lanes, dispatch_items, f)?;
+    restore_canonical_order(order, results)
 }
 
 impl<V> PartitionedTreeTN<V>
@@ -152,9 +173,14 @@ where
         let patches: Vec<&SubDomainTreeTN<V>> = self.iter().map(|(_, patch)| patch).collect();
         let input_projectors: Vec<Projector> =
             patches.iter().map(|p| p.projector().clone()).collect();
-        let mapped = run_in_lanes(lanes, patches, |patch, session| f(patch, session))?
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
+        let mapped = run_in_lanes_lpt(
+            lanes,
+            patches,
+            |patch| WorkCost::of_subdomain(patch),
+            |patch, session| f(patch, session),
+        )?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
         let projectors_preserved = input_projectors
             .iter()
             .zip(&mapped)
@@ -162,7 +188,12 @@ where
         if !projectors_preserved {
             ensure_no_derived_regions(self.derived_regions())?;
         }
-        let result = Self::from_subdomains(mapped)?.transport_coverage_strict(self.coverage())?;
+        let result = if projectors_preserved {
+            Self::from_disjoint_subdomains(mapped)?
+        } else {
+            Self::from_subdomains(mapped)?
+        }
+        .transport_coverage_strict(self.coverage())?;
         super::derived::preserve_derived_regions_after_map(result, self.derived_regions())
     }
 
@@ -400,9 +431,10 @@ where
             .iter()
             .map(|(proj, _)| proj.clone())
             .collect();
-        let group_results = run_in_lanes(
+        let group_results = run_in_lanes_lpt(
             lanes,
             ordered_groups,
+            |(_, group_patches)| WorkCost::sum_subdomains(group_patches.iter().copied()),
             |(group_proj, group_patches), session| f(&group_proj, &group_patches, session),
         )?;
 

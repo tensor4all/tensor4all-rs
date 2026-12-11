@@ -120,9 +120,9 @@ pub use patched_fourier::{
 };
 #[cfg(feature = "partitioned")]
 pub use tensor4all_partitionedtreetn::reconstruction::{
-    CoordinateGroup, CoverageContract, MergePolicy, MergeRefineLevelReport, MergeRefineOptions,
-    MergeRefineReport, MergeRefineResult, OutputRegion, ReconstructionTolerance,
-    UniformMergeRefineOptions,
+    AxisOrder, CoordinateGroup, CoverageContract, MergePolicy, MergeRefineLevelReport,
+    MergeRefineOptions, MergeRefineReport, MergeRefineResult, OutputRegion,
+    ReconstructionTolerance, UniformMergeRefineOptions,
 };
 #[cfg(feature = "partitioned")]
 pub use tensor4all_partitionedtreetn::{PartitionedContractionOptions, SumEngine, TenferroLanes};

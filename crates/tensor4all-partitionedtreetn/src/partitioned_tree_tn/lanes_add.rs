@@ -4,13 +4,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::sync::Mutex;
 
-use hataori::{map_in_lanes, MapInError};
 use hataori_tenferro::TenferroLanes;
 use tensor4all_core::{DynIndex, IdxTensor};
 use tensor4all_treetn::{TreeTN, TruncationOptions};
 
+use super::lanes_map::run_in_lanes_lpt;
 use super::{
     disjoint_cover, ensure_center, ensure_no_derived_regions, ensure_refinement_within,
     ensure_same_dtype, ensure_same_tree_structure, ensure_union_disjoint, intersect_coverages,
@@ -18,6 +17,7 @@ use super::{
     AUTOMATIC_REFINEMENT_LIMIT,
 };
 use crate::error::{PartitionedTreeTNError, Result};
+use crate::lpt::{PartitionCostLookup, WorkCost};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
 
@@ -472,24 +472,34 @@ where
         };
 
         let groups = group_patch_keys(&site_positions, target_keys, item_sites)?;
-        let indexed_groups: Vec<(usize, Vec<Projector>)> = groups.into_iter().enumerate().collect();
-        let errors: Mutex<Vec<Option<PartitionedTreeTNError>>> =
-            Mutex::new((0..indexed_groups.len()).map(|_| None).collect());
+        let multi_lane = lanes.lane_count() > 1 && groups.len() > 1;
+        let left_lookup = PartitionCostLookup::new(
+            &self.data,
+            multi_lane
+                && groups
+                    .iter()
+                    .any(|keys| keys.iter().any(|k| !self.data.contains_key(k))),
+        );
+        let right_lookup = PartitionCostLookup::new(
+            &other.data,
+            multi_lane
+                && groups
+                    .iter()
+                    .any(|keys| keys.iter().any(|k| !other.data.contains_key(k))),
+        );
 
-        let outcome = map_in_lanes(lanes, indexed_groups, |(group_idx, keys), lane| {
-            tensor4all_tensorbackend::with_lane_scope(|| {
-                let mut session = tensor4all_tensorbackend::explicit::Session::new(lane);
+        let group_results = run_in_lanes_lpt(
+            lanes,
+            groups,
+            |keys| {
+                keys.iter().fold(WorkCost::ZERO, |acc, projector| {
+                    acc.add(left_lookup.cost_of(projector))
+                        .add(right_lookup.cost_of(projector))
+                })
+            },
+            |keys, session| {
                 let mut results: Vec<(Projector, SubDomainTreeTN<V>)> =
                     Vec::with_capacity(keys.len());
-                let record_err = |err: PartitionedTreeTNError| -> String {
-                    let msg = err.to_string();
-                    if let Ok(mut slots) = errors.lock()
-                        && let Some(slot) = slots.get_mut(group_idx)
-                    {
-                        *slot = Some(err);
-                    }
-                    msg
-                };
                 let resolve_patch =
                     |partition: &Self,
                      projector: &Projector,
@@ -506,14 +516,8 @@ where
                         Ok(None)
                     };
                 for projector in keys {
-                    let left_patch = match resolve_patch(self, &projector, &mut session) {
-                        Ok(patch) => patch,
-                        Err(err) => return Err(record_err(err)),
-                    };
-                    let right_patch = match resolve_patch(other, &projector, &mut session) {
-                        Ok(patch) => patch,
-                        Err(err) => return Err(record_err(err)),
-                    };
+                    let left_patch = resolve_patch(self, &projector, session)?;
+                    let right_patch = resolve_patch(other, &projector, session)?;
                     let op_name = if truncation.is_some() {
                         "add_truncated_on_lanes"
                     } else {
@@ -524,63 +528,48 @@ where
                             if left.has_implicit_identity_nodes()
                                 != right.has_implicit_identity_nodes()
                             {
-                                return Err(record_err(
-                                PartitionedTreeTNError::ImplicitIdentityUnsupported {
-                                    operation: op_name,
-                                    reason:
-                                        "cannot add an implicit-identity patch with a full patch",
-                                },
-                            ));
+                                return Err(
+                                    PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                                        operation: op_name,
+                                        reason:
+                                            "cannot add an implicit-identity patch with a full patch",
+                                    },
+                                );
                             }
-                            let sum_res = if left.has_implicit_identity_nodes() {
+                            let mut sum = if left.has_implicit_identity_nodes() {
                                 crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
-                                &left, &right,
-                            )
-                            .and_then(|()| {
+                                    &left, &right,
+                                )?;
                                 crate::subdomain_tree_tn::implicit_identity::axpby_implicit_identity_patches(
                                     &left,
                                     &right,
                                     None,
-                                    Some(&mut session),
+                                    Some(session),
                                     op_name,
-                                )
-                            })
+                                )?
                             } else {
-                                ensure_same_tree_structure(left.data(), right.data())
-                                    .and_then(|()| left.add_on_session(&right, &mut session))
+                                ensure_same_tree_structure(left.data(), right.data())?;
+                                left.add_on_session(&right, session)?
                             };
-                            let mut sum = match sum_res {
-                                Ok(sum) => sum,
-                                Err(err) => return Err(record_err(err)),
-                            };
-                            if let Some((center, options)) = truncation
-                                && let Err(err) =
-                                    sum.truncate_on_session(center, options, &mut session)
-                            {
-                                return Err(record_err(err));
+                            if let Some((center, options)) = truncation {
+                                sum.truncate_on_session(center, options, session)?;
                             }
                             sum
                         }
                         (Some(left), None) => {
-                            if left.has_implicit_identity_nodes()
-                            && let Err(err) =
+                            if left.has_implicit_identity_nodes() {
                                 crate::subdomain_tree_tn::implicit_identity::ensure_explicit_tensors_admitted(
                                     &left, op_name,
-                                )
-                        {
-                            return Err(record_err(err));
-                        }
+                                )?;
+                            }
                             left
                         }
                         (None, Some(right)) => {
-                            if right.has_implicit_identity_nodes()
-                            && let Err(err) =
+                            if right.has_implicit_identity_nodes() {
                                 crate::subdomain_tree_tn::implicit_identity::ensure_explicit_tensors_admitted(
                                     &right, op_name,
-                                )
-                        {
-                            return Err(record_err(err));
-                        }
+                                )?;
+                            }
                             right
                         }
                         (None, None) => continue,
@@ -588,33 +577,10 @@ where
                     results.push((projector, patch));
                 }
                 Ok(results)
-            })
-        });
-
-        let group_results = match outcome {
-            Ok(results) => results,
-            Err(MapInError::Callback(error)) => {
-                let stored = errors
-                    .into_inner()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .flatten()
-                    .next();
-                return match stored {
-                    Some(err) => Err(err),
-                    None => Err(PartitionedTreeTNError::LaneFanOut {
-                        message: format!(
-                            "a lane callback failed without a recorded error: {error}"
-                        ),
-                    }),
-                };
-            }
-            Err(error) => {
-                return Err(PartitionedTreeTNError::LaneFanOut {
-                    message: format!("the lane executor failed: {error}"),
-                });
-            }
-        };
+            },
+        )?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
 
         let mut data = HashMap::with_capacity(self.data.len() + other.data.len());
         for group in group_results {

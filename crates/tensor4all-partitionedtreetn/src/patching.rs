@@ -22,7 +22,9 @@ use std::fmt::Debug;
 use std::hash::Hash;
 
 use crate::error::{PartitionedTreeTNError, Result};
-use crate::partitioned_tree_tn::{PartitionedTreeTN, DEFAULT_GROUP_SUM_LIMIT_BYTES};
+use crate::partitioned_tree_tn::{
+    group_patch_keys, template_site_positions, PartitionedTreeTN, DEFAULT_GROUP_SUM_LIMIT_BYTES,
+};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::{
     contraction_output_site_indices, ensure_center, sort_by_patch_order,
@@ -30,7 +32,7 @@ use crate::subdomain_tree_tn::{
     SubDomainTreeTN,
 };
 use report::record_patch;
-use tensor4all_core::{validate_svd_truncation_options, SvdTruncationPolicy};
+use tensor4all_core::{validate_svd_truncation_options, DynIndex, SvdTruncationPolicy};
 use tensor4all_treetn::{contraction::ContractionOptions, SumEngine, TruncationOptions};
 
 mod contraction_plan;
@@ -44,7 +46,7 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     subdomain: SubDomainTreeTN<V>,
-    volume: usize,
+    volume: f64,
     norm_squared: f64,
 }
 
@@ -313,8 +315,11 @@ impl Default for PatchingOptions {
 /// [`PartitionedTreeTNError::SiteIndexMismatch`], or
 /// [`PartitionedTreeTNError::DTypeMismatch`] for inconsistent inputs;
 /// [`PartitionedTreeTNError::VolumeOverflow`] or
-/// [`PartitionedTreeTNError::LogicalParameterCountOverflow`] for checked
-/// arithmetic overflow; and typed TreeTN/backend errors for masking or
+/// [`PartitionedTreeTNError::LogicalParameterCountOverflow`] for a volume or
+/// logical parameter count outside its representable range;
+/// [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when a patch norm,
+/// volume sum, or truncation budget is not finite; and typed
+/// TreeTN/backend errors for masking or
 /// truncation failures. No input patch is mutated.
 ///
 /// # Examples
@@ -1241,9 +1246,10 @@ fn truncation_options_from_contract(options: &ContractionOptions) -> TruncationO
 ///
 /// Returns [`PartitionedTreeTNError::InvalidOptions`] for invalid tolerance or
 /// rank cap, [`PartitionedTreeTNError::InvalidCenter`] for an absent center,
-/// [`PartitionedTreeTNError::VolumeOverflow`] for checked volume arithmetic,
-/// [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] for a non-finite norm or
-/// budget, and typed TreeTN/backend errors for truncation failures. Stored
+/// [`PartitionedTreeTNError::VolumeOverflow`] when a patch volume exceeds the
+/// finite `f64` range, [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] for a
+/// non-finite norm, volume sum, or budget, and typed TreeTN/backend errors for
+/// truncation failures. Stored
 /// topology, site assignment, and dtype mismatches are rejected before a patch
 /// can be dropped as a shortcut.
 ///
@@ -1300,8 +1306,284 @@ pub fn truncate_adaptive<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    truncate_adaptive_with_budget_sites(partitioned, center, cutoff, allocation, max_bond_dim, None)
+}
+
+/// Truncate every patch adaptively, optionally computing [`BudgetAllocation::Volume`]
+/// budgets independently per group of patches.
+///
+/// This is the per-group-budget counterpart of [`truncate_adaptive`]:
+///
+/// - When `budget_sites` is `None`, behavior is identical to [`truncate_adaptive`]
+///   (one global norm and volume reference over the whole partition).
+/// - When `budget_sites` is `Some(sites)`, patches are partitioned by their
+///   projected coordinates on `sites`, and under [`BudgetAllocation::Volume`] each
+///   group computes its own squared norm `||F_g||²` and total volume `V_g`,
+///   assigning each patch `p` in group `g` the squared-tail budget
+///   `cutoff * ||F_g||² * (V_p / V_g)`. This matches splitting the partition by
+///   `sites`, calling [`truncate_adaptive`] on each piece, and joining the results,
+///   bit for bit.
+/// - [`BudgetAllocation::Norm`] is per patch already and is unaffected by
+///   `budget_sites` (though `budget_sites` is still validated).
+/// - Like [`truncate_adaptive`], this entry point reports no per-cap records.
+///
+/// # Arguments
+///
+/// * `partitioned` - Partition to truncate.
+/// * `center` - Node of the shared topology that each truncated patch's TreeTN
+///   is canonicalized towards.
+/// * `cutoff` - Non-negative finite squared discarded-weight cutoff.
+/// * `allocation` - [`BudgetAllocation::Volume`] or [`BudgetAllocation::Norm`].
+/// * `max_bond_dim` - Optional positive upper bound on every internal bond
+///   dimension.
+/// * `budget_sites` - Optional subset of projected sites carried by every patch
+///   that defines independent [`BudgetAllocation::Volume`] budget groups. Pass
+///   `None` for a single global reference across the whole partition.
+///
+/// # Errors
+///
+/// Returns the same errors as [`truncate_adaptive`], plus
+/// [`PartitionedTreeTNError::InvalidItemSites`] when `budget_sites` names a site
+/// outside the partition's layout or not projected by every patch, or
+/// [`PartitionedTreeTNError::SiteIndexMismatch`] when a `budget_sites` index has
+/// a dimension different from the partition's site space.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     truncate_adaptive_with_budget_sites, BudgetAllocation, PartitionedTreeTN, Projector,
+///     SubDomainTreeTN,
+/// };
+/// use tensor4all_treetn::TreeTN;
+///
+/// let outer = DynIndex::new_dyn(2);
+/// let inner = DynIndex::new_dyn(2);
+/// let make = |values, o, i| -> Result<_, Box<dyn std::error::Error>> {
+///     let tensor = IdxTensor::from_dense(vec![outer.clone(), inner.clone()], values)?;
+///     let tree = TreeTN::from_tensors(vec![tensor], vec![0usize])?;
+///     Ok(SubDomainTreeTN::new(
+///         tree,
+///         Projector::from_pairs([(outer.clone(), o), (inner.clone(), i)])?,
+///     )?)
+/// };
+/// // Group outer=0 has norm ~100; group outer=1 has norm ~1e-3.
+/// let partition = PartitionedTreeTN::from_subdomains(vec![
+///     make(vec![100.0_f64; 4], 0, 0)?,
+///     make(vec![100.0_f64; 4], 0, 1)?,
+///     make(vec![1e-3_f64; 4], 1, 0)?,
+///     make(vec![1e-3_f64; 4], 1, 1)?,
+/// ])?;
+/// // With budget_sites = Some(&[outer]), group outer=1 is judged against its own norm and kept.
+/// let kept = truncate_adaptive_with_budget_sites(
+///     &partition,
+///     &0,
+///     0.1,
+///     BudgetAllocation::Volume,
+///     None,
+///     Some(std::slice::from_ref(&outer)),
+/// )?;
+/// assert_eq!(kept.len(), 4);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn truncate_adaptive_with_budget_sites<V>(
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    allocation: BudgetAllocation,
+    max_bond_dim: Option<usize>,
+    budget_sites: Option<&[DynIndex]>,
+) -> Result<PartitionedTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
     crate::partitioned_tree_tn::ensure_no_derived_regions(partitioned.derived_regions())?;
-    truncate_adaptive_reporting(partitioned, center, cutoff, allocation, max_bond_dim, None)
+    let Some(sites) = budget_sites else {
+        return truncate_adaptive_reporting(
+            partitioned,
+            center,
+            cutoff,
+            allocation,
+            max_bond_dim,
+            None,
+        );
+    };
+
+    validate_adaptive_truncation_options(cutoff, max_bond_dim)?;
+    partitioned.validate_contents()?;
+    let coverage = partitioned.coverage().map(|cov| cov.to_vec());
+    if partitioned.is_empty() {
+        return Ok(PartitionedTreeTN::new().with_canonical_coverage(coverage));
+    }
+
+    let template = partitioned
+        .values()
+        .next()
+        .ok_or(PartitionedTreeTNError::Empty)?;
+    ensure_center(template.data(), center)?;
+
+    let site_positions = template_site_positions(template.data());
+    let keys: Vec<Projector> = partitioned.projectors().cloned().collect();
+    let budget_groups = group_patch_keys(&site_positions, keys, Some(sites))?;
+
+    let truncated = match allocation {
+        BudgetAllocation::Volume => truncate_adaptive_volume_grouped(
+            partitioned,
+            budget_groups,
+            center,
+            cutoff,
+            max_bond_dim,
+            None,
+        )?,
+        BudgetAllocation::Norm => {
+            truncate_adaptive_norm(partitioned, center, cutoff, max_bond_dim, None)?
+        }
+    };
+    Ok(truncated.with_canonical_coverage(coverage))
+}
+
+/// Truncate every patch with volume-proportional budgets against an external reference.
+///
+/// This is the caller-supplied-reference counterpart of [`truncate_adaptive`] with
+/// [`BudgetAllocation::Volume`]. Instead of computing the total squared norm and
+/// total volume from `partitioned`, it assigns each patch the squared-tail budget
+/// `cutoff * reference_norm_squared * (patch_volume / total_volume)`, where
+/// `patch_volume` is the product of the dimensions of the site indices the
+/// patch's projector leaves free. Any patch whose squared norm is at or below its
+/// budget is dropped; retained patches are truncated with the absolute
+/// squared-tail policy and record their `budget_squared`.
+///
+/// Truncating a partition in disjoint pieces against the whole partition's
+/// `(reference_norm_squared, total_volume)` assigns every patch the same budget,
+/// retains the same patches, and drops the same patches as a single
+/// `truncate_adaptive(..., BudgetAllocation::Volume, ...)` call on the whole
+/// partition. A `reference_norm_squared` smaller than the piece's own squared
+/// norm is accepted: budgets shrink proportionally and fewer patches are dropped.
+///
+/// When `partitioned` is empty and `total_volume == 0.0`, this returns an empty
+/// partition (preserving coverage metadata). For a non-empty partition,
+/// `total_volume` must be at least the sum of the patch volumes in `partitioned`.
+///
+/// # Arguments
+///
+/// * `partitioned` - Partition (or disjoint piece of a partition) to truncate.
+/// * `center` - Node of the shared topology that each truncated patch's TreeTN
+///   is canonicalized towards.
+/// * `cutoff` - Non-negative finite squared discarded-weight cutoff.
+/// * `reference_norm_squared` - External reference squared norm (finite and
+///   positive when `total_volume > 0.0`; finite and non-negative when
+///   `total_volume == 0.0`).
+/// * `total_volume` - External reference total volume (finite, non-negative,
+///   and at least the sum of patch volumes in `partitioned`).
+/// * `max_bond_dim` - Optional positive upper bound on every internal bond
+///   dimension.
+///
+/// # Returns
+///
+/// A new [`PartitionedTreeTN`] containing the retained truncated patches (with
+/// their assigned `budget_squared` metadata) and the input's coverage metadata.
+///
+/// # Errors
+///
+/// Returns [`PartitionedTreeTNError::DerivedRegion`] when `partitioned` carries
+/// derived regions, [`PartitionedTreeTNError::InvalidOptions`] for a negative or
+/// non-finite `cutoff`, `max_bond_dim == Some(0)`, a negative or non-finite
+/// `total_volume`, a `total_volume` smaller than the sum of patch volumes in
+/// `partitioned`, a negative or non-finite `reference_norm_squared`, a zero
+/// `reference_norm_squared` with a non-zero `total_volume`, or a zero-dimension
+/// site index, [`PartitionedTreeTNError::OverlappingProjectors`],
+/// [`PartitionedTreeTNError::TopologyMismatch`],
+/// [`PartitionedTreeTNError::SiteIndexMismatch`], or
+/// [`PartitionedTreeTNError::DTypeMismatch`] when the stored partition is
+/// invalid, [`PartitionedTreeTNError::InvalidCenter`] for a center absent from
+/// the topology, [`PartitionedTreeTNError::VolumeOverflow`] when a patch volume
+/// exceeds the finite `f64` range, [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] for a
+/// non-finite norm, volume sum, or budget, and typed TreeTN/backend errors for truncation
+/// failures.
+///
+/// # Examples
+///
+/// Note: `whole.norm_squared()` below requires full coverage and returns an
+/// error on a partition with partial coverage.
+///
+/// ```
+/// use std::collections::HashSet;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     truncate_adaptive, truncate_adaptive_with_reference, BudgetAllocation,
+///     PartitionedTreeTN, Projector, SubDomainTreeTN,
+/// };
+/// use tensor4all_treetn::TreeTN;
+///
+/// let site = DynIndex::new_dyn(2);
+/// let make = |values, coordinate| -> Result<_, Box<dyn std::error::Error>> {
+///     let tensor = IdxTensor::from_dense(vec![site.clone()], values)?;
+///     let tree = TreeTN::from_tensors(vec![tensor], vec![0usize])?;
+///     Ok(SubDomainTreeTN::new(
+///         tree,
+///         Projector::from_pairs([(site.clone(), coordinate)])?,
+///     )?)
+/// };
+/// let p0 = make(vec![10.0_f64, 0.0], 0)?;
+/// let p1 = make(vec![0.0, 0.01], 1)?;
+/// let whole = PartitionedTreeTN::from_subdomains(vec![p0.clone(), p1.clone()])?;
+/// let expected = truncate_adaptive(&whole, &0, 0.1, BudgetAllocation::Volume, Some(2))?;
+///
+/// let ref_norm_sq = whole.norm_squared()?;
+/// let total_vol = 2.0;
+/// let piece0 = PartitionedTreeTN::from_subdomains(vec![p0])?;
+/// let piece1 = PartitionedTreeTN::from_subdomains(vec![p1])?;
+/// let t0 = truncate_adaptive_with_reference(&piece0, &0, 0.1, ref_norm_sq, total_vol, Some(2))?;
+/// let t1 = truncate_adaptive_with_reference(&piece1, &0, 0.1, ref_norm_sq, total_vol, Some(2))?;
+///
+/// let got_keys: HashSet<_> = t0.projectors().chain(t1.projectors()).cloned().collect();
+/// let exp_keys: HashSet<_> = expected.projectors().cloned().collect();
+/// assert_eq!(got_keys, exp_keys);
+/// assert_eq!(t1.len(), 0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn truncate_adaptive_with_reference<V>(
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    reference_norm_squared: f64,
+    total_volume: f64,
+    max_bond_dim: Option<usize>,
+) -> Result<PartitionedTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let coverage = match prepare_adaptive_truncation(
+        partitioned,
+        center,
+        cutoff,
+        max_bond_dim,
+        Some((reference_norm_squared, total_volume)),
+    )? {
+        TruncationPrep::Empty(empty) => return Ok(empty),
+        TruncationPrep::Ready { coverage } => coverage,
+    };
+
+    let stats = patch_stats(partitioned)?;
+    let piece_volume = checked_finite_sum(stats.iter().map(|stat| stat.volume))?;
+    if total_volume < piece_volume {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "patching",
+            reason: "total_volume must be at least the sum of patch volumes in the partition",
+        });
+    }
+
+    let truncated = truncate_adaptive_volume_with_stats(
+        stats,
+        center,
+        cutoff,
+        reference_norm_squared,
+        total_volume,
+        max_bond_dim,
+        None,
+    )?;
+    Ok(truncated.with_canonical_coverage(coverage))
 }
 
 /// [`truncate_adaptive`] with an optional sink for what the cap truncated.
@@ -1350,9 +1632,42 @@ where
         .with_site_indices_if_none(partitioned.site_indices_opt()))
 }
 
-/// Volume allocation: absolute, volume-proportional squared-tail budgets.
-fn truncate_adaptive_volume<V>(
+/// Compute per-patch Volume-allocated squared-tail budgets for one group of
+/// `(volume, norm_squared)` pairs.
+///
+/// Returns `None` for patches dropped by the group budget
+/// (`norm_squared <= local_cutoff_squared`) and `Some(local_cutoff_squared)`
+/// for retained patches.
+pub(crate) fn volume_group_budgets(items: &[(f64, f64)], cutoff: f64) -> Result<Vec<Option<f64>>> {
+    let group_volume = checked_finite_sum(items.iter().map(|&(volume, _)| volume))?;
+    if group_volume == 0.0 {
+        return Ok(vec![None; items.len()]);
+    }
+    let group_norm_squared = checked_finite_sum(items.iter().map(|&(_, ns)| ns))?;
+    let group_cutoff_squared = cutoff * group_norm_squared;
+    if !group_cutoff_squared.is_finite() {
+        return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
+    }
+    items
+        .iter()
+        .map(|&(volume, norm_squared)| {
+            let local_cutoff_squared = group_cutoff_squared * (volume / group_volume);
+            if !local_cutoff_squared.is_finite() {
+                return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
+            }
+            if norm_squared <= local_cutoff_squared {
+                Ok(None)
+            } else {
+                Ok(Some(local_cutoff_squared))
+            }
+        })
+        .collect()
+}
+
+/// Volume allocation with per-group `(total_norm_squared, total_volume)` budgets.
+fn truncate_adaptive_volume_grouped<V>(
     partitioned: &PartitionedTreeTN<V>,
+    budget_groups: Vec<Vec<Projector>>,
     center: &V,
     cutoff: f64,
     max_bond_dim: Option<usize>,
@@ -1361,20 +1676,94 @@ fn truncate_adaptive_volume<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    let mut retained = Vec::with_capacity(partitioned.len());
+    for group_keys in budget_groups {
+        let mut stats = Vec::with_capacity(group_keys.len());
+        for projector in group_keys {
+            let Some(subdomain) = partitioned.get(&projector) else {
+                continue;
+            };
+            let volume = subdomain_volume(subdomain)?;
+            let norm_squared = subdomain.norm_squared()?;
+            if !norm_squared.is_finite() {
+                return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
+            }
+            stats.push(PatchStats {
+                subdomain: subdomain.clone(),
+                volume,
+                norm_squared,
+            });
+        }
+        let group_items: Vec<(f64, f64)> = stats
+            .iter()
+            .map(|stat| (stat.volume, stat.norm_squared))
+            .collect();
+        let budgets = volume_group_budgets(&group_items, cutoff)?;
+
+        for (stat, budget) in stats.into_iter().zip(budgets) {
+            let Some(local_cutoff_squared) = budget else {
+                continue;
+            };
+            let subdomain = truncate_patch_and_record(
+                stat.subdomain,
+                center,
+                PatchThreshold::AbsoluteSquared(local_cutoff_squared),
+                max_bond_dim,
+                records.as_deref_mut(),
+            )?;
+            retained.push(subdomain.with_budget_squared(local_cutoff_squared)?);
+        }
+    }
+    PartitionedTreeTN::from_subdomains(retained)
+}
+
+/// Volume allocation: absolute, volume-proportional squared-tail budgets.
+fn truncate_adaptive_volume<V>(
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    max_bond_dim: Option<usize>,
+    records: Option<&mut CapRecords<V>>,
+) -> Result<PartitionedTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
     let (stats, total_volume, total_norm_squared) = patch_stats_and_totals(partitioned)?;
-    if total_volume == 0 {
+    truncate_adaptive_volume_with_stats(
+        stats,
+        center,
+        cutoff,
+        total_norm_squared,
+        total_volume,
+        max_bond_dim,
+        records,
+    )
+}
+
+fn truncate_adaptive_volume_with_stats<V>(
+    stats: Vec<PatchStats<V>>,
+    center: &V,
+    cutoff: f64,
+    reference_norm_squared: f64,
+    total_volume: f64,
+    max_bond_dim: Option<usize>,
+    mut records: Option<&mut CapRecords<V>>,
+) -> Result<PartitionedTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if total_volume == 0.0 {
         return Ok(PartitionedTreeTN::new());
     }
 
-    let global_cutoff_squared = cutoff * total_norm_squared;
+    let global_cutoff_squared = cutoff * reference_norm_squared;
     if !global_cutoff_squared.is_finite() {
         return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
     }
 
     let mut retained = Vec::with_capacity(stats.len());
     for stat in stats {
-        let local_cutoff_squared =
-            global_cutoff_squared * (stat.volume as f64 / total_volume as f64);
+        let local_cutoff_squared = global_cutoff_squared * (stat.volume / total_volume);
         if !local_cutoff_squared.is_finite() {
             return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
         }
@@ -1551,6 +1940,70 @@ pub(crate) fn validate_adaptive_truncation_options(
     Ok(())
 }
 
+pub(crate) enum TruncationPrep<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    Empty(PartitionedTreeTN<V>),
+    Ready { coverage: Option<Vec<Projector>> },
+}
+
+pub(crate) fn prepare_adaptive_truncation<V>(
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    max_bond_dim: Option<usize>,
+    reference: Option<(f64, f64)>,
+) -> Result<TruncationPrep<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    validate_adaptive_truncation_options(cutoff, max_bond_dim)?;
+    if let Some((reference_norm_squared, total_volume)) = reference {
+        validate_reference_truncation_options(reference_norm_squared, total_volume)?;
+    }
+    partitioned.validate_contents()?;
+    crate::partitioned_tree_tn::ensure_no_derived_regions(partitioned.derived_regions())?;
+    let coverage = partitioned.coverage().map(|cov| cov.to_vec());
+    if partitioned.is_empty() {
+        return Ok(TruncationPrep::Empty(
+            PartitionedTreeTN::new().with_canonical_coverage(coverage),
+        ));
+    }
+
+    let template = partitioned
+        .values()
+        .next()
+        .ok_or(PartitionedTreeTNError::Empty)?;
+    ensure_center(template.data(), center)?;
+    Ok(TruncationPrep::Ready { coverage })
+}
+
+pub(crate) fn validate_reference_truncation_options(
+    reference_norm_squared: f64,
+    total_volume: f64,
+) -> Result<()> {
+    if !total_volume.is_finite() || total_volume < 0.0 {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "patching",
+            reason: "total_volume must be finite and non-negative",
+        });
+    }
+    if !reference_norm_squared.is_finite() || reference_norm_squared < 0.0 {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "patching",
+            reason: "reference_norm_squared must be finite and non-negative",
+        });
+    }
+    if total_volume > 0.0 && reference_norm_squared <= 0.0 {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "patching",
+            reason: "reference_norm_squared must be positive when total_volume is non-zero",
+        });
+    }
+    Ok(())
+}
+
 fn validate_patch_order<V>(subdomain: &SubDomainTreeTN<V>, options: &PatchingOptions) -> Result<()>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -1577,7 +2030,7 @@ fn assign_volume_budgets<V>(
     subdomains: Vec<SubDomainTreeTN<V>>,
     cutoff: f64,
     reference_norm_squared: f64,
-    total_volume: usize,
+    total_volume: f64,
 ) -> Result<Vec<SubDomainTreeTN<V>>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -1585,7 +2038,7 @@ where
     if subdomains.is_empty() {
         return Ok(subdomains);
     }
-    if total_volume == 0 {
+    if total_volume == 0.0 {
         return Ok(Vec::new());
     }
 
@@ -1598,8 +2051,7 @@ where
         .into_iter()
         .map(|subdomain| {
             let volume = subdomain_volume(&subdomain)?;
-            let local_cutoff_squared =
-                global_cutoff_squared * (volume as f64 / total_volume as f64);
+            let local_cutoff_squared = global_cutoff_squared * (volume / total_volume);
             if !local_cutoff_squared.is_finite() {
                 return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
             }
@@ -1685,40 +2137,52 @@ where
 
 fn patch_stats_and_totals<V>(
     partitioned: &PartitionedTreeTN<V>,
-) -> Result<(Vec<PatchStats<V>>, usize, f64)>
+) -> Result<(Vec<PatchStats<V>>, f64, f64)>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let stats = patch_stats(partitioned)?;
-    let total_volume = stats.iter().try_fold(0usize, |total, stat| {
-        total
-            .checked_add(stat.volume)
-            .ok_or(PartitionedTreeTNError::VolumeOverflow)
-    })?;
+    let total_volume = checked_finite_sum(stats.iter().map(|stat| stat.volume))?;
     let total_norm_squared = checked_finite_sum(stats.iter().map(|stat| stat.norm_squared))?;
     Ok((stats, total_volume, total_norm_squared))
 }
 
-pub(crate) fn subdomain_volume<V>(subdomain: &SubDomainTreeTN<V>) -> Result<usize>
+/// Volume of one patch: the product of the dimensions of the site indices its
+/// projector leaves free, computed in `f64`.
+///
+/// Volumes enter budget ratios `volume_p / total_volume`, volume sums, and
+/// reference-volume boundary checks, so a
+/// `usize` product would overflow on any patch with more unprojected bits
+/// than the word width (64+ binary sites) while every consumer converts to
+/// `f64` anyway. Powers of two, the dimensions of binary sites, are exact in
+/// `f64`; a product of other dimensions instead accumulates sequential `f64`
+/// rounding — up to one unit roundoff (`2^-53`) per factor once the running
+/// product exceeds `2^53` — so a budget ratio computed from such a volume
+/// can drift a few units in the last place (ULPs) from the exactly rounded
+/// product and flip a boundary keep/drop decision. A product beyond the
+/// finite `f64` range (roughly 1024 binary sites) is still an error, not a
+/// silent infinity.
+pub(crate) fn subdomain_volume<V>(subdomain: &SubDomainTreeTN<V>) -> Result<f64>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    checked_product(
-        subdomain.all_indices().into_iter().map(|index| {
-            if index.dim == 0 {
-                return Err(PartitionedTreeTNError::InvalidOptions {
-                    operation: "patching",
-                    reason: "TreeTN site indices must have positive dimensions",
-                });
-            }
-            Ok(if subdomain.projector().is_projected_at(&index) {
-                1
-            } else {
-                index.dim
-            })
-        }),
-        || PartitionedTreeTNError::VolumeOverflow,
-    )
+    let mut volume = 1.0_f64;
+    for index in subdomain.all_indices() {
+        if index.dim == 0 {
+            return Err(PartitionedTreeTNError::InvalidOptions {
+                operation: "patching",
+                reason: "TreeTN site indices must have positive dimensions",
+            });
+        }
+        if !subdomain.projector().is_projected_at(&index) {
+            volume *= index.dim as f64;
+        }
+    }
+    if volume.is_finite() {
+        Ok(volume)
+    } else {
+        Err(PartitionedTreeTNError::VolumeOverflow)
+    }
 }
 
 fn checked_product(
@@ -1986,6 +2450,126 @@ where
         });
     }
     Ok(children)
+}
+
+/// Test fixture shared by the patching and lanes truncation suites: a chain of
+/// `n` binary sites joined by unit bonds, every site carrying the entries
+/// `[3.0, 1.0]`.
+///
+/// One patch that projects `k` of these sites leaves `n - k` unprojected binary
+/// sites, so its volume is `2^(n - k)` and its squared norm is a product of
+/// per-site `(3.0^2 + 1.0^2)` factors. `n` beyond 63 therefore makes the volume
+/// unrepresentable in `usize` while every tensor of the chain stays rank one.
+#[cfg(test)]
+pub(crate) fn binary_site_chain(
+    n: usize,
+) -> (
+    Vec<DynIndex>,
+    tensor4all_treetn::TreeTN<tensor4all_core::IdxTensor, usize>,
+) {
+    binary_site_chain_with_entries(n, [3.0, 1.0])
+}
+
+#[cfg(test)]
+pub(crate) fn binary_site_chain_with_entries(
+    n: usize,
+    entries: [f64; 2],
+) -> (
+    Vec<DynIndex>,
+    tensor4all_treetn::TreeTN<tensor4all_core::IdxTensor, usize>,
+) {
+    use tensor4all_core::IdxTensor;
+    use tensor4all_treetn::TreeTN;
+
+    let sites: Vec<DynIndex> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let bonds: Vec<DynIndex> = (0..n.saturating_sub(1))
+        .map(|_| DynIndex::new_bond(1).expect("bond dimension 1 is representable"))
+        .collect();
+    let mut tensors = Vec::with_capacity(n);
+    for (position, site) in sites.iter().enumerate() {
+        let mut indices = Vec::with_capacity(3);
+        if position > 0 {
+            indices.push(bonds[position - 1].clone());
+        }
+        indices.push(site.clone());
+        if position + 1 < n {
+            indices.push(bonds[position].clone());
+        }
+        tensors.push(
+            IdxTensor::from_dense(indices, entries.to_vec())
+                .expect("two entries fit one binary site of unit bonds"),
+        );
+    }
+    let names: Vec<usize> = (0..n).collect();
+    let tree = TreeTN::from_tensors(tensors, names).expect("unit bonds join a chain");
+    (sites, tree)
+}
+
+/// Test fixture shared by the patching and lanes truncation suites: the
+/// [`binary_site_chain`] partition of two patches with disjoint projectors.
+///
+/// Patch `a` projects site 0 to coordinate 0, leaving `n - 1` unprojected
+/// sites (volume `2^(n - 1)`, squared norm `9 * 10^(n - 1)`); patch `b`
+/// projects sites 0 and 1 to coordinate 1, leaving `n - 2` unprojected sites
+/// (volume `2^(n - 2)`, squared norm `10^(n - 2)`). The volumes and squared
+/// norms are exact for every `n`, and the volume ratio `a : b` is `2 : 1`.
+#[cfg(test)]
+pub(crate) fn binary_site_chain_partition(n: usize) -> (Vec<DynIndex>, PartitionedTreeTN<usize>) {
+    let (sites, tree) = binary_site_chain(n);
+    let a = SubDomainTreeTN::new(
+        tree.clone(),
+        Projector::from_pairs([(sites[0].clone(), 0)]).expect("site 0 has coordinate 0"),
+    )
+    .expect("projecting site 0 leaves a chain");
+    let b = SubDomainTreeTN::new(
+        tree,
+        Projector::from_pairs([(sites[0].clone(), 1), (sites[1].clone(), 1)])
+            .expect("sites 0 and 1 have coordinate 1"),
+    )
+    .expect("projecting sites 0 and 1 leaves a chain");
+    let partitioned =
+        PartitionedTreeTN::from_subdomains(vec![a, b]).expect("the projectors are disjoint");
+    (sites, partitioned)
+}
+
+/// Test helper for the [`binary_site_chain_partition`] volume-allocation
+/// suites: asserts that a truncation of the 70-site partition assigns every
+/// patch the budget of the equivalent 6-site partition scaled by `10^64`.
+///
+/// Both partitions have the same volume ratios and the same per-site entries,
+/// so their per-patch budgets may differ only by the squared-norm scale
+/// factor `10^(70 - 6)`, whatever entry point assigned them.
+#[cfg(test)]
+pub(crate) fn assert_binary_chain_budgets_scale(
+    big_sites: &[DynIndex],
+    big: &PartitionedTreeTN,
+    small_sites: &[DynIndex],
+    small: &PartitionedTreeTN,
+) {
+    let big_a =
+        Projector::from_pairs([(big_sites[0].clone(), 0)]).expect("site 0 has coordinate 0");
+    let big_b = Projector::from_pairs([(big_sites[0].clone(), 1), (big_sites[1].clone(), 1)])
+        .expect("sites 0 and 1 have coordinate 1");
+    let small_a =
+        Projector::from_pairs([(small_sites[0].clone(), 0)]).expect("site 0 has coordinate 0");
+    let small_b = Projector::from_pairs([(small_sites[0].clone(), 1), (small_sites[1].clone(), 1)])
+        .expect("sites 0 and 1 have coordinate 1");
+    for (projector, small_projector) in [(&big_a, &small_a), (&big_b, &small_b)] {
+        let big_budget = big
+            .get(projector)
+            .expect("the big partition retains the patch")
+            .budget_squared()
+            .expect("volume allocation assigns a budget");
+        let small_budget = small
+            .get(small_projector)
+            .expect("the small partition retains the patch")
+            .budget_squared()
+            .expect("volume allocation assigns a budget");
+        assert!(
+            (big_budget - small_budget * 1.0e64).abs() <= 1.0e-9 * big_budget,
+            "patch budget {big_budget:e} is not the 6-site budget {small_budget:e} scaled by 1e64"
+        );
+    }
 }
 
 #[cfg(test)]

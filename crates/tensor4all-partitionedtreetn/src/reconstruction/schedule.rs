@@ -434,7 +434,7 @@ pub struct MergeRefineLevelReport {
 ///     absolute_tolerance: 0.0,
 ///     error_bound: 0.0,
 ///     merge_policy: MergePolicy::Exact,
-///     application_error_bound: 0.0,
+///     application_error_bound: Some(0.0),
 ///     levels: vec![MergeRefineLevelReport { level: 1, ..Default::default() }],
 ///     level_count: 1,
 ///     applied_operator_count: 2,
@@ -481,15 +481,25 @@ pub struct MergeRefineReport {
     /// bound stays conservative. For [`OperatorApplication::Certified`] the
     /// application error is the sum of the leaves' certified bounds, so it is
     /// proved rather than measured; the rest of the bound is still measured.
-    /// The uniform scheduler leaves Stage 0 leaf operator truncation
-    /// unmeasured (`application_error_bound == 0.0`), so `error_bound` tracks
-    /// only butterfly merge-level truncation error there.
+    /// Under [`OperatorApplication::Exact`], the uniform scheduler leaves
+    /// Stage 0 leaf operator truncation unmeasured
+    /// (`application_error_bound == None` when Stage 0 truncates, `Some(0.0)`
+    /// when untruncated), so `error_bound` tracks only butterfly merge-level
+    /// truncation error there; under [`OperatorApplication::Certified`], the
+    /// uniform scheduler charges the canonical sum of per-leaf certified
+    /// bounds in `application_error_bound` (`Some(bound)`) and includes it in
+    /// `error_bound`.
     pub error_bound: f64,
     /// Policy selected for this run.
     pub merge_policy: MergePolicy,
     /// Original leaf-application bound, charged once before output restriction.
-    /// Together with the sum of `levels[*].error_bound`, gives `error_bound`.
-    pub application_error_bound: f64,
+    ///
+    /// - `Some(bound)` when the application error is measured, certified, or
+    ///   exact/untruncated (`Some(0.0)`). Together with the sum of
+    ///   `levels[*].error_bound`, this gives `error_bound`.
+    /// - `None` when Stage 0 truncates without measuring its application error
+    ///   (the uniform scheduler with active [`UniformMergeRefineOptions::truncation`]).
+    pub application_error_bound: Option<f64>,
     /// One record per executed level, in execution order. Exact mode records
     /// zero allocations; tolerance mode exposes unused allowance carried forward.
     pub levels: Vec<MergeRefineLevelReport>,
@@ -892,6 +902,69 @@ where
     /// ```
     pub fn report(&self) -> &MergeRefineReport {
         &self.report
+    }
+
+    /// Set the reported accumulated error bound (for example, when combining
+    /// per-pass bounds across sequential uniform transform passes).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::collections::HashMap;
+    /// # use tensor4all_core::{DynIndex, IdxTensor};
+    /// # use tensor4all_partitionedtreetn::{
+    /// #     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
+    /// # };
+    /// # use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+    /// # use tensor4all_tensorbackend::CpuEngine;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let mut result = one_bit_identity_result()?;
+    /// result.set_error_bound(1e-6);
+    /// assert_eq!(result.report().error_bound, 1e-6);
+    /// # Ok(())
+    /// # }
+    /// #
+    /// # fn one_bit_identity_result(
+    /// # ) -> Result<MergeRefineResult<usize>, Box<dyn std::error::Error>> {
+    /// # let site = DynIndex::new_dyn(2);
+    /// # let tree = TreeTN::from_tensors(
+    /// #     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0])?],
+    /// #     vec![0usize],
+    /// # )?;
+    /// # let leaf = |value: usize| -> Result<SubDomainTreeTN, Box<dyn std::error::Error>> {
+    /// #     Ok(SubDomainTreeTN::from_treetn(tree.clone())?
+    /// #         .project(&Projector::from_pairs([(site.clone(), value)])?)?
+    /// #         .ok_or("zero leaf")?)
+    /// # };
+    /// # let preimage = ReconstructionTarget::from_partition(
+    /// #     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+    /// #     &mut CpuEngine::serial(),
+    /// # )?;
+    /// # let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// # let mpo = TreeTN::from_tensors(
+    /// #     vec![IdxTensor::from_dense(
+    /// #         vec![internal_input.clone(), internal_output.clone()],
+    /// #         vec![1.0, 0.0, 0.0, 1.0],
+    /// #     )?],
+    /// #     vec![0usize],
+    /// # )?;
+    /// # let mut input = HashMap::new();
+    /// # input.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_input });
+    /// # let mut output = HashMap::new();
+    /// # output.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_output });
+    /// # Ok(schedule_merge_refine(
+    /// #     &preimage,
+    /// #     &0,
+    /// #     &LinearOperator::new(mpo, input, output),
+    /// #     std::slice::from_ref(&site),
+    /// #     &SubsetOperatorOptions { unitary: true },
+    /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
+    /// #     &MergeRefineOptions::default(), &mut CpuEngine::serial(),
+    /// # )?)
+    /// # }
+    /// ```
+    pub fn set_error_bound(&mut self, error_bound: f64) {
+        self.report.error_bound = error_bound;
     }
 
     /// Consume a fully refined result as a strict partition.
@@ -1835,7 +1908,7 @@ where
                 absolute_tolerance: absolute_allowance(tolerance, reference_scale)?,
                 error_bound: 0.0,
                 merge_policy: options.merge_policy,
-                application_error_bound: 0.0,
+                application_error_bound: Some(0.0),
                 levels: Vec::new(),
                 level_count: 0,
                 applied_operator_count: 0,
@@ -2264,7 +2337,7 @@ where
         absolute_tolerance: allowance,
         error_bound,
         merge_policy: options.merge_policy,
-        application_error_bound: application_error,
+        application_error_bound: Some(application_error),
         levels: level_reports,
         level_count: output_depth,
         applied_operator_count,
@@ -2779,7 +2852,7 @@ mod uniform;
 pub use product::schedule_merge_refine_certified_product;
 
 pub use uniform::{
-    schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes,
+    schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes, AxisOrder,
     UniformMergeRefineOptions,
 };
 
