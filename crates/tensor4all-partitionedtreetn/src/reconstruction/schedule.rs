@@ -389,13 +389,16 @@ pub struct MergeRefineLevelReport {
     /// after it, so a value above zero on such a level is not a divisor it used.
     /// `Some` only in tolerance mode; other policies do not use this forecast.
     pub merging_levels_left: Option<usize>,
-    /// Absolute error allowance reserved for this level; zero in exact mode.
-    /// Under the uniform scheduler's volume merge budget
-    /// ([`MergeBudget::Volume`]) it instead carries that level's total
-    /// absolute discarded-weight budget `cutoff · ‖F‖²` — a squared-weight
-    /// quantity, not an L2 allowance, so `remaining_before`/`remaining_after`
-    /// stay zero there.
+    /// Absolute error allowance reserved for this level; zero in exact mode,
+    /// including the uniform scheduler's volume merge budget, which reserves no
+    /// L2 allowance (its budget is in `allocated_error_squared`).
     pub allocated_error: f64,
+    /// Absolute squared discarded-weight budget of this level, `cutoff · ‖F‖²`,
+    /// under the uniform scheduler's volume merge budget
+    /// ([`MergeBudget::Volume`]); zero for every other policy. It is in squared
+    /// norm units and its rule is best effort, so it bounds neither
+    /// `error_bound` nor `error_bound²`.
+    pub allocated_error_squared: f64,
     /// Retained measured components combined over disjoint output regions in L2.
     pub error_bound: f64,
     /// Allocator's remaining absolute allowance before this level.
@@ -417,9 +420,9 @@ pub struct MergeRefineLevelReport {
     /// candidates not finally retained. Only kept residuals enter `error_bound`.
     pub compressions: usize,
     /// Negligible contributions dropped in executed candidates, including probes.
-    /// Under the uniform scheduler's volume merge budget this counts the
-    /// merged trees whose measured squared norm fit their volume share and were
-    /// dropped as negligible.
+    /// Under the uniform scheduler's volume merge budget this counts the output
+    /// regions whose assembled sum had a squared norm within the region's
+    /// volume budget and was dropped as negligible, zero-norm sums included.
     pub dropped_terms: usize,
 }
 
@@ -527,8 +530,11 @@ pub struct MergeRefineReport {
     /// Contributions dropped in executed candidates, including discarded probes.
     /// Only the retained candidate's dropped norms enter `error_bound`.
     pub dropped_terms: usize,
-    /// Sum of norms dropped in executed work, including discarded probes.
-    /// This diagnostic is not added directly to `error_bound`.
+    /// Norms dropped in executed work, including discarded probes, summed;
+    /// under the uniform scheduler's volume merge budget the dropped output
+    /// regions are disjoint, so their norms combine in quadrature instead
+    /// (`sqrt(Σ norm²)`). This diagnostic is not added directly to
+    /// `error_bound`.
     pub dropped_error: f64,
     /// Merged items that probed truncation under the selected policy.
     pub compression_attempts: usize,
@@ -2288,6 +2294,7 @@ where
             level: level_index,
             merging_levels_left: tolerance_plan.map(|plan| plan.merging_levels_left),
             allocated_error,
+            allocated_error_squared: 0.0,
             error_bound: retained_bound,
             remaining_before,
             remaining_after: remaining,

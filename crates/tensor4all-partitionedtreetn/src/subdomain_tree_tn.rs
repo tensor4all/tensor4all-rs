@@ -1911,12 +1911,15 @@ where
             .map_err(PartitionedTreeTNError::from)
     }
 
-    /// Compute the squared Frobenius norm on a caller-owned explicit `Session`.
+    /// Compute the squared Frobenius norm on a caller-owned explicit `Session`,
+    /// canonicalizing the stored tree in place instead of cloning it.
     ///
-    /// Matches [`Self::norm_squared`] on dense host tensors without gradient
-    /// tracking, and refuses implicit-identity patches like it does.
+    /// The canonicalization keeps the represented tensor; it reuses an existing
+    /// single unitary center and otherwise sweeps once towards one. Matches
+    /// [`Self::norm_squared`] on dense host tensors without gradient tracking,
+    /// and refuses implicit-identity patches like it does.
     pub(crate) fn norm_squared_on_session(
-        &self,
+        &mut self,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     ) -> Result<f64> {
         if self.has_implicit_identity_nodes() {
@@ -1926,7 +1929,6 @@ where
             });
         }
         self.data
-            .clone()
             .norm_squared_on_session(session)
             .map_err(PartitionedTreeTNError::from)
     }

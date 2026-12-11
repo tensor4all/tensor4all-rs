@@ -3450,17 +3450,21 @@ fn uniform_volume_merge_budget_drops_negligible_merges_within_baseline_error_and
         volume.report().logical_parameters,
         baseline.report().logical_parameters
     );
-    // The per-level budget split stays visible in the level reports.
+    // The per-level squared budget stays visible in the level reports, in its
+    // own squared-units field; no L2 allowance is reserved.
     let reference_squared = exact.report().reference_scale * exact.report().reference_scale;
     for level in &volume.report().levels {
-        let expected = (cutoff * reference_squared * (1.0 + 1e-12)).max(0.0);
+        let expected = cutoff * reference_squared;
         assert!(
-            level.allocated_error <= expected,
-            "level {} allocated_error {} exceeded cutoff*||F||^2 = {expected}",
+            (level.allocated_error_squared - expected).abs() <= 1e-12 * expected,
+            "level {} allocated_error_squared {} differs from cutoff*||F||^2 = {expected}",
             level.level,
-            level.allocated_error
+            level.allocated_error_squared
         );
-        assert!(level.allocated_error > 0.0);
+        assert_eq!(level.allocated_error, 0.0);
+    }
+    for level in &baseline.report().levels {
+        assert_eq!(level.allocated_error_squared, 0.0);
     }
 }
 
@@ -3564,5 +3568,67 @@ fn uniform_volume_merge_budget_rejects_invalid_options() {
     assert!(
         matches!(certified, PartitionedTreeTNError::InvalidOptions { .. }),
         "expected InvalidOptions for volume budget with certified application, got {certified:?}"
+    );
+}
+
+#[test]
+fn uniform_volume_merge_budget_runs_beyond_64_free_binary_spectator_sites() {
+    // Two selected sites and 66 free binary spectator sites: every Stage 0
+    // image has volume 2^68, beyond a machine word, so the volume shares must
+    // be measured in floating point.
+    let selection: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let sites: Vec<DynIndex> = selection
+        .iter()
+        .cloned()
+        .chain((0..66).map(|_| DynIndex::new_dyn(2)))
+        .collect();
+    // Product state: selected sites [1, 2], spectator sites [0.6, 0.8] of unit
+    // norm, so the identity-like diagonal operator keeps `||F|| = 5`.
+    let bonds: Vec<DynIndex> = (1..sites.len()).map(|_| DynIndex::new_dyn(1)).collect();
+    let tensors: Vec<IdxTensor> = sites
+        .iter()
+        .enumerate()
+        .map(|(position, site)| {
+            let mut indices = Vec::with_capacity(3);
+            if position > 0 {
+                indices.push(bonds[position - 1].clone());
+            }
+            indices.push(site.clone());
+            if position + 1 < sites.len() {
+                indices.push(bonds[position].clone());
+            }
+            let values = if position < selection.len() {
+                vec![1.0, 2.0]
+            } else {
+                vec![0.6, 0.8]
+            };
+            IdxTensor::from_dense(indices, values).unwrap()
+        })
+        .collect();
+    let state = TreeTN::from_tensors(tensors, (0..sites.len()).collect()).unwrap();
+    let partition = uniform_partition(&state, &selection);
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let op = build_diagonal_mpo(selection.len());
+    let result = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_budget: MergeBudget::Volume {
+                cutoff: 1.0e-12,
+                reference_norm_squared: None,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.report().dropped_terms, 0);
+    let norm = result.clone().into_partition().unwrap().norm().unwrap();
+    assert!(
+        (norm - 5.0).abs() <= 1.0e-10,
+        "result norm {norm}, expected 5"
     );
 }
