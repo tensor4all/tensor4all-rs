@@ -106,22 +106,6 @@ impl PatchRunner<'_, '_> {
     }
 }
 
-/// Distribute `items` over `lanes`, opening an explicit [`Session`] per lane
-/// item, and return every item's own result in input item order
-/// ([`PatchRunner::run`] on lanes).
-pub(crate) fn run_in_lanes<Item, Out, F>(
-    lanes: &mut TenferroLanes,
-    items: Vec<Item>,
-    f: F,
-) -> Result<Vec<Result<Out>>>
-where
-    Item: Send,
-    Out: Send,
-    F: Fn(Item, &mut Session<'_>) -> Result<Out> + Sync,
-{
-    PatchRunner::Lanes(lanes).run(items, f)
-}
-
 /// Distribute `items` over `lanes` in LPT order ([`PatchRunner::run_lpt`] on
 /// lanes).
 pub(crate) fn run_in_lanes_lpt<Item, Out, CostFn, F>(
