@@ -559,11 +559,12 @@ where
 }
 
 fn ensure_site_indices_match(expected: &[DynIndex], actual: &[DynIndex]) -> Result<()> {
-    if expected.len() != actual.len() {
-        return Err(PartitionedTreeTNError::SiteIndexMismatch);
-    }
-    let expected_set: HashSet<&DynIndex> = expected.iter().collect();
-    if actual.iter().all(|idx| expected_set.contains(idx)) {
+    if expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual)
+            .all(|(left, right)| left == right && left.dim == right.dim)
+    {
         Ok(())
     } else {
         Err(PartitionedTreeTNError::SiteIndexMismatch)
@@ -1215,7 +1216,8 @@ where
     ///
     /// An equal projector key replaces both the old key and value. A different
     /// compatible key is rejected. No mutation occurs until the candidate has
-    /// passed all partition invariant checks.
+    /// passed all partition invariant checks. For an empty partition with
+    /// recorded site indices, the new patch must match their order and dimensions.
     ///
     /// # Errors
     ///
@@ -1293,7 +1295,9 @@ where
     ///
     /// Equal keys replace existing patches. Different overlapping keys are
     /// rejected, including overlaps between the two inputs. Every candidate is
-    /// validated before this partition is mutated.
+    /// validated before this partition is mutated. If either input is empty,
+    /// any recorded site layouts must agree in order and dimensions. An empty
+    /// partition without a layout places no constraint on the other layout.
     ///
     /// # Errors
     ///
@@ -3299,11 +3303,11 @@ where
     type Index = DynIndex;
     type Error = TensorVectorSpaceError;
 
-    // When empty, falls back to the recorded site-index layout in sorted-node-name order (or empty if absent).
+    /// Return the site indices in the same order as [`Self::to_dense`].
     fn external_indices(&self) -> Vec<Self::Index> {
-        self.ordered_patches()
-            .first()
-            .map(|patch| patch.data().external_indices())
+        self.values()
+            .next()
+            .map(extract_ordered_site_indices)
             .or_else(|| self.site_indices.clone())
             .unwrap_or_default()
     }

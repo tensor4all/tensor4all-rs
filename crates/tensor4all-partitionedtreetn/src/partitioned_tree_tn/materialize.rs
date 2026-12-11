@@ -145,9 +145,9 @@ where
     /// Output axes are ordered by sorted node name and then by each node
     /// tensor's leg order, matching [`TreeTN::to_dense`]. When the partition is
     /// empty and carries recorded site-index metadata (for example after
-    /// adaptive truncation drops all patches or a restriction leaves no stored
-    /// patches, including from an implicit-identity partition), this returns an
-    /// all-zero dense tensor over those site indices with scalar type `T`.
+    /// adaptive truncation drops all patches), this returns an all-zero dense
+    /// tensor over those site indices with scalar type `T`. An empty result
+    /// from a partial restriction carries no site-index metadata.
     /// Operations that can change the site space (such as [`Self::try_map_patches`]
     /// and [`Self::contract`]) do not carry over source site-index metadata onto
     /// an empty result. When the partition is empty and has no recorded

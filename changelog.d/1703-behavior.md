@@ -1,7 +1,7 @@
-- `tensor4all-partitionedtreetn`: `PartitionedTreeTN::to_dense` now returns an
-  all-zero dense tensor over the partition's recorded site-index layout when
-  empty and metadata is present, instead of a rank-0 zero tensor (#1703).
-  Empty partitions created without patches (such as `PartitionedTreeTN::new()`)
-  still return a rank-0 zero tensor. Callers that previously relied on an
-  emptied partition returning a rank-0 scalar from `to_dense` should check
-  `is_empty()` or construct a fresh `PartitionedTreeTN::new()` instead.
+- `tensor4all-partitionedtreetn`: For an empty partition with recorded site
+  indices, `PartitionedTreeTN::to_dense` now returns an all-zero tensor whose
+  `external_indices()` lists those indices and whose `dims()` lists their
+  dimensions. Previously both lists were empty and the result was a rank-0
+  zero (#1703). An empty partition without recorded indices still returns a
+  rank-0 zero when coverage permits materialization. Callers that need a
+  scalar zero for every empty partition can check `is_empty()` first.

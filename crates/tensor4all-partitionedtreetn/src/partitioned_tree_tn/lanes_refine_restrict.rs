@@ -312,8 +312,13 @@ where
         } else {
             intersect_coverages(Some(selection), self.coverage())
         };
+        let site_indices = if coverage.is_none() {
+            self.site_indices_opt()
+        } else {
+            None
+        };
         Ok(Self::from_disjoint_subdomains(projected_patches)?
             .with_canonical_coverage(coverage)
-            .with_site_indices_if_none(self.site_indices_opt()))
+            .with_site_indices_if_none(site_indices))
     }
 }
