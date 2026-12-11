@@ -1,0 +1,1 @@
+- `tensor4all-partitionedtreetn`, `tensor4all-quanticstransform`: add `item_sites: Option<&[DynIndex]>` to `schedule_merge_refine_uniform_on_lanes` and `patched_fourier_transform_uniform_on_lanes` to group Stage 0 and butterfly jobs by spectator projected sites, rejecting transformed-axis sites with `PartitionedTreeTNError::ItemSitesNotSpectators`.

@@ -1057,6 +1057,29 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         self.patches.iter().map(|(projector, _)| projector)
     }
 
+    pub(super) fn site_positions(&self) -> HashMap<DynIndex, (V, usize, usize)> {
+        let Some((_, patch)) = self.patches.first() else {
+            return HashMap::new();
+        };
+        let factors: Vec<&SubDomainTreeTN<V>> = match patch {
+            Patch::Stored(patch) => vec![patch],
+            Patch::Product(pair) => vec![&pair.0, &pair.1],
+        };
+        let mut nodes = factors[0].data().node_names();
+        nodes.sort();
+        let mut positions = HashMap::new();
+        for node in nodes {
+            let mut axis = 0usize;
+            for factor in &factors {
+                for index in factor.data().node_site_indices(&node).unwrap_or_default() {
+                    positions.insert(index.clone(), (node.clone(), axis, index.dim));
+                    axis += 1;
+                }
+            }
+        }
+        positions
+    }
+
     pub(super) fn logical_site_indices(&self) -> Vec<DynIndex> {
         let Some((_, patch)) = self.patches.first() else {
             return Vec::new();

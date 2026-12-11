@@ -21,8 +21,8 @@ use crate::lpt::{PartitionCostLookup, WorkCost};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
 
-type SitePositions<V> = HashMap<DynIndex, (V, usize, usize)>;
-type LogicalKey<V> = Vec<(V, usize, usize)>;
+pub(crate) type SitePositions<V> = HashMap<DynIndex, (V, usize, usize)>;
+pub(crate) type LogicalKey<V> = Vec<(V, usize, usize)>;
 
 /// Map every site index in `template` to its logical `(node_name, axis, dim)`
 /// position, independent of `DynIndex` allocation IDs.
@@ -49,7 +49,7 @@ where
 /// Validate `item_sites` against the shared template site space and return the
 /// deduplicated `(node_name, axis, index)` entries in logical `(node_name, axis)`
 /// order.
-pub(super) fn resolve_item_sites<V>(
+pub(crate) fn resolve_item_sites<V>(
     site_positions: &SitePositions<V>,
     item_sites: &[DynIndex],
 ) -> Result<Vec<(V, usize, DynIndex)>>

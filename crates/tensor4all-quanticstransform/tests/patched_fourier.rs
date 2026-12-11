@@ -1526,6 +1526,7 @@ fn patched_fourier_uniform_matches_exact_and_lanes_bit_identical() {
         &axes,
         FourierOptions::forward(),
         &uniform_opts,
+        None,
     )
     .unwrap();
     let r2 = patched_fourier_transform_uniform_on_lanes(
@@ -1535,6 +1536,7 @@ fn patched_fourier_uniform_matches_exact_and_lanes_bit_identical() {
         &axes,
         FourierOptions::forward(),
         &uniform_opts,
+        None,
     )
     .unwrap();
     let r4 = patched_fourier_transform_uniform_on_lanes(
@@ -1544,6 +1546,7 @@ fn patched_fourier_uniform_matches_exact_and_lanes_bit_identical() {
         &axes,
         FourierOptions::forward(),
         &uniform_opts,
+        None,
     )
     .unwrap();
     let d1 = r1
@@ -1601,6 +1604,7 @@ fn patched_fourier_uniform_matches_exact_and_lanes_bit_identical() {
         &axes,
         FourierOptions::forward(),
         &trunc_opts,
+        None,
     )
     .unwrap();
     assert!(trunc_serial.report().error_bound > 0.0);
@@ -1679,6 +1683,7 @@ fn patched_fourier_uniform_matches_exact_and_lanes_bit_identical() {
             &axes,
             FourierOptions::forward(),
             &bad,
+            None,
         ),
         Err(QuanticsTransformError::InvalidConfiguration { .. })
     ));
@@ -1744,6 +1749,7 @@ fn patched_fourier_transform_uniform_on_lanes_zero_global_engine_entry() {
         &mono_axes,
         FourierOptions::forward(),
         &UniformMergeRefineOptions::default(),
+        None,
     )
     .unwrap();
     let res_nonmono = patched_fourier_transform_uniform_on_lanes(
@@ -1753,6 +1759,7 @@ fn patched_fourier_transform_uniform_on_lanes_zero_global_engine_entry() {
         &nonmono_axes,
         FourierOptions::forward(),
         &UniformMergeRefineOptions::default(),
+        None,
     )
     .unwrap();
 
@@ -1846,6 +1853,7 @@ fn patched_fourier_refuses_derived_regions() {
         &axes,
         FourierOptions::forward(),
         &UniformMergeRefineOptions::default(),
+        None,
     ));
 }
 
@@ -1952,6 +1960,7 @@ fn uniform_stage0_leaf_qft_respects_truncation_bound() {
         &axes,
         FourierOptions::forward(),
         &stage0_opts,
+        None,
     )
     .unwrap();
     assert!(
@@ -2013,6 +2022,7 @@ fn uniform_stage0_leaf_qft_respects_truncation_bound() {
         &axes,
         FourierOptions::forward(),
         &policy_only_opts,
+        None,
     )
     .unwrap();
     assert!(
@@ -2055,6 +2065,7 @@ fn uniform_stage0_leaf_qft_respects_truncation_bound() {
         &axes,
         FourierOptions::forward(),
         &full_opts,
+        None,
     )
     .unwrap();
     assert!(full_serial.report().max_bond_dim <= 16);
@@ -2098,6 +2109,7 @@ fn uniform_stage0_leaf_qft_respects_truncation_bound() {
         &axes,
         FourierOptions::forward(),
         &tight_opts,
+        None,
     )
     .unwrap();
     assert!(tight_serial.report().max_bond_dim <= cap);
@@ -2250,6 +2262,7 @@ fn patched_fourier_transform_uniform_separable_triangular_spectator_filter() {
             std::slice::from_ref(&axis1),
             FourierOptions::forward(),
             &tri_opts,
+            None,
         )
         .unwrap();
         assert_eq!(tri_lanes.report().region_count, expected_triangular);
@@ -2572,6 +2585,7 @@ fn uniform_sequential_on_lanes_bit_identical_across_lane_counts() {
         &axes,
         FourierOptions::forward(),
         &opts,
+        None,
     )
     .unwrap();
     assert!(
@@ -2590,6 +2604,7 @@ fn uniform_sequential_on_lanes_bit_identical_across_lane_counts() {
             &axes,
             FourierOptions::forward(),
             &opts,
+            None,
         )
         .unwrap();
         assert_eq!(res.report().region_count, ref_res.report().region_count);
@@ -2869,6 +2884,7 @@ fn uniform_sequential_rejects_certified_and_accepts_valid_variants() {
                     &axes,
                     fourier,
                     &certified_seq,
+                    None,
                 ),
                 Err(QuanticsTransformError::Reconstruction {
                     source: PartitionedTreeTNError::InvalidOptions { .. },
@@ -3416,6 +3432,122 @@ fn measure_uniform_two_axis_fused_vs_sequential() {
          Sequential peak_bond={seq_peak_bond} wall={seq_time:?} (regions={})",
         fused_full.report().region_count,
         seq_full.report().region_count,
+    );
+}
+
+#[test]
+fn patched_fourier_transform_uniform_on_lanes_item_sites_parity_and_validation() {
+    let sites: Vec<DynIndex> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let axis = vec![sites[0].clone(), sites[1].clone()];
+    let spec0 = sites[2].clone();
+    let spec1 = sites[3].clone();
+
+    let values: Vec<f64> = (0..(1usize << 4))
+        .map(|i| (i as f64 + 1.0) * 0.25)
+        .collect();
+    let tensor = IdxTensor::from_dense(sites.clone(), values).unwrap();
+    let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
+    let full = SubDomainTreeTN::from_treetn(tree).unwrap();
+
+    let mut patches = Vec::new();
+    for b0 in 0..2 {
+        for s0 in 0..2 {
+            for s1 in 0..2 {
+                let proj = Projector::from_pairs([
+                    (sites[0].clone(), b0),
+                    (spec0.clone(), s0),
+                    (spec1.clone(), s1),
+                ])
+                .unwrap();
+                patches.push(full.project(&proj).unwrap().unwrap());
+            }
+        }
+    }
+    let state = PartitionedTreeTN::from_subdomains(patches).unwrap();
+    let uniform = UniformMergeRefineOptions::default();
+
+    let serial = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        std::slice::from_ref(&axis),
+        FourierOptions::forward(),
+        &uniform,
+    )
+    .unwrap();
+    let serial_dense = result_dense(&serial);
+
+    let groupings: Vec<Option<Vec<DynIndex>>> = vec![
+        None,
+        Some(vec![spec0.clone()]),
+        Some(vec![spec1.clone(), spec0.clone()]),
+        Some(vec![]),
+    ];
+
+    for n_lanes in [1usize, 2, 4] {
+        for item_sites in &groupings {
+            let mut lanes =
+                TenferroLanes::new((0..n_lanes).map(|_| CpuEngine::serial()).collect()).unwrap();
+            let res = patched_fourier_transform_uniform_on_lanes(
+                &mut lanes,
+                &state,
+                &0,
+                std::slice::from_ref(&axis),
+                FourierOptions::forward(),
+                &uniform,
+                item_sites.as_deref(),
+            )
+            .unwrap();
+            let lane_dense = result_dense(&res);
+            assert_eq!(
+                serial_dense.sub(&lane_dense).unwrap().norm().unwrap(),
+                0.0,
+                "patched_fourier_transform_uniform_on_lanes mismatch for n_lanes={n_lanes}, item_sites={item_sites:?}"
+            );
+        }
+    }
+
+    // Transformed-axis site in item_sites -> ItemSitesNotSpectators.
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let err = patched_fourier_transform_uniform_on_lanes(
+        &mut lanes,
+        &state,
+        &0,
+        std::slice::from_ref(&axis),
+        FourierOptions::forward(),
+        &uniform,
+        Some(std::slice::from_ref(&sites[0])),
+    )
+    .expect_err("transformed-axis site in item_sites must be rejected");
+    assert!(
+        matches!(
+            err,
+            QuanticsTransformError::Reconstruction {
+                source: PartitionedTreeTNError::ItemSitesNotSpectators { ref index },
+            } if *index == sites[0]
+        ),
+        "expected ItemSitesNotSpectators(sites[0]), got {err:?}"
+    );
+
+    // Outside-layout site in item_sites -> InvalidItemSites.
+    let foreign = DynIndex::new_dyn(2);
+    let err = patched_fourier_transform_uniform_on_lanes(
+        &mut lanes,
+        &state,
+        &0,
+        std::slice::from_ref(&axis),
+        FourierOptions::forward(),
+        &uniform,
+        Some(std::slice::from_ref(&foreign)),
+    )
+    .expect_err("outside-layout site in item_sites must be rejected");
+    assert!(
+        matches!(
+            err,
+            QuanticsTransformError::Reconstruction {
+                source: PartitionedTreeTNError::InvalidItemSites { ref index },
+            } if *index == foreign
+        ),
+        "expected InvalidItemSites(foreign), got {err:?}"
     );
 }
 

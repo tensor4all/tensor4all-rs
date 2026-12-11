@@ -544,7 +544,9 @@ where
         .map_err(|err| QuanticsTransformError::Operation {
             source: anyhow::Error::from(err),
         })?;
-    patched_fourier_transform_uniform_on_lanes(&mut lanes, state, center, axes, options, uniform)
+    patched_fourier_transform_uniform_on_lanes(
+        &mut lanes, state, center, axes, options, uniform, None,
+    )
 }
 
 /// Transform selected quantics axes using the fixed-output-layout uniform
@@ -565,6 +567,12 @@ where
 /// butterfly truncation runs), excluding unmeasured Stage 0 leaf operator
 /// application truncation (so it can be `0.0` at `output_depth = Some(0)` even
 /// when Stage 0 truncates).
+///
+/// `item_sites` is forwarded to [`schedule_merge_refine_uniform_on_lanes`]:
+/// `None` uses the routine's own grouping, and `Some(sites)` bundles jobs by
+/// spectator projected sites carried by every patch (transformed-axis sites in
+/// `item_sites` return [`PartitionedTreeTNError::ItemSitesNotSpectators`] via
+/// [`QuanticsTransformError::Reconstruction`]).
 ///
 /// # Errors
 ///
@@ -602,6 +610,7 @@ where
 ///     &[bits],
 ///     FourierOptions::forward(),
 ///     &UniformMergeRefineOptions::default(),
+///     None,
 /// )?;
 /// assert_eq!(result.report().stopped_regions, 0);
 /// assert!((result.into_partition()?.norm()? - 2.0).abs() < 1e-10);
@@ -615,6 +624,7 @@ pub fn patched_fourier_transform_uniform_on_lanes<V>(
     axes: &[Vec<DynIndex>],
     options: FourierOptions,
     uniform: &UniformMergeRefineOptions<V>,
+    item_sites: Option<&[DynIndex]>,
 ) -> Result<MergeRefineResult<V>, QuanticsTransformError>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -673,6 +683,7 @@ where
             unitary: options.normalize,
         },
         &schedule,
+        item_sites,
     )?)
 }
 
@@ -812,6 +823,7 @@ where
             &axis_selections[axis_idx],
             &subset,
             &pass_schedule,
+            None,
         )?)
     };
 

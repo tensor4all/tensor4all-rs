@@ -92,6 +92,21 @@ pub enum PartitionedTreeTNError {
         index: DynIndex,
     },
 
+    /// An `item_sites` entry is a transformed-axis (selected) site rather than
+    /// a spectator projected site in a uniform merge-refine lanes operation.
+    ///
+    /// A transformed-axis site does not name a fixed set of work across
+    /// butterfly levels, so it cannot define one parallel item; only spectator
+    /// projected sites may appear in `item_sites`.
+    #[error(
+        "item_sites index {index:?} is a transformed-axis site, not a spectator; \
+         choose a subset of spectator projected sites carried by all patches or pass None"
+    )]
+    ItemSitesNotSpectators {
+        /// First offending transformed-axis site index in `item_sites`.
+        index: DynIndex,
+    },
+
     /// The lane executor failed to run, join, or clean up a lane.
     #[error("lane executor failed: {message}; check the lane pool configuration")]
     LaneFanOut {
