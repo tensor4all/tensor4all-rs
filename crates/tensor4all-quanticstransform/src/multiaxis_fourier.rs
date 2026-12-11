@@ -101,10 +101,11 @@ pub(crate) fn axis_positions(
 /// interleaved layouts), the per-axis trains are embedded directly: a site of
 /// one axis passes the other axes' bonds through unchanged. This is exact, needs
 /// no factorization, and the bond at each cut is the product of the per-axis
-/// bonds there (for example `12 * 12 = 144` for two interleaved axes at the
-/// default options), so it can exceed `options.max_bond_dim`. Other layouts are
-/// composed in separated axis order and restructured exactly by site swaps,
-/// whose intermediate bonds can grow much further. Normalization is
+/// bonds there, so it can exceed an individual axis's cap when one is set.
+/// With the default options, each axis's rank is selected by its LU pivot
+/// tolerance; there is no fixed per-axis rank cap. Other layouts are composed
+/// in separated axis order and restructured exactly by site swaps, whose
+/// intermediate bonds can grow much further. Normalization is
 /// `1/sqrt(N)` per axis when enabled. Reuse the returned operator for repeated
 /// applications.
 ///

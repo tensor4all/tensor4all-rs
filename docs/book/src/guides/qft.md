@@ -164,9 +164,11 @@ the per-axis `max_bond_dim`, and reordering adds no intentional truncation.
 When every axis's bits are monotone along the layout, as in grouped and
 interleaved layouts, the per-axis operators are embedded directly instead: each
 site passes the other axes' bonds through unchanged. This is exact and needs no
-site swaps; the bond at each cut is the product of the per-axis bonds there. Two
-interleaved axes at the default options therefore reach bond `12 * 12 = 144`,
-while a grouped layout keeps the per-axis bond `12`.
+site swaps; the bond at each cut is the product of the per-axis bonds there.
+Default `FourierOptions` has no fixed per-axis rank cap: each axis's LU pivot
+tolerance selects its bond, bounded by the initial `k + 1` core rank. An
+interleaved layout therefore multiplies those tolerance-selected ranks, while
+a grouped layout keeps the per-axis ranks separate.
 
 ## Patched QFT on an index subset
 
