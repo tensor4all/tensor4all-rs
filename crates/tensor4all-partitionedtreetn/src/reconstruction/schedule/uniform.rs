@@ -2318,9 +2318,9 @@ where
 /// `options.output_regions_by_spectator` when set), so the
 /// butterfly plan and target layout are unique and nothing is ever sized to an
 /// unsplit network (`stopped_regions == 0`). Each butterfly sibling group is
-/// summed in canonical `InputKey` order using the resolved [`GroupSum::Exact`]
-/// engine in `options.contraction` within
-/// `options.contraction.group_sum_limit_bytes`.
+/// summed in canonical `InputKey` order using the resolved
+/// [`GroupSum::Exact`](crate::GroupSum::Exact) engine in `options.contraction`
+/// within `options.contraction.group_sum_limit_bytes`.
 ///
 /// Under [`OperatorApplication::Exact`] (`options.tolerance == None`), when
 /// `options.truncation` sets a policy or bond cap, it bounds both Stage 0 leaf
