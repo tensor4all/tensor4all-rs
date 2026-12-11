@@ -41,6 +41,11 @@ RSS values from macOS `/usr/bin/time -l`. The process includes provider startup
 and allocator overhead. The runs used ordinary macOS scheduling. See the
 [probe, commands, and process output](../experiments/2026-11-15-fourier-construction/README.md).
 
+These historical runs used `FourierOptions::forward()` with the then-current
+`max_bond_dim = Some(12)`. The maximum bonds below describe that capped
+configuration. The current default leaves the cap unset and selects per-axis
+ranks by the LU pivot tolerance, so it may produce larger bonds.
+
 | Bits per axis | Layout | Base time (ms) | Shared LU time (ms) | Base RSS (MiB) | Shared LU RSS (MiB) | Maximum operator bond |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 10 | 1D | 1.057 (1.047–1.248) | 0.468 (0.412–0.866) | 13.20 | 12.94 | 12 |

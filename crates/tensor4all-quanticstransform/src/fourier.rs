@@ -61,7 +61,7 @@ pub(crate) fn zero_fourier_core(
 /// | Field | Default | Meaning |
 /// |-------|---------|---------|
 /// | `sign` | `-1.0` | Exponent sign: `-1.0` forward, `1.0` inverse |
-/// | `max_bond_dim` | `Some(12)` | Cap on each per-axis bond |
+/// | `max_bond_dim` | `None` | Optional cap on each per-axis bond; uncapped ranks are selected by `tolerance` |
 /// | `tolerance` | `1e-14` | Relative LU pivot threshold |
 /// | `k` | `25` | Chebyshev interpolation order (`k + 1` points) |
 /// | `normalize` | `true` | Scale each axis by `1/sqrt(2^r)` |
@@ -69,11 +69,11 @@ pub(crate) fn zero_fourier_core(
 /// Each axis is built from cores with bond dimension `k + 1` and then
 /// compressed by rank-revealing LU. The forward sweep applies a fixed
 /// `1e-14` relative pivot cutoff and no rank cap. The backward sweep uses
-/// `tolerance` and `max_bond_dim`. When a cap is set, the per-axis bond
-/// never exceeds `min(k + 1, max_bond_dim)`. `k` sets the interpolation accuracy
-/// of the uncompressed construction. The defaults give a
-/// per-axis bond of at most 12. Multi-axis products multiply the per-axis
-/// bonds at each cut, so their bonds can exceed `max_bond_dim`.
+/// `tolerance`; `max_bond_dim` adds an optional per-axis cap. Without a cap,
+/// pivot cutoffs select the rank, which cannot exceed the initial `k + 1` bond.
+/// `k` sets the interpolation accuracy of the uncompressed construction.
+/// Multi-axis products multiply the per-axis bonds at each cut, so their bonds
+/// can exceed an individual axis's cap when one is set.
 /// # Examples
 /// ```
 /// use tensor4all_quanticstransform::FourierOptions;
@@ -81,6 +81,7 @@ pub(crate) fn zero_fourier_core(
 /// let fwd = FourierOptions::forward();
 /// assert_eq!(fwd.sign, -1.0);
 /// assert!(fwd.normalize);
+/// assert_eq!(fwd.max_bond_dim, None);
 /// // Inverse transform: sign = +1
 /// let inv = FourierOptions::inverse();
 /// assert_eq!(inv.sign, 1.0);
@@ -96,8 +97,9 @@ pub(crate) fn zero_fourier_core(
 pub struct FourierOptions {
     /// Sign in the exponent: -1.0 (forward) or 1.0 (inverse)
     pub sign: f64,
-    /// Positive cap on each per-axis bond after compression. `None` leaves the
-    /// bond limited by the pivot cutoffs and `k + 1`.
+    /// Optional positive cap on each per-axis bond after compression. `None`
+    /// lets the pivot cutoffs select the rank, bounded by the initial `k + 1`
+    /// core bond; set a cap when an explicit per-axis rank limit is required.
     pub max_bond_dim: Option<usize>,
     /// Finite nonnegative LU pivot threshold for the backward sweep, relative
     /// to the largest pivot of each bond. Zero selects the `1e-14` cutoff.
@@ -112,7 +114,7 @@ impl Default for FourierOptions {
     fn default() -> Self {
         Self {
             sign: -1.0,
-            max_bond_dim: Some(12),
+            max_bond_dim: None,
             tolerance: 1e-14,
             k: 25,
             normalize: true,
