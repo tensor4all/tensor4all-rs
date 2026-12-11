@@ -680,3 +680,48 @@ fn subdomain_volume_overflows_at_1024_unprojected_binary_sites() {
         Err(PartitionedTreeTNError::VolumeOverflow)
     ));
 }
+
+#[test]
+fn grouped_volume_budget_splits_large_patch_volumes() {
+    let (sites, partition) = crate::patching::binary_site_chain_partition(70);
+    let result = truncate_adaptive_with_budget_sites(
+        &partition,
+        &0,
+        0.01,
+        BudgetAllocation::Volume,
+        None,
+        Some(&[]),
+    )
+    .unwrap();
+    let a = Projector::from_pairs([(sites[0].clone(), 0)]).unwrap();
+    let b = Projector::from_pairs([(sites[0].clone(), 1), (sites[1].clone(), 1)]).unwrap();
+    let a_budget = result.get(&a).unwrap().budget_squared().unwrap();
+    let b_budget = result.get(&b).unwrap().budget_squared().unwrap();
+    assert!((a_budget / b_budget - 2.0).abs() <= 1.0e-9);
+    assert!((a_budget - 0.01 * 9.1e69 * (2.0 / 3.0)).abs() <= 1.0e-9 * a_budget);
+}
+
+#[test]
+fn adaptive_volume_sum_overflow_with_finite_patch_norms() {
+    let (sites, tree) = crate::patching::binary_site_chain_with_entries(1024, [1.0, 0.0]);
+    let a = SubDomainTreeTN::new(
+        tree.clone(),
+        Projector::from_pairs([(sites[0].clone(), 0)]).unwrap(),
+    )
+    .unwrap();
+    let b = SubDomainTreeTN::new(
+        tree,
+        Projector::from_pairs([(sites[0].clone(), 1)]).unwrap(),
+    )
+    .unwrap();
+    let partition = PartitionedTreeTN::from_subdomains(vec![a, b]).unwrap();
+    let stats = patch_stats(&partition).unwrap();
+    assert_eq!(stats.len(), 2);
+    assert!(stats
+        .iter()
+        .all(|stat| stat.norm_squared.is_finite() && stat.volume.is_finite()));
+    assert!(matches!(
+        truncate_adaptive(&partition, &0, 0.01, BudgetAllocation::Volume, None),
+        Err(PartitionedTreeTNError::NonFiniteAdaptiveValue)
+    ));
+}

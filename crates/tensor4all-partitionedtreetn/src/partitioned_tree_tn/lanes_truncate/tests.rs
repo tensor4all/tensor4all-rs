@@ -254,3 +254,26 @@ fn truncate_adaptive_with_reference_on_lanes_sums_piece_volume_in_patch_logical_
         }
     }
 }
+
+#[test]
+fn grouped_volume_budget_on_lanes_splits_large_patch_volumes() {
+    let (sites, partition) = crate::patching::binary_site_chain_partition(70);
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let result = truncate_adaptive_with_budget_sites_on_lanes(
+        &mut lanes,
+        &partition,
+        &0,
+        0.01,
+        BudgetAllocation::Volume,
+        None,
+        None,
+        Some(&[]),
+    )
+    .unwrap();
+    let a = Projector::from_pairs([(sites[0].clone(), 0)]).unwrap();
+    let b = Projector::from_pairs([(sites[0].clone(), 1), (sites[1].clone(), 1)]).unwrap();
+    let a_budget = result.get(&a).unwrap().budget_squared().unwrap();
+    let b_budget = result.get(&b).unwrap().budget_squared().unwrap();
+    assert!((a_budget / b_budget - 2.0).abs() <= 1.0e-9);
+    assert!((a_budget - 0.01 * 9.1e69 * (2.0 / 3.0)).abs() <= 1.0e-9 * a_budget);
+}

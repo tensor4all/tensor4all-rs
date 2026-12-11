@@ -2146,7 +2146,8 @@ where
 /// Volume of one patch: the product of the dimensions of the site indices its
 /// projector leaves free, computed in `f64`.
 ///
-/// Volumes only ever enter budget ratios `volume_p / total_volume`, so a
+/// Volumes enter budget ratios `volume_p / total_volume`, volume sums, and
+/// reference-volume boundary checks, so a
 /// `usize` product would overflow on any patch with more unprojected bits
 /// than the word width (64+ binary sites) while every consumer converts to
 /// `f64` anyway. Powers of two, the dimensions of binary sites, are exact in
@@ -2462,6 +2463,17 @@ pub(crate) fn binary_site_chain(
     Vec<DynIndex>,
     tensor4all_treetn::TreeTN<tensor4all_core::IdxTensor, usize>,
 ) {
+    binary_site_chain_with_entries(n, [3.0, 1.0])
+}
+
+#[cfg(test)]
+pub(crate) fn binary_site_chain_with_entries(
+    n: usize,
+    entries: [f64; 2],
+) -> (
+    Vec<DynIndex>,
+    tensor4all_treetn::TreeTN<tensor4all_core::IdxTensor, usize>,
+) {
     use tensor4all_core::IdxTensor;
     use tensor4all_treetn::TreeTN;
 
@@ -2480,7 +2492,7 @@ pub(crate) fn binary_site_chain(
             indices.push(bonds[position].clone());
         }
         tensors.push(
-            IdxTensor::from_dense(indices, vec![3.0_f64, 1.0])
+            IdxTensor::from_dense(indices, entries.to_vec())
                 .expect("two entries fit one binary site of unit bonds"),
         );
     }
