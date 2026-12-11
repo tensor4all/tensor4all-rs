@@ -18,8 +18,10 @@ mod restrict;
 mod summaries;
 
 pub use derived::{DerivationKind, DerivedRegion, DerivedTag};
+pub(crate) use lanes_map::PatchRunner;
 pub use lanes_truncate::{
-    truncate_adaptive_on_lanes, truncate_adaptive_with_budget_sites_on_lanes,
+    truncate_adaptive_on_lanes, truncate_adaptive_on_session,
+    truncate_adaptive_with_budget_sites_on_lanes, truncate_adaptive_with_budget_sites_on_session,
     truncate_adaptive_with_reference_on_lanes,
 };
 

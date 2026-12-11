@@ -9,7 +9,7 @@ use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_treetn::TreeTN;
 
 use crate::error::{PartitionedTreeTNError, Result};
-use crate::partitioned_tree_tn::lanes_map::run_in_lanes;
+use crate::partitioned_tree_tn::lanes_map::PatchRunner;
 use crate::partitioned_tree_tn::PartitionedTreeTN;
 use crate::projector::index::has_overlapping_pair;
 use crate::projector::Projector;
@@ -192,12 +192,87 @@ where
     where
         F: Fn(&Projector, &mut Session<'_>) -> Result<Option<TreeTN<IdxTensor, V>>> + Sync,
     {
+        Self::try_from_projectors_with(layout, build, &mut PatchRunner::Lanes(lanes))
+    }
+
+    /// Build a partition from a projector layout, one projector after another
+    /// on the caller's `session`.
+    ///
+    /// This is the session counterpart of [`Self::try_from_projectors_on_lanes`];
+    /// `build` is handed the same `session` for every projector, and the
+    /// result equals that of [`Self::try_from_projectors_on_lanes`] for the
+    /// same `build`.
+    ///
+    /// # Arguments
+    ///
+    /// * `layout` - Pairwise-disjoint projectors defining the target patches.
+    /// * `build` - Per-projector builder taking a projector and `session`,
+    ///   returning `Ok(Some(tree))` for a present patch or `Ok(None)` to omit
+    ///   it.
+    /// * `session` - Explicit session every projector is built on.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::try_from_projectors_on_lanes`]
+    /// except [`PartitionedTreeTNError::LaneFanOut`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector};
+    /// use tensor4all_tensorbackend::explicit::Session;
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(3);
+    /// let p0 = Projector::from_pairs([(site.clone(), 0)])?;
+    /// let p1 = Projector::from_pairs([(site.clone(), 1)])?;
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    ///
+    /// let partition = PartitionedTreeTN::try_from_projectors_on_session(
+    ///     &[p0.clone(), p1.clone()],
+    ///     |p, _session| match p.get(&site) {
+    ///         Some(0) => Ok(Some(TreeTN::from_tensors(
+    ///             vec![IdxTensor::from_dense(vec![site.clone()], vec![2.0_f64, 2.0, 2.0])?],
+    ///             vec![0usize],
+    ///         )?)),
+    ///         _ => Ok(None),
+    ///     },
+    ///     &mut session,
+    /// )?;
+    ///
+    /// assert_eq!(partition.len(), 1);
+    /// assert!(partition.contains(&p0));
+    /// assert!(!partition.contains(&p1));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn try_from_projectors_on_session<F>(
+        layout: &[Projector],
+        build: F,
+        session: &mut Session<'_>,
+    ) -> Result<Self>
+    where
+        F: Fn(&Projector, &mut Session<'_>) -> Result<Option<TreeTN<IdxTensor, V>>> + Sync,
+    {
+        Self::try_from_projectors_with(layout, build, &mut PatchRunner::Session(session))
+    }
+
+    fn try_from_projectors_with<F>(
+        layout: &[Projector],
+        build: F,
+        runner: &mut PatchRunner<'_, '_>,
+    ) -> Result<Self>
+    where
+        F: Fn(&Projector, &mut Session<'_>) -> Result<Option<TreeTN<IdxTensor, V>>> + Sync,
+    {
         let projector_refs: Vec<&Projector> = layout.iter().collect();
         if has_overlapping_pair(&projector_refs, false) {
             return Err(PartitionedTreeTNError::OverlappingProjectors);
         }
 
-        let built = run_in_lanes(lanes, projector_refs, |projector, session| {
+        let built = runner.run(projector_refs, |projector, session| {
             match build(projector, session)? {
                 Some(tree) => Ok(Some(SubDomainTreeTN::new_on_session(
                     tree,

@@ -7,12 +7,13 @@ use std::hash::Hash;
 
 use hataori_tenferro::TenferroLanes;
 use tensor4all_core::{AnyScalar, DynIndex};
+use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_treetn::{SumEngine, TreeTN, TruncationOptions};
 
 use super::lanes_add::{
     group_patch_keys, patch_logical_key, resolve_item_sites, template_site_positions,
 };
-use super::lanes_map::run_in_lanes_lpt;
+use super::lanes_map::{run_in_lanes_lpt, PatchRunner};
 use super::{
     disjoint_cover, ensure_center, ensure_no_derived_regions, ensure_refinement_within,
     ensure_same_dtype, ensure_same_tree_structure, ensure_union_disjoint, intersect_coverages,
@@ -254,6 +255,109 @@ where
         item_sites: Option<&[DynIndex]>,
         lanes: &mut TenferroLanes,
     ) -> Result<Self> {
+        self.axpby_truncated_with(
+            a,
+            other,
+            b,
+            center,
+            options,
+            item_sites,
+            &mut PatchRunner::Lanes(lanes),
+        )
+    }
+
+    /// Compute `a * self + b * other` patch by patch, truncating each output
+    /// patch once at `center`, one patch after another on the caller's
+    /// `session`.
+    ///
+    /// This is the session counterpart of [`Self::axpby_truncated_on_lanes`],
+    /// for a caller that already holds a [`Session`] (for example inside a
+    /// lane item) and must not enter the process-global backend. It performs
+    /// the same validation, refinement and coverage handling and returns the
+    /// same patches as [`Self::axpby_truncated_on_lanes`], bit for bit; see
+    /// there for the rounding difference from eager [`Self::axpby_truncated`]
+    /// and for scalar types.
+    ///
+    /// # Arguments
+    ///
+    /// * `a` - Scalar multiplier for `self`.
+    /// * `other` - Right-hand partition.
+    /// * `b` - Scalar multiplier for `other`.
+    /// * `center` - Node of the shared topology that each output patch is
+    ///   canonicalized towards.
+    /// * `options` - Truncation applied to every output patch.
+    /// * `session` - Explicit session every patch runs on.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::axpby_truncated_on_lanes`] except
+    /// [`PartitionedTreeTNError::InvalidItemSites`] and
+    /// [`PartitionedTreeTNError::LaneFanOut`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_tensorbackend::explicit::Session;
+    /// use tensor4all_treetn::{TreeTN, TruncationOptions};
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0_f64, 4.0])?],
+    ///     vec![0usize],
+    /// )?;
+    /// let p = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(
+    ///     tree,
+    ///     Projector::from_pairs([(site, 0)])?,
+    /// )?)?;
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    ///
+    /// let comb = p.axpby_truncated_on_session(
+    ///     AnyScalar::new_real(2.0),
+    ///     &p,
+    ///     AnyScalar::new_real(-1.0),
+    ///     &0usize,
+    ///     TruncationOptions::default(),
+    ///     &mut session,
+    /// )?;
+    /// // 2 p - p = p: the projector keeps the entry 3.0 only.
+    /// assert!((comb.norm()? - 3.0).abs() < 1.0e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn axpby_truncated_on_session(
+        &self,
+        a: AnyScalar,
+        other: &Self,
+        b: AnyScalar,
+        center: &V,
+        options: TruncationOptions,
+        session: &mut Session<'_>,
+    ) -> Result<Self> {
+        self.axpby_truncated_with(
+            a,
+            other,
+            b,
+            center,
+            options,
+            None,
+            &mut PatchRunner::Session(session),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn axpby_truncated_with(
+        &self,
+        a: AnyScalar,
+        other: &Self,
+        b: AnyScalar,
+        center: &V,
+        options: TruncationOptions,
+        item_sites: Option<&[DynIndex]>,
+        runner: &mut PatchRunner<'_, '_>,
+    ) -> Result<Self> {
         validate_truncation_options(&options)?;
         self.validate_contents()?;
         other.validate_contents()?;
@@ -347,7 +451,7 @@ where
         };
 
         let groups = group_patch_keys(&site_positions, target_keys, item_sites)?;
-        let multi_lane = lanes.lane_count() > 1 && groups.len() > 1;
+        let multi_lane = runner.lane_count() > 1 && groups.len() > 1;
         let left_lookup = PartitionCostLookup::new(
             &self.data,
             multi_lane
@@ -363,8 +467,7 @@ where
                     .any(|keys| keys.iter().any(|k| !other.data.contains_key(k))),
         );
 
-        let group_results = run_in_lanes_lpt(
-            lanes,
+        let group_results = runner.run_lpt(
             groups,
             |keys| {
                 keys.iter().fold(WorkCost::ZERO, |acc, projector| {

@@ -6,10 +6,11 @@ use std::hash::Hash;
 
 use hataori_tenferro::TenferroLanes;
 use tensor4all_core::{DynIndex, SvdTruncationPolicy};
+use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_treetn::TruncationOptions;
 
 use super::lanes_add::{group_patch_keys, patch_logical_key, template_site_positions};
-use super::lanes_map::run_in_lanes_lpt;
+use super::lanes_map::PatchRunner;
 use super::{ensure_center, PartitionedTreeTN};
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::lpt::WorkCost;
@@ -268,6 +269,217 @@ pub fn truncate_adaptive_with_budget_sites_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    truncate_adaptive_with_budget_sites_with(
+        &mut PatchRunner::Lanes(lanes),
+        partitioned,
+        center,
+        cutoff,
+        allocation,
+        max_bond_dim,
+        item_sites,
+        budget_sites,
+    )
+}
+
+/// Truncate every patch adaptively, one patch after another on the caller's
+/// `session`.
+///
+/// This is the session counterpart of [`truncate_adaptive_on_lanes`], for a
+/// caller that already holds a [`Session`] (for example inside a lane item)
+/// and must not enter the process-global backend. It returns the same patches
+/// as [`truncate_adaptive_on_lanes`], bit for bit.
+///
+/// # Arguments
+///
+/// * `session` - Explicit session every patch runs on.
+/// * `partitioned` - Partition to truncate.
+/// * `center` - Node of the shared topology that each truncated patch's
+///   TreeTN is canonicalized towards.
+/// * `cutoff` - Non-negative finite squared discarded-weight cutoff.
+/// * `allocation` - [`BudgetAllocation::Volume`] or [`BudgetAllocation::Norm`].
+/// * `max_bond_dim` - Optional positive upper bound on every internal bond
+///   dimension.
+///
+/// # Errors
+///
+/// Returns the same errors as [`truncate_adaptive_on_lanes`] except
+/// [`PartitionedTreeTNError::InvalidItemSites`] and
+/// [`PartitionedTreeTNError::LaneFanOut`].
+///
+/// # Examples
+///
+/// ```
+/// use tenferro_cpu::CpuEngine;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     truncate_adaptive_on_session, BudgetAllocation, PartitionedTreeTN, Projector,
+///     SubDomainTreeTN,
+/// };
+/// use tensor4all_tensorbackend::explicit::Session;
+/// use tensor4all_treetn::TreeTN;
+///
+/// let site = DynIndex::new_dyn(2);
+/// let patch = |values: Vec<f64>, v: usize| -> Result<_, Box<dyn std::error::Error>> {
+///     let tree = TreeTN::from_tensors(
+///         vec![IdxTensor::from_dense(vec![site.clone()], values)?],
+///         vec![0usize],
+///     )?;
+///     Ok(SubDomainTreeTN::new(tree, Projector::from_pairs([(site.clone(), v)])?)?)
+/// };
+/// let partition = PartitionedTreeTN::from_subdomains(vec![
+///     patch(vec![10.0, 0.0], 0)?,
+///     patch(vec![0.0, 1.0e-4], 1)?,
+/// ])?;
+/// let mut engine = CpuEngine::serial();
+/// let mut session = Session::new(&mut engine);
+/// // Under `Volume`, the tiny patch falls below its share of the budget and is dropped.
+/// let truncated = truncate_adaptive_on_session(
+///     &mut session,
+///     &partition,
+///     &0,
+///     1.0e-6,
+///     BudgetAllocation::Volume,
+///     None,
+/// )?;
+/// assert_eq!(truncated.len(), 1);
+/// assert!(truncated.contains(&Projector::from_pairs([(site, 0)])?));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn truncate_adaptive_on_session<V>(
+    session: &mut Session<'_>,
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    allocation: BudgetAllocation,
+    max_bond_dim: Option<usize>,
+) -> Result<PartitionedTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    truncate_adaptive_with_budget_sites_with(
+        &mut PatchRunner::Session(session),
+        partitioned,
+        center,
+        cutoff,
+        allocation,
+        max_bond_dim,
+        None,
+        None,
+    )
+}
+
+/// Truncate every patch adaptively, one patch after another on the caller's
+/// `session`, optionally computing [`BudgetAllocation::Volume`] budgets
+/// independently per group of patches.
+///
+/// This is the session counterpart of
+/// [`truncate_adaptive_with_budget_sites_on_lanes`] (see there for
+/// `budget_sites`) and returns the same patches, bit for bit.
+///
+/// # Arguments
+///
+/// * `session` - Explicit session every patch runs on.
+/// * `partitioned` - Partition to truncate.
+/// * `center` - Node of the shared topology that each truncated patch's
+///   TreeTN is canonicalized towards.
+/// * `cutoff` - Non-negative finite squared discarded-weight cutoff.
+/// * `allocation` - [`BudgetAllocation::Volume`] or [`BudgetAllocation::Norm`].
+/// * `max_bond_dim` - Optional positive upper bound on every internal bond
+///   dimension.
+/// * `budget_sites` - Optional subset of projected sites carried by every
+///   patch that defines independent [`BudgetAllocation::Volume`] budget groups.
+///   Pass `None` for a single global reference across the whole partition.
+///
+/// # Errors
+///
+/// Returns the same errors as [`truncate_adaptive_with_budget_sites_on_lanes`]
+/// except [`PartitionedTreeTNError::LaneFanOut`];
+/// [`PartitionedTreeTNError::InvalidItemSites`] refers to `budget_sites`.
+///
+/// # Examples
+///
+/// ```
+/// use tenferro_cpu::CpuEngine;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     truncate_adaptive_with_budget_sites_on_session, BudgetAllocation, PartitionedTreeTN,
+///     Projector, SubDomainTreeTN,
+/// };
+/// use tensor4all_tensorbackend::explicit::Session;
+/// use tensor4all_treetn::TreeTN;
+///
+/// let outer = DynIndex::new_dyn(2);
+/// let inner = DynIndex::new_dyn(2);
+/// let patch = |values: Vec<f64>, o: usize, i: usize| -> Result<_, Box<dyn std::error::Error>> {
+///     let tree = TreeTN::from_tensors(
+///         vec![IdxTensor::from_dense(vec![outer.clone(), inner.clone()], values)?],
+///         vec![0usize],
+///     )?;
+///     Ok(SubDomainTreeTN::new(
+///         tree,
+///         Projector::from_pairs([(outer.clone(), o), (inner.clone(), i)])?,
+///     )?)
+/// };
+/// let partition = PartitionedTreeTN::from_subdomains(vec![
+///     patch(vec![100.0; 4], 0, 0)?,
+///     patch(vec![100.0; 4], 0, 1)?,
+///     patch(vec![1e-3; 4], 1, 0)?,
+///     patch(vec![1e-3; 4], 1, 1)?,
+/// ])?;
+/// let mut engine = CpuEngine::serial();
+/// let mut session = Session::new(&mut engine);
+/// // Each `outer` group has its own budget, so the small group survives.
+/// let kept = truncate_adaptive_with_budget_sites_on_session(
+///     &mut session,
+///     &partition,
+///     &0,
+///     0.1,
+///     BudgetAllocation::Volume,
+///     None,
+///     Some(std::slice::from_ref(&outer)),
+/// )?;
+/// assert_eq!(kept.len(), 4);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn truncate_adaptive_with_budget_sites_on_session<V>(
+    session: &mut Session<'_>,
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    allocation: BudgetAllocation,
+    max_bond_dim: Option<usize>,
+    budget_sites: Option<&[DynIndex]>,
+) -> Result<PartitionedTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    truncate_adaptive_with_budget_sites_with(
+        &mut PatchRunner::Session(session),
+        partitioned,
+        center,
+        cutoff,
+        allocation,
+        max_bond_dim,
+        None,
+        budget_sites,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn truncate_adaptive_with_budget_sites_with<V>(
+    runner: &mut PatchRunner<'_, '_>,
+    partitioned: &PartitionedTreeTN<V>,
+    center: &V,
+    cutoff: f64,
+    allocation: BudgetAllocation,
+    max_bond_dim: Option<usize>,
+    item_sites: Option<&[DynIndex]>,
+    budget_sites: Option<&[DynIndex]>,
+) -> Result<PartitionedTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
     validate_adaptive_truncation_options(cutoff, max_bond_dim)?;
     partitioned.validate_contents()?;
     super::ensure_no_derived_regions(partitioned.derived_regions())?;
@@ -291,8 +503,8 @@ where
     };
 
     let truncated = match allocation {
-        BudgetAllocation::Volume => truncate_adaptive_volume_on_lanes(
-            lanes,
+        BudgetAllocation::Volume => truncate_adaptive_volume_with(
+            runner,
             partitioned,
             &site_positions,
             groups,
@@ -302,14 +514,9 @@ where
             None,
             max_bond_dim,
         )?,
-        BudgetAllocation::Norm => truncate_adaptive_norm_on_lanes(
-            lanes,
-            partitioned,
-            groups,
-            center,
-            cutoff,
-            max_bond_dim,
-        )?,
+        BudgetAllocation::Norm => {
+            truncate_adaptive_norm_with(runner, partitioned, groups, center, cutoff, max_bond_dim)?
+        }
     };
     Ok(truncated.with_canonical_coverage(coverage))
 }
@@ -484,8 +691,8 @@ where
     let keys: Vec<Projector> = partitioned.data.keys().cloned().collect();
     let groups = group_patch_keys(&site_positions, keys, item_sites)?;
 
-    let truncated = truncate_adaptive_volume_on_lanes(
-        lanes,
+    let truncated = truncate_adaptive_volume_with(
+        &mut PatchRunner::Lanes(lanes),
         partitioned,
         &site_positions,
         groups,
@@ -499,8 +706,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn truncate_adaptive_volume_on_lanes<V>(
-    lanes: &mut TenferroLanes,
+fn truncate_adaptive_volume_with<V>(
+    runner: &mut PatchRunner<'_, '_>,
     partitioned: &PartitionedTreeTN<V>,
     site_positions: &SitePositions<V>,
     groups: Vec<Vec<Projector>>,
@@ -514,8 +721,7 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     // Phase 1: compute per-patch volume and norm_squared on lanes.
-    let norm_results = run_in_lanes_lpt(
-        lanes,
+    let norm_results = runner.run_lpt(
         groups,
         |keys| {
             keys.iter().fold(WorkCost::ZERO, |acc, projector| {
@@ -659,8 +865,7 @@ where
     }
 
     // Phase 2: truncate retained patches on lanes, keeping the same `item_sites` grouping.
-    let trunc_results = run_in_lanes_lpt(
-        lanes,
+    let trunc_results = runner.run_lpt(
         work_groups,
         |items| {
             items.iter().fold(WorkCost::ZERO, |acc, (projector, _)| {
@@ -704,8 +909,8 @@ where
     })
 }
 
-fn truncate_adaptive_norm_on_lanes<V>(
-    lanes: &mut TenferroLanes,
+fn truncate_adaptive_norm_with<V>(
+    runner: &mut PatchRunner<'_, '_>,
     partitioned: &PartitionedTreeTN<V>,
     groups: Vec<Vec<Projector>>,
     center: &V,
@@ -721,8 +926,7 @@ where
         .with_relative();
     let options = truncation_options(policy, max_bond_dim);
 
-    let outcome = run_in_lanes_lpt(
-        lanes,
+    let outcome = runner.run_lpt(
         groups,
         |keys| {
             keys.iter().fold(WorkCost::ZERO, |acc, projector| {
