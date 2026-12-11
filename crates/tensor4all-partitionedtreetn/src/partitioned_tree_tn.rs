@@ -542,6 +542,35 @@ where
     data: HashMap<Projector, SubDomainTreeTN<V>>,
     coverage: Option<Vec<Projector>>,
     derived_regions: Vec<DerivedRegion>,
+    site_indices: Option<Vec<DynIndex>>,
+}
+
+pub(crate) fn extract_ordered_site_indices<V>(patch: &SubDomainTreeTN<V>) -> Vec<DynIndex>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut node_names = patch.data().node_names();
+    node_names.sort();
+    let mut full_indices = Vec::new();
+    for name in &node_names {
+        if let Some(site_indices) = patch.data().node_site_indices(name) {
+            full_indices.extend(site_indices);
+        }
+    }
+    full_indices
+}
+
+fn ensure_site_indices_match(expected: &[DynIndex], actual: &[DynIndex]) -> Result<()> {
+    if expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual)
+            .all(|(left, right)| left == right && left.dim == right.dim)
+    {
+        Ok(())
+    } else {
+        Err(PartitionedTreeTNError::SiteIndexMismatch)
+    }
 }
 
 impl<V> PartitionedTreeTN<V>
@@ -563,7 +592,21 @@ where
             data: HashMap::new(),
             coverage: None,
             derived_regions: Vec::new(),
+            site_indices: None,
         }
+    }
+
+    pub(crate) fn site_indices_opt(&self) -> Option<&[DynIndex]> {
+        self.site_indices.as_deref()
+    }
+
+    pub(crate) fn with_site_indices_if_none(mut self, site_indices: Option<&[DynIndex]>) -> Self {
+        if self.site_indices.is_none()
+            && let Some(indices) = site_indices
+        {
+            self.site_indices = Some(indices.to_vec());
+        }
+        self
     }
 
     /// Return the canonicalized derived-region records attached to this partition.
@@ -1001,11 +1044,17 @@ where
             data.remove(&projector);
             data.insert(projector, subdomain);
         }
-        Ok(Self {
+        let mut partition = Self {
             data,
             coverage: None,
             derived_regions: Vec::new(),
-        })
+            site_indices: None,
+        };
+        partition.site_indices = partition
+            .ordered_entries()
+            .first()
+            .map(|(_, p)| extract_ordered_site_indices(p));
+        Ok(partition)
     }
 
     /// Construct a partition from patches whose projectors are certified
@@ -1045,11 +1094,17 @@ where
             .into_iter()
             .map(|subdomain| (subdomain.projector().clone(), subdomain))
             .collect();
-        Ok(Self {
+        let mut partition = Self {
             data,
             coverage: None,
             derived_regions: Vec::new(),
-        })
+            site_indices: None,
+        };
+        partition.site_indices = partition
+            .ordered_entries()
+            .first()
+            .map(|(_, p)| extract_ordered_site_indices(p));
+        Ok(partition)
     }
 
     /// Return a new partition with the specified existing patches replaced,
@@ -1114,11 +1169,16 @@ where
         for (key, patch) in updates {
             data.insert(key, patch);
         }
-        Ok(Self {
+        let mut result = Self {
             data,
             coverage: self.coverage.clone(),
             derived_regions: Vec::new(),
-        })
+            site_indices: self.site_indices.clone(),
+        };
+        if let Some((_, patch)) = result.ordered_entries().first() {
+            result.site_indices = Some(extract_ordered_site_indices(patch));
+        }
+        Ok(result)
     }
 
     /// Construct a partition containing one patch.
@@ -1158,7 +1218,8 @@ where
     ///
     /// An equal projector key replaces both the old key and value. A different
     /// compatible key is rejected. No mutation occurs until the candidate has
-    /// passed all partition invariant checks.
+    /// passed all partition invariant checks. For an empty partition with
+    /// recorded site indices, the new patch must match their order and dimensions.
     ///
     /// # Errors
     ///
@@ -1181,17 +1242,22 @@ where
                 ensure_same_tree_structure(template.data(), subdomain.data())?;
             }
             ensure_same_dtype(template.scalar_kind()?, subdomain.scalar_kind()?)?;
-        } else if !self.derived_regions.is_empty() {
-            let (sites, _) = subdomain
-                .data()
-                .all_site_indices()
-                .map_err(PartitionedTreeTNError::from)?;
-            validate_derived_regions(
-                &self.derived_regions,
-                Some(&sites),
-                self.coverage.as_deref(),
-                std::iter::once(subdomain.projector()),
-            )?;
+        } else {
+            if let Some(recorded) = &self.site_indices {
+                ensure_site_indices_match(recorded, &extract_ordered_site_indices(&subdomain))?;
+            }
+            if !self.derived_regions.is_empty() {
+                let (sites, _) = subdomain
+                    .data()
+                    .all_site_indices()
+                    .map_err(PartitionedTreeTNError::from)?;
+                validate_derived_regions(
+                    &self.derived_regions,
+                    Some(&sites),
+                    self.coverage.as_deref(),
+                    std::iter::once(subdomain.projector()),
+                )?;
+            }
         }
         if self
             .derived_regions
@@ -1219,6 +1285,11 @@ where
         }
         self.data.remove(&projector);
         self.data.insert(projector, subdomain);
+        self.site_indices = self
+            .ordered_entries()
+            .first()
+            .map(|(_, p)| extract_ordered_site_indices(p))
+            .or_else(|| self.site_indices.take());
         Ok(())
     }
 
@@ -1226,7 +1297,9 @@ where
     ///
     /// Equal keys replace existing patches. Different overlapping keys are
     /// rejected, including overlaps between the two inputs. Every candidate is
-    /// validated before this partition is mutated.
+    /// validated before this partition is mutated. If either input is empty,
+    /// any recorded site layouts must agree in order and dimensions. An empty
+    /// partition without a layout places no constraint on the other layout.
     ///
     /// # Errors
     ///
@@ -1251,20 +1324,26 @@ where
                 ensure_same_tree_structure(left.data(), right.data())?;
             }
             ensure_same_dtype(left.scalar_kind()?, right.scalar_kind()?)?;
-        } else if self.data.is_empty()
-            && !self.derived_regions.is_empty()
-            && let Some(right) = other.data.values().next()
-        {
-            let (sites, _) = right
-                .data()
-                .all_site_indices()
-                .map_err(PartitionedTreeTNError::from)?;
-            validate_derived_regions(
-                &self.derived_regions,
-                Some(&sites),
-                self.coverage.as_deref(),
-                other.data.keys(),
-            )?;
+        } else {
+            if let (Some(left_sites), Some(right_sites)) = (&self.site_indices, &other.site_indices)
+            {
+                ensure_site_indices_match(left_sites, right_sites)?;
+            }
+            if self.data.is_empty()
+                && !self.derived_regions.is_empty()
+                && let Some(right) = other.data.values().next()
+            {
+                let (sites, _) = right
+                    .data()
+                    .all_site_indices()
+                    .map_err(PartitionedTreeTNError::from)?;
+                validate_derived_regions(
+                    &self.derived_regions,
+                    Some(&sites),
+                    self.coverage.as_deref(),
+                    other.data.keys(),
+                )?;
+            }
         }
 
         for projector in other.data.keys() {
@@ -1279,10 +1358,17 @@ where
 
         ensure_union_disjoint(&self.data, &other.data)?;
 
+        let other_site_indices = other.site_indices;
         for (projector, subdomain) in other.data {
             self.data.remove(&projector);
             self.data.insert(projector, subdomain);
         }
+        self.site_indices = self
+            .ordered_entries()
+            .first()
+            .map(|(_, p)| extract_ordered_site_indices(p))
+            .or_else(|| self.site_indices.take())
+            .or(other_site_indices);
         Ok(())
     }
 
@@ -1844,6 +1930,7 @@ where
             data,
             coverage: self.coverage.clone(),
             derived_regions: self.derived_regions.clone(),
+            site_indices: self.site_indices.clone(),
         })
     }
 
@@ -2154,6 +2241,7 @@ where
             data,
             coverage: result_coverage,
             derived_regions: Vec::new(),
+            site_indices: self.site_indices.clone(),
         })
     }
 
@@ -2284,6 +2372,7 @@ where
             data,
             coverage: result_coverage,
             derived_regions: Vec::new(),
+            site_indices: self.site_indices.clone(),
         })
     }
 
@@ -3216,10 +3305,12 @@ where
     type Index = DynIndex;
     type Error = TensorVectorSpaceError;
 
+    /// Return the site indices in the same order as [`Self::to_dense`].
     fn external_indices(&self) -> Vec<Self::Index> {
-        self.ordered_patches()
-            .first()
-            .map(|patch| patch.data().external_indices())
+        self.values()
+            .next()
+            .map(extract_ordered_site_indices)
+            .or_else(|| self.site_indices.clone())
             .unwrap_or_default()
     }
 
@@ -3297,10 +3388,23 @@ where
             });
         }
         let derived_regions = canonicalize_derived_regions(derived_regions);
+        let site_indices = self.site_indices.as_ref().map(|indices| {
+            indices
+                .iter()
+                .map(|idx| {
+                    if idx == old_index {
+                        new_index.clone()
+                    } else {
+                        idx.clone()
+                    }
+                })
+                .collect()
+        });
         Ok(Self {
             data,
             coverage,
             derived_regions,
+            site_indices,
         })
     }
 

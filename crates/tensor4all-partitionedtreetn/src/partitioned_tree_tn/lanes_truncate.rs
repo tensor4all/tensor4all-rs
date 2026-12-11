@@ -485,7 +485,9 @@ where
     super::ensure_no_derived_regions(partitioned.derived_regions())?;
     let coverage = partitioned.coverage().map(|cov| cov.to_vec());
     if partitioned.is_empty() {
-        return Ok(PartitionedTreeTN::new().with_canonical_coverage(coverage));
+        return Ok(PartitionedTreeTN::new()
+            .with_canonical_coverage(coverage)
+            .with_site_indices_if_none(partitioned.site_indices_opt()));
     }
 
     let template = partitioned
@@ -828,7 +830,8 @@ where
                 let total_volume =
                     checked_finite_sum(flat_stats.iter().map(|(_, volume, _)| *volume))?;
                 if total_volume == 0.0 {
-                    return Ok(PartitionedTreeTN::new());
+                    return Ok(PartitionedTreeTN::new()
+                        .with_site_indices_if_none(partitioned.site_indices_opt()));
                 }
                 let total_norm_squared =
                     checked_finite_sum(flat_stats.iter().map(|(_, _, ns)| *ns))?;
@@ -861,7 +864,9 @@ where
     };
 
     if work_groups.is_empty() {
-        return Ok(PartitionedTreeTN::new());
+        return Ok(
+            PartitionedTreeTN::new().with_site_indices_if_none(partitioned.site_indices_opt())
+        );
     }
 
     // Phase 2: truncate retained patches on lanes, keeping the same `item_sites` grouping.
@@ -906,6 +911,7 @@ where
         data,
         coverage: None,
         derived_regions: Vec::new(),
+        site_indices: partitioned.site_indices.clone(),
     })
 }
 
@@ -968,6 +974,7 @@ where
         data,
         coverage: None,
         derived_regions: Vec::new(),
+        site_indices: partitioned.site_indices.clone(),
     })
 }
 
