@@ -514,7 +514,7 @@ fn bench(dir: &Path, lanes_count: usize, mode: &str, signature: &Path) -> Result
             "reference_scale_bits": result.report().reference_scale.to_bits(),
             "absolute_tolerance_bits": result.report().absolute_tolerance.to_bits(),
             "error_bound_bits": result.report().error_bound.to_bits(),
-            "application_error_bound_bits": result.report().application_error_bound.to_bits(),
+            "application_error_bound_bits": result.report().application_error_bound.map(f64::to_bits),
         })
     );
     Ok(())

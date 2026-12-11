@@ -218,7 +218,8 @@ where
 ///     &mut lanes, &preimage, &0, &factors, &sites, &SubsetOperatorOptions { unitary: true },
 ///     ReconstructionTolerance { rtol: 1e-8, atol: 0.0 }, &options,
 /// )?;
-/// assert!(result.report().application_error_bound <= 0.5 * result.report().absolute_tolerance);
+/// assert!(result.report().application_error_bound.is_some_and(|bound|
+///     bound <= 0.5 * result.report().absolute_tolerance));
 /// assert!((result.into_partition()?.norm()? - 2.0 * 30.0_f64.sqrt()).abs() < 1e-10);
 /// # Ok(())
 /// # }

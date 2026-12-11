@@ -93,3 +93,12 @@ Here level 0 (`243.169 s`) accounts for 4.3% of the 1-lane full runtime; levels
 1–14 account for ~95.7% (~5360 s) and drive the 12.49 GiB peak memory. Full
 2-, 4-, and 8-lane runs for `R=14` under `--mem 15G` were not executed (~90 min
 each).
+
+## Isometric Level-0 follow-up
+
+The subsequent Isometric zip-up + Fit measurements are recorded separately in
+[isometric-follow-up.md](isometric-follow-up.md). They use a later isolated
+prototype with `SqrtEdgesWithRetry`, `output_split_depth = 2`, an MPO cap of
+100, and the level-wide Stage 2 sibling-pair pool. That Stage 2 pool is a
+separate follow-up to #1689, so its full-schedule timings are context for the
+Level-0 study and must not be attributed to this PR's Level-0-only parallelism.

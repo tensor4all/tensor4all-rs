@@ -19,11 +19,14 @@ fn assert_identical(expected: &MergeRefineResult<usize>, actual: &MergeRefineRes
         (a.reference_scale, b.reference_scale),
         (a.absolute_tolerance, b.absolute_tolerance),
         (a.error_bound, b.error_bound),
-        (a.application_error_bound, b.application_error_bound),
         (a.dropped_error, b.dropped_error),
     ] {
         assert_eq!(x.to_bits(), y.to_bits());
     }
+    assert_eq!(
+        a.application_error_bound.map(f64::to_bits),
+        b.application_error_bound.map(f64::to_bits)
+    );
     for (x, y) in a.levels.iter().zip(&b.levels) {
         for (u, v) in [
             (x.allocated_error, y.allocated_error),

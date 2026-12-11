@@ -1192,6 +1192,12 @@ where
     )
 }
 
+/// Build zip-up apply options for Stage 0 leaf operator application.
+///
+/// When a bond cap is set without an SVD policy, an explicit zero threshold
+/// preserves singular values until the cap requires truncation. Leaving the
+/// policy unset would apply the global default SVD cutoff before reaching the
+/// requested bond cap.
 fn stage0_apply_options<V>(center: Option<V>, truncation: &TruncationOptions) -> ApplyOptions<V> {
     if truncation.svd_policy().is_none() && truncation.max_bond_dim().is_none() {
         return exact_apply_options(center);
