@@ -384,23 +384,75 @@ where
     /// ```
     pub fn conj_on_lanes(&self, lanes: &mut TenferroLanes) -> Result<Self> {
         self.try_map_patches_on_lanes(
-            |patch, session| {
-                if patch.has_implicit_identity_nodes() {
-                    return crate::subdomain_tree_tn::implicit_identity::conj_implicit_identity_patch(
-                        patch,
-                        Some(session),
-                        "conj_on_lanes",
-                    );
-                }
-                let mut data = patch.data().clone();
-                for node in data.node_indices() {
-                    if let Some(tensor) = data.tensor_mut(node) {
-                        *tensor = tensor4all_core::conj_on_session(session, tensor)?;
-                    }
-                }
-                SubDomainTreeTN::new_on_session(data, patch.projector().clone(), session)
-            },
+            |patch, session| conj_patch_on_session(patch, session, "conj_on_lanes"),
             lanes,
+        )
+    }
+
+    /// Conjugate every patch tensor, one patch after another on the caller's
+    /// `session`, preserving projectors and compatible coverage.
+    ///
+    /// This is the session counterpart of [`Self::conj_on_lanes`]: patches run
+    /// one after another on `session` via [`Self::try_map_patches_on_session`]
+    /// in canonical [`Self::iter`] order, conjugating each tensor with
+    /// [`tensor4all_core::conj_on_session`] and rebuilding each patch with
+    /// [`SubDomainTreeTN::new_on_session`] without entering the process-global
+    /// backend, so a lane item can run it on the [`Session`] it was handed.
+    /// The result matches [`Self::conj`].
+    ///
+    /// An empty partition returns an empty partition with [`Self::coverage`]
+    /// preserved identically to [`Self::conj`].
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - Explicit session every patch runs on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::ImplicitIdentityUnsupported`] when an
+    /// implicit-identity patch carries a non-admitted explicit tensor.
+    ///
+    /// Returns the first error in canonical [`Self::iter`] order when
+    /// conjugating a tensor or rebuilding a patch fails, or the validation
+    /// errors documented by [`Self::try_map_patches_on_session`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use num_complex::Complex64;
+    /// use tenferro_cpu::CpuEngine;
+    /// use tensor4all_core::{DynIndex, IdxTensor};
+    /// use tensor4all_partitionedtreetn::{PartitionedTreeTN, Projector, SubDomainTreeTN};
+    /// use tensor4all_tensorbackend::explicit::Session;
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let tree = TreeTN::from_tensors(
+    ///     vec![IdxTensor::from_dense(
+    ///         vec![site.clone()],
+    ///         vec![Complex64::new(1.0, 2.0), Complex64::new(3.0, -4.0)],
+    ///     )?],
+    ///     vec![0usize],
+    /// )?;
+    /// let partition = PartitionedTreeTN::from_subdomains(vec![
+    ///     SubDomainTreeTN::new(tree.clone(), Projector::from_pairs([(site.clone(), 0)])?)?,
+    ///     SubDomainTreeTN::new(tree, Projector::from_pairs([(site.clone(), 1)])?)?,
+    /// ])?;
+    /// let mut engine = CpuEngine::serial();
+    /// let mut session = Session::new(&mut engine);
+    ///
+    /// let conj = partition.conj_on_session(&mut session)?;
+    /// let dense = conj.to_treetn()?.to_dense()?;
+    /// assert_eq!(
+    ///     dense.to_vec::<Complex64>()?,
+    ///     vec![Complex64::new(1.0, -2.0), Complex64::new(3.0, 4.0)]
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn conj_on_session(&self, session: &mut Session<'_>) -> Result<Self> {
+        self.try_map_patches_on_session(
+            |patch, session| conj_patch_on_session(patch, session, "conj_on_session"),
+            session,
         )
     }
 
@@ -685,4 +737,34 @@ where
 
         Self::from_subdomains(mapped)?.transport_coverage_strict(self.coverage())
     }
+}
+
+/// Conjugate one patch on an explicit `session`: implicit-identity patches go
+/// through the shared private path, every other patch is conjugated tensor by
+/// tensor with [`tensor4all_core::conj_on_session`] and rebuilt with
+/// [`SubDomainTreeTN::new_on_session`]. Shared by [`PartitionedTreeTN::conj_on_lanes`]
+/// and [`PartitionedTreeTN::conj_on_session`] so both forms produce the same
+/// patches.
+fn conj_patch_on_session<V>(
+    patch: &SubDomainTreeTN<V>,
+    session: &mut Session<'_>,
+    operation: &'static str,
+) -> Result<SubDomainTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    if patch.has_implicit_identity_nodes() {
+        return crate::subdomain_tree_tn::implicit_identity::conj_implicit_identity_patch(
+            patch,
+            Some(session),
+            operation,
+        );
+    }
+    let mut data = patch.data().clone();
+    for node in data.node_indices() {
+        if let Some(tensor) = data.tensor_mut(node) {
+            *tensor = tensor4all_core::conj_on_session(session, tensor)?;
+        }
+    }
+    SubDomainTreeTN::new_on_session(data, patch.projector().clone(), session)
 }

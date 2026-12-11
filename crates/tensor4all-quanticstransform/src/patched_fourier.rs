@@ -7,11 +7,13 @@ use std::{
     convert::Infallible,
     fmt::Debug,
     hash::Hash,
+    sync::Mutex,
 };
 use tensor4all_core::{DynIndex, IndexLike};
 use tensor4all_partitionedtreetn::{
     reconstruction::{
         schedule_merge_refine, schedule_merge_refine_certified_product,
+        schedule_merge_refine_certified_product_on_lanes, schedule_merge_refine_on_lanes,
         schedule_merge_refine_uniform_on_lanes, AxisOrder, CoordinateGroup, MergeRefineOptions,
         MergeRefineResult, OperatorApplication, OutputRegion, ReconstructionTarget,
         ReconstructionTolerance, SubsetOperatorOptions, UniformMergeRefineOptions,
@@ -195,8 +197,78 @@ where
         }
         .into());
     }
+    patched_fourier_transform_with_execution(
+        state,
+        center,
+        axes,
+        options,
+        patched,
+        &mut FourierExecution::Engine(exec),
+    )
+}
+
+enum FourierExecution<'a> {
+    Engine(&'a mut dyn ExecutionEngine),
+    Lanes(&'a mut TenferroLanes),
+}
+
+impl FourierExecution<'_> {
+    fn with_engine<T: Send>(
+        &mut self,
+        f: impl FnOnce(&mut dyn ExecutionEngine) -> Result<T, QuanticsTransformError> + Send,
+    ) -> Result<T, QuanticsTransformError> {
+        match self {
+            Self::Engine(exec) => f(*exec),
+            Self::Lanes(lanes) => {
+                let f = Mutex::new(Some(f));
+                let mut results = hataori::map_in_lanes(*lanes, vec![()], |(), engine| {
+                    tensor4all_tensorbackend::with_lane_scope(|| {
+                        let result = f
+                            .lock()
+                            .map_err(|_| PartitionedTreeTNError::LaneFanOut {
+                                message: "the single-lane callback lock was poisoned".to_string(),
+                            })
+                            .and_then(|mut slot| {
+                                slot.take()
+                                    .ok_or_else(|| PartitionedTreeTNError::LaneFanOut {
+                                        message:
+                                            "the single-lane callback was invoked more than once"
+                                                .to_string(),
+                                    })
+                            });
+                        Ok::<_, Infallible>(match result {
+                            Ok(run) => run(engine),
+                            Err(error) => Err(error.into()),
+                        })
+                    })
+                })
+                .map_err(|error| QuanticsTransformError::Operation {
+                    source: anyhow::Error::from(error),
+                })?;
+                results
+                    .pop()
+                    .ok_or_else(|| QuanticsTransformError::Operation {
+                        source: anyhow::anyhow!("the single-lane callback produced no output"),
+                    })?
+            }
+        }
+    }
+}
+
+fn patched_fourier_transform_with_execution<V>(
+    state: &PartitionedTreeTN<V>,
+    center: &V,
+    axes: &[Vec<DynIndex>],
+    options: FourierOptions,
+    patched: &PatchedFourierOptions<V>,
+    execution: &mut FourierExecution<'_>,
+) -> Result<MergeRefineResult<V>, QuanticsTransformError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
     let (selection, layout) = patched_path_layout(state, center, axes, &patched.merge_refine)?;
-    let preimage = ReconstructionTarget::from_partition(state, exec)?;
+    let preimage =
+        execution.with_engine(|exec| Ok(ReconstructionTarget::from_partition(state, exec)?))?;
     let mut schedule = patched.merge_refine.clone();
     schedule.coordinate_groups = Some(axes.iter().cloned().map(CoordinateGroup::new).collect());
     if axes.len() >= 2
@@ -205,15 +277,19 @@ where
     {
         let (axis_selections, axis_layouts) =
             split_axis_selections_and_layouts(&selection, &layout, axes.len());
-        let mut operators = Vec::with_capacity(axes.len());
-        let mut session = Session::new(exec);
-        for axis_layout in &axis_layouts {
-            operators.push(quantics_fourier_operator_multiaxis_on_session(
-                axis_layout,
-                options.clone(),
-                &mut session,
-            )?);
-        }
+        let operators = execution.with_engine(|exec| {
+            let mut session = Session::new(exec);
+            axis_layouts
+                .iter()
+                .map(|axis_layout| {
+                    quantics_fourier_operator_multiaxis_on_session(
+                        axis_layout,
+                        options.clone(),
+                        &mut session,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
         // Only take the sequential route when the defect bound for every later
         // factor fits comfortably within the defect budget (~512 MiB for chain
         // defect contraction) or the caller set a tighter memory limit that
@@ -239,39 +315,133 @@ where
             let subset = SubsetOperatorOptions {
                 unitary: options.normalize,
             };
-            match schedule_merge_refine_certified_product(
-                &preimage,
-                center,
-                &factors,
-                &selection,
-                &subset,
-                patched.tolerance,
-                &schedule,
-                exec,
-            ) {
+            let result = match &mut *execution {
+                FourierExecution::Engine(exec) => schedule_merge_refine_certified_product(
+                    &preimage,
+                    center,
+                    &factors,
+                    &selection,
+                    &subset,
+                    patched.tolerance,
+                    &schedule,
+                    *exec,
+                ),
+                FourierExecution::Lanes(lanes) => schedule_merge_refine_certified_product_on_lanes(
+                    lanes,
+                    &preimage,
+                    center,
+                    &factors,
+                    &selection,
+                    &subset,
+                    patched.tolerance,
+                    &schedule,
+                ),
+            };
+            match result {
                 Ok(result) => return Ok(result),
                 Err(PartitionedTreeTNError::InvalidOptions { .. }) => {}
                 Err(error) => return Err(error.into()),
             }
         }
     }
-    let operator = quantics_fourier_operator_multiaxis_on_session(
-        &layout,
-        options.clone(),
-        &mut Session::new(exec),
-    )?;
-    Ok(schedule_merge_refine(
-        &preimage,
+    let operator = execution.with_engine(|exec| {
+        quantics_fourier_operator_multiaxis_on_session(
+            &layout,
+            options.clone(),
+            &mut Session::new(exec),
+        )
+    })?;
+    let subset = SubsetOperatorOptions {
+        unitary: options.normalize,
+    };
+    let result = match execution {
+        FourierExecution::Engine(exec) => schedule_merge_refine(
+            &preimage,
+            center,
+            &operator,
+            &selection,
+            &subset,
+            patched.tolerance,
+            &schedule,
+            *exec,
+        ),
+        FourierExecution::Lanes(lanes) => schedule_merge_refine_on_lanes(
+            lanes,
+            &preimage,
+            center,
+            &operator,
+            &selection,
+            &subset,
+            patched.tolerance,
+            &schedule,
+        ),
+    };
+    Ok(result?)
+}
+
+/// Transform selected quantics axes with leaf applications on caller-owned CPU lanes.
+///
+/// This is the lane counterpart of [`patched_fourier_transform`]. It uses the
+/// same fused or sequential certified operator path, accumulates errors in
+/// canonical order, and performs subsequent merge-refine levels serially. A
+/// single lane runs the serial path. With multiple serial CPU lanes, tensors,
+/// error bounds, and counters are bit-identical across lane counts on the same
+/// host and build. [`MergeRefineOptions::max_parallel_leaf_applications`] bounds
+/// simultaneous leaf applications; certified memory limits apply per leaf.
+///
+/// # Errors
+///
+/// Returns [`QuanticsTransformError::Reconstruction`] for non-serial engines
+/// in a multi-lane executor or a scheduler lane failure, and
+/// [`QuanticsTransformError::Operation`] if lane execution fails during setup.
+/// Also returns the errors documented by [`patched_fourier_transform`].
+///
+/// # Examples
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_treetn::TreeTN;
+/// use tensor4all_partitionedtreetn::{PartitionedTreeTN, SubDomainTreeTN, TenferroLanes};
+/// use tensor4all_quanticstransform::{patched_fourier_transform_on_lanes, FourierOptions, PatchedFourierOptions};
+/// use tensor4all_tensorbackend::CpuEngine;
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let bits = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
+/// let tree = TreeTN::from_tensors(
+///     vec![IdxTensor::from_dense(bits.clone(), vec![1.0; 4])?], vec!["site"])?;
+/// let state = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree)?)?;
+/// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
+/// let result = patched_fourier_transform_on_lanes(&mut lanes, &state, &"site", &[bits],
+///     FourierOptions::forward(), &PatchedFourierOptions::default())?;
+/// assert_eq!(result.report().applied_operator_count, 1);
+/// assert!((result.into_partition()?.norm()? - 2.0).abs() < 1e-10);
+/// # Ok(())
+/// # }
+/// ```
+pub fn patched_fourier_transform_on_lanes<V>(
+    lanes: &mut TenferroLanes,
+    state: &PartitionedTreeTN<V>,
+    center: &V,
+    axes: &[Vec<DynIndex>],
+    options: FourierOptions,
+    patched: &PatchedFourierOptions<V>,
+) -> Result<MergeRefineResult<V>, QuanticsTransformError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let one_lane = lanes.lane_count() == 1;
+    if one_lane {
+        let mut execution = FourierExecution::Lanes(lanes);
+        return execution.with_engine(|exec| {
+            patched_fourier_transform(state, center, axes, options, patched, exec)
+        });
+    }
+    patched_fourier_transform_with_execution(
+        state,
         center,
-        &operator,
-        &selection,
-        &SubsetOperatorOptions {
-            unitary: options.normalize,
-        },
-        patched.tolerance,
-        &schedule,
-        exec,
-    )?)
+        axes,
+        options,
+        patched,
+        &mut FourierExecution::Lanes(lanes),
+    )
 }
 
 /// Transform selected quantics axes using the fixed-output-layout uniform

@@ -181,6 +181,15 @@ indices must lie on one path; they may skip spectator nodes or share a node
 with other selected indices or spectators. Branching selections are rejected.
 State node names need not be integers.
 
+For parallel leaf applications, pass caller-owned `TenferroLanes` to
+`patched_fourier_transform_on_lanes`. Use a serial CPU engine for each lane;
+the later merge-refine levels remain serial. Set
+`merge_refine.max_parallel_leaf_applications` to a nonzero limit when the
+number of concurrent leaf workspaces must be smaller than the lane count.
+Certified `memory_limit` applies per leaf, so choose the concurrency limit using
+the total memory available to the caller. Exact and measured applications do
+not have a certified workspace limit.
+
 The input patches must be dyadic leaves of the selected bits: each fixes a
 contiguous most-significant prefix of every axis. Spectator constraints may
 differ. The scheduler keeps disjoint spectator groups directly; overlapping

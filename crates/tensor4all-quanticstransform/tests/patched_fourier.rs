@@ -2,6 +2,8 @@
 use tensor4all_partitionedtreetn::reconstruction::MergePolicy;
 #[path = "patched_fourier/certified.rs"]
 mod certified;
+#[path = "patched_fourier/lanes.rs"]
+mod lanes;
 mod support;
 use num_complex::Complex64;
 use std::{

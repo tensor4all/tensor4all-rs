@@ -21,6 +21,7 @@ use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap},
     fmt::Debug,
     hash::Hash,
+    num::NonZeroUsize,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -1390,6 +1391,7 @@ where
 fn run_jobs_on_lanes_lpt<Job, Out, CostFn, F>(
     lanes: &mut TenferroLanes,
     jobs: Vec<Job>,
+    max_parallel: Option<NonZeroUsize>,
     mut cost_fn: CostFn,
     f: F,
 ) -> Result<Vec<Out>>
@@ -1403,47 +1405,59 @@ where
         return Ok(Vec::new());
     }
     let n_jobs = jobs.len();
+    let dispatch_workers = max_parallel
+        .map_or(lanes.lane_count(), |limit| {
+            limit.get().min(lanes.lane_count())
+        })
+        .max(1);
     let indexed_jobs: Vec<(usize, Job)> = jobs.into_iter().enumerate().collect();
     let (dispatch_jobs, dispatch_order) =
-        reorder_for_lpt(lanes.lane_count(), indexed_jobs, |(_, job)| cost_fn(job));
+        reorder_for_lpt(dispatch_workers, indexed_jobs, |(_, job)| cost_fn(job));
     let first_failed = AtomicUsize::new(usize::MAX);
     let errors: Mutex<Vec<Option<PartitionedTreeTNError>>> =
         Mutex::new((0..n_jobs).map(|_| None).collect());
-
-    let outcome = map_in_lanes(lanes, dispatch_jobs, |(job_idx, job), lane| {
-        tensor4all_tensorbackend::with_lane_scope(|| {
-            if job_idx > first_failed.load(Ordering::Relaxed) {
-                return Ok::<Option<Out>, String>(None);
-            }
-            let mut session = Session::new(lane);
-            match f(job, &mut session) {
-                Ok(out) => Ok(Some(out)),
-                Err(err) => {
-                    first_failed.fetch_min(job_idx, Ordering::Relaxed);
-                    if let Ok(mut slots) = errors.lock()
-                        && let Some(slot) = slots.get_mut(job_idx)
-                    {
-                        *slot = Some(err);
-                    }
-                    Ok(None)
+    let mut dispatch_results = Vec::with_capacity(n_jobs);
+    let mut pending = dispatch_jobs.into_iter();
+    loop {
+        let batch: Vec<_> = pending.by_ref().take(dispatch_workers).collect();
+        if batch.is_empty() {
+            break;
+        }
+        let outcome = map_in_lanes(lanes, batch, |(job_idx, job), lane| {
+            tensor4all_tensorbackend::with_lane_scope(|| {
+                if job_idx > first_failed.load(Ordering::Relaxed) {
+                    return Ok::<Option<Out>, String>(None);
                 }
+                let mut session = Session::new(lane);
+                match f(job, &mut session) {
+                    Ok(out) => Ok(Some(out)),
+                    Err(err) => {
+                        first_failed.fetch_min(job_idx, Ordering::Relaxed);
+                        if let Ok(mut slots) = errors.lock()
+                            && let Some(slot) = slots.get_mut(job_idx)
+                        {
+                            *slot = Some(err);
+                        }
+                        Ok(None)
+                    }
+                }
+            })
+        });
+        let results = match outcome {
+            Ok(results) => results,
+            Err(MapInError::Callback(error)) => {
+                return Err(PartitionedTreeTNError::LaneFanOut {
+                    message: format!("a lane callback failed unexpectedly: {error}"),
+                });
             }
-        })
-    });
-
-    let results = match outcome {
-        Ok(results) => restore_canonical_order(dispatch_order, results)?,
-        Err(MapInError::Callback(error)) => {
-            return Err(PartitionedTreeTNError::LaneFanOut {
-                message: format!("a lane callback failed unexpectedly: {error}"),
-            });
-        }
-        Err(error) => {
-            return Err(PartitionedTreeTNError::LaneFanOut {
-                message: format!("the lane executor failed: {error}"),
-            });
-        }
-    };
+            Err(error) => {
+                return Err(PartitionedTreeTNError::LaneFanOut {
+                    message: format!("the lane executor failed: {error}"),
+                });
+            }
+        };
+        dispatch_results.extend(results);
+    }
 
     if first_failed.load(Ordering::Relaxed) != usize::MAX {
         let first_err = errors
@@ -1460,6 +1474,7 @@ where
         };
     }
 
+    let results = restore_canonical_order(dispatch_order, dispatch_results)?;
     let mut collected = Vec::with_capacity(n_jobs);
     for item in results {
         let Some(value) = item else {
@@ -2319,6 +2334,7 @@ where
     let stage0_outcomes: Vec<Stage0Outcome<V>> = run_jobs_on_lanes_lpt(
         lanes,
         stage0_groups,
+        options.merge_refine.max_parallel_leaf_applications,
         |group| {
             group.iter().fold(WorkCost::ZERO, |acc, job| {
                 acc.add(WorkCost::of_subdomain(&job.term))
@@ -2466,6 +2482,7 @@ where
                 let outcomes: Vec<ButterflyOutcome<V>> = run_jobs_on_lanes_lpt(
                     lanes,
                     level_groups,
+                    None,
                     |group| {
                         group.iter().fold(WorkCost::ZERO, |acc, (job, _)| {
                             acc.add(WorkCost::sum_subdomains(job.siblings.iter()))

@@ -23,6 +23,8 @@ itensorlike = ["dep:tensor4all-itensorlike"]
 diagnostics = ["tensor4all-treeaci/diagnostics"]
 # HDF5 is optional so a default build of this package does not need libhdf5.
 hdf5 = ["dep:tensor4all-hdf5", "itensorlike"]
+# Reconstruct and persist the 2D Fermi-surface lane benchmark fixtures.
+fermi-lanes = ["patched-fourier", "hdf5", "dep:tensor4all-interpolativeqtt"]
 # CUDA execution of the treersi sketch (benchmark_treersi_cuda_step1).
 cuda = ["tensor4all-treersi/tenferro-cuda"]
 
@@ -36,6 +38,7 @@ serde_json.workspace = true
 tensor4all-core = { path = "../../crates/tensor4all-core", features = ["global-defaults"] }
 tensor4all-hdf5 = { path = "../../crates/tensor4all-hdf5", optional = true }
 tensor4all-itensorlike = { path = "../../crates/tensor4all-itensorlike", optional = true }
+tensor4all-interpolativeqtt = { path = "../../crates/tensor4all-interpolativeqtt", default-features = false, optional = true }
 tensor4all-partitionedtreetn = { path = "../../crates/tensor4all-partitionedtreetn" }
 tensor4all-quanticstransform = { path = "../../crates/tensor4all-quanticstransform", default-features = false, optional = true }
 tensor4all-simplett = { path = "../../crates/tensor4all-simplett", optional = true }
@@ -185,3 +188,13 @@ path = "benchmark_m6c_elementwise.rs"
 name = "benchmark_m6a_fourier"
 path = "benchmark_m6a_fourier.rs"
 required-features = ["patched-fourier"]
+
+[[example]]
+name = "benchmark_leaf_lanes"
+path = "benchmark_leaf_lanes.rs"
+required-features = ["patched-fourier"]
+
+[[example]]
+name = "benchmark_fermi_lanes"
+path = "benchmark_fermi_lanes.rs"
+required-features = ["fermi-lanes"]
