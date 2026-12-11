@@ -70,7 +70,7 @@ fn every_variant_has_the_documented_display() {
     );
     assert_display(
         PartitionedTreeTNError::VolumeOverflow,
-        "partition volume overflowed usize; use smaller site dimensions or fewer patches",
+        "partition volume overflowed the representable range; use smaller site dimensions",
     );
     assert_display(
         PartitionedTreeTNError::LogicalParameterCountOverflow,
@@ -78,7 +78,7 @@ fn every_variant_has_the_documented_display() {
     );
     assert_display(
         PartitionedTreeTNError::NonFiniteAdaptiveValue,
-        "adaptive patching encountered a non-finite norm or truncation budget",
+        "adaptive patching encountered a non-finite norm, truncation budget, or volume sum",
     );
     assert_display(
         PartitionedTreeTNError::Empty,
