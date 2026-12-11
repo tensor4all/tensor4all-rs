@@ -234,11 +234,15 @@ impl TensorTrain {
     ///
     /// A new tensor train with no orthogonality.
     ///
+    /// Every constructed `TensorTrain` enforces the invariant
+    /// `len() + 1 <= i32::MAX`.
+    ///
     /// # Errors
     ///
-    /// Returns [`TensorTrainError::InvalidStructure`] when adjacent tensors do
-    /// not share exactly one link index, and [`TensorTrainError::TreeTn`] when
-    /// the underlying TreeTN construction fails.
+    /// Returns [`TensorTrainError::InvalidStructure`] when
+    /// `tensors.len() + 1 > i32::MAX` or when adjacent tensors do not share
+    /// exactly one link index, and [`TensorTrainError::TreeTn`] when the
+    /// underlying TreeTN construction fails.
     ///
     pub fn new(tensors: Vec<IdxTensor>) -> Result<Self> {
         validate_train_length(tensors.len())?;
@@ -425,8 +429,8 @@ impl TensorTrain {
     /// # Arguments
     ///
     /// * `tensors` - Vector of tensors representing the tensor train
-    /// * `llim` - Left orthogonality limit (for compatibility; only used to compute center)
-    /// * `rlim` - Right orthogonality limit (for compatibility; only used to compute center)
+    /// * `llim` - Left orthogonality limit; validated with `rlim` against `tensors.len()` (`-1 <= llim < len()` and `llim < rlim <= len() + 1`), returning [`TensorTrainError::InvalidOrthogonalityLimits`] when out of range
+    /// * `rlim` - Right orthogonality limit; validated with `llim` against `tensors.len()` (`-1 <= llim < len()` and `llim < rlim <= len() + 1`), returning [`TensorTrainError::InvalidOrthogonalityLimits`] when out of range
     /// * `canonical_form` - The method used for canonicalization (if any)
     /// # Errors
     ///
@@ -488,8 +492,9 @@ impl TensorTrain {
     /// # Errors
     ///
     /// Returns [`TensorTrainError::TreeTn`] when the input TreeTN is not a
-    /// linear chain, and [`TensorTrainError::InvalidStructure`] when its nodes
-    /// cannot be renumbered to sites `0..len`.
+    /// linear chain, and [`TensorTrainError::InvalidStructure`] when
+    /// `treetn.node_count() + 1 > i32::MAX` or when its nodes cannot be
+    /// renumbered to sites `0..len`.
     ///
     /// # Examples
     ///
@@ -598,6 +603,10 @@ impl TensorTrain {
     /// Every constructed `TensorTrain` maintains the invariant
     /// `len() + 1 <= i32::MAX` (checked on construction and physically bounded
     /// by allocation size), so the 0-based limit always fits in `i32`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the internal `len() + 1 <= i32::MAX` construction invariant is violated.
     #[inline]
     pub fn llim(&self) -> i32 {
         match self.ortho_center() {
@@ -622,6 +631,10 @@ impl TensorTrain {
     /// Every constructed `TensorTrain` maintains the invariant
     /// `len() + 1 <= i32::MAX` (checked on construction and physically bounded
     /// by allocation size), so `len() + 1` and `center + 1` always fit in `i32`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the internal `len() + 1 <= i32::MAX` construction invariant is violated.
     #[inline]
     pub fn rlim(&self) -> i32 {
         let base = self.ortho_center().unwrap_or_else(|| self.len());
