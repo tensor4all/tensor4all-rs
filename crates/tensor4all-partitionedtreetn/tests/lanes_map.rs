@@ -1772,6 +1772,80 @@ fn lane_callback_entering_global_backend_panics_and_normal_paths_succeed() {
 // Dependent chains on the item session (`_on_session` forms)
 // ============================================================================
 
+/// Deterministic splitmix64 generator for reproducible full-rank test tensors
+/// (same generator as `truncate_budget_sites.rs`).
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (((z ^ (z >> 31)) >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0
+    }
+}
+
+/// A 4-node complex chain `(k -- x1 -- x2 -- s)` with pseudo-random entries
+/// and two free site indices `x1`, `x2` (created once by the caller and shared
+/// by every patch) between the projected `k` and `s`, so the middle bond
+/// carries rank up to `min(dim(x1), dim(x2), bond_dim)` once the patch is
+/// masked to its projector and a rank cap genuinely discards weight. The two
+/// outer bonds have only the projected site on their far side, so they
+/// compress to rank 1 in any exact rebuild.
+fn make_full_rank_chain(
+    k: &DynIndex,
+    s: &DynIndex,
+    x1: &DynIndex,
+    x2: &DynIndex,
+    bond_dim: usize,
+    seed: f64,
+) -> TreeTN<IdxTensor, usize> {
+    let b01 = DynIndex::new_dyn(bond_dim);
+    let b12 = DynIndex::new_dyn(bond_dim);
+    let b23 = DynIndex::new_dyn(bond_dim);
+    let mut rng = SplitMix64::new(seed.to_bits());
+    let random = |rng: &mut SplitMix64, len: usize| -> Vec<Complex64> {
+        (0..len)
+            .map(|_| Complex64::new(rng.next_f64(), rng.next_f64()))
+            .collect()
+    };
+    let d0 = random(&mut rng, k.dim * bond_dim);
+    let d1 = random(&mut rng, bond_dim * x1.dim * bond_dim);
+    let d2 = random(&mut rng, bond_dim * x2.dim * bond_dim);
+    let d3 = random(&mut rng, bond_dim * s.dim);
+
+    let t0 = IdxTensor::from_dense(vec![k.clone(), b01.clone()], d0).unwrap();
+    let t1 = IdxTensor::from_dense(vec![b01, x1.clone(), b12.clone()], d1).unwrap();
+    let t2 = IdxTensor::from_dense(vec![b12, x2.clone(), b23.clone()], d2).unwrap();
+    let t3 = IdxTensor::from_dense(vec![b23, s.clone()], d3).unwrap();
+    TreeTN::from_tensors(vec![t0, t1, t2, t3], vec![0usize, 1, 2, 3]).unwrap()
+}
+
+/// [`make_uneven_grouped_partition`] with full-rank bonds: same projectors and
+/// uneven bond dims, pseudo-random entries (see [`make_full_rank_chain`] for
+/// the site layout).
+fn make_uneven_full_rank_partition(
+    k: &DynIndex,
+    s: &DynIndex,
+    x1: &DynIndex,
+    x2: &DynIndex,
+    specs: &[(usize, usize, usize, f64)],
+) -> PartitionedTreeTN<usize> {
+    let patches = specs
+        .iter()
+        .map(|&(ik, is, bond_dim, seed)| {
+            let proj = Projector::from_pairs([(k.clone(), ik), (s.clone(), is)]).unwrap();
+            SubDomainTreeTN::new(make_full_rank_chain(k, s, x1, x2, bond_dim, seed), proj).unwrap()
+        })
+        .collect();
+    PartitionedTreeTN::from_subdomains(patches).unwrap()
+}
+
 /// Each patch group of `partition` runs a two-step dependent chain inside one
 /// `try_map_patch_groups_on_lanes` item, using only the item's session: a
 /// truncated linear combination, then an adaptive truncation of its result.
@@ -1816,7 +1890,8 @@ fn chain_per_group_on_item_sessions(
 fn dependent_chain_per_group_on_item_session_matches_whole_partition_chain() {
     let k = DynIndex::new_dyn(4);
     let s = DynIndex::new_dyn(3);
-    let x = DynIndex::new_dyn(2);
+    let x1 = DynIndex::new_dyn(4);
+    let x2 = DynIndex::new_dyn(4);
     let specs = [
         (3, 1, 4, 8.0),
         (1, 2, 5, 4.0),
@@ -1827,7 +1902,7 @@ fn dependent_chain_per_group_on_item_session_matches_whole_partition_chain() {
         (2, 1, 4, 6.0),
         (1, 1, 3, 3.0),
     ];
-    let partition = make_uneven_grouped_partition(&k, &s, &x, &specs);
+    let partition = make_uneven_full_rank_partition(&k, &s, &x1, &x2, &specs);
 
     // The same chain, step by step over the whole partition.
     let mut lanes = make_lanes(2);
