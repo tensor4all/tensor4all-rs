@@ -42,16 +42,30 @@ fn test_lagrange_polynomial_at_grid_points() {
 #[test]
 fn test_fourier_mpo_structure() {
     let options = FourierOptions::default();
-    let cores = fourier_cores(4, &options).unwrap();
-    assert_eq!(cores.len(), 4);
+    assert_eq!(options.max_bond_dim, None);
 
-    // Bond dimensions should be compressed from K+1
-    // After compression, they should be <= max_bond_dim
-    for core in &cores[..3] {
-        assert!(options
-            .max_bond_dim
-            .is_none_or(|cap| core.shape()[2] <= cap));
-    }
+    let bits = 12;
+    let cores = fourier_cores(bits, &options).unwrap();
+    assert_eq!(cores.len(), bits);
+
+    // The default is tolerance-limited and reaches beyond the old cap of 12.
+    let max_uncapped_bond = cores[..bits - 1]
+        .iter()
+        .map(|core| core.shape()[2])
+        .max()
+        .unwrap();
+    assert!(max_uncapped_bond > 12);
+    assert!(max_uncapped_bond <= options.k + 1);
+
+    // An explicitly requested cap still bounds every per-axis bond.
+    let capped_options = FourierOptions {
+        max_bond_dim: Some(12),
+        ..options
+    };
+    let capped_cores = fourier_cores(bits, &capped_options).unwrap();
+    assert!(capped_cores[..bits - 1]
+        .iter()
+        .all(|core| core.shape()[2] <= 12));
 }
 
 #[test]

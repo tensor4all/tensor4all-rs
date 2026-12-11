@@ -13,6 +13,7 @@ use num_complex::{Complex32, Complex64};
 use tenferro_cpu::CpuEngine;
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
 use tensor4all_partitionedtreetn::{PartitionedTreeTN, PartitionedTreeTNError, Projector};
+use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::TreeTN;
 
@@ -441,6 +442,16 @@ fn try_from_projectors_on_lanes_bit_identical_all_dtypes_and_uneven_costs() {
         .unwrap();
         assert_partitions_bit_identical_c32(&par_c32, &serial_c32);
     }
+
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let on_session = PartitionedTreeTN::try_from_projectors_on_session(
+        &layout,
+        |p, _session| Ok(spec_for(p).map(|(bd, seed)| make_f64_chain(&k, &s, &x, bd, seed))),
+        &mut session,
+    )
+    .unwrap();
+    assert_partitions_bit_identical_f64(&on_session, &serial_f64);
 }
 
 #[test]

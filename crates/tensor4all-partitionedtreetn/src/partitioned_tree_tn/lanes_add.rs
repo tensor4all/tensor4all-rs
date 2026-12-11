@@ -592,6 +592,7 @@ where
             data,
             coverage: result_coverage,
             derived_regions: Vec::new(),
+            site_indices: self.site_indices.clone(),
         })
     }
 }
