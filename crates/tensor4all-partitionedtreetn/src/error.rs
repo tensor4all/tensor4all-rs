@@ -250,8 +250,12 @@ pub enum PartitionedTreeTNError {
         limit: usize,
     },
 
-    /// A checked patch-volume product or sum overflowed `usize`.
-    #[error("partition volume overflowed usize; use smaller site dimensions or fewer patches")]
+    /// A partition volume is unrepresentable: the `f64` patch-volume product
+    /// overflowed to infinity, or a dense materialization element count or
+    /// fused bond dimension overflowed `usize`.
+    #[error(
+        "partition volume overflowed the representable range; use smaller site dimensions or fewer patches"
+    )]
     VolumeOverflow,
 
     /// A checked logical local-tensor element count overflowed `usize`.

@@ -84,3 +84,81 @@ fn truncate_adaptive_with_reference_on_lanes_matches_whole_budget_squared() {
         }
     }
 }
+
+#[test]
+fn truncate_adaptive_volume_on_lanes_survives_many_binary_sites() {
+    // 70 unprojected binary sites per patch: the volume product 2^69 and the
+    // volume sum 3 * 2^68 both overflow usize, so the lanes truncation fails
+    // on any representation that keeps patch volumes in usize.
+    let (sites, big) = crate::patching::binary_site_chain_partition(70);
+    let (small_sites, small) = crate::patching::binary_site_chain_partition(6);
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+
+    let big = truncate_adaptive_on_lanes(
+        &mut lanes,
+        &big,
+        &0,
+        0.01,
+        BudgetAllocation::Volume,
+        None,
+        None,
+    )
+    .unwrap();
+    let small = truncate_adaptive_on_lanes(
+        &mut lanes,
+        &small,
+        &0,
+        0.01,
+        BudgetAllocation::Volume,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(big.len(), 2);
+    assert_eq!(small.len(), 2);
+    crate::patching::assert_binary_chain_budgets_scale(&sites, &big, &small_sites, &small);
+
+    // The volumes 2^69 and 2^68 of the total 3 * 2^68 split the global budget
+    // of the squared-norm total 9 * 10^69 + 10^68 in the ratio 2:1.
+    let a = Projector::from_pairs([(sites[0].clone(), 0)]).unwrap();
+    let b = Projector::from_pairs([(sites[0].clone(), 1), (sites[1].clone(), 1)]).unwrap();
+    let a_budget = big.get(&a).unwrap().budget_squared().unwrap();
+    let b_budget = big.get(&b).unwrap().budget_squared().unwrap();
+    assert!((a_budget / b_budget - 2.0).abs() <= 1.0e-9);
+}
+
+#[test]
+fn truncate_adaptive_with_budget_sites_volume_on_lanes_survives_many_binary_sites() {
+    // Budget groups split by site 0, one patch per group: each patch's budget
+    // is `cutoff * ||F_p||^2`, but the per-patch volume product still
+    // overflows usize.
+    let (sites, big) = crate::patching::binary_site_chain_partition(70);
+    let (small_sites, small) = crate::patching::binary_site_chain_partition(6);
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+
+    let big = truncate_adaptive_with_budget_sites_on_lanes(
+        &mut lanes,
+        &big,
+        &0,
+        0.01,
+        BudgetAllocation::Volume,
+        None,
+        None,
+        Some(std::slice::from_ref(&sites[0])),
+    )
+    .unwrap();
+    let small = truncate_adaptive_with_budget_sites_on_lanes(
+        &mut lanes,
+        &small,
+        &0,
+        0.01,
+        BudgetAllocation::Volume,
+        None,
+        None,
+        Some(std::slice::from_ref(&small_sites[0])),
+    )
+    .unwrap();
+    assert_eq!(big.len(), 2);
+    assert_eq!(small.len(), 2);
+    crate::patching::assert_binary_chain_budgets_scale(&sites, &big, &small_sites, &small);
+}

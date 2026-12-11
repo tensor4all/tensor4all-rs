@@ -70,7 +70,7 @@ fn every_variant_has_the_documented_display() {
     );
     assert_display(
         PartitionedTreeTNError::VolumeOverflow,
-        "partition volume overflowed usize; use smaller site dimensions or fewer patches",
+        "partition volume overflowed the representable range; use smaller site dimensions or fewer patches",
     );
     assert_display(
         PartitionedTreeTNError::LogicalParameterCountOverflow,

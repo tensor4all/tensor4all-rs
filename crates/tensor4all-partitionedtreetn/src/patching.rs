@@ -46,7 +46,7 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     subdomain: SubDomainTreeTN<V>,
-    volume: usize,
+    volume: f64,
     norm_squared: f64,
 }
 
@@ -315,8 +315,9 @@ impl Default for PatchingOptions {
 /// [`PartitionedTreeTNError::SiteIndexMismatch`], or
 /// [`PartitionedTreeTNError::DTypeMismatch`] for inconsistent inputs;
 /// [`PartitionedTreeTNError::VolumeOverflow`] or
-/// [`PartitionedTreeTNError::LogicalParameterCountOverflow`] for checked
-/// arithmetic overflow; and typed TreeTN/backend errors for masking or
+/// [`PartitionedTreeTNError::LogicalParameterCountOverflow`] for a volume or
+/// logical parameter count outside its representable range; and typed
+/// TreeTN/backend errors for masking or
 /// truncation failures. No input patch is mutated.
 ///
 /// # Examples
@@ -1243,9 +1244,10 @@ fn truncation_options_from_contract(options: &ContractionOptions) -> TruncationO
 ///
 /// Returns [`PartitionedTreeTNError::InvalidOptions`] for invalid tolerance or
 /// rank cap, [`PartitionedTreeTNError::InvalidCenter`] for an absent center,
-/// [`PartitionedTreeTNError::VolumeOverflow`] for checked volume arithmetic,
-/// [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] for a non-finite norm or
-/// budget, and typed TreeTN/backend errors for truncation failures. Stored
+/// [`PartitionedTreeTNError::VolumeOverflow`] when a patch volume exceeds the
+/// finite `f64` range, [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] for a
+/// non-finite norm, volume sum, or budget, and typed TreeTN/backend errors for
+/// truncation failures. Stored
 /// topology, site assignment, and dtype mismatches are rejected before a patch
 /// can be dropped as a shortcut.
 ///
@@ -1493,9 +1495,9 @@ where
 /// [`PartitionedTreeTNError::SiteIndexMismatch`], or
 /// [`PartitionedTreeTNError::DTypeMismatch`] when the stored partition is
 /// invalid, [`PartitionedTreeTNError::InvalidCenter`] for a center absent from
-/// the topology, [`PartitionedTreeTNError::VolumeOverflow`] when patch volumes
-/// overflow `usize`, [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] for a
-/// non-finite norm or budget, and typed TreeTN/backend errors for truncation
+/// the topology, [`PartitionedTreeTNError::VolumeOverflow`] when a patch volume
+/// exceeds the finite `f64` range, [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] for a
+/// non-finite norm, volume sum, or budget, and typed TreeTN/backend errors for truncation
 /// failures.
 ///
 /// # Examples
@@ -1562,12 +1564,8 @@ where
     };
 
     let stats = patch_stats(partitioned)?;
-    let piece_volume = stats.iter().try_fold(0usize, |total, stat| {
-        total
-            .checked_add(stat.volume)
-            .ok_or(PartitionedTreeTNError::VolumeOverflow)
-    })?;
-    if total_volume < piece_volume as f64 {
+    let piece_volume = checked_finite_sum(stats.iter().map(|stat| stat.volume))?;
+    if total_volume < piece_volume {
         return Err(PartitionedTreeTNError::InvalidOptions {
             operation: "patching",
             reason: "total_volume must be at least the sum of patch volumes in the partition",
@@ -1634,16 +1632,9 @@ where
 /// Returns `None` for patches dropped by the group budget
 /// (`norm_squared <= local_cutoff_squared`) and `Some(local_cutoff_squared)`
 /// for retained patches.
-pub(crate) fn volume_group_budgets(
-    items: &[(usize, f64)],
-    cutoff: f64,
-) -> Result<Vec<Option<f64>>> {
-    let group_volume = items.iter().try_fold(0usize, |total, &(volume, _)| {
-        total
-            .checked_add(volume)
-            .ok_or(PartitionedTreeTNError::VolumeOverflow)
-    })?;
-    if group_volume == 0 {
+pub(crate) fn volume_group_budgets(items: &[(f64, f64)], cutoff: f64) -> Result<Vec<Option<f64>>> {
+    let group_volume = checked_finite_sum(items.iter().map(|&(volume, _)| volume))?;
+    if group_volume == 0.0 {
         return Ok(vec![None; items.len()]);
     }
     let group_norm_squared = checked_finite_sum(items.iter().map(|&(_, ns)| ns))?;
@@ -1654,7 +1645,7 @@ pub(crate) fn volume_group_budgets(
     items
         .iter()
         .map(|&(volume, norm_squared)| {
-            let local_cutoff_squared = group_cutoff_squared * (volume as f64 / group_volume as f64);
+            let local_cutoff_squared = group_cutoff_squared * (volume / group_volume);
             if !local_cutoff_squared.is_finite() {
                 return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
             }
@@ -1697,7 +1688,7 @@ where
                 norm_squared,
             });
         }
-        let group_items: Vec<(usize, f64)> = stats
+        let group_items: Vec<(f64, f64)> = stats
             .iter()
             .map(|stat| (stat.volume, stat.norm_squared))
             .collect();
@@ -1737,7 +1728,7 @@ where
         center,
         cutoff,
         total_norm_squared,
-        total_volume as f64,
+        total_volume,
         max_bond_dim,
         records,
     )
@@ -1766,7 +1757,7 @@ where
 
     let mut retained = Vec::with_capacity(stats.len());
     for stat in stats {
-        let local_cutoff_squared = global_cutoff_squared * (stat.volume as f64 / total_volume);
+        let local_cutoff_squared = global_cutoff_squared * (stat.volume / total_volume);
         if !local_cutoff_squared.is_finite() {
             return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
         }
@@ -2033,7 +2024,7 @@ fn assign_volume_budgets<V>(
     subdomains: Vec<SubDomainTreeTN<V>>,
     cutoff: f64,
     reference_norm_squared: f64,
-    total_volume: usize,
+    total_volume: f64,
 ) -> Result<Vec<SubDomainTreeTN<V>>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -2041,7 +2032,7 @@ where
     if subdomains.is_empty() {
         return Ok(subdomains);
     }
-    if total_volume == 0 {
+    if total_volume == 0.0 {
         return Ok(Vec::new());
     }
 
@@ -2054,8 +2045,7 @@ where
         .into_iter()
         .map(|subdomain| {
             let volume = subdomain_volume(&subdomain)?;
-            let local_cutoff_squared =
-                global_cutoff_squared * (volume as f64 / total_volume as f64);
+            let local_cutoff_squared = global_cutoff_squared * (volume / total_volume);
             if !local_cutoff_squared.is_finite() {
                 return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
             }
@@ -2141,40 +2131,47 @@ where
 
 fn patch_stats_and_totals<V>(
     partitioned: &PartitionedTreeTN<V>,
-) -> Result<(Vec<PatchStats<V>>, usize, f64)>
+) -> Result<(Vec<PatchStats<V>>, f64, f64)>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let stats = patch_stats(partitioned)?;
-    let total_volume = stats.iter().try_fold(0usize, |total, stat| {
-        total
-            .checked_add(stat.volume)
-            .ok_or(PartitionedTreeTNError::VolumeOverflow)
-    })?;
+    let total_volume = checked_finite_sum(stats.iter().map(|stat| stat.volume))?;
     let total_norm_squared = checked_finite_sum(stats.iter().map(|stat| stat.norm_squared))?;
     Ok((stats, total_volume, total_norm_squared))
 }
 
-pub(crate) fn subdomain_volume<V>(subdomain: &SubDomainTreeTN<V>) -> Result<usize>
+/// Volume of one patch: the product of the dimensions of the site indices its
+/// projector leaves free, computed in `f64`.
+///
+/// Volumes only ever enter budget ratios `volume_p / total_volume`, so a
+/// `usize` product would overflow on any patch with more unprojected bits
+/// than the word width (64+ binary sites) while every consumer converts to
+/// `f64` anyway. Powers of two, the dimensions of binary sites, are exact in
+/// `f64`; a product of other dimensions rounds with no more relative error
+/// than the ratio it feeds. A product beyond the finite `f64` range (roughly
+/// 1024 binary sites) is still an error, not a silent infinity.
+pub(crate) fn subdomain_volume<V>(subdomain: &SubDomainTreeTN<V>) -> Result<f64>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    checked_product(
-        subdomain.all_indices().into_iter().map(|index| {
-            if index.dim == 0 {
-                return Err(PartitionedTreeTNError::InvalidOptions {
-                    operation: "patching",
-                    reason: "TreeTN site indices must have positive dimensions",
-                });
-            }
-            Ok(if subdomain.projector().is_projected_at(&index) {
-                1
-            } else {
-                index.dim
-            })
-        }),
-        || PartitionedTreeTNError::VolumeOverflow,
-    )
+    let mut volume = 1.0_f64;
+    for index in subdomain.all_indices() {
+        if index.dim == 0 {
+            return Err(PartitionedTreeTNError::InvalidOptions {
+                operation: "patching",
+                reason: "TreeTN site indices must have positive dimensions",
+            });
+        }
+        if !subdomain.projector().is_projected_at(&index) {
+            volume *= index.dim as f64;
+        }
+    }
+    if volume.is_finite() {
+        Ok(volume)
+    } else {
+        Err(PartitionedTreeTNError::VolumeOverflow)
+    }
 }
 
 fn checked_product(
@@ -2442,6 +2439,115 @@ where
         });
     }
     Ok(children)
+}
+
+/// Test fixture shared by the patching and lanes truncation suites: a chain of
+/// `n` binary sites joined by unit bonds, every site carrying the entries
+/// `[3.0, 1.0]`.
+///
+/// One patch that projects `k` of these sites leaves `n - k` unprojected binary
+/// sites, so its volume is `2^(n - k)` and its squared norm is a product of
+/// per-site `(3.0 + 1.0)` factors. `n` beyond 63 therefore makes the volume
+/// unrepresentable in `usize` while every tensor of the chain stays rank one.
+#[cfg(test)]
+pub(crate) fn binary_site_chain(
+    n: usize,
+) -> (
+    Vec<DynIndex>,
+    tensor4all_treetn::TreeTN<tensor4all_core::IdxTensor, usize>,
+) {
+    use tensor4all_core::IdxTensor;
+    use tensor4all_treetn::TreeTN;
+
+    let sites: Vec<DynIndex> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
+    let bonds: Vec<DynIndex> = (0..n.saturating_sub(1))
+        .map(|_| DynIndex::new_bond(1).expect("bond dimension 1 is representable"))
+        .collect();
+    let mut tensors = Vec::with_capacity(n);
+    for (position, site) in sites.iter().enumerate() {
+        let mut indices = Vec::with_capacity(3);
+        if position > 0 {
+            indices.push(bonds[position - 1].clone());
+        }
+        indices.push(site.clone());
+        if position + 1 < n {
+            indices.push(bonds[position].clone());
+        }
+        tensors.push(
+            IdxTensor::from_dense(indices, vec![3.0_f64, 1.0])
+                .expect("two entries fit one binary site of unit bonds"),
+        );
+    }
+    let names: Vec<usize> = (0..n).collect();
+    let tree = TreeTN::from_tensors(tensors, names).expect("unit bonds join a chain");
+    (sites, tree)
+}
+
+/// Test fixture shared by the patching and lanes truncation suites: the
+/// [`binary_site_chain`] partition of two patches with disjoint projectors.
+///
+/// Patch `a` projects site 0 to coordinate 0, leaving `n - 1` unprojected
+/// sites (volume `2^(n - 1)`, squared norm `9 * 10^(n - 1)`); patch `b`
+/// projects sites 0 and 1 to coordinate 1, leaving `n - 2` unprojected sites
+/// (volume `2^(n - 2)`, squared norm `10^(n - 2)`). The volumes and squared
+/// norms are exact for every `n`, and the volume ratio `a : b` is `2 : 1`.
+#[cfg(test)]
+pub(crate) fn binary_site_chain_partition(n: usize) -> (Vec<DynIndex>, PartitionedTreeTN<usize>) {
+    let (sites, tree) = binary_site_chain(n);
+    let a = SubDomainTreeTN::new(
+        tree.clone(),
+        Projector::from_pairs([(sites[0].clone(), 0)]).expect("site 0 has coordinate 0"),
+    )
+    .expect("projecting site 0 leaves a chain");
+    let b = SubDomainTreeTN::new(
+        tree,
+        Projector::from_pairs([(sites[0].clone(), 1), (sites[1].clone(), 1)])
+            .expect("sites 0 and 1 have coordinate 1"),
+    )
+    .expect("projecting sites 0 and 1 leaves a chain");
+    let partitioned =
+        PartitionedTreeTN::from_subdomains(vec![a, b]).expect("the projectors are disjoint");
+    (sites, partitioned)
+}
+
+/// Test helper for the [`binary_site_chain_partition`] volume-allocation
+/// suites: asserts that a truncation of the 70-site partition assigns every
+/// patch the budget of the equivalent 6-site partition scaled by `10^64`.
+///
+/// Both partitions have the same volume ratios and the same per-site entries,
+/// so their per-patch budgets may differ only by the squared-norm scale
+/// factor `10^(70 - 6)`, whatever entry point assigned them.
+#[cfg(test)]
+pub(crate) fn assert_binary_chain_budgets_scale(
+    big_sites: &[DynIndex],
+    big: &PartitionedTreeTN,
+    small_sites: &[DynIndex],
+    small: &PartitionedTreeTN,
+) {
+    let big_a =
+        Projector::from_pairs([(big_sites[0].clone(), 0)]).expect("site 0 has coordinate 0");
+    let big_b = Projector::from_pairs([(big_sites[0].clone(), 1), (big_sites[1].clone(), 1)])
+        .expect("sites 0 and 1 have coordinate 1");
+    let small_a =
+        Projector::from_pairs([(small_sites[0].clone(), 0)]).expect("site 0 has coordinate 0");
+    let small_b = Projector::from_pairs([(small_sites[0].clone(), 1), (small_sites[1].clone(), 1)])
+        .expect("sites 0 and 1 have coordinate 1");
+    for (projector, small_projector) in [(&big_a, &small_a), (&big_b, &small_b)] {
+        let big_budget = big
+            .get(projector)
+            .expect("the big partition retains the patch")
+            .budget_squared()
+            .expect("volume allocation assigns a budget");
+        let small_budget = small
+            .get(small_projector)
+            .expect("the small partition retains the patch")
+            .budget_squared()
+            .expect("volume allocation assigns a budget");
+        assert!(
+            (big_budget - small_budget * 1.0e64).abs() <= 1.0e-9 * big_budget,
+            "patch budget {big_budget:e} is not the 6-site budget {small_budget:e} scaled by 1e64"
+        );
+    }
 }
 
 #[cfg(test)]
