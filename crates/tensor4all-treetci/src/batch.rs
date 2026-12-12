@@ -230,6 +230,17 @@ impl<'a> GlobalIndexBatch<'a> {
         })
     }
 
+    /// A batch over storage whose length the caller has already checked to be
+    /// `n_sites * n_points`.
+    pub(crate) fn from_checked(data: &'a [usize], n_sites: usize, n_points: usize) -> Self {
+        debug_assert_eq!(Some(data.len()), n_sites.checked_mul(n_points));
+        Self {
+            data,
+            n_sites,
+            n_points,
+        }
+    }
+
     /// Borrow the raw column-major backing storage.
     pub fn data(&self) -> &'a [usize] {
         self.data

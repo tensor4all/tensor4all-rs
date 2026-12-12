@@ -194,7 +194,8 @@ where
 /// chunking below is the caller's, because the cache does not own the policy
 /// that bounds this scratch buffer.
 ///
-/// The entries are evaluated in calls of at most `chunk_points` entries, so the
+/// The entries are evaluated in calls of at most `chunk_points` entries (one
+/// call for the whole matrix when a structured evaluator runs without a memo), so the
 /// point buffer stays bounded by `n_sites * chunk_points` rather than
 /// `n_sites * n_left * n_right` (gigabytes at a branching vertex).
 /// The values, and their order, do not depend on `chunk_points`.
@@ -271,6 +272,18 @@ where
     // One key per side (or one point buffer) for the whole matrix; the chunks
     // below only address entries.
     let mut sides = execution.candidate_sides(left, right)?;
+    // A structured evaluator without a memo gets the whole matrix as one
+    // `All` request: it blocks internally, so its own scratch bound governs
+    // memory, not this chunk size. A request that falls back to points
+    // assembles at most `EVALUATION_CHUNK_POINTS` of them at a time.
+    let chunk_points = if execution.serves_candidates()
+        && matches!(sides, crate::evaluation::CandidateSides::Points { .. })
+    {
+        crate::batch::checked_batch_len(n_sites, n_points.min(EVALUATION_CHUNK_POINTS))?;
+        n_points
+    } else {
+        chunk_points
+    };
     collect_chunks(
         n_points,
         chunk_points,

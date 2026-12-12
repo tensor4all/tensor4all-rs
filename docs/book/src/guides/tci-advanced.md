@@ -234,6 +234,63 @@ assert!((integral - exact_integral).abs() < 1e-2);
 ```
 
 
+## TreeTCI candidate-matrix evaluation
+
+Every batch TreeTCI evaluates for an edge update, and for a site tensor with two
+or more factors, is a candidate matrix: left candidates times right candidates,
+the two sides together covering each site once. A `TreeTciBatchEvaluator`
+receives those batches as a `CandidateRequest` (the two `CandidateSide`s and
+`CandidateEntries::All` or `Pairs`) through `crossinterpolate2_with_evaluator`,
+`TreeTciEvaluationMemo::optimize_with_evaluator` and
+`TreeTciEvaluationMemo::to_treetn_with_evaluator`. All other batches go to its
+required `evaluate_points`. Without a memo a matrix arrives whole, as `All`;
+with one, each chunk's distinct misses arrive as `Pairs`. A target built from
+tree tensor networks on the same topology can answer a request with
+`TreeTNCachedEvaluator::evaluate_candidates_typed`, which takes the same two
+sides.
+
+The default `evaluate_candidates` assembles the requested points and calls
+`evaluate_points` exactly as the closure entries do, so an evaluator that only
+provides `evaluate_points` reproduces a closure run bit for bit:
+
+```rust
+# use tensor4all_treetci::{
+#     crossinterpolate2, crossinterpolate2_with_evaluator, DefaultProposer, GlobalIndexBatch,
+#     TreeTciBatchEvaluator, TreeTciGraph, TreeTciOptions,
+# };
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn f(batch: GlobalIndexBatch<'_>) -> Vec<f64> {
+    batch
+        .data()
+        .chunks_exact(batch.n_sites())
+        .map(|p| 1.0 / (1.0 + p.iter().sum::<usize>() as f64))
+        .collect()
+}
+
+struct PointsOnly;
+impl TreeTciBatchEvaluator<f64> for PointsOnly {
+    type Error = anyhow::Error;
+    fn evaluate_points(&mut self, batch: GlobalIndexBatch<'_>) -> anyhow::Result<Vec<f64>> {
+        Ok(f(batch))
+    }
+}
+
+let options = TreeTciOptions { seed: Some(1), ..Default::default() };
+let structured = crossinterpolate2_with_evaluator::<f64, _, _, _>(
+    &mut PointsOnly, vec![3; 4], TreeTciGraph::linear_chain(4)?, vec![vec![0; 4]],
+    options.clone(), None, &DefaultProposer, &mut (),
+)?;
+let flat = crossinterpolate2::<f64, _, _, _, _>(
+    |batch| Ok::<_, anyhow::Error>(f(batch)), vec![3; 4], TreeTciGraph::linear_chain(4)?,
+    vec![vec![0; 4]], options, None, &DefaultProposer, &mut (),
+)?;
+assert_eq!(structured.ranks, flat.ranks);
+assert_eq!(structured.errors, flat.errors);
+assert_eq!(structured.evaluation, flat.evaluation);
+# Ok(())
+# }
+```
+
 ## TreeTCI stopping diagnostics
 
 For tree interpolation (`tensor4all-treetci`), `TreeTciOptions::ncheck_history`
