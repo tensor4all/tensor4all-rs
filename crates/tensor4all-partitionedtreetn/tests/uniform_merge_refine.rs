@@ -197,10 +197,10 @@ pub(crate) fn uniform_partition(
     PartitionedTreeTN::from_subdomains(patches).unwrap()
 }
 
-pub(crate) type BitSignature<B> = Vec<(Vec<(usize, usize)>, Vec<Vec<B>>)>;
+type BitSignature<B> = Vec<(Vec<(usize, usize)>, Vec<Vec<B>>)>;
 
 /// Extract bitwise representation of every retained region in canonical order.
-pub(crate) fn result_bit_signature_f64(result: &MergeRefineResult<usize>) -> BitSignature<u64> {
+fn result_bit_signature_f64(result: &MergeRefineResult<usize>) -> BitSignature<u64> {
     let mut out = Vec::new();
     for (proj, terms) in result.regions() {
         assert_eq!(terms.len(), 1);

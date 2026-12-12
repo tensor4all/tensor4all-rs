@@ -12,7 +12,7 @@ use tensor4all_partitionedtreetn::{
         ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
         UniformMergeRefineOptions,
     },
-    PartitionedTreeTN, PartitionedTreeTNError, Projector,
+    PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
 use tensor4all_treetn::LinearOperator;
 
@@ -548,4 +548,185 @@ fn per_cell_volume_budget_rejects_invalid_options() {
         matches!(error, PartitionedTreeTNError::InvalidOptions { .. }),
         "expected InvalidOptions for a propagated-scale preimage, got {error:?}"
     );
+}
+
+#[test]
+fn per_cell_volume_budget_scales_each_reference_by_the_amplification() {
+    // `unitary: false` scales every reference by the operator's Frobenius
+    // norm (here `2`), so each group's reference and budget must carry it.
+    let fixture = mixed_scale_fixture(1.0e-4);
+    let run_frobenius = |preimage: &ReconstructionTarget,
+                         options: &UniformMergeRefineOptions<usize>| {
+        schedule_merge_refine_uniform(
+            preimage,
+            &0,
+            &fixture.op,
+            &fixture.selection,
+            &SubsetOperatorOptions { unitary: false },
+            options,
+        )
+        .unwrap()
+    };
+    let per_cell = run_frobenius(
+        &fixture.preimage,
+        &volume_options(Some(vec![fixture.cell.clone()])),
+    );
+    for value in 0..2 {
+        let alone = run_frobenius(&cell_preimage(&fixture, value), &volume_options(None));
+        assert_eq!(
+            cell_bits(&per_cell, &fixture.cell, value),
+            cell_bits(&alone, &fixture.cell, value),
+            "c = {value}: grouped run differs from the cell run alone"
+        );
+    }
+    let one_group = run_frobenius(&fixture.preimage, &volume_options(Some(Vec::new())));
+    let global = run_frobenius(&fixture.preimage, &volume_options(None));
+    for value in 0..2 {
+        assert_eq!(
+            cell_bits(&one_group, &fixture.cell, value),
+            cell_bits(&global, &fixture.cell, value)
+        );
+    }
+    for (one, whole) in one_group
+        .report()
+        .levels
+        .iter()
+        .zip(&global.report().levels)
+    {
+        assert_eq!(
+            one.allocated_error_squared.to_bits(),
+            whole.allocated_error_squared.to_bits()
+        );
+    }
+}
+
+#[test]
+fn per_cell_volume_budget_reads_the_patch_norms_of_from_partition_on_lanes() {
+    let fixture = mixed_scale_fixture(1.0e-4);
+    let options = volume_options(Some(vec![fixture.cell.clone()]));
+    let serial_target = run(&fixture.preimage, &fixture, &options).unwrap();
+    let lanes_preimage =
+        ReconstructionTarget::from_partition_on_lanes(&mut make_lanes(2), &fixture.partition)
+            .unwrap();
+    let lanes_target = run(&lanes_preimage, &fixture, &options).unwrap();
+    for value in 0..2 {
+        assert!(!cell_bits(&lanes_target, &fixture.cell, value).is_empty());
+        assert_eq!(
+            cell_bits(&lanes_target, &fixture.cell, value),
+            cell_bits(&serial_target, &fixture.cell, value),
+            "c = {value}: from_partition_on_lanes preimage differs from from_partition"
+        );
+    }
+}
+
+/// Tensor-product patches `left(a0, a1) ⊗ right(c, y)` on two nodes
+/// (node 0 holds `a0` and `c`, node 1 holds `a1` and `y`): the left factor is
+/// projected on the selected bit `a0`, the right one on the budget site `c`,
+/// and the `c = 1` right factor is scaled by `weak_scale`. The pairs come in
+/// reverse canonical order, so a patch norm kept in input order would land
+/// on another group's patch.
+struct ProductCells {
+    pairs: Vec<(SubDomainTreeTN<usize>, SubDomainTreeTN<usize>)>,
+    selection: Vec<DynIndex>,
+    cell: DynIndex,
+    op: LinearOperator<IdxTensor, usize>,
+}
+
+fn product_cells(weak_scale: f64) -> ProductCells {
+    let (a0, a1, c, y) = (
+        DynIndex::new_dyn(2),
+        DynIndex::new_dyn(2),
+        DynIndex::new_dyn(2),
+        DynIndex::new_dyn(2),
+    );
+    // Column-major over [a0, a1] and over [c, y]: generic rank-2 profiles.
+    let left_values: Vec<f64> = (0..4usize)
+        .map(|index| (1.7 * index as f64 + 0.3).sin() + 0.4 * (0.9 * (index * index) as f64).cos())
+        .collect();
+    let right_values: Vec<f64> = (0..4usize)
+        .map(|index| {
+            let profile =
+                (2.3 * index as f64 + 0.8).cos() + 0.6 * (1.1 * (index * index) as f64).sin();
+            if index & 1 == 1 {
+                weak_scale * profile
+            } else {
+                profile
+            }
+        })
+        .collect();
+    let left =
+        SubDomainTreeTN::from_treetn(chain_from_dense(&[a0.clone(), a1.clone()], &left_values))
+            .unwrap();
+    let right =
+        SubDomainTreeTN::from_treetn(chain_from_dense(&[c.clone(), y.clone()], &right_values))
+            .unwrap();
+    let mut pairs = Vec::new();
+    for a_value in [1usize, 0] {
+        for c_value in [1usize, 0] {
+            let left_patch = left
+                .project(&Projector::from_pairs([(a0.clone(), a_value)]).unwrap())
+                .unwrap()
+                .unwrap();
+            let right_patch = right
+                .project(&Projector::from_pairs([(c.clone(), c_value)]).unwrap())
+                .unwrap()
+                .unwrap();
+            pairs.push((left_patch, right_patch));
+        }
+    }
+    ProductCells {
+        pairs,
+        selection: vec![a0, a1],
+        cell: c,
+        op: build_diagonal_mpo(2),
+    }
+}
+
+#[test]
+fn per_cell_volume_budget_reads_the_patch_norms_of_from_tensor_products() {
+    let cells = product_cells(1.0e-4);
+    let run_products = |pairs: Vec<(SubDomainTreeTN<usize>, SubDomainTreeTN<usize>)>,
+                        budget_sites: Option<Vec<DynIndex>>| {
+        schedule_merge_refine_uniform(
+            &ReconstructionTarget::from_tensor_products(pairs).unwrap(),
+            &0,
+            &cells.op,
+            &cells.selection,
+            &SubsetOperatorOptions { unitary: true },
+            &volume_options(budget_sites),
+        )
+        .unwrap()
+    };
+    let exact = schedule_merge_refine_uniform(
+        &ReconstructionTarget::from_tensor_products(cells.pairs.clone()).unwrap(),
+        &0,
+        &cells.op,
+        &cells.selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions::default(),
+    )
+    .unwrap();
+    let per_cell = run_products(cells.pairs.clone(), Some(vec![cells.cell.clone()]));
+    for value in 0..2 {
+        let cell_pairs: Vec<_> = cells
+            .pairs
+            .iter()
+            .filter(|(_, right)| right.projector().get(&cells.cell) == Some(value))
+            .cloned()
+            .collect();
+        let alone = run_products(cell_pairs, None);
+        let alone_dense =
+            cell_dense(&alone, &cells.cell, value).expect("the cell alone stores regions");
+        let grouped_dense =
+            cell_dense(&per_cell, &cells.cell, value).expect("the grouped cell stores regions");
+        let exact_norm = cell_dense(&exact, &cells.cell, value)
+            .unwrap()
+            .norm()
+            .unwrap();
+        let difference = grouped_dense.sub(&alone_dense).unwrap().norm().unwrap();
+        assert!(
+            difference <= 1.0e-12 * exact_norm,
+            "c = {value}: grouped cell differs from the cell alone by {difference:e} (norm {exact_norm:e})"
+        );
+    }
 }

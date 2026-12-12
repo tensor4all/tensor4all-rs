@@ -388,7 +388,10 @@ pub struct UniformMergeRefineOptions<V> {
     /// - `Some(vec![])` is one group for the whole output, whose reference
     ///   equals the whole-output one up to the order of the norm
     ///   accumulation (bit for bit for a preimage built by
-    ///   [`ReconstructionTarget::from_partition`]).
+    ///   [`ReconstructionTarget::from_partition`]). One difference remains: a
+    ///   preimage of norm zero is rejected under `None` (the pinned reference
+    ///   scale is zero), while under `Some(sites)` every group gets budget
+    ///   zero and the run drops all of its exactly-zero regions.
     ///
     /// Requires [`MergeBudget::Volume`] with `reference_norm_squared: None`
     /// (a single caller-supplied reference cannot serve every group) and a
