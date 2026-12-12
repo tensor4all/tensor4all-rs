@@ -89,7 +89,9 @@ pub trait TreeTciBatchEvaluator<T> {
     ///
     /// # Errors
     ///
-    /// Whatever the target reports; TreeTCI stops and returns it.
+    /// The implementation's own [`Self::Error`], for example a point the
+    /// target cannot evaluate. TreeTCI stops and returns it as
+    /// [`crate::TreeTciError::Operation`], with this error in the source chain.
     fn evaluate_points(&mut self, batch: GlobalIndexBatch<'_>) -> Result<Vec<T>, Self::Error>;
 
     /// Evaluate the requested entries of one candidate matrix.
@@ -104,9 +106,11 @@ pub trait TreeTciBatchEvaluator<T> {
     ///
     /// # Errors
     ///
-    /// Whatever the target reports; TreeTCI stops and returns it. Returning
-    /// the wrong number of values is refused with the diagnostic of the flat
-    /// path.
+    /// The implementation's own [`Self::Error`], which TreeTCI returns as
+    /// [`crate::TreeTciError::Operation`] with this error in the source chain.
+    /// A value count that differs from [`CandidateRequest::n_entries`] is
+    /// refused as [`crate::TreeTciError::Operation`] with the same diagnostic
+    /// as the flat path.
     fn evaluate_candidates(
         &mut self,
         request: CandidateRequest<'_>,
@@ -270,7 +274,9 @@ impl<'a> CandidateRequest<'a> {
     ///
     /// # Errors
     ///
-    /// The first error `evaluate` returns.
+    /// The first error `evaluate` returns, unchanged. The method adds no error
+    /// of its own: TreeTCI validated the request when it built it, so no
+    /// candidate index is out of bounds.
     ///
     /// # Examples
     ///
