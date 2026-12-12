@@ -33,7 +33,7 @@ use tensor4all_treetn::{
 
 use crate::subset_operator_exact::{complex, dense_reference, random_operator, random_tree, real};
 
-fn make_lanes(count: usize) -> TenferroLanes {
+pub(crate) fn make_lanes(count: usize) -> TenferroLanes {
     let engines = (0..count).map(|_| CpuEngine::serial()).collect();
     TenferroLanes::new(engines).expect("one serial CpuEngine per lane")
 }
@@ -175,7 +175,7 @@ where
 }
 
 /// Partition `state` uniformly across all assignments of `partition_sites`.
-fn uniform_partition(
+pub(crate) fn uniform_partition(
     state: &TreeTN<IdxTensor, usize>,
     partition_sites: &[DynIndex],
 ) -> PartitionedTreeTN<usize> {
@@ -197,10 +197,10 @@ fn uniform_partition(
     PartitionedTreeTN::from_subdomains(patches).unwrap()
 }
 
-type BitSignature<B> = Vec<(Vec<(usize, usize)>, Vec<Vec<B>>)>;
+pub(crate) type BitSignature<B> = Vec<(Vec<(usize, usize)>, Vec<Vec<B>>)>;
 
 /// Extract bitwise representation of every retained region in canonical order.
-fn result_bit_signature_f64(result: &MergeRefineResult<usize>) -> BitSignature<u64> {
+pub(crate) fn result_bit_signature_f64(result: &MergeRefineResult<usize>) -> BitSignature<u64> {
     let mut out = Vec::new();
     for (proj, terms) in result.regions() {
         assert_eq!(terms.len(), 1);
@@ -3478,7 +3478,7 @@ fn uniform_on_lanes_item_sites_validation_errors() {
 
 /// Build a dense-valued state restructured onto a chain with one selected site
 /// per node, so the subset-operator node order matches `selection`.
-fn chain_from_dense(sites: &[DynIndex], values: &[f64]) -> TreeTN<IdxTensor, usize> {
+pub(crate) fn chain_from_dense(sites: &[DynIndex], values: &[f64]) -> TreeTN<IdxTensor, usize> {
     let dense = IdxTensor::from_dense(sites.to_vec(), values.to_vec()).unwrap();
     let tree = TreeTN::from_tensors(vec![dense], vec![0usize]).unwrap();
     let mut target = SiteIndexNetwork::new();
@@ -3498,7 +3498,7 @@ fn chain_from_dense(sites: &[DynIndex], values: &[f64]) -> TreeTN<IdxTensor, usi
 /// A diagonal bond-1 subset operator: each output site copies its input site,
 /// so the transformed output of a patch is the patch itself and peaked inputs
 /// stay peaked while background inputs stay negligible.
-fn build_diagonal_mpo(n_sites: usize) -> LinearOperator<IdxTensor, usize> {
+pub(crate) fn build_diagonal_mpo(n_sites: usize) -> LinearOperator<IdxTensor, usize> {
     let bonds: Vec<DynIndex> = (0..n_sites.saturating_sub(1))
         .map(|_| DynIndex::new_dyn(1))
         .collect();
@@ -3582,7 +3582,7 @@ fn peak_background_fixture() -> (
 
 /// Relative squared discarded-tail policy at `cutoff`, the per-tree baseline
 /// the volume budget replaces.
-fn relative_tail_policy(cutoff: f64) -> TruncationOptions {
+pub(crate) fn relative_tail_policy(cutoff: f64) -> TruncationOptions {
     TruncationOptions::default().with_svd_policy(
         SvdTruncationPolicy::new(cutoff)
             .with_squared_values()

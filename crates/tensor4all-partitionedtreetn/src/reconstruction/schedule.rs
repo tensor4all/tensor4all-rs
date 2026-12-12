@@ -403,7 +403,10 @@ pub struct MergeRefineLevelReport {
     pub allocated_error: f64,
     /// Absolute squared discarded-weight budget of this level, `cutoff · ‖F‖²`,
     /// under the uniform scheduler's volume merge budget
-    /// ([`MergeBudget::Volume`]); zero for every other policy. It is in squared
+    /// ([`MergeBudget::Volume`]): with
+    /// [`UniformMergeRefineOptions::merge_budget_sites`], the sum of
+    /// `cutoff · ‖F_g‖²` over the budget groups with a planned region at this
+    /// level. Zero for every other policy. It is in squared
     /// norm units and its rule is best effort, so it bounds neither
     /// `error_bound` nor `error_bound²`.
     pub allocated_error_squared: f64,

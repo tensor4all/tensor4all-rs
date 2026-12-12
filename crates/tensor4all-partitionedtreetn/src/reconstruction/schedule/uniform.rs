@@ -120,6 +120,15 @@ pub enum AxisOrder {
 /// [`truncate_adaptive`](crate::truncate_adaptive), the rule is best effort:
 /// reusing the whole threshold across bonds bounds no global error.
 ///
+/// One reference for the whole output lets strong output cells set the scale
+/// of weak ones, so a weak but nonzero cell can fall below its volume share and
+/// be dropped. [`UniformMergeRefineOptions::merge_budget_sites`] splits the
+/// output into budget groups instead, each with its own a-priori reference
+/// `‖F_g‖` and its own volume total `V_g`:
+/// `B_r = cutoff · ‖F_g‖² · V_r / V_g`, the rule
+/// [`truncate_adaptive_with_budget_sites`](crate::truncate_adaptive_with_budget_sites)
+/// applies to assembled outputs.
+///
 /// Valid only with [`OperatorApplication::Exact`]; combining it with
 /// [`OperatorApplication::Certified`] is rejected with
 /// [`PartitionedTreeTNError::InvalidOptions`], because a certified run
@@ -133,10 +142,9 @@ pub enum AxisOrder {
 ///     MergeBudget, UniformMergeRefineOptions,
 /// };
 ///
-/// assert_eq!(
-///     UniformMergeRefineOptions::<usize>::default().merge_budget,
-///     MergeBudget::Norm
-/// );
+/// let options = UniformMergeRefineOptions::<usize>::default();
+/// assert_eq!(options.merge_budget, MergeBudget::Norm);
+/// assert!(options.merge_budget_sites.is_none());
 /// let volume = MergeBudget::Volume {
 ///     cutoff: 1.0e-12,
 ///     reference_norm_squared: Some(4.0),
@@ -162,7 +170,10 @@ pub enum MergeBudget {
         cutoff: f64,
         /// A-priori reference squared norm `‖F‖²` of the total output, finite
         /// and positive; `None` pins
-        /// `reference_scale² = (amplification · preimage reference scale)²`.
+        /// `reference_scale² = (amplification · preimage reference scale)²`,
+        /// or one such reference per budget group when
+        /// [`UniformMergeRefineOptions::merge_budget_sites`] is set (which
+        /// requires `None`).
         reference_norm_squared: Option<f64>,
     },
 }
@@ -344,6 +355,49 @@ pub struct UniformMergeRefineOptions<V> {
     /// [`MergeRefineReport::error_bound`] only when `compute_error_bound` is
     /// `true`.
     pub merge_budget: MergeBudget,
+    /// Budget groups of a [`MergeBudget::Volume`] run, named by spectator
+    /// sites; `None` (the default) keeps one reference for the whole output.
+    ///
+    /// With `Some(sites)`, the preimage patches that share their coordinates
+    /// on `sites` form one budget group `g` (for example one component and
+    /// time-region cell of a matrix-valued function), and each group pins its own a-priori
+    /// reference `‖F_g‖ = amplification · ‖preimage_g‖`, the Euclidean norm of
+    /// its measured preimage patch norms times the operator's amplification
+    /// factor (the whole-output reference is the same rule over all patches).
+    /// A level then gives region `r` of group `g` the budget
+    /// `B_r = cutoff · ‖F_g‖² · V_r / V_g`, where `V_g` is the total volume of
+    /// the group's planned regions at that level, so each group's region
+    /// budgets sum to `cutoff · ‖F_g‖²` per level and
+    /// [`MergeRefineLevelReport::allocated_error_squared`] reports their sum.
+    ///
+    /// - Budget groups are independent of job grouping: every butterfly job of
+    ///   every group stays one job of the same schedule, and the lane bundling
+    ///   chosen by `item_sites` of
+    ///   [`schedule_merge_refine_uniform_on_lanes`] does not change any budget.
+    /// - `sites` need not name every projected spectator site: a projected
+    ///   spectator site left out (for example the bits of a spatial axis that
+    ///   this pass does not transform) varies inside a group, whose volume
+    ///   total covers it.
+    /// - Output selection (`merge_refine.output_regions` or
+    ///   `output_regions_by_spectator`) keeps the a-priori reference of the
+    ///   whole group and splits its budget over the planned regions only, as
+    ///   the whole-output reference does.
+    /// - A group whose preimage is exactly zero gets budget zero; its merges
+    ///   keep every nonzero singular value and its zero regions are dropped.
+    ///   Groups without a planned region need no budget.
+    /// - `Some(vec![])` is one group for the whole output, whose reference
+    ///   equals the whole-output one up to the order of the norm
+    ///   accumulation (bit for bit for a preimage built by
+    ///   [`ReconstructionTarget::from_partition`]).
+    ///
+    /// Requires [`MergeBudget::Volume`] with `reference_norm_squared: None`
+    /// (a single caller-supplied reference cannot serve every group) and a
+    /// preimage with measured patch norms (built by
+    /// [`ReconstructionTarget::from_partition`],
+    /// [`ReconstructionTarget::from_partition_on_lanes`] or
+    /// [`ReconstructionTarget::from_tensor_products`]). Every site must be a
+    /// spectator site projected by every preimage patch, as `item_sites` must.
+    pub merge_budget_sites: Option<Vec<DynIndex>>,
     /// Optional per-spectator output-region filter.
     ///
     /// When `Some(map)`, each disjoint spectator cell is looked up in `map` by
@@ -388,6 +442,7 @@ impl<V> Default for UniformMergeRefineOptions<V> {
             truncation: TruncationOptions::default(),
             compute_error_bound: true,
             merge_budget: MergeBudget::Norm,
+            merge_budget_sites: None,
             output_regions_by_spectator: None,
             tolerance: None,
             axis_order: AxisOrder::Fused,
@@ -404,10 +459,12 @@ impl<V> UniformMergeRefineOptions<V> {
     /// per-axis bit lengths `axis_lengths`.
     ///
     /// Checks `merge_refine.merge_policy`, `merge_refine.application` /
-    /// `tolerance` / `compute_error_bound`, `contraction`, `truncation`,
+    /// `tolerance` / `compute_error_bound`, `merge_budget` and whether
+    /// `merge_budget_sites` may be set with it, `contraction`, `truncation`,
     /// `merge_refine.output_depth`, and `merge_refine.output_regions`
     /// (including mutual exclusion with `output_regions_by_spectator`). Does
-    /// not inspect `axis_order` or any preimage/spectator geometry.
+    /// not inspect `axis_order`, the sites of `merge_budget_sites`, or any
+    /// preimage/spectator geometry.
     ///
     /// # Errors
     ///
@@ -1041,19 +1098,24 @@ where
 /// Static, lane-independent volume-weighted merge budget plan for
 /// [`MergeBudget::Volume`] runs.
 ///
-/// Every child region at a level fixes the same per-axis output prefix depth,
-/// so all planned regions at a level share one free-output-bit factor and the
-/// volume share of region `r` in spectator cell `s` reduces to
-/// `V_r / V = vol_s / Σ_{s'} count_{slot, s'} · vol_{s'}`, where
-/// `count_{slot, s'}` is the number of planned regions of cell `s'` at level
-/// `slot`. The regions at a level are disjoint, so their region budgets
-/// `B_r = cutoff · ‖F‖² · V_r / V` sum to the level total `cutoff · ‖F‖²`.
-/// Region `r` is built by one job per planned parent sibling group, and each of
-/// its `J` jobs gets the equal share `B_r / J`, the split the certified
-/// allowance uses, so the job budgets of a level also sum to `cutoff · ‖F‖²`.
+/// Every spectator cell belongs to one budget group `g` with its own budget
+/// `cutoff · ‖F_g‖²` per level ([`VolumeBudgetGroups`]); without
+/// [`UniformMergeRefineOptions::merge_budget_sites`] the whole output is one
+/// group. Every child region at a level fixes the same per-axis output prefix
+/// depth, so all planned regions at a level share one free-output-bit factor
+/// and the volume share of region `r` in spectator cell `s` of group `g`
+/// reduces to `V_r / V_g = vol_s / Σ_{s' ∈ g} count_{slot, s'} · vol_{s'}`,
+/// where `count_{slot, s'}` is the number of planned regions of cell `s'` at
+/// level `slot`. The regions at a level are disjoint, so the region budgets
+/// `B_r = cutoff · ‖F_g‖² · V_r / V_g` of a group sum to its level total
+/// `cutoff · ‖F_g‖²`. Region `r` is built by one job per planned parent
+/// sibling group, and each of its `J` jobs gets the equal share `B_r / J`, the
+/// split the certified allowance uses, so the job budgets of a group's level
+/// also sum to `cutoff · ‖F_g‖²`.
 struct MergeVolumePlan {
-    /// `cutoff · ‖F‖²`: the per-level total budget the volume shares split.
-    global_budget_squared: f64,
+    /// Per level, the total budget its regions share: the sum of
+    /// `cutoff · ‖F_g‖²` over the budget groups with a planned region there.
+    level_budgets_squared: Vec<f64>,
     /// Per level, the region budget `B_r` of each spectator cell's regions;
     /// empty when the level plans no region.
     region_budgets_squared: Vec<HashMap<usize, f64>>,
@@ -1161,10 +1223,97 @@ where
     Ok(volume)
 }
 
+/// The budget groups of a [`MergeBudget::Volume`] run: the group of every
+/// spectator cell of the schedule geometry, and each group's a-priori squared
+/// budget per level `cutoff · ‖F_g‖²`.
+struct VolumeBudgetGroups {
+    /// Budget group of each spectator cell, indexed like
+    /// `ScheduleGeometry::spectators`.
+    group_of_spectator: Vec<usize>,
+    /// `cutoff · ‖F_g‖²` of each budget group `g`.
+    budgets_squared: Vec<f64>,
+}
+
+impl VolumeBudgetGroups {
+    /// One group for the whole output, with the per-level budget
+    /// `budget_squared = cutoff · ‖F‖²`.
+    fn whole_output(spectator_count: usize, budget_squared: f64) -> Self {
+        Self {
+            group_of_spectator: vec![0; spectator_count],
+            budgets_squared: vec![budget_squared],
+        }
+    }
+
+    /// One group per distinct coordinate of the preimage patches on the
+    /// resolved [`UniformMergeRefineOptions::merge_budget_sites`], each with
+    /// its own a-priori reference: the Euclidean norm of the group's preimage
+    /// patch norms (accumulated in canonical patch order) times the operator
+    /// `amplification`, as the whole-output reference pins
+    /// `amplification · preimage.reference_scale()`. A group whose preimage is
+    /// zero gets budget zero, so its merges keep every nonzero singular value
+    /// and its exactly-zero regions are dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::InvalidOptions`] when the preimage
+    /// carries no measured patch norms or a spectator cell matches no group,
+    /// [`PartitionedTreeTNError::InvalidItemSites`] when a patch or spectator
+    /// cell leaves a budget site free, and
+    /// [`PartitionedTreeTNError::NonFiniteAdaptiveValue`] when a reference or
+    /// budget is not finite.
+    fn per_budget_site_cell<V>(
+        preimage: &ReconstructionTarget<V>,
+        geometry: &ScheduleGeometry,
+        resolved_budget_sites: &[(V, usize, DynIndex)],
+        amplification: f64,
+        cutoff: f64,
+    ) -> Result<Self>
+    where
+        V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    {
+        let patch_norms = preimage.patch_norms().ok_or_else(|| {
+            invalid(
+                "merge_budget_sites needs a preimage with measured patch norms; build it with from_partition, from_partition_on_lanes or from_tensor_products",
+            )
+        })?;
+        let mut group_scales: BTreeMap<LogicalKey<V>, f64> = BTreeMap::new();
+        for (projector, &norm) in preimage.patch_projectors().zip(patch_norms) {
+            let scale = group_scales
+                .entry(item_group_key(projector, resolved_budget_sites)?)
+                .or_insert(0.0);
+            *scale = finite(scale.hypot(norm))?;
+        }
+        let keys: Vec<LogicalKey<V>> = group_scales.keys().cloned().collect();
+        let budgets_squared = group_scales
+            .values()
+            .map(|&preimage_scale| {
+                let scale = finite(amplification * preimage_scale)?;
+                finite(cutoff * finite(scale * scale)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let group_of_spectator = geometry
+            .spectators
+            .iter()
+            .map(|cell| {
+                let key = item_group_key(cell, resolved_budget_sites)?;
+                keys.binary_search(&key).map_err(|_| {
+                    invalid(
+                        "a spectator cell matches no budget group of merge_budget_sites; pass sites every preimage patch projects",
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            group_of_spectator,
+            budgets_squared,
+        })
+    }
+}
+
 /// Plan the per-region and per-job volume-weighted budgets of a
 /// [`MergeBudget::Volume`] run from `geometry`, `filter`, the Stage 0 level
-/// map, and the caller's a-priori reference squared norm, independent of lane
-/// count and spectator batching.
+/// map, and the budget groups with their a-priori squared budgets,
+/// independent of lane count, spectator batching and job grouping.
 ///
 /// A spectator cell's free-spectator volume is measured once from the site
 /// indices of any of its Stage 0 images and the cell projector
@@ -1174,7 +1323,7 @@ fn plan_merge_volume_budgets<V>(
     output_depth: usize,
     filter: &OutputFilter,
     stage0_level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
-    global_budget_squared: f64,
+    groups: &VolumeBudgetGroups,
 ) -> Result<MergeVolumePlan>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -1192,14 +1341,22 @@ where
             );
         }
     }
+    let group_of = |spectator: usize| {
+        groups
+            .group_of_spectator
+            .get(spectator)
+            .copied()
+            .ok_or_else(|| invalid("a planned butterfly spectator has no volume budget group"))
+    };
     let mut region_budgets_squared = Vec::with_capacity(output_depth);
+    let mut level_budgets_squared = Vec::with_capacity(output_depth);
     for regions in &walk.planned_regions {
         let mut per_cell_counts: BTreeMap<usize, f64> = BTreeMap::new();
         for region in regions {
             *per_cell_counts.entry(region.spectator).or_insert(0.0) += 1.0;
         }
-        let mut cells: Vec<(usize, f64)> = Vec::with_capacity(per_cell_counts.len());
-        let mut total = 0.0_f64;
+        let mut cells: Vec<(usize, usize, f64)> = Vec::with_capacity(per_cell_counts.len());
+        let mut group_totals = vec![0.0_f64; groups.budgets_squared.len()];
         for (spectator, count) in &per_cell_counts {
             let volume = spectator_volumes
                 .get(spectator)
@@ -1209,19 +1366,32 @@ where
                         "a planned butterfly spectator has no Stage 0 volume in the volume merge budget",
                     )
                 })?;
-            total = finite(total + count * volume)?;
-            cells.push((*spectator, volume));
+            let group = group_of(*spectator)?;
+            group_totals[group] = finite(group_totals[group] + count * volume)?;
+            cells.push((*spectator, group, volume));
         }
         let mut budgets = HashMap::with_capacity(cells.len());
-        for (spectator, volume) in cells {
+        for &(spectator, group, volume) in &cells {
+            let total = group_totals[group];
             if total > 0.0 {
-                budgets.insert(spectator, finite(global_budget_squared * volume / total)?);
+                budgets.insert(
+                    spectator,
+                    finite(groups.budgets_squared[group] * volume / total)?,
+                );
+            }
+        }
+        let mut level_budget_squared = 0.0_f64;
+        for (group, &total) in group_totals.iter().enumerate() {
+            if total > 0.0 {
+                level_budget_squared =
+                    finite(level_budget_squared + groups.budgets_squared[group])?;
             }
         }
         region_budgets_squared.push(budgets);
+        level_budgets_squared.push(level_budget_squared);
     }
     Ok(MergeVolumePlan {
-        global_budget_squared,
+        level_budgets_squared,
         region_budgets_squared,
         planned_regions: walk.planned_regions,
         planned_parent_inputs: walk.planned_parent_inputs,
@@ -1236,6 +1406,8 @@ struct ValidatedUniformPlan<V> {
     application: UniformApplication,
     is_empty: bool,
     resolved_item_sites: Option<Vec<(V, usize, DynIndex)>>,
+    /// Resolved [`UniformMergeRefineOptions::merge_budget_sites`].
+    resolved_budget_sites: Option<Vec<(V, usize, DynIndex)>>,
 }
 
 /// One independent butterfly job at a given level: restrict `siblings` (already
@@ -1447,6 +1619,24 @@ fn validate_merge_budget<V>(
     application: UniformApplication,
     options: &UniformMergeRefineOptions<V>,
 ) -> Result<()> {
+    if options.merge_budget_sites.is_some() {
+        match options.merge_budget {
+            MergeBudget::Norm => {
+                return Err(invalid(
+                    "merge_budget_sites groups the budgets of MergeBudget::Volume only; set merge_budget to MergeBudget::Volume or pass merge_budget_sites: None",
+                ));
+            }
+            MergeBudget::Volume {
+                reference_norm_squared: Some(_),
+                ..
+            } => {
+                return Err(invalid(
+                    "merge_budget_sites pins one reference per budget group, so a whole-output reference_norm_squared cannot apply; pass reference_norm_squared: None",
+                ));
+            }
+            MergeBudget::Volume { .. } => {}
+        }
+    }
     let MergeBudget::Volume {
         cutoff,
         reference_norm_squared,
@@ -1625,6 +1815,13 @@ where
     };
     let is_empty = preimage.patch_projectors().next().is_none();
     let resolved_item_sites = validate_uniform_item_sites(preimage, selection, item_sites)?;
+    let resolved_budget_sites =
+        validate_uniform_item_sites(preimage, selection, options.merge_budget_sites.as_deref())?;
+    if resolved_budget_sites.is_some() && preimage.patch_norms().is_none() {
+        return Err(invalid(
+            "merge_budget_sites pins each budget group's reference from measured patch norms, which a target built by ReconstructionTarget::from_subset_operator does not carry; build the preimage with from_partition, from_partition_on_lanes or from_tensor_products",
+        ));
+    }
     Ok(ValidatedUniformPlan {
         geometry,
         output_depth,
@@ -1632,6 +1829,7 @@ where
         application,
         is_empty,
         resolved_item_sites,
+        resolved_budget_sites,
     })
 }
 
@@ -2475,7 +2673,11 @@ where
 /// invalid `Certified` options (`share` outside `(0, 1]`, missing/invalid
 /// `tolerance`, `tolerance` set with `Exact`, `compute_error_bound == false`
 /// with `Certified` merge truncation, non-chain preimage, or unreachable leaf
-/// budget), invalid truncation/contraction/depth/region/coverage options,
+/// budget), invalid truncation/contraction/depth/region/coverage options, an
+/// invalid `merge_budget` or `merge_budget_sites` combination,
+/// [`PartitionedTreeTNError::ItemSitesNotSpectators`] or
+/// [`PartitionedTreeTNError::InvalidItemSites`] when `merge_budget_sites`
+/// names a selected site or one not projected by every preimage patch,
 /// [`PartitionedTreeTNError::InvalidCenter`] when `center` is absent,
 /// [`PartitionedTreeTNError::CertifiedMemoryLimit`] when a certified leaf
 /// exceeds `memory_limit`,
@@ -2641,10 +2843,10 @@ where
 /// # Errors
 ///
 /// Returns [`PartitionedTreeTNError::ItemSitesNotSpectators`] when `item_sites`
-/// names a transformed-axis (`selection`) site;
-/// [`PartitionedTreeTNError::InvalidItemSites`] when `item_sites` names a site
+/// or `options.merge_budget_sites` names a transformed-axis (`selection`) site;
+/// [`PartitionedTreeTNError::InvalidItemSites`] when either names a site
 /// outside the layout or not projected by every preimage patch;
-/// [`PartitionedTreeTNError::SiteIndexMismatch`] when an `item_sites` index has
+/// [`PartitionedTreeTNError::SiteIndexMismatch`] when an index of either has
 /// a dimension different from the layout;
 /// [`PartitionedTreeTNError::InvalidOptions`] when
 /// `options.axis_order != AxisOrder::Fused` ([`AxisOrder::Sequential`] is not
@@ -2656,8 +2858,13 @@ where
 /// `share` outside `(0, 1]`, when `compute_error_bound` is `false` with
 /// `Certified` merge truncation, when `Certified` is requested on a non-chain
 /// preimage or a leaf cannot meet its budget at full rank,
-/// for invalid truncation or contraction options, a non-binary or empty
-/// selection, an `output_depth` above the longest coordinate group, invalid
+/// for invalid truncation or contraction options, an invalid
+/// [`MergeBudget::Volume`] (with [`OperatorApplication::Certified`], or a
+/// negative or non-finite `cutoff` or `reference_norm_squared`, or a zero
+/// whole-output reference), `options.merge_budget_sites` set without
+/// [`MergeBudget::Volume`], with `reference_norm_squared`, or on a preimage
+/// built by [`ReconstructionTarget::from_subset_operator`], a non-binary or
+/// empty selection, an `output_depth` above the longest coordinate group, invalid
 /// `coordinate_groups`, `output_regions`, or `output_regions_by_spectator`
 /// (including setting both `output_regions` and `output_regions_by_spectator`,
 /// or a spectator key constraining selected axes), `max_work_items` below the
@@ -2929,24 +3136,39 @@ where
                 reference_norm_squared,
             },
         ) => {
-            let reference = match reference_norm_squared {
-                Some(value) => value,
+            let groups = match &plan.resolved_budget_sites {
                 None => {
-                    let pinned = finite(scale * scale)?;
-                    if !pinned.is_finite() || pinned <= 0.0 {
-                        return Err(invalid(
-                            "MergeBudget::Volume needs a positive reference squared norm, but the pinned reference scale is zero; pass reference_norm_squared explicitly",
-                        ));
-                    }
-                    pinned
+                    let reference = match reference_norm_squared {
+                        Some(value) => value,
+                        None => {
+                            let pinned = finite(scale * scale)?;
+                            if !pinned.is_finite() || pinned <= 0.0 {
+                                return Err(invalid(
+                                    "MergeBudget::Volume needs a positive reference squared norm, but the pinned reference scale is zero; pass reference_norm_squared explicitly",
+                                ));
+                            }
+                            pinned
+                        }
+                    };
+                    VolumeBudgetGroups::whole_output(
+                        plan.geometry.spectators.len(),
+                        finite(cutoff * reference)?,
+                    )
                 }
+                Some(resolved) => VolumeBudgetGroups::per_budget_site_cell(
+                    preimage,
+                    &plan.geometry,
+                    resolved,
+                    amplification,
+                    cutoff,
+                )?,
             };
             Some(plan_merge_volume_budgets(
                 &plan.geometry,
                 plan.output_depth,
                 &plan.filter,
                 &level,
-                finite(cutoff * reference)?,
+                &groups,
             )?)
         }
         _ => None,
@@ -3160,20 +3382,14 @@ where
             } else {
                 (0.0, 0.0, 0.0, 0.0, 0.0)
             };
-        // The volume budget splits its whole per-level total `cutoff · ‖F‖²`
-        // over the level's planned regions. It is a squared discarded-weight
-        // quantity, so it is reported apart from the L2 allowance fields.
-        let allocated_error_squared = match &volume_plan {
-            Some(volume)
-                if volume
-                    .region_budgets_squared
-                    .get(slot)
-                    .is_some_and(|budgets| !budgets.is_empty()) =>
-            {
-                volume.global_budget_squared
-            }
-            _ => 0.0,
-        };
+        // The volume budget splits each budget group's per-level total
+        // `cutoff · ‖F_g‖²` over the group's planned regions of the level. It
+        // is a squared discarded-weight quantity, so it is reported apart from
+        // the L2 allowance fields.
+        let allocated_error_squared = volume_plan
+            .as_ref()
+            .and_then(|volume| volume.level_budgets_squared.get(slot).copied())
+            .unwrap_or(0.0);
         level_reports.push(MergeRefineLevelReport {
             level: slot + 1,
             merging_levels_left: None,
