@@ -609,6 +609,49 @@ fn tensor_like_default_factorize_probe_columns_incremental_stacks_and_factorizes
 }
 
 #[test]
+fn tensor_like_default_probe_batch_growth_delegates_to_the_borrowed_methods() {
+    let row = DynIndex::new_dyn(2);
+    let batch = DynIndex::new_dyn(2);
+    let sketch = DefaultOnlyTensor {
+        indices: vec![row.clone(), batch.clone()],
+        data: vec![1.0, 0.0, 0.0, 1.0],
+    };
+    let left = std::slice::from_ref(&row);
+
+    // First step: the default delegates to `factorize_probe_batch_incremental`,
+    // whose default factorizes from scratch and keeps the left factor.
+    let growth = <DefaultOnlyTensor as TensorFactorizationLike>::grow_probe_batch(
+        None, &sketch, &batch, left,
+    )
+    .unwrap();
+    assert_eq!(growth.rank, 1);
+    let left_factor = growth.left().expect("default growth keeps Q materialized");
+    assert_eq!(
+        left_factor.indices,
+        vec![row.clone(), growth.bond_index.clone()]
+    );
+
+    // `finish_probe_batch` returns the wrapped factorization unchanged.
+    let finished =
+        <DefaultOnlyTensor as TensorFactorizationLike>::finish_probe_batch(growth.clone(), left)
+            .unwrap();
+    assert_eq!(finished.rank, 1);
+    assert_eq!(finished.bond_index, growth.bond_index);
+    assert_eq!(finished.right.indices, growth.right.indices);
+
+    // Growth from a previous step needs the borrowed method's incremental
+    // support, which the trait default does not provide.
+    let error = <DefaultOnlyTensor as TensorFactorizationLike>::grow_probe_batch(
+        Some(growth),
+        &sketch,
+        &batch,
+        left,
+    )
+    .unwrap_err();
+    assert!(matches!(error, FactorizeError::UnsupportedStorage(_)));
+}
+
+#[test]
 fn tensor_like_default_src_error_estimate_reports_unsupported_storage() {
     let tensor = DefaultOnlyTensor {
         indices: Vec::new(),
@@ -957,6 +1000,10 @@ fn tensor_like_default_context_seam_reports_unsupported() {
         &context,
     )
     .unwrap_err();
+    assert!(matches!(error, FactorizeError::UnsupportedStorage(_)));
+    let error =
+        DefaultOnlyTensor::grow_probe_batch_in(None, &tensor, &DynIndex::new_dyn(1), &[], &context)
+            .unwrap_err();
     assert!(matches!(error, FactorizeError::UnsupportedStorage(_)));
 }
 

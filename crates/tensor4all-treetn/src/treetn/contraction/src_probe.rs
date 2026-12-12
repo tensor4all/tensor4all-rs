@@ -867,7 +867,7 @@ where
     loop {
         let (batch_tensor, batch_index) = make_batch(previous_width, width - previous_width)?;
         let factorized = ops
-            .factorize_batch(previous.as_ref(), &batch_tensor, &batch_index, left_indices)
+            .factorize_batch(previous.take(), &batch_tensor, &batch_index, left_indices)
             .map_err(|error| anyhow::anyhow!("contract_src: {label} QR failed: {error}"))?;
         let saturated = factorized.rank < width || width == maximum_width;
         let stop = if src_options.rtol.is_none() || saturated {
@@ -893,6 +893,9 @@ where
                 .min(maximum_width);
             continue;
         }
+        let factorized = ops
+            .finish_batch(factorized, left_indices)
+            .map_err(|error| anyhow::anyhow!("contract_src: {label} QR failed: {error}"))?;
         return Ok((factorized.left, factorized.bond_index));
     }
 }

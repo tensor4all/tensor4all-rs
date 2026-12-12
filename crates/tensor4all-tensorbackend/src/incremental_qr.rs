@@ -15,7 +15,10 @@ use crate::backend::{
     qr_backend, src_error_estimate, src_error_estimate_from_inverse_adjoint, src_inverse_adjoint,
     BackendLinalgError, BackendLinalgScalar, MatrixTriangularSolveScalar,
 };
-use crate::matrix::{mat_mul, Matrix, MatrixScalar};
+use crate::matrix::{mat_mul, mat_mul_strided_rhs, Matrix, MatrixScalar};
+
+mod workspace;
+use workspace::GrowthMatrix;
 
 /// Scalar operations required by [`IncrementalQr`].
 ///
@@ -89,18 +92,31 @@ impl IncrementalQrScalar for Complex64 {
 /// ```
 #[derive(Debug, Clone)]
 pub struct IncrementalQr<T> {
+    /// Thin `Q`; appended columns extend the flat column-major buffer in
+    /// place, reusing its spare `Vec` capacity.
     q: Matrix<T>,
-    r: Matrix<T>,
-    /// `R^{-†}` for the current square full-rank QR block. `None` denotes a
-    /// rank-deficient or rectangular state for which the Appendix C estimate
-    /// is not defined.
-    inverse_adjoint: Option<Matrix<T>>,
+    /// Upper-trapezoidal `R` in a private growth workspace with spare row
+    /// capacity, so an append writes only the new block (#696).
+    r: GrowthMatrix<T>,
+    /// `R^{-†}` for the current square full-rank QR block, in the same growth
+    /// workspace. `None` denotes a rank-deficient or rectangular state for
+    /// which the Appendix C estimate is not defined.
+    inverse_adjoint: Option<GrowthMatrix<T>>,
 }
 
 impl<T> IncrementalQr<T>
 where
     T: IncrementalQrScalar,
 {
+    fn from_compact_factors(q: Matrix<T>, r: Matrix<T>) -> Self {
+        let inverse_adjoint = try_inverse_adjoint(&r).map(GrowthMatrix::from_matrix);
+        Self {
+            q,
+            r: GrowthMatrix::from_matrix(r),
+            inverse_adjoint,
+        }
+    }
+
     /// Resume an incremental QR update from compatible thin factors.
     ///
     /// # Arguments
@@ -157,12 +173,7 @@ where
         let (q, q_r) = factorize_backend(q)?;
         let r = mat_mul(&q_r, &r)
             .map_err(|error| anyhow!("incremental QR factor conversion failed: {error}"))?;
-        let inverse_adjoint = try_inverse_adjoint(&r);
-        Ok(Self {
-            q,
-            r,
-            inverse_adjoint,
-        })
+        Ok(Self::from_compact_factors(q, r))
     }
 
     /// Factorize a non-empty tall-or-square matrix into thin `Q` and square `R`.
@@ -207,12 +218,7 @@ where
         }
 
         let (q, r) = factorize_backend(input)?;
-        let inverse_adjoint = try_inverse_adjoint(&r);
-        Ok(Self {
-            q,
-            r,
-            inverse_adjoint,
-        })
+        Ok(Self::from_compact_factors(q, r))
     }
 
     /// Append a column block using the existing QR state.
@@ -332,30 +338,38 @@ where
             .into());
         }
 
-        let r = assemble_r(&self.r, &projection, &appended_r)?;
         let new_rank = old_rank
             .checked_add(appended_rank)
             .ok_or_else(|| anyhow!("incremental QR rank overflow"))?;
-        let new_column_count = r.ncols();
-        let inverse_adjoint = if new_rank == new_column_count {
-            if old_rank == old_column_count {
-                if let Some(previous) = self.inverse_adjoint.as_ref() {
-                    Some(update_inverse_adjoint(previous, &projection, &appended_r)?)
-                } else {
-                    try_inverse_adjoint(&r)
-                }
-            } else {
-                try_inverse_adjoint(&r)
-            }
-        } else {
+        let new_column_count = old_column_count
+            .checked_add(appended_rank)
+            .ok_or_else(|| anyhow!("incremental QR R column count overflow"))?;
+        let square = new_rank == new_column_count;
+
+        // Every fallible backend step runs before the state is mutated.
+        let inverse_adjoint_update = match self.inverse_adjoint.as_ref() {
+            Some(previous) if square && old_rank == old_column_count => Some(
+                inverse_adjoint_update_blocks(previous, &projection, &appended_r)?,
+            ),
+            _ => None,
+        };
+
+        append_r_block(&mut self.r, &projection, &appended_r)?;
+        self.inverse_adjoint = if !square {
             None
+        } else if let Some((residual_inverse_adjoint, lower)) = inverse_adjoint_update {
+            let mut inverse_adjoint = self.inverse_adjoint.take().ok_or_else(|| {
+                anyhow!("incremental QR inverse-adjoint state disappeared during update")
+            })?;
+            append_inverse_adjoint_block(&mut inverse_adjoint, &residual_inverse_adjoint, &lower)?;
+            Some(inverse_adjoint)
+        } else {
+            try_inverse_adjoint(&self.r.to_matrix()).map(GrowthMatrix::from_matrix)
         };
 
         self.q
             .append_columns(&appended_q)
             .map_err(|error| anyhow!("incremental QR Q append failed: {error}"))?;
-        self.r = r;
-        self.inverse_adjoint = inverse_adjoint;
         Ok(())
     }
 
@@ -372,22 +386,10 @@ where
             )
             .into());
         }
-        let new_column_count = self
-            .r
-            .ncols()
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("incremental QR column count overflow"))?;
-        let mut r = Matrix::try_zeros(self.r.nrows(), new_column_count)
-            .map_err(|error| anyhow!("incremental QR R allocation failed: {error}"))?;
-        for column in 0..self.r.ncols() {
-            for row in 0..self.r.nrows() {
-                r[[row, column]] = self.r[[row, column]];
-            }
-        }
+        let column = self.r.push_zero_columns(1)?;
         for row in 0..self.r.nrows() {
-            r[[row, self.r.ncols()]] = projection[[row, 0]];
+            self.r.set(row, column, projection[[row, 0]]);
         }
-        self.r = r;
         self.inverse_adjoint = None;
         Ok(())
     }
@@ -503,7 +505,7 @@ where
     /// assert_eq!(qr.r().nrows(), 1);
     /// ```
     pub fn r(&self) -> Matrix<T> {
-        self.r.clone()
+        self.r.to_matrix()
     }
 
     /// Compute the Appendix C SRC estimate from the current `R` factor.
@@ -534,10 +536,11 @@ where
     pub fn error_estimate(
         &self,
     ) -> std::result::Result<crate::SrcErrorEstimate, BackendLinalgError> {
+        let r = self.r.to_matrix();
         if let Some(inverse_adjoint) = self.inverse_adjoint.as_ref() {
-            src_error_estimate_from_inverse_adjoint(&self.r, inverse_adjoint)
+            src_error_estimate_from_inverse_adjoint(&r, &inverse_adjoint.to_matrix())
         } else {
-            src_error_estimate(&self.r)
+            src_error_estimate(&r)
         }
     }
 }
@@ -703,22 +706,26 @@ where
         })
 }
 
-fn assemble_r<T>(
-    old: &Matrix<T>,
+/// Extend `R` in place with the block column `[projection; residual_r]`.
+///
+/// Only the new block is written: the old columns gain zero rows from the
+/// workspace padding, matching the block-upper-triangular update.
+fn append_r_block<T>(
+    r: &mut GrowthMatrix<T>,
     projection: &Matrix<T>,
     residual_r: &Matrix<T>,
-) -> std::result::Result<Matrix<T>, BackendLinalgError>
+) -> std::result::Result<(), BackendLinalgError>
 where
     T: IncrementalQrScalar,
 {
-    if projection.nrows() != old.nrows()
+    if projection.nrows() != r.nrows()
         || residual_r.nrows() != residual_r.ncols()
         || projection.ncols() != residual_r.ncols()
     {
         return Err(anyhow!(
             "incremental QR R blocks are incompatible: R {}x{}, projection {}x{}, residual R {}x{}",
-            old.nrows(),
-            old.ncols(),
+            r.nrows(),
+            r.ncols(),
             projection.nrows(),
             projection.ncols(),
             residual_r.nrows(),
@@ -726,32 +733,22 @@ where
         )
         .into());
     }
-    let new_rows = old
-        .nrows()
+    let old_rows = r.nrows();
+    let new_rows = old_rows
         .checked_add(residual_r.nrows())
         .ok_or_else(|| anyhow!("incremental QR R row count overflow"))?;
-    let new_columns = old
-        .ncols()
-        .checked_add(residual_r.ncols())
-        .ok_or_else(|| anyhow!("incremental QR R column count overflow"))?;
-    let mut result = Matrix::try_zeros(new_rows, new_columns)
-        .map_err(|error| anyhow!("incremental QR R allocation failed: {error}"))?;
-
-    for column in 0..old.ncols() {
-        for row in 0..old.nrows() {
-            result[[row, column]] = old[[row, column]];
-        }
-    }
+    r.grow_rows(new_rows)?;
+    let first = r.push_zero_columns(residual_r.ncols())?;
     for column in 0..projection.ncols() {
-        let target_column = old.ncols() + column;
+        let target_column = first + column;
         for row in 0..projection.nrows() {
-            result[[row, target_column]] = projection[[row, column]];
+            r.set(row, target_column, projection[[row, column]]);
         }
         for row in 0..residual_r.nrows() {
-            result[[old.nrows() + row, target_column]] = residual_r[[row, column]];
+            r.set(old_rows + row, target_column, residual_r[[row, column]]);
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 fn try_inverse_adjoint<T>(r: &Matrix<T>) -> Option<Matrix<T>>
@@ -761,11 +758,16 @@ where
     src_inverse_adjoint(r).ok()
 }
 
-fn update_inverse_adjoint<T>(
-    previous: &Matrix<T>,
+/// Compute the new blocks of `R^{-†}` for an appended full-rank block.
+///
+/// Returns `(R''^{-†}, lower)`; the updated inverse adjoint is
+/// `[[G, 0], [-lower, R''^{-†}]]` for the previous `G`. The previous `G` is
+/// read in place from its growth workspace.
+fn inverse_adjoint_update_blocks<T>(
+    previous: &GrowthMatrix<T>,
     projection: &Matrix<T>,
     residual_r: &Matrix<T>,
-) -> std::result::Result<Matrix<T>, BackendLinalgError>
+) -> std::result::Result<(Matrix<T>, Matrix<T>), BackendLinalgError>
 where
     T: IncrementalQrScalar,
 {
@@ -790,30 +792,49 @@ where
 
     let projection_adjoint = matrix_adjoint(projection)?;
     let residual_inverse_adjoint = src_inverse_adjoint(residual_r)?;
-    let coupling = mat_mul(&projection_adjoint, previous)
-        .map_err(|error| anyhow!("incremental QR inverse-adjoint coupling failed: {error}"))?;
+    let coupling = mat_mul_strided_rhs(
+        &projection_adjoint,
+        previous.as_padded_slice(),
+        old_rank,
+        old_rank,
+        previous.ld(),
+    )
+    .map_err(|error| anyhow!("incremental QR inverse-adjoint coupling failed: {error}"))?;
     let lower = mat_mul(&residual_inverse_adjoint, &coupling)
         .map_err(|error| anyhow!("incremental QR inverse-adjoint update failed: {error}"))?;
+    Ok((residual_inverse_adjoint, lower))
+}
 
+/// Extend `R^{-†}` in place with the blocks from
+/// [`inverse_adjoint_update_blocks`].
+fn append_inverse_adjoint_block<T>(
+    inverse_adjoint: &mut GrowthMatrix<T>,
+    residual_inverse_adjoint: &Matrix<T>,
+    lower: &Matrix<T>,
+) -> std::result::Result<(), BackendLinalgError>
+where
+    T: IncrementalQrScalar,
+{
+    let old_rank = inverse_adjoint.nrows();
+    let appended_rank = residual_inverse_adjoint.nrows();
     let new_rank = old_rank
         .checked_add(appended_rank)
         .ok_or_else(|| anyhow!("incremental QR inverse-adjoint rank overflow"))?;
-    let mut updated = Matrix::try_zeros(new_rank, new_rank)
-        .map_err(|error| anyhow!("incremental QR inverse-adjoint allocation failed: {error}"))?;
-    for column in 0..old_rank {
-        for row in 0..old_rank {
-            updated[[row, column]] = previous[[row, column]];
-        }
-    }
+    inverse_adjoint.grow_rows(new_rank)?;
+    inverse_adjoint.push_zero_columns(appended_rank)?;
     for column in 0..appended_rank {
         for row in 0..appended_rank {
-            updated[[old_rank + row, old_rank + column]] = residual_inverse_adjoint[[row, column]];
+            inverse_adjoint.set(
+                old_rank + row,
+                old_rank + column,
+                residual_inverse_adjoint[[row, column]],
+            );
         }
         for row in 0..old_rank {
-            updated[[old_rank + column, row]] = -lower[[column, row]];
+            inverse_adjoint.set(old_rank + column, row, -lower[[column, row]]);
         }
     }
-    Ok(updated)
+    Ok(())
 }
 
 #[cfg(test)]

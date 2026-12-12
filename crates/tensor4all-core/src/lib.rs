@@ -168,8 +168,8 @@ pub use tensor4all_tensorbackend::{
 pub use tensor4all_tensorbackend::{CudaExecutionContext, CudaExecutionContextError, CUDA_ORDINAL};
 pub use tensor_like::{
     Canonical, DirectSumResult, FactorizeAlg, FactorizeError, FactorizeOptions, FactorizeResult,
-    LinearizationOrder, TensorConstructionLike, TensorContractionLike, TensorFactorizationLike,
-    TensorLike, TensorVectorSpace, TensorVectorSpaceError,
+    LinearizationOrder, ProbeBatchGrowth, TensorConstructionLike, TensorContractionLike,
+    TensorFactorizationLike, TensorLike, TensorVectorSpace, TensorVectorSpaceError,
 };
 
 pub use defaults::contract::{

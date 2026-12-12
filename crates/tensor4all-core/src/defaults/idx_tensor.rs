@@ -7109,7 +7109,7 @@ impl TensorIndex for IdxTensor {
 #[cfg(feature = "global-defaults")]
 use crate::tensor_like::IncrementalQrState;
 use crate::tensor_like::{
-    FactorizeError, FactorizeOptions, FactorizeResult, TensorConstructionLike,
+    FactorizeError, FactorizeOptions, FactorizeResult, ProbeBatchGrowth, TensorConstructionLike,
     TensorContractionLike, TensorFactorizationLike, TensorVectorSpace,
 };
 
@@ -7312,6 +7312,63 @@ impl TensorFactorizationLike for IdxTensor {
             );
         }
         Self::resident_probe_batch_qr(previous, batch_tensor, batch_index, left_inds, context)
+    }
+
+    fn grow_probe_batch(
+        previous: Option<ProbeBatchGrowth<Self>>,
+        batch_tensor: &Self,
+        batch_index: &DynIndex,
+        left_inds: &[DynIndex],
+    ) -> std::result::Result<ProbeBatchGrowth<Self>, FactorizeError> {
+        probe_growth::grow_probe_batch_host(previous, batch_tensor, batch_index, left_inds)
+    }
+
+    fn grow_probe_batch_in(
+        previous: Option<ProbeBatchGrowth<Self>>,
+        batch_tensor: &Self,
+        batch_index: &DynIndex,
+        left_inds: &[DynIndex],
+        context: &ExecutionContext,
+    ) -> std::result::Result<ProbeBatchGrowth<Self>, FactorizeError> {
+        let validate = |tensor: &Self| {
+            tensor
+                .validate_context(context)
+                .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))
+        };
+        if let Some(previous) = previous.as_ref() {
+            if let Some(left) = previous.left() {
+                validate(left)?;
+            }
+            validate(&previous.right)?;
+        }
+        validate(batch_tensor)?;
+        // Same compatibility boundary as `factorize_probe_batch_incremental_in`.
+        if context.is_global_default_cpu() {
+            return probe_growth::grow_probe_batch_host(
+                previous,
+                batch_tensor,
+                batch_index,
+                left_inds,
+            );
+        }
+        let previous = previous
+            .map(|growth| probe_growth::finish_probe_batch_host(growth, left_inds))
+            .transpose()?;
+        Self::resident_probe_batch_qr(
+            previous.as_ref(),
+            batch_tensor,
+            batch_index,
+            left_inds,
+            context,
+        )
+        .map(ProbeBatchGrowth::from_factorization)
+    }
+
+    fn finish_probe_batch(
+        growth: ProbeBatchGrowth<Self>,
+        left_inds: &[DynIndex],
+    ) -> std::result::Result<FactorizeResult<Self>, FactorizeError> {
+        probe_growth::finish_probe_batch_host(growth, left_inds)
     }
 
     fn src_error_estimate(
@@ -7795,6 +7852,11 @@ fn factorize_probe_columns_incremental(
 trait IncrementalQrStateScalar: IncrementalQrScalar + TensorElement {
     fn resume(previous: &FactorizeResult<IdxTensor>) -> Option<IncrementalQr<Self>>;
 
+    /// Take ownership of a state of this scalar type, or hand it back.
+    fn take(
+        state: IncrementalQrState,
+    ) -> std::result::Result<IncrementalQr<Self>, IncrementalQrState>;
+
     fn store(state: IncrementalQr<Self>) -> IncrementalQrState;
 }
 
@@ -7804,6 +7866,15 @@ impl IncrementalQrStateScalar for f64 {
         match previous.incremental_qr_state()? {
             IncrementalQrState::F64(state) => Some(state.clone()),
             IncrementalQrState::C64(_) => None,
+        }
+    }
+
+    fn take(
+        state: IncrementalQrState,
+    ) -> std::result::Result<IncrementalQr<Self>, IncrementalQrState> {
+        match state {
+            IncrementalQrState::F64(state) => Ok(state),
+            other @ IncrementalQrState::C64(_) => Err(other),
         }
     }
 
@@ -7818,6 +7889,15 @@ impl IncrementalQrStateScalar for Complex64 {
         match previous.incremental_qr_state()? {
             IncrementalQrState::F64(_) => None,
             IncrementalQrState::C64(state) => Some(state.clone()),
+        }
+    }
+
+    fn take(
+        state: IncrementalQrState,
+    ) -> std::result::Result<IncrementalQr<Self>, IncrementalQrState> {
+        match state {
+            IncrementalQrState::C64(state) => Ok(state),
+            other @ IncrementalQrState::F64(_) => Err(other),
         }
     }
 
@@ -7969,12 +8049,12 @@ where
         let q = state.q();
         let mut q_indices = left_inds.to_vec();
         q_indices.push(cap.clone());
-        IdxTensor::from_dense(q_indices, q.as_col_major_slice().to_vec())
+        IdxTensor::from_dense(q_indices, q.into_col_major_vec())
             .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?
     };
     let batch = DynIndex::new_link(r.ncols())
         .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?;
-    let right = IdxTensor::from_dense(vec![cap.clone(), batch], r.as_col_major_slice().to_vec())
+    let right = IdxTensor::from_dense(vec![cap.clone(), batch], r.into_col_major_vec())
         .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?;
     Ok(FactorizeResult::new(left, right, cap, None, rank)
         .with_incremental_qr_state(S::store(state)))
@@ -10505,6 +10585,7 @@ impl IdxTensor {
 
 mod compact;
 pub(crate) use compact::payload_is_all_ones;
+mod probe_growth;
 pub use compact::CompactLayout;
 
 #[cfg(test)]

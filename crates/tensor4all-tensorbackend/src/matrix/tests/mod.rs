@@ -2,6 +2,8 @@ use super::*;
 use num_complex::{Complex32, Complex64};
 use tenferro::TypedTensor;
 
+#[cfg(feature = "global-defaults")]
+mod strided_mul;
 mod transpose;
 
 #[test]

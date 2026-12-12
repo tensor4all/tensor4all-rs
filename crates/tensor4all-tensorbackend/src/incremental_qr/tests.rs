@@ -221,14 +221,15 @@ fn incremental_qr_updates_the_inverse_adjoint_after_appending_columns() {
     let g = qr
         .inverse_adjoint
         .as_ref()
-        .expect("full-rank incremental QR must retain R^{-T}");
+        .expect("full-rank incremental QR must retain R^{-T}")
+        .to_matrix();
     let mut r_transpose = Matrix::zeros(r.ncols(), r.nrows());
     for col in 0..r.ncols() {
         for row in 0..r.nrows() {
             r_transpose[[row, col]] = r[[col, row]];
         }
     }
-    let product = mat_mul(&r_transpose, g).unwrap();
+    let product = mat_mul(&r_transpose, &g).unwrap();
     for row in 0..product.nrows() {
         for col in 0..product.ncols() {
             let expected = if row == col { 1.0 } else { 0.0 };
@@ -375,14 +376,15 @@ fn incremental_qr_uses_the_hermitian_projection_for_complex_columns() {
     let g = qr
         .inverse_adjoint
         .as_ref()
-        .expect("full-rank complex QR must retain R^{-dagger}");
+        .expect("full-rank complex QR must retain R^{-dagger}")
+        .to_matrix();
     let mut r_adjoint = Matrix::zeros(r.ncols(), r.nrows());
     for col in 0..r.ncols() {
         for row in 0..r.nrows() {
             r_adjoint[[row, col]] = r[[col, row]].conj();
         }
     }
-    let product = mat_mul(&r_adjoint, g).unwrap();
+    let product = mat_mul(&r_adjoint, &g).unwrap();
     for row in 0..product.nrows() {
         for col in 0..product.ncols() {
             let expected = if row == col {
