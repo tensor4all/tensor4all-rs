@@ -4,13 +4,14 @@
 //! unique prefix/suffix (borrowing hits without cloning when the whole batch is
 //! warm), discovers only the missing prefix/suffix frontier top-down, and sweeps
 //! bottom-up grouping misses by local site index so sufficiently large groups
-//! contract via BLAS3 GEMMs (`tensor4all_core::legacy::mat_mul`).
+//! contract via BLAS3 GEMMs (`tensor4all_core::legacy::mat_mul`) when that
+//! process-global bridge exists, and through the inline mat-vec loops otherwise.
 
 use std::collections::hash_map::Entry;
 
 use rustc_hash::FxHashMap;
 use tensor4all_core::index_key::IndexKey;
-use tensor4all_core::legacy::mat_mul;
+use tensor4all_core::legacy::{mat_mul, GLOBAL_DEFAULTS};
 use tensor4all_tensorbackend::{invariant_violated, Matrix};
 
 use super::{cache_key_error, ensure_indexer, TTCache};
@@ -27,7 +28,12 @@ const GEMM_MIN_OPS: usize = 2048;
 
 #[inline]
 pub(super) fn should_use_gemm(n_group: usize, left_dim: usize, right_dim: usize) -> bool {
-    n_group >= 2
+    // `mat_mul` is the process-global bridge: without the `global-defaults`
+    // feature it is the refusing stand-in, so the inline loops are the only
+    // route there (tensor4all-rs#627). This crate's default features do not
+    // enable `global-defaults`.
+    GLOBAL_DEFAULTS
+        && n_group >= 2
         && left_dim >= 2
         && right_dim >= 2
         && n_group.saturating_mul(left_dim).saturating_mul(right_dim) >= GEMM_MIN_OPS
