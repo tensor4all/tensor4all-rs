@@ -9,16 +9,17 @@
 //! [`ChebyshevPatches`] interpolant that is evaluated directly.
 //! Every constructor takes real (`f64`) or complex (`Complex64`) function
 //! values; see [`InterpolativeScalar`]. Vector-valued functions `R^D -> T^M`
-//! are supported through the `*_vector` constructors
+//! are supported through the `*_vector` constructors, which take a batch
+//! callback returning column-major `[M, n]` values: the QTT constructors
 //! ([`interpolate_single_scale_vector`], [`interpolate_single_scale_nd_vector`],
 //! [`interpolate_single_scale_sparse_vector`],
 //! [`interpolate_single_scale_sparse_nd_vector`],
 //! [`interpolate_multi_scale_vector`], [`interpolate_multi_scale_nd_vector`],
-//! [`interpolate_adaptive_vector`], [`interpolate_adaptive_nd_vector`],
-//! [`interpolate_patched_nd_vector`] and
-//! [`interpolate_chebyshev_patches_vector`]), which take a batch callback
-//! returning column-major `[M, n]` values and place the external index of
-//! dimension `M` in the most significant core.
+//! [`interpolate_adaptive_vector`], [`interpolate_adaptive_nd_vector`] and
+//! [`interpolate_patched_nd_vector`]) place the external index of dimension `M`
+//! in the most significant core, while [`interpolate_chebyshev_patches_vector`]
+//! returns a [`ChebyshevPatches`] interpolant storing `M * (degree + 1)^D`
+//! values per patch (component index fastest).
 //!
 //! # Examples
 //!
