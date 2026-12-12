@@ -694,13 +694,13 @@ where
             self.rebind_edge_bond(edge, &old_bonds[i], new_bonds[i].clone())
                 .with_context(|| ctx("rebinding bond"))?;
         }
-        self.replace_tensor(src, factorized.left)
+        self.replace_tensor_preserving_gauge(src, factorized.left)
             .with_context(|| ctx("replacing source"))?;
         for (&node, tensor) in identities.iter().zip(new_identities) {
-            self.replace_tensor(node, tensor)
+            self.replace_tensor_preserving_gauge(node, tensor)
                 .with_context(|| ctx("replacing identity"))?;
         }
-        self.replace_tensor(dense, new_dense)
+        self.replace_tensor_preserving_gauge(dense, new_dense)
             .with_context(|| ctx("replacing dense node"))?;
         for (i, bond) in new_bonds.iter().enumerate() {
             let toward = self

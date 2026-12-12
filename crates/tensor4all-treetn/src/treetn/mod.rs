@@ -1010,10 +1010,10 @@ where
         self.rebind_edge_bond(edge, &old_bond_index, new_bond_index.clone())
             .with_context(|| format!("{}: failed to update edge bond index", context_name))?;
 
-        // Update tensors
-        self.replace_tensor(src, left_tensor)
+        // Update tensors (left_tensor is an isometry towards dst; dst absorbs right_tensor)
+        self.replace_tensor_preserving_gauge(src, left_tensor)
             .with_context(|| format!("{}: failed to replace tensor at src node", context_name))?;
-        self.replace_tensor(dst, updated_dst_tensor)
+        self.replace_tensor_preserving_gauge(dst, updated_dst_tensor)
             .with_context(|| format!("{}: failed to replace tensor at dst node", context_name))?;
 
         // Point ortho_towards at dst (canonical_region direction). `dst` is an
@@ -1050,16 +1050,58 @@ where
 
     /// Replace a tensor at the given node with a new tensor.
     ///
-    /// Validates that the new tensor contains all indices used in connections
-    /// to this node. Returns an error if any connection index is missing.
+    /// Validates that `new_tensor` contains all connection indices of `node`.
+    /// When `node` is outside [`Self::canonical_region`], clears the cached
+    /// gauge state (`canonical_region`, `canonical_form`, and `ortho_towards`);
+    /// replacing a node inside `canonical_region` preserves the gauge state.
     ///
-    /// Returns the old tensor if the node exists and validation passes.
     /// # Errors
-    /// Returns [`TreeTNOperationError`] when the new tensor is missing one or more connection
-    /// indices. An unknown `node` returns `Ok(None)` rather than an error, and
-    /// index dimensions are not compared.
+    /// Returns [`TreeTNOperationError`] when `new_tensor` is missing a connection
+    /// index. An unknown `node` returns `Ok(None)` without changing gauge state.
     ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorVectorSpace};
+    /// use tensor4all_treetn::{CanonicalizationOptions, TreeTN};
+    ///
+    /// let (s0, b, s1) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// let t0 = IdxTensor::from_dense(vec![s0.clone(), b.clone()], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    /// let t1 = IdxTensor::from_dense(vec![b, s1], vec![5.0, 6.0, 7.0, 8.0]).unwrap();
+    /// let mut tn = TreeTN::<_, usize>::from_tensors(vec![t0, t1], vec![0, 1]).unwrap();
+    /// tn.canonicalize_mut([1], CanonicalizationOptions::default()).unwrap();
+    /// let n0 = tn.node_index(&0).unwrap();
+    /// let masked = tn.tensor(n0).unwrap().mask_index(&s0, 0).unwrap();
+    /// tn.replace_tensor(n0, masked).unwrap();
+    /// assert!(!tn.is_canonicalized());
+    /// assert!((tn.norm().unwrap() - tn.to_dense().unwrap().norm().unwrap()).abs() < 1e-12);
+    /// ```
     pub fn replace_tensor(
+        &mut self,
+        node: NodeIndex,
+        new_tensor: T,
+    ) -> std::result::Result<Option<T>, TreeTNOperationError> {
+        let old_tensor = self.replace_tensor_preserving_gauge(node, new_tensor)?;
+        if old_tensor.is_some()
+            && !self
+                .graph
+                .node_name(node)
+                .is_some_and(|name| self.canonical_region.contains(name))
+        {
+            self.canonical_region.clear();
+            self.canonical_form = None;
+            self.ortho_towards.clear();
+        }
+        Ok(old_tensor)
+    }
+
+    /// Replace a tensor at `node` without clearing the cached gauge state
+    /// (`canonical_region`, `canonical_form`, `ortho_towards`).
+    ///
+    /// Caller obligation: when `node` is outside `canonical_region`, `new_tensor`
+    /// must be an isometry towards the same orthogonality direction (or the caller
+    /// must update the gauge metadata as part of the same atomic sweep step).
+    pub(crate) fn replace_tensor_preserving_gauge(
         &mut self,
         node: NodeIndex,
         new_tensor: T,
@@ -1340,7 +1382,7 @@ where
                 let new_tensor = tensor
                     .replaceind(&old_in_tensor, &new_bond)
                     .map_err(|e| TreeTNOperationError::from(anyhow::Error::new(e)))?;
-                self.replace_tensor(node, new_tensor)?;
+                self.replace_tensor_preserving_gauge(node, new_tensor)?;
             }
 
             // Update ortho_towards key for this bond (if present).
@@ -2163,9 +2205,9 @@ where
 
         self.replace_edge_bond(edge, result.bond_index)
             .context("swap_on_edge: replace_edge_bond")?;
-        self.replace_tensor(node_a_idx, result.left)
+        self.replace_tensor_preserving_gauge(node_a_idx, result.left)
             .context("swap_on_edge: replace tensor_a")?;
-        self.replace_tensor(node_b_idx, result.right)
+        self.replace_tensor_preserving_gauge(node_b_idx, result.right)
             .context("swap_on_edge: replace tensor_b")?;
         self.set_edge_ortho_towards(edge, Some(node_b_name))
             .context("swap_on_edge: set_edge_ortho_towards")?;
@@ -2678,9 +2720,9 @@ where
 
         self.replace_edge_bond(edge, result.bond_index)
             .context("swap_on_edge_on_session: replace_edge_bond")?;
-        self.replace_tensor(node_a_idx, result.left)
+        self.replace_tensor_preserving_gauge(node_a_idx, result.left)
             .context("swap_on_edge_on_session: replace tensor_a")?;
-        self.replace_tensor(node_b_idx, result.right)
+        self.replace_tensor_preserving_gauge(node_b_idx, result.right)
             .context("swap_on_edge_on_session: replace tensor_b")?;
         self.set_edge_ortho_towards(edge, Some(node_b_name))
             .context("swap_on_edge_on_session: set_edge_ortho_towards")?;

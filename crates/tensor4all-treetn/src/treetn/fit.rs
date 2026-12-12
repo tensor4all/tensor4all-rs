@@ -845,10 +845,10 @@ where
     let replace_started = fit_profile_enabled().then(Instant::now);
     subtree.replace_edge_bond(edge_uv, factorize_result.bond_index.clone())?;
     subtree
-        .replace_tensor(idx_u_sub, factorize_result.left)?
+        .replace_tensor_preserving_gauge(idx_u_sub, factorize_result.left)?
         .ok_or_else(|| anyhow::anyhow!("fit two-site update: first node disappeared"))?;
     subtree
-        .replace_tensor(idx_v_sub, factorize_result.right)?
+        .replace_tensor_preserving_gauge(idx_v_sub, factorize_result.right)?
         .ok_or_else(|| anyhow::anyhow!("fit two-site update: second node disappeared"))?;
     subtree.set_ortho_towards(&factorize_result.bond_index, Some(step.new_center.clone()));
     subtree.set_canonical_region([step.new_center.clone()])?;

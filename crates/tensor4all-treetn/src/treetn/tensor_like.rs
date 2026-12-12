@@ -118,7 +118,7 @@ where
             let new_tensor = tensor
                 .replaceind(&old_in_tensor, new_index)
                 .map_err(anyhow::Error::new)?;
-            result.replace_tensor(node_idx, new_tensor)?;
+            result.replace_tensor_preserving_gauge(node_idx, new_tensor)?;
 
             // Keep ortho_towards consistent (if present)
             if let Some(dir) = result.ortho_towards.remove(old_index) {
@@ -155,7 +155,7 @@ where
                 let new_tensor = tensor
                     .replaceind(&old_in_tensor, new_index)
                     .map_err(anyhow::Error::new)?;
-                result.replace_tensor(node, new_tensor)?;
+                result.replace_tensor_preserving_gauge(node, new_tensor)?;
             }
 
             // Keep ortho_towards consistent (if present)
@@ -460,7 +460,7 @@ where
         let new_tensor = tensor.unfuse_index(old_index, new_indices, order)?;
 
         let mut result = self.clone();
-        result.replace_tensor(node_idx, new_tensor)?;
+        result.replace_tensor_preserving_gauge(node_idx, new_tensor)?;
 
         if let Some(dir) = result.ortho_towards.remove(old_index) {
             for new_index in new_indices {

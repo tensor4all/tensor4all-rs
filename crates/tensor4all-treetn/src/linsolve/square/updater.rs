@@ -681,8 +681,8 @@ where
         let new_center = T::contract(&[&enlarged.left.conj(), &two_site])?;
 
         subtree.replace_edge_bond(edge, enlarged.bond_index)?;
-        subtree.replace_tensor(src, enlarged.left)?;
-        subtree.replace_tensor(dst, new_center)?;
+        subtree.replace_tensor_preserving_gauge(src, enlarged.left)?;
+        subtree.replace_tensor_preserving_gauge(dst, new_center)?;
         subtree.set_edge_ortho_towards(edge, Some(dst_name.clone()))?;
         Ok(())
     }
@@ -1470,8 +1470,8 @@ where
         )?;
 
         subtree.replace_edge_bond(edge, enlarged.bond_index)?;
-        subtree.replace_tensor(src, enlarged.left)?;
-        subtree.replace_tensor(dst, new_center)?;
+        subtree.replace_tensor_preserving_gauge(src, enlarged.left)?;
+        subtree.replace_tensor_preserving_gauge(dst, new_center)?;
         subtree.set_edge_ortho_towards(edge, Some(dst_name.clone()))?;
         Ok(())
     }
