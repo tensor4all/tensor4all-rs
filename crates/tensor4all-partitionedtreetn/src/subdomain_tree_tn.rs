@@ -1948,6 +1948,7 @@ where
         }
         let left_kind = self.scalar_kind()?;
         let right_kind = other.scalar_kind()?;
+        ensure_same_tree_structure(&self.data, &other.data)?;
         ensure_same_dtype(left_kind, right_kind)?;
         let scalar = crate::partitioned_tree_tn::treetn_inner_scalar_on_session(
             &self.data,
