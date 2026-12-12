@@ -543,7 +543,7 @@ fn m1_matches_scalar_path_bitwise_across_all_qtt_constructors() {
     .unwrap();
     assert_m1_bitwise_equal::<Complex64>(&sc, &vc);
 
-    // Sparse single-scale 1D real
+    // Sparse single-scale 1D real & 2D real/complex
     let s = interpolate_single_scale_sparse(f1d, -1.0, 1.0, 4, 8, 2, &options).unwrap();
     let v = on_test_engine(|exec| {
         super::interpolate_single_scale_sparse_vector(
@@ -560,6 +560,42 @@ fn m1_matches_scalar_path_bitwise_across_all_qtt_constructors() {
     })
     .unwrap();
     assert_m1_bitwise_equal::<f64>(&s, &v);
+
+    let s = interpolate_single_scale_sparse_nd(f2d, &[0.0, 0.0], &[1.0, 1.0], 3, 6, 2, &options)
+        .unwrap();
+    let v = on_test_engine(|exec| {
+        super::interpolate_single_scale_sparse_nd_vector(
+            exec,
+            |p| p.data().chunks_exact(p.shape()[0]).map(f2d).collect(),
+            1,
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            3,
+            6,
+            2,
+            &options,
+        )
+    })
+    .unwrap();
+    assert_m1_bitwise_equal::<f64>(&s, &v);
+
+    let sc = interpolate_single_scale_sparse_nd(c2d, &[0.0, 0.0], &[1.0, 1.0], 3, 6, 2, &options)
+        .unwrap();
+    let vc = on_test_engine(|exec| {
+        super::interpolate_single_scale_sparse_nd_vector(
+            exec,
+            |p| p.data().chunks_exact(p.shape()[0]).map(c2d).collect(),
+            1,
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            3,
+            6,
+            2,
+            &options,
+        )
+    })
+    .unwrap();
+    assert_m1_bitwise_equal::<Complex64>(&sc, &vc);
 
     // Multiscale 1D real & 2D complex
     let cusp = |x: f64| x.abs() + 0.1 * x * x;
@@ -643,6 +679,77 @@ fn m1_matches_scalar_path_bitwise_across_all_qtt_constructors() {
     })
     .unwrap();
     assert_m1_bitwise_equal::<f64>(&s, &v);
+
+    // Adaptive 2D real (refined branch and smooth fallback) & complex
+    let sharp_2d = |x: &[f64]| {
+        let r2 = (x[0] - 0.31).powi(2) + (x[1] - 0.67).powi(2);
+        1.0 / (r2 + 0.03)
+    };
+    let s = interpolate_adaptive_nd(
+        sharp_2d,
+        &[0.0, 0.0],
+        &[1.0, 1.0],
+        4,
+        4,
+        1e-3,
+        &[],
+        &options,
+    )
+    .unwrap();
+    let v = on_test_engine(|exec| {
+        super::interpolate_adaptive_nd_vector(
+            exec,
+            |p| p.data().chunks_exact(p.shape()[0]).map(sharp_2d).collect(),
+            1,
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            4,
+            4,
+            1e-3,
+            &[],
+            &options,
+        )
+    })
+    .unwrap();
+    assert_m1_bitwise_equal::<f64>(&s, &v);
+
+    let s =
+        interpolate_adaptive_nd(f2d, &[0.0, 0.0], &[1.0, 1.0], 3, 4, 1e-2, &[], &options).unwrap();
+    let v = on_test_engine(|exec| {
+        super::interpolate_adaptive_nd_vector(
+            exec,
+            |p| p.data().chunks_exact(p.shape()[0]).map(f2d).collect(),
+            1,
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            3,
+            4,
+            1e-2,
+            &[],
+            &options,
+        )
+    })
+    .unwrap();
+    assert_m1_bitwise_equal::<f64>(&s, &v);
+
+    let sc =
+        interpolate_adaptive_nd(c2d, &[0.0, 0.0], &[1.0, 1.0], 3, 4, 1e-2, &[], &options).unwrap();
+    let vc = on_test_engine(|exec| {
+        super::interpolate_adaptive_nd_vector(
+            exec,
+            |p| p.data().chunks_exact(p.shape()[0]).map(c2d).collect(),
+            1,
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            3,
+            4,
+            1e-2,
+            &[],
+            &options,
+        )
+    })
+    .unwrap();
+    assert_m1_bitwise_equal::<Complex64>(&sc, &vc);
 }
 
 #[test]

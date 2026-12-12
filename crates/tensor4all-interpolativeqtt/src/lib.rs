@@ -11,6 +11,8 @@
 //! values; see [`InterpolativeScalar`]. Vector-valued functions `R^D -> T^M`
 //! are supported through the `*_vector` constructors
 //! ([`interpolate_single_scale_vector`], [`interpolate_single_scale_nd_vector`],
+//! [`interpolate_single_scale_sparse_vector`],
+//! [`interpolate_single_scale_sparse_nd_vector`],
 //! [`interpolate_multi_scale_vector`], [`interpolate_multi_scale_nd_vector`],
 //! [`interpolate_adaptive_vector`], [`interpolate_adaptive_nd_vector`],
 //! [`interpolate_patched_nd_vector`] and

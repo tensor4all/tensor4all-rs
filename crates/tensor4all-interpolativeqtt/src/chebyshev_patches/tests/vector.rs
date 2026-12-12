@@ -254,6 +254,99 @@ fn chebyshev_acceptance_and_splitting_follow_worst_component_including_extra_val
             "extra={extra:?}: splitting must follow worst component"
         );
     }
+
+    // Isolate ExtraValidation::Fixed and ExtraValidation::Greedy: `feature`
+    // peaks between the inherited grid points, so `extra_validation: None`
+    // accepts the root box while `Fixed` and `Greedy` must split on component 1.
+    let grid_only_opts = options(1e-6);
+    let feature_grid_only = build(feature, &[0.0], &[1.0], 4, &grid_only_opts).unwrap();
+    let combined_grid_only = interpolate_chebyshev_patches_vector(
+        &mut engine(),
+        |pts, _| {
+            vec_values(
+                pts,
+                |p, out| {
+                    out.push(smooth(p));
+                    out.push(feature(p));
+                },
+                2,
+            )
+        },
+        2,
+        &[0.0],
+        &[1.0],
+        4,
+        &grid_only_opts,
+    )
+    .unwrap();
+    assert_eq!(
+        feature_grid_only.patches().len(),
+        1,
+        "inherited grid check must miss `feature`'s peak"
+    );
+    assert_eq!(
+        combined_grid_only.patches().len(),
+        1,
+        "combined run without extra validation must also accept root"
+    );
+
+    for extra in [
+        ExtraValidation::Fixed { points_per_axis: 4 },
+        ExtraValidation::Greedy {
+            starts: 1,
+            max_steps: 4,
+        },
+    ] {
+        let opts = ChebyshevPatchOptions {
+            tolerance: 1e-6,
+            extra_validation: Some(extra),
+            ..Default::default()
+        };
+        let smooth_only = build(smooth, &[0.0], &[1.0], 4, &opts).unwrap();
+        let feature_only = build(feature, &[0.0], &[1.0], 4, &opts).unwrap();
+        let combined = interpolate_chebyshev_patches_vector(
+            &mut engine(),
+            |pts, _| {
+                vec_values(
+                    pts,
+                    |p, out| {
+                        out.push(smooth(p));
+                        out.push(feature(p));
+                    },
+                    2,
+                )
+            },
+            2,
+            &[0.0],
+            &[1.0],
+            4,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(smooth_only.patches().len(), 1);
+        assert!(
+            feature_only.patches().len() > 1,
+            "{extra:?} must split `feature`"
+        );
+        assert_eq!(
+            combined
+                .patches()
+                .iter()
+                .map(|p| &p.prefix)
+                .collect::<Vec<_>>(),
+            feature_only
+                .patches()
+                .iter()
+                .map(|p| &p.prefix)
+                .collect::<Vec<_>>(),
+            "extra={extra:?}: extra validation must split on component 1's missed peak"
+        );
+        let at_peak = combined
+            .evaluate(ColMajorArrayRef::new(&[0.34], &[1, 1]).unwrap())
+            .unwrap();
+        assert!((at_peak[0] - 1.34).abs() <= 1e-6);
+        assert!((at_peak[1] - 1.0).abs() <= 1e-3);
+    }
 }
 
 #[test]
