@@ -100,7 +100,7 @@ where
         // materialized factors exactly like the borrowed path does.
         other => {
             let previous = match other {
-                Some(Err(state)) => previous.with_incremental_qr_state(state),
+                Some(Err(state)) => previous.with_incremental_qr_state(*state),
                 _ => previous,
             };
             let previous = finish_probe_batch_host(previous, left_inds)?;

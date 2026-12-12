@@ -7814,7 +7814,7 @@ trait IncrementalQrStateScalar: IncrementalQrScalar + TensorElement {
     /// Take ownership of a state of this scalar type, or hand it back.
     fn take(
         state: IncrementalQrState,
-    ) -> std::result::Result<IncrementalQr<Self>, IncrementalQrState>;
+    ) -> std::result::Result<IncrementalQr<Self>, Box<IncrementalQrState>>;
 
     fn store(state: IncrementalQr<Self>) -> IncrementalQrState;
 }
@@ -7830,10 +7830,10 @@ impl IncrementalQrStateScalar for f64 {
 
     fn take(
         state: IncrementalQrState,
-    ) -> std::result::Result<IncrementalQr<Self>, IncrementalQrState> {
+    ) -> std::result::Result<IncrementalQr<Self>, Box<IncrementalQrState>> {
         match state {
             IncrementalQrState::F64(state) => Ok(state),
-            other @ IncrementalQrState::C64(_) => Err(other),
+            other @ IncrementalQrState::C64(_) => Err(Box::new(other)),
         }
     }
 
@@ -7853,10 +7853,10 @@ impl IncrementalQrStateScalar for Complex64 {
 
     fn take(
         state: IncrementalQrState,
-    ) -> std::result::Result<IncrementalQr<Self>, IncrementalQrState> {
+    ) -> std::result::Result<IncrementalQr<Self>, Box<IncrementalQrState>> {
         match state {
             IncrementalQrState::C64(state) => Ok(state),
-            other @ IncrementalQrState::F64(_) => Err(other),
+            other @ IncrementalQrState::F64(_) => Err(Box::new(other)),
         }
     }
 
