@@ -9,7 +9,7 @@
 //! - Tests using random_treetn_f64/LinkSpace are commented out (random module disabled)
 
 use petgraph::graph::NodeIndex;
-use tensor4all_core::{DynIndex, IdxTensor, IndexLike, TensorIndex};
+use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, IndexLike, TensorIndex, TensorVectorSpace};
 use tensor4all_treetn::CanonicalForm;
 use tensor4all_treetn::{CanonicalizationOptions, TreeTN, TruncationOptions};
 
@@ -176,6 +176,186 @@ fn test_treetn_replace_tensor_with_bond() {
     let result = tn.replace_tensor(node1, new_tensor);
     assert!(result.is_ok());
     assert!(result.unwrap().is_some());
+}
+
+#[test]
+fn test_treetn_replace_tensor_outside_canonical_region_clears_gauge_and_fixes_norm() {
+    // Reporter's reproducer (#1751): canonicalize a chain at node 2, mask a site
+    // of node 0 with IdxTensor::mask_index, replace_tensor, and check that gauge
+    // state is cleared and norm() agrees with the dense contraction.
+    let s0 = DynIndex::new_dyn(2);
+    let b01 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let b12 = DynIndex::new_dyn(2);
+    let s2 = DynIndex::new_dyn(2);
+
+    let t0 =
+        IdxTensor::from_dense(vec![s0.clone(), b01.clone()], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    let t1 = IdxTensor::from_dense(
+        vec![b01.clone(), s1.clone(), b12.clone()],
+        vec![0.5, -1.0, 2.0, 1.5, -0.5, 0.75, 1.25, -2.0],
+    )
+    .unwrap();
+    let t2 =
+        IdxTensor::from_dense(vec![b12.clone(), s2.clone()], vec![2.0, -1.0, 0.5, 3.0]).unwrap();
+
+    let mut tn =
+        TreeTN::<IdxTensor, usize>::from_tensors(vec![t0, t1, t2], vec![0usize, 1, 2]).unwrap();
+    tn.canonicalize_mut([2usize], CanonicalizationOptions::default())
+        .unwrap();
+    let norm_before = tn.norm().unwrap();
+    assert!(tn.is_canonicalized());
+    assert_eq!(tn.canonical_form(), Some(CanonicalForm::Unitary));
+    let e01 = tn.edge_between(&0, &1).unwrap();
+    let e12 = tn.edge_between(&1, &2).unwrap();
+    assert_eq!(tn.ortho_towards_node(e01), Some(&1));
+    assert_eq!(tn.ortho_towards_node(e12), Some(&2));
+
+    // Replace node 0 (outside canonical region {2}) with a masked tensor
+    let n0 = tn.node_index(&0).unwrap();
+    let masked = tn.tensor(n0).unwrap().mask_index(&s0, 0).unwrap();
+    tn.replace_tensor(n0, masked).unwrap();
+
+    assert!(!tn.is_canonicalized());
+    assert!(tn.canonical_region().is_empty());
+    assert_eq!(tn.canonical_form(), None);
+    assert_eq!(tn.ortho_towards_node(e01), None);
+    assert_eq!(tn.ortho_towards_node(e12), None);
+    tn.validate_ortho_consistency().unwrap();
+
+    let dense_norm = tn.to_dense().unwrap().norm().unwrap();
+    assert!(
+        (dense_norm - norm_before).abs() > 1e-3,
+        "masking must change the tensor norm to exercise the stale-gauge bug"
+    );
+    let tn_norm = tn.norm().unwrap();
+    assert!(
+        (tn_norm - dense_norm).abs() < 1e-12,
+        "norm()={tn_norm} must match dense norm={dense_norm}"
+    );
+}
+
+#[test]
+fn test_treetn_replace_tensor_two_site_chain_outside_clears_and_inside_keeps() {
+    let s0 = DynIndex::new_dyn(2);
+    let b = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let t0 = IdxTensor::from_dense(vec![s0.clone(), b.clone()], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    let t1 = IdxTensor::from_dense(vec![b, s1.clone()], vec![5.0, 6.0, 7.0, 8.0]).unwrap();
+
+    let mut tn =
+        TreeTN::<IdxTensor, usize>::from_tensors(vec![t0, t1], vec![0usize, 2usize]).unwrap();
+    tn.canonicalize_mut([2usize], CanonicalizationOptions::default())
+        .unwrap();
+    let edge = tn.edge_between(&0, &2).unwrap();
+    assert_eq!(tn.ortho_towards_node(edge), Some(&2));
+
+    // Replacement inside canonical region {2} keeps region, form, and ortho_towards.
+    let n2 = tn.node_index(&2).unwrap();
+    let scaled_center = tn
+        .tensor(n2)
+        .unwrap()
+        .scale(AnyScalar::new_real(2.5))
+        .unwrap();
+    tn.replace_tensor(n2, scaled_center).unwrap();
+    assert!(tn.is_canonicalized());
+    assert_eq!(tn.canonical_region(), &std::collections::HashSet::from([2]));
+    assert_eq!(tn.canonical_form(), Some(CanonicalForm::Unitary));
+    assert_eq!(tn.ortho_towards_node(edge), Some(&2));
+    tn.validate_ortho_consistency().unwrap();
+    let dense_norm_inside = tn.to_dense().unwrap().norm().unwrap();
+    assert!((tn.norm().unwrap() - dense_norm_inside).abs() < 1e-12);
+
+    // Replacement outside canonical region {2} (at node 0) clears gauge state.
+    let n0 = tn.node_index(&0).unwrap();
+    let masked = tn.tensor(n0).unwrap().mask_index(&s0, 0).unwrap();
+    tn.replace_tensor(n0, masked).unwrap();
+    assert!(!tn.is_canonicalized());
+    assert!(tn.canonical_region().is_empty());
+    assert_eq!(tn.canonical_form(), None);
+    assert_eq!(tn.ortho_towards_node(edge), None);
+    tn.validate_ortho_consistency().unwrap();
+    let dense_norm_outside = tn.to_dense().unwrap().norm().unwrap();
+    assert!((tn.norm().unwrap() - dense_norm_outside).abs() < 1e-12);
+}
+
+#[test]
+fn test_treetn_replace_tensor_multinode_region_and_error_preserves_gauge() {
+    let s0 = DynIndex::new_dyn(2);
+    let b01 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let b12 = DynIndex::new_dyn(2);
+    let s2 = DynIndex::new_dyn(2);
+
+    let t0 =
+        IdxTensor::from_dense(vec![s0.clone(), b01.clone()], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    let t1 = IdxTensor::from_dense(
+        vec![b01.clone(), s1.clone(), b12.clone()],
+        vec![1.0, 0.5, -1.0, 2.0, 0.25, -0.5, 1.5, 0.75],
+    )
+    .unwrap();
+    let t2 = IdxTensor::from_dense(vec![b12, s2], vec![2.0, 1.0, -1.0, 3.0]).unwrap();
+
+    let mut tn =
+        TreeTN::<IdxTensor, usize>::from_tensors(vec![t0, t1, t2], vec![0usize, 1, 2]).unwrap();
+    tn.canonicalize_mut([1usize, 2usize], CanonicalizationOptions::default())
+        .unwrap();
+    let e01 = tn.edge_between(&0, &1).unwrap();
+    assert_eq!(tn.ortho_towards_node(e01), Some(&1));
+
+    // Replacing a node inside the multi-node region {1, 2} keeps the region.
+    let n1 = tn.node_index(&1).unwrap();
+    let masked_1 = tn.tensor(n1).unwrap().mask_index(&s1, 0).unwrap();
+    tn.replace_tensor(n1, masked_1).unwrap();
+    assert_eq!(
+        tn.canonical_region(),
+        &std::collections::HashSet::from([1, 2])
+    );
+    assert_eq!(tn.canonical_form(), Some(CanonicalForm::Unitary));
+    assert_eq!(tn.ortho_towards_node(e01), Some(&1));
+
+    // Unknown node returns Ok(None) without clearing gauge state.
+    let n0 = tn.node_index(&0).unwrap();
+    let t0_cur = tn.tensor(n0).unwrap().clone();
+    assert!(tn
+        .replace_tensor(NodeIndex::new(999), t0_cur.clone())
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        tn.canonical_region(),
+        &std::collections::HashSet::from([1, 2])
+    );
+    assert_eq!(tn.canonical_form(), Some(CanonicalForm::Unitary));
+    assert_eq!(tn.ortho_towards_node(e01), Some(&1));
+
+    // Rejected replacement (same-ID primed bond instead of exact bond) preserves gauge state.
+    let current_b01 = tn.bond_index(e01).unwrap().clone();
+    let primed_b01 = current_b01.prime();
+    let bad_t0 = t0_cur.replaceind(&current_b01, &primed_b01).unwrap();
+    assert!(tn.replace_tensor(n0, bad_t0).is_err());
+    assert_eq!(
+        tn.canonical_region(),
+        &std::collections::HashSet::from([1, 2])
+    );
+    assert_eq!(tn.canonical_form(), Some(CanonicalForm::Unitary));
+    assert_eq!(tn.ortho_towards_node(e01), Some(&1));
+
+    // Accepted replacement at node 0 carrying both exact bond and same-ID primed site index
+    // clears the gauge state and updates site_index_network.
+    let primed_site_tensor = IdxTensor::from_dense(
+        vec![primed_b01.clone(), current_b01.clone()],
+        vec![1.0, 0.0, 0.0, 2.0],
+    )
+    .unwrap();
+    tn.replace_tensor(n0, primed_site_tensor).unwrap();
+    assert!(tn.canonical_region().is_empty());
+    assert_eq!(tn.canonical_form(), None);
+    assert_eq!(tn.ortho_towards_node(e01), None);
+    assert_eq!(
+        tn.site_space(&0).unwrap(),
+        &std::collections::HashSet::from([primed_b01])
+    );
+    tn.validate_ortho_consistency().unwrap();
 }
 
 // ============================================================================

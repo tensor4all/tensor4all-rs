@@ -828,13 +828,13 @@ where
             source: anyhow::Error::new(source),
         })?;
     state
-        .replace_tensor(child_idx, target_child.clone())
+        .replace_tensor_preserving_gauge(child_idx, target_child.clone())
         .map_err(|source| GseError::Algorithm {
             context: "GSE failed to replace target child tensor",
             source: anyhow::Error::new(source),
         })?;
     state
-        .replace_tensor(parent_idx, target_parent)
+        .replace_tensor_preserving_gauge(parent_idx, target_parent)
         .map_err(|source| GseError::Algorithm {
             context: "GSE failed to replace target parent tensor",
             source: anyhow::Error::new(source),
@@ -952,13 +952,13 @@ where
             source: anyhow::Error::new(source),
         })?;
     reference
-        .replace_tensor(child_idx, child_replacement)
+        .replace_tensor_preserving_gauge(child_idx, child_replacement)
         .map_err(|source| GseError::Algorithm {
             context: "GSE failed to replace reference child tensor",
             source: anyhow::Error::new(source),
         })?;
     reference
-        .replace_tensor(parent_idx, parent_replacement)
+        .replace_tensor_preserving_gauge(parent_idx, parent_replacement)
         .map_err(|source| GseError::Algorithm {
             context: "GSE failed to replace reference parent tensor",
             source: anyhow::Error::new(source),
