@@ -6,7 +6,12 @@ use tensor4all_tensorbackend::{explicit::Session, CpuEngine, CpuExecutionContext
 use tensor4all_treetn::{CachedEvaluatorOptions, EvaluationHint, TreeTN, TreeTNCachedEvaluator};
 
 use crate::error::{invalid_argument, InterpolativeQttError, Result};
-use crate::interpolation::{build_refined_cores, dense_test_points, interval_points, SampleBatch};
+#[cfg(test)]
+use crate::interpolation::build_refined_cores;
+use crate::interpolation::{
+    build_refined_cores_vector, dense_test_points, interval_points, unfuse_external_index,
+    SampleBatch,
+};
 use crate::interval::NInterval;
 use crate::{get_chebyshev_grid, InterpolativeScalar, LagrangePolynomials};
 
@@ -25,7 +30,13 @@ use crate::{get_chebyshev_grid, InterpolativeScalar, LagrangePolynomials};
 /// let (tree, site_indices) = TreeTN::from_chain_cores(vec![
 ///     ColMajorArray::new(vec![2.0, 3.0], vec![1, 2, 1]).unwrap(),
 /// ]).unwrap();
-/// let patch = InterpolativePatch { prefix: vec![vec![1]], tree, site_indices, error_estimate: 0.0 };
+/// let patch = InterpolativePatch {
+///     prefix: vec![vec![1]],
+///     tree,
+///     site_indices,
+///     external_index: None,
+///     error_estimate: 0.0,
+/// };
 /// assert_eq!(patch.prefix, vec![vec![1]]);
 /// assert_eq!(patch.tree.evaluate_point(&patch.site_indices, &[1]).unwrap().real(), 3.0);
 /// ```
@@ -37,6 +48,9 @@ pub struct InterpolativePatch {
     pub tree: TreeTN<IdxTensor, usize>,
     /// Physical indices of the local tree in most-significant-first order.
     pub site_indices: Vec<DynIndex>,
+    /// External component index of dimension `M` on the most significant core
+    /// (node `0`) for vector-valued construction; `None` for scalar construction.
+    pub external_index: Option<DynIndex>,
     /// Per-value error estimate of the returned train, compared with
     /// [`PatchedInterpolativeOptions::tolerance`] for acceptance: the maximum
     /// absolute interpolation residual at the Chebyshev validation points plus
@@ -158,7 +172,129 @@ where
     F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E>,
     E: Into<Box<dyn Error + Send + Sync>>,
 {
-    let plan = Plan::new(lower, upper, num_bits, polynomial_degree, options)?;
+    interpolate_patched_nd_impl(
+        context,
+        evaluate,
+        1,
+        lower,
+        upper,
+        num_bits,
+        polynomial_degree,
+        options,
+        false,
+    )
+}
+
+/// Construct real or complex vector-valued interpolative QTT patches on a dyadic box.
+///
+/// This is the vector-valued counterpart of [`interpolate_patched_nd`].
+/// `evaluate` receives column-major points of shape `[D, n_points]` and the
+/// engine's [`Exec`] token, and must return `num_components * n_points` values
+/// in column-major `[num_components, n_points]` order (component index fastest).
+///
+/// Every returned [`InterpolativePatch`] carries `external_index: Some(ext)`
+/// pointing to a shared external [`DynIndex`] of dimension `num_components`
+/// placed in the most significant core (node `0`) with index order
+/// `(external_index, site_indices[0], right_bond)` (or
+/// `(external_index, site_indices[0])` on a single-site patch). Acceptance,
+/// splitting, SVD compression, and `error_estimate` treat all components
+/// jointly: `error_estimate` is a per-value maximum over all components.
+///
+/// For `num_components == 1`, every patch's prefix, `error_estimate`, link
+/// dimensions, and core payloads reproduce [`interpolate_patched_nd`] bitwise.
+///
+/// # Errors
+/// Returns the same errors as [`interpolate_patched_nd`], plus
+/// [`InterpolativeQttError::InvalidArgument`] when `num_components == 0`.
+///
+/// # Examples
+/// ```
+/// use std::convert::Infallible;
+/// use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
+/// use tensor4all_interpolativeqtt::{interpolate_patched_nd_vector, PatchedInterpolativeOptions};
+///
+/// let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(1)?);
+/// let patches = interpolate_patched_nd_vector(
+///     &context,
+///     |points, _exec| {
+///         Ok::<_, Infallible>(
+///             points
+///                 .data()
+///                 .chunks_exact(2)
+///                 .flat_map(|p| [1.0 + p[0] + 2.0 * p[1], 3.0 - p[0]])
+///                 .collect(),
+///         )
+///     },
+///     2,
+///     &[0.0, 0.0],
+///     &[1.0, 1.0],
+///     4,
+///     3,
+///     &PatchedInterpolativeOptions::default(),
+/// )?;
+/// assert_eq!(patches.len(), 1);
+/// let ext = patches[0].external_index.clone().unwrap();
+/// let mut all_indices = vec![ext];
+/// all_indices.extend(patches[0].site_indices.iter().cloned());
+/// assert!((patches[0].tree.evaluate_point(&all_indices, &[0, 0, 0, 0, 0])?.real() - 1.0).abs() < 1e-10);
+/// assert!((patches[0].tree.evaluate_point(&all_indices, &[1, 0, 0, 0, 0])?.real() - 3.0).abs() < 1e-10);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn interpolate_patched_nd_vector<T, F, E>(
+    context: &CpuExecutionContext,
+    evaluate: F,
+    num_components: usize,
+    lower: &[f64],
+    upper: &[f64],
+    num_bits: usize,
+    polynomial_degree: usize,
+    options: &PatchedInterpolativeOptions,
+) -> Result<Vec<InterpolativePatch>>
+where
+    T: InterpolativeScalar,
+    F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E>,
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    interpolate_patched_nd_impl(
+        context,
+        evaluate,
+        num_components,
+        lower,
+        upper,
+        num_bits,
+        polynomial_degree,
+        options,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interpolate_patched_nd_impl<T, F, E>(
+    context: &CpuExecutionContext,
+    evaluate: F,
+    num_components: usize,
+    lower: &[f64],
+    upper: &[f64],
+    num_bits: usize,
+    polynomial_degree: usize,
+    options: &PatchedInterpolativeOptions,
+    attach_external: bool,
+) -> Result<Vec<InterpolativePatch>>
+where
+    T: InterpolativeScalar,
+    F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E>,
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    let plan = Plan::new_with_components(
+        lower,
+        upper,
+        num_bits,
+        polynomial_degree,
+        options,
+        num_components,
+        attach_external,
+    )?;
     context
         .with_session(|engine| {
             run_waves(&plan, |wave| {
@@ -228,7 +364,118 @@ where
     F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E> + Sync,
     E: Into<Box<dyn Error + Send + Sync>>,
 {
-    let plan = Plan::new(lower, upper, num_bits, polynomial_degree, options)?;
+    interpolate_patched_nd_on_lanes_impl(
+        lanes,
+        evaluate,
+        1,
+        lower,
+        upper,
+        num_bits,
+        polynomial_degree,
+        options,
+        false,
+    )
+}
+
+/// Construct vector-valued patches on caller-owned lanes, sharing each lane's
+/// engine with the evaluator.
+///
+/// This is the lane-parallel counterpart of [`interpolate_patched_nd_vector`],
+/// with the same lane execution contract as [`interpolate_patched_nd_on_lanes`].
+/// Every returned patch carries the same shared `external_index: Some(ext)` of
+/// dimension `num_components` in its most significant core (node `0`).
+///
+/// # Errors
+/// Returns the same errors as [`interpolate_patched_nd_vector`], plus
+/// [`InterpolativeQttError::LaneExecution`] if the lane executor fails.
+///
+/// # Examples
+/// ```
+/// use std::convert::Infallible;
+/// use hataori_tenferro::TenferroLanes;
+/// use tensor4all_tensorbackend::CpuBackend;
+/// use tensor4all_interpolativeqtt::{
+///     interpolate_patched_nd_vector_on_lanes, PatchedInterpolativeOptions,
+/// };
+///
+/// let engines = (0..2)
+///     .map(|_| CpuBackend::with_threads(2).map(|b| b.into_engine()))
+///     .collect::<Result<Vec<_>, _>>()?;
+/// let mut lanes = TenferroLanes::new(engines)?;
+/// let patches = interpolate_patched_nd_vector_on_lanes(
+///     &mut lanes,
+///     |p, _exec| Ok::<_, Infallible>(p.data().iter().flat_map(|&x| [1.0 + x, 2.0 - x]).collect()),
+///     2,
+///     &[0.0],
+///     &[1.0],
+///     4,
+///     3,
+///     &PatchedInterpolativeOptions::default(),
+/// )?;
+/// assert_eq!(patches.len(), 1);
+/// let mut all_indices = vec![patches[0].external_index.clone().unwrap()];
+/// all_indices.extend(patches[0].site_indices.iter().cloned());
+/// assert!((patches[0].tree.evaluate_point(&all_indices, &[0, 0, 0, 0, 0])?.real() - 1.0).abs() < 1e-10);
+/// assert!((patches[0].tree.evaluate_point(&all_indices, &[1, 0, 0, 0, 0])?.real() - 2.0).abs() < 1e-10);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+pub fn interpolate_patched_nd_vector_on_lanes<T, F, E>(
+    lanes: &mut hataori_tenferro::TenferroLanes,
+    evaluate: F,
+    num_components: usize,
+    lower: &[f64],
+    upper: &[f64],
+    num_bits: usize,
+    polynomial_degree: usize,
+    options: &PatchedInterpolativeOptions,
+) -> Result<Vec<InterpolativePatch>>
+where
+    T: InterpolativeScalar + Send + Sync,
+    F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E> + Sync,
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    interpolate_patched_nd_on_lanes_impl(
+        lanes,
+        evaluate,
+        num_components,
+        lower,
+        upper,
+        num_bits,
+        polynomial_degree,
+        options,
+        true,
+    )
+}
+
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+fn interpolate_patched_nd_on_lanes_impl<T, F, E>(
+    lanes: &mut hataori_tenferro::TenferroLanes,
+    evaluate: F,
+    num_components: usize,
+    lower: &[f64],
+    upper: &[f64],
+    num_bits: usize,
+    polynomial_degree: usize,
+    options: &PatchedInterpolativeOptions,
+    attach_external: bool,
+) -> Result<Vec<InterpolativePatch>>
+where
+    T: InterpolativeScalar + Send + Sync,
+    F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E> + Sync,
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    let plan = Plan::new_with_components(
+        lower,
+        upper,
+        num_bits,
+        polynomial_degree,
+        options,
+        num_components,
+        attach_external,
+    )?;
     run_waves(&plan, |wave| {
         // Keep typed errors as ordered output values, so no source is erased by
         // the scheduler and failure selection is independent of completion order.
@@ -248,6 +495,8 @@ struct Plan<'a, T: InterpolativeScalar> {
     num_bits: usize,
     max_depth: usize,
     site_dim: usize,
+    num_components: usize,
+    external_index: Option<DynIndex>,
     basis: LagrangePolynomials,
     /// Per-axis validation coordinates in `[0, 1]`, increasing.
     test_points_1d: Vec<f64>,
@@ -273,6 +522,10 @@ struct PatchOutcome {
 }
 
 impl<T: InterpolativeScalar> Plan<'_, T> {
+    #[cfg_attr(
+        not(any(test, feature = "hataori-mpi", feature = "hataori-mpi-rsmpi-rt")),
+        allow(dead_code)
+    )]
     fn new<'a>(
         lower: &[f64],
         upper: &[f64],
@@ -280,11 +533,27 @@ impl<T: InterpolativeScalar> Plan<'_, T> {
         degree: usize,
         options: &'a PatchedInterpolativeOptions,
     ) -> Result<Plan<'a, T>> {
+        Self::new_with_components(lower, upper, num_bits, degree, options, 1, false)
+    }
+
+    fn new_with_components<'a>(
+        lower: &[f64],
+        upper: &[f64],
+        num_bits: usize,
+        degree: usize,
+        options: &'a PatchedInterpolativeOptions,
+        num_components: usize,
+        attach_external: bool,
+    ) -> Result<Plan<'a, T>> {
         validate(lower, upper, num_bits, degree, options)?;
+        if num_components == 0 {
+            return Err(invalid_argument("num_components must be at least 1"));
+        }
         let ndims = lower.len();
         let site_dim = 1usize
             .checked_shl(ndims as u32)
             .ok_or_else(|| invalid_argument("too many dimensions for a fused site"))?;
+        let fused_site_dim = checked_product(num_components, site_dim)?;
         let order = degree
             .checked_add(1)
             .ok_or_else(|| invalid_argument("degree overflows"))?;
@@ -294,10 +563,15 @@ impl<T: InterpolativeScalar> Plan<'_, T> {
         let basis_dim = checked_power(order, ndims)?;
         let test_dim = checked_power(tests, ndims)?;
         let stencil_len = checked_product(order, tests)?;
-        checked_product(test_dim, std::mem::size_of::<T>())?;
+        checked_product(
+            num_components,
+            checked_product(test_dim, std::mem::size_of::<T>())?,
+        )?;
         checked_product(stencil_len, std::mem::size_of::<T>())?;
         let center_elements = checked_product(site_dim, checked_product(basis_dim, basis_dim)?)?;
         checked_product(center_elements, std::mem::size_of::<T>())?;
+        let first_elements = checked_product(fused_site_dim, basis_dim)?;
+        checked_product(first_elements, std::mem::size_of::<T>())?;
         checked_product(
             test_dim,
             checked_product(ndims, std::mem::size_of::<f64>())?,
@@ -316,6 +590,8 @@ impl<T: InterpolativeScalar> Plan<'_, T> {
             num_bits,
             max_depth: options.max_depth.unwrap_or(num_bits - 1),
             site_dim,
+            num_components,
+            external_index: attach_external.then(|| DynIndex::new_dyn(num_components)),
             basis,
             test_points_1d,
             num_test_points: test_dim,
@@ -327,10 +603,11 @@ impl<T: InterpolativeScalar> Plan<'_, T> {
 
     /// Apply the Kronecker stencil without forming its dense product.
     fn apply_stencil(&self, values: &[T], session: &mut Session<'_>) -> Result<Vec<T>> {
-        apply_stencil(
+        apply_stencil_vector(
             std::slice::from_ref(&self.weights),
             self.basis.len(),
             self.domain.ndims(),
+            self.num_components,
             values,
             session,
         )
@@ -453,16 +730,20 @@ where
         let shape = [patch.domain.ndims(), pieces.len()];
         let points =
             ColMajorArrayRef::new(&points, &shape).map_err(|e| invalid_argument(e.to_string()))?;
-        let values = sample(evaluate, engine, points)?;
+        let values = sample_components(evaluate, engine, points, plan.num_components)?;
         (
-            vec![ColMajorArray::new(values, vec![1, plan.site_dim, 1])?],
+            vec![ColMajorArray::new(
+                values,
+                vec![1, plan.num_components * plan.site_dim, 1],
+            )?],
             0.0,
         )
     } else {
         let mut error = 0.0_f64;
-        let cores = build_refined_cores(
+        let cores = build_refined_cores_vector(
             &mut |batch: SampleBatch<'_>| {
-                let values = sample(evaluate, engine, batch.points())?;
+                let values =
+                    sample_components(evaluate, engine, batch.points(), plan.num_components)?;
                 // Only a Chebyshev node set carries the polynomial the stencil
                 // validates; exact grid samples have nothing to check.
                 let SampleBatch::Nodes { interval, .. } = batch else {
@@ -473,7 +754,7 @@ where
                 let shape = [interval.ndims(), plan.num_test_points];
                 let tests = ColMajorArrayRef::new(&tests, &shape)
                     .map_err(|e| invalid_argument(e.to_string()))?;
-                let reference = sample(evaluate, engine, tests)?;
+                let reference = sample_components(evaluate, engine, tests, plan.num_components)?;
                 let predictions = plan.apply_stencil(&values, &mut Session::new(engine))?;
                 for (&prediction, &target) in predictions.iter().zip(&reference) {
                     let residual = (prediction - target).abs_val();
@@ -484,6 +765,7 @@ where
                 }
                 Ok(values)
             },
+            plan.num_components,
             &patch.domain,
             remaining,
             &plan.basis,
@@ -494,9 +776,9 @@ where
     // The discarded Frobenius weight covers the whole patch tensor and grows
     // with its grid size, so it is not comparable with the per-value tolerance.
     // Measure the change per value on the train actually returned instead.
-    let (tree, site_indices) = TreeTN::from_chain_cores(cores)?;
+    let (tree, mut site_indices) = TreeTN::from_chain_cores(cores)?;
     let mut session = Session::new(engine);
-    let tree =
+    let mut tree =
         tree.compress_chain_on_session(plan.options.compression_tolerance, None, &mut session)?;
     let error_estimate = if remaining == 1 {
         // A one-site train has no bond to truncate.
@@ -515,11 +797,15 @@ where
     if !error_estimate.is_finite() {
         return Err(InterpolativeQttError::NonFinite);
     }
+    if let Some(ext) = &plan.external_index {
+        unfuse_external_index::<T>(&mut tree, &mut site_indices, ext, plan.site_dim)?;
+    }
     Ok(PatchOutcome {
         patch: InterpolativePatch {
             prefix: patch.prefix,
             tree,
             site_indices,
+            external_index: plan.external_index.clone(),
             error_estimate,
         },
         domain: patch.domain,
@@ -594,8 +880,13 @@ fn compression_change<T: InterpolativeScalar>(
     let half = 1u64 << (sites - 1);
     let axis = compression_check_indices(&plan.test_points_1d, sites);
     let count = checked_power(axis.len(), ndims)?;
-    checked_product(count, checked_product(sites, std::mem::size_of::<usize>())?)?;
-    checked_product(count, std::mem::size_of::<T>())?;
+    let num_components = plan.num_components;
+    let eval_count = checked_product(num_components, count)?;
+    checked_product(
+        eval_count,
+        checked_product(sites, std::mem::size_of::<usize>())?,
+    )?;
+    checked_product(eval_count, std::mem::size_of::<T>())?;
     // Every axis uses the same normalized child coordinates. Compute this
     // table once and share it across axes and all tensor-product points.
     let mut lagrange = Vec::with_capacity(checked_product(axis.len(), plan.basis.len())?);
@@ -605,32 +896,45 @@ fn compression_change<T: InterpolativeScalar>(
             lagrange.push(plan.basis.evaluate(alpha, local)?);
         }
     }
-    let mut interpolants = Vec::with_capacity(count);
-    let mut indices = Vec::with_capacity(checked_product(sites, count)?);
+    let mut interpolants = Vec::with_capacity(eval_count);
+    let mut indices = Vec::with_capacity(checked_product(sites, eval_count)?);
+    let mut point_interp = vec![T::zero(); num_components];
+    let mut quantics = vec![0usize; sites];
     for multi in product_indices(axis.len(), ndims, count) {
         let child = multi.iter().enumerate().fold(0, |mask, (d, &i)| {
             mask | (usize::from(axis[i] >= half) << d)
         });
-        let mut interpolant = T::zero();
-        for (node, &value) in plan.nodes.iter().zip(node_values[child]) {
+        point_interp.fill(T::zero());
+        for (node, values_at_node) in plan
+            .nodes
+            .iter()
+            .zip(node_values[child].chunks_exact(num_components))
+        {
             let weight: f64 = node
                 .iter()
                 .enumerate()
                 .map(|(d, &alpha)| lagrange[multi[d] * plan.basis.len() + alpha])
                 .product();
-            interpolant = interpolant + value * T::from_f64(weight);
+            let w = T::from_f64(weight);
+            for (interp, &value) in point_interp.iter_mut().zip(values_at_node) {
+                *interp = *interp + value * w;
+            }
         }
-        interpolants.push(interpolant);
-        indices.extend((0..sites).map(|level| {
+        interpolants.extend_from_slice(&point_interp);
+        for (level, site) in quantics.iter_mut().enumerate() {
             let shift = sites - 1 - level;
-            multi
+            *site = multi
                 .iter()
                 .enumerate()
                 .map(|(d, &i)| (((axis[i] >> shift) & 1) as usize) << d)
-                .sum::<usize>()
-        }));
+                .sum::<usize>();
+        }
+        for comp in 0..num_components {
+            indices.push(comp + num_components * quantics[0]);
+            indices.extend_from_slice(&quantics[1..]);
+        }
     }
-    let shape = [sites, count];
+    let shape = [sites, eval_count];
     let indices = ColMajorArrayRef::new(&indices, &shape)?;
     let mut evaluator =
         TreeTNCachedEvaluator::new(compressed, site_indices, CachedEvaluatorOptions::default())?;
@@ -651,23 +955,34 @@ fn compression_change<T: InterpolativeScalar>(
         })
 }
 
-/// Apply a one-axis tensor-product stencil along every axis of the `order^D`, axis-zero-fastest
-/// `values`, without forming the dense Kronecker product.
+/// Apply a one-axis tensor-product stencil along every axis of `values`,
+/// without forming the dense Kronecker product.
 ///
-/// `weights` holds one `[tests, order]` matrix per contracted axis, in axis order, or exactly one
-/// matrix that every axis shares.
-pub(crate) fn apply_stencil<T: InterpolativeScalar>(
+/// `values` stores `num_components` values per node column-major as
+/// `[num_components, order_0, ..., order_{D-1}]`. `weights` holds one
+/// `[tests, order]` matrix per contracted axis, in axis order, or exactly one
+/// matrix that every axis shares. Returns `[num_components, tests_0, ..., tests_{D-1}]`
+/// (component index fastest). When `num_components == 1`, skips the initial
+/// transpose and reproduces the scalar path bitwise.
+pub(crate) fn apply_stencil_vector<T: InterpolativeScalar>(
     weights: &[Matrix<T>],
     order: usize,
     ndims: usize,
+    num_components: usize,
     values: &[T],
     session: &mut Session<'_>,
 ) -> Result<Vec<T>> {
-    let mut values = values.to_vec();
+    let mut values = if num_components > 1 {
+        let node_dim = values.len() / num_components;
+        let matrix = Matrix::from_col_major_vec(num_components, node_dim, values.to_vec());
+        tensor4all_tensorbackend::transpose(&matrix).into_col_major_vec()
+    } else {
+        values.to_vec()
+    };
     for axis in 0..ndims {
         // The current axis is first (contiguous). Rotate its new test axis
         // to the end, exposing the next node axis for the next GEMM.
-        // After D rotations the original axis-zero-fastest order is restored.
+        // After D rotations the original component-fastest, axis-zero-next order is restored.
         let columns = values.len() / order;
         let input = Matrix::from_col_major_vec(order, columns, values);
         let weights = weights.get(axis).unwrap_or(&weights[0]);
@@ -677,6 +992,7 @@ pub(crate) fn apply_stencil<T: InterpolativeScalar>(
     Ok(values)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sample<T, F, E>(
     evaluate: &F,
     engine: &mut CpuEngine,
@@ -687,15 +1003,30 @@ where
     F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E>,
     E: Into<Box<dyn Error + Send + Sync>>,
 {
+    sample_components(evaluate, engine, points, 1)
+}
+
+pub(crate) fn sample_components<T, F, E>(
+    evaluate: &F,
+    engine: &mut CpuEngine,
+    points: ColMajorArrayRef<'_, f64>,
+    num_components: usize,
+) -> Result<Vec<T>>
+where
+    T: InterpolativeScalar,
+    F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E>,
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    let expected = checked_product(num_components, points.shape()[1])?;
     let values = engine
         .with_exec(|exec| evaluate(points, exec.token()))
         .map_err(|e| InterpolativeQttError::Execution {
             source: Box::new(e),
         })?
         .map_err(|e| InterpolativeQttError::Evaluation { source: e.into() })?;
-    if values.len() != points.shape()[1] {
+    if values.len() != expected {
         return Err(InterpolativeQttError::BatchLength {
-            expected: points.shape()[1],
+            expected,
             actual: values.len(),
         });
     }

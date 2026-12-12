@@ -18,18 +18,22 @@ use tensor4all_tensorbackend::{explicit::Session, CpuEngine, CpuExecutionContext
 
 use crate::error::{invalid_argument, InterpolativeQttError, Result};
 use crate::interval::NInterval;
-use crate::patched::{apply_stencil, checked_power, checked_product, product_indices, sample};
+use crate::patched::{
+    apply_stencil_vector, checked_power, checked_product, product_indices, sample_components,
+};
 use crate::{get_chebyshev_grid, InterpolativeScalar, LagrangePolynomials};
 
 /// One accepted dyadic box and its Chebyshev-Lobatto node values.
 ///
-/// The box is `[lower, upper)` per axis. `values` holds one value per
-/// tensor-product node: `(degree + 1)^D` entries, column-major over the per-axis
-/// node index with axis zero fastest, so node `(j_0, .., j_{D-1})` is at
-/// `values[sum_d j_d * (degree + 1)^d]`.
+/// The box is `[lower, upper)` per axis. For a function with `M` components
+/// (`M = 1` for scalar construction), `values` holds `M * (degree + 1)^D`
+/// entries, column-major with the external component index fastest and axis
+/// zero next, so component `m` at node `(j_0, .., j_{D-1})` is at
+/// `values[m + M * sum_d j_d * (degree + 1)^d]`.
 ///
-/// A patch is produced by [`interpolate_chebyshev_patches`] and evaluated
-/// through [`ChebyshevPatches::evaluate`].
+/// A patch is produced by [`interpolate_chebyshev_patches`] or
+/// [`interpolate_chebyshev_patches_vector`] and evaluated through
+/// [`ChebyshevPatches::evaluate`].
 ///
 /// # Examples
 /// ```
@@ -59,11 +63,13 @@ pub struct ChebyshevPatch<T> {
     pub lower: Vec<f64>,
     /// Upper corner of the box per axis.
     pub upper: Vec<f64>,
-    /// Values at the tensor-product Lobatto nodes of the box, `(degree + 1)^D`
-    /// entries, column-major over the per-axis node index, axis zero fastest.
+    /// Values at the tensor-product Lobatto nodes of the box, `M * (degree + 1)^D`
+    /// entries, column-major with the external component index `0..M` fastest
+    /// and axis zero next (`M = 1` for scalar construction).
     pub values: Vec<T>,
-    /// Maximum absolute residual at the sampled validation points of this box.
-    /// It is a sampled estimate, not a certificate for arbitrary functions.
+    /// Maximum absolute residual at the sampled validation points of this box
+    /// across all components. It is a sampled estimate, not a certificate for
+    /// arbitrary functions.
     pub error_estimate: f64,
 }
 
@@ -99,6 +105,7 @@ pub struct ChebyshevPatches<T> {
     lower: Vec<f64>,
     upper: Vec<f64>,
     degree: usize,
+    num_components: usize,
     basis: LagrangePolynomials,
     /// Node multi-indices of one patch, axis zero fastest.
     node_indices: Vec<Vec<usize>>,
@@ -154,6 +161,37 @@ impl<T> ChebyshevPatches<T> {
         self.degree
     }
 
+    /// Number of output components `M` per point (`1` for scalar construction).
+    ///
+    /// # Examples
+    /// ```
+    /// use std::convert::Infallible;
+    /// use tensor4all_interpolativeqtt::{
+    ///     interpolate_chebyshev_patches_vector, ChebyshevPatchOptions,
+    /// };
+    /// use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
+    ///
+    /// let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(1)?);
+    /// let patches = interpolate_chebyshev_patches_vector(
+    ///     &context,
+    ///     |points, _exec| {
+    ///         Ok::<_, Infallible>(
+    ///             points.data().iter().flat_map(|&x| [1.0 + x, 2.0 - x]).collect(),
+    ///         )
+    ///     },
+    ///     2,
+    ///     &[0.0],
+    ///     &[1.0],
+    ///     3,
+    ///     &ChebyshevPatchOptions::default(),
+    /// )?;
+    /// assert_eq!(patches.num_components(), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn num_components(&self) -> usize {
+        self.num_components
+    }
+
     /// Function evaluations spent on nodes and validation points.
     ///
     /// `(degree + 1)^D` for the root's node grid plus `(2 * degree + 1)^D` for
@@ -186,12 +224,15 @@ impl<T: InterpolativeScalar> ChebyshevPatches<T> {
     /// Evaluate the piecewise interpolant at a batch of points.
     ///
     /// `points` is column-major with shape `[D, n]`: `D` coordinates per point,
-    /// point `i` at `data[i * D..(i + 1) * D]`. Every point must lie in the
-    /// closed construction domain; a point on an internal boundary is evaluated
-    /// by the upper patch. A point whose coordinates are bitwise nodes of the
-    /// selected patch returns that patch's stored values, so nodes reproduce.
-    /// Across a face where two patches of different depth meet, the two
-    /// polynomials need not agree: the point belongs to the upper patch.
+    /// point `i` at `data[i * D..(i + 1) * D]`. Returns `M * n` values in
+    /// column-major `[M, n]` layout (external component index fastest, so
+    /// component `m` of point `i` is at `values[m + M * i]`, which reduces to
+    /// `values[i]` for scalar `M = 1`). Every point must lie in the closed
+    /// construction domain; a point on an internal boundary is evaluated by the
+    /// upper patch. A point whose coordinates are bitwise nodes of the selected
+    /// patch returns that patch's stored values, so nodes reproduce. Across a
+    /// face where two patches of different depth meet, the two polynomials need
+    /// not agree: the point belongs to the upper patch.
     ///
     /// # Errors
     ///
@@ -226,14 +267,15 @@ impl<T: InterpolativeScalar> ChebyshevPatches<T> {
                 points.shape()
             )));
         }
-        let mut values = Vec::with_capacity(points.shape()[1]);
+        let total = checked_product(self.num_components, points.shape()[1])?;
+        let mut values = Vec::with_capacity(total);
         for point in points.data().chunks_exact(ndims) {
-            values.push(self.evaluate_point(point)?);
+            self.evaluate_point_into(point, &mut values)?;
         }
         Ok(values)
     }
 
-    fn evaluate_point(&self, point: &[f64]) -> Result<T> {
+    fn evaluate_point_into(&self, point: &[f64], out: &mut Vec<T>) -> Result<()> {
         let ndims = self.lower.len();
         for (axis, (&x, (&a, &b))) in point
             .iter()
@@ -267,17 +309,26 @@ impl<T: InterpolativeScalar> ChebyshevPatches<T> {
                     node.push(found);
                 }
                 // Every coordinate is a node of this patch: return the stored
-                // value, which also keeps a negative zero's sign.
+                // values, which also keeps a negative zero's sign.
                 if let Some(nodes) = node.into_iter().collect::<Option<Vec<_>>>() {
                     let flat: usize = nodes
                         .iter()
                         .zip(&self.node_stride)
                         .map(|(&node, &stride)| node * stride)
                         .sum();
-                    return Ok(patch.values[flat]);
+                    let base = flat * self.num_components;
+                    out.extend_from_slice(&patch.values[base..base + self.num_components]);
+                    return Ok(());
                 }
-                let value = interpolate_at(&patch.values, &self.node_indices, &self.basis, &local)?;
-                return Ok(value);
+                interpolate_at_into(
+                    &patch.values,
+                    self.num_components,
+                    &self.node_indices,
+                    &self.basis,
+                    &local,
+                    out,
+                )?;
+                return Ok(());
             }
             // Same midpoint arithmetic as `NInterval::split`, so the descent
             // reaches the same boxes the driver built.
@@ -456,7 +507,85 @@ where
     F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E>,
     E: Into<Box<dyn Error + Send + Sync>>,
 {
-    let plan = Plan::new::<T>(lower, upper, polynomial_degree, options)?;
+    interpolate_chebyshev_patches_vector(
+        context,
+        evaluate,
+        1,
+        lower,
+        upper,
+        polynomial_degree,
+        options,
+    )
+}
+
+/// Construct real or complex vector-valued Chebyshev patches on a dyadic box.
+///
+/// This is the vector-valued counterpart of [`interpolate_chebyshev_patches`].
+/// `evaluate` receives column-major points of shape `[D, n_points]` and the
+/// engine's [`Exec`] token, and must return `num_components * n_points` values
+/// in column-major `[num_components, n_points]` order (component index fastest).
+///
+/// Each accepted [`ChebyshevPatch`] stores `num_components * (degree + 1)^D`
+/// values (external component index fastest), acceptance uses the maximum
+/// absolute residual over all components, child boxes inherit their parent's
+/// validation values bit for bit per component, and [`ChebyshevPatches::evaluate`]
+/// returns `[num_components, n]` values column-major. For `num_components == 1`,
+/// this reproduces [`interpolate_chebyshev_patches`] bitwise.
+///
+/// # Errors
+/// Returns the same errors as [`interpolate_chebyshev_patches`], plus
+/// [`InterpolativeQttError::InvalidArgument`] when `num_components == 0`.
+///
+/// # Examples
+/// ```
+/// use std::convert::Infallible;
+/// use tensor4all_core::ColMajorArrayRef;
+/// use tensor4all_interpolativeqtt::{
+///     interpolate_chebyshev_patches_vector, ChebyshevPatchOptions,
+/// };
+/// use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
+///
+/// let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(1)?);
+/// let patches = interpolate_chebyshev_patches_vector(
+///     &context,
+///     |points, _exec| {
+///         Ok::<_, Infallible>(
+///             points
+///                 .data()
+///                 .chunks_exact(2)
+///                 .flat_map(|p| [1.0 + p[0], 2.0 - p[1]])
+///                 .collect(),
+///         )
+///     },
+///     2,
+///     &[0.0, 0.0],
+///     &[1.0, 1.0],
+///     3,
+///     &ChebyshevPatchOptions::default(),
+/// )?;
+/// assert_eq!(patches.num_components(), 2);
+/// let coordinates = [0.25_f64, 0.5];
+/// let points = ColMajorArrayRef::new(&coordinates, &[2, 1])?;
+/// let values = patches.evaluate(points)?;
+/// assert!((values[0] - 1.25).abs() < 1e-12);
+/// assert!((values[1] - 1.5).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn interpolate_chebyshev_patches_vector<T, F, E>(
+    context: &CpuExecutionContext,
+    evaluate: F,
+    num_components: usize,
+    lower: &[f64],
+    upper: &[f64],
+    polynomial_degree: usize,
+    options: &ChebyshevPatchOptions,
+) -> Result<ChebyshevPatches<T>>
+where
+    T: InterpolativeScalar,
+    F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E>,
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    let plan = Plan::new::<T>(lower, upper, polynomial_degree, num_components, options)?;
     let totals = context
         .with_session(|engine| {
             run_waves(&plan, |wave| {
@@ -527,7 +656,76 @@ where
     F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E> + Sync,
     E: Into<Box<dyn Error + Send + Sync>>,
 {
-    let plan = Plan::new::<T>(lower, upper, polynomial_degree, options)?;
+    interpolate_chebyshev_patches_vector_on_lanes(
+        lanes,
+        evaluate,
+        1,
+        lower,
+        upper,
+        polynomial_degree,
+        options,
+    )
+}
+
+/// Construct vector-valued Chebyshev patches on caller-owned lanes, sharing
+/// each lane's engine with the evaluator.
+///
+/// This is the lane-parallel counterpart of [`interpolate_chebyshev_patches_vector`],
+/// with the same lane execution contract as [`interpolate_chebyshev_patches_on_lanes`].
+///
+/// # Errors
+/// Returns the same errors as [`interpolate_chebyshev_patches_vector`], plus
+/// [`InterpolativeQttError::LaneExecution`] if the lane executor fails.
+///
+/// # Examples
+/// ```
+/// use std::convert::Infallible;
+/// use hataori_tenferro::TenferroLanes;
+/// use tensor4all_core::ColMajorArrayRef;
+/// use tensor4all_interpolativeqtt::{
+///     interpolate_chebyshev_patches_vector_on_lanes, ChebyshevPatchOptions,
+/// };
+/// use tensor4all_tensorbackend::CpuBackend;
+///
+/// let engines = (0..2)
+///     .map(|_| CpuBackend::with_threads(2).map(|backend| backend.into_engine()))
+///     .collect::<Result<Vec<_>, _>>()?;
+/// let mut lanes = TenferroLanes::new(engines)?;
+/// let patches = interpolate_chebyshev_patches_vector_on_lanes(
+///     &mut lanes,
+///     |points, _exec| {
+///         Ok::<_, Infallible>(
+///             points.data().iter().flat_map(|&x| [1.0 + x, 2.0 - x]).collect(),
+///         )
+///     },
+///     2,
+///     &[0.0],
+///     &[1.0],
+///     2,
+///     &ChebyshevPatchOptions::default(),
+/// )?;
+/// let coords = [0.5_f64];
+/// let values = patches.evaluate(ColMajorArrayRef::new(&coords, &[1, 1])?)?;
+/// assert!((values[0] - 1.5).abs() < 1e-12);
+/// assert!((values[1] - 1.5).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[cfg(feature = "parallel")]
+pub fn interpolate_chebyshev_patches_vector_on_lanes<T, F, E>(
+    lanes: &mut hataori_tenferro::TenferroLanes,
+    evaluate: F,
+    num_components: usize,
+    lower: &[f64],
+    upper: &[f64],
+    polynomial_degree: usize,
+    options: &ChebyshevPatchOptions,
+) -> Result<ChebyshevPatches<T>>
+where
+    T: InterpolativeScalar + Send + Sync,
+    F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E> + Sync,
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    let plan = Plan::new::<T>(lower, upper, polynomial_degree, num_components, options)?;
     let totals = run_waves(&plan, |wave| {
         // Keep typed errors as ordered output values, so no source is erased by
         // the scheduler and failure selection is independent of completion order.
@@ -547,6 +745,7 @@ struct Plan {
     domain: NInterval,
     basis: LagrangePolynomials,
     ndims: usize,
+    num_components: usize,
     /// `degree + 1`, the node count per axis.
     order: usize,
     /// `2 * degree + 1`, the validation count per axis.
@@ -570,9 +769,10 @@ impl Plan {
         lower: &[f64],
         upper: &[f64],
         degree: usize,
+        num_components: usize,
         options: &ChebyshevPatchOptions,
     ) -> Result<Self> {
-        validate(lower, upper, degree, options)?;
+        validate(lower, upper, degree, num_components, options)?;
         let ndims = lower.len();
         let order = degree
             .checked_add(1)
@@ -583,8 +783,14 @@ impl Plan {
             .ok_or_else(|| invalid_argument("polynomial_degree is too large"))?;
         let node_dim = checked_power(order, ndims)?;
         let test_dim = checked_power(test_order, ndims)?;
-        checked_product(node_dim, std::mem::size_of::<T>())?;
-        checked_product(test_dim, std::mem::size_of::<T>())?;
+        checked_product(
+            num_components,
+            checked_product(node_dim, std::mem::size_of::<T>())?,
+        )?;
+        checked_product(
+            num_components,
+            checked_product(test_dim, std::mem::size_of::<T>())?,
+        )?;
         checked_product(
             ndims,
             checked_product(test_dim, std::mem::size_of::<f64>())?,
@@ -607,6 +813,7 @@ impl Plan {
             domain: NInterval::new(lower, upper)?,
             basis,
             ndims,
+            num_components,
             order,
             test_order,
             node_dim,
@@ -684,6 +891,7 @@ impl Plan {
             lower: self.domain.start().to_vec(),
             upper: self.domain.stop().to_vec(),
             degree: self.order - 1,
+            num_components: self.num_components,
             basis: self.basis.clone(),
             node_indices: self.nodes.clone(),
             node_stride: self.node_stride.clone(),
@@ -801,7 +1009,7 @@ where
     let shape = [plan.ndims, count];
     let points = ColMajorArrayRef::new(points, &shape)
         .map_err(|error| invalid_argument(error.to_string()))?;
-    sample(evaluate, engine, points)
+    sample_components(evaluate, engine, points, plan.num_components)
 }
 
 fn box_body<T, F, E>(
@@ -826,10 +1034,11 @@ where
     let points = tensor_points(&axes);
     let validation_values = sample_points(plan, evaluate, engine, &points, plan.test_dim)?;
     let stencils = plan.stencils(&work.domain, &axes)?;
-    let predictions = apply_stencil(
+    let predictions = apply_stencil_vector(
         &stencils,
         plan.order,
         plan.ndims,
+        plan.num_components,
         &node_values,
         &mut Session::new(engine),
     )?;
@@ -964,30 +1173,34 @@ fn run_waves<T: InterpolativeScalar>(
 ///
 /// Child node `j` on axis `d` is validation index `j + n * bit`, where `bit` is
 /// that axis's bit of `mask`: the child's nodes are a strided subset of the
-/// parent's validation grid, which is why the values are inherited bit for bit.
+/// parent's validation grid, which is why the values are inherited bit for bit
+/// for every component.
 fn gather_child<T: InterpolativeScalar>(plan: &Plan, validation: &[T], mask: usize) -> Vec<T> {
     let degree = plan.order - 1;
-    (0..plan.node_dim)
-        .map(|flat| {
-            let index = plan.nodes[flat]
-                .iter()
-                .enumerate()
-                .map(|(axis, &node)| {
-                    (node + degree * ((mask >> axis) & 1)) * plan.test_stride[axis]
-                })
-                .sum::<usize>();
-            validation[index]
-        })
-        .collect()
+    let num_components = plan.num_components;
+    let mut gathered = Vec::with_capacity(plan.node_dim * num_components);
+    for flat in 0..plan.node_dim {
+        let index = plan.nodes[flat]
+            .iter()
+            .enumerate()
+            .map(|(axis, &node)| (node + degree * ((mask >> axis) & 1)) * plan.test_stride[axis])
+            .sum::<usize>();
+        let base = index * num_components;
+        gathered.extend_from_slice(&validation[base..base + num_components]);
+    }
+    gathered
 }
 
-/// Tensor-product barycentric Lagrange evaluation at one normalized point.
-fn interpolate_at<T: InterpolativeScalar>(
+/// Tensor-product barycentric Lagrange evaluation at one normalized point,
+/// appending `num_components` values to `out`.
+fn interpolate_at_into<T: InterpolativeScalar>(
     values: &[T],
+    num_components: usize,
     nodes: &[Vec<usize>],
     basis: &LagrangePolynomials,
     local: &[f64],
-) -> Result<T> {
+    out: &mut Vec<T>,
+) -> Result<()> {
     let order = basis.len();
     let mut axis_weights = Vec::with_capacity(local.len() * order);
     for &x in local {
@@ -995,15 +1208,42 @@ fn interpolate_at<T: InterpolativeScalar>(
             axis_weights.push(basis.evaluate(alpha, x)?);
         }
     }
-    let mut value = T::zero();
-    for (node, &stored) in nodes.iter().zip(values) {
+    let start = out.len();
+    out.resize(start + num_components, T::zero());
+    let target = &mut out[start..start + num_components];
+    for (node, stored) in nodes.iter().zip(values.chunks_exact(num_components)) {
         let mut weight = 1.0;
         for (axis, &alpha) in node.iter().enumerate() {
             weight *= axis_weights[axis * order + alpha];
         }
-        value = value + stored * T::from_f64(weight);
+        let factor = T::from_f64(weight);
+        for (acc, &value) in target.iter_mut().zip(stored) {
+            *acc = *acc + value * factor;
+        }
     }
-    Ok(value)
+    Ok(())
+}
+
+/// Maximum absolute residual across all `num_components` at validation point `flat`.
+fn point_max_residual<T: InterpolativeScalar>(
+    predictions: &[T],
+    targets: &[T],
+    flat: usize,
+    num_components: usize,
+) -> Result<f64> {
+    let base = flat * num_components;
+    let mut worst = 0.0_f64;
+    for (&pred, &target) in predictions[base..base + num_components]
+        .iter()
+        .zip(&targets[base..base + num_components])
+    {
+        let value = (pred - target).abs_val();
+        if !value.is_finite() {
+            return Err(InterpolativeQttError::NonFinite);
+        }
+        worst = worst.max(value);
+    }
+    Ok(worst)
 }
 
 /// Normalized local coordinates of a point of `domain`.
@@ -1057,10 +1297,12 @@ where
 {
     let mut scored: Vec<(usize, f64)> = (0..plan.test_dim)
         .map(|flat| {
-            let value = (known.predictions[flat] - known.validation_values[flat]).abs_val();
-            if !value.is_finite() {
-                return Err(InterpolativeQttError::NonFinite);
-            }
+            let value = point_max_residual(
+                known.predictions,
+                known.validation_values,
+                flat,
+                plan.num_components,
+            )?;
             Ok((flat, value))
         })
         .collect::<Result<_>>()?;
@@ -1091,6 +1333,7 @@ where
     }
     let mut worst = 0.0_f64;
     let mut spent = 0;
+    let mut goal = Vec::with_capacity(plan.num_components);
     for _ in 0..max_steps {
         let mut probes: Vec<f64> = Vec::with_capacity(walks.len() * plan.ndims);
         let mut owners = Vec::with_capacity(walks.len());
@@ -1107,14 +1350,19 @@ where
         }
         spent += owners.len();
         let values = sample_points(plan, evaluate, engine, &probes, owners.len())?;
-        for (probe, &value) in values.iter().enumerate() {
+        for (probe, probe_values) in values.chunks_exact(plan.num_components).enumerate() {
             let point = &probes[probe * plan.ndims..(probe + 1) * plan.ndims];
             let local = local_coordinates(point, known.domain);
-            let goal = interpolate_at(known.node_values, &plan.nodes, &plan.basis, &local)?;
-            let found = (goal - value).abs_val();
-            if !found.is_finite() {
-                return Err(InterpolativeQttError::NonFinite);
-            }
+            goal.clear();
+            interpolate_at_into(
+                known.node_values,
+                plan.num_components,
+                &plan.nodes,
+                &plan.basis,
+                &local,
+                &mut goal,
+            )?;
+            let found = point_max_residual(&goal, probe_values, 0, plan.num_components)?;
             let walk = &mut walks[owners[probe]];
             if found > walk.best {
                 walk.accept(point.to_vec(), found);
@@ -1143,11 +1391,12 @@ fn ascent_direction<T: InterpolativeScalar>(
     let magnitude = |multi: &mut Vec<usize>, axis: usize, index: usize| -> Result<f64> {
         multi[axis] = index;
         let flat = flat_index(plan, multi);
-        let value = (known.predictions[flat] - known.validation_values[flat]).abs_val();
-        if !value.is_finite() {
-            return Err(InterpolativeQttError::NonFinite);
-        }
-        Ok(value)
+        point_max_residual(
+            known.predictions,
+            known.validation_values,
+            flat,
+            plan.num_components,
+        )
     };
     let mut gradient = Vec::with_capacity(plan.ndims);
     let mut neighbour = multi.to_vec();
@@ -1243,13 +1492,22 @@ where
 {
     let values = sample_points(plan, evaluate, engine, points, count)?;
     let mut worst = 0.0_f64;
-    for (&value, point) in values.iter().zip(points.chunks_exact(plan.ndims)) {
+    let mut goal = Vec::with_capacity(plan.num_components);
+    for (point_values, point) in values
+        .chunks_exact(plan.num_components)
+        .zip(points.chunks_exact(plan.ndims))
+    {
         let local = local_coordinates(point, known.domain);
-        let goal = interpolate_at(known.node_values, &plan.nodes, &plan.basis, &local)?;
-        let found = (goal - value).abs_val();
-        if !found.is_finite() {
-            return Err(InterpolativeQttError::NonFinite);
-        }
+        goal.clear();
+        interpolate_at_into(
+            known.node_values,
+            plan.num_components,
+            &plan.nodes,
+            &plan.basis,
+            &local,
+            &mut goal,
+        )?;
+        let found = point_max_residual(&goal, point_values, 0, plan.num_components)?;
         worst = worst.max(found);
     }
     Ok((worst, count))
@@ -1259,8 +1517,12 @@ fn validate(
     lower: &[f64],
     upper: &[f64],
     degree: usize,
+    num_components: usize,
     options: &ChebyshevPatchOptions,
 ) -> Result<()> {
+    if num_components == 0 {
+        return Err(invalid_argument("num_components must be at least 1"));
+    }
     if lower.is_empty() || lower.len() != upper.len() || lower.len() >= usize::BITS as usize {
         return Err(invalid_argument(
             "bounds must have equal nonzero dimension below usize::BITS",

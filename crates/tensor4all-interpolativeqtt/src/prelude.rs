@@ -24,16 +24,26 @@
 pub use crate::{
     direct_product_core_tensors, estimate_interpolation_error, estimate_interpolation_error_nd,
     get_chebyshev_grid, interpolate_adaptive, interpolate_adaptive_nd,
-    interpolate_chebyshev_patches, interpolate_multi_scale, interpolate_multi_scale_nd,
-    interpolate_single_scale, interpolate_single_scale_nd, interpolate_single_scale_sparse,
-    interpolate_single_scale_sparse_nd, interpolation_tensor, invert_qtt, ChebyshevPatch,
+    interpolate_adaptive_nd_vector, interpolate_adaptive_vector, interpolate_chebyshev_patches,
+    interpolate_chebyshev_patches_vector, interpolate_multi_scale, interpolate_multi_scale_nd,
+    interpolate_multi_scale_nd_vector, interpolate_multi_scale_vector, interpolate_single_scale,
+    interpolate_single_scale_nd, interpolate_single_scale_nd_vector,
+    interpolate_single_scale_sparse, interpolate_single_scale_sparse_nd,
+    interpolate_single_scale_sparse_nd_vector, interpolate_single_scale_sparse_vector,
+    interpolate_single_scale_vector, interpolation_tensor, invert_qtt, ChebyshevPatch,
     ChebyshevPatchOptions, ChebyshevPatches, ExtraValidation, InterpolativeQtt,
-    InterpolativeQttOptions, InterpolativeScalar, LagrangePolynomials,
+    InterpolativeQttOptions, InterpolativeScalar, LagrangePolynomials, VectorInterpolativeQtt,
 };
 
 #[cfg(feature = "parallel")]
-pub use crate::{interpolate_chebyshev_patches_on_lanes, interpolate_patched_nd_on_lanes};
-pub use crate::{interpolate_patched_nd, InterpolativePatch, PatchedInterpolativeOptions};
+pub use crate::{
+    interpolate_chebyshev_patches_on_lanes, interpolate_chebyshev_patches_vector_on_lanes,
+    interpolate_patched_nd_on_lanes, interpolate_patched_nd_vector_on_lanes,
+};
+pub use crate::{
+    interpolate_patched_nd, interpolate_patched_nd_vector, InterpolativePatch,
+    PatchedInterpolativeOptions,
+};
 
 #[cfg(any(feature = "hataori-mpi", feature = "hataori-mpi-rsmpi-rt"))]
 pub use crate::interpolate_patched_nd_mpi;

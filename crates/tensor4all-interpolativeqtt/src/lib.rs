@@ -8,7 +8,15 @@
 //! through TreeTN; [`interpolate_chebyshev_patches`] instead returns a piecewise
 //! [`ChebyshevPatches`] interpolant that is evaluated directly.
 //! Every constructor takes real (`f64`) or complex (`Complex64`) function
-//! values; see [`InterpolativeScalar`].
+//! values; see [`InterpolativeScalar`]. Vector-valued functions `R^D -> T^M`
+//! are supported through the `*_vector` constructors
+//! ([`interpolate_single_scale_vector`], [`interpolate_single_scale_nd_vector`],
+//! [`interpolate_multi_scale_vector`], [`interpolate_multi_scale_nd_vector`],
+//! [`interpolate_adaptive_vector`], [`interpolate_adaptive_nd_vector`],
+//! [`interpolate_patched_nd_vector`] and
+//! [`interpolate_chebyshev_patches_vector`]), which take a batch callback
+//! returning column-major `[M, n]` values and place the external index of
+//! dimension `M` in the most significant core.
 //!
 //! # Examples
 //!
@@ -53,23 +61,32 @@ mod patched;
 pub use basis::{
     direct_product_core_tensors, get_chebyshev_grid, interpolation_tensor, LagrangePolynomials,
 };
-#[cfg(feature = "parallel")]
-pub use chebyshev_patches::interpolate_chebyshev_patches_on_lanes;
 pub use chebyshev_patches::{
-    interpolate_chebyshev_patches, ChebyshevPatch, ChebyshevPatchOptions, ChebyshevPatches,
-    ExtraValidation,
+    interpolate_chebyshev_patches, interpolate_chebyshev_patches_vector, ChebyshevPatch,
+    ChebyshevPatchOptions, ChebyshevPatches, ExtraValidation,
+};
+#[cfg(feature = "parallel")]
+pub use chebyshev_patches::{
+    interpolate_chebyshev_patches_on_lanes, interpolate_chebyshev_patches_vector_on_lanes,
 };
 pub use error::{InterpolativeQttError, Result};
 pub use interpolation::{
     estimate_interpolation_error, estimate_interpolation_error_nd, interpolate_adaptive,
-    interpolate_adaptive_nd, interpolate_multi_scale, interpolate_multi_scale_nd,
-    interpolate_single_scale, interpolate_single_scale_nd, interpolate_single_scale_sparse,
-    interpolate_single_scale_sparse_nd, invert_qtt, InterpolativeScalar,
+    interpolate_adaptive_nd, interpolate_adaptive_nd_vector, interpolate_adaptive_vector,
+    interpolate_multi_scale, interpolate_multi_scale_nd, interpolate_multi_scale_nd_vector,
+    interpolate_multi_scale_vector, interpolate_single_scale, interpolate_single_scale_nd,
+    interpolate_single_scale_nd_vector, interpolate_single_scale_sparse,
+    interpolate_single_scale_sparse_nd, interpolate_single_scale_sparse_nd_vector,
+    interpolate_single_scale_sparse_vector, interpolate_single_scale_vector, invert_qtt,
+    InterpolativeScalar, VectorInterpolativeQtt,
 };
 pub use options::InterpolativeQttOptions;
+pub use patched::{
+    interpolate_patched_nd, interpolate_patched_nd_vector, InterpolativePatch,
+    PatchedInterpolativeOptions,
+};
 #[cfg(feature = "parallel")]
-pub use patched::interpolate_patched_nd_on_lanes;
-pub use patched::{interpolate_patched_nd, InterpolativePatch, PatchedInterpolativeOptions};
+pub use patched::{interpolate_patched_nd_on_lanes, interpolate_patched_nd_vector_on_lanes};
 /// An interpolated TreeTN and its ordered physical indices.
 /// Node names are bit levels `0..K`, most significant first. Within each
 /// site, the fused digit stores axis zero in the least significant bit.
