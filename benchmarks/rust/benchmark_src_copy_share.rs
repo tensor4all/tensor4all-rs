@@ -1,9 +1,14 @@
 //! Adaptive SRC scaling benchmark for measuring incremental-QR growth copy share
 //! (tensor4all-rs#1752, decides #696).
 //!
-//! Exercises adaptive-mode SRC on two MPO-MPS workloads whose interior bonds grow
-//! from `min_rank = 2` in steps of `rank_increment = 3` (the default `SrcOptions`
-//! adaptive schedule) all the way to the target sketch width `W`:
+//! Exercises adaptive-mode SRC across target sketch widths `W` on two MPO-MPS
+//! topologies. Each width `W` draws its own deterministic random MPO-MPS
+//! instance (seeded with `1752_0001 + W` for `chain` and `1752_0002 + W` for
+//! `tree`) because the input bond dimensions are a function of `W`, so a single
+//! seed cannot express the same operator/state at every width; width-to-width
+//! ratios therefore mix random-data variation with rank growth. Within each
+//! width `W`, adaptive-mode SRC grows from `min_rank = 2` in steps of
+//! `rank_increment = 3` (the default `SrcOptions` adaptive schedule) up to `W`:
 //!
 //! - `chain` (`src_chain.rs`): 22-site `d = 2` open chain rooted at endpoint `S00`,
 //!   with `mpo_bond = 8` and `mps_bond = W / 8` (capped at each cut's exact
@@ -32,7 +37,7 @@
 //!   --warmup <n>                   (default: 1)
 //!   --rank-increment <k>           (default: 3)
 //!   --rtol <tol>                   (default: 1e-12)
-//!   --include-fixed-tree           (also time fixed-rank tree `EnvironmentCache::batch`)
+//!   --include-fixed-tree           (also time fixed-rank rooted-tree SRC, which uses `EnvironmentCache::batch`)
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -406,6 +411,8 @@ fn make_tree_mpo_mps(
     ))
 }
 
+/// Returns `(effective_max_bond, bonds_at_max)` across all unique edges of `network`:
+/// the network-wide maximum bond dimension and how many cuts attain that maximum.
 fn bond_summary(network: &Network) -> (usize, usize) {
     let mut seen = std::collections::HashSet::new();
     let mut max_bond = 0usize;
@@ -428,13 +435,14 @@ fn bond_summary(network: &Network) -> (usize, usize) {
     (max_bond, bonds_at_max)
 }
 
-fn median(values: &mut [f64]) -> f64 {
-    values.sort_by(f64::total_cmp);
-    let mid = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        0.5 * (values[mid - 1] + values[mid])
+fn median(values: &[f64]) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        0.5 * (sorted[mid - 1] + sorted[mid])
     } else {
-        values[mid]
+        sorted[mid]
     }
 }
 
@@ -482,6 +490,9 @@ fn run_one(case: &RunCase<'_>) -> Result<()> {
     }
     let result = last_result.context("missing timed result")?;
     let (effective_max_bond, bonds_at_max) = bond_summary(&result);
+    // This assertion pins only the network maximum bond dimension (`effective_max_bond == W`),
+    // not every cut (e.g., only 3 of 21 chain cuts reach W = 1024 because outer cuts are capped
+    // by the exact Hilbert-space dimension); `bonds_at_max` shows how many cuts reach W.
     ensure!(
         effective_max_bond == case.target_width,
         "{}/{}/{}: expected final sketch width {}, got {effective_max_bond}",
@@ -491,9 +502,17 @@ fn run_one(case: &RunCase<'_>) -> Result<()> {
         case.target_width
     );
 
-    let med = median(&mut samples);
-    let min_s = samples[0];
-    let max_s = samples[samples.len() - 1];
+    let med = median(&samples);
+    let min_s = samples
+        .iter()
+        .copied()
+        .min_by(f64::total_cmp)
+        .context("missing timing sample")?;
+    let max_s = samples
+        .iter()
+        .copied()
+        .max_by(f64::total_cmp)
+        .context("missing timing sample")?;
     println!(
         "record=src_bench path={} mode={} dtype={} width={} \
          effective_max_bond={effective_max_bond} bonds_at_max={bonds_at_max} \

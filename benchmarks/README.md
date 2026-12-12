@@ -443,9 +443,16 @@ alone establishes a correctness bug or resolves the real SGW workload.
 `benchmark_src_copy_share` measures adaptive-mode SRC scaling on both the chain
 path (`src_chain.rs`, 22-site `d = 2` open MPO-MPS rooted at `S00`) and the
 rooted-tree path (`src_tree.rs`, 15-node `d = 4` complete binary tree MPO-MPS
-rooted at `N00`), growing from `min_rank = 2` in steps of `rank_increment = 3`
-with `rtol = 1e-12` and `final_svd = false` up to the requested sketch widths
-(asserting `effective_max_bond == width` for every case). The source lives in
+rooted at `N00`). Each requested sketch width `W` is its own deterministic random
+MPO-MPS draw (seeded with `1752_0001 + W` for `chain` and `1752_0002 + W` for
+`tree`), because the input bond dimensions are a function of `W` (`mps_bond = W / 8`)
+and a single seed cannot express the same operator at every width; width-to-width
+ratios therefore mix data variation with rank growth. Within each width `W`,
+adaptive-mode SRC grows from `min_rank = 2` in steps of `rank_increment = 3`
+with `rtol = 1e-12` and `final_svd = false` up to `W`. The assertion
+`effective_max_bond == width` pins only the network maximum bond dimension (not
+every cut — e.g., only 3 of 21 chain cuts reach `1024`), and `bonds_at_max`
+shows how many cuts reach `W`. The source lives in
 `rust/benchmark_src_copy_share.rs`.
 
 Default sweep (`f64`, `--widths 64,128,256,512`, `--warmup 1 --reps 1`):
@@ -467,7 +474,8 @@ OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
 ```
 
 Pass `--dtype c64` or `--dtype both` for complex runs, or `--include-fixed-tree`
-to also time fixed-rank rooted-tree `EnvironmentCache::batch`. Recorded output:
+to also time fixed-rank rooted-tree SRC, which uses `EnvironmentCache::batch`.
+Recorded output:
 [`2026-12-12-src-copy-share-1752.md`](results/2026-12-12-src-copy-share-1752.md).
 
 #### Other Rust benchmarks
