@@ -13,7 +13,9 @@ use tensor4all_aci::{
 };
 use tensor4all_core::{legacy, DynIndex, ExecutionContext, IdxTensor, IdxTensorError};
 use tensor4all_itensorlike::{TensorTrain, TensorTrainError};
-use tensor4all_simplett::{AbstractTensorTrain, SimpleTensorTrain};
+use tensor4all_simplett::{
+    tensor3_from_data, AbstractTensorTrain, SimpleTensorTrain, TTCache,
+};
 use tensor4all_tensorbackend::{
     with_runtime_engine, CpuBackend, CpuExecutionContext, ExecutionContextEntryError,
 };
@@ -274,6 +276,49 @@ fn aci_context_entry_runs_without_the_global_route() {
     for index in [[0, 0, 0], [1, 0, 1], [1, 1, 1]] {
         let value = result.tensor_train.evaluate(&index).unwrap();
         assert!((value - 6.0).abs() < 1e-12, "{index:?}: {value}");
+    }
+}
+
+/// #627: a context-free [`TTCache`] batch whose grouped contraction crosses
+/// the BLAS3 threshold must stay on the inline mat-vec loops here, where the
+/// process-global `mat_mul` bridge refuses. A gate on the process-global route
+/// is the only thing that keeps this call from failing with `NoContext`.
+#[test]
+fn ttcache_grouped_batch_crosses_the_gemm_threshold_without_the_global_route() {
+    let sites = 8usize;
+    let dim = 3usize;
+    let chi = 16usize;
+    let mut tensors = Vec::with_capacity(sites);
+    for site in 0..sites {
+        let left = if site == 0 { 1 } else { chi };
+        let right = if site == sites - 1 { 1 } else { chi };
+        let mut data = Vec::with_capacity(left * dim * right);
+        for i in 0..left {
+            for s in 0..dim {
+                for j in 0..right {
+                    data.push(((i * 7 + s * 3 + j) % 5) as f64 + 1.0);
+                }
+            }
+        }
+        tensors.push(tensor3_from_data(data, left, dim, right).unwrap());
+    }
+    let tt = SimpleTensorTrain::new(tensors).unwrap();
+    // Sites 0..4 hold 16-dimensional bonds on both sides of the split. 81
+    // points that spell all four-digit base-3 prefixes leave 27 distinct
+    // prefixes per local index at the top site of each half: 27 * 16 * 16 is
+    // far above the 2048 multiply-adds that select the BLAS3 route.
+    let points: Vec<Vec<usize>> = (0..81)
+        .map(|k| (0..sites).map(|s| (k / 3usize.pow((s % 4) as u32)) % dim).collect())
+        .collect();
+    let mut cache = TTCache::new(&tt);
+    let values = cache.evaluate_many(&points, Some(4)).unwrap();
+    assert_eq!(values.len(), points.len());
+    for (point, value) in points.iter().zip(&values) {
+        let expected = tt.evaluate(point).unwrap();
+        assert!(
+            (value - expected).abs() < 1e-10 * expected.abs().max(1.0),
+            "{point:?}: {value} vs {expected}"
+        );
     }
 }
 
