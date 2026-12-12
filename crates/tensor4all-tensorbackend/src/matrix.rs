@@ -1778,6 +1778,80 @@ where
     )
 }
 
+/// Multiply `a * B` on the caller's engine, where `B` is a `b_rows x b_cols`
+/// column-major block stored with leading dimension `b_ld` (column `j` starts
+/// at `b[j * b_ld]`).
+///
+/// The right operand enters the engine as a strided borrowed view, so a block
+/// that lives inside a larger padded buffer (the incremental-QR growth
+/// workspace) is read in place instead of being compacted first. The product
+/// equals [`mat_mul`] on the compacted block bit for bit (the engine consumes
+/// the view's strides directly).
+#[cfg(feature = "global-defaults")] // only caller: the incremental-QR state
+pub(crate) fn mat_mul_strided_rhs_in<T>(
+    session: &mut dyn tenferro_tensor::Engine,
+    a: &Matrix<T>,
+    b: &[T],
+    b_rows: usize,
+    b_cols: usize,
+    b_ld: usize,
+) -> Result<Matrix<T>>
+where
+    T: TensorScalar,
+{
+    use tenferro_tensor::validate::matmul_config_for_shapes;
+    use tenferro_tensor::{TensorRead, TypedTensorView};
+
+    let m = a.nrows();
+    let k = a.ncols();
+    ensure!(
+        b_rows == k,
+        "matrix dimensions must agree for multiplication: left is {m}x{k}, right is {b_rows}x{b_cols}"
+    );
+    ensure!(
+        b_ld >= b_rows,
+        "strided right operand leading dimension {b_ld} is smaller than its row count {b_rows}"
+    );
+    let reach = match b_cols.checked_sub(1) {
+        Some(last) => last
+            .checked_mul(b_ld)
+            .and_then(|offset| offset.checked_add(b_rows))
+            .ok_or_else(|| anyhow::anyhow!("strided right operand extent overflows usize"))?,
+        None => 0,
+    };
+    ensure!(
+        reach <= b.len(),
+        "strided right operand reaches {reach} values but the buffer holds {}",
+        b.len()
+    );
+    let ld = isize::try_from(b_ld)
+        .map_err(|_| anyhow::anyhow!("strided right operand leading dimension overflows isize"))?;
+    let expected_len = m.checked_mul(b_cols).ok_or_else(|| {
+        anyhow::anyhow!("matrix multiplication output shape {m}x{b_cols} overflows usize")
+    })?;
+
+    let c = (|| {
+        let config = matmul_config_for_shapes("matmul", &[m, k], &[b_rows, b_cols])?;
+        let lhs = T::tensor_view(TypedTensorView::from_col_major(
+            &[m, k],
+            a.as_col_major_slice(),
+        )?);
+        let rhs = T::tensor_view(TypedTensorView::from_slice(
+            vec![b_rows, b_cols],
+            vec![1, ld],
+            0,
+            b,
+        )?);
+        session.dot_general_read(
+            TensorRead::from_view(lhs),
+            TensorRead::from_view(rhs),
+            &config,
+        )
+    })()
+    .context("matrix multiplication failed")?;
+    dot_general_matrices_from::<T>(c, m, b_cols, expected_len)
+}
+
 /// Validate and adopt one multiplication result, shared by both entries.
 fn dot_general_matrices_from<T>(
     c: Tensor,

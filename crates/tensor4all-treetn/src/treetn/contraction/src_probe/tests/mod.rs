@@ -412,3 +412,123 @@ fn factorize_probe_batches_grows_by_rank_increment_and_stops_on_error_estimate()
     let values = result.to_vec::<f64>().unwrap();
     assert_eq!(values.len(), 16);
 }
+
+/// Two growth steps of an 6-row sketch through `ContextSrcOps`, compared with
+/// the borrowed `factorize_probe_batch_incremental_in` path bit for bit (#696).
+fn context_ops_growth_matches_borrowed_path(context: &tensor4all_tensorbackend::ExecutionContext) {
+    use super::{ContextSrcOps, SrcOps};
+    use tensor4all_core::{FactorizeResult, TensorFactorizationLike};
+
+    let row = DynIndex::new_dyn(6);
+    let left = std::slice::from_ref(&row);
+    // Diagonally dominant columns (entry `i` sits at row `i % 6`, column
+    // `i / 6`): the five columns are linearly independent.
+    let sample = |i: usize| {
+        if i % 6 == i / 6 {
+            2.0
+        } else {
+            0.1 * (i as f64).sin()
+        }
+    };
+    let batches = [
+        (0..12).map(sample).collect::<Vec<_>>(),
+        (12..30).map(sample).collect(),
+    ];
+    let ops = ContextSrcOps(context);
+    let mut borrowed: Option<FactorizeResult<IdxTensor>> = None;
+    let mut owned = None;
+    for data in batches {
+        let batch = DynIndex::new_dyn(data.len() / 6);
+        let tensor =
+            IdxTensor::from_dense_in(context, vec![row.clone(), batch.clone()], data).unwrap();
+        let next_borrowed = IdxTensor::factorize_probe_batch_incremental_in(
+            borrowed.as_ref(),
+            &tensor,
+            &batch,
+            left,
+            context,
+        )
+        .unwrap();
+        let next_owned =
+            SrcOps::<IdxTensor>::factorize_batch(&ops, owned.take(), &tensor, &batch, left)
+                .unwrap();
+        assert_eq!(next_owned.rank, next_borrowed.rank);
+        assert_eq!(
+            next_owned.right.to_vec::<f64>().unwrap(),
+            next_borrowed.right.to_vec::<f64>().unwrap()
+        );
+        borrowed = Some(next_borrowed);
+        owned = Some(next_owned);
+    }
+    let owned = SrcOps::<IdxTensor>::finish_batch(&ops, owned.unwrap(), left).unwrap();
+    let borrowed = borrowed.unwrap();
+    assert_eq!(owned.rank, 5);
+    assert_eq!(
+        owned.left.to_vec::<f64>().unwrap(),
+        borrowed.left.to_vec::<f64>().unwrap()
+    );
+}
+
+#[test]
+fn context_ops_growth_on_the_global_cpu_context_moves_the_host_state() {
+    let context = tensor4all_tensorbackend::ExecutionContext::Cpu(
+        tensor4all_tensorbackend::default_cpu_execution_context(),
+    );
+    assert!(context.is_global_default_cpu());
+    context_ops_growth_matches_borrowed_path(&context);
+}
+
+#[test]
+fn context_ops_growth_on_an_explicit_cpu_context_matches_the_borrowed_path() {
+    let context = tensor4all_tensorbackend::ExecutionContext::Cpu(std::sync::Arc::new(
+        tensor4all_tensorbackend::CpuExecutionContext::from_backend(
+            tensor4all_tensorbackend::CpuBackend::new(),
+        ),
+    ));
+    assert!(!context.is_global_default_cpu());
+    context_ops_growth_matches_borrowed_path(&context);
+}
+
+#[test]
+fn context_ops_growth_on_the_global_cpu_context_rejects_foreign_tensors() {
+    use super::{ContextSrcOps, SrcOps};
+
+    let global = tensor4all_tensorbackend::ExecutionContext::Cpu(
+        tensor4all_tensorbackend::default_cpu_execution_context(),
+    );
+    let explicit = tensor4all_tensorbackend::ExecutionContext::Cpu(std::sync::Arc::new(
+        tensor4all_tensorbackend::CpuExecutionContext::from_backend(
+            tensor4all_tensorbackend::CpuBackend::new(),
+        ),
+    ));
+    let row = DynIndex::new_dyn(3);
+    let left = std::slice::from_ref(&row);
+    let batch = DynIndex::new_dyn(1);
+    let foreign = IdxTensor::from_dense_in(
+        &explicit,
+        vec![row.clone(), batch.clone()],
+        vec![1.0, 2.0, 2.0],
+    )
+    .unwrap();
+    assert!(foreign.validate_context(&global).is_err());
+    let ops = ContextSrcOps(&global);
+    // A foreign batch is rejected before any arithmetic.
+    assert!(SrcOps::<IdxTensor>::factorize_batch(&ops, None, &foreign, &batch, left).is_err());
+
+    // A foreign previous step is rejected as well.
+    let explicit_ops = ContextSrcOps(&explicit);
+    let previous =
+        SrcOps::<IdxTensor>::factorize_batch(&explicit_ops, None, &foreign, &batch, left).unwrap();
+    assert!(previous.left().is_some());
+    let next_batch = DynIndex::new_dyn(1);
+    let next = IdxTensor::from_dense_in(
+        &global,
+        vec![row.clone(), next_batch.clone()],
+        vec![0.0, 1.0, -1.0],
+    )
+    .unwrap();
+    assert!(
+        SrcOps::<IdxTensor>::factorize_batch(&ops, Some(previous), &next, &next_batch, left)
+            .is_err()
+    );
+}

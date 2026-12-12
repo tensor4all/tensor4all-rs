@@ -7,7 +7,8 @@ use tensor4all_core::{
     concatenate_along_index_on_session, factorize_full_rank_on_session,
     factorize_src_batch_on_session, permute_indices_on_session, select_indices_on_session,
     src_error_estimate_on_session, stack_along_new_index_on_session, Canonical, DynIndex,
-    FactorizeAlg, FactorizeResult, IdxTensor, IndexLike, SvdTruncationPolicy, TensorLike,
+    FactorizeAlg, FactorizeResult, IdxTensor, IndexLike, ProbeBatchGrowth, SvdTruncationPolicy,
+    TensorLike,
 };
 use tensor4all_tensorbackend::{ExecutionContext, SrcErrorEstimate};
 
@@ -64,16 +65,25 @@ pub(in crate::treetn::contraction) trait SrcOps<T: TensorLike> {
         Ok(tensor.factorize_full_rank(left, FactorizeAlg::QR, Canonical::Left)?)
     }
 
+    /// Grow `previous` by one probe batch, taking ownership of its state so
+    /// the update extends it in place (#696).
     fn factorize_batch(
         &self,
-        previous: Option<&FactorizeResult<T>>,
+        previous: Option<ProbeBatchGrowth<T>>,
         tensor: &T,
         batch: &T::Index,
         left: &[T::Index],
+    ) -> Result<ProbeBatchGrowth<T>> {
+        Ok(T::grow_probe_batch(previous, tensor, batch, left)?)
+    }
+
+    /// Materialize the final growth step's left factor.
+    fn finish_batch(
+        &self,
+        growth: ProbeBatchGrowth<T>,
+        left: &[T::Index],
     ) -> Result<FactorizeResult<T>> {
-        Ok(T::factorize_probe_batch_incremental(
-            previous, tensor, batch, left,
-        )?)
+        Ok(T::finish_probe_batch(growth, left)?)
     }
 
     fn estimate(&self, right: &T) -> Result<SrcErrorEstimate> {
@@ -123,14 +133,36 @@ impl<T: TensorLike> SrcOps<T> for ContextSrcOps<'_> {
 
     fn factorize_batch(
         &self,
-        previous: Option<&FactorizeResult<T>>,
+        previous: Option<ProbeBatchGrowth<T>>,
         tensor: &T,
         batch: &T::Index,
         left: &[T::Index],
-    ) -> Result<FactorizeResult<T>> {
-        Ok(T::factorize_probe_batch_incremental_in(
-            previous, tensor, batch, left, self.0,
-        )?)
+    ) -> Result<ProbeBatchGrowth<T>> {
+        // `factorize_probe_batch_incremental_in` runs the context-free host
+        // route when `self.0` is the process-global CPU context; take that
+        // route's owned form so the update state is moved, not cloned (#696).
+        if self.0.is_global_default_cpu() {
+            if let Some(previous) = previous.as_ref() {
+                if let Some(left) = previous.left() {
+                    left.validate_context(self.0)?;
+                }
+                previous.right.validate_context(self.0)?;
+            }
+            tensor.validate_context(self.0)?;
+            return Ok(T::grow_probe_batch(previous, tensor, batch, left)?);
+        }
+        let previous = previous
+            .map(|growth| T::finish_probe_batch(growth, left))
+            .transpose()?;
+        Ok(ProbeBatchGrowth::from_factorization(
+            T::factorize_probe_batch_incremental_in(
+                previous.as_ref(),
+                tensor,
+                batch,
+                left,
+                self.0,
+            )?,
+        ))
     }
 
     fn estimate(&self, right: &T) -> Result<SrcErrorEstimate> {
@@ -261,18 +293,23 @@ impl SrcOps<IdxTensor> for SessionViewLeaves<'_, '_> {
 
     fn factorize_batch(
         &self,
-        previous: Option<&FactorizeResult<IdxTensor>>,
+        previous: Option<ProbeBatchGrowth<IdxTensor>>,
         tensor: &IdxTensor,
         batch: &DynIndex,
         left: &[DynIndex],
-    ) -> Result<FactorizeResult<IdxTensor>> {
-        Ok(factorize_src_batch_on_session(
-            &mut self.session.borrow_mut(),
-            previous,
-            tensor,
-            batch,
-            left,
-        )?)
+    ) -> Result<ProbeBatchGrowth<IdxTensor>> {
+        let previous = previous
+            .map(|growth| self.finish_batch(growth, left))
+            .transpose()?;
+        Ok(ProbeBatchGrowth::from_factorization(
+            factorize_src_batch_on_session(
+                &mut self.session.borrow_mut(),
+                previous.as_ref(),
+                tensor,
+                batch,
+                left,
+            )?,
+        ))
     }
 
     fn estimate(&self, right: &IdxTensor) -> Result<SrcErrorEstimate> {
