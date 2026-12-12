@@ -491,8 +491,9 @@ fn run_one(case: &RunCase<'_>) -> Result<()> {
     let result = last_result.context("missing timed result")?;
     let (effective_max_bond, bonds_at_max) = bond_summary(&result);
     // This assertion pins only the network maximum bond dimension (`effective_max_bond == W`),
-    // not every cut (e.g., only 3 of 21 chain cuts reach W = 1024 because outer cuts are capped
-    // by the exact Hilbert-space dimension); `bonds_at_max` shows how many cuts reach W.
+    // not every cut (e.g., only 3 of 21 chain cuts reach W = 1024 because cuts are capped by
+    // the exact Hilbert-space dimension and by adaptive rank convergence); `bonds_at_max` shows
+    // how many cuts reach W.
     ensure!(
         effective_max_bond == case.target_width,
         "{}/{}/{}: expected final sketch width {}, got {effective_max_bond}",
