@@ -488,7 +488,7 @@ fn merge_volume_plan_job_budget_looks_up_planned_regions_and_rejects_unplanned()
     let p1: InputKey = vec![(0, 1)];
     let p_unplanned: InputKey = vec![(1, 1)];
     let plan = MergeVolumePlan {
-        global_budget_squared: 1.0,
+        level_budgets_squared: vec![1.0],
         // Region volumes 1:3 over the two cells: cell 0 gets 1/4, cell 1 3/4.
         region_budgets_squared: vec![HashMap::from([(0usize, 0.25), (1usize, 0.75)])],
         planned_regions: vec![BTreeSet::from([r0.clone(), r1.clone()])],
@@ -599,7 +599,7 @@ fn merge_volume_plan_splits_each_region_budget_over_its_parent_sibling_groups() 
         2,
         &OutputFilter::All,
         &level,
-        global_budget_squared,
+        &VolumeBudgetGroups::whole_output(geometry.spectators.len(), global_budget_squared),
     )
     .expect("volume plan");
     let sums = planned_job_budget_sums(&geometry, &level, &plan);
@@ -618,12 +618,70 @@ fn merge_volume_plan_splits_each_region_budget_over_its_parent_sibling_groups() 
 }
 
 #[test]
+fn merge_volume_plan_splits_each_budget_group_over_its_own_regions() {
+    // Three spectator cells (c, y) = (0, 0), (0, 1), (1, 0) in two budget
+    // groups by `c`: group 0 holds two cells, group 1 one cell.
+    let selection: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let (c, y) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let mut geometry = ScheduleGeometry::new(&selection, None).expect("geometry");
+    geometry.spectators = [(0, 0), (0, 1), (1, 0)]
+        .into_iter()
+        .map(|(cv, yv)| Projector::from_pairs([(c.clone(), cv), (y.clone(), yv)]).expect("cell"))
+        .collect();
+    let sites: Vec<DynIndex> = selection
+        .iter()
+        .cloned()
+        .chain([c.clone(), y.clone()])
+        .collect();
+    let image = product_chain(&sites);
+    let level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<usize>>> = (0..3)
+        .map(|spectator| {
+            let items = (0..4usize)
+                .map(|value| (vec![(2usize, value)], image.clone()))
+                .collect();
+            (geometry.root_output(spectator), items)
+        })
+        .collect();
+    let groups = VolumeBudgetGroups {
+        group_of_spectator: vec![0, 0, 1],
+        budgets_squared: vec![0.6, 0.3],
+    };
+    let plan = plan_merge_volume_budgets(&geometry, 2, &OutputFilter::All, &level, &groups)
+        .expect("volume plan");
+    let walk = walk_planned_regions(&geometry, 2, &OutputFilter::All, &level).expect("walk");
+    for slot in 0..2 {
+        let mut group_sums = [0.0_f64; 2];
+        for region in &walk.planned_regions[slot] {
+            for parent in &walk.planned_parent_inputs[&region.spectator][slot] {
+                group_sums[groups.group_of_spectator[region.spectator]] += plan
+                    .job_budget_squared(slot, region, parent)
+                    .expect("job budget");
+            }
+        }
+        for (group, (&sum, &budget)) in group_sums.iter().zip(&groups.budgets_squared).enumerate() {
+            assert!(
+                (sum - budget).abs() <= 1e-15,
+                "level {}: group {group} job budgets sum to {sum}, expected its own {budget}",
+                slot + 1
+            );
+        }
+        assert_eq!(plan.level_budgets_squared[slot], 0.6 + 0.3);
+    }
+}
+
+#[test]
 fn merge_volume_plan_measures_free_spectator_volume_beyond_64_binary_sites() {
     // 66 free binary spectator sites: the volume 2^68 of every image overflows
     // a machine word, so the share must be measured in floating point.
     let (geometry, level) = two_bit_stage0_level(66);
-    let plan = plan_merge_volume_budgets(&geometry, 2, &OutputFilter::All, &level, 1.0)
-        .expect("volume plan beyond 64 free binary sites");
+    let plan = plan_merge_volume_budgets(
+        &geometry,
+        2,
+        &OutputFilter::All,
+        &level,
+        &VolumeBudgetGroups::whole_output(geometry.spectators.len(), 1.0),
+    )
+    .expect("volume plan beyond 64 free binary sites");
     let sums = planned_job_budget_sums(&geometry, &level, &plan);
     for (slot, &(sum, _)) in sums.iter().enumerate() {
         assert!(

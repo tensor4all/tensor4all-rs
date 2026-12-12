@@ -117,6 +117,10 @@ where
     patches: Vec<(Projector, Patch<V>)>,
     pub(super) network: Option<SiteIndexNetwork<V, DynIndex>>,
     scale: f64,
+    /// Exact L2 norm of each patch, parallel to `patches`, whose Euclidean
+    /// norm is `scale`; `None` for [`Self::from_subset_operator`], whose scale
+    /// is propagated rather than measured.
+    patch_norms: Option<Vec<f64>>,
 }
 
 impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
@@ -181,8 +185,11 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         let network = patches.first().map(|p| p.site_index_network().clone());
         let mut scale = 0.0_f64;
         let mut stored = Vec::with_capacity(patches.len());
+        let mut patch_norms = Vec::with_capacity(patches.len());
         for patch in patches {
-            scale = finite(scale.hypot(finite(execution.norm(patch)?)?))?;
+            let norm = finite(execution.norm(patch)?)?;
+            scale = finite(scale.hypot(norm))?;
+            patch_norms.push(norm);
             stored.push((
                 patch.projector().clone(),
                 Patch::Stored(Box::new(patch.clone())),
@@ -192,6 +199,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             patches: stored,
             network,
             scale,
+            patch_norms: Some(patch_norms),
         })
     }
 
@@ -247,6 +255,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
                 patches: Vec::new(),
                 network,
                 scale: 0.0,
+                patch_norms: Some(Vec::new()),
             });
         }
         for patch in &patches {
@@ -277,9 +286,11 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         };
         let mut scale = 0.0_f64;
         let mut stored = Vec::with_capacity(patches.len());
+        let mut patch_norms = Vec::with_capacity(patches.len());
         for (patch, norm_result) in patches.into_iter().zip(norms) {
             let norm = norm_result?;
             scale = finite(scale.hypot(norm))?;
+            patch_norms.push(norm);
             stored.push((
                 patch.projector().clone(),
                 Patch::Stored(Box::new(patch.clone())),
@@ -289,6 +300,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             patches: stored,
             network,
             scale,
+            patch_norms: Some(patch_norms),
         })
     }
 
@@ -379,21 +391,30 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             return Err(PartitionedTreeTNError::OverlappingProjectors);
         }
         let mut scale = 0.0_f64;
-        let mut patches = Vec::with_capacity(pairs.len());
+        let mut normed_patches = Vec::with_capacity(pairs.len());
         for ((left, right), projector) in pairs.into_iter().zip(projectors) {
             let patch_norm = finite(finite(left.norm()?)? * finite(right.norm()?)?)?;
             scale = finite(scale.hypot(patch_norm))?;
-            patches.push((projector, Patch::Product(Box::new((left, right)))));
+            normed_patches.push((
+                projector,
+                Patch::Product(Box::new((left, right))),
+                patch_norm,
+            ));
         }
         sort_by_patch_order(
-            &mut patches,
-            |(_, left), (_, right)| left.order_key().cmp(&right.order_key()),
-            |(_, patch)| patch.content_digest(),
+            &mut normed_patches,
+            |(_, left, _), (_, right, _)| left.order_key().cmp(&right.order_key()),
+            |(_, patch, _)| patch.content_digest(),
         );
+        let (patches, patch_norms) = normed_patches
+            .into_iter()
+            .map(|(projector, patch, norm)| ((projector, patch), norm))
+            .unzip();
         Ok(Self {
             patches,
             network,
             scale,
+            patch_norms: Some(patch_norms),
         })
     }
 
@@ -536,6 +557,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
                     patches: Vec::new(),
                     network: None,
                     scale: 0.0,
+                    patch_norms: Some(Vec::new()),
                 });
             }
             return Err(invalid(
@@ -569,6 +591,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             patches,
             network: preimage.network.clone(),
             scale: prepared.scale,
+            patch_norms: None,
         })
     }
 
@@ -1055,6 +1078,14 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     /// operator application.
     pub(super) fn patch_projectors(&self) -> impl Iterator<Item = &Projector> {
         self.patches.iter().map(|(projector, _)| projector)
+    }
+
+    /// Exact L2 norm of each patch, in the order of [`Self::patch_projectors`];
+    /// `None` when the target was built by [`Self::from_subset_operator`], whose
+    /// reference scale is propagated through the operator rather than measured
+    /// patch by patch.
+    pub(super) fn patch_norms(&self) -> Option<&[f64]> {
+        self.patch_norms.as_deref()
     }
 
     pub(super) fn site_positions(&self) -> HashMap<DynIndex, (V, usize, usize)> {
