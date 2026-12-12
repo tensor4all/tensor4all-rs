@@ -543,8 +543,9 @@ pub struct MergeRefineReport {
     pub dropped_terms: usize,
     /// Norms dropped in executed work, including discarded probes, summed;
     /// under the uniform scheduler's volume merge budget the dropped output
-    /// regions are disjoint, so their norms combine in quadrature instead
-    /// (`sqrt(Σ norm²)`). This diagnostic is not added directly to
+    /// regions are disjoint, so each region's exact norm or certified upper
+    /// bound combines in quadrature (`sqrt(Σ norm²)`), preserving
+    /// `actual_error <= error_bound`. This diagnostic is not added directly to
     /// `error_bound`.
     pub dropped_error: f64,
     /// Merged items that probed truncation under the selected policy.

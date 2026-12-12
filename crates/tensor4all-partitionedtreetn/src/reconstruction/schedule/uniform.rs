@@ -2381,6 +2381,11 @@ const VOLUME_GRAM_TOL_MULTIPLIER: f64 = 4.5e3;
 /// pairwise inner-product jobs.
 const MAX_PAIRWISE_GRAM_TERMS: usize = 64;
 
+#[cfg(test)]
+thread_local! {
+    static STAGE2_GRAM_INNERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 enum Stage1DropDecision {
     Drop(f64),
     Keep,
@@ -2512,10 +2517,11 @@ where
 /// [`BudgetAllocation::Volume`](crate::BudgetAllocation::Volume) applies to an
 /// assembled output, so a region whose parents each fit `B_r` but whose sum
 /// does not survives. The sum is measured after the jobs truncated; a dropped
-/// region's norm is carried by its first outcome (counted even when zero), and
-/// with `options.compute_error_bound` it is added to that outcome's residual,
-/// which then together with the jobs' truncation residuals bounds the norm of
-/// the untruncated region sum.
+/// region's norm (or certified upper bound from Stage 1 / Stage 2, preserving
+/// `actual_error <= error_bound`) is carried by its first outcome (counted even
+/// when zero), and with `options.compute_error_bound` it is added to that
+/// outcome's residual, which then together with the jobs' truncation residuals
+/// bounds the norm of the untruncated region sum.
 ///
 /// For multi-term regions, the squared norm is decided in two stages to avoid
 /// forming an exact direct sum unless needed:
@@ -2564,6 +2570,8 @@ where
         let mut cross_re = Vec::with_capacity(k * (k - 1) / 2);
         for i in 0..k {
             for j in (i + 1)..k {
+                #[cfg(test)]
+                STAGE2_GRAM_INNERS.with(|count| count.set(count.get() + 1));
                 let re = refs[i].inner_real_on_session(refs[j], session)?;
                 if !re.is_finite() {
                     return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
@@ -2745,6 +2753,8 @@ where
                         message: "missing right term during pairwise volume-budget norm"
                             .to_string(),
                     })?;
+                #[cfg(test)]
+                STAGE2_GRAM_INNERS.with(|count| count.set(count.get() + 1));
                 let re = left.inner_real_on_session(right, session)?;
                 if !re.is_finite() {
                     return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);

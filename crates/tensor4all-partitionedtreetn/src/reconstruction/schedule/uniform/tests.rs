@@ -1108,7 +1108,7 @@ fn volume_region_drop_on_lanes_matches_serial_and_never_enters_global_backend() 
 }
 
 #[test]
-fn volume_region_drop_multiterm_gram_matches_exact_sum_and_is_faster() {
+fn volume_region_drop_multiterm_gram_matches_exact_sum() {
     let sites: Vec<DynIndex> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
     let n_regions = 4usize;
     let k_terms = 12usize;
@@ -1390,4 +1390,168 @@ fn volume_region_drop_error_bound_soundness_and_f32_c32_and_nan() {
         ),
         "unexpected error for NaN norm: {err:?}"
     );
+}
+
+fn make_chain_subdomain_f32(
+    sites: &[DynIndex],
+    bond_dim: usize,
+    seed: u64,
+    scale: f32,
+) -> SubDomainTreeTN<usize> {
+    let n = sites.len();
+    let bonds: Vec<DynIndex> = (0..n - 1).map(|_| DynIndex::new_dyn(bond_dim)).collect();
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut next_val = || -> f32 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((state >> 33) as f32) / ((1u64 << 31) as f32);
+        (u - 0.5) * 0.25
+    };
+    let mut tensors = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut inds = Vec::new();
+        let mut len = sites[i].dim;
+        if i > 0 {
+            inds.push(bonds[i - 1].clone());
+            len *= bonds[i - 1].dim;
+        }
+        inds.push(sites[i].clone());
+        if i + 1 < n {
+            inds.push(bonds[i].clone());
+            len *= bonds[i].dim;
+        }
+        let mut data: Vec<f32> = (0..len).map(|_| next_val()).collect();
+        if i == 0 {
+            for v in &mut data {
+                *v *= scale;
+            }
+        }
+        tensors.push(IdxTensor::from_dense(inds, data).expect("f32 chain tensor"));
+    }
+    let tree = TreeTN::from_tensors(tensors, (0..n).collect()).expect("f32 chain tree");
+    SubDomainTreeTN::from_treetn(tree).expect("f32 chain subdomain")
+}
+
+#[test]
+fn volume_region_drop_stage1_and_stage2_counters_and_f32_multisite_cancellation() {
+    use crate::subdomain_tree_tn::EXACT_SUMS_BUILT;
+
+    let drop_region_with_counts = |outcomes: Vec<ButterflyOutcome<usize>>, budget_squared: f64| {
+        let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).expect("single lane");
+        let options = UniformMergeRefineOptions::<usize>::default();
+        run_jobs_on_lanes(&mut lanes, vec![outcomes], |mut os, session| {
+            EXACT_SUMS_BUILT.with(|c| c.set(0));
+            STAGE2_GRAM_INNERS.with(|c| c.set(0));
+            drop_negligible_region_on_session(&mut os, budget_squared, &options, session)?;
+            let exact_sums = EXACT_SUMS_BUILT.with(|c| c.get());
+            let gram_inners = STAGE2_GRAM_INNERS.with(|c| c.get());
+            Ok((os, exact_sums, gram_inners))
+        })
+        .expect("region drop with counts")
+        .pop()
+        .expect("one")
+    };
+
+    let site = DynIndex::new_dyn(2);
+    let region = OutputKey {
+        spectator: 0,
+        prefix: vec![(1, 0)],
+    };
+
+    // Non-collinear Stage-1 drop: [0.25, 0] + [0, 0.25] has sum_norm = 0.5 (distinct
+    // from exact norm sqrt(0.125) ~= 0.35355), zero exact sums, zero Gram inners.
+    let (s1_drop, exact_sums, gram_inners) = drop_region_with_counts(
+        vec![
+            butterfly_outcome(&region, 0, &site, [0.25, 0.0]),
+            butterfly_outcome(&region, 1, &site, [0.0, 0.25]),
+        ],
+        1.0,
+    );
+    assert!(s1_drop.iter().all(|o| o.value.is_none()));
+    assert!((s1_drop[0].dropped_region_norm.expect("dropped") - 0.5).abs() < 1.0e-12);
+    assert_eq!(exact_sums, 0);
+    assert_eq!(gram_inners, 0);
+
+    // Stage-1 reverse-triangle keep: zero exact sums, zero Gram inners.
+    let (s1_keep, exact_sums, gram_inners) = drop_region_with_counts(
+        vec![
+            butterfly_outcome(&region, 0, &site, [3.0, 0.0]),
+            butterfly_outcome(&region, 1, &site, [-0.5, 0.0]),
+            butterfly_outcome(&region, 2, &site, [0.0, 0.5]),
+        ],
+        1.0,
+    );
+    assert!(s1_keep.iter().all(|o| o.value.is_some()));
+    assert_eq!(exact_sums, 0);
+    assert_eq!(gram_inners, 0);
+
+    // Stage-2 Gram drop: 1 pairwise inner product, 0 exact sums.
+    let (s2_drop, exact_sums, gram_inners) = drop_region_with_counts(
+        vec![
+            butterfly_outcome(&region, 0, &site, [0.8, 0.1]),
+            butterfly_outcome(&region, 1, &site, [-0.8, 0.1]),
+        ],
+        1.0,
+    );
+    assert!(s2_drop.iter().all(|o| o.value.is_none()));
+    assert_eq!(exact_sums, 0);
+    assert_eq!(gram_inners, 1);
+
+    // Fallback drop: 1 pairwise inner product + 1 exact sum.
+    let (fb_drop, exact_sums, gram_inners) = drop_region_with_counts(
+        vec![
+            butterfly_outcome(&region, 0, &site, [1.0, 0.0]),
+            butterfly_outcome(&region, 1, &site, [-1.0, 1.0e-7]),
+        ],
+        1.01e-14,
+    );
+    assert!(fb_drop.iter().all(|o| o.value.is_none()));
+    assert_eq!(exact_sums, 1);
+    assert_eq!(gram_inners, 1);
+
+    // Multi-site f32 cancellation regression (6-site D=8 chain: T1, -T1, and delta*R).
+    let f32_sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let t1 = make_chain_subdomain_f32(&f32_sites, 8, 17, 1.0);
+    let neg_t1 = make_chain_subdomain_f32(&f32_sites, 8, 17, -1.0);
+    let pert = make_chain_subdomain_f32(&f32_sites, 8, 99, 1.0e-3);
+    let make_f32_chain_outcomes = || {
+        [t1.clone(), neg_t1.clone(), pert.clone()]
+            .into_iter()
+            .enumerate()
+            .map(|(p, sub)| ButterflyOutcome {
+                child_key: region.clone(),
+                parent_input: vec![(0, p)],
+                value: Some(sub),
+                projections: 1,
+                additions: 0,
+                max_transient_bond_dim: 8,
+                compression_attempts: 1,
+                compressions: 0,
+                residual: 0.0,
+                dropped_region_norm: None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut s_lanes = TenferroLanes::new(vec![CpuEngine::serial()]).expect("1 lane");
+    let options = UniformMergeRefineOptions::<usize>::default();
+    let exact_norm_sq = run_jobs_on_lanes(
+        &mut s_lanes,
+        vec![vec![t1.clone(), neg_t1.clone(), pert.clone()]],
+        |subs, session| {
+            let refs: Vec<&SubDomainTreeTN<usize>> = subs.iter().collect();
+            exact_sum_norm_squared_on_session(&refs, &options, session)
+        },
+    )
+    .expect("exact f32 norm")
+    .pop()
+    .expect("one");
+    assert!(exact_norm_sq > 0.0);
+
+    let (kept_f32, _, _) = drop_region_with_counts(make_f32_chain_outcomes(), 0.8 * exact_norm_sq);
+    assert!(kept_f32.iter().all(|o| o.value.is_some()));
+
+    let (dropped_f32, _, _) =
+        drop_region_with_counts(make_f32_chain_outcomes(), 1.25 * exact_norm_sq);
+    assert!(dropped_f32.iter().all(|o| o.value.is_none()));
 }
