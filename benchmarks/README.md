@@ -448,17 +448,27 @@ with `rtol = 1e-12` and `final_svd = false` up to the requested sketch widths
 (asserting `effective_max_bond == width` for every case). The source lives in
 `rust/benchmark_src_copy_share.rs`.
 
+Default sweep (`f64`, `--widths 64,128,256,512`, `--warmup 1 --reps 1`):
+
 ```bash
 RAYON_NUM_THREADS=1 BLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
-OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   cargo run --release -p tensor4all-benchmarks --example benchmark_src_copy_share
 ```
 
-Defaults run `f64` across `--widths 64,128,256,512,1024` with `--warmup 1 --reps 1`.
-Pass `--dtype c64` or `--dtype both` for complex runs, `--widths 64,128,256,512`
-for a shorter sweep, or `--include-fixed-tree` to also time fixed-rank rooted-tree
-`EnvironmentCache::batch`. The #1752 measurement tables and profile breakdown are
-recorded on issue #696 (`#1752` measurement comment) and PR #1754.
+Full width sweep including `1024` (omitted from the default to keep default run
+time short: ~50–60 s with `--warmup 1 --reps 1` vs ~10 s for `64..=512`):
+
+```bash
+RAYON_NUM_THREADS=1 BLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  cargo run --release -p tensor4all-benchmarks --example benchmark_src_copy_share \
+  -- --widths 64,128,256,512,1024
+```
+
+Pass `--dtype c64` or `--dtype both` for complex runs, or `--include-fixed-tree`
+to also time fixed-rank rooted-tree `EnvironmentCache::batch`. Recorded output:
+[`2026-12-12-src-copy-share-1752.md`](results/2026-12-12-src-copy-share-1752.md).
 
 #### Other Rust benchmarks
 

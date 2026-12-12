@@ -14,12 +14,19 @@
 //!
 //! Run from a clean checkout (single thread, release build, baseline target):
 //!   RAYON_NUM_THREADS=1 BLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
-//!   OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+//!   OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
 //!     cargo run --release -p tensor4all-benchmarks --example benchmark_src_copy_share
+//!
+//! Full width sweep including 1024 (omitted from the default to keep the
+//! default run time short; ~50–60 s with warmup=1, reps=1 vs ~10 s for 64..=512):
+//!   RAYON_NUM_THREADS=1 BLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+//!   OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+//!     cargo run --release -p tensor4all-benchmarks --example benchmark_src_copy_share \
+//!     -- --widths 64,128,256,512,1024
 //!
 //! Optional arguments:
 //!   --path chain|tree|all          (default: all)
-//!   --widths 64,128,256,512,1024   (default: 64,128,256,512,1024)
+//!   --widths 64,128,256,512        (default: 64,128,256,512)
 //!   --dtype f64|c64|both           (default: f64)
 //!   --reps <n>                     (default: 1)
 //!   --warmup <n>                   (default: 1)
@@ -47,8 +54,6 @@ const TREE_NODES: usize = 15;
 const TREE_PHYS_DIM: usize = 4;
 const ROOT_MPO_BOND: usize = 8;
 const SRC_SEED: u64 = 1752;
-const CHAIN_WORKLOAD_SEED: u64 = 1752_0001;
-const TREE_WORKLOAD_SEED: u64 = 1752_0002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PathSelection {
@@ -94,7 +99,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             path: PathSelection::All,
-            widths: vec![64, 128, 256, 512, 1024],
+            widths: vec![64, 128, 256, 512],
             dtype: DtypeSelection::F64,
             reps: 1,
             warmup: 1,
@@ -170,7 +175,7 @@ fn parse_args() -> Result<Config> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: benchmark_src_copy_share [--path chain|tree|all] [--widths 64,128,256,512,1024] \
+                    "Usage: benchmark_src_copy_share [--path chain|tree|all] [--widths 64,128,256,512] \
                      [--dtype f64|c64|both] [--reps N] [--warmup N] [--rank-increment K] [--rtol TOL] \
                      [--include-fixed-tree]"
                 );
@@ -519,8 +524,8 @@ fn main() -> Result<()> {
 
     for &dtype in &dtypes {
         for &width in &config.widths {
-            // `contract_src_with_rng` consumes the caller-supplied `ChaCha8Rng` directly
-            // and ignores `SrcOptions::seed`, so determinism comes from `SRC_SEED` in `run_one`.
+            // `contract_src_with_rng` ignores `SrcOptions::seed` and consumes the supplied stream;
+            // determinism comes from the per-rep `ChaCha8Rng::seed_from_u64(SRC_SEED)` in `run_one`.
             let adaptive_options = ContractionOptions::src()
                 .with_max_bond_dim(width)
                 .with_src_options(
@@ -531,7 +536,7 @@ fn main() -> Result<()> {
                 );
 
             if matches!(config.path, PathSelection::Chain | PathSelection::All) {
-                let (op, st, center) = make_chain_mpo_mps(width, dtype, CHAIN_WORKLOAD_SEED)?;
+                let (op, st, center) = make_chain_mpo_mps(width, dtype, 1752_0001 + width as u64)?;
                 run_one(&RunCase {
                     path_label: "chain",
                     mode_label: "adaptive",
@@ -547,7 +552,7 @@ fn main() -> Result<()> {
             }
 
             if matches!(config.path, PathSelection::Tree | PathSelection::All) {
-                let (op, st, center) = make_tree_mpo_mps(width, dtype, TREE_WORKLOAD_SEED)?;
+                let (op, st, center) = make_tree_mpo_mps(width, dtype, 1752_0002 + width as u64)?;
                 run_one(&RunCase {
                     path_label: "tree",
                     mode_label: "adaptive",
