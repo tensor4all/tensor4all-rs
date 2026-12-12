@@ -36,8 +36,9 @@ fn patched_construction_leaves_global_backend_uninitialized() {
     )
     .unwrap();
     assert!(patches.len() > 1);
+    let mut vec_engine = CpuBackend::with_threads(2).unwrap().into_engine();
     let vec_patches = interpolate_patched_nd_vector(
-        &context,
+        &mut vec_engine,
         |p, exec: tensor4all_tensorbackend::Exec<'_>| {
             assert_eq!(exec.budget().get(), 2);
             evaluate_vec(p, exec)

@@ -2,7 +2,7 @@ use super::*;
 use num_complex::Complex64;
 use std::convert::Infallible;
 use tensor4all_core::IndexLike;
-use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
+use tensor4all_tensorbackend::{CpuBackend, CpuEngine};
 
 trait SameBits: InterpolativeScalar + std::fmt::Debug {
     fn same_bits(self, other: Self) -> bool;
@@ -20,8 +20,8 @@ impl SameBits for Complex64 {
     }
 }
 
-fn context() -> CpuExecutionContext {
-    CpuExecutionContext::from_backend(CpuBackend::with_threads(1).unwrap())
+fn engine() -> CpuEngine {
+    CpuBackend::with_threads(1).unwrap().into_engine()
 }
 
 fn batch_vector<T: InterpolativeScalar>(
@@ -186,7 +186,7 @@ fn vector_patched_agrees_with_separate_scalar_runs_real_and_complex() {
     let f2 = |x: &[f64]| lorentzian(x);
 
     let vec_patches = interpolate_patched_nd_vector(
-        &context(),
+        &mut engine(),
         |p, _| {
             batch_vector(
                 p,
@@ -239,7 +239,7 @@ fn vector_patched_agrees_with_separate_scalar_runs_real_and_complex() {
         ..Default::default()
     };
     let vec_c = interpolate_patched_nd_vector(
-        &context(),
+        &mut engine(),
         |p, _| {
             batch_vector(
                 p,
@@ -306,7 +306,7 @@ fn patched_splitting_follows_worst_component_and_handles_single_site() {
     let smooth_only = serial(|p, _| batch(p, smooth), &[0.0], &[1.0], 5, 5, &options).unwrap();
     let sharp_only = serial(|p, _| batch(p, sharp), &[0.0], &[1.0], 5, 5, &options).unwrap();
     let combined = interpolate_patched_nd_vector(
-        &context(),
+        &mut engine(),
         |p, _| {
             batch_vector(
                 p,
@@ -335,7 +335,7 @@ fn patched_splitting_follows_worst_component_and_handles_single_site() {
 
     // Single-site (remaining == 1) exact patch with M = 2.
     let single = interpolate_patched_nd_vector(
-        &context(),
+        &mut engine(),
         |p, _| {
             batch_vector(
                 p,
@@ -373,7 +373,7 @@ fn patched_m1_is_bitwise_equal_to_scalar_path() {
     // Real 1D localized (multi-patch, multi-depth)
     let scalar = serial(|p, _| batch(p, lorentzian), &[0.0], &[1.0], 5, 5, &options).unwrap();
     let vector = interpolate_patched_nd_vector(
-        &context(),
+        &mut engine(),
         |p, _| batch(p, lorentzian),
         1,
         &[0.0],
@@ -401,7 +401,7 @@ fn patched_m1_is_bitwise_equal_to_scalar_path() {
     )
     .unwrap();
     let vector_c = interpolate_patched_nd_vector(
-        &context(),
+        &mut engine(),
         |p, _| batch(p, f_c),
         1,
         &[0.0, 0.0],
@@ -419,7 +419,7 @@ fn patched_m1_is_bitwise_equal_to_scalar_path() {
     // Single-site M = 1
     let scalar_1 = serial(|p, _| batch(p, lorentzian), &[0.0], &[1.0], 1, 2, &options).unwrap();
     let vector_1 = interpolate_patched_nd_vector(
-        &context(),
+        &mut engine(),
         |p, _| batch(p, lorentzian),
         1,
         &[0.0],
@@ -438,7 +438,7 @@ fn vector_patched_rejects_invalid_component_count_batch_length_and_nonfinite() {
     let options = PatchedInterpolativeOptions::default();
     assert!(matches!(
         interpolate_patched_nd_vector(
-            &context(),
+            &mut engine(),
             |_, _| Ok::<Vec<f64>, Infallible>(vec![]),
             0,
             &[0.0],
@@ -451,7 +451,7 @@ fn vector_patched_rejects_invalid_component_count_batch_length_and_nonfinite() {
     ));
     assert!(matches!(
         interpolate_patched_nd_vector(
-            &context(),
+            &mut engine(),
             |p, _| Ok::<Vec<f64>, Infallible>(vec![0.0; p.shape()[1]]),
             2,
             &[0.0],
@@ -464,7 +464,7 @@ fn vector_patched_rejects_invalid_component_count_batch_length_and_nonfinite() {
     ));
     assert!(matches!(
         interpolate_patched_nd_vector(
-            &context(),
+            &mut engine(),
             |p, _| {
                 Ok::<Vec<f64>, Infallible>(
                     p.data().iter().flat_map(|&x| [1.0 + x, f64::NAN]).collect(),
@@ -505,9 +505,17 @@ fn vector_patched_serial_and_lanes_match_bitwise_real_and_complex() {
                 2,
             )
         };
-        let serial_res =
-            interpolate_patched_nd_vector(&context(), eval_real, 2, &lower, &upper, 4, 4, &options)
-                .unwrap();
+        let serial_res = interpolate_patched_nd_vector(
+            &mut engine(),
+            eval_real,
+            2,
+            &lower,
+            &upper,
+            4,
+            4,
+            &options,
+        )
+        .unwrap();
         assert!(serial_res.len() > 1);
         for (p_count, b_threads) in [(1, 1), (2, 1), (2, 2)] {
             let engines = (0..p_count)
@@ -549,7 +557,7 @@ fn vector_patched_serial_and_lanes_match_bitwise_real_and_complex() {
         )
     };
     let serial_c = interpolate_patched_nd_vector(
-        &context(),
+        &mut engine(),
         eval_complex,
         2,
         &[0.0, 0.0],

@@ -172,22 +172,26 @@ where
     F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E>,
     E: Into<Box<dyn Error + Send + Sync>>,
 {
-    interpolate_patched_nd_impl(
-        context,
-        evaluate,
-        1,
-        lower,
-        upper,
-        num_bits,
-        polynomial_degree,
-        options,
-        false,
-    )
+    let plan =
+        Plan::new_with_components(lower, upper, num_bits, polynomial_degree, options, 1, false)?;
+    context
+        .with_session(|engine| {
+            run_waves(&plan, |wave| {
+                wave.into_iter()
+                    .map(|patch| patch_body(&plan, &evaluate, patch, engine))
+                    .collect()
+            })
+        })
+        .map_err(|e| InterpolativeQttError::Execution {
+            source: Box::new(e),
+        })?
 }
 
 /// Construct real or complex vector-valued interpolative QTT patches on a dyadic box.
 ///
-/// This is the vector-valued counterpart of [`interpolate_patched_nd`].
+/// This is the vector-valued counterpart of [`interpolate_patched_nd`], taking
+/// a caller-owned [`CpuEngine`] directly (for example from
+/// `CpuBackend::with_threads(1)?.into_engine()` or inside a session).
 /// `evaluate` receives column-major points of shape `[D, n_points]` and the
 /// engine's [`Exec`] token, and must return `num_components * n_points` values
 /// in column-major `[num_components, n_points]` order (component index fastest).
@@ -210,12 +214,12 @@ where
 /// # Examples
 /// ```
 /// use std::convert::Infallible;
-/// use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
+/// use tensor4all_tensorbackend::CpuBackend;
 /// use tensor4all_interpolativeqtt::{interpolate_patched_nd_vector, PatchedInterpolativeOptions};
 ///
-/// let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(1)?);
+/// let mut backend = CpuBackend::with_threads(1)?;
 /// let patches = interpolate_patched_nd_vector(
-///     &context,
+///     backend.engine_mut(),
 ///     |points, _exec| {
 ///         Ok::<_, Infallible>(
 ///             points
@@ -242,7 +246,7 @@ where
 /// ```
 #[allow(clippy::too_many_arguments)]
 pub fn interpolate_patched_nd_vector<T, F, E>(
-    context: &CpuExecutionContext,
+    engine: &mut CpuEngine,
     evaluate: F,
     num_components: usize,
     lower: &[f64],
@@ -250,36 +254,6 @@ pub fn interpolate_patched_nd_vector<T, F, E>(
     num_bits: usize,
     polynomial_degree: usize,
     options: &PatchedInterpolativeOptions,
-) -> Result<Vec<InterpolativePatch>>
-where
-    T: InterpolativeScalar,
-    F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E>,
-    E: Into<Box<dyn Error + Send + Sync>>,
-{
-    interpolate_patched_nd_impl(
-        context,
-        evaluate,
-        num_components,
-        lower,
-        upper,
-        num_bits,
-        polynomial_degree,
-        options,
-        true,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn interpolate_patched_nd_impl<T, F, E>(
-    context: &CpuExecutionContext,
-    evaluate: F,
-    num_components: usize,
-    lower: &[f64],
-    upper: &[f64],
-    num_bits: usize,
-    polynomial_degree: usize,
-    options: &PatchedInterpolativeOptions,
-    attach_external: bool,
 ) -> Result<Vec<InterpolativePatch>>
 where
     T: InterpolativeScalar,
@@ -293,19 +267,13 @@ where
         polynomial_degree,
         options,
         num_components,
-        attach_external,
+        true,
     )?;
-    context
-        .with_session(|engine| {
-            run_waves(&plan, |wave| {
-                wave.into_iter()
-                    .map(|patch| patch_body(&plan, &evaluate, patch, engine))
-                    .collect()
-            })
-        })
-        .map_err(|e| InterpolativeQttError::Execution {
-            source: Box::new(e),
-        })?
+    run_waves(&plan, |wave| {
+        wave.into_iter()
+            .map(|patch| patch_body(&plan, &evaluate, patch, engine))
+            .collect()
+    })
 }
 
 /// Construct patches on caller-owned lanes, sharing each lane's engine with the evaluator.

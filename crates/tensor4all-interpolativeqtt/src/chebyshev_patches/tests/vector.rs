@@ -2,8 +2,11 @@ use super::*;
 
 use num_complex::Complex64;
 use std::convert::Infallible;
-#[cfg(feature = "parallel")]
-use tensor4all_tensorbackend::CpuBackend;
+use tensor4all_tensorbackend::{CpuBackend, CpuEngine};
+
+fn engine() -> CpuEngine {
+    CpuBackend::with_threads(1).unwrap().into_engine()
+}
 
 trait SameBits: InterpolativeScalar + std::fmt::Debug {
     fn same_bits(self, other: Self) -> bool;
@@ -65,7 +68,7 @@ fn vector_chebyshev_patches_layout_inheritance_and_evaluation_real_and_complex()
     let f2 = |p: &[f64]| (3.0 * p[0]).sin();
 
     let vec_patches = interpolate_chebyshev_patches_vector(
-        &context(),
+        &mut engine(),
         |pts, _| {
             vec_values(
                 pts,
@@ -130,7 +133,7 @@ fn vector_chebyshev_patches_layout_inheritance_and_evaluation_real_and_complex()
     };
     let opts_2d = options(1e-4);
     let vec_c = interpolate_chebyshev_patches_vector(
-        &context(),
+        &mut engine(),
         |pts, _| {
             vec_values(
                 pts,
@@ -169,7 +172,7 @@ fn vector_chebyshev_patches_layout_inheritance_and_evaluation_real_and_complex()
 #[test]
 fn chebyshev_evaluate_reproduces_signed_zero_nodes_per_component() {
     let patches = interpolate_chebyshev_patches_vector(
-        &context(),
+        &mut engine(),
         |pts, _| {
             vec_values(
                 pts,
@@ -217,7 +220,7 @@ fn chebyshev_acceptance_and_splitting_follow_worst_component_including_extra_val
         let smooth_only = build(smooth, &[0.0], &[1.0], 4, &opts).unwrap();
         let peak_only = build(&peak, &[0.0], &[1.0], 4, &opts).unwrap();
         let combined = interpolate_chebyshev_patches_vector(
-            &context(),
+            &mut engine(),
             |pts, _| {
                 vec_values(
                     pts,
@@ -276,7 +279,7 @@ fn chebyshev_m1_matches_scalar_path_bitwise() {
         };
         let scalar = build(&f, &[0.0], &[1.0], 4, &opts).unwrap();
         let vector = interpolate_chebyshev_patches_vector(
-            &context(),
+            &mut engine(),
             |pts, _| values(pts, &f),
             1,
             &[0.0],
@@ -295,7 +298,7 @@ fn chebyshev_m1_matches_scalar_path_bitwise() {
     let opts = options(1e-4);
     let scalar_c = build(f_c, &[0.0, 0.0], &[1.0, 1.0], 4, &opts).unwrap();
     let vector_c = interpolate_chebyshev_patches_vector(
-        &context(),
+        &mut engine(),
         |pts, _| values(pts, &f_c),
         1,
         &[0.0, 0.0],
@@ -312,7 +315,7 @@ fn vector_chebyshev_rejects_invalid_component_count_batch_length_and_nonfinite()
     let opts = options(1e-6);
     assert!(matches!(
         interpolate_chebyshev_patches_vector(
-            &context(),
+            &mut engine(),
             |_, _| Ok::<Vec<f64>, Infallible>(vec![]),
             0,
             &[0.0],
@@ -324,7 +327,7 @@ fn vector_chebyshev_rejects_invalid_component_count_batch_length_and_nonfinite()
     ));
     assert!(matches!(
         interpolate_chebyshev_patches_vector(
-            &context(),
+            &mut engine(),
             |pts, _| Ok::<Vec<f64>, Infallible>(vec![0.0; pts.shape()[1]]),
             2,
             &[0.0],
@@ -336,7 +339,7 @@ fn vector_chebyshev_rejects_invalid_component_count_batch_length_and_nonfinite()
     ));
     assert!(matches!(
         interpolate_chebyshev_patches_vector(
-            &context(),
+            &mut engine(),
             |pts, _| Ok::<Vec<f64>, Infallible>(
                 pts.data()
                     .iter()
@@ -397,7 +400,7 @@ fn vector_chebyshev_serial_and_lanes_match_bitwise_real_and_complex() {
             let lower = vec![0.0; dims];
             let upper = vec![1.0; dims];
             let serial_r = interpolate_chebyshev_patches_vector(
-                &context(),
+                &mut engine(),
                 eval_real,
                 2,
                 &lower,
@@ -427,7 +430,7 @@ fn vector_chebyshev_serial_and_lanes_match_bitwise_real_and_complex() {
             assert_chebyshev_bitwise_equal(&serial_r, &lane_r);
 
             let serial_c = interpolate_chebyshev_patches_vector(
-                &context(),
+                &mut engine(),
                 eval_complex,
                 2,
                 &lower,

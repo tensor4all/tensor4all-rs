@@ -169,11 +169,11 @@ impl<T> ChebyshevPatches<T> {
     /// use tensor4all_interpolativeqtt::{
     ///     interpolate_chebyshev_patches_vector, ChebyshevPatchOptions,
     /// };
-    /// use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
+    /// use tensor4all_tensorbackend::CpuBackend;
     ///
-    /// let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(1)?);
+    /// let mut backend = CpuBackend::with_threads(1)?;
     /// let patches = interpolate_chebyshev_patches_vector(
-    ///     &context,
+    ///     backend.engine_mut(),
     ///     |points, _exec| {
     ///         Ok::<_, Infallible>(
     ///             points.data().iter().flat_map(|&x| [1.0 + x, 2.0 - x]).collect(),
@@ -507,20 +507,26 @@ where
     F: Fn(ColMajorArrayRef<'_, f64>, Exec<'_>) -> std::result::Result<Vec<T>, E>,
     E: Into<Box<dyn Error + Send + Sync>>,
 {
-    interpolate_chebyshev_patches_vector(
-        context,
-        evaluate,
-        1,
-        lower,
-        upper,
-        polynomial_degree,
-        options,
-    )
+    let plan = Plan::new::<T>(lower, upper, polynomial_degree, 1, options)?;
+    let totals = context
+        .with_session(|engine| {
+            run_waves(&plan, |wave| {
+                wave.into_iter()
+                    .map(|work| box_body(&plan, &evaluate, work, engine))
+                    .collect()
+            })
+        })
+        .map_err(|error| InterpolativeQttError::Execution {
+            source: Box::new(error),
+        })??;
+    plan.assemble(totals)
 }
 
 /// Construct real or complex vector-valued Chebyshev patches on a dyadic box.
 ///
-/// This is the vector-valued counterpart of [`interpolate_chebyshev_patches`].
+/// This is the vector-valued counterpart of [`interpolate_chebyshev_patches`],
+/// taking a caller-owned [`CpuEngine`] directly (for example from
+/// `CpuBackend::with_threads(1)?.into_engine()` or inside a session).
 /// `evaluate` receives column-major points of shape `[D, n_points]` and the
 /// engine's [`Exec`] token, and must return `num_components * n_points` values
 /// in column-major `[num_components, n_points]` order (component index fastest).
@@ -543,11 +549,11 @@ where
 /// use tensor4all_interpolativeqtt::{
 ///     interpolate_chebyshev_patches_vector, ChebyshevPatchOptions,
 /// };
-/// use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
+/// use tensor4all_tensorbackend::CpuBackend;
 ///
-/// let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(1)?);
+/// let mut backend = CpuBackend::with_threads(1)?;
 /// let patches = interpolate_chebyshev_patches_vector(
-///     &context,
+///     backend.engine_mut(),
 ///     |points, _exec| {
 ///         Ok::<_, Infallible>(
 ///             points
@@ -572,7 +578,7 @@ where
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn interpolate_chebyshev_patches_vector<T, F, E>(
-    context: &CpuExecutionContext,
+    engine: &mut CpuEngine,
     evaluate: F,
     num_components: usize,
     lower: &[f64],
@@ -586,17 +592,11 @@ where
     E: Into<Box<dyn Error + Send + Sync>>,
 {
     let plan = Plan::new::<T>(lower, upper, polynomial_degree, num_components, options)?;
-    let totals = context
-        .with_session(|engine| {
-            run_waves(&plan, |wave| {
-                wave.into_iter()
-                    .map(|work| box_body(&plan, &evaluate, work, engine))
-                    .collect()
-            })
-        })
-        .map_err(|error| InterpolativeQttError::Execution {
-            source: Box::new(error),
-        })??;
+    let totals = run_waves(&plan, |wave| {
+        wave.into_iter()
+            .map(|work| box_body(&plan, &evaluate, work, engine))
+            .collect()
+    })?;
     plan.assemble(totals)
 }
 
