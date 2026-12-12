@@ -1,6 +1,26 @@
 use super::*;
 use crate::tensortrain::SimpleTensorTrain;
 use crate::types::tensor3_zeros;
+use num_complex::Complex64;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+fn two_site_tt() -> SimpleTensorTrain<f64> {
+    let mut t0: Tensor3<f64> = tensor3_zeros(1, 2, 2).unwrap();
+    t0.set3(0, 0, 0, 1.0);
+    t0.set3(0, 0, 1, 0.5);
+    t0.set3(0, 1, 0, 2.0);
+    t0.set3(0, 1, 1, 1.0);
+
+    let mut t1: Tensor3<f64> = tensor3_zeros(2, 3, 1).unwrap();
+    for l in 0..2 {
+        for s in 0..3 {
+            t1.set3(l, s, 0, (l + s + 1) as f64);
+        }
+    }
+
+    SimpleTensorTrain::new(vec![t0, t1]).unwrap()
+}
 
 #[test]
 fn test_ttcache_evaluate() {
@@ -17,20 +37,7 @@ fn test_ttcache_evaluate() {
 
 #[test]
 fn test_ttcache_caching() {
-    let mut t0: Tensor3<f64> = tensor3_zeros(1, 2, 2).unwrap();
-    t0.set3(0, 0, 0, 1.0);
-    t0.set3(0, 0, 1, 0.5);
-    t0.set3(0, 1, 0, 2.0);
-    t0.set3(0, 1, 1, 1.0);
-
-    let mut t1: Tensor3<f64> = tensor3_zeros(2, 3, 1).unwrap();
-    for l in 0..2 {
-        for s in 0..3 {
-            t1.set3(l, s, 0, (l + s + 1) as f64);
-        }
-    }
-
-    let tt = SimpleTensorTrain::new(vec![t0, t1]).unwrap();
+    let tt = two_site_tt();
     let mut cache = TTCache::new(&tt);
 
     // First evaluation
@@ -521,5 +528,497 @@ fn full_left_batch_checks_single_site_and_malformed_bonds() {
             error,
             SimpleTensorTrainError::InvalidOperation { .. }
         ));
+    }
+}
+
+/// Reference implementation of `evaluate_many` using per-point recursive
+/// `evaluate_left` / `evaluate_right`, matching the pre-BLAS3 behavior.
+fn evaluate_many_reference<T: TTScalar>(
+    cache: &mut TTCache<T>,
+    indices: &[MultiIndex],
+    split: Option<usize>,
+) -> Result<Vec<T>> {
+    if indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = cache.len();
+    if n == 0 {
+        return Err(SimpleTensorTrainError::Empty);
+    }
+    let split = match split {
+        Some(s) => s,
+        None => cache.find_split_heuristic(indices),
+    };
+    if split == 0 || split > n {
+        return Err(SimpleTensorTrainError::InvalidOperation {
+            message: format!("Invalid split position: {split} (n_sites={n})"),
+        });
+    }
+    if split == n {
+        return cache.evaluate_many_full_left(indices);
+    }
+    let mut results = Vec::with_capacity(indices.len());
+    for idx in indices {
+        let left = cache.evaluate_left(&idx[..split])?;
+        let right = cache.evaluate_right(&idx[split..])?;
+        if left.len() != right.len() {
+            return Err(SimpleTensorTrainError::InvalidOperation {
+                message: format!(
+                    "Final environment has {} left and {} right elements, expected equal lengths",
+                    left.len(),
+                    right.len()
+                ),
+            });
+        }
+        results.push(
+            left.iter()
+                .zip(right.iter())
+                .fold(T::zero(), |acc, (&l, &r)| acc + l * r),
+        );
+    }
+    Ok(results)
+}
+
+fn actual_retained_bytes<T: TTScalar>(cache: &TTCache<T>) -> usize {
+    let left_elems: usize = cache
+        .cache_left
+        .iter()
+        .flat_map(|m| m.values())
+        .map(Vec::len)
+        .sum();
+    let right_elems: usize = cache
+        .cache_right
+        .iter()
+        .flat_map(|m| m.values())
+        .map(Vec::len)
+        .sum();
+    (left_elems + right_elems) * std::mem::size_of::<T>()
+}
+
+#[test]
+fn default_budget_matches_treetn_64_mib() {
+    let tt = two_site_tt();
+    assert_eq!(DEFAULT_TT_CACHE_MAX_BYTES, 64 * 1024 * 1024);
+    let cache = TTCache::new(&tt);
+    assert_eq!(cache.max_cache_bytes(), DEFAULT_TT_CACHE_MAX_BYTES);
+    assert_eq!(cache.cached_bytes(), 0);
+    assert_eq!(cache.cached_entries(), 0);
+
+    let custom = TTCache::with_site_dims(&tt, vec![vec![2], vec![3]]).unwrap();
+    assert_eq!(custom.max_cache_bytes(), DEFAULT_TT_CACHE_MAX_BYTES);
+}
+
+#[test]
+fn budget_admits_at_exact_limit_and_refuses_overflow() {
+    let tt = two_site_tt();
+    let entry_bytes = 2 * std::mem::size_of::<f64>();
+    assert_eq!(entry_bytes, 16);
+    let mut cache = TTCache::new(&tt).with_max_cache_bytes(entry_bytes);
+
+    let v0 = cache.evaluate_left(&[0]).unwrap();
+    assert_eq!(v0, vec![1.0, 0.5]);
+    assert_eq!(cache.cached_bytes(), 16);
+    assert_eq!(cache.cached_entries(), 1);
+    assert_eq!(cache.counters.hits, 0);
+    assert_eq!(cache.counters.misses, 1);
+    assert_eq!(cache.counters.refused, 0);
+
+    // Second distinct prefix needs 16 more bytes -> exceeds 16-byte budget.
+    let v1 = cache.evaluate_left(&[1]).unwrap();
+    assert_eq!(v1, vec![2.0, 1.0]);
+    assert_eq!(cache.cached_bytes(), 16);
+    assert_eq!(cache.cached_entries(), 1);
+    assert_eq!(cache.counters.hits, 0);
+    assert_eq!(cache.counters.misses, 2);
+    assert_eq!(cache.counters.refused, 1);
+    assert_eq!(actual_retained_bytes(&cache), cache.cached_bytes());
+
+    // Refused entry is not stored, so repeating it misses and is refused again.
+    let v1_again = cache.evaluate_left(&[1]).unwrap();
+    assert_eq!(v1_again, vec![2.0, 1.0]);
+    assert_eq!(cache.counters.hits, 0);
+    assert_eq!(cache.counters.misses, 3);
+    assert_eq!(cache.counters.refused, 2);
+}
+
+#[test]
+fn budget_is_append_only_without_eviction() {
+    let tt = two_site_tt();
+    let mut cache = TTCache::new(&tt).with_max_cache_bytes(16);
+
+    assert_eq!(cache.evaluate_left(&[0]).unwrap(), vec![1.0, 0.5]);
+    assert_eq!(cache.evaluate_left(&[1]).unwrap(), vec![2.0, 1.0]);
+    assert_eq!(cache.cached_bytes(), 16);
+    assert_eq!(cache.cached_entries(), 1);
+
+    // First entry must still be present (append-only, never evicted).
+    assert_eq!(cache.evaluate_left(&[0]).unwrap(), vec![1.0, 0.5]);
+    assert_eq!(cache.counters.hits, 1);
+    assert_eq!(cache.counters.misses, 2);
+    assert_eq!(cache.counters.refused, 1);
+
+    // Lowering the budget keeps already-retained entries and refuses new ones.
+    let mut shrunk = cache.with_max_cache_bytes(8);
+    assert_eq!(shrunk.cached_bytes(), 16);
+    assert_eq!(shrunk.evaluate_left(&[0]).unwrap(), vec![1.0, 0.5]);
+    assert_eq!(shrunk.counters.hits, 2);
+    assert_eq!(shrunk.evaluate_left(&[1]).unwrap(), vec![2.0, 1.0]);
+    assert_eq!(shrunk.counters.refused, 2);
+    assert_eq!(shrunk.cached_bytes(), 16);
+}
+
+#[test]
+fn right_environment_shares_budget_and_admission_gate() {
+    let tt = two_site_tt();
+    let mut cache = TTCache::new(&tt).with_max_cache_bytes(16);
+
+    let r0 = cache.evaluate_right(&[0]).unwrap();
+    assert_eq!(r0, vec![1.0, 2.0]);
+    assert_eq!(cache.cached_bytes(), 16);
+    assert_eq!(cache.cached_entries(), 1);
+    assert_eq!(cache.counters.misses, 1);
+    assert_eq!(cache.counters.refused, 0);
+
+    // Second right suffix exceeds the 16-byte budget and is refused.
+    let r1 = cache.evaluate_right(&[1]).unwrap();
+    assert_eq!(r1, vec![2.0, 3.0]);
+    assert_eq!(cache.cached_bytes(), 16);
+    assert_eq!(cache.cached_entries(), 1);
+    assert_eq!(cache.counters.misses, 2);
+    assert_eq!(cache.counters.refused, 1);
+
+    // Left prefix shares the same 16-byte budget and is also refused.
+    let l0 = cache.evaluate_left(&[0]).unwrap();
+    assert_eq!(l0, vec![1.0, 0.5]);
+    assert_eq!(cache.cached_bytes(), 16);
+    assert_eq!(cache.cached_entries(), 1);
+    assert_eq!(cache.counters.refused, 2);
+
+    // Original right entry is still retained and hits.
+    assert_eq!(cache.evaluate_right(&[0]).unwrap(), vec![1.0, 2.0]);
+    assert_eq!(cache.counters.hits, 1);
+}
+
+#[test]
+fn zero_budget_retains_nothing_and_matches_unbounded() {
+    let tt = two_site_tt();
+    let mut unbounded = TTCache::new(&tt).with_max_cache_bytes(usize::MAX);
+    let mut zero = TTCache::new(&tt).with_max_cache_bytes(0);
+
+    assert_eq!(zero.evaluate_left(&[]).unwrap(), vec![1.0]);
+    assert_eq!(zero.evaluate_right(&[]).unwrap(), vec![1.0]);
+    assert_eq!(zero.counters.hits, 0);
+    assert_eq!(zero.counters.misses, 0);
+    assert_eq!(zero.counters.refused, 0);
+
+    let all_indices: Vec<MultiIndex> = (0..2)
+        .flat_map(|i0| (0..3).map(move |i1| vec![i0, i1]))
+        .collect();
+    for idx in &all_indices {
+        assert_eq!(
+            zero.evaluate(idx).unwrap(),
+            unbounded.evaluate(idx).unwrap()
+        );
+    }
+    assert_eq!(zero.cached_bytes(), 0);
+    assert_eq!(zero.cached_entries(), 0);
+    assert_eq!(zero.counters.hits, 0);
+    assert!(zero.counters.refused > 0);
+
+    let batch_zero = zero.evaluate_many(&all_indices, Some(1)).unwrap();
+    let batch_unbounded = unbounded.evaluate_many(&all_indices, Some(1)).unwrap();
+    assert_eq!(batch_zero, batch_unbounded);
+    assert_eq!(zero.cached_bytes(), 0);
+    assert_eq!(zero.cached_entries(), 0);
+}
+
+#[test]
+fn clear_cache_resets_cached_bytes_and_preserves_cumulative_counters() {
+    let tt = two_site_tt();
+    let mut cache = TTCache::new(&tt).with_max_cache_bytes(16);
+
+    assert_eq!(cache.evaluate_left(&[0]).unwrap(), vec![1.0, 0.5]);
+    assert_eq!(cache.evaluate_left(&[1]).unwrap(), vec![2.0, 1.0]);
+    assert_eq!(cache.cached_bytes(), 16);
+    assert_eq!(cache.cached_entries(), 1);
+    assert_eq!(cache.counters.misses, 2);
+    assert_eq!(cache.counters.refused, 1);
+
+    cache.clear_cache();
+    assert_eq!(cache.cached_bytes(), 0);
+    assert_eq!(cache.cached_entries(), 0);
+    assert_eq!(cache.counters.misses, 2);
+    assert_eq!(cache.counters.refused, 1);
+
+    // Budget is now free again, so `[1]` can be admitted.
+    assert_eq!(cache.evaluate_left(&[1]).unwrap(), vec![2.0, 1.0]);
+    assert_eq!(cache.cached_bytes(), 16);
+    assert_eq!(cache.cached_entries(), 1);
+    assert_eq!(cache.counters.misses, 3);
+    assert_eq!(cache.counters.refused, 1);
+    assert_eq!(cache.evaluate_left(&[1]).unwrap(), vec![2.0, 1.0]);
+    assert_eq!(cache.counters.hits, 1);
+}
+
+#[test]
+fn evaluate_many_admits_through_byte_budget_and_counts_hits_misses() {
+    let tt = SimpleTensorTrain::<f64>::new(
+        (0..4)
+            .map(|site| {
+                let l = if site == 0 { 1 } else { 3 };
+                let r = if site == 3 { 1 } else { 3 };
+                Tensor3::from_fn([l, 2, r], |[li, s, ri]| {
+                    ((site + 1 + 2 * li + 3 * s + 5 * ri) as f64) * 0.25
+                })
+                .unwrap()
+            })
+            .collect(),
+    )
+    .unwrap();
+    let indices = vec![
+        vec![0, 0, 0, 0],
+        vec![0, 1, 0, 1],
+        vec![1, 0, 1, 0],
+        vec![1, 1, 1, 1],
+        vec![0, 0, 0, 0], // duplicate point in batch
+    ];
+
+    // Each retained entry at sites 0..3 has length 3 (24 bytes). Budget for 5 entries = 120 bytes.
+    let budget = 5 * 3 * std::mem::size_of::<f64>();
+    let mut bounded = TTCache::new(&tt).with_max_cache_bytes(budget);
+    let mut reference = TTCache::new(&tt);
+
+    let got = bounded.evaluate_many(&indices, Some(2)).unwrap();
+    let expected = evaluate_many_reference(&mut reference, &indices, Some(2)).unwrap();
+    for (a, b) in got.iter().zip(&expected) {
+        assert!((a - b).abs() < 1e-12, "got {a}, expected {b}");
+    }
+    assert_eq!(bounded.cached_bytes(), budget);
+    assert_eq!(actual_retained_bytes(&bounded), bounded.cached_bytes());
+    assert_eq!(bounded.cached_entries(), 5);
+    assert!(bounded.counters.refused > 0);
+    assert!(bounded.counters.misses > 0);
+
+    // On an unbounded cache, a second identical evaluate_many hits every top-level entry.
+    let mut unbounded = TTCache::new(&tt);
+    let first = unbounded.evaluate_many(&indices, Some(2)).unwrap();
+    let misses_after_first = unbounded.counters.misses;
+    let refused_after_first = unbounded.counters.refused;
+    let bytes_after_first = unbounded.cached_bytes();
+    assert_eq!(actual_retained_bytes(&unbounded), bytes_after_first);
+    assert_eq!(refused_after_first, 0);
+
+    let second = unbounded.evaluate_many(&indices, Some(2)).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(unbounded.counters.misses, misses_after_first);
+    assert_eq!(unbounded.counters.refused, 0);
+    // 4 unique left prefixes + 4 unique right suffixes -> 8 warm top-level hits.
+    assert_eq!(unbounded.counters.hits, 8);
+}
+
+fn random_tt<T: TTScalar>(
+    site_dims: &[usize],
+    bond_dim: usize,
+    seed: u64,
+    make_scalar: impl Fn(&mut ChaCha8Rng, f64) -> T,
+) -> SimpleTensorTrain<T> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let n = site_dims.len();
+    let tensors = (0..n)
+        .map(|site| {
+            let l = if site == 0 { 1 } else { bond_dim };
+            let r = if site + 1 == n { 1 } else { bond_dim };
+            let scale = 1.0 / (l as f64).sqrt();
+            Tensor3::from_fn([l, site_dims[site], r], |_| make_scalar(&mut rng, scale)).unwrap()
+        })
+        .collect();
+    SimpleTensorTrain::new(tensors).unwrap()
+}
+
+fn assert_gemm_batch_matches_reference<T>(
+    label: &str,
+    tt: &SimpleTensorTrain<T>,
+    indices: &[MultiIndex],
+    tol: f64,
+) where
+    T: TTScalar + std::fmt::Debug,
+{
+    for split in [
+        None,
+        Some(1),
+        Some(tt.len() / 2),
+        Some(tt.len() - 1),
+        Some(tt.len()),
+    ] {
+        let mut ref_cache = TTCache::new(tt);
+        let expected = evaluate_many_reference(&mut ref_cache, indices, split).unwrap();
+
+        // 1) Cold cache
+        let mut cold = TTCache::new(tt);
+        let got_cold = cold.evaluate_many(indices, split).unwrap();
+        assert_eq!(got_cold.len(), expected.len());
+        let mut max_rel = 0.0f64;
+        for (i, (&g, &e)) in got_cold.iter().zip(&expected).enumerate() {
+            let diff = (g - e).abs_val();
+            let scale = e.abs_val().max(1.0);
+            let rel = diff / scale;
+            max_rel = max_rel.max(rel);
+            assert!(
+                rel <= tol,
+                "{label} cold split={split:?} idx={i}: got={g:?}, expected={e:?}, rel={rel:.3e}"
+            );
+        }
+        assert_eq!(actual_retained_bytes(&cold), cold.cached_bytes());
+
+        // 2) Warm cache (100% hit on non-full splits)
+        let got_warm = cold.evaluate_many(indices, split).unwrap();
+        for (i, (&g, &c)) in got_warm.iter().zip(&got_cold).enumerate() {
+            let diff = (g - c).abs_val();
+            assert!(
+                diff <= 1e-15 * c.abs_val().max(1.0),
+                "{label} warm split={split:?} idx={i}: warm={g:?}, cold={c:?}"
+            );
+        }
+
+        // 3) Partial hit cache (pre-warm first half)
+        let mut partial = TTCache::new(tt);
+        let half = indices.len() / 2;
+        let _ = partial.evaluate_many(&indices[..half], split).unwrap();
+        let got_partial = partial.evaluate_many(indices, split).unwrap();
+        for (i, (&g, &e)) in got_partial.iter().zip(&expected).enumerate() {
+            let rel = (g - e).abs_val() / e.abs_val().max(1.0);
+            assert!(
+                rel <= tol,
+                "{label} partial split={split:?} idx={i}: got={g:?}, expected={e:?}, rel={rel:.3e}"
+            );
+        }
+        assert_eq!(actual_retained_bytes(&partial), partial.cached_bytes());
+
+        // 4) Zero-budget cache (no persistent retention)
+        let mut zero = TTCache::new(tt).with_max_cache_bytes(0);
+        let got_zero = zero.evaluate_many(indices, split).unwrap();
+        assert_eq!(zero.cached_bytes(), 0);
+        assert_eq!(zero.cached_entries(), 0);
+        for (i, (&g, &e)) in got_zero.iter().zip(&expected).enumerate() {
+            let rel = (g - e).abs_val() / e.abs_val().max(1.0);
+            assert!(
+                rel <= tol,
+                "{label} zero-budget split={split:?} idx={i}: got={g:?}, expected={e:?}, rel={rel:.3e}"
+            );
+        }
+
+        // 5) Partial-budget cache (fills mid-sweep on non-full splits)
+        if cold.cached_bytes() >= 2 * std::mem::size_of::<T>() {
+            let partial_budget = cold.cached_bytes() / 2;
+            let mut capped = TTCache::new(tt).with_max_cache_bytes(partial_budget);
+            let got_capped = capped.evaluate_many(indices, split).unwrap();
+            assert!(capped.cached_bytes() <= partial_budget);
+            assert_eq!(actual_retained_bytes(&capped), capped.cached_bytes());
+            assert!(capped.counters.refused > 0);
+            for (i, (&g, &e)) in got_capped.iter().zip(&expected).enumerate() {
+                let rel = (g - e).abs_val() / e.abs_val().max(1.0);
+                assert!(
+                    rel <= tol,
+                    "{label} capped split={split:?} idx={i}: got={g:?}, expected={e:?}, rel={rel:.3e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn evaluate_many_gemm_matches_reference_f64_and_complex64() {
+    let site_dims = [2, 3, 2, 2, 2, 3, 2, 2];
+    let bond_dim = 16;
+    // Confirm the test fixture crosses the GEMM dispatch threshold.
+    assert!(batched::should_use_gemm(16, bond_dim, bond_dim));
+
+    let mut rng = ChaCha8Rng::seed_from_u64(999);
+    let mut indices: Vec<MultiIndex> = (0..96)
+        .map(|_| site_dims.iter().map(|&d| rng.random_range(0..d)).collect())
+        .collect();
+    // Add duplicate points to exercise batch-internal deduplication.
+    indices.push(indices[0].clone());
+    indices.push(indices[17].clone());
+
+    let tt_f64 = random_tt(&site_dims, bond_dim, 627, |r, scale| {
+        (r.random::<f64>() * 2.0 - 1.0) * scale
+    });
+    assert_gemm_batch_matches_reference("f64", &tt_f64, &indices, 1e-12);
+
+    let tt_c64 = random_tt(&site_dims, bond_dim, 628, |r, scale| {
+        Complex64::new(
+            (r.random::<f64>() * 2.0 - 1.0) * scale,
+            (r.random::<f64>() * 2.0 - 1.0) * scale,
+        )
+    });
+    assert_gemm_batch_matches_reference("c64", &tt_c64, &indices, 1e-12);
+}
+
+#[test]
+fn evaluate_many_large_site_dim_uses_hashmap_grouping() {
+    // site_dim = 70 > 64 exercises the FxHashMap grouping branch.
+    let site_dims = [2, 70, 70, 2];
+    let tt = random_tt(&site_dims, 8, 700, |r, scale| {
+        (r.random::<f64>() * 2.0 - 1.0) * scale
+    });
+    let mut rng = ChaCha8Rng::seed_from_u64(701);
+    let indices: Vec<MultiIndex> = (0..40)
+        .map(|_| {
+            vec![
+                rng.random_range(0..2),
+                rng.random_range(0..70),
+                rng.random_range(0..70),
+                rng.random_range(0..2),
+            ]
+        })
+        .collect();
+    assert_gemm_batch_matches_reference("large_site_dim", &tt, &indices, 1e-12);
+}
+
+#[test]
+fn evaluate_many_rejects_malformed_interior_bonds() {
+    // Left interior bond mismatch: core 0 has right_dim=16, core 1 has left_dim=15.
+    let bad_left = vec![
+        tensor3_zeros::<f64>(1, 2, 16).unwrap(),
+        tensor3_zeros::<f64>(15, 2, 16).unwrap(),
+        tensor3_zeros::<f64>(16, 2, 1).unwrap(),
+    ];
+    let mut tt_left = SimpleTensorTrain::<f64>::constant(&[2, 2, 2], 1.0);
+    tt_left.site_tensors_mut().clone_from_slice(&bad_left);
+    let mut cache_left = TTCache::new(&tt_left);
+    let err_left = cache_left
+        .evaluate_many(&[vec![0, 0, 0], vec![1, 0, 1]], Some(2))
+        .unwrap_err();
+    match err_left {
+        SimpleTensorTrainError::InvalidOperation { message } => {
+            assert!(
+                message.contains("row vector length mismatch"),
+                "unexpected error message: {message}"
+            );
+        }
+        other => panic!("expected InvalidOperation, got {other:?}"),
+    }
+
+    // Right interior bond mismatch: core 1 has right_dim=15, core 2 has left_dim=16.
+    let bad_right = vec![
+        tensor3_zeros::<f64>(1, 2, 16).unwrap(),
+        tensor3_zeros::<f64>(16, 2, 15).unwrap(),
+        tensor3_zeros::<f64>(16, 2, 1).unwrap(),
+    ];
+    let mut tt_right = SimpleTensorTrain::<f64>::constant(&[2, 2, 2], 1.0);
+    tt_right.site_tensors_mut().clone_from_slice(&bad_right);
+    let mut cache_right = TTCache::new(&tt_right);
+    let err_right = cache_right
+        .evaluate_many(&[vec![0, 0, 0], vec![1, 0, 1]], Some(1))
+        .unwrap_err();
+    match err_right {
+        SimpleTensorTrainError::InvalidOperation { message } => {
+            assert!(
+                message.contains("column vector length mismatch"),
+                "unexpected error message: {message}"
+            );
+        }
+        other => panic!("expected InvalidOperation, got {other:?}"),
     }
 }
