@@ -438,6 +438,28 @@ library revision, not a baseline/candidate speedup. The short host-specific
 estimates and intervals. Neither the residual gap nor the topology proxy
 alone establishes a correctness bug or resolves the real SGW workload.
 
+#### Adaptive SRC incremental-QR growth copy share (#1752)
+
+`benchmark_src_copy_share` measures adaptive-mode SRC scaling on both the chain
+path (`src_chain.rs`, 22-site `d = 2` open MPO-MPS rooted at `S00`) and the
+rooted-tree path (`src_tree.rs`, 15-node `d = 4` complete binary tree MPO-MPS
+rooted at `N00`), growing from `min_rank = 2` in steps of `rank_increment = 3`
+with `rtol = 1e-12` and `final_svd = false` up to the requested sketch widths
+(asserting `effective_max_bond == width` for every case). The source lives in
+`rust/benchmark_src_copy_share.rs`.
+
+```bash
+RAYON_NUM_THREADS=1 BLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  cargo run --release -p tensor4all-benchmarks --example benchmark_src_copy_share
+```
+
+Defaults run `f64` across `--widths 64,128,256,512,1024` with `--warmup 1 --reps 1`.
+Pass `--dtype c64` or `--dtype both` for complex runs, `--widths 64,128,256,512`
+for a shorter sweep, or `--include-fixed-tree` to also time fixed-rank rooted-tree
+`EnvironmentCache::batch`. The #1752 measurement tables and profile breakdown are
+recorded on issue #696 (`#1752` measurement comment) and PR #1754.
+
 #### Other Rust benchmarks
 
 ```bash

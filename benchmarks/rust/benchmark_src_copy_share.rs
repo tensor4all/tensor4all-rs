@@ -13,11 +13,13 @@
 //!   root edges `8 x (W / 8) = W`, giving `row_dim = 4 * 24 * 24 = 2304` at `N01`/`N02`).
 //!
 //! Run from a clean checkout (single thread, release build, baseline target):
-//!   RAYON_NUM_THREADS=1 cargo run --release -p tensor4all-benchmarks --example benchmark_src_copy_share
+//!   RAYON_NUM_THREADS=1 BLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+//!   OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+//!     cargo run --release -p tensor4all-benchmarks --example benchmark_src_copy_share
 //!
 //! Optional arguments:
 //!   --path chain|tree|all          (default: all)
-//!   --widths 64,128,256,512        (default: 64,128,256,512)
+//!   --widths 64,128,256,512,1024   (default: 64,128,256,512,1024)
 //!   --dtype f64|c64|both           (default: f64)
 //!   --reps <n>                     (default: 1)
 //!   --warmup <n>                   (default: 1)
@@ -45,6 +47,8 @@ const TREE_NODES: usize = 15;
 const TREE_PHYS_DIM: usize = 4;
 const ROOT_MPO_BOND: usize = 8;
 const SRC_SEED: u64 = 1752;
+const CHAIN_WORKLOAD_SEED: u64 = 1752_0001;
+const TREE_WORKLOAD_SEED: u64 = 1752_0002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PathSelection {
@@ -90,7 +94,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             path: PathSelection::All,
-            widths: vec![64, 128, 256, 512],
+            widths: vec![64, 128, 256, 512, 1024],
             dtype: DtypeSelection::F64,
             reps: 1,
             warmup: 1,
@@ -166,7 +170,7 @@ fn parse_args() -> Result<Config> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: benchmark_src_copy_share [--path chain|tree|all] [--widths 64,128,256,512] \
+                    "Usage: benchmark_src_copy_share [--path chain|tree|all] [--widths 64,128,256,512,1024] \
                      [--dtype f64|c64|both] [--reps N] [--warmup N] [--rank-increment K] [--rtol TOL] \
                      [--include-fixed-tree]"
                 );
@@ -182,7 +186,7 @@ fn parse_args() -> Result<Config> {
         );
         ensure!(
             width <= 1024,
-            "width {width} exceeds workload maximum 1024 (mps_rank<=144 on tree, 2^10=1024 on chain)"
+            "width {width} exceeds workload maximum 1024 (tree root_mps_bond = W/8 <= 128 <= 4*6*6 = 144 and row_dim = 2304; chain central cut cap 2^11 = 2048)"
         );
     }
     Ok(config)
@@ -331,10 +335,12 @@ fn make_tree_mpo_mps(
         .map(|_| DynIndex::new_dyn(TREE_PHYS_DIM))
         .collect::<Vec<_>>();
 
-    // Complete 15-node binary tree:
-    //   nodes 1..=2  connect to root 0       -> mpo=8, mps=W/8  (cut=W)
-    //   nodes 3..=6  connect to level-1      -> mpo=4, mps=6    (cut=24; 4*6*6=144 >= 128)
-    //   nodes 7..=14 connect to level-2      -> mpo=2, mps=2    (cut=4)
+    // Complete 15-node binary tree (d = 4):
+    //   nodes 1..=2  connect to root 0  -> mpo=8, mps=W/8 (cut=W; at N01/N02,
+    //                                      state child-space is 4*6*6 = 144 >= W/8 = 128
+    //                                      and contracted row_dim is 4*24*24 = 2304 >= W)
+    //   nodes 3..=6  connect to level-1 -> mpo=4, mps=6   (cut=24)
+    //   nodes 7..=14 connect to level-2 -> mpo=2, mps=2   (cut=4)
     let mut op_bonds = Vec::with_capacity(TREE_NODES - 1);
     let mut st_bonds = Vec::with_capacity(TREE_NODES - 1);
     for child in 1..TREE_NODES {
@@ -513,18 +519,19 @@ fn main() -> Result<()> {
 
     for &dtype in &dtypes {
         for &width in &config.widths {
+            // `contract_src_with_rng` consumes the caller-supplied `ChaCha8Rng` directly
+            // and ignores `SrcOptions::seed`, so determinism comes from `SRC_SEED` in `run_one`.
             let adaptive_options = ContractionOptions::src()
                 .with_max_bond_dim(width)
                 .with_src_options(
                     SrcOptions::adaptive(config.rtol, width)
                         .with_min_rank(2)
                         .with_rank_increment(config.rank_increment)
-                        .with_final_svd(false)
-                        .with_seed(SRC_SEED),
+                        .with_final_svd(false),
                 );
 
             if matches!(config.path, PathSelection::Chain | PathSelection::All) {
-                let (op, st, center) = make_chain_mpo_mps(width, dtype, 1752_0001 + width as u64)?;
+                let (op, st, center) = make_chain_mpo_mps(width, dtype, CHAIN_WORKLOAD_SEED)?;
                 run_one(&RunCase {
                     path_label: "chain",
                     mode_label: "adaptive",
@@ -540,7 +547,7 @@ fn main() -> Result<()> {
             }
 
             if matches!(config.path, PathSelection::Tree | PathSelection::All) {
-                let (op, st, center) = make_tree_mpo_mps(width, dtype, 1752_0002 + width as u64)?;
+                let (op, st, center) = make_tree_mpo_mps(width, dtype, TREE_WORKLOAD_SEED)?;
                 run_one(&RunCase {
                     path_label: "tree",
                     mode_label: "adaptive",
@@ -556,11 +563,7 @@ fn main() -> Result<()> {
                 if config.include_fixed_tree {
                     let fixed_options = ContractionOptions::src()
                         .with_max_bond_dim(width)
-                        .with_src_options(
-                            SrcOptions::fixed()
-                                .with_final_svd(false)
-                                .with_seed(SRC_SEED),
-                        );
+                        .with_src_options(SrcOptions::fixed().with_final_svd(false));
                     run_one(&RunCase {
                         path_label: "tree",
                         mode_label: "fixed",
