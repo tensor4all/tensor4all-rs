@@ -34,7 +34,12 @@ fn all_assembles_left_fastest_in_one_call_below_the_chunk() {
     let (l, r) = sides(&left, &right);
     let request = CandidateRequest::new(3, l, r, CandidateEntries::All);
     assert_eq!(request.n_entries(), 6);
-    assert_eq!(request.entry(3), (1, 1));
+    assert_eq!(request.entry(3), Some((1, 1)));
+    assert_eq!(request.entry(6), None);
+    assert_eq!(
+        request.entries().collect::<Vec<_>>(),
+        [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)]
+    );
     let mut calls = 0;
     let values = request
         .evaluate_as_points(|batch| {
@@ -58,6 +63,9 @@ fn pairs_keep_their_order_and_repeats_across_chunk_boundaries() {
     let n = EVALUATION_CHUNK_POINTS + 3;
     let pairs: Vec<(usize, usize)> = (0..n).map(|k| (k % 2, (k / 2) % 2)).collect();
     let request = CandidateRequest::new(3, l, r, CandidateEntries::Pairs(&pairs));
+    assert!(request.entries().eq(pairs.iter().copied()));
+    assert_eq!(request.entry(n - 1), Some(pairs[n - 1]));
+    assert_eq!(request.entry(n), None);
     let mut sizes = Vec::new();
     let values = request
         .evaluate_as_points(|batch| {

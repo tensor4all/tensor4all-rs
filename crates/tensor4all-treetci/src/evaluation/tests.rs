@@ -100,9 +100,9 @@ impl crate::TreeTciBatchEvaluator<f64> for Kinds {
             CandidateEntries::Pairs(pairs) => Some(pairs.to_vec()),
             _ => None,
         });
-        Ok((0..request.n_entries())
-            .map(|k| {
-                let (i, j) = request.entry(k);
+        Ok(request
+            .entries()
+            .map(|(i, j)| {
                 (10 * request.left.candidates[i][0] + request.right.candidates[j][0]) as f64
             })
             .collect())

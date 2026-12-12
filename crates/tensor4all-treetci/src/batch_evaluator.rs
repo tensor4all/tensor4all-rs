@@ -61,11 +61,9 @@ pub use tensor4all_treetn::{CandidateEntries, CandidateSide};
 ///         let value = |side: tensor4all_treetci::CandidateSide<'_>, c: usize| {
 ///             (side.candidates[c][0] + 1) as f64
 ///         };
-///         Ok((0..request.n_entries())
-///             .map(|k| {
-///                 let (i, j) = request.entry(k);
-///                 value(request.left, i) * value(request.right, j)
-///             })
+///         Ok(request
+///             .entries()
+///             .map(|(i, j)| value(request.left, i) * value(request.right, j))
 ///             .collect())
 ///     }
 /// }
@@ -216,24 +214,40 @@ impl<'a> CandidateRequest<'a> {
     }
 
     /// The `(left, right)` candidate positions of the `k`-th returned value,
-    /// for `k < self.n_entries()`.
+    /// or `None` when `k >= self.n_entries()`.
     ///
-    /// # Panics
-    ///
-    /// Panics if `k >= self.n_entries()`.
+    /// For [`CandidateEntries::All`] the left position runs fastest.
     ///
     /// # Examples
     ///
     /// See [`TreeTciBatchEvaluator`].
-    pub fn entry(&self, k: usize) -> (usize, usize) {
+    pub fn entry(&self, k: usize) -> Option<(usize, usize)> {
         match self.entries {
-            CandidateEntries::Pairs(pairs) => pairs[k],
+            CandidateEntries::Pairs(pairs) => pairs.get(k).copied(),
             _ => {
-                assert!(k < self.n_entries(), "entry {k} is out of range");
                 let n_left = self.left.candidates.len();
-                (k % n_left, k / n_left)
+                (k < self.n_entries()).then(|| (k % n_left, k / n_left))
             }
         }
+    }
+
+    /// The `(left, right)` candidate positions of every returned value, in the
+    /// order the evaluator returns them: [`CandidateRequest::entry`] for
+    /// `k = 0..self.n_entries()`.
+    ///
+    /// # Examples
+    ///
+    /// See [`TreeTciBatchEvaluator`].
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = (usize, usize)> + '_ {
+        let n_left = self.left.candidates.len();
+        let pairs = match self.entries {
+            CandidateEntries::Pairs(pairs) => Some(pairs),
+            _ => None,
+        };
+        (0..self.n_entries()).map(move |k| match pairs {
+            Some(pairs) => pairs[k],
+            None => (k % n_left, k / n_left),
+        })
     }
 
     /// Number of sites of a global point; the two sides cover them all.
@@ -273,12 +287,12 @@ impl<'a> CandidateRequest<'a> {
         // TreeTCI checked this product when it built the request.
         let mut buffer = vec![0usize; self.n_sites * chunk];
         let mut values = Vec::new();
+        let mut entries = self.entries();
         let mut start = 0;
         while start < n_entries {
             let count = chunk.min(n_entries - start);
             let data = &mut buffer[..count * self.n_sites];
-            for (offset, point) in data.chunks_exact_mut(self.n_sites).enumerate() {
-                let (left, right) = self.entry(start + offset);
+            for (point, (left, right)) in data.chunks_exact_mut(self.n_sites).zip(&mut entries) {
                 for (side, candidate) in [(self.left, left), (self.right, right)] {
                     for (&site, &value) in side.sites.iter().zip(&side.candidates[candidate]) {
                         point[site] = value;

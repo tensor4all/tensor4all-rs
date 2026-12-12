@@ -278,9 +278,9 @@ impl TreeTciBatchEvaluator<f64> for Entrywise {
             _ => unreachable!(),
         }
         let mut point = vec![0; request.n_sites()];
-        Ok((0..request.n_entries())
-            .map(|k| {
-                let (i, j) = request.entry(k);
+        Ok(request
+            .entries()
+            .map(|(i, j)| {
                 for (side, c) in [(request.left, i), (request.right, j)] {
                     for (&site, &v) in side.sites.iter().zip(&side.candidates[c]) {
                         point[site] = v;
