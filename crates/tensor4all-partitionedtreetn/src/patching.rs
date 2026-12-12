@@ -1322,7 +1322,10 @@ where
 ///   assigning each patch `p` in group `g` the squared-tail budget
 ///   `cutoff * ||F_g||² * (V_p / V_g)`. This matches splitting the partition by
 ///   `sites`, calling [`truncate_adaptive`] on each piece, and joining the results,
-///   bit for bit.
+///   bit for bit. The same contract as the no-floor bullet on
+///   [`UniformMergeRefineOptions::merge_budget_sites`](crate::reconstruction::UniformMergeRefineOptions::merge_budget_sites)
+///   holds here: each group's budget comes from the group's own reference and
+///   there is no absolute floor against the whole output.
 /// - [`BudgetAllocation::Norm`] is per patch already and is unaffected by
 ///   `budget_sites` (though `budget_sites` is still validated).
 /// - Like [`truncate_adaptive`], this entry point reports no per-cap records.

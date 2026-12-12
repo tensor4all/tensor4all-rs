@@ -163,7 +163,11 @@ pub enum MergeBudget {
     /// Every output region `r` of a level gets the volume-weighted absolute
     /// squared discarded-weight budget
     /// `B_r = cutoff · reference_norm_squared · V_r / V`, split equally over
-    /// the merged trees that build it and judged on their sum.
+    /// the merged trees that build it and judged on their sum; when
+    /// [`UniformMergeRefineOptions::merge_budget_sites`] is set, each group
+    /// uses its own reference with no absolute floor relative to the whole
+    /// output (see the no-floor contract bullet on
+    /// [`UniformMergeRefineOptions::merge_budget_sites`]).
     Volume {
         /// Finite non-negative dimensionless discarded-weight cutoff
         /// distributed over the output regions of each level by volume share.
@@ -385,6 +389,19 @@ pub struct UniformMergeRefineOptions<V> {
     /// - A group whose preimage is exactly zero gets budget zero; its merges
     ///   keep every nonzero singular value and its zero regions are dropped.
     ///   Groups without a planned region need no budget.
+    /// - Each group's reference is its own `amplification · ‖preimage_g‖`;
+    ///   there is **no absolute floor** relative to the whole output, so a weak
+    ///   but nonzero group keeps its own scale and can keep regions that a
+    ///   whole-output reference would drop (in the probe on #1749 a cell at
+    ///   `1e-15` relative scale kept 15 of 16 regions, and one at `1e-30` kept
+    ///   4). A floor built from the whole output's `‖F‖²` would couple each
+    ///   group's truncation to every other cell's scale, breaking the locality
+    ///   per-group budgets exist for. Keeping the reference purely group-local
+    ///   is what makes the default bit-identical. A caller that knows its noise
+    ///   scale zeroes or floors those cells upstream in the preimage. An opt-in
+    ///   floor is deliberately not implemented, deferred until a real workload
+    ///   shows `1e-15`-level cells spending bond dimension after upstream
+    ///   truncation.
     /// - `Some(vec![])` is one group for the whole output, whose reference
     ///   equals the whole-output one up to the order of the norm
     ///   accumulation (bit for bit for a preimage built by
