@@ -11,7 +11,9 @@ use std::hash::Hash;
 
 use anyhow::{anyhow, bail, Context, Result};
 
-use super::contraction::{contract, dense_contract_output_indices, ContractionOptions};
+use super::contraction::{
+    check_dense_reference_budget, contract, dense_contract_output_indices, ContractionOptions,
+};
 use super::decompose::{factorize_tensor_to_treetn_with, TreeTopology};
 use super::swap::SwapOptions;
 use super::TreeTN;
@@ -19,8 +21,8 @@ use crate::error::{format_anyhow_error, SelectedIndexContractionError};
 use crate::options::RestructureOptions;
 use crate::site_index_network::SiteIndexNetwork;
 use tensor4all_core::{
-    tensordot, AnyScalar, DynIndex, FactorizeAlg, FactorizeOptions, IdxTensor, IndexLike,
-    TensorConstructionLike, TensorContractionLike, TensorIndex, TensorLike,
+    tensordot, AnyScalar, DenseElementBudget, DynIndex, FactorizeAlg, FactorizeOptions, IdxTensor,
+    IndexLike, TensorConstructionLike, TensorContractionLike, TensorIndex, TensorLike,
 };
 
 type DiagonalPairApplication<V> = (
@@ -363,30 +365,6 @@ where
         .context("partial_contract: failed to align TreeTN to union topology")
 }
 
-fn dense_element_count(indices: &[DynIndex]) -> Result<usize> {
-    indices.iter().try_fold(1usize, |acc, index| {
-        acc.checked_mul(index.dim()).ok_or_else(|| {
-            anyhow!(
-                "partial_contract: dense/reference element count overflowed for mismatched-topology fallback"
-            )
-        })
-    })
-}
-
-fn ensure_dense_reference_limit(
-    label: &str,
-    indices: &[DynIndex],
-    max_elements: usize,
-) -> Result<()> {
-    let elements = dense_element_count(indices)?;
-    if elements > max_elements {
-        bail!(
-            "partial_contract: mismatched-topology dense/reference fallback would materialize {label} with {elements} elements, exceeding limit {max_elements}"
-        );
-    }
-    Ok(())
-}
-
 fn validate_mismatched_dense_reference_fallback<V>(
     a: &TreeTN<IdxTensor, V>,
     b: &TreeTN<IdxTensor, V>,
@@ -401,13 +379,32 @@ where
         );
     };
 
+    let budget = DenseElementBudget::new(max_elements);
     let a_external = a.external_indices();
     let b_external = b.external_indices();
     let output = dense_contract_output_indices(&a_external, &b_external);
 
-    ensure_dense_reference_limit("first TreeTN", &a_external, max_elements)?;
-    ensure_dense_reference_limit("second TreeTN", &b_external, max_elements)?;
-    ensure_dense_reference_limit("contracted result", &output, max_elements)
+    check_dense_reference_budget(
+        "partial_contract",
+        "mismatched-topology dense/reference fallback",
+        "first TreeTN",
+        &a_external,
+        budget,
+    )?;
+    check_dense_reference_budget(
+        "partial_contract",
+        "mismatched-topology dense/reference fallback",
+        "second TreeTN",
+        &b_external,
+        budget,
+    )?;
+    check_dense_reference_budget(
+        "partial_contract",
+        "mismatched-topology dense/reference fallback",
+        "contracted result",
+        &output,
+        budget,
+    )
 }
 
 fn contract_mismatched_topologies<V>(

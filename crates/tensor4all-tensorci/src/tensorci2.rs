@@ -16,8 +16,8 @@ use std::hash::BuildHasherDefault;
 use tensor4all_core::legacy::solve_matrix;
 use tensor4all_core::{
     matrix_luci_factors_from_blocks_seeded, matrix_luci_factors_from_matrix_owned,
-    matrix_luci_factors_from_matrix_owned_on_session, MatrixLuciFactors, MatrixLuciScalar,
-    MultiIndex, RrLUOptions, Scalar,
+    matrix_luci_factors_from_matrix_owned_on_session, DenseBudgetError, DenseElementBudget,
+    MatrixLuciFactors, MatrixLuciScalar, MultiIndex, RrLUOptions, Scalar,
 };
 use tensor4all_simplett::{tensor3_zeros, SimpleTensorTrain, TTScalar, Tensor3, Tensor3Ops};
 use tensor4all_tensorbackend::invariant_violated;
@@ -181,6 +181,16 @@ pub struct TCI2Options {
     /// random stream. Disable it to keep a run's evaluation count and random
     /// draw count unchanged; `cleanup_error` is then `None`, not zero.
     pub report_cleanup_error: bool,
+    /// Element-count budget for the dense `|I| × |J|` candidate matrix built by
+    /// [`PivotSearchStrategy::Full`] (default: [`DenseElementBudget::default`]).
+    ///
+    /// Checked before allocating the candidate index lists or evaluating the
+    /// matrix; an oversized bond fails with [`TCIError::DenseBudget`]. Units
+    /// are candidate entries (`|I| × |J|`). [`PivotSearchStrategy::Rook`] does
+    /// not materialize the full matrix and is not bounded by this budget. Keep
+    /// the default unless you need a tighter bound or intentionally allow a
+    /// larger full-search matrix.
+    pub dense_budget: DenseElementBudget,
 }
 
 impl TCI2Options {
@@ -227,6 +237,7 @@ impl Default for TCI2Options {
             tol_margin_global_search: 10.0,
             seed: None,
             report_cleanup_error: true,
+            dense_budget: DenseElementBudget::default(),
         }
     }
 }
@@ -931,8 +942,10 @@ where
     /// # Errors
     ///
     /// Returns [`TCIError::InvalidConfiguration`] for invalid tolerances, iteration/history limits, or an
-    /// invalid optional bond dimension, and [`TCIError::InvalidOperation`], [`TCIError::MatrixCIError`], or
-    /// [`TCIError::SimpleTensorTrain`] when a candidate matrix, site layout, factorization, or solve fails.
+    /// invalid optional bond dimension, [`TCIError::DenseBudget`] when a [`PivotSearchStrategy::Full`]
+    /// candidate matrix exceeds [`TCI2Options::dense_budget`], and [`TCIError::InvalidOperation`],
+    /// [`TCIError::MatrixCIError`], or [`TCIError::SimpleTensorTrain`] when a candidate matrix, site
+    /// layout, factorization, or solve fails.
     pub fn sweep2site<F, B>(
         &mut self,
         f: &F,
@@ -1809,7 +1822,9 @@ fn convergence_criterion(
 ///
 /// Returns [`TCIError::InvalidConfiguration`] for invalid algorithm options,
 /// [`TCIError::DimensionMismatch`] if `local_dims` has fewer than 2 elements,
-/// or [`TCIError::InvalidPivot`] if all initial pivots evaluate to zero.
+/// [`TCIError::InvalidPivot`] if all initial pivots evaluate to zero, or
+/// [`TCIError::DenseBudget`] when a [`PivotSearchStrategy::Full`] candidate
+/// matrix exceeds [`TCI2Options::dense_budget`].
 ///
 /// # Examples
 ///
@@ -1888,7 +1903,9 @@ where
 /// # Errors
 /// Returns [`TCIError::InvalidConfiguration`] for invalid algorithm options,
 /// [`TCIError::DimensionMismatch`] if `local_dims` has fewer than 2 elements,
-/// or [`TCIError::InvalidPivot`] if all initial pivots evaluate to zero.
+/// [`TCIError::InvalidPivot`] if all initial pivots evaluate to zero, or
+/// [`TCIError::DenseBudget`] when a [`PivotSearchStrategy::Full`] candidate
+/// matrix exceeds [`TCI2Options::dense_budget`].
 /// # Examples
 ///
 /// ```
@@ -2459,6 +2476,64 @@ fn non_empty_or_first(indices: &[usize]) -> Vec<usize> {
     }
 }
 
+const FULL_CANDIDATE_MATRIX_LABEL: &str = "TCI2 Full pivot search candidate matrix (|I| x |J|)";
+
+fn full_candidate_axis_len(
+    base_set: &[MultiIndex],
+    local_dim: usize,
+    extra_set: &[MultiIndex],
+    is_left: bool,
+) -> Option<usize> {
+    let mut len = base_set.len().checked_mul(local_dim)?;
+    for (idx, extra) in extra_set.iter().enumerate() {
+        if extra_set[..idx].iter().any(|prev| prev == extra) {
+            continue;
+        }
+        let in_kron = if is_left {
+            extra.split_last().is_some_and(|(&last, prefix)| {
+                last < local_dim && base_set.iter().any(|base| base.as_slice() == prefix)
+            })
+        } else {
+            extra.split_first().is_some_and(|(&first, suffix)| {
+                first < local_dim && base_set.iter().any(|base| base.as_slice() == suffix)
+            })
+        };
+        if !in_kron {
+            len = len.checked_add(1)?;
+        }
+    }
+    Some(len)
+}
+
+fn check_full_candidate_budget<T: Scalar + TTScalar, B>(
+    tci: &TensorCI2<T>,
+    b: usize,
+    context: &PivotUpdateContext<'_, B>,
+) -> Result<bool> {
+    let i_len =
+        full_candidate_axis_len(&tci.i_set[b], tci.local_dims[b], context.extra_i_set, true);
+    let j_len = full_candidate_axis_len(
+        &tci.j_set[b + 1],
+        tci.local_dims[b + 1],
+        context.extra_j_set,
+        false,
+    );
+    match (i_len, j_len) {
+        (Some(0), _) | (_, Some(0)) => Ok(true),
+        (Some(rows), Some(cols)) => {
+            context
+                .options
+                .dense_budget
+                .check_dims(FULL_CANDIDATE_MATRIX_LABEL, &[rows, cols])?;
+            Ok(false)
+        }
+        (None, _) | (_, None) => Err(DenseBudgetError::Overflow {
+            what: FULL_CANDIDATE_MATRIX_LABEL,
+        }
+        .into()),
+    }
+}
+
 fn update_pivots<T, F, B>(
     tci: &mut TensorCI2<T>,
     b: usize,
@@ -2471,6 +2546,12 @@ where
     F: Fn(&MultiIndex) -> T,
     B: Fn(&[MultiIndex]) -> Vec<T>,
 {
+    if context.options.pivot_search == PivotSearchStrategy::Full
+        && check_full_candidate_budget(tci, b, &context)?
+    {
+        return Ok(());
+    }
+
     // Build combined index sets, including extra sets from history
     let mut i_combined = tci.kronecker_i(b);
     let mut j_combined = tci.kronecker_j(b + 1);
@@ -2492,13 +2573,15 @@ where
     }
 
     let factors = if context.options.pivot_search == PivotSearchStrategy::Full {
-        let matrix_len = i_combined
-            .len()
-            .checked_mul(j_combined.len())
-            .ok_or_else(|| TCIError::InvalidOperation {
-                message: "TensorCI candidate matrix size overflowed usize".to_string(),
-            })?;
-        let mut pi = Matrix::zeros(i_combined.len(), j_combined.len());
+        let matrix_len = context.options.dense_budget.check_dims(
+            FULL_CANDIDATE_MATRIX_LABEL,
+            &[i_combined.len(), j_combined.len()],
+        )?;
+        let mut pi = Matrix::try_zeros(i_combined.len(), j_combined.len()).map_err(|error| {
+            TCIError::InvalidOperation {
+                message: format!("two-site candidate matrix construction failed: {error}"),
+            }
+        })?;
 
         if let Some(batch_fn) = context.batched_f {
             let mut all_indices: Vec<MultiIndex> = Vec::with_capacity(matrix_len);
