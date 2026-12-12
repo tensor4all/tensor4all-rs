@@ -399,11 +399,9 @@ pub struct UniformMergeRefineOptions<V> {
     ///   per-group budgets exist for. Keeping the reference purely group-local
     ///   is what makes the default bit-identical. A caller that knows its noise
     ///   scale zeroes or floors those cells upstream in the preimage. An opt-in
-    ///   `merge_budget_floor` (default `0`, bit-identical, same meaning in
-    ///   `UniformMergeRefineOptions` and
-    ///   [`truncate_adaptive_with_budget_sites`](crate::truncate_adaptive_with_budget_sites))
-    ///   is deferred until a real workload shows `1e-15`-level cells spending
-    ///   bond dimension after upstream truncation.
+    ///   floor is deliberately not implemented, deferred until a real workload
+    ///   shows `1e-15`-level cells spending bond dimension after upstream
+    ///   truncation.
     /// - `Some(vec![])` is one group for the whole output, whose reference
     ///   equals the whole-output one up to the order of the norm
     ///   accumulation (bit for bit for a preimage built by
