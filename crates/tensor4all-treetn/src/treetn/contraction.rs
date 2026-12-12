@@ -50,9 +50,9 @@ use crate::algorithm::CanonicalForm;
 use tensor4all_core::legacy::default_cpu_execution_context;
 use tensor4all_core::{
     contract_pair_on_session, contract_with_options_on_session, factorize_in, factorize_on_session,
-    validate_svd_truncation_options, AnyScalar, Canonical, FactorizeAlg, FactorizeOptions,
-    IndexLike, PairwiseContractionOptions, SvdTruncationPolicy, TensorContractionLike,
-    TensorFactorizationLike, TensorIndex, TensorLike,
+    validate_svd_truncation_options, AnyScalar, Canonical, DenseBudgetError, DenseElementBudget,
+    FactorizeAlg, FactorizeOptions, IndexLike, PairwiseContractionOptions, SvdTruncationPolicy,
+    TensorContractionLike, TensorFactorizationLike, TensorIndex, TensorLike,
 };
 use tensor4all_tensorbackend::ExecutionContext;
 
@@ -3666,6 +3666,24 @@ impl ContractionOptions {
         self
     }
 
+    /// Allow generic Naive dense/reference contraction using a shared
+    /// [`DenseElementBudget`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::DenseElementBudget;
+    /// use tensor4all_treetn::contraction::ContractionOptions;
+    ///
+    /// let options = ContractionOptions::default()
+    ///     .with_dense_reference_budget(DenseElementBudget::new(1024));
+    /// assert_eq!(options.dense_reference_limit, Some(1024));
+    /// ```
+    pub fn with_dense_reference_budget(mut self, budget: DenseElementBudget) -> Self {
+        self.dense_reference_limit = Some(budget.max_elements());
+        self
+    }
+
     /// Allow generic Naive dense/reference contraction up to `max_elements`.
     ///
     /// # Arguments
@@ -3685,8 +3703,25 @@ impl ContractionOptions {
     /// let options = ContractionOptions::default().with_dense_reference_limit(1024);
     /// assert_eq!(options.dense_reference_limit, Some(1024));
     /// ```
-    pub fn with_dense_reference_limit(mut self, max_elements: usize) -> Self {
-        self.dense_reference_limit = Some(max_elements);
+    pub fn with_dense_reference_limit(self, max_elements: usize) -> Self {
+        self.with_dense_reference_budget(DenseElementBudget::new(max_elements))
+    }
+
+    /// Allow `partial_contract` to use its mismatched-topology dense reference
+    /// fallback under a shared [`DenseElementBudget`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::DenseElementBudget;
+    /// use tensor4all_treetn::contraction::ContractionOptions;
+    ///
+    /// let options = ContractionOptions::default()
+    ///     .with_mismatched_topology_dense_budget(DenseElementBudget::new(1024));
+    /// assert_eq!(options.mismatched_topology_dense_limit, Some(1024));
+    /// ```
+    pub fn with_mismatched_topology_dense_budget(mut self, budget: DenseElementBudget) -> Self {
+        self.mismatched_topology_dense_limit = Some(budget.max_elements());
         self
     }
 
@@ -3713,20 +3748,9 @@ impl ContractionOptions {
     ///     .with_mismatched_topology_dense_limit(1024);
     /// assert_eq!(options.mismatched_topology_dense_limit, Some(1024));
     /// ```
-    pub fn with_mismatched_topology_dense_limit(mut self, max_elements: usize) -> Self {
-        self.mismatched_topology_dense_limit = Some(max_elements);
-        self
+    pub fn with_mismatched_topology_dense_limit(self, max_elements: usize) -> Self {
+        self.with_mismatched_topology_dense_budget(DenseElementBudget::new(max_elements))
     }
-}
-
-fn dense_element_count<I: IndexLike>(indices: &[I], context: &str) -> Result<usize> {
-    indices.iter().try_fold(1usize, |acc, index| {
-        acc.checked_mul(index.dim()).ok_or_else(|| {
-            anyhow::anyhow!(
-                "{context}: dense/reference element count overflowed while checking limit"
-            )
-        })
-    })
 }
 
 pub(super) fn dense_contract_output_indices<I: IndexLike>(
@@ -3751,18 +3775,27 @@ pub(super) fn dense_contract_output_indices<I: IndexLike>(
     output
 }
 
-fn ensure_dense_reference_limit<I: IndexLike>(
+pub(super) fn check_dense_reference_budget<I: IndexLike>(
     context: &str,
-    label: &str,
+    mode: &str,
+    label: &'static str,
     indices: &[I],
-    max_elements: usize,
+    budget: DenseElementBudget,
 ) -> Result<()> {
-    let elements = dense_element_count(indices, context)?;
-    if elements > max_elements {
-        anyhow::bail!(
-            "{context}: Naive dense/reference contraction would materialize {label} with {elements} elements, exceeding limit {max_elements}"
-        );
-    }
+    let dims: Vec<usize> = indices.iter().map(IndexLike::dim).collect();
+    budget.check_dims(label, &dims).map_err(|err| match err {
+        DenseBudgetError::Overflow { .. } => anyhow::anyhow!(
+            "{context}: dense/reference element count overflowed while checking limit ({err})"
+        ),
+        DenseBudgetError::Exceeded {
+            elements,
+            max_elements,
+            ..
+        } => anyhow::anyhow!(
+            "{context}: {mode} would materialize {label} with {elements} elements, exceeding limit {max_elements}"
+        ),
+        other => anyhow::Error::new(other),
+    })?;
     Ok(())
 }
 
@@ -3782,13 +3815,32 @@ where
         );
     };
 
+    let budget = DenseElementBudget::new(max_elements);
     let a_external = tn_a.external_indices();
     let b_external = tn_b.external_indices();
     let output = dense_contract_output_indices(&a_external, &b_external);
 
-    ensure_dense_reference_limit("contract", "first TreeTN", &a_external, max_elements)?;
-    ensure_dense_reference_limit("contract", "second TreeTN", &b_external, max_elements)?;
-    ensure_dense_reference_limit("contract", "contracted result", &output, max_elements)
+    check_dense_reference_budget(
+        "contract",
+        "Naive dense/reference contraction",
+        "first TreeTN",
+        &a_external,
+        budget,
+    )?;
+    check_dense_reference_budget(
+        "contract",
+        "Naive dense/reference contraction",
+        "second TreeTN",
+        &b_external,
+        budget,
+    )?;
+    check_dense_reference_budget(
+        "contract",
+        "Naive dense/reference contraction",
+        "contracted result",
+        &output,
+        budget,
+    )
 }
 
 /// Shared entry validation for every contraction dispatch ([`contract`] and

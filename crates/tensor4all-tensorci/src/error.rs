@@ -94,6 +94,10 @@ pub enum TCIError {
         message: String,
     },
 
+    /// Dense candidate matrix exceeded the configured element budget.
+    #[error("TCI2 dense candidate matrix: {0}")]
+    DenseBudget(#[from] tensor4all_core::DenseBudgetError),
+
     /// Matrix CI error
     #[error("Matrix CI error: {0}")]
     MatrixCIError(#[from] tensor4all_core::MatrixCIError),

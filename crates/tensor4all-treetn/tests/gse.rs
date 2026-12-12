@@ -442,6 +442,11 @@ fn global_subspace_expand_rejects_q_dim_over_dense_budget() {
         ),
         "unexpected error: {error}"
     );
+    let message = error.to_string();
+    assert!(
+        message.contains("4") && message.contains("3"),
+        "error message must include actual and limit: {message}"
+    );
 }
 
 #[test]

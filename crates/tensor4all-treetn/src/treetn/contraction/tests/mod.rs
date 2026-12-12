@@ -143,6 +143,12 @@ fn test_contraction_options_builders() {
     assert_eq!(opts.factorize_alg, FactorizeAlg::LU);
     assert_eq!(opts.dense_reference_limit, Some(128));
     assert_eq!(opts.mismatched_topology_dense_limit, Some(64));
+
+    let budgeted = ContractionOptions::default()
+        .with_dense_reference_budget(DenseElementBudget::new(256))
+        .with_mismatched_topology_dense_budget(DenseElementBudget::new(512));
+    assert_eq!(budgeted.dense_reference_limit, Some(256));
+    assert_eq!(budgeted.mismatched_topology_dense_limit, Some(512));
 }
 
 #[test]
@@ -1769,16 +1775,22 @@ fn test_contract_naive_dense_reference_limit_bounds_materialization() {
         &tn_a,
         &tn_b,
         &"A".to_string(),
-        ContractionOptions::new(ContractionMethod::Naive).with_dense_reference_limit(2),
+        ContractionOptions::new(ContractionMethod::Naive)
+            .with_dense_reference_budget(DenseElementBudget::new(2)),
     )
     .unwrap_err();
-    assert!(err.to_string().contains("exceeding limit 2"));
+    let msg = err.to_string();
+    assert!(
+        msg.contains("3 elements") && msg.contains("exceeding limit 2"),
+        "expected actual and limit in message, got: {msg}"
+    );
 
     let result = contract(
         &tn_a,
         &tn_b,
         &"A".to_string(),
-        ContractionOptions::new(ContractionMethod::Naive).with_dense_reference_limit(3),
+        ContractionOptions::new(ContractionMethod::Naive)
+            .with_dense_reference_budget(DenseElementBudget::new(3)),
     )
     .unwrap();
     assert_eq!(result.node_count(), 1);

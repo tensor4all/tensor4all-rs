@@ -97,18 +97,31 @@ fn helper_topology_and_dense_limit_paths_are_exercised() {
 
     let i = DynIndex::new_dyn(2);
     let j = DynIndex::new_dyn(3);
-    assert_eq!(dense_element_count(&[i.clone(), j.clone()]).unwrap(), 6);
     assert_eq!(
         dense_contract_output_indices(&[i.clone(), j.clone()], std::slice::from_ref(&j)),
         vec![i.clone()]
     );
+    let err = check_dense_reference_budget(
+        "partial_contract",
+        "mismatched-topology dense/reference fallback",
+        "lhs",
+        &[i.clone(), j.clone()],
+        DenseElementBudget::new(5),
+    )
+    .unwrap_err();
+    let msg = err.to_string();
     assert!(
-        ensure_dense_reference_limit("lhs", &[i.clone(), j.clone()], 5)
-            .unwrap_err()
-            .to_string()
-            .contains("exceeding limit")
+        msg.contains("6 elements") && msg.contains("exceeding limit 5"),
+        "expected actual and limit in message, got: {msg}"
     );
-    ensure_dense_reference_limit("lhs", &[i.clone(), j.clone()], 6).unwrap();
+    check_dense_reference_budget(
+        "partial_contract",
+        "mismatched-topology dense/reference fallback",
+        "lhs",
+        &[i.clone(), j.clone()],
+        DenseElementBudget::new(6),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -142,7 +155,8 @@ fn helper_factorize_options_and_union_topology_paths_are_exercised() {
     validate_mismatched_dense_reference_fallback(
         &tn_a,
         &tn_b,
-        &ContractionOptions::default().with_mismatched_topology_dense_limit(4096),
+        &ContractionOptions::default()
+            .with_mismatched_topology_dense_budget(DenseElementBudget::new(4096)),
     )
     .unwrap();
     let err =
