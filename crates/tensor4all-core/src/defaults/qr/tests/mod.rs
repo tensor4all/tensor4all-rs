@@ -254,3 +254,34 @@ fn retained_rows_skip_a_negligible_row_between_large_ones() {
     );
     assert_eq!(retained_rows_from_row_norms(&[0.0, 0.0], 1.0e-15), vec![0]);
 }
+
+#[test]
+fn retained_rows_keep_the_maximum_norm_row_when_rtol_exceeds_one() {
+    // `rtol = 2.0` puts the threshold above every row norm; the documented
+    // contract still keeps at least one row.
+    let norms = [1.0, 4.0, 2.0];
+    assert_eq!(retained_rows_from_row_norms(&norms, 2.0), vec![1]);
+    // A tie keeps the first maximum-norm row.
+    assert_eq!(retained_rows_from_row_norms(&[0.5, 3.0, 3.0], 1.5), vec![1]);
+    // The behaviour for `rtol <= 1` is unchanged.
+    assert_eq!(retained_rows_from_row_norms(&norms, 1.0), vec![1]);
+}
+
+#[test]
+fn qr_with_rtol_above_one_keeps_at_least_one_row() {
+    let i = Index::new_dyn(2);
+    let j = Index::new_dyn(2);
+    let mut data = vec![0.0; 4];
+    data[0] = 1.0;
+    data[3] = 4.0;
+    let tensor = IdxTensor::from_dense(vec![i.clone(), j.clone()], data).unwrap();
+
+    let (q, r) = qr_with::<f64>(
+        &tensor,
+        std::slice::from_ref(&i),
+        &QrOptions::new().with_rtol(2.0),
+    )
+    .unwrap();
+    assert_eq!(q.dims(), vec![2, 1]);
+    assert_eq!(r.dims(), vec![1, 2]);
+}
