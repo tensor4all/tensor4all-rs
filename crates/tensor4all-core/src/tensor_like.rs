@@ -1772,73 +1772,12 @@ pub trait TensorFactorizationLike: TensorIndex {
         .map(ProbeBatchGrowth::from_factorization)
     }
 
-    /// Context-scoped counterpart of [`Self::grow_probe_batch`].
-    ///
-    /// The default implementation materializes `previous` with
-    /// [`Self::finish_probe_batch`] and delegates to
-    /// [`Self::factorize_probe_batch_incremental_in`].
-    ///
-    /// # Errors
-    /// Returns [`FactorizeError`] when the factorization is unsupported for
-    /// this tensor type, when an input does not belong to `context`, or when
-    /// the factorization fails.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use std::sync::Arc;
-    /// use tensor4all_core::{DynIndex, ExecutionContext, IdxTensor, TensorFactorizationLike};
-    /// use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
-    ///
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let context = ExecutionContext::Cpu(Arc::new(CpuExecutionContext::from_backend(
-    ///     CpuBackend::new(),
-    /// )));
-    /// let row = DynIndex::new_dyn(2);
-    /// let batch = DynIndex::new_dyn(1);
-    /// let column = IdxTensor::from_dense_in(
-    ///     &context,
-    ///     vec![row.clone(), batch.clone()],
-    ///     vec![3.0_f64, 4.0],
-    /// )?;
-    /// let growth = IdxTensor::grow_probe_batch_in(None, &column, &batch, &[row.clone()], &context)?;
-    /// assert_eq!(growth.rank, 1);
-    /// let result = IdxTensor::finish_probe_batch(growth, &[row])?;
-    /// // The single R entry carries the column norm.
-    /// let r = result.right.to_vec::<f64>()?;
-    /// assert!((r[0].abs() - 5.0).abs() < 1e-12);
-    /// # Ok(())
-    /// # }
-    /// ```
-    fn grow_probe_batch_in(
-        previous: Option<ProbeBatchGrowth<Self>>,
-        batch_tensor: &Self,
-        batch_index: &<Self as TensorIndex>::Index,
-        left_inds: &[<Self as TensorIndex>::Index],
-        context: &tensor4all_tensorbackend::ExecutionContext,
-    ) -> std::result::Result<ProbeBatchGrowth<Self>, FactorizeError>
-    where
-        Self: TensorVectorSpace + TensorConstructionLike,
-    {
-        let previous = previous
-            .map(|growth| Self::finish_probe_batch(growth, left_inds))
-            .transpose()?;
-        Self::factorize_probe_batch_incremental_in(
-            previous.as_ref(),
-            batch_tensor,
-            batch_index,
-            left_inds,
-            context,
-        )
-        .map(ProbeBatchGrowth::from_factorization)
-    }
-
     /// Turn a [`ProbeBatchGrowth`] into a complete [`FactorizeResult`],
     /// materializing the left (`Q`) factor if it was deferred.
     ///
     /// # Arguments
-    /// * `growth` - Growth state returned by [`Self::grow_probe_batch`] or
-    ///   [`Self::grow_probe_batch_in`].
+    /// * `growth` - Growth state returned by [`Self::grow_probe_batch`] (or
+    ///   wrapped with [`ProbeBatchGrowth::from_factorization`]).
     /// * `left_inds` - The same row indices passed to the growth steps; the
     ///   left factor is indexed by `left_inds` followed by
     ///   `growth.bond_index`.

@@ -1,12 +1,7 @@
 //! The owned growth path must reproduce the borrowed incremental path bit for
 //! bit (#696): same ranks, same `R` at every step, same final `Q`.
 
-use std::sync::Arc;
-
 use num_complex::Complex64;
-use tensor4all_tensorbackend::{
-    default_cpu_execution_context, CpuBackend, CpuExecutionContext, ExecutionContext,
-};
 
 use super::super::IdxTensor;
 use crate::defaults::DynIndex;
@@ -233,86 +228,4 @@ fn deferred_growth_without_its_state_cannot_be_materialized() {
     assert!(state.is_some());
     let error = IdxTensor::finish_probe_batch(growth, &[row]).unwrap_err();
     assert!(matches!(error, FactorizeError::UnsupportedStorage(_)));
-}
-
-fn context_growth_matches_borrowed_context_path(context: &ExecutionContext) {
-    let row = DynIndex::new_dyn(8);
-    let left = std::slice::from_ref(&row);
-    let mut borrowed: Option<FactorizeResult<IdxTensor>> = None;
-    let mut owned: Option<ProbeBatchGrowth<IdxTensor>> = None;
-    for (batch_tensor, batch) in batches::<f64>(&row) {
-        let batch_tensor = IdxTensor::from_dense_in(
-            context,
-            batch_tensor.indices().to_vec(),
-            batch_tensor.to_vec::<f64>().unwrap(),
-        )
-        .unwrap();
-        let next_borrowed = IdxTensor::factorize_probe_batch_incremental_in(
-            borrowed.as_ref(),
-            &batch_tensor,
-            &batch,
-            left,
-            context,
-        )
-        .unwrap();
-        let next_owned =
-            IdxTensor::grow_probe_batch_in(owned.take(), &batch_tensor, &batch, left, context)
-                .unwrap();
-        assert_eq!(next_owned.rank, next_borrowed.rank);
-        assert_eq!(
-            tensor_bits::<f64>(&next_owned.right),
-            tensor_bits::<f64>(&next_borrowed.right)
-        );
-        borrowed = Some(next_borrowed);
-        owned = Some(next_owned);
-    }
-    let owned = IdxTensor::finish_probe_batch(owned.unwrap(), left).unwrap();
-    assert_same_result::<f64>(&owned, borrowed.as_ref().unwrap());
-}
-
-#[test]
-fn context_growth_on_the_global_cpu_context_matches_the_borrowed_path() {
-    let context = ExecutionContext::Cpu(default_cpu_execution_context());
-    assert!(context.is_global_default_cpu());
-    context_growth_matches_borrowed_context_path(&context);
-}
-
-#[test]
-fn context_growth_on_an_explicit_cpu_context_matches_the_borrowed_path() {
-    let context = ExecutionContext::Cpu(Arc::new(CpuExecutionContext::from_backend(
-        CpuBackend::new(),
-    )));
-    assert!(!context.is_global_default_cpu());
-    context_growth_matches_borrowed_context_path(&context);
-}
-
-#[test]
-fn context_growth_rejects_a_previous_factor_from_another_context() {
-    let explicit = ExecutionContext::Cpu(Arc::new(CpuExecutionContext::from_backend(
-        CpuBackend::new(),
-    )));
-    let row = DynIndex::new_dyn(8);
-    let left = std::slice::from_ref(&row);
-    let mut steps = batches::<f64>(&row).into_iter();
-    let (first, first_batch) = steps.next().unwrap();
-    // Grown on the process-global runtime, then continued in another context.
-    let previous = IdxTensor::grow_probe_batch(None, &first, &first_batch, left).unwrap();
-    let (second, second_batch) = steps.next().unwrap();
-    let second = IdxTensor::from_dense_in(
-        &explicit,
-        second.indices().to_vec(),
-        second.to_vec::<f64>().unwrap(),
-    )
-    .unwrap();
-    assert!(IdxTensor::grow_probe_batch_in(
-        Some(previous),
-        &second,
-        &second_batch,
-        left,
-        &explicit
-    )
-    .is_err());
-    // A batch from another context is rejected even without a previous step.
-    let (third, third_batch) = steps.next().unwrap();
-    assert!(IdxTensor::grow_probe_batch_in(None, &third, &third_batch, left, &explicit).is_err());
 }

@@ -14,7 +14,7 @@
 //!
 //! The workspace is private to the incremental QR state: public accessors
 //! compact it back into a [`Matrix`] on demand, and backend products read the
-//! padded block in place through [`crate::matrix::mat_mul_strided_rhs`].
+//! padded block in place through [`crate::matrix::mat_mul_strided_rhs_in`].
 
 use anyhow::anyhow;
 use num_traits::Zero;

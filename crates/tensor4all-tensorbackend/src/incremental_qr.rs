@@ -15,7 +15,7 @@ use crate::backend::{
     qr_backend, src_error_estimate, src_error_estimate_from_inverse_adjoint, src_inverse_adjoint,
     BackendLinalgError, BackendLinalgScalar, MatrixTriangularSolveScalar,
 };
-use crate::matrix::{mat_mul, mat_mul_strided_rhs, Matrix, MatrixScalar};
+use crate::matrix::{mat_mul, mat_mul_strided_rhs_in, Matrix, MatrixScalar};
 
 mod workspace;
 use workspace::GrowthMatrix;
@@ -792,13 +792,20 @@ where
 
     let projection_adjoint = matrix_adjoint(projection)?;
     let residual_inverse_adjoint = src_inverse_adjoint(residual_r)?;
-    let coupling = mat_mul_strided_rhs(
-        &projection_adjoint,
-        previous.as_padded_slice(),
-        old_rank,
-        old_rank,
-        previous.ld(),
-    )
+    // The legacy process-global session, the same route the `mat_mul` calls
+    // of this state take.
+    let coupling = crate::context::with_default_session(|session| {
+        Ok(mat_mul_strided_rhs_in(
+            session,
+            &projection_adjoint,
+            previous.as_padded_slice(),
+            old_rank,
+            old_rank,
+            previous.ld(),
+        ))
+    })
+    .map_err(anyhow::Error::from)
+    .and_then(std::convert::identity)
     .map_err(|error| anyhow!("incremental QR inverse-adjoint coupling failed: {error}"))?;
     let lower = mat_mul(&residual_inverse_adjoint, &coupling)
         .map_err(|error| anyhow!("incremental QR inverse-adjoint update failed: {error}"))?;

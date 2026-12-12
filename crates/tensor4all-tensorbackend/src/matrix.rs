@@ -1778,15 +1778,18 @@ where
     )
 }
 
-/// Multiply `a * B` on the process-global context, where `B` is a
-/// `b_rows x b_cols` column-major block stored with leading dimension `b_ld`
-/// (column `j` starts at `b[j * b_ld]`).
+/// Multiply `a * B` on the caller's engine, where `B` is a `b_rows x b_cols`
+/// column-major block stored with leading dimension `b_ld` (column `j` starts
+/// at `b[j * b_ld]`).
 ///
 /// The right operand enters the engine as a strided borrowed view, so a block
 /// that lives inside a larger padded buffer (the incremental-QR growth
-/// workspace) is read in place instead of being compacted first.
-#[cfg(feature = "global-defaults")]
-pub(crate) fn mat_mul_strided_rhs<T>(
+/// workspace) is read in place instead of being compacted first. The product
+/// equals [`mat_mul`] on the compacted block bit for bit (the engine consumes
+/// the view's strides directly).
+#[cfg(feature = "global-defaults")] // only caller: the incremental-QR state
+pub(crate) fn mat_mul_strided_rhs_in<T>(
+    session: &mut dyn tenferro_tensor::Engine,
     a: &Matrix<T>,
     b: &[T],
     b_rows: usize,
@@ -1797,7 +1800,7 @@ where
     T: TensorScalar,
 {
     use tenferro_tensor::validate::matmul_config_for_shapes;
-    use tenferro_tensor::{TensorDot, TensorRead, TypedTensorView};
+    use tenferro_tensor::{TensorRead, TypedTensorView};
 
     let m = a.nrows();
     let k = a.ncols();
@@ -1827,8 +1830,7 @@ where
         anyhow::anyhow!("matrix multiplication output shape {m}x{b_cols} overflows usize")
     })?;
 
-    use crate::context::with_default_session;
-    let c = with_default_session(|session| {
+    let c = (|| {
         let config = matmul_config_for_shapes("matmul", &[m, k], &[b_rows, b_cols])?;
         let lhs = T::tensor_view(TypedTensorView::from_col_major(
             &[m, k],
@@ -1845,7 +1847,7 @@ where
             TensorRead::from_view(rhs),
             &config,
         )
-    })
+    })()
     .context("matrix multiplication failed")?;
     dot_general_matrices_from::<T>(c, m, b_cols, expected_len)
 }

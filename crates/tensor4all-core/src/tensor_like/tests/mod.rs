@@ -1001,10 +1001,6 @@ fn tensor_like_default_context_seam_reports_unsupported() {
     )
     .unwrap_err();
     assert!(matches!(error, FactorizeError::UnsupportedStorage(_)));
-    let error =
-        DefaultOnlyTensor::grow_probe_batch_in(None, &tensor, &DynIndex::new_dyn(1), &[], &context)
-            .unwrap_err();
-    assert!(matches!(error, FactorizeError::UnsupportedStorage(_)));
 }
 
 /// `direct_sum_many` with three operands through the provided left fold of the

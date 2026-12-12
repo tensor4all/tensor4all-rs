@@ -1,8 +1,21 @@
-//! `mat_mul_strided_rhs` must reproduce `mat_mul` on the compacted operand
+//! `mat_mul_strided_rhs_in` must reproduce `mat_mul` on the compacted operand
 //! bit for bit: the incremental-QR inverse-adjoint update relies on it to keep
 //! SRC results identical while reading `R^{-†}` in place (#696).
 
 use super::*;
+
+fn mat_mul_strided_rhs<T: TensorScalar>(
+    a: &Matrix<T>,
+    b: &[T],
+    b_rows: usize,
+    b_cols: usize,
+    b_ld: usize,
+) -> Result<Matrix<T>> {
+    crate::context::with_default_session(|session| {
+        Ok(mat_mul_strided_rhs_in(session, a, b, b_rows, b_cols, b_ld))
+    })
+    .unwrap()
+}
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 

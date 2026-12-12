@@ -138,9 +138,31 @@ impl<T: TensorLike> SrcOps<T> for ContextSrcOps<'_> {
         batch: &T::Index,
         left: &[T::Index],
     ) -> Result<ProbeBatchGrowth<T>> {
-        Ok(T::grow_probe_batch_in(
-            previous, tensor, batch, left, self.0,
-        )?)
+        // `factorize_probe_batch_incremental_in` runs the context-free host
+        // route when `self.0` is the process-global CPU context; take that
+        // route's owned form so the update state is moved, not cloned (#696).
+        if self.0.is_global_default_cpu() {
+            if let Some(previous) = previous.as_ref() {
+                if let Some(left) = previous.left() {
+                    left.validate_context(self.0)?;
+                }
+                previous.right.validate_context(self.0)?;
+            }
+            tensor.validate_context(self.0)?;
+            return Ok(T::grow_probe_batch(previous, tensor, batch, left)?);
+        }
+        let previous = previous
+            .map(|growth| T::finish_probe_batch(growth, left))
+            .transpose()?;
+        Ok(ProbeBatchGrowth::from_factorization(
+            T::factorize_probe_batch_incremental_in(
+                previous.as_ref(),
+                tensor,
+                batch,
+                left,
+                self.0,
+            )?,
+        ))
     }
 
     fn estimate(&self, right: &T) -> Result<SrcErrorEstimate> {

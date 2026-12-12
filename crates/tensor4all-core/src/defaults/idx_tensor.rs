@@ -7323,47 +7323,6 @@ impl TensorFactorizationLike for IdxTensor {
         probe_growth::grow_probe_batch_host(previous, batch_tensor, batch_index, left_inds)
     }
 
-    fn grow_probe_batch_in(
-        previous: Option<ProbeBatchGrowth<Self>>,
-        batch_tensor: &Self,
-        batch_index: &DynIndex,
-        left_inds: &[DynIndex],
-        context: &ExecutionContext,
-    ) -> std::result::Result<ProbeBatchGrowth<Self>, FactorizeError> {
-        let validate = |tensor: &Self| {
-            tensor
-                .validate_context(context)
-                .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))
-        };
-        if let Some(previous) = previous.as_ref() {
-            if let Some(left) = previous.left() {
-                validate(left)?;
-            }
-            validate(&previous.right)?;
-        }
-        validate(batch_tensor)?;
-        // Same compatibility boundary as `factorize_probe_batch_incremental_in`.
-        if context.is_global_default_cpu() {
-            return probe_growth::grow_probe_batch_host(
-                previous,
-                batch_tensor,
-                batch_index,
-                left_inds,
-            );
-        }
-        let previous = previous
-            .map(|growth| probe_growth::finish_probe_batch_host(growth, left_inds))
-            .transpose()?;
-        Self::resident_probe_batch_qr(
-            previous.as_ref(),
-            batch_tensor,
-            batch_index,
-            left_inds,
-            context,
-        )
-        .map(ProbeBatchGrowth::from_factorization)
-    }
-
     fn finish_probe_batch(
         growth: ProbeBatchGrowth<Self>,
         left_inds: &[DynIndex],
