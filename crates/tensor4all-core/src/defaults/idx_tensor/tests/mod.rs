@@ -3,6 +3,21 @@ use num_complex::{Complex32, Complex64};
 use std::cell::Cell;
 use tensor4all_tensorbackend::StorageError;
 
+#[test]
+fn contraction_operand_indices_borrow_unless_conjugated() {
+    let i = DynIndex::new_dyn(2);
+    let j = i.prime();
+    let tensor = IdxTensor::from_dense(vec![i, j], vec![1.0_f64, 2.0, 3.0, 4.0]).unwrap();
+    let borrowed = tensor.operand_indices_for_contraction(false);
+    assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(borrowed.as_ptr(), tensor.indices().as_ptr());
+    assert_eq!(borrowed.as_ref(), tensor.indices());
+    let conjugated = tensor.operand_indices_for_contraction(true);
+    assert!(matches!(conjugated, std::borrow::Cow::Owned(_)));
+    let expected: Vec<_> = tensor.indices().iter().map(|index| index.conj()).collect();
+    assert_eq!(conjugated.as_ref(), expected.as_slice());
+}
+
 // Reading f32 eigenvalues as f64 rejects otherwise successful native eigensolves.
 #[test]
 fn hermitian_eigendecomposition_preserves_narrow_scalars() {

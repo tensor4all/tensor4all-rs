@@ -259,9 +259,12 @@ the same bound; or `OperatorApplication::Certified`, a truncating application on
 chain states that never forms the exact image and charges proved bounds within
 a required share of the allowance; or `OperatorApplication::Isometric`, a fit
 whose error is measured from its overlap under the caller's assertion that the
-operator is an isometry (`SubsetOperatorOptions::unitary`), excluding the
-operator's own isometry defect and unresolved below about `sqrt(eps)` of a
-leaf's norm. An application error above the allowance is rejected.
+operator is an isometry (`SubsetOperatorOptions::unitary`), unresolved below
+about `sqrt(eps)` of a leaf's norm. It excludes the operator's own isometry
+defect unless the caller supplies a bound `defect >= ||A^H A - I||_2` through
+`OperatorApplication::isometric_with_defect`, which charges
+`sqrt(m^2 + defect ||x||^2)` per leaf and `sqrt(1 + defect)` amplification
+per factor in a product. An application error above the allowance is rejected.
 `schedule_merge_refine_product` applies several square factors pass by pass
 under either certified or isometric application. Several coordinate axes may be transformed in one synchronized level through
 `MergeRefineOptions::coordinate_groups`, each stating its own input and output order;

@@ -316,8 +316,16 @@ pub struct MergeRefineOptions<V> {
 /// );
 /// assert!(matches!(
 ///     isometric,
-///     OperatorApplication::Isometric { ref options, share }
-///         if share == 0.5 && options.initial_max_bond_dim == Some(8)
+///     OperatorApplication::Isometric { ref options, share, defect }
+///         if share == 0.5 && options.initial_max_bond_dim == Some(8) && defect == 0.0
+/// ));
+///
+/// // The same, for an operator whose `||A^H A - I||_2` is at most 1e-12.
+/// let defective =
+///     OperatorApplication::<usize>::isometric_with_defect(ApplyOptions::fit(), 0.5, 1e-12);
+/// assert!(matches!(
+///     defective,
+///     OperatorApplication::Isometric { defect, .. } if defect == 1e-12
 /// ));
 /// ```
 #[derive(Debug, Clone, Default)]
@@ -346,8 +354,15 @@ pub enum OperatorApplication<V> {
     /// second application per leaf and needs the exact image in memory.
     Measured(ApplyOptions<V>),
     /// Fit each leaf, and charge the error measured from the overlap
-    /// `<y | A | x>` under the caller's assertion that the operator is an
-    /// isometry (`A^H A = I`): `||A x - y||^2 = ||x||^2 + ||y||^2 - 2 Re <y|A|x>`.
+    /// `<y | A | x>` plus the caller's bound on the operator's isometry
+    /// defect.
+    ///
+    /// With `m^2 = ||x||^2 + ||y||^2 - 2 Re <y|A|x>`, the error satisfies
+    /// `||A x - y||^2 = m^2 - (||x||^2 - ||A x||^2) <= m^2 + defect ||x||^2`
+    /// whenever `defect >= ||A^H A - I||_2`. Each leaf is charged
+    /// `sqrt(m^2 + defect ||x||^2)`. In an operator product, each pass is
+    /// charged the same way on its own input, and every later factor
+    /// amplifies an earlier pass's error by at most `sqrt(1 + defect)`.
     ///
     /// The exact image is never formed: one fit and one overlap contraction
     /// per attempt, with memory for one block and its environments. `share` of
@@ -358,17 +373,21 @@ pub enum OperatorApplication<V> {
     /// [`PartitionedTreeTNError::IsometricBudgetUnreachable`](crate::PartitionedTreeTNError::IsometricBudgetUnreachable)
     /// is returned.
     ///
-    /// Requires `SubsetOperatorOptions::unitary = true`, which is how the
-    /// caller asserts the isometry, and `options.method` must be
+    /// Requires `SubsetOperatorOptions::unitary = true`, which asserts that
+    /// the operator keeps the state's scale (amplification 1); `defect` is
+    /// the only error term that assertion does not cover. `options.method`
+    /// must be
     /// [`ContractionMethod::Fit`](tensor4all_treetn::contraction::ContractionMethod::Fit).
     /// The options must also pass
     /// [`ApplyOptions::validate`](tensor4all_treetn::ApplyOptions::validate),
     /// checked before any application.
     /// The charged error is a measurement, not a proved bound:
     ///
-    /// - it is exact for the stored operator up to roundoff, but how far a
-    ///   compressed operator (for example a Fourier MPO) is from an isometry is
-    ///   not included;
+    /// - it is exact for the stored operator up to roundoff, but `defect` is
+    ///   the caller's claim: the schedule neither computes nor checks
+    ///   `||A^H A - I||_2`. With `defect = 0` (as from [`Self::isometric`]),
+    ///   how far a compressed operator (for example a Fourier MPO) is from an
+    ///   isometry is not included;
     /// - the subtraction cancels, so errors below about
     ///   `sqrt(f64::EPSILON) * ||x||` are not resolved. A roundoff term is
     ///   charged instead, so a leaf budget near that floor fails rather than
@@ -383,6 +402,9 @@ pub enum OperatorApplication<V> {
         /// Fraction of the global allowance given to the application, in
         /// `(0, 1]`. What is left is all the merges may spend.
         share: f64,
+        /// The caller's upper bound on `||A^H A - I||_2` for every factor,
+        /// finite and nonnegative; 0 asserts an exact isometry.
+        defect: f64,
     },
 }
 
@@ -397,9 +419,21 @@ impl<V> OperatorApplication<V> {
     }
 
     /// Fit application with an overlap-measured error and `share` of the
-    /// allowance; see [`Self::Isometric`] for the isometry assertion it needs.
+    /// allowance, for an exact isometry (`defect = 0`); see
+    /// [`Self::Isometric`] for the isometry assertion it needs.
     pub fn isometric(options: ApplyOptions<V>, share: f64) -> Self {
-        Self::Isometric { options, share }
+        Self::isometric_with_defect(options, share, 0.0)
+    }
+
+    /// Fit application with an overlap-measured error and `share` of the
+    /// allowance, charging `defect` as the caller's upper bound on
+    /// `||A^H A - I||_2`; see [`Self::Isometric`].
+    pub fn isometric_with_defect(options: ApplyOptions<V>, share: f64, defect: f64) -> Self {
+        Self::Isometric {
+            options,
+            share,
+            defect,
+        }
     }
 
     /// The application's share of the allowance, for the truncating
@@ -596,8 +630,8 @@ pub struct MergeRefineReport {
     /// application error is the sum of the leaves' certified bounds, so it is
     /// proved rather than measured; the rest of the bound is still measured.
     /// For [`OperatorApplication::Isometric`] it is the sum of the leaves'
-    /// overlap-measured errors, which exclude the operator's own isometry
-    /// defect.
+    /// overlap-measured errors, each with its caller-supplied defect term;
+    /// with `defect = 0` they exclude the operator's own isometry defect.
     /// Under [`OperatorApplication::Exact`], the uniform scheduler leaves
     /// Stage 0 leaf operator truncation unmeasured
     /// (`application_error_bound == None` when Stage 0 truncates, `Some(0.0)`
@@ -1844,13 +1878,14 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 /// [`OperatorApplication::Certified`] or [`OperatorApplication::Isometric`]
 /// share outside `(0, 1]`, for a certified application on a state that is not a
 /// chain, for a certified leaf that cannot meet its budget even at full rank,
-/// and for an isometric application whose options are not Fit or whose subset
-/// is not declared unitary;
+/// and for an isometric application whose options are not Fit, whose
+/// `defect` is negative or not finite, or whose subset is not declared unitary;
 /// [`PartitionedTreeTNError::TreeTN`], before any application, when an
 /// isometric application's [`ApplyOptions`] fail
 /// [`ApplyOptions::validate`] (a zero bond cap or an invalid SVD threshold);
 /// [`PartitionedTreeTNError::IsometricBudgetUnreachable`] when an isometric
-/// leaf misses its budget after its retries;
+/// leaf misses its budget after its retries, or before any fit when its
+/// defect term alone exceeds that budget;
 /// [`PartitionedTreeTNError::RefinementTooLarge`] when the varying spectator
 /// coordinate grid exceeds the work or term limit (before tensor operations);
 /// [`PartitionedTreeTNError::ResourceLimit`] when its refined leaf count exceeds
@@ -2027,10 +2062,11 @@ where
     }
     if let OperatorApplication::Isometric {
         options: apply_options,
+        defect,
         ..
     } = &options.application
     {
-        validate_isometric_options(apply_options)?;
+        validate_isometric_options(apply_options, *defect)?;
         let subset = match &operators {
             SubsetOperators::Single(_, subset) | SubsetOperators::Product(_, subset) => subset,
         };
@@ -2143,9 +2179,11 @@ where
         OperatorApplication::Isometric {
             options: apply_options,
             share,
+            defect,
         } => LeafApplication::Isometric {
             options: apply_options,
             share: *share,
+            defect: *defect,
             tolerance,
         },
     };

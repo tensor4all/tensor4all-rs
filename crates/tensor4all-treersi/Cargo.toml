@@ -21,6 +21,10 @@ tenferro-cuda = [
     "tensor4all-tensorbackend/tenferro-cuda",
 ]
 
+# Bench-only wall-clock attribution of a run to its phases
+# (`phase_timing`, tensor4all-rs#1753). Additive; off by default.
+phase-timing = []
+
 [dependencies]
 anyhow.workspace = true
 num-complex.workspace = true

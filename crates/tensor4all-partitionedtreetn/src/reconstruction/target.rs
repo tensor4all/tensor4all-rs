@@ -1303,13 +1303,18 @@ where
             let error = MergeExecution::Session(session).difference_norm(&exact, &approximate)?;
             (approximate, error)
         }
-        PreparedLeafApplication::Isometric { options, budget } => apply_isometric_fit_on_session(
+        PreparedLeafApplication::Isometric {
+            options,
+            budget,
+            defect,
+        } => apply_isometric_fit_on_session(
             operator,
             term.data(),
             input_pairs,
             output_pairs,
             options,
             budget,
+            defect,
             session,
         )?,
         PreparedLeafApplication::Exact => {
@@ -1337,28 +1342,42 @@ const ISOMETRIC_DEFAULT_START_CAP: usize = 8;
 /// `||x||^2 + ||y||^2 - 2 Re <y|A|x>`.
 const ISOMETRIC_ROUNDOFF_FACTOR: f64 = 64.0;
 
-/// The error `||A x - y||` of a fit `y` of an isometry `A`, from
-/// `||x||^2 + ||y||^2 - 2 Re <y|A|x>` plus a roundoff charge for the
+/// The charged error of a fit `y` of an operator `A` with
+/// `||A^H A - I||_2 <= defect`: `sqrt(m^2 + defect ||x||^2)`, where
+/// `m^2 = ||x||^2 + ||y||^2 - 2 Re <y|A|x>` plus a roundoff charge for the
 /// cancellation, so a negative or tiny difference is never read as zero.
-fn isometric_residual(input_norm: f64, output_norm: f64, overlap: AnyScalar) -> Result<f64> {
+///
+/// `m^2 = ||A x - y||^2 + (||x||^2 - ||A x||^2)`, and the last term is at
+/// least `-defect ||x||^2`, so the charge bounds `||A x - y||` up to roundoff.
+fn isometric_residual(
+    input_norm: f64,
+    output_norm: f64,
+    overlap: AnyScalar,
+    defect: f64,
+) -> Result<f64> {
     let input_sq = input_norm * input_norm;
     let output_sq = output_norm * output_norm;
     let squared = input_sq + output_sq - 2.0 * overlap.real();
     let roundoff = ISOMETRIC_ROUNDOFF_FACTOR
         * f64::EPSILON
         * (input_sq + output_sq + 2.0 * overlap.real().abs());
-    finite((squared.max(0.0) + roundoff).sqrt())
+    finite((squared.max(0.0) + roundoff + defect * input_sq).sqrt())
 }
 
-/// Fit `operator` to `state` within `budget`, measuring each attempt's error
-/// from its overlap under the caller's isometry assertion.
+/// Fit `operator` to `state` within `budget`, charging each attempt the error
+/// measured from its overlap plus the caller's defect term
+/// `defect ||x||^2` (see [`isometric_residual`]).
 ///
 /// The first attempt takes the caller's SVD policy, or by default a relative
-/// discarded-tail threshold of `budget / (||x|| sqrt(edges))`, and the
-/// caller's start cap (`initial_max_bond_dim`, else `max_bond_dim`, else
+/// discarded-tail threshold of `b / (||x|| sqrt(edges))`, where
+/// `b = sqrt(budget^2 - defect ||x||^2)` is what the defect term leaves of
+/// the budget (`b = budget` when `defect = 0`), and the caller's start cap
+/// (`initial_max_bond_dim`, else `max_bond_dim`, else
 /// [`ISOMETRIC_DEFAULT_START_CAP`]). Each retry tightens the threshold by
 /// [`ISOMETRIC_RETRY_THRESHOLD_FACTOR`] and doubles the start cap, which never
-/// exceeds `max_bond_dim`. Returns the image and its measured error.
+/// exceeds `max_bond_dim`. Returns the image and its charged error. When the
+/// defect term alone exceeds the budget, no fit is attempted.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_isometric_fit_on_session<V>(
     operator: &LinearOperator<IdxTensor, V>,
     state: &TreeTN<IdxTensor, V>,
@@ -1366,19 +1385,35 @@ pub(super) fn apply_isometric_fit_on_session<V>(
     output_pairs: &[(DynIndex, DynIndex)],
     options: &ApplyOptions<V>,
     budget: f64,
+    defect: f64,
     session: &mut Session<'_>,
 ) -> Result<(TreeTN<IdxTensor, V>, f64)>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let input_norm = finite(state.clone().norm_on_session(session).map_err(merging)?)?;
+    let defect_sq = finite(defect * input_norm * input_norm)?;
+    if defect_sq.sqrt() > budget {
+        return Err(PartitionedTreeTNError::IsometricBudgetUnreachable {
+            operation: "isometric operator application",
+            residual: defect_sq.sqrt(),
+            budget,
+            attempts: 0,
+        });
+    }
+    // The part of the budget the fit's own error may spend.
+    let fit_budget = if defect_sq == 0.0 {
+        budget
+    } else {
+        (budget * budget - defect_sq).max(0.0).sqrt()
+    };
     let edges = state.node_count().saturating_sub(1).max(1) as f64;
     let base_policy = options.svd_policy.unwrap_or_else(|| {
         // A relative discarded-tail threshold of 1 already allows dropping
         // the whole spectrum (the rank stays at least 1), so the clamp loses
         // nothing. It keeps the threshold finite when the leaf is zero or
         // the budget dwarfs its norm, where the quotient would overflow.
-        let threshold = (budget / input_norm.max(f64::MIN_POSITIVE) / edges.sqrt())
+        let threshold = (fit_budget / input_norm.max(f64::MIN_POSITIVE) / edges.sqrt())
             .clamp(f64::MIN_POSITIVE, 1.0);
         SvdTruncationPolicy::new(threshold).with_discarded_tail_sum()
     });
@@ -1411,7 +1446,7 @@ where
         )
         .map_err(|error| PartitionedTreeTNError::tree(format!("isometric fit: {error}")))?;
         let output_norm = finite(image.clone().norm_on_session(session).map_err(merging)?)?;
-        residual = isometric_residual(input_norm, output_norm, overlap)?;
+        residual = isometric_residual(input_norm, output_norm, overlap, defect)?;
         if residual <= budget {
             return Ok((image, residual));
         }

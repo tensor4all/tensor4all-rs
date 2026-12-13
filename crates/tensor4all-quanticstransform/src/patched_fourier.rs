@@ -126,8 +126,11 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// end falls back to the single fused operator.
 /// [`OperatorApplication::Isometric`] requires `options.normalize`, asserts
 /// that every normalized axis factor is an isometry, and never falls back to
-/// the fused operator: its pass errors add, and each is measured from the fit
-/// overlap, excluding the constructed Fourier MPO's own isometry defect.
+/// the fused operator: each pass error is measured from the fit overlap, and
+/// the constructed Fourier MPO's own isometry defect is charged only as the
+/// caller's `defect` of
+/// [`OperatorApplication::isometric_with_defect`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric_with_defect)
+/// (0 by default, in which case the pass errors add).
 /// `options.max_bond_dim` limits per-axis construction, not exact layout
 /// restructuring. No total exact-DFT error bound is promised.
 /// Tolerance-driven merges do not impose a hard peak-memory ceiling: the default

@@ -251,8 +251,9 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     ///
     /// A certified product bounds each factor's amplification and propagates
     /// earlier pass errors through the later factors. An isometric product
-    /// relies on the caller's assertion that every factor is an isometry, so
-    /// every amplification is one and the pass errors add.
+    /// relies on the caller's bound `defect >= ||A^H A - I||_2` for every
+    /// factor, so each later factor amplifies an earlier pass error by at
+    /// most `sqrt(1 + defect)`, which is exactly one when `defect = 0`.
     fn prepare_product_on_session<OperatorV>(
         &self,
         center: &V,
@@ -287,14 +288,21 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
                 (share, tolerance, spectral_bounds)
             }
             LeafApplication::Isometric {
-                share, tolerance, ..
+                share,
+                defect,
+                tolerance,
+                ..
             } => {
                 if !subset.unitary {
                     return Err(invalid(
                         "an isometric operator product requires SubsetOperatorOptions::unitary = true",
                     ));
                 }
-                (share, tolerance, vec![1.0; factors.len()])
+                (
+                    share,
+                    tolerance,
+                    vec![isometric_amplification(defect)?; factors.len()],
+                )
             }
             LeafApplication::Exact | LeafApplication::Measured(_) => {
                 return Err(invalid(
@@ -341,9 +349,14 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
                 },
                 options.budget,
             ),
-            PreparedLeafApplication::Isometric { options, budget } => (
+            PreparedLeafApplication::Isometric {
+                options,
+                budget,
+                defect,
+            } => (
                 ProductPasses::Isometric {
                     options: options.clone(),
+                    defect,
                 },
                 budget,
             ),
@@ -504,8 +517,11 @@ where
 enum ProductPasses<V> {
     /// Certified truncation with a proved bound per pass.
     Certified { memory_limit: usize },
-    /// Fit with an overlap-measured error per pass.
-    Isometric { options: ApplyOptions<V> },
+    /// Fit with an overlap-measured error plus the defect term per pass.
+    Isometric {
+        options: ApplyOptions<V>,
+        defect: f64,
+    },
 }
 
 fn apply_product_leaf<V>(
@@ -540,13 +556,14 @@ where
                 let bound = certified.bound();
                 (certified.into_network(), bound)
             }
-            ProductPasses::Isometric { options } => super::apply_isometric_fit_on_session(
+            ProductPasses::Isometric { options, defect } => super::apply_isometric_fit_on_session(
                 operator,
                 &data,
                 &[],
                 &[],
                 options,
                 budget,
+                *defect,
                 session,
             )?,
         };
@@ -563,6 +580,16 @@ where
         source,
         error,
     })
+}
+
+/// Upper bound `sqrt(1 + defect)` on `||A||_2` for an operator with
+/// `||A^H A - I||_2 <= defect`, rounded up by one ULP unless it is exactly 1.
+fn isometric_amplification(defect: f64) -> Result<f64> {
+    if defect == 0.0 {
+        return Ok(1.0);
+    }
+    let bound = finite((1.0 + defect).sqrt())?;
+    Ok(f64::from_bits(bound.to_bits() + 1))
 }
 
 fn checked_product_error(total: f64, error: f64, leaf_budget: f64, budget: f64) -> Result<f64> {

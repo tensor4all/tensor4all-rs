@@ -1915,11 +1915,14 @@ impl IdxTensor {
         Ok(())
     }
 
-    pub(crate) fn operand_indices_for_contraction(&self, conjugate: bool) -> Vec<DynIndex> {
+    pub(crate) fn operand_indices_for_contraction(
+        &self,
+        conjugate: bool,
+    ) -> std::borrow::Cow<'_, [DynIndex]> {
         if conjugate {
-            self.indices.iter().map(|index| index.conj()).collect()
+            std::borrow::Cow::Owned(self.indices.iter().map(|index| index.conj()).collect())
         } else {
-            self.indices.clone()
+            std::borrow::Cow::Borrowed(&self.indices)
         }
     }
 
