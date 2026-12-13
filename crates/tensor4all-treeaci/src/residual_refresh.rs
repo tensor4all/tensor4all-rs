@@ -14,7 +14,7 @@
 
 use crate::{
     frames::InputFrameStore,
-    local_update::{evaluate_local_matrix, local_input_values, plan_local_matrix},
+    local_update::{evaluate_local_matrix, local_input_values, plan_local_matrix, RetainedPivots},
     state::TreeAciState,
     Result, TreeAciError, TreeAciNode, TreeAciOptions, TreeAciScalar, TreeElementwiseBatch,
 };
@@ -97,6 +97,7 @@ where
             forward,
             options,
             0,
+            &RetainedPivots::default(),
         )?;
         let (rows, cols, targets) = evaluate_local_matrix(
             state.inputs,
@@ -104,6 +105,7 @@ where
             &state.candidates,
             &state.input_frames,
             &plan,
+            &RetainedPivots::default(),
             operator,
             exec,
         )?;
@@ -121,6 +123,7 @@ where
             forward,
             options,
             held_bytes,
+            &RetainedPivots::default(),
         )?;
         let approximations = local_input_values(
             output,
@@ -129,6 +132,7 @@ where
             &output_plan,
             &rows,
             &cols,
+            &RetainedPivots::default(),
             exec,
         )?;
         if approximations.len() != targets.len() {

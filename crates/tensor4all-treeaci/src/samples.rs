@@ -123,7 +123,6 @@ impl PivotPairs {
         self.per_edge[edge_number] = pairs;
     }
 
-    #[cfg(test)]
     pub(crate) fn forward_ids(&self, edge_number: usize) -> Vec<SampleId> {
         self.per_edge[edge_number]
             .iter()
@@ -131,7 +130,6 @@ impl PivotPairs {
             .collect()
     }
 
-    #[cfg(test)]
     pub(crate) fn reverse_ids(&self, edge_number: usize) -> Vec<SampleId> {
         self.per_edge[edge_number]
             .iter()

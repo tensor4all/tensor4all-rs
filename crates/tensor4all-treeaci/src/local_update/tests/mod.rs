@@ -5,6 +5,7 @@ mod scaling;
 use std::cell::Cell;
 
 use tensor4all_core::{DynIndex, IdxTensor};
+use tensor4all_tensorbackend::Matrix;
 use tensor4all_treetn::TreeTN;
 
 use super::{
@@ -137,6 +138,7 @@ fn local_entries_equal_direct_values_and_callback_layout_is_column_major() {
         &options,
         true,
         None,
+        &crate::local_update::RetainedPivots::default(),
         &mut operator,
         &mut crate::exec::Exec::Global,
     )
@@ -184,6 +186,7 @@ fn local_truncation_uses_relative_or_absolute_sampled_scale() {
                 &options,
                 left_orthogonal,
                 None,
+                &crate::local_update::RetainedPivots::default(),
                 &mut diagonal,
                 &mut crate::exec::Exec::Global,
             )
@@ -244,6 +247,7 @@ fn luci_factors_reconstruct_rank_one_and_zero_targets() {
             &options,
             true,
             None,
+            &crate::local_update::RetainedPivots::default(),
             &mut operator,
             &mut crate::exec::Exec::Global,
         )
@@ -296,6 +300,7 @@ fn zero_local_matrix_keeps_the_pivot_identity_in_the_interpolating_factor() {
             &options,
             left_orthogonal,
             None,
+            &crate::local_update::RetainedPivots::default(),
             &mut zero,
             &mut crate::exec::Exec::Global,
         )
@@ -347,7 +352,7 @@ fn callback_error_and_matrix_budget_stop_before_factorization() {
     };
     assert!(matches!(
         materialize_and_factor_edge(
-            &inputs, &problem, &active, &frames, 0, &options, true, None, &mut failing, &mut crate::exec::Exec::Global ),
+            &inputs, &problem, &active, &frames, 0, &options, true, None, &crate::local_update::RetainedPivots::default(), &mut failing, &mut crate::exec::Exec::Global ),
         Err(TreeAciError::Callback { message }) if message == "sentinel"
     ));
 
@@ -375,6 +380,7 @@ fn callback_error_and_matrix_budget_stop_before_factorization() {
             &limited,
             true,
             None,
+            &crate::local_update::RetainedPivots::default(),
             &mut unused,
             &mut crate::exec::Exec::Global
         ),
@@ -407,6 +413,7 @@ fn callback_error_and_matrix_budget_stop_before_factorization() {
             &working_limited,
             true,
             None,
+            &crate::local_update::RetainedPivots::default(),
             &mut working_unused, &mut crate::exec::Exec::Global ),
         Err(TreeAciError::ResourceLimit {
             resource: "working bytes",
@@ -569,6 +576,7 @@ fn run_local_update_measurement(
             &options,
             true,
             None,
+            &crate::local_update::RetainedPivots::default(),
             &mut operator,
             &mut crate::exec::Exec::Global,
         )
@@ -732,4 +740,37 @@ fn candidate_frames_batched_path_matches_scalar_path_on_a_chain() {
     assert!(batched
         .iter()
         .any(|frame| frame.iter().any(|&value| value != batched[0][0])));
+}
+
+#[test]
+fn restrict_to_grid_keeps_the_grid_rows_and_columns() {
+    // left: 3 rows (2 grid + 1 retained) x rank 2; right: rank 2 x 4 columns
+    // (3 grid + 1 retained), both column-major.
+    let left = Matrix::from_col_major_vec(3, 2, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let right = Matrix::from_col_major_vec(2, 4, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    let (left, right) = super::restrict_to_grid(left, right, 2, 3).unwrap();
+    assert_eq!(left.nrows(), 2);
+    assert_eq!(left.as_col_major_slice(), &[1.0, 2.0, 4.0, 5.0]);
+    assert_eq!(right.ncols(), 3);
+    assert_eq!(right.as_col_major_slice(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+    // Factors already on the grid pass through unchanged.
+    let left = Matrix::from_col_major_vec(2, 1, vec![1.0, 2.0]);
+    let right = Matrix::from_col_major_vec(1, 2, vec![3.0, 4.0]);
+    let (left, right) = super::restrict_to_grid(left, right, 2, 2).unwrap();
+    assert_eq!(left.as_col_major_slice(), &[1.0, 2.0]);
+    assert_eq!(right.as_col_major_slice(), &[3.0, 4.0]);
+}
+
+#[test]
+fn restrict_to_grid_rejects_factors_smaller_than_the_grid() {
+    let left = Matrix::<f64>::from_col_major_vec(1, 1, vec![1.0]);
+    let right = Matrix::<f64>::from_col_major_vec(1, 1, vec![1.0]);
+    let error = super::restrict_to_grid(left, right, 2, 1).unwrap_err();
+    assert!(matches!(
+        error,
+        TreeAciError::InternalInvariant {
+            message: "local factors are smaller than the candidate grid"
+        }
+    ));
 }
