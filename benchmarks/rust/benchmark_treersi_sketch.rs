@@ -31,18 +31,21 @@
 //! - `record=cuda_sketch_split` (CUDA build, `--backend cuda|both`): host-to-device
 //!   (`upload_cuda`), kernel (`Session::einsum` + `synchronize`) and
 //!   device-to-host (`download`) times of the two sketch contractions.
+//!   Both CUDA records also carry the GPU driver and the SM / memory clocks
+//!   of CUDA ordinal 0 read with `nvidia-smi` after the runs (`gpu_*`).
 //!
 //! Every record carries the measurement environment: host, CPU model, `nproc`
 //! (CPUs in the affinity mask), governor, software boost flag, SMT state,
 //! `cpuinfo_max_freq`, the `scaling_cur_freq` of the allowed CPUs sampled by a
 //! background thread while the record's runs execute, the `rustc` on `PATH`,
 //! the source commit and dirty flag, the build's features, and the exact
-//! command line. Values that cannot be read are printed as `unavailable`;
+//! command line (each argument quoted as a record value). Values that cannot be read are printed as `unavailable`;
 //! firmware settings (for example the BIOS CPB switch) are not readable from
 //! sysfs and are not reported.
 //!
 //! Default run (full `#1753` CPU matrix: `chi = 256..=4096`, `f64` + `c64`,
-//! 1 thread and all available cores; no extra flags required):
+//! 1 thread and all available cores, `--warmup 1 --reps 3`; no extra flags
+//! required):
 //! ```sh
 //! cargo run --release -p tensor4all-benchmarks --example benchmark_treersi_sketch
 //! ```
@@ -101,7 +104,7 @@ const DEFAULT_NODES: usize = 28;
 const PHYS_DIM: usize = 2;
 const DEFAULT_OVERSAMPLING: usize = 5;
 const DEFAULT_WARMUP: usize = 1;
-const DEFAULT_REPS: usize = 1;
+const DEFAULT_REPS: usize = 3;
 const DEFAULT_FREQ_INTERVAL_MS: u64 = 250;
 const SEED_BASE: u64 = 1753_0000;
 const RSI_RNG_SEED: u64 = 1753_9999;
@@ -212,7 +215,7 @@ impl Default for Config {
 
 const USAGE: &str = "Usage: benchmark_treersi_sketch [--chis 256,512,1024,2048,4096] \
      [--dtypes f64,c64] [--threads 1,all] [--nodes 28] [--oversampling 5] \
-     [--warmup 1] [--reps 1] [--backend cpu|cuda|both] [--skip-components] \
+     [--warmup 1] [--reps 3] [--backend cpu|cuda|both] [--skip-components] \
      [--output PATH] [--append] [--freq-interval-ms 250]";
 
 /// Parses the command line (without the program name). `Ok(None)` is `--help`.
@@ -394,6 +397,15 @@ fn quote(value: &str) -> String {
     } else {
         value.to_owned()
     }
+}
+
+/// The command line with every argument quoted as a record value, so the
+/// recorded `command=` can be split back into the original arguments.
+fn command_line(args: impl IntoIterator<Item = String>) -> String {
+    args.into_iter()
+        .map(|arg| quote(&arg))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn read_trimmed(path: &str) -> Option<String> {
@@ -1051,6 +1063,40 @@ fn measure_cpu_edge_components<T: BenchScalar>(
     Ok(())
 }
 
+/// GPU driver and clocks of CUDA ordinal 0, read with `nvidia-smi` right after
+/// the record's runs (`gpu_*` record fields; `unavailable` when unreadable).
+///
+/// Ordinal 0 is the first entry of `CUDA_VISIBLE_DEVICES` when it is set.
+#[cfg(feature = "cuda")]
+fn gpu_fields() -> String {
+    let id = std::env::var("CUDA_VISIBLE_DEVICES")
+        .ok()
+        .and_then(|list| list.split(',').next().map(|s| s.trim().to_owned()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0".to_owned());
+    let query = command_stdout(
+        "nvidia-smi",
+        &[
+            &format!("--id={id}"),
+            "--query-gpu=driver_version,clocks.sm,clocks.max.sm,clocks.mem",
+            "--format=csv,noheader,nounits",
+        ],
+        None,
+    );
+    let values = query
+        .as_deref()
+        .map(|line| line.split(',').map(str::trim).collect::<Vec<_>>())
+        .filter(|values| values.len() == 4)
+        .unwrap_or_else(|| vec![UNAVAILABLE; 4]);
+    format!(
+        "gpu_driver={} gpu_sm_clock_mhz={} gpu_sm_max_clock_mhz={} gpu_mem_clock_mhz={}",
+        quote(values[0]),
+        quote(values[1]),
+        quote(values[2]),
+        quote(values[3]),
+    )
+}
+
 #[cfg(feature = "cuda")]
 fn measure_cuda_cell<T: BenchScalar>(
     chi_max: usize,
@@ -1112,6 +1158,7 @@ fn measure_cuda_cell<T: BenchScalar>(
         shape = Some(run);
     }
     let freq = sampler.finish();
+    let gpu = gpu_fields();
     let shape = shape.context("at least one measured run")?;
     let (median_s, min_s, max_s) = stats(&samples);
 
@@ -1119,7 +1166,7 @@ fn measure_cuda_cell<T: BenchScalar>(
         "record=rsi_total backend=cuda device={} threads=1 dtype={} chi={chi_max} d={PHYS_DIM} \
          nodes={} k={} warmup={} reps={} sketched_edges={} exact_edges={} max_rank={} \
          full_rank_sketched_edges={} median_s={median_s:.6} min_s={min_s:.6} max_s={max_s:.6} \
-         core_download_s={core_download_s:.6} core_download_bytes={core_bytes} {freq} {}",
+         core_download_s={core_download_s:.6} core_download_bytes={core_bytes} {gpu} {freq} {}",
         quote(cuda.device_name()),
         T::DTYPE,
         config.nodes,
@@ -1176,7 +1223,11 @@ fn measure_cuda_sketch_split<T: BenchScalar>(
     let mut dp_kern = Vec::with_capacity(config.reps);
     let mut dp_d2h = Vec::with_capacity(config.reps);
 
+    let mut sampler = None;
     for iter in 0..(config.warmup + config.reps) {
+        if iter == config.warmup {
+            sampler = Some(FreqSampler::start(&host.cpus, config.freq_interval));
+        }
         // 1. contract_axis_to_probe: (chi*d, chi) x (chi, k) -> (chi*d, k).
         let host_a =
             NativeTensor::from_vec_col_major(vec![chi_max * PHYS_DIM, chi_max], core_data.clone())?;
@@ -1235,6 +1286,8 @@ fn measure_cuda_sketch_split<T: BenchScalar>(
         }
     }
 
+    let freq = sampler.context("frequency sampler started")?.finish();
+    let gpu = gpu_fields();
     let (tp_h2d_s, _, _) = stats(&tp_h2d);
     let (tp_kern_s, _, _) = stats(&tp_kern);
     let (tp_d2h_s, _, _) = stats(&tp_d2h);
@@ -1249,7 +1302,8 @@ fn measure_cuda_sketch_split<T: BenchScalar>(
         "record=cuda_sketch_split dtype={} chi={chi_max} d={PHYS_DIM} k={k} warmup={} reps={} \
          to_probe_h2d_s={tp_h2d_s:.6} to_probe_kernel_s={tp_kern_s:.6} to_probe_d2h_s={tp_d2h_s:.6} \
          diag_probe_h2d_s={dp_h2d_s:.6} diag_probe_kernel_s={dp_kern_s:.6} diag_probe_d2h_s={dp_d2h_s:.6} \
-         transfer_s={transfer_s:.6} kernel_s={kernel_s:.6} transfer_share={transfer_share:.6} {}",
+         transfer_s={transfer_s:.6} kernel_s={kernel_s:.6} transfer_share={transfer_share:.6} \
+         {gpu} {freq} {}",
         T::DTYPE,
         config.warmup,
         config.reps,
@@ -1324,7 +1378,7 @@ fn main() -> Result<()> {
         set_default_cpu_threads(std::num::NonZeroUsize::MIN)
             .context("set default CPU threads to 1 for CUDA run")?;
     }
-    let command = std::env::args().collect::<Vec<_>>().join(" ");
+    let command = command_line(std::env::args());
     let host = HostInfo::detect(&command);
     let mut sink = Sink::new(config.output.as_deref(), config.append)?;
     run(&config, &host, &mut sink)

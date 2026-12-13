@@ -12,6 +12,11 @@
 set -euo pipefail
 
 script="$(dirname "$0")/cell.sbatch"
+# cell.sbatch builds in SLURM_SUBMIT_DIR, so submit from the repository root.
+if [[ ! -f Cargo.toml || ! -f benchmarks/rust/benchmark_treersi_sketch.rs ]]; then
+  echo "run from the tensor4all-rs repository root" >&2
+  exit 2
+fi
 partition="${T4A_BENCH_PARTITION:-bench}"
 cpus="${T4A_BENCH_CPUS:-16}"
 

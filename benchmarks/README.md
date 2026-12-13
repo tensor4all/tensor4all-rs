@@ -504,7 +504,8 @@ Every record line carries its measurement environment: host, CPU model,
 `cpuinfo_max_freq`, the `scaling_cur_freq` of the allowed CPUs sampled while
 the record's runs execute (range over all CPUs and over the busiest core), the
 `rustc` on `PATH`, the source commit and dirty flag, the build features and the
-exact command line. Firmware settings such as the BIOS CPB switch are not
+exact command line (each argument quoted). CUDA records add the GPU driver and
+SM / memory clocks read with `nvidia-smi` (`gpu_*`). Firmware settings such as the BIOS CPB switch are not
 readable from sysfs and are not recorded; state them as unverified unless
 checked separately. `--output PATH` truncates the file (`--append` keeps it).
 
@@ -522,7 +523,7 @@ runs one cell as a Slurm job, and `remeasure-decisive.sh` there submits the
 `chi_max = 4096` cells with `--warmup 1 --reps 3` in both builds.
 
 Default sweep (full CPU matrix `chi_max = 256..=4096`, `f64` + `c64`, `1` and
-all available cores; no extra flags required):
+all available cores, `--warmup 1 --reps 3`; no extra flags required):
 
 ```bash
 cargo run --release -p tensor4all-benchmarks --example benchmark_treersi_sketch

@@ -45,7 +45,9 @@ pub enum Phase {
     Sketch,
     /// `contract_axis_to_probe` GEMM calls (nested in `Sketch`).
     ToProbe,
-    /// `contract_axis_diag_probe` einsum calls (nested in `Sketch`).
+    /// Whole `contract_axis_diag_probe` calls (nested in `Sketch`): the
+    /// permutation, the representability check, and the einsum with its
+    /// view construction and readback.
     DiagProbe,
     /// Exact complement messages and exact environments.
     Exact,

@@ -138,6 +138,22 @@ fn parse_args_handles_help_and_rejects_bad_input() {
         .expect("not help");
     assert_eq!(config.threads, vec![1, 2]);
     assert!(config.append);
+    let defaults = parse_args(args(&[])).expect("valid").expect("not help");
+    assert_eq!((defaults.warmup, defaults.reps), (1, 3));
+}
+
+#[test]
+fn command_line_quotes_each_argument() {
+    assert_eq!(
+        command_line(args(&[
+            "bench",
+            "--chis",
+            "4096",
+            "--output",
+            "/tmp/a b.log"
+        ])),
+        "bench --chis 4096 --output \"/tmp/a b.log\""
+    );
 }
 
 #[test]

@@ -28,6 +28,10 @@ repo="${SLURM_SUBMIT_DIR:-$PWD}"
 out="${T4A_BENCH_OUT:-$HOME/work/treersi-sketch-1753}"
 mkdir -p "$out"
 cd "$repo"
+if [[ ! -f Cargo.toml || ! -f benchmarks/rust/benchmark_treersi_sketch.rs ]]; then
+  echo "submit from the tensor4all-rs repository root (got $repo)" >&2
+  exit 2
+fi
 
 # Distribution baseline target: no target-cpu=native, no model-specific flags.
 unset RUSTFLAGS
