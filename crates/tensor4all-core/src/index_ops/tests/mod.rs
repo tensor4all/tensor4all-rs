@@ -122,6 +122,33 @@ fn hashed_and_linear_agree_on_same_id_different_metadata() {
 }
 
 #[test]
+fn contraction_scan_boundary_preserves_full_index_matching() {
+    for rank in [0, 1, 8, 9] {
+        let lhs: Vec<_> = (0..rank).map(|_| Index::new_dyn(2)).collect();
+        let all_matches = common_ind_positions_hashed(&lhs, &lhs);
+        let expected_all: Vec<_> = (0..rank).map(|axis| (axis, axis)).collect();
+        assert_eq!(all_matches.as_slice(), expected_all.as_slice());
+        assert_eq!(common_ind_positions(&lhs, &lhs), expected_all);
+        if rank > 8 {
+            assert!(matches!(all_matches, tinyvec::TinyVec::Heap(_)));
+        }
+        let mut rhs = lhs.clone();
+        if let Some(first) = rhs.first_mut() {
+            *first = first.prime();
+        }
+        let expected: Vec<_> = (1..rank).map(|axis| (axis, axis)).collect();
+        let linear = common_ind_positions_linear(&lhs, &rhs);
+        let hashed = common_ind_positions_hashed(&lhs, &rhs);
+        assert_eq!(linear.as_slice(), expected.as_slice());
+        assert_eq!(hashed, linear);
+        assert_eq!(common_ind_positions(&lhs, &rhs), expected);
+        if rank <= 8 {
+            assert!(matches!(linear, tinyvec::TinyVec::Inline(_)));
+        }
+    }
+}
+
+#[test]
 fn common_ind_positions_dispatch_hash_path_matches_linear_reference() {
     // scan_work = 9*9 = 81 > LINEAR_CONTRACTION_SCAN_LIMIT (64) so the
     // public entry point dispatches to the hashed path.

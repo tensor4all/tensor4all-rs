@@ -547,7 +547,7 @@ fn common_ind_positions_linear<I: IndexLike>(indices_a: &[I], indices_b: &[I]) -
 }
 
 fn common_ind_positions_hashed<I: IndexLike>(indices_a: &[I], indices_b: &[I]) -> AxisPairVec {
-    use std::collections::HashMap;
+    use rustc_hash::FxHashMap;
 
     // Bucket indices_b by their FULL value and probe each `idx_a` under the
     // key `conj(idx_a)`: the linear scan accepts exactly `b == conj(a)`
@@ -555,8 +555,8 @@ fn common_ind_positions_hashed<I: IndexLike>(indices_a: &[I], indices_b: &[I]) -
     // `conj(a) == b`, even when conj changes the id). Keying by Id, or by
     // bare value with a same-value probe, would silently drop directed pairs
     // whose conj partner carries a different id (#615).
-    let mut positions_by_value: HashMap<I, TinyVec<[usize; 2]>> =
-        HashMap::with_capacity(indices_b.len());
+    let mut positions_by_value: FxHashMap<I, TinyVec<[usize; 2]>> =
+        FxHashMap::with_capacity_and_hasher(indices_b.len(), Default::default());
     for (pos_b, idx_b) in indices_b.iter().enumerate() {
         positions_by_value
             .entry(idx_b.clone())
