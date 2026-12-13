@@ -12,11 +12,16 @@ Records from a build without `treersi-phase-timing` give the clean
 and the phase columns (`record=rsi_phases`). A cell measured more than once
 keeps its last record. Cells are printed in the harness order: dtype, threads,
 chi. Missing values print as an em dash.
+
+Files written by `slurm/cell.sbatch` also hold `record=job_env phase=start`
+and `phase=end` lines; their fields are attached to every record of the same
+file and printed as the per-row metadata table (one line per cell and build).
 """
 
 from __future__ import annotations
 
 import argparse
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -52,13 +57,23 @@ def load(paths: list[Path]) -> dict[str, dict[tuple, dict[str, str]]]:
         "edge": {},
     }
     for path in paths:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            record = parse_line(line)
-            if record is None or record.get("backend", "cpu") != "cpu":
+        records = [
+            record
+            for record in map(parse_line, path.read_text(encoding="utf-8").splitlines())
+            if record is not None
+        ]
+        env: dict[str, dict[str, str]] = {
+            record["phase"]: record
+            for record in records
+            if record["record"] == "job_env" and "phase" in record
+        }
+        for record in records:
+            if record.get("backend", "cpu") != "cpu":
                 continue
             kind = record["record"]
-            if kind == "config":
+            if kind in ("config", "job_env", "done"):
                 continue
+            record["_env"] = env  # type: ignore[assignment]
             key = (record["dtype"], int(record["threads"]), int(record["chi"]))
             if kind == "rsi_total":
                 slot = "inst_total" if is_phase_build(record) else "clean_total"
@@ -200,6 +215,72 @@ def phase_table(tables: dict[str, dict[tuple, dict[str, str]]], chi: int) -> str
     return "\n".join(lines)
 
 
+HOME_PATH = re.compile(r"/(?:home|Users)/[^/\s]+/")
+
+
+def tilde(text: str) -> str:
+    """Collapse home-directory prefixes to `~/` so no user path is published."""
+    return HOME_PATH.sub("~/", text)
+
+
+def env_value(env: dict, phase: str, field: str) -> str:
+    return env.get(phase, {}).get(field, DASH)
+
+
+def metadata_table(tables: dict[str, dict[tuple, dict[str, str]]]) -> str:
+    """One line per cell and build: when, where and how the row was measured."""
+    header = (
+        "| dtype | threads | `chi_max` | build | job | start (Asia/Tokyo) | end (Asia/Tokyo) "
+        "| host | `nproc` | governor | BIOS CPB | SMT | one-core-load kHz start "
+        "| one-core-load kHz end | busiest-core kHz during runs (min/median/max) "
+        "| warmup/reps | rustc | commit | squeue at submit | command |"
+    )
+    lines = [header, "|---|---:|---:|---|---:|" + "---|" * 15]
+    rows = [("clean", tables["clean_total"]), ("phases", tables["inst_total"])]
+    keys = sorted(set().union(*(table.keys() for _, table in rows)), key=sort_key)
+    for key in keys:
+        for build, table in rows:
+            record = table.get(key)
+            if record is None:
+                continue
+            env = record.get("_env") or {}
+            busiest = DASH
+            if "freq_khz_busiest_median" in record:
+                busiest = (
+                    f"{record['freq_khz_busiest_min']}/"
+                    f"{record['freq_khz_busiest_median']}/"
+                    f"{record['freq_khz_busiest_max']}"
+                )
+            smt = env_value(env, "start", "smt_control")
+            if smt == DASH:
+                smt = record.get("smt_control", DASH)
+            commit = record.get("commit", DASH)
+            cells = [
+                f"`{key[0]}`",
+                str(key[1]),
+                str(key[2]),
+                build,
+                env_value(env, "start", "job_id"),
+                env_value(env, "start", "wall_clock"),
+                env_value(env, "end", "wall_clock"),
+                f"`{record.get('host', DASH)}`",
+                record.get("nproc", DASH),
+                record.get("governor", DASH),
+                env_value(env, "start", "bios_cpb"),
+                f"`{smt}`",
+                env_value(env, "start", "one_core_load_khz"),
+                env_value(env, "end", "one_core_load_khz"),
+                busiest,
+                f"{record.get('warmup', DASH)}/{record.get('reps', DASH)}",
+                f"`{record.get('rustc', DASH)}`",
+                f"`{commit[:12]}`" + (" (dirty)" if record.get("dirty") == "true" else ""),
+                f"`{env_value(env, 'start', 'submit_squeue')}`",
+                f"`{tilde(record.get('command', DASH))}`",
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("logs", nargs="+", type=Path)
@@ -209,6 +290,8 @@ def main(argv: list[str]) -> int:
     print(matrix_table(tables))
     print()
     print(phase_table(tables, args.phase_chi))
+    print()
+    print(metadata_table(tables))
     return 0
 
 

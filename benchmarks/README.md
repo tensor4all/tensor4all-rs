@@ -506,8 +506,10 @@ the record's runs execute (range over all CPUs and over the busiest core), the
 `rustc` on `PATH`, the source commit and dirty flag, the build features and the
 exact command line (each argument quoted). CUDA records add the GPU driver and
 SM / memory clocks read with `nvidia-smi` (`gpu_*`). Firmware settings such as the BIOS CPB switch are not
-readable from sysfs and are not recorded; state them as unverified unless
-checked separately. `--output PATH` truncates the file (`--append` keeps it).
+readable from sysfs and the harness does not report them; the Slurm wrapper
+below states the host owner's setting (`T4A_BIOS_CPB`). Do not infer boost
+from sysfs `cpufreq/boost`. `--output PATH` truncates the file (`--append`
+keeps it).
 
 The sketch share that decides #1158 step 2 comes from the bench-only
 `tensor4all-treersi` feature `phase-timing` (`phase_timing` module): built with
@@ -518,9 +520,20 @@ gather and publish, plus the sketch and row-ID shares and the sum of the dense
 contraction phases. Measure production wall time with the default build and
 report the phase build's overhead against it.
 `rust/treersi_sketch_tables.py CLEAN.log PHASES.log` prints the results tables
-from the two record files; `rust/benchmark_treersi_sketch/slurm/cell.sbatch`
-runs one cell as a Slurm job, and `remeasure-decisive.sh` there submits the
-`chi_max = 4096` cells with `--warmup 1 --reps 3` in both builds.
+from the record files, including a per-row metadata table.
+`rust/benchmark_treersi_sketch/slurm/cell.sbatch` runs one cell as a Slurm job
+from a clean checkout and brackets the harness records with
+`record=job_env phase=start|end` lines: Asia/Tokyo wall clock with offset,
+host, `nproc`, governor, BIOS CPB, SMT, `scaling_cur_freq` of a CPU under a
+one-core full load, `rustc -V`, commit, the exact command line and the
+`squeue` snapshot taken at submit. `submit.sh` there submits one job per cell
+and build, `--warmup 1 --reps 3`; the #1753 results were taken with
+
+```bash
+T4A_BIOS_CPB=Disabled benchmarks/rust/benchmark_treersi_sketch/slurm/submit.sh all
+```
+
+run on `evo2` from the repository root of the measured commit.
 
 Default sweep (full CPU matrix `chi_max = 256..=4096`, `f64` + `c64`, `1` and
 all available cores, `--warmup 1 --reps 3`; no extra flags required):

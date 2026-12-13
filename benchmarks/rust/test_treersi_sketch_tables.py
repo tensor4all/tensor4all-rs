@@ -58,6 +58,41 @@ class TablesTest(unittest.TestCase):
             "| 0.10 | 6.80 | 0.05 | 0.01 | 0.09 |",
         )
 
+    def test_job_env_lines_become_per_row_metadata(self):
+        start = (
+            "record=job_env phase=start job_id=101 build=clean "
+            "wall_clock=2026-12-13T18:00:00+09:00 host=h nproc=16 bios_cpb=Disabled "
+            "smt_control=notsupported one_core_load_khz=cpu0:2990000,2991000,2992000 "
+            'submit_squeue="at=x node=idle jobs=none file=s.squeue"'
+        )
+        end = (
+            "record=job_env phase=end job_id=101 build=clean "
+            "wall_clock=2026-12-13T18:30:00+09:00 "
+            "one_core_load_khz=cpu0:2980000,2981000,2982000"
+        )
+        clean = CLEAN.replace(
+            'command="bench --chis 4096"',
+            'command="/home/someone/work/bench --chis 4096" nproc=16 governor=performance '
+            'rustc="rustc 1.100.0" commit=0123456789abcdef dirty=false',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "job-101-clean.log"
+            log.write_text("\n".join([start, clean, end]) + "\n", encoding="utf-8")
+            loaded = tables.load([log])
+        meta = tables.metadata_table(loaded).splitlines()
+        self.assertEqual(len(meta), 3)
+        row = meta[2]
+        self.assertIn("| `f64` | 1 | 4096 | clean | 101 |", row)
+        self.assertIn("2026-12-13T18:00:00+09:00 | 2026-12-13T18:30:00+09:00", row)
+        self.assertIn("| Disabled | `notsupported` |", row)
+        self.assertIn("cpu0:2990000,2991000,2992000 | cpu0:2980000,2981000,2982000", row)
+        self.assertIn("2964000/2970000/2979000", row)
+        self.assertIn("| 1/3 |", row)
+        self.assertIn("`0123456789ab`", row)
+        self.assertIn("node=idle", row)
+        self.assertIn("`~/work/bench --chis 4096`", row)
+        self.assertNotIn("/home/", row)
+
 
 if __name__ == "__main__":
     unittest.main()
