@@ -11,7 +11,7 @@ use crate::error::TreeTNOperationError;
 use crate::named_graph::NamedGraph;
 use petgraph::algo::astar;
 use petgraph::stable_graph::{EdgeIndex, NodeIndex, StableGraph};
-use petgraph::visit::{Bfs, DfsPostOrder};
+use petgraph::visit::{Bfs, DfsPostOrder, EdgeRef, IntoEdgeReferences};
 use petgraph::Undirected;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
@@ -654,40 +654,30 @@ where
         }
 
         // Check all nodes exist in both
-        for name in self.node_names() {
+        for name in self
+            .graph()
+            .node_indices()
+            .filter_map(|node| self.node_name(node))
+        {
             if !other.has_node(name) {
                 return false;
             }
         }
 
-        // Check edges match (by checking neighbors for each node)
-        let self_graph = self.graph.graph();
-        for name in self.node_names() {
-            let Some(self_idx) = self.node_index(name) else {
-                return false;
-            };
-            let other_idx = match other.node_index(name) {
-                Some(idx) => idx,
-                None => return false,
-            };
-
-            let self_neighbors: HashSet<_> = self_graph
-                .neighbors(self_idx)
-                .filter_map(|n| self.node_name(n))
-                .collect();
-
-            let other_graph = other.graph.graph();
-            let other_neighbors: HashSet<_> = other_graph
-                .neighbors(other_idx)
-                .filter_map(|n| other.node_name(n))
-                .collect();
-
-            if self_neighbors != other_neighbors {
-                return false;
-            }
-        }
-
-        true
+        // Parallel-edge multiplicities are ignored after the total-count check.
+        // Both directions are needed: equal edge counts do not imply equal edge sets.
+        let contains_edges = |source: &Self, target: &Self| {
+            source.graph().edge_references().all(|edge| {
+                match (
+                    source.node_name(edge.source()),
+                    source.node_name(edge.target()),
+                ) {
+                    (Some(a), Some(b)) => target.graph.edge_weight(a, b).is_some(),
+                    _ => false,
+                }
+            })
+        };
+        contains_edges(self, other) && contains_edges(other, self)
     }
 }
 

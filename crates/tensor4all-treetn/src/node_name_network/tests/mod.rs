@@ -135,6 +135,39 @@ fn test_same_topology() {
 }
 
 #[test]
+fn test_same_topology_multigraphs() {
+    let network = |nodes: &[&str], edges: &[(&str, &str)]| {
+        let mut net = NodeNameNetwork::new();
+        for &node in nodes {
+            net.add_node(node.to_string()).unwrap();
+        }
+        for &(a, b) in edges {
+            net.add_edge(&a.to_string(), &b.to_string()).unwrap();
+        }
+        net
+    };
+    let nodes = ["A", "B", "C"];
+    let parallel = network(&nodes, &[("A", "B"), ("A", "B")]);
+    let chain = network(&nodes, &[("A", "B"), ("B", "C")]);
+    assert!(!parallel.same_topology(&chain));
+    assert!(!chain.same_topology(&parallel));
+    assert!(parallel.same_topology(&parallel));
+
+    let left = network(&nodes, &[("A", "B"), ("A", "B"), ("B", "C")]);
+    let right = network(&["C", "B", "A"], &[("C", "B"), ("B", "A"), ("C", "B")]);
+    assert!(left.same_topology(&right));
+    assert!(right.same_topology(&left));
+    assert!(!left.same_topology(&chain)); // Total multiplicity still matters.
+
+    let loops = network(&nodes, &[("A", "A"), ("B", "C")]);
+    let reversed = network(&["C", "A", "B"], &[("C", "B"), ("A", "A")]);
+    assert!(loops.same_topology(&reversed));
+    assert!(!loops.same_topology(&chain));
+    assert!(!parallel.same_topology(&network(&["A", "B"], &[("A", "B"), ("A", "B")])));
+    assert!(network(&[], &[]).same_topology(&network(&[], &[])));
+}
+
+#[test]
 fn test_euler_tour_chain() {
     // Chain: A - B - C
     let mut net: NodeNameNetwork<String> = NodeNameNetwork::new();

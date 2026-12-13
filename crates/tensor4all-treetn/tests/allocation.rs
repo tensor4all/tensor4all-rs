@@ -80,6 +80,23 @@ fn measure_requested_bytes<R>(body: impl FnOnce() -> R) -> (R, usize) {
     (result, after.saturating_sub(before))
 }
 
+#[test]
+fn same_topology_does_not_allocate() {
+    let mut left = tensor4all_treetn::NodeNameNetwork::new();
+    let mut right = tensor4all_treetn::NodeNameNetwork::new();
+    for node in 0..60 {
+        left.add_node(node).unwrap();
+        right.add_node(59 - node).unwrap();
+    }
+    for node in 1..60 {
+        left.add_edge(&(node - 1), &node).unwrap();
+        right.add_edge(&node, &(node - 1)).unwrap();
+    }
+    let (equal, count) = measure(|| left.same_topology(&right));
+    assert!(equal);
+    assert_eq!(count, 0);
+}
+
 /// Builds a chain of `n_sites` rank-3 cores with the requested bond
 /// dimension, matching the Guard's 16-site floating-zone fixture shape.
 fn chain_fixture(n_sites: usize, bond_dim: usize) -> (TreeTN<IdxTensor, usize>, Vec<DynIndex>) {
