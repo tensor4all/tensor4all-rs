@@ -42,6 +42,7 @@ tensor4all-tensorbackend = { path = "../tensor4all-tensorbackend", default-featu
 tensor4all-simplett = { path = "../tensor4all-simplett", optional = true, default-features = false }
 quanticsgrids.workspace = true
 num-complex.workspace = true
+rustc-hash.workspace = true
 num-traits = { workspace = true, optional = true }
 thiserror.workspace = true
 num-bigint = { version = "0.4", optional = true }

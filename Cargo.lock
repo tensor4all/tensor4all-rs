@@ -2613,6 +2613,7 @@ dependencies = [
  "quanticsgrids",
  "rand",
  "rand_chacha",
+ "rustc-hash",
  "sprs",
  "tensor4all-core",
  "tensor4all-interpolativeqtt",

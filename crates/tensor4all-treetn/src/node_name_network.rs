@@ -666,26 +666,25 @@ where
             }
         }
 
-        // Check every edge in `self` exists in `other` and vice versa (zero-allocation).
-        // Checking both directions preserves exact equivalence even if parallel edges exist.
+        // Check every edge in `self` has the exact same multiplicity in `other` (zero-allocation).
+        // Combined with `self.edge_count() == other.edge_count()`, matching per-pair multiplicity
+        // for every edge of `self` guarantees exact multigraph topology equality.
         for edge in self_graph.edge_references() {
             let (Some(u_name), Some(v_name)) =
                 (self.node_name(edge.source()), self.node_name(edge.target()))
             else {
                 return false;
             };
-            if other.graph.edge_weight(u_name, v_name).is_none() {
-                return false;
-            }
-        }
-        for edge in other_graph.edge_references() {
-            let (Some(u_name), Some(v_name)) = (
-                other.node_name(edge.source()),
-                other.node_name(edge.target()),
-            ) else {
+            let (Some(u_other), Some(v_other)) =
+                (other.node_index(u_name), other.node_index(v_name))
+            else {
                 return false;
             };
-            if self.graph.edge_weight(u_name, v_name).is_none() {
+            if self_graph
+                .edges_connecting(edge.source(), edge.target())
+                .count()
+                != other_graph.edges_connecting(u_other, v_other).count()
+            {
                 return false;
             }
         }

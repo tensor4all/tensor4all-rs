@@ -208,11 +208,11 @@ where
     pub fn compute_merged_bond_indices(
         &self,
         other: &Self,
-    ) -> std::result::Result<FxHashMap<(V, V), MergedBondInfo>, TreeTNOperationError>
+    ) -> std::result::Result<std::collections::HashMap<(V, V), MergedBondInfo>, TreeTNOperationError>
     where
         V: Ord,
     {
-        let mut result = FxHashMap::default();
+        let mut result = std::collections::HashMap::new();
 
         for edge in self.graph.graph().edge_indices() {
             let (src, tgt) = self
