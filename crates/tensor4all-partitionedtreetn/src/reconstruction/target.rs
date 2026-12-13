@@ -7,14 +7,15 @@ use std::{
 
 use hataori::{map_in_lanes, MapInError};
 use hataori_tenferro::TenferroLanes;
-use tensor4all_core::{IdxTensor, IndexLike, SvdTruncationPolicy};
+use tensor4all_core::{AnyScalar, IdxTensor, IndexLike, SvdTruncationPolicy};
 use tensor4all_tensorbackend::{explicit::Session, ExecutionEngine};
 use tensor4all_treetn::{
     apply_linear_operator_certified_to_indices,
     apply_linear_operator_certified_to_indices_on_session, apply_linear_operator_to_indices,
-    apply_linear_operator_to_indices_on_session, contraction::ContractionOptions, partial_contract,
-    ApplyOptions, LinearOperator, PartialContractionSpec, RestructureOptions, SiteIndexNetwork,
-    TreeTN, TruncationOptions,
+    apply_linear_operator_to_indices_on_session,
+    apply_linear_operator_to_indices_with_overlap_on_session, contraction::ContractionOptions,
+    partial_contract, ApplyOptions, LinearOperator, PartialContractionSpec, RestructureOptions,
+    SiteIndexNetwork, TreeTN, TruncationOptions,
 };
 
 use super::application::{certified_failure, LeafApplication, PreparedLeafApplication};
@@ -65,8 +66,8 @@ where
     /// Image retaining only the patch's spectator constraints.
     pub(super) image: SubDomainTreeTN<V>,
     /// Application error of `image`: zero for the exact application, the
-    /// measured deviation from it for a measured one, and the proved bound for a
-    /// certified one.
+    /// measured deviation from it for a measured one, the proved bound for a
+    /// certified one, and the overlap-measured error for an isometric one.
     pub(super) error: f64,
 }
 
@@ -842,11 +843,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         // The same centers as the serial schedule: a different zip-up center
         // gives the same tensor with larger bonds. A certified application
         // forms no exact image and gates its own memory.
-        let centers = Self::exact_term_centers(
-            &terms,
-            &operator,
-            !matches!(application, LeafApplication::Certified { .. }),
-        )?;
+        let centers = Self::exact_term_centers(&terms, &operator, application.forms_exact_image())?;
         let scale = finite(amplification * self.scale)?;
         let application = application.prepare(scale, terms.len())?;
         let mut images = Vec::with_capacity(terms.len());
@@ -893,11 +890,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         } = run_on_one_lane(lanes, |session| {
             self.prepare_subset_operator_on_session(center, operator, &target, options, session)
         })?;
-        let centers = Self::exact_term_centers(
-            &terms,
-            &operator,
-            !matches!(application, LeafApplication::Certified { .. }),
-        )?;
+        let centers = Self::exact_term_centers(&terms, &operator, application.forms_exact_image())?;
         let scale = finite(amplification * self.scale)?;
         let application = application.prepare(scale, terms.len())?;
         let images = run_bounded_jobs_on_lanes(
@@ -995,11 +988,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         let terms = preimage.materialize_terms(center)?;
         // The certified application forms no exact image; it estimates and
         // gates its own memory, and supports chains only.
-        let centers = Self::exact_term_centers(
-            &terms,
-            &operator,
-            !matches!(application, LeafApplication::Certified { .. }),
-        )?;
+        let centers = Self::exact_term_centers(&terms, &operator, application.forms_exact_image())?;
         let application = application.prepare(scale, terms.len())?;
         let mut images = Vec::with_capacity(preimage.patches.len());
         for (term, term_center) in terms.into_iter().zip(centers) {
@@ -1034,6 +1023,11 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
                     let approximate = apply_with(requested.clone())?;
                     let mut difference = exact.axpby(1.0, &approximate, -1.0)?;
                     (approximate, finite(difference.norm()?)?)
+                }
+                PreparedLeafApplication::Isometric { .. } => {
+                    return Err(invalid(
+                        "OperatorApplication::Isometric needs an explicit execution engine; use schedule_merge_refine",
+                    ));
                 }
                 PreparedLeafApplication::Exact => (apply_with(exact_options)?, 0.0),
             };
@@ -1312,6 +1306,15 @@ where
             let error = MergeExecution::Session(session).difference_norm(&exact, &approximate)?;
             (approximate, error)
         }
+        PreparedLeafApplication::Isometric { options, budget } => apply_isometric_fit_on_session(
+            operator,
+            term.data(),
+            input_pairs,
+            output_pairs,
+            options,
+            budget,
+            session,
+        )?,
         PreparedLeafApplication::Exact => {
             (apply_with(exact_apply_options(term_center), session)?, 0.0)
         }
@@ -1324,6 +1327,99 @@ where
         )?,
         source,
         error,
+    })
+}
+
+/// Fit attempts after the first one before an isometric leaf is refused.
+const ISOMETRIC_FIT_RETRIES: usize = 6;
+/// Factor applied to the SVD threshold on every isometric retry.
+const ISOMETRIC_RETRY_THRESHOLD_FACTOR: f64 = 0.1;
+/// Zip-up start cap of an isometric fit whose options set neither cap.
+const ISOMETRIC_DEFAULT_START_CAP: usize = 8;
+/// Multiple of `f64::EPSILON` charged for the cancellation in
+/// `||x||^2 + ||y||^2 - 2 Re <y|A|x>`.
+const ISOMETRIC_ROUNDOFF_FACTOR: f64 = 64.0;
+
+/// The error `||A x - y||` of a fit `y` of an isometry `A`, from
+/// `||x||^2 + ||y||^2 - 2 Re <y|A|x>` plus a roundoff charge for the
+/// cancellation, so a negative or tiny difference is never read as zero.
+fn isometric_residual(input_norm: f64, output_norm: f64, overlap: AnyScalar) -> Result<f64> {
+    let input_sq = input_norm * input_norm;
+    let output_sq = output_norm * output_norm;
+    let squared = input_sq + output_sq - 2.0 * overlap.real();
+    let roundoff = ISOMETRIC_ROUNDOFF_FACTOR
+        * f64::EPSILON
+        * (input_sq + output_sq + 2.0 * overlap.real().abs());
+    finite((squared.max(0.0) + roundoff).sqrt())
+}
+
+/// Fit `operator` to `state` within `budget`, measuring each attempt's error
+/// from its overlap under the caller's isometry assertion.
+///
+/// The first attempt takes the caller's SVD policy, or by default a relative
+/// discarded-tail threshold of `budget / (||x|| sqrt(edges))`, and the
+/// caller's start cap (`initial_max_bond_dim`, else `max_bond_dim`, else
+/// [`ISOMETRIC_DEFAULT_START_CAP`]). Each retry tightens the threshold by
+/// [`ISOMETRIC_RETRY_THRESHOLD_FACTOR`] and doubles the start cap, which never
+/// exceeds `max_bond_dim`. Returns the image and its measured error.
+pub(super) fn apply_isometric_fit_on_session<V>(
+    operator: &LinearOperator<IdxTensor, V>,
+    state: &TreeTN<IdxTensor, V>,
+    input_pairs: &[(DynIndex, DynIndex)],
+    output_pairs: &[(DynIndex, DynIndex)],
+    options: &ApplyOptions<V>,
+    budget: f64,
+    session: &mut Session<'_>,
+) -> Result<(TreeTN<IdxTensor, V>, f64)>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let input_norm = finite(state.clone().norm_on_session(session).map_err(merging)?)?;
+    let edges = state.node_count().saturating_sub(1).max(1) as f64;
+    let base_policy = options.svd_policy.unwrap_or_else(|| {
+        let threshold =
+            (budget / input_norm.max(f64::MIN_POSITIVE) / edges.sqrt()).max(f64::MIN_POSITIVE);
+        SvdTruncationPolicy::new(threshold).with_discarded_tail_sum()
+    });
+    let base_start = options
+        .initial_max_bond_dim
+        .or(options.max_bond_dim)
+        .unwrap_or(ISOMETRIC_DEFAULT_START_CAP)
+        .max(1);
+    let mut residual = f64::INFINITY;
+    for attempt in 0..=ISOMETRIC_FIT_RETRIES {
+        let growth = 1_usize.checked_shl(attempt as u32).unwrap_or(usize::MAX);
+        let mut start = base_start.saturating_mul(growth);
+        if let Some(cap) = options.max_bond_dim {
+            start = start.min(cap);
+        }
+        let mut policy = base_policy;
+        policy.threshold *= ISOMETRIC_RETRY_THRESHOLD_FACTOR.powi(attempt as i32);
+        let attempt_options = ApplyOptions {
+            initial_max_bond_dim: Some(start),
+            svd_policy: Some(policy),
+            ..options.clone()
+        };
+        let (image, overlap) = apply_linear_operator_to_indices_with_overlap_on_session(
+            operator,
+            state,
+            input_pairs,
+            output_pairs,
+            attempt_options,
+            session,
+        )
+        .map_err(|error| PartitionedTreeTNError::tree(format!("isometric fit: {error}")))?;
+        let output_norm = finite(image.clone().norm_on_session(session).map_err(merging)?)?;
+        residual = isometric_residual(input_norm, output_norm, overlap)?;
+        if residual <= budget {
+            return Ok((image, residual));
+        }
+    }
+    Err(PartitionedTreeTNError::IsometricBudgetUnreachable {
+        operation: "isometric operator application",
+        residual,
+        budget,
+        attempts: ISOMETRIC_FIT_RETRIES + 1,
     })
 }
 

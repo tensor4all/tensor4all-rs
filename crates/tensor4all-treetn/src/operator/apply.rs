@@ -73,7 +73,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use tensor4all_core::{
-    DynIndex, IdxTensor, IndexLike, SvdTruncationPolicy, TensorIndex, TensorLike,
+    AnyScalar, DynIndex, IdxTensor, IndexLike, SvdTruncationPolicy, TensorIndex, TensorLike,
 };
 
 use super::index_mapping::IndexMapping;
@@ -113,6 +113,7 @@ use crate::treetn::TreeTN;
 ///
 /// - `method`: [`ContractionMethod::Zipup`] (single-sweep, no iteration)
 /// - `max_bond_dim`: `None` (no rank limit)
+/// - `initial_max_bond_dim`: `None` (Fit starts from a zip-up capped by `max_bond_dim`)
 /// - `svd_policy`: `None` (uses the SVD global default policy)
 /// - `qr_rtol`: `None` (uses the QR global default tolerance)
 /// - `nfullsweeps`: `1` (only used by Fit method)
@@ -161,6 +162,14 @@ pub struct ApplyOptions<V> {
     pub method: ContractionMethod,
     /// Maximum bond dimension for truncation.
     pub max_bond_dim: Option<usize>,
+    /// Fit only: bond cap of the zip-up that starts the fit.
+    ///
+    /// `None` starts from a zip-up capped by [`Self::max_bond_dim`]. A small
+    /// value (for example 8) makes the start cheap; the two-site sweeps that
+    /// follow are bounded by `max_bond_dim` and `svd_policy` only, so they can
+    /// grow the bond past this cap. Ignored by the other methods. `Some(0)` is
+    /// rejected by the fit.
+    pub initial_max_bond_dim: Option<usize>,
     /// Explicit SVD truncation policy.
     pub svd_policy: Option<SvdTruncationPolicy>,
     /// QR-specific relative tolerance.
@@ -190,6 +199,7 @@ impl<V> Default for ApplyOptions<V> {
         Self {
             method: ContractionMethod::Zipup,
             max_bond_dim: None,
+            initial_max_bond_dim: None,
             svd_policy: None,
             qr_rtol: None,
             nfullsweeps: 1,
@@ -205,6 +215,7 @@ impl<V> ApplyOptions<V> {
         ContractionOptions {
             method: self.method,
             max_bond_dim: self.max_bond_dim,
+            initial_max_bond_dim: self.initial_max_bond_dim,
             svd_policy: self.svd_policy,
             qr_rtol: self.qr_rtol,
             nfullsweeps: self.nfullsweeps,
@@ -262,6 +273,24 @@ impl<V> ApplyOptions<V> {
     /// Set maximum bond dimension.
     pub fn with_max_bond_dim(mut self, max_bond_dim: usize) -> Self {
         self.max_bond_dim = Some(max_bond_dim);
+        self
+    }
+
+    /// Set the bond cap of the zip-up that starts a Fit application.
+    ///
+    /// See [`Self::initial_max_bond_dim`]; the later two-site sweeps are not
+    /// bound by it.
+    ///
+    /// # Examples
+    /// ```
+    /// use tensor4all_treetn::ApplyOptions;
+    ///
+    /// let options = ApplyOptions::<usize>::fit().with_initial_max_bond_dim(8);
+    /// assert_eq!(options.initial_max_bond_dim, Some(8));
+    /// assert_eq!(options.max_bond_dim, None);
+    /// ```
+    pub fn with_initial_max_bond_dim(mut self, max_bond_dim: usize) -> Self {
+        self.initial_max_bond_dim = Some(max_bond_dim);
         self
     }
 
@@ -546,44 +575,19 @@ pub(crate) fn apply_linear_operator_on_session<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
-    let center: V = match options.center.as_ref() {
-        Some(center) => {
-            if state.node_index(center).is_none() {
-                return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
-                    "apply_linear_operator_on_session: contraction center {center:?} is not a node of the state"
-                )));
-            }
-            center.clone()
-        }
-        None => state.preferred_contraction_center().ok_or_else(|| {
-            TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
-                "apply_linear_operator_on_session: empty state"
-            ))
-        })?,
-    };
-
-    let state_nodes: HashSet<V> = state.node_names().into_iter().collect();
-    let op_nodes: HashSet<V> = operator.node_names();
-
-    let (full_operator, identity_nodes) = if op_nodes == state_nodes {
-        let operator = if options.method == ContractionMethod::Naive {
-            embed_full_operator_on_state_topology_for_naive(operator, state)?
-        } else {
-            operator.clone()
-        };
-        (operator, IdentityNodes::new())
-    } else if op_nodes.is_subset(&state_nodes) {
-        extend_operator_to_full_space_on_session(operator, state, session)?
-    } else {
-        return Err(anyhow::anyhow!(
-            "Operator nodes {:?} are not a subset of state nodes {:?}",
-            op_nodes,
-            state_nodes
-        )
-        .into());
-    };
-
-    let transformed_state = transform_state_to_input(&full_operator, state)?;
+    let PreparedSessionApplication {
+        center,
+        full_operator,
+        identity_nodes,
+        transformed_state,
+    } = prepare_session_application(
+        operator,
+        state,
+        options.method,
+        options.center.as_ref(),
+        "apply_linear_operator_on_session",
+        session,
+    )?;
 
     let contracted = match options.method {
         ContractionMethod::Naive => crate::treetn::contraction::contract_local_exact_on_session(
@@ -634,6 +638,74 @@ where
 
     let result = transform_output_to_true(&full_operator, contracted)?;
     Ok(result)
+}
+
+/// The state-side preparation shared by the session applications: the
+/// contraction centre, the operator extended to every state node, and the
+/// state rebound to the operator's internal input indices.
+struct PreparedSessionApplication<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
+{
+    center: V,
+    full_operator: LinearOperator<IdxTensor, V>,
+    identity_nodes: IdentityNodes<DynIndex, V>,
+    transformed_state: TreeTN<IdxTensor, V>,
+}
+
+fn prepare_session_application<V>(
+    operator: &LinearOperator<IdxTensor, V>,
+    state: &TreeTN<IdxTensor, V>,
+    method: ContractionMethod,
+    center: Option<&V>,
+    operation: &str,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<PreparedSessionApplication<V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let center: V = match center {
+        Some(center) => {
+            if state.node_index(center).is_none() {
+                return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
+                    "{operation}: contraction center {center:?} is not a node of the state"
+                )));
+            }
+            center.clone()
+        }
+        None => state.preferred_contraction_center().ok_or_else(|| {
+            TreeTNOperationError::invalid_configuration(anyhow::anyhow!("{operation}: empty state"))
+        })?,
+    };
+
+    let state_nodes: HashSet<V> = state.node_names().into_iter().collect();
+    let op_nodes: HashSet<V> = operator.node_names();
+
+    let (full_operator, identity_nodes) = if op_nodes == state_nodes {
+        let operator = if method == ContractionMethod::Naive {
+            embed_full_operator_on_state_topology_for_naive(operator, state)?
+        } else {
+            operator.clone()
+        };
+        (operator, IdentityNodes::new())
+    } else if op_nodes.is_subset(&state_nodes) {
+        extend_operator_to_full_space_on_session(operator, state, session)?
+    } else {
+        return Err(anyhow::anyhow!(
+            "Operator nodes {:?} are not a subset of state nodes {:?}",
+            op_nodes,
+            state_nodes
+        )
+        .into());
+    };
+
+    let transformed_state = transform_state_to_input(&full_operator, state)?;
+    Ok(PreparedSessionApplication {
+        center,
+        full_operator,
+        identity_nodes,
+        transformed_state,
+    })
 }
 
 /// Return a copy of `operator` with selected true indices rebound explicitly.
@@ -882,6 +954,138 @@ where
             message: format_anyhow_error(anyhow::Error::new(error)),
         }
     })
+}
+
+/// Fit `operator` applied to `state` and return the fitted image `y` together
+/// with the overlap `<y | A | x>`, without forming the exact image `A x`.
+///
+/// The fit runs exactly as [`apply_linear_operator_to_indices_on_session`] with
+/// [`ApplyOptions::fit`] options. The overlap is then contracted from the
+/// three networks (`y`, the operator and `x`), one environment per node, at
+/// about the cost of one fit sweep. When the caller knows that `A` is an
+/// isometry (`A^H A = I`), the squared application error follows from it:
+/// `||A x - y||^2 = ||x||^2 + ||y||^2 - 2 Re <y | A | x>`. The overlap is exact
+/// for the stored operator up to floating-point roundoff; how far a compressed
+/// operator is from an isometry is outside it. The subtraction cancels, so the
+/// error it yields is resolved only down to about `sqrt(f64::EPSILON) * ||x||`.
+///
+/// # Arguments
+/// * `operator` - Operator to apply.
+/// * `state` - Input network `x`.
+/// * `input_pairs` - `(operator true input index, state index)` bindings.
+/// * `output_pairs` - `(operator true output index, desired output index)` bindings.
+/// * `options` - Fit options; `method` must be [`ContractionMethod::Fit`].
+/// * `session` - Caller-owned execution session used for every contraction.
+///
+/// # Returns
+/// The fitted image `y` and the scalar `<y | A | x>`.
+///
+/// # Errors
+/// Returns [`LinearOperatorIndexApplyError::BindIndices`] for invalid bindings
+/// and [`LinearOperatorIndexApplyError::ApplyFailed`] when `options.method` is
+/// not [`ContractionMethod::Fit`], or when the fit or the overlap contraction
+/// fails.
+///
+/// # Examples
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
+/// use tensor4all_treetn::{
+///     apply_linear_operator_to_indices_with_overlap_on_session, ApplyOptions,
+///     IndexMapping, LinearOperator, TreeTN,
+/// };
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let site = DynIndex::new_dyn(2);
+/// let state = TreeTN::<IdxTensor, usize>::from_tensors(
+///     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0])?],
+///     vec![0],
+/// )?;
+/// // A swap of the two basis states: an isometry.
+/// let (input, output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+/// let mpo = TreeTN::<IdxTensor, usize>::from_tensors(
+///     vec![IdxTensor::from_dense(
+///         vec![input.clone(), output.clone()],
+///         vec![0.0, 1.0, 1.0, 0.0],
+///     )?],
+///     vec![0],
+/// )?;
+/// let (true_in, true_out) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+/// let operator = LinearOperator::new(
+///     mpo,
+///     [(0, IndexMapping { true_index: true_in.clone(), internal_index: input })].into(),
+///     [(0, IndexMapping { true_index: true_out.clone(), internal_index: output })].into(),
+/// );
+/// let mut engine = CpuEngine::serial();
+/// let mut session = Session::new(&mut engine);
+/// let (image, overlap) = apply_linear_operator_to_indices_with_overlap_on_session(
+///     &operator,
+///     &state,
+///     &[(true_in, site.clone())],
+///     &[(true_out, site.clone())],
+///     ApplyOptions::fit(),
+///     &mut session,
+/// )?;
+/// // The image is (4, 3), so <y | A | x> = ||x||^2 = 25 and the error is zero.
+/// assert!((overlap.real() - 25.0).abs() < 1e-12);
+/// let dense = image.to_dense()?;
+/// let expected = IdxTensor::from_dense(vec![site], vec![4.0, 3.0])?;
+/// assert!(dense.distance(&expected)? < 1e-12);
+/// # Ok(())
+/// # }
+/// ```
+pub fn apply_linear_operator_to_indices_with_overlap_on_session<V>(
+    operator: &LinearOperator<IdxTensor, V>,
+    state: &TreeTN<IdxTensor, V>,
+    input_pairs: &[(DynIndex, DynIndex)],
+    output_pairs: &[(DynIndex, DynIndex)],
+    options: ApplyOptions<V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<(TreeTN<IdxTensor, V>, AnyScalar), LinearOperatorIndexApplyError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let rebound = bind_linear_operator_indices(operator, input_pairs, output_pairs)?;
+    let failed = |error: TreeTNOperationError| LinearOperatorIndexApplyError::ApplyFailed {
+        message: format_anyhow_error(anyhow::Error::new(error)),
+    };
+    if options.method != ContractionMethod::Fit {
+        return Err(failed(TreeTNOperationError::invalid_configuration(
+            anyhow::anyhow!(
+                "apply_linear_operator_to_indices_with_overlap_on_session requires ContractionMethod::Fit"
+            ),
+        )));
+    }
+    let PreparedSessionApplication {
+        center,
+        full_operator,
+        identity_nodes,
+        transformed_state,
+    } = prepare_session_application(
+        &rebound,
+        state,
+        options.method,
+        options.center.as_ref(),
+        "apply_linear_operator_to_indices_with_overlap_on_session",
+        session,
+    )
+    .map_err(failed)?;
+    let (contracted, overlap) =
+        crate::treetn::contraction::contract_fit_on_session_with_identity_nodes_and_overlap(
+            &transformed_state,
+            full_operator.mpo(),
+            &center,
+            options.into_contraction_options(),
+            &identity_nodes,
+            session,
+        )
+        .map_err(failed)?;
+    let image = transform_output_to_true(&full_operator, contracted).map_err(|error| {
+        LinearOperatorIndexApplyError::ApplyFailed {
+            message: format_anyhow_error(error),
+        }
+    })?;
+    Ok((image, overlap))
 }
 
 /// Apply a linear operator to state indices selected by numbered tags.

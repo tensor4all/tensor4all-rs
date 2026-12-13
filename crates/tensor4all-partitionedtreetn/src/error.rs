@@ -237,6 +237,33 @@ pub enum PartitionedTreeTNError {
         limit_bytes: usize,
     },
 
+    /// An [`OperatorApplication::Isometric`](crate::reconstruction::OperatorApplication::Isometric)
+    /// leaf application could not bring its measured error within its share
+    /// of the allowance, even after its retries tightened the truncation and
+    /// raised the zip-up start cap.
+    ///
+    /// The measured error is `sqrt(||x||^2 + ||y||^2 - 2 Re <y|A|x>)` plus a
+    /// roundoff term, so it cannot resolve errors below about
+    /// `sqrt(f64::EPSILON) * ||x||`; a share near that floor fails here.
+    ///
+    /// # Remedy
+    /// Raise the application share or the tolerance, or use a finer input
+    /// partition, whose leaves have smaller norms.
+    #[error(
+        "{operation}: a leaf's measured error {residual:e} stays above its budget {budget:e} \
+         after {attempts} attempts; raise the share or the tolerance, or use finer patches"
+    )]
+    IsometricBudgetUnreachable {
+        /// Operation whose application was refused.
+        operation: &'static str,
+        /// Measured error of the last attempt.
+        residual: f64,
+        /// The leaf's (or pass's) error budget.
+        budget: f64,
+        /// Number of fit attempts made.
+        attempts: usize,
+    },
+
     /// The automatic refinement of differing patch layouts in
     /// [`PartitionedTreeTN::add`](crate::PartitionedTreeTN::add),
     /// [`PartitionedTreeTN::add_truncated`](crate::PartitionedTreeTN::add_truncated),

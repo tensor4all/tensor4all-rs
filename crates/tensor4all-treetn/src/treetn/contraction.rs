@@ -4079,6 +4079,44 @@ where
     }
 }
 
+/// Fit `tn_a` times `tn_b` and also return `<C | A B>` for the fitted `C`.
+///
+/// See [`super::fit::contract_fit_on_session_with_identity_nodes_and_overlap`].
+pub(crate) fn contract_fit_on_session_with_identity_nodes_and_overlap<V>(
+    tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
+    tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
+    center: &V,
+    options: ContractionOptions,
+    identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<
+    (
+        TreeTN<tensor4all_core::IdxTensor, V>,
+        tensor4all_core::AnyScalar,
+    ),
+    TreeTNOperationError,
+>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    validate_contract_options(&options)?;
+    if options.method != ContractionMethod::Fit {
+        return Err(TreeTNOperationError::invalid_configuration(
+            anyhow::anyhow!(
+                "contract_fit_on_session_with_identity_nodes_and_overlap requires ContractionMethod::Fit"
+            ),
+        ));
+    }
+    super::fit::contract_fit_on_session_with_identity_nodes_and_overlap(
+        tn_a,
+        tn_b,
+        center,
+        fit_options_from(&options),
+        identity_nodes,
+        session,
+    )
+}
+
 pub(crate) fn contract_fit_on_session_with_identity_nodes<V>(
     tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
     tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,

@@ -39,7 +39,7 @@ use tensor4all_core::{
     print_and_reset_contract_profile, print_and_reset_native_einsum_profile,
     reset_contract_profile, reset_native_einsum_profile, sort_indices_deterministic, AnyScalar,
     Canonical, DynIndex, FactorizeAlg, FactorizeOptions, IdxTensor, IndexLike, SvdTruncationPolicy,
-    TensorLike,
+    TensorConstructionLike, TensorLike,
 };
 
 use num_complex::Complex64;
@@ -2286,6 +2286,123 @@ where
         &shared,
         &session_cell,
     )
+}
+
+/// Fit `tn_a` times `tn_b` on `session` and contract `<C | A B>` for the
+/// fitted network `C`.
+///
+/// The overlap is contracted from the three networks without forming `A B`:
+/// one environment per node, rooted at the smallest node name and folded in a
+/// fixed post order, so the result is deterministic. Its cost is about one fit
+/// sweep.
+pub(super) fn contract_fit_on_session_with_identity_nodes_and_overlap<V>(
+    tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
+    tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
+    center: &V,
+    options: FitContractionOptions,
+    identity_nodes: &IdentityNodes<tensor4all_core::DynIndex, V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<(TreeTN<tensor4all_core::IdxTensor, V>, AnyScalar), TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let session_cell = std::cell::RefCell::new(session);
+    let shared = super::contraction::SharedSessionLeaves::new(&session_cell);
+    let fitted = contract_fit_on_session_with_leaves(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        identity_nodes,
+        Box::new(shared),
+        &shared,
+        &session_cell,
+    )?;
+    let overlap = contract_fit_target_overlap(tn_a, tn_b, &fitted, &shared)
+        .map_err(TreeTNOperationError::from)?;
+    Ok((fitted, overlap))
+}
+
+/// Contract `<C | A B>` exactly from the three networks, without forming `A B`.
+fn contract_fit_target_overlap<V>(
+    tn_a: &TreeTN<IdxTensor, V>,
+    tn_b: &TreeTN<IdxTensor, V>,
+    tn_c: &TreeTN<IdxTensor, V>,
+    leaves: &dyn LeafOps<IdxTensor>,
+) -> Result<AnyScalar>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    if !tn_a.same_topology(tn_b) || !tn_a.same_topology(tn_c) {
+        anyhow::bail!("fit target overlap requires matching tree topologies");
+    }
+    let network = tn_c.site_index_network();
+    let root = tn_c
+        .node_names()
+        .into_iter()
+        .min()
+        .ok_or_else(|| anyhow::anyhow!("fit target overlap requires a nonempty tree"))?;
+    let post_order = network
+        .post_order_dfs(&root)
+        .ok_or_else(|| anyhow::anyhow!("fit target overlap could not traverse the tree"))?;
+
+    // Parent of every node toward the root; children in ascending name order.
+    let mut parent_of: HashMap<V, V> = HashMap::new();
+    let mut children_of: HashMap<V, Vec<V>> = HashMap::new();
+    let mut stack = vec![root.clone()];
+    let mut seen: HashSet<V> = HashSet::from([root.clone()]);
+    while let Some(node) = stack.pop() {
+        let mut neighbors: Vec<V> = network.neighbors(&node).collect();
+        neighbors.sort();
+        for neighbor in neighbors {
+            if seen.insert(neighbor.clone()) {
+                parent_of.insert(neighbor.clone(), node.clone());
+                children_of
+                    .entry(node.clone())
+                    .or_default()
+                    .push(neighbor.clone());
+                stack.push(neighbor);
+            }
+        }
+    }
+
+    let mut environments: HashMap<V, IdxTensor> = HashMap::new();
+    let take_children = |node: &V, environments: &mut HashMap<V, IdxTensor>| {
+        children_of
+            .get(node)
+            .map(|children| {
+                children
+                    .iter()
+                    .map(|child| {
+                        environments.remove(child).ok_or_else(|| {
+                            anyhow::anyhow!("fit target overlap is missing a child environment")
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .unwrap_or_else(|| Ok(Vec::new()))
+    };
+    for node in post_order.iter().filter(|node| **node != root) {
+        let parent = parent_of
+            .get(node)
+            .ok_or_else(|| anyhow::anyhow!("fit target overlap is missing a parent node"))?;
+        let child_envs = take_children(node, &mut environments)?;
+        let env =
+            compute_single_node_environment(node, parent, tn_a, tn_b, tn_c, &child_envs, leaves)?;
+        environments.insert(node.clone(), env);
+    }
+    let child_envs = take_children(&root, &mut environments)?;
+    if !environments.is_empty() {
+        anyhow::bail!("fit target overlap left unused environments");
+    }
+    let a = tensor_at_node(tn_a, &root, "tn_a")?;
+    let b = tensor_at_node(tn_b, &root, "tn_b")?;
+    let c_conj = leaves.conj(tensor_at_node(tn_c, &root, "tn_c")?)?;
+    let mut refs: Vec<&IdxTensor> = vec![a, b, &c_conj];
+    refs.extend(child_envs.iter());
+    contract_fit_tensor_refs(&refs, leaves)?
+        .to_scalar()
+        .map_err(anyhow::Error::from)
 }
 
 #[allow(clippy::too_many_arguments)] // The identity-node set scopes the partial-operator path.

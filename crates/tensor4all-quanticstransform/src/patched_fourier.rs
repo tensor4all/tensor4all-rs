@@ -12,11 +12,11 @@ use std::{
 use tensor4all_core::{DynIndex, IndexLike};
 use tensor4all_partitionedtreetn::{
     reconstruction::{
-        schedule_merge_refine, schedule_merge_refine_certified_product,
-        schedule_merge_refine_certified_product_on_lanes, schedule_merge_refine_on_lanes,
-        schedule_merge_refine_uniform_on_lanes, AxisOrder, CoordinateGroup, MergeRefineOptions,
-        MergeRefineResult, OperatorApplication, OutputRegion, ReconstructionTarget,
-        ReconstructionTolerance, SubsetOperatorOptions, UniformMergeRefineOptions,
+        schedule_merge_refine, schedule_merge_refine_on_lanes, schedule_merge_refine_product,
+        schedule_merge_refine_product_on_lanes, schedule_merge_refine_uniform_on_lanes, AxisOrder,
+        CoordinateGroup, MergeRefineOptions, MergeRefineResult, OperatorApplication, OutputRegion,
+        ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
+        UniformMergeRefineOptions,
     },
     PartitionedTreeTN, PartitionedTreeTNError, TenferroLanes,
 };
@@ -79,9 +79,10 @@ impl<V> Default for PatchedFourierOptions<V> {
 ///
 /// The front end derives physical path order and coordinate groups, builds the
 /// per-axis operators specified by `options` and delegates to the merge-refine
-/// scheduler. A normalized multi-axis transform with certified application
-/// applies those operators sequentially to each patch, sharing its allowance
-/// across axes. Other applications construct their exact layout product (see
+/// scheduler. A normalized multi-axis transform with certified or isometric
+/// application applies those operators sequentially to each patch, sharing its
+/// allowance across axes. Other applications construct their exact layout
+/// product (see
 /// [`quantics_fourier_operator_multiaxis`](crate::quantics_fourier_operator_multiaxis)).
 /// It never globally sums patches.
 /// The caller's host engine `exec` computes the input scale, constructs the
@@ -122,6 +123,10 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// final-output units. When a tight factor bound cannot be obtained within
 /// memory limits or amplification makes a pass budget unreachable, the front
 /// end falls back to the single fused operator.
+/// [`OperatorApplication::Isometric`] requires `options.normalize`, asserts
+/// that every normalized axis factor is an isometry, and never falls back to
+/// the fused operator: its pass errors add, and each is measured from the fit
+/// overlap, excluding the constructed Fourier MPO's own isometry defect.
 /// `options.max_bond_dim` limits per-axis construction, not exact layout
 /// restructuring. No total exact-DFT error bound is promised.
 /// Tolerance-driven merges do not impose a hard peak-memory ceiling: the default
@@ -267,14 +272,27 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let (selection, layout) = patched_path_layout(state, center, axes, &patched.merge_refine)?;
+    let isometric = matches!(
+        patched.merge_refine.application,
+        OperatorApplication::Isometric { .. }
+    );
+    if isometric && !options.normalize {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "patched_fourier_transform",
+            reason:
+                "OperatorApplication::Isometric requires a normalized (unitary) Fourier transform",
+        }
+        .into());
+    }
     let preimage =
         execution.with_engine(|exec| Ok(ReconstructionTarget::from_partition(state, exec)?))?;
     let mut schedule = patched.merge_refine.clone();
     schedule.coordinate_groups = Some(axes.iter().cloned().map(CoordinateGroup::new).collect());
-    if axes.len() >= 2
-        && options.normalize
-        && let OperatorApplication::Certified { memory_limit, .. } = schedule.application
-    {
+    let certified_memory_limit = match schedule.application {
+        OperatorApplication::Certified { memory_limit, .. } => Some(memory_limit),
+        _ => None,
+    };
+    if axes.len() >= 2 && options.normalize && (isometric || certified_memory_limit.is_some()) {
         let (axis_selections, axis_layouts) =
             split_axis_selections_and_layouts(&selection, &layout, axes.len());
         let operators = execution.with_engine(|exec| {
@@ -294,18 +312,21 @@ where
         // factor fits comfortably within the defect budget (~512 MiB for chain
         // defect contraction) or the caller set a tighter memory limit that
         // should still fire normally.
-        let economical_bounds = memory_limit < (512 << 20)
-            || operators[1..]
-                .iter()
-                .zip(&axis_layouts[1..])
-                .all(|(operator, axis_layout)| {
-                    let b = operator.mpo().link_dims().into_iter().max().unwrap_or(1) as u128;
-                    let b2 = b.saturating_mul(b).saturating_add(1);
-                    let est = (axis_layout.len() as u128)
-                        .saturating_mul(128)
-                        .saturating_mul(b2.saturating_mul(b2));
-                    est <= (512 << 20)
-                });
+        // An isometric product needs no factor bounds.
+        let economical_bounds = certified_memory_limit.is_none_or(|memory_limit| {
+            memory_limit < (512 << 20)
+                || operators[1..]
+                    .iter()
+                    .zip(&axis_layouts[1..])
+                    .all(|(operator, axis_layout)| {
+                        let b = operator.mpo().link_dims().into_iter().max().unwrap_or(1) as u128;
+                        let b2 = b.saturating_mul(b).saturating_add(1);
+                        let est = (axis_layout.len() as u128)
+                            .saturating_mul(128)
+                            .saturating_mul(b2.saturating_mul(b2));
+                        est <= (512 << 20)
+                    })
+        });
         if economical_bounds {
             let factors: Vec<_> = operators
                 .iter()
@@ -316,7 +337,7 @@ where
                 unitary: options.normalize,
             };
             let result = match &mut *execution {
-                FourierExecution::Engine(exec) => schedule_merge_refine_certified_product(
+                FourierExecution::Engine(exec) => schedule_merge_refine_product(
                     &preimage,
                     center,
                     &factors,
@@ -326,7 +347,7 @@ where
                     &schedule,
                     *exec,
                 ),
-                FourierExecution::Lanes(lanes) => schedule_merge_refine_certified_product_on_lanes(
+                FourierExecution::Lanes(lanes) => schedule_merge_refine_product_on_lanes(
                     lanes,
                     &preimage,
                     center,
@@ -339,7 +360,8 @@ where
             };
             match result {
                 Ok(result) => return Ok(result),
-                Err(PartitionedTreeTNError::InvalidOptions { .. }) => {}
+                // Only a certified product falls back to the fused operator.
+                Err(PartitionedTreeTNError::InvalidOptions { .. }) if !isometric => {}
                 Err(error) => return Err(error.into()),
             }
         }

@@ -1,0 +1,502 @@
+//! The isometric operator application of `schedule_merge_refine` (#184).
+//!
+//! `OperatorApplication::Isometric` fits every input leaf and charges the error
+//! measured from the overlap `<y | A | x>`, which equals `||A x - y||` when `A`
+//! is an isometry. These tests apply a Householder reflection
+//! `I - 2 v v^H / |v|^2` with a product vector `v`, a unitary chain operator of
+//! bond 2, and compare the scheduled result with the dense product, check that
+//! the lane schedules are bitwise identical to the serial one, and check the
+//! option validation and the budget failure.
+
+use std::collections::HashMap;
+
+use num_complex::Complex64;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, IndexLike, TensorElement};
+use tensor4all_partitionedtreetn::{
+    reconstruction::*, PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
+    TenferroLanes, TreeTN,
+};
+use tensor4all_tensorbackend::CpuEngine;
+use tensor4all_treetn::{ApplyOptions, IndexMapping, LinearOperator};
+
+use crate::subset_operator_exact::{complex, dense_reference, random_tree, real};
+
+/// A scalar type the Householder operator can be written in.
+trait Entry: TensorElement + Copy {
+    fn from_complex(value: Complex64) -> Self;
+    fn random_vector_entry(random: &mut ChaCha8Rng) -> Complex64;
+}
+
+impl Entry for f64 {
+    fn from_complex(value: Complex64) -> Self {
+        value.re
+    }
+    fn random_vector_entry(random: &mut ChaCha8Rng) -> Complex64 {
+        Complex64::new(random.random_range(-1.0..1.0), 0.0)
+    }
+}
+
+impl Entry for Complex64 {
+    fn from_complex(value: Complex64) -> Self {
+        value
+    }
+    fn random_vector_entry(random: &mut ChaCha8Rng) -> Complex64 {
+        Complex64::new(
+            random.random_range(-1.0..1.0),
+            random.random_range(-1.0..1.0),
+        )
+    }
+}
+
+/// The Householder reflection `I - 2 P` on the sites `selection.len()` nodes
+/// act on, where `P = p_1 (x) ... (x) p_m` and `p_k` projects onto a random
+/// unit vector. Node `k` acts on `selection[k]`; true indices are fresh, as for
+/// `random_operator`, and bound by the scheduler's selection.
+fn householder<T: Entry>(
+    selection: &[DynIndex],
+    random: &mut ChaCha8Rng,
+) -> LinearOperator<IdxTensor, usize> {
+    let count = selection.len();
+    assert!(count >= 2, "the chain form needs two nodes");
+    let internal: Vec<(DynIndex, DynIndex)> = (0..count)
+        .map(|_| (DynIndex::new_dyn(2), DynIndex::new_dyn(2)))
+        .collect();
+    let bonds: Vec<DynIndex> = (1..count).map(|_| DynIndex::new_dyn(2)).collect();
+    let tensors = internal
+        .iter()
+        .enumerate()
+        .map(|(node, (input, output))| {
+            let vector: Vec<Complex64> = (0..2).map(|_| T::random_vector_entry(random)).collect();
+            let norm_sq: f64 = vector.iter().map(Complex64::norm_sqr).sum();
+            // Column-major [input, output, left?, right?].
+            let identity = |i: usize, o: usize| Complex64::new(f64::from(u8::from(i == o)), 0.0);
+            let projector = |i: usize, o: usize| vector[o] * vector[i].conj() / norm_sq;
+            let mut indices = vec![input.clone(), output.clone()];
+            let left = node.checked_sub(1).map(|left| bonds[left].clone());
+            let right = bonds.get(node).cloned();
+            indices.extend(left.clone());
+            indices.extend(right.clone());
+            let mut data = Vec::new();
+            let left_dim = if left.is_some() { 2 } else { 1 };
+            let right_dim = if right.is_some() { 2 } else { 1 };
+            for r in 0..right_dim {
+                for l in 0..left_dim {
+                    for o in 0..2 {
+                        for i in 0..2 {
+                            let value = match (node, left.is_some(), right.is_some()) {
+                                // First node: row (I, -2 p).
+                                (_, false, true) => {
+                                    if r == 0 {
+                                        identity(i, o)
+                                    } else {
+                                        -2.0 * projector(i, o)
+                                    }
+                                }
+                                // Last node: column (I, p).
+                                (_, true, false) => {
+                                    if l == 0 {
+                                        identity(i, o)
+                                    } else {
+                                        projector(i, o)
+                                    }
+                                }
+                                // Middle node: diag(I, p).
+                                _ => match (l, r) {
+                                    (0, 0) => identity(i, o),
+                                    (1, 1) => projector(i, o),
+                                    _ => Complex64::new(0.0, 0.0),
+                                },
+                            };
+                            data.push(T::from_complex(value));
+                        }
+                    }
+                }
+            }
+            IdxTensor::from_dense(indices, data).unwrap()
+        })
+        .collect();
+    let mpo = TreeTN::from_tensors(tensors, (0..count).collect()).unwrap();
+    let mut inputs = HashMap::new();
+    let mut outputs = HashMap::new();
+    for (node, (input, output)) in internal.into_iter().enumerate() {
+        inputs.insert(
+            node,
+            IndexMapping {
+                true_index: DynIndex::new_dyn(input.dim()),
+                internal_index: input,
+            },
+        );
+        outputs.insert(
+            node,
+            IndexMapping {
+                true_index: DynIndex::new_dyn(output.dim()),
+                internal_index: output,
+            },
+        );
+    }
+    LinearOperator::new(mpo, inputs, outputs)
+}
+
+/// A six-node binary chain, a random state of bond 3 split into two prefix
+/// patches on the first selected site, and a Householder reflection on the
+/// first four sites.
+struct Case {
+    state: TreeTN<IdxTensor, usize>,
+    patches: PartitionedTreeTN<usize>,
+    preimage: ReconstructionTarget,
+    operator: LinearOperator<IdxTensor, usize>,
+    selection: Vec<DynIndex>,
+}
+
+fn case<T: Entry>(entry: fn(&mut ChaCha8Rng) -> T) -> Case {
+    let mut random = ChaCha8Rng::seed_from_u64(0x184);
+    let sites: Vec<Vec<DynIndex>> = (0..6).map(|_| vec![DynIndex::new_dyn(2)]).collect();
+    let edges: Vec<(usize, usize)> = (1..6).map(|node| (node - 1, node)).collect();
+    let state = random_tree(&sites, &edges, entry, &mut random);
+    let selection: Vec<DynIndex> = sites[..4].iter().map(|site| site[0].clone()).collect();
+    let operator = householder::<T>(&selection, &mut random);
+    let patch = |value| {
+        SubDomainTreeTN::new(
+            state.clone(),
+            Projector::from_pairs([(selection[0].clone(), value)]).unwrap(),
+        )
+        .unwrap()
+    };
+    let patches = PartitionedTreeTN::from_subdomains(vec![patch(0), patch(1)]).unwrap();
+    let preimage =
+        ReconstructionTarget::from_partition(&patches, &mut CpuEngine::serial()).unwrap();
+    Case {
+        state,
+        patches,
+        preimage,
+        operator,
+        selection,
+    }
+}
+
+fn options(application: OperatorApplication<usize>) -> MergeRefineOptions<usize> {
+    MergeRefineOptions {
+        application,
+        ..Default::default()
+    }
+}
+
+fn schedule(
+    case: &Case,
+    rtol: f64,
+    subset: SubsetOperatorOptions,
+    application: OperatorApplication<usize>,
+) -> Result<MergeRefineResult<usize>, PartitionedTreeTNError> {
+    schedule_merge_refine(
+        &case.preimage,
+        &0,
+        &case.operator,
+        &case.selection,
+        &subset,
+        ReconstructionTolerance { rtol, atol: 0.0 },
+        &options(application),
+        &mut CpuEngine::serial(),
+    )
+}
+
+const UNITARY: SubsetOperatorOptions = SubsetOperatorOptions { unitary: true };
+
+/// The sum of every retained term, as one dense tensor.
+fn dense_result(
+    result: &MergeRefineResult<usize>,
+    template: &TreeTN<IdxTensor, usize>,
+) -> IdxTensor {
+    let mut sum = template.scale(AnyScalar::new_real(0.0)).unwrap();
+    for (_, terms) in result.regions() {
+        for term in terms {
+            sum = sum.add(term.data()).unwrap();
+        }
+    }
+    sum.to_dense().unwrap()
+}
+
+fn dense_bits(tensor: &IdxTensor) -> Vec<u64> {
+    if let Ok(values) = tensor.to_vec::<f64>() {
+        return values.into_iter().map(f64::to_bits).collect();
+    }
+    tensor
+        .to_vec::<Complex64>()
+        .unwrap()
+        .into_iter()
+        .flat_map(|value| [value.re.to_bits(), value.im.to_bits()])
+        .collect()
+}
+
+fn isometric_matches_the_dense_reference<T: Entry>(entry: fn(&mut ChaCha8Rng) -> T) {
+    let case = case(entry);
+    let expected = dense_reference(&case.operator, &case.state, &case.selection);
+    let scale = expected.norm().unwrap();
+    // The reflection is unitary, and the reference scale says so.
+    let input_norm = case.patches.norm().unwrap();
+    assert!((scale - input_norm).abs() <= 1e-12 * input_norm);
+    let exact = schedule(&case, 0.0, UNITARY, OperatorApplication::Exact).unwrap();
+
+    // A loose tolerance truncates; a tight one keeps the error near the floor.
+    for (rtol, share, truncates) in [(0.6, 1.0, true), (1e-5, 1.0, false)] {
+        let application = OperatorApplication::isometric(ApplyOptions::fit(), share);
+        let result = schedule(&case, rtol, UNITARY, application).unwrap();
+        let report = result.report();
+        assert_eq!(report.applied_operator_count, 2);
+        // No rank goal: the application error is the whole bound, and the
+        // leaves' measured errors stay within the application's share.
+        let application_error = report.application_error_bound.unwrap();
+        assert_eq!(application_error, report.error_bound);
+        assert!(
+            report.error_bound <= share * report.absolute_tolerance,
+            "bound {:e} above {share} of {:e}",
+            report.error_bound,
+            report.absolute_tolerance
+        );
+        let error = dense_result(&result, &case.state)
+            .sub(&expected)
+            .unwrap()
+            .norm()
+            .unwrap();
+        // The measurement is exact up to its charged roundoff, so the true
+        // error never exceeds it.
+        assert!(
+            error <= report.error_bound + 1e-12 * scale,
+            "true error {error:e} above the measured error {:e}",
+            report.error_bound
+        );
+        if truncates {
+            // The fit truncated, far above the roundoff charge. (The bound is
+            // the sum of the two leaves' measured errors, so it is compared
+            // with the true error only as an upper bound; the overlap itself
+            // is checked against the exact image in tensor4all-treetn.)
+            assert!(
+                error > 1e-6 * scale,
+                "the loose fit did not truncate: {error:e}, bound {:e}",
+                report.error_bound
+            );
+            assert!(
+                report.max_bond_dim < exact.report().max_bond_dim,
+                "isometric bond {} not below the exact {}",
+                report.max_bond_dim,
+                exact.report().max_bond_dim
+            );
+        }
+    }
+}
+
+#[test]
+fn isometric_schedule_stays_within_its_share_real() {
+    isometric_matches_the_dense_reference(real);
+}
+
+#[test]
+fn isometric_schedule_stays_within_its_share_complex() {
+    isometric_matches_the_dense_reference(complex);
+}
+
+#[test]
+fn isometric_lane_schedules_are_bitwise_identical_to_the_serial_one() {
+    let case = case(real);
+    let mut random = ChaCha8Rng::seed_from_u64(0x185);
+    let left = householder::<f64>(&case.selection[..2], &mut random);
+    let right = householder::<f64>(&case.selection[2..], &mut random);
+    let factors = [
+        (&left, &case.selection[..2]),
+        (&right, &case.selection[2..]),
+    ];
+    let tolerance = ReconstructionTolerance {
+        rtol: 0.3,
+        atol: 0.0,
+    };
+    let options = options(OperatorApplication::isometric(ApplyOptions::fit(), 0.5));
+
+    let mut serial = Vec::new();
+    for lane_count in [1, 3] {
+        let engines = (0..lane_count).map(|_| CpuEngine::serial()).collect();
+        let mut lanes = TenferroLanes::new(engines).unwrap();
+        let preimage =
+            ReconstructionTarget::from_partition_on_lanes(&mut lanes, &case.patches).unwrap();
+        let single = schedule_merge_refine_on_lanes(
+            &mut lanes,
+            &preimage,
+            &0,
+            &case.operator,
+            &case.selection,
+            &UNITARY,
+            tolerance,
+            &options,
+        )
+        .unwrap();
+        let product = schedule_merge_refine_product_on_lanes(
+            &mut lanes,
+            &preimage,
+            &0,
+            &factors,
+            &case.selection,
+            &UNITARY,
+            tolerance,
+            &options,
+        )
+        .unwrap();
+        let signature: Vec<(Vec<u64>, u64, u64)> = [single, product]
+            .iter()
+            .map(|result| {
+                let report = result.report();
+                assert!(report.error_bound <= 0.5 * report.absolute_tolerance);
+                (
+                    dense_bits(&dense_result(result, &case.state)),
+                    report.error_bound.to_bits(),
+                    report.application_error_bound.unwrap().to_bits(),
+                )
+            })
+            .collect();
+        if lane_count == 1 {
+            serial = signature;
+        } else {
+            assert!(
+                signature == serial,
+                "{lane_count} lanes differ from one lane"
+            );
+        }
+    }
+}
+
+#[test]
+fn isometric_product_matches_the_sequential_dense_reference() {
+    let case = case(real);
+    let mut random = ChaCha8Rng::seed_from_u64(0x186);
+    let left = householder::<f64>(&case.selection[..2], &mut random);
+    let right = householder::<f64>(&case.selection[2..], &mut random);
+    let factors = [
+        (&left, &case.selection[..2]),
+        (&right, &case.selection[2..]),
+    ];
+    let partial = dense_reference(&left, &case.state, &case.selection[..2]);
+    let partial = TreeTN::from_tensors(vec![partial], vec![0]).unwrap();
+    let expected = dense_reference(&right, &partial, &case.selection[2..]);
+    let scale = expected.norm().unwrap();
+    let result = schedule_merge_refine_product(
+        &case.preimage,
+        &0,
+        &factors,
+        &case.selection,
+        &UNITARY,
+        ReconstructionTolerance {
+            rtol: 0.3,
+            atol: 0.0,
+        },
+        &options(OperatorApplication::isometric(ApplyOptions::fit(), 0.5)),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    let report = result.report();
+    assert!(report.error_bound <= 0.5 * report.absolute_tolerance);
+    let error = dense_result(&result, &case.state)
+        .sub(&expected)
+        .unwrap()
+        .norm()
+        .unwrap();
+    // The pass errors add for isometries, so their sum bounds the true error.
+    assert!(
+        error <= report.error_bound + 1e-12 * scale,
+        "true error {error:e} above the summed pass errors {:e}",
+        report.error_bound
+    );
+}
+
+#[test]
+fn isometric_application_rejects_invalid_options_before_application() {
+    let case = case(real);
+    let fit = || ApplyOptions::fit();
+    let cases = [
+        (
+            UNITARY,
+            OperatorApplication::isometric(ApplyOptions::zipup(), 0.5),
+            "ApplyOptions::fit()",
+        ),
+        (
+            SubsetOperatorOptions { unitary: false },
+            OperatorApplication::isometric(fit(), 0.5),
+            "unitary = true",
+        ),
+        (
+            UNITARY,
+            OperatorApplication::isometric(fit(), 0.0),
+            "(0, 1]",
+        ),
+        (
+            UNITARY,
+            OperatorApplication::isometric(fit(), 1.5),
+            "(0, 1]",
+        ),
+        (
+            UNITARY,
+            OperatorApplication::isometric(fit(), f64::NAN),
+            "(0, 1]",
+        ),
+    ];
+    for (subset, application, needle) in cases {
+        let error = schedule(&case, 1e-3, subset, application).unwrap_err();
+        assert!(
+            matches!(&error, PartitionedTreeTNError::InvalidOptions { reason, .. }
+                if reason.contains(needle)),
+            "expected {needle:?}: {error}"
+        );
+    }
+
+    // The product scheduler checks the same assertion.
+    let mut random = ChaCha8Rng::seed_from_u64(0x187);
+    let left = householder::<f64>(&case.selection[..2], &mut random);
+    let right = householder::<f64>(&case.selection[2..], &mut random);
+    let factors = [
+        (&left, &case.selection[..2]),
+        (&right, &case.selection[2..]),
+    ];
+    let error = schedule_merge_refine_product(
+        &case.preimage,
+        &0,
+        &factors,
+        &case.selection,
+        &SubsetOperatorOptions { unitary: false },
+        ReconstructionTolerance {
+            rtol: 1e-3,
+            atol: 0.0,
+        },
+        &options(OperatorApplication::isometric(fit(), 0.5)),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, PartitionedTreeTNError::InvalidOptions { reason, .. }
+            if reason.contains("unitary = true")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_budget_below_the_measurement_floor_is_refused() {
+    let case = case(real);
+    // The overlap cannot resolve errors below about sqrt(eps) ||x||, so a
+    // 1e-12 relative budget is never met, even by an untruncated fit.
+    let error = schedule(
+        &case,
+        1e-12,
+        UNITARY,
+        OperatorApplication::isometric(ApplyOptions::fit(), 1.0),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PartitionedTreeTNError::IsometricBudgetUnreachable {
+                residual,
+                budget,
+                attempts: 7,
+                ..
+            } if residual > budget
+        ),
+        "{error}"
+    );
+}

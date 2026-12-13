@@ -1,4 +1,5 @@
 mod center_identity_passthrough;
+mod fit_overlap;
 mod identity_metadata;
 mod spectator_geometries;
 

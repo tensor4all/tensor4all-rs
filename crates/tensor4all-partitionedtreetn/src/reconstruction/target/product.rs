@@ -1,4 +1,5 @@
-//! Multi-factor certified product preparation and operator spectral bounds.
+//! Multi-factor product preparation (certified or isometric passes) and
+//! operator spectral bounds.
 
 use std::{collections::HashMap, fmt::Debug, hash::Hash, num::NonZeroUsize};
 
@@ -10,7 +11,7 @@ use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_treetn::{
     apply_linear_operator_certified_to_indices_on_session, bind_linear_operator_indices,
     contraction::{contract_local_exact_on_session, ContractionTopology},
-    CertifiedApplyOptions, LinearOperator, TreeTN, TreeTNOperationError,
+    ApplyOptions, CertifiedApplyOptions, LinearOperator, TreeTN, TreeTNOperationError,
 };
 
 use super::super::application::{
@@ -245,42 +246,62 @@ where
 }
 
 impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
-    /// Apply a sequence of square subset operators without forming their product MPO,
-    /// bounding each factor's amplification and reporting propagated certified errors.
-    fn prepare_certified_product_on_session<OperatorV>(
+    /// Plan a sequence of square subset operators applied pass by pass without
+    /// forming their product MPO.
+    ///
+    /// A certified product bounds each factor's amplification and propagates
+    /// earlier pass errors through the later factors. An isometric product
+    /// relies on the caller's assertion that every factor is an isometry, so
+    /// every amplification is one and the pass errors add.
+    fn prepare_product_on_session<OperatorV>(
         &self,
         center: &V,
         factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
         subset: &SubsetOperatorOptions,
         application: LeafApplication<'_, V>,
         session: &mut Session<'_>,
-    ) -> Result<PreparedCertifiedProduct<V>>
+    ) -> Result<PreparedProduct<V>>
     where
         OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     {
-        let LeafApplication::Certified {
-            share,
-            memory_limit,
-            tolerance,
-        } = application
-        else {
-            return Err(invalid(
-                "a certified operator product requires certified application",
-            ));
-        };
-
-        let mut spectral_bounds = Vec::with_capacity(factors.len());
-        for (position, (operator, _)) in factors.iter().enumerate() {
-            if position == 0 && subset.unitary {
-                // Factor 0's norm does not amplify any earlier pass error, and
-                // `subset.unitary` preserves `self.scale`.
-                spectral_bounds.push(1.0);
-            } else {
-                let bound =
-                    operator_spectral_norm_bound_on_session(operator, memory_limit, session)?;
-                spectral_bounds.push(bound);
+        let (share, tolerance, spectral_bounds) = match application {
+            LeafApplication::Certified {
+                share,
+                memory_limit,
+                tolerance,
+            } => {
+                let mut spectral_bounds = Vec::with_capacity(factors.len());
+                for (position, (operator, _)) in factors.iter().enumerate() {
+                    if position == 0 && subset.unitary {
+                        // Factor 0's norm does not amplify any earlier pass
+                        // error, and `subset.unitary` preserves `self.scale`.
+                        spectral_bounds.push(1.0);
+                    } else {
+                        spectral_bounds.push(operator_spectral_norm_bound_on_session(
+                            operator,
+                            memory_limit,
+                            session,
+                        )?);
+                    }
+                }
+                (share, tolerance, spectral_bounds)
             }
-        }
+            LeafApplication::Isometric {
+                share, tolerance, ..
+            } => {
+                if !subset.unitary {
+                    return Err(invalid(
+                        "an isometric operator product requires SubsetOperatorOptions::unitary = true",
+                    ));
+                }
+                (share, tolerance, vec![1.0; factors.len()])
+            }
+            LeafApplication::Exact | LeafApplication::Measured(_) => {
+                return Err(invalid(
+                    "an operator product requires certified or isometric application",
+                ));
+            }
+        };
 
         let mut weights = vec![1.0_f64; factors.len()];
         for position in (0..factors.len().saturating_sub(1)).rev() {
@@ -313,25 +334,38 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         }
 
         let application_budget = finite(share * absolute_allowance(tolerance, scale)?)?;
-        let PreparedLeafApplication::Certified(options) =
-            application.prepare(scale, terms.len())?
-        else {
-            return Err(invalid(
-                "a certified operator product requires certified application",
-            ));
+        let (passes, leaf_budget) = match application.prepare(scale, terms.len())? {
+            PreparedLeafApplication::Certified(options) => (
+                ProductPasses::Certified {
+                    memory_limit: options.memory_limit,
+                },
+                options.budget,
+            ),
+            PreparedLeafApplication::Isometric { options, budget } => (
+                ProductPasses::Isometric {
+                    options: options.clone(),
+                },
+                budget,
+            ),
+            PreparedLeafApplication::Exact | PreparedLeafApplication::Measured(_) => {
+                return Err(invalid(
+                    "an operator product requires certified or isometric application",
+                ));
+            }
         };
 
-        Ok(PreparedCertifiedProduct {
+        Ok(PreparedProduct {
             terms,
             prepared_factors,
             weights,
             scale,
             application_budget,
-            options,
+            leaf_budget,
+            passes,
         })
     }
 
-    pub(in super::super) fn prepare_certified_product_images_on_session<OperatorV>(
+    pub(in super::super) fn prepare_product_images_on_session<OperatorV>(
         &self,
         center: &V,
         factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
@@ -343,21 +377,15 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     where
         OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     {
-        let mut plan = self.prepare_certified_product_on_session(
-            center,
-            factors,
-            subset,
-            application,
-            session,
-        )?;
+        let mut plan =
+            self.prepare_product_on_session(center, factors, subset, application, session)?;
         let mut images = Vec::with_capacity(plan.terms.len());
         let mut total_error = 0.0;
         for term in std::mem::take(&mut plan.terms) {
             let leaf_budget = plan
-                .options
-                .budget
+                .leaf_budget
                 .min(remaining_budget(plan.application_budget, total_error));
-            let image = apply_certified_product_leaf(term, selection, &plan, leaf_budget, session)?;
+            let image = apply_product_leaf(term, selection, &plan, leaf_budget, session)?;
             total_error = checked_product_error(
                 total_error,
                 image.error,
@@ -375,7 +403,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     // INVARIANT: the lane route mirrors serial product preparation and adds
     // only the caller's concurrency cap and executor.
     #[allow(clippy::too_many_arguments)]
-    pub(in super::super) fn prepare_certified_product_images_on_lanes<OperatorV>(
+    pub(in super::super) fn prepare_product_images_on_lanes<OperatorV>(
         &self,
         center: &V,
         factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
@@ -389,7 +417,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     {
         let plan = run_on_one_lane(lanes, |session| {
-            self.prepare_certified_product_on_session(center, factors, subset, application, session)
+            self.prepare_product_on_session(center, factors, subset, application, session)
         })?;
         // A final rounded remainder can be smaller than the nominal leaf budget.
         // Keep each candidate's source and defer its error until canonical replay.
@@ -400,22 +428,22 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             (0..plan.terms.len()).collect(),
             limit,
             |index, session| {
-                Ok(apply_certified_product_leaf(
+                Ok(apply_product_leaf(
                     plan.terms[index].clone(),
                     selection,
                     &plan,
-                    plan.options.budget,
+                    plan.leaf_budget,
                     session,
                 ))
             },
         )?;
         let images = assemble_product_candidates(
             candidates,
-            plan.options.budget,
+            plan.leaf_budget,
             plan.application_budget,
             |index, leaf_budget| {
                 run_on_one_lane(lanes, |session| {
-                    apply_certified_product_leaf(
+                    apply_product_leaf(
                         plan.terms[index].clone(),
                         selection,
                         &plan,
@@ -457,22 +485,33 @@ where
     Ok(images)
 }
 
-struct PreparedCertifiedProduct<V>
+struct PreparedProduct<V>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
     terms: Vec<SubDomainTreeTN<V>>,
     prepared_factors: Vec<LinearOperator<IdxTensor, V>>,
+    /// Amplification of each pass's error by the later factors.
     weights: Vec<f64>,
     scale: f64,
     application_budget: f64,
-    options: CertifiedApplyOptions,
+    /// Nominal per-leaf budget, before the canonical-order remainder.
+    leaf_budget: f64,
+    passes: ProductPasses<V>,
 }
 
-fn apply_certified_product_leaf<V>(
+/// How each pass of a product applies its factor.
+enum ProductPasses<V> {
+    /// Certified truncation with a proved bound per pass.
+    Certified { memory_limit: usize },
+    /// Fit with an overlap-measured error per pass.
+    Isometric { options: ApplyOptions<V> },
+}
+
+fn apply_product_leaf<V>(
     term: SubDomainTreeTN<V>,
     selection: &[DynIndex],
-    plan: &PreparedCertifiedProduct<V>,
+    plan: &PreparedProduct<V>,
     leaf_budget: f64,
     session: &mut Session<'_>,
 ) -> Result<PreparedImage<V>>
@@ -487,18 +526,33 @@ where
         let rem_passes = (plan.prepared_factors.len() - position) as f64;
         let weight = plan.weights[position];
         let budget = scale_down_budget(remaining / rem_passes, weight);
-        let certified = apply_linear_operator_certified_to_indices_on_session(
-            operator,
-            &data,
-            &[],
-            &[],
-            CertifiedApplyOptions::new(budget).with_memory_limit(plan.options.memory_limit),
-            session,
-        )
-        .map_err(certified_failure)?;
-        let propagated = finite(scaled_product_upper(weight, certified.bound()))?;
+        let (network, pass_error) = match &plan.passes {
+            ProductPasses::Certified { memory_limit } => {
+                let certified = apply_linear_operator_certified_to_indices_on_session(
+                    operator,
+                    &data,
+                    &[],
+                    &[],
+                    CertifiedApplyOptions::new(budget).with_memory_limit(*memory_limit),
+                    session,
+                )
+                .map_err(certified_failure)?;
+                let bound = certified.bound();
+                (certified.into_network(), bound)
+            }
+            ProductPasses::Isometric { options } => super::apply_isometric_fit_on_session(
+                operator,
+                &data,
+                &[],
+                &[],
+                options,
+                budget,
+                session,
+            )?,
+        };
+        let propagated = finite(scaled_product_upper(weight, pass_error))?;
         error = finite(error + propagated)?;
-        data = certified.into_network();
+        data = network;
     }
     Ok(PreparedImage {
         image: SubDomainTreeTN::new_on_session(
@@ -515,7 +569,7 @@ fn checked_product_error(total: f64, error: f64, leaf_budget: f64, budget: f64) 
     let total = finite(total + error)?;
     if error > leaf_budget || total > budget {
         return Err(invalid(
-            "the propagated sum of certified factor errors exceeds the leaf budget",
+            "the propagated sum of factor errors exceeds the leaf budget",
         ));
     }
     Ok(total)

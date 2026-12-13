@@ -81,7 +81,7 @@ fn assert_identical(expected: &MergeRefineResult<usize>, actual: &MergeRefineRes
 }
 
 #[test]
-fn adaptive_leaf_modes_and_certified_axis_products_match_across_lanes() {
+fn adaptive_leaf_modes_and_axis_products_match_across_lanes() {
     let sites: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
     for complex_input in [false, true] {
         let input = values(4);
@@ -116,9 +116,13 @@ fn adaptive_leaf_modes_and_certified_axis_products_match_across_lanes() {
                     OperatorApplication::Measured(ApplyOptions::fit().with_max_bond_dim(3)),
                     OperatorApplication::Measured(ApplyOptions::src().with_max_bond_dim(3)),
                     OperatorApplication::certified(0.5),
+                    OperatorApplication::isometric(ApplyOptions::fit(), 0.5),
                 ]
             } else {
-                vec![OperatorApplication::certified(0.5)]
+                vec![
+                    OperatorApplication::certified(0.5),
+                    OperatorApplication::isometric(ApplyOptions::fit(), 0.5),
+                ]
             };
             for mode in modes {
                 let mut options = PatchedFourierOptions::default();
