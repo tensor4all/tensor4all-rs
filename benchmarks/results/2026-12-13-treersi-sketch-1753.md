@@ -5,7 +5,8 @@ Related: [#1753](https://github.com/tensor4all/tensor4all-rs/issues/1753) (decid
 ## Environment
 
 - **CPU Host**: `EVO-X2` (`evo2`), Slurm partition `bench` (exclusive node allocation, `cpus-per-task=16`)
-- **CPU**: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S — BIOS CPB=Disabled, SMT off (16 cores), real clock ~2.4 GHz fixed (`nproc = 16`, `governor = performance`, `boost = 0`, one-core-full-load `cpu0` `scaling_cur_freq` actually read before/after every Slurm job: `2964340..2979829 kHz`, i.e., `2.964..2.980 GHz`)
+- **CPU**: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S. Read before/after every Slurm job by an external check script (not committed): `nproc = 16`, `governor = performance`, sysfs `cpufreq/boost = 0`, and `cpu0` `scaling_cur_freq` under a one-core full load `2964340..2979829 kHz` (`2.964..2.980 GHz`). The clock these jobs ran at is that measured `~2.97 GHz`; an earlier revision of this file said "real clock ~2.4 GHz fixed", which no reading supports, and is withdrawn.
+- **Unverified (未確認)**: the BIOS CPB switch and the SMT state. Neither is readable from the sysfs files the check script read, and neither was recorded. `nproc = 16` is the CPU count of the job's affinity mask; the cluster inventory lists `evo2` with 32 hardware threads, so 16 is consistent with SMT off or with a 16-CPU allocation, and these records cannot tell which.
 - **OS / Kernel**: Ubuntu 24.04.5 LTS, `Linux EVO-X2 7.0.0-44-generic`
 - **Toolchain (`evo2`)**: `rustc 1.100.0 (0ef1bc386 2026-11-09)`, `cargo 1.100.0 (3acc79c0c 2026-11-05)`
 - **Build target**: release build at the distribution baseline target (`unset RUSTFLAGS`, no `-C target-cpu=native`, no model-specific flags, `CARGO_BUILD_JOBS=4`; clean build Slurm job `43`, temporary instrumented build Slurm job `44`)
@@ -26,9 +27,21 @@ The benchmark source is [`benchmarks/rust/benchmark_treersi_sketch.rs`](../rust/
   - `chi_max = 2048` -> `k = 1029` (16 sketched edges, 11 exact edges, 6 full-rank sketched edges)
   - `chi_max = 4096` -> `k = 2053` (15 sketched edges, 12 exact edges, 4 full-rank sketched edges, including 3 full-size `8192 x 4106` interior sketched edges)
 
-## CPU Matrix (`evo2`, BIOS CPB=Disabled, SMT off (16 cores), real clock ~2.4 GHz fixed; `scaling_cur_freq` read `2.964..2.980 GHz`)
+## Reproducibility status
 
-> **Provenance**: The **Clean** columns (`Clean Total RSI`, `Edge Sketch`, `Edge Row-ID`) were measured on the unmodified library at `bb277173b37b` using the committed harness `benchmark_treersi_sketch`. The **Instrumented** phase-breakdown columns (`Inst Total RSI`, `Sketch`, `to_probe`, `diag_probe`, `Serial Row-ID`, `All Dense Contractions`) were measured on a separate measurement-only instrumented checkout (`~/work/treersi-sketch-1753/repo-inst` on `evo2`) with disjoint `Instant` + `AtomicU64` timers inside `tensor4all-treersi` and `tensor4all-core`; that checkout is never committed (`crates/` has zero diff) and its internal phase breakdown is not reproducible from the committed tree. Clean vs. instrumented total RSI wall times agree within `-1.01%..+1.60%` across all 20 cells.
+| What | Regenerable from this tree? | How |
+|---|---|---|
+| Clean Total RSI, Edge Sketch, Edge Row-ID | yes | default build of `benchmark_treersi_sketch` (`record=rsi_total`, `record=edge_components`) |
+| Sketch (s, %), `to_probe`, `diag_probe`, Row-ID (s, %), All Dense Contractions, the `chi_max = 4096` phase table | yes, **from the committed `treersi-phase-timing` feature** | `--features treersi-phase-timing` build (`record=rsi_phases`), tabulated by `benchmarks/rust/treersi_sketch_tables.py` |
+| The instrumented numbers printed below (jobs 44/46/48/50/52/55/56) | **no (再測不能 from this tree)** | they came from an uncommitted checkout (`~/work/treersi-sketch-1753/repo-inst` on `evo2`) whose timers also split row ID into `rrlu`/`trsm` inside `tensor4all-core`; the committed feature has no `rrlu`/`trsm` split |
+| Host, CPU, `nproc`, governor, boost, SMT, sampled `scaling_cur_freq`, rustc, commit, command | yes, on every record | printed by the harness itself |
+| Exact sbatch scripts and command lines of jobs 43–56 | **reconstructed only** | [`jobs-43-56-reconstructed.md`](../rust/benchmark_treersi_sketch/slurm/jobs-43-56-reconstructed.md); the committed scripts for new runs are [`cell.sbatch`](../rust/benchmark_treersi_sketch/slurm/cell.sbatch) and [`remeasure-decisive.sh`](../rust/benchmark_treersi_sketch/slurm/remeasure-decisive.sh) |
+
+**Not yet re-measured.** The cells that decide condition (a) — `chi_max = 4096`, `f64` 1t (7.31%), `f64` 16t (4.32%), `c64` 1t (7.77%), `c64` 16t (3.71%) — are single runs (`--reps 1`, and `--warmup 0` for every instrumented one and for the clean `c64` ones). They must be re-measured on `evo2` with `remeasure-decisive.sh` (`--warmup 1 --reps 3`, clean and phase builds) and this table replaced by the output of `treersi_sketch_tables.py`. The worker slot that made this revision (`evo-w6`, on `evo`) has no route to the `evo2` Slurm partition, so no new `evo2` number is in this file.
+
+## CPU Matrix (`evo2`, first measurement; `cpu0` `scaling_cur_freq` read `2.964..2.980 GHz`)
+
+> **Provenance (first measurement)**: The **Clean** columns (`Clean Total RSI`, `Edge Sketch`, `Edge Row-ID`) were measured on the unmodified library at `bb277173b37b` using the committed harness `benchmark_treersi_sketch`. The **Instrumented** phase-breakdown columns (`Inst Total RSI`, `Sketch`, `to_probe`, `diag_probe`, `Serial Row-ID`, `All Dense Contractions`) were measured on a separate measurement-only instrumented checkout (`~/work/treersi-sketch-1753/repo-inst` on `evo2`) with disjoint `Instant` + `AtomicU64` timers inside `tensor4all-treersi` and `tensor4all-core`; that checkout is never committed (`crates/` has zero diff) and its internal phase breakdown is not reproducible from the committed tree. Clean vs. instrumented total RSI wall times agree within `-1.01%..+1.60%` across all 20 cells.
 >
 > Rep counts: `chi = 256..1024` clean `warmup=1, reps=3` (job `45`), inst `warmup=1, reps=2` (job `46`); `chi = 2048 f64` clean `warmup=1, reps=2` (job `47`), inst `warmup=1, reps=1` (job `48`); `chi = 2048 c64` clean `warmup=1, reps=1` (job `49`), inst `warmup=0, reps=1` (job `50`); `chi = 4096 f64` clean `warmup=1, reps=1` (job `51`), inst `warmup=0, reps=1` (job `52`); `chi = 4096 c64` clean `warmup=0, reps=1` (jobs `53`, `54`), inst `warmup=0, reps=1` (jobs `55`, `56`).
 
@@ -58,7 +71,8 @@ The benchmark source is [`benchmarks/rust/benchmark_treersi_sketch.rs`](../rust/
 *Notes*:
 - `Sketch` is the full `sketch_environments` phase (`contract_axis_to_probe` + `contract_axis_diag_probe` + `Scaled::new` normalization/cloning).
 - `All Dense Contractions` sums `sketch + exact + candidate + local_matmul` (i.e., every dense GEMM/einsum contraction stage across the whole RSI run).
-- `Edge Sketch` and `Edge Row-ID` are the clean standalone single-edge primitive timings (`to_probe_s + diag_probe_s` and `matrix_luci_row_interpolation_owned_on_session`) emitted by `benchmark_treersi_sketch` at full interior shape `(d * chi_max) x (d * k)`.
+- `Edge Sketch` and `Edge Row-ID` are the clean standalone single-edge primitive timings (`to_probe_s + diag_probe_s` and `matrix_luci_row_interpolation_owned_on_session`) emitted by `benchmark_treersi_sketch` at full interior shape `(d * chi_max) x (d * k)`. In this first measurement `diag_probe_s` also contained building the two tensor views and the readback of the result; the current harness times the einsum alone (`diag_probe_einsum_s`) and the readback separately (`diag_probe_readback_s`).
+- "Serial Row-ID" means the row interpolation of each local matrix: its pivot search is sequential, but its dense kernels run on the cell's `threads`-thread session, which is why it still shrinks slightly with 16 threads.
 
 ### Detailed Disjoint Phase Breakdown at `chi_max = 4096` (`k = 2053`)
 
@@ -81,11 +95,11 @@ Owner-accepted rule: implement #1158 step 2 **only if both** hold:
 - **(b)** on the GPU path, transfers are **>= 50%** of GPU sketch time:
   - **A100: not measured** (primerose `sbatch` is the owner's operation).
 
-**Recommendation**: Because the rule is a conjunction ("only if (a) and (b)") and condition (a) fails decisively across every `chi_max = 4096` CPU cell (`3.71%–7.77% << 50%`), **#1158 stops after step 1** (do not implement step 2).
+**Recommendation**: Because the rule is a conjunction ("only if (a) and (b)") and condition (a) fails decisively across every `chi_max = 4096` CPU cell (`3.71%–7.77% << 50%`), **#1158 stops after step 1** (do not implement step 2). This rests on the single-run first measurement above; it stays provisional until the four decisive cells are re-measured with `--warmup 1 --reps 3` (see [Reproducibility status](#reproducibility-status)). With every first-measurement sketch share below 8% against a 50% threshold, a reversal would need a more than sixfold error, so the re-measurement is expected to confirm it, but that is not yet shown.
 
 ## `evo2` Clock Checks (Before and After Every Job)
 
-Hardware state: **BIOS CPB=Disabled, SMT off (16 cores), real clock ~2.4 GHz fixed** (`nproc = 16`, `cpus_allowed = 0-15`, `governor = performance`, `boost = 0`). One-core-full-load `cpu0` `scaling_cur_freq` actually read (3 samples per check):
+Read by the external check script (not committed): `nproc = 16`, `cpus_allowed = 0-15`, `governor = performance`, sysfs `boost = 0`, and one-core-full-load `cpu0` `scaling_cur_freq` (3 samples per check). BIOS CPB and SMT state were not read (未確認). The current harness records these values itself on every record, sampling `scaling_cur_freq` of every allowed CPU while the record's runs execute.
 
 ```text
 job=45 label=before utc=2026-12-12T23:40:03Z nproc=16 gov=performance boost=0 freq_khz=2966940,2964340,2967101

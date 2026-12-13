@@ -27,6 +27,8 @@ hdf5 = ["dep:tensor4all-hdf5", "itensorlike"]
 fermi-lanes = ["patched-fourier", "hdf5", "dep:tensor4all-interpolativeqtt"]
 # CUDA execution of the treersi sketch (benchmark_treersi_cuda_step1).
 cuda = ["tensor4all-treersi/tenferro-cuda"]
+# `tensor4all-treersi::phase_timing` attribution (benchmark_treersi_sketch, #1753).
+treersi-phase-timing = ["tensor4all-treersi/phase-timing"]
 
 [dependencies]
 anyhow.workspace = true
@@ -183,6 +185,7 @@ required-features = ["cuda"]
 [[example]]
 name = "benchmark_treersi_sketch"
 path = "benchmark_treersi_sketch.rs"
+test = true
 
 [[example]]
 name = "benchmark_m6c_elementwise"

@@ -490,13 +490,36 @@ Hadamard product of two deterministic random 28-site `d = 2` chains rooted at
 node `27` with bond dimensions tapered to `min(chi_max, 2^j, 2^(28 - j))`. In
 addition to end-to-end `hadamard_many_with_rng_in` timing, it times one
 representative full-size interior sketched edge's public primitives
-(`contract_axis_to_probe` GEMM, `contract_axis_diag_probe` probe einsum, and
-serial `matrix_luci_row_interpolation_owned_on_session` row ID) on the same
-shapes, and (under `--features cuda` with `--backend cuda` or `--backend both`)
+(`contract_axis_to_probe` GEMM, the `contract_axis_diag_probe` einsum and,
+separately, its readback, and the `matrix_luci_row_interpolation_owned_on_session`
+row ID, whose pivot search is sequential but whose dense kernels use the
+cell's thread count) on the same shapes, and (under `--features cuda` with `--backend cuda` or `--backend both`)
 splits the step-1 CUDA sketch contractions into explicit host-to-device
 (`upload_cuda`), device kernel (`Session::einsum` + `synchronize`), and
 device-to-host (`download`) times. The source lives in
 `rust/benchmark_treersi_sketch.rs`.
+
+Every record line carries its measurement environment: host, CPU model,
+`nproc` (CPUs in the affinity mask), governor, sysfs boost flag, SMT state,
+`cpuinfo_max_freq`, the `scaling_cur_freq` of the allowed CPUs sampled while
+the record's runs execute (range over all CPUs and over the busiest core), the
+`rustc` on `PATH`, the source commit and dirty flag, the build features and the
+exact command line. Firmware settings such as the BIOS CPB switch are not
+readable from sysfs and are not recorded; state them as unverified unless
+checked separately. `--output PATH` truncates the file (`--append` keeps it).
+
+The sketch share that decides #1158 step 2 comes from the bench-only
+`tensor4all-treersi` feature `phase-timing` (`phase_timing` module): built with
+`--features treersi-phase-timing`, the harness also prints `record=rsi_phases`,
+the same runs attributed to setup, sketch (with its nested `to_probe` and
+`diag_probe` contractions), exact, candidate, local matmul, Hadamard, row ID,
+gather and publish, plus the sketch and row-ID shares and the sum of the dense
+contraction phases. Measure production wall time with the default build and
+report the phase build's overhead against it.
+`rust/treersi_sketch_tables.py CLEAN.log PHASES.log` prints the results tables
+from the two record files; `rust/benchmark_treersi_sketch/slurm/cell.sbatch`
+runs one cell as a Slurm job, and `remeasure-decisive.sh` there submits the
+`chi_max = 4096` cells with `--warmup 1 --reps 3` in both builds.
 
 Default sweep (full CPU matrix `chi_max = 256..=4096`, `f64` + `c64`, `1` and
 all available cores; no extra flags required):
@@ -519,8 +542,22 @@ cargo run --release -p tensor4all-benchmarks --features cuda \
   --example benchmark_treersi_sketch -- --backend cuda --chis 256,512,1024,2048,4096
 ```
 
+Phase attribution build:
+
+```bash
+cargo run --release -p tensor4all-benchmarks --features treersi-phase-timing \
+  --example benchmark_treersi_sketch -- --chis 4096 --warmup 1 --reps 3
+```
+
 Recorded CPU output (`evo2`):
 [`2026-12-13-treersi-sketch-1753.md`](results/2026-12-13-treersi-sketch-1753.md).
+Reproducibility limits of that file: its instrumented (phase) columns came from
+an uncommitted checkout that also split the row ID into `rrlu`/`trsm`, and
+cannot be regenerated from this tree; the committed `phase-timing` feature
+replaces it without that split. The sbatch commands of its jobs 43–56 are
+reconstructed from its metadata, not the original files. Its `chi_max = 4096`
+cells are single runs awaiting re-measurement with `--warmup 1 --reps 3`. The
+results file lists which numbers are affected.
 
 #### Other Rust benchmarks
 

@@ -13,14 +13,33 @@
 //! sketched edges at `chi_max = 4096`, including 3 full-size `8192 x 4106`
 //! interior sketched edges) and reaches `max_rank == chi_max`.
 //!
-//! In addition to end-to-end `hadamard_many_with_rng_in` timing, the harness
-//! times one representative interior sketched edge's public primitives
-//! (`contract_axis_to_probe` GEMM, `contract_axis_diag_probe` probe einsum, and
-//! serial `matrix_luci_row_interpolation_owned_on_session` row ID) on the same
-//! shapes. When built with `--features cuda` and run with `--backend cuda` or
-//! `--backend both`, it also splits the step-1 CUDA sketch contraction into
-//! explicit host-to-device (`upload_cuda`), device kernel (`Session::einsum` +
-//! `synchronize`), and device-to-host (`download`) times.
+//! Records (one `key=value` line each, deterministic order: threads, dtype, chi):
+//!
+//! - `record=rsi_total`: end-to-end `hadamard_many_with_rng_in` wall time
+//!   (median/min/max over `--reps`).
+//! - `record=rsi_phases` (only with `--features treersi-phase-timing`): the same
+//!   runs attributed to the phases of `tensor4all_treersi::phase_timing`
+//!   (setup, sketch with its nested `to_probe` / `diag_probe`, exact,
+//!   candidate, local matmul, Hadamard, row ID, gather, publish), the sketch
+//!   and row-ID shares of the run, and the sum of the dense contraction phases
+//!   (`sketch + exact + candidate + local_matmul`). These are the columns that
+//!   decide #1158 step 2.
+//! - `record=edge_components`: one representative full-size interior sketched
+//!   edge's public primitives (`contract_axis_to_probe` GEMM, the
+//!   `contract_axis_diag_probe` einsum and its readback, and the row
+//!   interpolation) on the same shapes.
+//! - `record=cuda_sketch_split` (CUDA build, `--backend cuda|both`): host-to-device
+//!   (`upload_cuda`), kernel (`Session::einsum` + `synchronize`) and
+//!   device-to-host (`download`) times of the two sketch contractions.
+//!
+//! Every record carries the measurement environment: host, CPU model, `nproc`
+//! (CPUs in the affinity mask), governor, software boost flag, SMT state,
+//! `cpuinfo_max_freq`, the `scaling_cur_freq` of the allowed CPUs sampled by a
+//! background thread while the record's runs execute, the `rustc` on `PATH`,
+//! the source commit and dirty flag, the build's features, and the exact
+//! command line. Values that cannot be read are printed as `unavailable`;
+//! firmware settings (for example the BIOS CPB switch) are not readable from
+//! sysfs and are not reported.
 //!
 //! Default run (full `#1753` CPU matrix: `chi = 256..=4096`, `f64` + `c64`,
 //! 1 thread and all available cores; no extra flags required):
@@ -28,10 +47,11 @@
 //! cargo run --release -p tensor4all-benchmarks --example benchmark_treersi_sketch
 //! ```
 //!
-//! Single-point run (useful for Slurm per-point logging):
+//! Phase attribution (a separate, instrumented build; compare its `rsi_total`
+//! with the default build's to state the instrumentation overhead):
 //! ```sh
-//! cargo run --release -p tensor4all-benchmarks --example benchmark_treersi_sketch -- \
-//!     --chis 256 --dtypes f64 --threads 1 --warmup 1 --reps 3
+//! cargo run --release -p tensor4all-benchmarks --features treersi-phase-timing \
+//!     --example benchmark_treersi_sketch -- --chis 4096 --warmup 1 --reps 3
 //! ```
 //!
 //! Optional CUDA run (requires `--features cuda` and visible CUDA ordinal 0):
@@ -39,12 +59,18 @@
 //! cargo run --release -p tensor4all-benchmarks --features cuda \
 //!     --example benchmark_treersi_sketch -- --backend cuda --chis 256,512,1024,2048,4096
 //! ```
+//!
+//! `benchmarks/rust/treersi_sketch_tables.py` turns the records into the
+//! Markdown tables of `benchmarks/results/2026-12-13-treersi-sketch-1753.md`.
 
 use std::fs::OpenOptions;
 use std::hint::black_box;
 use std::io::{self, Write};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use num_complex::Complex64;
@@ -61,6 +87,9 @@ use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext, Matrix};
 use tensor4all_treersi::{hadamard_many_with_rng_in, TreeRsiOptions, TreeRsiScalar};
 use tensor4all_treetn::TreeTN;
 
+#[cfg(feature = "treersi-phase-timing")]
+use tensor4all_treersi::phase_timing::{self, Phase, PhaseTimings};
+
 #[cfg(feature = "cuda")]
 use tensor4all_core::CudaExecutionContext;
 #[cfg(feature = "cuda")]
@@ -73,8 +102,10 @@ const PHYS_DIM: usize = 2;
 const DEFAULT_OVERSAMPLING: usize = 5;
 const DEFAULT_WARMUP: usize = 1;
 const DEFAULT_REPS: usize = 1;
+const DEFAULT_FREQ_INTERVAL_MS: u64 = 250;
 const SEED_BASE: u64 = 1753_0000;
 const RSI_RNG_SEED: u64 = 1753_9999;
+const UNAVAILABLE: &str = "unavailable";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScalarKind {
@@ -138,6 +169,8 @@ struct Config {
     backend: BackendSelection,
     skip_components: bool,
     output: Option<String>,
+    append: bool,
+    freq_interval: Duration,
 }
 
 fn detected_all_cores() -> usize {
@@ -171,13 +204,21 @@ impl Default for Config {
             backend: BackendSelection::Cpu,
             skip_components: false,
             output: None,
+            append: false,
+            freq_interval: Duration::from_millis(DEFAULT_FREQ_INTERVAL_MS),
         }
     }
 }
 
-fn parse_args() -> Result<Config> {
+const USAGE: &str = "Usage: benchmark_treersi_sketch [--chis 256,512,1024,2048,4096] \
+     [--dtypes f64,c64] [--threads 1,all] [--nodes 28] [--oversampling 5] \
+     [--warmup 1] [--reps 1] [--backend cpu|cuda|both] [--skip-components] \
+     [--output PATH] [--append] [--freq-interval-ms 250]";
+
+/// Parses the command line (without the program name). `Ok(None)` is `--help`.
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Config>> {
     let mut config = Config::default();
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--chis" => {
@@ -261,56 +302,312 @@ fn parse_args() -> Result<Config> {
                     other => bail!("invalid --backend {other:?}; expected cpu, cuda, or both"),
                 };
             }
-            "--skip-components" => {
-                config.skip_components = true;
-            }
+            "--skip-components" => config.skip_components = true,
             "--output" => {
                 let value = args.next().context("missing value for --output")?;
                 config.output = Some(value);
             }
-            "--help" | "-h" => {
-                println!(
-                    "Usage: benchmark_treersi_sketch [--chis 256,512,1024,2048,4096] \
-                     [--dtypes f64,c64] [--threads 1,all] [--nodes 28] [--oversampling 5] \
-                     [--warmup 1] [--reps 1] [--backend cpu|cuda|both] [--skip-components] \
-                     [--output PATH]"
-                );
-                std::process::exit(0);
+            "--append" => config.append = true,
+            "--freq-interval-ms" => {
+                let value = args
+                    .next()
+                    .context("missing value for --freq-interval-ms")?;
+                let ms: u64 = value.parse().context("invalid --freq-interval-ms")?;
+                ensure!(ms >= 1, "--freq-interval-ms must be at least 1");
+                config.freq_interval = Duration::from_millis(ms);
             }
+            "--help" | "-h" => return Ok(None),
             other => bail!("unknown argument {other:?}"),
         }
     }
-    Ok(config)
+    Ok(Some(config))
 }
 
+/// Record destination: stdout plus an optional file, or an in-memory buffer.
 struct Sink {
     file: Option<std::fs::File>,
+    to_stdout: bool,
+    lines: Vec<String>,
 }
 
 impl Sink {
-    fn new(path: Option<&str>) -> Result<Self> {
+    /// Opens `path` truncated, or appended to with `append`.
+    fn new(path: Option<&str>, append: bool) -> Result<Self> {
         let file = match path {
-            Some(path) => Some(
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .with_context(|| format!("open output path {path}"))?,
-            ),
+            Some(path) => {
+                let mut options = OpenOptions::new();
+                options.create(true);
+                if append {
+                    options.append(true);
+                } else {
+                    options.write(true).truncate(true);
+                }
+                Some(
+                    options
+                        .open(path)
+                        .with_context(|| format!("open output path {path}"))?,
+                )
+            }
             None => None,
         };
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            to_stdout: true,
+            lines: Vec::new(),
+        })
+    }
+
+    #[cfg(test)]
+    fn capture() -> Self {
+        Self {
+            file: None,
+            to_stdout: false,
+            lines: Vec::new(),
+        }
     }
 
     fn emit(&mut self, line: &str) -> Result<()> {
-        let mut stdout = io::stdout().lock();
-        writeln!(stdout, "{line}")?;
-        stdout.flush()?;
+        if self.to_stdout {
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{line}")?;
+            stdout.flush()?;
+        }
         if let Some(file) = &mut self.file {
             writeln!(file, "{line}")?;
             file.flush()?;
         }
+        self.lines.push(line.to_owned());
         Ok(())
+    }
+}
+
+/// Quotes a record value that contains whitespace, `"` or `=`.
+fn quote(value: &str) -> String {
+    if value.is_empty() {
+        return "\"\"".to_owned();
+    }
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '=')
+    {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        value.to_owned()
+    }
+}
+
+fn read_trimmed(path: &str) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn command_stdout(program: &str, args: &[&str], dir: Option<&str>) -> Option<String> {
+    let mut command = Command::new(program);
+    command.args(args);
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// One value per CPU, collapsed to the common value or `mixed:` the distinct ones.
+fn per_cpu_value(cpus: &[usize], file: &str) -> String {
+    let mut values = cpus
+        .iter()
+        .filter_map(|cpu| read_trimmed(&format!("/sys/devices/system/cpu/cpu{cpu}/{file}")))
+        .collect::<Vec<_>>();
+    if values.is_empty() {
+        return UNAVAILABLE.to_owned();
+    }
+    values.sort();
+    values.dedup();
+    if values.len() == 1 {
+        values.remove(0)
+    } else {
+        format!("mixed:{}", values.join(","))
+    }
+}
+
+/// Measurement environment, read once per process and printed with every record.
+struct HostInfo {
+    cpus: Vec<usize>,
+    fields: String,
+}
+
+impl HostInfo {
+    fn detect(command: &str) -> Self {
+        let cpus = CpuBackend::allowed_cpus()
+            .ok()
+            .filter(|cpus| !cpus.is_empty())
+            .unwrap_or_else(|| (0..detected_all_cores()).collect());
+        let host = read_trimmed("/proc/sys/kernel/hostname")
+            .or_else(|| command_stdout("hostname", &[], None))
+            .unwrap_or_else(|| UNAVAILABLE.to_owned());
+        let cpu_model = std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|info| {
+                info.lines()
+                    .find(|line| line.starts_with("model name"))
+                    .and_then(|line| line.split_once(':'))
+                    .map(|(_, model)| model.trim().to_owned())
+            })
+            .unwrap_or_else(|| UNAVAILABLE.to_owned());
+        let governor = per_cpu_value(&cpus, "cpufreq/scaling_governor");
+        let max_khz = per_cpu_value(&cpus, "cpufreq/cpuinfo_max_freq");
+        let boost = read_trimmed("/sys/devices/system/cpu/cpufreq/boost")
+            .unwrap_or_else(|| UNAVAILABLE.to_owned());
+        let smt_control = read_trimmed("/sys/devices/system/cpu/smt/control")
+            .unwrap_or_else(|| UNAVAILABLE.to_owned());
+        let smt_active = read_trimmed("/sys/devices/system/cpu/smt/active")
+            .unwrap_or_else(|| UNAVAILABLE.to_owned());
+        // The `rustc` that `cargo run` resolves: `$RUSTC`, `PATH`, then `$CARGO_HOME/bin`.
+        let cargo_home_rustc = std::env::var("CARGO_HOME")
+            .ok()
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|home| format!("{home}/.cargo"))
+            })
+            .map(|home| format!("{home}/bin/rustc"));
+        let rustc = std::env::var("RUSTC")
+            .ok()
+            .into_iter()
+            .chain(["rustc".to_owned()])
+            .chain(cargo_home_rustc)
+            .find_map(|program| command_stdout(&program, &["-V"], None))
+            .unwrap_or_else(|| UNAVAILABLE.to_owned());
+        let source_dir = env!("CARGO_MANIFEST_DIR");
+        let commit = command_stdout("git", &["rev-parse", "HEAD"], Some(source_dir))
+            .unwrap_or_else(|| UNAVAILABLE.to_owned());
+        let dirty = command_stdout(
+            "git",
+            &["status", "--porcelain", "--untracked-files=no"],
+            Some(source_dir),
+        )
+        .map(|status| if status.is_empty() { "false" } else { "true" })
+        .unwrap_or(UNAVAILABLE);
+        let features = [
+            (
+                "treersi-phase-timing",
+                cfg!(feature = "treersi-phase-timing"),
+            ),
+            ("cuda", cfg!(feature = "cuda")),
+        ]
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>();
+        let features = if features.is_empty() {
+            "none".to_owned()
+        } else {
+            features.join(",")
+        };
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        let fields = format!(
+            "host={} cpu_model={} nproc={} governor={} boost={} smt_control={} smt_active={} \
+             cpuinfo_max_khz={} rustc={} commit={} dirty={dirty} profile={profile} \
+             features={features} command={}",
+            quote(&host),
+            quote(&cpu_model),
+            cpus.len(),
+            quote(&governor),
+            quote(&boost),
+            quote(&smt_control),
+            quote(&smt_active),
+            quote(&max_khz),
+            quote(&rustc),
+            quote(&commit),
+            quote(command),
+        );
+        Self { cpus, fields }
+    }
+}
+
+/// `scaling_cur_freq` of the allowed CPUs, sampled by a background thread.
+///
+/// Each tick reads every allowed CPU. Idle cores report low frequencies, so
+/// the record states both the range over all readings and the per-tick
+/// maximum (the busiest core), which is the clock a 1-thread run executes at.
+struct FreqSampler {
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<Vec<Vec<u64>>>,
+}
+
+fn read_cur_freqs(cpus: &[usize]) -> Vec<u64> {
+    cpus.iter()
+        .filter_map(|cpu| {
+            read_trimmed(&format!(
+                "/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq"
+            ))
+            .and_then(|value| value.parse::<u64>().ok())
+        })
+        .collect()
+}
+
+/// Formats sampled ticks as `freq_khz_*` record fields.
+fn freq_fields(ticks: &[Vec<u64>]) -> String {
+    let mut all = ticks.iter().flatten().copied().collect::<Vec<_>>();
+    let mut busiest = ticks
+        .iter()
+        .filter_map(|tick| tick.iter().copied().max())
+        .collect::<Vec<_>>();
+    if all.is_empty() {
+        return format!(
+            "freq_khz_all_min={UNAVAILABLE} freq_khz_all_max={UNAVAILABLE} \
+             freq_khz_busiest_min={UNAVAILABLE} freq_khz_busiest_median={UNAVAILABLE} \
+             freq_khz_busiest_max={UNAVAILABLE} freq_ticks=0"
+        );
+    }
+    all.sort_unstable();
+    busiest.sort_unstable();
+    format!(
+        "freq_khz_all_min={} freq_khz_all_max={} freq_khz_busiest_min={} \
+         freq_khz_busiest_median={} freq_khz_busiest_max={} freq_ticks={}",
+        all[0],
+        all[all.len() - 1],
+        busiest[0],
+        busiest[busiest.len() / 2],
+        busiest[busiest.len() - 1],
+        busiest.len()
+    )
+}
+
+impl FreqSampler {
+    fn start(cpus: &[usize], interval: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let cpus = cpus.to_vec();
+        let handle = std::thread::spawn(move || {
+            let mut ticks = Vec::new();
+            loop {
+                let tick = read_cur_freqs(&cpus);
+                if !tick.is_empty() {
+                    ticks.push(tick);
+                }
+                if flag.load(Ordering::Relaxed) {
+                    break ticks;
+                }
+                std::thread::park_timeout(interval);
+            }
+        });
+        Self { stop, handle }
+    }
+
+    /// Stops sampling and formats the `freq_khz_*` fields of the sampled window.
+    fn finish(self) -> String {
+        self.stop.store(true, Ordering::Relaxed);
+        self.handle.thread().unpark();
+        freq_fields(&self.handle.join().unwrap_or_default())
     }
 }
 
@@ -406,38 +703,143 @@ fn rsi_options<T: TreeRsiScalar>(
     }
 }
 
-fn stats(samples: &mut [f64]) -> (f64, f64, f64) {
-    samples.sort_by(|a, b| a.total_cmp(b));
-    let min = samples[0];
-    let max = samples[samples.len() - 1];
-    let mid = samples.len() / 2;
-    let median = if samples.len().is_multiple_of(2) {
-        0.5 * (samples[mid - 1] + samples[mid])
+/// `(median, min, max)` of a non-empty sample.
+fn stats(samples: &[f64]) -> (f64, f64, f64) {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let min = sorted[0];
+    let max = sorted[sorted.len() - 1];
+    let mid = sorted.len() / 2;
+    let median = if sorted.len().is_multiple_of(2) {
+        0.5 * (sorted[mid - 1] + sorted[mid])
     } else {
-        samples[mid]
+        sorted[mid]
     };
     (median, min, max)
 }
 
 #[cfg(feature = "cuda")]
-fn core_elements(tree: &Tree) -> usize {
+fn core_elements(tree: &Tree) -> Result<usize> {
     tree.node_indices()
         .into_iter()
         .map(|node| {
-            tree.tensor(node)
-                .expect("node tensor exists")
+            let tensor = tree
+                .tensor(node)
+                .with_context(|| format!("missing tensor at node {node:?}"))?;
+            Ok(tensor
                 .indices()
                 .iter()
                 .map(IndexLike::dim)
-                .product::<usize>()
+                .product::<usize>())
         })
         .sum()
+}
+
+/// Structural facts of one run, checked against the workload's invariants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RunShape {
+    k: usize,
+    sketched_edges: usize,
+    exact_edges: usize,
+    max_rank: usize,
+    full_rank_sketched_edges: usize,
+}
+
+fn run_shape<V>(diag: &tensor4all_treersi::TreeRsiDiagnostics<V>, chi_max: usize) -> RunShape {
+    RunShape {
+        k: diag.sketch_dim,
+        sketched_edges: diag.edges.iter().filter(|e| !e.exact_columns).count(),
+        exact_edges: diag.edges.iter().filter(|e| e.exact_columns).count(),
+        max_rank: diag.max_rank(),
+        full_rank_sketched_edges: diag
+            .edges
+            .iter()
+            .filter(|e| !e.exact_columns && e.rank == chi_max)
+            .count(),
+    }
+}
+
+fn check_shape(shape: RunShape, expected_k: usize, chi_max: usize, nodes: usize) -> Result<()> {
+    ensure!(
+        shape.k == expected_k,
+        "unexpected sketch_dim {}, expected {expected_k}",
+        shape.k
+    );
+    ensure!(
+        shape.sketched_edges > 0,
+        "workload must exercise at least one sketched edge (nodes={nodes}, chi={chi_max}, k={})",
+        shape.k
+    );
+    ensure!(
+        shape.max_rank == chi_max,
+        "workload max_rank {} did not reach chi_max {chi_max}",
+        shape.max_rank
+    );
+    Ok(())
+}
+
+/// Per-rep phase attribution of the measured runs.
+#[cfg(feature = "treersi-phase-timing")]
+fn phase_record(
+    prefix: &str,
+    totals: &[f64],
+    phases: &[PhaseTimings],
+    tail: &str,
+) -> Result<String> {
+    ensure!(
+        totals.len() == phases.len() && !totals.is_empty(),
+        "one phase snapshot per measured run"
+    );
+    let median_of = |f: &dyn Fn(usize) -> f64| -> f64 {
+        stats(&(0..totals.len()).map(f).collect::<Vec<_>>()).0
+    };
+    let dense = |i: usize| {
+        [
+            Phase::Sketch,
+            Phase::Exact,
+            Phase::Candidate,
+            Phase::LocalMatMul,
+        ]
+        .iter()
+        .map(|&p| phases[i].seconds(p))
+        .sum::<f64>()
+    };
+    let mut line = format!("record=rsi_phases {prefix}");
+    for phase in Phase::ALL {
+        let median = median_of(&|i| phases[i].seconds(phase));
+        line.push_str(&format!(
+            " {}_s={median:.6} {}_calls={}",
+            phase.name(),
+            phase.name(),
+            phases[0].calls(phase)
+        ));
+    }
+    let sketch_pct = (0..totals.len())
+        .map(|i| 100.0 * phases[i].seconds(Phase::Sketch) / totals[i])
+        .collect::<Vec<_>>();
+    let row_id_pct = (0..totals.len())
+        .map(|i| 100.0 * phases[i].seconds(Phase::RowId) / totals[i])
+        .collect::<Vec<_>>();
+    let (sketch_med, sketch_min, sketch_max) = stats(&sketch_pct);
+    let (row_med, row_min, row_max) = stats(&row_id_pct);
+    let dense_s = median_of(&dense);
+    let dense_pct = median_of(&|i| 100.0 * dense(i) / totals[i]);
+    let other_s = median_of(&|i| totals[i] - phases[i].disjoint_seconds());
+    line.push_str(&format!(
+        " total_median_s={:.6} sketch_pct_median={sketch_med:.2} sketch_pct_min={sketch_min:.2} \
+         sketch_pct_max={sketch_max:.2} row_id_pct_median={row_med:.2} row_id_pct_min={row_min:.2} \
+         row_id_pct_max={row_max:.2} dense_contractions_s={dense_s:.6} \
+         dense_contractions_pct={dense_pct:.2} unattributed_s={other_s:.6} {tail}",
+        stats(totals).0,
+    ));
+    Ok(line)
 }
 
 fn measure_cpu_cell<T: BenchScalar>(
     chi_max: usize,
     threads: usize,
     config: &Config,
+    host: &HostInfo,
     sink: &mut Sink,
 ) -> Result<()> {
     let expected_k = chi_max.div_ceil(PHYS_DIM) + config.oversampling;
@@ -454,7 +856,7 @@ fn measure_cpu_cell<T: BenchScalar>(
     ];
     let options = rsi_options::<T>(chi_max, config.nodes, config.oversampling);
 
-    let run_once = || -> Result<(f64, usize, usize, usize, usize, usize)> {
+    let run_once = || -> Result<(f64, RunShape)> {
         let mut rng = ChaCha8Rng::seed_from_u64(RSI_RNG_SEED);
         let start = Instant::now();
         let result = black_box(hadamard_many_with_rng_in::<T, _, _>(
@@ -464,64 +866,54 @@ fn measure_cpu_cell<T: BenchScalar>(
             &context,
         ))?;
         let elapsed = start.elapsed().as_secs_f64();
-        let diag = &result.diagnostics;
-        let sketched_edges = diag.edges.iter().filter(|e| !e.exact_columns).count();
-        let exact_edges = diag.edges.iter().filter(|e| e.exact_columns).count();
-        let full_rank_sketched = diag
-            .edges
-            .iter()
-            .filter(|e| !e.exact_columns && e.rank == chi_max)
-            .count();
-        Ok((
-            elapsed,
-            diag.sketch_dim,
-            sketched_edges,
-            exact_edges,
-            diag.max_rank(),
-            full_rank_sketched,
-        ))
+        Ok((elapsed, run_shape(&result.diagnostics, chi_max)))
     };
 
     for _ in 0..config.warmup {
         let _ = run_once()?;
     }
 
+    let sampler = FreqSampler::start(&host.cpus, config.freq_interval);
     let mut samples = Vec::with_capacity(config.reps);
-    let mut meta = (0usize, 0usize, 0usize, 0usize, 0usize);
+    #[cfg(feature = "treersi-phase-timing")]
+    let mut phases = Vec::with_capacity(config.reps);
+    let mut shape = None;
     for _ in 0..config.reps {
-        let (elapsed, k, sketched, exact, max_rank, full_rank_sketched) = run_once()?;
-        ensure!(
-            k == expected_k,
-            "unexpected sketch_dim {k}, expected {expected_k}"
-        );
-        ensure!(
-            sketched > 0,
-            "workload must exercise at least one sketched edge (nodes={}, chi={chi_max}, k={k})",
-            config.nodes
-        );
-        ensure!(
-            max_rank == chi_max,
-            "workload max_rank {max_rank} did not reach chi_max {chi_max}"
-        );
+        #[cfg(feature = "treersi-phase-timing")]
+        phase_timing::reset();
+        let (elapsed, run) = run_once()?;
+        #[cfg(feature = "treersi-phase-timing")]
+        phases.push(phase_timing::snapshot());
+        check_shape(run, expected_k, chi_max, config.nodes)?;
         samples.push(elapsed);
-        meta = (k, sketched, exact, max_rank, full_rank_sketched);
+        shape = Some(run);
     }
-    let (median_s, min_s, max_s) = stats(&mut samples);
-    let (k, sketched_edges, exact_edges, max_rank, full_rank_sketched) = meta;
+    let freq = sampler.finish();
+    let shape = shape.context("at least one measured run")?;
+    let (median_s, min_s, max_s) = stats(&samples);
 
-    sink.emit(&format!(
-        "record=rsi_total backend=cpu threads={threads} dtype={} chi={chi_max} d={PHYS_DIM} \
-         nodes={} k={k} sketched_edges={sketched_edges} exact_edges={exact_edges} \
-         max_rank={max_rank} full_rank_sketched_edges={full_rank_sketched} \
-         reps={} median_s={median_s:.6} min_s={min_s:.6} max_s={max_s:.6}",
+    let cell = format!(
+        "backend=cpu threads={threads} dtype={} chi={chi_max} d={PHYS_DIM} nodes={} k={} \
+         warmup={} reps={}",
         T::DTYPE,
         config.nodes,
+        shape.k,
+        config.warmup,
         config.reps,
+    );
+    let tail = format!("{freq} {}", host.fields);
+    sink.emit(&format!(
+        "record=rsi_total {cell} sketched_edges={} exact_edges={} max_rank={} \
+         full_rank_sketched_edges={} median_s={median_s:.6} min_s={min_s:.6} max_s={max_s:.6} \
+         {tail}",
+        shape.sketched_edges, shape.exact_edges, shape.max_rank, shape.full_rank_sketched_edges,
     ))?;
+    #[cfg(feature = "treersi-phase-timing")]
+    sink.emit(&phase_record(&cell, &samples, &phases, &tail)?)?;
 
     drop(inputs);
     if !config.skip_components {
-        measure_cpu_edge_components::<T>(&cpu, chi_max, k, threads, config, sink)?;
+        measure_cpu_edge_components::<T>(&cpu, chi_max, shape.k, threads, config, host, sink)?;
     }
 
     Ok(())
@@ -536,14 +928,17 @@ fn col_major_read<'a, T: TensorScalar>(data: &'a [T], dims: &[usize]) -> Result<
 }
 
 /// Time one representative full-size interior sketched edge's public primitives
-/// (`contract_axis_to_probe` GEMM, `contract_axis_diag_probe` probe einsum, and
-/// serial `matrix_luci_row_interpolation_owned_on_session` row ID) on CPU.
+/// on CPU: the `contract_axis_to_probe` GEMM, the `contract_axis_diag_probe`
+/// einsum and (separately) the readback of its result into a host buffer, and
+/// the row interpolation. The row interpolation's pivot search is sequential;
+/// its dense kernels run on the `threads`-thread session.
 fn measure_cpu_edge_components<T: BenchScalar>(
     cpu: &CpuExecutionContext,
     chi_max: usize,
     k: usize,
     threads: usize,
     config: &Config,
+    host: &HostInfo,
     sink: &mut Sink,
 ) -> Result<()> {
     let mut rng = ChaCha8Rng::seed_from_u64(SEED_BASE + 77 + chi_max as u64);
@@ -568,7 +963,7 @@ fn measure_cpu_edge_components<T: BenchScalar>(
     let env_dims = [chi_max, PHYS_DIM, k];
     let probe_dims = [PHYS_DIM, k];
 
-    // Serial row ID: (d * chi_max) x (d * k) matrix with rank cap `chi_max`.
+    // Row interpolation: (d * chi_max) x (d * k) matrix with rank cap `chi_max`.
     let rows = PHYS_DIM * chi_max;
     let cols = PHYS_DIM * k;
     let local_template = (0..rows * cols)
@@ -582,35 +977,42 @@ fn measure_cpu_edge_components<T: BenchScalar>(
     };
 
     let mut to_probe_samples = Vec::with_capacity(config.reps);
-    let mut diag_probe_samples = Vec::with_capacity(config.reps);
+    let mut einsum_samples = Vec::with_capacity(config.reps);
+    let mut readback_samples = Vec::with_capacity(config.reps);
     let mut row_id_samples = Vec::with_capacity(config.reps);
 
     let total_iters = config.warmup + config.reps;
+    let mut sampler = None;
     cpu.with_concrete_session(|session| -> Result<()> {
         for iter in 0..total_iters {
+            if iter == config.warmup {
+                sampler = Some(FreqSampler::start(&host.cpus, config.freq_interval));
+            }
             let t0 = Instant::now();
             let env_out = black_box(session.mat_mul(&core_mat, &down_mat))?;
             let to_probe_s = t0.elapsed().as_secs_f64();
             drop(env_out);
 
-            let t1 = Instant::now();
             let env_read = col_major_read(&env_data, &env_dims)?;
             let probe_read = col_major_read(&probe_data, &probe_dims)?;
             let reads = [env_read, probe_read];
+            let t1 = Instant::now();
             let contracted =
                 black_box(session.einsum_reads(&reads, &[&[0, 1, 2], &[1, 2]], &[0, 2]))?;
+            let einsum_s = t1.elapsed().as_secs_f64();
+            let t2 = Instant::now();
             let diag_out = black_box(T::into_dense_values_from_native_col_major(contracted))?;
-            let diag_probe_s = t1.elapsed().as_secs_f64();
+            let readback_s = t2.elapsed().as_secs_f64();
             drop(diag_out);
 
             let local_mat = Matrix::try_from_col_major_vec(rows, cols, local_template.clone())?;
-            let t2 = Instant::now();
+            let t3 = Instant::now();
             let id = black_box(matrix_luci_row_interpolation_owned_on_session(
                 local_mat,
                 Some(rrlu_opts.clone()),
                 session,
             ))?;
-            let row_id_s = t2.elapsed().as_secs_f64();
+            let row_id_s = t3.elapsed().as_secs_f64();
             ensure!(
                 id.rows.len() == chi_max,
                 "standalone row-ID rank {} did not reach {chi_max}",
@@ -619,24 +1021,31 @@ fn measure_cpu_edge_components<T: BenchScalar>(
 
             if iter >= config.warmup {
                 to_probe_samples.push(to_probe_s);
-                diag_probe_samples.push(diag_probe_s);
+                einsum_samples.push(einsum_s);
+                readback_samples.push(readback_s);
                 row_id_samples.push(row_id_s);
             }
         }
         Ok(())
     })??;
+    let freq = sampler.context("frequency sampler started")?.finish();
 
-    let (to_probe_med, _, _) = stats(&mut to_probe_samples);
-    let (diag_probe_med, _, _) = stats(&mut diag_probe_samples);
-    let (row_id_med, _, _) = stats(&mut row_id_samples);
-    let sketch_edge_s = to_probe_med + diag_probe_med;
+    let (to_probe, _, _) = stats(&to_probe_samples);
+    let (einsum, _, _) = stats(&einsum_samples);
+    let (readback, _, _) = stats(&readback_samples);
+    let (row_id, row_id_min, row_id_max) = stats(&row_id_samples);
+    let sketch_edge_s = to_probe + einsum + readback;
 
     sink.emit(&format!(
-        "record=edge_components backend=cpu threads={threads} dtype={} chi={chi_max} d={PHYS_DIM} \
-         k={k} reps={} to_probe_s={to_probe_med:.6} diag_probe_s={diag_probe_med:.6} \
-         sketch_edge_s={sketch_edge_s:.6} row_id_s={row_id_med:.6}",
+        "record=edge_components backend=cpu threads={threads} dtype={} chi={chi_max} \
+         d={PHYS_DIM} k={k} warmup={} reps={} to_probe_s={to_probe:.6} \
+         diag_probe_einsum_s={einsum:.6} diag_probe_readback_s={readback:.6} \
+         sketch_edge_s={sketch_edge_s:.6} row_id_s={row_id:.6} row_id_min_s={row_id_min:.6} \
+         row_id_max_s={row_id_max:.6} {freq} {}",
         T::DTYPE,
+        config.warmup,
         config.reps,
+        host.fields,
     ))?;
 
     Ok(())
@@ -646,6 +1055,7 @@ fn measure_cpu_edge_components<T: BenchScalar>(
 fn measure_cuda_cell<T: BenchScalar>(
     chi_max: usize,
     config: &Config,
+    host: &HostInfo,
     sink: &mut Sink,
 ) -> Result<()> {
     let expected_k = chi_max.div_ceil(PHYS_DIM) + config.oversampling;
@@ -660,7 +1070,7 @@ fn measure_cuda_cell<T: BenchScalar>(
     ];
     let options = rsi_options::<T>(chi_max, config.nodes, config.oversampling);
 
-    let core_bytes = (core_elements(&inputs[0]) + core_elements(&inputs[1])) * T::element_bytes();
+    let core_bytes = (core_elements(&inputs[0])? + core_elements(&inputs[1])?) * T::element_bytes();
     let mut download_samples = Vec::with_capacity(config.reps);
     for iter in 0..(config.warmup + config.reps) {
         let start = Instant::now();
@@ -673,9 +1083,9 @@ fn measure_cuda_cell<T: BenchScalar>(
             download_samples.push(elapsed);
         }
     }
-    let (core_download_s, _, _) = stats(&mut download_samples);
+    let (core_download_s, _, _) = stats(&download_samples);
 
-    let run_once = || -> Result<(f64, usize, usize, usize, usize, usize)> {
+    let run_once = || -> Result<(f64, RunShape)> {
         let mut rng = ChaCha8Rng::seed_from_u64(RSI_RNG_SEED);
         let start = Instant::now();
         let result = black_box(hadamard_many_with_rng_in::<T, _, _>(
@@ -686,58 +1096,46 @@ fn measure_cuda_cell<T: BenchScalar>(
         ))?;
         cuda.synchronize()?;
         let elapsed = start.elapsed().as_secs_f64();
-        let diag = &result.diagnostics;
-        let sketched_edges = diag.edges.iter().filter(|e| !e.exact_columns).count();
-        let exact_edges = diag.edges.iter().filter(|e| e.exact_columns).count();
-        let full_rank_sketched = diag
-            .edges
-            .iter()
-            .filter(|e| !e.exact_columns && e.rank == chi_max)
-            .count();
-        Ok((
-            elapsed,
-            diag.sketch_dim,
-            sketched_edges,
-            exact_edges,
-            diag.max_rank(),
-            full_rank_sketched,
-        ))
+        Ok((elapsed, run_shape(&result.diagnostics, chi_max)))
     };
 
     for _ in 0..config.warmup {
         let _ = run_once()?;
     }
+    let sampler = FreqSampler::start(&host.cpus, config.freq_interval);
     let mut samples = Vec::with_capacity(config.reps);
-    let mut meta = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut shape = None;
     for _ in 0..config.reps {
-        let (elapsed, k, sketched, exact, max_rank, full_rank_sketched) = run_once()?;
-        ensure!(
-            k == expected_k,
-            "unexpected sketch_dim {k}, expected {expected_k}"
-        );
-        ensure!(sketched > 0, "workload must exercise sketched edges");
-        ensure!(max_rank == chi_max, "max_rank must reach chi_max");
+        let (elapsed, run) = run_once()?;
+        check_shape(run, expected_k, chi_max, config.nodes)?;
         samples.push(elapsed);
-        meta = (k, sketched, exact, max_rank, full_rank_sketched);
+        shape = Some(run);
     }
-    let (median_s, min_s, max_s) = stats(&mut samples);
-    let (k, sketched_edges, exact_edges, max_rank, full_rank_sketched) = meta;
+    let freq = sampler.finish();
+    let shape = shape.context("at least one measured run")?;
+    let (median_s, min_s, max_s) = stats(&samples);
 
     sink.emit(&format!(
-        "record=rsi_total backend=cuda device={:?} threads=1 dtype={} chi={chi_max} d={PHYS_DIM} \
-         nodes={} k={k} sketched_edges={sketched_edges} exact_edges={exact_edges} \
-         max_rank={max_rank} full_rank_sketched_edges={full_rank_sketched} \
-         reps={} median_s={median_s:.6} min_s={min_s:.6} max_s={max_s:.6} \
-         core_download_s={core_download_s:.6} core_download_bytes={core_bytes}",
-        cuda.device_name(),
+        "record=rsi_total backend=cuda device={} threads=1 dtype={} chi={chi_max} d={PHYS_DIM} \
+         nodes={} k={} warmup={} reps={} sketched_edges={} exact_edges={} max_rank={} \
+         full_rank_sketched_edges={} median_s={median_s:.6} min_s={min_s:.6} max_s={max_s:.6} \
+         core_download_s={core_download_s:.6} core_download_bytes={core_bytes} {freq} {}",
+        quote(cuda.device_name()),
         T::DTYPE,
         config.nodes,
+        shape.k,
+        config.warmup,
         config.reps,
+        shape.sketched_edges,
+        shape.exact_edges,
+        shape.max_rank,
+        shape.full_rank_sketched_edges,
+        host.fields,
     ))?;
 
     drop(inputs);
     if !config.skip_components {
-        measure_cuda_sketch_split::<T>(&cuda, chi_max, k, config, sink)?;
+        measure_cuda_sketch_split::<T>(&cuda, chi_max, shape.k, config, host, sink)?;
     }
 
     Ok(())
@@ -753,6 +1151,7 @@ fn measure_cuda_sketch_split<T: BenchScalar>(
     chi_max: usize,
     k: usize,
     config: &Config,
+    host: &HostInfo,
     sink: &mut Sink,
 ) -> Result<()> {
     let mut rng = ChaCha8Rng::seed_from_u64(SEED_BASE + 77 + chi_max as u64);
@@ -836,64 +1235,51 @@ fn measure_cuda_sketch_split<T: BenchScalar>(
         }
     }
 
-    let (tp_h2d_s, _, _) = stats(&mut tp_h2d);
-    let (tp_kern_s, _, _) = stats(&mut tp_kern);
-    let (tp_d2h_s, _, _) = stats(&mut tp_d2h);
-    let (dp_h2d_s, _, _) = stats(&mut dp_h2d);
-    let (dp_kern_s, _, _) = stats(&mut dp_kern);
-    let (dp_d2h_s, _, _) = stats(&mut dp_d2h);
+    let (tp_h2d_s, _, _) = stats(&tp_h2d);
+    let (tp_kern_s, _, _) = stats(&tp_kern);
+    let (tp_d2h_s, _, _) = stats(&tp_d2h);
+    let (dp_h2d_s, _, _) = stats(&dp_h2d);
+    let (dp_kern_s, _, _) = stats(&dp_kern);
+    let (dp_d2h_s, _, _) = stats(&dp_d2h);
     let transfer_s = tp_h2d_s + tp_d2h_s + dp_h2d_s + dp_d2h_s;
     let kernel_s = tp_kern_s + dp_kern_s;
     let transfer_share = transfer_s / (transfer_s + kernel_s);
 
     sink.emit(&format!(
-        "record=cuda_sketch_split dtype={} chi={chi_max} d={PHYS_DIM} k={k} reps={} \
+        "record=cuda_sketch_split dtype={} chi={chi_max} d={PHYS_DIM} k={k} warmup={} reps={} \
          to_probe_h2d_s={tp_h2d_s:.6} to_probe_kernel_s={tp_kern_s:.6} to_probe_d2h_s={tp_d2h_s:.6} \
          diag_probe_h2d_s={dp_h2d_s:.6} diag_probe_kernel_s={dp_kern_s:.6} diag_probe_d2h_s={dp_d2h_s:.6} \
-         transfer_s={transfer_s:.6} kernel_s={kernel_s:.6} transfer_share={transfer_share:.6}",
+         transfer_s={transfer_s:.6} kernel_s={kernel_s:.6} transfer_share={transfer_share:.6} {}",
         T::DTYPE,
+        config.warmup,
         config.reps,
+        host.fields,
     ))?;
 
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let config = parse_args()?;
-    #[cfg(feature = "cuda")]
-    if config.backend.runs_cuda() {
-        set_default_cpu_threads(std::num::NonZeroUsize::new(1).expect("1 is nonzero"))
-            .context("set default CPU threads to 1 for CUDA run")?;
-    }
-
-    let mut sink = Sink::new(config.output.as_deref())?;
-    let chis_csv = config
-        .chis
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let dtypes_csv = config
-        .dtypes
-        .iter()
-        .map(|d| d.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-    let threads_csv = config
-        .threads
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-
+/// Runs the configured matrix, emitting every record into `sink`.
+fn run(config: &Config, host: &HostInfo, sink: &mut Sink) -> Result<()> {
+    let join = |values: Vec<String>| values.join(",");
     sink.emit(&format!(
-        "record=config nodes={} d={PHYS_DIM} oversampling={} warmup={} reps={} \
-         backend={} chis={chis_csv} dtypes={dtypes_csv} threads={threads_csv}",
+        "record=config nodes={} d={PHYS_DIM} oversampling={} warmup={} reps={} backend={} \
+         chis={} dtypes={} threads={} {}",
         config.nodes,
         config.oversampling,
         config.warmup,
         config.reps,
         config.backend.as_str(),
+        join(config.chis.iter().map(usize::to_string).collect()),
+        join(
+            config
+                .dtypes
+                .iter()
+                .map(|d| d.as_str().to_owned())
+                .collect()
+        ),
+        join(config.threads.iter().map(usize::to_string).collect()),
+        host.fields,
     ))?;
 
     if config.backend.runs_cpu() {
@@ -902,10 +1288,10 @@ fn main() -> Result<()> {
                 for &chi in &config.chis {
                     match dtype {
                         ScalarKind::F64 => {
-                            measure_cpu_cell::<f64>(chi, threads, &config, &mut sink)?
+                            measure_cpu_cell::<f64>(chi, threads, config, host, sink)?
                         }
                         ScalarKind::C64 => {
-                            measure_cpu_cell::<Complex64>(chi, threads, &config, &mut sink)?
+                            measure_cpu_cell::<Complex64>(chi, threads, config, host, sink)?
                         }
                     }
                 }
@@ -918,8 +1304,8 @@ fn main() -> Result<()> {
         for &dtype in &config.dtypes {
             for &chi in &config.chis {
                 match dtype {
-                    ScalarKind::F64 => measure_cuda_cell::<f64>(chi, &config, &mut sink)?,
-                    ScalarKind::C64 => measure_cuda_cell::<Complex64>(chi, &config, &mut sink)?,
+                    ScalarKind::F64 => measure_cuda_cell::<f64>(chi, config, host, sink)?,
+                    ScalarKind::C64 => measure_cuda_cell::<Complex64>(chi, config, host, sink)?,
                 }
             }
         }
@@ -927,3 +1313,23 @@ fn main() -> Result<()> {
 
     Ok(())
 }
+
+fn main() -> Result<()> {
+    let Some(config) = parse_args(std::env::args().skip(1))? else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+    #[cfg(feature = "cuda")]
+    if config.backend.runs_cuda() {
+        set_default_cpu_threads(std::num::NonZeroUsize::MIN)
+            .context("set default CPU threads to 1 for CUDA run")?;
+    }
+    let command = std::env::args().collect::<Vec<_>>().join(" ");
+    let host = HostInfo::detect(&command);
+    let mut sink = Sink::new(config.output.as_deref(), config.append)?;
+    run(&config, &host, &mut sink)
+}
+
+#[cfg(test)]
+#[path = "benchmark_treersi_sketch/tests.rs"]
+mod tests;
