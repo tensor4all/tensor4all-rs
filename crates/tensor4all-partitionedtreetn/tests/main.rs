@@ -42,6 +42,7 @@ mod lanes_truncate;
 mod map;
 mod materialize;
 mod materialize_dense;
+mod merge_refine_level_pool;
 mod merge_refine_unsplit;
 mod operator_state_network;
 mod output_region_contract;

@@ -16,8 +16,14 @@ use super::{
 };
 use crate::{DynIndex, Result};
 
-/// Apply the leaf operators on caller-owned CPU lanes, then run the remaining
-/// merge-refine trajectory serially on one lane.
+/// Apply leaf operators on caller-owned CPU lanes. Under
+/// [`MergePolicy::Tolerance`](super::MergePolicy::Tolerance), also batch the
+/// sibling-pair merges of every level that needs no adaptive probe: each region
+/// either splits all eligible axes because
+/// [`MergeRefineOptions::output_split_depth`] forces it, or has no axis left to
+/// refine. Pair jobs start largest estimated cost first,
+/// `(chi_left + chi_right)^3`. A level with an adaptive probe, and all other
+/// merge-refine work, runs on one lane.
 ///
 /// Arguments and result have the same meaning as [`super::schedule_merge_refine`].
 /// A single lane executes the same implementation as that function. With
@@ -106,16 +112,4 @@ where
 pub(super) enum ScheduleExecution<'a, 'engine> {
     Session(&'a mut Session<'engine>),
     Lanes(&'a mut TenferroLanes),
-}
-
-impl ScheduleExecution<'_, '_> {
-    pub(super) fn on_session<T: Send>(
-        &mut self,
-        f: impl FnOnce(&mut Session<'_>) -> Result<T> + Send,
-    ) -> Result<T> {
-        match self {
-            Self::Session(session) => f(session),
-            Self::Lanes(lanes) => run_on_one_lane(lanes, f),
-        }
-    }
 }

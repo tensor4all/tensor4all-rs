@@ -27,13 +27,14 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
+use hataori_tenferro::TenferroLanes;
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
 use tensor4all_partitionedtreetn::{
     reconstruction::{
-        schedule_merge_refine, MergePolicy, MergeRefineOptions, ReconstructionTarget,
-        ReconstructionTolerance, SubsetOperatorOptions,
+        schedule_merge_refine, schedule_merge_refine_on_lanes, CoordinateGroup, MergePolicy,
+        MergeRefineOptions, ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
     },
-    PartitionedTreeTN, Projector, SubDomainTreeTN, TreeTN,
+    PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN, TreeTN,
 };
 use tensor4all_tensorbackend::CpuEngine;
 use tensor4all_treetn::{IndexMapping, LinearOperator};
@@ -258,4 +259,110 @@ fn merge_refine_matches_the_unsplit_merge() {
         max_difference < 1e-12,
         "refined and unsplit dense states differ by {max_difference}"
     );
+}
+
+#[test]
+fn tolerance_level_wide_pair_pool_matches_serial_full_schedule() {
+    let sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let state = ghz_state(&sites, &[1.0, 0.6]);
+    let full = SubDomainTreeTN::from_treetn(state).unwrap();
+    let leaf = |value: usize| -> SubDomainTreeTN {
+        full.project(&Projector::from_pairs([(sites[0].clone(), value)]).unwrap())
+            .unwrap()
+            .expect("the GHZ state has both prefixes")
+    };
+    let preimage = ReconstructionTarget::from_partition(
+        &PartitionedTreeTN::from_subdomains(vec![leaf(0), leaf(1)]).unwrap(),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    let operator = four_product_operator(&sites);
+    let groups = vec![
+        CoordinateGroup::new(sites[..3].to_vec()),
+        CoordinateGroup::new(sites[3..].to_vec()),
+    ];
+    let options = MergeRefineOptions {
+        merge_policy: MergePolicy::Tolerance,
+        coordinate_groups: Some(groups),
+        output_split_depth: Some(2),
+        ..Default::default()
+    };
+    let tolerance = ReconstructionTolerance {
+        rtol: 1e-12,
+        atol: 0.0,
+    };
+    let serial = schedule_merge_refine(
+        &preimage,
+        &0,
+        &operator,
+        &sites,
+        &SubsetOperatorOptions::default(),
+        tolerance,
+        &options,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let parallel = schedule_merge_refine_on_lanes(
+        &mut lanes,
+        &preimage,
+        &0,
+        &operator,
+        &sites,
+        &SubsetOperatorOptions::default(),
+        tolerance,
+        &options,
+    )
+    .unwrap();
+
+    let serial_report = serial.report();
+    let parallel_report = parallel.report();
+    assert_eq!(parallel_report.region_count, serial_report.region_count);
+    assert_eq!(parallel_report.term_count, serial_report.term_count);
+    assert_eq!(parallel_report.additions, serial_report.additions);
+    assert_eq!(parallel_report.compressions, serial_report.compressions);
+    assert_eq!(
+        parallel_report.max_transient_bond_dim,
+        serial_report.max_transient_bond_dim
+    );
+    assert_eq!(
+        parallel_report.error_bound.to_bits(),
+        serial_report.error_bound.to_bits()
+    );
+    let serial_dense = serial
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap();
+    let parallel_dense = parallel
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap();
+    let difference = parallel_dense.sub(&serial_dense).unwrap();
+    assert_eq!(difference.maxabs().unwrap(), 0.0);
+
+    let invalid_options = MergeRefineOptions {
+        output_split_depth: Some(4),
+        ..options
+    };
+    let error = schedule_merge_refine(
+        &preimage,
+        &0,
+        &operator,
+        &sites,
+        &SubsetOperatorOptions::default(),
+        tolerance,
+        &invalid_options,
+        &mut CpuEngine::serial(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        PartitionedTreeTNError::InvalidOptions { .. }
+    ));
 }

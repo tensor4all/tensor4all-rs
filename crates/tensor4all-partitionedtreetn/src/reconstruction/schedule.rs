@@ -22,7 +22,11 @@
 //! (no bit-reversal permutation is applied). Spectator indices are unchanged.
 //!
 //! The trajectory is deterministic. Its leaf applications may run on caller-owned
-//! lanes; later levels are serial. It applies the complete transform
+//! lanes. With a lane executor, a [`MergePolicy::Tolerance`] level whose regions
+//! need no adaptive probe (every eligible axis is forced by `output_split_depth`,
+//! or no axis is left to refine) also batches its sibling-pair jobs across the
+//! level; other merge-refine work remains serial on one lane. It applies the
+//! complete transform
 //! once per input leaf, keeps each region's retained terms as an explicit
 //! superposition, compresses a merged item only against a measured residual that
 //! fits that item's share of the global allowance, and drops a contribution only
@@ -64,7 +68,11 @@
 //! choosing minimum logical storage among the unsplit, single-axis, and joint
 //! candidates. Its absolute allocations combine disjoint regions in L2 and
 //! carry unused allowance between potentially merging levels; see
-//! [`MergeRefineLevelReport`]. Candidates are processed serially.
+//! [`MergeRefineLevelReport`]. The session API processes candidates serially. With
+//! caller-owned lanes, a level without adaptive probes batches its candidates'
+//! sibling-pair jobs across the level while preserving the canonical fold and
+//! accounting order; a level with an adaptive single-axis or joint probe runs
+//! serially.
 //! A merged or unpaired contribution is dropped only when
 //! its measured norm fits its share of the global allowance, and that norm stays in
 //! the report. One or more coordinate axes may be transformed in one synchronized
@@ -148,6 +156,7 @@ impl MergePolicy {
 /// };
 /// let options = MergeRefineOptions::<usize>::default();
 /// assert_eq!(options.output_depth, None);
+/// assert_eq!(options.output_split_depth, None);
 /// assert_eq!(options.max_work_items, 4096);
 /// assert_eq!(options.max_terms, 1 << 20);
 /// assert_eq!(options.merge_policy, MergePolicy::Exact);
@@ -252,8 +261,20 @@ pub struct MergeRefineOptions<V> {
     /// `None` (default) uses all supplied lanes. Set this to a smaller nonzero
     /// value to fit concurrent leaf workspaces into the caller's memory budget.
     /// For certified applications, `memory_limit` applies separately to each
-    /// leaf; it is not an aggregate limit. Serial schedules ignore this field.
+    /// leaf; it is not an aggregate limit. The same bound applies to the
+    /// sibling-pair merges of a level batched on lanes (see
+    /// [`schedule_merge_refine_on_lanes`]). Serial schedules ignore this field.
     pub max_parallel_leaf_applications: Option<NonZeroUsize>,
+    /// Optional maximum output-prefix depth per coordinate group, default `None`.
+    ///
+    /// Input sibling merges continue through `output_depth`; after an axis
+    /// reaches this cap, later levels merge its input siblings within the same
+    /// output region. In [`MergePolicy::Tolerance`] mode, every eligible axis
+    /// is forced through the cap, even if an adaptive probe would keep it
+    /// unsplit. For two coordinate groups, `Some(2)` creates at most sixteen
+    /// depth-two regions (or fewer when `output_regions` filters them), then
+    /// continues merging inside those regions.
+    pub output_split_depth: Option<usize>,
 }
 
 /// How [`schedule_merge_refine`] applies the operator to each input leaf, and
@@ -362,6 +383,7 @@ impl<V> Default for MergeRefineOptions<V> {
             coverage: CoverageContract::default(),
             application: OperatorApplication::Exact,
             max_parallel_leaf_applications: None,
+            output_split_depth: None,
         }
     }
 }
@@ -1433,11 +1455,25 @@ impl ScheduleGeometry {
     /// of its own: the region key carries it. An axis whose output bits are all
     /// fixed is exhausted rather than stopped, and the length test skips it.
     fn refining_axes(&self, key: &OutputKey, level: usize) -> Vec<usize> {
+        self.refining_axes_with_cap(key, level, None)
+    }
+
+    /// The axes that still have an output bit to fix at `level`, optionally
+    /// capped by the requested output split depth.
+    fn refining_axes_with_cap(
+        &self,
+        key: &OutputKey,
+        level: usize,
+        split_cap: Option<usize>,
+    ) -> Vec<usize> {
         self.axes
             .iter()
             .enumerate()
             .filter(|(axis_index, axis)| {
-                level <= axis.outputs.len() && key.prefix[*axis_index].0 + 1 == level
+                let depth = key.prefix[*axis_index].0;
+                level <= axis.outputs.len()
+                    && depth + 1 == level
+                    && split_cap.is_none_or(|cap| depth < cap)
             })
             .map(|(axis_index, _)| axis_index)
             .collect()
@@ -1917,6 +1953,14 @@ where
             "output_depth must not exceed the longest coordinate group",
         ));
     }
+    if options
+        .output_split_depth
+        .is_some_and(|split_depth| split_depth > levels)
+    {
+        return Err(invalid(
+            "output_split_depth must not exceed the longest coordinate group",
+        ));
+    }
     // A requested output region is a prefix key. `None` computes every region, so
     // the unselected trajectory is untouched.
     let wanted: Option<Vec<InputKey>> = match options.output_regions.as_deref() {
@@ -2054,8 +2098,16 @@ where
         output_depth,
         tolerance_plans,
     };
-    execution_route
-        .on_session(move |session| finish_merge_refine(finish, center, tolerance, options, session))
+    match execution_route {
+        ScheduleExecution::Session(session) => {
+            let mut execution = MergeExecution::Session(session);
+            finish_merge_refine(finish, center, tolerance, options, &mut execution)
+        }
+        ScheduleExecution::Lanes(lanes) => {
+            let mut execution = MergeExecution::Lanes(lanes);
+            finish_merge_refine(finish, center, tolerance, options, &mut execution)
+        }
+    }
 }
 
 struct ScheduleFinish<V>
@@ -2075,7 +2127,7 @@ fn finish_merge_refine<V>(
     center: &V,
     tolerance: ReconstructionTolerance,
     options: &MergeRefineOptions<V>,
-    session: &mut Session<'_>,
+    execution: &mut MergeExecution<'_, '_>,
 ) -> Result<MergeRefineResult<V>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -2088,7 +2140,6 @@ where
         output_depth,
         tolerance_plans,
     } = finish;
-    let execution = &mut MergeExecution::Session(session);
     let super::target::PreparedImages { images, scale } = prepared;
     let allowance = absolute_allowance(tolerance, scale)?;
     // Live output regions, keyed by their prefix value, each holding one item per
@@ -2234,7 +2285,11 @@ where
                     options,
                     share,
                 };
-                let axes = geometry.refining_axes(&region, level_index);
+                let axes = geometry.refining_axes_with_cap(
+                    &region,
+                    level_index,
+                    options.output_split_depth,
+                );
                 if axes.is_empty() {
                     // Every axis has stopped refining or fixed all of its output bits,
                     // so the region keeps its output key and runs the merge half of the
@@ -2917,6 +2972,25 @@ struct MergeCounters {
 }
 
 impl MergeCounters {
+    /// Combine one independently executed candidate in canonical order.
+    fn merge_parallel(&mut self, other: Self) -> Result<()> {
+        self.additions = checked_add(self.additions, other.additions)?;
+        self.dropped_terms = checked_add(self.dropped_terms, other.dropped_terms)?;
+        self.dropped_error = finite(self.dropped_error + other.dropped_error)?;
+        self.projections = checked_add(self.projections, other.projections)?;
+        self.compression_attempts =
+            checked_add(self.compression_attempts, other.compression_attempts)?;
+        self.compressions = checked_add(self.compressions, other.compressions)?;
+        self.peak_work_items = self.peak_work_items.max(other.peak_work_items);
+        self.max_transient_bond_dim = self
+            .max_transient_bond_dim
+            .max(other.max_transient_bond_dim);
+        self.refined_regions = checked_add(self.refined_regions, other.refined_regions)?;
+        self.stopped_regions = checked_add(self.stopped_regions, other.stopped_regions)?;
+        self.pruned_regions = checked_add(self.pruned_regions, other.pruned_regions)?;
+        Ok(())
+    }
+
     /// Count only the selected refinement, never its discarded probes.
     fn record_refinement(&mut self, axes: usize, kept_children: usize) -> Result<()> {
         // INVARIANT: ScheduleGeometry::new accepts fewer than usize::BITS

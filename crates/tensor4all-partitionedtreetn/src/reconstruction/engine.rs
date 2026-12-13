@@ -1,9 +1,11 @@
 use std::{collections::HashSet, fmt::Debug, hash::Hash};
 
+use hataori_tenferro::TenferroLanes;
 use tensor4all_core::{AnyScalar, IdxTensor, SvdTruncationPolicy};
 use tensor4all_tensorbackend::{explicit::Session, ExecutionEngine};
 use tensor4all_treetn::{SumEngine, TreeTN, TruncationOptions};
 
+use super::lanes::run_on_one_lane;
 use super::{
     absolute_allowance, finite, invalid, validate_tolerance, ReconstructedTreeTN,
     ReconstructionOptions, ReconstructionReport, ReconstructionTarget, ReconstructionTolerance,
@@ -371,6 +373,7 @@ pub(crate) fn truncate_toward_allowance_on_session<
 pub(super) enum MergeExecution<'a, 'engine> {
     Legacy,
     Session(&'a mut Session<'engine>),
+    Lanes(&'a mut TenferroLanes),
 }
 
 pub(super) fn host_session(exec: &mut dyn ExecutionEngine) -> Result<Session<'_>> {
@@ -416,6 +419,9 @@ impl MergeExecution<'_, '_> {
         match self {
             Self::Legacy => value.project(projector),
             Self::Session(session) => value.project_on_session(projector, session),
+            Self::Lanes(lanes) => run_on_one_lane(lanes, |session| {
+                value.project_on_session(projector, session)
+            }),
         }
     }
 
@@ -427,6 +433,9 @@ impl MergeExecution<'_, '_> {
         match self {
             Self::Legacy => left.add(right),
             Self::Session(session) => left.add_on_session(right, session),
+            Self::Lanes(lanes) => {
+                run_on_one_lane(lanes, |session| left.add_on_session(right, session))
+            }
         }
     }
 
@@ -437,6 +446,7 @@ impl MergeExecution<'_, '_> {
         match self {
             Self::Legacy => value.norm(),
             Self::Session(session) => value.norm_on_session(session),
+            Self::Lanes(lanes) => run_on_one_lane(lanes, |session| value.norm_on_session(session)),
         }
     }
 
@@ -453,6 +463,14 @@ impl MergeExecution<'_, '_> {
                     .network
                     .norm_on_session(session)?
             }
+            Self::Lanes(lanes) => run_on_one_lane(lanes, |session| {
+                let negative = after.scale_on_session(AnyScalar::new_real(-1.0), session)?;
+                Ok(
+                    TreeTN::exact_sum_on_session(&[before, &negative], SumEngine::Binary, session)?
+                        .network
+                        .norm_on_session(session)?,
+                )
+            })?,
         };
         finite(residual)
     }
@@ -504,6 +522,12 @@ impl MergeExecution<'_, '_> {
                     candidate.truncate_on_session(center, options, session)?;
                     // Session truncation restores support before publishing the candidate.
                     candidate.without_budget_squared()
+                }
+                Self::Lanes(lanes) => {
+                    return run_on_one_lane(lanes, |session| {
+                        let mut execution = MergeExecution::Session(session);
+                        execution.truncate_toward_allowance_with_attempts(source, center, allowance)
+                    });
                 }
             };
             let residual = self.difference_norm(source.data(), candidate.data())?;

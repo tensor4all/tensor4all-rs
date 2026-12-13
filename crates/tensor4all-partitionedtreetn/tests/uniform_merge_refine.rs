@@ -914,6 +914,25 @@ fn uniform_output_regions_filter_and_validation() {
     .unwrap_err();
     assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
 
+    // output_split_depth exceeding the longest axis is rejected.
+    let err = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                coordinate_groups: Some(groups.clone()),
+                output_split_depth: Some(3),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+
     // Zero max_bond_dim in truncation is rejected.
     let err = schedule_merge_refine_uniform(
         &preimage,
@@ -3963,4 +3982,114 @@ fn uniform_volume_merge_budget_runs_beyond_64_free_binary_spectator_sites() {
         (norm - 5.0).abs() <= 1.0e-10,
         "result norm {norm}, expected 5"
     );
+}
+
+#[test]
+fn uniform_output_split_depth_freezes_output_while_completing_input_merges() {
+    let sites: Vec<DynIndex> = (0..5).map(|_| DynIndex::new_dyn(2)).collect();
+    let selection = vec![
+        sites[0].clone(),
+        sites[1].clone(),
+        sites[2].clone(),
+        sites[3].clone(),
+    ];
+    let groups = vec![
+        CoordinateGroup::new(vec![sites[0].clone(), sites[1].clone()]),
+        CoordinateGroup::new(vec![sites[2].clone(), sites[3].clone()]),
+    ];
+    let state = build_chain_state::<f64>(&sites, 2);
+    let op = build_hadamard_mpo::<f64>(4);
+    let partition = uniform_partition(&state, &selection);
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+
+    let exact = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                coordinate_groups: Some(groups.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let exact_dense = exact
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap();
+
+    for (split_depth, expected_regions, expected_refined) in
+        [(0usize, 1usize, 0usize), (1usize, 4usize, 1usize)]
+    {
+        let result = schedule_merge_refine_uniform(
+            &preimage,
+            &0,
+            &op,
+            &selection,
+            &SubsetOperatorOptions { unitary: true },
+            &UniformMergeRefineOptions {
+                merge_refine: MergeRefineOptions {
+                    coordinate_groups: Some(groups.clone()),
+                    output_split_depth: Some(split_depth),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = result.report();
+        assert_eq!(report.level_count, 2);
+        assert_eq!(report.region_count, expected_regions);
+        assert_eq!(report.term_count, expected_regions);
+        assert_eq!(report.refined_regions, expected_refined);
+        let dense = result
+            .into_partition()
+            .unwrap()
+            .to_treetn()
+            .unwrap()
+            .to_dense()
+            .unwrap();
+        let err = dense.sub(&exact_dense).unwrap().maxabs().unwrap();
+        assert!(err < 1e-12, "split_depth={split_depth} maxabs={err}");
+    }
+
+    let certified = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &selection,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                coordinate_groups: Some(groups),
+                output_split_depth: Some(1),
+                application: OperatorApplication::certified(0.5),
+                ..Default::default()
+            },
+            tolerance: Some(ReconstructionTolerance {
+                rtol: 1e-10,
+                atol: 0.0,
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(certified.report().region_count, 4);
+    assert!(certified.report().error_bound <= certified.report().absolute_tolerance);
+    let certified_dense = certified
+        .into_partition()
+        .unwrap()
+        .to_treetn()
+        .unwrap()
+        .to_dense()
+        .unwrap();
+    assert!(certified_dense.sub(&exact_dense).unwrap().maxabs().unwrap() < 1e-9);
 }

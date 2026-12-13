@@ -129,10 +129,23 @@ impl RetainedWork {
     where
         V: Clone + Hash + Eq + Send + Sync + Debug,
     {
-        self.items = checked_add(self.items, items.len())?;
-        self.terms = items.values().try_fold(self.terms, |total, item| {
-            checked_add(total, item.terms.len())
-        })?;
+        let terms = items
+            .values()
+            .try_fold(0usize, |total, item| checked_add(total, item.terms.len()))?;
+        self.include_counts(items.len(), terms, options)
+    }
+
+    fn include_counts<V>(
+        &mut self,
+        items: usize,
+        terms: usize,
+        options: &MergeRefineOptions<V>,
+    ) -> Result<()>
+    where
+        V: Clone + Hash + Eq + Send + Sync + Debug,
+    {
+        self.items = checked_add(self.items, items)?;
+        self.terms = checked_add(self.terms, terms)?;
         for (value, maximum, limit) in [
             (self.items, options.max_work_items, "max_work_items"),
             (self.terms, options.max_terms, "max_terms"),
@@ -185,10 +198,35 @@ where
     total_pairs: usize,
 }
 
-impl<V> LevelTrial<'_, '_, V>
+impl<'level, 'ctx, V> LevelTrial<'level, 'ctx, V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    fn region_trial<'trial>(
+        &'trial self,
+        region: &'trial OutputKey,
+        items: &'trial BTreeMap<InputKey, Item<V>>,
+        shape: MergeShape,
+    ) -> Result<RegionTrial<'trial, 'ctx, V>>
+    where
+        'level: 'trial,
+    {
+        let budget = if self.total_pairs == 0 {
+            0.0
+        } else {
+            finite(self.allowance * (shape.pairs as f64 / self.total_pairs as f64).sqrt())?
+        };
+        Ok(RegionTrial {
+            context: self.context,
+            region,
+            items,
+            wanted: self.wanted,
+            budget,
+            shape,
+            max_children: child_limit(self.context, shape)?,
+        })
+    }
+
     /// Keep fallible region setup and candidate selection in one ordered trial.
     fn run_region(
         &self,
@@ -199,20 +237,7 @@ where
         counters: &mut MergeCounters,
         execution: &mut MergeExecution<'_, '_>,
     ) -> Result<Candidate<V>> {
-        let budget = if self.total_pairs == 0 {
-            0.0
-        } else {
-            finite(self.allowance * (shape.pairs as f64 / self.total_pairs as f64).sqrt())?
-        };
-        let trial = RegionTrial {
-            context: self.context,
-            region,
-            items,
-            wanted: self.wanted,
-            budget,
-            shape,
-            max_children: child_limit(self.context, shape)?,
-        };
+        let trial = self.region_trial(region, items, shape)?;
         trial.choose(self.level_index, retained, counters, execution)
     }
 }
@@ -235,10 +260,57 @@ where
     max_children: (usize, &'static str),
 }
 
-impl<V> RegionTrial<'_, '_, V>
+impl<'a, 'ctx, V> RegionTrial<'a, 'ctx, V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    fn batch_request(
+        &self,
+        axes: &[usize],
+    ) -> Result<parallel::CandidateBatchRequest<'a, 'ctx, V>> {
+        let mut keys =
+            self.context
+                .geometry
+                .child_keys(self.region, axes, self.wanted, self.max_children)?;
+        keys.sort();
+        // Empty children found during tensor work never change this fixed allocation.
+        let share = if self.shape.pairs == 0 || keys.is_empty() {
+            0.0
+        } else {
+            finite(self.budget / (keys.len() as f64).sqrt() / self.shape.pairs as f64)?
+        };
+        Ok(parallel::CandidateBatchRequest {
+            context: ProbeContext {
+                share,
+                ..*self.context
+            },
+            items: self.items,
+            keys,
+        })
+    }
+
+    fn accept_candidate(
+        &self,
+        mut regions: Vec<ChildRegion<V>>,
+        kind: Kind,
+        mut retained: RetainedWork,
+    ) -> Result<Candidate<V>> {
+        let mut parameters = 0usize;
+        for (_, items, _) in &mut regions {
+            items.retain(|_, item| !item.terms.is_empty());
+            // INVARIANT: the incoming prefix only affects these per-child
+            // admission checks. Shares and candidate costs use local inputs.
+            retained.include(items, self.context.options)?;
+            parameters = checked_add(parameters, region_parameters(items)?)?;
+        }
+        Ok(Candidate {
+            regions,
+            parameters,
+            kind,
+            retained,
+        })
+    }
+
     /// Build one candidate: restrict and merge each planned child of `axes`.
     ///
     /// `retained` is the incoming prefix. It only feeds the per-child admission
@@ -248,54 +320,26 @@ where
         &self,
         axes: &[usize],
         kind: Kind,
-        mut retained: RetainedWork,
+        retained: RetainedWork,
         counters: &mut MergeCounters,
         execution: &mut MergeExecution<'_, '_>,
     ) -> Result<Candidate<V>> {
-        let context = self.context;
-        let region = self.region;
-        let items = self.items;
-        let wanted = self.wanted;
-        let region_budget = self.budget;
-        let shape = self.shape;
-        let max_children = self.max_children;
-
-        let keys = context
-            .geometry
-            .child_keys(region, axes, wanted, max_children)?;
-        // Empty children found during tensor work never change this fixed allocation.
-        let share = if shape.pairs == 0 || keys.is_empty() {
-            0.0
-        } else {
-            finite(region_budget / (keys.len() as f64).sqrt() / shape.pairs as f64)?
-        };
-        let child_context = ProbeContext { share, ..*context };
-        let mut regions = Vec::with_capacity(keys.len());
-        let mut parameters = 0usize;
-        for key in keys {
-            let projector = context.geometry.output_projector(&key)?;
+        let request = self.batch_request(axes)?;
+        let mut regions = Vec::with_capacity(request.keys.len());
+        for key in request.keys {
+            let projector = request.context.geometry.output_projector(&key)?;
             let mut incurred = 0.0;
-            let mut merged = restrict_and_merge(
-                &child_context,
-                items,
+            let merged = restrict_and_merge(
+                &request.context,
+                request.items,
                 &projector,
                 counters,
                 &mut incurred,
                 execution,
             )?;
-            merged.retain(|_, item| !item.terms.is_empty());
-            // INVARIANT: the incoming prefix only affects these per-child
-            // admission checks. Shares and candidate costs use local inputs.
-            retained.include(&merged, context.options)?;
-            parameters = checked_add(parameters, region_parameters(&merged)?)?;
             regions.push((key, merged, incurred));
         }
-        Ok(Candidate {
-            regions,
-            parameters,
-            kind,
-            retained,
-        })
+        self.accept_candidate(regions, kind, retained)
     }
 
     /// Resource limits reject an optional split, not the feasible incumbent.
@@ -331,7 +375,23 @@ where
 
         let mut incumbent = self.candidate(&[], Kind::Unsplit, retained, counters, execution)?;
         let unsplit_parameters = incumbent.parameters;
-        let axes = context.geometry.refining_axes(region, level_index);
+        let axes = context.geometry.refining_axes_with_cap(
+            region,
+            level_index,
+            context.options.output_split_depth,
+        );
+        if context
+            .options
+            .output_split_depth
+            .is_some_and(|depth| axes.iter().any(|&axis| region.prefix[axis].0 < depth))
+        {
+            // A requested shallow layout is part of the output contract: split
+            // every eligible axis through that depth even when an adaptive probe
+            // would retain fewer parameters without splitting.
+            let forced = self.candidate(&axes, Kind::Joint, retained, counters, execution)?;
+            counters.record_refinement(axes.len(), forced.regions.len())?;
+            return Ok(forced);
+        }
         let mut passing = Vec::new();
         for &axis in &axes {
             let Some(probe) =
@@ -395,6 +455,20 @@ pub(super) fn advance<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    if matches!(context.options.merge_policy, MergePolicy::Tolerance)
+        && let MergeExecution::Lanes(lanes) = execution
+        && let Some(result) = parallel::advance_level_wide_pair_parallelism(
+            context,
+            &level,
+            level_index,
+            wanted,
+            allowance,
+            counters,
+            lanes,
+        )?
+    {
+        return Ok(result);
+    }
     let shapes = level
         .values()
         .map(|items| merge_shape(items))
@@ -428,6 +502,8 @@ where
     }
     Ok((next, components))
 }
+
+mod parallel;
 
 #[cfg(test)]
 mod tests;
