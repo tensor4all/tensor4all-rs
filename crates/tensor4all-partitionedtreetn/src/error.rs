@@ -238,25 +238,30 @@ pub enum PartitionedTreeTNError {
     },
 
     /// An [`OperatorApplication::Isometric`](crate::reconstruction::OperatorApplication::Isometric)
-    /// leaf application could not bring its measured error within its share
+    /// leaf application could not bring its charged error within its share
     /// of the allowance, even after its retries tightened the truncation and
     /// raised the zip-up start cap.
     ///
-    /// The measured error is `sqrt(||x||^2 + ||y||^2 - 2 Re <y|A|x>)` plus a
-    /// roundoff term, so it cannot resolve errors below about
-    /// `sqrt(f64::EPSILON) * ||x||`; a share near that floor fails here.
+    /// The charged error is `sqrt(||x||^2 + ||y||^2 - 2 Re <y|A|x> +
+    /// defect ||x||^2)` plus a roundoff term, so it cannot resolve errors
+    /// below about `sqrt(f64::EPSILON) * ||x||`; a share near that floor fails
+    /// here. When the defect term `sqrt(defect) ||x||` alone exceeds the
+    /// budget, no fit is attempted (`attempts == 0`).
     ///
     /// # Remedy
-    /// Raise the application share or the tolerance, or use a finer input
-    /// partition, whose leaves have smaller norms.
+    /// Raise the application share or the tolerance, use a finer input
+    /// partition, whose leaves have smaller norms, or supply a tighter
+    /// `defect` bound.
     #[error(
-        "{operation}: a leaf's measured error {residual:e} stays above its budget {budget:e} \
-         after {attempts} attempts; raise the share or the tolerance, or use finer patches"
+        "{operation}: a leaf's charged error {residual:e} stays above its budget {budget:e} \
+         after {attempts} attempts; raise the share or the tolerance, use finer patches, or \
+         supply a tighter defect bound"
     )]
     IsometricBudgetUnreachable {
         /// Operation whose application was refused.
         operation: &'static str,
-        /// Measured error of the last attempt.
+        /// Charged error of the last attempt, or the defect term alone when
+        /// no fit was attempted.
         residual: f64,
         /// The leaf's (or pass's) error budget.
         budget: f64,

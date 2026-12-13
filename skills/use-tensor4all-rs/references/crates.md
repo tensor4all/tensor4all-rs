@@ -415,8 +415,11 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   `OperatorApplication::isometric(fit_options, share)` (opt-in, requires
   `SubsetOperatorOptions::unitary`, which asserts the operator is an isometry)
   fits each leaf and charges the error measured from the overlap `<y|A|x>`,
-  excluding the operator's own isometry defect and unresolved below about
-  `sqrt(eps)` of a leaf's norm. All other entry points apply exactly. The `MergeRefineReport` reports `level_count`,
+  unresolved below about `sqrt(eps)` of a leaf's norm; it excludes the
+  operator's own isometry defect unless
+  `OperatorApplication::isometric_with_defect(fit_options, share, defect)`
+  supplies a bound `defect >= ||A^H A - I||_2`, charged per leaf and as
+  `sqrt(1 + defect)` amplification per product factor. All other entry points apply exactly. The `MergeRefineReport` reports `level_count`,
   `applied_operator_count`, `additions`, `projections`, `compression_attempts`,
   `compressions`, `work_items_per_level`, `peak_work_items`, `refined_regions`,
   `stopped_regions`, `pruned_regions` (the coverage count under an `output_regions`
