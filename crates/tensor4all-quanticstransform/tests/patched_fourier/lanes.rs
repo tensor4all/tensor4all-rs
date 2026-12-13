@@ -4,6 +4,7 @@ use tensor4all_partitionedtreetn::reconstruction::{
     schedule_merge_refine, schedule_merge_refine_on_lanes, MergeRefineResult,
 };
 use tensor4all_quanticstransform::patched_fourier_transform_on_lanes;
+use tensor4all_tensorbackend::CpuBackend;
 
 fn make_lanes(count: usize) -> TenferroLanes {
     TenferroLanes::new((0..count).map(|_| CpuEngine::serial()).collect()).unwrap()
@@ -305,4 +306,40 @@ fn parallel_fourier_uses_only_caller_lanes_and_preserves_product_memory_errors()
             source: PartitionedTreeTNError::CertifiedMemoryLimit { limit_bytes: 1, .. }
         }
     ));
+}
+
+#[test]
+fn patched_fourier_transform_uniform_on_lanes_rejects_nonserial_multilane_engines() {
+    let sites: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let tree = chain(&sites, &values(2), &[0, 1]);
+    let state = partition(
+        &tree,
+        &[vec![(sites[0].clone(), 0)], vec![(sites[0].clone(), 1)]],
+    );
+    let axes = vec![sites];
+
+    let threaded = CpuBackend::with_threads(2).unwrap().into_engine();
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), threaded]).unwrap();
+    let err = patched_fourier_transform_uniform_on_lanes(
+        &mut lanes,
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &UniformMergeRefineOptions::default(),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            QuanticsTransformError::Reconstruction {
+                source: PartitionedTreeTNError::InvalidOptions {
+                    operation: "patched_fourier_transform_uniform_on_lanes",
+                    reason: "parallel merge-refine requires serial CPU engines (num_threads() == 1) on every lane",
+                }
+            }
+        ),
+        "expected InvalidOptions for non-serial multi-lane engines, got {err:?}"
+    );
 }

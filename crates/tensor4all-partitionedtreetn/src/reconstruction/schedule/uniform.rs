@@ -3208,6 +3208,7 @@ where
 ///
 /// The shared lane-engine precondition is documented on
 /// [`MergeRefineOptions::max_parallel_leaf_applications`].
+///
 /// Results are bit-for-bit identical across lane counts (and identical to
 /// [`schedule_merge_refine_uniform`]) when every lane runs a deterministic
 /// serial engine (such as `CpuEngine::serial()`), and errors are reported in

@@ -12,7 +12,7 @@ use std::{
 use tensor4all_core::{DynIndex, IndexLike};
 use tensor4all_partitionedtreetn::{
     reconstruction::{
-        schedule_merge_refine, schedule_merge_refine_certified_product,
+        ensure_serial_cpu_lanes, schedule_merge_refine, schedule_merge_refine_certified_product,
         schedule_merge_refine_certified_product_on_lanes, schedule_merge_refine_on_lanes,
         schedule_merge_refine_uniform_on_lanes, AxisOrder, CoordinateGroup, MergeRefineOptions,
         MergeRefineResult, OperatorApplication, OutputRegion, ReconstructionTarget,
@@ -579,9 +579,14 @@ where
 /// Returns [`QuanticsTransformError::InvalidConfiguration`] for empty/short
 /// axes, duplicate/unknown/nonbinary indices, a missing center, an empty state,
 /// branching selections, or caller-supplied `coordinate_groups`, and
-/// [`QuanticsTransformError::Reconstruction`] for scheduler validation,
-/// coverage, derived-region (`PartitionedTreeTNError::DerivedRegion`), resource, group-sum-limit, lane-executor, or backend failures;
-/// operator construction failures retain their operation source.
+/// [`QuanticsTransformError::Reconstruction`] with
+/// [`PartitionedTreeTNError::InvalidOptions`] when more than one lane is
+/// supplied and not every lane uses a serial CPU engine (`num_threads() == 1`;
+/// see [`MergeRefineOptions::max_parallel_leaf_applications`]), or for
+/// scheduler validation, coverage, derived-region
+/// (`PartitionedTreeTNError::DerivedRegion`), resource, group-sum-limit,
+/// lane-executor, or backend failures; operator construction failures retain
+/// their operation source.
 ///
 /// # Examples
 ///
@@ -629,6 +634,7 @@ pub fn patched_fourier_transform_uniform_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    ensure_serial_cpu_lanes(lanes, "patched_fourier_transform_uniform_on_lanes")?;
     let (selection, layout) = patched_path_layout(state, center, axes, &uniform.merge_refine)?;
     if uniform.axis_order == AxisOrder::Sequential
         && matches!(
