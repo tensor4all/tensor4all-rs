@@ -568,10 +568,10 @@ Recorded CPU output (`evo2`):
 Every row in that file is generated from the committed tree via
 `slurm/submit.sh` / `slurm/cell.sbatch` (`--warmup 1 --reps 3`, clean and
 `treersi-phase-timing` builds) and tabulated verbatim by
-`treersi_sketch_tables.py`. The file currently holds the completed `chi_max = 4096`
-cells (`f64` 1/16 threads and `c64` 1 thread, jobs `66`–`71`); the remaining
-cells (`c64` 16 threads at `chi_max = 4096` and `chi_max = 256..2048`, jobs
-`72`–`105`) are queued on `evo2` and added as they finish.
+`treersi_sketch_tables.py`. The file currently holds all four decisive `chi_max = 4096` cells (`f64` and
+`c64`, 1 and 16 threads, jobs `66`–`73`); the remaining `chi_max = 256..2048`
+cells (jobs `74`–`105`) are running or queued on `evo2` and added as they
+finish.
 
 #### Other Rust benchmarks
 
