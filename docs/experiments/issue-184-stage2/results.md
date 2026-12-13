@@ -54,9 +54,11 @@ loading and signature writing.
   merge-only levels run in the pool. The later stages are 1.25x faster (406.5 s
   to 325.6 s); peak memory rises from 2.93 to 4.18 GiB.
 - One run per configuration: these are single measurements, not confidence
-  intervals. The split-depth-2 and `None` schedules produce different outputs
-  (4 regions versus the adaptive layout), so their times are not a like-for-like
-  comparison of the pool.
+  intervals. The two schedules produce different outputs: split depth 2 ends
+  with 16 depth-two regions (max bond 151), while the adaptive schedule keeps
+  one unsplit region (max bond 328). Their times are therefore not a
+  like-for-like comparison of the pool. The four retained corners of #184 would
+  additionally need an `output_regions` filter, which the runner does not set.
 - R14 was not measured. The earlier Stage 2 experiment in #184 exceeded the
   15 GiB host budget at R14 with two and four lanes. The pool now honours
   `max_parallel_leaf_applications`, which bounds concurrent pair merges, but no
