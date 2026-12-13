@@ -1,0 +1,1 @@
+Raw `evo2` Slurm records (jobs 66–73, `chi_max = 4096`) and submit-time `squeue` snapshot collected on 2026-12-13 via `T4A_BIOS_CPB=Disabled benchmarks/rust/benchmark_treersi_sketch/slurm/submit.sh all` (invoking `sbatch --partition=bench --cpus-per-task=16 --exclusive benchmarks/rust/benchmark_treersi_sketch/slurm/cell.sbatch`).
