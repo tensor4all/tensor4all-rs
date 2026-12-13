@@ -39,6 +39,7 @@ use tensor4all_treetn::{
 
 use super::super::application::{certified_failure, remaining_budget, scale_down_budget};
 use super::super::engine::{checked_add, MergeExecution};
+use super::super::lanes::ensure_serial_cpu_lanes;
 use super::super::target::{
     apply_subset_term_with_truncation_on_session, PreparedSubsetOperator, SubsetOperatorPlan,
     SubsetTermBinding,
@@ -3205,6 +3206,9 @@ where
 /// `(spectator_cell, output_prefix, input_parent_key)` butterfly group as an
 /// independent lane job with zero process-global backend re-entry.
 ///
+/// The shared lane-engine precondition is documented on
+/// [`MergeRefineOptions::max_parallel_leaf_applications`].
+///
 /// Results are bit-for-bit identical across lane counts (and identical to
 /// [`schedule_merge_refine_uniform`]) when every lane runs a deterministic
 /// serial engine (such as `CpuEngine::serial()`), and errors are reported in
@@ -3269,7 +3273,8 @@ where
 /// a dimension different from the layout;
 /// [`PartitionedTreeTNError::InvalidOptions`] when
 /// `options.axis_order != AxisOrder::Fused` ([`AxisOrder::Sequential`] is not
-/// supported here), when `options.merge_refine.merge_policy` is not
+/// supported here), when the shared lane-engine precondition is violated,
+/// when `options.merge_refine.merge_policy` is not
 /// [`MergePolicy::Exact`], when
 /// `options.merge_refine.application` is [`OperatorApplication::Measured`],
 /// when `options.tolerance` is set with [`OperatorApplication::Exact`] or
@@ -3380,6 +3385,7 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    ensure_serial_cpu_lanes(lanes, "schedule_merge_refine_uniform_on_lanes")?;
     let plan = validate_uniform_plan(preimage, selection, options, item_sites)?;
     if plan.is_empty {
         let absolute_tolerance = match plan.application {

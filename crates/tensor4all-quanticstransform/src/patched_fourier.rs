@@ -579,9 +579,14 @@ where
 /// Returns [`QuanticsTransformError::InvalidConfiguration`] for empty/short
 /// axes, duplicate/unknown/nonbinary indices, a missing center, an empty state,
 /// branching selections, or caller-supplied `coordinate_groups`, and
-/// [`QuanticsTransformError::Reconstruction`] for scheduler validation,
-/// coverage, derived-region (`PartitionedTreeTNError::DerivedRegion`), resource, group-sum-limit, lane-executor, or backend failures;
-/// operator construction failures retain their operation source.
+/// [`QuanticsTransformError::Reconstruction`] with
+/// [`PartitionedTreeTNError::InvalidOptions`] when more than one lane is
+/// supplied and not every lane uses a serial CPU engine (`num_threads() == 1`;
+/// see [`MergeRefineOptions::max_parallel_leaf_applications`]), or for
+/// scheduler validation, coverage, derived-region
+/// (`PartitionedTreeTNError::DerivedRegion`), resource, group-sum-limit,
+/// lane-executor, or backend failures; operator construction failures retain
+/// their operation source.
 ///
 /// # Examples
 ///

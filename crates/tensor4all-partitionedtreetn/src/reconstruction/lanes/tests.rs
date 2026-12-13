@@ -45,6 +45,42 @@ fn nonserial_engine_is_rejected_only_in_a_multilane_executor() {
 }
 
 #[test]
+fn run_jobs_on_lanes_canonical_earlier_error_wins_over_faster_later_error() {
+    let mut lanes = lanes(2);
+    let item1_failed = AtomicBool::new(false);
+    let executed_beyond_wave = AtomicUsize::new(0);
+
+    let err = run_jobs_on_lanes(&mut lanes, vec![0usize, 1, 2, 3, 4, 5], |idx, _session| {
+        if idx == 1 {
+            item1_failed.store(true, Ordering::Release);
+            Err(PartitionedTreeTNError::Empty)
+        } else if idx == 0 {
+            while !item1_failed.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            Err(PartitionedTreeTNError::InvalidOptions {
+                operation: "test",
+                reason: "canonical-item-0-wins",
+            })
+        } else {
+            executed_beyond_wave.fetch_add(1, Ordering::SeqCst);
+            Ok(idx)
+        }
+    })
+    .expect_err("canonical item 0 failure must win over faster item 1 failure");
+
+    assert!(
+        matches!(err, PartitionedTreeTNError::InvalidOptions { reason, .. } if reason == "canonical-item-0-wins"),
+        "expected canonical item 0 InvalidOptions error, got {err:?}"
+    );
+    assert_eq!(
+        executed_beyond_wave.load(Ordering::SeqCst),
+        0,
+        "no jobs beyond the in-flight wave should execute once first_failed is set"
+    );
+}
+
+#[test]
 fn bounded_jobs_stop_after_the_first_failing_batch() {
     let mut lanes = lanes(4);
     let later = AtomicUsize::new(0);
