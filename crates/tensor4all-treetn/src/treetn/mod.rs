@@ -685,8 +685,14 @@ where
             .ok_or_else(|| anyhow::anyhow!("Tensor for node_b not found"))?;
 
         // Check that indices exist in tensors
-        let has_index_a = tensor_a.external_indices().iter().any(|idx| idx == index_a);
-        let has_index_b = tensor_b.external_indices().iter().any(|idx| idx == index_b);
+        let has_index_a = tensor_a
+            .external_indices_cow()
+            .iter()
+            .any(|idx| idx == index_a);
+        let has_index_b = tensor_b
+            .external_indices_cow()
+            .iter()
+            .any(|idx| idx == index_b);
 
         if !has_index_a {
             return Err(anyhow::anyhow!("Index not found in tensor_a")
@@ -697,13 +703,8 @@ where
                 .context("Failed to connect: index_b must exist in tensor_b"));
         }
 
-        // Clone the bond index.
-        let bond_index = tensor_a
-            .external_indices()
-            .iter()
-            .find(|idx| *idx == index_a)
-            .ok_or_else(|| anyhow::anyhow!("Index not found in tensor_a"))?
-            .clone();
+        // Clone the bond index (`index_a == index_b` and present in `tensor_a`).
+        let bond_index = index_a.clone();
 
         // Get node names for site_index_network (before mutable borrow)
         let node_name_a = self
@@ -1112,7 +1113,7 @@ where
         }
 
         // Validate the connection indices and work out the new site space
-        let new_tensor_indices = new_tensor.external_indices();
+        let new_tensor_indices = new_tensor.external_indices_cow();
         let new_physical_indices = self.checked_site_space_update(node, &new_tensor_indices)?;
 
         // All validations passed, replace the tensor
@@ -1158,16 +1159,39 @@ where
         node: NodeIndex,
         new_indices: &[T::Index],
     ) -> std::result::Result<Option<HashSet<T::Index>>, TreeTNOperationError> {
-        let connections = || {
-            self.graph
-                .graph()
-                .edges(node)
-                .filter_map(|edge| self.bond_index(edge.id()))
+        const STACK_BONDS: usize = 8;
+        let mut stack_bonds: [Option<&T::Index>; STACK_BONDS] = [None; STACK_BONDS];
+        let mut stack_len = 0usize;
+        let mut overflow_bonds: Vec<&T::Index> = Vec::new();
+        let mut overflowed = false;
+        let mut found = 0usize;
+
+        for edge in self.graph.graph().edges(node) {
+            if let Some(bond) = self.bond_index(edge.id()) {
+                if new_indices.contains(bond) {
+                    found += 1;
+                }
+                if !overflowed {
+                    if stack_len < STACK_BONDS {
+                        stack_bonds[stack_len] = Some(bond);
+                        stack_len += 1;
+                    } else {
+                        overflow_bonds.reserve(STACK_BONDS * 2);
+                        overflow_bonds.extend(stack_bonds.iter().flatten().copied());
+                        overflow_bonds.push(bond);
+                        overflowed = true;
+                    }
+                } else {
+                    overflow_bonds.push(bond);
+                }
+            }
+        }
+
+        let required = if overflowed {
+            overflow_bonds.len()
+        } else {
+            stack_len
         };
-        let required = connections().count();
-        let found = connections()
-            .filter(|bond| new_indices.contains(bond))
-            .count();
         if found != required {
             return Err(TreeTNOperationError::invalid_graph(
                 anyhow::anyhow!(
@@ -1185,23 +1209,40 @@ where
             .graph
             .node_name(node)
             .ok_or_else(|| anyhow::anyhow!("Node name not found"))?;
-        let is_physical = |index: &&T::Index| !connections().any(|bond| bond == *index);
+        let is_bond = |index: &T::Index| -> bool {
+            if overflowed {
+                overflow_bonds.contains(&index)
+            } else {
+                stack_bonds[..stack_len]
+                    .iter()
+                    .flatten()
+                    .any(|&bond| bond == index)
+            }
+        };
         let unchanged = self
             .site_index_network
             .site_space(node_name)
             .is_some_and(|site| {
-                new_indices.iter().filter(is_physical).count() == site.len()
-                    && new_indices
-                        .iter()
-                        .filter(is_physical)
-                        .all(|index| site.contains(index))
-                    && site.iter().all(|index| new_indices.contains(index))
+                let mut physical_count = 0usize;
+                for index in new_indices {
+                    if !is_bond(index) {
+                        physical_count += 1;
+                        if !site.contains(index) {
+                            return false;
+                        }
+                    }
+                }
+                physical_count == site.len() && site.iter().all(|index| new_indices.contains(index))
             });
         if unchanged {
             return Ok(None);
         }
         // Calculate new physical indices: all indices minus connection indices
-        let new_physical_indices = new_indices.iter().filter(is_physical).cloned().collect();
+        let new_physical_indices = new_indices
+            .iter()
+            .filter(|index| !is_bond(index))
+            .cloned()
+            .collect();
         Ok(Some(new_physical_indices))
     }
 

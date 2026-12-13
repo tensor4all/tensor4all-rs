@@ -945,6 +945,27 @@ fn test_storage_to_dense_storage_structured_c64() {
     assert!(dense.is_c64());
 }
 
+#[test]
+fn test_dense_values_cow_borrows_contiguous_and_materializes_diag() {
+    use std::borrow::Cow;
+
+    let dense = Storage::from_dense_col_major(vec![1.0_f64, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
+    let cow = <f64 as StorageScalar>::dense_values_cow(&dense, &[2, 2]).unwrap();
+    assert!(matches!(cow, Cow::Borrowed(_)));
+    assert_eq!(cow.as_ref(), &[1.0, 2.0, 3.0, 4.0]);
+
+    // Shape mismatch is rejected without allocating a payload copy.
+    assert!(<f64 as StorageScalar>::dense_values_cow(&dense, &[4]).is_err());
+    // Scalar kind mismatch is rejected.
+    assert!(<f32 as StorageScalar>::dense_values_cow(&dense, &[2, 2]).is_err());
+
+    // Diagonal storage materializes into an owned buffer.
+    let diag = Storage::from_diag_col_major(vec![3.0_f64, 7.0], 2).unwrap();
+    let diag_cow = <f64 as StorageScalar>::dense_values_cow(&diag, &[2, 2]).unwrap();
+    assert!(matches!(diag_cow, Cow::Owned(_)));
+    assert_eq!(diag_cow.as_ref(), &[3.0, 0.0, 0.0, 7.0]);
+}
+
 // ===== Storage to_dense_*_col_major_vec for structured non-diag =====
 
 #[test]

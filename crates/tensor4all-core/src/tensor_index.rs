@@ -40,6 +40,12 @@ pub trait TensorIndex: Sized + Clone + Debug + Send + Sync {
     /// This ensures consistent behavior for hashing, serialization, and comparison.
     fn external_indices(&self) -> Vec<Self::Index>;
 
+    /// Borrow the external indices when the tensor stores them contiguously, or
+    /// fall back to [`Self::external_indices`].
+    fn external_indices_cow(&self) -> std::borrow::Cow<'_, [Self::Index]> {
+        std::borrow::Cow::Owned(self.external_indices())
+    }
+
     /// Number of external indices.
     ///
     /// Default implementation calls `external_indices().len()`, but implementations

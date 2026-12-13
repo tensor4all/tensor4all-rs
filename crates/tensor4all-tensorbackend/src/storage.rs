@@ -244,6 +244,22 @@ pub trait StorageScalar: TensorElement + Default + PartialEq + num_traits::Num {
     /// overflows `usize`.
     fn dense_values(storage: &Storage, logical_dims: &[usize]) -> StorageResult<Vec<Self>>;
 
+    /// Borrow the logical dense column-major values when `storage` is already
+    /// contiguous column-major dense, or materialize them into an owned buffer
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::ScalarKindMismatch`] when `storage` holds a
+    /// different scalar type, and
+    /// [`StorageError::InvalidStructuredStorage`] when `logical_dims` does not
+    /// match the stored logical dimensions or the logical element count
+    /// overflows `usize`.
+    fn dense_values_cow<'a>(
+        storage: &'a Storage,
+        logical_dims: &[usize],
+    ) -> StorageResult<std::borrow::Cow<'a, [Self]>>;
+
     /// Build a dense [`Storage`] from column-major data.
     /// # Errors
     ///
@@ -371,6 +387,22 @@ macro_rules! impl_storage_scalar {
             fn dense_values(storage: &Storage, logical_dims: &[usize]) -> StorageResult<Vec<Self>> {
                 match &storage.0 {
                     StorageRepr::$variant(payload) => checked_dense_payload(payload, logical_dims),
+                    _ => Err(StorageError::ScalarKindMismatch {
+                        expected: Self::KIND,
+                        actual: storage.scalar_kind(),
+                        operation: $dense_operation,
+                    }),
+                }
+            }
+
+            fn dense_values_cow<'a>(
+                storage: &'a Storage,
+                logical_dims: &[usize],
+            ) -> StorageResult<std::borrow::Cow<'a, [Self]>> {
+                match &storage.0 {
+                    StorageRepr::$variant(payload) => {
+                        checked_dense_payload_cow(payload, logical_dims)
+                    }
                     _ => Err(StorageError::ScalarKindMismatch {
                         expected: Self::KIND,
                         actual: storage.scalar_kind(),
@@ -812,6 +844,27 @@ impl<T> StructuredStorage<T> {
         logical_dims_from_axis_classes(&self.payload_dims, &self.axis_classes)
     }
 
+    /// Returns `true` when `logical_dims` equals [`Self::logical_dims`] without
+    /// allocating an intermediate dimension vector.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_tensorbackend::StructuredStorage;
+    ///
+    /// let d = StructuredStorage::from_diag_col_major(vec![1.0, 2.0, 3.0], 3).unwrap();
+    /// assert!(d.matches_logical_dims(&[3, 3, 3]));
+    /// assert!(!d.matches_logical_dims(&[3, 3]));
+    /// ```
+    pub fn matches_logical_dims(&self, logical_dims: &[usize]) -> bool {
+        self.axis_classes.len() == logical_dims.len()
+            && self
+                .axis_classes
+                .iter()
+                .zip(logical_dims)
+                .all(|(&class_id, &dim)| self.payload_dims[class_id] == dim)
+    }
+
     /// Returns the logical rank (number of logical axes).
     ///
     /// # Examples
@@ -1144,18 +1197,18 @@ impl<T: Copy + Default> StructuredStorage<T> {
     /// assert_eq!(d.logical_dense_col_major_vec().unwrap(), vec![1.0, 0.0, 0.0, 2.0]);
     /// ```
     pub fn logical_dense_col_major_vec(&self) -> StorageResult<Vec<T>> {
-        let logical_dims = self.logical_dims();
+        if let Some(view) = self.dense_col_major_view_if_contiguous() {
+            return Ok(view.to_vec());
+        }
         let logical_len = self.checked_logical_len()?;
         if logical_len == 0 {
             return Ok(Vec::new());
-        }
-        if let Some(view) = self.dense_col_major_view_if_contiguous() {
-            return Ok(view.to_vec());
         }
         if self.is_dense() {
             return Ok(self.payload_col_major_vec());
         }
 
+        let logical_dims = self.logical_dims();
         let mut payload_index = vec![0usize; self.payload_dims.len()];
         Ok((0..logical_len)
             .map(|linear| {
@@ -1540,16 +1593,36 @@ where
     .map_err(StorageError::from)
 }
 
+/// Borrow or materialize the logical dense values of one payload, checking the shape.
+fn checked_dense_payload_cow<'a, T: StorageScalar>(
+    payload: &'a StructuredStorage<T>,
+    logical_dims: &[usize],
+) -> StorageResult<std::borrow::Cow<'a, [T]>> {
+    if !payload.matches_logical_dims(logical_dims) {
+        return Err(StorageError::InvalidStructuredStorage(format!(
+            "logical dims {:?} do not match stored logical dims {:?}",
+            logical_dims,
+            payload.logical_dims()
+        )));
+    }
+    if let Some(view) = payload.dense_col_major_view_if_contiguous() {
+        return Ok(std::borrow::Cow::Borrowed(view));
+    }
+    payload
+        .logical_dense_col_major_vec()
+        .map(std::borrow::Cow::Owned)
+}
+
 /// Materialize the logical dense values of one payload, checking the shape.
 fn checked_dense_payload<T: StorageScalar>(
     payload: &StructuredStorage<T>,
     logical_dims: &[usize],
 ) -> StorageResult<Vec<T>> {
-    let structured_dims = payload.logical_dims();
-    if structured_dims != logical_dims {
+    if !payload.matches_logical_dims(logical_dims) {
         return Err(StorageError::InvalidStructuredStorage(format!(
             "logical dims {:?} do not match stored logical dims {:?}",
-            logical_dims, structured_dims
+            logical_dims,
+            payload.logical_dims()
         )));
     }
     payload.logical_dense_col_major_vec()
@@ -2494,7 +2567,17 @@ impl Storage {
     /// ```
     pub fn to_dense_storage(&self, dims: &[usize]) -> StorageResult<Storage> {
         storage_payload_dispatch!(&self.0, Payload => |payload| {
-            let values = checked_dense_payload(payload, dims)?;
+            if !payload.matches_logical_dims(dims) {
+                return Err(StorageError::InvalidStructuredStorage(format!(
+                    "logical dims {:?} do not match stored logical dims {:?}",
+                    dims,
+                    payload.logical_dims()
+                )));
+            }
+            if payload.dense_col_major_view_if_contiguous().is_some() {
+                return Ok(self.clone());
+            }
+            let values = payload.logical_dense_col_major_vec()?;
             Storage::from_dense_col_major(values, dims).map_err(Self::invalid_storage_error)
         })
     }

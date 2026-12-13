@@ -866,6 +866,92 @@ where
             ));
         }
 
+        // Fast path for 1-node and 2-node subtrees (the common case in local update sweeps),
+        // avoiding HashSet and neighbor-Vec allocations.
+        if node_names.len() == 1 {
+            let name = &node_names[0];
+            let node_idx = self.graph.node_index(name).ok_or_else(|| {
+                TreeTNOperationError::invalid_graph(
+                    anyhow::anyhow!("Node {:?} does not exist", name)
+                        .context("extract_subtree: invalid node name"),
+                )
+            })?;
+            let tensor = self
+                .tensor(node_idx)
+                .ok_or_else(|| anyhow::anyhow!("Tensor not found for node {:?}", name))?
+                .clone();
+            let mut subtree = TreeTN::<T, V>::new();
+            subtree
+                .add_tensor(name.clone(), tensor)
+                .context("extract_subtree: failed to add tensor")?;
+            if self.canonical_region.contains(name) {
+                subtree.canonical_region.insert(name.clone());
+                subtree.canonical_form = self.canonical_form;
+            }
+            return Ok(subtree);
+        }
+
+        if node_names.len() == 2 && node_names[0] != node_names[1] {
+            let name_a = &node_names[0];
+            let name_b = &node_names[1];
+            let idx_a = self.graph.node_index(name_a).ok_or_else(|| {
+                TreeTNOperationError::invalid_graph(
+                    anyhow::anyhow!("Node {:?} does not exist", name_a)
+                        .context("extract_subtree: invalid node name"),
+                )
+            })?;
+            let idx_b = self.graph.node_index(name_b).ok_or_else(|| {
+                TreeTNOperationError::invalid_graph(
+                    anyhow::anyhow!("Node {:?} does not exist", name_b)
+                        .context("extract_subtree: invalid node name"),
+                )
+            })?;
+            let orig_edge = self.edge_between(name_a, name_b).ok_or_else(|| {
+                TreeTNOperationError::invalid_graph(
+                    anyhow::anyhow!("Specified nodes do not form a connected subtree")
+                        .context("extract_subtree: nodes must be connected"),
+                )
+            })?;
+            let bond_index = self
+                .bond_index(orig_edge)
+                .ok_or_else(|| anyhow::anyhow!("Bond index not found"))?
+                .clone();
+            let tensor_a = self
+                .tensor(idx_a)
+                .ok_or_else(|| anyhow::anyhow!("Tensor not found for node {:?}", name_a))?
+                .clone();
+            let tensor_b = self
+                .tensor(idx_b)
+                .ok_or_else(|| anyhow::anyhow!("Tensor not found for node {:?}", name_b))?
+                .clone();
+
+            let mut subtree = TreeTN::<T, V>::new();
+            let sub_a = subtree
+                .add_tensor(name_a.clone(), tensor_a)
+                .context("extract_subtree: failed to add tensor")?;
+            let sub_b = subtree
+                .add_tensor(name_b.clone(), tensor_b)
+                .context("extract_subtree: failed to add tensor")?;
+            subtree
+                .connect(sub_a, &bond_index, sub_b, &bond_index)
+                .context("extract_subtree: failed to connect nodes")?;
+            if let Some(ortho_dir) = self.ortho_towards.get(&bond_index) {
+                if ortho_dir == name_a || ortho_dir == name_b {
+                    subtree.ortho_towards.insert(bond_index, ortho_dir.clone());
+                }
+            }
+            if self.canonical_region.contains(name_a) {
+                subtree.canonical_region.insert(name_a.clone());
+            }
+            if self.canonical_region.contains(name_b) {
+                subtree.canonical_region.insert(name_b.clone());
+            }
+            if !subtree.canonical_region.is_empty() {
+                subtree.canonical_form = self.canonical_form;
+            }
+            return Ok(subtree);
+        }
+
         // Validate all nodes exist
         for name in node_names {
             if self.graph.node_index(name).is_none() {

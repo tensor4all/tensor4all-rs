@@ -1900,11 +1900,14 @@ impl IdxTensor {
         Ok(())
     }
 
-    pub(crate) fn operand_indices_for_contraction(&self, conjugate: bool) -> Vec<DynIndex> {
+    pub(crate) fn operand_indices_for_contraction(
+        &self,
+        conjugate: bool,
+    ) -> std::borrow::Cow<'_, [DynIndex]> {
         if conjugate {
-            self.indices.iter().map(|index| index.conj()).collect()
+            std::borrow::Cow::Owned(self.indices.iter().map(|index| index.conj()).collect())
         } else {
-            self.indices.clone()
+            std::borrow::Cow::Borrowed(&self.indices)
         }
     }
 
@@ -2937,12 +2940,20 @@ impl IdxTensor {
     ) -> std::result::Result<(Vec<usize>, Vec<T>), IdxTensorError> {
         let perm = compute_permutation_from_indices(&self.indices, new_indices)?;
         let dims = self.dims();
-        let data = self.dense_host_values::<T>()?;
         if perm.iter().copied().eq(0..perm.len()) {
+            let data = self.dense_host_values::<T>()?;
             return Ok((dims, data));
         }
-        let permuted = Self::permute_host_col_major(&data, &dims, &perm)
-            .map_err(|error| IdxTensorError::operation("host dense permutation", error))?;
+        let permuted = if let IdxTensorStorage::Materialized(storage) = &self.storage {
+            let data = T::dense_values_cow(storage, &dims)
+                .map_err(|error| IdxTensorError::materialization(anyhow::Error::new(error)))?;
+            Self::permute_host_col_major(&data, &dims, &perm)
+                .map_err(|error| IdxTensorError::operation("host dense permutation", error))?
+        } else {
+            let data = self.dense_host_values::<T>()?;
+            Self::permute_host_col_major(&data, &dims, &perm)
+                .map_err(|error| IdxTensorError::operation("host dense permutation", error))?
+        };
         let new_dims = new_indices.iter().map(|index| index.dim()).collect();
         Ok((new_dims, permuted))
     }
@@ -7077,6 +7088,10 @@ impl TensorIndex for IdxTensor {
     fn external_indices(&self) -> Vec<DynIndex> {
         // For IdxTensor, all indices are external.
         self.indices.clone()
+    }
+
+    fn external_indices_cow(&self) -> std::borrow::Cow<'_, [DynIndex]> {
+        std::borrow::Cow::Borrowed(&self.indices)
     }
 
     fn num_external_indices(&self) -> usize {
