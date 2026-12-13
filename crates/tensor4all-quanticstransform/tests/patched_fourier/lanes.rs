@@ -335,7 +335,7 @@ fn patched_fourier_transform_uniform_on_lanes_rejects_nonserial_multilane_engine
             err,
             QuanticsTransformError::Reconstruction {
                 source: PartitionedTreeTNError::InvalidOptions {
-                    operation: "schedule_merge_refine_uniform_on_lanes",
+                    operation: "patched_fourier_transform_uniform_on_lanes",
                     reason: "parallel merge-refine requires serial CPU engines (num_threads() == 1) on every lane",
                 }
             }
