@@ -124,8 +124,15 @@ namespace; container-only process visibility cannot prove host isolation. The
 default guards require readable, positive `scaling_cur_freq` observations on
 every protected CPU, stable frequency, low protected-core idle activity and
 low timing dispersion. For each protected CPU, the ratio of the highest to
-the lowest frequency across all sample endpoints must stay within the
-declared limit. Missing frequency observations invalidate the run. Configure
+the lowest frequency across the frozen preflight observation, every sample's
+endpoints and the polls taken while each sample runs (about every 50 ms) must
+stay within `--max-frequency-ratio`. Its default and ceiling is
+`time-ratio-limit ** -0.5` (1.118 for the 0.8 gate): run time scales at most
+like 1/frequency, so a 1.25x clock gap could by itself produce a 0.8 time
+ratio, while at the ceiling the clock explains at most half of the gate's
+logarithmic gap. `summary.json` reports each arm's measured-CPU frequency
+range and, for each principal case, the spread across the selected arms.
+Missing frequency observations invalidate the run. Configure
 a stable performance governor or frequency on the isolated host if observed
 clock changes violate the declared bound.
 

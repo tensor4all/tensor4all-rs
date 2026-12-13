@@ -126,6 +126,17 @@ def check_immutable(repo, binary, manifest, frozen):
         raise ValueError("checkout, build record or binary changed during experiment")
 
 
+def frequency_ratio_ceiling(time_ratio_limit):
+    """Largest frequency spread a run may show for a `time_ratio_limit` gate.
+
+    Run time scales at most like 1/frequency, so arms measured `r` apart in
+    frequency can differ by `1/r` in time from the clock alone. At
+    `r = time_ratio_limit ** -0.5` the clock can explain at most half of the
+    gate's (logarithmic) gap, so a PASS cannot come from frequency alone.
+    """
+    return time_ratio_limit ** -0.5
+
+
 def make_protocol(repetitions=5, prime_seconds=2.0, smoke=False, **limits):
     cases = [dict(family="fourier", size=n, terms=2 ** n, input_seed=seed)
              for n, seed in ((4, 0), (5, 0), (6, 0), (6, 1), (6, 2))]
@@ -134,16 +145,19 @@ def make_protocol(repetitions=5, prime_seconds=2.0, smoke=False, **limits):
     if smoke:
         cases = [dict(family="fourier", size=2, terms=4, input_seed=0),
                  dict(family="mixed", size=4, terms=4, input_seed=0)]
-    return dict(schema_version=1, cases=cases, repetitions=repetitions,
+    protocol = dict(schema_version=1, cases=cases, repetitions=repetitions,
                 prime_seconds=prime_seconds, smoke=smoke, prepare_only=False,
                 relative_error_limit=1e-8, maxabs_error_limit=1e-8,
                 cancellation_fraction_min=0.1, time_ratio_limit=0.8,
                 max_relative_mad=0.20, max_idle_busy_fraction=0.02,
-                max_external_busy_fraction=0.02, max_frequency_ratio=1.25,
+                max_external_busy_fraction=0.02, max_frequency_ratio=None,
                 idle_seconds=0.5, timeout_seconds=900.0,
                 bootstrap_samples=2000, bootstrap_seed=1127,
                 selection="fastest median config with every repeat accurate; paired bootstrap reselects configs and pairwise order",
                 thread_env=dict.fromkeys(THREADS, "1")) | limits
+    if protocol["max_frequency_ratio"] is None:
+        protocol["max_frequency_ratio"] = frequency_ratio_ceiling(protocol["time_ratio_limit"])
+    return protocol
 
 
 def configurations(case, prime_seconds):
@@ -337,6 +351,28 @@ def ratio_intervals(pools, protocol):
     return intervals
 
 
+def measured_frequency_range(rows, protocol):
+    """[lowest, highest] kHz observed on the measured CPU over these samples, or None."""
+    cpu = str(protocol.get("host", {}).get("measured_cpu"))
+    values = []
+    for row in rows:
+        for endpoint in ("frequency_before", "frequency_after"):
+            try:
+                values.append(float(row[endpoint][cpu]["scaling_cur_freq"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+        values.extend(row.get("frequency_during", {}).get(cpu, []))
+    return [min(values), max(values)] if values else None
+
+
+def frequency_spread(ranges):
+    """Highest over lowest frequency across the compared arms, or None if unobserved."""
+    ranges = list(ranges)
+    if not ranges or any(value is None for value in ranges):
+        return None
+    return max(high for _, high in ranges) / min(low for low, _ in ranges)
+
+
 def analyze(protocol, records):
     failures = list(protocol.get("validity_failures", []))
     defaults = make_protocol()
@@ -349,6 +385,8 @@ def analyze(protocol, records):
                 "max_frequency_ratio"):
         if protocol[key] > defaults[key]:
             failures.append(f"full gate bound weakened: {key}")
+    if not protocol["max_frequency_ratio"] <= frequency_ratio_ceiling(protocol["time_ratio_limit"]):
+        failures.append("max_frequency_ratio exceeds time_ratio_limit ** -0.5: frequency could explain the time gate")
     if protocol["cancellation_fraction_min"] < 0.1:
         failures.append("full cancellation gate weakened")
     if protocol["bootstrap_samples"] < 2000 or protocol["idle_seconds"] < 0.5:
@@ -398,7 +436,8 @@ def analyze(protocol, records):
                            max_relative_error=max(r["relative_error"] for r in results),
                            max_maxabs_relative_error=max(r["maxabs_relative_error"] for r in results),
                            minimum_cancellation_fraction=min(r["cancellation_fraction"] for r in results),
-                           peak_rss_kib=max(row.get("peak_rss_kib", 0) for row in rows))
+                           peak_rss_kib=max(row.get("peak_rss_kib", 0) for row in rows),
+                           frequency_khz=measured_frequency_range(rows, protocol))
                 summaries.append(arm)
                 if arm["accurate"]:
                     pools[config["method"]].append(arm)
@@ -412,7 +451,9 @@ def analyze(protocol, records):
             continue
         selected = {method: choose(arms, range(protocol["repetitions"]))[0] for method, arms in pools.items()}
         if case["family"] == "fourier" and case["size"] == 6:
-            row = dict(case=case, selected=selected) | ratio_intervals(pools, protocol)
+            row = dict(case=case, selected=selected,
+                       frequency_ratio=frequency_spread(arm["frequency_khz"] for arm in selected.values()))
+            row |= ratio_intervals(pools, protocol)
             if min(arm["minimum_cancellation_fraction"] for arm in selected.values()) < protocol["cancellation_fraction_min"]:
                 gate_failures.append(f"insufficient cancellation: {canonical(case)}")
             for comparison in ("pairwise", "density"):
@@ -518,8 +559,19 @@ def host_noise_failures(record, protocol, frequency_bounds):
             failures.append(f"SMT sibling {sibling} busy during sample")
     limit = protocol["max_frequency_ratio"]
     finite(limit, "max_frequency_ratio", minimum=1.0)
-    for endpoint in ("frequency_before", "frequency_after"):
-        for core, value in frequency_values(record[endpoint], protected).items():
+    observed = [frequency_values(record[endpoint], protected) for endpoint in ("frequency_before", "frequency_after")]
+    during = record["frequency_during"]
+    if not isinstance(during, dict) or set(during) != {str(core) for core in protected}:
+        raise ValueError("complete in-sample protected-CPU frequency range required")
+    for core, span in during.items():
+        if not isinstance(span, list) or len(span) != 2:
+            raise ValueError(f"in-sample frequency range for CPU {core} must be [low, high]")
+        for value in span:
+            finite(value, f"CPU {core} in-sample frequency", positive=True)
+        observed.append({core: span[0]})
+        observed.append({core: span[1]})
+    for snapshot in observed:
+        for core, value in snapshot.items():
             low, high = frequency_bounds.get(core, (value, value))
             frequency_bounds[core] = (min(low, value), max(high, value))
     for core, (low, high) in frequency_bounds.items():
@@ -727,8 +779,13 @@ def observe(binary, config, repetition, index, output, protocol, repo, manifest,
         return record
     counters_before = cpu_counters(protected)
     worker_audits = []
+    during = {}
 
     def monitor(pid):
+        # The endpoints alone cannot see a clock ramp inside a sample.
+        for core, value in frequency_values(frequencies(protected), protected).items():
+            low, high = during.get(core, (value, value))
+            during[core] = (min(low, value), max(high, value))
         tasks = audit_affinities(Path("/proc"), observers, protected, worker_pid=pid, worker_cpu=cpu)
         # Audit every task at every poll; repeated full snapshots need not be retained.
         worker_audits.append(compact_affinity_audit(tasks, pid, cpu, protected))
@@ -739,6 +796,9 @@ def observe(binary, config, repetition, index, output, protocol, repo, manifest,
     record["runtime_affinity_audits"] = worker_audits
     record["affinity_audit_after"] = audit_affinities(Path("/proc"), observers, protected)
     record["frequency_after"] = frequencies(protected)
+    after = frequency_values(record["frequency_after"], protected)
+    # A sample shorter than one poll still has its endpoints as its range.
+    record["frequency_during"] = {core: list(during.get(core, (after[core], after[core]))) for core in sorted(after)}
     counters_after = cpu_counters(protected)
     tick = protocol["host"]["clock_ticks_per_second"]
     busy_seconds = {key: sum(right - left for i, (left, right) in enumerate(zip(counters_before[key][:8], counters_after[key][:8]))
@@ -886,8 +946,11 @@ def parser():
                           ("maxabs-error-limit", 1e-8), ("time-ratio-limit", 0.8),
                           ("cancellation-fraction-min", 0.1), ("max-relative-mad", 0.20),
                           ("max-idle-busy-fraction", 0.02), ("max-external-busy-fraction", 0.02),
-                          ("max-frequency-ratio", 1.25), ("idle-seconds", 0.5), ("timeout-seconds", 900.0)):
+                          ("idle-seconds", 0.5), ("timeout-seconds", 900.0)):
         result.add_argument("--" + name, type=float, default=default)
+    result.add_argument("--max-frequency-ratio", type=float, default=None,
+                        help="highest/lowest protected-CPU frequency over the run; default and ceiling: "
+                             "time-ratio-limit ** -0.5")
     return result
 
 
@@ -917,7 +980,12 @@ def main(argv=None):
         limits = {key: value for key, value in vars(args).items() if isinstance(value, float)}
         for key, value in limits.items():
             finite(value, key, positive=True)
-        if args.max_frequency_ratio < 1 or any(value > 1 for key, value in limits.items() if key.endswith("fraction") or key == "cancellation_fraction_min"):
+        if args.max_frequency_ratio is None:
+            args.max_frequency_ratio = frequency_ratio_ceiling(args.time_ratio_limit)
+            limits["max_frequency_ratio"] = args.max_frequency_ratio
+        if not 1 <= args.max_frequency_ratio <= frequency_ratio_ceiling(args.time_ratio_limit):
+            raise ValueError("--max-frequency-ratio must lie in [1, time-ratio-limit ** -0.5]")
+        if any(value > 1 for key, value in limits.items() if key.endswith("fraction") or key == "cancellation_fraction_min"):
             raise ValueError("invalid frequency or fractional bound")
         observers = parse_cpu_set(args.observer_cpus)
         repo = Path(__file__).resolve().parent.parent

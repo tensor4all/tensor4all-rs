@@ -196,6 +196,7 @@ class AnalysisTests(unittest.TestCase):
                               affinity_audit_before=audit, affinity_audit_after=audit,
                               frequency_before={str(cpu): {"scaling_cur_freq": "2000000"} for cpu in (2, 3)},
                               frequency_after={str(cpu): {"scaling_cur_freq": "2000000"} for cpu in (2, 3)},
+                              frequency_during={str(cpu): [2000000.0, 2000000.0] for cpu in (2, 3)},
                               runtime_affinity_audits=[dict(monotonic=1.0, tasks_sha256="e" * 64,
                                   task_count=2, worker_thread_count=1, worker_cpus=[2], other_protected_thread_count=0)])
                 for stream, text in (("stdout", json.dumps(record["result"])), ("stderr", "")):
@@ -210,20 +211,34 @@ class AnalysisTests(unittest.TestCase):
             MODULE.write_json(root / "completion.json", completion)
             self.assertEqual(MODULE.analyze_saved(root)["status"], "PASS")
 
-            def at_frequency(record, khz):
+            def at_frequency(record, khz, during=None):
                 snapshot = record["frequency_before"] | {"2": {"scaling_cur_freq": khz}}
-                return record | {"frequency_before": snapshot, "frequency_after": snapshot}
+                span = during or [float(khz), float(khz)]
+                return record | {"frequency_before": snapshot, "frequency_after": snapshot,
+                                 "frequency_during": record["frequency_during"] | {"2": span}}
 
+            # The default bound is 0.8 ** -0.5 = 1.118: a 1.25x clock gap (4.0 vs
+            # 3.2 GHz) would by itself produce the 0.8 time ratio the gate reports.
+            self.assertAlmostEqual(protocol["max_frequency_ratio"], 0.8 ** -0.5)
             baseline = next(record for record in records if record["config"]["method"] == "balanced")
             aci = next(record for record in records if record["config"]["method"] == "aci")
-            low = at_frequency(baseline, "1600000")
+            low = at_frequency(baseline, "1900000")
             MODULE.verify_saved_host(protocol, [low, at_frequency(aci, "2000000")], completion)
             with self.assertRaisesRegex(ValueError, "frequency drift"):
-                MODULE.verify_saved_host(protocol, [low, at_frequency(aci, "2500000")], completion)
-            # Arms that agree with each other must still agree with the frozen host observation.
-            MODULE.verify_saved_host(protocol, [at_frequency(baseline, "2500000"), at_frequency(aci, "2500000")], completion)
+                MODULE.verify_saved_host(protocol, [low, at_frequency(aci, "2200000")], completion)
             with self.assertRaisesRegex(ValueError, "frequency drift"):
-                MODULE.verify_saved_host(protocol, [at_frequency(baseline, "1500000"), at_frequency(aci, "1500000")], completion)
+                MODULE.verify_saved_host(protocol, [at_frequency(baseline, "3200000"), at_frequency(aci, "4000000")], completion)
+            # Arms that agree with each other must still agree with the frozen host observation.
+            MODULE.verify_saved_host(protocol, [at_frequency(baseline, "2200000"), at_frequency(aci, "2200000")], completion)
+            with self.assertRaisesRegex(ValueError, "frequency drift"):
+                MODULE.verify_saved_host(protocol, [at_frequency(baseline, "1700000"), at_frequency(aci, "1700000")], completion)
+            # A ramp inside a sample is seen by the in-sample polls even when both endpoints agree.
+            with self.assertRaisesRegex(ValueError, "frequency drift"):
+                MODULE.verify_saved_host(protocol, [at_frequency(aci, "2000000", [1600000.0, 2000000.0])], completion)
+            for during in ({}, {"2": [2000000.0, 2000000.0]}, records[0]["frequency_during"] | {"2": [2000000.0]},
+                           records[0]["frequency_during"] | {"2": [0.0, 2000000.0]}):
+                with self.subTest(during=during), self.assertRaises(ValueError):
+                    MODULE.verify_saved_host(protocol, [records[0] | {"frequency_during": during}], completion)
             for limit in (float("nan"), 10**310):
                 with self.subTest(limit=limit):
                     (root / "protocol.json").write_text(json.dumps(protocol | {"max_frequency_ratio": limit}))
@@ -322,6 +337,36 @@ class AnalysisTests(unittest.TestCase):
         protocol["repetitions"] = 1
         records = [r for r in records if r["repetition"] == 0]
         self.assertEqual(MODULE.analyze(protocol, records)["status"], "INCONCLUSIVE")
+
+    def test_frequency_bound_cannot_explain_the_time_gate(self):
+        protocol, records = report_fixture()
+        self.assertEqual(MODULE.analyze(protocol, records)["status"], "PASS")
+        self.assertIsNone(MODULE.parser().parse_args([]).max_frequency_ratio)
+        for loose in (1.25, 1.12, float("nan")):
+            with self.subTest(max_frequency_ratio=loose):
+                summary = MODULE.analyze(protocol | {"max_frequency_ratio": loose}, records)
+                self.assertEqual(summary["status"], "INCONCLUSIVE")
+        # A stricter time gate admits only a proportionally stricter frequency bound.
+        strict = MODULE.make_protocol(time_ratio_limit=0.9)
+        self.assertAlmostEqual(strict["max_frequency_ratio"], 0.9 ** -0.5)
+        summary = MODULE.analyze(protocol | {"time_ratio_limit": 0.9}, records)
+        self.assertIn("frequency could explain the time gate", " ".join(summary["validity_failures"]))
+
+    def test_principal_rows_report_the_observed_frequency_spread(self):
+        protocol, records = report_fixture()
+        protocol["host"] = dict(measured_cpu=2)
+        for record in records:
+            khz = 2100000.0 if record["config"]["method"] == "aci" else 2000000.0
+            snapshot = {"2": {"scaling_cur_freq": str(khz)}}
+            record.update(frequency_before=snapshot, frequency_after=snapshot,
+                          frequency_during={"2": [khz - 10000.0, khz]})
+        summary = MODULE.analyze(protocol, records)
+        self.assertEqual(summary["status"], "PASS")
+        for row in summary["principal"]:
+            self.assertAlmostEqual(row["frequency_ratio"], 2100000.0 / 1990000.0)
+        self.assertIn(summary["arms"][0]["frequency_khz"][1], (2000000.0, 2100000.0))
+        protocol, records = report_fixture()
+        self.assertIsNone(MODULE.analyze(protocol, records)["principal"][0]["frequency_ratio"])
 
     def test_host_noise_and_invalid_output_cannot_pass(self):
         protocol, records = report_fixture()
