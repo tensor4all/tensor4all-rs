@@ -11,7 +11,7 @@ Related: [#1753](https://github.com/tensor4all/tensor4all-rs/issues/1753) (decid
 - **Build target**: release build at the distribution baseline target (`unset RUSTFLAGS`, no `-C target-cpu=native`, no model-specific flags, `CARGO_BUILD_JOBS=4`; clean build Slurm job `43`, temporary instrumented build Slurm job `44`)
 - **Library base revision**: `bb277173b37b7443c82460ffde76c3a590081c90` (zero changes under `crates/`)
 - **Measurement window**: `2026-12-12T23:40:03Z..2026-12-13T02:02:09Z` (`2026-12-13 08:40..11:02 JST`)
-- **Slurm accounting note**: `sacct` on `evo2` reports `Slurm accounting storage is disabled`; every run was scheduled via `sbatch --partition=bench --cpus-per-task=16` and verified via `squeue`, `scontrol show job`, `SLURM_JOB_ID`-stamped logs (`record=done job_id=...`), and 0-byte `.err` files under `~/work/treersi-sketch-1753/` on `evo2`.
+- **Slurm accounting note**: `sacct` on `evo2` reports `Slurm accounting storage is disabled`; every run was scheduled via `sbatch --partition=bench --cpus-per-task=16` and verified via `squeue`, `scontrol show job`, `SLURM_JOB_ID`-stamped logs (`record=done job_id=...`), and error-free `.err` files (`0` bytes for jobs `47..=56`; cargo-build-only stderr for `45..=46`) under `~/work/treersi-sketch-1753/` on `evo2`.
 - **GPU (A100 on primerose)**: **A100: not measured** — primerose `sbatch` is the owner's operation and the measuring worker slot (`evo-w1`) has no route to primerose. No CPU-vs-A100 comparison claim is made.
 
 The benchmark source is [`benchmarks/rust/benchmark_treersi_sketch.rs`](../rust/benchmark_treersi_sketch.rs), catalogued in [`benchmarks/README.md`](../README.md#tree-rsi-sketch-scaling-1753).

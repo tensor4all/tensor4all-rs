@@ -55,7 +55,7 @@ feature.
 | `itensorlike` | `benchmark_tt_ops`; TreeTN-backed ITensors-style facade |
 | `hdf5` | `inspect_mps_inputs`; HDF5 plus the ITensors-style facade |
 | `diagnostics` | TreeACI branch counters (no legacy dependencies) |
-| `cuda` | `benchmark_treersi_cuda_step1`; CUDA sketch execution |
+| `cuda` | `benchmark_treersi_cuda_step1` and optional CUDA mode of `benchmark_treersi_sketch`; CUDA sketch execution |
 
 Select a feature with `--features <name>` when building the corresponding
 example. The TreeTN crate's separate `cached_evaluator` comparison benchmark

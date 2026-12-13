@@ -50,22 +50,21 @@ use anyhow::{bail, ensure, Context, Result};
 use num_complex::Complex64;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+#[cfg(feature = "cuda")]
+use tenferro::Tensor as NativeTensor;
+use tenferro::{TensorRead, TensorScalar, TypedTensorView};
 use tensor4all_core::{
     matrix_luci_row_interpolation_owned_on_session, DynIndex, ExecutionContext, IdxTensor,
     IndexLike, RrLUOptions,
 };
-use tensor4all_tensorbackend::{
-    dense_native_tensor_read_input_from_col_major, CpuBackend, CpuExecutionContext, Matrix,
-};
+use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext, Matrix};
 use tensor4all_treersi::{hadamard_many_with_rng_in, TreeRsiOptions, TreeRsiScalar};
 use tensor4all_treetn::TreeTN;
 
 #[cfg(feature = "cuda")]
 use tensor4all_core::CudaExecutionContext;
 #[cfg(feature = "cuda")]
-use tensor4all_tensorbackend::{
-    dense_native_tensor_from_col_major_owned, explicit::Session, set_default_cpu_threads,
-};
+use tensor4all_tensorbackend::{explicit::Session, set_default_cpu_threads};
 
 type Tree = TreeTN<IdxTensor, usize>;
 
@@ -315,7 +314,7 @@ impl Sink {
     }
 }
 
-trait BenchScalar: TreeRsiScalar {
+trait BenchScalar: TreeRsiScalar + TensorScalar {
     const DTYPE: &'static str;
     fn sample(rng: &mut ChaCha8Rng, scale: f64) -> Self;
     #[cfg(feature = "cuda")]
@@ -528,6 +527,14 @@ fn measure_cpu_cell<T: BenchScalar>(
     Ok(())
 }
 
+fn col_major_read<'a, T: TensorScalar>(data: &'a [T], dims: &[usize]) -> Result<TensorRead<'a>> {
+    let view = TypedTensorView::from_col_major(dims, data)
+        .context("construct column-major tensor view")?;
+    Ok(TensorRead::from_view(<T as TensorScalar>::tensor_view(
+        view,
+    )))
+}
+
 /// Time one representative full-size interior sketched edge's public primitives
 /// (`contract_axis_to_probe` GEMM, `contract_axis_diag_probe` probe einsum, and
 /// serial `matrix_luci_row_interpolation_owned_on_session` row ID) on CPU.
@@ -587,10 +594,9 @@ fn measure_cpu_edge_components<T: BenchScalar>(
             drop(env_out);
 
             let t1 = Instant::now();
-            let env_read = dense_native_tensor_read_input_from_col_major(&env_data, &env_dims)?;
-            let probe_read =
-                dense_native_tensor_read_input_from_col_major(&probe_data, &probe_dims)?;
-            let reads = [env_read.as_read(), probe_read.as_read()];
+            let env_read = col_major_read(&env_data, &env_dims)?;
+            let probe_read = col_major_read(&probe_data, &probe_dims)?;
+            let reads = [env_read, probe_read];
             let contracted =
                 black_box(session.einsum_reads(&reads, &[&[0, 1, 2], &[1, 2]], &[0, 2]))?;
             let diag_out = black_box(T::into_dense_values_from_native_col_major(contracted))?;
@@ -773,11 +779,9 @@ fn measure_cuda_sketch_split<T: BenchScalar>(
 
     for iter in 0..(config.warmup + config.reps) {
         // 1. contract_axis_to_probe: (chi*d, chi) x (chi, k) -> (chi*d, k).
-        let host_a = dense_native_tensor_from_col_major_owned(
-            core_data.clone(),
-            &[chi_max * PHYS_DIM, chi_max],
-        )?;
-        let host_b = dense_native_tensor_from_col_major_owned(down_data.clone(), &[chi_max, k])?;
+        let host_a =
+            NativeTensor::from_vec_col_major(vec![chi_max * PHYS_DIM, chi_max], core_data.clone())?;
+        let host_b = NativeTensor::from_vec_col_major(vec![chi_max, k], down_data.clone())?;
         cuda.synchronize()?;
         let t0 = Instant::now();
         let dev_a = cuda.upload_cuda(&host_a)?;
@@ -800,9 +804,8 @@ fn measure_cuda_sketch_split<T: BenchScalar>(
 
         // 2. contract_axis_diag_probe: (chi, d, k) x (d, k) -> (chi, k).
         let host_env =
-            dense_native_tensor_from_col_major_owned(env_data.clone(), &[chi_max, PHYS_DIM, k])?;
-        let host_probe =
-            dense_native_tensor_from_col_major_owned(probe_data.clone(), &[PHYS_DIM, k])?;
+            NativeTensor::from_vec_col_major(vec![chi_max, PHYS_DIM, k], env_data.clone())?;
+        let host_probe = NativeTensor::from_vec_col_major(vec![PHYS_DIM, k], probe_data.clone())?;
         cuda.synchronize()?;
         let t3 = Instant::now();
         let dev_env = cuda.upload_cuda(&host_env)?;
