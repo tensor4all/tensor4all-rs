@@ -3,9 +3,11 @@
 
 Usage::
 
-    python3 benchmarks/rust/treersi_sketch_tables.py CLEAN.log [INST.log ...] \
+    python3 benchmarks/rust/treersi_sketch_tables.py [CLEAN.log INST.log ...] \
         [--phase-chi 4096]
 
+With no positional arguments, the script reads the committed raw job logs in
+`benchmarks/results/raw/2026-12-13-treersi-sketch-1753/` inside this repository.
 Every input is a record file written by `benchmark_treersi_sketch --output`.
 Records from a build without `treersi-phase-timing` give the clean
 `rsi_total` columns; records from a build with it give the instrumented total
@@ -28,6 +30,25 @@ from pathlib import Path
 
 DTYPE_ORDER = {"f64": 0, "c64": 1}
 DASH = "—"
+DEFAULT_RAW_DIR = (
+    Path(__file__).resolve().parents[1]
+    / "results"
+    / "raw"
+    / "2026-12-13-treersi-sketch-1753"
+)
+
+
+def default_logs(raw_dir: Path = DEFAULT_RAW_DIR) -> list[Path]:
+    """Return committed raw job logs in deterministic numeric job-ID order."""
+
+    def job_sort_key(path: Path) -> tuple[int, str]:
+        match = re.search(r"job-(\d+)-", path.name)
+        return (int(match.group(1)) if match else sys.maxsize, path.name)
+
+    logs = sorted(raw_dir.glob("job-*.log"), key=job_sort_key)
+    if not logs:
+        raise FileNotFoundError(f"no job-*.log files found in {raw_dir}")
+    return logs
 
 
 def parse_line(line: str) -> dict[str, str] | None:
@@ -283,10 +304,16 @@ def metadata_table(tables: dict[str, dict[tuple, dict[str, str]]]) -> str:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("logs", nargs="+", type=Path)
+    parser.add_argument(
+        "logs",
+        nargs="*",
+        type=Path,
+        help="Record files to tabulate (default: committed raw logs in benchmarks/results/raw/2026-12-13-treersi-sketch-1753/).",
+    )
     parser.add_argument("--phase-chi", type=int, default=4096)
     args = parser.parse_args(argv)
-    tables = load(args.logs)
+    logs = args.logs if args.logs else default_logs()
+    tables = load(logs)
     print(matrix_table(tables))
     print()
     print(phase_table(tables, args.phase_chi))

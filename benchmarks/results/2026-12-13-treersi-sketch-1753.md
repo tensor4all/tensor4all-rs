@@ -22,17 +22,19 @@ python3 benchmarks/rust/treersi_sketch_tables.py ~/work/treersi-sketch-1753/job-
 ```
 
 The interim tables below were generated verbatim from the eight completed jobs
-(`job-{66..73}-*.log`, all four decisive `chi_max = 4096` cells):
+(`job-{66..73}-*.log`, all four decisive `chi_max = 4096` cells), committed
+together with `submit-20261213T175324+0900.squeue` under
+[`raw/2026-12-13-treersi-sketch-1753/`](raw/2026-12-13-treersi-sketch-1753/):
 
 ```bash
-python3 benchmarks/rust/treersi_sketch_tables.py ~/work/treersi-sketch-1753/job-{66..73}-*.log
+python3 benchmarks/rust/treersi_sketch_tables.py
 ```
 
 `submit.sh all` submits one exclusive `bench`-partition job per cell and build
 (`--cpus-per-task=16 --exclusive`, `--warmup 1 --reps 3`; the phase build adds
-`--skip-components`). The record files of this measurement, Slurm jobs
-`66`–`105`, and the `squeue` snapshot taken at submit are kept in
-`~/work/treersi-sketch-1753/` on `evo2`.
+`--skip-components`). The raw record files for the tabulated cells (Slurm jobs
+`66`–`73`) and the `squeue` snapshot taken at submit are committed in
+[`benchmarks/results/raw/2026-12-13-treersi-sketch-1753/`](raw/2026-12-13-treersi-sketch-1753/).
 
 ## Environment
 

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Tests for treersi_sketch_tables.py (run: python3 -m unittest from this directory)."""
 
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import treersi_sketch_tables as tables
@@ -92,6 +94,31 @@ class TablesTest(unittest.TestCase):
         self.assertIn("node=idle", row)
         self.assertIn("`~/work/bench --chis 4096`", row)
         self.assertNotIn("/home/", row)
+
+    def test_default_committed_logs_regenerate_results_tables_verbatim(self):
+        results_md = (
+            Path(__file__).resolve().parents[1]
+            / "results"
+            / "2026-12-13-treersi-sketch-1753.md"
+        )
+        blocks: list[str] = []
+        current: list[str] = []
+        for line in results_md.read_text(encoding="utf-8").splitlines():
+            if line.startswith("|"):
+                current.append(line)
+            elif current:
+                blocks.append("\n".join(current))
+                current = []
+        if current:
+            blocks.append("\n".join(current))
+        self.assertEqual(len(blocks), 3)
+        expected = "\n\n".join(blocks) + "\n"
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = tables.main([])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue(), expected)
 
 
 if __name__ == "__main__":
