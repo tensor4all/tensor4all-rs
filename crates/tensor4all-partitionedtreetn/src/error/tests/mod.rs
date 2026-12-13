@@ -57,6 +57,17 @@ fn every_variant_has_the_documented_display() {
          above memory_limit = 4294967296 bytes; apply it to finer patches or raise the limit",
     );
     assert_display(
+        PartitionedTreeTNError::IsometricBudgetUnreachable {
+            operation: "isometric operator application",
+            residual: 2.0,
+            budget: 1.0,
+            attempts: 0,
+        },
+        "isometric operator application: a leaf's charged error 2e0 stays above its budget 1e0 \
+         after 0 attempts; raise the share or the tolerance, use finer patches, or supply a \
+         tighter defect bound",
+    );
+    assert_display(
         PartitionedTreeTNError::GroupSumLimit {
             operation: "contract",
             terms: 3,

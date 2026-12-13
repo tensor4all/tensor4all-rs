@@ -254,7 +254,8 @@ pub enum PartitionedTreeTNError {
     /// `defect` bound.
     #[error(
         "{operation}: a leaf's charged error {residual:e} stays above its budget {budget:e} \
-         after {attempts} attempts; raise the share or the tolerance, or use finer patches"
+         after {attempts} attempts; raise the share or the tolerance, use finer patches, or \
+         supply a tighter defect bound"
     )]
     IsometricBudgetUnreachable {
         /// Operation whose application was refused.
