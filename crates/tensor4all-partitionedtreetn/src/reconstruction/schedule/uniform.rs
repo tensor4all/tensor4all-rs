@@ -2528,9 +2528,9 @@ where
 /// 1. Individual term norms with both the triangle inequality (certified drop)
 ///    and the reverse triangle inequality (certified keep).
 /// 2. Pairwise inner products `Re(<T_i, T_j>)` accumulated in canonical `(i, j)`
-///    order with a conservative cancellation tolerance, falling back to an
-///    exact sum only when the Gram estimate lies within that tolerance of
-///    `budget_squared`.
+///    order with a dtype-scaled cancellation tolerance, falling back to an
+///    exact sum when `gram <= tol`, when `gram` lies within `tol` of
+///    `budget_squared`, or when `k > MAX_PAIRWISE_GRAM_TERMS`.
 fn drop_negligible_region_on_session<V>(
     outcomes: &mut [ButterflyOutcome<V>],
     budget_squared: f64,
@@ -2606,8 +2606,9 @@ where
 ///
 /// Stage 1 dispatches one job per live term across all regions in the batch;
 /// Stage 2 dispatches one job per `(i, j)` pair across all undecided multi-term
-/// regions in the batch; only regions within the Gram cancellation tolerance of
-/// `budget_squared` fall back to an exact sum on lanes.
+/// regions in the batch (up to `MAX_PAIRWISE_GRAM_TERMS` terms); regions with
+/// `gram <= tol`, within `tol` of `budget_squared`, or with
+/// `k > MAX_PAIRWISE_GRAM_TERMS` fall back to an exact sum on lanes.
 fn drop_negligible_regions_on_lanes<V>(
     lanes: &mut TenferroLanes,
     outcomes: Vec<ButterflyOutcome<V>>,
@@ -2791,9 +2792,10 @@ where
         }
     }
 
-    // Boundary fallback: exact sum + norm only for regions near zero, within
-    // the Gram tolerance, or above `MAX_PAIRWISE_GRAM_TERMS`.
+    // Boundary fallback: exact sum + norm only for regions with `gram <= tol`,
+    // within `tol` of `budget_squared`, or with `k > MAX_PAIRWISE_GRAM_TERMS`.
     if !fallback_regions.is_empty() {
+        fallback_regions.sort_unstable();
         let fallback_norms = run_jobs_on_lanes_lpt(
             lanes,
             fallback_regions.clone(),

@@ -1397,6 +1397,7 @@ fn make_chain_subdomain_f32(
     bond_dim: usize,
     seed: u64,
     scale: f32,
+    leaf_perturb: Option<(u64, f32)>,
 ) -> SubDomainTreeTN<usize> {
     let n = sites.len();
     let bonds: Vec<DynIndex> = (0..n - 1).map(|_| DynIndex::new_dyn(bond_dim)).collect();
@@ -1425,6 +1426,18 @@ fn make_chain_subdomain_f32(
         if i == 0 {
             for v in &mut data {
                 *v *= scale;
+            }
+        }
+        if i + 1 == n
+            && let Some((p_seed, p_scale)) = leaf_perturb
+        {
+            let mut p_state = p_seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            for v in &mut data {
+                p_state = p_state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((p_state >> 33) as f32) / ((1u64 << 31) as f32);
+                *v += p_scale * (u - 0.5);
             }
         }
         tensors.push(IdxTensor::from_dense(inds, data).expect("f32 chain tensor"));
@@ -1510,13 +1523,27 @@ fn volume_region_drop_stage1_and_stage2_counters_and_f32_multisite_cancellation(
     assert_eq!(exact_sums, 1);
     assert_eq!(gram_inners, 1);
 
-    // Multi-site f32 cancellation regression (6-site D=8 chain: T1, -T1, and delta*R).
+    // Crossover guard: k = 65 > MAX_PAIRWISE_GRAM_TERMS = 64 routes directly to
+    // exact-sum fallback with zero Stage-2 Gram inner products.
+    let many_outcomes: Vec<ButterflyOutcome<usize>> = (0..65)
+        .map(|p| {
+            let sign = if p % 2 == 0 { 1.0 } else { -1.0 };
+            butterfly_outcome(&region, p, &site, [sign * 0.5, 0.0])
+        })
+        .collect();
+    let (many_drop, exact_sums, gram_inners) = drop_region_with_counts(many_outcomes, 1.0);
+    assert!(many_drop.iter().all(|o| o.value.is_none()));
+    assert_eq!(exact_sums, 1);
+    assert_eq!(gram_inners, 0);
+
+    // Multi-site f32 cancellation regression (2-term 6-site D=8 chain where t2
+    // negates core 0 and perturbs leaf core 5 by 1e-3 so Stage 1 QR produces
+    // distinct isometric gauges and Stage 2 must route to exact-sum fallback).
     let f32_sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
-    let t1 = make_chain_subdomain_f32(&f32_sites, 8, 17, 1.0);
-    let neg_t1 = make_chain_subdomain_f32(&f32_sites, 8, 17, -1.0);
-    let pert = make_chain_subdomain_f32(&f32_sites, 8, 99, 1.0e-3);
+    let t1 = make_chain_subdomain_f32(&f32_sites, 8, 17, 1.0, None);
+    let t2 = make_chain_subdomain_f32(&f32_sites, 8, 17, -1.0, Some((99, 1.0e-3)));
     let make_f32_chain_outcomes = || {
-        [t1.clone(), neg_t1.clone(), pert.clone()]
+        [t1.clone(), t2.clone()]
             .into_iter()
             .enumerate()
             .map(|(p, sub)| ButterflyOutcome {
@@ -1537,7 +1564,7 @@ fn volume_region_drop_stage1_and_stage2_counters_and_f32_multisite_cancellation(
     let options = UniformMergeRefineOptions::<usize>::default();
     let exact_norm_sq = run_jobs_on_lanes(
         &mut s_lanes,
-        vec![vec![t1.clone(), neg_t1.clone(), pert.clone()]],
+        vec![vec![t1.clone(), t2.clone()]],
         |subs, session| {
             let refs: Vec<&SubDomainTreeTN<usize>> = subs.iter().collect();
             exact_sum_norm_squared_on_session(&refs, &options, session)
@@ -1548,10 +1575,13 @@ fn volume_region_drop_stage1_and_stage2_counters_and_f32_multisite_cancellation(
     .expect("one");
     assert!(exact_norm_sq > 0.0);
 
-    let (kept_f32, _, _) = drop_region_with_counts(make_f32_chain_outcomes(), 0.8 * exact_norm_sq);
+    let (kept_f32, exact_sums_keep, _) =
+        drop_region_with_counts(make_f32_chain_outcomes(), 0.8 * exact_norm_sq);
     assert!(kept_f32.iter().all(|o| o.value.is_some()));
+    assert_eq!(exact_sums_keep, 1);
 
-    let (dropped_f32, _, _) =
+    let (dropped_f32, exact_sums_drop, _) =
         drop_region_with_counts(make_f32_chain_outcomes(), 1.25 * exact_norm_sq);
     assert!(dropped_f32.iter().all(|o| o.value.is_none()));
+    assert_eq!(exact_sums_drop, 1);
 }
