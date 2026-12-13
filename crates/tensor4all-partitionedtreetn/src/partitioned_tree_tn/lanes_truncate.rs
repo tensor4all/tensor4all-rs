@@ -1,6 +1,6 @@
 //! Adaptive patch-wise truncation on caller-owned scheduler lanes (#1495, #1498).
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -21,7 +21,7 @@ use crate::patching::{
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
 
-type SitePositions<V> = HashMap<DynIndex, (V, usize, usize)>;
+type SitePositions<V> = FxHashMap<DynIndex, (V, usize, usize)>;
 
 fn truncation_options(
     policy: SvdTruncationPolicy,
@@ -758,12 +758,12 @@ where
         norm_results.into_iter().collect::<Result<Vec<_>>>()?;
 
     let work_groups: Vec<Vec<(Projector, f64)>> = if let Some(budget_groups) = budget_groups {
-        let stats_by_projector: HashMap<&Projector, (f64, f64)> = grouped_stats
+        let stats_by_projector: FxHashMap<&Projector, (f64, f64)> = grouped_stats
             .iter()
             .flat_map(|group| group.iter().map(|(p, v, ns)| (p, (*v, *ns))))
             .collect();
-        let mut retained_budgets: HashMap<Projector, f64> =
-            HashMap::with_capacity(stats_by_projector.len());
+        let mut retained_budgets: FxHashMap<Projector, f64> =
+            FxHashMap::with_capacity_and_hasher(stats_by_projector.len(), Default::default());
         for group_keys in budget_groups {
             let present: Vec<(Projector, (f64, f64))> = group_keys
                 .into_iter()
@@ -903,7 +903,7 @@ where
     )?;
     let results = trunc_results.into_iter().collect::<Result<Vec<_>>>()?;
 
-    let mut data = HashMap::with_capacity(partitioned.data.len());
+    let mut data = FxHashMap::with_capacity_and_hasher(partitioned.data.len(), Default::default());
     for (projector, patch) in results.into_iter().flatten() {
         data.insert(projector, patch);
     }
@@ -966,7 +966,7 @@ where
     )?;
     let results = outcome.into_iter().collect::<Result<Vec<_>>>()?;
 
-    let mut data = HashMap::with_capacity(partitioned.data.len());
+    let mut data = FxHashMap::with_capacity_and_hasher(partitioned.data.len(), Default::default());
     for (projector, patch) in results.into_iter().flatten() {
         data.insert(projector, patch);
     }

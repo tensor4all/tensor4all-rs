@@ -1,9 +1,5 @@
-use std::{
-    collections::{HashMap, HashSet},
-    fmt::Debug,
-    hash::Hash,
-    num::NonZeroUsize,
-};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::{fmt::Debug, hash::Hash, num::NonZeroUsize};
 
 use hataori::{map_in_lanes, MapInError};
 use hataori_tenferro::TenferroLanes;
@@ -613,7 +609,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
                 "selection must contain exactly one full index per operator node",
             ));
         }
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         for index in selection {
             if !seen.insert(index) {
                 return Err(invalid("selection must not repeat a full site index"));
@@ -626,7 +622,8 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             .ok_or_else(|| invalid("preimage target has no site topology"))?;
         let mpo_network = operator.mpo().site_index_network();
         let mut target = SiteIndexNetwork::<V, DynIndex>::new();
-        let mut owners: HashMap<OperatorV, V> = HashMap::with_capacity(operator_nodes.len());
+        let mut owners: FxHashMap<OperatorV, V> =
+            FxHashMap::with_capacity_and_hasher(operator_nodes.len(), Default::default());
         let mut input_pairs = Vec::with_capacity(selection.len());
         let mut output_pairs = Vec::with_capacity(selection.len());
         for (node, target_index) in operator_nodes.iter().zip(selection) {
@@ -649,7 +646,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             };
             if !target.has_node(&owner) {
                 target
-                    .add_node(owner.clone(), HashSet::new())
+                    .add_node(owner.clone(), std::collections::HashSet::new())
                     .map_err(merging)?;
             }
             for index in [&input.internal_index, &output.internal_index] {
@@ -666,7 +663,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         // absorbing sites that belong elsewhere, so reject it with guidance
         // instead of mis-binding a multi-site operator node.
         for owner in target.node_names().into_iter().cloned().collect::<Vec<V>>() {
-            let members: HashSet<OperatorV> = owners
+            let members: FxHashSet<OperatorV> = owners
                 .iter()
                 .filter(|(_, candidate)| **candidate == owner)
                 .map(|(node, _)| node.clone())
@@ -678,7 +675,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
             }
         }
         // The quotient topology: keep one edge per pair of distinct owners.
-        let mut linked = HashSet::new();
+        let mut linked = FxHashSet::default();
         for (left, right) in mpo_network.edges() {
             let (Some(owner_left), Some(owner_right)) = (owners.get(&left), owners.get(&right))
             else {
@@ -709,7 +706,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         terms: &[SubDomainTreeTN<V>],
         operator: &LinearOperator<IdxTensor, V>,
     ) -> Result<Vec<Option<V>>> {
-        let operator_nodes: HashSet<V> = operator.mpo().node_names().into_iter().collect();
+        let operator_nodes: FxHashSet<V> = operator.mpo().node_names().into_iter().collect();
         let operator_bond = operator.mpo().link_dims().into_iter().max().unwrap_or(1);
         let operator_center = balanced_center(operator.mpo().site_index_network());
         let mut centers = Vec::with_capacity(terms.len());
@@ -750,7 +747,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         operator: &LinearOperator<IdxTensor, V>,
         refuse_large_blocks: bool,
     ) -> Result<Vec<Option<V>>> {
-        let operator_nodes: HashSet<V> = operator.mpo().node_names().into_iter().collect();
+        let operator_nodes: FxHashSet<V> = operator.mpo().node_names().into_iter().collect();
         let operator_bond = operator.mpo().link_dims().into_iter().max().unwrap_or(1);
         let mut centers = Vec::with_capacity(terms.len());
         for term in terms {
@@ -1082,9 +1079,9 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         self.patch_norms.as_deref()
     }
 
-    pub(super) fn site_positions(&self) -> HashMap<DynIndex, (V, usize, usize)> {
+    pub(super) fn site_positions(&self) -> FxHashMap<DynIndex, (V, usize, usize)> {
         let Some((_, patch)) = self.patches.first() else {
-            return HashMap::new();
+            return FxHashMap::default();
         };
         let factors: Vec<&SubDomainTreeTN<V>> = match patch {
             Patch::Stored(patch) => vec![patch],
@@ -1092,7 +1089,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
         };
         let mut nodes = factors[0].data().node_names();
         nodes.sort();
-        let mut positions = HashMap::new();
+        let mut positions = FxHashMap::default();
         for node in nodes {
             let mut axis = 0usize;
             for factor in &factors {
@@ -1485,7 +1482,7 @@ pub(super) fn merging(error: tensor4all_treetn::TreeTNOperationError) -> Partiti
 ///
 /// Connectivity inside the group, not merely inside the whole operator, is what
 /// makes local fusion of one owner's operator nodes possible.
-fn is_connected_group<V>(network: &SiteIndexNetwork<V, DynIndex>, members: &HashSet<V>) -> bool
+fn is_connected_group<V>(network: &SiteIndexNetwork<V, DynIndex>, members: &FxHashSet<V>) -> bool
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
@@ -1495,7 +1492,7 @@ where
     let Some(start) = members.iter().next() else {
         return true;
     };
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut stack = vec![start.clone()];
     seen.insert(start.clone());
     while let Some(node) = stack.pop() {
@@ -1519,17 +1516,17 @@ const EXACT_TREE_BLOCK_LIMIT: usize = 1 << 28;
 
 /// The nodes of `network` in depth-first order from `root`, each after its
 /// parent, and every node's parent; empty when `root` is absent.
-fn rooted_order<V>(network: &SiteIndexNetwork<V, DynIndex>, root: &V) -> (Vec<V>, HashMap<V, V>)
+fn rooted_order<V>(network: &SiteIndexNetwork<V, DynIndex>, root: &V) -> (Vec<V>, FxHashMap<V, V>)
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let mut parent: HashMap<V, V> = HashMap::new();
+    let mut parent: FxHashMap<V, V> = FxHashMap::default();
     let mut order = Vec::new();
     if !network.has_node(root) {
         return (order, parent);
     }
     let mut stack = vec![root.clone()];
-    let mut visited = HashSet::from([root.clone()]);
+    let mut visited: FxHashSet<V> = [root.clone()].into_iter().collect();
     while let Some(node) = stack.pop() {
         for next in network.neighbors(&node) {
             if visited.insert(next.clone()) {
@@ -1545,7 +1542,7 @@ where
 /// The children of `node` under the rooting recorded in `parent`.
 fn children<'a, V>(
     network: &'a SiteIndexNetwork<V, DynIndex>,
-    parent: &'a HashMap<V, V>,
+    parent: &'a FxHashMap<V, V>,
     node: &'a V,
 ) -> impl Iterator<Item = V> + 'a
 where
@@ -1579,7 +1576,7 @@ where
     let (order, parent) = rooted_order(network, &root);
 
     // Bits of the subtree below each node, children before parents.
-    let mut below: HashMap<V, f64> = order
+    let mut below: FxHashMap<V, f64> = order
         .iter()
         .map(|node| (node.clone(), bits(node)))
         .collect();
@@ -1625,7 +1622,7 @@ where
 fn tree_zipup_peak<V>(
     network: &SiteIndexNetwork<V, DynIndex>,
     state_bond: impl Fn(&V, &V) -> usize,
-    operator_nodes: &HashSet<V>,
+    operator_nodes: &FxHashSet<V>,
     operator_bond: usize,
     center: &V,
 ) -> Option<f64>
@@ -1645,8 +1642,10 @@ where
         })
     };
     let (order, parent) = rooted_order(network, center);
-    let mut acts: HashMap<V, bool> = HashMap::with_capacity(order.len());
-    let mut remainder: HashMap<V, f64> = HashMap::with_capacity(order.len());
+    let mut acts: FxHashMap<V, bool> =
+        FxHashMap::with_capacity_and_hasher(order.len(), Default::default());
+    let mut remainder: FxHashMap<V, f64> =
+        FxHashMap::with_capacity_and_hasher(order.len(), Default::default());
     let mut peak = 0.0_f64;
     for node in order.iter().rev() {
         let mut processed = site_dimension(node);

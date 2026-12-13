@@ -8,7 +8,7 @@ use crate::error::TreeTNOperationError;
 use petgraph::stable_graph::{EdgeIndex, NodeIndex, StableGraph};
 use petgraph::EdgeType;
 use petgraph::Undirected;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -31,10 +31,10 @@ where
     graph: StableGraph<NodeData, EdgeData, Ty>,
 
     /// Mapping: node name (NodeName) -> NodeIndex
-    node_name_to_index: HashMap<NodeName, NodeIndex>,
+    node_name_to_index: FxHashMap<NodeName, NodeIndex>,
 
     /// Reverse mapping: NodeIndex -> node name (NodeName)
-    index_to_node_name: HashMap<NodeIndex, NodeName>,
+    index_to_node_name: FxHashMap<NodeIndex, NodeName>,
 }
 
 impl<NodeName, NodeData, EdgeData, Ty> NamedGraph<NodeName, NodeData, EdgeData, Ty>
@@ -46,8 +46,8 @@ where
     pub fn new() -> Self {
         Self {
             graph: StableGraph::with_capacity(0, 0),
-            node_name_to_index: HashMap::new(),
-            index_to_node_name: HashMap::new(),
+            node_name_to_index: FxHashMap::default(),
+            index_to_node_name: FxHashMap::default(),
         }
     }
 
@@ -55,8 +55,8 @@ where
     pub fn with_capacity(nodes: usize, edges: usize) -> Self {
         Self {
             graph: StableGraph::with_capacity(nodes, edges),
-            node_name_to_index: HashMap::with_capacity(nodes),
-            index_to_node_name: HashMap::with_capacity(nodes),
+            node_name_to_index: FxHashMap::with_capacity_and_hasher(nodes, Default::default()),
+            index_to_node_name: FxHashMap::with_capacity_and_hasher(nodes, Default::default()),
         }
     }
 
@@ -311,7 +311,7 @@ where
         // in each direction (forward on descent, backward on backtrack). This is
         // a single O(V + E) pass with a visited-edge set; there is no
         // per-vertex rescan, so the total cost stays linear in the graph size.
-        let mut visited_edges: HashSet<(NodeIndex, NodeIndex)> = HashSet::new();
+        let mut visited_edges: FxHashSet<(NodeIndex, NodeIndex)> = FxHashSet::default();
         let mut tour = Vec::new();
         let mut stack = vec![root];
 

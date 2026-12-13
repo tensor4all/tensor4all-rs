@@ -1509,7 +1509,7 @@ pub fn fuse_indices_on_session(
     }
 
     let old_dims = tensor.dims();
-    let mut seen_indices = std::collections::HashSet::new();
+    let mut seen_indices = rustc_hash::FxHashSet::default();
     let mut old_axes = Vec::with_capacity(old_indices.len());
     for old_index in old_indices {
         if !seen_indices.insert(old_index) {
@@ -1560,7 +1560,7 @@ pub fn fuse_indices_on_session(
             anyhow::anyhow!("fuse_indices requires at least one index to fuse"),
         )
     })?;
-    let old_axis_set: std::collections::HashSet<usize> = old_axes.iter().copied().collect();
+    let old_axis_set: rustc_hash::FxHashSet<usize> = old_axes.iter().copied().collect();
 
     let mut result_indices = Vec::with_capacity(tensor.indices().len() - old_indices.len() + 1);
     let mut new_dims = Vec::with_capacity(old_dims.len() - old_indices.len() + 1);
@@ -1580,7 +1580,7 @@ pub fn fuse_indices_on_session(
         }
     }
 
-    let mut result_seen = std::collections::HashSet::new();
+    let mut result_seen = rustc_hash::FxHashSet::default();
     for index in &result_indices {
         if !result_seen.insert(index) {
             return Err(IdxTensorError::operation(

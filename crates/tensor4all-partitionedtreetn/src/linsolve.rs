@@ -8,7 +8,8 @@
 //!   [`tensor4all_core::krylov::gmres_with_truncation`] over the whole
 //!   [`PartitionedTreeTN`]).
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -196,10 +197,10 @@ where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
     PatchLocal {
-        diag_blocks: HashMap<Projector, &'a SubDomainTreeTN<V>>,
+        diag_blocks: FxHashMap<Projector, &'a SubDomainTreeTN<V>>,
     },
     GlobalKrylov {
-        rhs_projectors: HashSet<Projector>,
+        rhs_projectors: FxHashSet<Projector>,
         op_output_projectors: Vec<Projector>,
     },
 }
@@ -229,9 +230,9 @@ where
 
     // Inspect operator incidence from projectors alone, before any numerics.
     let mut is_coupled = false;
-    let mut diag_blocks: HashMap<Projector, &'a SubDomainTreeTN<V>> = HashMap::new();
+    let mut diag_blocks: FxHashMap<Projector, &'a SubDomainTreeTN<V>> = FxHashMap::default();
     let mut op_output_projectors: Vec<Projector> = Vec::new();
-    let rhs_projectors: HashSet<Projector> = rhs.iter().map(|(p, _)| p.clone()).collect();
+    let rhs_projectors: FxHashSet<Projector> = rhs.iter().map(|(p, _)| p.clone()).collect();
 
     for (op_proj, op_patch) in operator {
         let (p_in, p_out) = operator_block_endpoints(op_proj, input_mapping, output_mapping)?;
@@ -783,7 +784,7 @@ where
 fn solve_patch_local_with<V>(
     operation: &'static str,
     runner: &mut PatchRunner<'_, '_>,
-    diag_blocks: &HashMap<Projector, &SubDomainTreeTN<V>>,
+    diag_blocks: &FxHashMap<Projector, &SubDomainTreeTN<V>>,
     rhs: &PartitionedTreeTN<V>,
     init: PartitionedTreeTN<V>,
     center: &V,
@@ -796,7 +797,7 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug + 'static,
 {
     let patches: Vec<(&Projector, &SubDomainTreeTN<V>)> = rhs.iter().collect();
-    let patch_index_by_proj: HashMap<&Projector, usize> = patches
+    let patch_index_by_proj: FxHashMap<&Projector, usize> = patches
         .iter()
         .enumerate()
         .map(|(idx, (proj, _))| (*proj, idx))
@@ -993,7 +994,7 @@ where
 }
 
 fn solve_patch_local<V>(
-    diag_blocks: &HashMap<Projector, &SubDomainTreeTN<V>>,
+    diag_blocks: &FxHashMap<Projector, &SubDomainTreeTN<V>>,
     rhs: &PartitionedTreeTN<V>,
     init: PartitionedTreeTN<V>,
     center: &V,
@@ -1095,7 +1096,7 @@ fn solve_global_krylov<V>(
     operator: &PartitionedTreeTN<V>,
     rhs: &PartitionedTreeTN<V>,
     init: PartitionedTreeTN<V>,
-    rhs_projectors: &HashSet<Projector>,
+    rhs_projectors: &FxHashSet<Projector>,
     op_output_projectors: &[Projector],
     center: &V,
     options: LinsolveOptions,

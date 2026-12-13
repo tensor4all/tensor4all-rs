@@ -11,7 +11,7 @@
 
 use anyhow::Result;
 use rand::Rng;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::Hash;
 
 use tensor4all_core::{IndexLike, SvdTruncationPolicy, TensorLike};
@@ -27,7 +27,7 @@ use super::src_probe::{
 };
 use super::{SrcOptions, TreeTN};
 
-type DirectedEnvironment<T, V> = HashMap<(V, V), T>;
+type DirectedEnvironment<T, V> = FxHashMap<(V, V), T>;
 /// The edge last served at one exact width: `(batch index, edge, environment)`.
 type BatchedEnvironment<T, V> = (<T as tensor4all_core::TensorIndex>::Index, (V, V), T);
 /// One growth call's stored result: `(start, width, batch index, per-edge
@@ -135,7 +135,7 @@ where
         .iter()
         .cloned()
         .zip(local_values)
-        .collect::<HashMap<_, _>>();
+        .collect::<FxHashMap<_, _>>();
     let outputs = nodes
         .iter()
         .map(|node| {
@@ -147,7 +147,7 @@ where
                 local_output_indices(&tn_a_sim, &tn_b_sim, node)?,
             ))
         })
-        .collect::<Result<HashMap<_, _>>>()?;
+        .collect::<Result<FxHashMap<_, _>>>()?;
 
     // Iterate `nodes` (already sorted, so process-stable) rather than
     // `outputs.values()`: `HashMap` iteration order is randomized per
@@ -185,8 +185,8 @@ where
         ops,
     );
 
-    let mut result_tensors = HashMap::with_capacity(nodes.len());
-    let mut projected_children: HashMap<V, Vec<T>> = HashMap::new();
+    let mut result_tensors = FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
+    let mut projected_children: FxHashMap<V, Vec<T>> = FxHashMap::default();
 
     // Rooted edges are in child-to-parent postorder. Every projected child
     // bridge therefore exists before its parent source is assembled.
@@ -205,7 +205,7 @@ where
             .dim()
             .checked_mul(parent_bond_b.dim())
             .ok_or_else(|| anyhow::anyhow!("contract_src: tree cut dimension overflow"))?;
-        let parent_bonds = HashSet::from([parent_bond_a, parent_bond_b]);
+        let parent_bonds = [parent_bond_a, parent_bond_b].into_iter().collect();
         let left_indices = uncontracted_indices(&source_factors, &parent_bonds);
 
         let (factor, projected) = if left_indices.is_empty() {
@@ -355,10 +355,10 @@ where
     tn: &'a TreeTN<T, V>,
     edges: &'a [(V, V)],
     nodes: &'a [V],
-    local: &'a HashMap<V, (&'a T, &'a T)>,
-    outputs: &'a HashMap<V, Vec<T::Index>>,
+    local: &'a FxHashMap<V, (&'a T, &'a T)>,
+    outputs: &'a FxHashMap<V, Vec<T::Index>>,
     probes: &'a mut ProbeBank<T::Index, R>,
-    batched_environments: HashMap<usize, BatchedEnvironment<T, V>>,
+    batched_environments: FxHashMap<usize, BatchedEnvironment<T, V>>,
     batch_size: usize,
     segments: Vec<EnvironmentSegment<T, V>>,
     segment_total_width: usize,
@@ -381,8 +381,8 @@ where
         tn: &'a TreeTN<T, V>,
         edges: &'a [(V, V)],
         nodes: &'a [V],
-        local: &'a HashMap<V, (&'a T, &'a T)>,
-        outputs: &'a HashMap<V, Vec<T::Index>>,
+        local: &'a FxHashMap<V, (&'a T, &'a T)>,
+        outputs: &'a FxHashMap<V, Vec<T::Index>>,
         probes: &'a mut ProbeBank<T::Index, R>,
         batch_size: usize,
         ops: &'a dyn SrcOps<T>,
@@ -395,7 +395,7 @@ where
             outputs,
             probes,
             ops,
-            batched_environments: HashMap::new(),
+            batched_environments: FxHashMap::default(),
             batch_size: batch_size.max(1),
             segments: Vec::new(),
             segment_total_width: 0,
@@ -469,7 +469,7 @@ where
                     )?,
                 ))
             })
-            .collect::<Result<HashMap<_, _>>>()?;
+            .collect::<Result<FxHashMap<_, _>>>()?;
         // `directed_messages_batched` contracts every message via
         // `contract_retaining_using(&factors, batch, ops)`, which explicitly keeps
         // `batch` in the result -- every tensor in `directed` carries this
@@ -679,7 +679,7 @@ where
     factors
 }
 
-fn uncontracted_indices<T>(factors: &[&T], excluded: &HashSet<T::Index>) -> Vec<T::Index>
+fn uncontracted_indices<T>(factors: &[&T], excluded: &FxHashSet<T::Index>) -> Vec<T::Index>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
@@ -695,13 +695,13 @@ where
     // exact same input tensors -- producing small (row-permutation-induced)
     // floating-point rounding differences. See
     // docs/worklogs/2026-08-30-src-probe-order-nondeterminism.md.
-    let mut counts: HashMap<T::Index, usize> = HashMap::new();
+    let mut counts: FxHashMap<T::Index, usize> = FxHashMap::default();
     for factor in factors {
         for index in factor.external_indices() {
             *counts.entry(index).or_insert(0usize) += 1;
         }
     }
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut result = Vec::new();
     for factor in factors {
         for index in factor.external_indices() {
@@ -772,17 +772,17 @@ where
 fn directed_messages_batched_from_factors<T, V>(
     tn: &TreeTN<T, V>,
     edges: &[(V, V)],
-    local: &HashMap<V, (&T, &T)>,
-    probe_batches: &HashMap<V, Vec<T>>,
+    local: &FxHashMap<V, (&T, &T)>,
+    probe_batches: &FxHashMap<V, Vec<T>>,
     batch: &T::Index,
     ops: &dyn SrcOps<T>,
-) -> Result<HashMap<(V, V), T>>
+) -> Result<FxHashMap<(V, V), T>>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
     V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
 {
-    let mut messages = HashMap::with_capacity(edges.len() * 2);
+    let mut messages = FxHashMap::with_capacity_and_hasher(edges.len() * 2, Default::default());
 
     for (child, parent) in edges {
         let (tensor_a, tensor_b) = local
@@ -869,15 +869,15 @@ where
 fn directed_messages_batched<T, V>(
     tn: &TreeTN<T, V>,
     edges: &[(V, V)],
-    probed: &HashMap<V, T>,
+    probed: &FxHashMap<V, T>,
     batch: &T::Index,
-) -> Result<HashMap<(V, V), T>>
+) -> Result<FxHashMap<(V, V), T>>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
     V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
 {
-    let mut messages = HashMap::with_capacity(edges.len() * 2);
+    let mut messages = FxHashMap::with_capacity_and_hasher(edges.len() * 2, Default::default());
 
     for (child, parent) in edges {
         let mut factors = vec![probed

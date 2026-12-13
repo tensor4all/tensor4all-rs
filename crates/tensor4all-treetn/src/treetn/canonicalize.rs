@@ -3,7 +3,7 @@
 //! This module provides methods for canonicalizing tree tensor networks.
 
 use crate::error::TreeTNOperationError;
-use std::collections::HashSet;
+use std::collections::HashSet as FxHashSet;
 use std::hash::Hash;
 
 use anyhow::{Context as _, Result};
@@ -115,7 +115,7 @@ where
         canonical_region: impl IntoIterator<Item = V>,
         options: CanonicalizationOptions,
     ) -> std::result::Result<Self, TreeTNOperationError> {
-        let center_v: HashSet<V> = canonical_region.into_iter().collect();
+        let center_v: FxHashSet<V> = canonical_region.into_iter().collect();
 
         // Smart behavior when not forced
         if !options.force {
@@ -327,7 +327,7 @@ where
         options: CanonicalizationOptions,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     ) -> std::result::Result<Self, TreeTNOperationError> {
-        let center_v: HashSet<V> = canonical_region.into_iter().collect();
+        let center_v: FxHashSet<V> = canonical_region.into_iter().collect();
 
         if !options.force {
             if let Some(current_form) = self.canonical_form {
@@ -479,9 +479,9 @@ where
                 .node_name(node)
                 .is_some_and(|name| identity_nodes.contains_key(name))
         };
-        let sweep_edges: HashSet<(NodeIndex, NodeIndex)> =
+        let sweep_edges: FxHashSet<(NodeIndex, NodeIndex)> =
             sweep_ctx.edges.iter().copied().collect();
-        let mut handled: HashSet<(NodeIndex, NodeIndex)> = HashSet::new();
+        let mut handled: FxHashSet<(NodeIndex, NodeIndex)> = FxHashSet::default();
         for &(src, dst) in &sweep_ctx.edges {
             if handled.contains(&(src, dst)) || is_identity(self, src) {
                 continue;
@@ -543,7 +543,7 @@ where
         src: NodeIndex,
         first: NodeIndex,
         identity_nodes: &super::contraction::IdentityNodes<DynIndex, V>,
-        sweep_edges: &HashSet<(NodeIndex, NodeIndex)>,
+        sweep_edges: &FxHashSet<(NodeIndex, NodeIndex)>,
     ) -> Option<Vec<NodeIndex>> {
         let mut chain = vec![first];
         let mut prev = src;

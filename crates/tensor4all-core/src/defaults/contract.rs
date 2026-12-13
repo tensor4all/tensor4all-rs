@@ -19,10 +19,10 @@
 //! explicitly request dense values; contraction itself preserves compact
 //! representation whenever the result remains structured.
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "tenferro-cuda")]
@@ -64,8 +64,8 @@ struct ContractProfileEntry {
 }
 
 thread_local! {
-    static CONTRACT_PROFILE_STATE: RefCell<HashMap<ContractSignature, ContractProfileEntry>> =
-        RefCell::new(HashMap::new());
+    static CONTRACT_PROFILE_STATE: RefCell<FxHashMap<ContractSignature, ContractProfileEntry>> =
+        RefCell::new(FxHashMap::default());
 }
 
 fn contract_profile_enabled() -> bool {
@@ -712,9 +712,9 @@ fn execute_planned_contraction(
 #[cfg(test)]
 pub(crate) struct AxisUnionFind {
     /// Maps each ID to its parent. If parent[id] == id, it's a root.
-    parent: HashMap<DynId, DynId>,
+    parent: FxHashMap<DynId, DynId>,
     /// Rank for union by rank optimization.
-    rank: HashMap<DynId, usize>,
+    rank: FxHashMap<DynId, usize>,
 }
 
 #[cfg(test)]
@@ -722,8 +722,8 @@ impl AxisUnionFind {
     /// Create a new empty union-find structure.
     pub fn new() -> Self {
         Self {
-            parent: HashMap::new(),
-            rank: HashMap::new(),
+            parent: FxHashMap::default(),
+            rank: FxHashMap::default(),
         }
     }
 
@@ -820,8 +820,8 @@ pub(crate) fn remap_output_ids(output: &[DynIndex], uf: &mut AxisUnionFind) -> V
 pub(crate) fn collect_sizes(
     tensors: &[&IdxTensor],
     uf: &mut AxisUnionFind,
-) -> HashMap<DynId, usize> {
-    let mut sizes = HashMap::new();
+) -> FxHashMap<DynId, usize> {
+    let mut sizes = FxHashMap::default();
 
     for tensor in tensors {
         let dims = tensor.dims();
@@ -1053,14 +1053,214 @@ pub(crate) fn session_contraction_plan(
     build_contraction_plan(tensors, options).map(Some)
 }
 
+const SMALL_RANK_LINEAR_LIMIT: usize = 8;
+
 pub(crate) fn build_contraction_plan(
     tensors: &[&IdxTensor],
     options: ContractionOptions<'_>,
 ) -> Result<ContractionPlan> {
-    let retained_indices: HashSet<DynIndex> = options.retain_indices.iter().cloned().collect();
+    if tensors.len() == 2
+        && options.retain_indices.is_empty()
+        && tensors[0].indices.len() <= SMALL_RANK_LINEAR_LIMIT
+        && tensors[1].indices.len() <= SMALL_RANK_LINEAR_LIMIT
+    {
+        return build_contraction_plan_pair_small(tensors[0], tensors[1]);
+    }
+    build_contraction_plan_hashed(tensors, options)
+}
+
+fn build_contraction_plan_pair_small(lhs: &IdxTensor, rhs: &IdxTensor) -> Result<ContractionPlan> {
+    let rank_a = lhs.indices.len();
+    let rank_b = rhs.indices.len();
+    let mut assigned_a = [usize::MAX; SMALL_RANK_LINEAR_LIMIT];
+    let mut assigned_b = [usize::MAX; SMALL_RANK_LINEAR_LIMIT];
+    let mut id_orig = [(0usize, 0usize); SMALL_RANK_LINEAR_LIMIT * 2];
+    let mut next_id = 0usize;
+
+    for (pi, idx_i) in lhs.indices.iter().enumerate() {
+        for (pj, idx_j) in rhs.indices.iter().enumerate() {
+            if idx_i.is_contractable(idx_j) {
+                match (assigned_a[pi], assigned_b[pj]) {
+                    (usize::MAX, usize::MAX) => {
+                        let existing = assigned_a[..rank_a]
+                            .iter()
+                            .enumerate()
+                            .find_map(|(k, &id)| {
+                                (id != usize::MAX && &lhs.indices[k] == idx_i).then_some(id)
+                            })
+                            .or_else(|| {
+                                assigned_b[..rank_b]
+                                    .iter()
+                                    .enumerate()
+                                    .find_map(|(k, &id)| {
+                                        (id != usize::MAX && &rhs.indices[k] == idx_i).then_some(id)
+                                    })
+                            });
+                        let internal_id = if let Some(id) = existing {
+                            id
+                        } else {
+                            let id = next_id;
+                            next_id += 1;
+                            id_orig[id] = (0, pi);
+                            id
+                        };
+                        assigned_a[pi] = internal_id;
+                        assigned_b[pj] = internal_id;
+                    }
+                    (id, usize::MAX) => {
+                        assigned_b[pj] = id;
+                    }
+                    (usize::MAX, id) => {
+                        assigned_a[pi] = id;
+                    }
+                    (_, _) => {}
+                }
+            }
+        }
+    }
+
+    for (pi, slot) in assigned_a[..rank_a].iter_mut().enumerate() {
+        if *slot == usize::MAX {
+            let id = next_id;
+            next_id += 1;
+            id_orig[id] = (0, pi);
+            *slot = id;
+        }
+    }
+    for (pj, slot) in assigned_b[..rank_b].iter_mut().enumerate() {
+        if *slot == usize::MAX {
+            let id = next_id;
+            next_id += 1;
+            id_orig[id] = (1, pj);
+            *slot = id;
+        }
+    }
+
+    let mut counts = [(0usize, 0usize); SMALL_RANK_LINEAR_LIMIT * 2];
+    let tensors = [lhs, rhs];
+    let assigned_slices = [&assigned_a[..rank_a], &assigned_b[..rank_b]];
+    for (tensor, ids) in tensors.iter().zip(assigned_slices.iter()) {
+        for (index, &internal_id) in tensor.indices().iter().zip(ids.iter()) {
+            let (count, dim) = &mut counts[internal_id];
+            if *count == 0 {
+                *dim = index.dim();
+            } else if *dim != index.dim() {
+                return Err(anyhow::anyhow!(
+                    "Internal label shape mismatch: label {} has dimensions {} and {}",
+                    internal_id,
+                    dim,
+                    index.dim()
+                ));
+            }
+            *count += 1;
+        }
+    }
+
+    let mut output_ids = Vec::with_capacity(rank_a + rank_b);
+    let mut seen_output = [false; SMALL_RANK_LINEAR_LIMIT * 2];
+    for ids in &assigned_slices {
+        for &internal_id in *ids {
+            if counts[internal_id].0 == 1 && !seen_output[internal_id] {
+                seen_output[internal_id] = true;
+                output_ids.push(internal_id);
+            }
+        }
+    }
+
+    let result_indices: Vec<DynIndex> = output_ids
+        .iter()
+        .map(|&internal_id| {
+            let (tensor_idx, pos) = id_orig[internal_id];
+            tensors[tensor_idx].indices[pos].clone()
+        })
+        .collect();
+    validate_unique_output_indices(&result_indices)?;
+
+    // Compute result_axis_classes using stack arrays (zero HashMap allocations).
+    fn find(parent: &mut [usize], value: usize) -> usize {
+        if parent[value] != value {
+            parent[value] = find(parent, parent[value]);
+        }
+        parent[value]
+    }
+    fn union(parent: &mut [usize], lhs: usize, rhs: usize) {
+        let lhs_root = find(parent, lhs);
+        let rhs_root = find(parent, rhs);
+        if lhs_root != rhs_root {
+            parent[rhs_root] = lhs_root;
+        }
+    }
+
+    let payload_rank_a = lhs
+        .axis_classes()
+        .iter()
+        .copied()
+        .max()
+        .map(|v| v + 1)
+        .unwrap_or(0);
+    let payload_rank_b = rhs
+        .axis_classes()
+        .iter()
+        .copied()
+        .max()
+        .map(|v| v + 1)
+        .unwrap_or(0);
+    let class_offsets = [0usize, payload_rank_a];
+    let total_nodes = payload_rank_a + payload_rank_b;
+    let mut parent = [0usize; SMALL_RANK_LINEAR_LIMIT * 2];
+    for (i, slot) in parent[..total_nodes].iter_mut().enumerate() {
+        *slot = i;
+    }
+    let mut first_node_by_id = [usize::MAX; SMALL_RANK_LINEAR_LIMIT * 2];
+    for (tensor_idx, (tensor, ids)) in tensors.iter().zip(assigned_slices.iter()).enumerate() {
+        for (axis, &internal_id) in ids.iter().enumerate() {
+            let node = class_offsets[tensor_idx] + tensor.axis_classes()[axis];
+            if first_node_by_id[internal_id] == usize::MAX {
+                first_node_by_id[internal_id] = node;
+            } else {
+                union(
+                    &mut parent[..total_nodes],
+                    first_node_by_id[internal_id],
+                    node,
+                );
+            }
+        }
+    }
+
+    let mut root_to_class = [usize::MAX; SMALL_RANK_LINEAR_LIMIT * 2];
+    let mut next_class = 0usize;
+    let mut result_axis_classes = Vec::with_capacity(output_ids.len());
+    for &internal_id in &output_ids {
+        let (tensor_idx, axis) = id_orig[internal_id];
+        let node = class_offsets[tensor_idx] + tensors[tensor_idx].axis_classes()[axis];
+        let root = find(&mut parent[..total_nodes], node);
+        let class = if root_to_class[root] != usize::MAX {
+            root_to_class[root]
+        } else {
+            let c = next_class;
+            next_class += 1;
+            root_to_class[root] = c;
+            c
+        };
+        result_axis_classes.push(class);
+    }
+
+    Ok(ContractionPlan {
+        input_ids: vec![assigned_a[..rank_a].to_vec(), assigned_b[..rank_b].to_vec()],
+        output_ids,
+        result_indices,
+        result_axis_classes,
+    })
+}
+
+pub(crate) fn build_contraction_plan_hashed(
+    tensors: &[&IdxTensor],
+    options: ContractionOptions<'_>,
+) -> Result<ContractionPlan> {
+    let retained_indices: FxHashSet<DynIndex> = options.retain_indices.iter().cloned().collect();
     let (input_ids, internal_id_to_original) = build_internal_ids(tensors, &retained_indices)?;
 
-    let mut counts: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut counts: FxHashMap<usize, (usize, usize)> = FxHashMap::default();
     for (tensor, ids) in tensors.iter().zip(&input_ids) {
         for (index, &internal_id) in tensor.indices().iter().zip(ids) {
             let (count, dim) = counts.entry(internal_id).or_insert((0, index.dim()));
@@ -1076,8 +1276,8 @@ pub(crate) fn build_contraction_plan(
         }
     }
     let mut output_ids = Vec::new();
-    let mut seen_output = HashSet::new();
-    let mut found_retained = HashSet::new();
+    let mut seen_output = FxHashSet::default();
+    let mut found_retained = FxHashSet::default();
 
     for (tensor_idx, tensor) in tensors.iter().enumerate() {
         for (axis, idx) in tensor.indices.iter().enumerate() {
@@ -1139,7 +1339,19 @@ fn validate_retained_indices_exist(
 }
 
 fn validate_unique_output_indices(indices: &[DynIndex]) -> Result<()> {
-    let mut seen = HashSet::new();
+    if indices.len() <= SMALL_RANK_LINEAR_LIMIT {
+        for i in 0..indices.len() {
+            for j in (i + 1)..indices.len() {
+                if indices[i] == indices[j] {
+                    return Err(anyhow::anyhow!(
+                        "Contraction result would contain duplicate output indices"
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut seen = FxHashSet::default();
     for idx in indices {
         if !seen.insert(idx.clone()) {
             return Err(anyhow::anyhow!(
@@ -1154,7 +1366,7 @@ fn output_axis_classes(
     tensors: &[&IdxTensor],
     ixs: &[Vec<usize>],
     output: &[usize],
-    internal_id_to_original: &HashMap<usize, (usize, usize)>,
+    internal_id_to_original: &FxHashMap<usize, (usize, usize)>,
 ) -> Result<Vec<usize>> {
     fn find(parent: &mut [usize], value: usize) -> usize {
         if parent[value] != value {
@@ -1185,7 +1397,7 @@ fn output_axis_classes(
         next_node += payload_rank;
     }
     let mut parent: Vec<usize> = (0..next_node).collect();
-    let mut axes_by_internal_id: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut axes_by_internal_id: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
 
     for (tensor_idx, tensor) in tensors.iter().enumerate() {
         for (axis, &internal_id) in ixs[tensor_idx].iter().enumerate() {
@@ -1206,7 +1418,7 @@ fn output_axis_classes(
         }
     }
 
-    let mut root_to_class = HashMap::new();
+    let mut root_to_class = FxHashMap::default();
     let mut next_class = 0usize;
     output
         .iter()
@@ -1234,13 +1446,13 @@ fn output_axis_classes(
 #[allow(clippy::type_complexity)]
 fn build_internal_ids(
     tensors: &[&IdxTensor],
-    retained_indices: &HashSet<DynIndex>,
-) -> Result<(Vec<Vec<usize>>, HashMap<usize, (usize, usize)>)> {
+    retained_indices: &FxHashSet<DynIndex>,
+) -> Result<(Vec<Vec<usize>>, FxHashMap<usize, (usize, usize)>)> {
     let mut next_id = 0usize;
-    let mut index_to_internal: HashMap<DynIndex, usize> = HashMap::new();
-    let mut retained_index_to_internal: HashMap<DynIndex, usize> = HashMap::new();
-    let mut assigned: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut internal_id_to_original: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut index_to_internal: FxHashMap<DynIndex, usize> = FxHashMap::default();
+    let mut retained_index_to_internal: FxHashMap<DynIndex, usize> = FxHashMap::default();
+    let mut assigned: FxHashMap<(usize, usize), usize> = FxHashMap::default();
+    let mut internal_id_to_original: FxHashMap<usize, (usize, usize)> = FxHashMap::default();
 
     for ti in 0..tensors.len() {
         for tj in (ti + 1)..tensors.len() {

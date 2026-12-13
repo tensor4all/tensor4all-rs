@@ -39,7 +39,7 @@ pub(crate) use lanes_add::{
     group_patch_keys, resolve_item_sites, template_site_positions, LogicalKey,
 };
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -542,7 +542,7 @@ pub struct PartitionedTreeTN<V = usize>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
-    data: HashMap<Projector, SubDomainTreeTN<V>>,
+    data: FxHashMap<Projector, SubDomainTreeTN<V>>,
     coverage: Option<Vec<Projector>>,
     derived_regions: Vec<DerivedRegion>,
     site_indices: Option<Vec<DynIndex>>,
@@ -592,7 +592,7 @@ where
     /// ```
     pub fn new() -> Self {
         Self {
-            data: HashMap::new(),
+            data: FxHashMap::default(),
             coverage: None,
             derived_regions: Vec::new(),
             site_indices: None,
@@ -1041,7 +1041,7 @@ where
         let references: Vec<_> = subdomains.iter().collect();
         validate_candidate_set(&references)?;
 
-        let mut data = HashMap::with_capacity(subdomains.len());
+        let mut data = FxHashMap::with_capacity_and_hasher(subdomains.len(), Default::default());
         for subdomain in subdomains {
             let projector = subdomain.projector().clone();
             data.remove(&projector);
@@ -1144,7 +1144,7 @@ where
         changed: impl IntoIterator<Item = (Projector, SubDomainTreeTN<V>)>,
     ) -> Result<Self> {
         ensure_no_derived_regions(self.derived_regions())?;
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut updates = Vec::new();
         for (key, patch) in changed {
             let Some(existing) = self.data.get(&key) else {
@@ -1650,7 +1650,7 @@ where
         // `DynIndex` equality excludes the dimension, so an identity-matching
         // index with two dimensions would otherwise enumerate different
         // complements depending on which operand came first.
-        let mut dimensions: HashMap<DynIndex, usize> = HashMap::new();
+        let mut dimensions: FxHashMap<DynIndex, usize> = FxHashMap::default();
         for patch in &patches {
             for (index, _) in patch.iter() {
                 match dimensions.get(index) {
@@ -1911,7 +1911,7 @@ where
     /// ```
     pub fn scale(&self, scalar: AnyScalar) -> Result<Self> {
         self.validate_contents()?;
-        let mut data = HashMap::with_capacity(self.data.len());
+        let mut data = FxHashMap::with_capacity_and_hasher(self.data.len(), Default::default());
         for (projector, patch) in &self.data {
             let scaled_patch = if patch.has_implicit_identity_nodes() {
                 crate::subdomain_tree_tn::implicit_identity::scale_implicit_identity_patch(
@@ -2164,7 +2164,10 @@ where
             }
         }
 
-        let mut data = HashMap::with_capacity(self.data.len() + other.data.len());
+        let mut data = FxHashMap::with_capacity_and_hasher(
+            self.data.len() + other.data.len(),
+            Default::default(),
+        );
         let op_name = if truncation.is_some() {
             "axpby_truncated"
         } else {
@@ -2317,7 +2320,10 @@ where
             }
         }
 
-        let mut data = HashMap::with_capacity(self.data.len() + other.data.len());
+        let mut data = FxHashMap::with_capacity_and_hasher(
+            self.data.len() + other.data.len(),
+            Default::default(),
+        );
         let op_name = if truncation.is_some() {
             "add_truncated"
         } else {
@@ -2636,7 +2642,7 @@ where
         options: impl Into<PartitionedContractionOptions>,
         wanted: &[Projector],
     ) -> Result<Self> {
-        let wanted: HashSet<Projector> = wanted.iter().cloned().collect();
+        let wanted: FxHashSet<Projector> = wanted.iter().cloned().collect();
         self.contract_with_selection(other, center, options.into(), Some(&wanted))
     }
 
@@ -2645,7 +2651,7 @@ where
         other: &Self,
         center: &V,
         options: PartitionedContractionOptions,
-        wanted: Option<&HashSet<Projector>>,
+        wanted: Option<&FxHashSet<Projector>>,
     ) -> Result<Self> {
         let group_sum = options.resolved_group_sum();
         let group_sum_limit_bytes = options.group_sum_limit_bytes;
@@ -2692,7 +2698,7 @@ where
             SubDomainTreeTN<V>,
         );
         let mut groups: Vec<(Projector, Vec<Contribution<'_, V>>)> = Vec::new();
-        let mut positions: HashMap<Projector, usize> = HashMap::new();
+        let mut positions: FxHashMap<Projector, usize> = FxHashMap::default();
         for (left, right, contracted) in self.contract_pairs(other, center, &options, wanted)? {
             let projector = contracted.projector().clone();
             match positions.get(&projector) {
@@ -2791,7 +2797,7 @@ where
         other: &'a Self,
         center: &V,
         options: &ContractionOptions,
-        wanted: Option<&HashSet<Projector>>,
+        wanted: Option<&FxHashSet<Projector>>,
     ) -> Result<Vec<ContractedPair<'a, V>>> {
         let mut contracted = Vec::new();
         self.for_each_planned_pair(other, center, wanted, |(left, right, output)| {
@@ -2820,7 +2826,7 @@ where
         &'a self,
         other: &'a Self,
         center: &V,
-        wanted: Option<&HashSet<Projector>>,
+        wanted: Option<&FxHashSet<Projector>>,
         mut visit: impl FnMut(PlannedPair<'a, V>) -> Result<()>,
     ) -> Result<()> {
         let Some((_, _, output_sites)) = prepare_contraction(self, other, center)? else {
@@ -3021,7 +3027,7 @@ where
         if any_implicit {
             let mut node_sites: std::collections::BTreeMap<V, Vec<DynIndex>> =
                 std::collections::BTreeMap::new();
-            let mut index_owner: HashMap<DynIndex, (V, usize)> = HashMap::new();
+            let mut index_owner: FxHashMap<DynIndex, (V, usize)> = FxHashMap::default();
             for candidate in candidates {
                 ensure_same_topology(template.data(), candidate.data())?;
                 ensure_same_dtype(template.scalar_kind()?, candidate.scalar_kind()?)?;
@@ -3230,8 +3236,8 @@ fn value_grid(indices: &[DynIndex]) -> Vec<Projector> {
 }
 
 fn ensure_union_disjoint<V>(
-    left: &HashMap<Projector, SubDomainTreeTN<V>>,
-    right: &HashMap<Projector, SubDomainTreeTN<V>>,
+    left: &FxHashMap<Projector, SubDomainTreeTN<V>>,
+    right: &FxHashMap<Projector, SubDomainTreeTN<V>>,
 ) -> Result<()>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
@@ -3323,7 +3329,7 @@ where
         new_index: &Self::Index,
     ) -> std::result::Result<Self, Self::Error> {
         self.validate_contents().map_err(anyhow::Error::new)?;
-        let mut data = HashMap::with_capacity(self.data.len());
+        let mut data = FxHashMap::with_capacity_and_hasher(self.data.len(), Default::default());
         for (projector, patch) in &self.data {
             let new_tree = patch
                 .data()

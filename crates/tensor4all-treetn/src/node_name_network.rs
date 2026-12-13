@@ -11,9 +11,10 @@ use crate::error::TreeTNOperationError;
 use crate::named_graph::NamedGraph;
 use petgraph::algo::astar;
 use petgraph::stable_graph::{EdgeIndex, NodeIndex, StableGraph};
-use petgraph::visit::{Bfs, DfsPostOrder};
+use petgraph::visit::{Bfs, DfsPostOrder, EdgeRef, IntoEdgeReferences};
 use petgraph::Undirected;
-use std::collections::{HashMap, HashSet, VecDeque};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -347,7 +348,7 @@ where
         let Some(&start) = nodes.iter().next() else {
             return true;
         };
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![start];
         seen.insert(start);
 
@@ -496,7 +497,7 @@ where
         // Build parent map using BFS from root: a single O(V + E) pass where
         // each vertex's first discoverer becomes its parent, yielding a rooted
         // tree orientation over the connected component.
-        let mut parent: HashMap<NodeIndex, NodeIndex> = HashMap::new();
+        let mut parent: FxHashMap<NodeIndex, NodeIndex> = FxHashMap::default();
         let mut bfs = Bfs::new(g, root);
         while let Some(node) = bfs.next(g) {
             for neighbor in g.neighbors(node) {
@@ -552,8 +553,8 @@ where
         let g = self.graph.graph();
 
         // Multi-source BFS from target_region to compute distances and parent pointers
-        let mut dist: HashMap<NodeIndex, usize> = HashMap::new();
-        let mut parent: HashMap<NodeIndex, NodeIndex> = HashMap::new();
+        let mut dist: FxHashMap<NodeIndex, usize> = FxHashMap::default();
+        let mut parent: FxHashMap<NodeIndex, NodeIndex> = FxHashMap::default();
         let mut queue = VecDeque::new();
 
         // Initialize all target region nodes at distance 0, seeded in NodeIndex
@@ -653,36 +654,38 @@ where
             return false;
         }
 
-        // Check all nodes exist in both
-        for name in self.node_names() {
+        // Check all nodes exist in both (iterate graph indices directly to avoid allocating a Vec).
+        let self_graph = self.graph.graph();
+        let other_graph = other.graph.graph();
+        for self_idx in self_graph.node_indices() {
+            let Some(name) = self.node_name(self_idx) else {
+                return false;
+            };
             if !other.has_node(name) {
                 return false;
             }
         }
 
-        // Check edges match (by checking neighbors for each node)
-        let self_graph = self.graph.graph();
-        for name in self.node_names() {
-            let Some(self_idx) = self.node_index(name) else {
+        // Check every edge in `self` exists in `other` and vice versa (zero-allocation).
+        // Checking both directions preserves exact equivalence even if parallel edges exist.
+        for edge in self_graph.edge_references() {
+            let (Some(u_name), Some(v_name)) =
+                (self.node_name(edge.source()), self.node_name(edge.target()))
+            else {
                 return false;
             };
-            let other_idx = match other.node_index(name) {
-                Some(idx) => idx,
-                None => return false,
+            if other.graph.edge_weight(u_name, v_name).is_none() {
+                return false;
+            }
+        }
+        for edge in other_graph.edge_references() {
+            let (Some(u_name), Some(v_name)) = (
+                other.node_name(edge.source()),
+                other.node_name(edge.target()),
+            ) else {
+                return false;
             };
-
-            let self_neighbors: HashSet<_> = self_graph
-                .neighbors(self_idx)
-                .filter_map(|n| self.node_name(n))
-                .collect();
-
-            let other_graph = other.graph.graph();
-            let other_neighbors: HashSet<_> = other_graph
-                .neighbors(other_idx)
-                .filter_map(|n| other.node_name(n))
-                .collect();
-
-            if self_neighbors != other_neighbors {
+            if self.graph.edge_weight(u_name, v_name).is_none() {
                 return false;
             }
         }

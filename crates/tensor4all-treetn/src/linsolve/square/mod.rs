@@ -33,7 +33,6 @@ pub use projected_state::ProjectedState;
 use updater::SessionSquareLinsolveUpdater;
 pub use updater::{LinsolveVerifyReport, NodeVerifyDetail, SquareLinsolveUpdater};
 
-use std::collections::HashMap;
 use std::hash::Hash;
 
 use anyhow::{bail, Context, Result};
@@ -125,8 +124,8 @@ fn validate_square_linsolve_call<T, V>(
     rhs: &TreeTN<T, V>,
     init: &TreeTN<T, V>,
     options: &LinsolveOptions,
-    input_mapping: &Option<HashMap<V, IndexMapping<T::Index>>>,
-    output_mapping: &Option<HashMap<V, IndexMapping<T::Index>>>,
+    input_mapping: &Option<std::collections::HashMap<V, IndexMapping<T::Index>>>,
+    output_mapping: &Option<std::collections::HashMap<V, IndexMapping<T::Index>>>,
 ) -> std::result::Result<(), TreeTNOperationError>
 where
     T: TensorLike,
@@ -350,8 +349,8 @@ pub fn square_linsolve<T, V>(
     init: TreeTN<T, V>,
     center: &V,
     options: LinsolveOptions,
-    input_mapping: Option<HashMap<V, IndexMapping<T::Index>>>,
-    output_mapping: Option<HashMap<V, IndexMapping<T::Index>>>,
+    input_mapping: Option<std::collections::HashMap<V, IndexMapping<T::Index>>>,
+    output_mapping: Option<std::collections::HashMap<V, IndexMapping<T::Index>>>,
 ) -> std::result::Result<SquareLinsolveResult<T, V>, TreeTNOperationError>
 where
     T: TensorLike + 'static,
@@ -590,8 +589,8 @@ fn solve_identity_term_only<T, V>(
     rhs: &TreeTN<T, V>,
     init: &TreeTN<T, V>,
     options: LinsolveOptions,
-    input_mapping: Option<HashMap<V, IndexMapping<T::Index>>>,
-    output_mapping: Option<HashMap<V, IndexMapping<T::Index>>>,
+    input_mapping: Option<std::collections::HashMap<V, IndexMapping<T::Index>>>,
+    output_mapping: Option<std::collections::HashMap<V, IndexMapping<T::Index>>>,
 ) -> Result<SquareLinsolveResult<T, V>>
 where
     T: TensorLike,
@@ -666,8 +665,8 @@ fn residual_apply_options_for<V>(check: &crate::ResidualCheck) -> ApplyOptions<V
 fn linear_operator_for_residual<T, V>(
     operator: &TreeTN<T, V>,
     state: &TreeTN<T, V>,
-    input_mapping: Option<HashMap<V, IndexMapping<T::Index>>>,
-    output_mapping: Option<HashMap<V, IndexMapping<T::Index>>>,
+    input_mapping: Option<std::collections::HashMap<V, IndexMapping<T::Index>>>,
+    output_mapping: Option<std::collections::HashMap<V, IndexMapping<T::Index>>>,
 ) -> Result<LinearOperator<T, V>>
 where
     T: TensorLike,
@@ -924,8 +923,8 @@ pub fn square_linsolve_on_session<V>(
     init: TreeTN<IdxTensor, V>,
     center: &V,
     options: LinsolveOptions,
-    input_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
-    output_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
+    input_mapping: Option<std::collections::HashMap<V, IndexMapping<DynIndex>>>,
+    output_mapping: Option<std::collections::HashMap<V, IndexMapping<DynIndex>>>,
     session: &mut Session<'_>,
 ) -> std::result::Result<SquareLinsolveResult<IdxTensor, V>, TreeTNOperationError>
 where
@@ -1119,8 +1118,8 @@ fn solve_identity_term_only_on_session<V>(
     rhs: &TreeTN<IdxTensor, V>,
     init: &TreeTN<IdxTensor, V>,
     options: LinsolveOptions,
-    input_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
-    output_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
+    input_mapping: Option<std::collections::HashMap<V, IndexMapping<DynIndex>>>,
+    output_mapping: Option<std::collections::HashMap<V, IndexMapping<DynIndex>>>,
     session: &mut Session<'_>,
 ) -> Result<SquareLinsolveResult<IdxTensor, V>>
 where

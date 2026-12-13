@@ -74,7 +74,7 @@ fn grid_limit_precedes_numerical_attempts_and_preserves_original_pair_order() {
     assert_eq!(CONTRACTED_PAIRS.with(|count| count.get()), 0);
     // Selecting the original empty key admits k=0,2, even where k=1's
     // x=0 output overlaps it. With no selected overlap, no bound applies.
-    let wanted = HashSet::from([Projector::new()]);
+    let wanted: FxHashSet<_> = [Projector::new()].into_iter().collect();
     let selected = plan_groups(&left, &right, &0, Some(&wanted), 0).unwrap();
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].len(), 2);

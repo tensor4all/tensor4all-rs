@@ -2562,6 +2562,7 @@ dependencies = [
  "num-complex 0.4.6",
  "rand",
  "rand_chacha",
+ "rustc-hash",
  "serde",
  "serde_json",
  "tenferro-cpu",

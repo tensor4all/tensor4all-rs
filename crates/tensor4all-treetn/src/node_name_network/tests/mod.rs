@@ -258,3 +258,79 @@ fn test_euler_tour_star() {
     let unique_vertices: HashSet<_> = vertices.iter().cloned().collect();
     assert_eq!(unique_vertices, [a, b, c, d, e].into());
 }
+
+#[test]
+fn test_same_topology_identical_different_insertion_order() {
+    let mut a = NodeNameNetwork::new();
+    a.add_node("A".to_string()).unwrap();
+    a.add_node("B".to_string()).unwrap();
+    a.add_node("C".to_string()).unwrap();
+    a.add_edge(&"A".to_string(), &"B".to_string()).unwrap();
+    a.add_edge(&"B".to_string(), &"C".to_string()).unwrap();
+
+    let mut b = NodeNameNetwork::new();
+    b.add_node("C".to_string()).unwrap();
+    b.add_node("A".to_string()).unwrap();
+    b.add_node("B".to_string()).unwrap();
+    b.add_edge(&"C".to_string(), &"B".to_string()).unwrap();
+    b.add_edge(&"B".to_string(), &"A".to_string()).unwrap();
+
+    assert!(a.same_topology(&b));
+    assert!(b.same_topology(&a));
+}
+
+#[test]
+fn test_same_topology_different_edges_same_counts() {
+    let mut a = NodeNameNetwork::new();
+    for n in ["A", "B", "C", "D"] {
+        a.add_node(n.to_string()).unwrap();
+    }
+    a.add_edge(&"A".to_string(), &"B".to_string()).unwrap();
+    a.add_edge(&"B".to_string(), &"C".to_string()).unwrap();
+    a.add_edge(&"C".to_string(), &"D".to_string()).unwrap();
+
+    // Star centered at B: same node count (4) and edge count (3), different edges.
+    let mut b = NodeNameNetwork::new();
+    for n in ["A", "B", "C", "D"] {
+        b.add_node(n.to_string()).unwrap();
+    }
+    b.add_edge(&"B".to_string(), &"A".to_string()).unwrap();
+    b.add_edge(&"B".to_string(), &"C".to_string()).unwrap();
+    b.add_edge(&"B".to_string(), &"D".to_string()).unwrap();
+
+    assert!(!a.same_topology(&b));
+    assert!(!b.same_topology(&a));
+}
+
+#[test]
+fn test_same_topology_different_node_names_and_parallel_edges() {
+    let mut a = NodeNameNetwork::new();
+    a.add_node("A".to_string()).unwrap();
+    a.add_node("B".to_string()).unwrap();
+    a.add_edge(&"A".to_string(), &"B".to_string()).unwrap();
+
+    let mut b = NodeNameNetwork::new();
+    b.add_node("A".to_string()).unwrap();
+    b.add_node("X".to_string()).unwrap();
+    b.add_edge(&"A".to_string(), &"X".to_string()).unwrap();
+    assert!(!a.same_topology(&b));
+
+    // Parallel edge vs distinct edge with same edge_count:
+    // net1 has two parallel (A, B) edges; net2 has (A, B) and (B, C).
+    let mut net1 = NodeNameNetwork::new();
+    for n in ["A", "B", "C"] {
+        net1.add_node(n.to_string()).unwrap();
+    }
+    net1.add_edge(&"A".to_string(), &"B".to_string()).unwrap();
+    net1.add_edge(&"A".to_string(), &"B".to_string()).unwrap();
+
+    let mut net2 = NodeNameNetwork::new();
+    for n in ["A", "B", "C"] {
+        net2.add_node(n.to_string()).unwrap();
+    }
+    net2.add_edge(&"A".to_string(), &"B".to_string()).unwrap();
+    net2.add_edge(&"B".to_string(), &"C".to_string()).unwrap();
+
+    assert!(!net1.same_topology(&net2));
+    assert!(!net2.same_topology(&net1));
+}

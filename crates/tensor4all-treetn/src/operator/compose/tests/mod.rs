@@ -1,6 +1,7 @@
 use super::*;
 use crate::random::{random_treetn, LinkSpace};
 use rand::SeedableRng;
+use std::collections::{HashMap, HashSet};
 use tensor4all_core::index::{DynId, Index, TagSet};
 use tensor4all_core::{IdxTensor, TensorContractionLike};
 

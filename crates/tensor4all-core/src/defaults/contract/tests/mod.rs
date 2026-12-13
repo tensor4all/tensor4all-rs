@@ -1166,3 +1166,51 @@ fn test_contract_three_dense() {
     sorted_dims.sort();
     assert_eq!(sorted_dims, vec![2, 5]); // i=2, l=5
 }
+
+#[test]
+fn test_build_contraction_plan_small_matches_hashed() {
+    // Rank 4 pair (well inside <= 8 fast path)
+    let a = make_dense_tensor(&[2, 2, 2, 2], &[1, 2, 3, 4]);
+    let b = make_dense_tensor(&[2, 2, 2, 2], &[3, 4, 5, 6]);
+    let fast = build_contraction_plan(&[&a, &b], ContractionOptions::new()).unwrap();
+    let hashed = build_contraction_plan_hashed(&[&a, &b], ContractionOptions::new()).unwrap();
+    assert_eq!(fast.input_ids, hashed.input_ids);
+    assert_eq!(fast.output_ids, hashed.output_ids);
+    assert_eq!(fast.result_indices, hashed.result_indices);
+    assert_eq!(fast.result_axis_classes, hashed.result_axis_classes);
+
+    // Rank 8 boundary (still uses small-rank linear path)
+    let a8 = make_dense_tensor(&[1; 8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let b8 = make_dense_tensor(&[1; 8], &[5, 6, 7, 8, 9, 10, 11, 12]);
+    let fast8 = build_contraction_plan(&[&a8, &b8], ContractionOptions::new()).unwrap();
+    let hashed8 = build_contraction_plan_hashed(&[&a8, &b8], ContractionOptions::new()).unwrap();
+    assert_eq!(fast8.input_ids, hashed8.input_ids);
+    assert_eq!(fast8.output_ids, hashed8.output_ids);
+    assert_eq!(fast8.result_indices, hashed8.result_indices);
+    assert_eq!(fast8.result_axis_classes, hashed8.result_axis_classes);
+
+    // Rank 9 (uses FxHashMap fallback)
+    let a9 = make_dense_tensor(&[1; 9], &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let b9 = make_dense_tensor(&[1; 9], &[6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    let plan9 = build_contraction_plan(&[&a9, &b9], ContractionOptions::new()).unwrap();
+    let hashed9 = build_contraction_plan_hashed(&[&a9, &b9], ContractionOptions::new()).unwrap();
+    assert_eq!(plan9.input_ids, hashed9.input_ids);
+    assert_eq!(plan9.output_ids, hashed9.output_ids);
+    assert_eq!(plan9.result_indices, hashed9.result_indices);
+    assert_eq!(plan9.result_axis_classes, hashed9.result_axis_classes);
+}
+
+#[test]
+fn test_build_contraction_plan_small_duplicate_output_error() {
+    // Test validate_unique_output_indices on both <= 8 (linear) and > 8 (FxHashSet) paths.
+    let i1 = DynIndex::new(DynId(1), 2);
+    let i2 = DynIndex::new(DynId(2), 2);
+    assert!(validate_unique_output_indices(&[i1.clone(), i2.clone()]).is_ok());
+    assert!(validate_unique_output_indices(&[i1.clone(), i1.clone()]).is_err());
+
+    let unique9: Vec<DynIndex> = (1..=9).map(|k| DynIndex::new(DynId(k), 2)).collect();
+    assert!(validate_unique_output_indices(&unique9).is_ok());
+    let mut dup9 = unique9;
+    dup9[8] = dup9[0].clone();
+    assert!(validate_unique_output_indices(&dup9).is_err());
+}

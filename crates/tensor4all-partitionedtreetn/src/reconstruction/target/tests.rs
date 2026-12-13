@@ -1,3 +1,4 @@
+use rustc_hash::FxHashSet;
 use std::collections::HashSet;
 
 use tensor4all_treetn::SiteIndexNetwork;
@@ -93,7 +94,7 @@ fn hub_tree() -> SiteIndexNetwork<usize, DynIndex> {
 #[test]
 fn a_chain_needs_no_block_estimate() {
     let one: &[usize] = &[2];
-    let operator: HashSet<usize> = (0..5).collect();
+    let operator: FxHashSet<usize> = (0..5).collect();
     assert_eq!(
         tree_zipup_peak(&chain(&[one; 5]), |_, _| 1000, &operator, 1000, &2),
         None
@@ -106,14 +107,14 @@ fn the_tree_estimate_follows_the_zip_up_and_skips_spectator_subtrees() {
     // Leaf 1 passes min(2, 3 * 2) = 2 on (block 2 * 6 = 12); spectator leaves 2
     // and 4 are emitted, so their parents keep the state bond 3; node 3 forms
     // (2 * 3) * (3 * 2) = 36 and passes 6; the centre forms 2 * 2 * 3 * 6 = 72.
-    let operator = HashSet::from([0, 1, 3]);
+    let operator: FxHashSet<usize> = [0, 1, 3].into_iter().collect();
     assert_eq!(
         tree_zipup_peak(&hub_tree(), |_, _| 3, &operator, 2, &0),
         Some(72.0)
     );
     // With node 4 acted on as well, it is processed like leaf 1: node 3 forms
     // (2 * 2) * 6 = 24 and passes 4, and the centre forms 2 * 2 * 3 * 4 = 48.
-    let operator = HashSet::from([0, 1, 3, 4]);
+    let operator: FxHashSet<usize> = [0, 1, 3, 4].into_iter().collect();
     assert_eq!(
         tree_zipup_peak(&hub_tree(), |_, _| 3, &operator, 2, &0),
         Some(48.0)
@@ -138,7 +139,7 @@ fn deep_branches_with_wide_bonds_exceed_the_limit() {
         }
     }
     let tree = network(&nodes, &edges);
-    let operator: HashSet<usize> = (0..=48).collect();
+    let operator: FxHashSet<usize> = (0..=48).collect();
     let peak = tree_zipup_peak(&tree, |_, _| 128, &operator, 128, &0);
     assert_eq!(peak, Some(2.0_f64.powi(43)));
     assert!(matches!(

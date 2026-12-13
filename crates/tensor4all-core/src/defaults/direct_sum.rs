@@ -561,13 +561,13 @@ struct DirectSumSetup {
 }
 
 fn setup_direct_sum(operands: &[&IdxTensor], groups: Groups<'_>) -> Result<DirectSumSetup> {
-    use std::collections::{HashMap, HashSet};
+    use rustc_hash::{FxHashMap, FxHashSet};
 
     let n = operands.len();
     let operand_dims: Vec<Vec<usize>> = operands.iter().map(|operand| operand.dims()).collect();
     // Build maps from full index metadata to positions. Same-id indices that
     // differ by prime level or tags are distinct axes.
-    let index_maps: Vec<HashMap<&DynIndex, usize>> = operands
+    let index_maps: Vec<FxHashMap<&DynIndex, usize>> = operands
         .iter()
         .map(|operand| {
             operand
@@ -580,7 +580,7 @@ fn setup_direct_sum(operands: &[&IdxTensor], groups: Groups<'_>) -> Result<Direc
         .collect();
 
     // Build the set of grouped indices of every operand.
-    let mut grouped: Vec<HashSet<&DynIndex>> = vec![HashSet::new(); n];
+    let mut grouped: Vec<FxHashSet<&DynIndex>> = vec![FxHashSet::default(); n];
     for g in 0..groups.len() {
         if groups.width(g) != n {
             return Err(anyhow::anyhow!(
