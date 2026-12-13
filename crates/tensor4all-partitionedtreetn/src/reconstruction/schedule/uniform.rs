@@ -1458,7 +1458,8 @@ where
     compression_attempts: usize,
     compressions: usize,
     residual: f64,
-    /// Measured norm of the output region the volume merge budget dropped as
+    /// Certified upper bound on the norm (or exact norm when evaluated
+    /// directly) of the output region the volume merge budget dropped as
     /// negligible, carried by the region's first outcome; `None` when nothing
     /// was dropped.
     dropped_region_norm: Option<f64>,
@@ -2008,9 +2009,14 @@ where
     let errors: Mutex<Vec<Option<PartitionedTreeTNError>>> =
         Mutex::new((0..n_jobs).map(|_| None).collect());
     let mut dispatch_results = Vec::with_capacity(n_jobs);
+    let batch_size = if max_parallel.is_some() {
+        dispatch_workers
+    } else {
+        n_jobs.max(1)
+    };
     let mut pending = dispatch_jobs.into_iter();
     loop {
-        let batch: Vec<_> = pending.by_ref().take(dispatch_workers).collect();
+        let batch: Vec<_> = pending.by_ref().take(batch_size).collect();
         if batch.is_empty() {
             break;
         }
@@ -2365,6 +2371,143 @@ where
     })
 }
 
+/// Multiplier on machine epsilon per term when judging a multi-term region's
+/// squared norm from its pairwise Gram matrix (~1e-12 for `f64`/`c64`,
+/// ~5.4e-4 for `f32`/`c32`).
+const VOLUME_GRAM_TOL_MULTIPLIER: f64 = 4.5e3;
+
+/// Maximum number of live terms in a single undecided region before routing
+/// directly to the exact-sum fallback instead of dispatching `k * (k - 1) / 2`
+/// pairwise inner-product jobs.
+const MAX_PAIRWISE_GRAM_TERMS: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    static STAGE2_GRAM_INNERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+enum Stage1DropDecision {
+    Drop(f64),
+    Keep,
+    Undecided { sum_norm: f64 },
+}
+
+enum Stage2DropDecision {
+    Drop(f64),
+    Keep,
+    Fallback,
+}
+
+fn decide_stage1_drop(norm_sqs: &[f64], budget_squared: f64, eps: f64) -> Stage1DropDecision {
+    match norm_sqs {
+        [] => Stage1DropDecision::Keep,
+        [single] => {
+            if *single <= budget_squared {
+                Stage1DropDecision::Drop(single.max(0.0).sqrt())
+            } else {
+                Stage1DropDecision::Keep
+            }
+        }
+        several => {
+            let mut sum_norm = 0.0_f64;
+            let mut max_norm = 0.0_f64;
+            let mut max_idx = 0usize;
+            for (idx, &norm_sq) in several.iter().enumerate() {
+                let norm = norm_sq.max(0.0).sqrt();
+                sum_norm += norm;
+                if norm > max_norm {
+                    max_norm = norm;
+                    max_idx = idx;
+                }
+            }
+            if sum_norm * sum_norm <= budget_squared {
+                return Stage1DropDecision::Drop(sum_norm);
+            }
+            let rest_norm: f64 = several
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &norm_sq)| {
+                    if idx == max_idx {
+                        None
+                    } else {
+                        Some(norm_sq.max(0.0).sqrt())
+                    }
+                })
+                .sum();
+            let margin = (max_norm - rest_norm) - (several.len() as f64) * eps * sum_norm;
+            if margin > 0.0 && margin * margin > budget_squared {
+                return Stage1DropDecision::Keep;
+            }
+            Stage1DropDecision::Undecided { sum_norm }
+        }
+    }
+}
+
+fn decide_stage2_drop(
+    norm_sqs: &[f64],
+    cross_re: &[f64],
+    sum_norm: f64,
+    budget_squared: f64,
+    eps: f64,
+) -> Stage2DropDecision {
+    let diag_sum: f64 = norm_sqs.iter().copied().sum();
+    let cross_sum: f64 = cross_re.iter().copied().sum();
+    let gram = diag_sum + 2.0 * cross_sum;
+    let tol = (norm_sqs.len() as f64) * VOLUME_GRAM_TOL_MULTIPLIER * eps * sum_norm * sum_norm;
+    if !gram.is_finite() || gram <= tol {
+        Stage2DropDecision::Fallback
+    } else if gram + tol <= budget_squared {
+        let dropped_norm = (gram + tol).sqrt().min(budget_squared.max(0.0).sqrt());
+        Stage2DropDecision::Drop(dropped_norm)
+    } else if gram - tol > budget_squared {
+        Stage2DropDecision::Keep
+    } else {
+        Stage2DropDecision::Fallback
+    }
+}
+
+fn exact_sum_norm_squared_on_session<V>(
+    refs: &[&SubDomainTreeTN<V>],
+    options: &UniformMergeRefineOptions<V>,
+    session: &mut Session<'_>,
+) -> Result<f64>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    SubDomainTreeTN::ensure_exact_sum_within(
+        refs,
+        options.contraction.group_sum_limit_bytes,
+        "uniform merge-refine volume budget",
+    )?;
+    let engine = match options.contraction.resolved_group_sum() {
+        crate::GroupSum::Exact(engine) => engine,
+        _ => crate::SumEngine::default(),
+    };
+    let mut sum = SubDomainTreeTN::exact_sum_checked_on_session(refs, engine, session)?;
+    finite(sum.norm_squared_on_session(session)?)
+}
+
+fn apply_region_drop<V>(
+    outcomes: &mut [ButterflyOutcome<V>],
+    dropped_norm: f64,
+    compute_error_bound: bool,
+) -> Result<()>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let dropped_norm = finite(dropped_norm)?;
+    for outcome in outcomes.iter_mut() {
+        outcome.value = None;
+    }
+    if let Some(first) = outcomes.first_mut() {
+        first.dropped_region_norm = Some(dropped_norm);
+        if compute_error_bound {
+            first.residual = finite(first.residual + dropped_norm)?;
+        }
+    }
+    Ok(())
+}
+
 /// Drop the output region assembled from `outcomes` when it is negligible
 /// under its volume budget `budget_squared` (`B_r`).
 ///
@@ -2374,14 +2517,20 @@ where
 /// [`BudgetAllocation::Volume`](crate::BudgetAllocation::Volume) applies to an
 /// assembled output, so a region whose parents each fit `B_r` but whose sum
 /// does not survives. The sum is measured after the jobs truncated; a dropped
-/// region's norm is carried by its first outcome (counted even when zero), and
-/// with `options.compute_error_bound` it is added to that outcome's residual,
-/// which then together with the jobs' truncation residuals bounds the norm of
-/// the untruncated region sum.
+/// region's norm (or certified upper bound from Stage 1 / Stage 2, preserving
+/// `actual_error <= error_bound`) is carried by its first outcome (counted even
+/// when zero), and with `options.compute_error_bound` it is added to that
+/// outcome's residual, which then together with the jobs' truncation residuals
+/// bounds the norm of the untruncated region sum.
 ///
-/// The norm is measured in place, without cloning a stored tree: a single tree
-/// is canonicalized where it stands, and several trees are first summed exactly
-/// into a temporary tree.
+/// For multi-term regions, the squared norm is decided in two stages to avoid
+/// forming an exact direct sum unless needed:
+/// 1. Individual term norms with both the triangle inequality (certified drop)
+///    and the reverse triangle inequality (certified keep).
+/// 2. Pairwise inner products `Re(<T_i, T_j>)` accumulated in canonical `(i, j)`
+///    order with a dtype-scaled cancellation tolerance, falling back to an
+///    exact sum when `gram <= tol`, when `gram` lies within `tol` of
+///    `budget_squared`, or when `k > MAX_PAIRWISE_GRAM_TERMS`.
 fn drop_negligible_region_on_session<V>(
     outcomes: &mut [ButterflyOutcome<V>],
     budget_squared: f64,
@@ -2395,42 +2544,71 @@ where
         .iter_mut()
         .filter_map(|outcome| outcome.value.as_mut())
         .collect();
-    let norm_squared = match values.as_mut_slice() {
-        [] => return Ok(()),
-        [single] => single.norm_squared_on_session(session)?,
-        several => {
-            let refs: Vec<&SubDomainTreeTN<V>> = several.iter().map(|value| &**value).collect();
-            SubDomainTreeTN::ensure_exact_sum_within(
-                &refs,
-                options.contraction.group_sum_limit_bytes,
-                "uniform merge-refine volume budget",
-            )?;
-            let engine = match options.contraction.resolved_group_sum() {
-                crate::GroupSum::Exact(engine) => engine,
-                _ => crate::SumEngine::default(),
-            };
-            let mut sum = SubDomainTreeTN::exact_sum_checked_on_session(&refs, engine, session)?;
-            sum.norm_squared_on_session(session)?
-        }
-    };
-    if norm_squared > budget_squared {
+    if values.is_empty() {
         return Ok(());
     }
-    let dropped_norm = finite(norm_squared.sqrt())?;
-    for outcome in outcomes.iter_mut() {
-        outcome.value = None;
+    let eps = values[0]
+        .scalar_kind()?
+        .map_or(f64::EPSILON, crate::subdomain_tree_tn::ScalarKind::epsilon);
+    let mut norm_sqs = Vec::with_capacity(values.len());
+    for value in values.iter_mut() {
+        norm_sqs.push(finite(value.norm_squared_on_session(session)?)?);
     }
-    if let Some(first) = outcomes.first_mut() {
-        first.dropped_region_norm = Some(dropped_norm);
-        if options.compute_error_bound {
-            first.residual = finite(first.residual + dropped_norm)?;
+    let sum_norm = match decide_stage1_drop(&norm_sqs, budget_squared, eps) {
+        Stage1DropDecision::Drop(dropped_norm) => {
+            return apply_region_drop(outcomes, dropped_norm, options.compute_error_bound);
+        }
+        Stage1DropDecision::Keep => return Ok(()),
+        Stage1DropDecision::Undecided { sum_norm } => sum_norm,
+    };
+
+    let refs: Vec<&SubDomainTreeTN<V>> = values.iter().map(|value| &**value).collect();
+    let k = refs.len();
+    let decision = if k > MAX_PAIRWISE_GRAM_TERMS {
+        Stage2DropDecision::Fallback
+    } else {
+        let mut cross_re = Vec::with_capacity(k * (k - 1) / 2);
+        for i in 0..k {
+            for j in (i + 1)..k {
+                #[cfg(test)]
+                STAGE2_GRAM_INNERS.with(|count| count.set(count.get() + 1));
+                let re = refs[i].inner_real_on_session(refs[j], session)?;
+                if !re.is_finite() {
+                    return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
+                }
+                cross_re.push(re);
+            }
+        }
+        decide_stage2_drop(&norm_sqs, &cross_re, sum_norm, budget_squared, eps)
+    };
+    match decision {
+        Stage2DropDecision::Drop(dropped_norm) => {
+            apply_region_drop(outcomes, dropped_norm, options.compute_error_bound)
+        }
+        Stage2DropDecision::Keep => Ok(()),
+        Stage2DropDecision::Fallback => {
+            let norm_squared = exact_sum_norm_squared_on_session(&refs, options, session)?;
+            if norm_squared <= budget_squared {
+                apply_region_drop(
+                    outcomes,
+                    norm_squared.max(0.0).sqrt(),
+                    options.compute_error_bound,
+                )
+            } else {
+                Ok(())
+            }
         }
     }
-    Ok(())
 }
 
-/// Apply [`drop_negligible_region_on_session`] to every child region of one
+/// Apply the two-stage volume-budget drop decision to every child region of one
 /// executed level across `lanes`, keeping `outcomes` in canonical order.
+///
+/// Stage 1 dispatches one job per live term across all regions in the batch;
+/// Stage 2 dispatches one job per `(i, j)` pair across all undecided multi-term
+/// regions in the batch (up to `MAX_PAIRWISE_GRAM_TERMS` terms); regions with
+/// `gram <= tol`, within `tol` of `budget_squared`, or with
+/// `k > MAX_PAIRWISE_GRAM_TERMS` fall back to an exact sum on lanes.
 fn drop_negligible_regions_on_lanes<V>(
     lanes: &mut TenferroLanes,
     outcomes: Vec<ButterflyOutcome<V>>,
@@ -2441,32 +2619,219 @@ fn drop_negligible_regions_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let mut regions: BTreeMap<OutputKey, Vec<ButterflyOutcome<V>>> = BTreeMap::new();
+    struct RegionDropState<V>
+    where
+        V: Clone + Hash + Eq + Send + Sync + Debug,
+    {
+        outcomes: Vec<ButterflyOutcome<V>>,
+        budget_squared: f64,
+        eps: f64,
+        live_outcome_indices: Vec<usize>,
+        term_costs: Vec<WorkCost>,
+        norm_sqs: Vec<f64>,
+    }
+
+    let mut grouped: BTreeMap<OutputKey, Vec<ButterflyOutcome<V>>> = BTreeMap::new();
     for outcome in outcomes {
-        regions
+        grouped
             .entry(outcome.child_key.clone())
             .or_default()
             .push(outcome);
     }
-    let region_jobs = regions
+    let mut regions: Vec<RegionDropState<V>> = grouped
         .into_iter()
         .map(|(child_key, outcomes)| {
-            Ok((outcomes, volume.region_budget_squared(slot, &child_key)?))
+            Ok(RegionDropState {
+                outcomes,
+                budget_squared: volume.region_budget_squared(slot, &child_key)?,
+                eps: f64::EPSILON,
+                live_outcome_indices: Vec::new(),
+                term_costs: Vec::new(),
+                norm_sqs: Vec::new(),
+            })
         })
         .collect::<Result<Vec<_>>>()?;
-    let judged = run_jobs_on_lanes_lpt(
+
+    if lanes.lane_count() <= 1 {
+        let region_jobs: Vec<(Vec<ButterflyOutcome<V>>, f64)> = regions
+            .into_iter()
+            .map(|region| (region.outcomes, region.budget_squared))
+            .collect();
+        let judged = run_jobs_on_lanes(
+            lanes,
+            region_jobs,
+            |(mut outcomes, budget_squared), session| {
+                drop_negligible_region_on_session(&mut outcomes, budget_squared, options, session)?;
+                Ok(outcomes)
+            },
+        )?;
+        return Ok(judged.into_iter().flatten().collect());
+    }
+
+    // Stage 1: evaluate individual term norms across all regions in one LPT fan-out.
+    let mut term_jobs: Vec<(usize, usize, WorkCost, SubDomainTreeTN<V>)> = Vec::new();
+    for (region_idx, region) in regions.iter_mut().enumerate() {
+        for (outcome_idx, outcome) in region.outcomes.iter_mut().enumerate() {
+            if let Some(value) = outcome.value.take() {
+                if region.live_outcome_indices.is_empty() {
+                    region.eps = value
+                        .scalar_kind()?
+                        .map_or(f64::EPSILON, crate::subdomain_tree_tn::ScalarKind::epsilon);
+                }
+                let cost = WorkCost::of_subdomain(&value);
+                region.live_outcome_indices.push(outcome_idx);
+                region.term_costs.push(cost);
+                term_jobs.push((region_idx, outcome_idx, cost, value));
+            }
+        }
+    }
+    let term_results = run_jobs_on_lanes_lpt(
         lanes,
-        region_jobs,
+        term_jobs,
         None,
-        |(outcomes, _)| {
-            WorkCost::sum_subdomains(outcomes.iter().filter_map(|outcome| outcome.value.as_ref()))
-        },
-        |(mut outcomes, budget_squared), session| {
-            drop_negligible_region_on_session(&mut outcomes, budget_squared, options, session)?;
-            Ok(outcomes)
+        |(_, _, cost, _)| *cost,
+        |(region_idx, outcome_idx, _, mut value), session| {
+            let norm_sq = finite(value.norm_squared_on_session(session)?)?;
+            Ok((region_idx, outcome_idx, value, norm_sq))
         },
     )?;
-    Ok(judged.into_iter().flatten().collect())
+    for (region_idx, outcome_idx, value, norm_sq) in term_results {
+        regions[region_idx].outcomes[outcome_idx].value = Some(value);
+        regions[region_idx].norm_sqs.push(norm_sq);
+    }
+
+    let mut undecided: Vec<(usize, f64)> = Vec::new();
+    let mut pair_jobs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut fallback_regions: Vec<usize> = Vec::new();
+    for (region_idx, region) in regions.iter_mut().enumerate() {
+        match decide_stage1_drop(&region.norm_sqs, region.budget_squared, region.eps) {
+            Stage1DropDecision::Drop(dropped_norm) => {
+                apply_region_drop(
+                    &mut region.outcomes,
+                    dropped_norm,
+                    options.compute_error_bound,
+                )?;
+            }
+            Stage1DropDecision::Keep => {}
+            Stage1DropDecision::Undecided { sum_norm } => {
+                let k = region.live_outcome_indices.len();
+                if k > MAX_PAIRWISE_GRAM_TERMS {
+                    fallback_regions.push(region_idx);
+                } else {
+                    undecided.push((region_idx, sum_norm));
+                    for i in 0..k {
+                        for j in (i + 1)..k {
+                            pair_jobs.push((region_idx, i, j));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 2: evaluate pairwise inner products across all undecided regions in one LPT fan-out.
+    if !pair_jobs.is_empty() {
+        let pair_results = run_jobs_on_lanes_lpt(
+            lanes,
+            pair_jobs,
+            None,
+            |&(region_idx, i, j)| {
+                let region = &regions[region_idx];
+                region.term_costs[i].add(region.term_costs[j])
+            },
+            |(region_idx, i, j), session| {
+                let region = &regions[region_idx];
+                let left = region.outcomes[region.live_outcome_indices[i]]
+                    .value
+                    .as_ref()
+                    .ok_or_else(|| PartitionedTreeTNError::LaneFanOut {
+                        message: "missing left term during pairwise volume-budget norm".to_string(),
+                    })?;
+                let right = region.outcomes[region.live_outcome_indices[j]]
+                    .value
+                    .as_ref()
+                    .ok_or_else(|| PartitionedTreeTNError::LaneFanOut {
+                        message: "missing right term during pairwise volume-budget norm"
+                            .to_string(),
+                    })?;
+                #[cfg(test)]
+                STAGE2_GRAM_INNERS.with(|count| count.set(count.get() + 1));
+                let re = left.inner_real_on_session(right, session)?;
+                if !re.is_finite() {
+                    return Err(PartitionedTreeTNError::NonFiniteAdaptiveValue);
+                }
+                Ok(re)
+            },
+        )?;
+        let mut offset = 0usize;
+        for (region_idx, sum_norm) in undecided {
+            let k = regions[region_idx].live_outcome_indices.len();
+            let n_pairs = k * (k - 1) / 2;
+            let cross_re = &pair_results[offset..offset + n_pairs];
+            offset += n_pairs;
+            let region = &mut regions[region_idx];
+            match decide_stage2_drop(
+                &region.norm_sqs,
+                cross_re,
+                sum_norm,
+                region.budget_squared,
+                region.eps,
+            ) {
+                Stage2DropDecision::Drop(dropped_norm) => {
+                    apply_region_drop(
+                        &mut region.outcomes,
+                        dropped_norm,
+                        options.compute_error_bound,
+                    )?;
+                }
+                Stage2DropDecision::Keep => {}
+                Stage2DropDecision::Fallback => {
+                    fallback_regions.push(region_idx);
+                }
+            }
+        }
+    }
+
+    // Boundary fallback: exact sum + norm only for regions with `gram <= tol`,
+    // within `tol` of `budget_squared`, or with `k > MAX_PAIRWISE_GRAM_TERMS`.
+    if !fallback_regions.is_empty() {
+        fallback_regions.sort_unstable();
+        let fallback_norms = run_jobs_on_lanes_lpt(
+            lanes,
+            fallback_regions.clone(),
+            None,
+            |&region_idx| {
+                regions[region_idx]
+                    .term_costs
+                    .iter()
+                    .copied()
+                    .fold(WorkCost::ZERO, WorkCost::add)
+            },
+            |region_idx, session| {
+                let refs: Vec<&SubDomainTreeTN<V>> = regions[region_idx]
+                    .outcomes
+                    .iter()
+                    .filter_map(|outcome| outcome.value.as_ref())
+                    .collect();
+                exact_sum_norm_squared_on_session(&refs, options, session)
+            },
+        )?;
+        for (region_idx, norm_squared) in fallback_regions.into_iter().zip(fallback_norms) {
+            let region = &mut regions[region_idx];
+            if norm_squared <= region.budget_squared {
+                apply_region_drop(
+                    &mut region.outcomes,
+                    norm_squared.max(0.0).sqrt(),
+                    options.compute_error_bound,
+                )?;
+            }
+        }
+    }
+
+    Ok(regions
+        .into_iter()
+        .flat_map(|region| region.outcomes)
+        .collect())
 }
 
 struct LevelAssembly<V>

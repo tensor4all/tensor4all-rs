@@ -1933,6 +1933,32 @@ where
             .map_err(PartitionedTreeTNError::from)
     }
 
+    /// Compute `Re(<self, other>)` on an explicit execution `session` without
+    /// touching the global backend.
+    pub(crate) fn inner_real_on_session(
+        &self,
+        other: &Self,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<f64> {
+        if self.has_implicit_identity_nodes() || other.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "inner",
+                reason: "cannot compute inner product of implicit-identity patches without explicit site dimensions",
+            });
+        }
+        let left_kind = self.scalar_kind()?;
+        let right_kind = other.scalar_kind()?;
+        ensure_same_tree_structure(&self.data, &other.data)?;
+        ensure_same_dtype(left_kind, right_kind)?;
+        let scalar = crate::partitioned_tree_tn::treetn_inner_scalar_on_session(
+            &self.data,
+            &other.data,
+            left_kind,
+            session,
+        )?;
+        Ok(scalar.real())
+    }
+
     /// Compute the Frobenius norm without mutating the stored TreeTN.
     ///
     /// This clones the TreeTN wrapper and allows the clone to canonicalize

@@ -11,6 +11,7 @@ mod lanes_map;
 mod lanes_refine_restrict;
 mod lanes_scale_axpby;
 mod lanes_summaries;
+pub(crate) use lanes_summaries::treetn_inner_scalar_on_session;
 mod lanes_truncate;
 mod map;
 mod materialize;

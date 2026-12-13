@@ -775,3 +775,856 @@ fn volume_region_drop_judges_the_assembled_region_sum_not_each_parent() {
     assert_eq!(counters.dropped_terms, 1);
     assert_eq!(counters.dropped_error, 0.0);
 }
+
+fn butterfly_outcome_c64(
+    region: &OutputKey,
+    parent: usize,
+    site: &DynIndex,
+    entries: [num_complex::Complex64; 2],
+) -> ButterflyOutcome<usize> {
+    let tensor = IdxTensor::from_dense(vec![site.clone()], entries.to_vec()).expect("tensor");
+    let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).expect("tree");
+    ButterflyOutcome {
+        child_key: region.clone(),
+        parent_input: vec![(0, parent)],
+        value: Some(SubDomainTreeTN::from_treetn(tree).expect("subdomain")),
+        projections: 1,
+        additions: 0,
+        max_transient_bond_dim: 1,
+        compression_attempts: 1,
+        compressions: 0,
+        residual: 0.0,
+        dropped_region_norm: None,
+    }
+}
+
+fn make_chain_subdomain(
+    sites: &[DynIndex],
+    bond_dim: usize,
+    seed: u64,
+    scale: f64,
+) -> SubDomainTreeTN<usize> {
+    let n = sites.len();
+    let bonds: Vec<DynIndex> = (0..n - 1).map(|_| DynIndex::new_dyn(bond_dim)).collect();
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut next_val = || -> f64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((state >> 33) as f64) / ((1u64 << 31) as f64);
+        (u - 0.5) * 0.2
+    };
+    let mut tensors = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut inds = Vec::new();
+        let mut len = sites[i].dim;
+        if i > 0 {
+            inds.push(bonds[i - 1].clone());
+            len *= bonds[i - 1].dim;
+        }
+        inds.push(sites[i].clone());
+        if i + 1 < n {
+            inds.push(bonds[i].clone());
+            len *= bonds[i].dim;
+        }
+        let mut data: Vec<f64> = (0..len).map(|_| next_val()).collect();
+        if i == 0 {
+            for v in &mut data {
+                *v *= scale;
+            }
+        }
+        tensors.push(IdxTensor::from_dense(inds, data).expect("chain tensor"));
+    }
+    let tree = TreeTN::from_tensors(tensors, (0..n).collect()).expect("chain tree");
+    SubDomainTreeTN::from_treetn(tree).expect("chain subdomain")
+}
+
+#[test]
+fn volume_region_drop_two_stage_matches_exact_sum_across_all_branches() {
+    let site = DynIndex::new_dyn(2);
+    let region = OutputKey {
+        spectator: 0,
+        prefix: vec![(1, 0)],
+    };
+
+    // (a) Stage 1 triangle-inequality drop: sum_norm = 0.75 <= 1.0.
+    let tri_drop = drop_region(
+        (0..3)
+            .map(|p| butterfly_outcome(&region, p, &site, [0.25, 0.0]))
+            .collect(),
+        1.0,
+    );
+    assert!(tri_drop.iter().all(|o| o.value.is_none()));
+    assert!((tri_drop[0].dropped_region_norm.expect("dropped") - 0.75).abs() < 1.0e-12);
+
+    // (b) Stage 1 reverse-triangle-inequality keep: max_norm - rest = 3.0 - 1.0 = 2.0 > 1.0.
+    let rev_tri_keep = drop_region(
+        vec![
+            butterfly_outcome(&region, 0, &site, [3.0, 0.0]),
+            butterfly_outcome(&region, 1, &site, [-0.5, 0.0]),
+            butterfly_outcome(&region, 2, &site, [0.0, 0.5]),
+        ],
+        1.0,
+    );
+    assert!(rev_tri_keep.iter().all(|o| o.value.is_some()));
+    assert!(rev_tri_keep.iter().all(|o| o.dropped_region_norm.is_none()));
+
+    // (c1) Stage 2 pairwise-Gram keep: sum_norm = 1.6 > 1.0, max - rest = 0.0, gram = 2.56 > 1.0.
+    let gram_keep = drop_region(
+        vec![
+            butterfly_outcome(&region, 0, &site, [0.8, 0.0]),
+            butterfly_outcome(&region, 1, &site, [0.8, 0.0]),
+        ],
+        1.0,
+    );
+    assert!(gram_keep.iter().all(|o| o.value.is_some()));
+
+    // (c2) Stage 2 pairwise-Gram drop with partial destructive cancellation:
+    // sum = [0.0, 0.2], norm^2 = 0.04 <= 1.0.
+    let gram_drop = drop_region(
+        vec![
+            butterfly_outcome(&region, 0, &site, [0.8, 0.1]),
+            butterfly_outcome(&region, 1, &site, [-0.8, 0.1]),
+        ],
+        1.0,
+    );
+    assert!(gram_drop.iter().all(|o| o.value.is_none()));
+    let gram_drop_norm = gram_drop[0].dropped_region_norm.expect("dropped");
+    assert!(
+        gram_drop_norm >= 0.2 && (gram_drop_norm - 0.2) < 1.0e-10,
+        "padded Stage-2 dropped_region_norm={gram_drop_norm} must upper-bound 0.2 tightly"
+    );
+
+    // (d) Near-threshold cancellation triggering the exact fallback:
+    // sum = [0.0, 1e-7], exact norm^2 = 1e-14, while tol ~ 8e-12 >> 1e-14.
+    let fallback_drop = drop_region(
+        vec![
+            butterfly_outcome(&region, 0, &site, [1.0, 0.0]),
+            butterfly_outcome(&region, 1, &site, [-1.0, 1.0e-7]),
+        ],
+        1.01e-14,
+    );
+    assert!(fallback_drop.iter().all(|o| o.value.is_none()));
+    assert!((fallback_drop[0].dropped_region_norm.expect("dropped") - 1.0e-7).abs() < 1.0e-12);
+
+    let fallback_keep = drop_region(
+        vec![
+            butterfly_outcome(&region, 0, &site, [1.0, 0.0]),
+            butterfly_outcome(&region, 1, &site, [-1.0, 1.0e-7]),
+        ],
+        0.99e-14,
+    );
+    assert!(fallback_keep.iter().all(|o| o.value.is_some()));
+
+    // (e) Complex-valued TreeTN verifying 2 * Re(<T_i, T_j>):
+    let c = num_complex::Complex64::new;
+    // Orthogonal imaginary phase: ||[1, 0] + [i, 0]||^2 = 2.0.
+    let c64_keep = drop_region(
+        vec![
+            butterfly_outcome_c64(&region, 0, &site, [c(1.0, 0.0), c(0.0, 0.0)]),
+            butterfly_outcome_c64(&region, 1, &site, [c(0.0, 1.0), c(0.0, 0.0)]),
+        ],
+        1.5,
+    );
+    assert!(c64_keep.iter().all(|o| o.value.is_some()));
+
+    let c64_drop = drop_region(
+        vec![
+            butterfly_outcome_c64(&region, 0, &site, [c(1.0, 0.0), c(0.0, 0.0)]),
+            butterfly_outcome_c64(&region, 1, &site, [c(0.0, 1.0), c(0.0, 0.0)]),
+        ],
+        2.5,
+    );
+    assert!(c64_drop.iter().all(|o| o.value.is_none()));
+    let c64_drop_norm = c64_drop[0].dropped_region_norm.expect("dropped");
+    assert!(
+        c64_drop_norm >= 2.0_f64.sqrt() && (c64_drop_norm - 2.0_f64.sqrt()) < 1.0e-10,
+        "padded Stage-2 c64 dropped_region_norm={c64_drop_norm} must upper-bound sqrt(2) tightly"
+    );
+
+    // Anti-phase imaginary cancellation: ||[i, 0] + [-i, 0]||^2 = 0.0.
+    let c64_cancel = drop_region(
+        vec![
+            butterfly_outcome_c64(&region, 0, &site, [c(0.0, 1.0), c(0.0, 0.0)]),
+            butterfly_outcome_c64(&region, 1, &site, [c(0.0, -1.0), c(0.0, 0.0)]),
+        ],
+        0.5,
+    );
+    assert!(c64_cancel.iter().all(|o| o.value.is_none()));
+    assert_eq!(c64_cancel[0].dropped_region_norm, Some(0.0));
+}
+
+#[test]
+fn volume_region_drop_on_lanes_matches_serial_and_never_enters_global_backend() {
+    let site = DynIndex::new_dyn(2);
+    let options = UniformMergeRefineOptions::<usize>::default();
+    let make_region = |idx: usize| OutputKey {
+        spectator: idx,
+        prefix: vec![(1, 0)],
+    };
+    let c = num_complex::Complex64::new;
+
+    // Build a multi-region batch exercising single-term, Stage 1 drop/keep,
+    // Stage 2 Gram drop/keep, complex-valued regions, and multi-lane exact-sum
+    // fallback (both drop and keep) simultaneously.
+    let batch: Vec<(OutputKey, f64, Vec<ButterflyOutcome<usize>>)> = vec![
+        (
+            make_region(0),
+            1.0,
+            vec![butterfly_outcome(&make_region(0), 0, &site, [0.5, 0.0])],
+        ),
+        (
+            make_region(1),
+            1.0,
+            (0..3)
+                .map(|p| butterfly_outcome(&make_region(1), p, &site, [0.25, 0.0]))
+                .collect(),
+        ),
+        (
+            make_region(2),
+            1.0,
+            vec![
+                butterfly_outcome(&make_region(2), 0, &site, [3.0, 0.0]),
+                butterfly_outcome(&make_region(2), 1, &site, [-0.5, 0.0]),
+            ],
+        ),
+        (
+            make_region(3),
+            1.0,
+            vec![
+                butterfly_outcome(&make_region(3), 0, &site, [0.8, 0.0]),
+                butterfly_outcome(&make_region(3), 1, &site, [0.8, 0.0]),
+            ],
+        ),
+        (
+            make_region(4),
+            1.0,
+            vec![
+                butterfly_outcome(&make_region(4), 0, &site, [0.8, 0.1]),
+                butterfly_outcome(&make_region(4), 1, &site, [-0.8, 0.1]),
+            ],
+        ),
+        (
+            make_region(5),
+            1.0,
+            vec![
+                butterfly_outcome_c64(&make_region(5), 0, &site, [c(0.8, 0.2), c(0.0, 0.0)]),
+                butterfly_outcome_c64(&make_region(5), 1, &site, [c(-0.8, 0.2), c(0.0, 0.0)]),
+            ],
+        ),
+        // Multi-lane fallback drop: sum = [0, 1e-7], exact norm^2 = 1e-14 <= 1.01e-14.
+        (
+            make_region(6),
+            1.01e-14,
+            vec![
+                butterfly_outcome(&make_region(6), 0, &site, [1.0, 0.0]),
+                butterfly_outcome(&make_region(6), 1, &site, [-1.0, 1.0e-7]),
+            ],
+        ),
+        // Multi-lane fallback keep (Complex64): sum = [0, 1e-7 i], exact norm^2 = 1e-14 > 0.99e-14.
+        (
+            make_region(7),
+            0.99e-14,
+            vec![
+                butterfly_outcome_c64(&make_region(7), 0, &site, [c(0.0, 1.0), c(0.0, 0.0)]),
+                butterfly_outcome_c64(&make_region(7), 1, &site, [c(0.0, -1.0), c(0.0, 1.0e-7)]),
+            ],
+        ),
+    ];
+
+    // Multi-lane f32 cancellation regions (6-site D=8 chain with leaf perturbation):
+    // verifies that `drop_negligible_regions_on_lanes` scales `region.eps` by
+    // `ScalarKind::epsilon()` rather than `f64::EPSILON` and routes to exact fallback.
+    let f32_sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let f32_t1 = make_chain_subdomain_f32(&f32_sites, 8, 6, 1.0, None);
+    let f32_t2 = make_chain_subdomain_f32(&f32_sites, 8, 6, -1.0, Some((99, 1.0e-3)));
+    let f32_exact_norm_sq = {
+        let mut s_lanes = TenferroLanes::new(vec![CpuEngine::serial()]).expect("1 lane");
+        run_jobs_on_lanes(
+            &mut s_lanes,
+            vec![vec![f32_t1.clone(), f32_t2.clone()]],
+            |subs, session| {
+                let refs: Vec<&SubDomainTreeTN<usize>> = subs.iter().collect();
+                exact_sum_norm_squared_on_session(&refs, &options, session)
+            },
+        )
+        .expect("f32 exact norm")
+        .pop()
+        .expect("one")
+    };
+    let make_f32_pair = |region_idx: usize| -> Vec<ButterflyOutcome<usize>> {
+        let key = make_region(region_idx);
+        [f32_t1.clone(), f32_t2.clone()]
+            .into_iter()
+            .enumerate()
+            .map(|(p, sub)| ButterflyOutcome {
+                child_key: key.clone(),
+                parent_input: vec![(0, p)],
+                value: Some(sub),
+                projections: 1,
+                additions: 0,
+                max_transient_bond_dim: 8,
+                compression_attempts: 1,
+                compressions: 0,
+                residual: 0.0,
+                dropped_region_norm: None,
+            })
+            .collect()
+    };
+    let mut batch = batch;
+    batch.push((make_region(8), 0.8 * f32_exact_norm_sq, make_f32_pair(8)));
+    batch.push((make_region(9), 1.25 * f32_exact_norm_sq, make_f32_pair(9)));
+
+    let volume = MergeVolumePlan {
+        level_budgets_squared: vec![batch.iter().map(|(_, b, _)| *b).sum()],
+        region_budgets_squared: vec![batch.iter().map(|(k, b, _)| (k.spectator, *b)).collect()],
+        planned_regions: vec![batch.iter().map(|(k, _, _)| k.clone()).collect()],
+        planned_parent_inputs: HashMap::new(),
+    };
+    let flat_outcomes: Vec<ButterflyOutcome<usize>> =
+        batch.into_iter().flat_map(|(_, _, os)| os).collect();
+
+    // Serial reference with the exact per-region budgets from `volume`.
+    let mut serial_lanes =
+        TenferroLanes::new(vec![CpuEngine::serial()]).expect("single serial lane");
+    let mut grouped: BTreeMap<OutputKey, Vec<ButterflyOutcome<usize>>> = BTreeMap::new();
+    for o in &flat_outcomes {
+        grouped
+            .entry(o.child_key.clone())
+            .or_default()
+            .push(ButterflyOutcome {
+                child_key: o.child_key.clone(),
+                parent_input: o.parent_input.clone(),
+                value: o.value.clone(),
+                projections: o.projections,
+                additions: o.additions,
+                max_transient_bond_dim: o.max_transient_bond_dim,
+                compression_attempts: o.compression_attempts,
+                compressions: o.compressions,
+                residual: o.residual,
+                dropped_region_norm: o.dropped_region_norm,
+            });
+    }
+    let serial_expected: Vec<ButterflyOutcome<usize>> = grouped
+        .into_iter()
+        .flat_map(|(key, os)| {
+            let b_sq = volume.region_budget_squared(0, &key).expect("budget");
+            let mut processed =
+                run_jobs_on_lanes(&mut serial_lanes, vec![os], |mut os, session| {
+                    drop_negligible_region_on_session(&mut os, b_sq, &options, session)?;
+                    Ok(os)
+                })
+                .expect("serial drop");
+            processed.pop().expect("one")
+        })
+        .collect();
+
+    // Run `drop_negligible_regions_on_lanes` on 4 lanes while holding the global backend!
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        tensor4all_tensorbackend::with_default_backend(|_global| {
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+    });
+    locked_rx.recv().expect("global backend locked");
+
+    let mut lanes = TenferroLanes::new((0..4).map(|_| CpuEngine::serial()).collect())
+        .expect("four serial lanes");
+    let lane_out =
+        drop_negligible_regions_on_lanes(&mut lanes, flat_outcomes, &volume, 0, &options)
+            .expect("lane drop while global backend held");
+
+    let _ = release_tx.send(());
+    holder.join().expect("holder thread");
+
+    assert_eq!(lane_out.len(), serial_expected.len());
+    for (lane, serial) in lane_out.iter().zip(serial_expected.iter()) {
+        assert_eq!(lane.value.is_some(), serial.value.is_some());
+        assert_eq!(
+            lane.dropped_region_norm.map(f64::to_bits),
+            serial.dropped_region_norm.map(f64::to_bits)
+        );
+        assert_eq!(lane.residual.to_bits(), serial.residual.to_bits());
+    }
+}
+
+#[test]
+fn volume_region_drop_multiterm_gram_matches_exact_sum() {
+    let sites: Vec<DynIndex> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let n_regions = 4usize;
+    let k_terms = 12usize;
+    let bond_dim = 20usize;
+    let options = UniformMergeRefineOptions::<usize>::default();
+
+    let mut flat_outcomes = Vec::with_capacity(n_regions * k_terms);
+    for r in 0..n_regions {
+        let region = OutputKey {
+            spectator: r,
+            prefix: vec![(1, 0)],
+        };
+        for p in 0..k_terms {
+            // Alternate signs so terms partially cancel and land in Stage 2 Gram.
+            let sign = if p % 2 == 0 { 1.0 } else { -0.95 };
+            let sub =
+                make_chain_subdomain(&sites, bond_dim, (r as u64) * 1000 + (p as u64) + 1, sign);
+            flat_outcomes.push(ButterflyOutcome {
+                child_key: region.clone(),
+                parent_input: vec![(0, p)],
+                value: Some(sub),
+                projections: 1,
+                additions: 0,
+                max_transient_bond_dim: bond_dim,
+                compression_attempts: 1,
+                compressions: 0,
+                residual: 0.0,
+                dropped_region_norm: None,
+            });
+        }
+    }
+
+    // Choose a budget strictly between exact_norm_sq and (sum_norm)^2 so EVERY
+    // region is forced into Stage 2 pairwise Gram (2 drops + 2 keeps).
+    let mut lanes = TenferroLanes::new((0..4).map(|_| CpuEngine::serial()).collect())
+        .expect("four serial lanes");
+
+    let mut grouped_for_setup: BTreeMap<OutputKey, Vec<SubDomainTreeTN<usize>>> = BTreeMap::new();
+    for o in &flat_outcomes {
+        grouped_for_setup
+            .entry(o.child_key.clone())
+            .or_default()
+            .push(o.value.as_ref().expect("live").clone());
+    }
+    let mut per_region_budgets = HashMap::new();
+    for (idx, (key, subs)) in grouped_for_setup.iter().enumerate() {
+        let mut s_lanes = TenferroLanes::new(vec![CpuEngine::serial()]).expect("1 lane");
+        let (norm_sqs, exact_sq) =
+            run_jobs_on_lanes(&mut s_lanes, vec![subs.clone()], |mut subs, session| {
+                let mut nsqs = Vec::with_capacity(subs.len());
+                for s in &mut subs {
+                    nsqs.push(s.norm_squared_on_session(session)?);
+                }
+                let refs: Vec<&SubDomainTreeTN<usize>> = subs.iter().collect();
+                let ex = exact_sum_norm_squared_on_session(&refs, &options, session)?;
+                Ok((nsqs, ex))
+            })
+            .expect("setup norms")
+            .pop()
+            .expect("one");
+        // Half the regions get budget just above exact_sq (Stage 2 drop), half
+        // just below exact_sq (Stage 2 keep), all strictly below sum_norm^2.
+        let b_sq = if idx % 2 == 0 {
+            exact_sq * 2.0
+        } else {
+            exact_sq * 0.5
+        };
+        assert!(
+            matches!(
+                decide_stage1_drop(&norm_sqs, b_sq, f64::EPSILON),
+                Stage1DropDecision::Undecided { .. }
+            ),
+            "region {idx} must enter Stage 2 Gram (exact_sq={exact_sq}, b_sq={b_sq})"
+        );
+        per_region_budgets.insert(key.spectator, b_sq);
+    }
+
+    let volume = MergeVolumePlan {
+        level_budgets_squared: vec![per_region_budgets.values().copied().sum()],
+        region_budgets_squared: vec![per_region_budgets],
+        planned_regions: vec![(0..n_regions)
+            .map(|r| OutputKey {
+                spectator: r,
+                prefix: vec![(1, 0)],
+            })
+            .collect()],
+        planned_parent_inputs: HashMap::new(),
+    };
+
+    // Baseline: exact_sum + QR per region on lanes (warmup + 5 timed iterations).
+    let baseline_jobs: Vec<(OutputKey, Vec<SubDomainTreeTN<usize>>)> =
+        grouped_for_setup.into_iter().collect();
+    let run_baseline = |lanes: &mut TenferroLanes| -> Vec<bool> {
+        run_jobs_on_lanes_lpt(
+            lanes,
+            baseline_jobs.clone(),
+            None,
+            |(_, subs)| WorkCost::sum_subdomains(subs.iter()),
+            |(key, subs), session| {
+                let refs: Vec<&SubDomainTreeTN<usize>> = subs.iter().collect();
+                let norm_sq = exact_sum_norm_squared_on_session(&refs, &options, session)?;
+                let b_sq = volume.region_budget_squared(0, &key)?;
+                Ok(norm_sq <= b_sq)
+            },
+        )
+        .expect("baseline exact_sum")
+    };
+    let clone_outcomes = || -> Vec<ButterflyOutcome<usize>> {
+        flat_outcomes
+            .iter()
+            .map(|o| ButterflyOutcome {
+                child_key: o.child_key.clone(),
+                parent_input: o.parent_input.clone(),
+                value: o.value.clone(),
+                projections: o.projections,
+                additions: o.additions,
+                max_transient_bond_dim: o.max_transient_bond_dim,
+                compression_attempts: o.compression_attempts,
+                compressions: o.compressions,
+                residual: o.residual,
+                dropped_region_norm: o.dropped_region_norm,
+            })
+            .collect()
+    };
+
+    let baseline_dropped = run_baseline(&mut lanes);
+    let _ = drop_negligible_regions_on_lanes(&mut lanes, clone_outcomes(), &volume, 0, &options)
+        .expect("warmup optimized");
+
+    let iters = 5u32;
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        let _ = run_baseline(&mut lanes);
+    }
+    let baseline_elapsed = t0.elapsed() / iters;
+
+    let mut last_optimized = Vec::new();
+    let t1 = std::time::Instant::now();
+    for _ in 0..iters {
+        last_optimized =
+            drop_negligible_regions_on_lanes(&mut lanes, clone_outcomes(), &volume, 0, &options)
+                .expect("optimized two-stage drop");
+    }
+    let optimized_elapsed = t1.elapsed() / iters;
+
+    let mut opt_by_region: BTreeMap<OutputKey, bool> = BTreeMap::new();
+    for o in &last_optimized {
+        opt_by_region
+            .entry(o.child_key.clone())
+            .or_insert(o.value.is_none());
+    }
+    let optimized_dropped: Vec<bool> = opt_by_region.into_values().collect();
+    assert_eq!(optimized_dropped, baseline_dropped);
+    assert_eq!(optimized_dropped.iter().filter(|&&d| d).count(), 2);
+    assert_eq!(optimized_dropped.iter().filter(|&&d| !d).count(), 2);
+
+    eprintln!(
+        "volume_region_drop_multiterm_stage2 (regions={n_regions}, k={k_terms}, D={bond_dim}, lanes=4, avg/{iters}): \
+         exact_sum={baseline_elapsed:?}, two_stage_gram={optimized_elapsed:?}, \
+         speedup={:.2}x",
+        baseline_elapsed.as_secs_f64() / optimized_elapsed.as_secs_f64().max(1.0e-9)
+    );
+}
+
+#[test]
+fn volume_region_drop_error_bound_soundness_and_f32_c32_and_nan() {
+    let site = DynIndex::new_dyn(2);
+    let region = OutputKey {
+        spectator: 0,
+        prefix: vec![(1, 0)],
+    };
+
+    // Severe cancellation: [1.0, 0.0] + [-1.0, 3.0e-8] has true norm 3.0e-8.
+    // Must NOT under-report dropped_region_norm / residual as 0.0.
+    let severe = drop_region(
+        vec![
+            butterfly_outcome(&region, 0, &site, [1.0, 0.0]),
+            butterfly_outcome(&region, 1, &site, [-1.0, 3.0e-8]),
+        ],
+        1.0e-6,
+    );
+    assert!(severe.iter().all(|o| o.value.is_none()));
+    let reported = severe[0].dropped_region_norm.expect("dropped");
+    assert!(
+        reported >= 3.0e-8 * (1.0 - 1.0e-12),
+        "dropped_region_norm={reported} must bound true norm 3.0e-8"
+    );
+    assert!(
+        severe[0].residual >= 3.0e-8 * (1.0 - 1.0e-12),
+        "residual={} must bound true norm 3.0e-8",
+        severe[0].residual
+    );
+
+    // Exact Stage 1 boundaries:
+    // sum_norm^2 == budget_squared -> drops.
+    let eq_upper = drop_region(
+        vec![
+            butterfly_outcome(&region, 0, &site, [0.5, 0.0]),
+            butterfly_outcome(&region, 1, &site, [0.5, 0.0]),
+        ],
+        1.0,
+    );
+    assert!(eq_upper.iter().all(|o| o.value.is_none()));
+    // (max_norm - rest_norm)^2 == budget_squared with opposing collinear terms -> drops.
+    let eq_lower = drop_region(
+        vec![
+            butterfly_outcome(&region, 0, &site, [2.0, 0.0]),
+            butterfly_outcome(&region, 1, &site, [-1.0, 0.0]),
+        ],
+        1.0,
+    );
+    assert!(eq_lower.iter().all(|o| o.value.is_none()));
+
+    // f32 and Complex32 cancellation + zero-budget (cutoff = 0.0) exact fallback.
+    let make_f32_outcome = |parent: usize, entries: [f32; 2]| {
+        let tensor = IdxTensor::from_dense(vec![site.clone()], entries.to_vec()).expect("f32");
+        let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).expect("tree");
+        ButterflyOutcome {
+            child_key: region.clone(),
+            parent_input: vec![(0, parent)],
+            value: Some(SubDomainTreeTN::from_treetn(tree).expect("sub")),
+            projections: 1,
+            additions: 0,
+            max_transient_bond_dim: 1,
+            compression_attempts: 1,
+            compressions: 0,
+            residual: 0.0,
+            dropped_region_norm: None,
+        }
+    };
+    let f32_keep_zero_budget = drop_region(
+        vec![
+            make_f32_outcome(0, [1.0_f32, 0.0]),
+            make_f32_outcome(1, [-1.0_f32, 1.0e-3]),
+        ],
+        0.0,
+    );
+    assert!(f32_keep_zero_budget.iter().all(|o| o.value.is_some()));
+
+    let c32 = num_complex::Complex32::new;
+    let make_c32_outcome = |parent: usize, entries: [num_complex::Complex32; 2]| {
+        let tensor = IdxTensor::from_dense(vec![site.clone()], entries.to_vec()).expect("c32");
+        let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).expect("tree");
+        ButterflyOutcome {
+            child_key: region.clone(),
+            parent_input: vec![(0, parent)],
+            value: Some(SubDomainTreeTN::from_treetn(tree).expect("sub")),
+            projections: 1,
+            additions: 0,
+            max_transient_bond_dim: 1,
+            compression_attempts: 1,
+            compressions: 0,
+            residual: 0.0,
+            dropped_region_norm: None,
+        }
+    };
+    let c32_drop = drop_region(
+        vec![
+            make_c32_outcome(0, [c32(0.0, 1.0), c32(0.0, 0.0)]),
+            make_c32_outcome(1, [c32(0.0, -1.0), c32(0.0, 1.0e-3)]),
+        ],
+        1.0e-4,
+    );
+    assert!(c32_drop.iter().all(|o| o.value.is_none()));
+    assert!(c32_drop[0].dropped_region_norm.expect("dropped") >= 1.0e-3 * 0.99);
+
+    // NaN norm must fail (never silently keep or convert NaN to 0.0).
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).expect("1 lane");
+    let options = UniformMergeRefineOptions::<usize>::default();
+    let nan_outcomes = vec![butterfly_outcome(&region, 0, &site, [f64::NAN, 0.0])];
+    let err = run_jobs_on_lanes(&mut lanes, vec![nan_outcomes], |mut os, session| {
+        drop_negligible_region_on_session(&mut os, 1.0, &options, session)
+    })
+    .expect_err("NaN norm must fail");
+    assert!(
+        matches!(
+            err,
+            PartitionedTreeTNError::NonFiniteAdaptiveValue | PartitionedTreeTNError::TreeTN { .. }
+        ),
+        "unexpected error for NaN norm: {err:?}"
+    );
+}
+
+fn make_chain_subdomain_f32(
+    sites: &[DynIndex],
+    bond_dim: usize,
+    seed: u64,
+    scale: f32,
+    leaf_perturb: Option<(u64, f32)>,
+) -> SubDomainTreeTN<usize> {
+    let n = sites.len();
+    let bonds: Vec<DynIndex> = (0..n - 1).map(|_| DynIndex::new_dyn(bond_dim)).collect();
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut next_val = || -> f32 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((state >> 33) as f32) / ((1u64 << 31) as f32);
+        (u - 0.5) * 0.25
+    };
+    let mut tensors = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut inds = Vec::new();
+        let mut len = sites[i].dim;
+        if i > 0 {
+            inds.push(bonds[i - 1].clone());
+            len *= bonds[i - 1].dim;
+        }
+        inds.push(sites[i].clone());
+        if i + 1 < n {
+            inds.push(bonds[i].clone());
+            len *= bonds[i].dim;
+        }
+        let mut data: Vec<f32> = (0..len).map(|_| next_val()).collect();
+        if i == 0 {
+            for v in &mut data {
+                *v *= scale;
+            }
+        }
+        if i + 1 == n
+            && let Some((p_seed, p_scale)) = leaf_perturb
+        {
+            let mut p_state = p_seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            for v in &mut data {
+                p_state = p_state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((p_state >> 33) as f32) / ((1u64 << 31) as f32);
+                *v += p_scale * (u - 0.5);
+            }
+        }
+        tensors.push(IdxTensor::from_dense(inds, data).expect("f32 chain tensor"));
+    }
+    let tree = TreeTN::from_tensors(tensors, (0..n).collect()).expect("f32 chain tree");
+    SubDomainTreeTN::from_treetn(tree).expect("f32 chain subdomain")
+}
+
+#[test]
+fn volume_region_drop_stage1_and_stage2_counters_and_f32_multisite_cancellation() {
+    use crate::subdomain_tree_tn::EXACT_SUMS_BUILT;
+
+    let drop_region_with_counts = |outcomes: Vec<ButterflyOutcome<usize>>, budget_squared: f64| {
+        let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).expect("single lane");
+        let options = UniformMergeRefineOptions::<usize>::default();
+        run_jobs_on_lanes(&mut lanes, vec![outcomes], |mut os, session| {
+            EXACT_SUMS_BUILT.with(|c| c.set(0));
+            STAGE2_GRAM_INNERS.with(|c| c.set(0));
+            drop_negligible_region_on_session(&mut os, budget_squared, &options, session)?;
+            let exact_sums = EXACT_SUMS_BUILT.with(|c| c.get());
+            let gram_inners = STAGE2_GRAM_INNERS.with(|c| c.get());
+            Ok((os, exact_sums, gram_inners))
+        })
+        .expect("region drop with counts")
+        .pop()
+        .expect("one")
+    };
+
+    let site = DynIndex::new_dyn(2);
+    let region = OutputKey {
+        spectator: 0,
+        prefix: vec![(1, 0)],
+    };
+
+    // Non-collinear Stage-1 drop: [0.25, 0] + [0, 0.25] has sum_norm = 0.5 (distinct
+    // from exact norm sqrt(0.125) ~= 0.35355), zero exact sums, zero Gram inners.
+    let (s1_drop, exact_sums, gram_inners) = drop_region_with_counts(
+        vec![
+            butterfly_outcome(&region, 0, &site, [0.25, 0.0]),
+            butterfly_outcome(&region, 1, &site, [0.0, 0.25]),
+        ],
+        1.0,
+    );
+    assert!(s1_drop.iter().all(|o| o.value.is_none()));
+    assert!((s1_drop[0].dropped_region_norm.expect("dropped") - 0.5).abs() < 1.0e-12);
+    assert_eq!(exact_sums, 0);
+    assert_eq!(gram_inners, 0);
+
+    // Stage-1 reverse-triangle keep: zero exact sums, zero Gram inners.
+    let (s1_keep, exact_sums, gram_inners) = drop_region_with_counts(
+        vec![
+            butterfly_outcome(&region, 0, &site, [3.0, 0.0]),
+            butterfly_outcome(&region, 1, &site, [-0.5, 0.0]),
+            butterfly_outcome(&region, 2, &site, [0.0, 0.5]),
+        ],
+        1.0,
+    );
+    assert!(s1_keep.iter().all(|o| o.value.is_some()));
+    assert_eq!(exact_sums, 0);
+    assert_eq!(gram_inners, 0);
+
+    // Stage-2 Gram drop: 1 pairwise inner product, 0 exact sums.
+    let (s2_drop, exact_sums, gram_inners) = drop_region_with_counts(
+        vec![
+            butterfly_outcome(&region, 0, &site, [0.8, 0.1]),
+            butterfly_outcome(&region, 1, &site, [-0.8, 0.1]),
+        ],
+        1.0,
+    );
+    assert!(s2_drop.iter().all(|o| o.value.is_none()));
+    assert_eq!(exact_sums, 0);
+    assert_eq!(gram_inners, 1);
+
+    // Fallback drop: 1 pairwise inner product + 1 exact sum.
+    let (fb_drop, exact_sums, gram_inners) = drop_region_with_counts(
+        vec![
+            butterfly_outcome(&region, 0, &site, [1.0, 0.0]),
+            butterfly_outcome(&region, 1, &site, [-1.0, 1.0e-7]),
+        ],
+        1.01e-14,
+    );
+    assert!(fb_drop.iter().all(|o| o.value.is_none()));
+    assert_eq!(exact_sums, 1);
+    assert_eq!(gram_inners, 1);
+
+    // Crossover guard: k = 65 > MAX_PAIRWISE_GRAM_TERMS = 64 routes directly to
+    // exact-sum fallback with zero Stage-2 Gram inner products.
+    let many_outcomes: Vec<ButterflyOutcome<usize>> = (0..65)
+        .map(|p| {
+            let sign = if p % 2 == 0 { 1.0 } else { -1.0 };
+            butterfly_outcome(&region, p, &site, [sign * 0.5, 0.0])
+        })
+        .collect();
+    let (many_drop, exact_sums, gram_inners) = drop_region_with_counts(many_outcomes, 1.0);
+    assert!(many_drop.iter().all(|o| o.value.is_none()));
+    assert_eq!(exact_sums, 1);
+    assert_eq!(gram_inners, 0);
+
+    // Multi-site f32 cancellation regression (2-term 6-site D=8 chain where t2
+    // negates core 0 and perturbs leaf core 5 by 1e-3 so Stage 1 QR produces
+    // distinct isometric gauges and Stage 2 must route to exact-sum fallback).
+    let f32_sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let t1 = make_chain_subdomain_f32(&f32_sites, 8, 17, 1.0, None);
+    let t2 = make_chain_subdomain_f32(&f32_sites, 8, 17, -1.0, Some((99, 1.0e-3)));
+    let make_f32_chain_outcomes = || {
+        [t1.clone(), t2.clone()]
+            .into_iter()
+            .enumerate()
+            .map(|(p, sub)| ButterflyOutcome {
+                child_key: region.clone(),
+                parent_input: vec![(0, p)],
+                value: Some(sub),
+                projections: 1,
+                additions: 0,
+                max_transient_bond_dim: 8,
+                compression_attempts: 1,
+                compressions: 0,
+                residual: 0.0,
+                dropped_region_norm: None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut s_lanes = TenferroLanes::new(vec![CpuEngine::serial()]).expect("1 lane");
+    let options = UniformMergeRefineOptions::<usize>::default();
+    let exact_norm_sq = run_jobs_on_lanes(
+        &mut s_lanes,
+        vec![vec![t1.clone(), t2.clone()]],
+        |subs, session| {
+            let refs: Vec<&SubDomainTreeTN<usize>> = subs.iter().collect();
+            exact_sum_norm_squared_on_session(&refs, &options, session)
+        },
+    )
+    .expect("exact f32 norm")
+    .pop()
+    .expect("one");
+    assert!(exact_norm_sq > 0.0);
+
+    let (kept_f32, exact_sums_keep, _) =
+        drop_region_with_counts(make_f32_chain_outcomes(), 0.8 * exact_norm_sq);
+    assert!(kept_f32.iter().all(|o| o.value.is_some()));
+    assert_eq!(exact_sums_keep, 1);
+
+    let (dropped_f32, exact_sums_drop, _) =
+        drop_region_with_counts(make_f32_chain_outcomes(), 1.25 * exact_norm_sq);
+    assert!(dropped_f32.iter().all(|o| o.value.is_none()));
+    assert_eq!(exact_sums_drop, 1);
+}
