@@ -12,7 +12,7 @@ use std::{
 use tensor4all_core::{DynIndex, IndexLike};
 use tensor4all_partitionedtreetn::{
     reconstruction::{
-        ensure_serial_cpu_lanes, schedule_merge_refine, schedule_merge_refine_certified_product,
+        schedule_merge_refine, schedule_merge_refine_certified_product,
         schedule_merge_refine_certified_product_on_lanes, schedule_merge_refine_on_lanes,
         schedule_merge_refine_uniform_on_lanes, AxisOrder, CoordinateGroup, MergeRefineOptions,
         MergeRefineResult, OperatorApplication, OutputRegion, ReconstructionTarget,
@@ -634,7 +634,6 @@ pub fn patched_fourier_transform_uniform_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    ensure_serial_cpu_lanes(lanes, "patched_fourier_transform_uniform_on_lanes")?;
     let (selection, layout) = patched_path_layout(state, center, axes, &uniform.merge_refine)?;
     if uniform.axis_order == AxisOrder::Sequential
         && matches!(

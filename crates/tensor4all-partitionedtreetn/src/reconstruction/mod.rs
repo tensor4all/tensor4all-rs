@@ -31,8 +31,6 @@ mod target;
 
 pub use engine::reconstruct;
 pub(crate) use engine::{truncate_toward_allowance, truncate_toward_allowance_on_session};
-#[doc(hidden)]
-pub use lanes::ensure_serial_cpu_lanes;
 pub use schedule::{
     schedule_merge_refine, schedule_merge_refine_certified_product,
     schedule_merge_refine_certified_product_on_lanes, schedule_merge_refine_on_lanes,

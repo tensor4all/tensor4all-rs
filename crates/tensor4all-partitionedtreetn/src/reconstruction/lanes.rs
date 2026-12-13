@@ -14,8 +14,10 @@ use crate::{PartitionedTreeTNError, Result};
 
 /// Multi-lane numerical results must use the same serial CPU profile on each
 /// lane. A single lane retains the existing freedom to use a threaded engine.
-#[doc(hidden)]
-pub fn ensure_serial_cpu_lanes(lanes: &mut TenferroLanes, operation: &'static str) -> Result<()> {
+pub(super) fn ensure_serial_cpu_lanes(
+    lanes: &mut TenferroLanes,
+    operation: &'static str,
+) -> Result<()> {
     if lanes.lane_count() <= 1 {
         return Ok(());
     }
