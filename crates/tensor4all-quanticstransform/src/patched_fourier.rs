@@ -2,16 +2,12 @@
 
 use crate::multiaxis_fourier::{invalid, quantics_fourier_operator_multiaxis_on_session};
 use crate::{AxisBit, FourierOptions, QuanticsTransformError};
-use hataori::Lanes as _;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     convert::Infallible,
     fmt::Debug,
     hash::Hash,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
+    sync::Mutex,
 };
 use tensor4all_core::{DynIndex, IndexLike};
 use tensor4all_partitionedtreetn::{
@@ -638,7 +634,6 @@ pub fn patched_fourier_transform_uniform_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    ensure_serial_cpu_lanes(lanes, "patched_fourier_transform_uniform_on_lanes")?;
     let (selection, layout) = patched_path_layout(state, center, axes, &uniform.merge_refine)?;
     if uniform.axis_order == AxisOrder::Sequential
         && matches!(
@@ -695,35 +690,6 @@ where
         &schedule,
         item_sites,
     )?)
-}
-
-/// Multi-lane numerical results must use the same serial CPU profile on each
-/// lane. A single lane retains the existing freedom to use a threaded engine.
-fn ensure_serial_cpu_lanes(
-    lanes: &mut TenferroLanes,
-    operation: &'static str,
-) -> Result<(), PartitionedTreeTNError> {
-    if lanes.lane_count() <= 1 {
-        return Ok(());
-    }
-    let non_serial = AtomicBool::new(false);
-    lanes
-        .run(|_, engine, _| {
-            if engine.num_threads() != 1 {
-                non_serial.store(true, Ordering::Relaxed);
-            }
-            Ok::<(), Infallible>(())
-        })
-        .map_err(|error| PartitionedTreeTNError::LaneFanOut {
-            message: format!("lane executor failed during profile check: {error}"),
-        })?;
-    if non_serial.load(Ordering::Relaxed) {
-        return Err(PartitionedTreeTNError::InvalidOptions {
-            operation,
-            reason: "parallel merge-refine requires serial CPU engines (num_threads() == 1) on every lane",
-        });
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
