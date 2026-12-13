@@ -1032,6 +1032,49 @@ fn volume_region_drop_on_lanes_matches_serial_and_never_enters_global_backend() 
         ),
     ];
 
+    // Multi-lane f32 cancellation regions (6-site D=8 chain with leaf perturbation):
+    // verifies that `drop_negligible_regions_on_lanes` scales `region.eps` by
+    // `ScalarKind::epsilon()` rather than `f64::EPSILON` and routes to exact fallback.
+    let f32_sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let f32_t1 = make_chain_subdomain_f32(&f32_sites, 8, 6, 1.0, None);
+    let f32_t2 = make_chain_subdomain_f32(&f32_sites, 8, 6, -1.0, Some((99, 1.0e-3)));
+    let f32_exact_norm_sq = {
+        let mut s_lanes = TenferroLanes::new(vec![CpuEngine::serial()]).expect("1 lane");
+        run_jobs_on_lanes(
+            &mut s_lanes,
+            vec![vec![f32_t1.clone(), f32_t2.clone()]],
+            |subs, session| {
+                let refs: Vec<&SubDomainTreeTN<usize>> = subs.iter().collect();
+                exact_sum_norm_squared_on_session(&refs, &options, session)
+            },
+        )
+        .expect("f32 exact norm")
+        .pop()
+        .expect("one")
+    };
+    let make_f32_pair = |region_idx: usize| -> Vec<ButterflyOutcome<usize>> {
+        let key = make_region(region_idx);
+        [f32_t1.clone(), f32_t2.clone()]
+            .into_iter()
+            .enumerate()
+            .map(|(p, sub)| ButterflyOutcome {
+                child_key: key.clone(),
+                parent_input: vec![(0, p)],
+                value: Some(sub),
+                projections: 1,
+                additions: 0,
+                max_transient_bond_dim: 8,
+                compression_attempts: 1,
+                compressions: 0,
+                residual: 0.0,
+                dropped_region_norm: None,
+            })
+            .collect()
+    };
+    let mut batch = batch;
+    batch.push((make_region(8), 0.8 * f32_exact_norm_sq, make_f32_pair(8)));
+    batch.push((make_region(9), 1.25 * f32_exact_norm_sq, make_f32_pair(9)));
+
     let volume = MergeVolumePlan {
         level_budgets_squared: vec![batch.iter().map(|(_, b, _)| *b).sum()],
         region_budgets_squared: vec![batch.iter().map(|(k, b, _)| (k.spectator, *b)).collect()],
