@@ -1639,6 +1639,11 @@ fn validate_uniform_knobs<V>(options: &UniformMergeRefineOptions<V>) -> Result<U
                 "uniform merge-refine supports OperatorApplication::Exact and OperatorApplication::Certified; use schedule_merge_refine for OperatorApplication::Measured",
             ));
         }
+        OperatorApplication::Isometric { .. } => {
+            return Err(invalid(
+                "uniform merge-refine supports OperatorApplication::Exact and OperatorApplication::Certified; use schedule_merge_refine for OperatorApplication::Isometric",
+            ));
+        }
     };
     validate_merge_budget(application, options)?;
     if !matches!(

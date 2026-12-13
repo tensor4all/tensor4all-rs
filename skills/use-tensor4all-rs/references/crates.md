@@ -411,7 +411,12 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   caller's options, measures each leaf's deviation, and charges the sum before any
   compression, rejecting an application error above the allowance;
   `OperatorApplication::certified(share)` (chain states only) never forms the exact
-  image and charges proved bounds within `share` of the allowance. All other entry points apply exactly. The `MergeRefineReport` reports `level_count`,
+  image and charges proved bounds within `share` of the allowance;
+  `OperatorApplication::isometric(fit_options, share)` (opt-in, requires
+  `SubsetOperatorOptions::unitary`, which asserts the operator is an isometry)
+  fits each leaf and charges the error measured from the overlap `<y|A|x>`,
+  excluding the operator's own isometry defect and unresolved below about
+  `sqrt(eps)` of a leaf's norm. All other entry points apply exactly. The `MergeRefineReport` reports `level_count`,
   `applied_operator_count`, `additions`, `projections`, `compression_attempts`,
   `compressions`, `work_items_per_level`, `peak_work_items`, `refined_regions`,
   `stopped_regions`, `pruned_regions` (the coverage count under an `output_regions`

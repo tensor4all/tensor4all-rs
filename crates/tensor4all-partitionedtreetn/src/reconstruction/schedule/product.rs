@@ -1,4 +1,4 @@
-//! Multi-factor certified subset-operator product scheduling.
+//! Multi-factor subset-operator product scheduling (certified or isometric passes).
 
 use std::{collections::HashSet, fmt::Debug, hash::Hash};
 
@@ -17,7 +17,8 @@ use super::{
 };
 use crate::Result;
 
-/// Schedule a sequence of square subset operators under certified leaf applications.
+/// Schedule a sequence of square subset operators, applied pass by pass to
+/// every input leaf under certified or isometric application.
 ///
 /// `factors` are applied in order to each input patch without forming the product
 /// MPO, preserving the original state topology between passes. Each pair
@@ -27,7 +28,10 @@ use crate::Result;
 /// must also have one input and one output mapping per node with matching
 /// internal dimensions.
 ///
-/// `options.application` must be [`OperatorApplication::Certified`]. Before
+/// `options.application` must be [`OperatorApplication::Certified`] or
+/// [`OperatorApplication::Isometric`].
+///
+/// Under [`OperatorApplication::Certified`], before
 /// processing any leaf, the scheduler computes a safe upper bound
 /// `M_k >= ||A_k||_2` for each constructed factor `A_k` (using the `A_k^H A_k -
 /// alpha I` defect when it fits within memory limits and falling back to `||A_k||_F`
@@ -41,6 +45,13 @@ use crate::Result;
 /// (`true`) or multiplies it by `prod_k M_k` (`false`); the propagated factor
 /// bounds `M_k` are always enforced regardless of `subset.unitary`.
 ///
+/// Under [`OperatorApplication::Isometric`], `subset.unitary` must be `true`:
+/// it asserts that every factor is an isometry, so no factor amplifies an
+/// earlier pass's error (`M_k = 1`) and the pass errors add. Each pass fits its
+/// factor and measures its error from the overlap, as described on
+/// [`OperatorApplication::Isometric`]; the factors' own isometry defects are
+/// not included. Neither mode forms the product MPO or falls back to it.
+///
 /// `center`, `selection`, `tolerance`, `options`, and `exec` otherwise have the
 /// same meaning as in [`super::schedule_merge_refine`]. Operator construction
 /// error and backend roundoff beyond the norm-bound margins are excluded.
@@ -49,9 +60,11 @@ use crate::Result;
 ///
 /// Returns [`crate::PartitionedTreeTNError::InvalidOptions`] for fewer than two
 /// factors, invalid or overlapping selections, mismatched per-node input/output
-/// dimensions, a non-certified application, or the invalid options documented on
+/// dimensions, an application other than certified or isometric, an isometric
+/// application without `subset.unitary`, or the invalid options documented on
 /// [`super::schedule_merge_refine`]. Also propagates topology, memory, operator,
-/// and backend errors.
+/// fit, and backend errors, including
+/// [`crate::PartitionedTreeTNError::IsometricBudgetUnreachable`].
 ///
 /// # Examples
 ///
@@ -61,7 +74,7 @@ use crate::Result;
 ///     reconstruction::*, PartitionedTreeTN, SubDomainTreeTN,
 /// };
 /// use tensor4all_tensorbackend::CpuEngine;
-/// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+/// use tensor4all_treetn::{ApplyOptions, IndexMapping, LinearOperator, TreeTN};
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let sites = vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
 /// let tree = TreeTN::from_tensors(
@@ -86,17 +99,44 @@ use crate::Result;
 /// let options = MergeRefineOptions {
 ///     application: OperatorApplication::certified(0.5), ..Default::default()
 /// };
-/// let result = schedule_merge_refine_certified_product(
+/// let result = schedule_merge_refine_product(
 ///     &preimage, &0, &factors, &sites, &SubsetOperatorOptions { unitary: true },
 ///     ReconstructionTolerance { rtol: 1e-8, atol: 0.0 }, &options, &mut engine,
 /// )?;
 /// assert!(result.report().application_error_bound.unwrap() <= 0.5 * result.report().absolute_tolerance);
 /// assert!((result.into_partition()?.norm()? - 2.0 * 30.0_f64.sqrt()).abs() < 1e-10);
+///
+/// // Two isometries (a Hadamard gate on each site), fitted with measured errors.
+/// let h = std::f64::consts::FRAC_1_SQRT_2;
+/// let hadamard = |site: &DynIndex| -> Result<_, Box<dyn std::error::Error>> {
+///     let input = DynIndex::new_dyn(2);
+///     let output = DynIndex::new_dyn(2);
+///     let mpo = TreeTN::from_tensors(vec![IdxTensor::from_dense(
+///         vec![input.clone(), output.clone()], vec![h, h, h, -h],
+///     )?], vec![0usize])?;
+///     Ok(LinearOperator::new(mpo,
+///         [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
+///         [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into()))
+/// };
+/// let (left, right) = (hadamard(&sites[0])?, hadamard(&sites[1])?);
+/// let factors = [(&left, &sites[0..1]), (&right, &sites[1..2])];
+/// let options = MergeRefineOptions {
+///     application: OperatorApplication::isometric(ApplyOptions::fit(), 0.5),
+///     ..Default::default()
+/// };
+/// let result = schedule_merge_refine_product(
+///     &preimage, &0, &factors, &sites, &SubsetOperatorOptions { unitary: true },
+///     ReconstructionTolerance { rtol: 1e-6, atol: 0.0 }, &options, &mut engine,
+/// )?;
+/// let report = result.report().clone();
+/// assert!(report.application_error_bound.unwrap() <= 0.5 * report.absolute_tolerance);
+/// // The transform is unitary: the norm sqrt(30) is preserved within the error.
+/// assert!((result.into_partition()?.norm()? - 30.0_f64.sqrt()).abs() <= report.error_bound);
 /// # Ok(())
 /// # }
 /// ```
 #[allow(clippy::too_many_arguments)] // Mirrors `schedule_merge_refine` with `factors`.
-pub fn schedule_merge_refine_certified_product<V, OperatorV>(
+pub fn schedule_merge_refine_product<V, OperatorV>(
     preimage: &ReconstructionTarget<V>,
     center: &V,
     factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
@@ -110,11 +150,7 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    validate_factors(
-        factors,
-        selection,
-        matches!(options.application, OperatorApplication::Certified { .. }),
-    )?;
+    validate_factors(factors, selection, &options.application)?;
     let mut session = host_session(exec)?;
     preimage.ensure_untracked()?;
     for (operator, _) in factors {
@@ -123,7 +159,7 @@ where
     schedule_merge_refine_on_session(
         preimage,
         center,
-        SubsetOperators::CertifiedProduct(factors, subset),
+        SubsetOperators::Product(factors, subset),
         selection,
         tolerance,
         options,
@@ -131,22 +167,23 @@ where
     )
 }
 
-fn validate_factors<OperatorV>(
+fn validate_factors<V, OperatorV>(
     factors: &[(&LinearOperator<IdxTensor, OperatorV>, &[DynIndex])],
     selection: &[DynIndex],
-    certified: bool,
+    application: &OperatorApplication<V>,
 ) -> Result<()>
 where
     OperatorV: Clone + Hash + Eq + Send + Sync + Debug,
 {
     if factors.len() < 2 {
-        return Err(invalid(
-            "a certified operator product requires at least two factors",
-        ));
+        return Err(invalid("an operator product requires at least two factors"));
     }
-    if !certified {
+    if !matches!(
+        application,
+        OperatorApplication::Certified { .. } | OperatorApplication::Isometric { .. }
+    ) {
         return Err(invalid(
-            "a certified operator product requires certified application",
+            "an operator product requires certified or isometric application",
         ));
     }
     let selected: HashSet<_> = selection.iter().collect();
@@ -167,19 +204,20 @@ where
     Ok(())
 }
 
-/// Apply a certified product independently to input leaves on caller-owned CPU lanes.
+/// Apply an operator product independently to input leaves on caller-owned CPU lanes.
 ///
-/// This is the lane counterpart of [`schedule_merge_refine_certified_product`]:
-/// it retains the same ordered error accounting and serial merge-refine trajectory.
+/// This is the lane counterpart of [`schedule_merge_refine_product`]:
+/// it retains the same ordered error accounting and serial merge-refine trajectory,
+/// so its output and numerical report are bitwise identical across lane counts.
 /// A single lane executes the serial path. Multi-lane engines must be serial;
 /// [`MergeRefineOptions::max_parallel_leaf_applications`] limits concurrent leaf
-/// work and each leaf retains its certified memory limit.
+/// work, and under certified application each leaf retains its memory limit.
 ///
 /// # Errors
 /// Returns [`crate::PartitionedTreeTNError::InvalidOptions`] for non-serial
 /// engines in a multi-lane executor, and [`crate::PartitionedTreeTNError::LaneFanOut`]
 /// for lane failures. Also returns the errors documented by
-/// [`schedule_merge_refine_certified_product`].
+/// [`schedule_merge_refine_product`].
 ///
 /// # Examples
 /// ```
@@ -214,7 +252,7 @@ where
 /// let options = MergeRefineOptions {
 ///     application: OperatorApplication::certified(0.5), ..Default::default()
 /// };
-/// let result = schedule_merge_refine_certified_product_on_lanes(
+/// let result = schedule_merge_refine_product_on_lanes(
 ///     &mut lanes, &preimage, &0, &factors, &sites, &SubsetOperatorOptions { unitary: true },
 ///     ReconstructionTolerance { rtol: 1e-8, atol: 0.0 }, &options,
 /// )?;
@@ -225,7 +263,7 @@ where
 /// # }
 /// ```
 #[allow(clippy::too_many_arguments)] // INVARIANT: mirrors the serial API and adds the executor.
-pub fn schedule_merge_refine_certified_product_on_lanes<V, OperatorV>(
+pub fn schedule_merge_refine_product_on_lanes<V, OperatorV>(
     lanes: &mut TenferroLanes,
     preimage: &ReconstructionTarget<V>,
     center: &V,
@@ -239,12 +277,8 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    validate_factors(
-        factors,
-        selection,
-        matches!(options.application, OperatorApplication::Certified { .. }),
-    )?;
-    ensure_serial_cpu_lanes(lanes, "schedule_merge_refine_certified_product_on_lanes")?;
+    validate_factors(factors, selection, &options.application)?;
+    ensure_serial_cpu_lanes(lanes, "schedule_merge_refine_product_on_lanes")?;
     preimage.ensure_untracked()?;
     for (operator, _) in factors {
         ensure_untracked_tree(operator.mpo())?;
@@ -254,7 +288,7 @@ where
             schedule_merge_refine_on_session(
                 preimage,
                 center,
-                SubsetOperators::CertifiedProduct(factors, subset),
+                SubsetOperators::Product(factors, subset),
                 selection,
                 tolerance,
                 options,
@@ -265,7 +299,7 @@ where
     schedule_merge_refine_with_execution(
         preimage,
         center,
-        SubsetOperators::CertifiedProduct(factors, subset),
+        SubsetOperators::Product(factors, subset),
         selection,
         tolerance,
         options,

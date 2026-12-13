@@ -1016,6 +1016,28 @@ fn uniform_rejects_ignored_adaptive_knobs() {
     .unwrap_err();
     assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
 
+    // Reject OperatorApplication::Isometric
+    let err = schedule_merge_refine_uniform(
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                application: OperatorApplication::isometric(ApplyOptions::fit(), 0.5),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, PartitionedTreeTNError::InvalidOptions { reason, .. }
+            if reason.contains("OperatorApplication::Isometric")),
+        "{err}"
+    );
+
     // Reject OperatorApplication::Certified without UniformMergeRefineOptions::tolerance
     let err = schedule_merge_refine_uniform(
         &preimage,

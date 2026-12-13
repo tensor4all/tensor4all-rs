@@ -90,7 +90,7 @@ use tensor4all_core::IdxTensor;
 use tensor4all_tensorbackend::{explicit::Session, ExecutionEngine};
 use tensor4all_treetn::{ApplyOptions, CertifiedApplyOptions, LinearOperator};
 
-use super::application::LeafApplication;
+use super::application::{validate_isometric_options, LeafApplication};
 use super::engine::{
     checked_add, ensure_untracked_tree, host_session, parameter_count, MergeExecution,
 };
@@ -284,8 +284,10 @@ pub struct MergeRefineOptions<V> {
 /// which application error it charges.
 ///
 /// The choice is explicit because the charged error means different things:
-/// nothing (exact), a measured difference (measured), or a proved bound
-/// (certified). The schedule never switches between them on its own.
+/// nothing (exact), a measured difference (measured), a proved bound
+/// (certified), or an error measured from an overlap under the caller's
+/// isometry assertion (isometric). The schedule never switches between them on
+/// its own.
 ///
 /// # Examples
 ///
@@ -306,6 +308,17 @@ pub struct MergeRefineOptions<V> {
 ///
 /// let measured = OperatorApplication::Measured(ApplyOptions::<usize>::zipup().with_max_bond_dim(32));
 /// assert!(matches!(measured, OperatorApplication::Measured(_)));
+///
+/// // Fit started from a zip-up capped at bond 8, half of the allowance.
+/// let isometric = OperatorApplication::isometric(
+///     ApplyOptions::<usize>::fit().with_initial_max_bond_dim(8),
+///     0.5,
+/// );
+/// assert!(matches!(
+///     isometric,
+///     OperatorApplication::Isometric { ref options, share }
+///         if share == 0.5 && options.initial_max_bond_dim == Some(8)
+/// ));
 /// ```
 #[derive(Debug, Clone, Default)]
 pub enum OperatorApplication<V> {
@@ -332,6 +345,45 @@ pub enum OperatorApplication<V> {
     /// the reference, and the measured difference is charged, so this costs a
     /// second application per leaf and needs the exact image in memory.
     Measured(ApplyOptions<V>),
+    /// Fit each leaf, and charge the error measured from the overlap
+    /// `<y | A | x>` under the caller's assertion that the operator is an
+    /// isometry (`A^H A = I`): `||A x - y||^2 = ||x||^2 + ||y||^2 - 2 Re <y|A|x>`.
+    ///
+    /// The exact image is never formed: one fit and one overlap contraction
+    /// per attempt, with memory for one block and its environments. `share` of
+    /// the global absolute allowance is split equally over the input leaves as
+    /// their budgets. A leaf that misses its budget is fitted again with a
+    /// tenfold tighter SVD threshold and a doubled zip-up start cap, up to six
+    /// times, before
+    /// [`PartitionedTreeTNError::IsometricBudgetUnreachable`](crate::PartitionedTreeTNError::IsometricBudgetUnreachable)
+    /// is returned.
+    ///
+    /// Requires `SubsetOperatorOptions::unitary = true`, which is how the
+    /// caller asserts the isometry, and `options.method` must be
+    /// [`ContractionMethod::Fit`](tensor4all_treetn::contraction::ContractionMethod::Fit).
+    /// The options must also pass
+    /// [`ApplyOptions::validate`](tensor4all_treetn::ApplyOptions::validate),
+    /// checked before any application.
+    /// The charged error is a measurement, not a proved bound:
+    ///
+    /// - it is exact for the stored operator up to roundoff, but how far a
+    ///   compressed operator (for example a Fourier MPO) is from an isometry is
+    ///   not included;
+    /// - the subtraction cancels, so errors below about
+    ///   `sqrt(f64::EPSILON) * ||x||` are not resolved. A roundoff term is
+    ///   charged instead, so a leaf budget near that floor fails rather than
+    ///   passing unmeasured.
+    ///
+    /// Not supported by the uniform scheduler.
+    Isometric {
+        /// Fit options. `initial_max_bond_dim` caps the zip-up start (default
+        /// 8 when neither it nor `max_bond_dim` is set); `svd_policy` defaults
+        /// to a discarded-tail threshold derived from the leaf budget.
+        options: ApplyOptions<V>,
+        /// Fraction of the global allowance given to the application, in
+        /// `(0, 1]`. What is left is all the merges may spend.
+        share: f64,
+    },
 }
 
 impl<V> OperatorApplication<V> {
@@ -341,6 +393,21 @@ impl<V> OperatorApplication<V> {
         Self::Certified {
             share,
             memory_limit: CertifiedApplyOptions::DEFAULT_MEMORY_LIMIT,
+        }
+    }
+
+    /// Fit application with an overlap-measured error and `share` of the
+    /// allowance; see [`Self::Isometric`] for the isometry assertion it needs.
+    pub fn isometric(options: ApplyOptions<V>, share: f64) -> Self {
+        Self::Isometric { options, share }
+    }
+
+    /// The application's share of the allowance, for the truncating
+    /// applications that take one.
+    fn share(&self) -> Option<f64> {
+        match self {
+            Self::Certified { share, .. } | Self::Isometric { share, .. } => Some(*share),
+            Self::Exact | Self::Measured(_) => None,
         }
     }
 }
@@ -528,6 +595,9 @@ pub struct MergeRefineReport {
     /// bound stays conservative. For [`OperatorApplication::Certified`] the
     /// application error is the sum of the leaves' certified bounds, so it is
     /// proved rather than measured; the rest of the bound is still measured.
+    /// For [`OperatorApplication::Isometric`] it is the sum of the leaves'
+    /// overlap-measured errors, which exclude the operator's own isometry
+    /// defect.
     /// Under [`OperatorApplication::Exact`], the uniform scheduler leaves
     /// Stage 0 leaf operator truncation unmeasured
     /// (`application_error_bound == None` when Stage 0 truncates, `Some(0.0)`
@@ -1771,9 +1841,16 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 /// [`PartitionedTreeTNError::InvalidOptions`]
 /// again when the measured application error of
 /// [`OperatorApplication::Measured`] already exceeds the allowance, for a
-/// [`OperatorApplication::Certified`] share outside `(0, 1]`, for a certified
-/// application on a state that is not a chain, and for a certified leaf that
-/// cannot meet its budget even at full rank;
+/// [`OperatorApplication::Certified`] or [`OperatorApplication::Isometric`]
+/// share outside `(0, 1]`, for a certified application on a state that is not a
+/// chain, for a certified leaf that cannot meet its budget even at full rank,
+/// and for an isometric application whose options are not Fit or whose subset
+/// is not declared unitary;
+/// [`PartitionedTreeTNError::TreeTN`], before any application, when an
+/// isometric application's [`ApplyOptions`] fail
+/// [`ApplyOptions::validate`] (a zero bond cap or an invalid SVD threshold);
+/// [`PartitionedTreeTNError::IsometricBudgetUnreachable`] when an isometric
+/// leaf misses its budget after its retries;
 /// [`PartitionedTreeTNError::RefinementTooLarge`] when the varying spectator
 /// coordinate grid exceeds the work or term limit (before tensor operations);
 /// [`PartitionedTreeTNError::ResourceLimit`] when its refined leaf count exceeds
@@ -1894,7 +1971,7 @@ where
         &'a LinearOperator<IdxTensor, OperatorV>,
         &'a SubsetOperatorOptions,
     ),
-    CertifiedProduct(
+    Product(
         &'a [(&'a LinearOperator<IdxTensor, OperatorV>, &'a [DynIndex])],
         &'a SubsetOperatorOptions,
     ),
@@ -1941,10 +2018,25 @@ where
     OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     validate_tolerance(tolerance)?;
-    if let OperatorApplication::Certified { share, .. } = options.application {
+    if let Some(share) = options.application.share() {
         if !(share > 0.0 && share <= 1.0) {
             return Err(invalid(
-                "the certified application's share of the allowance must lie in (0, 1]",
+                "the certified or isometric application's share of the allowance must lie in (0, 1]",
+            ));
+        }
+    }
+    if let OperatorApplication::Isometric {
+        options: apply_options,
+        ..
+    } = &options.application
+    {
+        validate_isometric_options(apply_options)?;
+        let subset = match &operators {
+            SubsetOperators::Single(_, subset) | SubsetOperators::Product(_, subset) => subset,
+        };
+        if !subset.unitary {
+            return Err(invalid(
+                "OperatorApplication::Isometric requires SubsetOperatorOptions::unitary = true, which asserts the isometry",
             ));
         }
     }
@@ -2048,6 +2140,14 @@ where
             memory_limit: *memory_limit,
             tolerance,
         },
+        OperatorApplication::Isometric {
+            options: apply_options,
+            share,
+        } => LeafApplication::Isometric {
+            options: apply_options,
+            share: *share,
+            tolerance,
+        },
     };
     let prepared = match (&mut *execution_route, operators) {
         (ScheduleExecution::Session(session), SubsetOperators::Single(operator, subset)) => {
@@ -2060,17 +2160,16 @@ where
                 session,
             )?
         }
-        (
-            ScheduleExecution::Session(session),
-            SubsetOperators::CertifiedProduct(factors, subset),
-        ) => preimage.prepare_certified_product_images_on_session(
-            center,
-            factors,
-            selection,
-            subset,
-            application,
-            session,
-        )?,
+        (ScheduleExecution::Session(session), SubsetOperators::Product(factors, subset)) => {
+            preimage.prepare_product_images_on_session(
+                center,
+                factors,
+                selection,
+                subset,
+                application,
+                session,
+            )?
+        }
         (ScheduleExecution::Lanes(lanes), SubsetOperators::Single(operator, subset)) => preimage
             .prepare_subset_images_on_lanes(
                 center,
@@ -2081,8 +2180,8 @@ where
                 options.max_parallel_leaf_applications,
                 lanes,
             )?,
-        (ScheduleExecution::Lanes(lanes), SubsetOperators::CertifiedProduct(factors, subset)) => {
-            preimage.prepare_certified_product_images_on_lanes(
+        (ScheduleExecution::Lanes(lanes), SubsetOperators::Product(factors, subset)) => preimage
+            .prepare_product_images_on_lanes(
                 center,
                 factors,
                 selection,
@@ -2090,8 +2189,7 @@ where
                 application,
                 options.max_parallel_leaf_applications,
                 lanes,
-            )?
-        }
+            )?,
     };
     let finish = ScheduleFinish {
         prepared,
@@ -3050,9 +3148,7 @@ mod uniform;
 pub use parallel::schedule_merge_refine_on_lanes;
 use parallel::ScheduleExecution;
 
-pub use product::{
-    schedule_merge_refine_certified_product, schedule_merge_refine_certified_product_on_lanes,
-};
+pub use product::{schedule_merge_refine_product, schedule_merge_refine_product_on_lanes};
 
 pub use uniform::{
     schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes, AxisOrder, MergeBudget,

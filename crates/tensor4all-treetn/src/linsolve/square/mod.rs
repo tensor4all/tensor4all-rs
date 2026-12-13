@@ -649,6 +649,7 @@ fn residual_apply_options_for<V>(check: &crate::ResidualCheck) -> ApplyOptions<V
         crate::ResidualCheck::Full { apply } => ApplyOptions {
             method: apply.method,
             max_bond_dim: apply.max_bond_dim,
+            initial_max_bond_dim: apply.initial_max_bond_dim,
             svd_policy: apply.svd_policy,
             qr_rtol: apply.qr_rtol,
             nfullsweeps: apply.nfullsweeps,

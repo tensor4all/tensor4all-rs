@@ -37,8 +37,10 @@ mod state_network;
 pub(crate) use apply::apply_linear_operator_on_session;
 pub use apply::{
     apply_linear_operator, apply_linear_operator_to_indices,
-    apply_linear_operator_to_indices_on_session, apply_linear_operator_to_numbered_tags,
-    bind_linear_operator_indices, ApplyOptions, ArcLinearOperator,
+    apply_linear_operator_to_indices_on_session,
+    apply_linear_operator_to_indices_with_overlap_on_session,
+    apply_linear_operator_to_numbered_tags, bind_linear_operator_indices, ApplyOptions,
+    ArcLinearOperator,
 };
 pub use certified::{
     apply_linear_operator_certified, apply_linear_operator_certified_to_indices,

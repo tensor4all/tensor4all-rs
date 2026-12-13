@@ -26,9 +26,8 @@ use tensor4all_interpolativeqtt::{
 use tensor4all_partitionedtreetn::{
     adaptive_interpolation::{merge_sibling_patches, PatchErrorBound, SiblingPatchMergeOptions},
     reconstruction::{
-        schedule_merge_refine_certified_product_on_lanes, CoordinateGroup, MergePolicy,
-        MergeRefineResult, OperatorApplication, ReconstructionTarget, ReconstructionTolerance,
-        SubsetOperatorOptions,
+        schedule_merge_refine_product_on_lanes, CoordinateGroup, MergePolicy, MergeRefineResult,
+        OperatorApplication, ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
     },
     PartitionedTreeTN, Projector, SubDomainTreeTN, TenferroLanes,
 };
@@ -37,12 +36,14 @@ use tensor4all_quanticstransform::{
     FourierOptions, PatchedFourierOptions,
 };
 use tensor4all_tensorbackend::{CpuBackend, CpuEngine, CpuExecutionContext};
-use tensor4all_treetn::{SiteIndexNetwork, SplitOptions, TreeTN};
+use tensor4all_treetn::{ApplyOptions, SiteIndexNetwork, SplitOptions, TreeTN};
 
 const DEGREE: usize = 8;
 const RTOL: f64 = 1e-4;
 const MEMORY_LIMIT: usize = 512 << 20;
 const LEAF_SHARE: f64 = 0.5;
+/// Level-0 leaf applications the `bench` command accepts.
+const APPLICATIONS: [&str; 2] = ["certified", "isometric"];
 const PI: f64 = std::f64::consts::PI;
 
 fn green(x: &[f64], temperature: f64) -> Complex64 {
@@ -436,6 +437,7 @@ fn bench(
     dir: &Path,
     lanes_count: usize,
     mode: &str,
+    application: &str,
     signature: &Path,
     split_depth: Option<usize>,
 ) -> Result<()> {
@@ -444,6 +446,7 @@ fn bench(
         ["full", "frontend-leaf", "product-leaf"].contains(&mode),
         "invalid mode"
     );
+    ensure!(APPLICATIONS.contains(&application), "invalid application");
     let (state, sites, metadata) = load_fixture(dir)?;
     let bits = metadata["bits"].as_u64().context("missing bits")? as usize;
     let axes: Vec<Vec<DynIndex>> = (0..2)
@@ -457,9 +460,14 @@ fn bench(
         ..Default::default()
     };
     options.merge_refine.merge_policy = MergePolicy::Tolerance;
-    options.merge_refine.application = OperatorApplication::Certified {
-        share: LEAF_SHARE,
-        memory_limit: MEMORY_LIMIT,
+    options.merge_refine.application = if application == "isometric" {
+        // Fit from a zip-up start; the leaf budget sets the SVD threshold.
+        OperatorApplication::isometric(ApplyOptions::fit(), LEAF_SHARE)
+    } else {
+        OperatorApplication::Certified {
+            share: LEAF_SHARE,
+            memory_limit: MEMORY_LIMIT,
+        }
     };
     options.merge_refine.max_parallel_leaf_applications = NonZeroUsize::new(lanes_count);
     // Some(2) is the shallow four-corner output layout of tensor4all-meta#184.
@@ -483,7 +491,7 @@ fn bench(
         ];
         let mut schedule = options.merge_refine.clone();
         schedule.coordinate_groups = Some(axes.iter().cloned().map(CoordinateGroup::new).collect());
-        schedule_merge_refine_certified_product_on_lanes(
+        schedule_merge_refine_product_on_lanes(
             &mut lanes,
             &preimage,
             &0,
@@ -517,7 +525,7 @@ fn bench(
         "{}",
         json!({
             "bits": bits, "temperature": metadata["temperature"], "patches": state.len(),
-            "lanes": lanes_count, "mode": mode, "split_depth": split_depth,
+            "lanes": lanes_count, "mode": mode, "application": application, "split_depth": split_depth,
             "qft_seconds": seconds,
             "report_debug": format!("{:?}", result.report()),
             "reference_scale_bits": result.report().reference_scale.to_bits(),
@@ -534,8 +542,12 @@ fn main() -> Result<()> {
     match args.as_slice() {
         [command, dir, bits, temperature] if command == "prepare" => prepare(Path::new(dir), bits.parse()?, temperature.parse()?),
         [command, dir] if command == "validate" => validate_fixture(Path::new(dir)),
-        [command, dir, lanes, mode, signature] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, Path::new(signature), None),
-        [command, dir, lanes, mode, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, Path::new(signature), Some(split.parse()?)),
-        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T | validate DIR | bench DIR LANES full|frontend-leaf|product-leaf SIGNATURE [SPLIT_DEPTH]")),
+        // `[certified|isometric]` is optional before SIGNATURE and `[SPLIT_DEPTH]`
+        // after it; six arguments are told apart by the fifth.
+        [command, dir, lanes, mode, signature] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), None),
+        [command, dir, lanes, mode, application, signature] if command == "bench" && APPLICATIONS.contains(&application.as_str()) => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), None),
+        [command, dir, lanes, mode, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), Some(split.parse()?)),
+        [command, dir, lanes, mode, application, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), Some(split.parse()?)),
+        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T | validate DIR | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric] SIGNATURE [SPLIT_DEPTH]")),
     }
 }
