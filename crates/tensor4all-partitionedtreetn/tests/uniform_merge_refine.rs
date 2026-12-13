@@ -1173,6 +1173,36 @@ fn uniform_rejects_ignored_adaptive_knobs() {
 }
 
 #[test]
+fn uniform_on_lanes_rejects_nonserial_multilane_engines() {
+    let sites: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let state = build_chain_state::<f64>(&sites, 1);
+    let op = build_hadamard_mpo::<f64>(2);
+    let partition = uniform_partition(&state, &sites);
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).unwrap();
+    let threaded = CpuEngine::new(tenferro_cpu::Pool::builder().threads(2).build().unwrap());
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), threaded]).unwrap();
+    let err = schedule_merge_refine_uniform_on_lanes(
+        &mut lanes,
+        &preimage,
+        &0,
+        &op,
+        &sites,
+        &SubsetOperatorOptions { unitary: true },
+        &UniformMergeRefineOptions::default(),
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        PartitionedTreeTNError::InvalidOptions {
+            operation: "schedule_merge_refine_uniform_on_lanes",
+            reason: "parallel merge-refine requires serial CPU engines (num_threads() == 1) on every lane",
+        }
+    ));
+}
+
+#[test]
 fn uniform_options_validate_for_axes_matches_scheduler_rules() {
     let default_opts = UniformMergeRefineOptions::<usize>::default();
     assert!(default_opts.validate_for_axes(&[3, 2]).is_ok());

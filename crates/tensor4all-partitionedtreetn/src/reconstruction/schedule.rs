@@ -264,6 +264,9 @@ pub struct MergeRefineOptions<V> {
     /// leaf; it is not an aggregate limit. The same bound applies to the
     /// sibling-pair merges of a level batched on lanes (see
     /// [`schedule_merge_refine_on_lanes`]). Serial schedules ignore this field.
+    /// All merge-refine `_on_lanes` entries require serial CPU engines
+    /// (`num_threads() == 1`) on every lane when more than one lane is supplied,
+    /// regardless of this limit. A single lane may use a threaded engine.
     pub max_parallel_leaf_applications: Option<NonZeroUsize>,
     /// Optional maximum output-prefix depth per coordinate group, default `None`.
     ///
