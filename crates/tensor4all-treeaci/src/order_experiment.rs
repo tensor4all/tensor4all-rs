@@ -29,6 +29,7 @@ where
         options,
         true,
         None,
+        &crate::local_update::RetainedPivots::default(),
         operator,
         exec,
     )?;

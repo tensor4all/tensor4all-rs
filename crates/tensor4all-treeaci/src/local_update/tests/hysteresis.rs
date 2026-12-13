@@ -48,6 +48,7 @@ fn verify<T: crate::TreeAciScalar + std::fmt::Debug>(phase: T, rounding: f64) {
                 &options,
                 left_orthogonal,
                 previous_rank,
+                &crate::local_update::RetainedPivots::default(),
                 &mut |_: crate::TreeElementwiseBatch<'_, T>, output: &mut [T]| {
                     output.copy_from_slice(&target);
                     Ok(())

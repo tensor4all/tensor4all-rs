@@ -311,6 +311,7 @@ fn incomplete_commit_metadata_is_rejected_before_staging() {
         &options,
         true,
         None,
+        &crate::local_update::RetainedPivots::default(),
         &mut identity,
         &mut crate::exec::Exec::Global,
     )
@@ -397,4 +398,189 @@ fn rank_hysteresis_rejects_an_unknown_edge_before_any_update() {
         })
     ));
     assert_eq!(state.generation, generation_before);
+}
+
+/// A three-site chain of bond dimension 2, exactly representable at rank 2.
+fn chain_tree() -> TreeTN<IdxTensor, usize> {
+    let sites: Vec<_> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let bonds: Vec<_> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let first = IdxTensor::from_dense(
+        vec![sites[0].clone(), bonds[0].clone()],
+        vec![1.0, 2.0, 0.5, -1.0],
+    )
+    .unwrap();
+    let middle = IdxTensor::from_dense(
+        vec![bonds[0].clone(), sites[1].clone(), bonds[1].clone()],
+        vec![1.0, 0.3, -2.0, 0.7, 0.2, 1.5, 0.9, -0.4],
+    )
+    .unwrap();
+    let last = IdxTensor::from_dense(
+        vec![bonds[1].clone(), sites[2].clone()],
+        vec![1.0, -0.5, 3.0, 2.0],
+    )
+    .unwrap();
+    TreeTN::from_tensors(vec![first, middle, last], vec![0, 1, 2]).unwrap()
+}
+
+fn identity_operator(
+    batch: crate::TreeElementwiseBatch<'_, f64>,
+    output: &mut [f64],
+) -> crate::Result<()> {
+    for (point, value) in output.iter_mut().enumerate() {
+        *value = batch.get(0, point)?;
+    }
+    Ok(())
+}
+
+/// The directed edge of the chain whose source has an incoming edge, and that
+/// incoming edge: its grid depends on a neighbour's candidate set.
+fn inner_directed_edge(state: &TreeAciState<'_, f64, usize>) -> (usize, usize) {
+    state
+        .problem
+        .directed_edges
+        .iter()
+        .enumerate()
+        .find_map(|(id, edge)| {
+            edge.incoming_to_from
+                .first()
+                .map(|&incoming| (id, incoming))
+        })
+        .unwrap()
+}
+
+/// Sweeps every directed edge once, so each edge holds committed pivots.
+fn sweep_once(state: &mut TreeAciState<'_, f64, usize>, options: &TreeAciOptions<usize>) {
+    for forward in 0..state.problem.directed_edges.len() {
+        update_edge_transaction(
+            state,
+            forward,
+            options,
+            true,
+            false,
+            &mut identity_operator,
+            &mut crate::exec::Exec::Global,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn retained_pivots_are_the_current_pivots_outside_the_grid() {
+    let options = TreeAciOptions {
+        retain_pivots: true,
+        ..TreeAciOptions::default()
+    };
+    let inputs = vec![chain_tree()];
+    let mut state = TreeAciState::<f64, usize>::initialize(&inputs, &options).unwrap();
+    sweep_once(&mut state, &options);
+    let (forward, incoming) = inner_directed_edge(&state);
+
+    // Freshly swept, the pivots of `forward` are rows of its grid.
+    let retained = super::retained_pivots(&state, forward, &options).unwrap();
+    assert!(retained.rows.is_empty());
+
+    // A neighbour that drops the incoming sample of a pivot moves that pivot
+    // out of the grid; it is then offered again, with its arena ID.
+    let pivot_ids = if forward % 2 == 0 {
+        state.pivots.forward_ids(forward / 2)
+    } else {
+        state.pivots.reverse_ids(forward / 2)
+    };
+    let dropped_pivot = pivot_ids[0];
+    let dropped_child = state
+        .sample_arena
+        .record(forward, dropped_pivot)
+        .unwrap()
+        .incoming[0]
+        .1;
+    state.candidates.ids[incoming].retain(|&id| id != dropped_child);
+    assert!(!state.candidates.ids[incoming].is_empty());
+    let retained = super::retained_pivots(&state, forward, &options).unwrap();
+    let expected: Vec<_> = pivot_ids
+        .iter()
+        .copied()
+        .filter(|&id| {
+            state.sample_arena.record(forward, id).unwrap().incoming[0].1 == dropped_child
+        })
+        .collect();
+    assert_eq!(
+        retained.rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        expected
+    );
+    for (id, sample) in &retained.rows {
+        assert_eq!(state.sample_arena.record(forward, *id).unwrap(), sample);
+    }
+
+    let retained = super::retained_pivots(&state, forward, &TreeAciOptions::default()).unwrap();
+    assert!(retained.rows.is_empty() && retained.cols.is_empty());
+}
+
+#[test]
+fn retained_pivot_search_returns_grid_factors_that_reproduce_the_grid() {
+    let options = TreeAciOptions {
+        retain_pivots: true,
+        ..TreeAciOptions::default()
+    };
+    let inputs = vec![chain_tree()];
+    let mut state = TreeAciState::<f64, usize>::initialize(&inputs, &options).unwrap();
+    sweep_once(&mut state, &options);
+    let (forward, incoming) = inner_directed_edge(&state);
+    let pivot_ids = if forward % 2 == 0 {
+        state.pivots.forward_ids(forward / 2)
+    } else {
+        state.pivots.reverse_ids(forward / 2)
+    };
+    let dropped_child = state
+        .sample_arena
+        .record(forward, pivot_ids[0])
+        .unwrap()
+        .incoming[0]
+        .1;
+    state.candidates.ids[incoming].retain(|&id| id != dropped_child);
+    let retained = super::retained_pivots(&state, forward, &options).unwrap();
+    assert!(!retained.rows.is_empty());
+
+    let proposal = crate::local_update::materialize_and_factor_edge(
+        state.inputs,
+        &state.problem,
+        &state.candidates,
+        &state.input_frames,
+        forward,
+        &options,
+        true,
+        None,
+        &retained,
+        &mut identity_operator,
+        &mut crate::exec::Exec::Global,
+    )
+    .unwrap();
+    let grid = crate::local_update::enumerate_candidates(
+        &state.problem,
+        &state.candidates,
+        forward,
+        "candidate rows",
+        usize::MAX,
+    )
+    .unwrap();
+    // The search covers the grid and the retained rows; the factor the core is
+    // built from keeps only the grid.
+    assert_eq!(proposal.row_count, grid.len() + retained.rows.len());
+    assert_eq!(proposal.left.nrows(), grid.len());
+
+    // The rank-2 chain is exact, so the grid factors reproduce every grid
+    // entry of the sampled local matrix.
+    let rows = proposal.row_count;
+    let rank = proposal.left.ncols();
+    let left = proposal.left.as_col_major_slice();
+    let right = proposal.right.as_col_major_slice();
+    let mut worst = 0.0_f64;
+    for col in 0..proposal.right.ncols() {
+        for row in 0..proposal.left.nrows() {
+            let approx: f64 = (0..rank)
+                .map(|k| left[row + grid.len() * k] * right[k + rank * col])
+                .sum();
+            worst = worst.max((approx - proposal.local_values[row + rows * col]).abs());
+        }
+    }
+    assert!(worst < 1e-12, "max grid reconstruction error {worst:e}");
 }

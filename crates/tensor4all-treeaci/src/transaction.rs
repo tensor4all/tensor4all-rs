@@ -3,7 +3,7 @@
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
 
 use crate::{
-    local_update::{materialize_and_factor_edge, LocalUpdateResult},
+    local_update::{materialize_and_factor_edge, LocalUpdateResult, RetainedPivots},
     problem::DirectedEdgeId,
     state::TreeAciState,
     unit_vertex::expand_unit_vertices,
@@ -51,25 +51,29 @@ where
     // Across a unit vertex or locally fixed junction, the commit reads an
     // expanded candidate set for this proposal (#1435), then cuts it back.
     let expansion = expand_unit_vertices(state, forward, options, exec)?;
-    let committed = materialize_and_factor_edge(
-        state.inputs,
-        &state.problem,
-        &state.candidates,
-        &state.input_frames,
-        forward,
-        options,
-        left_orthogonal,
-        previous_rank,
-        operator,
-        exec,
-    )
-    .and_then(|proposal| {
-        #[cfg(test)]
-        crate::state::profile_debug_stats::record(|stats| {
-            stats.proposals += proposal_started.elapsed();
+    let committed = retained_pivots(state, forward, options)
+        .and_then(|retained| {
+            materialize_and_factor_edge(
+                state.inputs,
+                &state.problem,
+                &state.candidates,
+                &state.input_frames,
+                forward,
+                options,
+                left_orthogonal,
+                previous_rank,
+                &retained,
+                operator,
+                exec,
+            )
+        })
+        .and_then(|proposal| {
+            #[cfg(test)]
+            crate::state::profile_debug_stats::record(|stats| {
+                stats.proposals += proposal_started.elapsed();
+            });
+            commit_edge_proposal(state, forward, proposal, exec)
         });
-        commit_edge_proposal(state, forward, proposal, exec)
-    });
     match (committed, expansion) {
         (Ok(report), Some(expansion)) => {
             expansion.finish(state);
@@ -78,6 +82,91 @@ where
         (Err(error), Some(expansion)) => Err(error.after_rollback(expansion.abandon(state))),
         (committed, None) => committed,
     }
+}
+
+/// The current pivots of `forward`'s edge that its local matrix grid does not
+/// already hold, as extra rows (samples of `forward`) and columns (samples of
+/// its reverse), or none when [`TreeAciOptions::retain_pivots`] is off (#1273).
+///
+/// A pivot sample is in the grid exactly when each of its incoming samples is
+/// in the current candidate set of that incoming edge; its local coordinate is
+/// always in range. The test reads `state.candidates` as this update will, so
+/// it must run after any unit-vertex expansion.
+///
+/// # Errors
+///
+/// Returns [`TreeAciError::InternalInvariant`] for an unknown edge or a pivot
+/// that its directed arena does not retain.
+pub(crate) fn retained_pivots<T: TreeAciScalar, V: TreeAciNode>(
+    state: &TreeAciState<'_, T, V>,
+    forward: DirectedEdgeId,
+    options: &TreeAciOptions<V>,
+) -> Result<RetainedPivots> {
+    if !options.retain_pivots {
+        return Ok(RetainedPivots::default());
+    }
+    let reverse = state
+        .problem
+        .directed_edges
+        .get(forward)
+        .ok_or(TreeAciError::InternalInvariant {
+            message: "pivot retention references an unknown directed edge",
+        })?
+        .reverse;
+    let edge_number = forward / 2;
+    if state.pivots.per_edge.get(edge_number).is_none() {
+        return Err(TreeAciError::InternalInvariant {
+            message: "pivot retention references an edge without pivot pairs",
+        });
+    }
+    let (row_ids, col_ids) = if forward.is_multiple_of(2) {
+        (
+            state.pivots.forward_ids(edge_number),
+            state.pivots.reverse_ids(edge_number),
+        )
+    } else {
+        (
+            state.pivots.reverse_ids(edge_number),
+            state.pivots.forward_ids(edge_number),
+        )
+    };
+    let outside_grid = |side: DirectedEdgeId, ids: Vec<crate::samples::SampleId>| {
+        let incoming_sets =
+            state.problem.directed_edges[side]
+                .incoming_to_from
+                .iter()
+                .map(|&incoming| {
+                    let ids = state.candidates.ids.get(incoming).ok_or(
+                        TreeAciError::InternalInvariant {
+                            message: "candidate sets are missing an incoming directed edge",
+                        },
+                    )?;
+                    Ok((
+                        incoming,
+                        ids.iter()
+                            .copied()
+                            .collect::<std::collections::HashSet<_>>(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+        let mut kept = Vec::new();
+        for id in ids {
+            let sample = state.sample_arena.record(side, id)?;
+            let in_grid = sample.incoming.iter().all(|(edge, child)| {
+                incoming_sets
+                    .iter()
+                    .any(|(incoming, set)| incoming == edge && set.contains(child))
+            });
+            if !in_grid {
+                kept.push((id, sample.clone()));
+            }
+        }
+        Ok::<_, TreeAciError>(kept)
+    };
+    Ok(RetainedPivots {
+        rows: outside_grid(forward, row_ids)?,
+        cols: outside_grid(reverse, col_ids)?,
+    })
 }
 
 fn commit_edge_proposal<T: TreeAciScalar, V: TreeAciNode>(

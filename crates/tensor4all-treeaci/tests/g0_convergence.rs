@@ -151,3 +151,30 @@ fn refused_stop_at_a_saturated_edge_keeps_sweeping() -> g0::TestResult<()> {
 // The r=9 sibling witness of this file's regression lives in
 // `heavy_g0_convergence.rs`: it needs ~23 minutes in the `ci` profile, so it runs
 // from the scheduled heavy-tests workflow instead of on every push.
+
+/// With pivot retention on (#1273), the G0 runs still converge and meet the
+/// same dense error bound as without it.
+#[test]
+fn low_temperature_g0_with_retained_pivots() -> g0::TestResult<()> {
+    let r = 4;
+    for mode in ["cttn", "swap", "nblock"] {
+        let (sites, inputs) = g0::fixture(r, mode)?;
+        let expected = expected_g0(r, &sites)?;
+        let options = tensor4all_treeaci::TreeAciOptions {
+            retain_pivots: true,
+            ..g0::options()
+        };
+        let result = tree_elementwise_batched(g0::operator, &inputs, &options)?;
+        assert_eq!(
+            result.termination,
+            TreeAciTermination::Converged,
+            "mode={mode}"
+        );
+        let error = result.tree.to_dense()?.sub(&expected)?.maxabs()?;
+        assert!(
+            error <= options.tolerance * options.global_tolerance_margin,
+            "mode={mode}, max absolute residual={error:e}"
+        );
+    }
+    Ok(())
+}

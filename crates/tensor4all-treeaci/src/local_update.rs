@@ -11,7 +11,7 @@ use crate::{
     frames::InputFrameStore,
     problem::{enforce_limit, DirectedEdgeId, PreparedTreeProblem},
     rank_hysteresis::{kept_rank, RANK_HYSTERESIS_FACTOR},
-    samples::{CandidateSets, ComponentSample},
+    samples::{CandidateSets, ComponentSample, SampleId},
     Result, TreeAciError, TreeAciNode, TreeAciOptions, TreeAciScalar, TreeElementwiseBatch,
 };
 
@@ -27,6 +27,38 @@ pub(crate) struct LocalUpdateResult<T> {
     pub(crate) col_count: usize,
     #[cfg(test)]
     pub(crate) local_values: Vec<T>,
+}
+
+/// An edge's current pivots, offered as extra rows and columns of its local
+/// matrix after the candidate grid (#1273).
+///
+/// Each entry is an interned sample of the side's directed edge, so its frame
+/// is already stored and costs no contraction. The entries take part in the
+/// pivot search only: the factors are cut back to the grid before the cores
+/// are written. An entry must not also be a grid sample.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RetainedPivots {
+    /// Samples of the forward directed edge: extra rows.
+    pub(crate) rows: Vec<(SampleId, ComponentSample)>,
+    /// Samples of the reverse directed edge: extra columns.
+    pub(crate) cols: Vec<(SampleId, ComponentSample)>,
+}
+
+impl RetainedPivots {
+    /// Logical bytes of the extra candidate records, charged like the grid's.
+    fn metadata_bytes(&self) -> Option<usize> {
+        self.rows
+            .iter()
+            .chain(&self.cols)
+            .try_fold(0usize, |bytes, (_, sample)| {
+                sample
+                    .incoming
+                    .len()
+                    .checked_mul(size_of::<(DirectedEdgeId, SampleId)>())
+                    .and_then(|pairs| pairs.checked_add(size_of::<ComponentSample>()))
+                    .and_then(|record| bytes.checked_add(record))
+            })
+    }
 }
 
 /// Converts a local matrix between sampled-output units and the units used by
@@ -74,13 +106,19 @@ impl LocalMatrixScale {
 /// before any of its values is evaluated.
 ///
 /// Rows are the source node's local coordinate times the candidate sets of
-/// its other incoming bonds; columns are the same for the target node. The
-/// plan depends only on the candidate sets, so two trees evaluated on the same
-/// candidates (the inputs and the output) share one shape.
+/// its other incoming bonds; columns are the same for the target node. These
+/// grids come first; the retained pivots of [`RetainedPivots`], if any, follow
+/// them. The plan depends only on the candidate sets and the retained pivots,
+/// so two trees evaluated on the same candidates (the inputs and the output)
+/// share one shape.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LocalMatrixPlan {
     forward: DirectedEdgeId,
     reverse: DirectedEdgeId,
+    /// Rows and columns of the candidate grid, before the retained pivots.
+    grid_row_count: usize,
+    grid_col_count: usize,
+    /// All rows and columns, retained pivots included.
     pub(crate) row_count: usize,
     pub(crate) col_count: usize,
     pub(crate) point_count: usize,
@@ -100,6 +138,7 @@ pub(crate) struct LocalMatrixPlan {
 /// * `held_bytes` - bytes the caller keeps live while these values are
 ///   evaluated, charged on top of the evaluation's own buffers. `0` for a
 ///   commit.
+/// * `retained` - pivots appended after the grid; empty for none.
 ///
 /// # Errors
 ///
@@ -107,6 +146,7 @@ pub(crate) struct LocalMatrixPlan {
 /// [`TreeAciError::ResourceLimit`] when a candidate, element or working-byte
 /// limit is exceeded, and [`TreeAciError::SizeOverflow`] or
 /// [`TreeAciError::InternalInvariant`] on inconsistent metadata.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_local_matrix<T, V>(
     inputs: &[TreeTN<IdxTensor, V>],
     problem: &PreparedTreeProblem<V>,
@@ -115,6 +155,7 @@ pub(crate) fn plan_local_matrix<T, V>(
     forward: DirectedEdgeId,
     options: &TreeAciOptions<V>,
     held_bytes: usize,
+    retained: &RetainedPivots,
 ) -> Result<LocalMatrixPlan>
 where
     T: TreeAciScalar,
@@ -146,16 +187,30 @@ where
         "candidate columns",
         options.max_candidate_cols,
     )?;
-    let metadata_bytes =
-        row_layout
-            .bytes
-            .checked_add(col_layout.bytes)
-            .ok_or(TreeAciError::SizeOverflow {
-                context: "local candidate metadata bytes",
-            })?;
+    let metadata_bytes = row_layout
+        .bytes
+        .checked_add(col_layout.bytes)
+        .and_then(|bytes| bytes.checked_add(retained.metadata_bytes()?))
+        .ok_or(TreeAciError::SizeOverflow {
+            context: "local candidate metadata bytes",
+        })?;
     enforce_limit("working bytes", metadata_bytes, options.max_working_bytes)?;
-    let row_count = row_layout.count;
-    let col_count = col_layout.count;
+    let grid_row_count = row_layout.count;
+    let grid_col_count = col_layout.count;
+    let row_count =
+        grid_row_count
+            .checked_add(retained.rows.len())
+            .ok_or(TreeAciError::SizeOverflow {
+                context: "candidate rows",
+            })?;
+    let col_count =
+        grid_col_count
+            .checked_add(retained.cols.len())
+            .ok_or(TreeAciError::SizeOverflow {
+                context: "candidate columns",
+            })?;
+    enforce_limit("candidate rows", row_count, options.max_candidate_rows)?;
+    enforce_limit("candidate columns", col_count, options.max_candidate_cols)?;
     let point_count = row_count
         .checked_mul(col_count)
         .ok_or(TreeAciError::SizeOverflow {
@@ -221,6 +276,8 @@ where
     Ok(LocalMatrixPlan {
         forward,
         reverse,
+        grid_row_count,
+        grid_col_count,
         row_count,
         col_count,
         point_count,
@@ -240,6 +297,7 @@ pub(crate) fn materialize_and_factor_edge<T, V, F>(
     options: &TreeAciOptions<V>,
     left_orthogonal: bool,
     previous_rank: Option<usize>,
+    retained: &RetainedPivots,
     operator: &mut F,
     exec: &mut crate::exec::Exec<'_, '_>,
 ) -> Result<LocalUpdateResult<T>>
@@ -250,8 +308,12 @@ where
 {
     #[cfg(test)]
     let preparation_started = std::time::Instant::now();
-    let plan = plan_local_matrix(inputs, problem, candidates, frames, forward, options, 0)?;
+    let plan = plan_local_matrix(
+        inputs, problem, candidates, frames, forward, options, 0, retained,
+    )?;
     let LocalMatrixPlan {
+        grid_row_count,
+        grid_col_count,
         row_count,
         col_count,
         input_value_elements,
@@ -303,8 +365,9 @@ where
     crate::state::profile_debug_stats::record(|stats| {
         stats.local_preparation += preparation_started.elapsed();
     });
-    let (row_candidates, col_candidates, local_values) =
-        evaluate_local_matrix(inputs, problem, candidates, frames, &plan, operator, exec)?;
+    let (row_candidates, col_candidates, local_values) = evaluate_local_matrix(
+        inputs, problem, candidates, frames, &plan, retained, operator, exec,
+    )?;
     let sampled_scale = local_values.iter().copied().fold(0.0_f64, |scale, value| {
         scale.max(tensor4all_core::Scalar::abs_val(value))
     });
@@ -369,6 +432,8 @@ where
     };
     let row_samples = select_pivot_samples(row_indices, &row_candidates)?;
     let col_samples = select_pivot_samples(col_indices, &col_candidates)?;
+    // Retained pivots take part in the search only: the cores keep the grid.
+    let (left, right) = restrict_to_grid(left, right, grid_row_count, grid_col_count)?;
     Ok(LocalUpdateResult {
         row_samples,
         col_samples,
@@ -399,6 +464,7 @@ pub(crate) fn local_input_values<T, V>(
     plan: &LocalMatrixPlan,
     row_candidates: &[ComponentSample],
     col_candidates: &[ComponentSample],
+    retained: &RetainedPivots,
     exec: &mut crate::exec::Exec<'_, '_>,
 ) -> Result<Vec<T>>
 where
@@ -408,6 +474,8 @@ where
     let LocalMatrixPlan {
         forward,
         reverse,
+        grid_row_count,
+        grid_col_count,
         row_count,
         col_count,
         point_count,
@@ -415,7 +483,11 @@ where
         reserved_bytes,
         ..
     } = *plan;
-    if row_candidates.len() != row_count || col_candidates.len() != col_count {
+    if row_candidates.len() != grid_row_count
+        || col_candidates.len() != grid_col_count
+        || retained.rows.len() != row_count - grid_row_count
+        || retained.cols.len() != col_count - grid_col_count
+    {
         return Err(TreeAciError::InternalInvariant {
             message: "local matrix candidates disagree with their plan",
         });
@@ -467,8 +539,8 @@ where
             let pack_started = std::time::Instant::now();
             let bond_dim = row_input_frames.bond_dim();
             if col_input_frames.bond_dim() != bond_dim
-                || row_input_frames.candidate_count() != row_count
-                || col_input_frames.candidate_count() != col_count
+                || row_input_frames.candidate_count() != grid_row_count
+                || col_input_frames.candidate_count() != grid_col_count
             {
                 return Err(TreeAciError::InternalInvariant {
                     message: "packed input frames have inconsistent candidate dimensions",
@@ -491,7 +563,7 @@ where
                 });
                 let row_frames = row_input_frames.to_candidate_vecs();
                 let col_frames = col_input_frames.to_candidate_vecs();
-                let mut row_flat = Vec::with_capacity(row_count * bond_dim);
+                let mut row_flat = Vec::with_capacity(grid_row_count * bond_dim);
                 for bond in 0..bond_dim {
                     for frame in &row_frames {
                         row_flat.push(frame[bond]);
@@ -502,8 +574,8 @@ where
                     .flat_map(|frame| frame.iter().copied())
                     .collect::<Vec<_>>();
                 (
-                    Matrix::from_col_major_vec(row_count, bond_dim, row_flat),
-                    Matrix::from_col_major_vec(bond_dim, col_count, col_flat),
+                    Matrix::from_col_major_vec(grid_row_count, bond_dim, row_flat),
+                    Matrix::from_col_major_vec(bond_dim, grid_col_count, col_flat),
                 )
             } else {
                 crate::state::profile_debug_stats::record(|stats| {
@@ -519,6 +591,20 @@ where
             let row_candidate_matrix = row_input_frames.into_candidate_by_bond_matrix();
             #[cfg(not(test))]
             let col_bond_matrix = col_input_frames.into_bond_by_candidate_matrix();
+            let (row_candidate_matrix, col_bond_matrix) =
+                if retained.rows.is_empty() && retained.cols.is_empty() {
+                    (row_candidate_matrix, col_bond_matrix)
+                } else {
+                    append_retained_frames(
+                        frames,
+                        input,
+                        forward,
+                        reverse,
+                        retained,
+                        row_candidate_matrix,
+                        col_bond_matrix,
+                    )?
+                };
             #[cfg(test)]
             crate::state::profile_debug_stats::record(|stats| {
                 stats.local_frame_pack += pack_started.elapsed();
@@ -571,12 +657,14 @@ where
 /// # Errors
 ///
 /// Propagates [`local_input_values`] and operator failures.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_local_matrix<T, V, F>(
     inputs: &[TreeTN<IdxTensor, V>],
     problem: &PreparedTreeProblem<V>,
     candidates: &CandidateSets,
     frames: &InputFrameStore<T>,
     plan: &LocalMatrixPlan,
+    retained: &RetainedPivots,
     operator: &mut F,
     exec: &mut crate::exec::Exec<'_, '_>,
 ) -> Result<(Vec<ComponentSample>, Vec<ComponentSample>, Vec<T>)>
@@ -586,8 +674,10 @@ where
     F: for<'batch> FnMut(TreeElementwiseBatch<'batch, T>, &mut [T]) -> Result<()>,
 {
     let point_count = plan.point_count;
-    let row_candidates = materialize_candidates(problem, candidates, plan.forward, plan.row_count);
-    let col_candidates = materialize_candidates(problem, candidates, plan.reverse, plan.col_count);
+    let mut row_candidates =
+        materialize_candidates(problem, candidates, plan.forward, plan.grid_row_count);
+    let mut col_candidates =
+        materialize_candidates(problem, candidates, plan.reverse, plan.grid_col_count);
     let input_values = local_input_values(
         inputs,
         problem,
@@ -595,8 +685,11 @@ where
         plan,
         &row_candidates,
         &col_candidates,
+        retained,
         exec,
     )?;
+    row_candidates.extend(retained.rows.iter().map(|(_, sample)| sample.clone()));
+    col_candidates.extend(retained.cols.iter().map(|(_, sample)| sample.clone()));
     let batch = TreeElementwiseBatch::new(&input_values, inputs.len(), point_count)?;
     let mut local_values = vec![T::default(); point_count];
     #[cfg(test)]
@@ -653,6 +746,108 @@ pub(crate) fn reserved_working_bytes<T: TreeAciScalar>(
         .ok_or(TreeAciError::SizeOverflow {
             context: "local update working elements",
         })
+}
+
+/// Appends the stored frames of the retained pivots to one input's packed
+/// candidate frames: rows below the `grid x bond` row matrix, columns after
+/// the `bond x grid` column matrix.
+///
+/// # Errors
+///
+/// Returns [`TreeAciError::InternalInvariant`] when a retained sample has no
+/// stored frame or its frame length disagrees with the packed bond dimension.
+#[allow(clippy::too_many_arguments)]
+fn append_retained_frames<T: TreeAciScalar>(
+    frames: &InputFrameStore<T>,
+    input: usize,
+    forward: DirectedEdgeId,
+    reverse: DirectedEdgeId,
+    retained: &RetainedPivots,
+    rows: Matrix<T>,
+    cols: Matrix<T>,
+) -> Result<(Matrix<T>, Matrix<T>)> {
+    let bond_dim = rows.ncols();
+    let row_frames = retained
+        .rows
+        .iter()
+        .map(|&(sample, _)| frames.sample_frame(input, forward, sample))
+        .collect::<Result<Vec<_>>>()?;
+    let col_frames = retained
+        .cols
+        .iter()
+        .map(|&(sample, _)| frames.sample_frame(input, reverse, sample))
+        .collect::<Result<Vec<_>>>()?;
+    if cols.nrows() != bond_dim
+        || row_frames
+            .iter()
+            .chain(&col_frames)
+            .any(|frame| frame.len() != bond_dim)
+    {
+        return Err(TreeAciError::InternalInvariant {
+            message: "a retained pivot's stored frame disagrees with the packed bond dimension",
+        });
+    }
+    let grid_rows = rows.nrows();
+    let total_rows = grid_rows + row_frames.len();
+    let grid_values = rows.into_col_major_vec();
+    let mut row_values = Vec::with_capacity(total_rows * bond_dim);
+    for bond in 0..bond_dim {
+        row_values.extend_from_slice(&grid_values[bond * grid_rows..(bond + 1) * grid_rows]);
+        row_values.extend(row_frames.iter().map(|frame| frame[bond]));
+    }
+    let total_cols = cols.ncols() + col_frames.len();
+    let mut col_values = cols.into_col_major_vec();
+    col_values.reserve(col_frames.len() * bond_dim);
+    for frame in &col_frames {
+        col_values.extend_from_slice(frame);
+    }
+    Ok((
+        Matrix::from_col_major_vec(total_rows, bond_dim, row_values),
+        Matrix::from_col_major_vec(bond_dim, total_cols, col_values),
+    ))
+}
+
+/// Cuts LUCI factors over the grid and the retained pivots back to the grid:
+/// the first `grid_rows` rows of `left` and the first `grid_cols` columns of
+/// `right`. Every factor row (column) depends only on its own matrix row
+/// (column), so the restriction is the factorization of the grid with the
+/// same pivots, whichever side they were chosen from.
+///
+/// # Errors
+///
+/// Returns [`TreeAciError::InternalInvariant`] when a factor has fewer rows or
+/// columns than the grid.
+fn restrict_to_grid<T: TreeAciScalar>(
+    left: Matrix<T>,
+    right: Matrix<T>,
+    grid_rows: usize,
+    grid_cols: usize,
+) -> Result<(Matrix<T>, Matrix<T>)> {
+    let rank = left.ncols();
+    if left.nrows() < grid_rows || right.ncols() < grid_cols || right.nrows() != rank {
+        return Err(TreeAciError::InternalInvariant {
+            message: "local factors are smaller than the candidate grid",
+        });
+    }
+    let left = if left.nrows() == grid_rows {
+        left
+    } else {
+        let rows = left.nrows();
+        let values = left.as_col_major_slice();
+        let mut kept = Vec::with_capacity(grid_rows * rank);
+        for col in 0..rank {
+            kept.extend_from_slice(&values[col * rows..col * rows + grid_rows]);
+        }
+        Matrix::from_col_major_vec(grid_rows, rank, kept)
+    };
+    let right = if right.ncols() == grid_cols {
+        right
+    } else {
+        let mut values = right.into_col_major_vec();
+        values.truncate(rank * grid_cols);
+        Matrix::from_col_major_vec(rank, grid_cols, values)
+    };
+    Ok((left, right))
 }
 
 /// Rank-one factors that approximate a negligible local matrix by zero while

@@ -4014,6 +4014,7 @@ fn local_update_degrades_instead_of_refusing_an_aggregate_overrun() {
         &options,
         true,
         None,
+        &crate::local_update::RetainedPivots::default(),
         &mut square,
         &mut crate::exec::Exec::Global,
     )
@@ -4066,6 +4067,7 @@ fn local_update_degrades_instead_of_refusing_an_aggregate_overrun() {
         &options,
         true,
         None,
+        &crate::local_update::RetainedPivots::default(),
         &mut square,
         &mut crate::exec::Exec::Global,
     )
