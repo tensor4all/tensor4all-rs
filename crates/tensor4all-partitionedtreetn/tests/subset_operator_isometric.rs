@@ -13,7 +13,9 @@ use std::collections::HashMap;
 use num_complex::Complex64;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, IndexLike, TensorElement};
+use tensor4all_core::{
+    AnyScalar, DynIndex, IdxTensor, IndexLike, SvdTruncationPolicy, TensorElement,
+};
 use tensor4all_partitionedtreetn::{
     reconstruction::*, PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
     TenferroLanes, TreeTN,
@@ -446,6 +448,28 @@ fn isometric_application_rejects_invalid_options_before_application() {
         );
     }
 
+    // Truncation settings that the fit would reject are rejected up front,
+    // although the retries rewrite the start cap and the SVD policy.
+    let truncations = [
+        fit().with_max_bond_dim(0),
+        fit().with_initial_max_bond_dim(0),
+        fit().with_svd_policy(SvdTruncationPolicy::new(f64::NAN)),
+        fit().with_svd_policy(SvdTruncationPolicy::new(-1.0)),
+    ];
+    for apply in truncations {
+        let error = schedule(
+            &case,
+            1e-3,
+            UNITARY,
+            OperatorApplication::isometric(apply.clone(), 0.5),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, PartitionedTreeTNError::TreeTN { .. }),
+            "{apply:?}: {error}"
+        );
+    }
+
     // The product scheduler checks the same assertion.
     let mut random = ChaCha8Rng::seed_from_u64(0x187);
     let left = householder::<f64>(&case.selection[..2], &mut random);
@@ -499,4 +523,41 @@ fn a_budget_below_the_measurement_floor_is_refused() {
         ),
         "{error}"
     );
+}
+
+#[test]
+fn a_zero_leaf_with_a_large_budget_is_applied() {
+    // Without an SVD policy the default relative threshold is
+    // budget / ||x|| / sqrt(edges). For a zero leaf and a budget of a few
+    // units it overflowed to infinity, which the fit rejected.
+    let base = case(real);
+    let zero = base.state.scale(AnyScalar::new_real(0.0)).unwrap();
+    let patch = |value| {
+        SubDomainTreeTN::new(
+            zero.clone(),
+            Projector::from_pairs([(base.selection[0].clone(), value)]).unwrap(),
+        )
+        .unwrap()
+    };
+    let patches = PartitionedTreeTN::from_subdomains(vec![patch(0), patch(1)]).unwrap();
+    let preimage =
+        ReconstructionTarget::from_partition(&patches, &mut CpuEngine::serial()).unwrap();
+    let result = schedule_merge_refine(
+        &preimage,
+        &0,
+        &base.operator,
+        &base.selection,
+        &UNITARY,
+        ReconstructionTolerance {
+            rtol: 0.0,
+            atol: 10.0,
+        },
+        &options(OperatorApplication::isometric(ApplyOptions::fit(), 1.0)),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    let report = result.report();
+    assert_eq!(report.applied_operator_count, 2);
+    assert_eq!(report.error_bound, 0.0);
+    assert_eq!(dense_result(&result, &base.state).norm().unwrap(), 0.0);
 }

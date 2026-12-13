@@ -1377,15 +1377,19 @@ where
     let input_norm = finite(state.clone().norm_on_session(session).map_err(merging)?)?;
     let edges = state.node_count().saturating_sub(1).max(1) as f64;
     let base_policy = options.svd_policy.unwrap_or_else(|| {
-        let threshold =
-            (budget / input_norm.max(f64::MIN_POSITIVE) / edges.sqrt()).max(f64::MIN_POSITIVE);
+        // A relative discarded-tail threshold of 1 already allows dropping
+        // the whole spectrum (the rank stays at least 1), so the clamp loses
+        // nothing. It keeps the threshold finite when the leaf is zero or
+        // the budget dwarfs its norm, where the quotient would overflow.
+        let threshold = (budget / input_norm.max(f64::MIN_POSITIVE) / edges.sqrt())
+            .clamp(f64::MIN_POSITIVE, 1.0);
         SvdTruncationPolicy::new(threshold).with_discarded_tail_sum()
     });
+    // INVARIANT: `validate_isometric_options` rejected zero caps.
     let base_start = options
         .initial_max_bond_dim
         .or(options.max_bond_dim)
-        .unwrap_or(ISOMETRIC_DEFAULT_START_CAP)
-        .max(1);
+        .unwrap_or(ISOMETRIC_DEFAULT_START_CAP);
     let mut residual = f64::INFINITY;
     for attempt in 0..=ISOMETRIC_FIT_RETRIES {
         let growth = 1_usize.checked_shl(attempt as u32).unwrap_or(usize::MAX);

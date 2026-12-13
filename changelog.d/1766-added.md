@@ -9,4 +9,6 @@
   `sqrt(f64::EPSILON)` of a leaf's norm. A multi-axis isometric Fourier transform
   is applied axis by axis and never falls back to the fused operator.
   `tensor4all-treetn` adds `apply_linear_operator_to_indices_with_overlap_on_session`
-  and `ApplyOptions::initial_max_bond_dim` (the zip-up start cap of a fit).
+  `ApplyOptions::initial_max_bond_dim` (the zip-up start cap of a fit), and
+  `ApplyOptions::validate`, which checks the truncation settings before any
+  tensor work.

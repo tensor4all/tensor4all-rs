@@ -105,7 +105,8 @@ impl<'a, V> LeafApplication<'a, V> {
     }
 }
 
-/// Check that isometric application options select the Fit method.
+/// Check that isometric application options select the Fit method and hold
+/// valid truncation settings.
 pub(super) fn validate_isometric_options<V>(options: &ApplyOptions<V>) -> Result<()> {
     if options.method != ContractionMethod::Fit {
         return Err(PartitionedTreeTNError::InvalidOptions {
@@ -113,6 +114,10 @@ pub(super) fn validate_isometric_options<V>(options: &ApplyOptions<V>) -> Result
             reason: "OperatorApplication::Isometric requires ApplyOptions::fit()",
         });
     }
+    // The retries rewrite `initial_max_bond_dim` and `svd_policy`, so check
+    // the caller's values here, before an empty preimage or a rewrite can
+    // hide them.
+    options.validate()?;
     Ok(())
 }
 

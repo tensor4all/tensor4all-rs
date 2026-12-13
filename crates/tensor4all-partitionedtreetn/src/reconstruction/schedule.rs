@@ -358,6 +358,9 @@ pub enum OperatorApplication<V> {
     /// Requires `SubsetOperatorOptions::unitary = true`, which is how the
     /// caller asserts the isometry, and `options.method` must be
     /// [`ContractionMethod::Fit`](tensor4all_treetn::contraction::ContractionMethod::Fit).
+    /// The options must also pass
+    /// [`ApplyOptions::validate`](tensor4all_treetn::ApplyOptions::validate),
+    /// checked before any application.
     /// The charged error is a measurement, not a proved bound:
     ///
     /// - it is exact for the stored operator up to roundoff, but how far a
@@ -1840,6 +1843,9 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 /// chain, for a certified leaf that cannot meet its budget even at full rank,
 /// and for an isometric application whose options are not Fit or whose subset
 /// is not declared unitary;
+/// [`PartitionedTreeTNError::TreeTN`], before any application, when an
+/// isometric application's [`ApplyOptions`] fail
+/// [`ApplyOptions::validate`] (a zero bond cap or an invalid SVD threshold);
 /// [`PartitionedTreeTNError::IsometricBudgetUnreachable`] when an isometric
 /// leaf misses its budget after its retries;
 /// [`PartitionedTreeTNError::RefinementTooLarge`] when the varying spectator

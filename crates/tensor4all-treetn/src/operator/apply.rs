@@ -212,6 +212,10 @@ impl<V> Default for ApplyOptions<V> {
 
 impl<V> ApplyOptions<V> {
     fn into_contraction_options(self) -> ContractionOptions {
+        self.contraction_options()
+    }
+
+    fn contraction_options(&self) -> ContractionOptions {
         ContractionOptions {
             method: self.method,
             max_bond_dim: self.max_bond_dim,
@@ -220,9 +224,37 @@ impl<V> ApplyOptions<V> {
             qr_rtol: self.qr_rtol,
             nfullsweeps: self.nfullsweeps,
             convergence_tol: self.convergence_tol,
-            src_options: self.src_options,
+            src_options: self.src_options.clone(),
             ..ContractionOptions::default()
         }
+    }
+
+    /// Check the truncation and method settings without applying anything.
+    ///
+    /// These are the checks the contraction runs before tensor work: a zero
+    /// `max_bond_dim` or `initial_max_bond_dim`, a negative or non-finite
+    /// `svd_policy` threshold, and invalid SRC settings. The `center` is
+    /// checked against a state only when the application runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError::InvalidConfiguration`] naming the
+    /// rejected setting.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_treetn::ApplyOptions;
+    ///
+    /// ApplyOptions::<usize>::fit().with_max_bond_dim(8).validate()?;
+    /// assert!(ApplyOptions::<usize>::fit()
+    ///     .with_initial_max_bond_dim(0)
+    ///     .validate()
+    ///     .is_err());
+    /// # Ok::<(), tensor4all_treetn::TreeTNOperationError>(())
+    /// ```
+    pub fn validate(&self) -> std::result::Result<(), TreeTNOperationError> {
+        self.contraction_options().validate()
     }
 
     /// Create options with ZipUp method (default).
