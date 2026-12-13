@@ -138,6 +138,7 @@ impl<T: InterpolativeScalar> WirePatch<T> {
                 prefix: spec.prefix,
                 tree,
                 site_indices,
+                external_index: None,
                 error_estimate: self.error_estimate,
             },
             domain: spec.domain,

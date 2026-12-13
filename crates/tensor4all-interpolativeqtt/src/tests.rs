@@ -49,6 +49,7 @@ mod complex;
 mod heavy_single_scale;
 mod refined_batches;
 mod split;
+mod vector;
 
 #[test]
 fn fused_tree_result_orders_levels_msb_first_and_axis_zero_fastest() {

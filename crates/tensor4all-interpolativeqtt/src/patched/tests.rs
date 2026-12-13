@@ -1,5 +1,6 @@
 mod compression;
 mod stencil;
+mod vector;
 
 use super::*;
 use num_complex::Complex64;

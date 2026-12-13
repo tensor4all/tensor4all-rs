@@ -33,9 +33,9 @@ pub enum InterpolativeQttError {
     },
 
     /// A batch evaluator returned the wrong number of values.
-    #[error("patch evaluator returned {actual} values for {expected} points")]
+    #[error("batch evaluator returned {actual} values, expected {expected}")]
     BatchLength {
-        /// Requested point count.
+        /// Expected value count (`num_components * n_points`).
         expected: usize,
         /// Returned value count.
         actual: usize,

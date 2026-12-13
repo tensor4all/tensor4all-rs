@@ -74,6 +74,7 @@ fn roundtrip<T: InterpolativeScalar + std::fmt::Debug>() {
                 prefix: vec![vec![1]],
                 tree,
                 site_indices,
+                external_index: None,
                 error_estimate: 0.125,
             };
             let spec = BoxSpec {
@@ -110,6 +111,7 @@ fn host_core_roundtrip_preserves_compressed_real_and_complex_gauge() {
         prefix: vec![vec![]],
         tree,
         site_indices,
+        external_index: None,
         error_estimate: 0.0,
     };
     let before = patch_cores::<Complex64>(&patch);

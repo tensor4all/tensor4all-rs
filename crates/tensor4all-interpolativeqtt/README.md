@@ -60,6 +60,59 @@ samples points beyond the inherited grid for a residual peak that lies between
 them. `parallel` adds `interpolate_chebyshev_patches_on_lanes` with the same
 lane contract; the inherited node values travel inside each lane's work item.
 
+### Vector-valued functions (`R^D -> T^M`)
+
+Every QTT constructor (`interpolate_single_scale_vector`,
+`interpolate_single_scale_nd_vector`, `interpolate_single_scale_sparse_vector`,
+`interpolate_single_scale_sparse_nd_vector`, `interpolate_multi_scale_vector`,
+`interpolate_multi_scale_nd_vector`, `interpolate_adaptive_vector`,
+`interpolate_adaptive_nd_vector`, `interpolate_patched_nd_vector`, and with
+`parallel` `interpolate_patched_nd_vector_on_lanes`) and Chebyshev patch
+constructor (`interpolate_chebyshev_patches_vector`, and with `parallel`
+`interpolate_chebyshev_patches_vector_on_lanes`) has a vector-valued form whose
+batch callback returns `M` values per point in column-major `[M, n]` layout
+(external component index fastest).
+
+In QTT constructors, the external `DynIndex` of dimension `M` sits in the most
+significant core (node `0`) with index order `(external, quantics digit, right
+bond)` and is returned alongside the quantics site indices (in
+`VectorInterpolativeQtt::external_index` or
+`InterpolativePatch::external_index`). SVD compression, patch acceptance, and
+`error_estimate` treat all components jointly, with `error_estimate` reporting
+the per-value maximum over all components. In `ChebyshevPatches`, each patch
+stores `M * (degree + 1)^D` values (component fastest) and `evaluate` returns
+column-major `[M, n]` values. Setting `M = 1` reproduces the scalar path
+bitwise.
+
+```rust
+use tensor4all_interpolativeqtt::prelude::*;
+
+let context = tensor4all_tensorbackend::CpuExecutionContext::from_backend(
+    tensor4all_tensorbackend::CpuBackend::with_threads(1).unwrap(),
+);
+let qtt = context
+    .with_session(|exec| {
+        interpolate_single_scale_vector(
+            exec,
+            |xs| xs.iter().flat_map(|&x| [(-x * x).exp(), x * x]).collect(),
+            2,
+            -1.0,
+            1.0,
+            4,
+            10,
+            &InterpolativeQttOptions::default(),
+        )
+    })
+    .unwrap()
+    .unwrap();
+let mut indices = vec![qtt.external_index.clone()];
+indices.extend(qtt.site_indices.iter().cloned());
+let v0 = qtt.tree.evaluate_point(&indices, &[0, 0, 0, 0, 0]).unwrap().real();
+let v1 = qtt.tree.evaluate_point(&indices, &[1, 0, 0, 0, 0]).unwrap().real();
+assert!((v0 - (-1.0_f64).exp()).abs() < 1e-10);
+assert!((v1 - 1.0).abs() < 1e-10);
+```
+
 The [guide tutorial](../../docs/book/src/tutorials/quantics-basics/interpolative-qtt.md#independent-dyadic-patches)
 links an executable complex 2D construction, TreeTN embedding and patched
 Fourier reference check.
