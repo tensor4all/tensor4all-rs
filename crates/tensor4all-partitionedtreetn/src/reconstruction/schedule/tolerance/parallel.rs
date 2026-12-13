@@ -1,6 +1,14 @@
-//! Level-wide tolerance scheduling for the fixed shallow output layout.
+//! Level-wide tolerance scheduling on caller-owned lanes.
+//!
+//! A level is pooled when no region needs an adaptive probe: each region
+//! either splits every eligible axis because `output_split_depth` forces it,
+//! or has no axis left to refine and only merges its input siblings. A level
+//! with an adaptive probe runs serially, since its candidates depend on each
+//! other.
 
-use super::super::super::lanes::run_jobs_on_lanes;
+use std::num::NonZeroUsize;
+
+use super::super::super::lanes::run_bounded_jobs_on_lanes;
 use super::*;
 
 type OrderedJobResults<Out> = Vec<((usize, usize), Result<Out>)>;
@@ -142,6 +150,7 @@ where
 fn run_cost_ordered_jobs_on_lanes<Job, Out, F>(
     lanes: &mut hataori_tenferro::TenferroLanes,
     jobs: Vec<(usize, usize, u128, Job)>,
+    limit: Option<NonZeroUsize>,
     f: F,
 ) -> Result<OrderedJobResults<Out>>
 where
@@ -158,7 +167,7 @@ where
         .into_iter()
         .map(|(order, _, job)| (order, job))
         .collect();
-    let mut results = run_jobs_on_lanes(lanes, indexed, |(order, job), session| {
+    let mut results = run_bounded_jobs_on_lanes(lanes, indexed, limit, |(order, job), session| {
         Ok((order, f(job, session)))
     })?;
     results.sort_by_key(|result| result.0);
@@ -169,9 +178,11 @@ where
 ///
 /// Each merge round includes jobs from every request. Jobs use the estimated
 /// cost `(chi_left + chi_right)^3`; result and error ordering remains canonical.
+/// At most `limit` jobs run at once (all lanes when `None`).
 pub(super) fn restrict_and_merge_candidate_requests_on_lanes<'a, 'ctx, V>(
     lanes: &mut hataori_tenferro::TenferroLanes,
     requests: Vec<CandidateBatchRequest<'a, 'ctx, V>>,
+    limit: Option<NonZeroUsize>,
 ) -> Result<Vec<Result<CandidateBatchResult<V>>>>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
@@ -245,43 +256,44 @@ where
     }
 
     let mut errors: Vec<(usize, usize, usize, PartitionedTreeTNError)> = Vec::new();
-    let start_results = run_cost_ordered_jobs_on_lanes(lanes, start_jobs, |job, session| {
-        let mut execution = MergeExecution::Session(session);
-        let left = job.left.restrict(&job.projector, &mut execution)?;
-        let (item, accounting) = if let Some((right_key, right)) = job.right {
-            let right = right.restrict(&job.projector, &mut execution)?;
-            let mut local_counters = MergeCounters::default();
-            let mut incurred = 0.0;
-            let item = merge_items(
-                &left,
-                &right,
-                &job.context,
-                &mut local_counters,
-                &mut incurred,
-                &mut execution,
-            )?;
-            local_counters.additions = checked_add(local_counters.additions, 1)?;
-            (
+    let start_results =
+        run_cost_ordered_jobs_on_lanes(lanes, start_jobs, limit, |job, session| {
+            let mut execution = MergeExecution::Session(session);
+            let left = job.left.restrict(&job.projector, &mut execution)?;
+            let (item, accounting) = if let Some((right_key, right)) = job.right {
+                let right = right.restrict(&job.projector, &mut execution)?;
+                let mut local_counters = MergeCounters::default();
+                let mut incurred = 0.0;
+                let item = merge_items(
+                    &left,
+                    &right,
+                    &job.context,
+                    &mut local_counters,
+                    &mut incurred,
+                    &mut execution,
+                )?;
+                local_counters.additions = checked_add(local_counters.additions, 1)?;
+                (
+                    item,
+                    Some(CandidatePairAccounting {
+                        request_index: job.request_index,
+                        output: job.output.clone(),
+                        operation_key: right_key,
+                        counters: local_counters,
+                        incurred,
+                    }),
+                )
+            } else {
+                (left, None)
+            };
+            Ok(CandidateMergeResult {
+                request_index: job.request_index,
+                output: job.output,
+                parent: job.parent,
                 item,
-                Some(CandidatePairAccounting {
-                    request_index: job.request_index,
-                    output: job.output.clone(),
-                    operation_key: right_key,
-                    counters: local_counters,
-                    incurred,
-                }),
-            )
-        } else {
-            (left, None)
-        };
-        Ok(CandidateMergeResult {
-            request_index: job.request_index,
-            output: job.output,
-            parent: job.parent,
-            item,
-            accounting,
-        })
-    })?;
+                accounting,
+            })
+        })?;
 
     let mut states = BTreeMap::new();
     let mut accounting = Vec::new();
@@ -346,34 +358,35 @@ where
                 }
             }
         }
-        let step_results = run_cost_ordered_jobs_on_lanes(lanes, step_jobs, |job, session| {
-            let mut execution = MergeExecution::Session(session);
-            let right = job.right.restrict(&job.projector, &mut execution)?;
-            let mut local_counters = MergeCounters::default();
-            let mut incurred = 0.0;
-            let item = merge_items(
-                &job.left,
-                &right,
-                &job.context,
-                &mut local_counters,
-                &mut incurred,
-                &mut execution,
-            )?;
-            local_counters.additions = checked_add(local_counters.additions, 1)?;
-            Ok(CandidateMergeResult {
-                request_index: job.request_index,
-                output: job.output.clone(),
-                parent: job.parent,
-                item,
-                accounting: Some(CandidatePairAccounting {
+        let step_results =
+            run_cost_ordered_jobs_on_lanes(lanes, step_jobs, limit, |job, session| {
+                let mut execution = MergeExecution::Session(session);
+                let right = job.right.restrict(&job.projector, &mut execution)?;
+                let mut local_counters = MergeCounters::default();
+                let mut incurred = 0.0;
+                let item = merge_items(
+                    &job.left,
+                    &right,
+                    &job.context,
+                    &mut local_counters,
+                    &mut incurred,
+                    &mut execution,
+                )?;
+                local_counters.additions = checked_add(local_counters.additions, 1)?;
+                Ok(CandidateMergeResult {
                     request_index: job.request_index,
-                    output: job.output,
-                    operation_key: job.right_key,
-                    counters: local_counters,
-                    incurred,
-                }),
-            })
-        })?;
+                    output: job.output.clone(),
+                    parent: job.parent,
+                    item,
+                    accounting: Some(CandidatePairAccounting {
+                        request_index: job.request_index,
+                        output: job.output,
+                        operation_key: job.right_key,
+                        counters: local_counters,
+                        incurred,
+                    }),
+                })
+            })?;
         for ((request_index, local_order), outcome) in step_results {
             match outcome {
                 Ok(result) => {
@@ -499,9 +512,10 @@ pub(super) fn advance_level_wide_pair_parallelism<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    if context.options.output_split_depth != Some(2) || level.is_empty() {
+    if level.is_empty() {
         return Ok(None);
     }
+    let split_cap = context.options.output_split_depth;
 
     let mut plans = Vec::with_capacity(level.len());
     let shapes = level
@@ -523,12 +537,12 @@ where
     };
     let mut unsplit_requests = Vec::with_capacity(level.len());
     for ((region, items), shape) in level.iter().zip(shapes.iter()) {
-        let axes = context.geometry.refining_axes_with_cap(
-            region,
-            level_index,
-            context.options.output_split_depth,
-        );
-        let forced = axes.iter().any(|&axis| region.prefix[axis].0 < 2);
+        let axes = context
+            .geometry
+            .refining_axes_with_cap(region, level_index, split_cap);
+        // The same test as the serial `RegionTrial::choose`.
+        let forced =
+            split_cap.is_some_and(|depth| axes.iter().any(|&axis| region.prefix[axis].0 < depth));
         if !forced && !axes.is_empty() {
             // Adaptive single/joint probes have inter-candidate dependencies
             // that this fixed-layout batching path deliberately does not alter.
@@ -544,7 +558,9 @@ where
         });
     }
 
-    let unsplit_batches = restrict_and_merge_candidate_requests_on_lanes(lanes, unsplit_requests)?;
+    let limit = context.options.max_parallel_leaf_applications;
+    let unsplit_batches =
+        restrict_and_merge_candidate_requests_on_lanes(lanes, unsplit_requests, limit)?;
     if unsplit_batches.len() != plans.len() {
         return Err(invalid("level-wide unsplit batch count changed"));
     }
@@ -566,7 +582,8 @@ where
             unsplit.push(UnsplitBatch::Unsplit(batch));
         }
     }
-    let forced_batches = restrict_and_merge_candidate_requests_on_lanes(lanes, forced_requests)?;
+    let forced_batches =
+        restrict_and_merge_candidate_requests_on_lanes(lanes, forced_requests, limit)?;
     if forced_batches.len() != forced_regions.len() {
         return Err(invalid("level-wide forced batch count changed"));
     }

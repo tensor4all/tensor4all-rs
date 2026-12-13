@@ -432,7 +432,13 @@ fn write_signature(
     Ok(())
 }
 
-fn bench(dir: &Path, lanes_count: usize, mode: &str, signature: &Path) -> Result<()> {
+fn bench(
+    dir: &Path,
+    lanes_count: usize,
+    mode: &str,
+    signature: &Path,
+    split_depth: Option<usize>,
+) -> Result<()> {
     ensure!([1, 2, 4, 8].contains(&lanes_count), "invalid lane count");
     ensure!(
         ["full", "frontend-leaf", "product-leaf"].contains(&mode),
@@ -456,6 +462,8 @@ fn bench(dir: &Path, lanes_count: usize, mode: &str, signature: &Path) -> Result
         memory_limit: MEMORY_LIMIT,
     };
     options.merge_refine.max_parallel_leaf_applications = NonZeroUsize::new(lanes_count);
+    // Some(2) is the shallow four-corner output layout of tensor4all-meta#184.
+    options.merge_refine.output_split_depth = split_depth;
     if mode != "full" {
         options.merge_refine.output_depth = Some(0);
     }
@@ -509,7 +517,8 @@ fn bench(dir: &Path, lanes_count: usize, mode: &str, signature: &Path) -> Result
         "{}",
         json!({
             "bits": bits, "temperature": metadata["temperature"], "patches": state.len(),
-            "lanes": lanes_count, "mode": mode, "qft_seconds": seconds,
+            "lanes": lanes_count, "mode": mode, "split_depth": split_depth,
+            "qft_seconds": seconds,
             "report_debug": format!("{:?}", result.report()),
             "reference_scale_bits": result.report().reference_scale.to_bits(),
             "absolute_tolerance_bits": result.report().absolute_tolerance.to_bits(),
@@ -525,7 +534,8 @@ fn main() -> Result<()> {
     match args.as_slice() {
         [command, dir, bits, temperature] if command == "prepare" => prepare(Path::new(dir), bits.parse()?, temperature.parse()?),
         [command, dir] if command == "validate" => validate_fixture(Path::new(dir)),
-        [command, dir, lanes, mode, signature] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, Path::new(signature)),
-        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T | validate DIR | bench DIR LANES full|frontend-leaf|product-leaf SIGNATURE")),
+        [command, dir, lanes, mode, signature] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, Path::new(signature), None),
+        [command, dir, lanes, mode, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, Path::new(signature), Some(split.parse()?)),
+        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T | validate DIR | bench DIR LANES full|frontend-leaf|product-leaf SIGNATURE [SPLIT_DEPTH]")),
     }
 }

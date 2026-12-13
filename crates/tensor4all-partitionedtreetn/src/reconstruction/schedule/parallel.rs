@@ -16,9 +16,14 @@ use super::{
 };
 use crate::{DynIndex, Result};
 
-/// Apply leaf operators on caller-owned CPU lanes. With `Tolerance` and
-/// `output_split_depth = Some(2)`, also batch eligible shallow sibling-pair
-/// merges across each level; other merge-refine work runs on one lane.
+/// Apply leaf operators on caller-owned CPU lanes. Under
+/// [`MergePolicy::Tolerance`](super::MergePolicy::Tolerance), also batch the
+/// sibling-pair merges of every level that needs no adaptive probe: each region
+/// either splits all eligible axes because
+/// [`MergeRefineOptions::output_split_depth`] forces it, or has no axis left to
+/// refine. Pair jobs start largest estimated cost first,
+/// `(chi_left + chi_right)^3`. A level with an adaptive probe, and all other
+/// merge-refine work, runs on one lane.
 ///
 /// Arguments and result have the same meaning as [`super::schedule_merge_refine`].
 /// A single lane executes the same implementation as that function. With

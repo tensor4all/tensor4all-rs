@@ -22,9 +22,11 @@
 //! (no bit-reversal permutation is applied). Spectator indices are unchanged.
 //!
 //! The trajectory is deterministic. Its leaf applications may run on caller-owned
-//! lanes. With a lane executor, `Tolerance` and `output_split_depth = Some(2)` also
-//! batch sibling-pair jobs across each eligible level; other merge-refine work
-//! remains serial on one lane. It applies the complete transform
+//! lanes. With a lane executor, a [`MergePolicy::Tolerance`] level whose regions
+//! need no adaptive probe (every eligible axis is forced by `output_split_depth`,
+//! or no axis is left to refine) also batches its sibling-pair jobs across the
+//! level; other merge-refine work remains serial on one lane. It applies the
+//! complete transform
 //! once per input leaf, keeps each region's retained terms as an explicit
 //! superposition, compresses a merged item only against a measured residual that
 //! fits that item's share of the global allowance, and drops a contribution only
@@ -67,9 +69,10 @@
 //! candidates. Its absolute allocations combine disjoint regions in L2 and
 //! carry unused allowance between potentially merging levels; see
 //! [`MergeRefineLevelReport`]. The session API processes candidates serially. With
-//! caller-owned lanes and `output_split_depth = Some(2)`, fixed shallow output
-//! candidates batch their sibling-pair jobs across the level while preserving the
-//! canonical fold and accounting order. Adaptive single-axis probes remain serial.
+//! caller-owned lanes, a level without adaptive probes batches its candidates'
+//! sibling-pair jobs across the level while preserving the canonical fold and
+//! accounting order; a level with an adaptive single-axis or joint probe runs
+//! serially.
 //! A merged or unpaired contribution is dropped only when
 //! its measured norm fits its share of the global allowance, and that norm stays in
 //! the report. One or more coordinate axes may be transformed in one synchronized
@@ -258,7 +261,9 @@ pub struct MergeRefineOptions<V> {
     /// `None` (default) uses all supplied lanes. Set this to a smaller nonzero
     /// value to fit concurrent leaf workspaces into the caller's memory budget.
     /// For certified applications, `memory_limit` applies separately to each
-    /// leaf; it is not an aggregate limit. Serial schedules ignore this field.
+    /// leaf; it is not an aggregate limit. The same bound applies to the
+    /// sibling-pair merges of a level batched on lanes (see
+    /// [`schedule_merge_refine_on_lanes`]). Serial schedules ignore this field.
     pub max_parallel_leaf_applications: Option<NonZeroUsize>,
     /// Optional maximum output-prefix depth per coordinate group, default `None`.
     ///

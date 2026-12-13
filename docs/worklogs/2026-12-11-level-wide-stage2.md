@@ -5,9 +5,15 @@
 - Keep the rebased Level 0 lane implementation as the parent change. Add Stage 2
   sibling-pair parallelism as a separate layer so the Level 0 scope stays intact.
 - For `Tolerance` schedules using caller-owned lanes, batch independent sibling
-  pairs across the entire level when the output layout is fixed to depth two.
-  Dispatch larger estimated pairs first using `(chi_left + chi_right)^3`, while
-  restoring canonical sibling-fold, result, error, and accounting order.
+  pairs across the entire level whenever no region of that level needs an
+  adaptive probe: every eligible axis is forced by `output_split_depth`, or no
+  axis is left to refine (merge-only levels, including those after adaptive
+  probes stopped every axis). The first version pooled only
+  `output_split_depth = Some(2)`; 2026-12-13 generalized it to any cap and to
+  `None`. Dispatch larger estimated pairs first using `(chi_left + chi_right)^3`,
+  while restoring canonical sibling-fold, result, error, and accounting order.
+- The pool honours `max_parallel_leaf_applications`, so a caller's concurrency
+  bound for memory also covers pair merges.
 - Add `output_split_depth` so the shallow four-corner layout is an explicit
   output contract. Once each coordinate group reaches the cap, keep merging its
   input siblings inside the same output regions. Adaptive single-axis probes
@@ -30,15 +36,16 @@
   marked ready and the maintainer is pinged. The reply identifies itself as a
   scheduled patrol-agent message rather than a human request, so it informs the
   sequence but does not authorize publishing or changing the remote PR.
-- Focused parity checks cover lane output and report identity against the serial
-  schedule, including the fixed shallow split and later input merges. Clippy is
-  clean. The full crate doctest run has one unrelated existing failure in
-  `schedule/product.rs` where an `Option<f64>` is compared directly to `f64`.
+- Parity checks (`tests/merge_refine_level_pool.rs`) compare the full report and
+  every region term bit for bit against the serial schedule, for
+  `output_split_depth` `None` and `Some(0..=3)`, 1, 2 and 4 lanes, and a lane
+  limit, on real and complex data with active compressions.
 
 ## Draft stacked-PR evidence
 
 - R12 output signature: `0b52d1a08c5047456fa24b81c87c80b013af12b3da934fc93ecee1d0a6dc0100`.
 - R14 output signature: `03f55bdecb06747396da59e8a8c0fad65885110cb483f71a9ad9bedca9200842`.
-- These signatures identify the accepted issue runs, not a new local rerun. The
-  separate Stage 2 PR should stack on the rebased #1689 branch and carry both
-  signatures in its body; no remote branch or PR has been changed here.
+- These signatures identify the accepted issue runs, not a new local rerun, and
+  were not reproduced from this branch: they used the Isometric Level 0 setup,
+  which is a separate change. #1689 has merged, so this branch is rebased onto
+  main (branch `feat/184-level-wide-stage2-main`) rather than stacked.

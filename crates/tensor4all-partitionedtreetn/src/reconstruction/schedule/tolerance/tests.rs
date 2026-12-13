@@ -159,65 +159,69 @@ fn pair_jobs_preserve_serial_sibling_fold_and_accounting() {
         tensor4all_tensorbackend::CpuEngine::serial(),
     ])
     .unwrap();
-    let lane_batches = parallel::restrict_and_merge_candidate_requests_on_lanes(
-        &mut lanes,
-        vec![
-            parallel::CandidateBatchRequest {
-                context,
-                items: &items,
-                keys: output_keys.clone(),
-            },
-            parallel::CandidateBatchRequest {
-                context: tighter_context,
-                items: &items,
-                keys: output_keys.clone(),
-            },
-        ],
-    )
-    .unwrap();
-    assert_eq!(lane_batches.len(), 2);
-    for (request_index, batch) in lane_batches.into_iter().enumerate() {
-        let batch = batch.unwrap();
-        let (expected, expected_counters) = if request_index == 0 {
-            (&serial, &serial_counters)
-        } else {
-            (&tighter_serial, &tighter_serial_counters)
-        };
-        let lane_regions: BTreeMap<_, _> = batch
-            .regions
-            .into_iter()
-            .map(|(key, items, incurred)| (key, (items, incurred)))
-            .collect();
-        assert_eq!(
-            lane_regions.keys().collect::<Vec<_>>(),
-            expected.keys().collect::<Vec<_>>()
-        );
-        for (key, (items, incurred)) in expected {
-            let (lane_items, lane_incurred) = &lane_regions[key];
+    // Unbounded, and one job at a time: the bound changes only concurrency.
+    for limit in [None, std::num::NonZeroUsize::new(1)] {
+        let lane_batches = parallel::restrict_and_merge_candidate_requests_on_lanes(
+            &mut lanes,
+            vec![
+                parallel::CandidateBatchRequest {
+                    context,
+                    items: &items,
+                    keys: output_keys.clone(),
+                },
+                parallel::CandidateBatchRequest {
+                    context: tighter_context,
+                    items: &items,
+                    keys: output_keys.clone(),
+                },
+            ],
+            limit,
+        )
+        .unwrap();
+        assert_eq!(lane_batches.len(), 2);
+        for (request_index, batch) in lane_batches.into_iter().enumerate() {
+            let batch = batch.unwrap();
+            let (expected, expected_counters) = if request_index == 0 {
+                (&serial, &serial_counters)
+            } else {
+                (&tighter_serial, &tighter_serial_counters)
+            };
+            let lane_regions: BTreeMap<_, _> = batch
+                .regions
+                .into_iter()
+                .map(|(key, items, incurred)| (key, (items, incurred)))
+                .collect();
             assert_eq!(
-                item_value_bits(items),
-                item_value_bits(lane_items),
-                "request={request_index} {key:?}"
+                lane_regions.keys().collect::<Vec<_>>(),
+                expected.keys().collect::<Vec<_>>()
             );
+            for (key, (items, incurred)) in expected {
+                let (lane_items, lane_incurred) = &lane_regions[key];
+                assert_eq!(
+                    item_value_bits(items),
+                    item_value_bits(lane_items),
+                    "request={request_index} {key:?}"
+                );
+                assert_eq!(
+                    incurred.to_bits(),
+                    lane_incurred.to_bits(),
+                    "request={request_index} {key:?}"
+                );
+            }
+            let lane_counters = batch.counters;
+            assert_eq!(lane_counters.additions, expected_counters.additions);
+            assert_eq!(lane_counters.projections, expected_counters.projections);
             assert_eq!(
-                incurred.to_bits(),
-                lane_incurred.to_bits(),
-                "request={request_index} {key:?}"
+                lane_counters.compression_attempts,
+                expected_counters.compression_attempts
+            );
+            assert_eq!(lane_counters.compressions, expected_counters.compressions);
+            assert_eq!(lane_counters.dropped_terms, expected_counters.dropped_terms);
+            assert_eq!(
+                lane_counters.dropped_error.to_bits(),
+                expected_counters.dropped_error.to_bits()
             );
         }
-        let lane_counters = batch.counters;
-        assert_eq!(lane_counters.additions, expected_counters.additions);
-        assert_eq!(lane_counters.projections, expected_counters.projections);
-        assert_eq!(
-            lane_counters.compression_attempts,
-            expected_counters.compression_attempts
-        );
-        assert_eq!(lane_counters.compressions, expected_counters.compressions);
-        assert_eq!(lane_counters.dropped_terms, expected_counters.dropped_terms);
-        assert_eq!(
-            lane_counters.dropped_error.to_bits(),
-            expected_counters.dropped_error.to_bits()
-        );
     }
 
     let fixed_options = MergeRefineOptions {
