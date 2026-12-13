@@ -312,55 +312,74 @@ fn isometric_lane_schedules_are_bitwise_identical_to_the_serial_one() {
         rtol: 0.3,
         atol: 0.0,
     };
-    let options = options(OperatorApplication::isometric(ApplyOptions::fit(), 0.5));
+    // The default exact policy, and the tolerance policy whose shallow-split and
+    // merge-only levels run on the level-wide pair pool.
+    for (merge_policy, output_split_depth) in [
+        (MergePolicy::Exact, None),
+        (MergePolicy::Tolerance, None),
+        (MergePolicy::Tolerance, Some(1)),
+    ] {
+        let options = MergeRefineOptions {
+            merge_policy,
+            output_split_depth,
+            ..options(OperatorApplication::isometric(ApplyOptions::fit(), 0.5))
+        };
 
-    let mut serial = Vec::new();
-    for lane_count in [1, 3] {
-        let engines = (0..lane_count).map(|_| CpuEngine::serial()).collect();
-        let mut lanes = TenferroLanes::new(engines).unwrap();
-        let preimage =
-            ReconstructionTarget::from_partition_on_lanes(&mut lanes, &case.patches).unwrap();
-        let single = schedule_merge_refine_on_lanes(
-            &mut lanes,
-            &preimage,
-            &0,
-            &case.operator,
-            &case.selection,
-            &UNITARY,
-            tolerance,
-            &options,
-        )
-        .unwrap();
-        let product = schedule_merge_refine_product_on_lanes(
-            &mut lanes,
-            &preimage,
-            &0,
-            &factors,
-            &case.selection,
-            &UNITARY,
-            tolerance,
-            &options,
-        )
-        .unwrap();
-        let signature: Vec<(Vec<u64>, u64, u64)> = [single, product]
-            .iter()
-            .map(|result| {
-                let report = result.report();
-                assert!(report.error_bound <= 0.5 * report.absolute_tolerance);
-                (
-                    dense_bits(&dense_result(result, &case.state)),
-                    report.error_bound.to_bits(),
-                    report.application_error_bound.unwrap().to_bits(),
-                )
-            })
-            .collect();
-        if lane_count == 1 {
-            serial = signature;
-        } else {
-            assert!(
+        let mut serial = Vec::new();
+        for lane_count in [1, 3] {
+            let engines = (0..lane_count).map(|_| CpuEngine::serial()).collect();
+            let mut lanes = TenferroLanes::new(engines).unwrap();
+            let preimage =
+                ReconstructionTarget::from_partition_on_lanes(&mut lanes, &case.patches).unwrap();
+            let single = schedule_merge_refine_on_lanes(
+                &mut lanes,
+                &preimage,
+                &0,
+                &case.operator,
+                &case.selection,
+                &UNITARY,
+                tolerance,
+                &options,
+            )
+            .unwrap();
+            let product = schedule_merge_refine_product_on_lanes(
+                &mut lanes,
+                &preimage,
+                &0,
+                &factors,
+                &case.selection,
+                &UNITARY,
+                tolerance,
+                &options,
+            )
+            .unwrap();
+            let signature: Vec<(Vec<u64>, u64, u64)> = [single, product]
+                .iter()
+                .map(|result| {
+                    let report = result.report();
+                    // The leaves spend at most their share; exact merges
+                    // add nothing, tolerance merges at most the rest.
+                    let application = report.application_error_bound.unwrap();
+                    assert!(application <= 0.5 * report.absolute_tolerance);
+                    if merge_policy == MergePolicy::Exact {
+                        assert_eq!(report.error_bound, application);
+                    }
+                    assert!(report.error_bound <= report.absolute_tolerance);
+                    (
+                        dense_bits(&dense_result(result, &case.state)),
+                        report.error_bound.to_bits(),
+                        report.application_error_bound.unwrap().to_bits(),
+                    )
+                })
+                .collect();
+            if lane_count == 1 {
+                serial = signature;
+            } else {
+                assert!(
                 signature == serial,
-                "{lane_count} lanes differ from one lane"
+                "{merge_policy:?}, split {output_split_depth:?}: {lane_count} lanes differ from one lane"
             );
+            }
         }
     }
 }
