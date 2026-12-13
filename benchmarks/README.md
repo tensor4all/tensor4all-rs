@@ -565,13 +565,13 @@ cargo run --release -p tensor4all-benchmarks --features treersi-phase-timing \
 
 Recorded CPU output (`evo2`):
 [`2026-12-13-treersi-sketch-1753.md`](results/2026-12-13-treersi-sketch-1753.md).
-Reproducibility limits of that file: its instrumented (phase) columns came from
-an uncommitted checkout that also split the row ID into `rrlu`/`trsm`, and
-cannot be regenerated from this tree; the committed `phase-timing` feature
-replaces it without that split. The sbatch commands of its jobs 43–56 are
-reconstructed from its metadata, not the original files. Its `chi_max = 4096`
-cells are single runs awaiting re-measurement with `--warmup 1 --reps 3`. The
-results file lists which numbers are affected.
+Every row in that file is generated from the committed tree via
+`slurm/submit.sh` / `slurm/cell.sbatch` (`--warmup 1 --reps 3`, clean and
+`treersi-phase-timing` builds) and tabulated verbatim by
+`treersi_sketch_tables.py`. The file currently holds the completed `chi_max = 4096`
+cells (`f64` 1/16 threads and `c64` 1 thread, jobs `66`–`71`); the remaining
+cells (`c64` 16 threads at `chi_max = 4096` and `chi_max = 256..2048`, jobs
+`72`–`105`) are queued on `evo2` and added as they finish.
 
 #### Other Rust benchmarks
 

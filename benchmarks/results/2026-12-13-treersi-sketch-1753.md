@@ -21,6 +21,13 @@ T4A_BIOS_CPB=Disabled benchmarks/rust/benchmark_treersi_sketch/slurm/submit.sh a
 python3 benchmarks/rust/treersi_sketch_tables.py ~/work/treersi-sketch-1753/job-{66..105}-*.log
 ```
 
+The interim tables below were generated verbatim from the six completed jobs
+(`job-{66..71}-*.log`):
+
+```bash
+python3 benchmarks/rust/treersi_sketch_tables.py ~/work/treersi-sketch-1753/job-{66..71}-*.log
+```
+
 `submit.sh all` submits one exclusive `bench`-partition job per cell and build
 (`--cpus-per-task=16 --exclusive`, `--warmup 1 --reps 3`; the phase build adds
 `--skip-components`). The record files of this measurement, Slurm jobs
@@ -31,12 +38,12 @@ python3 benchmarks/rust/treersi_sketch_tables.py ~/work/treersi-sketch-1753/job-
 
 - **Host**: `EVO-X2` (`evo2`), Slurm partition `bench`, one node, exclusive allocation of its 16 CPUs.
 - **CPU**: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S. **BIOS CPB = Disabled** (the host owner's firmware setting; it is not readable from sysfs, and `/dev/cpu/*/msr` is root-only, so `cell.sbatch` states it from `T4A_BIOS_CPB` rather than reading it; sysfs `cpufreq/boost` is not used to judge boost). **SMT off**: `smt/control = notsupported`, `smt/active = 0`, `lscpu` 1 thread per core, `nproc = 16` = all 16 cores. `cpuinfo_max_freq = 3000000 kHz`, driver `amd-pstate-epp`, governor `performance`.
-- **Clock, measured**: `scaling_cur_freq` of the job's first CPU (`cpu0`), read three times while a busy loop holds that CPU, at job start and at job end: `2960816..2981462 kHz` (`2.96..2.98 GHz`) over jobs `66`-`69`. The per-tick busiest-core `scaling_cur_freq`, sampled every 250 ms over the allowed CPUs while the harness ran: `2870353..3016734 kHz`. Per-job values are in the metadata table below. An earlier revision of this file said "~2.4 GHz fixed"; no reading supports it and it is withdrawn.
+- **Clock, measured**: `scaling_cur_freq` of the job's first CPU (`cpu0`), read three times while a busy loop holds that CPU, at job start and at job end: `2960816..2981462 kHz` (`2.96..2.98 GHz`) over jobs `66`–`71`. The per-tick busiest-core `scaling_cur_freq`, sampled every 250 ms over the allowed CPUs while the harness ran: `2870353..3016734 kHz`. Per-job values are in the metadata table below. An earlier revision of this file said "~2.4 GHz fixed"; no reading supports it and it is withdrawn.
 - **OS / Kernel**: Ubuntu 24.04, `Linux EVO-X2 7.0.0-44-generic`
 - **Toolchain**: `rustc 1.100.0 (0ef1bc386 2026-11-09)` (recorded on every row)
 - **Build**: `cargo build --release --locked`, distribution baseline target (`unset RUSTFLAGS`, no `-C target-cpu=native`), `CARGO_BUILD_JOBS=4`, separate target directories for the clean and phase builds.
 - **Queue**: at submit (`2026-12-13T17:53:24+09:00`) the `bench` partition was `idle` with no job queued or running; jobs `66`–`105` run back to back, one at a time.
-- **Measurement window**: `2026-12-13T17:53:30+09:00..2026-12-13T19:40:39+09:00` (jobs `66`-`69`)
+- **Measurement window**: `2026-12-13T17:53:30+09:00..2026-12-13T22:22:26+09:00` (jobs `66`–`71`)
 - **GPU (A100 on primerose)**: **not measured** — primerose `sbatch` is the owner's operation and no measuring slot has a route to it. No CPU-vs-A100 claim is made.
 
 ## Removed rows
@@ -44,9 +51,9 @@ python3 benchmarks/rust/treersi_sketch_tables.py ~/work/treersi-sketch-1753/job-
 Every row of the previous revision of this file is removed: its phase columns
 came from an uncommitted instrumented checkout that the committed tree cannot
 reproduce, and its decisive `chi_max = 4096` cells were single runs. The tables
-below replace all of them with the measurement above. 
+below replace all of them with the measurement above.
 
-**Interim revision.** Only the cells whose records exist are tabulated: `chi_max = 4096`, `f64`, 1 and 16 threads (jobs `66`-`69`). The `chi_max = 4096` `c64` cells (jobs `70`-`73`) and every `chi_max = 256..2048` cell (jobs `74`-`105`) are running or queued on `evo2` from the same commit and the same scripts; they are added when their records exist. No number for them is given here.
+**Interim revision.** Only the cells whose records exist are tabulated: `chi_max = 4096` `f64` (1 and 16 threads, jobs `66`–`69`) and `c64` (1 thread, jobs `70`–`71`). The remaining decisive cell (`chi_max = 4096` `c64` 16 threads, jobs `72`–`73`) and every `chi_max = 256..2048` cell (jobs `74`–`105`) are running or queued on `evo2` from the same commit and the same scripts; they are added when their records exist. No number for them is given here.
 
 ## Workload and Sketch Width `k`
 
@@ -64,6 +71,7 @@ below replace all of them with the measurement above.
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `f64` | 1 | 4096 | 2053 | 3/3 | 411.9128 (410.8732..412.7930) | 409.1741 (409.0906..409.4832) | -0.66% | 30.1102 | **7.36%** (7.35..7.36) | 21.5881 | 3.1344 | 276.9908 | **67.65%** | 29.94 | 1.648850 | 57.955485 | 2953075..3011272 |
 | `f64` | 16 | 4096 | 2053 | 3/3 | 331.5282 (331.3609..331.9508) | 329.4100 (329.2421..329.9313) | -0.64% | 14.2940 | **4.34%** (4.34..4.34) | 5.9459 | 2.9373 | 274.4047 | **83.27%** | 14.02 | 0.140775 | 55.957582 | 2881188..3015418 |
+| `c64` | 1 | 4096 | 2053 | 3/3 | 1125.4032 (1123.6278..1131.1297) | 1136.1026 (1135.9436..1137.7512) | +0.95% | 89.2802 | **7.85%** (7.85..7.86) | 75.2635 | 4.2903 | 723.8592 | **63.72%** | 34.76 | 6.592253 | 150.404652 | 2971128..3013605 |
 
 *Columns*:
 - `Clean Total RSI` is the default build's end-to-end `hadamard_many_with_rng_in` wall time, median (min..max) of 3 runs after 1 warmup. `Inst Total RSI` is the same in the `treersi-phase-timing` build; `Overhead` compares the two medians.
@@ -78,6 +86,7 @@ below replace all of them with the measurement above.
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `f64` | 1 | 409.17 | 4.43 | 30.11 | 21.59 | 3.13 | 4.83 | 43.94 | 43.69 | 2.31 | 276.99 | 2.26 | 0.40 | 0.40 |
 | `f64` | 16 | 329.41 | 3.48 | 14.29 | 5.95 | 2.94 | 2.99 | 15.05 | 13.81 | 2.32 | 274.40 | 2.27 | 0.40 | 0.44 |
+| `c64` | 1 | 1136.10 | 7.35 | 89.28 | 75.26 | 4.29 | 12.68 | 141.68 | 151.30 | 4.23 | 723.86 | 3.68 | 0.69 | 1.68 |
 
 ## Per-row metadata
 
@@ -91,14 +100,16 @@ read three times while a busy loop holds that CPU, at job start and at job end.
 | `f64` | 1 | 4096 | phases | 67 | 2026-12-13T18:25:09+09:00 | 2026-12-13T18:52:31+09:00 | `EVO-X2` | 16 | performance | Disabled | `notsupported` | cpu0:2981434,2978724,2980006 | cpu0:2978825,2979240,2979317 | 2969185/2981515/3008501 | 1/3 | `rustc 1.100.0 (0ef1bc386 2026-11-09)` | `1499f6f60855` | `at=20261213T175324+0900 node=idle jobs=none file=submit-20261213T175324+0900.squeue` | `~/work/treersi-sketch-1753/target-phases/release/examples/benchmark_treersi_sketch --chis 4096 --dtypes f64 --threads 1 --warmup 1 --reps 3 --skip-components --output ~/work/treersi-sketch-1753/job-67-phases.log --append` |
 | `f64` | 16 | 4096 | clean | 68 | 2026-12-13T18:52:34+09:00 | 2026-12-13T19:18:33+09:00 | `EVO-X2` | 16 | performance | Disabled | `notsupported` | cpu0:2981462,2980971,2979706 | cpu0:2978433,2977359,2980353 | 2881188/2980310/3015418 | 1/3 | `rustc 1.100.0 (0ef1bc386 2026-11-09)` | `1499f6f60855` | `at=20261213T175324+0900 node=idle jobs=none file=submit-20261213T175324+0900.squeue` | `~/work/treersi-sketch-1753/target-clean/release/examples/benchmark_treersi_sketch --chis 4096 --dtypes f64 --threads all --warmup 1 --reps 3 --output ~/work/treersi-sketch-1753/job-68-clean.log --append` |
 | `f64` | 16 | 4096 | phases | 69 | 2026-12-13T19:18:36+09:00 | 2026-12-13T19:40:39+09:00 | `EVO-X2` | 16 | performance | Disabled | `notsupported` | cpu0:2979368,2978418,2980694 | cpu0:2975465,2960816,2974573 | 2870353/2976585/3016734 | 1/3 | `rustc 1.100.0 (0ef1bc386 2026-11-09)` | `1499f6f60855` | `at=20261213T175324+0900 node=idle jobs=none file=submit-20261213T175324+0900.squeue` | `~/work/treersi-sketch-1753/target-phases/release/examples/benchmark_treersi_sketch --chis 4096 --dtypes f64 --threads all --warmup 1 --reps 3 --skip-components --output ~/work/treersi-sketch-1753/job-69-phases.log --append` |
+| `c64` | 1 | 4096 | clean | 70 | 2026-12-13T19:40:42+09:00 | 2026-12-13T21:06:28+09:00 | `EVO-X2` | 16 | performance | Disabled | `notsupported` | cpu0:2973847,2974254,2975863 | cpu0:2979332,2977769,2981070 | 2971128/2981315/3013605 | 1/3 | `rustc 1.100.0 (0ef1bc386 2026-11-09)` | `1499f6f60855` | `at=20261213T175324+0900 node=idle jobs=none file=submit-20261213T175324+0900.squeue` | `~/work/treersi-sketch-1753/target-clean/release/examples/benchmark_treersi_sketch --chis 4096 --dtypes c64 --threads 1 --warmup 1 --reps 3 --output ~/work/treersi-sketch-1753/job-70-clean.log --append` |
+| `c64` | 1 | 4096 | phases | 71 | 2026-12-13T21:06:31+09:00 | 2026-12-13T22:22:26+09:00 | `EVO-X2` | 16 | performance | Disabled | `notsupported` | cpu0:2976726,2979853,2979966 | cpu0:2981068,2978546,2976771 | 2970756/2981481/3011022 | 1/3 | `rustc 1.100.0 (0ef1bc386 2026-11-09)` | `1499f6f60855` | `at=20261213T175324+0900 node=idle jobs=none file=submit-20261213T175324+0900.squeue` | `~/work/treersi-sketch-1753/target-phases/release/examples/benchmark_treersi_sketch --chis 4096 --dtypes c64 --threads 1 --warmup 1 --reps 3 --skip-components --output ~/work/treersi-sketch-1753/job-71-phases.log --append` |
 
 ## Decision Rule Evaluation (#1158 Step 2)
 
 Owner-accepted rule: implement #1158 step 2 **only if both** hold:
 - **(a)** at `chi_max = 4096` on CPU, the sketch is **>= 50%** of total RSI time:
-    - `f64`: sketch is **7.36%** (1 thread) and **4.34%** (16 threads) of total RSI (phase build, median of 3); Row-ID is 67.65% / 83.27%. **Not met.**
-  - `c64`: pending (jobs `70`-`73`).
+  - `f64`: sketch is **7.36%** (1 thread) and **4.34%** (16 threads) of total RSI (phase build, median of 3); Row-ID is 67.65% / 83.27%. **Not met.**
+  - `c64`: sketch is **7.85%** (1 thread, phase build, median of 3; Row-ID is 63.72%, **not met**); 16 threads pending (jobs `72`–`73`).
 - **(b)** on the GPU path, transfers are **>= 50%** of GPU sketch time:
   - **A100: not measured** (primerose `sbatch` is the owner's operation).
 
-**Interim recommendation**: (a) fails for `f64` at `chi_max = 4096` on both thread counts, the sketch share being below 50% by a factor of at least 6.8; Row-ID, not the sketch, dominates. (b) is not measured. On this evidence #1158 step 2 is not implemented; the `c64` cells (jobs `70`-`73`) complete check (a).
+**Interim recommendation**: (a) fails on all three completed `chi_max = 4096` cells (`f64` 1/16 threads and `c64` 1 thread), with sketch share at most 7.85% (below 50% by a factor of at least 6.3); Row-ID, not the sketch, dominates. (b) is not measured. On this evidence #1158 step 2 is not implemented; `c64` 16 threads (jobs `72`–`73`) completes check (a).
