@@ -810,6 +810,79 @@ fn a_product_of_defective_factors_follows_the_conservative_recurrence() {
 }
 
 #[test]
+fn a_contractive_operator_with_default_fits_stays_within_its_charge() {
+    // A contraction `c H` with `c < 1` has `defect = 1 - c^2`. Its measured
+    // `m^2 = ||A x - y||^2 + (1 - c^2) ||x||^2` is not clamped, so each leaf
+    // is charged at least `sqrt(2 defect) ||x_l||`. The default fit threshold
+    // is derived from what the defect term leaves of the budget.
+    const CONTRACTION: f64 = 0.995;
+    let defect = 1.0 - CONTRACTION * CONTRACTION;
+    let case = case(real);
+    let [x0, x1] = leaf_norms(&case);
+    let tolerance = ReconstructionTolerance {
+        rtol: 0.9,
+        atol: 0.0,
+    };
+    let application =
+        || OperatorApplication::isometric_with_defect(ApplyOptions::fit(), 1.0, defect);
+
+    let mut random = ChaCha8Rng::seed_from_u64(0x18b);
+    let operator = scaled_householder::<f64>(&case.selection, &mut random, CONTRACTION);
+    let expected = dense_reference(&operator, &case.state, &case.selection);
+    let single = schedule_merge_refine(
+        &case.preimage,
+        &0,
+        &operator,
+        &case.selection,
+        &UNITARY,
+        tolerance,
+        &options(application()),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    let report = single.report();
+    let charged = report.application_error_bound.unwrap();
+    assert!(
+        charged >= (2.0 * defect).sqrt() * (x0 + x1) * (1.0 - 1e-9),
+        "{charged:e}"
+    );
+    let error = dense_result(&single, &case.state)
+        .sub(&expected)
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(error <= report.error_bound, "{error:e}");
+
+    let left = scaled_householder::<f64>(&case.selection[..2], &mut random, CONTRACTION);
+    let right = scaled_householder::<f64>(&case.selection[2..], &mut random, CONTRACTION);
+    let factors = [
+        (&left, &case.selection[..2]),
+        (&right, &case.selection[2..]),
+    ];
+    let partial = dense_reference(&left, &case.state, &case.selection[..2]);
+    let partial = TreeTN::from_tensors(vec![partial], vec![0]).unwrap();
+    let expected = dense_reference(&right, &partial, &case.selection[2..]);
+    let product = schedule_merge_refine_product(
+        &case.preimage,
+        &0,
+        &factors,
+        &case.selection,
+        &UNITARY,
+        tolerance,
+        &options(application()),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    let report = product.report();
+    let error = dense_result(&product, &case.state)
+        .sub(&expected)
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(error <= report.error_bound, "{error:e}");
+}
+
+#[test]
 fn a_defect_term_above_the_budget_is_refused_before_any_fit() {
     let case = case(real);
     // sqrt(100) ||x_l|| exceeds every leaf budget at rtol 0.5.
@@ -831,5 +904,14 @@ fn a_defect_term_above_the_budget_is_refused_before_any_fit() {
             } if residual > budget
         ),
         "{error}"
+    );
+    // The serial schedule refuses the first leaf, charged its defect term alone.
+    let PartitionedTreeTNError::IsometricBudgetUnreachable { residual, .. } = error else {
+        unreachable!()
+    };
+    assert_close(
+        residual,
+        100.0_f64.sqrt() * leaf_norms(&case)[0],
+        "defect term",
     );
 }
