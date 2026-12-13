@@ -1,0 +1,31 @@
+{
+  "mode": "measure",
+  "cmd": "env RAYON_NUM_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 HDF5_USE_FILE_LOCKING=FALSE target/release/examples/benchmark_fermi_lanes bench target/fermi-1680-validation/r12 4 full target/issue-184-stage2/full-none-l4.sig",
+  "label": "184-pool full-none-l4",
+  "unit": "ai-run-measure-1852286-1797147224.scope",
+  "cpus": "8-15",
+  "mem_limit": 8589934592,
+  "started": "2026-12-13T08:33:44+0100",
+  "pre_guard": {
+    "ok": true,
+    "mean_busy": 0.0,
+    "peak_busy": 0.0
+  },
+  "exit": 0,
+  "wall_sec": 354.61,
+  "mem_peak": 4484726784,
+  "mem_peak_anon_sampled": 4473196544,
+  "oom_kills": 0,
+  "verdict": "CLEAN",
+  "reasons": [],
+  "job_cpu_sec": 548.66,
+  "foreign_cpu_sec_on_measure_cpus": 1.18,
+  "foreign_frac": 0.0004,
+  "others_busy_cpus": 0.07,
+  "mem_stall_frac": 0.0,
+  "thresholds": {
+    "foreign_frac": 0.03,
+    "others_busy_cpus": 1.0,
+    "mem_stall_frac": 0.01
+  }
+}
