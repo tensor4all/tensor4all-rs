@@ -255,6 +255,44 @@ fn test_replace_subtree_two_nodes() {
     tn.verify_internal_consistency().unwrap();
 }
 
+#[test]
+fn test_extract_subtree_fast_paths_preserve_canonical_state_and_reject_invalid() {
+    use crate::{CanonicalForm, CanonicalizationOptions};
+
+    let (mut tn, _, _, _, _) = create_y_shape_treetn();
+    tn.canonicalize_mut(["B".to_string()], CanonicalizationOptions::default())
+        .unwrap();
+
+    // 1-node fast path on center preserves canonical_region and canonical_form.
+    let sub1 = tn.extract_subtree(&["B".to_string()]).unwrap();
+    assert_eq!(sub1.canonical_region(), &HashSet::from(["B".to_string()]));
+    assert_eq!(sub1.canonical_form(), Some(CanonicalForm::Unitary));
+
+    // 1-node fast path off center has empty canonical_region.
+    let sub1_off = tn.extract_subtree(&["A".to_string()]).unwrap();
+    assert!(sub1_off.canonical_region().is_empty());
+
+    // 2-node fast path preserves canonical_region, canonical_form, and internal ortho_towards.
+    let sub2 = tn
+        .extract_subtree(&["A".to_string(), "B".to_string()])
+        .unwrap();
+    assert_eq!(sub2.canonical_region(), &HashSet::from(["B".to_string()]));
+    assert_eq!(sub2.canonical_form(), Some(CanonicalForm::Unitary));
+    let sub_edge = sub2
+        .edge_between(&"A".to_string(), &"B".to_string())
+        .unwrap();
+    assert_eq!(sub2.ortho_towards_node(sub_edge), Some(&"B".to_string()));
+
+    // Unknown nodes and duplicate node names are rejected.
+    assert!(tn.extract_subtree(&["Z".to_string()]).is_err());
+    assert!(tn
+        .extract_subtree(&["A".to_string(), "Z".to_string()])
+        .is_err());
+    assert!(tn
+        .extract_subtree(&["A".to_string(), "A".to_string()])
+        .is_err());
+}
+
 // ========================================================================
 // LocalUpdateSweepPlan tests
 // ========================================================================

@@ -96,9 +96,30 @@ pub fn contract_pair_on_session(
     // Planning: the compatibility route's own preparation, with the same conjugated operand index lists.
     let lhs_indices = lhs.operand_indices_for_contraction(options.lhs_conj);
     let rhs_indices = rhs.operand_indices_for_contraction(options.rhs_conj);
-    let lhs_dims = lhs.dims();
-    let rhs_dims = rhs.dims();
-    let spec = prepare_contraction(&lhs_indices, &lhs_dims, &rhs_indices, &rhs_dims)
+    const STACK_RANK: usize = 16;
+    let mut lhs_dims_buf = [0usize; STACK_RANK];
+    let mut rhs_dims_buf = [0usize; STACK_RANK];
+    let lhs_dims_vec;
+    let rhs_dims_vec;
+    let lhs_dims: &[usize] = if lhs_indices.len() <= STACK_RANK {
+        for (dst, idx) in lhs_dims_buf.iter_mut().zip(lhs_indices.iter()) {
+            *dst = idx.dim();
+        }
+        &lhs_dims_buf[..lhs_indices.len()]
+    } else {
+        lhs_dims_vec = lhs.dims();
+        &lhs_dims_vec
+    };
+    let rhs_dims: &[usize] = if rhs_indices.len() <= STACK_RANK {
+        for (dst, idx) in rhs_dims_buf.iter_mut().zip(rhs_indices.iter()) {
+            *dst = idx.dim();
+        }
+        &rhs_dims_buf[..rhs_indices.len()]
+    } else {
+        rhs_dims_vec = rhs.dims();
+        &rhs_dims_vec
+    };
+    let spec = prepare_contraction(&lhs_indices, lhs_dims, &rhs_indices, rhs_dims)
         .map_err(|error| IdxTensorError::operation(OP, anyhow::Error::new(error)))?;
 
     let has_structured_payload = [lhs, rhs].iter().any(|tensor| {

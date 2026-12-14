@@ -172,3 +172,65 @@ fn replace_tensor_preserving_gauge_keeps_canonical_state_outside_region() {
     assert!((tree.norm().unwrap() - norm_before).abs() < 1e-12);
     assert!((tree.norm().unwrap() - dense_norm).abs() < 1e-12);
 }
+
+#[test]
+fn replace_tensor_preserving_gauge_handles_degree_above_stack_bonds() {
+    use tensor4all_core::Index;
+
+    // Star graph with 1 center node (0) and 9 leaves (1..=9), exceeding STACK_BONDS = 8.
+    let bonds: Vec<DynIndex> = (0..9).map(|_| Index::new_dyn(1)).collect();
+    let center_site = Index::new_dyn(2);
+    let mut center_inds = bonds.clone();
+    center_inds.push(center_site.clone());
+    let center_tensor = IdxTensor::from_dense(center_inds, vec![1.0_f64, 2.0]).unwrap();
+
+    let mut tensors = vec![center_tensor];
+    let mut names = vec![0usize];
+    for (k, bond) in bonds.iter().enumerate() {
+        let leaf_site = Index::new_dyn(2);
+        tensors.push(
+            IdxTensor::from_dense(vec![bond.clone(), leaf_site], vec![1.0_f64, 0.5]).unwrap(),
+        );
+        names.push(k + 1);
+    }
+
+    let mut tree = TreeTN::from_tensors(tensors, names).unwrap();
+    let center_idx = tree.node_index(&0).unwrap();
+
+    // Valid replacement with all 9 bonds + center site succeeds and preserves site space.
+    let mut replacement_inds = bonds.clone();
+    replacement_inds.push(center_site.clone());
+    let replacement = IdxTensor::from_dense(replacement_inds, vec![3.0_f64, 4.0]).unwrap();
+    tree.replace_tensor_preserving_gauge(center_idx, replacement)
+        .unwrap();
+    assert_eq!(
+        tree.site_index_network().site_space(&0),
+        Some(&HashSet::from([center_site.clone()]))
+    );
+
+    // Dropping the 9th bond must be rejected by the overflow_bonds path.
+    let mut missing_ninth = bonds[..8].to_vec();
+    missing_ninth.push(center_site);
+    let bad = IdxTensor::from_dense(missing_ninth, vec![1.0_f64, 2.0]).unwrap();
+    assert!(tree
+        .replace_tensor_preserving_gauge(center_idx, bad)
+        .is_err());
+}
+
+#[test]
+fn connect_rejects_stale_or_mismatched_bond_dimensions() {
+    use tensor4all_core::Index;
+
+    let s0 = Index::new_dyn(2);
+    let s1 = Index::new_dyn(2);
+    let bond = Index::new_dyn(2);
+    let stale_bond = Index::new_with_size(*bond.id(), 5);
+
+    let t0 = IdxTensor::from_dense(vec![s0, bond.clone()], vec![1.0_f64; 4]).unwrap();
+    let t1 = IdxTensor::from_dense(vec![bond, s1], vec![1.0_f64; 4]).unwrap();
+
+    let mut tree: TreeTN<IdxTensor, usize> = TreeTN::new();
+    let n0 = tree.add_tensor(0, t0).unwrap();
+    let n1 = tree.add_tensor(1, t1).unwrap();
+    assert!(tree.connect(n0, &stale_bond, n1, &stale_bond).is_err());
+}

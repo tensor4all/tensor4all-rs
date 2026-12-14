@@ -2955,12 +2955,14 @@ impl IdxTensor {
     ) -> std::result::Result<(Vec<usize>, Vec<T>), IdxTensorError> {
         let perm = compute_permutation_from_indices(&self.indices, new_indices)?;
         let dims = self.dims();
-        let data = self.dense_host_values::<T>()?;
         if perm.iter().copied().eq(0..perm.len()) {
+            let data = self.dense_host_values::<T>()?;
             return Ok((dims, data));
         }
-        let permuted = Self::permute_host_col_major(&data, &dims, &perm)
-            .map_err(|error| IdxTensorError::operation("host dense permutation", error))?;
+        let permuted = self.with_dense_host_slice::<T, _>(|data| {
+            Self::permute_host_col_major(data, &dims, &perm)
+                .map_err(|error| IdxTensorError::operation("host dense permutation", error))
+        })??;
         let new_dims = new_indices.iter().map(|index| index.dim()).collect();
         Ok((new_dims, permuted))
     }
@@ -7091,6 +7093,10 @@ impl TensorIndex for IdxTensor {
         self.indices.clone()
     }
 
+    fn external_indices_cow(&self) -> std::borrow::Cow<'_, [DynIndex]> {
+        std::borrow::Cow::Borrowed(&self.indices)
+    }
+
     fn num_external_indices(&self) -> usize {
         self.indices.len()
     }
@@ -9243,19 +9249,7 @@ impl IdxTensor {
     ) -> std::result::Result<R, IdxTensorError> {
         if let IdxTensorStorage::Materialized(storage) = &self.storage {
             let dims = self.dims();
-            if storage.storage_kind() == StorageKind::Dense {
-                let view = T::payload_view(storage)
-                    .map_err(|error| IdxTensorError::materialization(anyhow::Error::new(error)))?;
-                // INVARIANT: a dense payload has the logical dimensions, so its
-                // contiguous column-major view is the logical dense values; the
-                // length check keeps a mismatch on the validating copy below.
-                if let Some(values) =
-                    view.filter(|values| values.len() == dims.iter().product::<usize>())
-                {
-                    return Ok(read(values));
-                }
-            }
-            let values = T::dense_values(storage, &dims)
+            let values = T::dense_values_cow(storage, &dims)
                 .map_err(|error| IdxTensorError::materialization(anyhow::Error::new(error)))?;
             return Ok(read(&values));
         }

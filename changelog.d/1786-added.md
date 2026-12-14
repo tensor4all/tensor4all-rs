@@ -1,0 +1,1 @@
+- Add `StructuredStorage::matches_logical_dims`, `StorageScalar::dense_values_cow`, and `TensorIndex::external_indices_cow` (#1786).

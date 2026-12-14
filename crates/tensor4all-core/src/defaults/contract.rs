@@ -1257,7 +1257,12 @@ pub(crate) fn build_contraction_plan_hashed(
     tensors: &[&IdxTensor],
     options: ContractionOptions<'_>,
 ) -> Result<ContractionPlan> {
-    let retained_indices: FxHashSet<DynIndex> = options.retain_indices.iter().cloned().collect();
+    let has_retained = !options.retain_indices.is_empty();
+    let retained_indices: FxHashSet<DynIndex> = if has_retained {
+        options.retain_indices.iter().cloned().collect()
+    } else {
+        FxHashSet::default()
+    };
     let (input_ids, internal_id_to_original) = build_internal_ids(tensors, &retained_indices)?;
 
     let mut counts: FxHashMap<usize, (usize, usize)> = FxHashMap::default();
@@ -1277,27 +1282,34 @@ pub(crate) fn build_contraction_plan_hashed(
     }
     let mut output_ids = Vec::new();
     let mut seen_output = FxHashSet::default();
-    let mut found_retained = FxHashSet::default();
+    let mut found_retained = if has_retained {
+        FxHashSet::with_capacity_and_hasher(retained_indices.len(), Default::default())
+    } else {
+        FxHashSet::default()
+    };
 
     for (tensor_idx, tensor) in tensors.iter().enumerate() {
         for (axis, idx) in tensor.indices.iter().enumerate() {
             let internal_id = input_ids[tensor_idx][axis];
-            let should_output = counts[&internal_id].0 == 1 || retained_indices.contains(idx);
+            let is_retained = has_retained && retained_indices.contains(idx);
+            let should_output = counts[&internal_id].0 == 1 || is_retained;
             if should_output && seen_output.insert(internal_id) {
                 output_ids.push(internal_id);
             }
-            if retained_indices.contains(idx) {
+            if is_retained {
                 found_retained.insert(idx.clone());
             }
         }
     }
 
-    for retained in retained_indices {
-        if !found_retained.contains(&retained) {
-            return Err(anyhow::anyhow!(
-                "Retained index {:?} does not appear in the input tensors",
-                retained
-            ));
+    if has_retained {
+        for retained in retained_indices {
+            if !found_retained.contains(&retained) {
+                return Err(anyhow::anyhow!(
+                    "Retained index {:?} does not appear in the input tensors",
+                    retained
+                ));
+            }
         }
     }
 
