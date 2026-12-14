@@ -50,7 +50,7 @@ use tensor4all_quanticstransform::{
 use tensor4all_treetn::{
     apply_linear_operator, apply_local_update_sweep, ApplyOptions, CachedEvaluatorOptions,
     CanonicalizationOptions, EvaluationHint, LinearOperator, LocalUpdateStep, LocalUpdateSweepPlan,
-    LocalUpdater, TreeTN, TreeTNCachedEvaluator, TruncationOptions,
+    LocalUpdater, OutputPlacement, TreeTN, TreeTNCachedEvaluator, TruncationOptions,
 };
 
 type Tn = TreeTN<IdxTensor, usize>;
@@ -163,9 +163,12 @@ fn fourier_op(
         .enumerate()
         .map(|(b, node)| (b, node.output[0].bit * d + branch))
         .collect();
-    let mut on_branch = op.rename_nodes(&mapping)?;
-    on_branch.align_to_state(tn)?;
-    Ok(on_branch)
+    Ok(op.place_on(
+        tn.site_index_network(),
+        &mapping,
+        &[],
+        OutputPlacement::StateIndices,
+    )?)
 }
 
 /// Per-branch zip-up apply on `branch` (rtol 1e-8), the way the reproducer does it.

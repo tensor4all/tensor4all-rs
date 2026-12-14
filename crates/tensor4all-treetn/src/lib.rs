@@ -89,7 +89,7 @@ pub use operator::{
     build_identity_operator_tensor, compose_exclusive_linear_operators,
     compose_exclusive_linear_operators_on_session, ApplyOptions, ArcLinearOperator,
     CertifiedApplication, CertifiedApplyOptions, IndexMapping, LinearOperator, Operator,
-    StateOperatorNetwork,
+    OutputPlacement, StateOperatorNetwork,
 };
 pub use options::{CanonicalizationOptions, RestructureOptions, SplitOptions, TruncationOptions};
 pub use random::{random_treetn, LinkSpace};

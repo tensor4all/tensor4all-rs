@@ -5,7 +5,7 @@
 //! go through it, so a `LinearOperator` always holds mappings its MPO serves.
 //! [`check_inputs_at_node`] checks one operator node's true input indices
 //! against the site space of the state the operator is applied to; the
-//! application entries and `to_state_network` share it, and
+//! application entries, `to_state_network` and `place_on` share it, and
 //! [`check_inputs_cover_node`] adds that every state site index at the node is
 //! an input.
 

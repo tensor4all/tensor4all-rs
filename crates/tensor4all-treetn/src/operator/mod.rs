@@ -33,6 +33,7 @@ mod identity;
 mod index_mapping;
 mod linear_operator;
 mod mapping_check;
+mod placement;
 mod state_network;
 
 pub(crate) use apply::apply_linear_operator_on_session;
@@ -55,6 +56,7 @@ pub use compose::{
 pub use identity::build_identity_operator_tensor;
 pub use index_mapping::IndexMapping;
 pub use linear_operator::LinearOperator;
+pub use placement::OutputPlacement;
 pub use state_network::StateOperatorNetwork;
 
 use std::collections::HashSet;

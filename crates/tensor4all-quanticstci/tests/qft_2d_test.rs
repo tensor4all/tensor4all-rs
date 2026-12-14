@@ -12,7 +12,7 @@ use tensor4all_quanticstci::{
 use tensor4all_quanticstransform::{quantics_fourier_operator, FourierOptions};
 use tensor4all_treetci::materialize::to_treetn;
 use tensor4all_treetn::Operator;
-use tensor4all_treetn::{apply_linear_operator, ApplyOptions};
+use tensor4all_treetn::{apply_linear_operator, ApplyOptions, OutputPlacement};
 
 /// Test that 1D QFT applied to x-variable in a 2D interleaved QTT works.
 ///
@@ -75,20 +75,22 @@ fn test_2d_qft_x_only_interleaved() -> Result<()> {
         },
     )?;
 
-    // Rename operator nodes: 0→0, 1→2, 2→4 (x-variable sites in interleaved layout)
+    // Place the operator on the x-variable sites of the interleaved layout
+    // (nodes 0→0, 1→2, 2→4), bound to the state's site indices there.
     let node_mapping: Vec<(usize, usize)> = (0..r).map(|i| (i, 2 * i)).collect();
-    let mut renamed_op = fourier_op.rename_nodes(&node_mapping)?;
+    let renamed_op = fourier_op.place_on(
+        state_treetn.site_index_network(),
+        &node_mapping,
+        &[],
+        OutputPlacement::StateIndices,
+    )?;
 
-    // Verify renamed operator nodes are {0, 2, 4}
+    // Verify placed operator nodes are {0, 2, 4}
     let op_nodes = renamed_op.node_names();
     assert!(op_nodes.contains(&0));
     assert!(op_nodes.contains(&2));
     assert!(op_nodes.contains(&4));
     assert_eq!(op_nodes.len(), r);
-
-    // Set input/output mappings to match the state's site indices
-    renamed_op.set_input_space_from_state(&state_treetn)?;
-    renamed_op.set_output_space_from_state(&state_treetn)?;
 
     // Apply Fourier operator to x-variable sites via partial apply (Steiner tree)
     // This should insert identity at y-sites {1, 3, 5}

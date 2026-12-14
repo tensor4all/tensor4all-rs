@@ -157,9 +157,12 @@ let opts = ApplyOptions::<usize>::zipup()
 ```
 
 Partial apply (subset of sites, e.g. Fourier only the x-variable of an interleaved 2D
-encoding): rename operator nodes to the x-sites, `set_input_space_from_state` /
-`set_output_space_from_state`, then `apply_linear_operator`. The Steiner tree inserts
-identity tensors at the skipped sites automatically.
+encoding): `operator.place_on(state.site_index_network(), &[(op_node, x_node), ...],
+&[], OutputPlacement::StateIndices)?` renames the operator nodes to the x-sites and binds
+their indices to the state's in one checked call (explicit `(operator index, state index)`
+pairs are needed only at nodes with several site indices of one dimension), then
+`apply_linear_operator`. The Steiner tree inserts identity tensors at the skipped sites
+automatically.
 
 ## Tree TN: build, canonicalize, truncate
 
