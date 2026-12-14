@@ -186,9 +186,9 @@ where
     /// # Errors
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] if `self` has no patches,
-    /// [`PartitionedTreeTNError::InvalidTruncationOptions`] if `options` is
+    /// [`PartitionedTreeTNError::InvalidOptions`] if `options` is
     /// invalid, [`PartitionedTreeTNError::DerivedRegion`] when a derived region
-    /// is present, [`PartitionedTreeTNError::UnknownNode`] if `center` is not a
+    /// is present, [`PartitionedTreeTNError::InvalidCenter`] if `center` is not a
     /// node of the partition's topology, or any error from [`Self::conj`] or
     /// [`Self::axpby_truncated`] (including eager truncation refusing
     /// `Complex32` with a rank cap).
@@ -259,9 +259,9 @@ where
     /// # Errors
     ///
     /// Returns [`PartitionedTreeTNError::Empty`] if `self` has no patches,
-    /// [`PartitionedTreeTNError::InvalidTruncationOptions`] if `options` is
+    /// [`PartitionedTreeTNError::InvalidOptions`] if `options` is
     /// invalid, [`PartitionedTreeTNError::DerivedRegion`] when a derived region
-    /// is present, [`PartitionedTreeTNError::UnknownNode`] if `center` is not a
+    /// is present, [`PartitionedTreeTNError::InvalidCenter`] if `center` is not a
     /// node of the partition's topology, or any error from [`Self::scale`],
     /// [`Self::conj`], or [`Self::axpby_truncated`] (including eager truncation
     /// refusing `Complex32` with a rank cap).

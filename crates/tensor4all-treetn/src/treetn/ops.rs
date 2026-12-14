@@ -444,6 +444,46 @@ where
         result
     }
 
+    fn validate_part_args(
+        &self,
+        canonical_region: impl IntoIterator<Item = V>,
+        options: &crate::TruncationOptions,
+        op_name: &str,
+    ) -> std::result::Result<Vec<V>, TreeTNOperationError>
+    where
+        V: Ord,
+    {
+        if self.node_count() == 0 {
+            return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
+                "{op_name}: network must have at least one node"
+            )));
+        }
+        tensor4all_core::validate_svd_truncation_options(
+            options.truncation.max_bond_dim,
+            options.svd_policy(),
+        )
+        .map_err(|err| {
+            TreeTNOperationError::from(
+                anyhow::Error::from(err).context(format!("{op_name}: invalid truncation options")),
+            )
+        })?;
+        let center_nodes: std::collections::BTreeSet<V> = canonical_region.into_iter().collect();
+        if center_nodes.len() > 1 {
+            return Err(TreeTNOperationError::from(anyhow::anyhow!(
+                "{op_name}: multi-node center not supported, got {} nodes",
+                center_nodes.len()
+            )));
+        }
+        if let Some(center) = center_nodes.iter().next() {
+            if self.node_index(center).is_none() {
+                return Err(TreeTNOperationError::from(anyhow::anyhow!(
+                    "{op_name}: center node {center:?} not found in network"
+                )));
+            }
+        }
+        Ok(center_nodes.into_iter().collect())
+    }
+
     /// Return the elementwise real part of this `TreeTN` without materializing
     /// the dense tensor.
     ///
@@ -494,11 +534,7 @@ where
         <T::Index as IndexLike>::Id:
             Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     {
-        if self.node_count() == 0 {
-            return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
-                "real_part: network must have at least one node"
-            )));
-        }
+        let validated_region = self.validate_part_args(canonical_region, &options, "real_part")?;
         let is_real = self
             .node_indices()
             .into_iter()
@@ -508,7 +544,7 @@ where
         }
         let conj = self.conj();
         let sum = self.axpby(AnyScalar::new_real(0.5), &conj, AnyScalar::new_real(0.5))?;
-        sum.truncate(canonical_region, options)
+        sum.truncate(validated_region, options)
     }
 
     /// Return the elementwise imaginary part of this `TreeTN` without
@@ -563,11 +599,7 @@ where
         <T::Index as IndexLike>::Id:
             Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     {
-        if self.node_count() == 0 {
-            return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
-                "imag_part: network must have at least one node"
-            )));
-        }
+        let validated_region = self.validate_part_args(canonical_region, &options, "imag_part")?;
         let is_real = self
             .node_indices()
             .into_iter()
@@ -581,7 +613,7 @@ where
             &conj,
             AnyScalar::new_complex(0.0, 0.5),
         )?;
-        sum.truncate(canonical_region, options)
+        sum.truncate(validated_region, options)
     }
 
     /// Compute the inner product of two TreeTNs.
