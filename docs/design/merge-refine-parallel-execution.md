@@ -137,10 +137,13 @@ admission prefix of earlier regions before they finish, and a memory bound.
 
 ### Measurement
 
-Not yet run. The performance claim needs isolated runs of a
-production-like 2D case with adaptive levels: elapsed time and peak RSS for the
-serial schedule and for 1, 2 and 4 lanes, plus a case with one input parent per
-region as a non-regression control.
+On the R=12 Fermi-surface case of #1680 the full transform on four lanes takes
+268.8 s instead of 348.2 s, with 4.58 GiB instead of 3.95 GiB peak memory. Its only
+adaptive level is 3.2x faster
+([results](../experiments/issue-1497-candidate-waves/results.md)). The deep merge-only
+levels are now the larger part: the siblings of one input parent are added one
+after another, which this slice does not change. Not measured: a case whose regions
+keep refining at deeper levels.
 
 ## Parallel incoming regions
 

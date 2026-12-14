@@ -1,0 +1,31 @@
+{
+  "mode": "measure",
+  "cmd": "env RAYON_NUM_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 HDF5_USE_FILE_LOCKING=FALSE BIN-main bench FIXTURE 1 full main-l1.sig",
+  "label": "1497 main-l1",
+  "unit": "ai-run-measure-2276254-1797230941.scope",
+  "cpus": "8-15",
+  "mem_limit": 10737418240,
+  "started": "2026-12-14T07:49:01+0100",
+  "pre_guard": {
+    "ok": true,
+    "mean_busy": 0.0025,
+    "peak_busy": 0.03
+  },
+  "exit": 0,
+  "wall_sec": 480.54,
+  "mem_peak": 3131928576,
+  "mem_peak_anon_sampled": 3093061632,
+  "oom_kills": 0,
+  "verdict": "CLEAN",
+  "reasons": [],
+  "job_cpu_sec": 480.28,
+  "foreign_cpu_sec_on_measure_cpus": 2.6,
+  "foreign_frac": 0.0007,
+  "others_busy_cpus": 0.04,
+  "mem_stall_frac": 0.0,
+  "thresholds": {
+    "foreign_frac": 0.03,
+    "others_busy_cpus": 1.0,
+    "mem_stall_frac": 0.01
+  }
+}
