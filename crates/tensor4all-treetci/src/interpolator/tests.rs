@@ -524,3 +524,30 @@ fn constructor_requires_a_complete_configured_history_window() {
         }
     }
 }
+
+#[test]
+fn initial_sample_scale_uses_shared_validator_rules() {
+    assert_eq!(initial_sample_scale(&[0.0_f64, -2.5]).unwrap(), 2.5);
+    assert!(matches!(
+        initial_sample_scale(&[0.0_f64, -0.0]),
+        Err(InterpolationError::AllSamplesZero)
+    ));
+    for bad in [
+        vec![f64::INFINITY],
+        vec![f64::NEG_INFINITY],
+        vec![1.0, f64::NAN],
+        vec![0.0, f64::NAN],
+    ] {
+        assert!(
+            matches!(
+                initial_sample_scale(&bad),
+                Err(InterpolationError::Evaluator { .. })
+            ),
+            "expected Evaluator error for {bad:?}"
+        );
+    }
+    assert!(matches!(
+        initial_sample_scale::<f64>(&[]),
+        Err(InterpolationError::Engine { .. })
+    ));
+}
