@@ -49,6 +49,28 @@ The bound covers:
 
 It does not cover compression. This is route B.
 
+**Not covered: discretization.** `eps` compares the MPO with the DFT on the
+same grid of `2^R` points. It says nothing about whether that grid resolves the
+function being transformed. A small `R` gives a small `eps`, but the grid may
+still be too coarse. The `R` needed depends on the function, and for a
+Fermi-surface problem on the temperature.
+
+For example, the Green's function of the partitioned-QFT benchmark is
+`G(k) = 1 / (2 cos kx + 2 cos ky + i pi T)` (tensor4all-meta#184). Along one
+axis its poles lie `asinh(pi T / 2) ≈ pi T / 2` from the real line. For the sum
+over `kx` at `x = 0`, the relative discretization error, at the worst `ky`, is
+therefore about `2 exp(-N pi T / 2)` with `N = 2^R`:
+
+| `T` | `R` | estimate | measured (numpy, 401 values of `ky`) |
+|---|---|---|---|
+| 0.003 | 10 | 1.6e-2 | 1.6e-2 |
+| 0.003 | 12 | 8.3e-9 | 8.3e-9 |
+| 0.001 | 12 | 3.2e-3 | 3.2e-3 |
+
+Pointwise resolution is a stricter criterion than this sum. By grid spacing
+against the width `pi T`, tensor4all-meta#184 already records that `R = 12`
+under-resolves `T = 0.003` and that `R >= 14` is needed.
+
 ## What is cited and what is ours
 
 J. Chen and M. Lindsey, *Direct interpolative construction of the discrete
@@ -512,7 +534,9 @@ When truncation actually removes something, the sweep term dominates.
 | `max_bond_dim = 8` | (nothing removed) | 57 |
 | `max_bond_dim = 4` | 23 | 45 |
 
-So the ratio is 19–23 at `R = 7` and 45–70 at `R = 10`, and it grows with `R`.
+So the ratio is 19–23 at `R = 7` and 45–70 at `R = 10`. It tends to grow with
+`R`, but not monotonically: with `max_bond_dim = 4` it is 10, 23, 36, 50 and 45
+for `R = 6..10`.
 
 ### Range of usefulness
 
@@ -535,6 +559,11 @@ and 2% at `R = 30`. Beyond that, the Gram enclosure takes over (see
 
 The conclusion that Level 0 can use the compressed MPO (bond 13–14), at about
 the uncompressed `eps` and without bond 26, therefore holds for about `R <= 30`.
+
+That range only describes where `eps` is informative. It does not say that a
+given `R` is enough: whether the grid resolves the function is a separate
+question (see [Goal and scope](#goal-and-scope)). At low temperature, the
+small-`R` end of the range may be under-resolved.
 For larger `R`, both routes need the tightening listed below before the bound
 is informative.
 
