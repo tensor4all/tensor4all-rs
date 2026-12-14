@@ -588,9 +588,15 @@ fn branch_child_keys(
         .iter()
         .enumerate()
         .filter(|(axis_index, axis)| {
-            level_index <= axis.outputs.len()
-                && output_split_depth.is_none_or(|cap| level_index <= cap)
-                && region.prefix[*axis_index].0 < level_index
+            let cur_depth = region.prefix[*axis_index].0;
+            if stop_at_output_regions {
+                cur_depth < axis.outputs.len().min(level_index)
+                    && output_split_depth.is_none_or(|cap| cur_depth < cap)
+            } else {
+                level_index <= axis.outputs.len()
+                    && output_split_depth.is_none_or(|cap| level_index <= cap)
+                    && cur_depth < level_index
+            }
         })
         .map(|(axis_index, _)| axis_index)
         .collect();
@@ -661,9 +667,19 @@ fn branch_child_keys(
                 pending.push(child);
             }
         } else if any_needs_split {
-            return Err(invalid(
-                "stop_at_output_regions target OutputRegions cannot be bisected cleanly without over-splitting; provide a guillotine tiling or use AxisOrder::Sequential",
-            ));
+            let can_bisect_at_deeper_level =
+                geometry.axes.iter().enumerate().any(|(axis_index, axis)| {
+                    let cur_depth = current.prefix[axis_index].0;
+                    cur_depth < axis.outputs.len()
+                        && overlapping.iter().all(|t| t[axis_index].0 > cur_depth)
+                });
+            if can_bisect_at_deeper_level {
+                finished.push(current);
+            } else {
+                return Err(invalid(
+                    "stop_at_output_regions target OutputRegions cannot be bisected cleanly without over-splitting; provide a guillotine tiling or use AxisOrder::Sequential",
+                ));
+            }
         } else {
             finished.push(current);
         }
@@ -2472,7 +2488,7 @@ where
             .collect();
 
         for child_key in child_keys {
-            let is_output_frozen = child_key == region;
+            let is_output_frozen = stop_at_output_regions && level_index > 1 && child_key == region;
             let child_projector = geometry.output_projector(&child_key)?;
             for (parent_input, siblings) in &shared_inputs {
                 jobs.push(ButterflyJob {

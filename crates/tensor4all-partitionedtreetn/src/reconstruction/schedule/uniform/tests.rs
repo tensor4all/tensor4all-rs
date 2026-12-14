@@ -1816,3 +1816,129 @@ fn stop_at_output_regions_validation_errors() {
     by_spec_depth_opts.merge_refine.output_depth = Some(5);
     assert!(by_spec_depth_opts.validate_for_axes(&[6]).is_ok());
 }
+
+#[test]
+fn branch_child_keys_handles_deferred_anisotropic_guillotine_and_rejects_3d_pinwheel_cycle() {
+    use crate::reconstruction::CoordinateGroup;
+
+    // 1. Anisotropic multi-step guillotine tiling on both [2, 2] and unequal [2, 1] axes:
+    //    [(2,0),(1,0)], [(2,0),(1,1)], [(2,1),(0,0)], [(1,1),(0,0)].
+    //    At level 1, [(1,0),(0,0)] cannot cleanly cut Axis 1 yet because [(2,1),(0,0)]
+    //    leaves Axis 1 unsplit; it must defer until level 2 cuts Axis 0 first.
+    let targets = [
+        OutputRegion::per_axis([(2, 0), (1, 0)]),
+        OutputRegion::per_axis([(2, 0), (1, 1)]),
+        OutputRegion::per_axis([(2, 1), (0, 0)]),
+        OutputRegion::per_axis([(1, 1), (0, 0)]),
+    ];
+    for (n0, n1) in [(2usize, 2usize), (2usize, 1usize)] {
+        let ax0: Vec<DynIndex> = (0..n0).map(|_| DynIndex::new_dyn(2)).collect();
+        let ax1: Vec<DynIndex> = (0..n1).map(|_| DynIndex::new_dyn(2)).collect();
+        let mut selection = ax0.clone();
+        selection.extend(ax1.iter().cloned());
+        let groups = vec![CoordinateGroup::new(ax0), CoordinateGroup::new(ax1)];
+        let geometry = ScheduleGeometry::new(&selection, Some(&groups)).expect("geometry");
+        let wanted: Vec<InputKey> = targets
+            .iter()
+            .map(|r| geometry.output_prefix(r).expect("prefix"))
+            .collect();
+
+        let (lvl1, _) = branch_child_keys(
+            &geometry,
+            &geometry.root_output(0),
+            1,
+            None,
+            Some(&wanted),
+            true,
+        )
+        .expect("level 1 deferred guillotine");
+        assert_eq!(lvl1.len(), 2);
+
+        let mut lvl2 = Vec::new();
+        for key in &lvl1 {
+            let (children, _) =
+                branch_child_keys(&geometry, key, 2, None, Some(&wanted), true).expect("level 2");
+            lvl2.extend(children);
+        }
+        let actual: BTreeSet<InputKey> = lvl2.into_iter().map(|k| k.prefix).collect();
+        let expected: BTreeSet<InputKey> = wanted.into_iter().collect();
+        assert_eq!(
+            actual, expected,
+            "axes=[{n0}, {n1}] must reach all 4 exact target regions"
+        );
+    }
+
+    // 2. 3D non-guillotine pinwheel cycle: no axis at any depth can cleanly bisect all 3 targets.
+    let ax0 = vec![DynIndex::new_dyn(2)];
+    let ax1 = vec![DynIndex::new_dyn(2)];
+    let ax2 = vec![DynIndex::new_dyn(2)];
+    let mut sel3 = ax0.clone();
+    sel3.extend(ax1.iter().cloned());
+    sel3.extend(ax2.iter().cloned());
+    let groups3 = vec![
+        CoordinateGroup::new(ax0),
+        CoordinateGroup::new(ax1),
+        CoordinateGroup::new(ax2),
+    ];
+    let geom3 = ScheduleGeometry::new(&sel3, Some(&groups3)).expect("geom3");
+    let pinwheel = [
+        OutputRegion::per_axis([(0, 0), (1, 0), (1, 1)]),
+        OutputRegion::per_axis([(1, 1), (0, 0), (1, 0)]),
+        OutputRegion::per_axis([(1, 0), (1, 1), (0, 0)]),
+    ];
+    let wanted3: Vec<InputKey> = pinwheel
+        .iter()
+        .map(|r| geom3.output_prefix(r).expect("prefix3"))
+        .collect();
+    let err = branch_child_keys(&geom3, &geom3.root_output(0), 1, None, Some(&wanted3), true);
+    assert!(
+        matches!(err, Err(PartitionedTreeTNError::InvalidOptions { .. })),
+        "3D non-guillotine pinwheel must return InvalidOptions, got {err:?}"
+    );
+}
+
+#[test]
+fn level1_frozen_singleton_is_still_compressed_under_volume_budget() {
+    let sites: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let geometry = ScheduleGeometry::new(&sites, None).expect("geometry");
+    let root = geometry.root_output(0);
+    let mut level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<usize>>> =
+        BTreeMap::new();
+    level
+        .entry(root)
+        .or_default()
+        .insert(vec![(0, 0)], product_chain(&sites));
+
+    let wanted = vec![vec![(0usize, 0usize)]];
+    let filter = OutputFilter::Uniform(wanted);
+    let mut counters = MergeCounters::default();
+    let jobs = build_level_jobs(level, &geometry, 1, None, true, &filter, &mut counters)
+        .expect("level 1 jobs");
+    assert_eq!(jobs.len(), 1);
+    assert!(
+        !jobs[0].is_output_frozen,
+        "level 1 Stage 0 singletons must not bypass MergeBudget::Volume compression"
+    );
+
+    let options = UniformMergeRefineOptions::<usize> {
+        merge_budget: MergeBudget::Volume {
+            cutoff: 1.0e-12,
+            reference_norm_squared: Some(1.0),
+        },
+        stop_at_output_regions: true,
+        ..Default::default()
+    };
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let outcome = execute_butterfly_job_on_session(
+        jobs.into_iter().next().expect("job"),
+        &0,
+        &options,
+        MergeBudgetMode::Volume {
+            budget_squared: 1.0e-12,
+        },
+        &mut session,
+    )
+    .expect("execute");
+    assert_eq!(outcome.compression_attempts, 1);
+}

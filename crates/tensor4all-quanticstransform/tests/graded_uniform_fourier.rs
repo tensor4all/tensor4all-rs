@@ -354,9 +354,21 @@ fn dense_2d_non_cartesian_fused_preserves_exact_target_regions() {
         OutputRegion::per_axis([(1, 1), (1, 1)]),
     ];
 
+    // Case 3: 4-region anisotropic multi-step guillotine tiling (deferred Axis 1 cut).
+    let tiling4 = vec![
+        OutputRegion::per_axis([(2, 0), (1, 0)]),
+        OutputRegion::per_axis([(2, 0), (1, 1)]),
+        OutputRegion::per_axis([(2, 1), (0, 0)]),
+        OutputRegion::per_axis([(1, 1), (0, 0)]),
+    ];
+
     let rev0: Vec<DynIndex> = ax0.iter().rev().cloned().collect();
     let rev1: Vec<DynIndex> = ax1.iter().rev().cloned().collect();
-    for (name, targets, depth) in [("3-region", tiling3, 1usize), ("6-region", tiling6, 2usize)] {
+    for (name, targets, depth) in [
+        ("3-region", tiling3, 1usize),
+        ("4-region-anisotropic", tiling4, 2usize),
+        ("6-region", tiling6, 2usize),
+    ] {
         let fwd_opts = UniformMergeRefineOptions {
             merge_refine: MergeRefineOptions {
                 output_depth: Some(depth),
