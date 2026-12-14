@@ -42,9 +42,12 @@ impl Trig {
     }
 }
 
-/// `x = m 2^e` exactly, for a finite `x`.
+/// `x = m 2^e` exactly, for a finite `x`; `(0, 0)` for `±0`.
 fn dyadic(x: f64) -> (BigInt, i64) {
     debug_assert!(x.is_finite());
+    if x == 0.0 {
+        return (BigInt::from(0), 0);
+    }
     let bits = x.to_bits();
     let biased = ((bits >> 52) & 0x7ff) as i64;
     let fraction = (bits & ((1_u64 << 52) - 1)) as i64;
@@ -75,7 +78,7 @@ pub(super) fn provably_within(function: Trig, argument: f64, value: f64, bound: 
     }
     // argument = a / 2^f with an integer a and f >= 0.
     let (mantissa, exponent) = dyadic(argument);
-    let (a, f) = if exponent >= 0 || mantissa == BigInt::from(0) {
+    let (a, f) = if exponent >= 0 {
         (mantissa << (exponent as usize), 0_usize)
     } else {
         (mantissa, (-exponent) as usize)
@@ -90,13 +93,13 @@ pub(super) fn provably_within(function: Trig, argument: f64, value: f64, bound: 
     let denominator = &ratio[0] << ((n + 1) * f);
     let mut power = BigInt::from(1); // a^j
     let mut polynomial = BigInt::from(0); // T_n(argument) d
-    for j in 0..=n {
+    for (j, ratio_j) in ratio.iter().enumerate().take(n + 1) {
         let wanted = match function {
             Trig::Cos => j % 2 == 0,
             Trig::Sin => j % 2 == 1,
         };
         if wanted {
-            let term = (&power * &ratio[j]) << ((n + 1 - j) * f);
+            let term = (&power * ratio_j) << ((n + 1 - j) * f);
             if (j / 2) % 2 == 0 {
                 polynomial += term;
             } else {

@@ -366,12 +366,15 @@ pub fn compress_chain_lu_observed<T: MatrixLuciScalar, C: ChainCore<T>>(
     compress_chain_lu_with(cores, options, Some(&mut observe))
 }
 
+/// An optional observer of the sweep steps; `None` reads no replacement core.
+type StepObserver<'o, T> = Option<&'o mut dyn FnMut(ChainSweepStep<'_, T>)>;
+
 /// The sweeps of [`compress_chain_lu_mut`], observed only when `observe` is
 /// given, so that the plain path never reads the replacement cores.
 fn compress_chain_lu_with<T: MatrixLuciScalar, C: ChainCore<T>>(
     cores: &mut [C],
     options: &ChainLuOptions,
-    observe: Option<&mut dyn FnMut(ChainSweepStep<'_, T>)>,
+    observe: StepObserver<'_, T>,
 ) -> Result<(), C::Error> {
     options.validate()?;
     compress_chain_cores_observed(
@@ -478,7 +481,7 @@ fn compress_chain_lu_on_session_with<T: MatrixLuciScalar, C: ChainCore<T>>(
     session: &mut Session<'_>,
     cores: &mut [C],
     options: &ChainLuOptions,
-    observe: Option<&mut dyn FnMut(ChainSweepStep<'_, T>)>,
+    observe: StepObserver<'_, T>,
 ) -> Result<(), C::Error> {
     options.validate()?;
     compress_chain_cores_observed(
@@ -604,7 +607,7 @@ fn compress_chain_cores_observed<T: Copy, C: ChainCore<T>, S>(
     state: &mut S,
     mut factorize: impl FnMut(&mut S, Matrix<T>, bool) -> Result<(Matrix<T>, Matrix<T>), C::Error>,
     mut multiply: impl FnMut(&mut S, &Matrix<T>, &Matrix<T>) -> Result<Matrix<T>, MatrixMulError>,
-    mut observe: Option<&mut dyn FnMut(ChainSweepStep<'_, T>)>,
+    mut observe: StepObserver<'_, T>,
 ) -> Result<(), C::Error> {
     let n = cores.len();
     let mut first_left = 1;

@@ -85,3 +85,14 @@ fn what_cannot_be_decided_is_refused() {
     }
     assert!(!provably_within(Trig::Cos, 0.0, 1.0, -1.0));
 }
+
+#[test]
+fn dyadic_is_exact_and_zero_has_no_exponent() {
+    let pair = |m: i64, e: i64| (BigInt::from(m), e);
+    assert_eq!(dyadic(0.0), pair(0, 0));
+    assert_eq!(dyadic(-0.0), pair(0, 0));
+    assert_eq!(dyadic(1.5), pair(3 << 51, -52));
+    assert_eq!(dyadic(-0.25), pair(-(1 << 52), -54));
+    assert_eq!(dyadic(f64::from_bits(1)), pair(1, -1074));
+    assert_eq!(dyadic(2.0_f64.powi(60)), pair(1 << 52, 8));
+}

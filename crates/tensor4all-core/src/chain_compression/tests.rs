@@ -243,7 +243,10 @@ fn observed_session_steps_match_the_global_steps() {
 
 #[derive(Debug)]
 enum ProbeError {
-    Chain(ChainCompressionError),
+    Chain(
+        #[expect(dead_code, reason = "shown only by Debug when a test fails")]
+        ChainCompressionError,
+    ),
     Unviewable,
 }
 
