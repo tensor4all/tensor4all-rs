@@ -86,6 +86,11 @@ name = "multiaxis_fourier"
 path = "tests/multiaxis_fourier.rs"
 
 [[test]]
+name = "graded_uniform_fourier"
+path = "tests/graded_uniform_fourier.rs"
+required-features = ["partitioned"]
+
+[[test]]
 name = "patched_fourier"
 path = "tests/patched_fourier.rs"
 

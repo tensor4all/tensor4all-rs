@@ -177,8 +177,16 @@ fn build_level_jobs_shares_sibling_subdomains_via_arc() {
     }
 
     let mut counters = MergeCounters::default();
-    let jobs = build_level_jobs(level, &geometry, 1, None, &OutputFilter::All, &mut counters)
-        .expect("build jobs");
+    let jobs = build_level_jobs(
+        level,
+        &geometry,
+        1,
+        None,
+        false,
+        &OutputFilter::All,
+        &mut counters,
+    )
+    .expect("build jobs");
     assert_eq!(jobs.len(), 2, "1D level 1 splits into 2 child output keys");
     assert!(
         Arc::ptr_eq(&jobs[0].siblings, &jobs[1].siblings),
@@ -214,12 +222,28 @@ fn dynamic_spectator_batch_packing_packs_more_small_spectators_than_full_rows_in
     ] {
         let tri_work: Vec<Vec<usize>> = (0..n_p)
             .map(|s| {
-                estimate_spectator_level_work(&geometry, depth, &tri_filter, s, stage0_keys.iter())
+                estimate_spectator_level_work(
+                    &geometry,
+                    depth,
+                    None,
+                    false,
+                    &tri_filter,
+                    s,
+                    stage0_keys.iter(),
+                )
             })
             .collect();
         let full_work: Vec<Vec<usize>> = (0..n_p)
             .map(|s| {
-                estimate_spectator_level_work(&geometry, depth, &full_filter, s, stage0_keys.iter())
+                estimate_spectator_level_work(
+                    &geometry,
+                    depth,
+                    None,
+                    false,
+                    &full_filter,
+                    s,
+                    stage0_keys.iter(),
+                )
             })
             .collect();
 
@@ -490,7 +514,7 @@ fn merge_volume_plan_job_budget_looks_up_planned_regions_and_rejects_unplanned()
     let plan = MergeVolumePlan {
         level_budgets_squared: vec![1.0],
         // Region volumes 1:3 over the two cells: cell 0 gets 1/4, cell 1 3/4.
-        region_budgets_squared: vec![HashMap::from([(0usize, 0.25), (1usize, 0.75)])],
+        region_budgets_squared: vec![BTreeMap::from([(r0.clone(), 0.25), (r1.clone(), 0.75)])],
         planned_regions: vec![BTreeSet::from([r0.clone(), r1.clone()])],
         // Cell 0 builds its region from one parent group, cell 1 from two.
         planned_parent_inputs: HashMap::from([
@@ -572,7 +596,8 @@ fn planned_job_budget_sums(
     level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<usize>>>,
     plan: &MergeVolumePlan,
 ) -> Vec<(f64, usize)> {
-    let walk = walk_planned_regions(geometry, 2, None, &OutputFilter::All, level).expect("walk");
+    let walk =
+        walk_planned_regions(geometry, 2, None, false, &OutputFilter::All, level).expect("walk");
     (0..2)
         .map(|slot| {
             let mut sum = 0.0_f64;
@@ -598,6 +623,7 @@ fn merge_volume_plan_splits_each_region_budget_over_its_parent_sibling_groups() 
         &geometry,
         2,
         None,
+        false,
         &OutputFilter::All,
         &level,
         &VolumeBudgetGroups::whole_output(geometry.spectators.len(), global_budget_squared),
@@ -647,9 +673,18 @@ fn merge_volume_plan_splits_each_budget_group_over_its_own_regions() {
         group_of_spectator: vec![0, 0, 1],
         budgets_squared: vec![0.6, 0.3],
     };
-    let plan = plan_merge_volume_budgets(&geometry, 2, None, &OutputFilter::All, &level, &groups)
-        .expect("volume plan");
-    let walk = walk_planned_regions(&geometry, 2, None, &OutputFilter::All, &level).expect("walk");
+    let plan = plan_merge_volume_budgets(
+        &geometry,
+        2,
+        None,
+        false,
+        &OutputFilter::All,
+        &level,
+        &groups,
+    )
+    .expect("volume plan");
+    let walk =
+        walk_planned_regions(&geometry, 2, None, false, &OutputFilter::All, &level).expect("walk");
     for slot in 0..2 {
         let mut group_sums = [0.0_f64; 2];
         for region in &walk.planned_regions[slot] {
@@ -679,6 +714,7 @@ fn merge_volume_plan_measures_free_spectator_volume_beyond_64_binary_sites() {
         &geometry,
         2,
         None,
+        false,
         &OutputFilter::All,
         &level,
         &VolumeBudgetGroups::whole_output(geometry.spectators.len(), 1.0),
@@ -1079,7 +1115,7 @@ fn volume_region_drop_on_lanes_matches_serial_and_never_enters_global_backend() 
 
     let volume = MergeVolumePlan {
         level_budgets_squared: vec![batch.iter().map(|(_, b, _)| *b).sum()],
-        region_budgets_squared: vec![batch.iter().map(|(k, b, _)| (k.spectator, *b)).collect()],
+        region_budgets_squared: vec![batch.iter().map(|(k, b, _)| (k.clone(), *b)).collect()],
         planned_regions: vec![batch.iter().map(|(k, _, _)| k.clone()).collect()],
         planned_parent_inputs: HashMap::new(),
     };
@@ -1198,7 +1234,7 @@ fn volume_region_drop_multiterm_gram_matches_exact_sum() {
             .or_default()
             .push(o.value.as_ref().expect("live").clone());
     }
-    let mut per_region_budgets = HashMap::new();
+    let mut per_region_budgets = BTreeMap::new();
     for (idx, (key, subs)) in grouped_for_setup.iter().enumerate() {
         let mut s_lanes = TenferroLanes::new(vec![CpuEngine::serial()]).expect("1 lane");
         let (norm_sqs, exact_sq) =
@@ -1228,7 +1264,7 @@ fn volume_region_drop_multiterm_gram_matches_exact_sum() {
             ),
             "region {idx} must enter Stage 2 Gram (exact_sq={exact_sq}, b_sq={b_sq})"
         );
-        per_region_budgets.insert(key.spectator, b_sq);
+        per_region_budgets.insert(key.clone(), b_sq);
     }
 
     let volume = MergeVolumePlan {
@@ -1629,4 +1665,109 @@ fn volume_region_drop_stage1_and_stage2_counters_and_f32_multisite_cancellation(
         drop_region_with_counts(make_f32_chain_outcomes(), 1.25 * exact_norm_sq);
     assert!(dropped_f32.iter().all(|o| o.value.is_none()));
     assert_eq!(exact_sums_drop, 1);
+}
+
+#[test]
+fn volume_budget_variable_depth_tiling_shares_sum_to_one() {
+    // 6-bit axis tiled by a disjoint dyadic graded partition of depths 2..=5:
+    //   depth 2: 01, 10               (2 * 2^-2 = 0.5)
+    //   depth 3: 001, 110             (2 * 2^-3 = 0.25)
+    //   depth 4: 0001, 1110           (2 * 2^-4 = 0.125)
+    //   depth 5: 00000, 00001, 11110, 11111 (4 * 2^-5 = 0.125)
+    // Total volume = 1.0.
+    let sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let geometry = ScheduleGeometry::new(&sites, None).expect("geometry");
+    let targets = vec![
+        OutputRegion::new(2, 0b01),
+        OutputRegion::new(2, 0b10),
+        OutputRegion::new(3, 0b001),
+        OutputRegion::new(3, 0b110),
+        OutputRegion::new(4, 0b0001),
+        OutputRegion::new(4, 0b1110),
+        OutputRegion::new(5, 0b00000),
+        OutputRegion::new(5, 0b00001),
+        OutputRegion::new(5, 0b11110),
+        OutputRegion::new(5, 0b11111),
+    ];
+    let wanted: Vec<InputKey> = targets
+        .iter()
+        .map(|r| geometry.output_prefix(r).expect("prefix"))
+        .collect();
+    let filter = OutputFilter::Uniform(wanted);
+
+    // One Stage 0 image with no free spectators (spectator volume = 1.0).
+    let image = product_chain(&sites);
+    let mut stage0_level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<usize>>> =
+        BTreeMap::new();
+    stage0_level
+        .entry(geometry.root_output(0))
+        .or_default()
+        .insert(vec![(0, 0)], image);
+
+    let total_budget_sq = 1.0e-8_f64;
+    let groups = VolumeBudgetGroups::whole_output(1, total_budget_sq);
+    let plan = plan_merge_volume_budgets(&geometry, 5, None, true, &filter, &stage0_level, &groups)
+        .expect("volume plan");
+
+    // At the final level (slot 4), all 10 graded regions are present and their
+    // volume-weighted budgets must equal `total_budget_sq * 2^(-depth)` and sum to `total_budget_sq`.
+    let final_slot = 4;
+    assert_eq!(plan.planned_regions[final_slot].len(), 10);
+    let mut sum = 0.0_f64;
+    for region in &plan.planned_regions[final_slot] {
+        let depth = region.prefix[0].0;
+        let expected = total_budget_sq * 2.0_f64.powi(-(depth as i32));
+        let actual = plan
+            .region_budget_squared(final_slot, region)
+            .expect("region budget");
+        assert!(
+            (actual - expected).abs() <= 1.0e-15 * expected,
+            "depth {depth}: actual={actual} expected={expected}"
+        );
+        sum += actual;
+    }
+    assert!(
+        (sum - total_budget_sq).abs() <= 1.0e-15 * total_budget_sq,
+        "sum={sum} expected={total_budget_sq}"
+    );
+}
+
+#[test]
+fn stop_at_output_regions_validation_errors() {
+    // 1. Requires output_regions or output_regions_by_spectator.
+    let mut opts = UniformMergeRefineOptions::<usize> {
+        stop_at_output_regions: true,
+        ..Default::default()
+    };
+    assert!(opts.validate_for_axes(&[6]).is_err());
+
+    // 2. Forbids output_split_depth.
+    opts.merge_refine.output_regions = Some(vec![OutputRegion::new(2, 0b01)]);
+    opts.merge_refine.output_split_depth = Some(3);
+    assert!(opts.validate_for_axes(&[6]).is_err());
+
+    // 3. Rejects overlapping target OutputRegions.
+    opts.merge_refine.output_split_depth = None;
+    opts.merge_refine.output_regions = Some(vec![
+        OutputRegion::new(2, 0b01),
+        OutputRegion::new(3, 0b010),
+    ]);
+    assert!(opts.validate_for_axes(&[6]).is_err());
+
+    // 4. Rejects duplicate target OutputRegions.
+    opts.merge_refine.output_regions =
+        Some(vec![OutputRegion::new(2, 0b01), OutputRegion::new(2, 0b01)]);
+    assert!(opts.validate_for_axes(&[6]).is_err());
+
+    // 5. Rejects output_depth smaller than max target region depth.
+    opts.merge_refine.output_regions = Some(vec![
+        OutputRegion::new(2, 0b01),
+        OutputRegion::new(5, 0b00000),
+    ]);
+    opts.merge_refine.output_depth = Some(4);
+    assert!(opts.validate_for_axes(&[6]).is_err());
+
+    // 6. Accepts valid disjoint variable-depth target regions when output_depth >= max depth.
+    opts.merge_refine.output_depth = Some(5);
+    assert!(opts.validate_for_axes(&[6]).is_ok());
 }

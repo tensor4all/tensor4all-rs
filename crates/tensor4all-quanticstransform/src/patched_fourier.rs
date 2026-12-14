@@ -841,6 +841,10 @@ where
             .merge_refine
             .output_depth
             .map(|d| d.min(axes[axis_idx].len()));
+        pass_schedule.merge_refine.output_split_depth = uniform
+            .merge_refine
+            .output_split_depth
+            .map(|d| d.min(axes[axis_idx].len()));
         pass_schedule.merge_refine.output_regions =
             per_axis_regions.as_ref().map(|all| all[axis_idx].clone());
         pass_schedule.output_regions_by_spectator = None;
