@@ -71,8 +71,7 @@ where
 /// };
 ///
 /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-/// state.add_global_pivots(&[vec![0, 0]])?;
-/// state.set_max_sample_value(1.0);
+/// state.start(&[vec![0, 0]], &[1.0])?;
 ///
 /// let evals = Cell::new(0usize);
 /// let mut evaluate = |batch: GlobalIndexBatch<'_>| -> anyhow::Result<Vec<f64>> {
@@ -180,8 +179,7 @@ where
     /// };
     ///
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&[vec![0, 0]])?;
-    /// state.set_max_sample_value(2.0);
+    /// state.start(&[vec![0, 0]], &[2.0])?;
     /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
     /// let options = TreeTciOptions {
     ///     max_iter: 1,
@@ -235,8 +233,7 @@ where
     /// };
     ///
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&[vec![0, 0]])?;
-    /// state.set_max_sample_value(2.0);
+    /// state.start(&[vec![0, 0]], &[2.0])?;
     /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
     /// let options = TreeTciOptions {
     ///     max_iter: 1,
@@ -362,7 +359,7 @@ where
     /// evaluated as one call of `evaluate` and stored; without one, the whole
     /// batch is evaluated directly. [`crate::crossinterpolate2`] evaluates its
     /// start pivots through the same path, so a hand-driven run that calls
-    /// this on its start pivots, then [`TreeTCI2::set_max_sample_value`],
+    /// this on its start pivots, then [`TreeTCI2::start`],
     /// [`Self::optimize_with_proposer`] and [`Self::to_treetn`] with the same
     /// options and seed reproduces that run bit for bit, even when the
     /// target's last bits depend on the batch a point is evaluated in. The
@@ -392,7 +389,6 @@ where
     ///
     /// let start = vec![vec![0, 0], vec![1, 1]];
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&start)?;
     ///
     /// let evals = Cell::new(0usize);
     /// let mut evaluate = |batch: GlobalIndexBatch<'_>| -> anyhow::Result<Vec<f64>> {
@@ -416,7 +412,8 @@ where
     ///     &options,
     /// )?;
     /// assert_eq!(values, vec![1.0, 1.0]);
-    /// state.set_max_sample_value(values.iter().map(|v| v.abs()).fold(0.0, f64::max));
+    /// let scale = state.start(&start, &values)?;
+    /// assert_eq!(scale, 1.0);
     ///
     /// // The start points are served from the memo: each of the 4 points is evaluated once.
     /// memo.optimize_with_proposer(&mut state, &mut evaluate, &options, &DefaultProposer, &AllEdges, &mut ())?;
@@ -489,8 +486,7 @@ where
     /// };
     ///
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&[vec![0, 0]])?;
-    /// state.set_max_sample_value(2.0);
+    /// state.start(&[vec![0, 0]], &[2.0])?;
     /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
     /// let options = TreeTciOptions {
     ///     max_iter: 1,
@@ -587,8 +583,7 @@ where
     /// }
     ///
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&[vec![0, 0]])?;
-    /// state.set_max_sample_value(2.0);
+    /// state.start(&[vec![0, 0]], &[2.0])?;
     /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
     /// let options = TreeTciOptions {
     ///     max_iter: 1,
@@ -673,8 +668,7 @@ where
     /// };
     ///
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&[vec![0, 0]])?;
-    /// state.set_max_sample_value(2.0);
+    /// state.start(&[vec![0, 0]], &[2.0])?;
     /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
     /// let mut rng = ChaCha8Rng::seed_from_u64(0);
     /// let options = TreeTciOptions {
@@ -766,8 +760,7 @@ where
     /// };
     ///
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&[vec![0, 0]])?;
-    /// state.set_max_sample_value(2.0);
+    /// state.start(&[vec![0, 0]], &[2.0])?;
     /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
     /// let options = TreeTciOptions {
     ///     max_iter: 1,
@@ -855,8 +848,7 @@ where
     /// }
     ///
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&[vec![0, 0]])?;
-    /// state.set_max_sample_value(1.0);
+    /// state.start(&[vec![0, 0]], &[1.0])?;
     /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
     /// let options = TreeTciOptions {
     ///     max_iter: 3,
