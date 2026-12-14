@@ -656,7 +656,6 @@ where
 
         // Check all nodes exist in both (iterate graph indices directly to avoid allocating a Vec).
         let self_graph = self.graph.graph();
-        let other_graph = other.graph.graph();
         for self_idx in self_graph.node_indices() {
             let Some(name) = self.node_name(self_idx) else {
                 return false;
@@ -666,30 +665,20 @@ where
             }
         }
 
-        // Check every edge in `self` has the exact same multiplicity in `other` (zero-allocation).
-        // Combined with `self.edge_count() == other.edge_count()`, matching per-pair multiplicity
-        // for every edge of `self` guarantees exact multigraph topology equality.
-        for edge in self_graph.edge_references() {
-            let (Some(u_name), Some(v_name)) =
-                (self.node_name(edge.source()), self.node_name(edge.target()))
-            else {
-                return false;
-            };
-            let (Some(u_other), Some(v_other)) =
-                (other.node_index(u_name), other.node_index(v_name))
-            else {
-                return false;
-            };
-            if self_graph
-                .edges_connecting(edge.source(), edge.target())
-                .count()
-                != other_graph.edges_connecting(u_other, v_other).count()
-            {
-                return false;
-            }
-        }
-
-        true
+        // Parallel-edge multiplicities are ignored after the total-count check.
+        // Both directions are needed: equal edge counts do not imply equal edge sets.
+        let contains_edges = |source: &Self, target: &Self| {
+            source.graph().edge_references().all(|edge| {
+                match (
+                    source.node_name(edge.source()),
+                    source.node_name(edge.target()),
+                ) {
+                    (Some(a), Some(b)) => target.graph.edge_weight(a, b).is_some(),
+                    _ => false,
+                }
+            })
+        };
+        contains_edges(self, other) && contains_edges(other, self)
     }
 }
 

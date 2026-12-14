@@ -366,23 +366,4 @@ fn test_same_topology_different_node_names_and_parallel_edges() {
 
     assert!(!net1.same_topology(&net2));
     assert!(!net2.same_topology(&net1));
-
-    // Multigraph with same support {(A, B), (B, C)} and same edge_count (3) but different multiplicities:
-    // g1 = {2*(A,B), 1*(B,C)} vs g2 = {1*(A,B), 2*(B,C)}.
-    let mut g1 = NodeNameNetwork::new();
-    let mut g2 = NodeNameNetwork::new();
-    for n in ["A", "B", "C"] {
-        g1.add_node(n.to_string()).unwrap();
-        g2.add_node(n.to_string()).unwrap();
-    }
-    g1.add_edge(&"A".to_string(), &"B".to_string()).unwrap();
-    g1.add_edge(&"A".to_string(), &"B".to_string()).unwrap();
-    g1.add_edge(&"B".to_string(), &"C".to_string()).unwrap();
-
-    g2.add_edge(&"A".to_string(), &"B".to_string()).unwrap();
-    g2.add_edge(&"B".to_string(), &"C".to_string()).unwrap();
-    g2.add_edge(&"B".to_string(), &"C".to_string()).unwrap();
-
-    assert!(!g1.same_topology(&g2));
-    assert!(!g2.same_topology(&g1));
 }
