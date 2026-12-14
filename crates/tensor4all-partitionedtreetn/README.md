@@ -264,7 +264,15 @@ about `sqrt(eps)` of a leaf's norm. It excludes the operator's own isometry
 defect unless the caller supplies a bound `defect >= ||A^H A - I||_2` through
 `OperatorApplication::isometric_with_defect`, which charges
 `sqrt(m^2 + defect ||x||^2)` per leaf and `sqrt(1 + defect)` amplification
-per factor in a product. An application error above the allowance is rejected.
+per factor in a product. The schedule does not check `defect`. For the Fourier
+transform, the default `OperatorApplication::isometric` (`defect = 0`) does not
+include the proved Fourier defect in `error_bound`. To include it, take
+`tensor4all-quanticstransform`'s `fourier_operator_error_bound` and pass its
+`defect` to `isometric_with_defect`: with a positive caller defect,
+`patched_fourier_transform` builds each axis from cores with a certified bound
+`eps_i >= ||A_i - F_i||_2` and charges `max(defect, max_i (2 eps_i + eps_i^2))`.
+That charge costs accuracy, so splits that pass by default can be rejected.
+An application error above the allowance is rejected.
 `schedule_merge_refine_product` applies several square factors pass by pass
 under either certified or isometric application. Several coordinate axes may be transformed in one synchronized level through
 `MergeRefineOptions::coordinate_groups`, each stating its own input and output order;

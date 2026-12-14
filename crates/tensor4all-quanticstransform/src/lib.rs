@@ -130,9 +130,9 @@ pub use layout::{
 pub use multiaxis_fourier::quantics_fourier_operator_multiaxis;
 #[cfg(feature = "partitioned")]
 pub use patched_fourier::{
-    patched_fourier_transform, patched_fourier_transform_on_lanes,
+    fourier_operator_error_bound, patched_fourier_transform, patched_fourier_transform_on_lanes,
     patched_fourier_transform_uniform, patched_fourier_transform_uniform_on_lanes,
-    PatchedFourierOptions,
+    FourierOperatorErrorBound, PatchedFourierOptions,
 };
 #[cfg(feature = "partitioned")]
 pub use tensor4all_partitionedtreetn::reconstruction::{

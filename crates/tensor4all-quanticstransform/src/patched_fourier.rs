@@ -1,6 +1,11 @@
 //! Fourier-specific preparation for the lazy merge-refine scheduler.
 
-use crate::multiaxis_fourier::{invalid, quantics_fourier_operator_multiaxis_on_session};
+use crate::fourier::{
+    certified_fourier_cores_on_session, fourier_axis_product_bound, validate_certified_options,
+};
+use crate::multiaxis_fourier::{
+    certified_fourier_operator_on_session, invalid, quantics_fourier_operator_multiaxis_on_session,
+};
 use crate::{AxisBit, FourierOptions, QuanticsTransformError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
@@ -68,6 +73,189 @@ impl<V> Default for PatchedFourierOptions<V> {
     }
 }
 
+/// Certified error bounds for the normalized Fourier operators that
+/// [`patched_fourier_transform`] builds on the explicit isometric path
+/// ([`OperatorApplication::Isometric`] with a positive `defect`), one axis per
+/// entry of `bits_per_axis`.
+///
+/// Returned by [`fourier_operator_error_bound`]. All values bound the
+/// constructed operator against the normalized DFT **on the same grid**. They
+/// do not include discretization error: a small value says the operator is
+/// accurate on `2^R` points, not that `2^R` points resolve the transformed
+/// function. The `R` that does depends on the function; for a Fermi-surface
+/// problem it grows as the temperature falls.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct FourierOperatorErrorBound {
+    /// `eps_i >= ||A_i - F_i||_2` for axis `i`: the constructed one-axis
+    /// operator against the unitary DFT on `2^(bits_per_axis[i])` points.
+    pub axis_eps: Vec<f64>,
+    /// `max_i eta_i` with `eta_i = 2 eps_i + eps_i^2 >= ||A_i^H A_i - I||_2`.
+    ///
+    /// Pass it to
+    /// [`OperatorApplication::isometric_with_defect`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric_with_defect)
+    /// to have [`patched_fourier_transform`] charge the proved defect: with a
+    /// positive caller `defect` it charges every axis factor the larger of the
+    /// two. [`OperatorApplication::isometric`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric)
+    /// (`defect = 0`) charges nothing. Taking the maximum over axes is a
+    /// deliberate, conservative collapse: each factor is charged the largest
+    /// factor's defect, so that the scheduler needs one number. Per-factor
+    /// defects remain possible later.
+    pub defect: f64,
+    /// `prod_i (1 + eps_i) - 1 >= ||⊗A_i - ⊗F_i||_2`: the distance of the
+    /// whole constructed transform from the exact multi-axis DFT on the grid.
+    ///
+    /// This is a separate value. It is **not** part of `report().error_bound`,
+    /// which bounds reconstruction of the constructed operator; the distance
+    /// of the computed result from the exact DFT of the input `x` is at most
+    /// `error_bound + approximation_error * ||x||`.
+    pub approximation_error: f64,
+}
+
+/// Certified error bounds for the operators [`patched_fourier_transform`]
+/// applies on the explicit isometric path, for axes of `bits_per_axis` bits
+/// with `options`.
+///
+/// This is the entry point for a proved Fourier defect. The default
+/// [`OperatorApplication::isometric`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric)
+/// charges none, so its `report().error_bound` excludes it; pass
+/// [`FourierOperatorErrorBound::defect`] to
+/// [`OperatorApplication::isometric_with_defect`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric_with_defect)
+/// to include it. The operators are built on `exec` exactly as the transform
+/// builds them on that path on the same engine, so the values match the
+/// defect it charges. Each `eps_i`
+/// is proved, not sampled. The proof assumes IEEE binary64 arithmetic and
+/// that the platform `cos` and `sin` err by at most `4u = 2^-51`. Rust does
+/// not promise the latter, so every value the cores use is checked exactly
+/// against the true function, and a value that misses is an error, not a
+/// weaker bound. Chen and Lindsey (arXiv:2404.03182) prove only an
+/// entrywise bound for the interpolant; the conversion to the operator 2-norm
+/// (a factor `sqrt(2^R)`), the rounding analysis and the bound on the LU
+/// compression are ours. The derivation is in
+/// `docs/design/fourier-mpo-error-bound.md`. The values grow with `R`: with the
+/// default options `eps` is about `6.5e-11` at `R = 10` and `1.8e-8` at
+/// `R = 20`, and it stops being informative near `R = 35`.
+///
+/// # Errors
+///
+/// [`QuanticsTransformError::InvalidConfiguration`] for invalid options,
+/// `options.normalize == false`, an axis with fewer than two bits, an axis
+/// whose bound cannot be certified (it overflows by `R = 299`), or axes whose
+/// finite bounds combine to a value that is not finite (for example four axes
+/// of 250 bits: each `eps_i` is about `2e100`, and `prod_i (1 + eps_i) - 1`
+/// overflows); [`QuanticsTransformError::InaccurateTrigonometry`] when the
+/// platform `cos` or `sin` misses `4u` at an argument the cores use;
+/// [`QuanticsTransformError::Reconstruction`] for a device engine.
+///
+/// # Examples
+/// ```
+/// use tensor4all_quanticstransform::{fourier_operator_error_bound, FourierOptions};
+/// use tensor4all_tensorbackend::CpuEngine;
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let bound = fourier_operator_error_bound(
+///     &[6, 4], &FourierOptions::forward(), &mut CpuEngine::serial())?;
+/// assert_eq!(bound.axis_eps.len(), 2);
+/// let largest = bound.axis_eps.iter().copied().fold(0.0, f64::max);
+/// assert!(largest < 1e-10);
+/// assert!(bound.defect >= 2.0 * largest);
+/// assert!(bound.approximation_error >= bound.axis_eps.iter().sum::<f64>());
+/// # Ok(())
+/// # }
+/// ```
+pub fn fourier_operator_error_bound(
+    bits_per_axis: &[usize],
+    options: &FourierOptions,
+    exec: &mut dyn ExecutionEngine,
+) -> Result<FourierOperatorErrorBound, QuanticsTransformError> {
+    // Before the axis loop, so that an empty product (the identity) still
+    // rejects options no axis could be certified with.
+    validate_certified_options(options)?;
+    if exec.target().allocation_domain().is_some() {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "fourier_operator_error_bound",
+            reason: "requires a host execution engine",
+        }
+        .into());
+    }
+    let mut session = Session::new(exec);
+    // Axes of equal length share one certificate.
+    let mut by_bits = FxHashMap::default();
+    let mut axis_eps = Vec::with_capacity(bits_per_axis.len());
+    for (axis, &bits) in bits_per_axis.iter().enumerate() {
+        let eps = match by_bits.get(&bits) {
+            Some(&eps) => eps,
+            None => {
+                let eps = certified_fourier_cores_on_session(bits, options, &mut session)
+                    .map_err(|error| axis_bound_error(axis, error))?
+                    .bound
+                    .eps;
+                by_bits.insert(bits, eps);
+                eps
+            }
+        };
+        axis_eps.push(eps);
+    }
+    let (defect, approximation_error) = fourier_axis_product_bound(&axis_eps);
+    // Every eps_i is finite, but their combination can still overflow.
+    if !(defect.is_finite() && approximation_error.is_finite()) {
+        return Err(QuanticsTransformError::InvalidConfiguration {
+            message: format!(
+                "no certified Fourier error bound for axes of {bits_per_axis:?} bits: \
+                 the combined bound overflows (max_i eta_i = {defect:e}, \
+                 prod_i (1 + eps_i) - 1 = {approximation_error:e}); \
+                 OperatorApplication::Certified does not need one"
+            ),
+        });
+    }
+    Ok(FourierOperatorErrorBound {
+        axis_eps,
+        defect,
+        approximation_error,
+    })
+}
+
+/// Name the axis whose bound could not be certified.
+fn axis_bound_error(axis: usize, error: QuanticsTransformError) -> QuanticsTransformError {
+    match error {
+        QuanticsTransformError::InvalidConfiguration { message } => {
+            QuanticsTransformError::InvalidConfiguration {
+                message: format!(
+                    "no certified Fourier error bound for axis {axis}: {message}; \
+                     OperatorApplication::Certified does not need one"
+                ),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Build the certified one-axis operators for `axis_layouts` and the defect
+/// to charge: the larger of the caller's finite, positive `defect` and
+/// `max_i eta_i`.
+fn certified_isometric_operators(
+    axis_layouts: &[Vec<AxisBit>],
+    options: &FourierOptions,
+    caller_defect: f64,
+    session: &mut Session<'_>,
+) -> Result<(Vec<crate::QuanticsOperator>, f64), QuanticsTransformError> {
+    let mut operators = Vec::with_capacity(axis_layouts.len());
+    let mut eps = Vec::with_capacity(axis_layouts.len());
+    for (axis, layout) in axis_layouts.iter().enumerate() {
+        let (operator, bound) = certified_fourier_operator_on_session(layout, options, session)
+            .map_err(|error| axis_bound_error(axis, error))?;
+        operators.push(operator);
+        eps.push(bound.eps);
+    }
+    let (defect, _) = fourier_axis_product_bound(&eps);
+    if !defect.is_finite() {
+        return Err(invalid(
+            "the certified Fourier isometry defect overflows; use OperatorApplication::Certified",
+        ));
+    }
+    // The caller only reaches here with a finite, positive defect.
+    Ok((operators, defect.max(caller_defect)))
+}
+
 /// Transform selected quantics axes while retaining lazy output-region terms.
 ///
 /// `axes[a]` lists the full binary state indices of axis `a` in MSB-first input
@@ -124,15 +312,49 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// final-output units. When a tight factor bound cannot be obtained within
 /// memory limits or amplification makes a pass budget unreachable, the front
 /// end falls back to the single fused operator.
-/// [`OperatorApplication::Isometric`] requires `options.normalize`, asserts
-/// that every normalized axis factor is an isometry, and never falls back to
-/// the fused operator: each pass error is measured from the fit overlap, and
-/// the constructed Fourier MPO's own isometry defect is charged only as the
-/// caller's `defect` of
-/// [`OperatorApplication::isometric_with_defect`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric_with_defect)
-/// (0 by default, in which case the pass errors add).
+/// [`OperatorApplication::Isometric`] requires `options.normalize` and never
+/// falls back to the fused operator: each pass error is measured from the fit
+/// overlap.
+///
+/// **The default `report().error_bound` does not include the proved Fourier
+/// defect.** Under
+/// [`OperatorApplication::isometric`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric)
+/// (`defect = 0`) it excludes how far each constructed axis operator is from
+/// an isometry. To include it, take the explicit path: compute
+/// [`fourier_operator_error_bound`] and pass its `defect` to
+/// [`OperatorApplication::isometric_with_defect`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric_with_defect).
+/// The rule for the caller's `defect` is:
+///
+/// - `defect = 0`: nothing more is charged, the operators are built as
+///   without the bound, and no axis is refused for want of a certificate;
+/// - finite `defect > 0`: each axis operator is built from cores with a
+///   certified bound `eps_i >= ||A_i - F_i||_2`, and every factor is charged
+///   `max(defect, max_i (2 eps_i + eps_i^2))`. The maximum over axes is a
+///   deliberate, conservative collapse to the one defect the scheduler takes.
+///   If an axis's bound cannot be certified (its bits are not monotone along
+///   the path, so the operator would need site swaps the proof does not
+///   cover, or the bound overflows by `R = 299`), the transform returns
+///   [`QuanticsTransformError::InvalidConfiguration`] rather than charging
+///   less, and if the platform `cos` or `sin` misses the `4u` accuracy the
+///   proof assumes at an argument the cores use (checked exactly), it returns
+///   [`QuanticsTransformError::InaccurateTrigonometry`];
+///   [`OperatorApplication::Certified`] needs no such bound;
+/// - NaN, negative or infinite `defect`: rejected, as for any operator.
+///
+/// On the explicit path `report().error_bound` is a proved bound for the
+/// constructed operator up to backend roundoff. It costs accuracy: the charge
+/// is `sqrt(m^2 + defect ||x||^2)` per leaf, so a proved defect of `1e-10`
+/// already costs about `1e-5 ||x||` per leaf, and a split that passes with
+/// `defect = 0` can fail with
+/// [`IsometricBudgetUnreachable`](tensor4all_partitionedtreetn::PartitionedTreeTNError::IsometricBudgetUnreachable).
+/// The operator's distance from the exact DFT, `prod_i (1 + eps_i) - 1`, is
+/// reported separately by [`fourier_operator_error_bound`] and is never part
+/// of `error_bound`. Neither value covers discretization: they compare with
+/// the DFT on the same `2^R`-point grid, whatever resolution the function
+/// needs.
 /// `options.max_bond_dim` limits per-axis construction, not exact layout
-/// restructuring. No total exact-DFT error bound is promised.
+/// restructuring. Outside the isometric path no exact-DFT error bound is
+/// promised.
 /// Tolerance-driven merges do not impose a hard peak-memory ceiling: the default
 /// leaf application is exact (for the uniform scheduler, Stage 0 leaf
 /// application is exact when `uniform.truncation` is
@@ -155,9 +377,12 @@ impl<V> Default for PatchedFourierOptions<V> {
 /// # Errors
 /// Returns [`QuanticsTransformError::InvalidConfiguration`] for empty/short
 /// axes, duplicate/unknown/nonbinary indices, a missing center, an empty state,
-/// branching selections, or caller-supplied coordinate groups, and
-/// [`QuanticsTransformError::Reconstruction`] for a device engine or tracked
-/// tensors. Construction and
+/// branching selections, caller-supplied coordinate groups, or, on the
+/// explicit isometric path (a positive `defect`), an axis whose Fourier bound
+/// cannot be certified; [`QuanticsTransformError::InaccurateTrigonometry`] on
+/// that path when the platform `cos` or `sin` misses the accuracy the bound
+/// assumes; and [`QuanticsTransformError::Reconstruction`] for a device engine
+/// or tracked tensors. Construction and
 /// restructuring failures retain their operation source; scheduler validation,
 /// coverage, derived-region (`PartitionedTreeTNError::DerivedRegion`), resource and backend failures are preserved by
 /// [`QuanticsTransformError::Reconstruction`], including repair guidance and
@@ -280,6 +505,16 @@ where
         patched.merge_refine.application,
         OperatorApplication::Isometric { .. }
     );
+    // The proved defect is charged only on the explicit path: a finite,
+    // positive caller defect. `defect = 0` (as from `isometric()`) and invalid
+    // values build the operators as before, and the scheduler still rejects
+    // invalid values.
+    let certified_defect = match patched.merge_refine.application {
+        OperatorApplication::Isometric { defect, .. } if defect.is_finite() && defect > 0.0 => {
+            Some(defect)
+        }
+        _ => None,
+    };
     if isometric && !options.normalize {
         return Err(PartitionedTreeTNError::InvalidOptions {
             operation: "patched_fourier_transform",
@@ -299,19 +534,32 @@ where
     if axes.len() >= 2 && options.normalize && (isometric || certified_memory_limit.is_some()) {
         let (axis_selections, axis_layouts) =
             split_axis_selections_and_layouts(&selection, &layout, axes.len());
-        let operators = execution.with_engine(|exec| {
-            let mut session = Session::new(exec);
-            axis_layouts
-                .iter()
-                .map(|axis_layout| {
-                    quantics_fourier_operator_multiaxis_on_session(
-                        axis_layout,
-                        options.clone(),
-                        &mut session,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })?;
+        let operators = if let Some(caller_defect) = certified_defect {
+            let (operators, defect) = execution.with_engine(|exec| {
+                certified_isometric_operators(
+                    &axis_layouts,
+                    &options,
+                    caller_defect,
+                    &mut Session::new(exec),
+                )
+            })?;
+            charge_defect(&mut schedule, defect);
+            operators
+        } else {
+            execution.with_engine(|exec| {
+                let mut session = Session::new(exec);
+                axis_layouts
+                    .iter()
+                    .map(|axis_layout| {
+                        quantics_fourier_operator_multiaxis_on_session(
+                            axis_layout,
+                            options.clone(),
+                            &mut session,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })?
+        };
         // Only take the sequential route when the defect bound for every later
         // factor fits comfortably within the defect budget (~512 MiB for chain
         // defect contraction) or the caller set a tighter memory limit that
@@ -370,13 +618,31 @@ where
             }
         }
     }
-    let operator = execution.with_engine(|exec| {
-        quantics_fourier_operator_multiaxis_on_session(
-            &layout,
-            options.clone(),
-            &mut Session::new(exec),
-        )
-    })?;
+    let operator = match certified_defect {
+        // A multi-axis isometric transform has returned above, so this is one
+        // axis.
+        Some(caller_defect) => {
+            let (mut operators, defect) = execution.with_engine(|exec| {
+                certified_isometric_operators(
+                    std::slice::from_ref(&layout),
+                    &options,
+                    caller_defect,
+                    &mut Session::new(exec),
+                )
+            })?;
+            charge_defect(&mut schedule, defect);
+            operators
+                .pop()
+                .ok_or_else(|| invalid("the certified Fourier construction returned no operator"))?
+        }
+        None => execution.with_engine(|exec| {
+            quantics_fourier_operator_multiaxis_on_session(
+                &layout,
+                options.clone(),
+                &mut Session::new(exec),
+            )
+        })?,
+    };
     let subset = SubsetOperatorOptions {
         unitary: options.normalize,
     };
@@ -403,6 +669,16 @@ where
         ),
     };
     Ok(result?)
+}
+
+/// Set the isometric application's defect to `defect`.
+fn charge_defect<V>(schedule: &mut MergeRefineOptions<V>, defect: f64) {
+    if let OperatorApplication::Isometric {
+        defect: charged, ..
+    } = &mut schedule.application
+    {
+        *charged = defect;
+    }
 }
 
 /// Transform selected quantics axes with leaf applications on caller-owned CPU lanes.
@@ -489,6 +765,13 @@ where
 /// Leave `uniform.merge_refine.coordinate_groups` unset: the front end derives
 /// one [`CoordinateGroup`] per element of `axes`. For parallel lane execution,
 /// use [`patched_fourier_transform_uniform_on_lanes`].
+///
+/// The uniform schedule supports `OperatorApplication::Exact` and
+/// `OperatorApplication::Certified` only. `OperatorApplication::Isometric`,
+/// with or without a defect, is rejected with
+/// [`PartitionedTreeTNError::InvalidOptions`], so this entry has no path that
+/// charges the proved Fourier defect of [`fourier_operator_error_bound`]; use
+/// [`patched_fourier_transform`] for that.
 ///
 /// Setting `uniform.axis_order = AxisOrder::Sequential` applies one per-axis
 /// uniform schedule at a time in the order of `axes` on a multi-axis
@@ -581,8 +864,9 @@ where
 /// Mirrors [`patched_fourier_transform_uniform`] (including all
 /// `AxisOrder::Sequential` restrictions, such as rejecting
 /// `OperatorApplication::Certified` up front with
-/// [`PartitionedTreeTNError::InvalidOptions`]), building the Fourier operator
-/// on one of `lanes`, computing preimage norms via
+/// [`PartitionedTreeTNError::InvalidOptions`], and rejecting
+/// `OperatorApplication::Isometric` in every axis order), building the
+/// Fourier operator on one of `lanes`, computing preimage norms via
 /// [`ReconstructionTarget::from_partition_on_lanes`] and running Stage 0 and
 /// all butterfly levels on `lanes` via
 /// [`schedule_merge_refine_uniform_on_lanes`]. Results are bit-for-bit

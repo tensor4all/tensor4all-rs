@@ -45,6 +45,30 @@ pub enum QuanticsTransformError {
         #[source]
         source: anyhow::Error,
     },
+    /// The platform `sin` or `cos` missed the accuracy a certified Fourier
+    /// error bound assumes, so no bound is given.
+    ///
+    /// The proof charges an absolute error of at most `4u = 2^-51` for each
+    /// `cos` and `sin` value of a core's phase (assumption A2 of the Fourier
+    /// error-bound note). Rust does not specify their accuracy, so every value
+    /// used is checked exactly against the true function before a bound is
+    /// returned.
+    /// # Remedy
+    /// Use a platform whose math library meets that accuracy, or do without
+    /// the certified bound: the default `OperatorApplication::isometric()`
+    /// and `OperatorApplication::Certified` do not need it.
+    #[error(
+        "certified Fourier error bound: the platform {function}({argument:e}) = {value:e} \
+         is not provably within 4u = 2^-51 of the exact value; no bound is given"
+    )]
+    InaccurateTrigonometry {
+        /// `"cos"` or `"sin"`.
+        function: &'static str,
+        /// The argument, as passed to the platform function.
+        argument: f64,
+        /// The value the platform function returned.
+        value: f64,
+    },
     /// A dense operator object would exceed the caller's element budget.
     /// # Remedy
     /// Raise the [`DenseElementBudget`](tensor4all_core::DenseElementBudget)

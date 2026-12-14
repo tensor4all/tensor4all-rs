@@ -29,6 +29,7 @@
 | [treetn-vector-space.md](./treetn-vector-space.md) | Exact TreeTN vector algebra, full-index identity, gauge-preserving scaling, read-only norms, and explicit Krylov compression |
 | [tree-tci-cleanup.md](./tree-tci-cleanup.md) | Unassigned numerical selection, bounded evaluation/cache, and general-tree correctness contracts; assigned-feature exclusions and dependencies |
 | [treetn-fourier-construction.md](./treetn-fourier-construction.md) | Shared chain LU compression and Fourier operator construction for TreeTN |
+| [fourier-mpo-error-bound.md](./fourier-mpo-error-bound.md) | Issue #1777: certified `||A - F||_2` bound for the Chen–Lindsey Fourier MPO. Route A covers the uncompressed interpolant (interpolation, core rounding with exactly checked `sin`/`cos`, propagation, `sqrt(N)` conversion); route B covers the LU compression sweeps. Opt-in defect for patched isometric application; informative up to about `R <= 30` |
 | [interpolativeqtt-mpi.md](./interpolativeqtt-mpi.md) | Collective MPI execution, hybrid lane scheduling, host wire and converged errors for interpolative patches |
 | [patched-interpolative-qtt.md](./patched-interpolative-qtt.md) | Dyadic Chebyshev patches, error/rank acceptance and caller-owned CPU lanes |
 | [adaptive-tci-interpolation.md](./adaptive-tci-interpolation.md) | Adaptive TCI patching, convergence, pivot recycling, and structured embedding |

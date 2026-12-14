@@ -140,3 +140,196 @@ fn rejects_inconsistent_factors_before_multiplication() {
     ));
     assert!(cores.iter().all(|core| core.data() == [1.0]));
 }
+
+/// Owned copy of one observed step: (site, forward, old pair, new pair).
+type RecordedStep = (
+    usize,
+    bool,
+    [ColMajorArray<f64>; 2],
+    [ColMajorArray<f64>; 2],
+);
+
+fn record(step: ChainSweepStep<'_, f64>) -> RecordedStep {
+    let owned = |view: ColMajorArrayRef<'_, f64>| {
+        ColMajorArray::new(view.data().to_vec(), view.shape().to_vec()).unwrap()
+    };
+    (
+        step.site,
+        step.forward,
+        [owned(step.old_left), owned(step.old_right)],
+        [owned(step.new_left), owned(step.new_right)],
+    )
+}
+
+fn four_site_chain() -> Vec<ColMajorArray<f64>> {
+    // Bonds 3, 3, 3 with a rank deficiency, so both sweeps change shapes.
+    let dims = [(1, 3), (3, 3), (3, 3), (3, 1)];
+    dims.iter()
+        .enumerate()
+        .map(|(site, &(left, right))| {
+            let len = left * 2 * right;
+            let data = (0..len)
+                .map(|i| ((i * 7 + site * 3) % 5) as f64 - 2.0 + 0.25 * (i % 2) as f64)
+                .collect();
+            ColMajorArray::new(data, vec![left, 2, right]).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn observed_steps_form_a_path_from_the_input_to_the_result() {
+    let input = four_site_chain();
+    let options = ChainLuOptions::default();
+    let mut cores = input.clone();
+    let mut steps = Vec::new();
+    compress_chain_lu_observed(&mut cores, &options, |step| steps.push(record(step))).unwrap();
+
+    let mut plain = input.clone();
+    compress_chain_lu_mut(&mut plain, &options).unwrap();
+    assert_eq!(cores, plain);
+
+    // Forward over bonds 0, 1, 2, then backward over 2, 1, 0.
+    let order: Vec<_> = steps
+        .iter()
+        .map(|(site, forward, _, _)| (*site, *forward))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            (0, true),
+            (1, true),
+            (2, true),
+            (2, false),
+            (1, false),
+            (0, false)
+        ]
+    );
+    // Replaying the reported new cores from the input reproduces each step's
+    // old cores and finally the compressed chain.
+    let mut replay = input;
+    for (site, _, old, new) in steps {
+        assert_eq!(replay[site], old[0]);
+        assert_eq!(replay[site + 1], old[1]);
+        let [left, right] = new;
+        replay[site] = left;
+        replay[site + 1] = right;
+    }
+    assert_eq!(replay, cores);
+}
+
+#[test]
+fn observed_session_steps_match_the_global_steps() {
+    let context = default_cpu_execution_context();
+    let options = ChainLuOptions::default();
+    let mut global = four_site_chain();
+    let mut global_steps = Vec::new();
+    compress_chain_lu_observed(&mut global, &options, |step| {
+        global_steps.push(record(step))
+    })
+    .unwrap();
+    let mut on_session = four_site_chain();
+    let mut session_steps = Vec::new();
+    context
+        .with_concrete_session(|session| {
+            compress_chain_lu_on_session_observed(session, &mut on_session, &options, |step| {
+                session_steps.push(record(step))
+            })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(global, on_session);
+    assert_eq!(global_steps, session_steps);
+}
+
+#[derive(Debug)]
+enum ProbeError {
+    Chain(
+        #[expect(dead_code, reason = "shown only by Debug when a test fails")]
+        ChainCompressionError,
+    ),
+    Unviewable,
+}
+
+impl From<ChainCompressionError> for ProbeError {
+    fn from(error: ChainCompressionError) -> Self {
+        Self::Chain(error)
+    }
+}
+
+thread_local! {
+    static REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A core the adapter can rebuild in a format it cannot borrow: every core
+/// rebuilt after the first two returns a view error.
+#[derive(Debug)]
+struct LateUnviewable {
+    core: ColMajorArray<f64>,
+    viewable: bool,
+}
+
+impl ChainCore<f64> for LateUnviewable {
+    type Error = ProbeError;
+
+    fn view(&self) -> Result<ColMajorArrayRef<'_, f64>, Self::Error> {
+        if self.viewable {
+            Ok(self.core.as_ref())
+        } else {
+            Err(ProbeError::Unviewable)
+        }
+    }
+
+    fn from_col_major(shape: [usize; 3], data: Vec<f64>) -> Result<Self, Self::Error> {
+        let rebuilt = REBUILDS.with(|count| count.replace(count.get() + 1));
+        Ok(Self {
+            core: <ColMajorArray<f64> as ChainCore<f64>>::from_col_major(shape, data)?,
+            viewable: rebuilt < 2,
+        })
+    }
+}
+
+fn late_unviewable_chain() -> Vec<LateUnviewable> {
+    REBUILDS.with(|count| count.set(0));
+    diagonal_chain(0.5)
+        .into_iter()
+        .map(|core| LateUnviewable {
+            core,
+            viewable: true,
+        })
+        .collect()
+}
+
+/// #1777 review: the plain sweeps must not read the replacement cores. On a
+/// two-core chain the backward step's two cores (rebuilds 2 and 3) are never
+/// read again, so the plain sweeps succeed although the adapter cannot view
+/// them; only an observer needs to see them.
+#[test]
+fn plain_sweeps_never_view_the_replacement_cores() {
+    let options = ChainLuOptions::default();
+    let mut expected = diagonal_chain(0.5);
+    compress_chain_lu_mut(&mut expected, &options).unwrap();
+
+    let mut plain = late_unviewable_chain();
+    compress_chain_lu_mut(&mut plain, &options).unwrap();
+    let plain: Vec<_> = plain.into_iter().map(|core| core.core).collect();
+    assert_eq!(plain, expected);
+
+    let context = default_cpu_execution_context();
+    let mut on_session = late_unviewable_chain();
+    context
+        .with_concrete_session(|session| {
+            compress_chain_lu_on_session(session, &mut on_session, &options)
+        })
+        .unwrap()
+        .unwrap();
+    let on_session: Vec<_> = on_session.into_iter().map(|core| core.core).collect();
+    assert_eq!(on_session, expected);
+
+    // The observer does read them, and the step then stores nothing.
+    let mut observed = late_unviewable_chain();
+    let mut steps = 0;
+    let error = compress_chain_lu_observed(&mut observed, &options, |_| steps += 1).unwrap_err();
+    assert!(matches!(error, ProbeError::Unviewable), "{error:?}");
+    assert_eq!(steps, 1);
+    assert!(observed.iter().all(|core| core.viewable));
+}

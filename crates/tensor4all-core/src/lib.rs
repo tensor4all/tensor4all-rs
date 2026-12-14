@@ -30,8 +30,9 @@ pub mod prelude;
 
 pub mod chain_compression;
 pub use chain_compression::{
-    compress_chain_cores_mut, compress_chain_lu_mut, compress_chain_lu_on_session,
-    ChainCompressionError, ChainCore, ChainLuFactorization, ChainLuOptions,
+    compress_chain_cores_mut, compress_chain_lu_mut, compress_chain_lu_observed,
+    compress_chain_lu_on_session, compress_chain_lu_on_session_observed, ChainCompressionError,
+    ChainCore, ChainLuFactorization, ChainLuOptions, ChainSweepStep,
 };
 
 pub mod col_major_array;
