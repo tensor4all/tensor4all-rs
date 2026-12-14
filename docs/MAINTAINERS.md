@@ -9,6 +9,7 @@ by itself confer maintainer status.
 - Hiroshi Shinaoka (Lead Maintainer)
 - Satoshi Terasaki
 - Martin Mikkelsen
+- Lingrui Cheng
 
 ## Contributors
 
