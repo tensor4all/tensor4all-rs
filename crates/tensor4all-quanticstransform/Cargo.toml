@@ -87,6 +87,11 @@ name = "multiaxis_fourier"
 path = "tests/multiaxis_fourier.rs"
 
 [[test]]
+name = "graded_uniform_fourier"
+path = "tests/graded_uniform_fourier.rs"
+required-features = ["partitioned"]
+
+[[test]]
 name = "operator_layout"
 path = "tests/operator_layout.rs"
 required-features = ["simplett-transforms"]

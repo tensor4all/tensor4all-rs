@@ -177,8 +177,16 @@ fn build_level_jobs_shares_sibling_subdomains_via_arc() {
     }
 
     let mut counters = MergeCounters::default();
-    let jobs = build_level_jobs(level, &geometry, 1, None, &OutputFilter::All, &mut counters)
-        .expect("build jobs");
+    let jobs = build_level_jobs(
+        level,
+        &geometry,
+        1,
+        None,
+        false,
+        &OutputFilter::All,
+        &mut counters,
+    )
+    .expect("build jobs");
     assert_eq!(jobs.len(), 2, "1D level 1 splits into 2 child output keys");
     assert!(
         Arc::ptr_eq(&jobs[0].siblings, &jobs[1].siblings),
@@ -214,12 +222,28 @@ fn dynamic_spectator_batch_packing_packs_more_small_spectators_than_full_rows_in
     ] {
         let tri_work: Vec<Vec<usize>> = (0..n_p)
             .map(|s| {
-                estimate_spectator_level_work(&geometry, depth, &tri_filter, s, stage0_keys.iter())
+                estimate_spectator_level_work(
+                    &geometry,
+                    depth,
+                    None,
+                    false,
+                    &tri_filter,
+                    s,
+                    stage0_keys.iter(),
+                )
             })
             .collect();
         let full_work: Vec<Vec<usize>> = (0..n_p)
             .map(|s| {
-                estimate_spectator_level_work(&geometry, depth, &full_filter, s, stage0_keys.iter())
+                estimate_spectator_level_work(
+                    &geometry,
+                    depth,
+                    None,
+                    false,
+                    &full_filter,
+                    s,
+                    stage0_keys.iter(),
+                )
             })
             .collect();
 
@@ -490,7 +514,7 @@ fn merge_volume_plan_job_budget_looks_up_planned_regions_and_rejects_unplanned()
     let plan = MergeVolumePlan {
         level_budgets_squared: vec![1.0],
         // Region volumes 1:3 over the two cells: cell 0 gets 1/4, cell 1 3/4.
-        region_budgets_squared: vec![FxHashMap::from_iter([(0usize, 0.25), (1usize, 0.75)])],
+        region_budgets_squared: vec![BTreeMap::from([(r0.clone(), 0.25), (r1.clone(), 0.75)])],
         planned_regions: vec![BTreeSet::from([r0.clone(), r1.clone()])],
         // Cell 0 builds its region from one parent group, cell 1 from two.
         planned_parent_inputs: FxHashMap::from_iter([
@@ -572,7 +596,8 @@ fn planned_job_budget_sums(
     level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<usize>>>,
     plan: &MergeVolumePlan,
 ) -> Vec<(f64, usize)> {
-    let walk = walk_planned_regions(geometry, 2, None, &OutputFilter::All, level).expect("walk");
+    let walk =
+        walk_planned_regions(geometry, 2, None, false, &OutputFilter::All, level).expect("walk");
     (0..2)
         .map(|slot| {
             let mut sum = 0.0_f64;
@@ -598,6 +623,7 @@ fn merge_volume_plan_splits_each_region_budget_over_its_parent_sibling_groups() 
         &geometry,
         2,
         None,
+        false,
         &OutputFilter::All,
         &level,
         &VolumeBudgetGroups::whole_output(geometry.spectators.len(), global_budget_squared),
@@ -647,9 +673,18 @@ fn merge_volume_plan_splits_each_budget_group_over_its_own_regions() {
         group_of_spectator: vec![0, 0, 1],
         budgets_squared: vec![0.6, 0.3],
     };
-    let plan = plan_merge_volume_budgets(&geometry, 2, None, &OutputFilter::All, &level, &groups)
-        .expect("volume plan");
-    let walk = walk_planned_regions(&geometry, 2, None, &OutputFilter::All, &level).expect("walk");
+    let plan = plan_merge_volume_budgets(
+        &geometry,
+        2,
+        None,
+        false,
+        &OutputFilter::All,
+        &level,
+        &groups,
+    )
+    .expect("volume plan");
+    let walk =
+        walk_planned_regions(&geometry, 2, None, false, &OutputFilter::All, &level).expect("walk");
     for slot in 0..2 {
         let mut group_sums = [0.0_f64; 2];
         for region in &walk.planned_regions[slot] {
@@ -679,6 +714,7 @@ fn merge_volume_plan_measures_free_spectator_volume_beyond_64_binary_sites() {
         &geometry,
         2,
         None,
+        false,
         &OutputFilter::All,
         &level,
         &VolumeBudgetGroups::whole_output(geometry.spectators.len(), 1.0),
@@ -1079,7 +1115,7 @@ fn volume_region_drop_on_lanes_matches_serial_and_never_enters_global_backend() 
 
     let volume = MergeVolumePlan {
         level_budgets_squared: vec![batch.iter().map(|(_, b, _)| *b).sum()],
-        region_budgets_squared: vec![batch.iter().map(|(k, b, _)| (k.spectator, *b)).collect()],
+        region_budgets_squared: vec![batch.iter().map(|(k, b, _)| (k.clone(), *b)).collect()],
         planned_regions: vec![batch.iter().map(|(k, _, _)| k.clone()).collect()],
         planned_parent_inputs: FxHashMap::default(),
     };
@@ -1135,7 +1171,7 @@ fn volume_region_drop_on_lanes_matches_serial_and_never_enters_global_backend() 
     let mut lanes = TenferroLanes::new((0..4).map(|_| CpuEngine::serial()).collect())
         .expect("four serial lanes");
     let lane_out =
-        drop_negligible_regions_on_lanes(&mut lanes, flat_outcomes, &volume, 0, &options)
+        drop_negligible_regions_on_lanes(&mut lanes, flat_outcomes, &volume, 0, false, &options)
             .expect("lane drop while global backend held");
 
     let _ = release_tx.send(());
@@ -1198,7 +1234,7 @@ fn volume_region_drop_multiterm_gram_matches_exact_sum() {
             .or_default()
             .push(o.value.as_ref().expect("live").clone());
     }
-    let mut per_region_budgets = FxHashMap::default();
+    let mut per_region_budgets = BTreeMap::new();
     for (idx, (key, subs)) in grouped_for_setup.iter().enumerate() {
         let mut s_lanes = TenferroLanes::new(vec![CpuEngine::serial()]).expect("1 lane");
         let (norm_sqs, exact_sq) =
@@ -1228,7 +1264,7 @@ fn volume_region_drop_multiterm_gram_matches_exact_sum() {
             ),
             "region {idx} must enter Stage 2 Gram (exact_sq={exact_sq}, b_sq={b_sq})"
         );
-        per_region_budgets.insert(key.spectator, b_sq);
+        per_region_budgets.insert(key.clone(), b_sq);
     }
 
     let volume = MergeVolumePlan {
@@ -1280,8 +1316,9 @@ fn volume_region_drop_multiterm_gram_matches_exact_sum() {
     };
 
     let baseline_dropped = run_baseline(&mut lanes);
-    let _ = drop_negligible_regions_on_lanes(&mut lanes, clone_outcomes(), &volume, 0, &options)
-        .expect("warmup optimized");
+    let _ =
+        drop_negligible_regions_on_lanes(&mut lanes, clone_outcomes(), &volume, 0, false, &options)
+            .expect("warmup optimized");
 
     let iters = 5u32;
     let t0 = std::time::Instant::now();
@@ -1293,9 +1330,15 @@ fn volume_region_drop_multiterm_gram_matches_exact_sum() {
     let mut last_optimized = Vec::new();
     let t1 = std::time::Instant::now();
     for _ in 0..iters {
-        last_optimized =
-            drop_negligible_regions_on_lanes(&mut lanes, clone_outcomes(), &volume, 0, &options)
-                .expect("optimized two-stage drop");
+        last_optimized = drop_negligible_regions_on_lanes(
+            &mut lanes,
+            clone_outcomes(),
+            &volume,
+            0,
+            false,
+            &options,
+        )
+        .expect("optimized two-stage drop");
     }
     let optimized_elapsed = t1.elapsed() / iters;
 
@@ -1629,4 +1672,273 @@ fn volume_region_drop_stage1_and_stage2_counters_and_f32_multisite_cancellation(
         drop_region_with_counts(make_f32_chain_outcomes(), 1.25 * exact_norm_sq);
     assert!(dropped_f32.iter().all(|o| o.value.is_none()));
     assert_eq!(exact_sums_drop, 1);
+}
+
+#[test]
+fn volume_budget_variable_depth_tiling_shares_sum_to_one() {
+    // 6-bit axis tiled by a disjoint dyadic graded partition of depths 2..=5:
+    //   depth 2: 01, 10               (2 * 2^-2 = 0.5)
+    //   depth 3: 001, 110             (2 * 2^-3 = 0.25)
+    //   depth 4: 0001, 1110           (2 * 2^-4 = 0.125)
+    //   depth 5: 00000, 00001, 11110, 11111 (4 * 2^-5 = 0.125)
+    // Total volume = 1.0.
+    let sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let geometry = ScheduleGeometry::new(&sites, None).expect("geometry");
+    let targets = vec![
+        OutputRegion::new(2, 0b01),
+        OutputRegion::new(2, 0b10),
+        OutputRegion::new(3, 0b001),
+        OutputRegion::new(3, 0b110),
+        OutputRegion::new(4, 0b0001),
+        OutputRegion::new(4, 0b1110),
+        OutputRegion::new(5, 0b00000),
+        OutputRegion::new(5, 0b00001),
+        OutputRegion::new(5, 0b11110),
+        OutputRegion::new(5, 0b11111),
+    ];
+    let wanted: Vec<InputKey> = targets
+        .iter()
+        .map(|r| geometry.output_prefix(r).expect("prefix"))
+        .collect();
+    let filter = OutputFilter::Uniform(wanted);
+
+    // One Stage 0 image with no free spectators (spectator volume = 1.0).
+    let image = product_chain(&sites);
+    let mut stage0_level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<usize>>> =
+        BTreeMap::new();
+    stage0_level
+        .entry(geometry.root_output(0))
+        .or_default()
+        .insert(vec![(0, 0)], image);
+
+    let total_budget_sq = 1.0e-8_f64;
+    let groups = VolumeBudgetGroups::whole_output(1, total_budget_sq);
+    let plan = plan_merge_volume_budgets(&geometry, 5, None, true, &filter, &stage0_level, &groups)
+        .expect("volume plan");
+
+    // At the final level (slot 4), all 10 graded regions are present and their
+    // volume-weighted budgets must equal `total_budget_sq * 2^(-depth)` and sum to `total_budget_sq`.
+    let final_slot = 4;
+    assert_eq!(plan.planned_regions[final_slot].len(), 10);
+    let mut sum = 0.0_f64;
+    for region in &plan.planned_regions[final_slot] {
+        let depth = region.prefix[0].0;
+        let expected = total_budget_sq * 2.0_f64.powi(-(depth as i32));
+        let actual = plan
+            .region_budget_squared(final_slot, region)
+            .expect("region budget");
+        assert!(
+            (actual - expected).abs() <= 1.0e-15 * expected,
+            "depth {depth}: actual={actual} expected={expected}"
+        );
+        sum += actual;
+    }
+    assert!(
+        (sum - total_budget_sq).abs() <= 1.0e-15 * total_budget_sq,
+        "sum={sum} expected={total_budget_sq}"
+    );
+}
+
+#[test]
+fn stop_at_output_regions_validation_errors() {
+    // 1. Requires output_regions or output_regions_by_spectator.
+    let mut opts = UniformMergeRefineOptions::<usize> {
+        stop_at_output_regions: true,
+        ..Default::default()
+    };
+    assert!(opts.validate_for_axes(&[6]).is_err());
+
+    // 2. Forbids output_split_depth.
+    opts.merge_refine.output_regions = Some(vec![OutputRegion::new(2, 0b01)]);
+    opts.merge_refine.output_split_depth = Some(3);
+    assert!(opts.validate_for_axes(&[6]).is_err());
+
+    // 3. Rejects overlapping target OutputRegions.
+    opts.merge_refine.output_split_depth = None;
+    opts.merge_refine.output_regions = Some(vec![
+        OutputRegion::new(2, 0b01),
+        OutputRegion::new(3, 0b010),
+    ]);
+    assert!(opts.validate_for_axes(&[6]).is_err());
+
+    // 4. Rejects duplicate target OutputRegions.
+    opts.merge_refine.output_regions =
+        Some(vec![OutputRegion::new(2, 0b01), OutputRegion::new(2, 0b01)]);
+    assert!(opts.validate_for_axes(&[6]).is_err());
+
+    // 5. Rejects output_depth smaller than max target region depth.
+    opts.merge_refine.output_regions = Some(vec![
+        OutputRegion::new(2, 0b01),
+        OutputRegion::new(5, 0b00000),
+    ]);
+    opts.merge_refine.output_depth = Some(4);
+    assert!(opts.validate_for_axes(&[6]).is_err());
+
+    // 6. Accepts valid disjoint variable-depth target regions when output_depth >= max depth.
+    opts.merge_refine.output_depth = Some(5);
+    assert!(opts.validate_for_axes(&[6]).is_ok());
+
+    // 7. Handles depth differences >= usize::BITS without shift-overflow panic or false negative.
+    let mut wide_opts = UniformMergeRefineOptions::<usize> {
+        stop_at_output_regions: true,
+        ..Default::default()
+    };
+    wide_opts.merge_refine.output_regions =
+        Some(vec![OutputRegion::new(0, 0), OutputRegion::new(64, 1)]);
+    assert!(wide_opts.validate_for_axes(&[64]).is_err());
+
+    // 8. Validates output_regions_by_spectator entries (overlap and output_depth) in validate_for_axes.
+    let spec = DynIndex::new_dyn(2);
+    let mut by_spec_overlap = std::collections::HashMap::new();
+    by_spec_overlap.insert(
+        Projector::from_pairs([(spec.clone(), 0)]).expect("proj"),
+        vec![OutputRegion::new(2, 0b01), OutputRegion::new(3, 0b010)],
+    );
+    let by_spec_opts = UniformMergeRefineOptions::<usize> {
+        stop_at_output_regions: true,
+        output_regions_by_spectator: Some(by_spec_overlap),
+        ..Default::default()
+    };
+    assert!(by_spec_opts.validate_for_axes(&[6]).is_err());
+
+    let mut by_spec_deep = std::collections::HashMap::new();
+    by_spec_deep.insert(
+        Projector::from_pairs([(spec, 0)]).expect("proj"),
+        vec![OutputRegion::new(2, 0b01), OutputRegion::new(5, 0b00000)],
+    );
+    let mut by_spec_depth_opts = UniformMergeRefineOptions::<usize> {
+        stop_at_output_regions: true,
+        output_regions_by_spectator: Some(by_spec_deep),
+        ..Default::default()
+    };
+    by_spec_depth_opts.merge_refine.output_depth = Some(4);
+    assert!(by_spec_depth_opts.validate_for_axes(&[6]).is_err());
+    by_spec_depth_opts.merge_refine.output_depth = Some(5);
+    assert!(by_spec_depth_opts.validate_for_axes(&[6]).is_ok());
+}
+
+#[test]
+fn branch_child_keys_handles_deferred_anisotropic_guillotine_and_rejects_3d_pinwheel_cycle() {
+    use crate::reconstruction::CoordinateGroup;
+
+    // 1. Anisotropic multi-step guillotine tiling on both [2, 2] and unequal [2, 1] axes:
+    //    [(2,0),(1,0)], [(2,0),(1,1)], [(2,1),(0,0)], [(1,1),(0,0)].
+    //    At level 1, [(1,0),(0,0)] cannot cleanly cut Axis 1 yet because [(2,1),(0,0)]
+    //    leaves Axis 1 unsplit; it must defer until level 2 cuts Axis 0 first.
+    let targets = [
+        OutputRegion::per_axis([(2, 0), (1, 0)]),
+        OutputRegion::per_axis([(2, 0), (1, 1)]),
+        OutputRegion::per_axis([(2, 1), (0, 0)]),
+        OutputRegion::per_axis([(1, 1), (0, 0)]),
+    ];
+    for (n0, n1) in [(2usize, 2usize), (2usize, 1usize)] {
+        let ax0: Vec<DynIndex> = (0..n0).map(|_| DynIndex::new_dyn(2)).collect();
+        let ax1: Vec<DynIndex> = (0..n1).map(|_| DynIndex::new_dyn(2)).collect();
+        let mut selection = ax0.clone();
+        selection.extend(ax1.iter().cloned());
+        let groups = vec![CoordinateGroup::new(ax0), CoordinateGroup::new(ax1)];
+        let geometry = ScheduleGeometry::new(&selection, Some(&groups)).expect("geometry");
+        let wanted: Vec<InputKey> = targets
+            .iter()
+            .map(|r| geometry.output_prefix(r).expect("prefix"))
+            .collect();
+
+        let (lvl1, _) = branch_child_keys(
+            &geometry,
+            &geometry.root_output(0),
+            1,
+            None,
+            Some(&wanted),
+            true,
+        )
+        .expect("level 1 deferred guillotine");
+        assert_eq!(lvl1.len(), 2);
+
+        let mut lvl2 = Vec::new();
+        for key in &lvl1 {
+            let (children, _) =
+                branch_child_keys(&geometry, key, 2, None, Some(&wanted), true).expect("level 2");
+            lvl2.extend(children);
+        }
+        let actual: BTreeSet<InputKey> = lvl2.into_iter().map(|k| k.prefix).collect();
+        let expected: BTreeSet<InputKey> = wanted.into_iter().collect();
+        assert_eq!(
+            actual, expected,
+            "axes=[{n0}, {n1}] must reach all 4 exact target regions"
+        );
+    }
+
+    // 2. 3D non-guillotine pinwheel cycle: no axis at any depth can cleanly bisect all 3 targets.
+    let ax0 = vec![DynIndex::new_dyn(2)];
+    let ax1 = vec![DynIndex::new_dyn(2)];
+    let ax2 = vec![DynIndex::new_dyn(2)];
+    let mut sel3 = ax0.clone();
+    sel3.extend(ax1.iter().cloned());
+    sel3.extend(ax2.iter().cloned());
+    let groups3 = vec![
+        CoordinateGroup::new(ax0),
+        CoordinateGroup::new(ax1),
+        CoordinateGroup::new(ax2),
+    ];
+    let geom3 = ScheduleGeometry::new(&sel3, Some(&groups3)).expect("geom3");
+    let pinwheel = [
+        OutputRegion::per_axis([(0, 0), (1, 0), (1, 1)]),
+        OutputRegion::per_axis([(1, 1), (0, 0), (1, 0)]),
+        OutputRegion::per_axis([(1, 0), (1, 1), (0, 0)]),
+    ];
+    let wanted3: Vec<InputKey> = pinwheel
+        .iter()
+        .map(|r| geom3.output_prefix(r).expect("prefix3"))
+        .collect();
+    let err = branch_child_keys(&geom3, &geom3.root_output(0), 1, None, Some(&wanted3), true);
+    assert!(
+        matches!(err, Err(PartitionedTreeTNError::InvalidOptions { .. })),
+        "3D non-guillotine pinwheel must return InvalidOptions, got {err:?}"
+    );
+}
+
+#[test]
+fn level1_frozen_singleton_is_still_compressed_under_volume_budget() {
+    let sites: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let geometry = ScheduleGeometry::new(&sites, None).expect("geometry");
+    let root = geometry.root_output(0);
+    let mut level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<usize>>> =
+        BTreeMap::new();
+    level
+        .entry(root)
+        .or_default()
+        .insert(vec![(0, 0)], product_chain(&sites));
+
+    let wanted = vec![vec![(0usize, 0usize)]];
+    let filter = OutputFilter::Uniform(wanted);
+    let mut counters = MergeCounters::default();
+    let jobs = build_level_jobs(level, &geometry, 1, None, true, &filter, &mut counters)
+        .expect("level 1 jobs");
+    assert_eq!(jobs.len(), 1);
+    assert!(
+        !jobs[0].is_output_frozen,
+        "level 1 Stage 0 singletons must not bypass MergeBudget::Volume compression"
+    );
+
+    let options = UniformMergeRefineOptions::<usize> {
+        merge_budget: MergeBudget::Volume {
+            cutoff: 1.0e-12,
+            reference_norm_squared: Some(1.0),
+        },
+        stop_at_output_regions: true,
+        ..Default::default()
+    };
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let outcome = execute_butterfly_job_on_session(
+        jobs.into_iter().next().expect("job"),
+        &0,
+        &options,
+        MergeBudgetMode::Volume {
+            budget_squared: 1.0e-12,
+        },
+        &mut session,
+    )
+    .expect("execute");
+    assert_eq!(outcome.compression_attempts, 1);
 }
