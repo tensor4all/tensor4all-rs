@@ -532,6 +532,13 @@ fn fourier_operator_error_bound_refuses_what_it_cannot_certify() {
         Err(QuanticsTransformError::InvalidConfiguration { message })
             if message.contains("axis 1") && message.contains("overflows")
     ));
+    // Each axis of 250 bits has a finite bound (about 2e100; a per-axis
+    // failure would name the axis), but four of them overflow the product.
+    assert!(matches!(
+        fourier_operator_error_bound(&[250; 4], &FourierOptions::forward(), &mut engine),
+        Err(QuanticsTransformError::InvalidConfiguration { message })
+            if message.contains("combined bound overflows")
+    ));
     // An empty product is the identity.
     let empty = fourier_operator_error_bound(&[], &FourierOptions::forward(), &mut engine).unwrap();
     assert_eq!((empty.defect, empty.approximation_error), (0.0, 0.0));

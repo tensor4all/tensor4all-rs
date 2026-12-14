@@ -122,7 +122,11 @@ pub struct FourierOperatorErrorBound {
 /// to include it. The operators are built on `exec` exactly as the transform
 /// builds them on that path on the same engine, so the values match the
 /// defect it charges. Each `eps_i`
-/// is proved, not sampled. Chen and Lindsey (arXiv:2404.03182) prove only an
+/// is proved, not sampled. The proof assumes IEEE binary64 arithmetic and
+/// that the platform `cos` and `sin` err by at most `4u = 2^-51`. Rust does
+/// not promise the latter, so every value the cores use is checked exactly
+/// against the true function, and a value that misses is an error, not a
+/// weaker bound. Chen and Lindsey (arXiv:2404.03182) prove only an
 /// entrywise bound for the interpolant; the conversion to the operator 2-norm
 /// (a factor `sqrt(2^R)`), the rounding analysis and the bound on the LU
 /// compression are ours. The derivation is in
@@ -133,8 +137,12 @@ pub struct FourierOperatorErrorBound {
 /// # Errors
 ///
 /// [`QuanticsTransformError::InvalidConfiguration`] for invalid options,
-/// `options.normalize == false`, an axis with fewer than two bits, or an axis
-/// whose bound cannot be certified (it overflows by `R = 299`);
+/// `options.normalize == false`, an axis with fewer than two bits, an axis
+/// whose bound cannot be certified (it overflows by `R = 299`), or axes whose
+/// finite bounds combine to a value that is not finite (for example four axes
+/// of 250 bits: each `eps_i` is about `2e100`, and `prod_i (1 + eps_i) - 1`
+/// overflows); [`QuanticsTransformError::InaccurateTrigonometry`] when the
+/// platform `cos` or `sin` misses `4u` at an argument the cores use;
 /// [`QuanticsTransformError::Reconstruction`] for a device engine.
 ///
 /// # Examples
@@ -165,16 +173,35 @@ pub fn fourier_operator_error_bound(
         .into());
     }
     let mut session = Session::new(exec);
-    let axis_eps = bits_per_axis
-        .iter()
-        .enumerate()
-        .map(|(axis, &bits)| {
-            certified_fourier_cores_on_session(bits, options, &mut session)
-                .map(|certified| certified.bound.eps)
-                .map_err(|error| axis_bound_error(axis, error))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    // Axes of equal length share one certificate.
+    let mut by_bits = FxHashMap::default();
+    let mut axis_eps = Vec::with_capacity(bits_per_axis.len());
+    for (axis, &bits) in bits_per_axis.iter().enumerate() {
+        let eps = match by_bits.get(&bits) {
+            Some(&eps) => eps,
+            None => {
+                let eps = certified_fourier_cores_on_session(bits, options, &mut session)
+                    .map_err(|error| axis_bound_error(axis, error))?
+                    .bound
+                    .eps;
+                by_bits.insert(bits, eps);
+                eps
+            }
+        };
+        axis_eps.push(eps);
+    }
     let (defect, approximation_error) = fourier_axis_product_bound(&axis_eps);
+    // Every eps_i is finite, but their combination can still overflow.
+    if !(defect.is_finite() && approximation_error.is_finite()) {
+        return Err(QuanticsTransformError::InvalidConfiguration {
+            message: format!(
+                "no certified Fourier error bound for axes of {bits_per_axis:?} bits: \
+                 the combined bound overflows (max_i eta_i = {defect:e}, \
+                 prod_i (1 + eps_i) - 1 = {approximation_error:e}); \
+                 OperatorApplication::Certified does not need one"
+            ),
+        });
+    }
     Ok(FourierOperatorErrorBound {
         axis_eps,
         defect,
@@ -303,7 +330,10 @@ fn certified_isometric_operators(
 ///   the path, so the operator would need site swaps the proof does not
 ///   cover, or the bound overflows by `R = 299`), the transform returns
 ///   [`QuanticsTransformError::InvalidConfiguration`] rather than charging
-///   less; [`OperatorApplication::Certified`] needs no such bound;
+///   less, and if the platform `cos` or `sin` misses the `4u` accuracy the
+///   proof assumes at an argument the cores use (checked exactly), it returns
+///   [`QuanticsTransformError::InaccurateTrigonometry`];
+///   [`OperatorApplication::Certified`] needs no such bound;
 /// - NaN, negative or infinite `defect`: rejected, as for any operator.
 ///
 /// On the explicit path `report().error_bound` is a proved bound for the
@@ -342,9 +372,12 @@ fn certified_isometric_operators(
 /// # Errors
 /// Returns [`QuanticsTransformError::InvalidConfiguration`] for empty/short
 /// axes, duplicate/unknown/nonbinary indices, a missing center, an empty state,
-/// branching selections, or caller-supplied coordinate groups, and
-/// [`QuanticsTransformError::Reconstruction`] for a device engine or tracked
-/// tensors. Construction and
+/// branching selections, caller-supplied coordinate groups, or, on the
+/// explicit isometric path (a positive `defect`), an axis whose Fourier bound
+/// cannot be certified; [`QuanticsTransformError::InaccurateTrigonometry`] on
+/// that path when the platform `cos` or `sin` misses the accuracy the bound
+/// assumes; and [`QuanticsTransformError::Reconstruction`] for a device engine
+/// or tracked tensors. Construction and
 /// restructuring failures retain their operation source; scheduler validation,
 /// coverage, derived-region (`PartitionedTreeTNError::DerivedRegion`), resource and backend failures are preserved by
 /// [`QuanticsTransformError::Reconstruction`], including repair guidance and
