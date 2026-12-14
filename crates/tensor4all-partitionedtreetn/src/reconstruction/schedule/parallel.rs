@@ -22,8 +22,11 @@ use crate::{DynIndex, Result};
 /// either splits all eligible axes because
 /// [`MergeRefineOptions::output_split_depth`] forces it, or has no axis left to
 /// refine. Pair jobs start largest estimated cost first,
-/// `(chi_left + chi_right)^3`. A level with an adaptive probe, and all other
-/// merge-refine work, runs on one lane.
+/// `(chi_left + chi_right)^3`. In a level with an adaptive probe the regions run
+/// one after another, and several lanes share the pair merges of one region's
+/// candidates: the unsplit candidate, then all single-axis probes, then the joint
+/// probe. One region then holds up to `1 + D` candidates for `D` coordinate axes,
+/// against two on one lane. All other merge-refine work runs on one lane.
 ///
 /// Arguments and result have the same meaning as [`super::schedule_merge_refine`].
 /// A single lane executes the same implementation as that function. With

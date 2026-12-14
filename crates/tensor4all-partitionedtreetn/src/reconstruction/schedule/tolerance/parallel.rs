@@ -1,10 +1,10 @@
-//! Level-wide tolerance scheduling on caller-owned lanes.
+//! Pooled sibling-pair merges for tolerance scheduling on caller-owned lanes.
 //!
-//! A level is pooled when no region needs an adaptive probe: each region
-//! either splits every eligible axis because `output_split_depth` forces it,
-//! or has no axis left to refine and only merges its input siblings. A level
-//! with an adaptive probe runs serially, since its candidates depend on each
-//! other.
+//! A level is pooled as a whole when no region needs an adaptive probe: each
+//! region either splits every eligible axis because `output_split_depth` forces
+//! it, or has no axis left to refine and only merges its input siblings. In a
+//! level with an adaptive probe the regions run in order, and
+//! [`RegionTrial::choose`] pools the candidates of one region in waves.
 
 use std::num::NonZeroUsize;
 
@@ -32,6 +32,7 @@ where
     output: OutputKey,
     parent: InputKey,
     projector: Projector,
+    left_key: InputKey,
     left: &'a Item<V>,
     right: Option<(InputKey, &'a Item<V>)>,
 }
@@ -50,21 +51,22 @@ where
     right: &'a Item<V>,
 }
 
-struct CandidateMergeResult<V>
+/// One pair job's place in the serial order, and what it produced.
+struct CandidateJobOutcome<V>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
     request_index: usize,
     output: OutputKey,
     parent: InputKey,
-    item: Item<V>,
-    accounting: Option<CandidatePairAccounting>,
+    /// The input item at which the serial loop performs this merge, or meets its
+    /// error.
+    operation_key: InputKey,
+    /// The parent's running sum, and the charge of the merge if there was one.
+    merged: Result<(Item<V>, Option<CandidatePairCharge>)>,
 }
 
-struct CandidatePairAccounting {
-    request_index: usize,
-    output: OutputKey,
-    operation_key: InputKey,
+struct CandidatePairCharge {
     counters: MergeCounters,
     incurred: f64,
 }
@@ -83,7 +85,41 @@ where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
     pub(super) regions: Vec<ChildRegion<V>>,
-    pub(super) counters: MergeCounters,
+    pub(super) accounting: CandidateAccounting,
+}
+
+/// The work of one pooled candidate, kept apart from the schedule's counters
+/// until the coordinator consumes the candidate.
+#[derive(Default)]
+pub(super) struct CandidateAccounting {
+    /// Every counter but `dropped_error`, which stays zero here.
+    counters: MergeCounters,
+    /// The dropped norms in serial order: output child, then right sibling.
+    dropped_norms: Vec<f64>,
+}
+
+impl CandidateAccounting {
+    fn record_pair(&mut self, mut pair: MergeCounters) -> Result<()> {
+        // INVARIANT: a scheduled item holds at most one term, so one pair merge
+        // drops at most one norm and its subtotal is that norm.
+        let dropped = std::mem::take(&mut pair.dropped_error);
+        if dropped > 0.0 {
+            self.dropped_norms.push(dropped);
+        }
+        self.counters.merge_parallel(pair)
+    }
+
+    /// Charge the candidate to `total` as the serial loop would have.
+    ///
+    /// `dropped_error` is one running sum over the schedule, so its norms are
+    /// added one by one; adding a subtotal would round differently.
+    pub(super) fn replay(self, total: &mut MergeCounters) -> Result<()> {
+        total.merge_parallel(self.counters)?;
+        for norm in self.dropped_norms {
+            total.dropped_error = finite(total.dropped_error + norm)?;
+        }
+        Ok(())
+    }
 }
 
 struct CandidateRegionSummary {
@@ -94,7 +130,7 @@ struct CandidateRegionSummary {
 
 struct CandidateSummary {
     regions: Vec<CandidateRegionSummary>,
-    counters: MergeCounters,
+    accounting: CandidateAccounting,
 }
 
 enum UnsplitBatch<V>
@@ -130,7 +166,7 @@ where
     }
     Ok(CandidateSummary {
         regions,
-        counters: batch.counters,
+        accounting: batch.accounting,
     })
 }
 
@@ -174,7 +210,76 @@ where
     Ok(results)
 }
 
-/// Merge parent groups for several candidates through one level-wide lane pool.
+/// Restrict the first two children of an input parent and merge them.
+fn start_candidate_job<V>(
+    job: CandidateStartJob<'_, '_, V>,
+    session: &mut Session<'_>,
+) -> CandidateJobOutcome<V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let left = job
+        .left
+        .restrict(&job.projector, &mut MergeExecution::Session(session));
+    match (left, job.right) {
+        (Ok(left), Some((right_key, right))) => step_candidate_job(
+            CandidateStepJob {
+                request_index: job.request_index,
+                context: job.context,
+                output: job.output,
+                parent: job.parent,
+                projector: job.projector,
+                left,
+                right_key,
+                right,
+            },
+            session,
+        ),
+        (left, _) => CandidateJobOutcome {
+            request_index: job.request_index,
+            output: job.output,
+            parent: job.parent,
+            operation_key: job.left_key,
+            merged: left.map(|left| (left, None)),
+        },
+    }
+}
+
+/// Merge the next child of an input parent into the parent's running sum.
+fn step_candidate_job<V>(
+    job: CandidateStepJob<'_, '_, V>,
+    session: &mut Session<'_>,
+) -> CandidateJobOutcome<V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut execution = MergeExecution::Session(session);
+    let mut merge = || {
+        let right = job.right.restrict(&job.projector, &mut execution)?;
+        let mut counters = MergeCounters::default();
+        let mut incurred = 0.0;
+        let item = merge_items(
+            &job.left,
+            &right,
+            &job.context,
+            &mut counters,
+            &mut incurred,
+            &mut execution,
+        )?;
+        counters.additions = checked_add(counters.additions, 1)?;
+        Ok((item, Some(CandidatePairCharge { counters, incurred })))
+    };
+    let merged = merge();
+    CandidateJobOutcome {
+        request_index: job.request_index,
+        output: job.output,
+        parent: job.parent,
+        operation_key: job.right_key,
+        merged,
+    }
+}
+
+/// Merge parent groups for several candidates through one lane pool.
 ///
 /// Each merge round includes jobs from every request. Jobs use the estimated
 /// cost `(chi_left + chi_right)^3`; result and error ordering remains canonical.
@@ -223,7 +328,7 @@ where
             projectors_by_request[request_index].iter().enumerate()
         {
             for (group_index, group) in groups.iter().enumerate() {
-                let Some((_, left)) = group.children.first() else {
+                let Some((left_key, left)) = group.children.first() else {
                     return Err(invalid("pair-level parent group has no source items"));
                 };
                 let right = group
@@ -247,6 +352,7 @@ where
                         output: output.clone(),
                         parent: group.parent.clone(),
                         projector: projector.clone(),
+                        left_key: left_key.clone(),
                         left,
                         right,
                     },
@@ -255,61 +361,33 @@ where
         }
     }
 
-    let mut errors: Vec<(usize, usize, usize, PartitionedTreeTNError)> = Vec::new();
     let start_results =
         run_cost_ordered_jobs_on_lanes(lanes, start_jobs, limit, |job, session| {
-            let mut execution = MergeExecution::Session(session);
-            let left = job.left.restrict(&job.projector, &mut execution)?;
-            let (item, accounting) = if let Some((right_key, right)) = job.right {
-                let right = right.restrict(&job.projector, &mut execution)?;
-                let mut local_counters = MergeCounters::default();
-                let mut incurred = 0.0;
-                let item = merge_items(
-                    &left,
-                    &right,
-                    &job.context,
-                    &mut local_counters,
-                    &mut incurred,
-                    &mut execution,
-                )?;
-                local_counters.additions = checked_add(local_counters.additions, 1)?;
-                (
-                    item,
-                    Some(CandidatePairAccounting {
-                        request_index: job.request_index,
-                        output: job.output.clone(),
-                        operation_key: right_key,
-                        counters: local_counters,
-                        incurred,
-                    }),
-                )
-            } else {
-                (left, None)
-            };
-            Ok(CandidateMergeResult {
-                request_index: job.request_index,
-                output: job.output,
-                parent: job.parent,
-                item,
-                accounting,
-            })
+            Ok(start_candidate_job(job, session))
         })?;
 
     let mut states = BTreeMap::new();
-    let mut accounting = Vec::new();
-    for ((request_index, local_order), outcome) in start_results {
-        match outcome {
-            Ok(result) => {
-                if let Some(pair_accounting) = result.accounting {
-                    accounting.push(pair_accounting);
-                }
+    let mut charges = Vec::new();
+    let mut errors = Vec::new();
+    let mut collect = |states: &mut BTreeMap<_, _>, outcome: CandidateJobOutcome<V>| {
+        let operation = (
+            outcome.request_index,
+            outcome.output.clone(),
+            outcome.operation_key,
+        );
+        match outcome.merged {
+            Ok((item, charge)) => {
+                charges.extend(charge.map(|charge| (operation, charge)));
                 states.insert(
-                    (result.request_index, result.output, result.parent),
-                    result.item,
+                    (outcome.request_index, outcome.output, outcome.parent),
+                    item,
                 );
             }
-            Err(error) => errors.push((request_index, local_order, 0, error)),
+            Err(error) => errors.push((operation, error)),
         }
+    };
+    for (_, outcome) in start_results {
+        collect(&mut states, outcome?);
     }
 
     let max_children = groups_by_request
@@ -360,81 +438,38 @@ where
         }
         let step_results =
             run_cost_ordered_jobs_on_lanes(lanes, step_jobs, limit, |job, session| {
-                let mut execution = MergeExecution::Session(session);
-                let right = job.right.restrict(&job.projector, &mut execution)?;
-                let mut local_counters = MergeCounters::default();
-                let mut incurred = 0.0;
-                let item = merge_items(
-                    &job.left,
-                    &right,
-                    &job.context,
-                    &mut local_counters,
-                    &mut incurred,
-                    &mut execution,
-                )?;
-                local_counters.additions = checked_add(local_counters.additions, 1)?;
-                Ok(CandidateMergeResult {
-                    request_index: job.request_index,
-                    output: job.output.clone(),
-                    parent: job.parent,
-                    item,
-                    accounting: Some(CandidatePairAccounting {
-                        request_index: job.request_index,
-                        output: job.output,
-                        operation_key: job.right_key,
-                        counters: local_counters,
-                        incurred,
-                    }),
-                })
+                Ok(step_candidate_job(job, session))
             })?;
-        for ((request_index, local_order), outcome) in step_results {
-            match outcome {
-                Ok(result) => {
-                    if let Some(pair_accounting) = result.accounting {
-                        accounting.push(pair_accounting);
-                    }
-                    states.insert(
-                        (result.request_index, result.output, result.parent),
-                        result.item,
-                    );
-                }
-                Err(error) => errors.push((request_index, local_order, child_index, error)),
-            }
+        for (_, outcome) in step_results {
+            collect(&mut states, outcome?);
         }
     }
-    errors.sort_by_key(|(request_index, local_order, round, _)| {
-        (*request_index, *local_order, *round)
-    });
+    // The serial loop visits a candidate's output children in key order and, for
+    // each, the input items in key order. With several axes the items of different
+    // parents interleave, so the parent and the round do not give this order.
+    errors.sort_by(|(left, _), (right, _)| left.cmp(right));
     let mut request_errors: Vec<Option<PartitionedTreeTNError>> = std::iter::repeat_with(|| None)
         .take(requests.len())
         .collect();
-    for (request_index, _, _, error) in errors {
-        if request_errors[request_index].is_none() {
-            request_errors[request_index] = Some(error);
-        }
+    for ((request_index, _, _), error) in errors {
+        request_errors[request_index].get_or_insert(error);
     }
 
     // Accumulate residuals in canonical request/output/right-sibling order.
-    accounting.sort_by(|left, right| {
-        (&left.request_index, &left.output, &left.operation_key).cmp(&(
-            &right.request_index,
-            &right.output,
-            &right.operation_key,
-        ))
-    });
-    let mut local_counters: Vec<_> = (0..requests.len())
-        .map(|_| MergeCounters::default())
+    charges.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let mut request_accounting: Vec<_> = (0..requests.len())
+        .map(|_| CandidateAccounting::default())
         .collect();
     let mut incurred_by_output: Vec<BTreeMap<OutputKey, f64>> = requests
         .iter()
         .map(|request| request.keys.iter().cloned().map(|key| (key, 0.0)).collect())
         .collect();
-    for pair in accounting {
-        local_counters[pair.request_index].merge_parallel(pair.counters)?;
-        let incurred = incurred_by_output[pair.request_index]
-            .get_mut(&pair.output)
+    for ((request_index, output, _), charge) in charges {
+        request_accounting[request_index].record_pair(charge.counters)?;
+        let incurred = incurred_by_output[request_index]
+            .get_mut(&output)
             .ok_or_else(|| invalid("pair-level accounting lost its output region"))?;
-        *incurred = finite(*incurred + pair.incurred)?;
+        *incurred = finite(*incurred + charge.incurred)?;
     }
 
     for (request_index, request) in requests.iter().enumerate() {
@@ -444,8 +479,8 @@ where
             .checked_mul(2)
             .ok_or(PartitionedTreeTNError::LogicalParameterCountOverflow)?;
         for _ in &projectors_by_request[request_index] {
-            local_counters[request_index].projections =
-                checked_add(local_counters[request_index].projections, projection_count)?;
+            let counters = &mut request_accounting[request_index].counters;
+            counters.projections = checked_add(counters.projections, projection_count)?;
         }
     }
 
@@ -494,7 +529,7 @@ where
             .collect();
         batches.push(Ok(CandidateBatchResult {
             regions,
-            counters: std::mem::take(&mut local_counters[request_index]),
+            accounting: std::mem::take(&mut request_accounting[request_index]),
         }));
     }
     Ok(batches)
@@ -544,8 +579,8 @@ where
         let forced =
             split_cap.is_some_and(|depth| axes.iter().any(|&axis| region.prefix[axis].0 < depth));
         if !forced && !axes.is_empty() {
-            // Adaptive single/joint probes have inter-candidate dependencies
-            // that this fixed-layout batching path deliberately does not alter.
+            // The joint probe depends on the single-axis results, and admission on
+            // the earlier regions: `RegionTrial::choose` pools such a region alone.
             return Ok(None);
         }
         let region_trial = trial.region_trial(region, items, *shape)?;
@@ -610,7 +645,7 @@ where
         ) {
             UnsplitBatch::Forced(unsplit_result) => {
                 let summary = unsplit_result?;
-                counters.merge_parallel(summary.counters)?;
+                summary.accounting.replay(counters)?;
                 // The unsplit candidate is constructed and admitted before the
                 // forced candidate in the serial schedule. Apply that admission
                 // against the same incoming prefix, then discard its tensors.
@@ -627,7 +662,7 @@ where
                 let batch = forced_by_region[index]
                     .take()
                     .ok_or_else(|| invalid("level-wide forced candidate is missing"))??;
-                counters.merge_parallel(batch.counters)?;
+                batch.accounting.replay(counters)?;
                 let forced = region_trial.accept_candidate(batch.regions, Kind::Joint, retained)?;
                 counters.record_refinement(plan.axes.len(), forced.regions.len())?;
                 // Keep the unsplit trial live through this point: its retained
@@ -637,7 +672,7 @@ where
             }
             UnsplitBatch::Unsplit(unsplit_result) => {
                 let batch = unsplit_result?;
-                counters.merge_parallel(batch.counters)?;
+                batch.accounting.replay(counters)?;
                 region_trial.accept_candidate(batch.regions, Kind::Unsplit, retained)?
             }
         };
