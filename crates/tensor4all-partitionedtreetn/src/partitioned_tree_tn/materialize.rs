@@ -7,7 +7,9 @@ use std::hash::Hash;
 use tensor4all_core::{DynIndex, IdxTensor, TensorElement, TensorIndex};
 use tensor4all_treetn::TreeTN;
 
-use super::{ensure_covered, ensure_no_derived_regions, PartitionedTreeTN};
+use super::{
+    ensure_covered, ensure_no_derived_regions, extract_ordered_site_indices, PartitionedTreeTN,
+};
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::{ensure_same_dtype, scalar_kind_of, SubDomainTreeTN};
@@ -142,7 +144,15 @@ where
     ///
     /// Output axes are ordered by sorted node name and then by each node
     /// tensor's leg order, matching [`TreeTN::to_dense`]. When the partition is
-    /// empty, this returns a rank-0 zero tensor of scalar type `T`.
+    /// empty and carries recorded site-index metadata (for example after
+    /// adaptive truncation drops all patches), this returns an all-zero dense
+    /// tensor over those site indices with scalar type `T`. An empty result
+    /// from a partial restriction carries no site-index metadata.
+    /// Operations that can change the site space (such as [`Self::try_map_patches`]
+    /// and [`Self::contract`]) do not carry over source site-index metadata onto
+    /// an empty result. When the partition is empty and has no recorded
+    /// site-index metadata (such as [`Self::new`]), this returns a rank-0 zero
+    /// tensor of scalar type `T`.
     ///
     /// This is a dense reference materialization path whose memory and time
     /// scale as $O(\prod_i d_i)$ over all site dimensions of the partition; it
@@ -195,7 +205,14 @@ where
         ensure_covered(&Projector::new(), self.coverage())?;
         ensure_no_derived_regions(self.derived_regions())?;
         if self.is_empty() {
-            return IdxTensor::from_dense(Vec::new(), vec![T::default()])
+            let full_indices = self.site_indices.clone().unwrap_or_default();
+            let mut total_len = 1usize;
+            for index in &full_indices {
+                total_len = total_len
+                    .checked_mul(index.dim)
+                    .ok_or(PartitionedTreeTNError::VolumeOverflow)?;
+            }
+            return IdxTensor::from_dense(full_indices, vec![T::default(); total_len])
                 .map_err(PartitionedTreeTNError::from);
         }
 
@@ -210,14 +227,7 @@ where
         }
         ensure_same_dtype(Some(expected_kind), first_patch.scalar_kind()?)?;
 
-        let mut node_names = first_patch.data().node_names();
-        node_names.sort();
-        let mut full_indices: Vec<DynIndex> = Vec::new();
-        for name in &node_names {
-            if let Some(site_indices) = first_patch.data().node_site_indices(name) {
-                full_indices.extend(site_indices);
-            }
-        }
+        let full_indices = extract_ordered_site_indices(first_patch);
 
         let mut full_strides = Vec::with_capacity(full_indices.len());
         let mut total_len = 1usize;

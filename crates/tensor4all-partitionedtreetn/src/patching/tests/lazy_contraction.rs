@@ -84,7 +84,7 @@ fn collect_plan<'a>(
     left: &'a PartitionedTreeTN,
     right: &'a PartitionedTreeTN,
     center: &usize,
-    wanted: Option<&HashSet<Projector>>,
+    wanted: Option<&FxHashSet<Projector>>,
 ) -> Result<Vec<crate::partitioned_tree_tn::PlannedPair<'a, usize>>> {
     let mut plan = Vec::new();
     left.for_each_planned_pair(right, center, wanted, |pair| {
@@ -110,7 +110,7 @@ fn planning_preserves_selection_and_order_without_contracting_any_pair() {
         vec![0, 1]
     );
     assert!(planned.iter().all(|(_, _, output)| output.is_empty()));
-    let none = HashSet::new();
+    let none = FxHashSet::default();
     assert!(collect_plan(&left, &right, &0, Some(&none))
         .unwrap()
         .is_empty());

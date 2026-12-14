@@ -45,6 +45,262 @@ fn candidate_order_chooses_cheaper_singles_and_deterministic_ties() {
     assert!(prefers(20, Kind::Single(1), 40, Kind::Joint));
 }
 
+fn item_value_bits(items: &BTreeMap<InputKey, Item<usize>>) -> Vec<(InputKey, Vec<Vec<u64>>)> {
+    items
+        .iter()
+        .map(|(key, item)| {
+            let terms = item
+                .terms
+                .iter()
+                .map(|term| {
+                    term.data()
+                        .to_dense()
+                        .unwrap()
+                        .to_vec::<f64>()
+                        .unwrap()
+                        .into_iter()
+                        .map(f64::to_bits)
+                        .collect()
+                })
+                .collect();
+            (key.clone(), terms)
+        })
+        .collect()
+}
+
+#[test]
+fn pair_jobs_preserve_serial_sibling_fold_and_accounting() {
+    let mut geom = geometry(&[2, 2]);
+    geom.spectators = vec![Projector::new()];
+    let root = geom.root_output(0);
+    let input_keys = [
+        vec![(2, 0), (2, 0)],
+        vec![(2, 0), (2, 1)],
+        vec![(2, 1), (2, 0)],
+        vec![(2, 1), (2, 1)],
+        vec![(2, 0), (2, 2)],
+        vec![(1, 1), (1, 0)],
+        vec![(1, 1), (1, 1)],
+    ];
+    let sites: Vec<_> = geom
+        .axes
+        .iter()
+        .flat_map(|axis| axis.outputs.iter().cloned())
+        .collect();
+    let items = input_keys
+        .into_iter()
+        .enumerate()
+        .map(|(slot, key)| {
+            let scale = (slot + 1) as f64;
+            let values = (1..=16).map(|value| scale * value as f64).collect();
+            let tensor = IdxTensor::from_dense(sites.clone(), values).unwrap();
+            let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
+            let term = SubDomainTreeTN::from_treetn(tree).unwrap();
+            (key, Item { terms: vec![term] })
+        })
+        .collect::<BTreeMap<_, _>>();
+    let options = MergeRefineOptions {
+        merge_policy: MergePolicy::Tolerance,
+        output_split_depth: Some(1),
+        max_work_items: 32,
+        ..Default::default()
+    };
+    let context = ProbeContext {
+        geometry: &geom,
+        center: &0,
+        options: &options,
+        share: 4.0,
+    };
+    let tighter_context = ProbeContext {
+        share: 0.25,
+        ..context
+    };
+    let output_keys = geom
+        .child_keys(&root, &[0, 1], None, (4, "max_work_items"))
+        .unwrap();
+
+    // This nonuniform input has a four-sibling group, a two-sibling group, and
+    // a singleton parent, exercising both merge rounds and restriction-only jobs.
+    let mut serial = BTreeMap::new();
+    let mut serial_counters = MergeCounters::default();
+    for output in &output_keys {
+        let projector = geom.output_projector(output).unwrap();
+        let mut incurred = 0.0;
+        let merged = restrict_and_merge(
+            &context,
+            &items,
+            &projector,
+            &mut serial_counters,
+            &mut incurred,
+            &mut MergeExecution::Legacy,
+        )
+        .unwrap();
+        serial.insert(output.clone(), (merged, incurred));
+    }
+    let mut tighter_serial = BTreeMap::new();
+    let mut tighter_serial_counters = MergeCounters::default();
+    for output in &output_keys {
+        let projector = geom.output_projector(output).unwrap();
+        let mut incurred = 0.0;
+        let merged = restrict_and_merge(
+            &tighter_context,
+            &items,
+            &projector,
+            &mut tighter_serial_counters,
+            &mut incurred,
+            &mut MergeExecution::Legacy,
+        )
+        .unwrap();
+        tighter_serial.insert(output.clone(), (merged, incurred));
+    }
+
+    let mut lanes = hataori_tenferro::TenferroLanes::new(vec![
+        tensor4all_tensorbackend::CpuEngine::serial(),
+        tensor4all_tensorbackend::CpuEngine::serial(),
+    ])
+    .unwrap();
+    // Unbounded, and one job at a time: the bound changes only concurrency.
+    for limit in [None, std::num::NonZeroUsize::new(1)] {
+        let lane_batches = parallel::restrict_and_merge_candidate_requests_on_lanes(
+            &mut lanes,
+            vec![
+                parallel::CandidateBatchRequest {
+                    context,
+                    items: &items,
+                    keys: output_keys.clone(),
+                },
+                parallel::CandidateBatchRequest {
+                    context: tighter_context,
+                    items: &items,
+                    keys: output_keys.clone(),
+                },
+            ],
+            limit,
+        )
+        .unwrap();
+        assert_eq!(lane_batches.len(), 2);
+        for (request_index, batch) in lane_batches.into_iter().enumerate() {
+            let batch = batch.unwrap();
+            let (expected, expected_counters) = if request_index == 0 {
+                (&serial, &serial_counters)
+            } else {
+                (&tighter_serial, &tighter_serial_counters)
+            };
+            let lane_regions: BTreeMap<_, _> = batch
+                .regions
+                .into_iter()
+                .map(|(key, items, incurred)| (key, (items, incurred)))
+                .collect();
+            assert_eq!(
+                lane_regions.keys().collect::<Vec<_>>(),
+                expected.keys().collect::<Vec<_>>()
+            );
+            for (key, (items, incurred)) in expected {
+                let (lane_items, lane_incurred) = &lane_regions[key];
+                assert_eq!(
+                    item_value_bits(items),
+                    item_value_bits(lane_items),
+                    "request={request_index} {key:?}"
+                );
+                assert_eq!(
+                    incurred.to_bits(),
+                    lane_incurred.to_bits(),
+                    "request={request_index} {key:?}"
+                );
+            }
+            let mut lane_counters = MergeCounters::default();
+            batch.accounting.replay(&mut lane_counters).unwrap();
+            assert_eq!(lane_counters.additions, expected_counters.additions);
+            assert_eq!(lane_counters.projections, expected_counters.projections);
+            assert_eq!(
+                lane_counters.compression_attempts,
+                expected_counters.compression_attempts
+            );
+            assert_eq!(lane_counters.compressions, expected_counters.compressions);
+            assert_eq!(lane_counters.dropped_terms, expected_counters.dropped_terms);
+            assert_eq!(
+                lane_counters.dropped_error.to_bits(),
+                expected_counters.dropped_error.to_bits()
+            );
+        }
+    }
+
+    let fixed_options = MergeRefineOptions {
+        output_split_depth: Some(2),
+        ..options.clone()
+    };
+    let fixed_context = ProbeContext {
+        options: &fixed_options,
+        ..context
+    };
+    let source_level = BTreeMap::from([(root.clone(), items.clone())]);
+    let mut serial_level_counters = MergeCounters::default();
+    let (serial_level, serial_components) = advance(
+        &fixed_context,
+        source_level.clone(),
+        1,
+        None,
+        4.0,
+        &mut serial_level_counters,
+        &mut MergeExecution::Legacy,
+    )
+    .unwrap();
+    let mut level_lanes = hataori_tenferro::TenferroLanes::new(vec![
+        tensor4all_tensorbackend::CpuEngine::serial(),
+        tensor4all_tensorbackend::CpuEngine::serial(),
+    ])
+    .unwrap();
+    let mut level_counters = MergeCounters::default();
+    let (level_regions, level_components) = parallel::advance_level_wide_pair_parallelism(
+        &fixed_context,
+        &source_level,
+        1,
+        None,
+        4.0,
+        &mut level_counters,
+        &mut level_lanes,
+    )
+    .unwrap()
+    .unwrap();
+    let level_bits = |level: &Level<usize>| {
+        level
+            .iter()
+            .map(|(region, items)| (region.clone(), item_value_bits(items)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(level_bits(&level_regions), level_bits(&serial_level));
+    assert_eq!(level_components, serial_components);
+    assert_eq!(level_counters.additions, serial_level_counters.additions);
+    assert_eq!(
+        level_counters.projections,
+        serial_level_counters.projections
+    );
+    assert_eq!(
+        level_counters.compression_attempts,
+        serial_level_counters.compression_attempts
+    );
+    assert_eq!(
+        level_counters.compressions,
+        serial_level_counters.compressions
+    );
+    assert_eq!(
+        level_counters.dropped_terms,
+        serial_level_counters.dropped_terms
+    );
+    assert_eq!(
+        level_counters.dropped_error.to_bits(),
+        serial_level_counters.dropped_error.to_bits()
+    );
+    assert_eq!(
+        level_counters.refined_regions,
+        serial_level_counters.refined_regions
+    );
+    assert_eq!(
+        level_counters.pruned_regions,
+        serial_level_counters.pruned_regions
+    );
+}
+
 fn geometry(lengths: &[usize]) -> ScheduleGeometry {
     let indices: Vec<_> = (0..lengths.iter().sum())
         .map(|_| DynIndex::new_dyn(2))
@@ -1156,6 +1412,7 @@ fn joint_retained_limits_reject_only_resource_failures() {
         ));
         assert!(trial
             .probe(
+                &mut Wave::new(),
                 &[0, 1],
                 Kind::Joint,
                 retained,
@@ -1187,6 +1444,7 @@ fn joint_retained_limits_reject_only_resource_failures() {
             ..trial
         }
         .probe(
+            &mut Wave::new(),
             &[0],
             Kind::Single(0),
             retained,
@@ -1262,4 +1520,294 @@ fn tolerance_compression_reduces_other_bonds_when_the_maximum_stays_fixed() {
     }
     check::<f64>();
     check::<num_complex::Complex64>();
+}
+
+fn serial_lanes(count: usize) -> hataori_tenferro::TenferroLanes {
+    hataori_tenferro::TenferroLanes::new(
+        (0..count)
+            .map(|_| tensor4all_tensorbackend::CpuEngine::serial())
+            .collect(),
+    )
+    .unwrap()
+}
+
+/// One single-term item over every output site of `geometry`.
+fn dense_item(geometry: &ScheduleGeometry, values: Vec<f64>) -> Item<usize> {
+    let sites: Vec<_> = geometry
+        .axes
+        .iter()
+        .flat_map(|axis| axis.outputs.iter().cloned())
+        .collect();
+    let tensor = IdxTensor::from_dense(sites, values).unwrap();
+    let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
+    Item::single(SubDomainTreeTN::from_treetn(tree).unwrap())
+}
+
+/// Two regions of one input-sibling pair each, forced to split, whose four
+/// candidates drop the norms `1`, `2^-53`, `2^-53`, ... The ordered sum loses
+/// every `2^-53` against the leading one; a sum of subtotals does not.
+#[test]
+fn pooled_level_folds_dropped_norms_in_serial_order() {
+    let mut geom = geometry(&[1]);
+    geom.spectators = vec![Projector::new(); 2];
+    let half_ulp = 2.0_f64.powi(-53);
+    let pair = |low: f64, high: f64| {
+        BTreeMap::from([
+            (vec![(1, 0)], dense_item(&geom, vec![low, 0.0])),
+            (vec![(1, 1)], dense_item(&geom, vec![0.0, high])),
+        ])
+    };
+    let level = BTreeMap::from([
+        (geom.root_output(0), pair(1.0, 0.0)),
+        (geom.root_output(1), pair(half_ulp, half_ulp)),
+    ]);
+    // Every contribution fits its share and is dropped.
+    let options = MergeRefineOptions {
+        merge_policy: MergePolicy::Tolerance,
+        output_split_depth: Some(1),
+        ..Default::default()
+    };
+    let context = ProbeContext {
+        geometry: &geom,
+        center: &0,
+        options: &options,
+        share: 0.0,
+    };
+    let run = |execution: &mut MergeExecution<'_, '_>| {
+        let mut counters = MergeCounters::default();
+        let (next, _) = advance(
+            &context,
+            level.clone(),
+            1,
+            None,
+            16.0,
+            &mut counters,
+            execution,
+        )
+        .unwrap();
+        assert!(next.is_empty());
+        (counters.dropped_terms, counters.dropped_error.to_bits())
+    };
+    let serial = run(&mut MergeExecution::Legacy);
+    for count in [1, 2, 4] {
+        let mut lanes = serial_lanes(count);
+        assert_eq!(
+            run(&mut MergeExecution::Lanes(&mut lanes)),
+            serial,
+            "{count} lanes"
+        );
+    }
+}
+
+/// With two axes the children of different input parents interleave in key
+/// order. Parent `(0, 0)` fails at its third child and parent `(0, 1)` at its
+/// second, which has the lower key: the serial loop meets the latter first.
+#[test]
+fn pooled_candidate_reports_the_first_serial_error() {
+    let mut geom = geometry(&[2, 2]);
+    geom.spectators = vec![Projector::new()];
+    let good = || dense_item(&geom, (1..=16).map(f64::from).collect());
+    // Two ways to fail with different errors: a term on a foreign site, and a
+    // term whose norm overflows.
+    let foreign = {
+        let tensor = IdxTensor::from_dense(vec![DynIndex::new_dyn(2)], vec![1.0, 2.0]).unwrap();
+        let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
+        Item::single(SubDomainTreeTN::from_treetn(tree).unwrap())
+    };
+    let overflowing = dense_item(&geom, vec![f64::MAX; 16]);
+    let items = BTreeMap::from([
+        (vec![(2, 0), (2, 0)], good()),
+        (vec![(2, 0), (2, 1)], good()),
+        (vec![(2, 0), (2, 2)], good()),
+        (vec![(2, 0), (2, 3)], overflowing),
+        (vec![(2, 1), (2, 0)], foreign),
+    ]);
+    let options = MergeRefineOptions {
+        merge_policy: MergePolicy::Tolerance,
+        ..Default::default()
+    };
+    let context = ProbeContext {
+        geometry: &geom,
+        center: &0,
+        options: &options,
+        share: 0.0,
+    };
+    let root = geom.root_output(0);
+    let mut incurred = 0.0;
+    let serial = restrict_and_merge(
+        &context,
+        &items,
+        &Projector::new(),
+        &mut MergeCounters::default(),
+        &mut incurred,
+        &mut MergeExecution::Legacy,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(serial, PartitionedTreeTNError::NonFiniteAdaptiveValue),
+        "{serial:?}"
+    );
+    let mut lanes = serial_lanes(2);
+    let batches = parallel::restrict_and_merge_candidate_requests_on_lanes(
+        &mut lanes,
+        vec![parallel::CandidateBatchRequest {
+            context,
+            items: &items,
+            keys: vec![root],
+        }],
+        None,
+    )
+    .unwrap();
+    let pooled = batches.into_iter().next().unwrap().err().unwrap();
+    assert_eq!(format!("{pooled:?}"), format!("{serial:?}"));
+}
+
+/// Candidate waves change where a region's candidates are computed, not which
+/// one is kept, what it holds, or what the schedule counts.
+#[test]
+fn candidate_waves_match_the_serial_region() {
+    let mut geom = geometry(&[1, 1]);
+    geom.spectators = vec![Projector::new()];
+    let root = geom.root_output(0);
+    let constant = || dense_item(&geom, vec![1.0; 4]);
+    let uniform = BTreeMap::from([
+        (vec![(1, 0), (1, 0)], constant()),
+        (vec![(1, 0), (1, 1)], constant()),
+        (vec![(1, 1), (1, 0)], constant()),
+    ]);
+    let separated = split_probe_items(&geom, 0.9375);
+    let empty: BTreeMap<_, _> = uniform
+        .keys()
+        .map(|key| (key.clone(), Item::<usize> { terms: Vec::new() }))
+        .collect();
+    let prefix = |count| RetainedWork {
+        items: count,
+        terms: count,
+    };
+    // Items, incoming prefix, `max_work_items`, planned-child limit, split cap,
+    // and the candidate the serial loop keeps.
+    let cases = [
+        (&separated, prefix(0), 4, 4, None, Kind::Joint),
+        // Admission rejects axis 0 after its merges; axis 1 still fits.
+        (
+            &split_probe_items(&geom, 0.5),
+            prefix(3),
+            4,
+            4,
+            None,
+            Kind::Single(1),
+        ),
+        // Planning rejects the joint probe before any merge.
+        (&empty, prefix(0), 4, 2, None, Kind::Single(0)),
+        // Planning rejects both single-axis probes as well.
+        (&empty, prefix(0), 4, 1, None, Kind::Unsplit),
+        (&uniform, prefix(0), 4, 4, None, Kind::Unsplit),
+        (&uniform, prefix(0), 4, 4, Some(1), Kind::Joint),
+    ];
+    for (case, (items, retained, max_work_items, children, split_depth, kind)) in
+        cases.into_iter().enumerate()
+    {
+        for limit in [None, std::num::NonZeroUsize::new(1)] {
+            let options = MergeRefineOptions {
+                merge_policy: MergePolicy::Tolerance,
+                max_work_items,
+                output_split_depth: split_depth,
+                max_parallel_leaf_applications: limit,
+                ..Default::default()
+            };
+            let context = ProbeContext {
+                geometry: &geom,
+                center: &0,
+                options: &options,
+                share: 0.0,
+            };
+            let trial = RegionTrial {
+                context: &context,
+                region: &root,
+                items,
+                wanted: None,
+                budget: 4.0,
+                shape: merge_shape(items).unwrap(),
+                max_children: (children, "max_work_items"),
+            };
+            let run = |execution: &mut MergeExecution<'_, '_>| {
+                let mut counters = MergeCounters::default();
+                let chosen = trial.choose(1, retained, &mut counters, execution).unwrap();
+                let regions: Vec<_> = chosen
+                    .regions
+                    .iter()
+                    .map(|(key, items, incurred)| {
+                        (key.clone(), item_value_bits(items), incurred.to_bits())
+                    })
+                    .collect();
+                assert_eq!(chosen.kind, kind, "case {case}");
+                (
+                    regions,
+                    chosen.parameters,
+                    (chosen.retained.items, chosen.retained.terms),
+                    (counters.dropped_terms, counters.dropped_error.to_bits()),
+                    (counters.additions, counters.projections),
+                    (counters.compression_attempts, counters.compressions),
+                    (counters.refined_regions, counters.stopped_regions),
+                    (counters.pruned_regions, counters.max_transient_bond_dim),
+                )
+            };
+            let serial = run(&mut MergeExecution::Legacy);
+            for count in [1, 2, 4] {
+                let mut lanes = serial_lanes(count);
+                assert_eq!(
+                    run(&mut MergeExecution::Lanes(&mut lanes)),
+                    serial,
+                    "case {case}, {count} lanes, limit {limit:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Several lanes prepare all single-axis probes of a region together. One lane
+/// prepares nothing, which keeps the serial memory bound of two candidates.
+#[test]
+fn candidate_waves_need_several_lanes() {
+    let mut geom = geometry(&[1, 1]);
+    geom.spectators = vec![Projector::new()];
+    let root = geom.root_output(0);
+    let items = split_probe_items(&geom, 0.5);
+    let options = MergeRefineOptions {
+        merge_policy: MergePolicy::Tolerance,
+        ..Default::default()
+    };
+    let context = ProbeContext {
+        geometry: &geom,
+        center: &0,
+        options: &options,
+        share: 0.0,
+    };
+    let shape = merge_shape(&items).unwrap();
+    let trial = RegionTrial {
+        context: &context,
+        region: &root,
+        items: &items,
+        wanted: None,
+        budget: 4.0,
+        shape,
+        max_children: child_limit(&context, shape).unwrap(),
+    };
+    let singles: [(Kind, &[usize]); 2] = [(Kind::Single(0), &[0]), (Kind::Single(1), &[1])];
+    let prepared = |execution: &mut MergeExecution<'_, '_>| {
+        trial
+            .prepare(&singles, execution)
+            .unwrap()
+            .into_iter()
+            .map(|(kind, batch)| (kind, batch.unwrap().regions.len()))
+            .collect::<Vec<_>>()
+    };
+    assert!(prepared(&mut MergeExecution::Legacy).is_empty());
+    let mut lanes = serial_lanes(1);
+    assert!(prepared(&mut MergeExecution::Lanes(&mut lanes)).is_empty());
+    let mut lanes = serial_lanes(2);
+    assert_eq!(
+        prepared(&mut MergeExecution::Lanes(&mut lanes)),
+        [(Kind::Single(0), 2), (Kind::Single(1), 2)]
+    );
 }

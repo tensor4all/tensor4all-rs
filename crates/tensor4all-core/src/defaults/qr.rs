@@ -170,12 +170,30 @@ fn retained_rows_from_row_norms(row_norms: &[f64], rtol: f64) -> Vec<usize> {
     }
 
     let threshold = rtol * max_row_norm;
-    row_norms
+    let mut retained: Vec<usize> = row_norms
         .iter()
         .enumerate()
         .filter(|&(_, &norm)| norm >= threshold)
         .map(|(row, _)| row)
-        .collect()
+        .collect();
+    if retained.is_empty() {
+        // `rtol > 1` puts the threshold above every row norm, so the filter
+        // above keeps nothing. The documented contract still keeps at least
+        // one row: fall back to the first maximum-norm row instead of
+        // assembling a rank-0 factor (this mirrors the SVD policy).
+        let (argmax, _) = row_norms.iter().enumerate().fold(
+            (0usize, f64::NEG_INFINITY),
+            |(best, best_norm), (row, &norm)| {
+                if norm > best_norm {
+                    (row, norm)
+                } else {
+                    (best, best_norm)
+                }
+            },
+        );
+        retained.push(argmax);
+    }
+    retained
 }
 
 /// Read the `k` upper-triangular row norms of a resident `R` factor.

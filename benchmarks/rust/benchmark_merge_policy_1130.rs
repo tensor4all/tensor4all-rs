@@ -234,7 +234,7 @@ fn main() -> Result<()> {
     let peak = if measure { Some(peak_rss_kib()?) } else { None };
     let report = result.report().clone();
     assert!(report.error_bound <= report.absolute_tolerance);
-    assert_eq!(report.application_error_bound, 0.0);
+    assert_eq!(report.application_error_bound, Some(0.0));
     assert_eq!(report.applied_operator_count, 64);
     if policy == MergePolicy::Tolerance {
         assert_eq!(report.term_count, report.region_count);

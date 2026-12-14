@@ -1,4 +1,4 @@
-//! Tolerance-only metadata planning and serial candidate selection.
+//! Tolerance-only metadata planning and candidate selection.
 
 use super::*;
 
@@ -129,10 +129,23 @@ impl RetainedWork {
     where
         V: Clone + Hash + Eq + Send + Sync + Debug,
     {
-        self.items = checked_add(self.items, items.len())?;
-        self.terms = items.values().try_fold(self.terms, |total, item| {
-            checked_add(total, item.terms.len())
-        })?;
+        let terms = items
+            .values()
+            .try_fold(0usize, |total, item| checked_add(total, item.terms.len()))?;
+        self.include_counts(items.len(), terms, options)
+    }
+
+    fn include_counts<V>(
+        &mut self,
+        items: usize,
+        terms: usize,
+        options: &MergeRefineOptions<V>,
+    ) -> Result<()>
+    where
+        V: Clone + Hash + Eq + Send + Sync + Debug,
+    {
+        self.items = checked_add(self.items, items)?;
+        self.terms = checked_add(self.terms, terms)?;
         for (value, maximum, limit) in [
             (self.items, options.max_work_items, "max_work_items"),
             (self.terms, options.max_terms, "max_terms"),
@@ -185,10 +198,35 @@ where
     total_pairs: usize,
 }
 
-impl<V> LevelTrial<'_, '_, V>
+impl<'level, 'ctx, V> LevelTrial<'level, 'ctx, V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    fn region_trial<'trial>(
+        &'trial self,
+        region: &'trial OutputKey,
+        items: &'trial BTreeMap<InputKey, Item<V>>,
+        shape: MergeShape,
+    ) -> Result<RegionTrial<'trial, 'ctx, V>>
+    where
+        'level: 'trial,
+    {
+        let budget = if self.total_pairs == 0 {
+            0.0
+        } else {
+            finite(self.allowance * (shape.pairs as f64 / self.total_pairs as f64).sqrt())?
+        };
+        Ok(RegionTrial {
+            context: self.context,
+            region,
+            items,
+            wanted: self.wanted,
+            budget,
+            shape,
+            max_children: child_limit(self.context, shape)?,
+        })
+    }
+
     /// Keep fallible region setup and candidate selection in one ordered trial.
     fn run_region(
         &self,
@@ -199,23 +237,13 @@ where
         counters: &mut MergeCounters,
         execution: &mut MergeExecution<'_, '_>,
     ) -> Result<Candidate<V>> {
-        let budget = if self.total_pairs == 0 {
-            0.0
-        } else {
-            finite(self.allowance * (shape.pairs as f64 / self.total_pairs as f64).sqrt())?
-        };
-        let trial = RegionTrial {
-            context: self.context,
-            region,
-            items,
-            wanted: self.wanted,
-            budget,
-            shape,
-            max_children: child_limit(self.context, shape)?,
-        };
+        let trial = self.region_trial(region, items, shape)?;
         trial.choose(self.level_index, retained, counters, execution)
     }
 }
+
+/// Candidates of one region already merged on the lanes, not yet consumed.
+type Wave<V> = Vec<(Kind, Result<parallel::CandidateBatchResult<V>>)>;
 
 /// Immutable inputs and allocation shared by alternative probes of one region.
 ///
@@ -235,60 +263,48 @@ where
     max_children: (usize, &'static str),
 }
 
-impl<V> RegionTrial<'_, '_, V>
+impl<'a, 'ctx, V> RegionTrial<'a, 'ctx, V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    /// Build one candidate: restrict and merge each planned child of `axes`.
-    ///
-    /// `retained` is the incoming prefix. It only feeds the per-child admission
-    /// checks; child keys, shares and parameters depend on local inputs alone.
-    /// The returned candidate carries the prefix advanced by its own children.
-    fn candidate(
+    fn batch_request(
         &self,
         axes: &[usize],
-        kind: Kind,
-        mut retained: RetainedWork,
-        counters: &mut MergeCounters,
-        execution: &mut MergeExecution<'_, '_>,
-    ) -> Result<Candidate<V>> {
-        let context = self.context;
-        let region = self.region;
-        let items = self.items;
-        let wanted = self.wanted;
-        let region_budget = self.budget;
-        let shape = self.shape;
-        let max_children = self.max_children;
-
-        let keys = context
-            .geometry
-            .child_keys(region, axes, wanted, max_children)?;
+    ) -> Result<parallel::CandidateBatchRequest<'a, 'ctx, V>> {
+        let mut keys =
+            self.context
+                .geometry
+                .child_keys(self.region, axes, self.wanted, self.max_children)?;
+        keys.sort();
         // Empty children found during tensor work never change this fixed allocation.
-        let share = if shape.pairs == 0 || keys.is_empty() {
+        let share = if self.shape.pairs == 0 || keys.is_empty() {
             0.0
         } else {
-            finite(region_budget / (keys.len() as f64).sqrt() / shape.pairs as f64)?
+            finite(self.budget / (keys.len() as f64).sqrt() / self.shape.pairs as f64)?
         };
-        let child_context = ProbeContext { share, ..*context };
-        let mut regions = Vec::with_capacity(keys.len());
+        Ok(parallel::CandidateBatchRequest {
+            context: ProbeContext {
+                share,
+                ..*self.context
+            },
+            items: self.items,
+            keys,
+        })
+    }
+
+    fn accept_candidate(
+        &self,
+        mut regions: Vec<ChildRegion<V>>,
+        kind: Kind,
+        mut retained: RetainedWork,
+    ) -> Result<Candidate<V>> {
         let mut parameters = 0usize;
-        for key in keys {
-            let projector = context.geometry.output_projector(&key)?;
-            let mut incurred = 0.0;
-            let mut merged = restrict_and_merge(
-                &child_context,
-                items,
-                &projector,
-                counters,
-                &mut incurred,
-                execution,
-            )?;
-            merged.retain(|_, item| !item.terms.is_empty());
+        for (_, items, _) in &mut regions {
+            items.retain(|_, item| !item.terms.is_empty());
             // INVARIANT: the incoming prefix only affects these per-child
             // admission checks. Shares and candidate costs use local inputs.
-            retained.include(&merged, context.options)?;
-            parameters = checked_add(parameters, region_parameters(&merged)?)?;
-            regions.push((key, merged, incurred));
+            retained.include(items, self.context.options)?;
+            parameters = checked_add(parameters, region_parameters(items)?)?;
         }
         Ok(Candidate {
             regions,
@@ -298,17 +314,111 @@ where
         })
     }
 
-    /// Resource limits reject an optional split, not the feasible incumbent.
-    /// Numerical, validation and backend errors still abort the schedule.
-    fn probe(
+    /// Build one candidate: restrict and merge each planned child of `axes`.
+    ///
+    /// `retained` is the incoming prefix. It only feeds the per-child admission
+    /// checks; child keys, shares and parameters depend on local inputs alone.
+    /// The returned candidate carries the prefix advanced by its own children.
+    fn candidate(
         &self,
         axes: &[usize],
         kind: Kind,
         retained: RetainedWork,
         counters: &mut MergeCounters,
         execution: &mut MergeExecution<'_, '_>,
+    ) -> Result<Candidate<V>> {
+        let request = self.batch_request(axes)?;
+        let mut regions = Vec::with_capacity(request.keys.len());
+        for key in request.keys {
+            let projector = request.context.geometry.output_projector(&key)?;
+            let mut incurred = 0.0;
+            let merged = restrict_and_merge(
+                &request.context,
+                request.items,
+                &projector,
+                counters,
+                &mut incurred,
+                execution,
+            )?;
+            regions.push((key, merged, incurred));
+        }
+        self.accept_candidate(regions, kind, retained)
+    }
+
+    /// Merge `candidates` together on the lanes, for [`Self::take`] to consume.
+    ///
+    /// Returns an empty wave on one engine or one lane. `take` then computes each
+    /// candidate when it is needed, so only the incumbent and one probe are live.
+    fn prepare(
+        &self,
+        candidates: &[(Kind, &[usize])],
+        execution: &mut MergeExecution<'_, '_>,
+    ) -> Result<Wave<V>> {
+        let MergeExecution::Lanes(lanes) = execution else {
+            return Ok(Vec::new());
+        };
+        if lanes.lane_count() < 2 {
+            return Ok(Vec::new());
+        }
+        // A planning error belongs to its own candidate and is met in `take`.
+        let mut wave = Vec::with_capacity(candidates.len());
+        let mut requests = Vec::with_capacity(candidates.len());
+        let mut planned = Vec::with_capacity(candidates.len());
+        for &(kind, axes) in candidates {
+            match self.batch_request(axes) {
+                Ok(request) => {
+                    requests.push(request);
+                    planned.push(kind);
+                }
+                Err(error) => wave.push((kind, Err(error))),
+            }
+        }
+        let batches = parallel::restrict_and_merge_candidate_requests_on_lanes(
+            lanes,
+            requests,
+            self.context.options.max_parallel_leaf_applications,
+        )?;
+        if batches.len() != planned.len() {
+            return Err(invalid("a candidate wave changed its length"));
+        }
+        wave.extend(planned.into_iter().zip(batches));
+        Ok(wave)
+    }
+
+    /// The candidate of `kind`, from `wave` if it was prepared there.
+    ///
+    /// INVARIANT: only planning, before any merge, and admission, after all of
+    /// them, raise `ResourceLimit`. A rejected probe thus charges the same work
+    /// whether it was prepared or not.
+    fn take(
+        &self,
+        wave: &mut Wave<V>,
+        axes: &[usize],
+        kind: Kind,
+        retained: RetainedWork,
+        counters: &mut MergeCounters,
+        execution: &mut MergeExecution<'_, '_>,
+    ) -> Result<Candidate<V>> {
+        let Some(position) = wave.iter().position(|(prepared, _)| *prepared == kind) else {
+            return self.candidate(axes, kind, retained, counters, execution);
+        };
+        let batch = wave.swap_remove(position).1?;
+        batch.accounting.replay(counters)?;
+        self.accept_candidate(batch.regions, kind, retained)
+    }
+
+    /// Resource limits reject an optional split, not the feasible incumbent.
+    /// Numerical, validation and backend errors still abort the schedule.
+    fn probe(
+        &self,
+        wave: &mut Wave<V>,
+        axes: &[usize],
+        kind: Kind,
+        retained: RetainedWork,
+        counters: &mut MergeCounters,
+        execution: &mut MergeExecution<'_, '_>,
     ) -> Result<Option<Candidate<V>>> {
-        match self.candidate(axes, kind, retained, counters, execution) {
+        match self.take(wave, axes, kind, retained, counters, execution) {
             Ok(candidate) => Ok(Some(candidate)),
             Err(PartitionedTreeTNError::ResourceLimit { .. }) => Ok(None),
             Err(error) => Err(error),
@@ -318,7 +428,10 @@ where
     /// Select the unsplit candidate, a single-axis split or the joint split.
     ///
     /// Every candidate and probe starts from the same incoming `retained`
-    /// prefix, never from the incumbent's ledger.
+    /// prefix, never from the incumbent's ledger. With several lanes the
+    /// candidates are prepared in three waves: the unsplit one, all single-axis
+    /// probes (or the forced split), and the joint probe. They are consumed here
+    /// in the same order as without lanes.
     fn choose(
         &self,
         level_index: usize,
@@ -329,13 +442,43 @@ where
         let context = self.context;
         let region = self.region;
 
-        let mut incumbent = self.candidate(&[], Kind::Unsplit, retained, counters, execution)?;
+        let mut wave = self.prepare(&[(Kind::Unsplit, &[])], execution)?;
+        let mut incumbent =
+            self.take(&mut wave, &[], Kind::Unsplit, retained, counters, execution)?;
         let unsplit_parameters = incumbent.parameters;
-        let axes = context.geometry.refining_axes(region, level_index);
+        let axes = context.geometry.refining_axes_with_cap(
+            region,
+            level_index,
+            context.options.output_split_depth,
+        );
+        if context
+            .options
+            .output_split_depth
+            .is_some_and(|depth| axes.iter().any(|&axis| region.prefix[axis].0 < depth))
+        {
+            // A requested shallow layout is part of the output contract: split
+            // every eligible axis through that depth even when an adaptive probe
+            // would retain fewer parameters without splitting.
+            let mut wave = self.prepare(&[(Kind::Joint, &axes)], execution)?;
+            let forced = self.take(&mut wave, &axes, Kind::Joint, retained, counters, execution)?;
+            counters.record_refinement(axes.len(), forced.regions.len())?;
+            return Ok(forced);
+        }
+        let singles: Vec<_> = axes
+            .iter()
+            .map(|axis| (Kind::Single(*axis), std::slice::from_ref(axis)))
+            .collect();
+        let mut wave = self.prepare(&singles, execution)?;
         let mut passing = Vec::new();
         for &axis in &axes {
-            let Some(probe) =
-                self.probe(&[axis], Kind::Single(axis), retained, counters, execution)?
+            let Some(probe) = self.probe(
+                &mut wave,
+                &[axis],
+                Kind::Single(axis),
+                retained,
+                counters,
+                execution,
+            )?
             else {
                 continue;
             };
@@ -350,11 +493,20 @@ where
                     incumbent = probe;
                 }
             }
-            // The losing probe (or replaced incumbent) is released here. Only the
-            // incumbent and a single probe own candidate tensors at any instant.
+            // The losing probe (or replaced incumbent) is released here. Besides the
+            // incumbent and this probe, only the wave's later probes own candidate
+            // tensors, and without a wave there are none.
         }
         if let Some(probe) = if passing.len() > 1 {
-            self.probe(&passing, Kind::Joint, retained, counters, execution)?
+            let mut wave = self.prepare(&[(Kind::Joint, &passing)], execution)?;
+            self.probe(
+                &mut wave,
+                &passing,
+                Kind::Joint,
+                retained,
+                counters,
+                execution,
+            )?
         } else {
             None
         } {
@@ -395,6 +547,20 @@ pub(super) fn advance<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    if matches!(context.options.merge_policy, MergePolicy::Tolerance)
+        && let MergeExecution::Lanes(lanes) = execution
+        && let Some(result) = parallel::advance_level_wide_pair_parallelism(
+            context,
+            &level,
+            level_index,
+            wanted,
+            allowance,
+            counters,
+            lanes,
+        )?
+    {
+        return Ok(result);
+    }
     let shapes = level
         .values()
         .map(|items| merge_shape(items))
@@ -428,6 +594,8 @@ where
     }
     Ok((next, components))
 }
+
+mod parallel;
 
 #[cfg(test)]
 mod tests;

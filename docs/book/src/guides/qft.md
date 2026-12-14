@@ -133,6 +133,34 @@ configuration (b_0, b_1, ..., b_{R-1}) corresponds to frequency index
 k = b_{R-1} * 2^{R-1} + ... + b_1 * 2 + b_0 (i.e., the bit-reversal of
 b_0 * 2^{R-1} + ... + b_{R-1}).
 
+`quantics_fourier_layout(r)` returns this order per operator node, so a caller
+reads it instead of reversing by hand. Each node lists the `AxisBit`s of its
+input and output legs (`bit = 0` is the most significant bit):
+
+```rust
+use tensor4all_quanticstransform::{quantics_fourier_layout, AxisBit};
+
+let r = 4;
+let layout = quantics_fourier_layout(r);
+// The node that carries the least significant frequency bit.
+let lsb = AxisBit { axis: 0, bit: r - 1 };
+assert_eq!(layout.iter().position(|node| node.output == [lsb]), Some(0));
+// Site values of the transformed state for frequency k = 3.
+let k = 3usize;
+let msb_first: Vec<usize> = (0..r).rev().map(|shift| (k >> shift) & 1).collect();
+let site_values: Vec<usize> = layout
+    .iter()
+    .map(|node| msb_first[node.output[0].bit])
+    .collect();
+assert_eq!(site_values, [1, 1, 0, 0]);
+```
+
+The layout describes the operator as constructed. After `rename_nodes`,
+`transpose` (which swaps the input and output lists) or an edit of the
+operator, the caller carries the map. `quantics_fourier_layout_multiaxis`,
+`big_endian_layout`, `big_endian_layout_multivar` and `affine_layout` do the
+same for the multi-axis QFT and the other constructors.
+
 ## Multi-axis QFT
 
 `quantics_fourier_operator_multiaxis` builds a product transform with one
@@ -164,9 +192,11 @@ the per-axis `max_bond_dim`, and reordering adds no intentional truncation.
 When every axis's bits are monotone along the layout, as in grouped and
 interleaved layouts, the per-axis operators are embedded directly instead: each
 site passes the other axes' bonds through unchanged. This is exact and needs no
-site swaps; the bond at each cut is the product of the per-axis bonds there. Two
-interleaved axes at the default options therefore reach bond `12 * 12 = 144`,
-while a grouped layout keeps the per-axis bond `12`.
+site swaps; the bond at each cut is the product of the per-axis bonds there.
+Default `FourierOptions` has no fixed per-axis rank cap: each axis's LU pivot
+tolerance selects its bond, bounded by the initial `k + 1` core rank. An
+interleaved layout therefore multiplies those tolerance-selected ranks, while
+a grouped layout keeps the per-axis ranks separate.
 
 ## Patched QFT on an index subset
 
@@ -178,6 +208,15 @@ transform. The selected
 indices must lie on one path; they may skip spectator nodes or share a node
 with other selected indices or spectators. Branching selections are rejected.
 State node names need not be integers.
+
+For parallel leaf applications, pass caller-owned `TenferroLanes` to
+`patched_fourier_transform_on_lanes`. Use a serial CPU engine for each lane;
+the later merge-refine levels remain serial. Set
+`merge_refine.max_parallel_leaf_applications` to a nonzero limit when the
+number of concurrent leaf workspaces must be smaller than the lane count.
+Certified `memory_limit` applies per leaf, so choose the concurrency limit using
+the total memory available to the caller. Exact and measured applications do
+not have a certified workspace limit.
 
 The input patches must be dyadic leaves of the selected bits: each fixes a
 contiguous most-significant prefix of every axis. Spectator constraints may

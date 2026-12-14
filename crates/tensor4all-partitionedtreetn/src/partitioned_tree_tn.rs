@@ -11,6 +11,7 @@ mod lanes_map;
 mod lanes_refine_restrict;
 mod lanes_scale_axpby;
 mod lanes_summaries;
+pub(crate) use lanes_summaries::treetn_inner_scalar_on_session;
 mod lanes_truncate;
 mod map;
 mod materialize;
@@ -18,7 +19,12 @@ mod restrict;
 mod summaries;
 
 pub use derived::{DerivationKind, DerivedRegion, DerivedTag};
-pub use lanes_truncate::{truncate_adaptive_on_lanes, truncate_adaptive_with_reference_on_lanes};
+pub(crate) use lanes_map::PatchRunner;
+pub use lanes_truncate::{
+    truncate_adaptive_on_lanes, truncate_adaptive_on_session,
+    truncate_adaptive_with_budget_sites_on_lanes, truncate_adaptive_with_budget_sites_on_session,
+    truncate_adaptive_with_reference_on_lanes,
+};
 
 pub(crate) use coverage::{
     canonicalize_coverage, derive_contraction_coverage, disjoint_cover, ensure_covered,
@@ -29,9 +35,11 @@ pub(crate) use derived::{
     ensure_disjoint_from_derived, ensure_no_derived_regions, validate_derived_regions,
 };
 pub(crate) use evaluate::PatchLocator;
-pub(crate) use lanes_add::{group_patch_keys, template_site_positions};
+pub(crate) use lanes_add::{
+    group_patch_keys, resolve_item_sites, template_site_positions, LogicalKey,
+};
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -534,9 +542,38 @@ pub struct PartitionedTreeTN<V = usize>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
-    data: HashMap<Projector, SubDomainTreeTN<V>>,
+    data: FxHashMap<Projector, SubDomainTreeTN<V>>,
     coverage: Option<Vec<Projector>>,
     derived_regions: Vec<DerivedRegion>,
+    site_indices: Option<Vec<DynIndex>>,
+}
+
+pub(crate) fn extract_ordered_site_indices<V>(patch: &SubDomainTreeTN<V>) -> Vec<DynIndex>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let mut node_names = patch.data().node_names();
+    node_names.sort();
+    let mut full_indices = Vec::new();
+    for name in &node_names {
+        if let Some(site_indices) = patch.data().node_site_indices(name) {
+            full_indices.extend(site_indices);
+        }
+    }
+    full_indices
+}
+
+fn ensure_site_indices_match(expected: &[DynIndex], actual: &[DynIndex]) -> Result<()> {
+    if expected.len() == actual.len()
+        && expected
+            .iter()
+            .zip(actual)
+            .all(|(left, right)| left == right && left.dim == right.dim)
+    {
+        Ok(())
+    } else {
+        Err(PartitionedTreeTNError::SiteIndexMismatch)
+    }
 }
 
 impl<V> PartitionedTreeTN<V>
@@ -555,10 +592,24 @@ where
     /// ```
     pub fn new() -> Self {
         Self {
-            data: HashMap::new(),
+            data: FxHashMap::default(),
             coverage: None,
             derived_regions: Vec::new(),
+            site_indices: None,
         }
+    }
+
+    pub(crate) fn site_indices_opt(&self) -> Option<&[DynIndex]> {
+        self.site_indices.as_deref()
+    }
+
+    pub(crate) fn with_site_indices_if_none(mut self, site_indices: Option<&[DynIndex]>) -> Self {
+        if self.site_indices.is_none()
+            && let Some(indices) = site_indices
+        {
+            self.site_indices = Some(indices.to_vec());
+        }
+        self
     }
 
     /// Return the canonicalized derived-region records attached to this partition.
@@ -990,63 +1041,147 @@ where
         let references: Vec<_> = subdomains.iter().collect();
         validate_candidate_set(&references)?;
 
-        let mut data = HashMap::with_capacity(subdomains.len());
+        let mut data = FxHashMap::with_capacity_and_hasher(subdomains.len(), Default::default());
         for subdomain in subdomains {
             let projector = subdomain.projector().clone();
             data.remove(&projector);
             data.insert(projector, subdomain);
         }
-        Ok(Self {
+        let mut partition = Self {
             data,
             coverage: None,
             derived_regions: Vec::new(),
-        })
+            site_indices: None,
+        };
+        partition.site_indices = partition
+            .ordered_entries()
+            .first()
+            .map(|(_, p)| extract_ordered_site_indices(p));
+        Ok(partition)
     }
 
-    /// Construct a partition from patches whose projectors are pairwise
-    /// disjoint by construction, such as the leaves of one split tree.
+    /// Construct a partition from patches whose projectors are certified
+    /// pairwise disjoint by the caller, such as the leaves of one split tree
+    /// or the output of a projector-preserving map.
     ///
-    /// Each patch must already satisfy its own invariants (for example built
-    /// with [`SubDomainTreeTN::from_masked_data`]). Topology, site-space, and
-    /// dtype consistency are checked against the first patch, which is linear
-    /// in the patch count; the quadratic pairwise overlap check of
-    /// [`Self::from_subdomains`] is skipped and kept only as a debug assertion.
-    pub(crate) fn from_disjoint_subdomains(subdomains: Vec<SubDomainTreeTN<V>>) -> Result<Self> {
-        if let Some(template) = subdomains.first() {
-            let dtype = template.scalar_kind()?;
-            let any_implicit = subdomains
-                .iter()
-                .any(SubDomainTreeTN::has_implicit_identity_nodes);
-            for candidate in subdomains.iter().skip(1) {
-                if any_implicit {
-                    crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
-                        template, candidate,
-                    )?;
-                } else {
-                    ensure_same_tree_structure(template.data(), candidate.data())?;
-                }
-                ensure_same_dtype(dtype, candidate.scalar_kind()?)?;
-            }
-        }
-        debug_assert!(
-            !has_overlapping_pair(
-                &subdomains
-                    .iter()
-                    .map(SubDomainTreeTN::projector)
-                    .collect::<Vec<_>>(),
-                false
-            ),
-            "from_disjoint_subdomains requires pairwise disjoint projectors"
-        );
+    /// # Caller contract
+    ///
+    /// The caller certifies that all projectors in `subdomains` are distinct
+    /// and pairwise disjoint. Unlike [`Self::from_subdomains`], this
+    /// constructor skips the quadratic pairwise overlap check. Passing
+    /// overlapping or duplicate projectors violates this contract and may
+    /// produce an invalid partition.
+    ///
+    /// # What is still checked
+    ///
+    /// Every patch is still validated in linear time:
+    /// - per-patch invariants (tensor-network data validity, projector indices
+    ///   present in the site space with in-bounds coordinates, and any budget
+    ///   or implicit-identity invariants),
+    /// - common named topology and site-index placement across all patches,
+    /// - common scalar dtype across all patches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PartitionedTreeTNError::TopologyMismatch`],
+    /// [`PartitionedTreeTNError::SiteIndexMismatch`],
+    /// [`PartitionedTreeTNError::DTypeMismatch`],
+    /// [`PartitionedTreeTNError::ProjectorIndexNotFound`],
+    /// [`PartitionedTreeTNError::ProjectorCoordinateOutOfBounds`], or another
+    /// per-patch validation error if any patch or pair of patches violates the
+    /// checked invariants above.
+    pub fn from_disjoint_subdomains(subdomains: Vec<SubDomainTreeTN<V>>) -> Result<Self> {
+        let references: Vec<_> = subdomains.iter().collect();
+        validate_candidate_structure_and_dtype(&references)?;
         let data = subdomains
             .into_iter()
             .map(|subdomain| (subdomain.projector().clone(), subdomain))
             .collect();
-        Ok(Self {
+        let mut partition = Self {
             data,
             coverage: None,
             derived_regions: Vec::new(),
-        })
+            site_indices: None,
+        };
+        partition.site_indices = partition
+            .ordered_entries()
+            .first()
+            .map(|(_, p)| extract_ordered_site_indices(p));
+        Ok(partition)
+    }
+
+    /// Return a new partition with the specified existing patches replaced,
+    /// without re-checking pairwise disjointness across the whole partition.
+    ///
+    /// Every `(key, patch)` pair in `changed` must refer to a projector key
+    /// that already exists in `self`, and `patch.projector()` must equal
+    /// `key`. Duplicate keys in `changed` are rejected. Each replacement patch
+    /// is validated in $O(1)$ against its own invariants and against the
+    /// existing patch it replaces (topology, site-index placement, and scalar
+    /// dtype), so validation scales with the number of changed patches rather
+    /// than quadratically with the total patch count.
+    ///
+    /// Because the set of projector keys is unchanged, [`Self::coverage`] is
+    /// preserved. `self` is left untouched on any error.
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`PartitionedTreeTNError::DerivedRegion`] when `self` carries derived
+    ///   regions;
+    /// - [`PartitionedTreeTNError::LayoutMismatch`] when a key in `changed`
+    ///   does not exist in `self`;
+    /// - [`PartitionedTreeTNError::OverlappingProjectors`] when `changed`
+    ///   contains duplicate keys;
+    /// - [`PartitionedTreeTNError::ProjectorMismatch`] when a replacement
+    ///   patch's projector does not equal its key;
+    /// - [`PartitionedTreeTNError::TopologyMismatch`],
+    ///   [`PartitionedTreeTNError::SiteIndexMismatch`],
+    ///   [`PartitionedTreeTNError::DTypeMismatch`], or a per-patch validation
+    ///   error when a replacement patch is incompatible with the partition.
+    pub fn replace_selected(
+        &self,
+        changed: impl IntoIterator<Item = (Projector, SubDomainTreeTN<V>)>,
+    ) -> Result<Self> {
+        ensure_no_derived_regions(self.derived_regions())?;
+        let mut seen = FxHashSet::default();
+        let mut updates = Vec::new();
+        for (key, patch) in changed {
+            let Some(existing) = self.data.get(&key) else {
+                return Err(PartitionedTreeTNError::LayoutMismatch { projector: key });
+            };
+            if !seen.insert(key.clone()) {
+                return Err(PartitionedTreeTNError::OverlappingProjectors);
+            }
+            if patch.projector() != &key {
+                return Err(PartitionedTreeTNError::ProjectorMismatch);
+            }
+            patch.validate_invariants()?;
+            if !existing.has_implicit_identity_nodes() && !patch.has_implicit_identity_nodes() {
+                ensure_same_tree_structure(existing.data(), patch.data())?;
+            } else {
+                crate::subdomain_tree_tn::implicit_identity::ensure_compatible_implicit_structure(
+                    existing, &patch,
+                )?;
+            }
+            ensure_same_dtype(existing.scalar_kind()?, patch.scalar_kind()?)?;
+            updates.push((key, patch));
+        }
+
+        let mut data = self.data.clone();
+        for (key, patch) in updates {
+            data.insert(key, patch);
+        }
+        let mut result = Self {
+            data,
+            coverage: self.coverage.clone(),
+            derived_regions: Vec::new(),
+            site_indices: self.site_indices.clone(),
+        };
+        if let Some((_, patch)) = result.ordered_entries().first() {
+            result.site_indices = Some(extract_ordered_site_indices(patch));
+        }
+        Ok(result)
     }
 
     /// Construct a partition containing one patch.
@@ -1086,7 +1221,8 @@ where
     ///
     /// An equal projector key replaces both the old key and value. A different
     /// compatible key is rejected. No mutation occurs until the candidate has
-    /// passed all partition invariant checks.
+    /// passed all partition invariant checks. For an empty partition with
+    /// recorded site indices, the new patch must match their order and dimensions.
     ///
     /// # Errors
     ///
@@ -1109,17 +1245,22 @@ where
                 ensure_same_tree_structure(template.data(), subdomain.data())?;
             }
             ensure_same_dtype(template.scalar_kind()?, subdomain.scalar_kind()?)?;
-        } else if !self.derived_regions.is_empty() {
-            let (sites, _) = subdomain
-                .data()
-                .all_site_indices()
-                .map_err(PartitionedTreeTNError::from)?;
-            validate_derived_regions(
-                &self.derived_regions,
-                Some(&sites),
-                self.coverage.as_deref(),
-                std::iter::once(subdomain.projector()),
-            )?;
+        } else {
+            if let Some(recorded) = &self.site_indices {
+                ensure_site_indices_match(recorded, &extract_ordered_site_indices(&subdomain))?;
+            }
+            if !self.derived_regions.is_empty() {
+                let (sites, _) = subdomain
+                    .data()
+                    .all_site_indices()
+                    .map_err(PartitionedTreeTNError::from)?;
+                validate_derived_regions(
+                    &self.derived_regions,
+                    Some(&sites),
+                    self.coverage.as_deref(),
+                    std::iter::once(subdomain.projector()),
+                )?;
+            }
         }
         if self
             .derived_regions
@@ -1147,6 +1288,11 @@ where
         }
         self.data.remove(&projector);
         self.data.insert(projector, subdomain);
+        self.site_indices = self
+            .ordered_entries()
+            .first()
+            .map(|(_, p)| extract_ordered_site_indices(p))
+            .or_else(|| self.site_indices.take());
         Ok(())
     }
 
@@ -1154,7 +1300,9 @@ where
     ///
     /// Equal keys replace existing patches. Different overlapping keys are
     /// rejected, including overlaps between the two inputs. Every candidate is
-    /// validated before this partition is mutated.
+    /// validated before this partition is mutated. If either input is empty,
+    /// any recorded site layouts must agree in order and dimensions. An empty
+    /// partition without a layout places no constraint on the other layout.
     ///
     /// # Errors
     ///
@@ -1179,20 +1327,26 @@ where
                 ensure_same_tree_structure(left.data(), right.data())?;
             }
             ensure_same_dtype(left.scalar_kind()?, right.scalar_kind()?)?;
-        } else if self.data.is_empty()
-            && !self.derived_regions.is_empty()
-            && let Some(right) = other.data.values().next()
-        {
-            let (sites, _) = right
-                .data()
-                .all_site_indices()
-                .map_err(PartitionedTreeTNError::from)?;
-            validate_derived_regions(
-                &self.derived_regions,
-                Some(&sites),
-                self.coverage.as_deref(),
-                other.data.keys(),
-            )?;
+        } else {
+            if let (Some(left_sites), Some(right_sites)) = (&self.site_indices, &other.site_indices)
+            {
+                ensure_site_indices_match(left_sites, right_sites)?;
+            }
+            if self.data.is_empty()
+                && !self.derived_regions.is_empty()
+                && let Some(right) = other.data.values().next()
+            {
+                let (sites, _) = right
+                    .data()
+                    .all_site_indices()
+                    .map_err(PartitionedTreeTNError::from)?;
+                validate_derived_regions(
+                    &self.derived_regions,
+                    Some(&sites),
+                    self.coverage.as_deref(),
+                    other.data.keys(),
+                )?;
+            }
         }
 
         for projector in other.data.keys() {
@@ -1207,10 +1361,17 @@ where
 
         ensure_union_disjoint(&self.data, &other.data)?;
 
+        let other_site_indices = other.site_indices;
         for (projector, subdomain) in other.data {
             self.data.remove(&projector);
             self.data.insert(projector, subdomain);
         }
+        self.site_indices = self
+            .ordered_entries()
+            .first()
+            .map(|(_, p)| extract_ordered_site_indices(p))
+            .or_else(|| self.site_indices.take())
+            .or(other_site_indices);
         Ok(())
     }
 
@@ -1397,7 +1558,7 @@ where
                 patches.push(projected);
             }
         }
-        let result = Self::from_subdomains(patches)?;
+        let result = Self::from_disjoint_subdomains(patches)?;
         let result = result.with_canonical_coverage(refine_coverage(self.coverage(), layout));
         if self.coverage().is_none() && !self.derived_regions().is_empty() {
             Ok(result.with_canonical_derived_regions(self.derived_regions().to_vec()))
@@ -1489,7 +1650,7 @@ where
         // `DynIndex` equality excludes the dimension, so an identity-matching
         // index with two dimensions would otherwise enumerate different
         // complements depending on which operand came first.
-        let mut dimensions: HashMap<DynIndex, usize> = HashMap::new();
+        let mut dimensions: FxHashMap<DynIndex, usize> = FxHashMap::default();
         for patch in &patches {
             for (index, _) in patch.iter() {
                 match dimensions.get(index) {
@@ -1750,7 +1911,7 @@ where
     /// ```
     pub fn scale(&self, scalar: AnyScalar) -> Result<Self> {
         self.validate_contents()?;
-        let mut data = HashMap::with_capacity(self.data.len());
+        let mut data = FxHashMap::with_capacity_and_hasher(self.data.len(), Default::default());
         for (projector, patch) in &self.data {
             let scaled_patch = if patch.has_implicit_identity_nodes() {
                 crate::subdomain_tree_tn::implicit_identity::scale_implicit_identity_patch(
@@ -1772,6 +1933,7 @@ where
             data,
             coverage: self.coverage.clone(),
             derived_regions: self.derived_regions.clone(),
+            site_indices: self.site_indices.clone(),
         })
     }
 
@@ -2002,7 +2164,10 @@ where
             }
         }
 
-        let mut data = HashMap::with_capacity(self.data.len() + other.data.len());
+        let mut data = FxHashMap::with_capacity_and_hasher(
+            self.data.len() + other.data.len(),
+            Default::default(),
+        );
         let op_name = if truncation.is_some() {
             "axpby_truncated"
         } else {
@@ -2082,6 +2247,7 @@ where
             data,
             coverage: result_coverage,
             derived_regions: Vec::new(),
+            site_indices: self.site_indices.clone(),
         })
     }
 
@@ -2154,7 +2320,10 @@ where
             }
         }
 
-        let mut data = HashMap::with_capacity(self.data.len() + other.data.len());
+        let mut data = FxHashMap::with_capacity_and_hasher(
+            self.data.len() + other.data.len(),
+            Default::default(),
+        );
         let op_name = if truncation.is_some() {
             "add_truncated"
         } else {
@@ -2212,6 +2381,7 @@ where
             data,
             coverage: result_coverage,
             derived_regions: Vec::new(),
+            site_indices: self.site_indices.clone(),
         })
     }
 
@@ -2472,7 +2642,7 @@ where
         options: impl Into<PartitionedContractionOptions>,
         wanted: &[Projector],
     ) -> Result<Self> {
-        let wanted: HashSet<Projector> = wanted.iter().cloned().collect();
+        let wanted: FxHashSet<Projector> = wanted.iter().cloned().collect();
         self.contract_with_selection(other, center, options.into(), Some(&wanted))
     }
 
@@ -2481,7 +2651,7 @@ where
         other: &Self,
         center: &V,
         options: PartitionedContractionOptions,
-        wanted: Option<&HashSet<Projector>>,
+        wanted: Option<&FxHashSet<Projector>>,
     ) -> Result<Self> {
         let group_sum = options.resolved_group_sum();
         let group_sum_limit_bytes = options.group_sum_limit_bytes;
@@ -2528,7 +2698,7 @@ where
             SubDomainTreeTN<V>,
         );
         let mut groups: Vec<(Projector, Vec<Contribution<'_, V>>)> = Vec::new();
-        let mut positions: HashMap<Projector, usize> = HashMap::new();
+        let mut positions: FxHashMap<Projector, usize> = FxHashMap::default();
         for (left, right, contracted) in self.contract_pairs(other, center, &options, wanted)? {
             let projector = contracted.projector().clone();
             match positions.get(&projector) {
@@ -2627,7 +2797,7 @@ where
         other: &'a Self,
         center: &V,
         options: &ContractionOptions,
-        wanted: Option<&HashSet<Projector>>,
+        wanted: Option<&FxHashSet<Projector>>,
     ) -> Result<Vec<ContractedPair<'a, V>>> {
         let mut contracted = Vec::new();
         self.for_each_planned_pair(other, center, wanted, |(left, right, output)| {
@@ -2656,7 +2826,7 @@ where
         &'a self,
         other: &'a Self,
         center: &V,
-        wanted: Option<&HashSet<Projector>>,
+        wanted: Option<&FxHashSet<Projector>>,
         mut visit: impl FnMut(PlannedPair<'a, V>) -> Result<()>,
     ) -> Result<()> {
         let Some((_, _, output_sites)) = prepare_contraction(self, other, center)? else {
@@ -2844,7 +3014,7 @@ where
     }
 }
 
-fn validate_candidate_set<V>(candidates: &[&SubDomainTreeTN<V>]) -> Result<()>
+fn validate_candidate_structure_and_dtype<V>(candidates: &[&SubDomainTreeTN<V>]) -> Result<()>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
@@ -2857,7 +3027,7 @@ where
         if any_implicit {
             let mut node_sites: std::collections::BTreeMap<V, Vec<DynIndex>> =
                 std::collections::BTreeMap::new();
-            let mut index_owner: HashMap<DynIndex, (V, usize)> = HashMap::new();
+            let mut index_owner: FxHashMap<DynIndex, (V, usize)> = FxHashMap::default();
             for candidate in candidates {
                 ensure_same_topology(template.data(), candidate.data())?;
                 ensure_same_dtype(template.scalar_kind()?, candidate.scalar_kind()?)?;
@@ -2898,6 +3068,14 @@ where
             }
         }
     }
+    Ok(())
+}
+
+fn validate_candidate_set<V>(candidates: &[&SubDomainTreeTN<V>]) -> Result<()>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    validate_candidate_structure_and_dtype(candidates)?;
 
     let projectors: Vec<&Projector> = candidates.iter().map(|c| c.projector()).collect();
     if has_overlapping_pair(&projectors, true) {
@@ -3058,8 +3236,8 @@ fn value_grid(indices: &[DynIndex]) -> Vec<Projector> {
 }
 
 fn ensure_union_disjoint<V>(
-    left: &HashMap<Projector, SubDomainTreeTN<V>>,
-    right: &HashMap<Projector, SubDomainTreeTN<V>>,
+    left: &FxHashMap<Projector, SubDomainTreeTN<V>>,
+    right: &FxHashMap<Projector, SubDomainTreeTN<V>>,
 ) -> Result<()>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
@@ -3136,10 +3314,12 @@ where
     type Index = DynIndex;
     type Error = TensorVectorSpaceError;
 
+    /// Return the site indices in the same order as [`Self::to_dense`].
     fn external_indices(&self) -> Vec<Self::Index> {
-        self.ordered_patches()
-            .first()
-            .map(|patch| patch.data().external_indices())
+        self.values()
+            .next()
+            .map(extract_ordered_site_indices)
+            .or_else(|| self.site_indices.clone())
             .unwrap_or_default()
     }
 
@@ -3149,7 +3329,7 @@ where
         new_index: &Self::Index,
     ) -> std::result::Result<Self, Self::Error> {
         self.validate_contents().map_err(anyhow::Error::new)?;
-        let mut data = HashMap::with_capacity(self.data.len());
+        let mut data = FxHashMap::with_capacity_and_hasher(self.data.len(), Default::default());
         for (projector, patch) in &self.data {
             let new_tree = patch
                 .data()
@@ -3217,10 +3397,23 @@ where
             });
         }
         let derived_regions = canonicalize_derived_regions(derived_regions);
+        let site_indices = self.site_indices.as_ref().map(|indices| {
+            indices
+                .iter()
+                .map(|idx| {
+                    if idx == old_index {
+                        new_index.clone()
+                    } else {
+                        idx.clone()
+                    }
+                })
+                .collect()
+        });
         Ok(Self {
             data,
             coverage,
             derived_regions,
+            site_indices,
         })
     }
 

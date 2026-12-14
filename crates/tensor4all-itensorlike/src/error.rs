@@ -46,6 +46,19 @@ pub enum TensorTrainError {
         end: usize,
     },
 
+    /// Orthogonality limits are invalid or out of range for the tensor train length.
+    #[error("Invalid orthogonality limits: llim={llim}, rlim={rlim}, length={length}; {reason}")]
+    InvalidOrthogonalityLimits {
+        /// Requested or current left orthogonality limit.
+        llim: i32,
+        /// Requested or current right orthogonality limit.
+        rlim: i32,
+        /// The total number of sites in the tensor train.
+        length: usize,
+        /// Explanation of why the limits are invalid.
+        reason: String,
+    },
+
     /// Invalid tensor structure for tensor train.
     #[error("Invalid tensor structure: {message}")]
     InvalidStructure {

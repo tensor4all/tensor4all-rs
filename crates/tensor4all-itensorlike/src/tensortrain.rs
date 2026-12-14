@@ -23,6 +23,7 @@ use tensor4all_core::{
     TensorConstructionLike, TensorContractionLike, TensorElement, TensorFactorizationLike,
     TensorIndex, TensorVectorSpace,
 };
+use tensor4all_tensorbackend::invariant_violated;
 use tensor4all_treetn::{
     factorize_tensor_to_treetn_with, CanonicalizationOptions, TreeTN, TreeTopology,
     TruncationOptions,
@@ -159,6 +160,67 @@ impl NormAccumScalar for Complex64 {
     }
 }
 
+fn validate_train_length(length: usize) -> Result<()> {
+    let fits = i32::try_from(length)
+        .ok()
+        .and_then(|len| len.checked_add(1))
+        .is_some();
+    if !fits {
+        return Err(TensorTrainError::InvalidStructure {
+            message: format!(
+                "TensorTrain length {length} exceeds i32 orthogonality-limit range (length + 1 overflows i32)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Validate 0-based `TensorTrain` orthogonality limits `(llim, rlim)` for a
+/// train of `length` sites and return the single orthogonality center, if any.
+///
+/// Valid 0-based limits satisfy `-1 <= llim < length` and
+/// `llim < rlim <= length + 1` (for an empty train, `llim == -1` and
+/// `rlim in 0..=1`). A single orthogonality center exists at `llim + 1` when
+/// `llim + 2 == rlim` and `llim + 1 < length`; any other valid range represents
+/// no single center (`Ok(None)`).
+fn center_from_ortho_limits(llim: i32, rlim: i32, length: usize) -> Result<Option<usize>> {
+    let length_i32 =
+        i32::try_from(length).map_err(|_| TensorTrainError::InvalidOrthogonalityLimits {
+            llim,
+            rlim,
+            length,
+            reason: "length does not fit in i32".to_string(),
+        })?;
+    let max_rlim =
+        length_i32
+            .checked_add(1)
+            .ok_or_else(|| TensorTrainError::InvalidOrthogonalityLimits {
+                llim,
+                rlim,
+                length,
+                reason: "length + 1 overflows i32".to_string(),
+            })?;
+    if !(-1 <= llim && llim < length_i32 && llim < rlim && rlim <= max_rlim) {
+        return Err(TensorTrainError::InvalidOrthogonalityLimits {
+            llim,
+            rlim,
+            length,
+            reason: format!("expected -1 <= llim < {length_i32} and llim < rlim <= {max_rlim}"),
+        });
+    }
+    // With -1 <= llim < length_i32 <= i32::MAX - 1, both additions are in range,
+    // and checked_add guarantees limit arithmetic never overflows or wraps.
+    let center = match (llim.checked_add(1), llim.checked_add(2)) {
+        (Some(center_i32), Some(expected_rlim))
+            if expected_rlim == rlim && center_i32 < length_i32 =>
+        {
+            usize::try_from(center_i32).ok()
+        }
+        _ => None,
+    };
+    Ok(center)
+}
+
 impl TensorTrain {
     /// Create a new tensor train from a vector of tensors.
     ///
@@ -172,13 +234,18 @@ impl TensorTrain {
     ///
     /// A new tensor train with no orthogonality.
     ///
+    /// Every constructed `TensorTrain` enforces the invariant
+    /// `len() + 1 <= i32::MAX`.
+    ///
     /// # Errors
     ///
-    /// Returns [`TensorTrainError::InvalidStructure`] when adjacent tensors do
-    /// not share exactly one link index, and [`TensorTrainError::TreeTn`] when
-    /// the underlying TreeTN construction fails.
+    /// Returns [`TensorTrainError::InvalidStructure`] when
+    /// `tensors.len() + 1 > i32::MAX` or when adjacent tensors do not share
+    /// exactly one link index, and [`TensorTrainError::TreeTn`] when the
+    /// underlying TreeTN construction fails.
     ///
     pub fn new(tensors: Vec<IdxTensor>) -> Result<Self> {
+        validate_train_length(tensors.len())?;
         if tensors.is_empty() {
             // Create an empty TreeTN
             let treetn = TreeTN::<IdxTensor, usize>::new();
@@ -362,15 +429,16 @@ impl TensorTrain {
     /// # Arguments
     ///
     /// * `tensors` - Vector of tensors representing the tensor train
-    /// * `llim` - Left orthogonality limit (for compatibility; only used to compute center)
-    /// * `rlim` - Right orthogonality limit (for compatibility; only used to compute center)
+    /// * `llim` - Left orthogonality limit; validated with `rlim` against `tensors.len()` (`-1 <= llim < len()` and `llim < rlim <= len() + 1`), returning [`TensorTrainError::InvalidOrthogonalityLimits`] when out of range
+    /// * `rlim` - Right orthogonality limit; validated with `llim` against `tensors.len()` (`-1 <= llim < len()` and `llim < rlim <= len() + 1`), returning [`TensorTrainError::InvalidOrthogonalityLimits`] when out of range
     /// * `canonical_form` - The method used for canonicalization (if any)
     /// # Errors
     ///
     /// Propagates the [`TensorTrainError::InvalidStructure`] and
-    /// [`TensorTrainError::TreeTn`] errors of [`TensorTrain::new`], and returns
-    /// [`TensorTrainError::TreeTn`] when the deduced canonical region cannot be
-    /// set.
+    /// [`TensorTrainError::TreeTn`] errors of [`TensorTrain::new`], returns
+    /// [`TensorTrainError::InvalidOrthogonalityLimits`] when `(llim, rlim)` is
+    /// out of range for `tensors.len()`, and returns [`TensorTrainError::TreeTn`]
+    /// when the deduced canonical region cannot be set.
     ///
     pub fn with_ortho(
         tensors: Vec<IdxTensor>,
@@ -380,18 +448,8 @@ impl TensorTrain {
     ) -> Result<Self> {
         let mut tt = Self::new(tensors)?;
 
-        // Convert llim/rlim to ortho center
-        // When llim + 2 == rlim, ortho center is at llim + 1
-        if llim + 2 == rlim && llim >= -1 && (llim + 1) < tt.len() as i32 {
-            let center = (llim + 1) as usize;
-            tt.treetn
-                .set_canonical_region(vec![center])
-                .map_err(|source| {
-                    TensorTrainError::tree_tn(
-                        format!("failed to set the canonical region to site {center}"),
-                        source,
-                    )
-                })?;
+        if let Some(center) = center_from_ortho_limits(llim, rlim, tt.len())? {
+            tt.apply_ortho_center(Some(center))?;
         }
 
         tt.canonical_form = canonical_form;
@@ -405,6 +463,7 @@ impl TensorTrain {
         treetn: TreeTN<IdxTensor, usize>,
         canonical_form: Option<CanonicalForm>,
     ) -> Result<Self> {
+        validate_train_length(treetn.node_count())?;
         let mut node_names = treetn.node_names();
         node_names.sort_unstable();
         let mut tt = Self {
@@ -433,8 +492,9 @@ impl TensorTrain {
     /// # Errors
     ///
     /// Returns [`TensorTrainError::TreeTn`] when the input TreeTN is not a
-    /// linear chain, and [`TensorTrainError::InvalidStructure`] when its nodes
-    /// cannot be renumbered to sites `0..len`.
+    /// linear chain, and [`TensorTrainError::InvalidStructure`] when
+    /// `treetn.node_count() + 1 > i32::MAX` or when its nodes cannot be
+    /// renumbered to sites `0..len`.
     ///
     /// # Examples
     ///
@@ -515,14 +575,50 @@ impl TensorTrain {
         self.treetn.node_count() == 0
     }
 
+    fn apply_ortho_center(&mut self, center: Option<usize>) -> Result<()> {
+        match center {
+            Some(site) => self
+                .treetn
+                .set_canonical_region(vec![site])
+                .map_err(|source| {
+                    TensorTrainError::tree_tn(
+                        format!("failed to set the canonical region to site {site}"),
+                        source,
+                    )
+                }),
+            None => self
+                .treetn
+                .set_canonical_region(Vec::<usize>::new())
+                .map_err(|source| {
+                    TensorTrainError::tree_tn("failed to clear the canonical region", source)
+                }),
+        }
+    }
+
     /// Left orthogonality limit.
     ///
-    /// Sites `0..llim` are guaranteed to be left-orthogonal.
-    /// Returns -1 if no sites are left-orthogonal.
+    /// Sites `0..=llim` are guaranteed to be left-orthogonal.
+    /// Returns `-1` if no sites are left-orthogonal.
+    ///
+    /// Every constructed `TensorTrain` maintains the invariant
+    /// `len() + 1 <= i32::MAX` (checked on construction and physically bounded
+    /// by allocation size), so the 0-based limit always fits in `i32`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the internal `len() + 1 <= i32::MAX` construction invariant is violated.
     #[inline]
     pub fn llim(&self) -> i32 {
         match self.ortho_center() {
-            Some(center) => center as i32 - 1,
+            Some(center) => i32::try_from(center)
+                .ok()
+                .and_then(|value| value.checked_sub(1))
+                .unwrap_or_else(|| {
+                    invariant_violated(
+                        "TensorTrain::llim",
+                        format!("orthogonality center {center} does not fit in i32"),
+                    )
+                }),
             None => -1,
         }
     }
@@ -531,40 +627,70 @@ impl TensorTrain {
     ///
     /// Sites `rlim..len()` are guaranteed to be right-orthogonal.
     /// Returns `len() + 1` if no sites are right-orthogonal.
+    ///
+    /// Every constructed `TensorTrain` maintains the invariant
+    /// `len() + 1 <= i32::MAX` (checked on construction and physically bounded
+    /// by allocation size), so `len() + 1` and `center + 1` always fit in `i32`.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the internal `len() + 1 <= i32::MAX` construction invariant is violated.
     #[inline]
     pub fn rlim(&self) -> i32 {
-        match self.ortho_center() {
-            Some(center) => center as i32 + 1,
-            None => self.len() as i32 + 1,
-        }
+        let base = self.ortho_center().unwrap_or_else(|| self.len());
+        i32::try_from(base)
+            .ok()
+            .and_then(|value| value.checked_add(1))
+            .unwrap_or_else(|| {
+                invariant_violated(
+                    "TensorTrain::rlim",
+                    format!("site index/count {base} + 1 overflows i32"),
+                )
+            })
     }
 
     /// Set the left orthogonality limit.
+    ///
+    /// Uses the current [`Self::rlim`] together with `llim` to update the
+    /// tracked orthogonality center. Valid limits satisfy
+    /// `-1 <= llim < len()` and `llim < self.rlim()`. If the pair does not
+    /// define a single center (`llim + 2 == rlim` with `llim + 1 < len()`),
+    /// the canonical region is cleared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorTrainError::InvalidOrthogonalityLimits`] when `llim` is
+    /// out of range (including `i32::MIN`, `i32::MAX`, values `< -1`, values
+    /// `>= len()`, or values `>= self.rlim()`), leaving the canonical region
+    /// unchanged. Returns [`TensorTrainError::TreeTn`] if updating the
+    /// underlying canonical region fails.
     #[inline]
-    pub fn set_llim(&mut self, llim: i32) {
-        // Convert to ortho center if possible
+    pub fn set_llim(&mut self, llim: i32) -> Result<()> {
         let rlim = self.rlim();
-        if llim + 2 == rlim && llim >= -1 && (llim + 1) < self.len() as i32 {
-            let center = (llim + 1) as usize;
-            let _ = self.treetn.set_canonical_region(vec![center]);
-        } else {
-            // Clear ortho region if not a single center
-            let _ = self.treetn.set_canonical_region(Vec::<usize>::new());
-        }
+        let center = center_from_ortho_limits(llim, rlim, self.len())?;
+        self.apply_ortho_center(center)
     }
 
     /// Set the right orthogonality limit.
+    ///
+    /// Uses the current [`Self::llim`] together with `rlim` to update the
+    /// tracked orthogonality center. Valid limits satisfy
+    /// `self.llim() < rlim <= len() + 1`. If the pair does not define a single
+    /// center (`llim + 2 == rlim` with `llim + 1 < len()`), the canonical
+    /// region is cleared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorTrainError::InvalidOrthogonalityLimits`] when `rlim` is
+    /// out of range (including `i32::MIN`, `i32::MAX`, values `<= self.llim()`,
+    /// or values `> len() + 1`), leaving the canonical region unchanged.
+    /// Returns [`TensorTrainError::TreeTn`] if updating the underlying
+    /// canonical region fails.
     #[inline]
-    pub fn set_rlim(&mut self, rlim: i32) {
-        // Convert to ortho center if possible
+    pub fn set_rlim(&mut self, rlim: i32) -> Result<()> {
         let llim = self.llim();
-        if llim + 2 == rlim && llim >= -1 && (llim + 1) < self.len() as i32 {
-            let center = (llim + 1) as usize;
-            let _ = self.treetn.set_canonical_region(vec![center]);
-        } else {
-            // Clear ortho region if not a single center
-            let _ = self.treetn.set_canonical_region(Vec::<usize>::new());
-        }
+        let center = center_from_ortho_limits(llim, rlim, self.len())?;
+        self.apply_ortho_center(center)
     }
 
     /// Get the orthogonality center range.
@@ -573,11 +699,10 @@ impl TensorTrain {
     /// If the tensor train is fully left-orthogonal, returns an empty range at the end.
     /// If the tensor train is fully right-orthogonal, returns an empty range at the beginning.
     pub fn ortho_lims(&self) -> Range<usize> {
-        let llim = self.llim();
-        let rlim = self.rlim();
-        let start = (llim + 1).max(0) as usize;
-        let end = rlim.max(0) as usize;
-        start..end.min(self.len())
+        match self.ortho_center() {
+            Some(center) => center..center.saturating_add(1).min(self.len()),
+            None => 0..self.len(),
+        }
     }
 
     /// Check if the tensor train has a single orthogonality center.

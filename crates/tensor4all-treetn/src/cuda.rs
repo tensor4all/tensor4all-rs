@@ -245,7 +245,7 @@ where
         let mut result = self.clone();
         for (node, tensor) in replacements {
             result
-                .replace_tensor(node, tensor)
+                .replace_tensor_preserving_gauge(node, tensor)
                 .map_err(|source| CudaTreeTNError::Replacement { node, source })?;
         }
         Ok(result)
@@ -296,7 +296,7 @@ where
         let mut result = self.clone();
         for (node, tensor) in replacements {
             result
-                .replace_tensor(node, tensor)
+                .replace_tensor_preserving_gauge(node, tensor)
                 .map_err(|source| CudaTreeTNError::Replacement { node, source })?;
         }
         Ok(result)
@@ -347,7 +347,7 @@ where
         let mut result = self.clone();
         for (node, tensor) in replacements {
             result
-                .replace_tensor(node, tensor)
+                .replace_tensor_preserving_gauge(node, tensor)
                 .map_err(|source| CudaTreeTNError::Replacement { node, source })?;
         }
         Ok(result)
@@ -650,7 +650,7 @@ where
                 .wait()
                 .map_err(|source| CudaTreeTNError::Download { node, source })?;
             result
-                .replace_tensor(node, host)
+                .replace_tensor_preserving_gauge(node, host)
                 .map_err(|source| CudaTreeTNError::Replacement { node, source })?;
         }
         Ok(result)

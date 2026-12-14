@@ -684,8 +684,25 @@ never a silent error; a measured application error already above the allowance
 is rejected. `OperatorApplication::certified(share)` is for images too large to
 form exactly: on a chain state each leaf is applied by
 `apply_linear_operator_certified` with an equal part of `share` times the
-allowance, and the proved bounds are charged instead. Every other entry point
-applies exactly. `MergeRefineReport` records the schedule shape
+allowance, and the proved bounds are charged instead.
+`OperatorApplication::isometric(fit_options, share)` is for operators the
+caller asserts are isometries, such as a normalized Fourier transform
+(`SubsetOperatorOptions::unitary = true` is that assertion): each leaf is
+fitted, and its error is measured from the overlap,
+`||A x - y||^2 = ||x||^2 + ||y||^2 - 2 Re <y|A|x>`, without forming the exact
+image. A leaf that misses its share is fitted again with a tighter threshold and
+a larger zip-up start, then refused. The charge is a measurement, not a proved
+bound: it excludes the operator's own isometry defect (a compressed Fourier MPO
+is not exactly unitary), and the subtraction cannot resolve errors below about
+`sqrt(f64::EPSILON)` times a leaf's norm, so a share near that floor is
+refused. A caller who knows a bound `defect >= ||A^H A - I||_2` can pass it
+with `OperatorApplication::isometric_with_defect(fit_options, share, defect)`.
+Writing `m` for the measured value above, each leaf is then charged
+`sqrt(m^2 + defect ||x||^2)`, which bounds `||A x - y||` because
+`m^2 = ||A x - y||^2 + ||x||^2 - ||A x||^2`. In a product, every later factor
+amplifies an earlier pass's error by `sqrt(1 + defect)`. The schedule does not
+check the supplied `defect`. It is opt-in and never the default. Every other entry point applies
+exactly. `MergeRefineReport` records the schedule shape
 (`level_count`, `applied_operator_count`, `additions`, `projections`,
 `compression_attempts`, `compressions`, `work_items_per_level`, `peak_work_items`,
 `refined_regions`, `stopped_regions`, `pruned_regions`) next to the pinned reference

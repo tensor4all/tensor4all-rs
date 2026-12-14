@@ -1,11 +1,11 @@
 use crate::batch::{checked_batch_len, EVALUATION_CHUNK_POINTS};
 use crate::error::Result as TreeTciResult;
-use crate::evaluation::{BatchExecution, CachedExecution, Compatibility, Explicit};
+use crate::evaluation::{BatchExecution, CachedExecution, Compatibility, Explicit, Structured};
 use crate::optimize::{with_seeded_streams, RandomStreams};
 use crate::{
     materialize::to_treetn_chunked, optimize::optimize_with_streams, AllEdges, GlobalIndexBatch,
-    MultiIndex, PivotCandidateProposer, TreeTCI2, TreeTciGraph, TreeTciObserver, TreeTciOptions,
-    TreeTciTermination,
+    MultiIndex, PivotCandidateProposer, TreeTCI2, TreeTciBatchEvaluator, TreeTciGraph,
+    TreeTciObserver, TreeTciOptions, TreeTciTermination,
 };
 use tensor4all_core::CommonScalar;
 use tensor4all_tensorbackend::FullPivLuScalar;
@@ -76,6 +76,10 @@ pub struct TreeTciRunResult {
 /// [`TreeTciRunResult`] with the network, iteration histories, and stopping
 /// reason; see [`TreeTciTermination`] for its sampled convergence criterion.
 ///
+/// TreeTCI operates on edge bipartitions and requires at least two sites (at
+/// least one edge); single-node problems are handled by
+/// [`crate::TreeTciInterpolator`].
+///
 /// # Examples
 ///
 /// ```
@@ -128,9 +132,10 @@ pub struct TreeTciRunResult {
 /// # Errors
 ///
 /// Returns [`crate::TreeTciError::InvalidConfiguration`] for invalid options.
-/// Dimension mismatches, invalid initial pivots, an all-zero initial sample,
-/// callback failures, and materialization/backend failures return
-/// [`crate::TreeTciError::Operation`] with the underlying diagnostic.
+/// Fewer than two sites, dimension mismatches, invalid initial pivots, a
+/// non-finite or all-zero initial sample, callback failures, and
+/// materialization/backend failures return [`crate::TreeTciError::Operation`]
+/// with the underlying diagnostic.
 ///
 pub fn crossinterpolate2<T, F, P, O, E>(
     evaluate: F,
@@ -159,6 +164,102 @@ where
         evaluate(batch).map_err(Into::into)
     };
     let mut execution = Compatibility::new(&mut adapted);
+    with_seeded_streams(&options, proposer, |streams| {
+        crossinterpolate2_with_streams(
+            &mut execution,
+            local_dims,
+            graph,
+            initial_pivots,
+            &options,
+            center_site,
+            proposer,
+            observer,
+            streams,
+        )
+    })
+}
+
+/// Cross interpolate with a structured [`TreeTciBatchEvaluator`] and return a `TreeTN`.
+///
+/// The same algorithm, options, seeding, stopping rule and materialization as
+/// [`crossinterpolate2`]. What differs is how the target is evaluated: every
+/// edge candidate matrix and every site tensor with two or more factors is
+/// passed to [`TreeTciBatchEvaluator::evaluate_candidates`] as a
+/// [`CandidateRequest`](crate::CandidateRequest), and every other batch to
+/// [`TreeTciBatchEvaluator::evaluate_points`]. See
+/// [`TreeTciBatchEvaluator`] for which requests arrive with the memo on and
+/// off. An evaluator that keeps the default `evaluate_candidates` gives a run
+/// identical bit for bit to [`crossinterpolate2`] with the same flat function.
+///
+/// With `evaluation_cache_bytes` enabled the target must return a fixed value
+/// for each multi-index throughout the call, as for [`crossinterpolate2`].
+///
+/// # Errors
+///
+/// The errors of [`crossinterpolate2`]. An evaluator error is returned as
+/// [`crate::TreeTciError::Operation`] with the evaluator's error in its source
+/// chain, and a wrong number of returned values is refused with the
+/// diagnostic of the flat path.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_treetci::{
+///     crossinterpolate2, crossinterpolate2_with_evaluator, DefaultProposer, GlobalIndexBatch,
+///     TreeTciBatchEvaluator, TreeTciGraph, TreeTciOptions,
+/// };
+///
+/// fn f(batch: GlobalIndexBatch<'_>) -> Vec<f64> {
+///     (0..batch.n_points())
+///         .map(|p| 1.0 + (0..batch.n_sites()).map(|s| batch.get(s, p).unwrap()).sum::<usize>() as f64)
+///         .collect()
+/// }
+/// // Only the flat method: candidate matrices fall back to the same points.
+/// struct Flat;
+/// impl TreeTciBatchEvaluator<f64> for Flat {
+///     type Error = anyhow::Error;
+///     fn evaluate_points(&mut self, batch: GlobalIndexBatch<'_>) -> anyhow::Result<Vec<f64>> {
+///         Ok(f(batch))
+///     }
+/// }
+///
+/// let options = TreeTciOptions { seed: Some(0), ..Default::default() };
+/// let structured = crossinterpolate2_with_evaluator::<f64, _, _, _>(
+///     &mut Flat, vec![2, 3, 2], TreeTciGraph::linear_chain(3)?, vec![vec![0, 0, 0]],
+///     options.clone(), None, &DefaultProposer, &mut (),
+/// )?;
+/// let flat = crossinterpolate2::<f64, _, _, _, _>(
+///     |batch| Ok::<_, anyhow::Error>(f(batch)), vec![2, 3, 2], TreeTciGraph::linear_chain(3)?,
+///     vec![vec![0, 0, 0]], options, None, &DefaultProposer, &mut (),
+/// )?;
+/// assert_eq!(structured.ranks, flat.ranks);
+/// assert_eq!(structured.errors, flat.errors);
+/// assert_eq!(structured.evaluation, flat.evaluation);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn crossinterpolate2_with_evaluator<T, B, P, O>(
+    evaluator: &mut B,
+    local_dims: Vec<usize>,
+    graph: TreeTciGraph,
+    initial_pivots: Vec<MultiIndex>,
+    options: TreeTciOptions,
+    center_site: Option<usize>,
+    proposer: &P,
+    observer: &mut O,
+) -> TreeTciResult<TreeTciRunResult>
+where
+    T: FullPivLuScalar
+        + CommonScalar
+        + tensor4all_core::MatrixLuciScalar
+        + tensor4all_core::TensorElement
+        + crate::globalpivot::ScalarParts,
+    B: TreeTciBatchEvaluator<T>,
+    P: PivotCandidateProposer,
+    O: TreeTciObserver,
+{
+    options.validate()?;
+    let mut execution = Structured::new(evaluator);
     with_seeded_streams(&options, proposer, |streams| {
         crossinterpolate2_with_streams(
             &mut execution,
@@ -364,8 +465,9 @@ where
 /// # Errors
 /// Returns [`TreeTciError::InvalidConfiguration`](crate::TreeTciError::InvalidConfiguration)
 /// for invalid options, and [`TreeTciError::Operation`](crate::TreeTciError::Operation)
-/// for dimension mismatches, invalid initial pivots, an all-zero initial
-/// sample, callback failures, and materialization/backend failures.
+/// for fewer than two sites, dimension mismatches, invalid initial pivots, a
+/// non-finite or all-zero initial sample, callback failures, and
+/// materialization/backend failures.
 ///
 /// # Examples
 ///
@@ -472,12 +574,12 @@ where
     };
 
     let mut tci = TreeTCI2::<T>::new(local_dims, graph)?;
-    tci.add_global_pivots(&pivots)?;
+    tci.validate_global_pivots(&pivots)?;
 
     let mut evaluator =
         CachedExecution::new(execution, &tci.local_dims, options.evaluation_cache_bytes)?;
 
-    // Initialize max_sample_value via batch evaluate
+    // Evaluate start pivots and apply the shared checked start step.
     let n_sites = tci.local_dims.len();
     let flat_len = checked_batch_len(n_sites, pivots.len())?;
     let mut flat = Vec::with_capacity(flat_len);
@@ -486,16 +588,7 @@ where
     }
     let batch = GlobalIndexBatch::new(&flat, n_sites, pivots.len())?;
     let init_vals = evaluator.evaluate_given(batch, "initial evaluator", "pivots")?;
-    tci.max_sample_value = init_vals
-        .iter()
-        .map(|v| CommonScalar::abs_val(*v))
-        .fold(0.0f64, f64::max);
-    if !matches!(
-        tci.max_sample_value.partial_cmp(&0.0),
-        Some(std::cmp::Ordering::Greater)
-    ) {
-        return Err(anyhow::anyhow!("initial pivots must not all evaluate to zero").into());
-    }
+    tci.start(&pivots, &init_vals)?;
 
     let result = optimize_with_streams(
         &mut tci,

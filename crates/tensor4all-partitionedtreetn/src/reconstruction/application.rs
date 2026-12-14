@@ -1,6 +1,8 @@
 //! How the subset-operator preparation applies the operator to each patch.
 
-use tensor4all_treetn::{ApplyOptions, CertifiedApplyError, CertifiedApplyOptions};
+use tensor4all_treetn::{
+    contraction::ContractionMethod, ApplyOptions, CertifiedApplyError, CertifiedApplyOptions,
+};
 
 use super::{absolute_allowance, finite, ReconstructionTolerance};
 use crate::{PartitionedTreeTNError, Result};
@@ -21,6 +23,16 @@ pub(super) enum LeafApplication<'a, V> {
         memory_limit: usize,
         tolerance: ReconstructionTolerance,
     },
+    /// Fit with an error measured from the overlap `<y | A | x>` of an operator
+    /// the caller asserts is an isometry up to `defect >= ||A^H A - I||_2`:
+    /// `share` of the absolute allowance at `tolerance` is split equally over
+    /// the patches. The exact image is never formed.
+    Isometric {
+        options: &'a ApplyOptions<V>,
+        share: f64,
+        defect: f64,
+        tolerance: ReconstructionTolerance,
+    },
 }
 
 // Manual impls: the variants hold only references and plain values, so the
@@ -37,9 +49,30 @@ pub(super) enum PreparedLeafApplication<'a, V> {
     Exact,
     Measured(&'a ApplyOptions<V>),
     Certified(CertifiedApplyOptions),
+    /// Fit options, the per-leaf error budget, and the caller's isometry
+    /// defect bound.
+    Isometric {
+        options: &'a ApplyOptions<V>,
+        budget: f64,
+        defect: f64,
+    },
 }
 
+impl<V> Clone for PreparedLeafApplication<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<V> Copy for PreparedLeafApplication<'_, V> {}
+
 impl<'a, V> LeafApplication<'a, V> {
+    /// Whether the application forms the exact image of a leaf, so its zip-up
+    /// blocks must be gated before any work.
+    pub(super) fn forms_exact_image(&self) -> bool {
+        matches!(self, Self::Exact | Self::Measured(_))
+    }
+
     pub(super) fn prepare(
         self,
         scale: f64,
@@ -60,8 +93,47 @@ impl<'a, V> LeafApplication<'a, V> {
                     CertifiedApplyOptions::new(budget).with_memory_limit(memory_limit),
                 )
             }
+            Self::Isometric {
+                options,
+                share,
+                defect,
+                tolerance,
+            } => {
+                validate_isometric_options(options, defect)?;
+                let allowance = absolute_allowance(tolerance, scale)?;
+                // As for certified leaves, the per-leaf errors add.
+                let budget = finite(share * allowance / term_count.max(1) as f64)?;
+                PreparedLeafApplication::Isometric {
+                    options,
+                    budget,
+                    defect,
+                }
+            }
         })
     }
+}
+
+/// Check that isometric application options select the Fit method and hold
+/// valid truncation settings, and that the isometry defect bound is finite
+/// and nonnegative.
+pub(super) fn validate_isometric_options<V>(options: &ApplyOptions<V>, defect: f64) -> Result<()> {
+    if options.method != ContractionMethod::Fit {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "isometric operator application",
+            reason: "OperatorApplication::Isometric requires ApplyOptions::fit()",
+        });
+    }
+    if !(defect.is_finite() && defect >= 0.0) {
+        return Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "isometric operator application",
+            reason: "OperatorApplication::Isometric requires a finite, nonnegative defect",
+        });
+    }
+    // The retries rewrite `initial_max_bond_dim` and `svd_policy`, so check
+    // the caller's values here, before an empty preimage or a rewrite can
+    // hide them.
+    options.validate()?;
+    Ok(())
 }
 
 /// A conservative remainder for distributing an absolute error budget.

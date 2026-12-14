@@ -92,6 +92,21 @@ pub enum PartitionedTreeTNError {
         index: DynIndex,
     },
 
+    /// An `item_sites` entry is a transformed-axis (selected) site rather than
+    /// a spectator projected site in a uniform merge-refine lanes operation.
+    ///
+    /// A transformed-axis site does not name a fixed set of work across
+    /// butterfly levels, so it cannot define one parallel item; only spectator
+    /// projected sites may appear in `item_sites`.
+    #[error(
+        "item_sites index {index:?} is a transformed-axis site, not a spectator; \
+         choose a subset of spectator projected sites carried by all patches or pass None"
+    )]
+    ItemSitesNotSpectators {
+        /// First offending transformed-axis site index in `item_sites`.
+        index: DynIndex,
+    },
+
     /// The lane executor failed to run, join, or clean up a lane.
     #[error("lane executor failed: {message}; check the lane pool configuration")]
     LaneFanOut {
@@ -222,6 +237,38 @@ pub enum PartitionedTreeTNError {
         limit_bytes: usize,
     },
 
+    /// An [`OperatorApplication::Isometric`](crate::reconstruction::OperatorApplication::Isometric)
+    /// leaf application could not bring its charged error within its share
+    /// of the allowance, even after its retries tightened the truncation and
+    /// raised the zip-up start cap.
+    ///
+    /// The charged error is `sqrt(||x||^2 + ||y||^2 - 2 Re <y|A|x> +
+    /// defect ||x||^2)` plus a roundoff term, so it cannot resolve errors
+    /// below about `sqrt(f64::EPSILON) * ||x||`; a share near that floor fails
+    /// here. When the defect term `sqrt(defect) ||x||` alone exceeds the
+    /// budget, no fit is attempted (`attempts == 0`).
+    ///
+    /// # Remedy
+    /// Raise the application share or the tolerance, use a finer input
+    /// partition, whose leaves have smaller norms, or supply a tighter
+    /// `defect` bound.
+    #[error(
+        "{operation}: a leaf's charged error {residual:e} stays above its budget {budget:e} \
+         after {attempts} attempts; raise the share or the tolerance, use finer patches, or \
+         supply a tighter defect bound"
+    )]
+    IsometricBudgetUnreachable {
+        /// Operation whose application was refused.
+        operation: &'static str,
+        /// Charged error of the last attempt, or the defect term alone when
+        /// no fit was attempted.
+        residual: f64,
+        /// The leaf's (or pass's) error budget.
+        budget: f64,
+        /// Number of fit attempts made.
+        attempts: usize,
+    },
+
     /// The automatic refinement of differing patch layouts in
     /// [`PartitionedTreeTN::add`](crate::PartitionedTreeTN::add),
     /// [`PartitionedTreeTN::add_truncated`](crate::PartitionedTreeTN::add_truncated),
@@ -250,8 +297,10 @@ pub enum PartitionedTreeTNError {
         limit: usize,
     },
 
-    /// A checked patch-volume product or sum overflowed `usize`.
-    #[error("partition volume overflowed usize; use smaller site dimensions or fewer patches")]
+    /// A partition volume is unrepresentable: the `f64` patch-volume product
+    /// overflowed to infinity, or a dense materialization element count or
+    /// fused bond dimension overflowed `usize`.
+    #[error("partition volume overflowed the representable range; use smaller site dimensions")]
     VolumeOverflow,
 
     /// A checked logical local-tensor element count overflowed `usize`.
@@ -260,8 +309,9 @@ pub enum PartitionedTreeTNError {
     )]
     LogicalParameterCountOverflow,
 
-    /// A norm or budget required by adaptive patching was not finite.
-    #[error("adaptive patching encountered a non-finite norm or truncation budget")]
+    /// A norm, budget, or volume sum required by adaptive patching was not
+    /// finite.
+    #[error("adaptive patching encountered a non-finite norm, truncation budget, or volume sum")]
     NonFiniteAdaptiveValue,
 
     /// The partition has no patches.

@@ -268,7 +268,7 @@ fn a_certified_application_on_a_branched_state_is_rejected() {
     let left = random_operator(&selection[..1], real, &mut random);
     let right = random_operator(&selection[1..], real, &mut random);
     let factors = [(&left, &selection[..1]), (&right, &selection[1..])];
-    let error = schedule_merge_refine_certified_product(
+    let error = schedule_merge_refine_product(
         &preimage,
         &0,
         &factors,
@@ -317,7 +317,7 @@ fn certified_product_rejects_invalid_factors_and_application_modes() {
         vec![(operator, &selected[..]), (operator, &unknown)],
     ];
     for factors in invalid_sets {
-        let error = schedule_merge_refine_certified_product(
+        let error = schedule_merge_refine_product(
             &case.preimage,
             &0,
             &factors,
@@ -342,7 +342,7 @@ fn certified_product_rejects_invalid_factors_and_application_modes() {
             application,
             ..Default::default()
         };
-        let error = schedule_merge_refine_certified_product(
+        let error = schedule_merge_refine_product(
             &case.preimage,
             &0,
             &factors,
@@ -360,7 +360,7 @@ fn certified_product_rejects_invalid_factors_and_application_modes() {
         );
     }
     let duplicate = [selected[0].clone(), selected[0].clone()];
-    let error = schedule_merge_refine_certified_product(
+    let error = schedule_merge_refine_product(
         &case.preimage,
         &0,
         &factors,
@@ -392,7 +392,7 @@ fn certified_product_preserves_the_certified_memory_limit() {
         },
         ..Default::default()
     };
-    let error = schedule_merge_refine_certified_product(
+    let error = schedule_merge_refine_product(
         &case.preimage,
         &0,
         &factors,
@@ -474,7 +474,7 @@ fn certified_product_bounds_amplification_from_dense_non_unitary_operators() {
         (false, MergePolicy::Tolerance),
     ] {
         let mut exact_engine = CpuEngine::serial();
-        let exact = schedule_merge_refine_certified_product(
+        let exact = schedule_merge_refine_product(
             &case.preimage,
             &0,
             &factors,
@@ -498,8 +498,9 @@ fn certified_product_bounds_amplification_from_dense_non_unitary_operators() {
         } else {
             assert!(report.reference_scale >= case.preimage.reference_scale());
         }
-        assert!(report.application_error_bound <= 0.5 * report.absolute_tolerance);
-        assert!(report.application_error_bound > 0.0);
+        let app_bound = report.application_error_bound.unwrap();
+        assert!(app_bound <= 0.5 * report.absolute_tolerance);
+        assert!(app_bound > 0.0);
         assert!(report.error_bound <= report.absolute_tolerance);
         let error = dense_result(&exact, &case.state)
             .sub(&expected)
@@ -530,7 +531,7 @@ fn certified_product_handles_zero_and_contractive_factors() {
     }
     zero = tensor4all_treetn::LinearOperator::new(zero_mpo, in_map, out_map);
     let factors = [(&left, &selected[..2]), (&zero, &selected[2..])];
-    let result = schedule_merge_refine_certified_product(
+    let result = schedule_merge_refine_product(
         &case.preimage,
         &0,
         &factors,
@@ -547,6 +548,6 @@ fn certified_product_handles_zero_and_contractive_factors() {
         &mut CpuEngine::serial(),
     )
     .unwrap();
-    assert_eq!(result.report().application_error_bound, 0.0);
+    assert_eq!(result.report().application_error_bound, Some(0.0));
     assert!(dense_result(&result, &case.state).norm().unwrap() < 1e-12);
 }

@@ -30,6 +30,7 @@ use tensor4all_partitionedtreetn::{
     GroupSum, PairwiseSumOrder, PartitionedContractionOptions, PartitionedTreeTN,
     PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
+use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::contraction::{ContractionMethod, ContractionOptions};
 use tensor4all_treetn::{SumEngine, TreeTN, TreeTNOperationError};
@@ -432,6 +433,19 @@ fn lane_contract_selected_wanted_filter_coverage_and_empty_selection() {
             assert_partitions_bit_identical::<Complex64>(&actual, &lane1_ref);
         }
     }
+
+    // The session form plans, contracts and sums exactly as the lanes form.
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let on_session = left
+        .contract_selected_on_session(&right, &0, opts.clone(), &wanted, &mut session)
+        .expect("selected on session");
+    assert_partitions_bit_identical::<Complex64>(&on_session, &lane1_ref);
+    let empty_on_session = left
+        .contract_selected_on_session(&right, &0, opts.clone(), &[], &mut session)
+        .expect("empty wanted on session");
+    assert!(empty_on_session.is_empty());
+    assert_eq!(empty_on_session.coverage(), Some(&[][..]));
 
     // Empty `wanted` returns an empty partition with empty canonical coverage.
     let mut lanes = make_lanes(2);

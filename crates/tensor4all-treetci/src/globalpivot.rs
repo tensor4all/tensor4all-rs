@@ -45,15 +45,15 @@ use enumeration::{retain_pivot, EnumerationPoints};
 ///    an error above `10 * abs_tol * tol_margin`, or 100 sweeps.
 /// 4. Prefer points above `abs_tol * tol_margin`. If none cross that margin,
 ///    keep observed errors above `abs_tol` instead. This is the acceptance of
-///    [`StopRule::Sampled`](crate::StopRule::Sampled); the optimizer under the
-///    default [`StopRule::PerBond`](crate::StopRule::PerBond) accepts only
+///    [`StopRule::Sampled`]; the optimizer under the
+///    default [`StopRule::PerBond`] accepts only
 ///    points above `abs_tol * tol_margin`, here and in steps 5 and 6.
 /// 5. If no point qualifies, confirm retained tail pivot pairs at edges with
 ///    a dimension-one endpoint, then randomize their complementary subtrees
 ///    while holding one observed subtree fixed. Each family adds at most
 ///    `nsearch` walks. These functions, like the optimizer under
-///    [`StopRule::Sampled`](crate::StopRule::Sampled), accept a point above
-///    `abs_tol`; under [`StopRule::PerBond`](crate::StopRule::PerBond) the
+///    [`StopRule::Sampled`], accept a point above
+///    `abs_tol`; under [`StopRule::PerBond`] the
 ///    optimizer accepts only above `abs_tol * tol_margin`. Each walk stops
 ///    after the first sweep above ten times its walk threshold: `abs_tol`,
 ///    or `abs_tol * max(1, tol_margin / 10)` under `PerBond`.

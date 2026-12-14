@@ -7,7 +7,8 @@ use super::{
     ContextSrcOps, EnvironmentCache,
 };
 use crate::treetn::TreeTN;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashMap as HashMap;
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
 
 /// `uncontracted_indices` used to order same-dimension survivors by
@@ -31,7 +32,8 @@ fn uncontracted_indices_orders_same_dimension_survivors_by_factor_order_not_rand
         let factor_2 =
             IdxTensor::from_dense(vec![shared.clone(), out_b.clone()], vec![0.0; 2 * 3]).unwrap();
 
-        let result = uncontracted_indices(&[&factor_1, &factor_2], &HashSet::new());
+        let result =
+            uncontracted_indices(&[&factor_1, &factor_2], &rustc_hash::FxHashSet::default());
         assert_eq!(result, vec![out_a.clone(), out_b.clone()]);
     }
 }
@@ -82,7 +84,7 @@ fn request_grows_a_fresh_segment_and_re_reads_an_aligned_one() {
         .iter()
         .cloned()
         .zip(local_values)
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<FxHashMap<_, _>>();
     let outputs = nodes
         .iter()
         .map(|node| {
@@ -91,7 +93,7 @@ fn request_grows_a_fresh_segment_and_re_reads_an_aligned_one() {
                 local_output_indices(&tn_a, &tn_b, node).unwrap(),
             )
         })
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<FxHashMap<_, _>>();
     let mut probe_indices = nodes
         .iter()
         .flat_map(|node| outputs[node].iter().cloned())
@@ -161,7 +163,7 @@ fn request_shared_across_edges_replays_a_misaligned_range_exactly() {
         .iter()
         .cloned()
         .zip(local_values)
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<FxHashMap<_, _>>();
     let outputs = nodes
         .iter()
         .map(|node| {
@@ -170,7 +172,7 @@ fn request_shared_across_edges_replays_a_misaligned_range_exactly() {
                 local_output_indices(&tn_a, &tn_b, node).unwrap(),
             )
         })
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<FxHashMap<_, _>>();
     let index_list = nodes
         .iter()
         .flat_map(|node| outputs[node].iter().cloned())
@@ -250,7 +252,7 @@ fn factorized_directed_messages_match_prepaired_reference() {
         .iter()
         .cloned()
         .zip(local_values)
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<FxHashMap<_, _>>();
     let outputs = nodes
         .iter()
         .map(|node| {
@@ -259,7 +261,7 @@ fn factorized_directed_messages_match_prepaired_reference() {
                 local_output_indices(&tn_a, &tn_b, node).unwrap(),
             )
         })
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<FxHashMap<_, _>>();
     let probe_indices = nodes
         .iter()
         .flat_map(|node| outputs[node].iter().cloned())
@@ -287,7 +289,7 @@ fn factorized_directed_messages_match_prepaired_reference() {
             .unwrap();
             (node.clone(), tensor)
         })
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<FxHashMap<_, _>>();
     let reference = directed_messages_batched(&tn_a, &edges, &prepaired, &batch).unwrap();
 
     let context = tensor4all_tensorbackend::ExecutionContext::Cpu(
@@ -301,7 +303,7 @@ fn factorized_directed_messages_match_prepaired_reference() {
                 probe_batch_tensors(&outputs[node], &probes, 0, 3, &batch, &context).unwrap(),
             )
         })
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<FxHashMap<_, _>>();
     let actual = directed_messages_batched_from_factors(
         &tn_a,
         &edges,

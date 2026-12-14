@@ -1,5 +1,6 @@
 #[cfg(feature = "parallel")]
 mod parallel;
+mod vector;
 
 use super::*;
 

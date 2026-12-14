@@ -4,8 +4,8 @@ use crate::error::TreeTNOperationError;
 use std::any::{Any, TypeId};
 use std::collections::BTreeMap;
 // FxHash for every map of the evaluator: the keys are `IndexKey`s, node names and node pairs, none attacker-controlled.
-type HashMap<K, V> = std::collections::HashMap<K, V, rustc_hash::FxBuildHasher>;
-type HashSet<K> = std::collections::HashSet<K, rustc_hash::FxBuildHasher>;
+use rustc_hash::{FxHashMap, FxHashSet};
+type HashMap<K, V> = FxHashMap<K, V>;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -203,10 +203,10 @@ mod candidates;
 pub use candidates::{CandidateEntries, CandidateInputError, CandidateSide};
 
 type KeyId = usize;
-type EnvironmentCache<V> = HashMap<V, StackedMessage>;
+type EnvironmentCache<V> = FxHashMap<V, StackedMessage>;
 type CacheBuildResult<V> = (Vec<ComponentBatch<V>>, EnvironmentCache<V>);
-type ParentMap<V> = HashMap<V, Option<V>>;
-type DirectedComponentLayouts<V> = HashMap<(V, V), Arc<DirectedComponentLayout<V>>>;
+type ParentMap<V> = FxHashMap<V, Option<V>>;
+type DirectedComponentLayouts<V> = FxHashMap<(V, V), Arc<DirectedComponentLayout<V>>>;
 
 /// Execution route for one cached-evaluation call: the process-global route or
 /// a caller-owned explicit `Session`.
@@ -600,8 +600,8 @@ fn shl_packed(value: u64, shift: u32) -> u64 {
 
 #[derive(Clone, Debug)]
 struct EvaluatorLayout<V> {
-    entries_by_node: HashMap<V, Vec<SiteEntry>>,
-    local_layouts_by_node: HashMap<V, MessageCacheLayout>,
+    entries_by_node: FxHashMap<V, Vec<SiteEntry>>,
+    local_layouts_by_node: FxHashMap<V, MessageCacheLayout>,
     n_indices: usize,
 }
 
@@ -610,7 +610,7 @@ struct KeyInterner<T>
 where
     T: Clone + Eq + Hash,
 {
-    ids: HashMap<T, KeyId>,
+    ids: FxHashMap<T, KeyId>,
 }
 
 impl<T> KeyInterner<T>
@@ -893,16 +893,16 @@ struct CachedEvaluationStats {
 
 #[derive(Clone, Debug)]
 struct RootedMessagePlan<V> {
-    children: HashMap<V, Vec<V>>,
+    children: FxHashMap<V, Vec<V>>,
     postorder: Vec<V>,
     parent: ParentMap<V>,
 }
 
 #[derive(Debug)]
 struct ComponentCostIndex<V> {
-    neighbors: HashMap<V, Vec<V>>,
-    directed_counts: HashMap<(V, V), usize>,
-    node_costs: Option<HashMap<V, usize>>,
+    neighbors: FxHashMap<V, Vec<V>>,
+    directed_counts: FxHashMap<(V, V), usize>,
+    node_costs: Option<FxHashMap<V, usize>>,
 }
 
 impl<V> ComponentCostIndex<V>
@@ -935,7 +935,7 @@ where
         if neighbors.is_empty() {
             return Ok(Self {
                 neighbors,
-                directed_counts: HashMap::default(),
+                directed_counts: FxHashMap::default(),
                 node_costs: None,
             });
         }
@@ -946,8 +946,8 @@ where
 
         let (parent, order) = rooted_tree(&neighbors, &root)?;
         let mut local_interner = KeyInterner::<Vec<usize>>::default();
-        let mut local_keys: HashMap<V, Vec<KeyId>> =
-            HashMap::with_capacity_and_hasher(node_names.len(), Default::default());
+        let mut local_keys: FxHashMap<V, Vec<KeyId>> =
+            FxHashMap::with_capacity_and_hasher(node_names.len(), Default::default());
         for node in &node_names {
             let entries = layout
                 .entries_by_node
@@ -974,8 +974,8 @@ where
         }
 
         let mut component_interner = KeyInterner::<Vec<KeyId>>::default();
-        let mut directed_keys: HashMap<V, HashMap<V, Vec<KeyId>>> =
-            HashMap::with_capacity_and_hasher(neighbors.len(), Default::default());
+        let mut directed_keys: FxHashMap<V, FxHashMap<V, Vec<KeyId>>> =
+            FxHashMap::with_capacity_and_hasher(neighbors.len(), Default::default());
 
         for node in order.iter().rev() {
             let Some(parent_node) = parent.get(node).and_then(Clone::clone) else {
@@ -1053,10 +1053,10 @@ where
         }
 
         let mut directed_counts =
-            HashMap::with_capacity_and_hasher(tree.edge_count() * 2, Default::default());
+            FxHashMap::with_capacity_and_hasher(tree.edge_count() * 2, Default::default());
         for (source, targets) in directed_keys {
             for (target, keys) in targets {
-                let count = keys.into_iter().collect::<HashSet<_>>().len();
+                let count = keys.into_iter().collect::<FxHashSet<_>>().len();
                 directed_counts.insert((source.clone(), target), count);
             }
         }
@@ -1103,15 +1103,15 @@ where
 
     #[cfg(test)]
     fn from_parts_for_test(
-        mut neighbors: HashMap<V, Vec<V>>,
-        node_costs: HashMap<V, usize>,
+        mut neighbors: FxHashMap<V, Vec<V>>,
+        node_costs: FxHashMap<V, usize>,
     ) -> Self {
         for neighbor_list in neighbors.values_mut() {
             neighbor_list.sort();
         }
         Self {
             neighbors,
-            directed_counts: HashMap::default(),
+            directed_counts: FxHashMap::default(),
             node_costs: Some(node_costs),
         }
     }
@@ -1151,10 +1151,10 @@ where
     ///
     /// The table is pure topology, so a caller holding one immutable copy
     /// does not rebuild it for every centre.
-    fn from_neighbors(neighbors: &HashMap<V, Vec<V>>, center: &V) -> Result<Self> {
+    fn from_neighbors(neighbors: &FxHashMap<V, Vec<V>>, center: &V) -> Result<Self> {
         let (parent, order) = rooted_tree(neighbors, center)?;
 
-        let mut children = HashMap::<V, Vec<V>>::default();
+        let mut children = FxHashMap::<V, Vec<V>>::default();
         for node in neighbors.keys() {
             children.insert(node.clone(), Vec::new());
         }
@@ -1601,12 +1601,12 @@ where
     layout: EvaluatorLayout<V>,
     directed_component_layouts: DirectedComponentLayouts<V>,
     /// Sorted neighbour table, built once instead of per batch call.
-    neighbors: HashMap<V, Vec<V>>,
+    neighbors: FxHashMap<V, Vec<V>>,
     /// Node names in the deterministic order the assignment builder walks.
     sorted_node_names: Vec<V>,
     /// Rooted traversal plans are pure topology, so they are memoized here
     /// and shared by every evaluator holding this plan.
-    rooted_plans: std::sync::Mutex<HashMap<V, Arc<RootedMessagePlan<V>>>>,
+    rooted_plans: std::sync::Mutex<FxHashMap<V, Arc<RootedMessagePlan<V>>>>,
 }
 
 impl<V> CachedEvaluatorPlan<V>
@@ -1664,7 +1664,7 @@ where
                 directed_component_layouts,
                 neighbors,
                 sorted_node_names,
-                rooted_plans: std::sync::Mutex::new(HashMap::default()),
+                rooted_plans: std::sync::Mutex::new(FxHashMap::default()),
             }),
         })
     }
@@ -1853,7 +1853,7 @@ where
     /// Keyed by the physical assignments in the node's rooted subtree. This
     /// is the minimal assignment set on which a directed message depends;
     /// changing a site in another component must not invalidate this entry.
-    message_caches: HashMap<(V, V), PackedMessageCache<IndexKey, CachedScalar>>,
+    message_caches: FxHashMap<(V, V), PackedMessageCache<IndexKey, CachedScalar>>,
     /// The directed edges of `message_caches` that hold payload, ordered by the
     /// epoch of their last use. Victim selection walks this index instead of
     /// the cache map, so the cost of one pressured admission follows the caches
@@ -1873,7 +1873,7 @@ where
     /// Each node's parent-bond `DynIndex`, memoized: it never changes for a
     /// fixed rooting, but `TreeTN::edge_between`/`bond_index` are graph
     /// lookups that cost real time if repeated on every call.
-    parent_bond_indices: HashMap<(V, V), DynIndex>,
+    parent_bond_indices: FxHashMap<(V, V), DynIndex>,
     prepared_branch_slices_f64: PreparedBranchSliceCache<V, f64>,
     prepared_branch_slices_c64: PreparedBranchSliceCache<V, Complex64>,
     raw_messages: bool,
@@ -2038,11 +2038,11 @@ where
             center,
             batch_point_limit,
             last_stats: CachedEvaluationStats::default(),
-            message_caches: HashMap::default(),
+            message_caches: FxHashMap::default(),
             message_cache_order: BTreeMap::default(),
             message_cache_epoch: 0,
             message_cache_retained_bytes: 0,
-            parent_bond_indices: HashMap::default(),
+            parent_bond_indices: FxHashMap::default(),
             prepared_branch_slices_f64: PreparedBranchSliceCache::new(slice_cache_bytes(
                 std::mem::size_of::<f64>(),
             )),
@@ -2609,7 +2609,7 @@ where
         self.raw_messages = self.can_use_raw_messages(center)?;
         let assignment_batches = self.build_message_assignment_batches(&plan, values)?;
 
-        let mut messages = HashMap::<V, StackedMessage>::default();
+        let mut messages = FxHashMap::<V, StackedMessage>::default();
         for neighbor in plan.children.get(center).cloned().unwrap_or_default() {
             let node_message = self.get_or_compute_node_message(
                 &neighbor,
@@ -2623,7 +2623,7 @@ where
         }
 
         let mut component_batches = Vec::new();
-        let mut cache = HashMap::default();
+        let mut cache = FxHashMap::default();
         let mut subtree_environment_count = 0usize;
         for neighbor in plan.children.get(center).cloned().unwrap_or_default() {
             let assignment_batch = assignment_batches.get(&neighbor).ok_or_else(|| {
@@ -3019,9 +3019,9 @@ where
         &self,
         plan: &RootedMessagePlan<V>,
         values: ColMajorArrayRef<'_, usize>,
-    ) -> Result<HashMap<V, AssignmentBatch>> {
+    ) -> Result<FxHashMap<V, AssignmentBatch>> {
         let n_points = values.shape()[1];
-        let mut local_keys = HashMap::<V, Vec<IndexKey>>::default();
+        let mut local_keys = FxHashMap::<V, Vec<IndexKey>>::default();
 
         // One scratch coordinate buffer for the whole call. Allocating it per
         // node and point was the assignment builder's dominant short-lived
@@ -3029,7 +3029,7 @@ where
         let mut raw = Vec::new();
         // Nodes whose whole subtree component packs into a u64 never need the
         // per-node local key: their assignment batch is built in one pass.
-        let packed_nodes: HashSet<&V> = plan
+        let packed_nodes: FxHashSet<&V> = plan
             .postorder
             .iter()
             .filter(|node| {
@@ -3080,8 +3080,8 @@ where
             local_keys.insert(node.clone(), keys);
         }
 
-        let mut assignment_batches = HashMap::<V, AssignmentBatch>::default();
-        let mut packed_point_keys = HashMap::<V, Vec<u64>>::default();
+        let mut assignment_batches = FxHashMap::<V, AssignmentBatch>::default();
+        let mut packed_point_keys = FxHashMap::<V, Vec<u64>>::default();
         for node in &plan.postorder {
             if packed_nodes.contains(node) {
                 let parent = plan
@@ -3243,8 +3243,10 @@ where
                 node
             );
 
-            let mut assignment_ids =
-                HashMap::<IndexKey, usize>::with_capacity_and_hasher(n_points, Default::default());
+            let mut assignment_ids = FxHashMap::<IndexKey, usize>::with_capacity_and_hasher(
+                n_points,
+                Default::default(),
+            );
             let mut first_points = Vec::new();
             let mut assignment_keys = Vec::new();
             let mut point_to_assignment = Vec::with_capacity(n_points);
@@ -3318,7 +3320,7 @@ where
     /// Returns `(point_to_assignment, first_points)`.
     fn group_packed_points(point_keys: &[u64]) -> (Vec<usize>, Vec<usize>) {
         let mut assignment_ids =
-            HashMap::<u64, usize>::with_capacity_and_hasher(point_keys.len(), Default::default());
+            FxHashMap::<u64, usize>::with_capacity_and_hasher(point_keys.len(), Default::default());
         let mut first_points = Vec::new();
         let mut point_to_assignment = Vec::with_capacity(point_keys.len());
         for (point, &key) in point_keys.iter().enumerate() {
@@ -3402,7 +3404,7 @@ where
         }
         let n_points = values.shape()[1];
         let mut assignment_ids =
-            HashMap::<IndexKey, usize>::with_capacity_and_hasher(n_points, Default::default());
+            FxHashMap::<IndexKey, usize>::with_capacity_and_hasher(n_points, Default::default());
         let mut first_points = Vec::new();
         let mut assignment_keys = Vec::new();
         let mut point_to_assignment = Vec::with_capacity(n_points);
@@ -3641,7 +3643,7 @@ where
             return scalar_chain_message_contraction(spec, raw, physical_values, child_columns);
         }
 
-        let mut groups = HashMap::<usize, Vec<usize>>::default();
+        let mut groups = FxHashMap::<usize, Vec<usize>>::default();
         for (point, &physical_value) in physical_values.iter().enumerate() {
             groups.entry(physical_value).or_default().push(point);
         }
@@ -3990,7 +3992,7 @@ where
             );
         }
 
-        let mut groups = HashMap::<usize, Vec<usize>>::default();
+        let mut groups = FxHashMap::<usize, Vec<usize>>::default();
         for (point, &physical_value) in physical_values.iter().enumerate() {
             groups.entry(physical_value).or_default().push(point);
         }
@@ -4201,7 +4203,7 @@ where
             spec.child_dim_2
         );
 
-        let mut groups = HashMap::<usize, Vec<usize>>::default();
+        let mut groups = FxHashMap::<usize, Vec<usize>>::default();
         for (point, &physical_value) in physical_values.iter().enumerate() {
             groups.entry(physical_value).or_default().push(point);
         }
@@ -4371,8 +4373,8 @@ where
         values: ColMajorArrayRef<'_, usize>,
         points: &[usize],
         plan: &RootedMessagePlan<V>,
-        assignment_batches: &HashMap<V, AssignmentBatch>,
-        messages: &HashMap<V, StackedMessage>,
+        assignment_batches: &FxHashMap<V, AssignmentBatch>,
+        messages: &FxHashMap<V, StackedMessage>,
         kind: ScalarKind,
         decode: impl Fn(&CachedScalar) -> Option<T> + Copy,
         context: &str,
@@ -4529,8 +4531,8 @@ where
         values: ColMajorArrayRef<'_, usize>,
         points: &[usize],
         plan: &RootedMessagePlan<V>,
-        assignment_batches: &HashMap<V, AssignmentBatch>,
-        messages: &HashMap<V, StackedMessage>,
+        assignment_batches: &FxHashMap<V, AssignmentBatch>,
+        messages: &FxHashMap<V, StackedMessage>,
         route: &mut CachedEvaluationRoute<'_, '_>,
     ) -> Result<Option<Vec<f64>>> {
         self.try_compute_chain_message_raw_typed(
@@ -4558,8 +4560,8 @@ where
         values: ColMajorArrayRef<'_, usize>,
         points: &[usize],
         plan: &RootedMessagePlan<V>,
-        assignment_batches: &HashMap<V, AssignmentBatch>,
-        messages: &HashMap<V, StackedMessage>,
+        assignment_batches: &FxHashMap<V, AssignmentBatch>,
+        messages: &FxHashMap<V, StackedMessage>,
         route: &mut CachedEvaluationRoute<'_, '_>,
     ) -> Result<Option<Vec<Complex64>>> {
         self.try_compute_chain_message_raw_typed(
@@ -4592,8 +4594,8 @@ where
         values: ColMajorArrayRef<'_, usize>,
         points: &[usize],
         plan: &RootedMessagePlan<V>,
-        assignment_batches: &HashMap<V, AssignmentBatch>,
-        messages: &HashMap<V, StackedMessage>,
+        assignment_batches: &FxHashMap<V, AssignmentBatch>,
+        messages: &FxHashMap<V, StackedMessage>,
         kind: ScalarKind,
         decode: impl Fn(&CachedScalar) -> Option<T> + Copy,
         context: &str,
@@ -4827,8 +4829,8 @@ where
         values: ColMajorArrayRef<'_, usize>,
         points: &[usize],
         plan: &RootedMessagePlan<V>,
-        assignment_batches: &HashMap<V, AssignmentBatch>,
-        messages: &HashMap<V, StackedMessage>,
+        assignment_batches: &FxHashMap<V, AssignmentBatch>,
+        messages: &FxHashMap<V, StackedMessage>,
         route: &mut CachedEvaluationRoute<'_, '_>,
     ) -> Result<Option<Vec<f64>>> {
         Self::compute_branch_message_raw_typed(
@@ -4859,8 +4861,8 @@ where
         values: ColMajorArrayRef<'_, usize>,
         points: &[usize],
         plan: &RootedMessagePlan<V>,
-        assignment_batches: &HashMap<V, AssignmentBatch>,
-        messages: &HashMap<V, StackedMessage>,
+        assignment_batches: &FxHashMap<V, AssignmentBatch>,
+        messages: &FxHashMap<V, StackedMessage>,
         route: &mut CachedEvaluationRoute<'_, '_>,
     ) -> Result<Option<Vec<Complex64>>> {
         Self::compute_branch_message_raw_typed(
@@ -4918,8 +4920,8 @@ where
         values: ColMajorArrayRef<'_, usize>,
         points: &[usize],
         plan: &RootedMessagePlan<V>,
-        assignment_batches: &HashMap<V, AssignmentBatch>,
-        messages: &HashMap<V, StackedMessage>,
+        assignment_batches: &FxHashMap<V, AssignmentBatch>,
+        messages: &FxHashMap<V, StackedMessage>,
         kind: ScalarKind,
         decode: impl Fn(&CachedScalar) -> Option<T> + Copy,
         route: &mut CachedEvaluationRoute<'_, '_>,
@@ -5087,8 +5089,8 @@ where
         values: ColMajorArrayRef<'_, usize>,
         points: &[usize],
         plan: &RootedMessagePlan<V>,
-        assignment_batches: &HashMap<V, AssignmentBatch>,
-        messages: &HashMap<V, StackedMessage>,
+        assignment_batches: &FxHashMap<V, AssignmentBatch>,
+        messages: &FxHashMap<V, StackedMessage>,
         route: &mut CachedEvaluationRoute<'_, '_>,
     ) -> Result<Vec<CachedScalar>> {
         let missing_message = self.compute_stacked_message(
@@ -5125,8 +5127,8 @@ where
         node: &V,
         values: ColMajorArrayRef<'_, usize>,
         plan: &RootedMessagePlan<V>,
-        assignment_batches: &HashMap<V, AssignmentBatch>,
-        messages: &mut HashMap<V, StackedMessage>,
+        assignment_batches: &FxHashMap<V, AssignmentBatch>,
+        messages: &mut FxHashMap<V, StackedMessage>,
         route: &mut CachedEvaluationRoute<'_, '_>,
     ) -> Result<StackedMessage> {
         let assignment_batch = assignment_batches.get(node).ok_or_else(|| {
@@ -5589,8 +5591,8 @@ where
         values: ColMajorArrayRef<'_, usize>,
         points: &[usize],
         plan: &RootedMessagePlan<V>,
-        assignment_batches: &HashMap<V, AssignmentBatch>,
-        messages: &HashMap<V, StackedMessage>,
+        assignment_batches: &FxHashMap<V, AssignmentBatch>,
+        messages: &FxHashMap<V, StackedMessage>,
         route: &mut CachedEvaluationRoute<'_, '_>,
     ) -> Result<StackedMessage> {
         let assignment_index = DynIndex::new_dyn(points.len());
@@ -6113,14 +6115,14 @@ where
                 .get(&reverse_edge)
                 .is_some_and(|cache| center_batch.keys.iter().all(|key| cache.contains(key)));
             if fully_cached {
-                HashMap::from_iter([(center.clone(), center_batch)])
+                FxHashMap::from_iter([(center.clone(), center_batch)])
             } else {
                 self.build_message_assignment_batches(&reverse_plan, values)?
             }
         } else {
             self.build_message_assignment_batches(&reverse_plan, values)?
         };
-        let mut reverse_messages = HashMap::default();
+        let mut reverse_messages = FxHashMap::default();
         let center_message = self.get_or_compute_node_message(
             center,
             values,
@@ -7563,7 +7565,7 @@ where
         .prepared_elements()?
         .checked_div(first_dim)
         .ok_or_else(|| anyhow::anyhow!("multi-branch child dimension must be positive"))?;
-    let mut groups = HashMap::<usize, Vec<usize>>::default();
+    let mut groups = FxHashMap::<usize, Vec<usize>>::default();
     for (point, &physical_value) in physical_values.iter().enumerate() {
         groups.entry(physical_value).or_default().push(point);
     }
@@ -7842,7 +7844,7 @@ where
         total_site_indices
     );
 
-    let mut seen = HashSet::with_capacity_and_hasher(indices.len(), Default::default());
+    let mut seen = FxHashSet::with_capacity_and_hasher(indices.len(), Default::default());
     for index in indices {
         anyhow::ensure!(
             seen.insert(index.clone()),
@@ -7851,8 +7853,8 @@ where
         );
     }
 
-    let mut entries_by_node: HashMap<V, Vec<SiteEntry>> = HashMap::default();
-    let mut tensor_indices_by_node: HashMap<V, Vec<DynIndex>> = HashMap::default();
+    let mut entries_by_node: FxHashMap<V, Vec<SiteEntry>> = FxHashMap::default();
+    let mut tensor_indices_by_node: FxHashMap<V, Vec<DynIndex>> = FxHashMap::default();
     for (input_position, index) in indices.iter().enumerate() {
         let node_name = tree
             .site_index_network()
@@ -7890,7 +7892,7 @@ where
     }
 
     let mut local_layouts_by_node =
-        HashMap::with_capacity_and_hasher(tree.node_count(), Default::default());
+        FxHashMap::with_capacity_and_hasher(tree.node_count(), Default::default());
     let mut node_names = tree.node_names();
     node_names.sort();
     for node in node_names {
@@ -7924,10 +7926,10 @@ fn append_directed_component_layout<V>(
     layout: &EvaluatorLayout<V>,
     node: &V,
     blocked: &V,
-    neighbors: &HashMap<V, Vec<V>>,
+    neighbors: &FxHashMap<V, Vec<V>>,
     input_positions: &mut Vec<usize>,
     dimensions: &mut Vec<usize>,
-    visited: &mut HashSet<V>,
+    visited: &mut FxHashSet<V>,
 ) -> Result<Vec<V>>
 where
     V: Clone + Eq + Hash + Ord + Debug + Send + Sync,
@@ -7975,7 +7977,7 @@ where
     let mut node_names = tree.node_names();
     node_names.sort();
     let mut directed_layouts =
-        HashMap::with_capacity_and_hasher(tree.edge_count() * 2, Default::default());
+        FxHashMap::with_capacity_and_hasher(tree.edge_count() * 2, Default::default());
     for node in node_names {
         let node_neighbors = neighbors
             .get(&node)
@@ -7983,7 +7985,7 @@ where
         for neighbor in node_neighbors {
             let mut input_positions = Vec::new();
             let mut dimensions = Vec::new();
-            let mut visited = HashSet::default();
+            let mut visited = FxHashSet::default();
             let child_nodes = append_directed_component_layout(
                 layout,
                 &node,
@@ -8726,12 +8728,12 @@ fn ensure_assignment_axis_last(
     route.permute_indices(&tensor, &new_order)
 }
 
-fn sorted_neighbors<T, V>(tree: &TreeTN<T, V>) -> HashMap<V, Vec<V>>
+fn sorted_neighbors<T, V>(tree: &TreeTN<T, V>) -> FxHashMap<V, Vec<V>>
 where
     T: TensorLike,
     V: Clone + Eq + Hash + Ord + Debug + Send + Sync,
 {
-    let mut map = HashMap::default();
+    let mut map = FxHashMap::default();
     let mut node_names = tree.node_names();
     node_names.sort();
     for node in node_names {
@@ -8742,11 +8744,11 @@ where
     map
 }
 
-fn rooted_tree<V>(neighbors: &HashMap<V, Vec<V>>, root: &V) -> Result<(ParentMap<V>, Vec<V>)>
+fn rooted_tree<V>(neighbors: &FxHashMap<V, Vec<V>>, root: &V) -> Result<(ParentMap<V>, Vec<V>)>
 where
     V: Clone + Eq + Hash + Ord + Debug,
 {
-    let mut parent = HashMap::<V, Option<V>>::default();
+    let mut parent = FxHashMap::<V, Option<V>>::default();
     let mut order = Vec::<V>::new();
     let mut stack = vec![(root.clone(), None)];
     while let Some((node, parent_node)) = stack.pop() {
@@ -8819,7 +8821,7 @@ struct PackedMessageCache<K, T> {
     /// Column position per key, counted from the start of `columns`, so a live
     /// position is `>= head`. Entries released with the dead prefix stay here
     /// until [`PackedMessageCache::reclaim_evicted_prefix`] drops them.
-    positions: HashMap<K, usize>,
+    positions: FxHashMap<K, usize>,
     /// Whole columns of `bond_dim` elements, the live ones after the first
     /// `head`.
     columns: Vec<T>,
@@ -8870,11 +8872,11 @@ thread_local! {
 }
 
 #[cfg(any(test, feature = "diagnostics"))]
-fn hash_map_owned_bytes_estimate<K, V>(map: &HashMap<K, V>) -> usize {
+fn hash_map_owned_bytes_estimate<K, V>(map: &FxHashMap<K, V>) -> usize {
     let per_bucket = std::mem::size_of::<K>()
         .saturating_add(std::mem::size_of::<V>())
         .saturating_add(HASH_MAP_BUCKET_OVERHEAD_ESTIMATE_BYTES);
-    std::mem::size_of::<HashMap<K, V>>().saturating_add(map.capacity().saturating_mul(per_bucket))
+    std::mem::size_of::<FxHashMap<K, V>>().saturating_add(map.capacity().saturating_mul(per_bucket))
 }
 
 // A deterministic estimate for one `BTreeMap` node's bookkeeping: the map
@@ -8918,7 +8920,7 @@ struct PreparedBranchSlice<T> {
 struct PreparedBranchSliceCache<V, T> {
     max_bytes: usize,
     retained_bytes: usize,
-    slices: HashMap<(V, V, usize, ScalarKind), PreparedBranchSlice<T>>,
+    slices: FxHashMap<(V, V, usize, ScalarKind), PreparedBranchSlice<T>>,
 }
 
 impl<V, T> PreparedBranchSliceCache<V, T>
@@ -8929,7 +8931,7 @@ where
         Self {
             max_bytes,
             retained_bytes: 0,
-            slices: HashMap::default(),
+            slices: FxHashMap::default(),
         }
     }
 
@@ -9026,7 +9028,7 @@ where
         Self {
             bond_dim,
             max_bytes,
-            positions: HashMap::default(),
+            positions: FxHashMap::default(),
             columns: Vec::new(),
             head: 0,
             released_keys: 0,
@@ -9084,7 +9086,7 @@ where
         self.released_keys += dropped;
         if dropped == live {
             self.columns = Vec::new();
-            self.positions = HashMap::default();
+            self.positions = FxHashMap::default();
             self.key_heap_bytes = 0;
             self.head = 0;
             self.released_keys = 0;
@@ -9252,7 +9254,7 @@ where
         E: From<anyhow::Error>,
     {
         let mut missing_keys = Vec::new();
-        let mut missing_seen = HashSet::default();
+        let mut missing_seen = FxHashSet::default();
         for key in keys {
             if self.contains(key) {
                 self.hits += 1;
@@ -9264,7 +9266,7 @@ where
             }
         }
 
-        let mut computed_values: HashMap<K, Vec<T>> = HashMap::default();
+        let mut computed_values: FxHashMap<K, Vec<T>> = FxHashMap::default();
         if !missing_keys.is_empty() {
             let computed = compute_missing(&missing_keys)?;
             if computed.len() != missing_keys.len() {

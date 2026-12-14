@@ -53,6 +53,7 @@ fn verify<T: crate::TreeAciScalar>(phase: T, rounding: f64) {
                     &options,
                     left_orthogonal,
                     None,
+                    &crate::local_update::RetainedPivots::default(),
                     &mut |_: crate::TreeElementwiseBatch<'_, T>, output: &mut [T]| {
                         output.copy_from_slice(&target);
                         Ok(())

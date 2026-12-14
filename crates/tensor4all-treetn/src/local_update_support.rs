@@ -338,7 +338,7 @@ where
         let subtree_idx = subtree
             .node_index(node)
             .ok_or_else(|| anyhow::anyhow!("Node {:?} not found in subtree", node))?;
-        subtree.replace_tensor(subtree_idx, new_tensor)?;
+        subtree.replace_tensor_preserving_gauge(subtree_idx, new_tensor)?;
     }
 
     Ok(())
@@ -441,7 +441,7 @@ where
                     }
                 }
 
-                ref_region.replace_tensor(node_idx, new_tensor)?;
+                ref_region.replace_tensor_preserving_gauge(node_idx, new_tensor)?;
             }
         }
     }

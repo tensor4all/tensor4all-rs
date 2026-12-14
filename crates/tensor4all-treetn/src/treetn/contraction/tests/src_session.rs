@@ -3,6 +3,7 @@ use std::{sync::mpsc, thread, time::Duration};
 use tensor4all_tensorbackend::{explicit::Session, with_default_backend, CpuEngine};
 
 use super::*;
+use std::collections::HashMap;
 
 // This guard detects operations that try to acquire the global backend lock.
 fn with_global_backend_held<T>(run: impl FnOnce() -> T) -> T {

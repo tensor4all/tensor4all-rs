@@ -8,12 +8,12 @@
 //!   [`tensor4all_core::krylov::gmres_with_truncation`] over the whole
 //!   [`PartitionedTreeTN`]).
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hataori::map_in_lanes;
 use hataori_tenferro::TenferroLanes;
 use tensor4all_core::krylov::{gmres_with_truncation, GmresOptions};
 use tensor4all_core::{AnyScalar, DynIndex, TensorIndex, TensorVectorSpace};
@@ -26,6 +26,7 @@ use tensor4all_treetn::{
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
 use crate::partitioned_tree_tn::coverage::ensure_covered;
+use crate::partitioned_tree_tn::PatchRunner;
 use crate::partitioned_tree_tn::{group_patch_keys, template_site_positions, PartitionedTreeTN};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
@@ -196,10 +197,10 @@ where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
     PatchLocal {
-        diag_blocks: HashMap<Projector, &'a SubDomainTreeTN<V>>,
+        diag_blocks: FxHashMap<Projector, &'a SubDomainTreeTN<V>>,
     },
     GlobalKrylov {
-        rhs_projectors: HashSet<Projector>,
+        rhs_projectors: FxHashSet<Projector>,
         op_output_projectors: Vec<Projector>,
     },
 }
@@ -229,9 +230,9 @@ where
 
     // Inspect operator incidence from projectors alone, before any numerics.
     let mut is_coupled = false;
-    let mut diag_blocks: HashMap<Projector, &'a SubDomainTreeTN<V>> = HashMap::new();
+    let mut diag_blocks: FxHashMap<Projector, &'a SubDomainTreeTN<V>> = FxHashMap::default();
     let mut op_output_projectors: Vec<Projector> = Vec::new();
-    let rhs_projectors: HashSet<Projector> = rhs.iter().map(|(p, _)| p.clone()).collect();
+    let rhs_projectors: FxHashSet<Projector> = rhs.iter().map(|(p, _)| p.clone()).collect();
 
     for (op_proj, op_patch) in operator {
         let (p_in, p_out) = operator_block_endpoints(op_proj, input_mapping, output_mapping)?;
@@ -584,8 +585,9 @@ where
     let rhs_keys: Vec<Projector> = rhs.iter().map(|(proj, _)| proj.clone()).collect();
     let groups = group_patch_keys(&site_positions, rhs_keys, item_sites)?;
     match route_plan {
-        RoutePlan::PatchLocal { diag_blocks } => solve_patch_local_on_lanes(
-            lanes,
+        RoutePlan::PatchLocal { diag_blocks } => solve_patch_local_with(
+            "partitioned_linsolve_on_lanes",
+            &mut PatchRunner::Lanes(lanes),
             &diag_blocks,
             rhs,
             init,
@@ -612,6 +614,160 @@ where
     }
 }
 
+/// Solve `(a0 + a1 A) x = b` patch by patch, one patch after another on the
+/// caller's `session`.
+///
+/// This is the session counterpart of [`partitioned_linsolve_on_lanes`], for a
+/// caller that already holds a [`Session`] (for example inside a lane item)
+/// and must not enter the process-global backend. It supports
+/// [`LinsolveRoute::PatchLocal`] only and returns the same solution, residuals
+/// and sweep counts as [`partitioned_linsolve_on_lanes`] on that route, bit
+/// for bit. [`LinsolveRoute::GlobalKrylov`] has no session form: when the
+/// operator's projectors select it (any operator block couples distinct state
+/// patches or overlaps a state patch non-exactly), this function returns an
+/// error before any numerical work.
+///
+/// # Arguments
+///
+/// * `session` - Explicit session every patch is solved on.
+/// * `operator` - Patched linear operator `A`.
+/// * `rhs` - Right-hand side `b`.
+/// * `init` - Initial guess for `x`.
+/// * `center` - Sweep center node.
+/// * `options` - Linear solver options.
+/// * `input_mapping` - Optional per-node mapping from state site index to operator input index.
+/// * `output_mapping` - Optional per-node mapping from state site index to operator output index.
+///
+/// # Errors
+///
+/// Returns [`PartitionedTreeTNError::InvalidOptions`] when the operator
+/// selects [`LinsolveRoute::GlobalKrylov`], and otherwise the errors of
+/// [`partitioned_linsolve_on_lanes`] except
+/// [`PartitionedTreeTNError::InvalidItemSites`] and
+/// [`PartitionedTreeTNError::LaneFanOut`].
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::HashMap;
+/// use tenferro_cpu::CpuEngine;
+/// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     partitioned_linsolve_on_session, LinsolveRoute, PartitionedTreeTN, Projector,
+///     SubDomainTreeTN,
+/// };
+/// use tensor4all_tensorbackend::explicit::Session;
+/// use tensor4all_treetn::{IndexMapping, LinsolveOptions, TreeTN};
+///
+/// let s0 = DynIndex::new_dyn(2);
+/// let s1 = DynIndex::new_dyn(2);
+/// let s0_in = DynIndex::new_dyn(2);
+/// let s0_out = DynIndex::new_dyn(2);
+/// let s1_in = DynIndex::new_dyn(2);
+/// let s1_out = DynIndex::new_dyn(2);
+/// let bond = DynIndex::new_dyn(1);
+///
+/// let mut rhs_tree = TreeTN::<IdxTensor, usize>::new();
+/// let n0 = rhs_tree.add_tensor(0, IdxTensor::from_dense(vec![s0.clone(), bond.clone()], vec![1.0_f64, 0.0])?)?;
+/// let n1 = rhs_tree.add_tensor(1, IdxTensor::from_dense(vec![bond.clone(), s1.clone()], vec![2.0_f64, 4.0])?)?;
+/// rhs_tree.connect(n0, &bond, n1, &bond)?;
+/// let p0 = Projector::from_pairs([(s0.clone(), 0)])?;
+/// let rhs = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(rhs_tree, p0)?)?;
+///
+/// // The operator is the identity on the patch `s0 = 0`, so `(1 + A) x = b` gives `x = b / 2`.
+/// let op_bond = DynIndex::new_dyn(1);
+/// let mut op_tree = TreeTN::<IdxTensor, usize>::new();
+/// let m0 = op_tree.add_tensor(0, IdxTensor::from_dense(vec![s0_out.clone(), s0_in.clone(), op_bond.clone()], vec![1.0_f64, 0.0, 0.0, 0.0])?)?;
+/// let m1 = op_tree.add_tensor(1, IdxTensor::from_dense(vec![op_bond.clone(), s1_out.clone(), s1_in.clone()], vec![1.0_f64, 0.0, 0.0, 1.0])?)?;
+/// op_tree.connect(m0, &op_bond, m1, &op_bond)?;
+/// let op = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(
+///     op_tree,
+///     Projector::from_pairs([(s0_out.clone(), 0), (s0_in.clone(), 0)])?,
+/// )?)?;
+///
+/// let mut in_map = HashMap::new();
+/// in_map.insert(0, IndexMapping { true_index: s0.clone(), internal_index: s0_in });
+/// in_map.insert(1, IndexMapping { true_index: s1.clone(), internal_index: s1_in });
+/// let mut out_map = HashMap::new();
+/// out_map.insert(0, IndexMapping { true_index: s0, internal_index: s0_out });
+/// out_map.insert(1, IndexMapping { true_index: s1, internal_index: s1_out });
+///
+/// let init = rhs.scale(AnyScalar::new_real(0.0))?;
+/// let opts = LinsolveOptions::default()
+///     .with_coefficients(AnyScalar::new_real(1.0), AnyScalar::new_real(1.0))
+///     .with_nfullsweeps(3);
+/// let mut engine = CpuEngine::serial();
+/// let mut session = Session::new(&mut engine);
+/// let res = partitioned_linsolve_on_session(
+///     &mut session,
+///     &op,
+///     &rhs,
+///     init,
+///     &0usize,
+///     opts,
+///     Some(in_map),
+///     Some(out_map),
+/// )?;
+/// assert_eq!(res.route, LinsolveRoute::PatchLocal);
+/// assert!(res.residual.ok_or("residual not computed")? < 1.0e-8);
+/// let half_b = rhs.scale(AnyScalar::new_real(0.5))?;
+/// for (_, distance) in res.solution.patch_distances(&half_b)? {
+///     assert!(distance < 1.0e-8);
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[allow(clippy::too_many_arguments)] // INVARIANT: mirrors partitioned_linsolve with the session added.
+pub fn partitioned_linsolve_on_session<V>(
+    session: &mut Session<'_>,
+    operator: &PartitionedTreeTN<V>,
+    rhs: &PartitionedTreeTN<V>,
+    init: PartitionedTreeTN<V>,
+    center: &V,
+    options: LinsolveOptions,
+    input_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
+    output_mapping: Option<HashMap<V, IndexMapping<DynIndex>>>,
+) -> Result<PartitionedLinsolveResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug + 'static,
+{
+    validate_residual_check(&options, "partitioned_linsolve_on_session")?;
+    let route_plan = analyze_route(
+        "partitioned_linsolve_on_session",
+        operator,
+        rhs,
+        input_mapping.as_ref(),
+        output_mapping.as_ref(),
+    )?;
+    let first_rhs_patch = rhs
+        .iter()
+        .next()
+        .ok_or(PartitionedTreeTNError::Empty)?
+        .1
+        .data();
+    let site_positions = template_site_positions(first_rhs_patch);
+    let rhs_keys: Vec<Projector> = rhs.iter().map(|(proj, _)| proj.clone()).collect();
+    let groups = group_patch_keys(&site_positions, rhs_keys, None)?;
+    match route_plan {
+        RoutePlan::PatchLocal { diag_blocks } => solve_patch_local_with(
+            "partitioned_linsolve_on_session",
+            &mut PatchRunner::Session(session),
+            &diag_blocks,
+            rhs,
+            init,
+            center,
+            options,
+            input_mapping,
+            output_mapping,
+            groups,
+        ),
+        RoutePlan::GlobalKrylov { .. } => Err(PartitionedTreeTNError::InvalidOptions {
+            operation: "partitioned_linsolve_on_session",
+            reason: "the operator couples distinct patches (GlobalKrylov route), which has no \
+                     session form; use partitioned_linsolve or partitioned_linsolve_on_lanes",
+        }),
+    }
+}
+
 struct PatchSolveOutput<V>
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
@@ -623,11 +779,12 @@ where
     subdomain: SubDomainTreeTN<V>,
 }
 
-// INVARIANT: internal patch-local lane dispatcher mirrors `solve_patch_local` with `lanes` and `groups` added.
+// INVARIANT: internal patch-local dispatcher mirrors `solve_patch_local` with `operation`, `runner` and `groups` added.
 #[allow(clippy::too_many_arguments)]
-fn solve_patch_local_on_lanes<V>(
-    lanes: &mut TenferroLanes,
-    diag_blocks: &HashMap<Projector, &SubDomainTreeTN<V>>,
+fn solve_patch_local_with<V>(
+    operation: &'static str,
+    runner: &mut PatchRunner<'_, '_>,
+    diag_blocks: &FxHashMap<Projector, &SubDomainTreeTN<V>>,
     rhs: &PartitionedTreeTN<V>,
     init: PartitionedTreeTN<V>,
     center: &V,
@@ -640,7 +797,7 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug + 'static,
 {
     let patches: Vec<(&Projector, &SubDomainTreeTN<V>)> = rhs.iter().collect();
-    let patch_index_by_proj: HashMap<&Projector, usize> = patches
+    let patch_index_by_proj: FxHashMap<&Projector, usize> = patches
         .iter()
         .enumerate()
         .map(|(idx, (proj, _))| (*proj, idx))
@@ -655,7 +812,7 @@ where
         })
         .collect();
     let (dispatch_groups, dispatch_order) =
-        reorder_for_lpt(lanes.lane_count(), grouped_indices, |group| {
+        reorder_for_lpt(runner.lane_count(), grouped_indices, |group| {
             group.iter().fold(WorkCost::ZERO, |acc, &patch_idx| {
                 let Some(&(proj, rhs_patch)) = patches.get(patch_idx) else {
                     return acc;
@@ -679,12 +836,10 @@ where
         Some(AnyScalar::new_real(1.0) / options.a0.clone())
     };
     type PatchSlot<V> = (usize, Option<Result<PatchSolveOutput<V>>>);
-    let outcome = map_in_lanes(
-        lanes,
+    let outcome = runner.map_items(
         dispatch_groups,
-        |group_patch_indices, lane| -> std::result::Result<Vec<PatchSlot<V>>, String> {
-            tensor4all_tensorbackend::with_lane_scope(|| {
-                let mut session = Session::new(lane);
+        |group_patch_indices, session| -> Vec<PatchSlot<V>> {
+            {
                 let mut group_results = Vec::with_capacity(group_patch_indices.len());
                 for patch_idx in group_patch_indices {
                     if patch_idx > first_error_idx.load(Ordering::Acquire) {
@@ -697,14 +852,14 @@ where
                         let bp_norm = rhs_patch
                             .data()
                             .clone()
-                            .norm_on_session(&mut session)
+                            .norm_on_session(session)
                             .map_err(PartitionedTreeTNError::from)?;
                         if let Some(op_patch) = diag_blocks.get(proj) {
                             let init_tree = match init.get(proj) {
                                 Some(p) => p.data().clone(),
                                 None => rhs_patch
                                     .data()
-                                    .scale_on_session(AnyScalar::new_real(0.0), &mut session)
+                                    .scale_on_session(AnyScalar::new_real(0.0), session)
                                     .map_err(PartitionedTreeTNError::from)?,
                             };
                             let res = square_linsolve_on_session(
@@ -715,13 +870,13 @@ where
                                 options.clone(),
                                 input_mapping.clone(),
                                 output_mapping.clone(),
-                                &mut session,
+                                session,
                             )
                             .map_err(PartitionedTreeTNError::from)?;
                             let subdomain = SubDomainTreeTN::new_on_session(
                                 res.solution,
                                 proj.clone(),
-                                &mut session,
+                                session,
                             )?;
                             Ok(PatchSolveOutput {
                                 bp_norm,
@@ -733,19 +888,19 @@ where
                         } else {
                             let Some(inv_a0) = inv_a0.as_ref() else {
                                 return Err(PartitionedTreeTNError::InvalidOptions {
-                                    operation: "partitioned_linsolve_on_lanes",
+                                    operation,
                                     reason:
                                         "a0 is zero on a patch with no operator block; system is singular",
                                 });
                             };
                             let sol_tree = rhs_patch
                                 .data()
-                                .scale_on_session(inv_a0.clone(), &mut session)
+                                .scale_on_session(inv_a0.clone(), session)
                                 .map_err(PartitionedTreeTNError::from)?;
                             let subdomain = SubDomainTreeTN::new_on_session(
                                 sol_tree,
                                 proj.clone(),
-                                &mut session,
+                                session,
                             )?;
                             Ok(PatchSolveOutput {
                                 bp_norm,
@@ -765,19 +920,11 @@ where
                         }
                     }
                 }
-                Ok(group_results)
-            })
+                group_results
+            }
         },
-    );
-
-    let per_group = match outcome {
-        Ok(results) => restore_canonical_order(dispatch_order, results)?,
-        Err(error) => {
-            return Err(PartitionedTreeTNError::LaneFanOut {
-                message: format!("the lane executor failed: {error}"),
-            });
-        }
-    };
+    )?;
+    let per_group = restore_canonical_order(dispatch_order, outcome)?;
 
     let mut per_patch: Vec<Option<Result<PatchSolveOutput<V>>>> =
         (0..patches.len()).map(|_| None).collect();
@@ -847,7 +994,7 @@ where
 }
 
 fn solve_patch_local<V>(
-    diag_blocks: &HashMap<Projector, &SubDomainTreeTN<V>>,
+    diag_blocks: &FxHashMap<Projector, &SubDomainTreeTN<V>>,
     rhs: &PartitionedTreeTN<V>,
     init: PartitionedTreeTN<V>,
     center: &V,
@@ -949,7 +1096,7 @@ fn solve_global_krylov<V>(
     operator: &PartitionedTreeTN<V>,
     rhs: &PartitionedTreeTN<V>,
     init: PartitionedTreeTN<V>,
-    rhs_projectors: &HashSet<Projector>,
+    rhs_projectors: &FxHashSet<Projector>,
     op_output_projectors: &[Projector],
     center: &V,
     options: LinsolveOptions,

@@ -53,12 +53,19 @@
 
 - Start work from the current remote base: `git fetch origin`, then branch or
   create worktrees from `origin/main`, never a stale local checkout.
-- Before treating PR checks as final, fetch `origin` and verify the PR branch
-  contains current `origin/main`. If GitHub reports the PR behind the base,
-  update from `origin/main` before relying on checks, enabling auto-merge, or
-  declaring it ready.
-- After any `origin/main` synchronization, rerun or re-monitor CI; earlier
-  green checks are insufficient.
+- Do not bring a PR branch up to date with `main` just because it is behind:
+  merging or rebasing `main` into a green, reviewed PR makes a new head that
+  needs CI and a review again while `main` moves on. Update the branch only
+  when GitHub reports a merge conflict (or a repository rule requires it).
+- After such a conflict-resolution update, the checks must run again; earlier
+  green checks do not cover the new head, and a review must be taken again at
+  the new head.
+
+After a merge, the maintainer watches the post-merge checks on `main` — an
+on-demand `CI_rs` dispatch for the merge commit, the 22:00 UTC scheduled
+`CI_rs` run, and `Deploy Documentation` when triggered; if any fails, the same
+maintainer fixes it at once and reverts the merged commit if `main` is not
+green again within one hour.
 
 ## File Growth Dry Run
 

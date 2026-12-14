@@ -67,7 +67,7 @@ pub mod types;
 pub mod vidal;
 
 // Re-export main types
-pub use cache::TTCache;
+pub use cache::{TTCache, DEFAULT_TT_CACHE_MAX_BYTES};
 pub use canonical::{center_canonicalize, SiteTensorTrain};
 pub use compression::{CompressionMethod, CompressionOptions};
 pub use contraction::{inner_product, ContractionOptions};

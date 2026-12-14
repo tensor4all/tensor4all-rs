@@ -11,9 +11,10 @@ use tensor4all_core::DenseElementBudget;
 use tensor4all_simplett::{types::tensor3_zeros, SimpleTensorTrain, Tensor3Ops};
 
 use crate::common::{
-    checked_multivar_dims, embed_single_var_mpo, tensortrain_to_linear_operator,
-    tensortrain_to_linear_operator_asymmetric, try_vec_with_capacity, QuanticsOperator,
+    checked_multivar_dims, embed_single_var_mpo, tensortrain_to_layout_operator,
+    try_vec_with_capacity, QuanticsOperator,
 };
+use crate::layout::{big_endian_layout, big_endian_layout_multivar};
 
 /// Create a phase rotation operator: f(x) = exp(i*θ*x) * g(x)
 ///
@@ -31,6 +32,8 @@ use crate::common::{
 ///
 /// # Returns
 /// LinearOperator representing the phase rotation
+///
+/// [`big_endian_layout`](crate::big_endian_layout) returns the axis bits of every node.
 ///
 /// # Errors
 ///
@@ -63,10 +66,7 @@ pub fn phase_rotation_operator(
     validate_phase_rotation_input(r, theta)?;
 
     let mpo = phase_rotation_mpo(r, theta)?;
-    let mut site_dims =
-        try_vec_with_capacity::<usize>("phase rotation operator site dimensions", r)?;
-    site_dims.resize(r, 2);
-    tensortrain_to_linear_operator(&mpo, &site_dims)
+    tensortrain_to_layout_operator(&mpo, &big_endian_layout(r))
 }
 
 /// Create a phase rotation operator for one variable in a multi-variable system.
@@ -81,6 +81,9 @@ pub fn phase_rotation_operator(
 /// * `nvariables` - Total number of variables
 /// * `target_var` - Which variable to apply phase rotation to (0-indexed)
 /// * `budget` - Element-count budget for the embedded operator sites
+///
+/// [`big_endian_layout_multivar`](crate::big_endian_layout_multivar) returns the
+/// axis bits of every node.
 ///
 /// # Errors
 ///
@@ -119,13 +122,10 @@ pub fn phase_rotation_operator_multivar(
 ) -> std::result::Result<QuanticsOperator, QuanticsTransformError> {
     validate_phase_rotation_input(r, theta)?;
 
-    let (dim_multi, _) = checked_multivar_dims(nvariables)?;
+    checked_multivar_dims(nvariables)?;
     let mpo = phase_rotation_mpo(r, theta)?;
     let embedded = embed_single_var_mpo(&mpo, nvariables, target_var, budget)?;
-    let mut dims =
-        try_vec_with_capacity::<usize>("phase rotation multivariable site dimensions", r)?;
-    dims.resize(r, dim_multi);
-    tensortrain_to_linear_operator_asymmetric(&embedded, &dims, &dims)
+    tensortrain_to_layout_operator(&embedded, &big_endian_layout_multivar(r, nvariables))
 }
 
 /// Validate the inputs shared by the phase rotation entry points.

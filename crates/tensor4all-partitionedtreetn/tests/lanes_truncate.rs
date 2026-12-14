@@ -12,10 +12,12 @@ use num_complex::{Complex32, Complex64};
 use tenferro_cpu::CpuEngine;
 use tensor4all_core::{DynId, DynIndex, IdxTensor};
 use tensor4all_partitionedtreetn::{
-    truncate_adaptive, truncate_adaptive_on_lanes, truncate_adaptive_with_reference,
+    truncate_adaptive, truncate_adaptive_on_lanes, truncate_adaptive_on_session,
+    truncate_adaptive_with_budget_sites_on_session, truncate_adaptive_with_reference,
     truncate_adaptive_with_reference_on_lanes, BudgetAllocation, PartitionedTreeTN,
     PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
+use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::TreeTN;
 
@@ -283,6 +285,30 @@ fn lane_truncation_keeps_budget() {
         )
         .unwrap();
         assert_partitions_close_to_serial(&lane1_ref, &serial, 1e-12);
+
+        let mut engine = CpuEngine::serial();
+        let mut session = Session::new(&mut engine);
+        let on_session = truncate_adaptive_on_session(
+            &mut session,
+            &partition,
+            &0,
+            cutoff,
+            allocation,
+            Some(configured_cap),
+        )
+        .unwrap();
+        assert_partitions_bit_identical(&on_session, &lane1_ref);
+        let on_session_budget_sites = truncate_adaptive_with_budget_sites_on_session(
+            &mut session,
+            &partition,
+            &0,
+            cutoff,
+            allocation,
+            Some(configured_cap),
+            None,
+        )
+        .unwrap();
+        assert_partitions_bit_identical(&on_session_budget_sites, &lane1_ref);
 
         for lane_count in [1usize, 2, 4] {
             let mut lanes = make_lanes(lane_count);

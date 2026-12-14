@@ -141,3 +141,34 @@ fn swept_network_keeps_its_bookkeeping_consistent() {
     let bond = canonical.bond_index(edge).unwrap();
     assert_eq!(canonical.ortho_towards_for_index(bond), Some(&1));
 }
+
+#[test]
+fn replace_tensor_preserving_gauge_keeps_canonical_state_outside_region() {
+    use crate::{CanonicalForm, CanonicalizationOptions};
+    use tensor4all_core::{AnyScalar, TensorVectorSpace};
+
+    let (mut tree, _sites) = chain(3);
+    tree.canonicalize_mut([2usize], CanonicalizationOptions::default())
+        .unwrap();
+    let edge01 = tree.edge_between(&0, &1).unwrap();
+    let edge12 = tree.edge_between(&1, &2).unwrap();
+    let norm_before = tree.norm().unwrap();
+
+    // Negating an isometry outside the canonical region preserves isometry towards node 1.
+    let n0 = tree.node_index(&0).unwrap();
+    let negated = tree
+        .tensor(n0)
+        .unwrap()
+        .scale(AnyScalar::new_real(-1.0))
+        .unwrap();
+    tree.replace_tensor_preserving_gauge(n0, negated).unwrap();
+
+    assert_eq!(tree.canonical_region(), &HashSet::from([2usize]));
+    assert_eq!(tree.canonical_form(), Some(CanonicalForm::Unitary));
+    assert_eq!(tree.ortho_towards_node(edge01), Some(&1));
+    assert_eq!(tree.ortho_towards_node(edge12), Some(&2));
+    tree.validate_ortho_consistency().unwrap();
+    let dense_norm = tree.to_dense().unwrap().norm().unwrap();
+    assert!((tree.norm().unwrap() - norm_before).abs() < 1e-12);
+    assert!((tree.norm().unwrap() - dense_norm).abs() < 1e-12);
+}

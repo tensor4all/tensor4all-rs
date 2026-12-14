@@ -48,8 +48,11 @@
 //! caller-tunable yet, see [`crossinterpolate2_matrix`].
 
 use super::TciLinalg;
-use super::{crossinterpolate2_with_rng_linalg, seeded_rng, TCI2OptimizationResult, TCI2Options};
+use super::{
+    crossinterpolate2_with_finder_linalg, seeded_rng, TCI2OptimizationResult, TCI2Options,
+};
 use crate::error::{Result, TCIError};
+use crate::globalpivot::{DefaultGlobalPivotFinder, GlobalPivotFinder};
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -910,6 +913,12 @@ fn validate_matrix_problem(
 /// on that endpoint problem, and the fit reproduces its pivots, ranks and
 /// errors exactly.
 ///
+/// The global pivot search reaches the source through the same batched wrapper
+/// (see [`GlobalPivotFinder::find_global_pivots_batched`](crate::GlobalPivotFinder::find_global_pivots_batched)).
+/// The values, pivots, error history and ranks are identical to the point path.
+/// The counters `source_points`, `entry_requests` and `cache_hits` of
+/// [`MatrixSamplingStats`] may differ only when the cache is at its byte limit.
+///
 /// # When to use
 ///
 /// Use this for a genuine matrix-valued function whose entries share structure,
@@ -1077,6 +1086,39 @@ where
     F: Fn(&[MultiIndex], &mut [T]),
     R: rand::Rng + ?Sized,
 {
+    let finder = DefaultGlobalPivotFinder::new(
+        options.nsearch,
+        options.max_nglobal_pivot,
+        options.tol_margin_global_search,
+    );
+    fit_with_state_and_finder(
+        state,
+        shape,
+        local_dims,
+        initial_pivots,
+        options,
+        finder,
+        rng,
+    )
+}
+
+/// [`fit_with_state`] with the global pivot finder supplied, so a test can
+/// inject one.
+fn fit_with_state_and_finder<T, F, G, R>(
+    state: SourceState<T, F>,
+    shape: MatrixShape,
+    local_dims: Vec<usize>,
+    initial_pivots: Vec<MultiIndex>,
+    options: TCI2Options,
+    finder: G,
+    rng: &mut R,
+) -> Result<MatrixTCI2Result<T>>
+where
+    T: Scalar + TTScalar + Default + MatrixLuciScalar + Send + Sync + 'static,
+    F: Fn(&[MultiIndex], &mut [T]),
+    G: GlobalPivotFinder,
+    R: rand::Rng + ?Sized,
+{
     let n_physical = local_dims.len();
     let state = RefCell::new(state);
 
@@ -1096,12 +1138,13 @@ where
         .chain(local_dims)
         .chain(std::iter::once(shape.cols))
         .collect();
-    let result = crossinterpolate2_with_rng_linalg(
+    let result = crossinterpolate2_with_finder_linalg(
         single,
         Some(batched),
         internal_dims,
         initial_pivots,
         options,
+        finder,
         rng,
         &mut TciLinalg::Global,
     )?;

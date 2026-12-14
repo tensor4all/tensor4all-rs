@@ -9,30 +9,8 @@ use crate::common::{binary_cores_to_operator, try_vec_with_capacity};
 use crate::fourier::{fourier_cores, zero_fourier_core};
 #[cfg(feature = "partitioned")]
 use crate::fourier::{fourier_cores_on_session, quantics_fourier_operator_on_session};
+use crate::layout::{fourier_multiaxis_plan, AxisBit, NodeAxisBits};
 use crate::{quantics_fourier_operator, FourierOptions, QuanticsOperator, QuanticsTransformError};
-
-/// One logical axis bit at an abstract operator node.
-///
-/// Unlike a state index, this describes significance independently of physical
-/// placement: `bit = 0` denotes the most significant input bit of `axis`.
-///
-/// # Examples
-/// ```
-/// use tensor4all_quanticstransform::{AxisBit, FourierOptions, quantics_fourier_operator_multiaxis};
-/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let layout = [AxisBit { axis: 0, bit: 0 }, AxisBit { axis: 0, bit: 1 }];
-/// let operator = quantics_fourier_operator_multiaxis(&layout, FourierOptions::forward())?;
-/// assert!((operator.mpo().clone().norm()? - 2.0).abs() < 1e-10);
-/// # Ok(())
-/// # }
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AxisBit {
-    /// Zero-based axis number; axis numbers must be contiguous from zero.
-    pub axis: usize,
-    /// Zero-based bit significance within the axis, most significant first.
-    pub bit: usize,
-}
 
 pub(crate) fn invalid(message: impl Into<String>) -> QuanticsTransformError {
     QuanticsTransformError::InvalidConfiguration {
@@ -94,17 +72,20 @@ pub(crate) fn axis_positions(
 /// axis must contain every bit exactly once, numbered from zero, and have at
 /// least two bits. Axis numbers are also contiguous from zero. Bits can be
 /// interleaved, grouped, or permuted. Output significance is reversed **within
-/// each axis**, as in [`quantics_fourier_operator`].
+/// each axis**, as in [`quantics_fourier_operator`];
+/// [`quantics_fourier_layout_multiaxis`](crate::quantics_fourier_layout_multiaxis)
+/// returns the input and output bit of every node.
 ///
 /// `options` controls each one-axis construction. When every axis's bits are
 /// monotone along the layout (increasing or decreasing, as in grouped and
 /// interleaved layouts), the per-axis trains are embedded directly: a site of
 /// one axis passes the other axes' bonds through unchanged. This is exact, needs
 /// no factorization, and the bond at each cut is the product of the per-axis
-/// bonds there (for example `12 * 12 = 144` for two interleaved axes at the
-/// default options), so it can exceed `options.max_bond_dim`. Other layouts are
-/// composed in separated axis order and restructured exactly by site swaps,
-/// whose intermediate bonds can grow much further. Normalization is
+/// bonds there, so it can exceed an individual axis's cap when one is set.
+/// With the default options, each axis's rank is selected by its LU pivot
+/// tolerance; there is no fixed per-axis rank cap. Other layouts are composed
+/// in separated axis order and restructured exactly by site swaps, whose
+/// intermediate bonds can grow much further. Normalization is
 /// `1/sqrt(N)` per axis when enabled. Reuse the returned operator for repeated
 /// applications.
 ///
@@ -134,9 +115,9 @@ pub fn quantics_fourier_operator_multiaxis(
     options: FourierOptions,
 ) -> Result<QuanticsOperator, QuanticsTransformError> {
     options.validate()?;
-    let axes = axis_positions(layout)?;
+    let (nodes, axes) = fourier_multiaxis_plan(layout)?;
     if axes.iter().all(|positions| is_monotone(positions)) {
-        return interleaved_fourier_operator(layout, &axes, &options, None);
+        return interleaved_fourier_operator(&nodes, &axes, &options, None);
     }
     let mut product: Option<QuanticsOperator> = None;
     let mut separated = SiteIndexNetwork::<usize, DynIndex>::new();
@@ -190,9 +171,9 @@ pub(crate) fn quantics_fourier_operator_multiaxis_on_session(
     session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
 ) -> Result<QuanticsOperator, QuanticsTransformError> {
     options.validate()?;
-    let axes = axis_positions(layout)?;
+    let (nodes, axes) = fourier_multiaxis_plan(layout)?;
     if axes.iter().all(|positions| is_monotone(positions)) {
-        return interleaved_fourier_operator(layout, &axes, &options, Some(session));
+        return interleaved_fourier_operator(&nodes, &axes, &options, Some(session));
     }
     let mut product: Option<QuanticsOperator> = None;
     let mut separated = SiteIndexNetwork::<usize, DynIndex>::new();
@@ -347,14 +328,14 @@ fn is_monotone(positions: &[usize]) -> bool {
     positions.windows(2).all(|w| w[0] < w[1]) || positions.windows(2).all(|w| w[0] > w[1])
 }
 
-/// Build a product of per-axis Fourier trains directly in `layout` order.
+/// Build a product of per-axis Fourier trains directly in `nodes` order.
 ///
 /// Each axis's bits must be monotone along the chain. A site of axis `a`
 /// applies that axis's core and passes every other axis's current bond through
 /// unchanged, so the result is exact and the bond at each cut is the product of
 /// the per-axis bonds there; no factorization or site swap is needed.
 fn interleaved_fourier_operator(
-    layout: &[AxisBit],
+    nodes: &[NodeAxisBits],
     axes: &[Vec<usize>],
     options: &FourierOptions,
     mut session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
@@ -374,8 +355,9 @@ fn interleaved_fourier_operator(
         trains.push(cores);
     }
     let mut bonds = vec![1usize; axes.len()];
-    let mut cores = try_vec_with_capacity("Fourier product cores", layout.len())?;
-    for entry in layout {
+    let mut cores = try_vec_with_capacity("Fourier product cores", nodes.len())?;
+    // Each node of a multi-axis Fourier layout carries exactly one input bit.
+    for entry in nodes.iter().flat_map(|node| &node.input) {
         let axis = entry.axis;
         let core = &trains[axis][entry.bit];
         let core_left = core.shape()[0];
@@ -413,7 +395,7 @@ fn interleaved_fourier_operator(
         cores.push(product);
         bonds = right_bonds;
     }
-    binary_cores_to_operator(&cores)
+    binary_cores_to_operator(&cores, nodes)
 }
 
 fn checked_product(dims: &[usize]) -> Result<usize, QuanticsTransformError> {

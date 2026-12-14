@@ -1320,15 +1320,51 @@ fn disjoint_assembly_checks_structure_and_dtype() {
     assert!(matches!(error, PartitionedTreeTNError::TopologyMismatch));
 }
 
-#[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "pairwise disjoint projectors")]
-fn disjoint_assembly_asserts_disjointness_in_debug_builds() {
+fn disjoint_assembly_skips_overlap_check_under_caller_contract() {
+    // Since #1726, `from_disjoint_subdomains` delegates pairwise disjointness to
+    // the caller contract and skips the overlap check in both debug and release
+    // builds (no panic and no `OverlappingProjectors` error).
     let site = DynIndex::new_dyn(2);
-    let _ = PartitionedTreeTN::from_disjoint_subdomains(vec![
-        one_site_patch(&site, vec![1.0_f64, 0.0], 0),
-        one_site_patch(&site, vec![1.0_f64, 0.0], 0),
-    ]);
+
+    // Duplicate projector: accepted silently; map collection keeps the later patch.
+    let first = one_site_patch(&site, vec![1.0_f64, 0.0], 0);
+    let second = one_site_patch(&site, vec![2.0_f64, 0.0], 0);
+    let dup_key = first.projector().clone();
+    let from_duplicates = PartitionedTreeTN::from_disjoint_subdomains(vec![first, second]).unwrap();
+    assert_eq!(from_duplicates.len(), 1);
+    let stored = from_duplicates
+        .get(&dup_key)
+        .expect("duplicate projector stored")
+        .data();
+    let node0 = stored.node_index(&0usize).unwrap();
+    assert_eq!(
+        stored.tensor(node0).unwrap().to_vec::<f64>().unwrap(),
+        vec![2.0_f64, 0.0],
+    );
+
+    // Distinct overlapping projectors (empty projector covers `site = 0`):
+    // `from_subdomains` rejects them, while `from_disjoint_subdomains` accepts
+    // both keys without running the overlap check.
+    let full_tree = TreeTN::from_tensors(
+        vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0_f64, 4.0]).unwrap()],
+        vec![0usize],
+    )
+    .unwrap();
+    let full_patch = SubDomainTreeTN::new(full_tree, Projector::new()).unwrap();
+    let sub_patch = one_site_patch(&site, vec![5.0_f64, 0.0], 0);
+    let full_key = full_patch.projector().clone();
+    let sub_key = sub_patch.projector().clone();
+
+    let err = PartitionedTreeTN::from_subdomains(vec![full_patch.clone(), sub_patch.clone()])
+        .unwrap_err();
+    assert!(matches!(err, PartitionedTreeTNError::OverlappingProjectors));
+
+    let from_overlapping =
+        PartitionedTreeTN::from_disjoint_subdomains(vec![full_patch, sub_patch]).unwrap();
+    assert_eq!(from_overlapping.len(), 2);
+    assert!(from_overlapping.get(&full_key).is_some());
+    assert!(from_overlapping.get(&sub_key).is_some());
 }
 
 // ---------------------------------------------------------------------------

@@ -42,6 +42,7 @@ tensor4all-tensorbackend = { path = "../tensor4all-tensorbackend", default-featu
 tensor4all-simplett = { path = "../tensor4all-simplett", optional = true, default-features = false }
 quanticsgrids.workspace = true
 num-complex.workspace = true
+rustc-hash.workspace = true
 num-traits = { workspace = true, optional = true }
 thiserror.workspace = true
 num-bigint = { version = "0.4", optional = true }
@@ -84,6 +85,11 @@ path = "tests/large_fourier_smoke.rs"
 [[test]]
 name = "multiaxis_fourier"
 path = "tests/multiaxis_fourier.rs"
+
+[[test]]
+name = "operator_layout"
+path = "tests/operator_layout.rs"
+required-features = ["simplett-transforms"]
 
 [[test]]
 name = "patched_fourier"

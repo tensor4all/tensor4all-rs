@@ -1478,6 +1478,22 @@ impl<T: TreeAciScalar> InputFrameStore<T> {
         Ok(frame.row_slice(sample))
     }
 
+    /// The stored frame of an interned sample: its row of the input's
+    /// directed-edge frame, one value per bond axis.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeAciError::InternalInvariant`] for an unknown input,
+    /// directed edge, or sample.
+    pub(crate) fn sample_frame(
+        &self,
+        input: usize,
+        directed_edge: DirectedEdgeId,
+        sample: SampleId,
+    ) -> Result<&[T]> {
+        self.frame_slice(input, directed_edge, sample)
+    }
+
     #[cfg(test)]
     pub(crate) fn frame_values(
         &self,

@@ -13,6 +13,7 @@ use crate::PatchingOptions;
 use tensor4all_core::{DynIndex, IdxTensor};
 use tensor4all_treetn::TreeTN;
 
+mod certified_disjoint_replace_selected;
 mod exact_unit_bond;
 mod group_sum_limit;
 mod implicit_identity;
@@ -22,6 +23,7 @@ mod lanes_summaries;
 mod patch_locator;
 mod refinement_limit;
 mod scalar_prefactor;
+mod site_indices;
 
 const BRANCHES: usize = 3;
 const QUBITS: usize = 2;

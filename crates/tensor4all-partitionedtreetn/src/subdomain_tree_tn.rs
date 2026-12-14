@@ -106,6 +106,12 @@ thread_local! {
     /// that a refused group sum leaves no other group built first.
     pub(crate) static EXACT_SUMS_BUILT: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+
+    /// Calls to [`SubDomainTreeTN::validate_invariants`] on the current thread,
+    /// so tests can assert deterministically that `replace_selected` validates
+    /// only the replaced patches rather than the whole partition.
+    pub(crate) static VALIDATE_INVARIANTS_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Fixed seed of the patch digest fold.
@@ -305,6 +311,8 @@ where
     }
 
     pub(crate) fn validate_invariants(&self) -> Result<()> {
+        #[cfg(test)]
+        VALIDATE_INVARIANTS_CALLS.with(|count| count.set(count.get() + 1));
         validate_data(&self.data)?;
         self.validate_projector(&self.projector)?;
         if let Some(budget_squared) = self.budget_squared {
@@ -1901,6 +1909,54 @@ where
             .clone()
             .norm_on_session(session)
             .map_err(PartitionedTreeTNError::from)
+    }
+
+    /// Compute the squared Frobenius norm on a caller-owned explicit `Session`,
+    /// canonicalizing the stored tree in place instead of cloning it.
+    ///
+    /// The canonicalization keeps the represented tensor; it reuses an existing
+    /// single unitary center and otherwise sweeps once towards one. Matches
+    /// [`Self::norm_squared`] on dense host tensors without gradient tracking,
+    /// and refuses implicit-identity patches like it does.
+    pub(crate) fn norm_squared_on_session(
+        &mut self,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<f64> {
+        if self.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "norm_squared",
+                reason: "cannot compute norm_squared of an implicit-identity patch without explicit site dimensions",
+            });
+        }
+        self.data
+            .norm_squared_on_session(session)
+            .map_err(PartitionedTreeTNError::from)
+    }
+
+    /// Compute `Re(<self, other>)` on an explicit execution `session` without
+    /// touching the global backend.
+    pub(crate) fn inner_real_on_session(
+        &self,
+        other: &Self,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<f64> {
+        if self.has_implicit_identity_nodes() || other.has_implicit_identity_nodes() {
+            return Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "inner",
+                reason: "cannot compute inner product of implicit-identity patches without explicit site dimensions",
+            });
+        }
+        let left_kind = self.scalar_kind()?;
+        let right_kind = other.scalar_kind()?;
+        ensure_same_tree_structure(&self.data, &other.data)?;
+        ensure_same_dtype(left_kind, right_kind)?;
+        let scalar = crate::partitioned_tree_tn::treetn_inner_scalar_on_session(
+            &self.data,
+            &other.data,
+            left_kind,
+            session,
+        )?;
+        Ok(scalar.real())
     }
 
     /// Compute the Frobenius norm without mutating the stored TreeTN.

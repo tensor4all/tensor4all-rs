@@ -1186,10 +1186,10 @@ fn test_set_llim_updates_canonical_region() {
 
     let mut tt = TensorTrain::new(vec![t0, t1]).unwrap();
 
-    // Set llim=-1, rlim already 1 => center at 0
-    tt.set_llim(-1);
-    // With rlim=1 (which is the default for non-ortho TT) and llim=-1, center should be at 0
-    // But this depends on the rlim value, let's explicitly set both
+    // Set llim=-1 on non-ortho 2-site TT (rlim = 3): valid range, stays non-ortho
+    tt.set_llim(-1).unwrap();
+    assert!(!tt.is_ortho());
+
     let mut tt2 = TensorTrain::with_ortho(
         vec![
             make_tensor(vec![idx(0, 2), idx(1, 3)]),
@@ -1203,8 +1203,22 @@ fn test_set_llim_updates_canonical_region() {
     assert!(tt2.is_ortho());
     assert_eq!(tt2.ortho_center(), Some(0));
 
-    // Setting llim to a value that breaks single-center should clear ortho
-    tt2.set_llim(5);
+    // Setting an out-of-range llim returns a typed error and leaves ortho unchanged
+    let err = tt2.set_llim(5).unwrap_err();
+    assert!(matches!(
+        err,
+        TensorTrainError::InvalidOrthogonalityLimits {
+            llim: 5,
+            rlim: 1,
+            length: 2,
+            ..
+        }
+    ));
+    assert!(tt2.is_ortho());
+    assert_eq!(tt2.ortho_center(), Some(0));
+
+    // Setting an in-range llim that breaks single-center should clear ortho
+    tt2.set_llim(0).unwrap();
     assert!(!tt2.is_ortho());
 }
 
@@ -1222,8 +1236,22 @@ fn test_set_rlim_updates_canonical_region() {
     .unwrap();
     assert!(tt.is_ortho());
 
-    // Setting rlim to a value that breaks single-center should clear ortho
-    tt.set_rlim(5);
+    // Setting an out-of-range rlim returns a typed error and leaves ortho unchanged
+    let err = tt.set_rlim(5).unwrap_err();
+    assert!(matches!(
+        err,
+        TensorTrainError::InvalidOrthogonalityLimits {
+            llim: -1,
+            rlim: 5,
+            length: 2,
+            ..
+        }
+    ));
+    assert!(tt.is_ortho());
+    assert_eq!(tt.ortho_center(), Some(0));
+
+    // Setting an in-range rlim that breaks single-center should clear ortho
+    tt.set_rlim(2).unwrap();
     assert!(!tt.is_ortho());
 }
 
@@ -1611,7 +1639,7 @@ fn test_set_llim_valid_center() {
     assert_eq!(tt.ortho_center(), Some(1));
 
     // set_llim to 0 with current rlim=2 => center should be 1 (0+1)
-    tt.set_llim(0);
+    tt.set_llim(0).unwrap();
     assert!(tt.is_ortho());
     assert_eq!(tt.ortho_center(), Some(1));
 }
@@ -1638,7 +1666,7 @@ fn test_set_rlim_valid_center() {
     // After set_rlim(2): llim from ortho_center is recalculated.
     // Since set_rlim reads current llim first (which is -1), then checks -1+2==2? No, 1!=2.
     // So this clears ortho. Let's set rlim=1 which keeps center at 0.
-    tt.set_rlim(1);
+    tt.set_rlim(1).unwrap();
     assert!(tt.is_ortho());
     assert_eq!(tt.ortho_center(), Some(0));
 }

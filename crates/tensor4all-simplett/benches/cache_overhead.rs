@@ -257,11 +257,128 @@ fn bench_cache_keys(c: &mut Criterion) {
     group.finish();
 }
 
+/// Generate distinct random multi-indices for miss-rate and batch-size sweeps.
+fn generate_random_indices(
+    n_points: usize,
+    n_sites: usize,
+    local_dim: usize,
+    seed: u64,
+) -> Vec<MultiIndex> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    (0..n_points)
+        .map(|_| {
+            (0..n_sites)
+                .map(|_| rng.random_range(0..local_dim))
+                .collect()
+        })
+        .collect()
+}
+
+/// Create a scaled random TT whose contractions stay numerically well-conditioned.
+fn create_scaled_tt(n_sites: usize, local_dim: usize, bond_dim: usize) -> SimpleTensorTrain<f64> {
+    let mut rng = ChaCha8Rng::seed_from_u64(627);
+    let mut tensors: Vec<Tensor3<f64>> = Vec::with_capacity(n_sites);
+    for i in 0..n_sites {
+        let left_dim = if i == 0 { 1 } else { bond_dim };
+        let right_dim = if i == n_sites - 1 { 1 } else { bond_dim };
+        let scale = 1.0 / (left_dim as f64).sqrt();
+        let mut t: Tensor3<f64> = tensor3_zeros(left_dim, local_dim, right_dim).unwrap();
+        for l in 0..left_dim {
+            for s in 0..local_dim {
+                for r in 0..right_dim {
+                    t.set3(l, s, r, (rng.random::<f64>() * 2.0 - 1.0) * scale);
+                }
+            }
+        }
+        tensors.push(t);
+    }
+    SimpleTensorTrain::new(tensors).unwrap()
+}
+
+/// Batch-size sweep on cold misses at representative bond dimensions.
+fn bench_miss_batch_sweep(c: &mut Criterion) {
+    const N_SITES: usize = 30;
+    const LOCAL_DIM: usize = 2;
+    const SPLIT: usize = N_SITES / 2;
+
+    let mut group = c.benchmark_group("miss_batch_sweep");
+    group.sample_size(15);
+    group.warm_up_time(std::time::Duration::from_millis(200));
+    group.measurement_time(std::time::Duration::from_millis(600));
+
+    for bond_dim in [32usize, 64] {
+        let tt = create_scaled_tt(N_SITES, LOCAL_DIM, bond_dim);
+        for batch_size in [16usize, 64, 256] {
+            let indices =
+                generate_random_indices(batch_size, N_SITES, LOCAL_DIM, 1000 + batch_size as u64);
+            let id = BenchmarkId::new(format!("chi{bond_dim}"), format!("batch{batch_size}"));
+            group.bench_function(id, |b| {
+                b.iter_batched_ref(
+                    || TTCache::new(&tt),
+                    |cache| {
+                        black_box(
+                            cache
+                                .evaluate_many(black_box(&indices), Some(SPLIT))
+                                .unwrap(),
+                        )
+                    },
+                    BatchSize::SmallInput,
+                );
+            });
+        }
+    }
+    group.finish();
+}
+
+/// Miss-rate sweep at representative bond dimensions (0%, 25%, 50%, 100% cold).
+fn bench_miss_rate_sweep(c: &mut Criterion) {
+    const N_SITES: usize = 30;
+    const LOCAL_DIM: usize = 2;
+    const SPLIT: usize = N_SITES / 2;
+    const BATCH_SIZE: usize = 256;
+
+    let mut group = c.benchmark_group("miss_rate_sweep");
+    group.sample_size(15);
+    group.warm_up_time(std::time::Duration::from_millis(200));
+    group.measurement_time(std::time::Duration::from_millis(600));
+
+    let indices = generate_random_indices(BATCH_SIZE, N_SITES, LOCAL_DIM, 2026);
+    for bond_dim in [32usize, 64] {
+        let tt = create_scaled_tt(N_SITES, LOCAL_DIM, bond_dim);
+        for miss_pct in [0usize, 25, 50, 100] {
+            let warm_count = BATCH_SIZE * (100 - miss_pct) / 100;
+            let mut base_cache = TTCache::new(&tt);
+            if warm_count > 0 {
+                let _ = base_cache
+                    .evaluate_many(&indices[..warm_count], Some(SPLIT))
+                    .unwrap();
+            }
+            let id = BenchmarkId::new(format!("chi{bond_dim}"), format!("miss{miss_pct}pct"));
+            group.bench_function(id, |b| {
+                b.iter_batched_ref(
+                    || base_cache.clone(),
+                    |cache| {
+                        black_box(
+                            cache
+                                .evaluate_many(black_box(&indices), Some(SPLIT))
+                                .unwrap(),
+                        )
+                    },
+                    BatchSize::SmallInput,
+                );
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_cache_keys,
     bench_overhead,
     bench_data_split_half,
-    bench_data_split_quarter
+    bench_data_split_quarter,
+    bench_miss_batch_sweep,
+    bench_miss_rate_sweep
 );
 criterion_main!(benches);

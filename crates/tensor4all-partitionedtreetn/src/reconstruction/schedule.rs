@@ -21,7 +21,13 @@
 //! previously carried `k_(d+1-j)`, matching the subset-operator output placement
 //! (no bit-reversal permutation is applied). Spectator indices are unchanged.
 //!
-//! The trajectory is deterministic and serial. It applies the complete transform
+//! The trajectory is deterministic. Its leaf applications may run on caller-owned
+//! lanes. With a lane executor, a [`MergePolicy::Tolerance`] level whose regions
+//! need no adaptive probe (every eligible axis is forced by `output_split_depth`,
+//! or no axis is left to refine) also batches its sibling-pair jobs across the
+//! level. In a `Tolerance` level with an adaptive probe the regions run in order,
+//! and the candidates of one region share the lanes; other merge-refine work
+//! remains serial on one lane. It applies the complete transform
 //! once per input leaf, keeps each region's retained terms as an explicit
 //! superposition, compresses a merged item only against a measured residual that
 //! fits that item's share of the global allowance, and drops a contribution only
@@ -63,7 +69,13 @@
 //! choosing minimum logical storage among the unsplit, single-axis, and joint
 //! candidates. Its absolute allocations combine disjoint regions in L2 and
 //! carry unused allowance between potentially merging levels; see
-//! [`MergeRefineLevelReport`]. Candidates are processed serially.
+//! [`MergeRefineLevelReport`]. The session API processes candidates serially. With
+//! caller-owned lanes, a level without adaptive probes batches its candidates'
+//! sibling-pair jobs across the level while preserving the canonical fold and
+//! accounting order. A level with an adaptive single-axis or joint probe takes its
+//! regions in order and merges the candidates of one region together: first the
+//! unsplit one, then all single-axis probes, then the joint probe if it is needed.
+//! The single-axis probes of a region are then live at the same time.
 //! A merged or unpaired contribution is dropped only when
 //! its measured norm fits its share of the global allowance, and that norm stays in
 //! the report. One or more coordinate axes may be transformed in one synchronized
@@ -81,7 +93,7 @@ use tensor4all_core::IdxTensor;
 use tensor4all_tensorbackend::{explicit::Session, ExecutionEngine};
 use tensor4all_treetn::{ApplyOptions, CertifiedApplyOptions, LinearOperator};
 
-use super::application::LeafApplication;
+use super::application::{validate_isometric_options, LeafApplication};
 use super::engine::{
     checked_add, ensure_untracked_tree, host_session, parameter_count, MergeExecution,
 };
@@ -147,6 +159,7 @@ impl MergePolicy {
 /// };
 /// let options = MergeRefineOptions::<usize>::default();
 /// assert_eq!(options.output_depth, None);
+/// assert_eq!(options.output_split_depth, None);
 /// assert_eq!(options.max_work_items, 4096);
 /// assert_eq!(options.max_terms, 1 << 20);
 /// assert_eq!(options.merge_policy, MergePolicy::Exact);
@@ -247,14 +260,37 @@ pub struct MergeRefineOptions<V> {
     /// [`OperatorApplication::Exact`]. See [`OperatorApplication`] for what each
     /// choice charges to the error budget.
     pub application: OperatorApplication<V>,
+    /// Maximum simultaneous leaf applications on scheduler lanes.
+    /// `None` (default) uses all supplied lanes. Set this to a smaller nonzero
+    /// value to fit concurrent leaf workspaces into the caller's memory budget.
+    /// For certified applications, `memory_limit` applies separately to each
+    /// leaf; it is not an aggregate limit. The same bound applies to the
+    /// sibling-pair merges that run on lanes (see
+    /// [`schedule_merge_refine_on_lanes`]). Serial schedules ignore this field.
+    /// All merge-refine `_on_lanes` entries require serial CPU engines
+    /// (`num_threads() == 1`) on every lane when more than one lane is supplied,
+    /// regardless of this limit. A single lane may use a threaded engine.
+    pub max_parallel_leaf_applications: Option<NonZeroUsize>,
+    /// Optional maximum output-prefix depth per coordinate group, default `None`.
+    ///
+    /// Input sibling merges continue through `output_depth`; after an axis
+    /// reaches this cap, later levels merge its input siblings within the same
+    /// output region. In [`MergePolicy::Tolerance`] mode, every eligible axis
+    /// is forced through the cap, even if an adaptive probe would keep it
+    /// unsplit. For two coordinate groups, `Some(2)` creates at most sixteen
+    /// depth-two regions (or fewer when `output_regions` filters them), then
+    /// continues merging inside those regions.
+    pub output_split_depth: Option<usize>,
 }
 
 /// How [`schedule_merge_refine`] applies the operator to each input leaf, and
 /// which application error it charges.
 ///
 /// The choice is explicit because the charged error means different things:
-/// nothing (exact), a measured difference (measured), or a proved bound
-/// (certified). The schedule never switches between them on its own.
+/// nothing (exact), a measured difference (measured), a proved bound
+/// (certified), or an error measured from an overlap under the caller's
+/// isometry assertion (isometric). The schedule never switches between them on
+/// its own.
 ///
 /// # Examples
 ///
@@ -275,6 +311,25 @@ pub struct MergeRefineOptions<V> {
 ///
 /// let measured = OperatorApplication::Measured(ApplyOptions::<usize>::zipup().with_max_bond_dim(32));
 /// assert!(matches!(measured, OperatorApplication::Measured(_)));
+///
+/// // Fit started from a zip-up capped at bond 8, half of the allowance.
+/// let isometric = OperatorApplication::isometric(
+///     ApplyOptions::<usize>::fit().with_initial_max_bond_dim(8),
+///     0.5,
+/// );
+/// assert!(matches!(
+///     isometric,
+///     OperatorApplication::Isometric { ref options, share, defect }
+///         if share == 0.5 && options.initial_max_bond_dim == Some(8) && defect == 0.0
+/// ));
+///
+/// // The same, for an operator whose `||A^H A - I||_2` is at most 1e-12.
+/// let defective =
+///     OperatorApplication::<usize>::isometric_with_defect(ApplyOptions::fit(), 0.5, 1e-12);
+/// assert!(matches!(
+///     defective,
+///     OperatorApplication::Isometric { defect, .. } if defect == 1e-12
+/// ));
 /// ```
 #[derive(Debug, Clone, Default)]
 pub enum OperatorApplication<V> {
@@ -301,6 +356,59 @@ pub enum OperatorApplication<V> {
     /// the reference, and the measured difference is charged, so this costs a
     /// second application per leaf and needs the exact image in memory.
     Measured(ApplyOptions<V>),
+    /// Fit each leaf, and charge the error measured from the overlap
+    /// `<y | A | x>` plus the caller's bound on the operator's isometry
+    /// defect.
+    ///
+    /// With `m^2 = ||x||^2 + ||y||^2 - 2 Re <y|A|x>`, the error satisfies
+    /// `||A x - y||^2 = m^2 - (||x||^2 - ||A x||^2) <= m^2 + defect ||x||^2`
+    /// whenever `defect >= ||A^H A - I||_2`. Each leaf is charged
+    /// `sqrt(m^2 + defect ||x||^2)`. In an operator product, each pass is
+    /// charged the same way on its own input, and every later factor
+    /// amplifies an earlier pass's error by at most `sqrt(1 + defect)`.
+    ///
+    /// The exact image is never formed: one fit and one overlap contraction
+    /// per attempt, with memory for one block and its environments. `share` of
+    /// the global absolute allowance is split equally over the input leaves as
+    /// their budgets. A leaf that misses its budget is fitted again with a
+    /// tenfold tighter SVD threshold and a doubled zip-up start cap, up to six
+    /// times, before
+    /// [`PartitionedTreeTNError::IsometricBudgetUnreachable`](crate::PartitionedTreeTNError::IsometricBudgetUnreachable)
+    /// is returned.
+    ///
+    /// Requires `SubsetOperatorOptions::unitary = true`, which asserts that
+    /// the operator keeps the state's scale (amplification 1); `defect` is
+    /// the only error term that assertion does not cover. `options.method`
+    /// must be
+    /// [`ContractionMethod::Fit`](tensor4all_treetn::contraction::ContractionMethod::Fit).
+    /// The options must also pass
+    /// [`ApplyOptions::validate`](tensor4all_treetn::ApplyOptions::validate),
+    /// checked before any application.
+    /// The charged error is a measurement, not a proved bound:
+    ///
+    /// - it is exact for the stored operator up to roundoff, but `defect` is
+    ///   the caller's claim: the schedule neither computes nor checks
+    ///   `||A^H A - I||_2`. With `defect = 0` (as from [`Self::isometric`]),
+    ///   how far a compressed operator (for example a Fourier MPO) is from an
+    ///   isometry is not included;
+    /// - the subtraction cancels, so errors below about
+    ///   `sqrt(f64::EPSILON) * ||x||` are not resolved. A roundoff term is
+    ///   charged instead, so a leaf budget near that floor fails rather than
+    ///   passing unmeasured.
+    ///
+    /// Not supported by the uniform scheduler.
+    Isometric {
+        /// Fit options. `initial_max_bond_dim` caps the zip-up start (default
+        /// 8 when neither it nor `max_bond_dim` is set); `svd_policy` defaults
+        /// to a discarded-tail threshold derived from the leaf budget.
+        options: ApplyOptions<V>,
+        /// Fraction of the global allowance given to the application, in
+        /// `(0, 1]`. What is left is all the merges may spend.
+        share: f64,
+        /// The caller's upper bound on `||A^H A - I||_2` for every factor,
+        /// finite and nonnegative; 0 asserts an exact isometry.
+        defect: f64,
+    },
 }
 
 impl<V> OperatorApplication<V> {
@@ -310,6 +418,33 @@ impl<V> OperatorApplication<V> {
         Self::Certified {
             share,
             memory_limit: CertifiedApplyOptions::DEFAULT_MEMORY_LIMIT,
+        }
+    }
+
+    /// Fit application with an overlap-measured error and `share` of the
+    /// allowance, for an exact isometry (`defect = 0`); see
+    /// [`Self::Isometric`] for the isometry assertion it needs.
+    pub fn isometric(options: ApplyOptions<V>, share: f64) -> Self {
+        Self::isometric_with_defect(options, share, 0.0)
+    }
+
+    /// Fit application with an overlap-measured error and `share` of the
+    /// allowance, charging `defect` as the caller's upper bound on
+    /// `||A^H A - I||_2`; see [`Self::Isometric`].
+    pub fn isometric_with_defect(options: ApplyOptions<V>, share: f64, defect: f64) -> Self {
+        Self::Isometric {
+            options,
+            share,
+            defect,
+        }
+    }
+
+    /// The application's share of the allowance, for the truncating
+    /// applications that take one.
+    fn share(&self) -> Option<f64> {
+        match self {
+            Self::Certified { share, .. } | Self::Isometric { share, .. } => Some(*share),
+            Self::Exact | Self::Measured(_) => None,
         }
     }
 }
@@ -354,6 +489,8 @@ impl<V> Default for MergeRefineOptions<V> {
             max_terms: 1 << 20,
             coverage: CoverageContract::default(),
             application: OperatorApplication::Exact,
+            max_parallel_leaf_applications: None,
+            output_split_depth: None,
         }
     }
 }
@@ -389,8 +526,19 @@ pub struct MergeRefineLevelReport {
     /// after it, so a value above zero on such a level is not a divisor it used.
     /// `Some` only in tolerance mode; other policies do not use this forecast.
     pub merging_levels_left: Option<usize>,
-    /// Absolute error allowance reserved for this level; zero in exact mode.
+    /// Absolute error allowance reserved for this level; zero in exact mode,
+    /// including the uniform scheduler's volume merge budget, which reserves no
+    /// L2 allowance (its budget is in `allocated_error_squared`).
     pub allocated_error: f64,
+    /// Absolute squared discarded-weight budget of this level, `cutoff · ‖F‖²`,
+    /// under the uniform scheduler's volume merge budget
+    /// ([`MergeBudget::Volume`]): with
+    /// [`UniformMergeRefineOptions::merge_budget_sites`], the sum of
+    /// `cutoff · ‖F_g‖²` over the budget groups with a planned region at this
+    /// level. Zero for every other policy. It is in squared
+    /// norm units and its rule is best effort, so it bounds neither
+    /// `error_bound` nor `error_bound²`.
+    pub allocated_error_squared: f64,
     /// Retained measured components combined over disjoint output regions in L2.
     pub error_bound: f64,
     /// Allocator's remaining absolute allowance before this level.
@@ -412,6 +560,9 @@ pub struct MergeRefineLevelReport {
     /// candidates not finally retained. Only kept residuals enter `error_bound`.
     pub compressions: usize,
     /// Negligible contributions dropped in executed candidates, including probes.
+    /// Under the uniform scheduler's volume merge budget this counts the output
+    /// regions whose assembled sum had a squared norm within the region's
+    /// volume budget and was dropped as negligible, zero-norm sums included.
     pub dropped_terms: usize,
 }
 
@@ -434,7 +585,7 @@ pub struct MergeRefineLevelReport {
 ///     absolute_tolerance: 0.0,
 ///     error_bound: 0.0,
 ///     merge_policy: MergePolicy::Exact,
-///     application_error_bound: 0.0,
+///     application_error_bound: Some(0.0),
 ///     levels: vec![MergeRefineLevelReport { level: 1, ..Default::default() }],
 ///     level_count: 1,
 ///     applied_operator_count: 2,
@@ -481,15 +632,28 @@ pub struct MergeRefineReport {
     /// bound stays conservative. For [`OperatorApplication::Certified`] the
     /// application error is the sum of the leaves' certified bounds, so it is
     /// proved rather than measured; the rest of the bound is still measured.
-    /// The uniform scheduler leaves Stage 0 leaf operator truncation
-    /// unmeasured (`application_error_bound == 0.0`), so `error_bound` tracks
-    /// only butterfly merge-level truncation error there.
+    /// For [`OperatorApplication::Isometric`] it is the sum of the leaves'
+    /// overlap-measured errors, each with its caller-supplied defect term;
+    /// with `defect = 0` they exclude the operator's own isometry defect.
+    /// Under [`OperatorApplication::Exact`], the uniform scheduler leaves
+    /// Stage 0 leaf operator truncation unmeasured
+    /// (`application_error_bound == None` when Stage 0 truncates, `Some(0.0)`
+    /// when untruncated), so `error_bound` tracks only butterfly merge-level
+    /// truncation error there; under [`OperatorApplication::Certified`], the
+    /// uniform scheduler charges the canonical sum of per-leaf certified
+    /// bounds in `application_error_bound` (`Some(bound)`) and includes it in
+    /// `error_bound`.
     pub error_bound: f64,
     /// Policy selected for this run.
     pub merge_policy: MergePolicy,
     /// Original leaf-application bound, charged once before output restriction.
-    /// Together with the sum of `levels[*].error_bound`, gives `error_bound`.
-    pub application_error_bound: f64,
+    ///
+    /// - `Some(bound)` when the application error is measured, certified, or
+    ///   exact/untruncated (`Some(0.0)`). Together with the sum of
+    ///   `levels[*].error_bound`, this gives `error_bound`.
+    /// - `None` when Stage 0 truncates without measuring its application error
+    ///   (the uniform scheduler with active [`UniformMergeRefineOptions::truncation`]).
+    pub application_error_bound: Option<f64>,
     /// One record per executed level, in execution order. Exact mode records
     /// zero allocations; tolerance mode exposes unused allowance carried forward.
     pub levels: Vec<MergeRefineLevelReport>,
@@ -509,8 +673,12 @@ pub struct MergeRefineReport {
     /// Contributions dropped in executed candidates, including discarded probes.
     /// Only the retained candidate's dropped norms enter `error_bound`.
     pub dropped_terms: usize,
-    /// Sum of norms dropped in executed work, including discarded probes.
-    /// This diagnostic is not added directly to `error_bound`.
+    /// Norms dropped in executed work, including discarded probes, summed;
+    /// under the uniform scheduler's volume merge budget the dropped output
+    /// regions are disjoint, so each region's exact norm or certified upper
+    /// bound combines in quadrature (`sqrt(Σ norm²)`), preserving
+    /// `actual_error <= error_bound`. This diagnostic is not added directly to
+    /// `error_bound`.
     pub dropped_error: f64,
     /// Merged items that probed truncation under the selected policy.
     pub compression_attempts: usize,
@@ -894,6 +1062,69 @@ where
         &self.report
     }
 
+    /// Set the reported accumulated error bound (for example, when combining
+    /// per-pass bounds across sequential uniform transform passes).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::collections::HashMap;
+    /// # use tensor4all_core::{DynIndex, IdxTensor};
+    /// # use tensor4all_partitionedtreetn::{
+    /// #     reconstruction::*, PartitionedTreeTN, Projector, SubDomainTreeTN,
+    /// # };
+    /// # use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+    /// # use tensor4all_tensorbackend::CpuEngine;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let mut result = one_bit_identity_result()?;
+    /// result.set_error_bound(1e-6);
+    /// assert_eq!(result.report().error_bound, 1e-6);
+    /// # Ok(())
+    /// # }
+    /// #
+    /// # fn one_bit_identity_result(
+    /// # ) -> Result<MergeRefineResult<usize>, Box<dyn std::error::Error>> {
+    /// # let site = DynIndex::new_dyn(2);
+    /// # let tree = TreeTN::from_tensors(
+    /// #     vec![IdxTensor::from_dense(vec![site.clone()], vec![3.0, 4.0])?],
+    /// #     vec![0usize],
+    /// # )?;
+    /// # let leaf = |value: usize| -> Result<SubDomainTreeTN, Box<dyn std::error::Error>> {
+    /// #     Ok(SubDomainTreeTN::from_treetn(tree.clone())?
+    /// #         .project(&Projector::from_pairs([(site.clone(), value)])?)?
+    /// #         .ok_or("zero leaf")?)
+    /// # };
+    /// # let preimage = ReconstructionTarget::from_partition(
+    /// #     &PartitionedTreeTN::from_subdomains(vec![leaf(0)?, leaf(1)?])?,
+    /// #     &mut CpuEngine::serial(),
+    /// # )?;
+    /// # let (internal_input, internal_output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// # let mpo = TreeTN::from_tensors(
+    /// #     vec![IdxTensor::from_dense(
+    /// #         vec![internal_input.clone(), internal_output.clone()],
+    /// #         vec![1.0, 0.0, 0.0, 1.0],
+    /// #     )?],
+    /// #     vec![0usize],
+    /// # )?;
+    /// # let mut input = HashMap::new();
+    /// # input.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_input });
+    /// # let mut output = HashMap::new();
+    /// # output.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_output });
+    /// # Ok(schedule_merge_refine(
+    /// #     &preimage,
+    /// #     &0,
+    /// #     &LinearOperator::new(mpo, input, output),
+    /// #     std::slice::from_ref(&site),
+    /// #     &SubsetOperatorOptions { unitary: true },
+    /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
+    /// #     &MergeRefineOptions::default(), &mut CpuEngine::serial(),
+    /// # )?)
+    /// # }
+    /// ```
+    pub fn set_error_bound(&mut self, error_bound: f64) {
+        self.report.error_bound = error_bound;
+    }
+
     /// Consume a fully refined result as a strict partition.
     ///
     /// # Errors
@@ -1115,7 +1346,7 @@ fn same_index_multiset(left: &[DynIndex], right: &[DynIndex]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let mut counts: std::collections::HashMap<&DynIndex, isize> = std::collections::HashMap::new();
+    let mut counts: rustc_hash::FxHashMap<&DynIndex, isize> = rustc_hash::FxHashMap::default();
     for index in left {
         *counts.entry(index).or_insert(0) += 1;
     }
@@ -1334,11 +1565,25 @@ impl ScheduleGeometry {
     /// of its own: the region key carries it. An axis whose output bits are all
     /// fixed is exhausted rather than stopped, and the length test skips it.
     fn refining_axes(&self, key: &OutputKey, level: usize) -> Vec<usize> {
+        self.refining_axes_with_cap(key, level, None)
+    }
+
+    /// The axes that still have an output bit to fix at `level`, optionally
+    /// capped by the requested output split depth.
+    fn refining_axes_with_cap(
+        &self,
+        key: &OutputKey,
+        level: usize,
+        split_cap: Option<usize>,
+    ) -> Vec<usize> {
         self.axes
             .iter()
             .enumerate()
             .filter(|(axis_index, axis)| {
-                level <= axis.outputs.len() && key.prefix[*axis_index].0 + 1 == level
+                let depth = key.prefix[*axis_index].0;
+                level <= axis.outputs.len()
+                    && depth + 1 == level
+                    && split_cap.is_none_or(|cap| depth < cap)
             })
             .map(|(axis_index, _)| axis_index)
             .collect()
@@ -1633,9 +1878,17 @@ fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
 /// [`PartitionedTreeTNError::InvalidOptions`]
 /// again when the measured application error of
 /// [`OperatorApplication::Measured`] already exceeds the allowance, for a
-/// [`OperatorApplication::Certified`] share outside `(0, 1]`, for a certified
-/// application on a state that is not a chain, and for a certified leaf that
-/// cannot meet its budget even at full rank;
+/// [`OperatorApplication::Certified`] or [`OperatorApplication::Isometric`]
+/// share outside `(0, 1]`, for a certified application on a state that is not a
+/// chain, for a certified leaf that cannot meet its budget even at full rank,
+/// and for an isometric application whose options are not Fit, whose
+/// `defect` is negative or not finite, or whose subset is not declared unitary;
+/// [`PartitionedTreeTNError::TreeTN`], before any application, when an
+/// isometric application's [`ApplyOptions`] fail
+/// [`ApplyOptions::validate`] (a zero bond cap or an invalid SVD threshold);
+/// [`PartitionedTreeTNError::IsometricBudgetUnreachable`] when an isometric
+/// leaf misses its budget after its retries, or before any fit when its
+/// defect term alone exceeds that budget;
 /// [`PartitionedTreeTNError::RefinementTooLarge`] when the varying spectator
 /// coordinate grid exceeds the work or term limit (before tensor operations);
 /// [`PartitionedTreeTNError::ResourceLimit`] when its refined leaf count exceeds
@@ -1756,7 +2009,7 @@ where
         &'a LinearOperator<IdxTensor, OperatorV>,
         &'a SubsetOperatorOptions,
     ),
-    CertifiedProduct(
+    Product(
         &'a [(&'a LinearOperator<IdxTensor, OperatorV>, &'a [DynIndex])],
         &'a SubsetOperatorOptions,
     ),
@@ -1776,11 +2029,53 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    schedule_merge_refine_with_execution(
+        preimage,
+        center,
+        operators,
+        selection,
+        tolerance,
+        options,
+        &mut ScheduleExecution::Session(session),
+    )
+}
+
+// INVARIANT: serial and lane routes share this single scheduler implementation.
+#[allow(clippy::too_many_arguments)]
+fn schedule_merge_refine_with_execution<V, OperatorV>(
+    preimage: &ReconstructionTarget<V>,
+    center: &V,
+    operators: SubsetOperators<'_, OperatorV>,
+    selection: &[DynIndex],
+    tolerance: ReconstructionTolerance,
+    options: &MergeRefineOptions<V>,
+    execution_route: &mut ScheduleExecution<'_, '_>,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    OperatorV: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
     validate_tolerance(tolerance)?;
-    if let OperatorApplication::Certified { share, .. } = options.application {
+    if let Some(share) = options.application.share() {
         if !(share > 0.0 && share <= 1.0) {
             return Err(invalid(
-                "the certified application's share of the allowance must lie in (0, 1]",
+                "the certified or isometric application's share of the allowance must lie in (0, 1]",
+            ));
+        }
+    }
+    if let OperatorApplication::Isometric {
+        options: apply_options,
+        defect,
+        ..
+    } = &options.application
+    {
+        validate_isometric_options(apply_options, *defect)?;
+        let subset = match &operators {
+            SubsetOperators::Single(_, subset) | SubsetOperators::Product(_, subset) => subset,
+        };
+        if !subset.unitary {
+            return Err(invalid(
+                "OperatorApplication::Isometric requires SubsetOperatorOptions::unitary = true, which asserts the isometry",
             ));
         }
     }
@@ -1790,6 +2085,14 @@ where
     if output_depth > levels {
         return Err(invalid(
             "output_depth must not exceed the longest coordinate group",
+        ));
+    }
+    if options
+        .output_split_depth
+        .is_some_and(|split_depth| split_depth > levels)
+    {
+        return Err(invalid(
+            "output_split_depth must not exceed the longest coordinate group",
         ));
     }
     // A requested output region is a prefix key. `None` computes every region, so
@@ -1835,7 +2138,7 @@ where
                 absolute_tolerance: absolute_allowance(tolerance, reference_scale)?,
                 error_bound: 0.0,
                 merge_policy: options.merge_policy,
-                application_error_bound: 0.0,
+                application_error_bound: Some(0.0),
                 levels: Vec::new(),
                 level_count: 0,
                 applied_operator_count: 0,
@@ -1876,27 +2179,109 @@ where
             memory_limit: *memory_limit,
             tolerance,
         },
+        OperatorApplication::Isometric {
+            options: apply_options,
+            share,
+            defect,
+        } => LeafApplication::Isometric {
+            options: apply_options,
+            share: *share,
+            defect: *defect,
+            tolerance,
+        },
     };
-    let prepared = match operators {
-        SubsetOperators::Single(operator, subset) => preimage.prepare_subset_images_on_session(
-            center,
-            operator,
-            selection,
-            subset,
-            application,
-            session,
-        )?,
-        SubsetOperators::CertifiedProduct(factors, subset) => preimage
-            .prepare_certified_product_images_on_session(
+    let prepared = match (&mut *execution_route, operators) {
+        (ScheduleExecution::Session(session), SubsetOperators::Single(operator, subset)) => {
+            preimage.prepare_subset_images_on_session(
+                center,
+                operator,
+                selection,
+                subset,
+                application,
+                session,
+            )?
+        }
+        (ScheduleExecution::Session(session), SubsetOperators::Product(factors, subset)) => {
+            preimage.prepare_product_images_on_session(
                 center,
                 factors,
                 selection,
                 subset,
                 application,
                 session,
+            )?
+        }
+        (ScheduleExecution::Lanes(lanes), SubsetOperators::Single(operator, subset)) => preimage
+            .prepare_subset_images_on_lanes(
+                center,
+                operator,
+                selection,
+                subset,
+                application,
+                options.max_parallel_leaf_applications,
+                lanes,
+            )?,
+        (ScheduleExecution::Lanes(lanes), SubsetOperators::Product(factors, subset)) => preimage
+            .prepare_product_images_on_lanes(
+                center,
+                factors,
+                selection,
+                subset,
+                application,
+                options.max_parallel_leaf_applications,
+                lanes,
             )?,
     };
-    let execution = &mut MergeExecution::Session(session);
+    let finish = ScheduleFinish {
+        prepared,
+        geometry,
+        wanted,
+        leaf_count,
+        output_depth,
+        tolerance_plans,
+    };
+    match execution_route {
+        ScheduleExecution::Session(session) => {
+            let mut execution = MergeExecution::Session(session);
+            finish_merge_refine(finish, center, tolerance, options, &mut execution)
+        }
+        ScheduleExecution::Lanes(lanes) => {
+            let mut execution = MergeExecution::Lanes(lanes);
+            finish_merge_refine(finish, center, tolerance, options, &mut execution)
+        }
+    }
+}
+
+struct ScheduleFinish<V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    prepared: super::target::PreparedImages<V>,
+    geometry: ScheduleGeometry,
+    wanted: Option<Vec<InputKey>>,
+    leaf_count: usize,
+    output_depth: usize,
+    tolerance_plans: Option<Vec<tolerance::Plan>>,
+}
+
+fn finish_merge_refine<V>(
+    finish: ScheduleFinish<V>,
+    center: &V,
+    tolerance: ReconstructionTolerance,
+    options: &MergeRefineOptions<V>,
+    execution: &mut MergeExecution<'_, '_>,
+) -> Result<MergeRefineResult<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let ScheduleFinish {
+        prepared,
+        geometry,
+        wanted,
+        leaf_count,
+        output_depth,
+        tolerance_plans,
+    } = finish;
     let super::target::PreparedImages { images, scale } = prepared;
     let allowance = absolute_allowance(tolerance, scale)?;
     // Live output regions, keyed by their prefix value, each holding one item per
@@ -2042,7 +2427,11 @@ where
                     options,
                     share,
                 };
-                let axes = geometry.refining_axes(&region, level_index);
+                let axes = geometry.refining_axes_with_cap(
+                    &region,
+                    level_index,
+                    options.output_split_depth,
+                );
                 if axes.is_empty() {
                     // Every axis has stopped refining or fixed all of its output bits,
                     // so the region keeps its output key and runs the merge half of the
@@ -2207,6 +2596,7 @@ where
             level: level_index,
             merging_levels_left: tolerance_plan.map(|plan| plan.merging_levels_left),
             allocated_error,
+            allocated_error_squared: 0.0,
             error_bound: retained_bound,
             remaining_before,
             remaining_after: remaining,
@@ -2264,7 +2654,7 @@ where
         absolute_tolerance: allowance,
         error_bound,
         merge_policy: options.merge_policy,
-        application_error_bound: application_error,
+        application_error_bound: Some(application_error),
         levels: level_reports,
         level_count: output_depth,
         applied_operator_count,
@@ -2724,6 +3114,25 @@ struct MergeCounters {
 }
 
 impl MergeCounters {
+    /// Combine one independently executed candidate in canonical order.
+    fn merge_parallel(&mut self, other: Self) -> Result<()> {
+        self.additions = checked_add(self.additions, other.additions)?;
+        self.dropped_terms = checked_add(self.dropped_terms, other.dropped_terms)?;
+        self.dropped_error = finite(self.dropped_error + other.dropped_error)?;
+        self.projections = checked_add(self.projections, other.projections)?;
+        self.compression_attempts =
+            checked_add(self.compression_attempts, other.compression_attempts)?;
+        self.compressions = checked_add(self.compressions, other.compressions)?;
+        self.peak_work_items = self.peak_work_items.max(other.peak_work_items);
+        self.max_transient_bond_dim = self
+            .max_transient_bond_dim
+            .max(other.max_transient_bond_dim);
+        self.refined_regions = checked_add(self.refined_regions, other.refined_regions)?;
+        self.stopped_regions = checked_add(self.stopped_regions, other.stopped_regions)?;
+        self.pruned_regions = checked_add(self.pruned_regions, other.pruned_regions)?;
+        Ok(())
+    }
+
     /// Count only the selected refinement, never its discarded probes.
     fn record_refinement(&mut self, axes: usize, kept_children: usize) -> Result<()> {
         // INVARIANT: ScheduleGeometry::new accepts fewer than usize::BITS
@@ -2771,15 +3180,19 @@ where
     }
 }
 
+mod parallel;
 mod product;
 mod spectators;
 mod tolerance;
 mod uniform;
 
-pub use product::schedule_merge_refine_certified_product;
+pub use parallel::schedule_merge_refine_on_lanes;
+use parallel::ScheduleExecution;
+
+pub use product::{schedule_merge_refine_product, schedule_merge_refine_product_on_lanes};
 
 pub use uniform::{
-    schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes,
+    schedule_merge_refine_uniform, schedule_merge_refine_uniform_on_lanes, AxisOrder, MergeBudget,
     UniformMergeRefineOptions,
 };
 

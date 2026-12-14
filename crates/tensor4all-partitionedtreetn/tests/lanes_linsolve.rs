@@ -20,9 +20,11 @@ use tenferro_cpu::CpuEngine;
 use tensor4all_core::krylov::{CgOptions, KrylovError};
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorVectorSpace};
 use tensor4all_partitionedtreetn::{
-    partitioned_linsolve, partitioned_linsolve_on_lanes, LinsolveRoute, PartitionedLinsolveResult,
-    PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
+    partitioned_linsolve, partitioned_linsolve_on_lanes, partitioned_linsolve_on_session,
+    LinsolveRoute, PartitionedLinsolveResult, PartitionedTreeTN, PartitionedTreeTNError, Projector,
+    SubDomainTreeTN,
 };
+use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::{IndexMapping, LinsolveOptions, LocalSolver, ResidualEnrichment, TreeTN};
 
@@ -1688,4 +1690,168 @@ fn partitioned_linsolve_on_lanes_invalid_item_sites_errors() {
         matches!(err, PartitionedTreeTNError::InvalidItemSites { ref index } if *index == s1),
         "expected InvalidItemSites for partially projected site, got {err:?}"
     );
+}
+
+/// A two-patch `PatchLocal` system and its coupled (`GlobalKrylov`) variant
+/// with the same right-hand side.
+struct SessionSolveCase {
+    op_diag: PartitionedTreeTN<usize>,
+    op_coupled: PartitionedTreeTN<usize>,
+    rhs: PartitionedTreeTN<usize>,
+    init: PartitionedTreeTN<usize>,
+    in_map: HashMap<usize, IndexMapping<DynIndex>>,
+    out_map: HashMap<usize, IndexMapping<DynIndex>>,
+    options: LinsolveOptions,
+}
+
+fn session_solve_case() -> SessionSolveCase {
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let s0_in = DynIndex::new_dyn(2);
+    let s0_out = DynIndex::new_dyn(2);
+    let s1_in = DynIndex::new_dyn(2);
+    let s1_out = DynIndex::new_dyn(2);
+    let (in_map, out_map) = make_mappings(&s0, &s1, &s0_in, &s0_out, &s1_in, &s1_out);
+    let m00 = [
+        Complex64::new(0.2, 0.05),
+        Complex64::new(-0.04, 0.06),
+        Complex64::new(0.03, -0.02),
+        Complex64::new(0.15, -0.05),
+    ];
+    let m11 = [
+        Complex64::new(0.18, -0.03),
+        Complex64::new(0.05, 0.02),
+        Complex64::new(-0.02, 0.04),
+        Complex64::new(0.22, 0.01),
+    ];
+    let m01 = [
+        Complex64::new(0.12, -0.04),
+        Complex64::new(0.03, 0.05),
+        Complex64::new(-0.04, 0.01),
+        Complex64::new(0.09, 0.02),
+    ];
+    let op_diag = PartitionedTreeTN::from_subdomains(vec![
+        make_op_block(&s0_out, &s0_in, &s1_out, &s1_in, 0, 0, &m00),
+        make_op_block(&s0_out, &s0_in, &s1_out, &s1_in, 1, 1, &m11),
+    ])
+    .unwrap();
+    let op_coupled = PartitionedTreeTN::from_subdomains(vec![
+        make_op_block(&s0_out, &s0_in, &s1_out, &s1_in, 0, 0, &m00),
+        make_op_block(&s0_out, &s0_in, &s1_out, &s1_in, 1, 1, &m11),
+        make_op_block(&s0_out, &s0_in, &s1_out, &s1_in, 0, 1, &m01),
+    ])
+    .unwrap();
+    let rhs = PartitionedTreeTN::from_subdomains(vec![
+        make_state_patch(
+            &s0,
+            &s1,
+            0,
+            &[Complex64::new(1.0, -0.5), Complex64::new(0.3, 0.2)],
+        ),
+        make_state_patch(
+            &s0,
+            &s1,
+            1,
+            &[Complex64::new(-0.7, 0.1), Complex64::new(0.4, 0.9)],
+        ),
+    ])
+    .unwrap();
+    let init = PartitionedTreeTN::from_subdomains(vec![
+        make_state_patch(&s0, &s1, 0, &[Complex64::new(0.0, 0.0); 2]),
+        make_state_patch(&s0, &s1, 1, &[Complex64::new(0.0, 0.0); 2]),
+    ])
+    .unwrap();
+    let options = LinsolveOptions::default()
+        .with_coefficients(AnyScalar::new_real(1.0), AnyScalar::new_real(-1.0))
+        .with_nfullsweeps(6)
+        .with_gmres_tol(1e-11)
+        .with_convergence_tol(1e-9);
+    SessionSolveCase {
+        op_diag,
+        op_coupled,
+        rhs,
+        init,
+        in_map,
+        out_map,
+        options,
+    }
+}
+
+#[test]
+fn patch_local_on_session_matches_lanes_bit_for_bit_and_serial() {
+    let case = session_solve_case();
+    let mut lanes = make_lanes(2);
+    let on_lanes = partitioned_linsolve_on_lanes(
+        &mut lanes,
+        &case.op_diag,
+        &case.rhs,
+        case.init.clone(),
+        &0usize,
+        case.options.clone(),
+        Some(case.in_map.clone()),
+        Some(case.out_map.clone()),
+        None,
+    )
+    .unwrap();
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let on_session = partitioned_linsolve_on_session(
+        &mut session,
+        &case.op_diag,
+        &case.rhs,
+        case.init.clone(),
+        &0usize,
+        case.options.clone(),
+        Some(case.in_map.clone()),
+        Some(case.out_map.clone()),
+    )
+    .unwrap();
+    assert_eq!(on_session.route, LinsolveRoute::PatchLocal);
+    assert_results_bit_identical(&on_session, &on_lanes, 2);
+
+    let serial = partitioned_linsolve(
+        &case.op_diag,
+        &case.rhs,
+        case.init,
+        &0usize,
+        case.options,
+        Some(case.in_map),
+        Some(case.out_map),
+    )
+    .unwrap();
+    for (projector, distance) in on_session
+        .solution
+        .patch_distances(&serial.solution)
+        .unwrap()
+    {
+        assert!(
+            distance < 1e-10,
+            "patch {projector:?} differs from serial: {distance:e}"
+        );
+    }
+}
+
+#[test]
+fn global_krylov_on_session_is_refused_before_any_solve() {
+    let case = session_solve_case();
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let err = partitioned_linsolve_on_session(
+        &mut session,
+        &case.op_coupled,
+        &case.rhs,
+        case.init,
+        &0usize,
+        case.options,
+        Some(case.in_map),
+        Some(case.out_map),
+    )
+    .unwrap_err();
+    match err {
+        PartitionedTreeTNError::InvalidOptions { operation, reason } => {
+            assert_eq!(operation, "partitioned_linsolve_on_session");
+            assert!(reason.contains("GlobalKrylov"), "{reason}");
+        }
+        other => panic!("expected InvalidOptions, got {other:?}"),
+    }
 }

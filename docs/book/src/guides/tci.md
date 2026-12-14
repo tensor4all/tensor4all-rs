@@ -83,6 +83,16 @@ Custom `GlobalPivotFinder` implementations return
 largest residual the search measured (`0.0` if it measured none).
 `optimize_with_finder` propagates search failures.
 
+`GlobalPivotFinder` also has a provided method, `find_global_pivots_batched`,
+that takes the target as a batch callback too. Its default ignores the batch
+callback and calls `find_global_pivots`, so existing finders keep their
+behavior. `DefaultGlobalPivotFinder` overrides it, and the optimizer calls it
+instead of `find_global_pivots` whenever a batch callback is supplied. Each
+batch is one evaluation step: a walk's start point, or one coordinate scan. The
+result is bit-identical to the point path if the batch callback returns the
+point function's values bit for bit. This changes how the target is called, not
+how fast the search is.
+
 ### Convergence diagnostics
 
 Each half-sweep converts `tolerance` to an absolute threshold using the maximum

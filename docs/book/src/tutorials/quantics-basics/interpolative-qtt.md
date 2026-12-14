@@ -229,3 +229,65 @@ diagnostic text. Their original Rust source/downcast identity is lost. Root
 peers receive the same diagnostic in `FanOut`. The local-lane executor error
 is named `LaneExecution`. Launched regression commands and the transport
 contract are recorded in the [MPI design](https://github.com/tensor4all/tensor4all-rs/blob/main/docs/design/interpolativeqtt-mpi.md).
+
+## Vector-valued functions (`R^D -> T^M`)
+
+When approximating an `M`-component function `f: R^D -> T^M` (real `f64` or
+complex `Complex64`), the `*_vector` constructors avoid building `M` separate
+networks with mismatched patch structures. Every batch callback returns
+`M * n` values in column-major `[M, n]` layout (the external component index
+varies fastest):
+
+- Full-domain QTT constructors (`interpolate_single_scale_vector`,
+  `interpolate_single_scale_nd_vector`, `interpolate_single_scale_sparse_vector`,
+  `interpolate_single_scale_sparse_nd_vector`, `interpolate_multi_scale_vector`,
+  `interpolate_multi_scale_nd_vector`, `interpolate_adaptive_vector`, and
+  `interpolate_adaptive_nd_vector`) return a `VectorInterpolativeQtt` carrying
+  `tree`, `external_index`, and `site_indices`.
+- Patched QTT constructors (`interpolate_patched_nd_vector` and, with the
+  `parallel` feature, `interpolate_patched_nd_vector_on_lanes`) return
+  `Vec<InterpolativePatch>` with a shared `external_index: Some(ext)` across all
+  patches.
+- Piecewise Chebyshev patches (`interpolate_chebyshev_patches_vector` and
+  `interpolate_chebyshev_patches_vector_on_lanes`) store `M * (degree + 1)^D`
+  node values per patch (external index fastest), inherit child node values bit
+  for bit per component, and return `[M, n]` column-major values from
+  `ChebyshevPatches::evaluate`.
+
+In all QTT constructors, the external `DynIndex` of dimension `M` sits in the
+most significant core (node `0`) with fixed index order `(external_index,
+site_indices[0], right_bond)`. SVD compression and `error_estimate` treat the
+external index like any other physical index of that core, with acceptance and
+splitting driven by the worst component's per-value residual. For `M = 1`, the
+vector-valued path reproduces the scalar path bitwise.
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use tensor4all_interpolativeqtt::{
+    interpolate_single_scale_vector, InterpolativeQttOptions,
+};
+use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
+
+let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(1)?);
+let qtt = context.with_session(|exec| {
+    interpolate_single_scale_vector(
+        exec,
+        |xs| xs.iter().flat_map(|&x| [(-x * x).exp(), x * x]).collect(),
+        2,
+        -1.0,
+        1.0,
+        4,
+        10,
+        &InterpolativeQttOptions::default(),
+    )
+})??;
+
+let mut all_indices = vec![qtt.external_index.clone()];
+all_indices.extend(qtt.site_indices.iter().cloned());
+let v0 = qtt.tree.evaluate_point(&all_indices, &[0, 0, 0, 0, 0])?.real();
+let v1 = qtt.tree.evaluate_point(&all_indices, &[1, 0, 0, 0, 0])?.real();
+assert!((v0 - (-1.0_f64).exp()).abs() < 1e-10);
+assert!((v1 - 1.0).abs() < 1e-10);
+# Ok(())
+# }
+```

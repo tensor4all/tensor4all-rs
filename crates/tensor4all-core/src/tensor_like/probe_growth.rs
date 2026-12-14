@@ -1,0 +1,165 @@
+//! Owned growth state handed between adaptive SRC probe-batch steps (#696).
+
+#[cfg(feature = "global-defaults")]
+use super::IncrementalQrState;
+use super::{FactorizeError, FactorizeResult};
+use crate::tensor_index::TensorIndex;
+
+/// A growing probe-batch QR factorization owned by one adaptive SRC loop.
+///
+/// Adaptive SRC grows a sketch `Y = Q R` batch by batch and only needs the
+/// small `R` factor between steps (for its stopping estimate); the `Q`
+/// factor is consumed once, after the last step. [`FactorizeResult`] always
+/// carries a materialized `Q` and is shared by reference, so resuming from it
+/// must copy the whole update state on every step.
+/// `ProbeBatchGrowth` is the owned alternative: each step of
+/// [`TensorFactorizationLike::grow_probe_batch`] consumes the previous growth
+/// value, implementations may keep `Q` inside a private update state instead
+/// of materializing it, and
+/// [`TensorFactorizationLike::finish_probe_batch`] turns the final value into
+/// a [`FactorizeResult`].
+///
+/// [`TensorFactorizationLike::grow_probe_batch`]: crate::TensorFactorizationLike::grow_probe_batch
+/// [`TensorFactorizationLike::finish_probe_batch`]: crate::TensorFactorizationLike::finish_probe_batch
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{
+///     DynIndex, FactorizeResult, IdxTensor, ProbeBatchGrowth, TensorFactorizationLike,
+/// };
+///
+/// let row = DynIndex::new_dyn(1);
+/// let bond = DynIndex::new_bond(1).unwrap();
+/// let left = IdxTensor::from_dense(vec![row.clone(), bond.clone()], vec![1.0]).unwrap();
+/// let right = IdxTensor::from_dense(vec![bond.clone()], vec![2.0]).unwrap();
+/// let growth = ProbeBatchGrowth::from_factorization(FactorizeResult::new(
+///     left, right, bond, None, 1,
+/// ));
+/// assert_eq!(growth.rank, 1);
+/// assert!(growth.left().is_some());
+/// let finished = IdxTensor::finish_probe_batch(growth, &[row]).unwrap();
+/// assert_eq!(finished.left.to_vec::<f64>().unwrap(), vec![1.0]);
+/// assert_eq!(finished.right.to_vec::<f64>().unwrap(), vec![2.0]);
+/// ```
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ProbeBatchGrowth<T: TensorIndex> {
+    /// Small `R` factor of the current sketch, indexed by
+    /// `[bond_index, batch]`.
+    pub right: T,
+    /// Bond index connecting the (possibly not yet materialized) `Q` factor
+    /// and [`Self::right`].
+    pub bond_index: T::Index,
+    /// Current rank of the factorization (dimension of `bond_index`).
+    pub rank: usize,
+    /// The materialized `Q` factor, or `None` while it lives only inside the
+    /// private update state.
+    left: Option<T>,
+    #[cfg(feature = "global-defaults")]
+    incremental_qr_state: Option<IncrementalQrState>,
+}
+
+impl<T: TensorIndex> ProbeBatchGrowth<T> {
+    /// Wrap a complete factorization as a growth value.
+    ///
+    /// The left factor stays materialized, so
+    /// [`TensorFactorizationLike::finish_probe_batch`](crate::TensorFactorizationLike::finish_probe_batch)
+    /// returns `result` unchanged. Any private incremental update state carried
+    /// by `result` is kept for the next growth step.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, FactorizeResult, IdxTensor, ProbeBatchGrowth};
+    ///
+    /// let bond = DynIndex::new_bond(1).unwrap();
+    /// let left = IdxTensor::from_dense(vec![bond.clone()], vec![1.0]).unwrap();
+    /// let right = IdxTensor::from_dense(vec![bond.clone()], vec![3.0]).unwrap();
+    /// let growth = ProbeBatchGrowth::from_factorization(FactorizeResult::new(
+    ///     left, right, bond, None, 1,
+    /// ));
+    /// assert_eq!(growth.right.to_vec::<f64>().unwrap(), vec![3.0]);
+    /// assert_eq!(growth.left().unwrap().to_vec::<f64>().unwrap(), vec![1.0]);
+    /// ```
+    pub fn from_factorization(result: FactorizeResult<T>) -> Self {
+        #[cfg(feature = "global-defaults")]
+        let (result, incremental_qr_state) = result.take_incremental_qr_state();
+        Self {
+            right: result.right,
+            bond_index: result.bond_index,
+            rank: result.rank,
+            left: Some(result.left),
+            #[cfg(feature = "global-defaults")]
+            incremental_qr_state,
+        }
+    }
+
+    /// Return the materialized left (`Q`) factor, or `None` while the
+    /// implementation keeps it inside its private update state.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, FactorizeResult, IdxTensor, ProbeBatchGrowth};
+    ///
+    /// let bond = DynIndex::new_bond(1).unwrap();
+    /// let left = IdxTensor::from_dense(vec![bond.clone()], vec![1.0]).unwrap();
+    /// let right = IdxTensor::from_dense(vec![bond.clone()], vec![3.0]).unwrap();
+    /// let growth = ProbeBatchGrowth::from_factorization(FactorizeResult::new(
+    ///     left, right, bond, None, 1,
+    /// ));
+    /// assert_eq!(growth.left().unwrap().to_vec::<f64>().unwrap(), vec![1.0]);
+    /// ```
+    pub fn left(&self) -> Option<&T> {
+        self.left.as_ref()
+    }
+
+    /// Convert a growth value whose left factor is materialized back into a
+    /// [`FactorizeResult`], keeping any private update state attached.
+    pub(crate) fn into_materialized(self) -> Result<FactorizeResult<T>, FactorizeError> {
+        let Some(left) = self.left else {
+            return Err(FactorizeError::UnsupportedStorage(
+                "probe-batch growth keeps its left factor in an update state this tensor type cannot materialize",
+            ));
+        };
+        let result = FactorizeResult::new(left, self.right, self.bond_index, None, self.rank);
+        #[cfg(feature = "global-defaults")]
+        let result = match self.incremental_qr_state {
+            Some(state) => result.with_incremental_qr_state(state),
+            None => result,
+        };
+        Ok(result)
+    }
+
+    /// A growth value whose left factor lives only in `state`.
+    #[cfg(feature = "global-defaults")]
+    pub(crate) fn deferred(
+        right: T,
+        bond_index: T::Index,
+        rank: usize,
+        state: IncrementalQrState,
+    ) -> Self {
+        Self {
+            right,
+            bond_index,
+            rank,
+            left: None,
+            incremental_qr_state: Some(state),
+        }
+    }
+
+    /// Split off the private update state, leaving the rest of the value.
+    #[cfg(feature = "global-defaults")]
+    pub(crate) fn take_incremental_qr_state(mut self) -> (Self, Option<IncrementalQrState>) {
+        let state = self.incremental_qr_state.take();
+        (self, state)
+    }
+
+    /// Re-attach a private update state.
+    #[cfg(feature = "global-defaults")]
+    pub(crate) fn with_incremental_qr_state(mut self, state: IncrementalQrState) -> Self {
+        self.incremental_qr_state = Some(state);
+        self
+    }
+}

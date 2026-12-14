@@ -84,6 +84,7 @@ impl TolerancePolicy {
 /// assert_eq!(options.max_sweeps, 20);
 /// assert!(options.scale_tolerance);
 /// assert_eq!(options.traversal_strategy, TreeAciTraversalStrategy::MinimumRetracingWalk);
+/// assert!(!options.retain_pivots);
 /// ```
 #[derive(Clone, Debug)]
 pub struct TreeAciOptions<V: TreeAciNode> {
@@ -313,6 +314,33 @@ pub struct TreeAciOptions<V: TreeAciNode> {
     pub max_working_bytes: usize,
     /// Edge traversal strategy. Default: continuous minimum-retracing walk.
     pub traversal_strategy: TreeAciTraversalStrategy,
+    /// Experimental: whether a local update also offers the edge's current
+    /// pivots as candidates. Default: `false`.
+    ///
+    /// A local update searches the rows formed by the source node's local
+    /// coordinate times its other bonds' candidate sets, and the columns
+    /// formed the same way on the target node. Once a neighbouring update has
+    /// replaced one of those candidate sets, an edge's own current pivots can
+    /// fall outside that grid, and the update can then lose them. With this
+    /// option they are appended as extra rows and columns of the search, after
+    /// the grid, as `TensorCrossInterpolation.jl` does with its previous pivot
+    /// sets when nesting is not strict (#1273). Retained pivots already in the
+    /// grid are not repeated.
+    ///
+    /// The extra rows and columns only take part in the pivot search: the
+    /// stored cores keep the grid's rows and columns. Their frames are already
+    /// stored, so each costs one operator evaluation per entry of its row or
+    /// column and no extra contraction. They count toward
+    /// [`Self::max_candidate_rows`], [`Self::max_candidate_cols`], and
+    /// [`Self::max_local_matrix_elements`].
+    ///
+    /// Known limitation, and the reason it is off by default: a pivot chosen
+    /// among the retained rows or columns is not a row or column of the core
+    /// written for it, so the bond leaves the pivot basis that later commits
+    /// and the returned tree otherwise keep (#1449, #1450). The approximation
+    /// stays a valid interpolation of the sampled local matrices, but the
+    /// returned tree is then not guaranteed to be in the pivot basis.
+    pub retain_pivots: bool,
 }
 
 impl<V: TreeAciNode> Default for TreeAciOptions<V> {
@@ -341,6 +369,7 @@ impl<V: TreeAciNode> Default for TreeAciOptions<V> {
             max_sample_arena_bytes: 256 << 20,
             max_working_bytes: 512 << 20,
             traversal_strategy: TreeAciTraversalStrategy::default(),
+            retain_pivots: false,
         }
     }
 }
@@ -374,6 +403,7 @@ impl<V: TreeAciNode> TreeAciOptions<V> {
             max_sample_arena_bytes,
             max_working_bytes,
             traversal_strategy,
+            retain_pivots,
             initial_guess: _,
             root: _,
         } = self;
@@ -399,6 +429,7 @@ impl<V: TreeAciNode> TreeAciOptions<V> {
             max_sample_arena_bytes: *max_sample_arena_bytes,
             max_working_bytes: *max_working_bytes,
             traversal_strategy: *traversal_strategy,
+            retain_pivots: *retain_pivots,
             initial_guess: None,
             root: None,
         }

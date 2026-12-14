@@ -1676,6 +1676,13 @@ fn admission_refuses_ad_and_diag_on_add_axpby_scale_conj() {
                 ..
             })
         ));
+        assert!(matches!(
+            bad.conj_on_session(&mut sess),
+            Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "conj_on_session",
+                ..
+            })
+        ));
     }
 
     // Valid dense implicit-identity patch preserves content_digest().is_some() after all total ops.

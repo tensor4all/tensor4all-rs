@@ -678,7 +678,7 @@ where
                 })?;
         let replace_started = tdvp_profile_enabled().then(Instant::now);
         state
-            .replace_tensor(node_idx, evolved)
+            .replace_tensor_preserving_gauge(node_idx, evolved)
             .map_err(|source| TdvpError::Algorithm {
                 context: "TDVP failed to replace one-site tensor",
                 source: anyhow::Error::new(source),

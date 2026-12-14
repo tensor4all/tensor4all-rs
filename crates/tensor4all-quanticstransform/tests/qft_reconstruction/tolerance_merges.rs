@@ -40,7 +40,8 @@ fn random_input(n_fourier: usize) -> (Vec<DynIndex>, TreeTN<IdxTensor, usize>) {
 pub(super) fn check_levels(report: &MergeRefineReport) {
     assert_eq!(report.levels.len(), report.level_count);
     assert_eq!(report.merge_policy, MergePolicy::Tolerance);
-    let mut remaining = report.absolute_tolerance - report.application_error_bound;
+    let app_bound = report.application_error_bound.unwrap();
+    let mut remaining = report.absolute_tolerance - app_bound;
     for (position, level) in report.levels.iter().enumerate() {
         assert_eq!(level.level, position + 1);
         assert!(level.merging_levels_left.is_some());
@@ -58,8 +59,7 @@ pub(super) fn check_levels(report: &MergeRefineReport) {
         report
             .levels
             .iter()
-            .fold(report.application_error_bound, |total, level| total
-                + level.error_bound),
+            .fold(app_bound, |total, level| total + level.error_bound),
         report.error_bound
     );
     assert!(
@@ -377,7 +377,7 @@ fn tolerance_merges_charge_application_before_the_level_budget() {
         )
         .unwrap();
         let report = result.report();
-        assert!(report.application_error_bound > 0.0);
+        assert!(report.application_error_bound.unwrap() > 0.0);
         if policy == MergePolicy::Tolerance {
             check_levels(report);
         } else {
@@ -388,7 +388,7 @@ fn tolerance_merges_charge_application_before_the_level_budget() {
         }
         assert_eq!(
             report.levels[0].remaining_before,
-            report.absolute_tolerance - report.application_error_bound
+            report.absolute_tolerance - report.application_error_bound.unwrap()
         );
         for level in &report.levels {
             assert_eq!(

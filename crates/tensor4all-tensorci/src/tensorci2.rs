@@ -4,7 +4,9 @@
 //! more efficient convergence. It supports batch evaluation of function
 //! values through an explicit batch function parameter.
 
-use crate::error::{validate_nonnegative_finite, validate_positive, Result, TCIError};
+use crate::error::{
+    callback_length_mismatch, validate_nonnegative_finite, validate_positive, Result, TCIError,
+};
 use crate::globalpivot::{DefaultGlobalPivotFinder, GlobalPivotFinder, GlobalPivotSearchInput};
 use rand::SeedableRng;
 use rustc_hash::FxHasher;
@@ -14,8 +16,8 @@ use std::hash::BuildHasherDefault;
 use tensor4all_core::legacy::solve_matrix;
 use tensor4all_core::{
     matrix_luci_factors_from_blocks_seeded, matrix_luci_factors_from_matrix_owned,
-    matrix_luci_factors_from_matrix_owned_on_session, MatrixLuciFactors, MatrixLuciScalar,
-    MultiIndex, RrLUOptions, Scalar,
+    matrix_luci_factors_from_matrix_owned_on_session, DenseBudgetError, DenseElementBudget,
+    MatrixLuciFactors, MatrixLuciScalar, MultiIndex, RrLUOptions, Scalar,
 };
 use tensor4all_simplett::{tensor3_zeros, SimpleTensorTrain, TTScalar, Tensor3, Tensor3Ops};
 use tensor4all_tensorbackend::invariant_violated;
@@ -179,6 +181,16 @@ pub struct TCI2Options {
     /// random stream. Disable it to keep a run's evaluation count and random
     /// draw count unchanged; `cleanup_error` is then `None`, not zero.
     pub report_cleanup_error: bool,
+    /// Element-count budget for the dense `|I| × |J|` candidate matrix built by
+    /// [`PivotSearchStrategy::Full`] (default: [`DenseElementBudget::default`]).
+    ///
+    /// Checked before allocating the candidate index lists or evaluating the
+    /// matrix; an oversized bond fails with [`TCIError::DenseBudget`]. Units
+    /// are candidate entries (`|I| × |J|`). [`PivotSearchStrategy::Rook`] does
+    /// not materialize the full matrix and is not bounded by this budget. Keep
+    /// the default unless you need a tighter bound or intentionally allow a
+    /// larger full-search matrix.
+    pub dense_budget: DenseElementBudget,
 }
 
 impl TCI2Options {
@@ -225,6 +237,7 @@ impl Default for TCI2Options {
             tol_margin_global_search: 10.0,
             seed: None,
             report_cleanup_error: true,
+            dense_budget: DenseElementBudget::default(),
         }
     }
 }
@@ -929,8 +942,10 @@ where
     /// # Errors
     ///
     /// Returns [`TCIError::InvalidConfiguration`] for invalid tolerances, iteration/history limits, or an
-    /// invalid optional bond dimension, and [`TCIError::InvalidOperation`], [`TCIError::MatrixCIError`], or
-    /// [`TCIError::SimpleTensorTrain`] when a candidate matrix, site layout, factorization, or solve fails.
+    /// invalid optional bond dimension, [`TCIError::DenseBudget`] when a [`PivotSearchStrategy::Full`]
+    /// candidate matrix exceeds [`TCI2Options::dense_budget`], and [`TCIError::InvalidOperation`],
+    /// [`TCIError::MatrixCIError`], or [`TCIError::SimpleTensorTrain`] when a candidate matrix, site
+    /// layout, factorization, or solve fails.
     pub fn sweep2site<F, B>(
         &mut self,
         f: &F,
@@ -1777,7 +1792,15 @@ fn convergence_criterion(
 /// * `batched_f` -- Optional batch evaluation function for efficiency.
 ///
 ///   Takes `&[Vec<usize>]` and returns `Vec<T>`. Pass `None` to use
-///   element-wise evaluation only.
+///   element-wise evaluation only. When supplied, it also receives the global
+///   pivot search's batches, as defined on
+///   [`GlobalPivotFinder::find_global_pivots_batched`]. It must return `f`'s
+///   values bit for bit for the results to be identical, and the caller may
+///   evaluate batches on any number of threads. This changes how the target
+///   is called, not how fast the search is; through
+///   [`crossinterpolate2_matrix`], the `MatrixSamplingStats` counters
+///   `source_points`, `entry_requests` and `cache_hits` may differ from the
+///   point path only when the cache is at its byte limit.
 /// * `local_dims` -- Number of values each index can take. Must have at
 ///
 ///   least 2 elements (TCI requires at least 2 sites).
@@ -1799,7 +1822,9 @@ fn convergence_criterion(
 ///
 /// Returns [`TCIError::InvalidConfiguration`] for invalid algorithm options,
 /// [`TCIError::DimensionMismatch`] if `local_dims` has fewer than 2 elements,
-/// or [`TCIError::InvalidPivot`] if all initial pivots evaluate to zero.
+/// [`TCIError::InvalidPivot`] if all initial pivots evaluate to zero, or
+/// [`TCIError::DenseBudget`] when a [`PivotSearchStrategy::Full`] candidate
+/// matrix exceeds [`TCI2Options::dense_budget`].
 ///
 /// # Examples
 ///
@@ -1862,10 +1887,25 @@ where
 /// when the caller needs to control or reproduce the pivot trajectory, for
 /// example by passing a `ChaCha8Rng` with a fixed seed.
 ///
+/// # Batch callback
+///
+/// When `batched_f` is supplied, it also receives the global pivot search's
+/// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
+/// For identical results it must return `f`'s values bit for bit, in input
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
+///
 /// # Errors
 /// Returns [`TCIError::InvalidConfiguration`] for invalid algorithm options,
 /// [`TCIError::DimensionMismatch`] if `local_dims` has fewer than 2 elements,
-/// or [`TCIError::InvalidPivot`] if all initial pivots evaluate to zero.
+/// [`TCIError::InvalidPivot`] if all initial pivots evaluate to zero, or
+/// [`TCIError::DenseBudget`] when a [`PivotSearchStrategy::Full`] candidate
+/// matrix exceeds [`TCI2Options::dense_budget`].
 /// # Examples
 ///
 /// ```
@@ -1921,6 +1961,19 @@ where
 /// The lazy-block pivot path (`matrix_luci_factors_from_blocks`) still uses the compatibility route; a caller
 /// that must keep it off the global session can avoid it, or wait for its session-taking form.
 ///
+/// # Batch callback
+///
+/// When `batched_f` is supplied, it also receives the global pivot search's
+/// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
+/// For identical results it must return `f`'s values bit for bit, in input
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
+///
 /// # Errors
 ///
 /// Returns [`TCIError::InvalidConfiguration`] for invalid tolerances, history limits or search parameters,
@@ -1968,6 +2021,42 @@ where
     B: Fn(&[MultiIndex]) -> Vec<T>,
     R: rand::Rng + ?Sized,
 {
+    let finder = DefaultGlobalPivotFinder::new(
+        options.nsearch,
+        options.max_nglobal_pivot,
+        options.tol_margin_global_search,
+    );
+    crossinterpolate2_with_finder_linalg(
+        f,
+        batched_f,
+        local_dims,
+        initial_pivots,
+        options,
+        finder,
+        rng,
+        linalg,
+    )
+}
+
+/// [`crossinterpolate2_with_rng_linalg`] with the global pivot finder supplied.
+#[allow(clippy::too_many_arguments)]
+fn crossinterpolate2_with_finder_linalg<T, F, B, G, R>(
+    f: F,
+    batched_f: Option<B>,
+    local_dims: Vec<usize>,
+    initial_pivots: Vec<MultiIndex>,
+    options: TCI2Options,
+    finder: G,
+    rng: &mut R,
+    linalg: &mut TciLinalg<'_, '_>,
+) -> Result<TCI2OptimizationResult<T>>
+where
+    T: Scalar + TTScalar + Default + MatrixLuciScalar,
+    F: Fn(&MultiIndex) -> T,
+    B: Fn(&[MultiIndex]) -> Vec<T>,
+    G: GlobalPivotFinder,
+    R: rand::Rng + ?Sized,
+{
     options.validate()?;
     if local_dims.len() < 2 {
         return Err(TCIError::DimensionMismatch {
@@ -1999,12 +2088,6 @@ where
         });
     }
 
-    let finder = DefaultGlobalPivotFinder::new(
-        options.nsearch,
-        options.max_nglobal_pivot,
-        options.tol_margin_global_search,
-    );
-
     optimize_with_finder_with_rng_on_session(tci, f, batched_f, options, finder, rng, linalg)
 }
 
@@ -2019,6 +2102,19 @@ pub(crate) fn seeded_rng(seed: Option<u64>) -> rand_chacha::ChaCha8Rng {
 /// Optimize with a default finder and a caller-owned random stream.
 ///
 /// The compatibility entry: every factor assembly and solve runs through the process-global routes.
+///
+/// # Batch callback
+///
+/// When `batched_f` is supplied, it also receives the global pivot search's
+/// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
+/// For identical results it must return `f`'s values bit for bit, in input
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
 ///
 /// # Errors
 ///
@@ -2056,6 +2152,19 @@ where
 ///
 /// The compatibility entry: every factor assembly and solve runs through the process-global routes.
 ///
+/// # Batch callback
+///
+/// When `batched_f` is supplied, it also receives the global pivot search's
+/// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
+/// For identical results it must return `f`'s values bit for bit, in input
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
+///
 /// # Errors
 ///
 /// Returns [`TCIError::InvalidConfiguration`] for invalid tolerances, history limits or search parameters,
@@ -2092,6 +2201,19 @@ where
 /// Same as [`optimize_with_finder`], but consumes `rng` directly for the global
 /// pivot search instead of deriving a seed for a hidden generator, so a caller
 /// can pin or advance the stream itself.
+///
+/// # Batch callback
+///
+/// When `batched_f` is supplied, it also receives the global pivot search's
+/// batches, as defined on [`GlobalPivotFinder::find_global_pivots_batched`].
+/// For identical results it must return `f`'s values bit for bit, in input
+/// order; the caller may evaluate each batch on any number of threads. When a
+/// search step meets a non-finite residual, the callback has already received
+/// that whole step; the error is the same as without a batch callback. This
+/// changes how the target is called, not how fast the search is. Through
+/// [`crossinterpolate2_matrix`], the counters `source_points`,
+/// `entry_requests` and `cache_hits` of [`MatrixSamplingStats`] may differ
+/// from the point path only when the cache is at its byte limit.
 ///
 /// # Errors
 /// Returns [`TCIError::InvalidConfiguration`] for invalid algorithm options or
@@ -2235,7 +2357,12 @@ where
         // Erase the caller's RNG type once, so the generic pipeline below the
         // public boundary is instantiated a single time.
         let mut stream: &mut R = &mut *rng;
-        let search = finder.find_global_pivots(&input, &f, abs_tol, &mut stream)?;
+        let search = match &batched_f {
+            Some(batched) => {
+                finder.find_global_pivots_batched(&input, &f, batched, abs_tol, &mut stream)?
+            }
+            None => finder.find_global_pivots(&input, &f, abs_tol, &mut stream)?,
+        };
         validate_nonnegative_finite("max_sampled_error", search.max_sampled_error)?;
 
         // Record the larger of the local bond errors and the residual the
@@ -2305,7 +2432,12 @@ where
             j_set: tci.j_set.clone(),
         };
         let mut stream: &mut R = &mut *rng;
-        let search = finder.find_global_pivots(&input, &f, abs_tol, &mut stream)?;
+        let search = match &batched_f {
+            Some(batched) => {
+                finder.find_global_pivots_batched(&input, &f, batched, abs_tol, &mut stream)?
+            }
+            None => finder.find_global_pivots(&input, &f, abs_tol, &mut stream)?,
+        };
         validate_nonnegative_finite("max_sampled_error", search.max_sampled_error)?;
         let measured = errors
             .last()
@@ -2344,6 +2476,64 @@ fn non_empty_or_first(indices: &[usize]) -> Vec<usize> {
     }
 }
 
+const FULL_CANDIDATE_MATRIX_LABEL: &str = "TCI2 Full pivot search candidate matrix (|I| x |J|)";
+
+fn full_candidate_axis_len(
+    base_set: &[MultiIndex],
+    local_dim: usize,
+    extra_set: &[MultiIndex],
+    is_left: bool,
+) -> Option<usize> {
+    let mut len = base_set.len().checked_mul(local_dim)?;
+    for (idx, extra) in extra_set.iter().enumerate() {
+        if extra_set[..idx].iter().any(|prev| prev == extra) {
+            continue;
+        }
+        let in_kron = if is_left {
+            extra.split_last().is_some_and(|(&last, prefix)| {
+                last < local_dim && base_set.iter().any(|base| base.as_slice() == prefix)
+            })
+        } else {
+            extra.split_first().is_some_and(|(&first, suffix)| {
+                first < local_dim && base_set.iter().any(|base| base.as_slice() == suffix)
+            })
+        };
+        if !in_kron {
+            len = len.checked_add(1)?;
+        }
+    }
+    Some(len)
+}
+
+fn check_full_candidate_budget<T: Scalar + TTScalar, B>(
+    tci: &TensorCI2<T>,
+    b: usize,
+    context: &PivotUpdateContext<'_, B>,
+) -> Result<bool> {
+    let i_len =
+        full_candidate_axis_len(&tci.i_set[b], tci.local_dims[b], context.extra_i_set, true);
+    let j_len = full_candidate_axis_len(
+        &tci.j_set[b + 1],
+        tci.local_dims[b + 1],
+        context.extra_j_set,
+        false,
+    );
+    match (i_len, j_len) {
+        (Some(0), _) | (_, Some(0)) => Ok(true),
+        (Some(rows), Some(cols)) => {
+            context
+                .options
+                .dense_budget
+                .check_dims(FULL_CANDIDATE_MATRIX_LABEL, &[rows, cols])?;
+            Ok(false)
+        }
+        (None, _) | (_, None) => Err(DenseBudgetError::Overflow {
+            what: FULL_CANDIDATE_MATRIX_LABEL,
+        }
+        .into()),
+    }
+}
+
 fn update_pivots<T, F, B>(
     tci: &mut TensorCI2<T>,
     b: usize,
@@ -2356,6 +2546,12 @@ where
     F: Fn(&MultiIndex) -> T,
     B: Fn(&[MultiIndex]) -> Vec<T>,
 {
+    if context.options.pivot_search == PivotSearchStrategy::Full
+        && check_full_candidate_budget(tci, b, &context)?
+    {
+        return Ok(());
+    }
+
     // Build combined index sets, including extra sets from history
     let mut i_combined = tci.kronecker_i(b);
     let mut j_combined = tci.kronecker_j(b + 1);
@@ -2377,13 +2573,15 @@ where
     }
 
     let factors = if context.options.pivot_search == PivotSearchStrategy::Full {
-        let matrix_len = i_combined
-            .len()
-            .checked_mul(j_combined.len())
-            .ok_or_else(|| TCIError::InvalidOperation {
-                message: "TensorCI candidate matrix size overflowed usize".to_string(),
-            })?;
-        let mut pi = Matrix::zeros(i_combined.len(), j_combined.len());
+        let matrix_len = context.options.dense_budget.check_dims(
+            FULL_CANDIDATE_MATRIX_LABEL,
+            &[i_combined.len(), j_combined.len()],
+        )?;
+        let mut pi = Matrix::try_zeros(i_combined.len(), j_combined.len()).map_err(|error| {
+            TCIError::InvalidOperation {
+                message: format!("two-site candidate matrix construction failed: {error}"),
+            }
+        })?;
 
         if let Some(batch_fn) = context.batched_f {
             let mut all_indices: Vec<MultiIndex> = Vec::with_capacity(matrix_len);
@@ -2599,14 +2797,6 @@ fn build_full_index(
     let mut full_idx = i_combined[row].clone();
     full_idx.extend(j_combined[col].iter().cloned());
     full_idx
-}
-
-fn callback_length_mismatch(actual: usize, expected: usize) -> TCIError {
-    TCIError::InvalidOperation {
-        message: format!(
-            "batch callback returned {actual} values for {expected} requested entries"
-        ),
-    }
 }
 
 type PanelCache<T> = HashMap<(usize, usize), T, BuildHasherDefault<FxHasher>>;

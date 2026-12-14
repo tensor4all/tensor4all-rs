@@ -3,7 +3,9 @@
 //! their prefix (filter with `<file>::`). Files that install process-global
 //! state stay separate `[[test]]` targets in `Cargo.toml`.
 
+mod batched_global_search;
 mod batched_request_sequence;
+mod dense_budget;
 mod global_pivot_coordinate_search;
 mod issue1358_chain_global_residual;
 mod matrix_cache_layout;

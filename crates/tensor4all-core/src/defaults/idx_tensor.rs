@@ -14,9 +14,24 @@ use num_complex::{Complex32, Complex64};
 use num_traits::Zero;
 use rand::Rng;
 use rand_distr::{Distribution, StandardNormal};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+
+const SMALL_RANK_SET_SCAN_LIMIT: usize = 8;
+
+/// Check whether two index slices represent the same set of indices.
+///
+/// Uses a zero-allocation linear scan when both slices have length `<= 8`,
+/// falling back to `FxHashSet` for larger ranks.
+fn same_index_set(a: &[DynIndex], b: &[DynIndex]) -> bool {
+    if a.len() <= SMALL_RANK_SET_SCAN_LIMIT && b.len() <= SMALL_RANK_SET_SCAN_LIMIT {
+        return a.iter().all(|x| b.contains(x)) && b.iter().all(|y| a.contains(y));
+    }
+    let a_set: FxHashSet<_> = a.iter().collect();
+    let b_set: FxHashSet<_> = b.iter().collect();
+    a_set == b_set
+}
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tenferro::{
@@ -102,8 +117,8 @@ fn note_eager_payload_read() {
 }
 
 thread_local! {
-    static PAIRWISE_CONTRACT_PROFILE_STATE: RefCell<HashMap<&'static str, PairwiseContractProfileEntry>> =
-        RefCell::new(HashMap::new());
+    static PAIRWISE_CONTRACT_PROFILE_STATE: RefCell<FxHashMap<&'static str, PairwiseContractProfileEntry>> =
+        RefCell::new(FxHashMap::default());
 }
 
 fn pairwise_contract_profile_enabled() -> bool {
@@ -294,7 +309,7 @@ pub fn compute_permutation_from_indices(
     };
 
     let mut perm = Vec::with_capacity(new_indices.len());
-    let mut used = std::collections::HashSet::new();
+    let mut used = FxHashSet::default();
 
     for new_idx in new_indices {
         // Find the position of this index in the original indices
@@ -1488,7 +1503,7 @@ impl IdxTensor {
     }
 
     fn canonicalize_axis_classes(axis_classes: &[usize]) -> Vec<usize> {
-        let mut map = std::collections::HashMap::new();
+        let mut map = FxHashMap::default();
         let mut next = 0usize;
         axis_classes
             .iter()
@@ -1703,7 +1718,7 @@ impl IdxTensor {
             rhs_contracted[axis] = true;
         }
 
-        let mut root_to_class = std::collections::HashMap::new();
+        let mut root_to_class = FxHashMap::default();
         let mut next_class = 0usize;
         let mut axis_classes = Vec::with_capacity(
             lhs_axis_classes
@@ -1900,11 +1915,14 @@ impl IdxTensor {
         Ok(())
     }
 
-    pub(crate) fn operand_indices_for_contraction(&self, conjugate: bool) -> Vec<DynIndex> {
+    pub(crate) fn operand_indices_for_contraction(
+        &self,
+        conjugate: bool,
+    ) -> std::borrow::Cow<'_, [DynIndex]> {
         if conjugate {
-            self.indices.iter().map(|index| index.conj()).collect()
+            std::borrow::Cow::Owned(self.indices.iter().map(|index| index.conj()).collect())
         } else {
-            self.indices.clone()
+            std::borrow::Cow::Borrowed(&self.indices)
         }
     }
 
@@ -2005,7 +2023,7 @@ impl IdxTensor {
     }
 
     fn first_duplicate_pair(values: &[usize]) -> Option<(usize, usize)> {
-        let mut first_axis_by_value = std::collections::HashMap::new();
+        let mut first_axis_by_value = FxHashMap::default();
         for (axis, &value) in values.iter().enumerate() {
             if let Some(&first_axis) = first_axis_by_value.get(&value) {
                 return Some((first_axis, axis));
@@ -3387,7 +3405,8 @@ impl IdxTensor {
         }
 
         let mut selected_axes = Vec::with_capacity(selected_indices.len());
-        let mut seen_axes = HashSet::with_capacity(selected_indices.len());
+        let mut seen_axes =
+            FxHashSet::with_capacity_and_hasher(selected_indices.len(), Default::default());
         for (selected, &position) in selected_indices.iter().zip(positions.iter()) {
             let axis = self
                 .indices
@@ -4974,7 +4993,8 @@ impl IdxTensor {
             retained_pairs.push((pos_a, pos_b));
         }
 
-        let retained_pairs_set: HashSet<(usize, usize)> = retained_pairs.iter().copied().collect();
+        let retained_pairs_set: FxHashSet<(usize, usize)> =
+            retained_pairs.iter().copied().collect();
         let mut contracting_a = Vec::with_capacity(common.len());
         let mut contracting_b = Vec::with_capacity(common.len());
         for &(pos_a, pos_b) in &common {
@@ -5017,10 +5037,10 @@ impl IdxTensor {
         // their first operand position. The permutation is a single dense
         // copy after the batched GEMM and is much cheaper than one einsum per
         // probe column.
-        let contracting_a_set: HashSet<usize> = contracting_a.into_iter().collect();
-        let contracting_b_set: HashSet<usize> = contracting_b.into_iter().collect();
-        let retained_a_set: HashSet<usize> = retained_pairs.iter().map(|&(a, _)| a).collect();
-        let retained_b_set: HashSet<usize> = retained_pairs.iter().map(|&(_, b)| b).collect();
+        let contracting_a_set: FxHashSet<usize> = contracting_a.into_iter().collect();
+        let contracting_b_set: FxHashSet<usize> = contracting_b.into_iter().collect();
+        let retained_a_set: FxHashSet<usize> = retained_pairs.iter().map(|&(a, _)| a).collect();
+        let retained_b_set: FxHashSet<usize> = retained_pairs.iter().map(|&(_, b)| b).collect();
         let mut current_indices = self
             .indices
             .iter()
@@ -5378,10 +5398,7 @@ impl IdxTensor {
         }
 
         // Validate that both tensors have the same set of indices
-        let self_set: HashSet<_> = self.indices.iter().collect();
-        let other_set: HashSet<_> = other.indices.iter().collect();
-
-        if self_set != other_set {
+        if !same_index_set(&self.indices, &other.indices) {
             return Err(
                 anyhow::anyhow!("Index set mismatch: tensors must have the same indices").into(),
             );
@@ -5465,9 +5482,7 @@ impl IdxTensor {
         }
 
         // Validate that both tensors have the same set of indices.
-        let self_set: HashSet<_> = self.indices.iter().collect();
-        let other_set: HashSet<_> = other.indices.iter().collect();
-        if self_set != other_set {
+        if !same_index_set(&self.indices, &other.indices) {
             return Err(
                 anyhow::anyhow!("Index set mismatch: tensors must have the same indices").into(),
             );
@@ -5652,18 +5667,16 @@ impl IdxTensor {
     /// assert!((ip.real() - 32.0).abs() < 1e-12);
     /// ```
     pub fn inner_product(&self, other: &Self) -> std::result::Result<AnyScalar, IdxTensorError> {
-        if self.indices.len() == other.indices.len() {
-            let self_set: HashSet<_> = self.indices.iter().collect();
-            let other_set: HashSet<_> = other.indices.iter().collect();
-            if self_set == other_set {
-                let other_aligned = other.permute_indices(&self.indices)?;
-                let result = super::contract::contract_pair_with_operand_options(
-                    self,
-                    &other_aligned,
-                    PairwiseContractionOptions::new().with_lhs_conj(true),
-                )?;
-                return result.sum();
-            }
+        if self.indices.len() == other.indices.len()
+            && same_index_set(&self.indices, &other.indices)
+        {
+            let other_aligned = other.permute_indices(&self.indices)?;
+            let result = super::contract::contract_pair_with_operand_options(
+                self,
+                &other_aligned,
+                PairwiseContractionOptions::new().with_lhs_conj(true),
+            )?;
+            return result.sum();
         }
 
         // Contract self.conj() with other over all indices
@@ -5812,8 +5825,7 @@ impl IdxTensor {
         }
 
         // Build a map from old indices to new indices
-        let replacement_map: std::collections::HashMap<_, _> =
-            old_indices.iter().zip(new_indices.iter()).collect();
+        let replacement_map: FxHashMap<_, _> = old_indices.iter().zip(new_indices.iter()).collect();
 
         let new_indices_vec: Vec<_> = self
             .indices
@@ -6448,7 +6460,7 @@ impl IdxTensor {
             .cloned()
             .enumerate()
             .map(|(axis, index)| (index, axis))
-            .collect::<HashMap<_, _>>();
+            .collect::<FxHashMap<_, _>>();
         let other_positions = self
             .indices
             .iter()
@@ -6957,8 +6969,8 @@ pub(crate) fn unfold_index_sets(
     };
 
     // Validate that all left_inds are in the tensor and there are no duplicates
-    let tensor_set: HashSet<_> = t.indices.iter().collect();
-    let mut left_set = HashSet::new();
+    let tensor_set: FxHashSet<_> = t.indices.iter().collect();
+    let mut left_set = FxHashSet::default();
 
     for left_idx in left_inds {
         if !(tensor_set.contains(left_idx)) {
@@ -7109,7 +7121,7 @@ impl TensorIndex for IdxTensor {
 #[cfg(feature = "global-defaults")]
 use crate::tensor_like::IncrementalQrState;
 use crate::tensor_like::{
-    FactorizeError, FactorizeOptions, FactorizeResult, TensorConstructionLike,
+    FactorizeError, FactorizeOptions, FactorizeResult, ProbeBatchGrowth, TensorConstructionLike,
     TensorContractionLike, TensorFactorizationLike, TensorVectorSpace,
 };
 
@@ -7312,6 +7324,22 @@ impl TensorFactorizationLike for IdxTensor {
             );
         }
         Self::resident_probe_batch_qr(previous, batch_tensor, batch_index, left_inds, context)
+    }
+
+    fn grow_probe_batch(
+        previous: Option<ProbeBatchGrowth<Self>>,
+        batch_tensor: &Self,
+        batch_index: &DynIndex,
+        left_inds: &[DynIndex],
+    ) -> std::result::Result<ProbeBatchGrowth<Self>, FactorizeError> {
+        probe_growth::grow_probe_batch_host(previous, batch_tensor, batch_index, left_inds)
+    }
+
+    fn finish_probe_batch(
+        growth: ProbeBatchGrowth<Self>,
+        left_inds: &[DynIndex],
+    ) -> std::result::Result<FactorizeResult<Self>, FactorizeError> {
+        probe_growth::finish_probe_batch_host(growth, left_inds)
     }
 
     fn src_error_estimate(
@@ -7795,6 +7823,11 @@ fn factorize_probe_columns_incremental(
 trait IncrementalQrStateScalar: IncrementalQrScalar + TensorElement {
     fn resume(previous: &FactorizeResult<IdxTensor>) -> Option<IncrementalQr<Self>>;
 
+    /// Take ownership of a state of this scalar type, or hand it back.
+    fn take(
+        state: IncrementalQrState,
+    ) -> std::result::Result<IncrementalQr<Self>, Box<IncrementalQrState>>;
+
     fn store(state: IncrementalQr<Self>) -> IncrementalQrState;
 }
 
@@ -7804,6 +7837,15 @@ impl IncrementalQrStateScalar for f64 {
         match previous.incremental_qr_state()? {
             IncrementalQrState::F64(state) => Some(state.clone()),
             IncrementalQrState::C64(_) => None,
+        }
+    }
+
+    fn take(
+        state: IncrementalQrState,
+    ) -> std::result::Result<IncrementalQr<Self>, Box<IncrementalQrState>> {
+        match state {
+            IncrementalQrState::F64(state) => Ok(state),
+            other @ IncrementalQrState::C64(_) => Err(Box::new(other)),
         }
     }
 
@@ -7818,6 +7860,15 @@ impl IncrementalQrStateScalar for Complex64 {
         match previous.incremental_qr_state()? {
             IncrementalQrState::F64(_) => None,
             IncrementalQrState::C64(state) => Some(state.clone()),
+        }
+    }
+
+    fn take(
+        state: IncrementalQrState,
+    ) -> std::result::Result<IncrementalQr<Self>, Box<IncrementalQrState>> {
+        match state {
+            IncrementalQrState::C64(state) => Ok(state),
+            other @ IncrementalQrState::F64(_) => Err(Box::new(other)),
         }
     }
 
@@ -7969,12 +8020,12 @@ where
         let q = state.q();
         let mut q_indices = left_inds.to_vec();
         q_indices.push(cap.clone());
-        IdxTensor::from_dense(q_indices, q.as_col_major_slice().to_vec())
+        IdxTensor::from_dense(q_indices, q.into_col_major_vec())
             .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?
     };
     let batch = DynIndex::new_link(r.ncols())
         .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?;
-    let right = IdxTensor::from_dense(vec![cap.clone(), batch], r.as_col_major_slice().to_vec())
+    let right = IdxTensor::from_dense(vec![cap.clone(), batch], r.into_col_major_vec())
         .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?;
     Ok(FactorizeResult::new(left, right, cap, None, rank)
         .with_incremental_qr_state(S::store(state)))
@@ -8808,7 +8859,7 @@ impl IdxTensor {
         };
 
         let old_dims = self.dims();
-        let mut seen_indices = HashSet::new();
+        let mut seen_indices = FxHashSet::default();
         let mut old_axes = Vec::with_capacity(old_indices.len());
         for old_index in old_indices {
             if !(seen_indices.insert(old_index)) {
@@ -8841,7 +8892,7 @@ impl IdxTensor {
             old_axes.iter().copied().min().ok_or_else(|| {
                 anyhow::anyhow!("fuse_indices requires at least one index to fuse")
             })?;
-        let old_axis_set: HashSet<usize> = old_axes.iter().copied().collect();
+        let old_axis_set: FxHashSet<usize> = old_axes.iter().copied().collect();
 
         let mut result_indices =
             Vec::with_capacity(self.indices.len() - old_indices.len() + 1usize);
@@ -8853,7 +8904,7 @@ impl IdxTensor {
                 result_indices.push(index.clone());
             }
         }
-        let mut result_seen = HashSet::new();
+        let mut result_seen = FxHashSet::default();
         for index in &result_indices {
             if !(result_seen.insert(index)) {
                 return Err(
@@ -10116,7 +10167,7 @@ pub(crate) fn validate_permutation(rank: usize, perm: &[usize]) -> std::result::
     if perm.len() != rank {
         return Err("permutation length must match tensor rank".to_string());
     }
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     for &axis in perm {
         if axis >= rank {
             return Err(format!("permutation axis {axis} out of range"));
@@ -10261,7 +10312,7 @@ impl IdxTensor {
                 .enumerate()
                 .all(|(position, index)| !indices[..position].contains(index))
         } else {
-            let mut seen = HashSet::with_capacity(indices.len());
+            let mut seen = FxHashSet::with_capacity_and_hasher(indices.len(), Default::default());
             indices.iter().all(|index| seen.insert(index))
         }
     }
@@ -10505,6 +10556,7 @@ impl IdxTensor {
 
 mod compact;
 pub(crate) use compact::payload_is_all_ones;
+mod probe_growth;
 pub use compact::CompactLayout;
 
 #[cfg(test)]

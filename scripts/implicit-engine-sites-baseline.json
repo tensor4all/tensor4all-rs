@@ -195,6 +195,7 @@
   {"path": "crates/tensor4all-tensorbackend/src/context.rs", "pattern": "global-accessor", "scope": "with_default_session", "site": "default_context()", "count": 1},
   {"path": "crates/tensor4all-tensorbackend/src/context.rs", "pattern": "global-accessor", "scope": "with_runtime_engine_or_global", "site": "default_context()", "count": 1},
   {"path": "crates/tensor4all-tensorbackend/src/explicit.rs", "pattern": "context-ref-param", "scope": "lift", "site": "context:&CpuExecutionContext", "count": 1},
+  {"path": "crates/tensor4all-tensorbackend/src/incremental_qr.rs", "pattern": "global-accessor", "scope": "inverse_adjoint_update_blocks", "site": "with_default_session()", "count": 1},
   {"path": "crates/tensor4all-tensorbackend/src/matrix.rs", "pattern": "context-ref-param", "scope": "hermitian_eigendecomposition_in", "site": "ctx:&crate::context::CpuExecutionContext", "count": 1},
   {"path": "crates/tensor4all-tensorbackend/src/matrix.rs", "pattern": "context-ref-param", "scope": "hermitian_eigendecomposition_with", "site": "ctx:&crate::context::CpuExecutionContext", "count": 1},
   {"path": "crates/tensor4all-tensorbackend/src/matrix.rs", "pattern": "context-ref-param", "scope": "hermitian_exponential_first_column_in", "site": "ctx:&crate::context::CpuExecutionContext", "count": 1},

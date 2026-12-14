@@ -3,6 +3,10 @@
 //! pinned values were recorded on `main` at `b9e1c9cf`, before the blocks were
 //! stored contiguously. The byte fields of `MatrixSamplingStats` change by
 //! design and are not pinned to that head; only their relations are checked.
+//! The call count and the request-sequence hash were re-pinned for #1706,
+//! when the global pivot search started passing each scan to the source as
+//! one batch: the call shape changed, while the points, the counters, the
+//! ranks, the errors and the read-out kept their `b9e1c9cf` values.
 
 use std::cell::RefCell;
 use tensor4all_tensorci::{crossinterpolate2_matrix, MatrixShape, TCI2Options};
@@ -110,9 +114,9 @@ fn block_layout_keeps_requests_counters_and_fit_of_the_pinned_head() {
             bits_hash(readout),
         ),
         (
-            39,
+            34,
             108,
-            14120660072117854433,
+            5813809619728645369,
             108,
             3520,
             3412,

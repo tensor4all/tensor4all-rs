@@ -8,6 +8,7 @@ use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
 use tensor4all_partitionedtreetn::{
     PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
+use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::TreeTN;
 
@@ -691,4 +692,127 @@ fn all_five_methods_never_enter_default_backend() {
     assert_eq!(expected_norm.to_bits(), norm.to_bits());
     assert_patch_scalars_bit_identical(&expected_patch_norms, &patch_norms);
     assert_patch_scalars_bit_identical(&expected_patch_distances, &patch_distances);
+}
+
+/// Build a two-node patch on site `k`: node 0 carries the site index and a
+/// dim-1 bond, node 1 carries only the dim-1 bond. With `implicit_tail`, node 1 is
+/// an implicit-identity node, so the patch exercises the private
+/// implicit-identity path of the `_on_lanes` / `_on_session` forms.
+fn make_two_node_patch_c64(
+    k: &DynIndex,
+    coord: usize,
+    implicit_tail: bool,
+    seed: f64,
+) -> SubDomainTreeTN<usize> {
+    let bond = DynIndex::new_dyn(1);
+    let head: Vec<Complex64> = (0..k.dim())
+        .map(|i| Complex64::new(seed + i as f64, 0.5 * i as f64 - seed))
+        .collect();
+    let tail = if implicit_tail {
+        vec![Complex64::new(1.0, 0.0)]
+    } else {
+        vec![Complex64::new(-0.25, seed)]
+    };
+    let tree = TreeTN::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![k.clone(), bond.clone()], head).unwrap(),
+            IdxTensor::from_dense(vec![bond], tail).unwrap(),
+        ],
+        vec![0usize, 1],
+    )
+    .unwrap();
+    let projector = Projector::from_pairs([(k.clone(), coord)]).unwrap();
+    if implicit_tail {
+        SubDomainTreeTN::with_implicit_identity_nodes(tree, projector, [1usize]).unwrap()
+    } else {
+        SubDomainTreeTN::new(tree, projector).unwrap()
+    }
+}
+
+/// A partition with several patches, one of them an implicit-identity patch,
+/// and with coverage attached.
+fn make_mixed_covered_partition() -> (PartitionedTreeTN<usize>, Projector, Projector) {
+    let k = DynIndex::new_dyn(2);
+    let p0 = Projector::from_pairs([(k.clone(), 0)]).unwrap();
+    let p1 = Projector::from_pairs([(k.clone(), 1)]).unwrap();
+    let partition = PartitionedTreeTN::from_subdomains(vec![
+        make_two_node_patch_c64(&k, 0, false, 1.0),
+        make_two_node_patch_c64(&k, 1, true, 2.0),
+    ])
+    .unwrap()
+    .with_coverage(vec![p0.clone(), p1.clone()])
+    .unwrap();
+    (partition, p0, p1)
+}
+
+#[test]
+fn conj_on_session_matches_conj_with_implicit_identity_and_coverage() {
+    let (partition, p0, p1) = make_mixed_covered_partition();
+    assert!(partition.get(&p1).unwrap().has_implicit_identity_nodes());
+
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let conj_session = partition.conj_on_session(&mut session).unwrap();
+
+    assert_eq!(conj_session.coverage(), partition.coverage());
+    assert!(conj_session.get(&p1).unwrap().has_implicit_identity_nodes());
+    assert_partitions_bit_identical_c64(&partition.conj().unwrap(), &conj_session);
+
+    // An empty partition returns an empty partition with its coverage.
+    let empty = PartitionedTreeTN::<usize>::new()
+        .with_coverage(vec![p0.clone()])
+        .unwrap();
+    let empty_conj = empty.conj_on_session(&mut session).unwrap();
+    assert!(empty_conj.is_empty());
+    assert_eq!(empty_conj.coverage(), empty.coverage());
+}
+
+#[test]
+fn conj_on_session_inside_a_lane_item_never_enters_default_backend() {
+    let (left, _p0, _p1) = make_mixed_covered_partition();
+    let expected_conj = left.conj().unwrap();
+
+    // Hold the process-global default backend lock on a background thread and run
+    // conj_on_session inside a lane item on a worker thread bounded by a 5s
+    // deadline, so any accidental global-backend entry fails promptly instead
+    // of deadlocking (the lane-scope guard of #1665 panics on such an entry).
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        with_default_backend(|_global| {
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+    });
+
+    locked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("timed out acquiring process-global default backend lock");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut lanes = make_lanes(2);
+        let inner = left.clone();
+        // Inside a lane item the item's Session is the only admissible backend:
+        // a dependent conj_on_session on it must not trip the lane-scope guard.
+        let mapped = left
+            .try_map_patches_on_lanes(
+                |patch, session| {
+                    let conj = inner.conj_on_session(session)?;
+                    Ok(conj.get(patch.projector()).unwrap().clone())
+                },
+                &mut lanes,
+            )
+            .unwrap();
+        let _ = done_tx.send(mapped);
+    });
+
+    let result = done_rx.recv_timeout(Duration::from_secs(5));
+    let _ = release_tx.send(());
+    holder.join().expect("backend holder thread panicked");
+    worker.join().expect("lanes worker thread panicked");
+
+    let mapped =
+        result.expect("conj_on_session blocked on the process-global backend inside a lane item");
+    assert_partitions_bit_identical_c64(&expected_conj, &mapped);
 }

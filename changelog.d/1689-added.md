@@ -1,0 +1,1 @@
+- `tensor4all-partitionedtreetn` and `tensor4all-quanticstransform` now expose caller-owned CPU lane entry points for leaf-parallel merge-refine and patched Fourier execution. `max_parallel_leaf_applications` bounds concurrent leaf applications, and serial CPU lanes preserve bitwise output and report consistency across lane counts. (#1689)

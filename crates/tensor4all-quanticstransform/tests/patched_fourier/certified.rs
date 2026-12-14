@@ -208,7 +208,7 @@ fn sequential_certificates_match_individual_passes_and_dense_dft() {
                     )
                     .unwrap();
                     let report = result.report();
-                    let bound = report.application_error_bound;
+                    let bound = report.application_error_bound.unwrap();
                     assert_eq!(report.applied_operator_count, 4);
                     assert!(bound <= 0.5 * report.absolute_tolerance, "{report:?}");
                     assert_eq!(report.error_bound, bound);
@@ -242,10 +242,10 @@ fn sequential_certificates_match_individual_passes_and_dense_dft() {
                     );
                     let fused = fused_result(&state, &sites, &axes, fourier.clone(), &options);
                     let difference = actual.sub(&result_dense(&fused)).unwrap().norm().unwrap();
+                    let fused_bound = fused.report().application_error_bound.unwrap();
                     assert!(
-                        difference <= bound + fused.report().application_error_bound + ROUND_OFF,
-                        "difference={difference:e}, sequential={bound:e}, fused={:e}",
-                        fused.report().application_error_bound
+                        difference <= bound + fused_bound + ROUND_OFF,
+                        "difference={difference:e}, sequential={bound:e}, fused={fused_bound:e}",
                     );
                     if rtol < 1e-8 {
                         assert_dense(
@@ -298,11 +298,10 @@ fn three_axis_certified_product_matches_dense_dft() {
         FourierOptions::forward(),
         0.5 * result.report().absolute_tolerance,
     );
+    let app_bound = result.report().application_error_bound.unwrap();
     assert!(
-        (result.report().application_error_bound - sum).abs() < 1e-9 * (1.0 + sum),
-        "bound={:e}, sum={:e}",
-        result.report().application_error_bound,
-        sum
+        (app_bound - sum).abs() < 1e-9 * (1.0 + sum),
+        "bound={app_bound:e}, sum={sum:e}",
     );
     assert_dense(
         &result_dense(&result),
@@ -340,7 +339,10 @@ fn certified_axes_sharing_one_node_preserve_the_spectator() {
     )
     .unwrap();
     assert_eq!(result.report().applied_operator_count, 4);
-    assert!(result.report().application_error_bound <= 0.5 * result.report().absolute_tolerance);
+    assert!(
+        result.report().application_error_bound.unwrap()
+            <= 0.5 * result.report().absolute_tolerance
+    );
     assert_dense(
         &result_dense(&result),
         &sites,
@@ -418,7 +420,7 @@ fn certified_product_and_tolerance_merges_share_the_global_allowance() {
     .unwrap();
     let report = result.report();
     assert!(report.level_count > 0);
-    assert!(report.application_error_bound <= 0.5 * report.absolute_tolerance);
+    assert!(report.application_error_bound.unwrap() <= 0.5 * report.absolute_tolerance);
     assert!(report.error_bound <= report.absolute_tolerance);
     let expected = IdxTensor::from_dense(
         sites.clone(),
@@ -491,7 +493,7 @@ fn compressed_fourier_certified_product_bounds_constructed_operator() {
             .unwrap();
             let report = result.report();
             assert!((report.reference_scale - preimage_scale).abs() < ROUND_OFF);
-            assert!(report.application_error_bound <= 0.5 * report.absolute_tolerance);
+            assert!(report.application_error_bound.unwrap() <= 0.5 * report.absolute_tolerance);
             assert!(report.error_bound <= report.absolute_tolerance);
             let error = result_dense(&result)
                 .sub(&expected)
@@ -535,7 +537,7 @@ fn three_axis_compressed_fourier_certified_product_bounds_constructed_operator()
     )
     .unwrap();
     let report = result.report();
-    assert!(report.application_error_bound <= 0.5 * report.absolute_tolerance);
+    assert!(report.application_error_bound.unwrap() <= 0.5 * report.absolute_tolerance);
     assert!(report.error_bound <= report.absolute_tolerance);
     let error = result_dense(&result)
         .sub(&expected)
@@ -594,7 +596,10 @@ fn large_bond_axis_falls_back_to_fused_and_tight_memory_limit_fires() {
         &mut CpuEngine::serial(),
     )
     .unwrap();
-    assert!(result.report().application_error_bound <= 0.5 * result.report().absolute_tolerance);
+    assert!(
+        result.report().application_error_bound.unwrap()
+            <= 0.5 * result.report().absolute_tolerance
+    );
 
     // Caller-supplied CertifiedMemoryLimit must propagate rather than falling back.
     options.merge_refine.application = OperatorApplication::Certified {
@@ -669,8 +674,9 @@ fn ineligible_modes_match_the_fused_schedule() {
             .unwrap();
         assert!(difference < ROUND_OFF, "fused difference={difference:e}");
         assert!(
-            (actual.report().application_error_bound - reference.report().application_error_bound)
-                .abs()
+            (actual.report().application_error_bound.unwrap()
+                - reference.report().application_error_bound.unwrap())
+            .abs()
                 < ROUND_OFF
         );
     }

@@ -3,7 +3,7 @@
 //! This module provides `TTCache`, a wrapper around tensor trains that caches
 //! partial evaluations for efficient repeated evaluation.
 
-use std::collections::hash_map::Entry;
+use std::mem::size_of;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use tensor4all_core::index_key::{FlatIndexer, IndexKey, IndexKeyError};
@@ -13,6 +13,23 @@ use crate::error::{checked_link_right_site, Result, SimpleTensorTrainError};
 use crate::traits::{AbstractTensorTrain, TTScalar};
 use crate::types::{LocalIndex, MultiIndex, Tensor3, Tensor3Ops};
 
+mod batched;
+
+/// Default logical payload budget of a [`TTCache`] in bytes (64 MiB), matching
+/// TreeTN's `CachedEvaluatorOptions::message_cache_max_bytes`.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_simplett::{SimpleTensorTrain, TTCache, DEFAULT_TT_CACHE_MAX_BYTES};
+///
+/// let tt = SimpleTensorTrain::<f64>::constant(&[2, 3], 1.0);
+/// let cache = TTCache::new(&tt);
+/// assert_eq!(cache.max_cache_bytes(), DEFAULT_TT_CACHE_MAX_BYTES);
+/// assert_eq!(DEFAULT_TT_CACHE_MAX_BYTES, 64 * 1024 * 1024);
+/// ```
+pub const DEFAULT_TT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 fn cache_key_error(error: IndexKeyError) -> SimpleTensorTrainError {
     SimpleTensorTrainError::InvalidOperation {
         message: format!("cache index encoding failed: {error}"),
@@ -21,78 +38,35 @@ fn cache_key_error(error: IndexKeyError) -> SimpleTensorTrainError {
 
 // Build metadata only for visited lengths, after public index validation. In
 // particular, a zero-dimensional site must not reject unrelated partial reads.
+fn ensure_indexer<'a, T: TTScalar>(
+    indexer: &'a mut Option<FlatIndexer>,
+    tensors: &[Tensor3<T>],
+) -> Result<&'a FlatIndexer> {
+    match indexer {
+        Some(indexer) => Ok(indexer),
+        slot @ None => {
+            let dims: Vec<_> = tensors.iter().map(Tensor3Ops::site_dim).collect();
+            let built = FlatIndexer::try_new(&dims).map_err(cache_key_error)?;
+            Ok(slot.insert(built))
+        }
+    }
+}
+
 fn partial_key<T: TTScalar>(
     indexer: &mut Option<FlatIndexer>,
     tensors: &[Tensor3<T>],
     indices: &[LocalIndex],
 ) -> Result<IndexKey> {
-    let indexer = match indexer {
-        Some(indexer) => indexer,
-        slot @ None => {
-            let dims: Vec<_> = tensors.iter().map(Tensor3Ops::site_dim).collect();
-            slot.insert(FlatIndexer::try_new(&dims).map_err(cache_key_error)?)
-        }
-    };
-    indexer.encode(indices).map_err(cache_key_error)
+    ensure_indexer(indexer, tensors)?
+        .encode(indices)
+        .map_err(cache_key_error)
 }
 
-/// Helper struct for building unique index mappings
-struct IndexMapper {
-    left_indexer: FlatIndexer,
-    right_indexer: FlatIndexer,
-    left_key_to_id: FxHashMap<IndexKey, usize>,
-    right_key_to_id: FxHashMap<IndexKey, usize>,
-    idx_to_left: Vec<usize>,
-    idx_to_right: Vec<usize>,
-    left_first_idx: Vec<usize>,
-    right_first_idx: Vec<usize>,
-}
-
-impl IndexMapper {
-    fn new(left_dims: &[usize], right_dims: &[usize], capacity: usize) -> Result<Self> {
-        Ok(Self {
-            left_indexer: FlatIndexer::try_new(left_dims).map_err(cache_key_error)?,
-            right_indexer: FlatIndexer::try_new(right_dims).map_err(cache_key_error)?,
-            left_key_to_id: FxHashMap::default(),
-            right_key_to_id: FxHashMap::default(),
-            idx_to_left: Vec::with_capacity(capacity),
-            idx_to_right: Vec::with_capacity(capacity),
-            left_first_idx: Vec::new(),
-            right_first_idx: Vec::new(),
-        })
-    }
-
-    fn add_index(&mut self, i: usize, left_part: &[usize], right_part: &[usize]) -> Result<()> {
-        let left_key = self
-            .left_indexer
-            .encode(left_part)
-            .map_err(cache_key_error)?;
-        let right_key = self
-            .right_indexer
-            .encode(right_part)
-            .map_err(cache_key_error)?;
-
-        let next_left = self.left_key_to_id.len();
-        let left_id = *match self.left_key_to_id.entry(left_key) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                self.left_first_idx.push(i);
-                entry.insert(next_left)
-            }
-        };
-        let next_right = self.right_key_to_id.len();
-        let right_id = *match self.right_key_to_id.entry(right_key) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                self.right_first_idx.push(i);
-                entry.insert(next_right)
-            }
-        };
-
-        self.idx_to_left.push(left_id);
-        self.idx_to_right.push(right_id);
-        Ok(())
-    }
+#[derive(Debug, Clone, Default)]
+struct CacheCounters {
+    hits: u64,
+    misses: u64,
+    refused: u64,
 }
 
 /// Cached tensor train evaluator.
@@ -101,6 +75,11 @@ impl IndexMapper {
 /// that repeated evaluations sharing common prefixes or suffixes reuse
 /// previously computed results. This is particularly effective for
 /// batch evaluation via [`evaluate_many`](Self::evaluate_many).
+///
+/// Retained payload bytes are bounded by an append-only budget (default
+/// [`DEFAULT_TT_CACHE_MAX_BYTES`]): entries that do not fit are computed and
+/// returned without being stored, and already retained entries are never
+/// evicted.
 ///
 /// # Examples
 ///
@@ -118,6 +97,11 @@ impl IndexMapper {
 /// let indices = vec![vec![0, 0, 0], vec![1, 2, 3], vec![0, 1, 2]];
 /// let vals = cache.evaluate_many(&indices, None).unwrap();
 /// assert!(vals.iter().all(|&v| (v - 5.0).abs() < 1e-12));
+///
+/// // A zero byte budget disables retention while returning the same value
+/// let mut uncached = TTCache::new(&tt).with_max_cache_bytes(0);
+/// assert!((uncached.evaluate(&[1, 2, 3]).unwrap() - val).abs() < 1e-15);
+/// assert_eq!(uncached.cached_bytes(), 0);
 /// ```
 #[derive(Debug, Clone)]
 pub struct TTCache<T: TTScalar> {
@@ -132,6 +116,12 @@ pub struct TTCache<T: TTScalar> {
     right_indexers: Vec<Option<FlatIndexer>>,
     /// Site dimensions for each tensor (can be multi-dimensional per site)
     site_dims: Vec<Vec<usize>>,
+    /// Append-only logical payload byte budget across left and right caches.
+    max_cache_bytes: usize,
+    /// Logical payload bytes currently retained (`sum(entry.len() * size_of::<T>())`).
+    cached_bytes: usize,
+    /// Private cumulative lookup and admission-refusal counters.
+    counters: CacheCounters,
 }
 
 impl<T: TTScalar> TTCache<T> {
@@ -148,6 +138,9 @@ impl<T: TTScalar> TTCache<T> {
             left_indexers: vec![None; n],
             right_indexers: vec![None; n],
             site_dims,
+            max_cache_bytes: DEFAULT_TT_CACHE_MAX_BYTES,
+            cached_bytes: 0,
+            counters: CacheCounters::default(),
         }
     }
 
@@ -215,6 +208,89 @@ impl<T: TTScalar> TTCache<T> {
         Ok(cache)
     }
 
+    /// Set the retained-payload budget in bytes.
+    ///
+    /// `0` disables retention and `usize::MAX` allows unbounded retention.
+    /// Admission is append-only: entries already retained are kept even when
+    /// the budget is lowered, and future entries that do not fit are computed
+    /// and returned without being stored.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_simplett::{SimpleTensorTrain, TTCache};
+    ///
+    /// let tt = SimpleTensorTrain::<f64>::constant(&[2, 3], 4.0);
+    /// let mut cache = TTCache::new(&tt).with_max_cache_bytes(0);
+    /// assert_eq!(cache.max_cache_bytes(), 0);
+    /// assert!((cache.evaluate(&[1, 2]).unwrap() - 4.0).abs() < 1e-12);
+    /// assert_eq!(cache.cached_bytes(), 0);
+    /// ```
+    pub fn with_max_cache_bytes(mut self, max_cache_bytes: usize) -> Self {
+        self.max_cache_bytes = max_cache_bytes;
+        self
+    }
+
+    /// Maximum logical payload bytes this cache may retain.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_simplett::{SimpleTensorTrain, TTCache, DEFAULT_TT_CACHE_MAX_BYTES};
+    ///
+    /// let tt = SimpleTensorTrain::<f64>::constant(&[2, 2], 1.0);
+    /// let cache = TTCache::new(&tt);
+    /// assert_eq!(cache.max_cache_bytes(), DEFAULT_TT_CACHE_MAX_BYTES);
+    /// ```
+    pub fn max_cache_bytes(&self) -> usize {
+        self.max_cache_bytes
+    }
+
+    /// Logical payload bytes currently retained (`sum(entry.len() * size_of::<T>())`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_simplett::{SimpleTensorTrain, TTCache};
+    ///
+    /// let tt = SimpleTensorTrain::<f64>::constant(&[2, 2], 1.0);
+    /// let mut cache = TTCache::new(&tt);
+    /// assert_eq!(cache.cached_bytes(), 0);
+    /// let _ = cache.evaluate_left(&[0]).unwrap();
+    /// assert_eq!(cache.cached_bytes(), std::mem::size_of::<f64>());
+    /// ```
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes
+    }
+
+    #[cfg(test)]
+    fn cached_entries(&self) -> usize {
+        self.cache_left.iter().map(FxHashMap::len).sum::<usize>()
+            + self.cache_right.iter().map(FxHashMap::len).sum::<usize>()
+    }
+
+    fn admit(&mut self, len: usize) -> bool {
+        if self.max_cache_bytes == 0 {
+            self.counters.refused += 1;
+            return false;
+        }
+        let Some(bytes) = len.checked_mul(size_of::<T>()) else {
+            self.counters.refused += 1;
+            return false;
+        };
+        let Some(total) = self.cached_bytes.checked_add(bytes) else {
+            self.counters.refused += 1;
+            return false;
+        };
+        if total <= self.max_cache_bytes {
+            self.cached_bytes = total;
+            true
+        } else {
+            self.counters.refused += 1;
+            false
+        }
+    }
+
     /// Number of sites
     pub fn len(&self) -> usize {
         self.tensors.len()
@@ -258,6 +334,7 @@ impl<T: TTScalar> TTCache<T> {
         for cache in &mut self.cache_right {
             cache.clear();
         }
+        self.cached_bytes = 0;
     }
 
     /// Convert multi-index to flat index for a site
@@ -345,8 +422,10 @@ impl<T: TTScalar> TTCache<T> {
             indices,
         )?;
         if let Some(cached) = self.cache_left[ell - 1].get(&key) {
+            self.counters.hits += 1;
             return Ok(cached.clone());
         }
+        self.counters.misses += 1;
 
         // Compute recursively
         let result = if ell == 1 {
@@ -367,8 +446,10 @@ impl<T: TTScalar> TTCache<T> {
             )?
         };
 
-        // Cache and return
-        self.cache_left[ell - 1].insert(key, result.clone());
+        // Admit and return
+        if self.admit(result.len()) {
+            self.cache_left[ell - 1].insert(key, result.clone());
+        }
         Ok(result)
     }
 
@@ -411,8 +492,10 @@ impl<T: TTScalar> TTCache<T> {
             indices,
         )?;
         if let Some(cached) = self.cache_right[start].get(&key) {
+            self.counters.hits += 1;
             return Ok(cached.clone());
         }
+        self.counters.misses += 1;
 
         // Compute recursively
         let result = if ell == 1 {
@@ -433,8 +516,10 @@ impl<T: TTScalar> TTCache<T> {
             )?
         };
 
-        // Cache and return
-        self.cache_right[start].insert(key, result.clone());
+        // Admit and return
+        if self.admit(result.len()) {
+            self.cache_right[start].insert(key, result.clone());
+        }
         Ok(result)
     }
 
@@ -492,6 +577,9 @@ impl<T: TTScalar> TTCache<T> {
     ///
     /// This method efficiently evaluates the tensor train at multiple indices
     /// by splitting at a given position and computing unique left/right environments.
+    /// Misses are swept across sites and grouped by local index value so larger
+    /// groups contract through BLAS3 GEMMs while admitting retained entries through
+    /// the append-only byte budget.
     /// A full left split (`Some(self.len())`) traverses the batch in lexicographic
     /// order with transient shared prefixes, retaining left-to-right arithmetic
     /// without populating the persistent partial caches. Other splits reuse and
@@ -552,79 +640,7 @@ impl<T: TTScalar> TTCache<T> {
             return self.evaluate_many_full_left(indices);
         }
 
-        // Get local dimensions for flat index computation
-        let local_dims: Vec<usize> = (0..n)
-            .map(|site| self.flat_site_dim(site))
-            .collect::<Result<Vec<_>>>()?;
-
-        // Build index mapper with appropriate key type for each half
-        let mut mapper =
-            IndexMapper::new(&local_dims[..split], &local_dims[split..], indices.len())?;
-
-        for (i, idx) in indices.iter().enumerate() {
-            mapper.add_index(i, &idx[..split], &idx[split..])?;
-        }
-
-        // Extract unique parts using first occurrence indices
-        let unique_left: Vec<MultiIndex> = mapper
-            .left_first_idx
-            .iter()
-            .map(|&i| indices[i][..split].to_vec())
-            .collect();
-
-        let unique_right: Vec<MultiIndex> = mapper
-            .right_first_idx
-            .iter()
-            .map(|&i| indices[i][split..].to_vec())
-            .collect();
-
-        // Compute left environments for all unique left parts
-        let left_envs: Vec<Vec<T>> = unique_left
-            .iter()
-            .map(|l| self.evaluate_left(l))
-            .collect::<Result<Vec<_>>>()?;
-
-        // Compute right environments for all unique right parts
-        let right_envs: Vec<Vec<T>> = unique_right
-            .iter()
-            .map(|r| self.evaluate_right(r))
-            .collect::<Result<Vec<_>>>()?;
-
-        // The environments must pair up element for element: `zip` would silently truncate a malformed train's
-        // final bond to its `r == 0` component, which is the projection the reductions must not return either
-        // (issue #913).
-        for (&il, &ir) in mapper.idx_to_left.iter().zip(&mapper.idx_to_right) {
-            let (left, right) = (&left_envs[il], &right_envs[ir]);
-            if left.len() != right.len() {
-                return Err(SimpleTensorTrainError::InvalidOperation {
-                    message: format!(
-                        "Final environment has {} left and {} right elements, expected equal lengths",
-                        left.len(),
-                        right.len()
-                    ),
-                });
-            }
-        }
-
-        // Compute results using position mappings
-        let results: Vec<T> = mapper
-            .idx_to_left
-            .iter()
-            .zip(&mapper.idx_to_right)
-            .map(|(&il, &ir)| {
-                let left_env = &left_envs[il];
-                let right_env = &right_envs[ir];
-                // Inner product
-                // contraction-kernel-ok: same 1-D environment dot as
-                // `evaluate`; the batched kernel is tracked in #627.
-                left_env
-                    .iter()
-                    .zip(right_env.iter())
-                    .fold(T::zero(), |acc, (&l, &r)| acc + l * r)
-            })
-            .collect();
-
-        Ok(results)
+        self.evaluate_many_split(indices, split)
     }
 
     // Full-left batches need neither a left/right index mapper nor a hash

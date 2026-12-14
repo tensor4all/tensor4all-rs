@@ -42,6 +42,14 @@
 //!   `b_{R-1} * 2^{R-1} + ... + b_0`.
 //! - Multi-variable operators use interleaved quantics encoding. At each bit
 //!   site, the local index is `bit_var0 + 2 * bit_var1 + ...`.
+//! - Each constructor family has a layout helper that returns, per operator
+//!   node, the [`AxisBit`]s its input and output legs carry
+//!   ([`NodeAxisBits`]): [`quantics_fourier_layout`],
+//!   [`quantics_fourier_layout_multiaxis`], [`big_endian_layout`],
+//!   [`big_endian_layout_multivar`] and `affine_layout`. The constructor builds
+//!   its nodes from the same helper. The layout describes the operator as
+//!   constructed; after `rename_nodes`, `transpose` or an edit of the
+//!   operator the caller carries the map.
 //! - `AffineParams::a()` returns column-major coefficients:
 //!   `[[1, 2], [3, 4]]` is stored as `[1, 3, 2, 4]`.
 //! - Dense materialization is appropriate only for small reference checks and
@@ -78,6 +86,7 @@ mod difference_kernel;
 #[cfg(feature = "simplett-transforms")]
 mod flip;
 mod fourier;
+mod layout;
 mod multiaxis_fourier;
 #[cfg(feature = "partitioned")]
 mod patched_fourier;
@@ -112,17 +121,24 @@ pub use phase_rotation::{phase_rotation_operator, phase_rotation_operator_multiv
 #[cfg(feature = "simplett-transforms")]
 pub use shift::{shift_operator, shift_operator_multivar};
 
-pub use multiaxis_fourier::{quantics_fourier_operator_multiaxis, AxisBit};
+#[cfg(feature = "simplett-transforms")]
+pub use layout::affine_layout;
+pub use layout::{
+    big_endian_layout, big_endian_layout_multivar, quantics_fourier_layout,
+    quantics_fourier_layout_multiaxis, AxisBit, NodeAxisBits,
+};
+pub use multiaxis_fourier::quantics_fourier_operator_multiaxis;
 #[cfg(feature = "partitioned")]
 pub use patched_fourier::{
-    patched_fourier_transform, patched_fourier_transform_uniform,
-    patched_fourier_transform_uniform_on_lanes, PatchedFourierOptions,
+    patched_fourier_transform, patched_fourier_transform_on_lanes,
+    patched_fourier_transform_uniform, patched_fourier_transform_uniform_on_lanes,
+    PatchedFourierOptions,
 };
 #[cfg(feature = "partitioned")]
 pub use tensor4all_partitionedtreetn::reconstruction::{
-    CoordinateGroup, CoverageContract, MergePolicy, MergeRefineLevelReport, MergeRefineOptions,
-    MergeRefineReport, MergeRefineResult, OutputRegion, ReconstructionTolerance,
-    UniformMergeRefineOptions,
+    AxisOrder, CoordinateGroup, CoverageContract, MergePolicy, MergeRefineLevelReport,
+    MergeRefineOptions, MergeRefineReport, MergeRefineResult, OutputRegion,
+    ReconstructionTolerance, UniformMergeRefineOptions,
 };
 #[cfg(feature = "partitioned")]
 pub use tensor4all_partitionedtreetn::{PartitionedContractionOptions, SumEngine, TenferroLanes};

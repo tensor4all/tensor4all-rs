@@ -1,5 +1,15 @@
 //! Interpolation constructors and analysis routines.
 
+mod vector;
+
+pub(crate) use vector::unfuse_external_index;
+pub use vector::{
+    interpolate_adaptive_nd_vector, interpolate_adaptive_vector, interpolate_multi_scale_nd_vector,
+    interpolate_multi_scale_vector, interpolate_single_scale_nd_vector,
+    interpolate_single_scale_sparse_nd_vector, interpolate_single_scale_sparse_vector,
+    interpolate_single_scale_vector, VectorInterpolativeQtt,
+};
+
 use tensor4all_core::legacy::mat_mul;
 use tensor4all_core::{
     ColMajorArray, ColMajorArrayRef, CommonScalar, DynIndex, IdxTensor, IndexLike,
@@ -9,12 +19,9 @@ use tensor4all_tensorbackend::{
 };
 use tensor4all_treetn::TreeTN;
 
-use crate::basis::{
-    angular_local_lagrange, direct_product_core_tensors, get_chebyshev_grid, interpolation_tensor,
-    LagrangePolynomials,
-};
+use crate::basis::{direct_product_core_tensors, interpolation_tensor, LagrangePolynomials};
 use crate::core_array::{core_at, core_buffer, core_from_fn, set_core};
-use crate::error::{invalid_argument, Result};
+use crate::error::{invalid_argument, InterpolativeQttError, Result};
 use crate::interval::{Interval, NInterval};
 use crate::options::InterpolativeQttOptions;
 use crate::InterpolativeQtt;
@@ -66,7 +73,7 @@ impl<T> InterpolativeScalar for T where
 }
 
 /// Lift a real basis core into the value type of the interpolant.
-fn lift<T: InterpolativeScalar>(core: &ColMajorArray<f64>) -> Result<ColMajorArray<T>> {
+pub(crate) fn lift<T: InterpolativeScalar>(core: &ColMajorArray<f64>) -> Result<ColMajorArray<T>> {
     let dims = [core.shape()[0], core.shape()[1], core.shape()[2]];
     let mut data = core_buffer(dims)?;
     data.extend(core.data().iter().map(|&value| T::from_f64(value)));
@@ -170,28 +177,19 @@ where
     T: InterpolativeScalar,
     F: Fn(&[f64]) -> T,
 {
-    validate_common(lower, upper, num_bits, polynomial_degree, options)?;
     let ndims = lower.len();
-    let basis = get_chebyshev_grid(polynomial_degree)?;
-    let site_dim = site_dim(ndims)?;
-    let basis_order = polynomial_degree
-        .checked_add(1)
-        .ok_or_else(|| invalid_argument("polynomial basis order overflows usize"))?;
-    let basis_dim = pow_usize(basis_order, ndims)?;
-    let mut cores = Vec::with_capacity(num_bits);
-
-    cores.push(left_core_nd(&f, lower, upper, &basis, site_dim, basis_dim)?);
-
-    let center_1d = interpolation_tensor(&basis)?;
-    let center = lift(&direct_product_core_tensors(&vec![center_1d; ndims])?)?;
-    for _ in 0..num_bits.saturating_sub(2) {
-        cores.push(center.clone());
-    }
-
-    let right_1d = right_core_1d(&basis)?;
-    cores.push(lift(&direct_product_core_tensors(&vec![right_1d; ndims])?)?);
-
-    compress_train(exec, cores, options)
+    let (tree, _, sites) = vector::interpolate_single_scale_nd_core(
+        exec,
+        &|points: ColMajorArrayRef<'_, f64>| points.data().chunks_exact(ndims).map(&f).collect(),
+        1,
+        lower,
+        upper,
+        num_bits,
+        polynomial_degree,
+        options,
+        false,
+    )?;
+    Ok((tree, sites))
 }
 
 /// Construct a one-dimensional multiscale interpolative QTT.
@@ -297,21 +295,20 @@ where
     T: InterpolativeScalar,
     F: Fn(&[f64]) -> T,
 {
-    validate_common(lower, upper, num_bits, polynomial_degree, options)?;
-    validate_points(cusp_locations, lower.len(), "cusp location")?;
-
-    let basis = get_chebyshev_grid(polynomial_degree)?;
-    let domain = NInterval::new(lower, upper)?;
-    let cusps = cusp_locations.to_vec();
-    build_refined_qtt(
+    let ndims = lower.len();
+    let (tree, _, sites) = vector::interpolate_multi_scale_nd_core(
         exec,
-        &f,
-        &domain,
+        &|points: ColMajorArrayRef<'_, f64>| points.data().chunks_exact(ndims).map(&f).collect(),
+        1,
+        lower,
+        upper,
         num_bits,
-        &basis,
+        polynomial_degree,
+        cusp_locations,
         options,
-        |interval, _level| !cusps.iter().any(|cusp| interval.contains(cusp)),
-    )
+        false,
+    )?;
+    Ok((tree, sites))
 }
 
 /// Construct a one-dimensional adaptive interpolative QTT.
@@ -424,57 +421,21 @@ where
     T: InterpolativeScalar,
     F: Fn(&[f64]) -> T,
 {
-    validate_common(lower, upper, num_bits, polynomial_degree, options)?;
-    if !adaptive_tolerance.is_finite() || adaptive_tolerance < 0.0 {
-        return Err(invalid_argument(
-            "adaptive tolerance must be finite and non-negative",
-        ));
-    }
-    validate_points(singularities, lower.len(), "singularity")?;
-
-    let basis = get_chebyshev_grid(polynomial_degree)?;
-    let domain = NInterval::new(lower, upper)?;
-    let mut dangerous_at_level = vec![Vec::<NInterval>::new(); num_bits];
-
-    for singularity in singularities {
-        if domain.contains(singularity) {
-            add_singularity_path(&mut dangerous_at_level, &domain, singularity)?;
-        }
-    }
-
-    for subinterval in domain.split()? {
-        detect_dangerous_intervals(
-            &mut dangerous_at_level,
-            &f,
-            &subinterval,
-            0,
-            num_bits - 2,
-            &basis,
-            adaptive_tolerance,
-        )?;
-    }
-
-    if dangerous_at_level.iter().all(Vec::is_empty) {
-        return interpolate_single_scale_nd(
-            exec,
-            f,
-            lower,
-            upper,
-            num_bits,
-            polynomial_degree,
-            options,
-        );
-    }
-
-    build_adaptive_qtt(
+    let ndims = lower.len();
+    let (tree, _, sites) = vector::interpolate_adaptive_nd_core(
         exec,
-        &f,
-        &domain,
+        &|points: ColMajorArrayRef<'_, f64>| points.data().chunks_exact(ndims).map(&f).collect(),
+        1,
+        lower,
+        upper,
         num_bits,
-        &basis,
-        &dangerous_at_level,
+        polynomial_degree,
+        adaptive_tolerance,
+        singularities,
         options,
-    )
+        false,
+    )?;
+    Ok((tree, sites))
 }
 
 /// Construct a one-dimensional sparse single-scale interpolative QTT.
@@ -578,28 +539,20 @@ where
     T: InterpolativeScalar,
     F: Fn(&[f64]) -> T,
 {
-    validate_common(lower, upper, num_bits, polynomial_degree, options)?;
     let ndims = lower.len();
-    let basis = get_chebyshev_grid(polynomial_degree)?;
-    let site_dim = site_dim(ndims)?;
-    let basis_order = polynomial_degree
-        .checked_add(1)
-        .ok_or_else(|| invalid_argument("polynomial basis order overflows usize"))?;
-    let basis_dim = pow_usize(basis_order, ndims)?;
-    let mut cores = Vec::with_capacity(num_bits);
-
-    cores.push(left_core_nd(&f, lower, upper, &basis, site_dim, basis_dim)?);
-
-    let center_1d = angular_local_lagrange(&basis, window_radius)?;
-    let center = lift(&direct_product_core_tensors(&vec![center_1d; ndims])?)?;
-    for _ in 0..num_bits.saturating_sub(2) {
-        cores.push(center.clone());
-    }
-
-    let right_1d = right_core_1d(&basis)?;
-    cores.push(lift(&direct_product_core_tensors(&vec![right_1d; ndims])?)?);
-
-    compress_train(exec, cores, options)
+    let (tree, _, sites) = vector::interpolate_single_scale_sparse_nd_core(
+        exec,
+        &|points: ColMajorArrayRef<'_, f64>| points.data().chunks_exact(ndims).map(&f).collect(),
+        1,
+        lower,
+        upper,
+        num_bits,
+        polynomial_degree,
+        window_radius,
+        options,
+        false,
+    )?;
+    Ok((tree, sites))
 }
 
 /// Recover multiresolution Chebyshev-Lobatto values from a binary QTT.
@@ -813,37 +766,71 @@ where
     F: Fn(&[f64]) -> T,
 {
     let ndims = interval.ndims();
+    estimate_interpolation_error_ninterval_vector(
+        &|points: ColMajorArrayRef<'_, f64>| points.data().chunks_exact(ndims).map(f).collect(),
+        1,
+        interval,
+        basis,
+    )
+}
+
+pub(crate) fn estimate_interpolation_error_ninterval_vector<T, F>(
+    evaluate: &F,
+    num_components: usize,
+    interval: &NInterval,
+    basis: &LagrangePolynomials,
+) -> Result<f64>
+where
+    T: InterpolativeScalar,
+    F: Fn(ColMajorArrayRef<'_, f64>) -> Vec<T>,
+{
+    let ndims = interval.ndims();
     let basis_len = basis.len();
     let basis_dim = pow_usize(basis_len, ndims)?;
-    let values = eval_interval_nd(f, interval, basis, basis_dim)?;
+    let node_points = interval_points(interval, basis.grid())?;
+    let node_shape = [ndims, basis_dim];
+    let node_ref = ColMajorArrayRef::new(&node_points, &node_shape)
+        .map_err(|e| invalid_argument(e.to_string()))?;
+    let values = eval_batch_vector(evaluate, node_ref, num_components)?;
+
     let test_points = dense_test_points(basis_len)?;
+    let test_dim = pow_usize(test_points.len(), ndims)?;
+    let test_coords = interval_points(interval, &test_points)?;
+    let test_shape = [ndims, test_dim];
+    let test_ref = ColMajorArrayRef::new(&test_coords, &test_shape)
+        .map_err(|e| invalid_argument(e.to_string()))?;
+    let test_values = eval_batch_vector(evaluate, test_ref, num_components)?;
+
     let test_dims = vec![test_points.len(); ndims];
-    let lengths = interval.lengths();
+    let alpha_dims = vec![basis_len; ndims];
+    let mut interp_values = vec![T::zero(); num_components];
     let mut max_error = 0.0_f64;
 
-    for test_index in MultiIndexIter::new(&test_dims) {
+    for (t_flat, test_index) in MultiIndexIter::new(&test_dims).enumerate() {
         let ts: Vec<_> = test_index.iter().map(|&i| test_points[i]).collect();
-        let x: Vec<_> = (0..ndims)
-            .map(|d| interval.start()[d] + lengths[d] * ts[d])
-            .collect();
-
-        let mut interp_value = T::zero();
-        for alpha_index in MultiIndexIter::new(&vec![basis_len; ndims]) {
+        interp_values.fill(T::zero());
+        for alpha_index in MultiIndexIter::new(&alpha_dims) {
             let alpha_flat = flatten_index(&alpha_index, basis_len)?;
             let mut basis_value = 1.0;
             for d in 0..ndims {
                 basis_value *= basis.evaluate(alpha_index[d], ts[d])?;
             }
-            interp_value = interp_value + values[alpha_flat] * T::from_f64(basis_value);
+            let weight = T::from_f64(basis_value);
+            let base = alpha_flat * num_components;
+            for m in 0..num_components {
+                interp_values[m] = interp_values[m] + values[base + m] * weight;
+            }
         }
-
-        max_error = max_error.max((interp_value - f(&x)).abs_val());
+        let target_base = t_flat * num_components;
+        for m in 0..num_components {
+            max_error = max_error.max((interp_values[m] - test_values[target_base + m]).abs_val());
+        }
     }
 
     Ok(max_error)
 }
 
-fn validate_common(
+pub(crate) fn validate_common(
     lower: &[f64],
     upper: &[f64],
     num_bits: usize,
@@ -872,6 +859,13 @@ fn validate_common(
     validate_options(options)
 }
 
+pub(crate) fn validate_num_components(num_components: usize) -> Result<()> {
+    if num_components == 0 {
+        return Err(invalid_argument("num_components must be at least 1"));
+    }
+    Ok(())
+}
+
 fn validate_options(options: &InterpolativeQttOptions) -> Result<()> {
     if !options.tolerance.is_finite() || options.tolerance < 0.0 {
         return Err(invalid_argument(
@@ -884,7 +878,7 @@ fn validate_options(options: &InterpolativeQttOptions) -> Result<()> {
     Ok(())
 }
 
-fn validate_points(points: &[Vec<f64>], ndims: usize, name: &str) -> Result<()> {
+pub(crate) fn validate_points(points: &[Vec<f64>], ndims: usize, name: &str) -> Result<()> {
     for point in points {
         if point.len() != ndims {
             return Err(invalid_argument(format!(
@@ -901,13 +895,13 @@ fn validate_points(points: &[Vec<f64>], ndims: usize, name: &str) -> Result<()> 
     Ok(())
 }
 
-fn site_dim(ndims: usize) -> Result<usize> {
+pub(crate) fn site_dim(ndims: usize) -> Result<usize> {
     1usize
         .checked_shl(ndims as u32)
         .ok_or_else(|| invalid_argument("fused site dimension overflows usize"))
 }
 
-fn pow_usize(base: usize, exp: usize) -> Result<usize> {
+pub(crate) fn pow_usize(base: usize, exp: usize) -> Result<usize> {
     let mut result = 1usize;
     for _ in 0..exp {
         result = result
@@ -919,6 +913,11 @@ fn pow_usize(base: usize, exp: usize) -> Result<usize> {
 
 pub(crate) fn checked_dim_add(lhs: usize, rhs: usize, description: &str) -> Result<usize> {
     lhs.checked_add(rhs)
+        .ok_or_else(|| invalid_argument(format!("{description} overflows usize")))
+}
+
+pub(crate) fn checked_dim_mul(lhs: usize, rhs: usize, description: &str) -> Result<usize> {
+    lhs.checked_mul(rhs)
         .ok_or_else(|| invalid_argument(format!("{description} overflows usize")))
 }
 
@@ -948,8 +947,29 @@ fn decode_index(mut flat: usize, base: usize, ndims: usize) -> Vec<usize> {
     index
 }
 
-fn left_core_nd<T, F>(
-    f: &F,
+pub(crate) fn eval_batch_vector<T, F>(
+    evaluate: &F,
+    points: ColMajorArrayRef<'_, f64>,
+    num_components: usize,
+) -> Result<Vec<T>>
+where
+    T: InterpolativeScalar,
+    F: Fn(ColMajorArrayRef<'_, f64>) -> Vec<T>,
+{
+    let expected = checked_dim_mul(num_components, points.shape()[1], "batch value count")?;
+    let values = evaluate(points);
+    if values.len() != expected {
+        return Err(InterpolativeQttError::BatchLength {
+            expected,
+            actual: values.len(),
+        });
+    }
+    Ok(values)
+}
+
+pub(crate) fn left_core_nd_vector<T, F>(
+    evaluate: &F,
+    num_components: usize,
     lower: &[f64],
     upper: &[f64],
     basis: &LagrangePolynomials,
@@ -958,24 +978,41 @@ fn left_core_nd<T, F>(
 ) -> Result<ColMajorArray<T>>
 where
     T: InterpolativeScalar,
-    F: Fn(&[f64]) -> T,
+    F: Fn(ColMajorArrayRef<'_, f64>) -> Vec<T>,
 {
     let ndims = lower.len();
     let basis_len = basis.len();
-    core_from_fn([1, site_dim, basis_dim], |[_, site, beta_flat]| {
-        let sigmas = decode_index(site, 2, ndims);
+    let fused_site_dim = checked_dim_mul(num_components, site_dim, "fused site dimension")?;
+    let point_count = checked_dim_mul(site_dim, basis_dim, "sample point count")?;
+    let coord_len = point_count
+        .checked_mul(ndims)
+        .filter(|&len| len <= isize::MAX as usize / std::mem::size_of::<f64>())
+        .ok_or_else(|| invalid_argument("sample coordinate byte count overflows"))?;
+    let mut points = Vec::new();
+    points
+        .try_reserve_exact(coord_len)
+        .map_err(|err| invalid_argument(format!("cannot allocate sample points: {err}")))?;
+    for beta_flat in 0..basis_dim {
         let betas = decode_index(beta_flat, basis_len, ndims);
-        let coords: Vec<_> = (0..ndims)
-            .map(|d| {
+        for site in 0..site_dim {
+            let sigmas = decode_index(site, 2, ndims);
+            for d in 0..ndims {
                 let local = (sigmas[d] as f64 + basis.grid()[betas[d]]) / 2.0;
-                lower[d] + (upper[d] - lower[d]) * local
-            })
-            .collect();
-        f(&coords)
-    })
+                points.push(lower[d] + (upper[d] - lower[d]) * local);
+            }
+        }
+    }
+    let shape = [ndims, point_count];
+    let points_ref =
+        ColMajorArrayRef::new(&points, &shape).map_err(|e| invalid_argument(e.to_string()))?;
+    let values = eval_batch_vector(evaluate, points_ref, num_components)?;
+    Ok(ColMajorArray::new(
+        values,
+        vec![1, fused_site_dim, basis_dim],
+    )?)
 }
 
-fn right_core_1d(basis: &LagrangePolynomials) -> Result<ColMajorArray<f64>> {
+pub(crate) fn right_core_1d(basis: &LagrangePolynomials) -> Result<ColMajorArray<f64>> {
     let dims = [basis.len(), 2, 1];
     let mut data = core_buffer(dims)?;
     for sigma in 0..2 {
@@ -986,21 +1023,24 @@ fn right_core_1d(basis: &LagrangePolynomials) -> Result<ColMajorArray<f64>> {
     Ok(ColMajorArray::new(data, dims.to_vec())?)
 }
 
-fn compress_train<T: InterpolativeScalar>(
+pub(crate) fn compress_train_impl<T: InterpolativeScalar>(
     exec: &mut dyn ExecutionEngine,
     cores: Vec<ColMajorArray<T>>,
     options: &InterpolativeQttOptions,
+    external_index: Option<&DynIndex>,
+    site_dim: usize,
 ) -> Result<InterpolativeQtt> {
-    let (tree, sites) = TreeTN::from_chain_cores(cores)?;
-    if options.tolerance == 0.0 && options.max_bond_dim.is_none() {
-        return Ok((tree, sites));
+    let (mut tree, mut sites) = TreeTN::from_chain_cores(cores)?;
+    if options.tolerance != 0.0 || options.max_bond_dim.is_some() {
+        tree = tree.compress_chain_on_session(
+            options.tolerance,
+            options.max_bond_dim,
+            &mut Session::new(exec),
+        )?;
     }
-
-    let tree = tree.compress_chain_on_session(
-        options.tolerance,
-        options.max_bond_dim,
-        &mut Session::new(exec),
-    )?;
+    if let Some(ext) = external_index {
+        unfuse_external_index::<T>(&mut tree, &mut sites, ext, site_dim)?;
+    }
     Ok((tree, sites))
 }
 
@@ -1014,27 +1054,6 @@ where
         .iter()
         .map(|&t| f(interval.start() + interval.length() * t))
         .collect()
-}
-
-fn eval_interval_nd<T, F>(
-    f: &F,
-    interval: &NInterval,
-    basis: &LagrangePolynomials,
-    basis_dim: usize,
-) -> Result<Vec<T>>
-where
-    T: InterpolativeScalar,
-    F: Fn(&[f64]) -> T,
-{
-    let ndims = interval.ndims();
-    eval_interval_batched(
-        &mut |batch: SampleBatch<'_>| {
-            Ok(batch.points().data().chunks_exact(ndims).map(f).collect())
-        },
-        interval,
-        basis,
-        basis_dim,
-    )
 }
 
 /// One batch of sample points requested by [`build_refined_cores`].
@@ -1062,8 +1081,9 @@ impl<'a> SampleBatch<'a> {
     }
 }
 
-fn eval_interval_batched<T, F>(
+fn eval_interval_batched_vector<T, F>(
     f: &mut F,
+    num_components: usize,
     interval: &NInterval,
     basis: &LagrangePolynomials,
     basis_dim: usize,
@@ -1077,7 +1097,15 @@ where
     let shape = [ndims, basis_dim];
     let points =
         ColMajorArrayRef::new(&points, &shape).map_err(|e| invalid_argument(e.to_string()))?;
-    f(SampleBatch::Nodes { interval, points })
+    let values = f(SampleBatch::Nodes { interval, points })?;
+    let expected = checked_dim_mul(num_components, basis_dim, "node sample batch length")?;
+    if values.len() != expected {
+        return Err(InterpolativeQttError::BatchLength {
+            expected,
+            actual: values.len(),
+        });
+    }
+    Ok(values)
 }
 
 /// Coordinates `[D, n]` of a tensor-product grid, axis zero fastest.
@@ -1107,41 +1135,11 @@ pub(crate) fn interval_points(interval: &NInterval, grid: &[f64]) -> Result<Vec<
     Ok(points)
 }
 
-fn build_refined_qtt<T, F, S>(
-    exec: &mut dyn ExecutionEngine,
-    f: &F,
-    domain: &NInterval,
-    num_bits: usize,
-    basis: &LagrangePolynomials,
-    options: &InterpolativeQttOptions,
-    is_safe: S,
-) -> Result<InterpolativeQtt>
-where
-    T: InterpolativeScalar,
-    F: Fn(&[f64]) -> T,
-    S: Fn(&NInterval, usize) -> bool,
-{
-    let cores = build_refined_cores(
-        &mut |batch: SampleBatch<'_>| {
-            Ok(batch
-                .points()
-                .data()
-                .chunks_exact(domain.ndims())
-                .map(f)
-                .collect())
-        },
-        domain,
-        num_bits,
-        basis,
-        is_safe,
-    )?;
-    compress_train(exec, cores, options)
-}
-
 // The multiscale assembly is shared by the pointwise constructors and the
 // fallible batched patch driver. Sampling and execution ownership stay outside it;
 // every request names its batch kind (`SampleBatch`), so the sampler never
 // reconstructs a box from the points it receives.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_refined_cores<T, F, S>(
     f: &mut F,
     domain: &NInterval,
@@ -1154,8 +1152,30 @@ where
     F: FnMut(SampleBatch<'_>) -> Result<Vec<T>>,
     S: Fn(&NInterval, usize) -> bool,
 {
+    build_refined_cores_vector(f, 1, domain, num_bits, basis, is_safe)
+}
+
+pub(crate) fn build_refined_cores_vector<T, F, S>(
+    f: &mut F,
+    num_components: usize,
+    domain: &NInterval,
+    num_bits: usize,
+    basis: &LagrangePolynomials,
+    is_safe: S,
+) -> Result<Vec<ColMajorArray<T>>>
+where
+    T: InterpolativeScalar,
+    F: FnMut(SampleBatch<'_>) -> Result<Vec<T>>,
+    S: Fn(&NInterval, usize) -> bool,
+{
+    validate_num_components(num_components)?;
     let ndims = domain.ndims();
     let site_dim = site_dim(ndims)?;
+    let fused_site_dim = checked_dim_mul(
+        num_components,
+        site_dim,
+        "first refined core fused site dimension",
+    )?;
     let basis_len = basis.len();
     let basis_dim = pow_usize(basis_len, ndims)?;
     let center_1d = interpolation_tensor(basis)?;
@@ -1167,7 +1187,8 @@ where
     let mut first_safe_values = Vec::new();
     for (site, interval) in domain.split()?.into_iter().enumerate() {
         if is_safe(&interval, 0) {
-            let values = eval_interval_batched(f, &interval, basis, basis_dim)?;
+            let values =
+                eval_interval_batched_vector(f, num_components, &interval, basis, basis_dim)?;
             first_safe_values.push((site, values));
         } else {
             let next = first_unsafe.len();
@@ -1176,19 +1197,42 @@ where
         }
     }
 
+    let first_unsafe_channels = checked_dim_mul(
+        first_unsafe.len(),
+        num_components,
+        "first refined core unsafe channels",
+    )?;
     let first_right_dim = checked_dim_add(
         basis_dim,
-        first_unsafe.len(),
+        first_unsafe_channels,
         "first refined core right dimension",
     )?;
-    let mut first = core_from_fn([1, site_dim, first_right_dim], |_| T::zero())?;
+    let mut first = core_from_fn([1, fused_site_dim, first_right_dim], |_| T::zero())?;
     for (site, values) in first_safe_values {
-        for (beta, value) in values.into_iter().enumerate() {
-            set_core(&mut first, 0, site, beta, value);
+        for beta in 0..basis_dim {
+            let base = beta * num_components;
+            for m in 0..num_components {
+                set_core(
+                    &mut first,
+                    0,
+                    m + num_components * site,
+                    beta,
+                    values[base + m],
+                );
+            }
         }
     }
     for (site, next) in first_unsafe {
-        set_core(&mut first, 0, site, basis_dim + next, T::one());
+        let bond_base = basis_dim + next * num_components;
+        for m in 0..num_components {
+            set_core(
+                &mut first,
+                0,
+                m + num_components * site,
+                bond_base + m,
+                T::one(),
+            );
+        }
     }
     cores.push(first);
 
@@ -1201,7 +1245,13 @@ where
         for (interval_index, interval) in intervals.iter().enumerate() {
             for (site, subinterval) in interval.split()?.into_iter().enumerate() {
                 if is_safe(&subinterval, level) {
-                    let values = eval_interval_batched(f, &subinterval, basis, basis_dim)?;
+                    let values = eval_interval_batched_vector(
+                        f,
+                        num_components,
+                        &subinterval,
+                        basis,
+                        basis_dim,
+                    )?;
                     safe_values.push((interval_index, site, values));
                 } else {
                     let next = next_intervals.len();
@@ -1211,60 +1261,57 @@ where
             }
         }
 
-        let core_left_dim = checked_dim_add(basis_dim, qell, "refined core left dimension")?;
+        let left_unsafe_channels =
+            checked_dim_mul(qell, num_components, "refined core left unsafe channels")?;
+        let right_unsafe_channels = checked_dim_mul(
+            next_intervals.len(),
+            num_components,
+            "refined core right unsafe channels",
+        )?;
+        let core_left_dim = checked_dim_add(
+            basis_dim,
+            left_unsafe_channels,
+            "refined core left dimension",
+        )?;
         let core_right_dim = checked_dim_add(
             basis_dim,
-            next_intervals.len(),
+            right_unsafe_channels,
             "refined core right dimension",
         )?;
         let mut core = core_from_fn([core_left_dim, site_dim, core_right_dim], |_| T::zero())?;
         copy_core(&center, &mut core, 0, 0);
 
         for (interval_index, site, values) in safe_values {
-            for (beta, value) in values.into_iter().enumerate() {
-                set_core(&mut core, basis_dim + interval_index, site, beta, value);
+            let left_base = basis_dim + interval_index * num_components;
+            for beta in 0..basis_dim {
+                let val_base = beta * num_components;
+                for m in 0..num_components {
+                    set_core(&mut core, left_base + m, site, beta, values[val_base + m]);
+                }
             }
         }
         for (interval_index, site, next) in transitions {
-            set_core(
-                &mut core,
-                basis_dim + interval_index,
-                site,
-                basis_dim + next,
-                T::one(),
-            );
+            let left_base = basis_dim + interval_index * num_components;
+            let right_base = basis_dim + next * num_components;
+            for m in 0..num_components {
+                set_core(&mut core, left_base + m, site, right_base + m, T::one());
+            }
         }
 
         cores.push(core);
         intervals = next_intervals;
     }
 
-    cores.push(last_core(f, basis, ndims, site_dim, basis_dim, &intervals)?);
-    Ok(cores)
-}
-
-fn build_adaptive_qtt<T, F>(
-    exec: &mut dyn ExecutionEngine,
-    f: &F,
-    domain: &NInterval,
-    num_bits: usize,
-    basis: &LagrangePolynomials,
-    dangerous_at_level: &[Vec<NInterval>],
-    options: &InterpolativeQttOptions,
-) -> Result<InterpolativeQtt>
-where
-    T: InterpolativeScalar,
-    F: Fn(&[f64]) -> T,
-{
-    build_refined_qtt(
-        exec,
+    cores.push(last_core_vector(
         f,
-        domain,
-        num_bits,
+        num_components,
         basis,
-        options,
-        |interval, level| !is_dangerous(interval, &dangerous_at_level[level]),
-    )
+        ndims,
+        site_dim,
+        basis_dim,
+        &intervals,
+    )?);
+    Ok(cores)
 }
 
 fn copy_core<T: InterpolativeScalar>(
@@ -1288,8 +1335,9 @@ fn copy_core<T: InterpolativeScalar>(
     }
 }
 
-fn last_core<T, F>(
+fn last_core_vector<T, F>(
     f: &mut F,
+    num_components: usize,
     basis: &LagrangePolynomials,
     ndims: usize,
     site_dim: usize,
@@ -1302,10 +1350,13 @@ where
 {
     let right_1d = right_core_1d(basis)?;
     let right = direct_product_core_tensors(&vec![right_1d; ndims])?;
-    let last_left_dim = checked_dim_add(basis_dim, intervals.len(), "last core left dimension")?;
+    let unsafe_channels =
+        checked_dim_mul(intervals.len(), num_components, "last core unsafe channels")?;
+    let last_left_dim = checked_dim_add(basis_dim, unsafe_channels, "last core left dimension")?;
     let mut last = core_from_fn([last_left_dim, site_dim, 1], |_| T::zero())?;
     copy_core(&right, &mut last, 0, 0);
 
+    let expected = checked_dim_mul(num_components, site_dim, "last core sample batch length")?;
     for (interval_index, interval) in intervals.iter().enumerate() {
         let pieces = interval.split()?;
         let points: Vec<_> = pieces
@@ -1315,15 +1366,26 @@ where
         let shape = [ndims, site_dim];
         let points =
             ColMajorArrayRef::new(&points, &shape).map_err(|e| invalid_argument(e.to_string()))?;
-        for (site, value) in f(SampleBatch::Grid { points })?.into_iter().enumerate() {
-            set_core(&mut last, basis_dim + interval_index, site, 0, value);
+        let values = f(SampleBatch::Grid { points })?;
+        if values.len() != expected {
+            return Err(InterpolativeQttError::BatchLength {
+                expected,
+                actual: values.len(),
+            });
+        }
+        let left_base = basis_dim + interval_index * num_components;
+        for site in 0..site_dim {
+            let val_base = site * num_components;
+            for m in 0..num_components {
+                set_core(&mut last, left_base + m, site, 0, values[val_base + m]);
+            }
         }
     }
 
     Ok(last)
 }
 
-fn add_singularity_path(
+pub(crate) fn add_singularity_path(
     dangerous_at_level: &mut [Vec<NInterval>],
     domain: &NInterval,
     singularity: &[f64],
@@ -1349,9 +1411,11 @@ fn add_singularity_path(
     Ok(())
 }
 
-fn detect_dangerous_intervals<T, F>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn detect_dangerous_intervals_vector<T, F>(
     dangerous_at_level: &mut [Vec<NInterval>],
-    f: &F,
+    evaluate: &F,
+    num_components: usize,
     interval: &NInterval,
     level: usize,
     max_level: usize,
@@ -1360,19 +1424,21 @@ fn detect_dangerous_intervals<T, F>(
 ) -> Result<()>
 where
     T: InterpolativeScalar,
-    F: Fn(&[f64]) -> T,
+    F: Fn(ColMajorArrayRef<'_, f64>) -> Vec<T>,
 {
     if level > max_level {
         return Ok(());
     }
 
-    let error = estimate_interpolation_error_ninterval(f, interval, basis)?;
+    let error =
+        estimate_interpolation_error_ninterval_vector(evaluate, num_components, interval, basis)?;
     if error > tolerance {
         dangerous_at_level[level].push(interval.clone());
         for subinterval in interval.split()? {
-            detect_dangerous_intervals(
+            detect_dangerous_intervals_vector(
                 dangerous_at_level,
-                f,
+                evaluate,
+                num_components,
                 &subinterval,
                 level + 1,
                 max_level,
@@ -1384,7 +1450,7 @@ where
     Ok(())
 }
 
-fn is_dangerous(interval: &NInterval, dangerous_list: &[NInterval]) -> bool {
+pub(crate) fn is_dangerous(interval: &NInterval, dangerous_list: &[NInterval]) -> bool {
     dangerous_list.iter().any(|candidate| {
         same_point(candidate.start(), interval.start())
             && same_point(candidate.stop(), interval.stop())

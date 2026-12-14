@@ -203,6 +203,7 @@ Ports TreeTCI.jl. Cross interpolation on tree-structured graphs → TreeTN.
   describes sampled errors, not a full-network residual bound.
 - `TreeTciOptions::ncheck_history` defaults to 3 and must be positive; all stopping checks use it. `rank_slack` defaults to 0, preserving `last == min(window)`. Opt-in `0.03` allows rank noise via `last <= min(window) + rank_slack * max(window)`; validate accuracy independently.
 - `tensor4all_treetci::materialize::to_treetn(tci_state, batch_eval, Some(root))` — materialize as TreeTN with a batched evaluator.
+- Structured targets: implement `TreeTciBatchEvaluator<T>` (`evaluate_points` required; `evaluate_candidates(CandidateRequest)` receives edge and multi-factor site-tensor candidate matrices, `All` without a memo, the misses as `Pairs` with one) and call `crossinterpolate2_with_evaluator` or `TreeTciEvaluationMemo::{optimize_with_evaluator, to_treetn_with_evaluator}`. The default `evaluate_candidates` reproduces the closure entries bit for bit; `TreeTNCachedEvaluator::evaluate_candidates_typed` answers a request from a TreeTN.
 - `optimize_with_proposer` / `optimize_default` return `TreeTciOptimizationResult { ranks, errors, nglobal_pivots, termination, local_threshold_factor, evaluation }`; only `TreeTciTermination::Converged` is convergence (`MaxBondDimension` / `MaxIterations` / `DegenerateCandidateSet` / `LocalThresholdFloor` are stops).
 - `TreeTciInterpolator` — implements `tensor4all_treetn::interpolation::TreeInterpolator` (validated `InterpolationProblem` with named nodes, several or zero active sites per node, absolute tolerance, bond cap, seed). Accept a result only on `InterpolationTermination::Converged`.
 
@@ -410,7 +411,15 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   caller's options, measures each leaf's deviation, and charges the sum before any
   compression, rejecting an application error above the allowance;
   `OperatorApplication::certified(share)` (chain states only) never forms the exact
-  image and charges proved bounds within `share` of the allowance. All other entry points apply exactly. The `MergeRefineReport` reports `level_count`,
+  image and charges proved bounds within `share` of the allowance;
+  `OperatorApplication::isometric(fit_options, share)` (opt-in, requires
+  `SubsetOperatorOptions::unitary`, which asserts the operator is an isometry)
+  fits each leaf and charges the error measured from the overlap `<y|A|x>`,
+  unresolved below about `sqrt(eps)` of a leaf's norm; it excludes the
+  operator's own isometry defect unless
+  `OperatorApplication::isometric_with_defect(fit_options, share, defect)`
+  supplies a bound `defect >= ||A^H A - I||_2`, charged per leaf and as
+  `sqrt(1 + defect)` amplification per product factor. All other entry points apply exactly. The `MergeRefineReport` reports `level_count`,
   `applied_operator_count`, `additions`, `projections`, `compression_attempts`,
   `compressions`, `work_items_per_level`, `peak_work_items`, `refined_regions`,
   `stopped_regions`, `pruned_regions` (the coverage count under an `output_regions`

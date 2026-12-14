@@ -1936,6 +1936,8 @@ pub extern "C" fn t4a_treetn_apply_operator_chain(
                 convergence_tol: resolve_convergence_tol(convergence_tol),
                 src_options: Default::default(),
                 center: None,
+                // The C API keeps the fit's default zip-up start.
+                initial_max_bond_dim: None,
             },
         )
         .map_err(|err| capi_error(T4A_INVALID_ARGUMENT, err))?;

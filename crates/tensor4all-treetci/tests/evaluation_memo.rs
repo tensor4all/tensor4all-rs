@@ -1690,7 +1690,7 @@ fn batch_dependent_comb_value(batch: GlobalIndexBatch<'_>) -> Result<Vec<f64>> {
 }
 
 /// A hand-driven `crossinterpolate2` through a caller-owned memo:
-/// `TreeTCI2::new`, `add_global_pivots`, the start batch, `set_max_sample_value`,
+/// `TreeTCI2::new`, the start batch, `TreeTCI2::start`,
 /// `optimize_with_proposer` and `to_treetn`.
 ///
 /// With `start_through_memo` the start batch goes through
@@ -1716,7 +1716,6 @@ fn hand_replay(
     let options = replay_options();
     let start = comb_start_pivots();
     let mut state = TreeTCI2::<f64>::new(comb_dims(), comb_graph()).unwrap();
-    state.add_global_pivots(&start).unwrap();
 
     let flat = start.concat();
     let points = GlobalIndexBatch::new(&flat, comb_dims().len(), start.len()).unwrap();
@@ -1727,7 +1726,7 @@ fn hand_replay(
     } else {
         evaluate(points).unwrap()
     };
-    state.set_max_sample_value(values.iter().map(|v| v.abs()).fold(0.0, f64::max));
+    state.start(&start, &values).unwrap();
 
     let opt = memo
         .optimize_with_proposer(

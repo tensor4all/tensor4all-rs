@@ -707,8 +707,8 @@ where
     let new_bond = factorize_result.bond_index;
 
     subtree.replace_edge_bond(edge_ab, new_bond.clone())?;
-    subtree.replace_tensor(idx_a, new_tensor_a)?;
-    subtree.replace_tensor(idx_b, new_tensor_b)?;
+    subtree.replace_tensor_preserving_gauge(idx_a, new_tensor_a)?;
+    subtree.replace_tensor_preserving_gauge(idx_b, new_tensor_b)?;
     subtree.set_ortho_towards(&new_bond, Some(step.new_center.clone()));
     subtree.set_canonical_region([step.new_center.clone()])?;
 
@@ -1131,7 +1131,7 @@ where
                 })?
                 .clone();
 
-            self.replace_tensor(self_node_idx, new_tensor)
+            self.replace_tensor_preserving_gauge(self_node_idx, new_tensor)
                 .with_context(|| {
                     format!(
                         "replace_subtree: failed to replace tensor at node {:?}",

@@ -1,15 +1,15 @@
 //! Caller-owned target evaluation memo shared across continued TreeTCI calls.
 
 use crate::batch::EVALUATION_CHUNK_POINTS;
-use crate::evaluation::{build_cache, BatchExecution, CachedExecution, Compatibility};
+use crate::evaluation::{build_cache, BatchExecution, CachedExecution, Compatibility, Structured};
 use crate::materialize::to_treetn_chunked;
 use crate::optimize::{
     optimize_with_streams, validate_global_search_starts, with_seeded_streams, RandomStreams,
 };
 use crate::{
-    AllEdges, EdgeVisitor, GlobalIndexBatch, PivotCandidateProposer, TreeTCI2, TreeTciError,
-    TreeTciEvaluationStats, TreeTciObserver, TreeTciOptimizationResult, TreeTciOptions,
-    TreeTciResult,
+    AllEdges, EdgeVisitor, GlobalIndexBatch, PivotCandidateProposer, TreeTCI2,
+    TreeTciBatchEvaluator, TreeTciError, TreeTciEvaluationStats, TreeTciObserver,
+    TreeTciOptimizationResult, TreeTciOptions, TreeTciResult,
 };
 use tensor4all_core::{CommonScalar, IdxTensor, MultiIndexCache};
 use tensor4all_tensorbackend::FullPivLuScalar;
@@ -71,8 +71,7 @@ where
 /// };
 ///
 /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-/// state.add_global_pivots(&[vec![0, 0]])?;
-/// state.set_max_sample_value(1.0);
+/// state.start(&[vec![0, 0]], &[1.0])?;
 ///
 /// let evals = Cell::new(0usize);
 /// let mut evaluate = |batch: GlobalIndexBatch<'_>| -> anyhow::Result<Vec<f64>> {
@@ -180,8 +179,7 @@ where
     /// };
     ///
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&[vec![0, 0]])?;
-    /// state.set_max_sample_value(2.0);
+    /// state.start(&[vec![0, 0]], &[2.0])?;
     /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
     /// let options = TreeTciOptions {
     ///     max_iter: 1,
@@ -235,8 +233,7 @@ where
     /// };
     ///
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&[vec![0, 0]])?;
-    /// state.set_max_sample_value(2.0);
+    /// state.start(&[vec![0, 0]], &[2.0])?;
     /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
     /// let options = TreeTciOptions {
     ///     max_iter: 1,
@@ -362,7 +359,7 @@ where
     /// evaluated as one call of `evaluate` and stored; without one, the whole
     /// batch is evaluated directly. [`crate::crossinterpolate2`] evaluates its
     /// start pivots through the same path, so a hand-driven run that calls
-    /// this on its start pivots, then [`TreeTCI2::set_max_sample_value`],
+    /// this on its start pivots, then [`TreeTCI2::start`],
     /// [`Self::optimize_with_proposer`] and [`Self::to_treetn`] with the same
     /// options and seed reproduces that run bit for bit, even when the
     /// target's last bits depend on the batch a point is evaluated in. The
@@ -392,7 +389,6 @@ where
     ///
     /// let start = vec![vec![0, 0], vec![1, 1]];
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&start)?;
     ///
     /// let evals = Cell::new(0usize);
     /// let mut evaluate = |batch: GlobalIndexBatch<'_>| -> anyhow::Result<Vec<f64>> {
@@ -416,7 +412,8 @@ where
     ///     &options,
     /// )?;
     /// assert_eq!(values, vec![1.0, 1.0]);
-    /// state.set_max_sample_value(values.iter().map(|v| v.abs()).fold(0.0, f64::max));
+    /// let scale = state.start(&start, &values)?;
+    /// assert_eq!(scale, 1.0);
     ///
     /// // The start points are served from the memo: each of the 4 points is evaluated once.
     /// memo.optimize_with_proposer(&mut state, &mut evaluate, &options, &DefaultProposer, &AllEdges, &mut ())?;
@@ -489,8 +486,7 @@ where
     /// };
     ///
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&[vec![0, 0]])?;
-    /// state.set_max_sample_value(2.0);
+    /// state.start(&[vec![0, 0]], &[2.0])?;
     /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
     /// let options = TreeTciOptions {
     ///     max_iter: 1,
@@ -546,6 +542,104 @@ where
         })
     }
 
+    /// Optimize a TreeTCI state with a structured [`TreeTciBatchEvaluator`],
+    /// retaining target evaluations in `self` across calls.
+    ///
+    /// [`Self::optimize_with_proposer`] with the target evaluated through
+    /// `evaluator`: edge candidate matrices go to
+    /// [`TreeTciBatchEvaluator::evaluate_candidates`] (with the memo on, as the
+    /// distinct misses of each chunk), every other batch to
+    /// [`TreeTciBatchEvaluator::evaluate_points`]. With the default
+    /// `evaluate_candidates`, the calls, the memo traffic and the result are
+    /// those of [`Self::optimize_with_proposer`] with the same flat function.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::optimize_with_proposer`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_treetci::{
+    ///     AllEdges, CandidateEntries, CandidateRequest, DefaultProposer, GlobalIndexBatch,
+    ///     TreeTCI2, TreeTciBatchEvaluator, TreeTciEvaluationMemo, TreeTciGraph, TreeTciOptions,
+    /// };
+    ///
+    /// /// A constant target that counts the requests it receives by kind.
+    /// #[derive(Default)]
+    /// struct Counting { all: usize, pairs: usize }
+    /// impl TreeTciBatchEvaluator<f64> for Counting {
+    ///     type Error = anyhow::Error;
+    ///     fn evaluate_points(&mut self, batch: GlobalIndexBatch<'_>) -> anyhow::Result<Vec<f64>> {
+    ///         Ok(vec![2.0; batch.n_points()])
+    ///     }
+    ///     fn evaluate_candidates(&mut self, request: CandidateRequest<'_>) -> anyhow::Result<Vec<f64>> {
+    ///         match request.entries {
+    ///             CandidateEntries::All => self.all += 1,
+    ///             _ => self.pairs += 1,
+    ///         }
+    ///         Ok(vec![2.0; request.n_entries()])
+    ///     }
+    /// }
+    ///
+    /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
+    /// state.start(&[vec![0, 0]], &[2.0])?;
+    /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
+    /// let options = TreeTciOptions {
+    ///     max_iter: 1,
+    ///     evaluation_cache_bytes: Some(1024),
+    ///     ..Default::default()
+    /// };
+    /// let mut target = Counting::default();
+    /// let first = memo.optimize_with_evaluator(
+    ///     &mut state, &mut target, &options, &DefaultProposer, &AllEdges, &mut (),
+    /// )?;
+    /// // The cold 2 x 2 matrix missed entirely: one `All` request.
+    /// assert_eq!((target.all, target.pairs), (1, 0));
+    /// assert_eq!(first.evaluation.evaluated_points, 4);
+    /// // Every entry is retained now, so the second sweep makes no request.
+    /// let second = memo.optimize_with_evaluator(
+    ///     &mut state, &mut target, &options, &DefaultProposer, &AllEdges, &mut (),
+    /// )?;
+    /// assert_eq!((target.all, target.pairs), (1, 0));
+    /// assert_eq!(second.evaluation.evaluated_points, 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn optimize_with_evaluator<B, P, V, O>(
+        &mut self,
+        state: &mut TreeTCI2<T>,
+        evaluator: &mut B,
+        options: &TreeTciOptions,
+        proposer: &P,
+        visitor: &V,
+        observer: &mut O,
+    ) -> TreeTciResult<TreeTciOptimizationResult>
+    where
+        T: FullPivLuScalar
+            + CommonScalar
+            + tensor4all_core::MatrixLuciScalar
+            + tensor4all_core::TensorElement
+            + crate::globalpivot::ScalarParts,
+        B: TreeTciBatchEvaluator<T>,
+        P: PivotCandidateProposer,
+        V: EdgeVisitor,
+        O: TreeTciObserver,
+    {
+        options.validate()?;
+        let mut execution = Structured::new(evaluator);
+        with_seeded_streams(options, proposer, |streams| {
+            self.optimize_through(
+                state,
+                &mut execution,
+                options,
+                proposer,
+                visitor,
+                observer,
+                streams,
+            )
+        })
+    }
+
     /// Optimize a TreeTCI state with a caller-owned random stream, retaining
     /// target evaluations in `self` across calls.
     ///
@@ -574,8 +668,7 @@ where
     /// };
     ///
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&[vec![0, 0]])?;
-    /// state.set_max_sample_value(2.0);
+    /// state.start(&[vec![0, 0]], &[2.0])?;
     /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
     /// let mut rng = ChaCha8Rng::seed_from_u64(0);
     /// let options = TreeTciOptions {
@@ -667,8 +760,7 @@ where
     /// };
     ///
     /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-    /// state.add_global_pivots(&[vec![0, 0]])?;
-    /// state.set_max_sample_value(2.0);
+    /// state.start(&[vec![0, 0]], &[2.0])?;
     /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
     /// let options = TreeTciOptions {
     ///     max_iter: 1,
@@ -718,8 +810,94 @@ where
             evaluate(batch).map_err(Into::into)
         };
         let mut execution = Compatibility::new(&mut adapted);
+        self.materialize_through(state, &mut execution, center_site)
+    }
+
+    /// Materialize a TreeTCI state as a [`TreeTN`] with a structured
+    /// [`TreeTciBatchEvaluator`], reusing target values retained in `self`.
+    ///
+    /// [`Self::to_treetn`] with the target evaluated through `evaluator`: site
+    /// tensors with two or more factors are candidate matrices and go to
+    /// [`TreeTciBatchEvaluator::evaluate_candidates`] (only their misses when a
+    /// memo is active), single-factor site tensors to
+    /// [`TreeTciBatchEvaluator::evaluate_points`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::to_treetn`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_treetci::{
+    ///     AllEdges, DefaultProposer, GlobalIndexBatch, TreeTCI2, TreeTciBatchEvaluator,
+    ///     TreeTciEvaluationMemo, TreeTciGraph, TreeTciOptions,
+    /// };
+    ///
+    /// /// f(i, j) = i + 2 j + 1, counting the values it computes.
+    /// #[derive(Default)]
+    /// struct Affine { computed: usize }
+    /// impl TreeTciBatchEvaluator<f64> for Affine {
+    ///     type Error = anyhow::Error;
+    ///     fn evaluate_points(&mut self, batch: GlobalIndexBatch<'_>) -> anyhow::Result<Vec<f64>> {
+    ///         self.computed += batch.n_points();
+    ///         Ok((0..batch.n_points())
+    ///             .map(|p| (batch.get(0, p).unwrap() + 2 * batch.get(1, p).unwrap() + 1) as f64)
+    ///             .collect())
+    ///     }
+    /// }
+    ///
+    /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
+    /// state.start(&[vec![0, 0]], &[1.0])?;
+    /// let mut memo = TreeTciEvaluationMemo::<f64>::new();
+    /// let options = TreeTciOptions {
+    ///     max_iter: 3,
+    ///     evaluation_cache_bytes: Some(1024),
+    ///     ..Default::default()
+    /// };
+    /// let mut target = Affine::default();
+    /// memo.optimize_with_evaluator(
+    ///     &mut state, &mut target, &options, &DefaultProposer, &AllEdges, &mut (),
+    /// )?;
+    /// let before = target.computed;
+    /// let tn = memo.to_treetn_with_evaluator(&state, &mut target, None)?;
+    /// // The pivot tensors were all retained by the sweeps.
+    /// assert_eq!(target.computed, before);
+    /// let dense = tn.contract_to_tensor()?;
+    /// let expected = tensor4all_core::IdxTensor::from_dense(
+    ///     dense.indices().to_vec(),
+    ///     vec![1.0, 2.0, 3.0, 4.0],
+    /// )?;
+    /// assert!(dense.sub(&expected)?.maxabs()? < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn to_treetn_with_evaluator<B>(
+        &mut self,
+        state: &TreeTCI2<T>,
+        evaluator: &mut B,
+        center_site: Option<usize>,
+    ) -> TreeTciResult<TreeTN<IdxTensor, usize>>
+    where
+        T: FullPivLuScalar + tensor4all_core::MatrixLuciScalar + tensor4all_core::TensorElement,
+        B: TreeTciBatchEvaluator<T>,
+    {
+        self.check_local_dims(&state.local_dims)?;
+        let mut execution = Structured::new(evaluator);
+        self.materialize_through(state, &mut execution, center_site)
+    }
+
+    /// Materialize through `execution`, reusing and extending this memo.
+    fn materialize_through(
+        &mut self,
+        state: &TreeTCI2<T>,
+        execution: &mut dyn BatchExecution<T>,
+        center_site: Option<usize>,
+    ) -> TreeTciResult<TreeTN<IdxTensor, usize>>
+    where
+        T: FullPivLuScalar + tensor4all_core::MatrixLuciScalar + tensor4all_core::TensorElement,
+    {
         let (outcome, stats) = {
-            let mut cached = CachedExecution::with_borrowed(&mut execution, self.cache_mut());
+            let mut cached = CachedExecution::with_borrowed(execution, self.cache_mut());
             let outcome =
                 to_treetn_chunked(state, &mut cached, center_site, EVALUATION_CHUNK_POINTS);
             let stats = cached.stats();
@@ -762,16 +940,49 @@ where
         V: EdgeVisitor,
         O: TreeTciObserver,
     {
-        options.validate()?;
-        validate_global_search_starts(options, &state.local_dims)?;
-        self.prepare_for_optimize(&state.local_dims, options.evaluation_cache_bytes)?;
-
         let mut adapted = |batch: GlobalIndexBatch<'_>| -> anyhow::Result<Vec<T>> {
             evaluate(batch).map_err(Into::into)
         };
         let mut execution = Compatibility::new(&mut adapted);
+        self.optimize_through(
+            state,
+            &mut execution,
+            options,
+            proposer,
+            visitor,
+            observer,
+            streams,
+        )
+    }
+
+    // INVARIANT: as `run_optimize_with_streams`, with the execution resolved.
+    #[allow(clippy::too_many_arguments)]
+    fn optimize_through<P, V, O>(
+        &mut self,
+        state: &mut TreeTCI2<T>,
+        execution: &mut dyn BatchExecution<T>,
+        options: &TreeTciOptions,
+        proposer: &P,
+        visitor: &V,
+        observer: &mut O,
+        streams: &mut RandomStreams<'_>,
+    ) -> TreeTciResult<TreeTciOptimizationResult>
+    where
+        T: FullPivLuScalar
+            + CommonScalar
+            + tensor4all_core::MatrixLuciScalar
+            + tensor4all_core::TensorElement
+            + crate::globalpivot::ScalarParts,
+        P: PivotCandidateProposer,
+        V: EdgeVisitor,
+        O: TreeTciObserver,
+    {
+        options.validate()?;
+        validate_global_search_starts(options, &state.local_dims)?;
+        self.prepare_for_optimize(&state.local_dims, options.evaluation_cache_bytes)?;
+
         let (outcome, stats) = {
-            let mut cached = CachedExecution::with_borrowed(&mut execution, self.cache_mut());
+            let mut cached = CachedExecution::with_borrowed(execution, self.cache_mut());
             let outcome = optimize_with_streams(
                 state,
                 &mut cached,

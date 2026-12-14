@@ -1,6 +1,7 @@
 //! Exact cleanup shares zip-up's topology plan without factorization.
 
 use super::*;
+use std::collections::HashSet;
 
 #[test]
 fn exact_local_checks_product_bond_dimensions_before_allocation() {
@@ -276,21 +277,23 @@ fn exact_local_directed_metadata_preserves_legacy_chain_routing() {
         &center,
         ContractionTopology::PruneScalarSubtrees,
         chain.as_deref(),
-        HashSet::new(),
+        FxHashSet::default(),
     )
     .unwrap();
-    assert_eq!(retained, HashSet::from(["S2".to_string()]));
+    assert_eq!(retained, ["S2".to_string()].into_iter().collect());
     let preserve = output_nodes(
         &a,
         &center,
         ContractionTopology::PreserveInputTopology,
         chain.as_deref(),
-        HashSet::new(),
+        FxHashSet::default(),
     )
     .unwrap();
     assert_eq!(
         preserve,
-        HashSet::from(["S0".to_string(), "S1".to_string(), "S2".to_string()])
+        ["S0".to_string(), "S1".to_string(), "S2".to_string()]
+            .into_iter()
+            .collect()
     );
     let mut primed_bra = bra;
     primed_bra.base = primed_bra.base.prime();

@@ -27,11 +27,22 @@ use crate::subdomain_tree_tn::{
 };
 
 #[derive(Debug)]
-pub(super) enum LaneScalar {
+pub(crate) enum LaneScalar {
     F32(f32),
     F64(f64),
     C32(Complex32),
     C64(Complex64),
+}
+
+impl LaneScalar {
+    pub(crate) fn real(&self) -> f64 {
+        match *self {
+            Self::F32(v) => f64::from(v),
+            Self::F64(v) => v,
+            Self::C32(v) => f64::from(v.re),
+            Self::C64(v) => v.re,
+        }
+    }
 }
 
 fn invalid_graph(source: anyhow::Error) -> PartitionedTreeTNError {
@@ -57,7 +68,7 @@ fn extract_rank0_scalar_on_session<T: TensorElement + Copy>(
 ///
 /// NOTE: Keep this post-order DFS traversal and contraction order in sync with
 /// `TreeTN::inner` in `crates/tensor4all-treetn/src/treetn/ops.rs`.
-pub(super) fn treetn_inner_scalar_on_session<V>(
+pub(crate) fn treetn_inner_scalar_on_session<V>(
     left: &TreeTN<IdxTensor, V>,
     right: &TreeTN<IdxTensor, V>,
     scalar_kind: Option<ScalarKind>,

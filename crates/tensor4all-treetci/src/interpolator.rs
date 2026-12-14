@@ -278,7 +278,7 @@ where
         let initial = problem.initial_pivots();
         let initial_values = call_evaluator(&mut evaluate, initial.data(), layout.n_sites(), ctx)
             .map_err(classify_anyhow)?;
-        let max_initial = initial_sample_scale(&initial_values)?;
+        initial_sample_scale(&initial_values)?;
 
         if layout.vertex_count() == 1 {
             return interpolate_single_node(&layout, &mut evaluate, ctx);
@@ -312,8 +312,9 @@ where
         let vertex_pivots = layout
             .site_columns_to_vertices(initial)
             .map_err(|source| InterpolationError::Engine { source })?;
-        state.add_global_pivots(&vertex_pivots).map_err(engine)?;
-        state.max_sample_value = max_initial;
+        state
+            .start(&vertex_pivots, &initial_values)
+            .map_err(engine)?;
 
         let report = with_seeded_streams(&options, &DefaultProposer, |streams| {
             let mut cached = CachedExecution::new(
@@ -425,16 +426,14 @@ where
         }
         .into());
     }
-    if let Some(point) = values.iter().position(|&value| {
-        // Multiplication by zero detects non-finite components even when a
-        // scalar's magnitude implementation masks a NaN component.
-        (value * T::from_f64(0.0)).abs_val() != 0.0 || !value.abs_val().is_finite()
-    }) {
+    if let Some(point) = crate::state::first_non_finite_sample(&values) {
+        let coords = data
+            .get(point * n_sites..(point + 1) * n_sites)
+            .unwrap_or(&[]);
         return Err(EvaluatorFailure {
             source: anyhow::anyhow!(
                 "evaluator returned a non-finite value or magnitude at batch point {point}, \
-                 coordinates {:?}",
-                &data[point * n_sites..(point + 1) * n_sites]
+                 coordinates {coords:?}"
             ),
         }
         .into());
@@ -489,17 +488,24 @@ fn engine(error: TreeTciError) -> InterpolationError {
 }
 
 /// Apply the zero-patch rule to the initial samples and return their largest
-/// magnitude. Values have been checked by `call_evaluator`;
-/// `AllSamplesZero` requires every sample to be exactly zero.
+/// magnitude through the shared sample validator.
 fn initial_sample_scale<T: CommonScalar>(values: &[T]) -> Result<f64, InterpolationError> {
-    let magnitudes: Vec<f64> = values
-        .iter()
-        .map(|value| CommonScalar::abs_val(*value))
-        .collect();
-    if magnitudes.iter().all(|&magnitude| magnitude == 0.0) {
-        return Err(InterpolationError::AllSamplesZero);
+    match crate::state::validate_initial_samples(values) {
+        Ok(scale) => Ok(scale),
+        Err(crate::state::InitialSampleValidationError::AllZero) => {
+            Err(InterpolationError::AllSamplesZero)
+        }
+        Err(crate::state::InitialSampleValidationError::NonFinite { index }) => {
+            Err(InterpolationError::Evaluator {
+                source: anyhow::anyhow!(
+                    "evaluator returned a non-finite value or magnitude at batch point {index}"
+                ),
+            })
+        }
+        Err(crate::state::InitialSampleValidationError::Empty) => Err(InterpolationError::Engine {
+            source: anyhow::anyhow!("initial pivots must not be empty"),
+        }),
     }
-    Ok(magnitudes.into_iter().fold(0.0_f64, f64::max))
 }
 
 fn max_magnitude<T: CommonScalar>(values: &[T]) -> f64 {
