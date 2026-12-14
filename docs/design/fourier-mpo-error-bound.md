@@ -10,11 +10,39 @@ Status:
 - **Route B** (the two LU compression sweeps on top of route A) is derived under
   [Route B](#route-b-the-compressed-mpo). It is implemented as
   `certified_fourier_cores` in `.../fourier/compression_bound.rs`.
-- **Wiring.** Under `OperatorApplication::Isometric`, `patched_fourier_transform`
-  builds every axis operator from `certified_fourier_cores_on_session`. It
-  charges `max(defect, max_i eta_i)`, where `defect` is the caller's value.
-  The separate value `prod_i (1 + eps_i) - 1` comes from the public
-  `fourier_operator_error_bound`.
+- **Wiring (opt-in).** The public `fourier_operator_error_bound` reports
+  `max_i eta_i` (with `eta_i = 2 eps_i + eps_i^2`) and the separate value
+  `prod_i (1 + eps_i) - 1`. `patched_fourier_transform` charges the proved
+  defect only on the explicit path: with a finite, positive caller `defect`
+  from `OperatorApplication::isometric_with_defect`, it builds every axis
+  operator from `certified_fourier_cores_on_session` and charges
+  `max(defect, max_i eta_i)`. `OperatorApplication::isometric()` keeps
+  `defect = 0` and behaves as before the bound existed; its `error_bound` does
+  not include the Fourier defect. NaN, negative and infinite defects are
+  rejected as before.
+- **Why not by default.** A first version charged the proved defect
+  automatically. Every leaf is then charged at least `sqrt(defect) ||x_l||`
+  against a budget of `share * rtol * ||x|| / L`, so with `L` leaves of equal
+  norm and `P` passes it needs `sqrt(L) P sqrt(defect) <= share * rtol`. On a
+  24-site product state with 12 bits per axis, `share = 0.5` and
+  `rtol = 1e-4`, it rejected every split into 4 or more leaves, for one axis
+  and for two, while the uncharged transform passed all 22 tested
+  configurations (1 to 64 leaves, `rtol = 1e-4` and `1e-3`).
+  That would have broken callers that work today, so the charge is opt-in
+  (agreed in #1777). Measuring `||A x||^2` per leaf would remove the defect
+  from the leaf charge altogether; that is a follow-up.
+
+**Where the bound is informative.** With the default options the route B
+bound is informative only up to about `R <= 30`. Its ratio to the true error
+grows with `R`: 19–23 at `R = 7` and 45–70 at `R = 10`. It also depends on
+the truncation setting (at `R = 10`: 45 with `max_bond_dim = 4`, 57 with
+`max_bond_dim = 8`, 66–70 with tolerances), and it does not grow
+monotonically: with `max_bond_dim = 4` it is 10, 23, 36, 50 and 45 for
+`R = 6..10`. `eps` excludes discretization error (see
+[Goal and scope](#goal-and-scope)). Beyond about `R = 30` both routes are
+uninformative: route A through its `sqrt(N)` conversion, route B through the
+rounding enclosure of its Gram environments. The Gram enclosure is the open
+item (see [Not covered](#not-covered-and-possible-tightening)).
 
 **Wiring requirement.** `FourierBoundCertificate::new` rebuilds the bulk core and
 runs the checks below on that copy, not on cores built elsewhere. A bound is
