@@ -382,3 +382,29 @@ fn fourier_operator_error_bound_refuses_what_it_cannot_certify() {
     let empty = fourier_operator_error_bound(&[], &FourierOptions::forward(), &mut engine).unwrap();
     assert_eq!((empty.defect, empty.approximation_error), (0.0, 0.0));
 }
+
+#[test]
+fn an_invalid_caller_defect_is_still_rejected() {
+    let (sites, two_axes, input) = two_axis_fixture(true);
+    let tree = tree_of(&sites, &input, true);
+    for axes in [two_axes.clone(), vec![sites.clone()]] {
+        let state = first_bit_patches(&tree, &axes);
+        for defect in [f64::NAN, -1.0, f64::INFINITY] {
+            let error = isometric_run(
+                &state,
+                &axes,
+                OperatorApplication::isometric_with_defect(ApplyOptions::fit(), 0.5, defect),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    QuanticsTransformError::Reconstruction {
+                        source: PartitionedTreeTNError::InvalidOptions { reason, .. }
+                    } if reason.contains("defect")
+                ),
+                "defect={defect}: {error}"
+            );
+        }
+    }
+}

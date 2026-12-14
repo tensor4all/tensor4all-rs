@@ -209,7 +209,14 @@ fn certified_isometric_operators(
             "the certified Fourier isometry defect overflows; use OperatorApplication::Certified",
         ));
     }
-    Ok((operators, defect.max(caller_defect)))
+    // `f64::max` would hide a NaN or negative caller defect; pass an invalid
+    // one through so the scheduler rejects it as it did before.
+    let charged = if caller_defect.is_finite() && caller_defect >= 0.0 {
+        defect.max(caller_defect)
+    } else {
+        caller_defect
+    };
+    Ok((operators, charged))
 }
 
 /// Transform selected quantics axes while retaining lazy output-region terms.
