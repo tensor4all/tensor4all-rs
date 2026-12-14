@@ -217,7 +217,7 @@ fn make_edge_heisenberg_operator(
             },
         ),
     ]);
-    Ok(LinearOperator::new(mpo, input_mapping, output_mapping))
+    Ok(LinearOperator::new(mpo, input_mapping, output_mapping)?)
 }
 
 fn make_heisenberg_operator(
@@ -286,7 +286,7 @@ fn make_heisenberg_operator(
         .collect();
     mpo.verify_internal_consistency()?;
 
-    Ok(LinearOperator::new(mpo, input_mapping, output_mapping))
+    Ok(LinearOperator::new(mpo, input_mapping, output_mapping)?)
 }
 
 fn dense_heisenberg_exact(topology: Topology, n_sites: usize) -> anyhow::Result<f64> {

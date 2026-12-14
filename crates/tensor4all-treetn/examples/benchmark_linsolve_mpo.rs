@@ -331,7 +331,7 @@ fn main() -> anyhow::Result<()> {
         operator_a.clone(),
         a_input_mapping.clone(),
         a_output_mapping.clone(),
-    );
+    )?;
     let rhs = apply_linear_operator(&linop_for_rhs, &x_true, apply_opts)?;
 
     let center = make_node_name(n_sites / 2);
@@ -353,7 +353,7 @@ fn main() -> anyhow::Result<()> {
             operator_a.clone(),
             a_input_mapping.clone(),
             a_output_mapping.clone(),
-        );
+        )?;
         let ax = apply_linear_operator(&linop, x, ApplyOptions::default())?;
 
         let ax_full = ax.contract_to_tensor()?;

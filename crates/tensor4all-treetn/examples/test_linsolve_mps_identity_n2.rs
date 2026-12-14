@@ -221,7 +221,7 @@ fn compute_residual(
     x: &TreeTN<IdxTensor, String>,
     rhs: &TreeTN<IdxTensor, String>,
 ) -> anyhow::Result<(f64, f64)> {
-    let linop = LinearOperator::new(op.clone(), im.clone(), om.clone());
+    let linop = LinearOperator::new(op.clone(), im.clone(), om.clone())?;
     let ax = apply_linear_operator(&linop, x, ApplyOptions::default())?;
     let ax_full = ax.contract_to_tensor()?;
     let b_full = rhs.contract_to_tensor()?;
@@ -290,7 +290,7 @@ fn run_case(phys_dim: usize) -> anyhow::Result<()> {
     x_true = x_true.canonicalize([center.clone()], CanonicalizationOptions::default())?;
 
     let b = apply_linear_operator(
-        &LinearOperator::new(operator.clone(), in_map.clone(), out_map.clone()),
+        &LinearOperator::new(operator.clone(), in_map.clone(), out_map.clone())?,
         &x_true,
         ApplyOptions::default(),
     )?;
@@ -345,7 +345,7 @@ fn run_case(phys_dim: usize) -> anyhow::Result<()> {
     x_true_real = x_true_real.canonicalize([center.clone()], CanonicalizationOptions::default())?;
 
     let b_real = apply_linear_operator(
-        &LinearOperator::new(operator.clone(), in_map.clone(), out_map.clone()),
+        &LinearOperator::new(operator.clone(), in_map.clone(), out_map.clone())?,
         &x_true_real,
         ApplyOptions::default(),
     )?;
@@ -392,7 +392,7 @@ fn run_case(phys_dim: usize) -> anyhow::Result<()> {
     x_true_imag = x_true_imag.canonicalize([center.clone()], CanonicalizationOptions::default())?;
 
     let b_imag = apply_linear_operator(
-        &LinearOperator::new(operator.clone(), in_map.clone(), out_map.clone()),
+        &LinearOperator::new(operator.clone(), in_map.clone(), out_map.clone())?,
         &x_true_imag,
         ApplyOptions::default(),
     )?;

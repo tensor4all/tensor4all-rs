@@ -48,7 +48,8 @@ fn profiling_env_preserves_single_site_identity_evolution() {
                 internal_index: output,
             },
         )]),
-    );
+    )
+    .unwrap();
 
     let exponent = Complex64::new(0.0, -0.125);
     let result = tdvp(

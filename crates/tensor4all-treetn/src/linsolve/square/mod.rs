@@ -676,7 +676,7 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
     match (input_mapping, output_mapping) {
-        (Some(input), Some(output)) => Ok(LinearOperator::new(operator.clone(), input, output)),
+        (Some(input), Some(output)) => Ok(LinearOperator::new(operator.clone(), input, output)?),
         (None, None) => {
             LinearOperator::from_mpo_and_state(operator.clone(), state).map_err(anyhow::Error::from)
         }
@@ -739,7 +739,7 @@ where
 /// input_mapping.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: s_in });
 /// let mut output_mapping = HashMap::new();
 /// output_mapping.insert(0usize, IndexMapping { true_index: site, internal_index: s_out });
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let residual = relative_linear_system_residual(
 ///     &operator,
@@ -750,6 +750,7 @@ where
 ///     ApplyOptions::naive(),
 /// ).unwrap();
 /// assert!(residual < 1.0e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn relative_linear_system_residual<T, V, A0, A1>(
     operator: &LinearOperator<T, V>,
@@ -1227,7 +1228,7 @@ where
 /// input_mapping.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: s_in });
 /// let mut output_mapping = HashMap::new();
 /// output_mapping.insert(0usize, IndexMapping { true_index: site, internal_index: s_out });
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let mut backend = CpuBackend::with_threads(1)?;
 /// let mut session = Session::new(backend.engine_mut());

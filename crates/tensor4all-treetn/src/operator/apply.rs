@@ -54,7 +54,7 @@
 //!     },
 //! );
 //!
-//! let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+//! let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 //! let result = apply_linear_operator(&operator, &state, ApplyOptions::default())?;
 //! assert_eq!(result.node_count(), 1);
 //!
@@ -478,7 +478,7 @@ impl<V> ApplyOptions<V> {
 ///     },
 /// );
 ///
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let result = apply_linear_operator(&operator, &state, ApplyOptions::default())?;
 /// assert_eq!(result.node_count(), 1);
@@ -784,7 +784,7 @@ where
 /// input_mapping.insert(0usize, IndexMapping { true_index: op_input.clone(), internal_index: input_internal });
 /// let mut output_mapping = HashMap::new();
 /// output_mapping.insert(0usize, IndexMapping { true_index: op_output.clone(), internal_index: output_internal });
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let state_index = DynIndex::new_dyn(2);
 /// let rebound = bind_linear_operator_indices(
@@ -794,6 +794,7 @@ where
 /// ).unwrap();
 /// assert_eq!(rebound.get_input_mapping(&0).unwrap().true_index, state_index);
 /// assert_eq!(rebound.get_output_mapping(&0).unwrap().true_index, state_index);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn bind_linear_operator_indices<T, V>(
     operator: &LinearOperator<T, V>,
@@ -862,7 +863,7 @@ where
 /// input_mapping.insert(0usize, IndexMapping { true_index: op_input.clone(), internal_index: input_internal });
 /// let mut output_mapping = HashMap::new();
 /// output_mapping.insert(0usize, IndexMapping { true_index: op_output.clone(), internal_index: output_internal });
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let result = apply_linear_operator_to_indices(
 ///     &operator,
@@ -872,6 +873,7 @@ where
 ///     ApplyOptions::naive(),
 /// ).unwrap();
 /// assert!(result.to_dense().unwrap().distance(&state.to_dense().unwrap()).unwrap() < 1.0e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn apply_linear_operator_to_indices<T, V>(
     operator: &LinearOperator<T, V>,
@@ -954,7 +956,7 @@ where
 /// input_mapping.insert(0usize, IndexMapping { true_index: op_input.clone(), internal_index: input_internal });
 /// let mut output_mapping = HashMap::new();
 /// output_mapping.insert(0usize, IndexMapping { true_index: op_output.clone(), internal_index: output_internal });
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let result = apply_linear_operator_to_indices_on_session(
 ///     &operator,
@@ -1047,7 +1049,7 @@ where
 ///     mpo,
 ///     [(0, IndexMapping { true_index: true_in.clone(), internal_index: input })].into(),
 ///     [(0, IndexMapping { true_index: true_out.clone(), internal_index: output })].into(),
-/// );
+/// )?;
 /// let mut engine = CpuEngine::serial();
 /// let mut session = Session::new(&mut engine);
 /// let (image, overlap) = apply_linear_operator_to_indices_with_overlap_on_session(
@@ -1202,7 +1204,7 @@ where
 ///     true_index: true_output,
 ///     internal_index: internal_output,
 /// });
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let result = apply_linear_operator_to_numbered_tags(
 ///     &operator,
@@ -1212,6 +1214,7 @@ where
 ///     ApplyOptions::naive(),
 /// ).unwrap();
 /// assert!(result.to_dense().unwrap().distance(&state.to_dense().unwrap()).unwrap() < 1.0e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn apply_linear_operator_to_numbered_tags<V>(
     operator: &LinearOperator<IdxTensor, V>,
@@ -1931,7 +1934,7 @@ where
         mpo,
         input_mappings,
         output_mappings,
-    ))
+    )?)
 }
 
 /// Transform state's site indices to operator's input indices.

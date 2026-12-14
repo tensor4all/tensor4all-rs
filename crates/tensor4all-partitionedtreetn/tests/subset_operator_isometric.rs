@@ -151,7 +151,7 @@ fn scaled_householder<T: Entry>(
             },
         );
     }
-    LinearOperator::new(mpo, inputs, outputs)
+    LinearOperator::new(mpo, inputs, outputs).unwrap()
 }
 
 /// A six-node binary chain, a random state of bond 3 split into two prefix

@@ -289,7 +289,7 @@ fn identity_or_x_operator(
         .unwrap();
     }
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 fn col_major_offset(coord: &[usize], dims: &[usize]) -> usize {

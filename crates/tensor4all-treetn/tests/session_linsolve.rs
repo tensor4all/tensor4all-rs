@@ -286,7 +286,7 @@ fn square_linsolve_on_session_matches_serial_and_never_enters_global_backend() {
         Some(out_map.clone()),
     )
     .unwrap();
-    let linop = LinearOperator::new(op.clone(), in_map.clone(), out_map.clone());
+    let linop = LinearOperator::new(op.clone(), in_map.clone(), out_map.clone()).unwrap();
     let ref_res_naive = relative_linear_system_residual(
         &linop,
         &ref_mals.solution,

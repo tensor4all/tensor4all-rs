@@ -857,7 +857,8 @@ fn dmrg_rejects_state_with_site_free_node() {
         state.clone(),
         HashMap::<String, IndexMapping<DynIndex>>::new(),
         HashMap::<String, IndexMapping<DynIndex>>::new(),
-    );
+    )
+    .unwrap();
     let err = dmrg(&operator, state, &"a".to_string(), DmrgOptions::default()).unwrap_err();
     assert!(matches!(
         err,
@@ -873,7 +874,8 @@ fn tdvp_rejects_state_with_site_free_node() {
         state.clone(),
         HashMap::<String, IndexMapping<DynIndex>>::new(),
         HashMap::<String, IndexMapping<DynIndex>>::new(),
-    );
+    )
+    .unwrap();
     let err = tdvp(&operator, state, &"a".to_string(), TdvpOptions::default()).unwrap_err();
     assert!(matches!(
         err,
@@ -1241,7 +1243,8 @@ fn assert_square_linsolve_system(fixture: LinsolveFixture, center: &str, label: 
         operator.clone(),
         input_mapping.clone(),
         output_mapping.clone(),
-    );
+    )
+    .unwrap();
     let initial_residual = relative_linear_system_residual(
         &residual_operator,
         &init,

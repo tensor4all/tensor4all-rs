@@ -279,7 +279,7 @@ fn validate_options_rejects_zero_reference_max_bond_dim() {
 /// A GSE operator that is never contracted: `build_references` fails while
 /// validating the requested contraction center, before the MPO is touched.
 fn empty_operator() -> LinearOperator<IdxTensor, &'static str> {
-    LinearOperator::new(TreeTN::new(), HashMap::new(), HashMap::new())
+    LinearOperator::new(TreeTN::new(), HashMap::new(), HashMap::new()).unwrap()
 }
 
 #[test]

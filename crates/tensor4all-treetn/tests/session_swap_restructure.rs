@@ -462,7 +462,7 @@ fn linear_operator_restructure_to_on_session_matches_eager_without_global_backen
             internal_index: y_out.clone(),
         },
     );
-    let op = LinearOperator::new(mpo, input, output);
+    let op = LinearOperator::new(mpo, input, output).unwrap();
 
     let mut target = SiteIndexNetwork::new();
     target
@@ -784,7 +784,7 @@ fn swap_and_restructure_on_session_preserve_idx_tensor_error_source_chain() {
                 internal_index: s1.clone(),
             },
         );
-        let op = LinearOperator::new(tn, input, output);
+        let op = LinearOperator::new(tn, input, output).unwrap();
         let err = op
             .restructure_to_on_session(&fuse_target, &RestructureOptions::default(), &mut session)
             .unwrap_err();

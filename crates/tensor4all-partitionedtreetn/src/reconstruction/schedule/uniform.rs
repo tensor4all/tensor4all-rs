@@ -3156,7 +3156,7 @@ where
 /// input_mapping.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_in });
 /// let mut output_mapping = HashMap::new();
 /// output_mapping.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_out });
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let result = schedule_merge_refine_uniform(
 ///     &preimage,
@@ -3358,7 +3358,7 @@ where
 /// input_mapping.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_in });
 /// let mut output_mapping = HashMap::new();
 /// output_mapping.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: internal_out });
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 /// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
 ///
 /// let result = schedule_merge_refine_uniform_on_lanes(

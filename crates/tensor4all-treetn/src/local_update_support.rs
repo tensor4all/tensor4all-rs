@@ -97,15 +97,8 @@ where
                         .to_string(),
             });
         }
-        if in_mapping.internal_index.dim() != state_site.dim()
-            || out_mapping.internal_index.dim() != state_site.dim()
-        {
-            return Err(SquareSiteMappingError::InvalidMapping {
-                node: format!("{node:?}"),
-                reason: "operator internal mapping dimensions must match the state site dimension"
-                    .to_string(),
-            });
-        }
+        // The internal indices have the dimension of the true indices, which
+        // equal the state site index: `LinearOperator`'s constructors check it.
 
         input.insert(node.clone(), in_mapping.clone());
         output.insert(node, out_mapping.clone());

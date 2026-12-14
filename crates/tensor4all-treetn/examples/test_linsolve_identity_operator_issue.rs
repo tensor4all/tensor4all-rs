@@ -499,7 +499,8 @@ fn run_test_case(
     // Verify that b = (a0*I + a1*X) * x_exact (only in verbose mode)
     if verbose && a1 != 0.0 {
         println!("Verifying b computation...");
-        let linop = LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone());
+        let linop =
+            LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone())?;
         let x_exact_x = apply_linear_operator(&linop, &x_exact, ApplyOptions::default())?;
 
         let x_exact_full = x_exact.contract_to_tensor()?;
@@ -623,7 +624,8 @@ fn run_test_case(
 
     // Helper: compute relative residual ||(a0*I + a1*A) x - b|| / ||b|| in full space.
     let compute_rel_residual = |x: &TreeTN<IdxTensor, String>| -> anyhow::Result<f64> {
-        let linop = LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone());
+        let linop =
+            LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone())?;
         let ax = apply_linear_operator(&linop, x, ApplyOptions::default())?;
 
         let ax_full = ax.contract_to_tensor()?;

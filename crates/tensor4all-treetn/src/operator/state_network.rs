@@ -52,7 +52,7 @@ use crate::treetn::TreeTN;
 ///     TreeTN::<IdxTensor, &str>::from_tensors(vec![swap], vec!["a"])?,
 ///     HashMap::from([("a", IndexMapping { true_index: a.clone(), internal_index: input })]),
 ///     HashMap::from([("a", IndexMapping { true_index: a.clone(), internal_index: output })]),
-/// );
+/// )?;
 ///
 /// let converted = operator.to_state_network(state.site_index_network())?;
 /// assert_eq!(converted.network().node_count(), 2);

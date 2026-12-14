@@ -302,7 +302,7 @@ fn compute_residual(
     x: &TreeTN<IdxTensor, String>,
     rhs: &TreeTN<IdxTensor, String>,
 ) -> anyhow::Result<f64> {
-    let linop = LinearOperator::new(op.clone(), im.clone(), om.clone());
+    let linop = LinearOperator::new(op.clone(), im.clone(), om.clone())?;
     let ax = apply_linear_operator(&linop, x, ApplyOptions::default())?;
     let ax_full = ax.contract_to_tensor()?;
     let x_full = x.contract_to_tensor()?;
@@ -409,7 +409,7 @@ fn main() -> anyhow::Result<()> {
         operator_a_mps.clone(),
         a_input_mapping_mps.clone(),
         a_output_mapping_mps.clone(),
-    );
+    )?;
     let b_mps = apply_linear_operator(&linop_a_mps, &x_true_mps, ApplyOptions::default())?;
 
     // Warmup
@@ -491,7 +491,7 @@ fn main() -> anyhow::Result<()> {
         operator_a_mpo.clone(),
         a_input_mapping_mpo.clone(),
         a_output_mapping_mpo.clone(),
-    );
+    )?;
     let b_mpo = apply_linear_operator(&linop_a_mpo, &x_true_mpo, ApplyOptions::default())?;
 
     // Warmup

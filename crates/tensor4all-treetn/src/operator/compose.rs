@@ -376,7 +376,7 @@ where
 ///     TreeTN::from_tensors(vec![op_tensor], vec![0usize])?,
 ///     HashMap::from([(0, IndexMapping { true_index: s0_in.clone(), internal_index: s0_in.clone() })]),
 ///     HashMap::from([(0, IndexMapping { true_index: s0_out.clone(), internal_index: s0_out.clone() })]),
-/// );
+/// )?;
 /// let mut target = SiteIndexNetwork::new();
 /// target.add_node(0usize, HashSet::from([s0_in.clone(), s0_out.clone()]))?;
 /// target.add_node(1usize, HashSet::from([s1_in.clone(), s1_out.clone()]))?;
@@ -623,7 +623,7 @@ where
         mpo,
         combined_input_mapping.into_iter().collect(),
         combined_output_mapping.into_iter().collect(),
-    ))
+    )?)
 }
 
 #[cfg(test)]

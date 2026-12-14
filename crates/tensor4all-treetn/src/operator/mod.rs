@@ -32,6 +32,7 @@ mod compose;
 mod identity;
 mod index_mapping;
 mod linear_operator;
+mod mapping_check;
 mod state_network;
 
 pub(crate) use apply::apply_linear_operator_on_session;

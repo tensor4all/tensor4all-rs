@@ -99,7 +99,7 @@ fn operator(s0: &DynIndex, s1: &DynIndex) -> LinearOperator<IdxTensor, String> {
             internal_index: s1_out,
         },
     );
-    LinearOperator::new(mpo, input, output)
+    LinearOperator::new(mpo, input, output).unwrap()
 }
 
 /// Identity MPO with bond dimension 1 on the given site indices.
@@ -155,7 +155,7 @@ fn identity_operator(s0: &DynIndex, s1: &DynIndex) -> LinearOperator<IdxTensor, 
             internal_index: s1_out,
         },
     );
-    LinearOperator::new(mpo, input, output)
+    LinearOperator::new(mpo, input, output).unwrap()
 }
 
 #[test]
@@ -471,7 +471,7 @@ fn nonhermitian_operator(
             internal_index: s1_out,
         },
     );
-    LinearOperator::new(mpo, input, output)
+    LinearOperator::new(mpo, input, output).unwrap()
 }
 
 /// Single-site operator whose dense matrix is triangular, hence not symmetric.
@@ -500,7 +500,7 @@ fn single_node_operator(site: &DynIndex) -> LinearOperator<IdxTensor, String> {
             internal_index: s_out,
         },
     );
-    LinearOperator::new(mpo, input, output)
+    LinearOperator::new(mpo, input, output).unwrap()
 }
 
 fn single_node_state(site: &DynIndex, data: Vec<f64>) -> TreeTN<IdxTensor, String> {

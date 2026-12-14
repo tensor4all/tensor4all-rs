@@ -318,7 +318,7 @@ fn main() -> anyhow::Result<()> {
     let apply_opts = ApplyOptions::zipup()
         .with_max_bond_dim(max_bond_dim)
         .with_svd_policy(tensor4all_core::SvdTruncationPolicy::new(rtol));
-    let linop = LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone());
+    let linop = LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone())?;
 
     let rhs = if rhs_kind == "ones" {
         x_true.clone()

@@ -83,7 +83,7 @@ fn random_operator(
     for &(a, b) in edges {
         mpo_sites.add_edge(&a.to_string(), &b.to_string()).unwrap();
     }
-    LinearOperator::new(random_tree(&mpo_sites, complex, 17), inputs, outputs)
+    LinearOperator::new(random_tree(&mpo_sites, complex, 17), inputs, outputs).unwrap()
 }
 
 /// `A x` from the operator's dense tensor and the dense state.

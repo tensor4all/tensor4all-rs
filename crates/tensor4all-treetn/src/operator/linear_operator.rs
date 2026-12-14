@@ -20,6 +20,7 @@
 //!
 //! When applying to `x`, it automatically handles the index transformations.
 
+use super::mapping_check::validate_operator_mappings;
 use crate::error::TreeTNOperationError;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -89,13 +90,23 @@ where
     <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
-    /// Create a new LinearOperator from an MPO and index mappings.
+    /// Create a new LinearOperator from an MPO and one index mapping per node.
+    ///
+    /// The mappings are checked against the MPO as in [`Self::new_multi`].
     ///
     /// # Arguments
     ///
     /// * `mpo` - The MPO with internal index IDs
     /// * `input_mapping` - Mapping from true input indices to internal indices
     /// * `output_mapping` - Mapping from true output indices to internal indices
+    ///
+    /// # Returns
+    ///
+    /// The operator, holding at most one input and one output mapping per node.
+    ///
+    /// # Errors
+    ///
+    /// The mapping errors of [`Self::new_multi`].
     ///
     /// # Examples
     ///
@@ -119,14 +130,22 @@ where
     /// let mut output_mapping = HashMap::new();
     /// output_mapping.insert(0usize, IndexMapping { true_index: site.clone(), internal_index: s_out });
     ///
-    /// let op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    /// let op = LinearOperator::new(mpo, input_mapping, output_mapping)?;
     /// assert_eq!(op.mpo().node_count(), 1);
+    /// assert_eq!(op.get_input_mapping(&0).unwrap().true_index, site);
+    ///
+    /// // A mapping at a node the MPO does not have is refused.
+    /// let mut stray = HashMap::new();
+    /// stray.insert(1usize, IndexMapping { true_index: site.clone(), internal_index: site.clone() });
+    /// let mpo = op.into_mpo();
+    /// assert!(LinearOperator::new(mpo, stray, HashMap::new()).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn new(
         mpo: TreeTN<T, V>,
         input_mapping: HashMap<V, IndexMapping<T::Index>>,
         output_mapping: HashMap<V, IndexMapping<T::Index>>,
-    ) -> Self {
+    ) -> std::result::Result<Self, TreeTNOperationError> {
         let input_mapping = input_mapping
             .into_iter()
             .map(|(node, mapping)| (node, vec![mapping]))
@@ -135,11 +154,7 @@ where
             .into_iter()
             .map(|(node, mapping)| (node, vec![mapping]))
             .collect();
-        Self {
-            mpo,
-            input_mapping,
-            output_mapping,
-        }
+        Self::new_multi(mpo, input_mapping, output_mapping)
     }
 
     /// Create a new LinearOperator from an MPO and possibly multiple index mappings per node.
@@ -147,15 +162,32 @@ where
     /// Use this when one tree node owns more than one external input/output
     /// index, such as tensorized or multi-axis quantics nodes.
     ///
+    /// Every mapping is checked against the MPO: its node is an MPO node, its
+    /// internal index is a site index of the MPO at that node with the
+    /// dimension of its true index, and no internal index is mapped twice (on
+    /// either side). The true indices are not checked against any state; that
+    /// happens when the operator is placed on or applied to one. MPO site
+    /// indices without a mapping are allowed.
+    ///
     /// # Arguments
     ///
     /// * `mpo` - The MPO with internal index IDs.
     /// * `input_mapping` - Mapping from node names to all true/internal input
-    ///
     ///   index pairs for that node.
     /// * `output_mapping` - Mapping from node names to all true/internal output
-    ///
     ///   index pairs for that node.
+    ///
+    /// # Returns
+    ///
+    /// The operator, holding the mappings as given.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TreeTNOperationError::InvalidGraph`] when a mapping's node is
+    /// not a node of `mpo`, or its internal index is not a site index of `mpo`
+    /// at that node; [`TreeTNOperationError::InvalidConfiguration`] when a
+    /// mapping's true and internal indices differ in dimension, or an internal
+    /// index is mapped more than once. The message names the node.
     ///
     /// # Examples
     /// ```
@@ -169,11 +201,12 @@ where
     /// let y_in = DynIndex::new_dyn(3);
     /// let x_out = DynIndex::new_dyn(2);
     /// let y_out = DynIndex::new_dyn(3);
+    /// let x_in_copy = x_in.clone();
     /// let mpo_tensor = IdxTensor::delta(
     ///     &[x_in.clone(), y_in.clone()],
     ///     &[x_out.clone(), y_out.clone()],
-    /// ).unwrap();
-    /// let mpo = TreeTN::<_, usize>::from_tensors(vec![mpo_tensor], vec![0]).unwrap();
+    /// )?;
+    /// let mpo = TreeTN::<_, usize>::from_tensors(vec![mpo_tensor], vec![0])?;
     ///
     /// let mut input_mapping = HashMap::new();
     /// input_mapping.insert(0usize, vec![
@@ -186,19 +219,26 @@ where
     ///     IndexMapping { true_index: y, internal_index: y_out },
     /// ]);
     ///
-    /// let op = LinearOperator::new_multi(mpo, input_mapping, output_mapping);
+    /// let op = LinearOperator::new_multi(mpo.clone(), input_mapping.clone(), output_mapping.clone())?;
     /// assert_eq!(op.get_input_mappings(&0).unwrap().len(), 2);
+    ///
+    /// // Mapping one internal index on both sides is refused.
+    /// output_mapping.get_mut(&0).unwrap()[0].internal_index = x_in_copy;
+    /// let error = LinearOperator::new_multi(mpo, input_mapping, output_mapping).unwrap_err();
+    /// assert!(error.to_string().contains("mapped more than once"));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn new_multi(
         mpo: TreeTN<T, V>,
         input_mapping: HashMap<V, Vec<IndexMapping<T::Index>>>,
         output_mapping: HashMap<V, Vec<IndexMapping<T::Index>>>,
-    ) -> Self {
-        Self {
+    ) -> std::result::Result<Self, TreeTNOperationError> {
+        validate_operator_mappings(mpo.site_index_network(), &input_mapping, &output_mapping)?;
+        Ok(Self {
             mpo,
             input_mapping,
             output_mapping,
-        }
+        })
     }
 
     /// Create a LinearOperator from an MPO and a reference state.
@@ -304,11 +344,7 @@ where
             }
         }
 
-        Ok(Self {
-            mpo,
-            input_mapping,
-            output_mapping,
-        })
+        Self::new_multi(mpo, input_mapping, output_mapping)
     }
 
     /// Apply the operator to a local tensor at a specific region.
@@ -429,7 +465,7 @@ where
     ///     internal_index: output_internal,
     /// });
     ///
-    /// let op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    /// let op = LinearOperator::new(mpo, input_mapping, output_mapping)?;
     /// let mpo = op.into_mpo();
     /// assert_eq!(mpo.node_count(), 1);
     /// # Ok::<(), anyhow::Error>(())
@@ -489,7 +525,7 @@ where
     ///     internal_index: output_internal,
     /// });
     ///
-    /// let op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    /// let op = LinearOperator::new(mpo, input_mapping, output_mapping)?;
     /// let renamed = op.rename_nodes(&[(0, 2)])?;
     ///
     /// assert!(renamed.mpo().node_index(&0).is_none());
@@ -783,11 +819,12 @@ where
     ///     },
     /// );
     ///
-    /// let mut op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    /// let mut op = LinearOperator::new(mpo, input_mapping, output_mapping)?;
     /// op.align_to_state(&state).unwrap();
     ///
     /// assert_eq!(op.get_input_mapping(&0).unwrap().true_index, state_index);
     /// assert_eq!(op.get_output_mapping(&0).unwrap().true_index, state_index);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn align_to_state(
         &mut self,
@@ -838,12 +875,13 @@ where
     ///     IndexMapping { true_index: site_out.clone(), internal_index: s_out_tmp.clone() },
     /// );
     ///
-    /// let op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    /// let op = LinearOperator::new(mpo, input_mapping, output_mapping)?;
     /// let t = op.transpose();
     ///
     /// // Input/output mappings are swapped.
     /// assert_eq!(t.get_input_mapping(&0).unwrap().true_index, site_out);
     /// assert_eq!(t.get_output_mapping(&0).unwrap().true_index, site_in);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn transpose(self) -> Self {
         Self {
@@ -922,7 +960,7 @@ where
     /// let mut output = HashMap::new();
     /// output.insert("x".to_string(), IndexMapping { true_index: DynIndex::new_dyn(2), internal_index: x_out.clone() });
     /// output.insert("y".to_string(), IndexMapping { true_index: DynIndex::new_dyn(2), internal_index: y_out.clone() });
-    /// let op = LinearOperator::new(mpo, input, output);
+    /// let op = LinearOperator::new(mpo, input, output)?;
     ///
     /// let mut target = SiteIndexNetwork::new();
     /// target.add_node("left".to_string(), HashSet::from([y_out, op.get_input_mapping(&"y".to_string()).unwrap().internal_index.clone()]))?;
@@ -947,11 +985,7 @@ where
         let input_mapping = self.restructure_mapping_nodes(&self.input_mapping, target, "input")?;
         let output_mapping =
             self.restructure_mapping_nodes(&self.output_mapping, target, "output")?;
-        Ok(LinearOperator::new_multi(
-            mpo,
-            input_mapping,
-            output_mapping,
-        ))
+        LinearOperator::new_multi(mpo, input_mapping, output_mapping)
     }
 
     fn restructure_mapping_nodes<TargetV>(
@@ -1035,7 +1069,7 @@ where
     /// input_mapping.insert(0usize, IndexMapping { true_index: in_true, internal_index: in_int.clone() });
     /// let mut output_mapping = HashMap::new();
     /// output_mapping.insert(0usize, IndexMapping { true_index: out_true, internal_index: out_int.clone() });
-    /// let op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    /// let op = LinearOperator::new(mpo, input_mapping, output_mapping)?;
     /// let mut target = SiteIndexNetwork::new();
     /// target.add_node("site".to_string(), HashSet::from([in_int, out_int]))?;
     /// let fused = op.fuse_to_on_session(&target, &mut session)?;
@@ -1055,11 +1089,7 @@ where
         let input_mapping = self.restructure_mapping_nodes(&self.input_mapping, target, "input")?;
         let output_mapping =
             self.restructure_mapping_nodes(&self.output_mapping, target, "output")?;
-        Ok(LinearOperator::new_multi(
-            mpo,
-            input_mapping,
-            output_mapping,
-        ))
+        LinearOperator::new_multi(mpo, input_mapping, output_mapping)
     }
 
     /// Restructure the underlying MPO to match `target` on a caller-owned
@@ -1113,7 +1143,7 @@ where
     /// input_mapping.insert(0usize, IndexMapping { true_index: in_true, internal_index: in_int.clone() });
     /// let mut output_mapping = HashMap::new();
     /// output_mapping.insert(0usize, IndexMapping { true_index: out_true, internal_index: out_int.clone() });
-    /// let op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    /// let op = LinearOperator::new(mpo, input_mapping, output_mapping)?;
     /// let mut target = SiteIndexNetwork::new();
     /// target.add_node("site".to_string(), HashSet::from([in_int, out_int]))?;
     /// let moved = op.restructure_to_on_session(
@@ -1140,11 +1170,7 @@ where
         let input_mapping = self.restructure_mapping_nodes(&self.input_mapping, target, "input")?;
         let output_mapping =
             self.restructure_mapping_nodes(&self.output_mapping, target, "output")?;
-        Ok(LinearOperator::new_multi(
-            mpo,
-            input_mapping,
-            output_mapping,
-        ))
+        LinearOperator::new_multi(mpo, input_mapping, output_mapping)
     }
 
     /// Replace one fused input mapping with several ordered input mappings.
@@ -1204,7 +1230,7 @@ where
     /// input.insert(0, IndexMapping { true_index: x.clone(), internal_index: x_internal });
     /// let mut output = HashMap::new();
     /// output.insert(0, IndexMapping { true_index: y, internal_index: y_internal });
-    /// let op = LinearOperator::new(mpo, input, output);
+    /// let op = LinearOperator::new(mpo, input, output)?;
     ///
     /// let x0 = DynIndex::new_dyn(2);
     /// let x1 = DynIndex::new_dyn(2);
@@ -1279,7 +1305,7 @@ where
     /// input.insert(0, IndexMapping { true_index: x, internal_index: x_internal });
     /// let mut output = HashMap::new();
     /// output.insert(0, IndexMapping { true_index: y.clone(), internal_index: y_internal });
-    /// let op = LinearOperator::new(mpo, input, output);
+    /// let op = LinearOperator::new(mpo, input, output)?;
     ///
     /// let y0 = DynIndex::new_dyn(2);
     /// let y1 = DynIndex::new_dyn(2);

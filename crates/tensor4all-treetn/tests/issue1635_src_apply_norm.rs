@@ -116,7 +116,7 @@ fn src_apply_norm_matches_the_dense_norm() {
             internal_index: out2.clone(),
         },
     );
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     let mut result =
         apply_linear_operator(&operator, &state, ApplyOptions::src().with_max_bond_dim(8)).unwrap();

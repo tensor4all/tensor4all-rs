@@ -280,7 +280,7 @@ fn rooted_src_operator_application_uses_the_supplied_session() {
             },
         );
     }
-    let operator = LinearOperator::new(mpo, inputs, outputs);
+    let operator = LinearOperator::new(mpo, inputs, outputs).unwrap();
     let result = with_global_backend_held(|| {
         apply_linear_operator_to_indices_on_session(
             &operator,

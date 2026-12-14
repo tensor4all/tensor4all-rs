@@ -60,7 +60,7 @@ use crate::{DynIndex, Result};
 ///     vec![input.clone(), output.clone()], vec![1.0, 0.0, 0.0, 1.0])?], vec![0usize])?;
 /// let operator = LinearOperator::new(mpo,
 ///     [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
-///     [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into());
+///     [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into())?;
 /// let result = schedule_merge_refine_on_lanes(&mut lanes, &target, &0, &operator,
 ///     &[site], &SubsetOperatorOptions { unitary: true },
 ///     ReconstructionTolerance::default(), &MergeRefineOptions::default())?;

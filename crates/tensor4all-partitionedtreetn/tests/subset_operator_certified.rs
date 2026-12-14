@@ -460,7 +460,7 @@ fn certified_product_bounds_amplification_from_dense_non_unitary_operators() {
         in_map.insert(node, right.get_input_mapping(&node).unwrap().clone());
         out_map.insert(node, right.get_output_mapping(&node).unwrap().clone());
     }
-    right = tensor4all_treetn::LinearOperator::new(scaled_mpo, in_map, out_map);
+    right = tensor4all_treetn::LinearOperator::new(scaled_mpo, in_map, out_map).unwrap();
 
     let factors = [(&left, &selected[..2]), (&right, &selected[2..])];
     let expected = sequential_dense_reference(&factors, &case.state);
@@ -529,7 +529,7 @@ fn certified_product_handles_zero_and_contractive_factors() {
         in_map.insert(node, zero.get_input_mapping(&node).unwrap().clone());
         out_map.insert(node, zero.get_output_mapping(&node).unwrap().clone());
     }
-    zero = tensor4all_treetn::LinearOperator::new(zero_mpo, in_map, out_map);
+    zero = tensor4all_treetn::LinearOperator::new(zero_mpo, in_map, out_map).unwrap();
     let factors = [(&left, &selected[..2]), (&zero, &selected[2..])];
     let result = schedule_merge_refine_product(
         &case.preimage,

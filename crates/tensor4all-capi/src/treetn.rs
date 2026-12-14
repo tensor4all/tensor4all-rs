@@ -752,11 +752,8 @@ fn build_chain_linear_operator(
         );
     }
 
-    Ok(LinearOperator::new(
-        remapped_operator,
-        input_mapping,
-        output_mapping,
-    ))
+    LinearOperator::new(remapped_operator, input_mapping, output_mapping)
+        .map_err(|err| capi_error(T4A_INVALID_ARGUMENT, format!("{err:#}")))
 }
 
 type LinsolveMappings = (

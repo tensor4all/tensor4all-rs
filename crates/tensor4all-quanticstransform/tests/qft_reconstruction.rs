@@ -251,7 +251,7 @@ fn one_site_matrix(site: &DynIndex, data: [f64; 4]) -> LinearOperator<IdxTensor,
             internal_index: internal_output,
         },
     );
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 /// Split `tree` into two disjoint patches that fix `site` to 0 and 1.
@@ -1805,7 +1805,7 @@ fn identity_plus_scaled_x_tensor(
             },
         );
     }
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 #[test]
@@ -2586,6 +2586,7 @@ fn chain_identity_operator(sites: &[DynIndex], compact: bool) -> LinearOperator<
         inputs,
         outputs,
     )
+    .unwrap()
 }
 
 #[test]

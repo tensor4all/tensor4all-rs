@@ -140,7 +140,7 @@ where
         mpo,
         operator.output_mappings().clone(),
         operator.input_mappings().clone(),
-    ))
+    )?)
 }
 
 pub(crate) fn adjoint_operator_on_session<V>(
@@ -161,7 +161,7 @@ where
         mpo,
         operator.output_mappings().clone(),
         operator.input_mappings().clone(),
-    ))
+    )?)
 }
 
 /// Draw one random probe state `z` with bond dimension `rank`.

@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
 
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
     let result = schedule_merge_refine(
         &preimage,
         &0,

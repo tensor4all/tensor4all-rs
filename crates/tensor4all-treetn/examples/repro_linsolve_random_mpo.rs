@@ -317,7 +317,7 @@ fn compute_rel_residual(
     x: &TreeTN<IdxTensor, String>,
     rhs: &TreeTN<IdxTensor, String>,
 ) -> anyhow::Result<f64> {
-    let linop = LinearOperator::new(op.clone(), im.clone(), om.clone());
+    let linop = LinearOperator::new(op.clone(), im.clone(), om.clone())?;
     let ax = apply_linear_operator(&linop, x, ApplyOptions::default())?;
 
     let ax_full = ax.contract_to_tensor()?;
@@ -504,7 +504,7 @@ fn main() -> anyhow::Result<()> {
         identity_op.clone(),
         id_input_mapping.clone(),
         id_output_mapping.clone(),
-    );
+    )?;
     let rhs_id_computed = apply_linear_operator(&linop_id, &x_true_id, ApplyOptions::default())?;
 
     run_linsolve_test(
@@ -548,7 +548,7 @@ fn main() -> anyhow::Result<()> {
         random_op.clone(),
         rand_input_mapping.clone(),
         rand_output_mapping.clone(),
-    );
+    )?;
     let rhs_rand = apply_linear_operator(&linop_rand, &x_true_rand, ApplyOptions::default())?;
 
     run_linsolve_test(
@@ -598,7 +598,7 @@ fn main() -> anyhow::Result<()> {
         random_op2.clone(),
         rand_input_mapping2.clone(),
         rand_output_mapping2.clone(),
-    );
+    )?;
     let rhs_rand2 = apply_linear_operator(&linop_rand2, &x_true_rand2, ApplyOptions::default())?;
 
     run_linsolve_test(

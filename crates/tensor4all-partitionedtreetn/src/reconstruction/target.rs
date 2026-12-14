@@ -523,7 +523,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
     ///     0usize,
     ///     IndexMapping { true_index: operator_output, internal_index: internal_output },
     /// );
-    /// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    /// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
     ///
     /// // The default scales by the operator's Frobenius norm sqrt(2).
     /// let target = ReconstructionTarget::from_subset_operator(

@@ -408,7 +408,8 @@ fn run_test_case(a0: f64, a1: f64, init_mode: &str, bond_dim: usize) -> anyhow::
 
     // Helper: compute relative residual ||(a0*I + a1*A) x - b|| / ||b|| in full space.
     let compute_rel_residual = |x: &TreeTN<IdxTensor, String>| -> anyhow::Result<f64> {
-        let linop = LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone());
+        let linop =
+            LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone())?;
         let ax = apply_linear_operator(&linop, x, ApplyOptions::default())?;
 
         let ax_full = ax.contract_to_tensor()?;

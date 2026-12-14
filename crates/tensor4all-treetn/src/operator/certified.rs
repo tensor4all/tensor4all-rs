@@ -204,7 +204,7 @@ where
 ///     TreeTN::<IdxTensor, &str>::from_tensors(vec![diagonal], vec!["a"])?,
 ///     HashMap::from([("a", IndexMapping { true_index: a.clone(), internal_index: input })]),
 ///     HashMap::from([("a", IndexMapping { true_index: a.clone(), internal_index: output })]),
-/// );
+/// )?;
 ///
 /// let certified = apply_linear_operator_certified(
 ///     &operator,
@@ -374,7 +374,7 @@ where
 ///     TreeTN::<IdxTensor, usize>::from_tensors(vec![negate], vec![0])?,
 ///     HashMap::from([(0, IndexMapping { true_index: op_input.clone(), internal_index: input })]),
 ///     HashMap::from([(0, IndexMapping { true_index: op_output.clone(), internal_index: output })]),
-/// );
+/// )?;
 /// let certified = apply_linear_operator_certified_to_indices(
 ///     &operator,
 ///     &state,
@@ -435,7 +435,7 @@ where
 ///     vec![output.clone(), input.clone()], vec![-1.0, 0.0, 0.0, -1.0])?], vec![0usize])?;
 /// let operator = LinearOperator::new(mpo,
 ///     [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
-///     [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into());
+///     [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into())?;
 /// let mut engine = CpuEngine::serial();
 /// let result = apply_linear_operator_certified_to_indices_on_session(
 ///     &operator, &state, &[], &[], CertifiedApplyOptions::new(0.0),
