@@ -316,7 +316,7 @@ pub fn compress_chain_lu_mut<T: MatrixLuciScalar, C: ChainCore<T>>(
     cores: &mut [C],
     options: &ChainLuOptions,
 ) -> Result<(), C::Error> {
-    compress_chain_lu_observed(cores, options, |_| {})
+    compress_chain_lu_with(cores, options, None)
 }
 
 /// [`compress_chain_lu_mut`] that reports every sweep step to `observe`.
@@ -324,7 +324,8 @@ pub fn compress_chain_lu_mut<T: MatrixLuciScalar, C: ChainCore<T>>(
 /// The compression, its validation and its errors are those of
 /// [`compress_chain_lu_mut`]; the result is identical. `observe` receives each
 /// [`ChainSweepStep`] after the step's factors are computed and before the
-/// new cores are stored.
+/// new cores are stored. To show them, it reads the two replacement cores
+/// through [`ChainCore::view`]; [`compress_chain_lu_mut`] never does.
 ///
 /// # Errors
 ///
@@ -333,8 +334,10 @@ pub fn compress_chain_lu_mut<T: MatrixLuciScalar, C: ChainCore<T>>(
 /// `max_bond_dim: Some(0)`, before touching any core or calling `observe`.
 /// Invalid core shapes and factorization, multiplication or allocation
 /// failures return the other [`ChainCompressionError`] variants, converted
-/// into the storage type's error. If a numerical operation fails, bonds
-/// updated before the failure keep their compressed values.
+/// into the storage type's error, and a replacement core the adapter cannot
+/// view returns its view error before that step stores anything. If a
+/// numerical operation fails, bonds updated before the failure keep their
+/// compressed values.
 ///
 /// # Examples
 ///
@@ -358,7 +361,17 @@ pub fn compress_chain_lu_mut<T: MatrixLuciScalar, C: ChainCore<T>>(
 pub fn compress_chain_lu_observed<T: MatrixLuciScalar, C: ChainCore<T>>(
     cores: &mut [C],
     options: &ChainLuOptions,
-    observe: impl FnMut(ChainSweepStep<'_, T>),
+    mut observe: impl FnMut(ChainSweepStep<'_, T>),
+) -> Result<(), C::Error> {
+    compress_chain_lu_with(cores, options, Some(&mut observe))
+}
+
+/// The sweeps of [`compress_chain_lu_mut`], observed only when `observe` is
+/// given, so that the plain path never reads the replacement cores.
+fn compress_chain_lu_with<T: MatrixLuciScalar, C: ChainCore<T>>(
+    cores: &mut [C],
+    options: &ChainLuOptions,
+    observe: Option<&mut dyn FnMut(ChainSweepStep<'_, T>)>,
 ) -> Result<(), C::Error> {
     options.validate()?;
     compress_chain_cores_observed(
@@ -409,7 +422,7 @@ pub fn compress_chain_lu_on_session<T: MatrixLuciScalar, C: ChainCore<T>>(
     cores: &mut [C],
     options: &ChainLuOptions,
 ) -> Result<(), C::Error> {
-    compress_chain_lu_on_session_observed(session, cores, options, |_| {})
+    compress_chain_lu_on_session_with(session, cores, options, None)
 }
 
 /// [`compress_chain_lu_on_session`] that reports every sweep step to
@@ -423,8 +436,10 @@ pub fn compress_chain_lu_on_session<T: MatrixLuciScalar, C: ChainCore<T>>(
 /// Returns [`ChainCompressionError::Multiply`] when a product fails on
 /// `session`. Invalid core shapes and factorization or allocation failures
 /// return the other [`ChainCompressionError`] variants, converted into the
-/// storage type's error. If a numerical operation fails, bonds updated before
-/// the failure keep their compressed values.
+/// storage type's error, and a replacement core the adapter cannot view
+/// returns its view error before that step stores anything. If a numerical
+/// operation fails, bonds updated before the failure keep their compressed
+/// values.
 ///
 /// # Examples
 ///
@@ -452,7 +467,18 @@ pub fn compress_chain_lu_on_session_observed<T: MatrixLuciScalar, C: ChainCore<T
     session: &mut Session<'_>,
     cores: &mut [C],
     options: &ChainLuOptions,
-    observe: impl FnMut(ChainSweepStep<'_, T>),
+    mut observe: impl FnMut(ChainSweepStep<'_, T>),
+) -> Result<(), C::Error> {
+    compress_chain_lu_on_session_with(session, cores, options, Some(&mut observe))
+}
+
+/// The sweeps of [`compress_chain_lu_on_session`], observed only when
+/// `observe` is given.
+fn compress_chain_lu_on_session_with<T: MatrixLuciScalar, C: ChainCore<T>>(
+    session: &mut Session<'_>,
+    cores: &mut [C],
+    options: &ChainLuOptions,
+    observe: Option<&mut dyn FnMut(ChainSweepStep<'_, T>)>,
 ) -> Result<(), C::Error> {
     options.validate()?;
     compress_chain_cores_observed(
@@ -565,16 +591,20 @@ pub fn compress_chain_cores_mut<T: Copy, C: ChainCore<T>, S>(
     factorize: impl FnMut(&mut S, Matrix<T>, bool) -> Result<(Matrix<T>, Matrix<T>), C::Error>,
     multiply: impl FnMut(&mut S, &Matrix<T>, &Matrix<T>) -> Result<Matrix<T>, MatrixMulError>,
 ) -> Result<(), C::Error> {
-    compress_chain_cores_observed(cores, state, factorize, multiply, |_| {})
+    compress_chain_cores_observed(cores, state, factorize, multiply, None)
 }
 
-/// [`compress_chain_cores_mut`] with an observer of every sweep step.
+/// [`compress_chain_cores_mut`] with an optional observer of every sweep step.
+///
+/// Without an observer the sweep reads each core once per step, as it did
+/// before observers existed. With one, it also reads the two replacement
+/// cores, and their adapter's view error is returned before they are stored.
 fn compress_chain_cores_observed<T: Copy, C: ChainCore<T>, S>(
     cores: &mut [C],
     state: &mut S,
     mut factorize: impl FnMut(&mut S, Matrix<T>, bool) -> Result<(Matrix<T>, Matrix<T>), C::Error>,
     mut multiply: impl FnMut(&mut S, &Matrix<T>, &Matrix<T>) -> Result<Matrix<T>, MatrixMulError>,
-    mut observe: impl FnMut(ChainSweepStep<'_, T>),
+    mut observe: Option<&mut dyn FnMut(ChainSweepStep<'_, T>)>,
 ) -> Result<(), C::Error> {
     let n = cores.len();
     let mut first_left = 1;
@@ -601,6 +631,7 @@ fn compress_chain_cores_observed<T: Copy, C: ChainCore<T>, S>(
     for (site, left_orthogonal) in forward.chain(backward) {
         let left = cores[site].view()?;
         let right = cores[site + 1].view()?;
+        let (old_left_view, old_right_view) = (left, right);
         let [l, left_site, bond] = core_shape(left, site)?;
         let [next_bond, right_site, r] = core_shape(right, site + 1)?;
         check_bond(site, bond, next_bond)?;
@@ -656,14 +687,16 @@ fn compress_chain_cores_observed<T: Copy, C: ChainCore<T>, S>(
             [rank, right_site, r],
             swap_blocks(matrix_data(&right, rank, cols)?, rank, r, right_site)?,
         )?;
-        observe(ChainSweepStep {
-            site,
-            forward: left_orthogonal,
-            old_left: cores[site].view()?,
-            old_right: cores[site + 1].view()?,
-            new_left: left.view()?,
-            new_right: right.view()?,
-        });
+        if let Some(observe) = observe.as_mut() {
+            observe(ChainSweepStep {
+                site,
+                forward: left_orthogonal,
+                old_left: old_left_view,
+                old_right: old_right_view,
+                new_left: left.view()?,
+                new_right: right.view()?,
+            });
+        }
         cores[site] = left;
         cores[site + 1] = right;
     }

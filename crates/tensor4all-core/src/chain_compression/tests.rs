@@ -240,3 +240,93 @@ fn observed_session_steps_match_the_global_steps() {
     assert_eq!(global, on_session);
     assert_eq!(global_steps, session_steps);
 }
+
+#[derive(Debug)]
+enum ProbeError {
+    Chain(ChainCompressionError),
+    Unviewable,
+}
+
+impl From<ChainCompressionError> for ProbeError {
+    fn from(error: ChainCompressionError) -> Self {
+        Self::Chain(error)
+    }
+}
+
+thread_local! {
+    static REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A core the adapter can rebuild in a format it cannot borrow: every core
+/// rebuilt after the first two returns a view error.
+#[derive(Debug)]
+struct LateUnviewable {
+    core: ColMajorArray<f64>,
+    viewable: bool,
+}
+
+impl ChainCore<f64> for LateUnviewable {
+    type Error = ProbeError;
+
+    fn view(&self) -> Result<ColMajorArrayRef<'_, f64>, Self::Error> {
+        if self.viewable {
+            Ok(self.core.as_ref())
+        } else {
+            Err(ProbeError::Unviewable)
+        }
+    }
+
+    fn from_col_major(shape: [usize; 3], data: Vec<f64>) -> Result<Self, Self::Error> {
+        let rebuilt = REBUILDS.with(|count| count.replace(count.get() + 1));
+        Ok(Self {
+            core: <ColMajorArray<f64> as ChainCore<f64>>::from_col_major(shape, data)?,
+            viewable: rebuilt < 2,
+        })
+    }
+}
+
+fn late_unviewable_chain() -> Vec<LateUnviewable> {
+    REBUILDS.with(|count| count.set(0));
+    diagonal_chain(0.5)
+        .into_iter()
+        .map(|core| LateUnviewable {
+            core,
+            viewable: true,
+        })
+        .collect()
+}
+
+/// #1777 review: the plain sweeps must not read the replacement cores. On a
+/// two-core chain the backward step's two cores (rebuilds 2 and 3) are never
+/// read again, so the plain sweeps succeed although the adapter cannot view
+/// them; only an observer needs to see them.
+#[test]
+fn plain_sweeps_never_view_the_replacement_cores() {
+    let options = ChainLuOptions::default();
+    let mut expected = diagonal_chain(0.5);
+    compress_chain_lu_mut(&mut expected, &options).unwrap();
+
+    let mut plain = late_unviewable_chain();
+    compress_chain_lu_mut(&mut plain, &options).unwrap();
+    let plain: Vec<_> = plain.into_iter().map(|core| core.core).collect();
+    assert_eq!(plain, expected);
+
+    let context = default_cpu_execution_context();
+    let mut on_session = late_unviewable_chain();
+    context
+        .with_concrete_session(|session| {
+            compress_chain_lu_on_session(session, &mut on_session, &options)
+        })
+        .unwrap()
+        .unwrap();
+    let on_session: Vec<_> = on_session.into_iter().map(|core| core.core).collect();
+    assert_eq!(on_session, expected);
+
+    // The observer does read them, and the step then stores nothing.
+    let mut observed = late_unviewable_chain();
+    let mut steps = 0;
+    let error = compress_chain_lu_observed(&mut observed, &options, |_| steps += 1).unwrap_err();
+    assert!(matches!(error, ProbeError::Unviewable), "{error:?}");
+    assert_eq!(steps, 1);
+    assert!(observed.iter().all(|core| core.viewable));
+}
