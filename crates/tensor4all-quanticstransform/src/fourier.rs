@@ -328,7 +328,7 @@ pub(crate) fn fourier_cores_on_session(
     not(test),
     expect(
         dead_code,
-        reason = "the certified patched Fourier path adopts it after #1785 (#1777)"
+        reason = "only tests compare the uncompressed operator with its bound (#1777)"
     )
 )]
 pub(crate) fn uncompressed_fourier_cores(
