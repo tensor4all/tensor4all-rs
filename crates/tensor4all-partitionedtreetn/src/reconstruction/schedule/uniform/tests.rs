@@ -1171,7 +1171,7 @@ fn volume_region_drop_on_lanes_matches_serial_and_never_enters_global_backend() 
     let mut lanes = TenferroLanes::new((0..4).map(|_| CpuEngine::serial()).collect())
         .expect("four serial lanes");
     let lane_out =
-        drop_negligible_regions_on_lanes(&mut lanes, flat_outcomes, &volume, 0, &options)
+        drop_negligible_regions_on_lanes(&mut lanes, flat_outcomes, &volume, 0, false, &options)
             .expect("lane drop while global backend held");
 
     let _ = release_tx.send(());
@@ -1316,8 +1316,9 @@ fn volume_region_drop_multiterm_gram_matches_exact_sum() {
     };
 
     let baseline_dropped = run_baseline(&mut lanes);
-    let _ = drop_negligible_regions_on_lanes(&mut lanes, clone_outcomes(), &volume, 0, &options)
-        .expect("warmup optimized");
+    let _ =
+        drop_negligible_regions_on_lanes(&mut lanes, clone_outcomes(), &volume, 0, false, &options)
+            .expect("warmup optimized");
 
     let iters = 5u32;
     let t0 = std::time::Instant::now();
@@ -1329,9 +1330,15 @@ fn volume_region_drop_multiterm_gram_matches_exact_sum() {
     let mut last_optimized = Vec::new();
     let t1 = std::time::Instant::now();
     for _ in 0..iters {
-        last_optimized =
-            drop_negligible_regions_on_lanes(&mut lanes, clone_outcomes(), &volume, 0, &options)
-                .expect("optimized two-stage drop");
+        last_optimized = drop_negligible_regions_on_lanes(
+            &mut lanes,
+            clone_outcomes(),
+            &volume,
+            0,
+            false,
+            &options,
+        )
+        .expect("optimized two-stage drop");
     }
     let optimized_elapsed = t1.elapsed() / iters;
 
@@ -1770,4 +1777,42 @@ fn stop_at_output_regions_validation_errors() {
     // 6. Accepts valid disjoint variable-depth target regions when output_depth >= max depth.
     opts.merge_refine.output_depth = Some(5);
     assert!(opts.validate_for_axes(&[6]).is_ok());
+
+    // 7. Handles depth differences >= usize::BITS without shift-overflow panic or false negative.
+    let mut wide_opts = UniformMergeRefineOptions::<usize> {
+        stop_at_output_regions: true,
+        ..Default::default()
+    };
+    wide_opts.merge_refine.output_regions =
+        Some(vec![OutputRegion::new(0, 0), OutputRegion::new(64, 1)]);
+    assert!(wide_opts.validate_for_axes(&[64]).is_err());
+
+    // 8. Validates output_regions_by_spectator entries (overlap and output_depth) in validate_for_axes.
+    let spec = DynIndex::new_dyn(2);
+    let mut by_spec_overlap = HashMap::new();
+    by_spec_overlap.insert(
+        Projector::from_pairs([(spec.clone(), 0)]).expect("proj"),
+        vec![OutputRegion::new(2, 0b01), OutputRegion::new(3, 0b010)],
+    );
+    let by_spec_opts = UniformMergeRefineOptions::<usize> {
+        stop_at_output_regions: true,
+        output_regions_by_spectator: Some(by_spec_overlap),
+        ..Default::default()
+    };
+    assert!(by_spec_opts.validate_for_axes(&[6]).is_err());
+
+    let mut by_spec_deep = HashMap::new();
+    by_spec_deep.insert(
+        Projector::from_pairs([(spec, 0)]).expect("proj"),
+        vec![OutputRegion::new(2, 0b01), OutputRegion::new(5, 0b00000)],
+    );
+    let mut by_spec_depth_opts = UniformMergeRefineOptions::<usize> {
+        stop_at_output_regions: true,
+        output_regions_by_spectator: Some(by_spec_deep),
+        ..Default::default()
+    };
+    by_spec_depth_opts.merge_refine.output_depth = Some(4);
+    assert!(by_spec_depth_opts.validate_for_axes(&[6]).is_err());
+    by_spec_depth_opts.merge_refine.output_depth = Some(5);
+    assert!(by_spec_depth_opts.validate_for_axes(&[6]).is_ok());
 }

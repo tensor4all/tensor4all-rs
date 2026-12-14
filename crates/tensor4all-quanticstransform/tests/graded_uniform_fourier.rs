@@ -274,16 +274,26 @@ fn dense_2d_parity_graded_fused_and_sequential_r6() {
             axis_order,
             ..Default::default()
         };
-        let fwd = patched_fourier_transform_uniform(
+        let fwd_res = patched_fourier_transform_uniform(
             &state,
             &0,
             &[ax0.clone(), ax1.clone()],
             FourierOptions::forward(),
             &fwd_opts,
         )
-        .expect("2D forward")
-        .into_partition()
-        .expect("2D forward partition");
+        .expect("2D forward");
+        assert_eq!(fwd_res.report().region_count, g2d.len());
+        let fwd = fwd_res.into_partition().expect("2D forward partition");
+        // Verify variable-depth projectors are preserved (both depth-2 and depth-3 patches).
+        let ax0_depths: std::collections::BTreeSet<usize> = fwd
+            .values()
+            .map(|sd| {
+                ax0.iter()
+                    .filter(|idx| sd.projector().get(idx).is_some())
+                    .count()
+            })
+            .collect();
+        assert_eq!(ax0_depths, std::collections::BTreeSet::from([2, 3]));
 
         let rev0: Vec<DynIndex> = ax0.iter().rev().cloned().collect();
         let rev1: Vec<DynIndex> = ax1.iter().rev().cloned().collect();
@@ -298,16 +308,16 @@ fn dense_2d_parity_graded_fused_and_sequential_r6() {
             axis_order,
             ..Default::default()
         };
-        let back = patched_fourier_transform_uniform(
+        let back_res = patched_fourier_transform_uniform(
             &fwd,
             &0,
             &[rev0, rev1],
             FourierOptions::inverse(),
             &inv_opts,
         )
-        .expect("2D inverse")
-        .into_partition()
-        .expect("2D inverse partition");
+        .expect("2D inverse");
+        assert_eq!(back_res.report().region_count, init_regions.len());
+        let back = back_res.into_partition().expect("2D inverse partition");
 
         let actual = partition_to_dense(&back, &all_sites);
         let err = max_abs_diff(&actual, &input);
@@ -316,104 +326,215 @@ fn dense_2d_parity_graded_fused_and_sequential_r6() {
 }
 
 #[test]
-fn deep_graded_roundtrip_r20_and_r30_with_volume_budget() {
-    for (r, d_in, d_max) in [(20usize, 5usize, 15usize), (30usize, 5usize, 25usize)] {
-        let sites: Vec<DynIndex> = (0..r).map(|_| DynIndex::new_dyn(2)).collect();
-        // Narrow localized exponential peak at x = 0 (rank-1 QTT, zero dense allocation).
-        let alpha = 1.0e-3_f64;
-        let tree = rank1_exp_qtt(&sites, alpha, false);
-        let uniform_in =
-            partition_by_regions(&tree, std::slice::from_ref(&sites), &uniform_regions(d_in));
-        let in_norm = uniform_in.norm().expect("in norm");
+fn dense_2d_non_cartesian_fused_preserves_exact_target_regions() {
+    let ax0: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let ax1: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let mut all_sites = ax0.clone();
+    all_sites.extend(ax1.iter().cloned());
+    let input: Vec<Complex64> = (0..16)
+        .map(|i| Complex64::new(((i * 5 + 1) as f64).sin(), ((i * 3 + 2) as f64).cos()))
+        .collect();
+    let tree = build_chain_from_dense(&all_sites, &input);
+    let init_regions = vec![OutputRegion::per_axis([(0, 0), (0, 0)])];
+    let state = partition_by_regions(&tree, &[ax0.clone(), ax1.clone()], &init_regions);
 
-        let graded_targets = graded_periodic_regions(d_max);
+    // Case 1: 3-region non-Cartesian guillotine tiling (one half unsplit on axis 1).
+    let tiling3 = vec![
+        OutputRegion::per_axis([(1, 0), (1, 0)]),
+        OutputRegion::per_axis([(1, 0), (1, 1)]),
+        OutputRegion::per_axis([(1, 1), (0, 0)]),
+    ];
+    // Case 2: 6-region asymmetric corner refinement.
+    let tiling6 = vec![
+        OutputRegion::per_axis([(2, 0), (2, 0)]),
+        OutputRegion::per_axis([(2, 0), (2, 1)]),
+        OutputRegion::per_axis([(2, 1), (1, 0)]),
+        OutputRegion::per_axis([(1, 0), (1, 1)]),
+        OutputRegion::per_axis([(1, 1), (1, 0)]),
+        OutputRegion::per_axis([(1, 1), (1, 1)]),
+    ];
+
+    let rev0: Vec<DynIndex> = ax0.iter().rev().cloned().collect();
+    let rev1: Vec<DynIndex> = ax1.iter().rev().cloned().collect();
+    for (name, targets, depth) in [("3-region", tiling3, 1usize), ("6-region", tiling6, 2usize)] {
         let fwd_opts = UniformMergeRefineOptions {
             merge_refine: MergeRefineOptions {
-                output_depth: Some(d_max),
-                output_regions: Some(graded_targets.clone()),
+                output_depth: Some(depth),
+                output_regions: Some(targets.clone()),
                 ..Default::default()
             },
             stop_at_output_regions: true,
-            merge_budget: MergeBudget::Volume {
-                cutoff: 1.0e-24,
-                reference_norm_squared: None,
-            },
-            truncation: TruncationOptions::default()
-                .with_svd_policy(SvdTruncationPolicy::new(1.0e-13))
-                .with_max_bond_dim(32),
-            compute_error_bound: false,
+            axis_order: AxisOrder::Fused,
             ..Default::default()
         };
-        let t0 = std::time::Instant::now();
         let fwd = patched_fourier_transform_uniform(
-            &uniform_in,
+            &state,
             &0,
-            std::slice::from_ref(&sites),
+            &[ax0.clone(), ax1.clone()],
             FourierOptions::forward(),
             &fwd_opts,
         )
-        .expect("deep forward");
-        let fwd_ms = t0.elapsed().as_millis();
-        eprintln!(
-            "R={r} fwd: regions={}/{} max_bond={} time={}ms",
+        .expect("non-Cartesian 2D forward");
+        assert_eq!(
             fwd.report().region_count,
-            graded_targets.len(),
-            fwd.report().max_bond_dim,
-            fwd_ms
+            targets.len(),
+            "{name}: must preserve exact non-Cartesian target region count without over-splitting"
         );
-        assert!(
-            fwd.report().region_count <= graded_targets.len(),
-            "R={r}: expected O(R) active patches, got {}",
-            fwd.report().region_count
-        );
-        let graded_part = fwd.into_partition().expect("deep forward partition");
+        let fwd_part = fwd.into_partition().expect("partition");
 
-        let rev_sites: Vec<DynIndex> = sites.iter().rev().cloned().collect();
+        // Round-trip back to unsplit root and verify < 1e-12 dense parity.
         let inv_opts = UniformMergeRefineOptions {
             merge_refine: MergeRefineOptions {
-                output_depth: Some(d_max),
-                output_regions: Some(uniform_regions(d_in)),
+                output_depth: Some(depth),
+                output_regions: Some(init_regions.clone()),
                 ..Default::default()
             },
             stop_at_output_regions: true,
-            merge_budget: MergeBudget::Volume {
-                cutoff: 1.0e-24,
-                reference_norm_squared: None,
-            },
-            truncation: TruncationOptions::default()
-                .with_svd_policy(SvdTruncationPolicy::new(1.0e-13))
-                .with_max_bond_dim(32),
-            compute_error_bound: false,
+            axis_order: AxisOrder::Fused,
             ..Default::default()
         };
-        let t1 = std::time::Instant::now();
-        let inv = patched_fourier_transform_uniform(
-            &graded_part,
+        let back = patched_fourier_transform_uniform(
+            &fwd_part,
             &0,
-            &[rev_sites],
+            &[rev0.clone(), rev1.clone()],
             FourierOptions::inverse(),
             &inv_opts,
         )
-        .expect("deep inverse");
-        let inv_ms = t1.elapsed().as_millis();
-        let inv_regions = inv.report().region_count;
-        let inv_max_bond = inv.report().max_bond_dim;
-        let back_part = inv.into_partition().expect("deep inverse partition");
-        let diff_norm = back_part
-            .sub(&uniform_in)
-            .expect("sub")
-            .norm()
-            .expect("diff norm");
-        let rel_err = diff_norm / in_norm;
-        eprintln!(
-            "R={r} inv: regions={inv_regions} max_bond={inv_max_bond} time={}ms rel_err={rel_err:.3e}",
-            inv_ms
-        );
-        assert!(
-            rel_err < 1.0e-10,
-            "R={r} deep graded round-trip rel_err={rel_err}"
-        );
+        .expect("non-Cartesian 2D inverse")
+        .into_partition()
+        .expect("back partition");
+        let err = max_abs_diff(&partition_to_dense(&back, &all_sites), &input);
+        assert!(err < 1.0e-12, "{name}: round-trip err={err}");
     }
+}
+
+#[test]
+fn sequential_unequal_axes_clamps_output_split_depth() {
+    // Axis 0 has 2 bits, Axis 1 has 3 bits; output_split_depth = Some(3) exceeds
+    // Axis 0's length and must be clamped per axis in AxisOrder::Sequential.
+    let ax0: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let ax1: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let mut all_sites = ax0.clone();
+    all_sites.extend(ax1.iter().cloned());
+    let input: Vec<Complex64> = (0..32)
+        .map(|i| Complex64::new(((i * 3 + 1) as f64).cos(), ((i * 2 + 5) as f64).sin()))
+        .collect();
+    let tree = build_chain_from_dense(&all_sites, &input);
+    let state = PartitionedTreeTN::from_subdomain(SubDomainTreeTN::from_treetn(tree).expect("sd"))
+        .expect("state");
+
+    let opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_depth: Some(3),
+            output_split_depth: Some(3),
+            ..Default::default()
+        },
+        axis_order: AxisOrder::Sequential,
+        ..Default::default()
+    };
+    let fwd = patched_fourier_transform_uniform(
+        &state,
+        &0,
+        &[ax0.clone(), ax1.clone()],
+        FourierOptions::forward(),
+        &opts,
+    )
+    .expect("unequal-axes sequential with output_split_depth");
+    assert_eq!(fwd.report().region_count, 32);
+    let fwd_part = fwd.into_partition().expect("fwd partition");
+
+    let rev0: Vec<DynIndex> = ax0.iter().rev().cloned().collect();
+    let rev1: Vec<DynIndex> = ax1.iter().rev().cloned().collect();
+    let back = patched_fourier_transform_uniform(
+        &fwd_part,
+        &0,
+        &[rev0, rev1],
+        FourierOptions::inverse(),
+        &opts,
+    )
+    .expect("unequal-axes sequential inverse")
+    .into_partition()
+    .expect("back partition");
+    let err = max_abs_diff(&partition_to_dense(&back, &all_sites), &input);
+    assert!(err < 1.0e-12, "unequal-axes sequential err={err}");
+}
+
+#[test]
+fn fast_graded_roundtrip_r10_with_volume_budget() {
+    let (r, d_in, d_max) = (10usize, 3usize, 7usize);
+    let sites: Vec<DynIndex> = (0..r).map(|_| DynIndex::new_dyn(2)).collect();
+    let alpha = 1.0e-2_f64;
+    let tree = rank1_exp_qtt(&sites, alpha, false);
+    let uniform_in =
+        partition_by_regions(&tree, std::slice::from_ref(&sites), &uniform_regions(d_in));
+    let in_norm = uniform_in.norm().expect("in norm");
+
+    let graded_targets = graded_periodic_regions(d_max);
+    let fwd_opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_depth: Some(d_max),
+            output_regions: Some(graded_targets.clone()),
+            ..Default::default()
+        },
+        stop_at_output_regions: true,
+        merge_budget: MergeBudget::Volume {
+            cutoff: 1.0e-24,
+            reference_norm_squared: None,
+        },
+        truncation: TruncationOptions::default()
+            .with_svd_policy(SvdTruncationPolicy::new(1.0e-13))
+            .with_max_bond_dim(32),
+        compute_error_bound: false,
+        ..Default::default()
+    };
+    let fwd = patched_fourier_transform_uniform(
+        &uniform_in,
+        &0,
+        std::slice::from_ref(&sites),
+        FourierOptions::forward(),
+        &fwd_opts,
+    )
+    .expect("R=10 forward");
+    assert!(fwd.report().region_count <= graded_targets.len());
+    let graded_part = fwd.into_partition().expect("R=10 forward partition");
+
+    let rev_sites: Vec<DynIndex> = sites.iter().rev().cloned().collect();
+    let inv_opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_depth: Some(d_max),
+            output_regions: Some(uniform_regions(d_in)),
+            ..Default::default()
+        },
+        stop_at_output_regions: true,
+        merge_budget: MergeBudget::Volume {
+            cutoff: 1.0e-24,
+            reference_norm_squared: None,
+        },
+        truncation: TruncationOptions::default()
+            .with_svd_policy(SvdTruncationPolicy::new(1.0e-13))
+            .with_max_bond_dim(32),
+        compute_error_bound: false,
+        ..Default::default()
+    };
+    let inv = patched_fourier_transform_uniform(
+        &graded_part,
+        &0,
+        &[rev_sites],
+        FourierOptions::inverse(),
+        &inv_opts,
+    )
+    .expect("R=10 inverse");
+    let back_part = inv.into_partition().expect("R=10 inverse partition");
+    let diff_norm = back_part
+        .sub(&uniform_in)
+        .expect("sub")
+        .norm()
+        .expect("diff norm");
+    let rel_err = diff_norm / in_norm;
+    assert!(
+        rel_err < 1.0e-10,
+        "R=10 graded round-trip rel_err={rel_err}"
+    );
 }
 
 #[test]
@@ -480,7 +601,7 @@ fn bit_identical_one_vs_four_lanes_graded_and_by_spectator() {
             CpuEngine::serial(),
         ])
         .expect("4 lanes");
-        let r1 = patched_fourier_transform_uniform_on_lanes(
+        let r1_res = patched_fourier_transform_uniform_on_lanes(
             &mut lanes1,
             &state,
             &0,
@@ -489,10 +610,11 @@ fn bit_identical_one_vs_four_lanes_graded_and_by_spectator() {
             &opts,
             None,
         )
-        .expect("1 lane")
-        .into_partition()
-        .expect("p1");
-        let r4 = patched_fourier_transform_uniform_on_lanes(
+        .expect("1 lane");
+        let expected_regions = graded_periodic_regions(5).len() + graded_periodic_regions(4).len();
+        assert_eq!(r1_res.report().region_count, expected_regions);
+        let r1 = r1_res.into_partition().expect("p1");
+        let r4_res = patched_fourier_transform_uniform_on_lanes(
             &mut lanes4,
             &state,
             &0,
@@ -501,9 +623,9 @@ fn bit_identical_one_vs_four_lanes_graded_and_by_spectator() {
             &opts,
             None,
         )
-        .expect("4 lanes")
-        .into_partition()
-        .expect("p4");
+        .expect("4 lanes");
+        assert_eq!(r4_res.report().region_count, expected_regions);
+        let r4 = r4_res.into_partition().expect("p4");
 
         let d1 = partition_to_dense(&r1, &all_sites);
         let d4 = partition_to_dense(&r4, &all_sites);

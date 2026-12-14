@@ -459,7 +459,11 @@ pub struct UniformMergeRefineOptions<V> {
     /// with pairwise-disjoint target regions, requires
     /// `merge_refine.output_split_depth` to be `None`, and requires
     /// `merge_refine.output_depth` (when `Some`) to be at least the maximum
-    /// per-axis depth of any target region.
+    /// per-axis depth of any target region. When transforming heterogeneous or
+    /// deeper inputs into coarser output regions (`max_input_depth >
+    /// max_target_depth`), set `merge_refine.output_depth` to at least
+    /// `max_input_depth` (or `None`) so input-bit merges finish and
+    /// `into_partition()` sees a single merged term per output region.
     pub stop_at_output_regions: bool,
     /// Multi-axis execution order for uniform patched transforms.
     ///
@@ -554,46 +558,117 @@ impl OutputFilter {
     }
 }
 
-/// Return the axes along which `region` splits at `level_index`.
+/// Expand `region` into its child output keys at `level_index`.
+///
+/// Returns `(children, split_axis_count)` where `split_axis_count` is the
+/// number of axes that split for `region` (used for refinement accounting).
 ///
 /// In filter mode (`stop_at_output_regions == false`), every axis with an
 /// available output bit at `level_index` (and within `output_split_depth`, when
-/// set) splits uniformly. When `stop_at_output_regions` is `true`, an axis
-/// splits for `region` only if at least one overlapping target region in
-/// `wanted` fixes a strictly deeper prefix on that axis; once `region` reaches
-/// its target depth on an axis, output splitting freezes on that axis while
-/// input-bit merges continue.
-fn branch_active_axes(
+/// set) splits uniformly via [`ScheduleGeometry::child_keys`].
+///
+/// When `stop_at_output_regions` is `true`, each intermediate key is split one
+/// axis at a time along eligible axes (`level_index <= axis.outputs.len()` and
+/// `key.prefix[axis].0 < level_index`) where **every** overlapping target
+/// region in `wanted` fixes a strictly deeper prefix (`target[axis].0 >
+/// key.prefix[axis].0`). This prevents over-splitting non-Cartesian
+/// pairwise-disjoint multi-axis tilings; if overlapping targets form a
+/// non-guillotine cycle that cannot be bisected cleanly on any eligible axis,
+/// returns [`PartitionedTreeTNError::InvalidOptions`].
+fn branch_child_keys(
     geometry: &ScheduleGeometry,
     region: &OutputKey,
     level_index: usize,
     output_split_depth: Option<usize>,
     wanted: Option<&[InputKey]>,
     stop_at_output_regions: bool,
-) -> Vec<usize> {
-    geometry
+) -> Result<(Vec<OutputKey>, usize)> {
+    let eligible_axes: Vec<usize> = geometry
         .axes
         .iter()
         .enumerate()
         .filter(|(axis_index, axis)| {
-            if level_index > axis.outputs.len()
-                || !output_split_depth.is_none_or(|cap| level_index <= cap)
-            {
-                return false;
-            }
-            if !stop_at_output_regions {
-                return true;
-            }
-            let cur_depth = region.prefix[*axis_index].0;
-            wanted.is_some_and(|targets| {
-                targets.iter().any(|target| {
-                    super::prefixes_overlap(&region.prefix, target)
-                        && target[*axis_index].0 > cur_depth
-                })
-            })
+            level_index <= axis.outputs.len()
+                && output_split_depth.is_none_or(|cap| level_index <= cap)
+                && region.prefix[*axis_index].0 < level_index
         })
         .map(|(axis_index, _)| axis_index)
-        .collect()
+        .collect();
+    if !stop_at_output_regions {
+        let children = geometry.child_keys(
+            region,
+            &eligible_axes,
+            wanted,
+            (usize::MAX, "max_work_items"),
+        )?;
+        return Ok((children, eligible_axes.len()));
+    }
+    let Some(targets) = wanted else {
+        return Ok((Vec::new(), 0));
+    };
+    if !targets
+        .iter()
+        .any(|target| super::prefixes_overlap(&region.prefix, target))
+    {
+        return Ok((Vec::new(), 0));
+    }
+
+    let mut pending = vec![region.clone()];
+    let mut finished = Vec::new();
+    let mut max_split_axes = 0usize;
+    while let Some(current) = pending.pop() {
+        let overlapping: Vec<&InputKey> = targets
+            .iter()
+            .filter(|target| super::prefixes_overlap(&current.prefix, target))
+            .collect();
+        if overlapping.is_empty() {
+            continue;
+        }
+        let mut clean_axis = None;
+        let mut any_needs_split = false;
+        for &axis_index in &eligible_axes {
+            let cur_depth = current.prefix[axis_index].0;
+            if cur_depth >= level_index {
+                continue;
+            }
+            let all_deeper = overlapping.iter().all(|t| t[axis_index].0 > cur_depth);
+            let some_deeper = overlapping.iter().any(|t| t[axis_index].0 > cur_depth);
+            if some_deeper {
+                any_needs_split = true;
+            }
+            if all_deeper {
+                clean_axis = Some(axis_index);
+                break;
+            }
+        }
+        if let Some(axis_index) = clean_axis {
+            let children = geometry.child_keys(
+                &current,
+                &[axis_index],
+                wanted,
+                (usize::MAX, "max_work_items"),
+            )?;
+            let depth_gain: usize = current
+                .prefix
+                .iter()
+                .zip(&region.prefix)
+                .map(|(&(d, _), &(d0, _))| d.saturating_sub(d0))
+                .sum::<usize>()
+                + 1;
+            max_split_axes = max_split_axes.max(depth_gain);
+            // Push in reverse so `pop()` visits children in canonical order.
+            for child in children.into_iter().rev() {
+                pending.push(child);
+            }
+        } else if any_needs_split {
+            return Err(invalid(
+                "stop_at_output_regions target OutputRegions cannot be bisected cleanly without over-splitting; provide a guillotine tiling or use AxisOrder::Sequential",
+            ));
+        } else {
+            finished.push(current);
+        }
+    }
+    Ok((finished, max_split_axes))
 }
 
 /// Estimate the number of live butterfly work items at each level
@@ -614,17 +689,14 @@ fn estimate_spectator_level_work<'a>(
     for level_index in 1..=output_depth {
         let mut next_keys = Vec::new();
         for key in &keys {
-            let active_axes = branch_active_axes(
+            if let Ok((children, _)) = branch_child_keys(
                 geometry,
                 key,
                 level_index,
                 output_split_depth,
                 wanted,
                 stop_at_output_regions,
-            );
-            if let Ok(children) =
-                geometry.child_keys(key, &active_axes, wanted, (usize::MAX, "max_work_items"))
-            {
+            ) {
                 next_keys.extend(children);
             }
         }
@@ -1093,19 +1165,13 @@ where
             let level_index = slot + 1;
             let mut next_keys = Vec::new();
             for key in &keys {
-                let active_axes = branch_active_axes(
+                let (children, _) = branch_child_keys(
                     geometry,
                     key,
                     level_index,
                     output_split_depth,
                     wanted,
                     stop_at_output_regions,
-                );
-                let children = geometry.child_keys(
-                    key,
-                    &active_axes,
-                    wanted,
-                    (usize::MAX, "max_work_items"),
                 )?;
                 next_keys.extend(children);
             }
@@ -1201,12 +1267,12 @@ where
 /// Every spectator cell belongs to one budget group `g` with its own budget
 /// `cutoff · ‖F_g‖²` per level ([`VolumeBudgetGroups`]); without
 /// [`UniformMergeRefineOptions::merge_budget_sites`] the whole output is one
-/// group. Every child region at a level fixes the same per-axis output prefix
-/// depth, so all planned regions at a level share one free-output-bit factor
-/// and the volume share of region `r` in spectator cell `s` of group `g`
-/// reduces to `V_r / V_g = vol_s / Σ_{s' ∈ g} count_{slot, s'} · vol_{s'}`,
-/// where `count_{slot, s'}` is the number of planned regions of cell `s'` at
-/// level `slot`. The regions at a level are disjoint, so the region budgets
+/// group. Each planned output region `r` in spectator cell `s` of group `g` is
+/// weighted by `V_r = vol_s · 2^(-Σ_a depth_{r,a})`, so variable-depth tilings
+/// (such as dyadic graded partitions under
+/// [`UniformMergeRefineOptions::stop_at_output_regions`]) assign every region
+/// its exact volume share `V_r / V_g = V_r / Σ_{r' ∈ g} V_{r'}`. The regions
+/// at a level are disjoint, so the region budgets
 /// `B_r = cutoff · ‖F_g‖² · V_r / V_g` of a group sum to its level total
 /// `cutoff · ‖F_g‖²`. Region `r` is built by one job per planned parent
 /// sibling group, and each of its `J` jobs gets the equal share `B_r / J`, the
@@ -1534,6 +1600,10 @@ where
     child_projector: Projector,
     parent_input: InputKey,
     siblings: Arc<[SubDomainTreeTN<V>]>,
+    /// True when this job's output key did not split on any axis at this level
+    /// (`child_key == parent_region`), so a 1-sibling job is an untouched
+    /// pass-through that needs no re-projection or SVD sweep.
+    is_output_frozen: bool,
 }
 
 /// Per-job output and counters merged in canonical job order after a level.
@@ -1782,18 +1852,6 @@ fn validate_merge_budget<V>(
     Ok(())
 }
 
-fn prefix_slices_overlap(left: &[(usize, usize)], right: &[(usize, usize)]) -> bool {
-    left.iter()
-        .zip(right)
-        .all(|((depth, value), (other_depth, other_value))| {
-            if depth <= other_depth {
-                *value == other_value >> (other_depth - depth)
-            } else {
-                *other_value == value >> (depth - other_depth)
-            }
-        })
-}
-
 fn validate_stop_at_target_regions(
     regions: &[OutputRegion],
     output_depth: Option<usize>,
@@ -1813,12 +1871,43 @@ fn validate_stop_at_target_regions(
     }
     for (i, left) in regions.iter().enumerate() {
         for right in &regions[i + 1..] {
-            if prefix_slices_overlap(left.axes(), right.axes()) {
+            if super::prefixes_overlap(left.axes(), right.axes()) {
                 return Err(invalid(
                     "stop_at_output_regions requires pairwise disjoint target OutputRegions",
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_region_list_for_axes(
+    regions: &[OutputRegion],
+    axis_lengths: &[usize],
+    output_depth: Option<usize>,
+    stop_at_output_regions: bool,
+) -> Result<()> {
+    for region in regions {
+        if region.axes().len() != axis_lengths.len() {
+            return Err(invalid(
+                "a requested output region must give one (depth, prefix) pair per coordinate group",
+            ));
+        }
+        for (&axis_len, &(depth, prefix)) in axis_lengths.iter().zip(region.axes()) {
+            if depth > axis_len {
+                return Err(invalid(
+                    "a requested output region must not fix more bits than its coordinate group has output indices",
+                ));
+            }
+            if depth < usize::BITS as usize && (prefix >> depth) != 0 {
+                return Err(invalid(
+                    "a requested output region's prefix must be smaller than 2^depth",
+                ));
+            }
+        }
+    }
+    if stop_at_output_regions {
+        validate_stop_at_target_regions(regions, output_depth)?;
     }
     Ok(())
 }
@@ -1867,30 +1956,25 @@ fn validate_uniform_depth_and_regions<V>(
             ));
         }
         (Some(regions), None) => {
-            for region in regions {
-                if region.axes().len() != axis_lengths.len() {
-                    return Err(invalid(
-                        "a requested output region must give one (depth, prefix) pair per coordinate group",
-                    ));
-                }
-                for (&axis_len, &(depth, prefix)) in axis_lengths.iter().zip(region.axes()) {
-                    if depth > axis_len {
-                        return Err(invalid(
-                            "a requested output region must not fix more bits than its coordinate group has output indices",
-                        ));
-                    }
-                    if depth < usize::BITS as usize && (prefix >> depth) != 0 {
-                        return Err(invalid(
-                            "a requested output region's prefix must be smaller than 2^depth",
-                        ));
-                    }
-                }
-            }
-            if options.stop_at_output_regions {
-                validate_stop_at_target_regions(regions, options.merge_refine.output_depth)?;
+            validate_region_list_for_axes(
+                regions,
+                axis_lengths,
+                options.merge_refine.output_depth,
+                options.stop_at_output_regions,
+            )?;
+        }
+        (None, Some(by_spectator)) => {
+            let mut entries: Vec<(&Projector, &Vec<OutputRegion>)> = by_spectator.iter().collect();
+            entries.sort_by(|(left, _), (right, _)| left.canonical_cmp(right));
+            for (_, regions) in entries {
+                validate_region_list_for_axes(
+                    regions,
+                    axis_lengths,
+                    options.merge_refine.output_depth,
+                    options.stop_at_output_regions,
+                )?;
             }
         }
-        (None, Some(_)) => {}
         (None, None) => {
             if options.stop_at_output_regions {
                 return Err(invalid(
@@ -2359,22 +2443,16 @@ where
     let mut jobs = Vec::new();
     for (region, items) in level {
         let wanted = filter.wanted_for(region.spectator);
-        let active_axes = branch_active_axes(
+        let (child_keys, split_axes) = branch_child_keys(
             geometry,
             &region,
             level_index,
             output_split_depth,
             wanted,
             stop_at_output_regions,
-        );
-        let child_keys = geometry.child_keys(
-            &region,
-            &active_axes,
-            wanted,
-            (usize::MAX, "max_work_items"),
         )?;
-        if !active_axes.is_empty() {
-            counters.record_refinement(active_axes.len(), child_keys.len())?;
+        if split_axes > 0 {
+            counters.record_refinement(split_axes, child_keys.len())?;
         }
 
         // Group sibling input items by their parent input key. Because `items`
@@ -2394,6 +2472,7 @@ where
             .collect();
 
         for child_key in child_keys {
+            let is_output_frozen = child_key == region;
             let child_projector = geometry.output_projector(&child_key)?;
             for (parent_input, siblings) in &shared_inputs {
                 jobs.push(ButterflyJob {
@@ -2401,6 +2480,7 @@ where
                     child_projector: child_projector.clone(),
                     parent_input: parent_input.clone(),
                     siblings: Arc::clone(siblings),
+                    is_output_frozen,
                 });
             }
         }
@@ -2418,6 +2498,26 @@ fn execute_butterfly_job_on_session<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    // Untouched pass-through: when output splitting is frozen on all axes and
+    // only a single input term is present, its projector already equals
+    // `child_projector` and no addition occurs, so skip redundant re-projection
+    // and SVD sweeps.
+    if job.is_output_frozen && job.siblings.len() == 1 {
+        let value = job.siblings[0].clone();
+        let transient = value.max_bond_dim();
+        return Ok(ButterflyOutcome {
+            child_key: job.child_key,
+            parent_input: job.parent_input,
+            value: Some(value),
+            projections: 0,
+            additions: 0,
+            max_transient_bond_dim: transient,
+            compression_attempts: 0,
+            compressions: 0,
+            residual: 0.0,
+            dropped_region_norm: None,
+        });
+    }
     let projections = job.siblings.len();
     let mut restricted = Vec::with_capacity(job.siblings.len());
     for sibling in job.siblings.iter() {
@@ -2778,6 +2878,7 @@ fn drop_negligible_regions_on_lanes<V>(
     outcomes: Vec<ButterflyOutcome<V>>,
     volume: &MergeVolumePlan,
     slot: usize,
+    skip_multiterm_intermediate: bool,
     options: &UniformMergeRefineOptions<V>,
 ) -> Result<Vec<ButterflyOutcome<V>>>
 where
@@ -2825,7 +2926,15 @@ where
             lanes,
             region_jobs,
             |(mut outcomes, budget_squared), session| {
-                drop_negligible_region_on_session(&mut outcomes, budget_squared, options, session)?;
+                let live_count = outcomes.iter().filter(|o| o.value.is_some()).count();
+                if !(skip_multiterm_intermediate && live_count > 1) {
+                    drop_negligible_region_on_session(
+                        &mut outcomes,
+                        budget_squared,
+                        options,
+                        session,
+                    )?;
+                }
                 Ok(outcomes)
             },
         )?;
@@ -2835,6 +2944,10 @@ where
     // Stage 1: evaluate individual term norms across all regions in one LPT fan-out.
     let mut term_jobs: Vec<(usize, usize, WorkCost, SubDomainTreeTN<V>)> = Vec::new();
     for (region_idx, region) in regions.iter_mut().enumerate() {
+        let live_count = region.outcomes.iter().filter(|o| o.value.is_some()).count();
+        if skip_multiterm_intermediate && live_count > 1 {
+            continue;
+        }
         for (outcome_idx, outcome) in region.outcomes.iter_mut().enumerate() {
             if let Some(value) = outcome.value.take() {
                 if region.live_outcome_indices.is_empty() {
@@ -3859,7 +3972,16 @@ where
                 .collect();
                 let outcomes = match &volume_plan {
                     Some(volume) => {
-                        drop_negligible_regions_on_lanes(lanes, outcomes, volume, slot, options)?
+                        let skip_multiterm_intermediate =
+                            options.stop_at_output_regions && slot + 1 < plan.output_depth;
+                        drop_negligible_regions_on_lanes(
+                            lanes,
+                            outcomes,
+                            volume,
+                            slot,
+                            skip_multiterm_intermediate,
+                            options,
+                        )?
                     }
                     None => outcomes,
                 };

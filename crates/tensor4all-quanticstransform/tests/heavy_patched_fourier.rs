@@ -124,3 +124,174 @@ fn heavy_gaussian_2d_interleaved_r20_certified() {
         assert_eq!(measured.certified_share, Some(0.5));
     });
 }
+
+#[test]
+#[ignore = "heavy: runs in the scheduled heavy-tests workflow (see CONTRIBUTING.md)"]
+fn heavy_deep_graded_roundtrip_r20_and_r30_with_volume_budget() {
+    use num_complex::Complex64;
+    use tensor4all_core::{DynIndex, IdxTensor, SvdTruncationPolicy, TensorVectorSpace};
+    use tensor4all_partitionedtreetn::{
+        reconstruction::{
+            MergeBudget, MergeRefineOptions, OutputRegion, UniformMergeRefineOptions,
+        },
+        PartitionedTreeTN, Projector, SubDomainTreeTN,
+    };
+    use tensor4all_quanticstransform::{patched_fourier_transform_uniform, FourierOptions};
+    use tensor4all_treetn::{TreeTN, TruncationOptions};
+
+    let graded_periodic_regions = |max_depth: usize| -> Vec<OutputRegion> {
+        let mut regions = Vec::with_capacity(2 * max_depth);
+        for d in 2..max_depth {
+            regions.push(OutputRegion::new(d, 1));
+            regions.push(OutputRegion::new(d, (1usize << d) - 2));
+        }
+        regions.push(OutputRegion::new(max_depth, 0));
+        regions.push(OutputRegion::new(max_depth, 1));
+        regions.push(OutputRegion::new(max_depth, (1usize << max_depth) - 2));
+        regions.push(OutputRegion::new(max_depth, (1usize << max_depth) - 1));
+        regions
+    };
+
+    let uniform_regions = |depth: usize| -> Vec<OutputRegion> {
+        (0..(1usize << depth))
+            .map(|prefix| OutputRegion::new(depth, prefix))
+            .collect()
+    };
+
+    for (r, d_in, d_max) in [(20usize, 5usize, 15usize), (30usize, 5usize, 25usize)] {
+        let sites: Vec<DynIndex> = (0..r).map(|_| DynIndex::new_dyn(2)).collect();
+        let alpha = 1.0e-3_f64;
+        let mut tree = TreeTN::new();
+        let mut prev_bond: Option<DynIndex> = None;
+        for (j, site) in sites.iter().enumerate() {
+            let weight = 2.0_f64.powi((r - 1 - j) as i32);
+            let mut inds = Vec::with_capacity(3);
+            if let Some(left) = prev_bond.clone() {
+                inds.push(left);
+            }
+            inds.push(site.clone());
+            let next_bond = if j + 1 < r {
+                let b = DynIndex::new_dyn(1);
+                inds.push(b.clone());
+                Some(b)
+            } else {
+                None
+            };
+            let tensor = IdxTensor::from_dense_compact(
+                inds,
+                vec![
+                    Complex64::new(1.0, 0.0),
+                    Complex64::new((-alpha * weight).exp(), 0.0),
+                ],
+            )
+            .expect("core");
+            tree.add_tensor(j, tensor).expect("node");
+            if let Some(left) = prev_bond {
+                let prev_node = tree.node_index(&(j - 1)).expect("prev");
+                let cur_node = tree.node_index(&j).expect("cur");
+                tree.connect(prev_node, &left, cur_node, &left)
+                    .expect("connect");
+            }
+            prev_bond = next_bond;
+        }
+        let base = SubDomainTreeTN::from_treetn(tree).expect("base");
+        let mut parts = Vec::new();
+        for region in uniform_regions(d_in) {
+            let &(depth, prefix) = &region.axes()[0];
+            let mut proj = Projector::new();
+            for (pos, site) in sites.iter().enumerate().take(depth) {
+                proj.insert(site.clone(), (prefix >> (depth - 1 - pos)) & 1)
+                    .expect("insert");
+            }
+            if let Some(sub) = base.project(&proj).expect("project") {
+                parts.push(sub);
+            }
+        }
+        let uniform_in = PartitionedTreeTN::from_subdomains(parts).expect("partition");
+        let in_norm = uniform_in.norm().expect("in norm");
+
+        let graded_targets = graded_periodic_regions(d_max);
+        let fwd_opts = UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                output_depth: Some(d_max),
+                output_regions: Some(graded_targets.clone()),
+                ..Default::default()
+            },
+            stop_at_output_regions: true,
+            merge_budget: MergeBudget::Volume {
+                cutoff: 1.0e-24,
+                reference_norm_squared: None,
+            },
+            truncation: TruncationOptions::default()
+                .with_svd_policy(SvdTruncationPolicy::new(1.0e-13))
+                .with_max_bond_dim(32),
+            compute_error_bound: false,
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        let fwd = patched_fourier_transform_uniform(
+            &uniform_in,
+            &0,
+            std::slice::from_ref(&sites),
+            FourierOptions::forward(),
+            &fwd_opts,
+        )
+        .expect("deep forward");
+        let fwd_ms = t0.elapsed().as_millis();
+        eprintln!(
+            "R={r} fwd: regions={}/{} max_bond={} time={}ms",
+            fwd.report().region_count,
+            graded_targets.len(),
+            fwd.report().max_bond_dim,
+            fwd_ms
+        );
+        assert!(fwd.report().region_count <= graded_targets.len());
+        let graded_part = fwd.into_partition().expect("deep forward partition");
+
+        let rev_sites: Vec<DynIndex> = sites.iter().rev().cloned().collect();
+        let inv_opts = UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                output_depth: Some(d_max),
+                output_regions: Some(uniform_regions(d_in)),
+                ..Default::default()
+            },
+            stop_at_output_regions: true,
+            merge_budget: MergeBudget::Volume {
+                cutoff: 1.0e-24,
+                reference_norm_squared: None,
+            },
+            truncation: TruncationOptions::default()
+                .with_svd_policy(SvdTruncationPolicy::new(1.0e-13))
+                .with_max_bond_dim(32),
+            compute_error_bound: false,
+            ..Default::default()
+        };
+        let t1 = std::time::Instant::now();
+        let inv = patched_fourier_transform_uniform(
+            &graded_part,
+            &0,
+            &[rev_sites],
+            FourierOptions::inverse(),
+            &inv_opts,
+        )
+        .expect("deep inverse");
+        let inv_ms = t1.elapsed().as_millis();
+        let inv_regions = inv.report().region_count;
+        let inv_max_bond = inv.report().max_bond_dim;
+        let back_part = inv.into_partition().expect("deep inverse partition");
+        let diff_norm = back_part
+            .sub(&uniform_in)
+            .expect("sub")
+            .norm()
+            .expect("diff norm");
+        let rel_err = diff_norm / in_norm;
+        eprintln!(
+            "R={r} inv: regions={inv_regions} max_bond={inv_max_bond} time={}ms rel_err={rel_err:.3e}",
+            inv_ms
+        );
+        assert!(
+            rel_err < 1.0e-10,
+            "R={r} deep graded round-trip rel_err={rel_err}"
+        );
+    }
+}

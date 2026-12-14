@@ -1748,14 +1748,22 @@ fn validate_leaf_geometry<'a>(
 /// than `other` while axis 1 has it longer. Two regions overlap exactly when every
 /// axis overlaps, because then they share a sub-rectangle of the coordinates.
 /// Output requests use the same selected-coordinate prefix representation.
-fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
+fn prefixes_overlap(key: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
     key.iter()
         .zip(other)
-        .all(|((depth, value), (other_depth, other_value))| {
+        .all(|(&(depth, value), &(other_depth, other_value))| {
             if depth <= other_depth {
-                *value == other_value >> (other_depth - depth)
+                u32::try_from(other_depth - depth)
+                    .ok()
+                    .and_then(|shift| other_value.checked_shr(shift))
+                    .unwrap_or(0)
+                    == value
             } else {
-                *other_value == value >> (depth - other_depth)
+                u32::try_from(depth - other_depth)
+                    .ok()
+                    .and_then(|shift| value.checked_shr(shift))
+                    .unwrap_or(0)
+                    == other_value
             }
         })
 }
