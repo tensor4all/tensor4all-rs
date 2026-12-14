@@ -179,6 +179,17 @@ None of this is in the cited paper.
 - **(A1)** IEEE 754 binary64 with round to nearest. Every `+ - * /` and `sqrt`
   is correctly rounded, so `fl(a op b) = (a op b)(1 + d)` with `|d| <= u` while
   no underflow or overflow occurs. Rust does not contract `a*b + c` into an FMA.
+  The explicit fused multiply-add `f64::mul_add` (used only by `TwoProduct` in
+  route B) is correctly rounded as well: the Rust documentation states that its
+  result "is guaranteed to be the rounded infinite-precision result. It is
+  specified by IEEE 754 as fusedMultiplyAdd and guaranteed not to change"
+  ([`f64::mul_add`](https://doc.rust-lang.org/std/primitive.f64.html#method.mul_add);
+  `sqrt` carries the same guarantee). Nothing else is assumed: functions whose
+  precision Rust leaves unspecified (`powi`, `powf`, `exp`, `ln`, `hypot`,
+  `sin`, `cos`, `Complex::norm`, ...) never compute a bound quantity. A
+  source-contract test (`the_bound_code_calls_only_correctly_rounded_functions`)
+  fails if one appears in the bound code. Powers are handled under
+  [Rounding](#rounding-of-the-bound-arithmetic), and `sin` and `cos` under A2.
 - **(A2)** At the arguments used, the platform `sin` and `cos` return results
   with absolute error at most `mu = 4u = 2^-51` (two units in the last place
   of 1). They also return `cos(±0) = 1` and `sin(±0) = ±0` exactly. Rust does
@@ -389,9 +400,32 @@ all of the following hold:
     certificate in an optimized build.
 - `n kappa < 1`.
 
+### Rounding of the bound arithmetic
+
 Every bound quantity is a sum or product of nonnegative numbers, with fewer than
 `10^4` roundings in any chain. A final factor of `1 + 2^-30` covers the rounding
-of the bound arithmetic itself.
+of the bound arithmetic itself. Integer powers are not counted in that chain;
+each is enclosed on its own:
+
+- **Powers of two** (`2^(n/2)` in `sqrt(N)`, and `2^(-n/2)` in route B) are
+  built exactly from their bit pattern, which is exact for exponents in
+  `[-1074, 1023]`. With `n <= 1024` the exponent is at most 512 in modulus.
+- **Other integer powers** (`G(q)^k`, the powers of `1/fh` in the propagation
+  constants, and `fh^(-2j)` in lemma 7) use binary powering in which every
+  product is rounded upward explicitly: `mul_up(a, b) = fl(fl(a b)(1 + 4u))`,
+  plus `2^-1022` when the result is below `2^-1021`. Under A1 it is at least
+  `a b`, including when a product underflows. A product of upper bounds is
+  therefore an upper bound, so the computed power is never below the exact
+  power, and the `1 + 2^-30` factor is not needed for it. The overestimate is
+  below a factor `(1 + 7u)^k`, a relative `8e-13` at `k = 1024`.
+- **Squares** are a single multiplication, `x * x`, counted in the chain.
+- An overflow gives `+inf`, which the final finiteness check turns into
+  `InvalidConfiguration`.
+
+The unit tests compare both helpers with the exact powers as big integers,
+including exponents up to 4096, subnormal results and overflow. Compared with
+the `f64::powi` the code used before, the bound changes by a relative `3e-15`
+at `n = 10` and `8e-15` at `n = 20`. No number quoted in this note changes.
 
 The checks above exclude underflow up to `p`. They do not cover the last two
 multiplications: `p * cos` or `p * sin` when the core entry is formed, and the
@@ -549,7 +583,10 @@ The Gram environment of `Ct = S / fh` is that of `S`, multiplied by
   Near `R = 14`, then, it costs at most a relative `1e-7`. At large `R` it
   dominates the whole bound; see [Range](#range-of-usefulness).
 - All remaining arithmetic is on nonnegative numbers and is covered by the
-  safety factor of route A.
+  safety factor of route A. The scale `2^(-n/2)` is an exact power of two and
+  `fh^(-2j)` an upward-rounded power, as in
+  [Rounding](#rounding-of-the-bound-arithmetic). `TwoProduct` in `Dot2` relies
+  on the correctly rounded `mul_add` of A1.
 - **Underflow.** The Gram recursion and the normalization of `P` can underflow
   in the same way as the last two products of route A. Each such event adds at
   most `2^-1075` absolute error per operation. That is covered by the same

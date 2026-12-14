@@ -23,6 +23,8 @@ pub(crate) use compression_bound::{
 #[cfg(test)]
 mod dense_reference;
 pub(crate) mod error_bound;
+#[cfg(feature = "partitioned")]
+pub(crate) use error_bound::validate_certified_options;
 mod trig_check;
 
 use crate::common::{

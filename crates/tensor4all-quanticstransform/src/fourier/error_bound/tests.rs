@@ -264,3 +264,188 @@ fn certificate_binds_to_the_raw_cores_it_analyzed() {
     assert!(certificate.check_raw_cores(&raw).is_err());
     assert!(certificate.check_raw_cores(&raw[..1]).is_err());
 }
+
+mod exact_powers {
+    //! The power helpers replace `f64::powi`, whose precision Rust does not
+    //! specify. Each result is compared with the exact value as a big integer.
+    use super::super::{mul_up, pow2_up, powi_up};
+    use crate::fourier::trig_check::dyadic;
+    use num_bigint::BigInt;
+    use rand::{RngCore, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    /// `x^n` as `(m, e)` with `x^n = m 2^e` exactly.
+    fn exact_power(x: f64, n: usize) -> (BigInt, i64) {
+        let (m, e) = dyadic(x);
+        (m.pow(n as u32), e * n as i64)
+    }
+
+    /// `m1 2^e1` versus `m2 2^e2` for nonnegative values.
+    fn compare(a: &(BigInt, i64), b: &(BigInt, i64)) -> std::cmp::Ordering {
+        let low = a.1.min(b.1);
+        let left = &a.0 << ((a.1 - low) as usize);
+        let right = &b.0 << ((b.1 - low) as usize);
+        left.cmp(&right)
+    }
+
+    /// `value >= exact`, and, when `exact >= 2^-1000` and `value` is finite,
+    /// `value <= exact (1 + 8 n u)` with `n >= 1` the power (the documented
+    /// `(1 + 7u)^n` with room to spare).
+    fn check_upper(value: f64, exact: &(BigInt, i64), n: usize, what: &str) {
+        if value.is_infinite() {
+            // Only an overflow may give +inf: the exact value must be near or
+            // above f64::MAX.
+            let max = dyadic(f64::MAX * (1.0 - 1e-12));
+            assert_ne!(compare(exact, &max), std::cmp::Ordering::Less, "{what}");
+            return;
+        }
+        let got = dyadic(value);
+        assert_ne!(
+            compare(&got, exact),
+            std::cmp::Ordering::Less,
+            "{what}: {value:e} below the exact value"
+        );
+        let tiny = (BigInt::from(1), -1000);
+        if compare(exact, &tiny) != std::cmp::Ordering::Less {
+            // 8 u = 2^-50: value 2^50 <= exact (2^50 + n)
+            let scaled_value = (&got.0 << 50, got.1);
+            let scaled_exact = (
+                &exact.0 * BigInt::from((1_u64 << 50) + n.max(1) as u64),
+                exact.1,
+            );
+            assert_ne!(
+                compare(&scaled_value, &scaled_exact),
+                std::cmp::Ordering::Greater,
+                "{what}: {value:e} too far above the exact value"
+            );
+        }
+    }
+
+    #[test]
+    fn pow2_up_is_exact_in_range_and_an_upper_bound_outside() {
+        for e in -1200_i64..=1200 {
+            let value = pow2_up(e);
+            if e > 1023 {
+                assert_eq!(value, f64::INFINITY, "2^{e}");
+            } else if e >= -1074 {
+                assert_eq!(
+                    compare(&dyadic(value), &(BigInt::from(1), e)),
+                    std::cmp::Ordering::Equal,
+                    "2^{e}"
+                );
+            } else {
+                assert_eq!(value, f64::from_bits(1), "2^{e}");
+            }
+        }
+        // The range the bound uses: sqrt(2^r) and its inverse up to MAX_SITES.
+        let half = (super::super::MAX_SITES / 2) as i64;
+        assert_eq!(pow2_up(half) * pow2_up(-half), 1.0);
+    }
+
+    #[test]
+    fn mul_up_never_rounds_below_the_product() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x1777_0001);
+        let mut checked = 0;
+        while checked < 20_000 {
+            // Any nonnegative finite pattern, from subnormal to huge.
+            let a = f64::from_bits(rng.next_u64() >> 1);
+            let b = f64::from_bits(rng.next_u64() >> 1);
+            if !(a.is_finite() && b.is_finite()) {
+                continue;
+            }
+            let (ma, ea) = dyadic(a);
+            let (mb, eb) = dyadic(b);
+            check_upper(
+                mul_up(a, b),
+                &(ma * mb, ea + eb),
+                1,
+                &format!("{a:e} * {b:e}"),
+            );
+            checked += 1;
+        }
+        // Underflow: products below the normal range, down to zero.
+        for (a, b) in [
+            (1e-160, 1e-160),
+            (pow2_up(-600), pow2_up(-600)),
+            (f64::from_bits(1), 0.5),
+            (0.0, 3.0),
+        ] {
+            let (ma, ea) = dyadic(a);
+            let (mb, eb) = dyadic(b);
+            check_upper(
+                mul_up(a, b),
+                &(ma * mb, ea + eb),
+                1,
+                &format!("{a:e} * {b:e}"),
+            );
+        }
+    }
+
+    #[test]
+    fn powi_up_bounds_the_exact_power_from_above() {
+        let inv_factor = (1.0 / std::f64::consts::FRAC_1_SQRT_2) * (1.0 + 4.0 * super::super::U);
+        let bases = [
+            0.0,
+            1.0,
+            inv_factor,
+            2.0 * (1.0 + 6.0 * super::super::U),
+            1.0 + 1e-7,
+            0.75,
+            1.5,
+            3.0,
+            1e-3,
+            2.9,
+        ];
+        for &x in &bases {
+            for n in [0, 1, 2, 3, 6, 7, 26, 64, 100, 511, 512, 1000, 1024, 4096] {
+                check_upper(powi_up(x, n), &exact_power(x, n), n, &format!("{x:e}^{n}"));
+            }
+        }
+        // Overflow is +inf (the callers refuse it), never a finite low value.
+        assert_eq!(powi_up(3.0, 1000), f64::INFINITY);
+        assert_eq!(powi_up(f64::MAX, 2), f64::INFINITY);
+        let mut rng = ChaCha8Rng::seed_from_u64(0x1777_0002);
+        for _ in 0..300 {
+            // Bases in [0.5, 4) and exponents up to 2048.
+            let x = 0.5 + 3.5 * (rng.next_u64() >> 11) as f64 / (1_u64 << 53) as f64;
+            let n = (rng.next_u64() % 2049) as usize;
+            check_upper(powi_up(x, n), &exact_power(x, n), n, &format!("{x:e}^{n}"));
+        }
+    }
+}
+
+/// Source contract: the files that compute the certified bounds call no
+/// floating-point function whose precision Rust leaves unspecified, because
+/// assumption A1 of the design note covers only `+ - * /`, `sqrt` and
+/// `mul_add`, which Rust documents as correctly rounded. Comments are skipped.
+#[test]
+fn the_bound_code_calls_only_correctly_rounded_functions() {
+    const UNSPECIFIED: [&str; 30] = [
+        "powi", "powf", "exp", "exp2", "exp_m1", "ln", "ln_1p", "log", "log2", "log10", "hypot",
+        "cbrt", "sin", "cos", "tan", "sin_cos", "asin", "acos", "atan", "atan2", "sinh", "cosh",
+        "tanh", "asinh", "acosh", "atanh", "norm", "arg", "to_polar", "gamma",
+    ];
+    let sources = [
+        ("error_bound.rs", include_str!("../error_bound.rs")),
+        (
+            "compression_bound.rs",
+            include_str!("../compression_bound.rs"),
+        ),
+        ("trig_check.rs", include_str!("../trig_check.rs")),
+    ];
+    for (file, source) in sources {
+        for (number, line) in source.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for name in UNSPECIFIED {
+                for call in [format!(".{name}("), format!("::{name}(")] {
+                    assert!(
+                        !code.contains(&call),
+                        "{file}:{}: `{call}` has no precision guarantee in Rust; \
+                         use IEEE operations with an explicit error bound",
+                        number + 1
+                    );
+                }
+            }
+        }
+    }
+}

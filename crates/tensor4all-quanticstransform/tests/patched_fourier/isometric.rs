@@ -539,9 +539,42 @@ fn fourier_operator_error_bound_refuses_what_it_cannot_certify() {
         Err(QuanticsTransformError::InvalidConfiguration { message })
             if message.contains("combined bound overflows")
     ));
-    // An empty product is the identity.
-    let empty = fourier_operator_error_bound(&[], &FourierOptions::forward(), &mut engine).unwrap();
-    assert_eq!((empty.defect, empty.approximation_error), (0.0, 0.0));
+    // An empty product is the identity, for valid options only: the options
+    // are checked before the axis loop, so `&[]` rejects what `&[2]` does.
+    for options in [FourierOptions::forward(), FourierOptions::inverse()] {
+        let empty = fourier_operator_error_bound(&[], &options, &mut engine).unwrap();
+        assert!(empty.axis_eps.is_empty());
+        assert_eq!((empty.defect, empty.approximation_error), (0.0, 0.0));
+    }
+    for invalid in [
+        FourierOptions {
+            sign: 0.0,
+            ..FourierOptions::forward()
+        },
+        unnormalized.clone(),
+        FourierOptions {
+            tolerance: f64::NAN,
+            ..FourierOptions::forward()
+        },
+        FourierOptions {
+            k: 0,
+            ..FourierOptions::forward()
+        },
+        FourierOptions {
+            max_bond_dim: Some(0),
+            ..FourierOptions::forward()
+        },
+    ] {
+        for bits in [&[][..], &[2][..]] {
+            assert!(
+                matches!(
+                    fourier_operator_error_bound(bits, &invalid, &mut engine),
+                    Err(QuanticsTransformError::InvalidConfiguration { .. })
+                ),
+                "{invalid:?} with {bits:?}"
+            );
+        }
+    }
 }
 
 #[test]

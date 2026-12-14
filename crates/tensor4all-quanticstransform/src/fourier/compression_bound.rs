@@ -16,6 +16,11 @@
 //! prefix and suffix come from Gram environments. The derivation (lemmas 5–7)
 //! is in `docs/design/fourier-mpo-error-bound.md`.
 //!
+//! The arithmetic follows assumption A1 of route A (correctly rounded
+//! `+ - * /`, `sqrt` and `mul_add` only): the scale `2^(-n/2)` is an exact
+//! power of two, and the Gram rescaling `fh^(-2j)` is a power rounded upward
+//! product by product.
+//!
 //! The bound is computed from the cores the sweeps actually produced. It does not
 //! rely on the pivot thresholds, so `tolerance` and `max_bond_dim` only change
 //! its size.
@@ -28,7 +33,8 @@
 )]
 
 use super::error_bound::{
-    gamma, modulus_up, refused, FourierBoundCertificate, FourierInterpolantErrorBound, SAFETY, U,
+    gamma, modulus_up, pow2_up, powi_up, refused, FourierBoundCertificate,
+    FourierInterpolantErrorBound, SAFETY, U,
 };
 use super::{
     compress_fourier_cores, fourier_normalization_factor, normalize_fourier_cores,
@@ -178,8 +184,8 @@ fn certified_fourier_cores_with(
 
     // fh^n <= 2^(-n/2) / (1 - n kappa), as in the route A theorem.
     let r_kappa = r as f64 * (2.0 * U / (1.0 - U));
-    let half = i32::try_from(r / 2).map_err(|_| refused("number of bits overflows"))?;
-    let mut scale = 0.5_f64.powi(half) / (1.0 - r_kappa);
+    let half = i64::try_from(r / 2).map_err(|_| refused("number of bits overflows"))?;
+    let mut scale = pow2_up(-half) / (1.0 - r_kappa);
     if r % 2 == 1 {
         // 1/sqrt(2) rounded up.
         scale *= fourier_normalization_factor() * (1.0 + 4.0 * U);
@@ -265,7 +271,8 @@ fn dot2(terms: &[(f64, f64)]) -> (f64, f64) {
     let n = terms.len();
     // The proposition assumes no underflow; the absolute slack covers an
     // underflowing product error, far below any term this module produces.
-    let bound = U * value.abs() + gamma(n).powi(2) * magnitude * (1.0 + gamma(n + 2));
+    let gamma_n = gamma(n);
+    let bound = U * value.abs() + gamma_n * gamma_n * magnitude * (1.0 + gamma(n + 2));
     (value, bound * (1.0 + 4.0 * U) + n as f64 * 1e-290)
 }
 
@@ -335,16 +342,20 @@ fn normalization_bound(chain: &[ColMajorArray<Complex64>], suffix: &[Vec<f64>]) 
     normalize_fourier_cores(&mut normalized);
     let prefix = left_gram_diagonals(&normalized);
     // Ct = S / fh: a prefix of length j has Gram fh^(-2j) times that of S.
-    let inverse_square = (1.0 / fourier_normalization_factor()).powi(2) * (1.0 + 6.0 * U);
+    let inverse = 1.0 / fourier_normalization_factor();
+    let inverse_square = inverse * inverse * (1.0 + 6.0 * U);
     let mut total = 0.0;
     for (j, core) in chain.iter().enumerate() {
         let (left, right) = (core.shape()[0], core.shape()[2]);
-        let scale = inverse_square.powi(j as i32);
+        let scale = powi_up(inverse_square, j);
         let mut perturbation = vec![0.0; left * right];
         for b in 0..right {
             for a in 0..left {
                 let squared: f64 = (0..4)
-                    .map(|p| modulus_up(entry(core, a, p, b)).powi(2))
+                    .map(|p| {
+                        let modulus = modulus_up(entry(core, a, p, b));
+                        modulus * modulus
+                    })
                     .sum();
                 perturbation[a + left * b] = U * squared.sqrt() * (1.0 + 4.0 * U);
             }

@@ -1,6 +1,8 @@
 //! Fourier-specific preparation for the lazy merge-refine scheduler.
 
-use crate::fourier::{certified_fourier_cores_on_session, fourier_axis_product_bound};
+use crate::fourier::{
+    certified_fourier_cores_on_session, fourier_axis_product_bound, validate_certified_options,
+};
 use crate::multiaxis_fourier::{
     certified_fourier_operator_on_session, invalid, quantics_fourier_operator_multiaxis_on_session,
 };
@@ -165,6 +167,9 @@ pub fn fourier_operator_error_bound(
     options: &FourierOptions,
     exec: &mut dyn ExecutionEngine,
 ) -> Result<FourierOperatorErrorBound, QuanticsTransformError> {
+    // Before the axis loop, so that an empty product (the identity) still
+    // rejects options no axis could be certified with.
+    validate_certified_options(options)?;
     if exec.target().allocation_domain().is_some() {
         return Err(PartitionedTreeTNError::InvalidOptions {
             operation: "fourier_operator_error_bound",

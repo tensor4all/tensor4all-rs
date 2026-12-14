@@ -43,7 +43,7 @@ impl Trig {
 }
 
 /// `x = m 2^e` exactly, for a finite `x`; `(0, 0)` for `±0`.
-fn dyadic(x: f64) -> (BigInt, i64) {
+pub(super) fn dyadic(x: f64) -> (BigInt, i64) {
     debug_assert!(x.is_finite());
     if x == 0.0 {
         return (BigInt::from(0), 0);

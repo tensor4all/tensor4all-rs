@@ -19,7 +19,12 @@
 //!   stored nodes, the propagation constants computed from the stored cores
 //!   and the `sqrt(N)` conversion to the operator norm are ours; the paper has
 //!   no operator-norm, rounding or compression bound.
-//! - The proof assumes IEEE binary64 arithmetic (A1). Its other assumption,
+//! - The proof assumes IEEE binary64 arithmetic (A1): only `+ - * /`, `sqrt`
+//!   and `mul_add`, which Rust documents as correctly rounded. No other
+//!   floating-point function (`powi`, `exp`, ...) computes a bound quantity; a
+//!   source-contract test enforces this. Powers of two are built exactly from
+//!   their bits ([`pow2_up`]), and other integer powers are products rounded
+//!   upward one at a time ([`powi_up`]). Its other assumption,
 //!   that the platform `sin` and `cos` err by at most `4u` (A2), is not taken
 //!   on trust: Rust does not specify their accuracy, so every phase value the
 //!   cores use is checked exactly against the true function
@@ -37,9 +42,10 @@
 
 use super::trig_check::check_phase;
 use super::{
-    build_dft_core_tensor, chebyshev_grid, core_entry, core_phase, core_phase_argument, core_point,
-    first_fourier_core, fourier_normalization_factor, lagrange_formula, lagrange_polynomial,
-    last_fourier_core, node_polynomial, normalize_fourier_cores, FourierOptions,
+    build_dft_core_tensor, chebyshev_grid, checked_fourier_order, core_entry, core_phase,
+    core_phase_argument, core_point, first_fourier_core, fourier_normalization_factor,
+    lagrange_formula, lagrange_polynomial, last_fourier_core, node_polynomial,
+    normalize_fourier_cores, FourierOptions,
 };
 use crate::error::QuanticsTransformError;
 use num_complex::Complex64;
@@ -164,6 +170,61 @@ pub(super) fn refused(message: impl Into<String>) -> QuanticsTransformError {
     }
 }
 
+/// `2^e` exactly, built from its bit pattern (no `powi`, whose precision Rust
+/// does not specify). Outside binary64 it returns the nearest power-of-two
+/// upper bound: `+inf` above `2^1023`, and `2^-1074` below that.
+pub(super) fn pow2_up(e: i64) -> f64 {
+    if e > 1023 {
+        f64::INFINITY
+    } else if e >= -1022 {
+        f64::from_bits(((e + 1023) as u64) << 52)
+    } else if e >= -1074 {
+        f64::from_bits(1_u64 << (e + 1074))
+    } else {
+        f64::from_bits(1)
+    }
+}
+
+/// An upper bound on `a b` for `a, b >= 0`, from IEEE operations only (A1).
+///
+/// Without underflow, `fl(a b) >= a b (1 - u)` and the second product rounds
+/// once more, so the result is at least `a b (1 - u)^2 (1 + 4u) >= a b`. If
+/// `a b < 2^-1022`, each product loses at most `2^-1075` in absolute terms;
+/// the result is then below `2^-1021`, and adding `2^-1022` (rounded with an
+/// error of at most `2^-1074`) restores the bound. An overflow gives `+inf`,
+/// which the callers refuse.
+pub(super) fn mul_up(a: f64, b: f64) -> f64 {
+    let product = (a * b) * (1.0 + 4.0 * U);
+    if product < 2.0 * f64::MIN_POSITIVE {
+        product + f64::MIN_POSITIVE
+    } else {
+        product
+    }
+}
+
+/// An upper bound on `x^n` for `x >= 0`, by binary powering with [`mul_up`].
+/// Every partial result bounds its exact power from above: `mul_up` of two
+/// upper bounds is at least the product of those bounds, hence at least the
+/// exact product. No step relies on [`SAFETY`]. Without underflow each
+/// `mul_up` overestimates its inputs' product by a factor below `1 + 7u`, and
+/// squaring compounds these factors, so the result is below
+/// `x^n (1 + 7u)^n`: a relative `8e-13` at `n = 1024`.
+pub(super) fn powi_up(x: f64, n: usize) -> f64 {
+    let mut result = 1.0_f64;
+    let mut base = x;
+    let mut n = n;
+    while n > 0 {
+        if n & 1 == 1 {
+            result = mul_up(result, base);
+        }
+        n >>= 1;
+        if n > 0 {
+            base = mul_up(base, base);
+        }
+    }
+    result
+}
+
 pub(super) fn gamma(k: usize) -> f64 {
     let ku = k as f64 * U;
     ku / (1.0 - ku)
@@ -179,6 +240,26 @@ fn norm1_up(v: &[Complex64]) -> f64 {
     v.iter().map(|&z| modulus_up(z)).sum::<f64>() * (1.0 + gamma(v.len()))
 }
 
+/// Check the options a certificate accepts, before any numerical work: valid
+/// [`FourierOptions`], `normalize = true` (the bound is stated against the
+/// unitary DFT), and a supported interpolation order.
+///
+/// # Errors
+///
+/// [`QuanticsTransformError::InvalidConfiguration`] for any of them.
+pub(crate) fn validate_certified_options(
+    options: &FourierOptions,
+) -> Result<(), QuanticsTransformError> {
+    options.validate()?;
+    if !options.normalize {
+        return Err(refused(
+            "the bound is stated against the unitary DFT; set normalize = true",
+        ));
+    }
+    checked_fourier_order(options.k).map_err(|error| refused(error.to_string()))?;
+    Ok(())
+}
+
 impl FourierBoundCertificate {
     /// Rebuild the bulk core for `options`, check the proof's assumptions on
     /// it, and compute the local error terms and propagation constants.
@@ -187,12 +268,7 @@ impl FourierBoundCertificate {
     ///
     /// See [`uncompressed_fourier_error_bound`].
     pub(crate) fn new(options: &FourierOptions) -> Result<Self, QuanticsTransformError> {
-        options.validate()?;
-        if !options.normalize {
-            return Err(refused(
-                "the bound is stated against the unitary DFT; set normalize = true",
-            ));
-        }
+        validate_certified_options(options)?;
         let (grid, weights) = chebyshev_grid(options.k)?;
         let bulk = build_dft_core_tensor(&grid, &weights, options.sign)?;
         let columns = column_bounds(&grid, &weights, &bulk, options.sign)?;
@@ -222,7 +298,7 @@ impl FourierBoundCertificate {
         )
         .into_iter()
         .enumerate()
-        .map(|(extra, norm)| norm * inv_factor.powi(extra as i32 + 1) * SAFETY)
+        .map(|(extra, norm)| norm * powi_up(inv_factor, extra + 1) * SAFETY)
         .collect::<Vec<_>>();
 
         let block_length = block_length(count);
@@ -235,7 +311,7 @@ impl FourierBoundCertificate {
             .collect();
         let block_growth = max_path_norms(&matrices, count, &units, block_length, column_sum)
             [block_length]
-            * inv_factor.powi(block_length as i32)
+            * powi_up(inv_factor, block_length)
             * SAFETY;
 
         Ok(Self {
@@ -298,8 +374,7 @@ impl FourierBoundCertificate {
         }
         let q = self.block_length;
         let blocks = (m - p).div_ceil(q);
-        let blocks = i32::try_from(blocks).unwrap_or(i32::MAX);
-        self.block_growth.powi(blocks) * self.propagation[m - blocks as usize * q - 1] * SAFETY
+        powi_up(self.block_growth, blocks) * self.propagation[m - blocks * q - 1] * SAFETY
     }
 
     /// The bound for an axis of `r` bits (theorem of the design note).
@@ -330,8 +405,8 @@ impl FourierBoundCertificate {
             * SAFETY;
         // sqrt(2^r) as an exact power of two, times fl(sqrt 2) >= sqrt 2 when
         // r is odd.
-        let half = i32::try_from(r / 2).map_err(|_| refused("number of bits overflows"))?;
-        let mut sqrt_n = 2.0_f64.powi(half);
+        let half = i64::try_from(r / 2).map_err(|_| refused("number of bits overflows"))?;
+        let mut sqrt_n = pow2_up(half);
         if r % 2 == 1 {
             sqrt_n *= SQRT_2;
         }
