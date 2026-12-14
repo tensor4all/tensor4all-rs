@@ -151,7 +151,9 @@ fn certified_session_cores_are_the_session_production_cores() {
 fn compressed_bound_stays_close_to_route_a_at_moderate_sizes() {
     // With the default tolerance, compression adds little to route A: the
     // compressed MPO (bond 13-14) is certified at almost the uncompressed cost.
-    for r in [12, 14, 20] {
+    // This stops around R = 35, where the Gram enclosure takes over (see the
+    // design note's "Range of usefulness").
+    for r in [12, 14, 20, 30] {
         let bound = certified_fourier_cores(r, &FourierOptions::forward())
             .unwrap()
             .bound;

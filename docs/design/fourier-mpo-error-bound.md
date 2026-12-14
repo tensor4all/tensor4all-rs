@@ -462,8 +462,19 @@ The Gram environment of `Ct = S / fh` is that of `S`, multiplied by
   ```
 
   The diagonal bound is `Re G[a,a] + E[a,a]`. In the prototype the absolute
-  environments exceed the Gram environments by at most `3e7` at `n = 14`, so this
-  enclosure costs a relative `1e-7` at most.
+  environments exceed the Gram environments by at most `3e7` at `n = 14`.
+
+  This makes the enclosure cheap only for short chains. The error matrix
+  propagates through `|C|`, while the Gram values propagate through `C` with
+  cancellation, so the relative enclosure on the diagonal grows by about `2.4x`
+  per site:
+
+  | R (default options) | 20 | 30 | 35 | 38 | 40 | 45 | 50 |
+  |---|---|---|---|---|---|---|---|
+  | largest `E[a,a] / G[a,a]` | 1.6e-7 | 3.1e-4 | 1.6e-2 | 0.34 | 2.1 | 2.1e2 | 4.0e4 |
+
+  Near `R = 14`, then, it costs at most a relative `1e-7`. At large `R` it
+  dominates the whole bound; see [Range](#range-of-usefulness).
 - All remaining arithmetic is on nonnegative numbers and is covered by the
   safety factor of route A.
 - **Underflow.** The Gram recursion and the normalization of `P` can underflow
@@ -491,13 +502,50 @@ From the Rust implementation (`fourier::compression_bound` unit tests). The
 | R=7, tol 1e-6 | 3.25e-5 | 9.6e-12 | 3.3e-5 | 1.0e-13 | 1.7e-6 | 19 | 19 |
 | R=7, cap 4 | 2.11e-1 | 9.6e-12 | 2.1e-1 | 1.0e-13 | 9.0e-3 | 23 | 23 |
 
-With the default options, compression adds 5–17% to route A. The compressed MPO
-(bond 13–14) is certified at about the same `eps` as the uncompressed one, so
-Level 0 does not need bond 26. When truncation actually removes something (a
-looser tolerance, or a rank cap), the sweep term dominates and stays within a
-factor of about 20 of the true error.
+When truncation actually removes something, the sweep term dominates.
+`eps / ||A_c - F||_2` measured against dense `F`:
+
+| truncation | R = 7 | R = 10 |
+|---|---|---|
+| tolerance `1e-6` | 19 | 70 |
+| tolerance `1e-10` | (nothing removed) | 66 |
+| `max_bond_dim = 8` | (nothing removed) | 57 |
+| `max_bond_dim = 4` | 23 | 45 |
+
+So the ratio is 19–23 at `R = 7` and 45–70 at `R = 10`, and it grows with `R`.
+
+### Range of usefulness
+
+With the default options, compression adds 5–17% to route A for `R = 7..20`,
+and 2% at `R = 30`. Beyond that, the Gram enclosure takes over (see
+[Rounding of the bound itself](#rounding-of-the-bound-itself)):
+
+| R (default options) | 30 | 35 | 38 | 40 | 45 | 50 |
+|---|---|---|---|---|---|---|
+| `eps` | 5.1e-6 | 1.0e-4 | 9.5e-4 | 6.8e-3 | 1.5 | 4.1e2 |
+| route A | 5.0e-6 | 8.5e-5 | 3.9e-4 | 1.4e-3 | 2.5e-2 | 0.42 |
+| (sweeps + normalization) / route A | 0.02 | 0.23 | 1.4 | 3.7 | 60 | 970 |
+
+- **The bound is still correct, but no longer useful.** At `R = 50` the true
+  `||A_c - F||_F` is about `1.4e-6`, while `eps = 4.1e2`.
+- **Overflow.** By `R = 299` the bound overflows, and `certified_fourier_cores`
+  refuses.
+- **Route A degrades too.** Its `sqrt(N)` conversion makes it grow as well, at
+  about 1.8x per bit for `R = 38..45`.
+
+The conclusion that Level 0 can use the compressed MPO (bond 13–14), at about
+the uncompressed `eps` and without bond 26, therefore holds for about `R <= 30`.
+For larger `R`, both routes need the tightening listed below before the bound
+is informative.
 
 ## Not covered, and possible tightening
+
+- **The Gram enclosure at large `R`.** The entrywise error matrix grows by about
+  `2.4x` per site relative to the Gram value. Possible fixes, none of them
+  derived here:
+  - evaluate the environments in double-double, for example with `Dot2`;
+  - restart the enclosure from a re-orthogonalized gauge;
+  - bound the environments in a way that does not pass through `|C|`.
 
 - **The `sqrt(N)` factor in route A.** It could probably be removed for the
   rounding part. The idea is to telescope in the operator norm, using the
