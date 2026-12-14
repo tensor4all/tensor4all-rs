@@ -419,7 +419,11 @@ pub trait AbstractTensorTrain<T: TTScalar>: Sized {
             });
         }
 
-        Ok(current[0].abs_sq().sqrt())
+        // `current[0]` already holds the squared Frobenius norm: the
+        // contraction above pairs every entry with its conjugate. Take its
+        // magnitude directly; `abs_sq().sqrt()` would square it again and
+        // overflow to `inf` once the finite norm exceeds sqrt(f64::MAX).
+        Ok(current[0].abs_val())
     }
 
     /// Frobenius norm: `sqrt(sum_i |T[i]|^2)`.
@@ -497,14 +501,12 @@ pub trait AbstractTensorTrain<T: TTScalar>: Sized {
 
         // Normalize and accumulate log scale
         let mut log_scale = 0.0;
-        let scale = current
-            .iter()
-            .map(|x| x.abs_sq())
-            .fold(0.0, f64::max)
-            .sqrt();
+        let scale = current.iter().map(|x| x.abs_val()).fold(0.0, f64::max);
         if scale > 0.0 {
             log_scale += scale.ln();
-            let inv_scale = T::one() / T::from_f64(scale);
+            // Divide by a real scalar without forming `scale * scale`: complex
+            // division would square the denominator and overflow here too.
+            let inv_scale = T::one().div_real(scale);
             for val in &mut current {
                 *val = *val * inv_scale;
             }
@@ -541,14 +543,12 @@ pub trait AbstractTensorTrain<T: TTScalar>: Sized {
             }
 
             // Normalize and accumulate log scale
-            let scale = new_current
-                .iter()
-                .map(|x| x.abs_sq())
-                .fold(0.0, f64::max)
-                .sqrt();
+            let scale = new_current.iter().map(|x| x.abs_val()).fold(0.0, f64::max);
             if scale > 0.0 {
                 log_scale += scale.ln();
-                let inv_scale = T::one() / T::from_f64(scale);
+                // Divide by a real scalar without forming `scale * scale`: complex
+                // division would square the denominator and overflow here too.
+                let inv_scale = T::one().div_real(scale);
                 for val in &mut new_current {
                     *val = *val * inv_scale;
                 }
@@ -568,7 +568,10 @@ pub trait AbstractTensorTrain<T: TTScalar>: Sized {
             });
         }
 
-        let final_val = current[0].abs_sq().sqrt();
+        // `current[0]` is the squared norm remainder after the per-step
+        // normalization, so its magnitude is the value to take `ln` of.
+        // Squaring it again overflows once it exceeds sqrt(f64::MAX).
+        let final_val = current[0].abs_val();
         Ok(if final_val > 0.0 {
             0.5 * (final_val.ln() + log_scale)
         } else {

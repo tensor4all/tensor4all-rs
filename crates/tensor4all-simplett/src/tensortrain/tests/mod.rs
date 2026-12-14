@@ -178,6 +178,53 @@ fn test_log_norm_zero_tensor_generic<T: TTScalar>() {
     assert!(log_norm.is_infinite() && log_norm < 0.0);
 }
 
+fn test_norm_large_finite_generic<T: TTScalar>() {
+    // The squared norm 2e156 is finite, but squaring it again overflows:
+    // norm2/norm/log_norm must use the magnitude of the already-squared
+    // contraction rather than forming that second square.
+    let tt = SimpleTensorTrain::<T>::constant(&[2], T::from_f64(1e78));
+    let expected_norm2 = 2e156;
+
+    let norm2 = tt.norm2().unwrap();
+    assert!(norm2.is_finite(), "norm2={norm2}");
+    assert!(
+        (norm2 - expected_norm2).abs() / expected_norm2 < 1e-12,
+        "norm2={norm2}"
+    );
+
+    let norm = tt.norm().unwrap();
+    assert!(norm.is_finite(), "norm={norm}");
+    assert!(
+        (norm - expected_norm2.sqrt()).abs() / norm < 1e-12,
+        "norm={norm}"
+    );
+
+    let log_norm = tt.log_norm().unwrap();
+    assert!(log_norm.is_finite(), "log_norm={log_norm}");
+    assert!(
+        (log_norm - norm.ln()).abs() < 1e-10,
+        "log_norm={log_norm}, ln(norm)={}",
+        norm.ln()
+    );
+
+    // Two sites: the squared norm 4e156 is still finite and above
+    // sqrt(f64::MAX), so the same overflow used to occur.
+    let tt2 = SimpleTensorTrain::<T>::constant(&[2, 2], T::from_f64(1e78));
+    let expected_norm2_2 = 4e156;
+    let norm2_2 = tt2.norm2().unwrap();
+    assert!(norm2_2.is_finite(), "norm2={norm2_2}");
+    assert!(
+        (norm2_2 - expected_norm2_2).abs() / expected_norm2_2 < 1e-12,
+        "norm2={norm2_2}"
+    );
+    let log_norm_2 = tt2.log_norm().unwrap();
+    assert!(
+        (log_norm_2 - tt2.norm().unwrap().ln()).abs() < 1e-10,
+        "log_norm={log_norm_2}, ln(norm)={}",
+        tt2.norm().unwrap().ln()
+    );
+}
+
 // f64 tests
 #[test]
 fn test_tensortrain_zeros_f64() {
@@ -234,6 +281,11 @@ fn test_log_norm_zero_tensor_f64() {
     test_log_norm_zero_tensor_generic::<f64>();
 }
 
+#[test]
+fn test_norm_large_finite_f64() {
+    test_norm_large_finite_generic::<f64>();
+}
+
 // Complex64 tests
 #[test]
 fn test_tensortrain_zeros_c64() {
@@ -288,6 +340,11 @@ fn test_log_norm_with_varied_values_c64() {
 #[test]
 fn test_log_norm_zero_tensor_c64() {
     test_log_norm_zero_tensor_generic::<Complex64>();
+}
+
+#[test]
+fn test_norm_large_finite_c64() {
+    test_norm_large_finite_generic::<Complex64>();
 }
 
 // ============================================================================
