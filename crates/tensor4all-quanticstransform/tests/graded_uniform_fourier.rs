@@ -648,3 +648,66 @@ fn bit_identical_one_vs_four_lanes_graded_and_by_spectator() {
         }
     }
 }
+
+#[test]
+fn full_depth_uniform_output_regions_matches_dense_and_unfiltered() {
+    let r = 4usize;
+    let n = 1usize << r;
+    let sites: Vec<DynIndex> = (0..r).map(|_| DynIndex::new_dyn(2)).collect();
+    let rev_sites: Vec<DynIndex> = sites.iter().rev().cloned().collect();
+    let input: Vec<Complex64> = (0..n)
+        .map(|j| Complex64::new(((j * 5 + 1) as f64).cos(), ((j * 3 + 2) as f64).sin()))
+        .collect();
+    let tree = build_chain_from_dense(&sites, &input);
+    let expected = dense_1d_dft(&input, true);
+    let full_targets = uniform_regions(r);
+
+    for (label, in_regions) in [
+        ("uniform_in", uniform_regions(2)),
+        ("graded_in", graded_periodic_regions(3)),
+    ] {
+        let state = partition_by_regions(&tree, std::slice::from_ref(&sites), &in_regions);
+        let full_opts = UniformMergeRefineOptions {
+            merge_refine: MergeRefineOptions {
+                output_depth: Some(r),
+                output_regions: Some(full_targets.clone()),
+                ..Default::default()
+            },
+            stop_at_output_regions: true,
+            ..Default::default()
+        };
+        let res = patched_fourier_transform_uniform(
+            &state,
+            &0,
+            std::slice::from_ref(&sites),
+            FourierOptions::forward(),
+            &full_opts,
+        )
+        .expect("full-depth uniform output_regions");
+        assert_eq!(
+            res.report().region_count,
+            n,
+            "{label}: full-depth uniform output_regions must produce 2^R regions"
+        );
+        let part = res.into_partition().expect("partition");
+        let actual = partition_to_dense(&part, &rev_sites);
+        let err = max_abs_diff(&actual, &expected);
+        assert!(err < 1.0e-12, "{label}: dense parity err={err}");
+
+        let unfiltered = patched_fourier_transform_uniform(
+            &state,
+            &0,
+            std::slice::from_ref(&sites),
+            FourierOptions::forward(),
+            &UniformMergeRefineOptions::default(),
+        )
+        .expect("unfiltered")
+        .into_partition()
+        .expect("unfiltered partition");
+        let diff_unfiltered = max_abs_diff(&actual, &partition_to_dense(&unfiltered, &rev_sites));
+        assert!(
+            diff_unfiltered < 1.0e-12,
+            "{label}: mismatch vs unfiltered={diff_unfiltered}"
+        );
+    }
+}

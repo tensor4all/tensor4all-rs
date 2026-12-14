@@ -1789,7 +1789,7 @@ fn stop_at_output_regions_validation_errors() {
 
     // 8. Validates output_regions_by_spectator entries (overlap and output_depth) in validate_for_axes.
     let spec = DynIndex::new_dyn(2);
-    let mut by_spec_overlap = HashMap::new();
+    let mut by_spec_overlap = std::collections::HashMap::new();
     by_spec_overlap.insert(
         Projector::from_pairs([(spec.clone(), 0)]).expect("proj"),
         vec![OutputRegion::new(2, 0b01), OutputRegion::new(3, 0b010)],
@@ -1801,7 +1801,7 @@ fn stop_at_output_regions_validation_errors() {
     };
     assert!(by_spec_opts.validate_for_axes(&[6]).is_err());
 
-    let mut by_spec_deep = HashMap::new();
+    let mut by_spec_deep = std::collections::HashMap::new();
     by_spec_deep.insert(
         Projector::from_pairs([(spec, 0)]).expect("proj"),
         vec![OutputRegion::new(2, 0b01), OutputRegion::new(5, 0b00000)],

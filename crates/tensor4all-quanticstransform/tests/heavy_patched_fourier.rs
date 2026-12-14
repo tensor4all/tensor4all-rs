@@ -295,3 +295,157 @@ fn heavy_deep_graded_roundtrip_r20_and_r30_with_volume_budget() {
         );
     }
 }
+
+#[test]
+#[ignore = "heavy: runs in the scheduled heavy-tests workflow (see CONTRIBUTING.md)"]
+fn heavy_heterogeneous_graded_input_depths_2_to_25_norm_budget() {
+    use num_complex::Complex64;
+    use tensor4all_core::{DynIndex, IdxTensor, SvdTruncationPolicy, TensorVectorSpace};
+    use tensor4all_partitionedtreetn::{
+        reconstruction::{
+            MergeBudget, MergeRefineOptions, OutputRegion, UniformMergeRefineOptions,
+        },
+        PartitionedTreeTN, Projector, SubDomainTreeTN,
+    };
+    use tensor4all_quanticstransform::{patched_fourier_transform_uniform, FourierOptions};
+    use tensor4all_treetn::{TreeTN, TruncationOptions};
+
+    let (r, d_out, d_max) = (30usize, 5usize, 25usize);
+    let mut graded_regions = Vec::with_capacity(2 * d_max);
+    for d in 2..d_max {
+        graded_regions.push(OutputRegion::new(d, 1));
+        graded_regions.push(OutputRegion::new(d, (1usize << d) - 2));
+    }
+    graded_regions.push(OutputRegion::new(d_max, 0));
+    graded_regions.push(OutputRegion::new(d_max, 1));
+    graded_regions.push(OutputRegion::new(d_max, (1usize << d_max) - 2));
+    graded_regions.push(OutputRegion::new(d_max, (1usize << d_max) - 1));
+
+    let uniform_targets: Vec<OutputRegion> = (0..(1usize << d_out))
+        .map(|prefix| OutputRegion::new(d_out, prefix))
+        .collect();
+
+    let sites: Vec<DynIndex> = (0..r).map(|_| DynIndex::new_dyn(2)).collect();
+    let alpha = 1.0e-3_f64;
+    let mut tree = TreeTN::new();
+    let mut prev_bond: Option<DynIndex> = None;
+    for (j, site) in sites.iter().enumerate() {
+        let weight = 2.0_f64.powi((r - 1 - j) as i32);
+        let mut inds = Vec::with_capacity(3);
+        if let Some(left) = prev_bond.clone() {
+            inds.push(left);
+        }
+        inds.push(site.clone());
+        let next_bond = if j + 1 < r {
+            let b = DynIndex::new_dyn(1);
+            inds.push(b.clone());
+            Some(b)
+        } else {
+            None
+        };
+        let tensor = IdxTensor::from_dense_compact(
+            inds,
+            vec![
+                Complex64::new(1.0, 0.0),
+                Complex64::new((-alpha * weight).exp(), 0.0),
+            ],
+        )
+        .expect("core");
+        tree.add_tensor(j, tensor).expect("node");
+        if let Some(left) = prev_bond {
+            let prev_node = tree.node_index(&(j - 1)).expect("prev");
+            let cur_node = tree.node_index(&j).expect("cur");
+            tree.connect(prev_node, &left, cur_node, &left)
+                .expect("connect");
+        }
+        prev_bond = next_bond;
+    }
+
+    let base = SubDomainTreeTN::from_treetn(tree).expect("base");
+    let mut parts = Vec::with_capacity(graded_regions.len());
+    for region in &graded_regions {
+        let &(depth, prefix) = &region.axes()[0];
+        let mut proj = Projector::new();
+        for (pos, site) in sites.iter().enumerate().take(depth) {
+            proj.insert(site.clone(), (prefix >> (depth - 1 - pos)) & 1)
+                .expect("insert");
+        }
+        if let Some(sub) = base.project(&proj).expect("project") {
+            parts.push(sub);
+        }
+    }
+    let graded_in = PartitionedTreeTN::from_subdomains(parts).expect("graded input");
+    assert_eq!(graded_in.len(), graded_regions.len());
+    let in_norm = graded_in.norm().expect("in norm");
+
+    // Forward: heterogeneous graded input (depths 2..=25) -> uniform (d_out = 5) under MergeBudget::Norm.
+    let fwd_opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_depth: Some(d_max),
+            output_regions: Some(uniform_targets.clone()),
+            ..Default::default()
+        },
+        stop_at_output_regions: true,
+        merge_budget: MergeBudget::Norm,
+        truncation: TruncationOptions::default()
+            .with_svd_policy(SvdTruncationPolicy::new(1.0e-12))
+            .with_max_bond_dim(32),
+        compute_error_bound: false,
+        ..Default::default()
+    };
+    let t0 = std::time::Instant::now();
+    let fwd = patched_fourier_transform_uniform(
+        &graded_in,
+        &0,
+        std::slice::from_ref(&sites),
+        FourierOptions::forward(),
+        &fwd_opts,
+    )
+    .expect("graded->uniform Norm forward");
+    let fwd_ms = t0.elapsed().as_millis();
+    assert_eq!(fwd.report().region_count, uniform_targets.len());
+    let uniform_mid = fwd.into_partition().expect("uniform mid partition");
+
+    // Inverse: uniform (d_out = 5) -> graded (depths 2..=25) under MergeBudget::Norm.
+    let rev_sites: Vec<DynIndex> = sites.iter().rev().cloned().collect();
+    let inv_opts = UniformMergeRefineOptions {
+        merge_refine: MergeRefineOptions {
+            output_depth: Some(d_max),
+            output_regions: Some(graded_regions.clone()),
+            ..Default::default()
+        },
+        stop_at_output_regions: true,
+        merge_budget: MergeBudget::Norm,
+        truncation: TruncationOptions::default()
+            .with_svd_policy(SvdTruncationPolicy::new(1.0e-12))
+            .with_max_bond_dim(32),
+        compute_error_bound: false,
+        ..Default::default()
+    };
+    let t1 = std::time::Instant::now();
+    let inv = patched_fourier_transform_uniform(
+        &uniform_mid,
+        &0,
+        &[rev_sites],
+        FourierOptions::inverse(),
+        &inv_opts,
+    )
+    .expect("uniform->graded Norm inverse");
+    let inv_ms = t1.elapsed().as_millis();
+    assert_eq!(inv.report().region_count, graded_regions.len());
+    let back_part = inv.into_partition().expect("graded back partition");
+
+    let diff_norm = back_part
+        .sub(&graded_in)
+        .expect("sub")
+        .norm()
+        .expect("diff norm");
+    let rel_err = diff_norm / in_norm;
+    eprintln!(
+        "R={r} Norm graded(2..={d_max})->uniform({d_out})->graded: fwd={fwd_ms}ms inv={inv_ms}ms rel_err={rel_err:.3e}"
+    );
+    assert!(
+        rel_err < 1.0e-10,
+        "R={r} Norm heterogeneous graded round-trip rel_err={rel_err}"
+    );
+}
