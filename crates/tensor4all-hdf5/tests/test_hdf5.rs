@@ -1469,8 +1469,7 @@ fn test_treetn_batch_empty_and_single() {
     append_treetns(path.as_str(), &[("only", &tn)]).unwrap();
     let loaded = load_treetns::<String>(path.as_str(), &["only"]).unwrap();
     assert_eq!(loaded.len(), 1);
-    assert_eq!(loaded[0].node_count(), tn.node_count());
-    assert_eq!(loaded[0].node_names(), tn.node_names());
+    assert_treetn_bitwise_equal(&tn, &loaded[0]);
 }
 
 #[test]
@@ -1496,7 +1495,7 @@ fn test_treetn_batch_multi_f64_complex_and_nested_paths() {
             .unwrap();
     assert_eq!(loaded.len(), 3);
     assert_eq!(loaded[0].node_names(), tn_c2.node_names());
-    assert_eq!(loaded[1].node_names(), tn_f64.node_names());
+    assert_treetn_bitwise_equal(&tn_f64, &loaded[1]);
     assert_eq!(loaded[2].node_names(), tn_c1.node_names());
 
     let orig_c2_left = tn_c2
@@ -1532,14 +1531,14 @@ fn test_treetn_batch_interoperability() {
     append_treetns(path.as_str(), &[("batch_a", &tn_a), ("batch_b", &tn_b)]).unwrap();
     let single_a = load_treetn::<String>(path.as_str(), "batch_a").unwrap();
     let single_b = load_treetn::<String>(path.as_str(), "batch_b").unwrap();
-    assert_eq!(single_a.node_names(), tn_a.node_names());
+    assert_treetn_bitwise_equal(&tn_a, &single_a);
     assert_eq!(single_b.node_names(), tn_b.node_names());
 
     // Written via single append_treetn, read via batch load_treetns.
     append_treetn(path.as_str(), "single_c", &tn_a).unwrap();
     let batch = load_treetns::<String>(path.as_str(), &["single_c", "batch_b"]).unwrap();
     assert_eq!(batch.len(), 2);
-    assert_eq!(batch[0].node_names(), tn_a.node_names());
+    assert_treetn_bitwise_equal(&tn_a, &batch[0]);
     assert_eq!(batch[1].node_names(), tn_b.node_names());
 }
 
@@ -1548,15 +1547,40 @@ fn test_treetn_batch_errors() {
     let path = TempHdf5Path::new("treetn_batch_errors");
     let tn = make_test_treetn();
 
-    // Missing file.
+    // Missing file (both non-empty and empty `names`).
     assert!(load_treetns::<String>(path.as_str(), &["a"]).is_err());
+    assert!(load_treetns::<String>(path.as_str(), &[]).is_err());
 
-    // Duplicate group name within one call.
+    // Empty or root paths rejected before creating the file.
+    for bad in ["", "/", ".", "///./"] {
+        assert!(append_treetns(path.as_str(), &[(bad, &tn)]).is_err());
+        assert!(!std::path::Path::new(path.as_str()).exists());
+    }
+
+    // Duplicate group name within one call (exact and normalized) rejected with zero partial write.
     assert!(append_treetns(path.as_str(), &[("dup", &tn), ("dup", &tn)]).is_err());
+    assert!(!std::path::Path::new(path.as_str()).exists());
+    assert!(append_treetns(path.as_str(), &[("dup/", &tn), ("/dup", &tn)]).is_err());
+    assert!(!std::path::Path::new(path.as_str()).exists());
 
-    // Duplicate group name against an already-written group.
-    assert!(append_treetns(path.as_str(), &[("dup", &tn)]).is_err());
+    // Prefix-overlapping paths in the same batch (both orders) rejected with zero partial write.
+    assert!(append_treetns(path.as_str(), &[("p", &tn), ("p/child", &tn)]).is_err());
+    assert!(!std::path::Path::new(path.as_str()).exists());
+    assert!(append_treetns(path.as_str(), &[("p/child", &tn), ("p", &tn)]).is_err());
+    assert!(!std::path::Path::new(path.as_str()).exists());
+
+    // Write a valid initial tree at "p".
+    append_treetns(path.as_str(), &[("p", &tn)]).unwrap();
+
+    // Mid-batch collision against an existing group must fail with zero partial writes.
+    assert!(append_treetns(path.as_str(), &[("fresh", &tn), ("p", &tn)]).is_err());
+    assert!(load_treetn::<String>(path.as_str(), "fresh").is_err());
+
+    // Nesting under an existing serialized TreeTN group must fail without corrupting "p".
+    assert!(append_treetns(path.as_str(), &[("p/child", &tn)]).is_err());
+    let reloaded_p = load_treetn::<String>(path.as_str(), "p").unwrap();
+    assert_treetn_bitwise_equal(&tn, &reloaded_p);
 
     // Missing group name in an existing file.
-    assert!(load_treetns::<String>(path.as_str(), &["dup", "nonexistent"]).is_err());
+    assert!(load_treetns::<String>(path.as_str(), &["p", "nonexistent"]).is_err());
 }
