@@ -12,6 +12,8 @@ use tensor4all_core::{compress_chain_lu_mut, ChainLuOptions, ColMajorArray};
 
 use crate::layout::quantics_fourier_layout;
 
+pub(crate) mod error_bound;
+
 use crate::common::{
     binary_cores_to_operator, checked_allocation_len, try_vec_with_capacity, QuanticsOperator,
 };
@@ -307,10 +309,33 @@ pub(crate) fn fourier_cores_on_session(
     fourier_cores_with(r, options, Some(session))
 }
 
-fn fourier_cores_with(
+/// The normalized Chen–Lindsey cores of bond `k + 1`, without the LU
+/// compression that [`quantics_fourier_operator`] applies.
+///
+/// [`error_bound::uncompressed_fourier_error_bound`] certifies the operator
+/// these cores represent; it does not apply to the compressed cores.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the certified patched Fourier path adopts it after #1785 (#1777)"
+    )
+)]
+pub(crate) fn uncompressed_fourier_cores(
     r: usize,
     options: &FourierOptions,
-    session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
+) -> std::result::Result<Vec<ColMajorArray<Complex64>>, QuanticsTransformError> {
+    let mut cores = raw_fourier_cores(r, options)?;
+    if options.normalize {
+        normalize_fourier_cores(&mut cores);
+    }
+    Ok(cores)
+}
+
+/// Validated, unnormalized and uncompressed Chen–Lindsey cores.
+fn raw_fourier_cores(
+    r: usize,
+    options: &FourierOptions,
 ) -> std::result::Result<Vec<ColMajorArray<Complex64>>, QuanticsTransformError> {
     options.validate()?;
     if r < 2 {
@@ -324,18 +349,8 @@ fn fourier_cores_with(
     let (grid, bary_weights) = chebyshev_grid(options.k)?;
     let bulk = build_dft_core_tensor(&grid, &bary_weights, options.sign)?;
 
-    // Contract the leading alpha with ones and fix the trailing beta to zero.
-    let mut first = zero_fourier_core(1, count, "Fourier first tensor")?;
-    for (sum, values) in first
-        .data_mut()
-        .iter_mut()
-        .zip(bulk.data().chunks_exact(count))
-    {
-        *sum = values.iter().copied().sum();
-    }
-    let mut last = zero_fourier_core(count, 1, "Fourier last tensor")?;
-    last.data_mut().copy_from_slice(&bulk.data()[..count * 4]);
-    cores.push(first);
+    cores.push(first_fourier_core(&bulk)?);
+    let last = last_fourier_core(&bulk)?;
     for _ in 2..r - 1 {
         let mut data = try_vec_with_capacity("Fourier middle tensor", bulk.len())?;
         data.extend_from_slice(bulk.data());
@@ -345,6 +360,52 @@ fn fourier_cores_with(
         cores.push(bulk);
     }
     cores.push(last);
+    Ok(cores)
+}
+
+/// The first core: the bulk core with its leading `alpha` summed.
+fn first_fourier_core(bulk: &ColMajorArray<Complex64>) -> Result<ColMajorArray<Complex64>> {
+    let count = bulk.shape()[0];
+    let mut first = zero_fourier_core(1, count, "Fourier first tensor")?;
+    for (sum, values) in first
+        .data_mut()
+        .iter_mut()
+        .zip(bulk.data().chunks_exact(count))
+    {
+        *sum = values.iter().copied().sum();
+    }
+    Ok(first)
+}
+
+/// The last core: the bulk core with its trailing `beta` fixed to zero.
+fn last_fourier_core(bulk: &ColMajorArray<Complex64>) -> Result<ColMajorArray<Complex64>> {
+    let count = bulk.shape()[0];
+    let mut last = zero_fourier_core(count, 1, "Fourier last tensor")?;
+    last.data_mut().copy_from_slice(&bulk.data()[..count * 4]);
+    Ok(last)
+}
+
+/// The per-core normalization factor `fl(1 / fl(sqrt 2))`.
+fn fourier_normalization_factor() -> f64 {
+    1.0 / 2.0_f64.sqrt()
+}
+
+/// Scale every core by [`fourier_normalization_factor`], entry by entry.
+fn normalize_fourier_cores(cores: &mut [ColMajorArray<Complex64>]) {
+    let factor = Complex64::new(fourier_normalization_factor(), 0.0);
+    for core in cores {
+        for value in core.data_mut() {
+            *value *= factor;
+        }
+    }
+}
+
+fn fourier_cores_with(
+    r: usize,
+    options: &FourierOptions,
+    session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
+) -> std::result::Result<Vec<ColMajorArray<Complex64>>, QuanticsTransformError> {
+    let mut cores = raw_fourier_cores(r, options)?;
 
     let compression = ChainLuOptions {
         tolerance: options.tolerance,
@@ -364,12 +425,7 @@ fn fourier_cores_with(
     }
 
     if options.normalize {
-        let factor = Complex64::new(1.0 / 2.0_f64.sqrt(), 0.0);
-        for core in &mut cores {
-            for value in core.data_mut() {
-                *value *= factor;
-            }
-        }
+        normalize_fourier_cores(&mut cores);
     }
 
     Ok(cores)
@@ -410,14 +466,41 @@ fn lagrange_polynomial(grid: &[f64], bary_weights: &[f64], alpha: usize, x: f64)
     if (x - grid[alpha]).abs() < 1e-14 {
         return 1.0;
     }
+    lagrange_formula(
+        node_polynomial(grid, x),
+        bary_weights[alpha],
+        x - grid[alpha],
+    )
+}
 
-    // Compute product term
+/// The node polynomial `prod_m (x - grid[m])`, multiplied in grid order.
+fn node_polynomial(grid: &[f64], x: f64) -> f64 {
     let mut prod = 1.0;
     for &g in grid {
         prod *= x - g;
     }
+    prod
+}
 
-    prod * bary_weights[alpha] / (x - grid[alpha])
+/// The first-form barycentric value `node_polynomial * weight / (x - grid[alpha])`.
+fn lagrange_formula(node_polynomial: f64, weight: f64, offset: f64) -> f64 {
+    node_polynomial * weight / offset
+}
+
+/// The evaluation point `(sigma + point) / 2` of a core column.
+fn core_point(sigma: usize, point: f64) -> f64 {
+    (sigma as f64 + point) / 2.0
+}
+
+/// The phase factor `exp(2 pi i sign x tau)` of a core entry.
+fn core_phase(sign: f64, x: f64, tau: usize) -> Complex64 {
+    let phase = 2.0 * PI * sign * x * tau as f64;
+    Complex64::new(phase.cos(), phase.sin())
+}
+
+/// One core entry: `P_alpha(x)` times the phase, as a complex product.
+fn core_entry(p_alpha: f64, phase: Complex64) -> Complex64 {
+    Complex64::new(p_alpha, 0.0) * phase
 }
 
 /// Build the Chen–Lindsey core A[alpha, tau, sigma, beta], with
@@ -435,13 +518,12 @@ fn build_dft_core_tensor(
     for (beta, &point) in grid.iter().enumerate() {
         for tau in 0..2 {
             for sigma in 0..2 {
-                let x = (sigma as f64 + point) / 2.0;
-                let phase = 2.0 * PI * sign * x * tau as f64;
-                let exp_phase = Complex64::new(phase.cos(), phase.sin());
+                let x = core_point(sigma, point);
+                let exp_phase = core_phase(sign, x, tau);
                 let start = count * (2 * tau + sigma + 4 * beta);
                 for (alpha, value) in core.data_mut()[start..start + count].iter_mut().enumerate() {
                     let p_alpha = lagrange_polynomial(grid, bary_weights, alpha, x);
-                    *value = Complex64::new(p_alpha, 0.0) * exp_phase;
+                    *value = core_entry(p_alpha, exp_phase);
                 }
             }
         }
