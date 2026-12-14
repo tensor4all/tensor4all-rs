@@ -78,6 +78,7 @@ use tensor4all_core::{
 
 use super::index_mapping::IndexMapping;
 use super::linear_operator::LinearOperator;
+use super::mapping_check::check_operator_inputs;
 use super::Operator;
 use crate::error::TreeTNOperationError;
 use crate::error::{
@@ -435,8 +436,11 @@ impl<V> ApplyOptions<V> {
 ///
 /// # Errors
 ///
-/// Returns [`TreeTNOperationError`] when the operator's node names are not a subset of the
-/// state's, when the state is empty, or when extending/embedding the operator,
+/// Returns [`TreeTNOperationError::InvalidGraph`] when an operator node is not a
+/// node of the state, or an input mapping's true index is not a site index of the
+/// state at that mapping's node (the message names both nodes); this is checked
+/// before any index is rebound. Returns [`TreeTNOperationError`] when the state
+/// is empty, or when extending/embedding the operator,
 /// transforming the state's site indices, contracting the two networks, or
 /// transforming the output indices fails.
 ///
@@ -532,7 +536,14 @@ where
         })?,
     };
 
-    // 1. Check if operator covers all state nodes
+    // 1. Each input is a site index of the state at its own node.
+    check_operator_inputs(
+        operator.mpo().site_index_network(),
+        operator.input_mappings(),
+        state.site_index_network(),
+    )?;
+
+    // 2. Check if operator covers all state nodes
     let state_nodes: HashSet<V> = state.node_names().into_iter().collect();
     let op_nodes: HashSet<V> = operator.node_names();
 
@@ -559,10 +570,10 @@ where
         .into());
     };
 
-    // 2. Transform state's site indices to operator's input indices
+    // 3. Transform state's site indices to operator's input indices
     let transformed_state = transform_state_to_input(&full_operator, state)?;
 
-    // 3. Contract state with operator MPO
+    // 4. Contract state with operator MPO
 
     let contracted = if options.method == ContractionMethod::Naive {
         contract_local_exact(
@@ -592,7 +603,7 @@ where
         .context("Failed to contract state with operator")?
     };
 
-    // 4. Transform operator's output indices to true output indices
+    // 5. Transform operator's output indices to true output indices
     let result = transform_output_to_true(&full_operator, contracted)?;
 
     Ok(result)
@@ -709,6 +720,12 @@ where
             TreeTNOperationError::invalid_configuration(anyhow::anyhow!("{operation}: empty state"))
         })?,
     };
+
+    check_operator_inputs(
+        operator.mpo().site_index_network(),
+        operator.input_mappings(),
+        state.site_index_network(),
+    )?;
 
     let state_nodes: HashSet<V> = state.node_names().into_iter().collect();
     let op_nodes: HashSet<V> = operator.node_names();

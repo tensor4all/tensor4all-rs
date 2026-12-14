@@ -9,6 +9,7 @@ use tensor4all_core::{IndexLike, TensorLike};
 
 use super::apply::extend_operator_on_network;
 use super::linear_operator::LinearOperator;
+use super::mapping_check::check_inputs_cover_node;
 use super::Operator;
 use crate::error::TreeTNOperationError;
 use crate::site_index_network::SiteIndexNetwork;
@@ -162,25 +163,11 @@ where
         };
         let op_nodes = self.node_names();
         for node in &op_nodes {
-            let site_space = state.site_space(node).ok_or_else(|| {
-                invalid_graph(format!("operator node {node:?} is not a node of the state"))
-            })?;
-            let inputs: HashSet<&T::Index> = self
-                .get_input_mappings(node)
-                .unwrap_or_default()
-                .iter()
-                .map(|mapping| &mapping.true_index)
-                .collect();
-            if let Some(index) = inputs.iter().find(|index| !site_space.contains(**index)) {
-                return Err(invalid_graph(format!(
-                    "operator input {index:?} at node {node:?} is not a site index of the state there"
-                )));
-            }
-            if let Some(index) = site_space.iter().find(|index| !inputs.contains(index)) {
-                return Err(invalid_graph(format!(
-                    "state site index {index:?} at operator node {node:?} is not an operator input"
-                )));
-            }
+            check_inputs_cover_node(
+                state,
+                node,
+                self.get_input_mappings(node).unwrap_or_default(),
+            )?;
         }
 
         let state_nodes: HashSet<V> = state.node_names().into_iter().cloned().collect();

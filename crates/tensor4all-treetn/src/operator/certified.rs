@@ -173,8 +173,11 @@ where
 ///   factors still resident;
 /// - [`CertifiedApplyError::BudgetUnreachable`] when a step cannot be certified
 ///   within its share even at full rank (a budget at roundoff level);
-/// - [`CertifiedApplyError::Operation`] when the operator's nodes are not a
-///   subset of the state's, the state is empty, or extending the operator,
+/// - [`CertifiedApplyError::Operation`] holding
+///   [`TreeTNOperationError::InvalidGraph`] when an operator node is not a node
+///   of the state, or an input mapping's true index is not a site index of the
+///   state at that mapping's node (checked before any index is rebound); and
+///   [`CertifiedApplyError::Operation`] when the state is empty, or extending the operator,
 ///   transforming indices, or a tensor operation fails.
 ///
 /// # Examples
@@ -290,6 +293,12 @@ where
             "apply_linear_operator_certified: empty state"
         ))
     })?;
+    super::mapping_check::check_operator_inputs(
+        operator.mpo().site_index_network(),
+        operator.input_mappings(),
+        state.site_index_network(),
+    )
+    .map_err(|source| CertifiedApplyError::Operation { source })?;
     let state_nodes: HashSet<V> = state.node_names().into_iter().collect();
     let op_nodes: HashSet<V> = operator.node_names();
     let full_operator = if op_nodes == state_nodes {
@@ -413,8 +422,9 @@ where
 ///
 /// # Errors
 ///
-/// Propagates index-binding, chain validation, memory-limit, certificate and
-/// numerical errors. Returns [`CertifiedApplyError::InvalidOptions`] for tracked
+/// Propagates index-binding, input-placement (an input bound at another node
+/// than its mapping's, as in [`apply_linear_operator_certified`]), chain
+/// validation, memory-limit, certificate and numerical errors. Returns [`CertifiedApplyError::InvalidOptions`] for tracked
 /// inputs.
 ///
 /// # Examples
