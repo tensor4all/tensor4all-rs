@@ -112,6 +112,7 @@ fn operator(
         inputs,
         outputs,
     )
+    .unwrap()
 }
 
 /// Apply `operator` on `op_nodes` of the tree with every method on an explicit

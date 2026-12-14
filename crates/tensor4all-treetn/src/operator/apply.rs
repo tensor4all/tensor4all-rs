@@ -54,7 +54,7 @@
 //!     },
 //! );
 //!
-//! let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+//! let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 //! let result = apply_linear_operator(&operator, &state, ApplyOptions::default())?;
 //! assert_eq!(result.node_count(), 1);
 //!
@@ -78,6 +78,7 @@ use tensor4all_core::{
 
 use super::index_mapping::IndexMapping;
 use super::linear_operator::LinearOperator;
+use super::mapping_check::check_operator_inputs;
 use super::Operator;
 use crate::error::TreeTNOperationError;
 use crate::error::{
@@ -435,8 +436,13 @@ impl<V> ApplyOptions<V> {
 ///
 /// # Errors
 ///
-/// Returns [`TreeTNOperationError`] when the operator's node names are not a subset of the
-/// state's, when the state is empty, or when extending/embedding the operator,
+/// Returns [`TreeTNOperationError::InvalidGraph`] when an operator node is not a
+/// node of the state, or an input mapping's true index is not a site index of the
+/// state at that mapping's node (the message names both nodes), and
+/// [`TreeTNOperationError::InvalidConfiguration`] when the state holds that
+/// index there with another dimension (the message names both dimensions);
+/// this is checked before any index is rebound. Returns [`TreeTNOperationError`] when the state
+/// is empty, or when extending/embedding the operator,
 /// transforming the state's site indices, contracting the two networks, or
 /// transforming the output indices fails.
 ///
@@ -478,7 +484,7 @@ impl<V> ApplyOptions<V> {
 ///     },
 /// );
 ///
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let result = apply_linear_operator(&operator, &state, ApplyOptions::default())?;
 /// assert_eq!(result.node_count(), 1);
@@ -532,7 +538,14 @@ where
         })?,
     };
 
-    // 1. Check if operator covers all state nodes
+    // 1. Each input is a site index of the state at its own node.
+    check_operator_inputs(
+        operator.mpo().site_index_network(),
+        operator.input_mappings(),
+        state.site_index_network(),
+    )?;
+
+    // 2. Check if operator covers all state nodes
     let state_nodes: HashSet<V> = state.node_names().into_iter().collect();
     let op_nodes: HashSet<V> = operator.node_names();
 
@@ -547,22 +560,16 @@ where
             operator.clone()
         };
         (operator, IdentityNodes::new())
-    } else if op_nodes.is_subset(&state_nodes) {
-        // Partial operator - need to compose with identity on gaps
-        extend_operator_to_full_space(operator, state)?
     } else {
-        return Err(anyhow::anyhow!(
-            "Operator nodes {:?} are not a subset of state nodes {:?}",
-            op_nodes,
-            state_nodes
-        )
-        .into());
+        // Partial operator - compose with identity on the gaps. Step 1 refused
+        // every operator node that is not a state node.
+        extend_operator_to_full_space(operator, state)?
     };
 
-    // 2. Transform state's site indices to operator's input indices
+    // 3. Transform state's site indices to operator's input indices
     let transformed_state = transform_state_to_input(&full_operator, state)?;
 
-    // 3. Contract state with operator MPO
+    // 4. Contract state with operator MPO
 
     let contracted = if options.method == ContractionMethod::Naive {
         contract_local_exact(
@@ -592,7 +599,7 @@ where
         .context("Failed to contract state with operator")?
     };
 
-    // 4. Transform operator's output indices to true output indices
+    // 5. Transform operator's output indices to true output indices
     let result = transform_output_to_true(&full_operator, contracted)?;
 
     Ok(result)
@@ -710,6 +717,12 @@ where
         })?,
     };
 
+    check_operator_inputs(
+        operator.mpo().site_index_network(),
+        operator.input_mappings(),
+        state.site_index_network(),
+    )?;
+
     let state_nodes: HashSet<V> = state.node_names().into_iter().collect();
     let op_nodes: HashSet<V> = operator.node_names();
 
@@ -720,15 +733,10 @@ where
             operator.clone()
         };
         (operator, IdentityNodes::new())
-    } else if op_nodes.is_subset(&state_nodes) {
-        extend_operator_to_full_space_on_session(operator, state, session)?
     } else {
-        return Err(anyhow::anyhow!(
-            "Operator nodes {:?} are not a subset of state nodes {:?}",
-            op_nodes,
-            state_nodes
-        )
-        .into());
+        // `check_operator_inputs` refused every operator node that is not a
+        // state node, so the operator covers a subset of the state.
+        extend_operator_to_full_space_on_session(operator, state, session)?
     };
 
     let transformed_state = transform_state_to_input(&full_operator, state)?;
@@ -784,7 +792,7 @@ where
 /// input_mapping.insert(0usize, IndexMapping { true_index: op_input.clone(), internal_index: input_internal });
 /// let mut output_mapping = HashMap::new();
 /// output_mapping.insert(0usize, IndexMapping { true_index: op_output.clone(), internal_index: output_internal });
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let state_index = DynIndex::new_dyn(2);
 /// let rebound = bind_linear_operator_indices(
@@ -794,6 +802,7 @@ where
 /// ).unwrap();
 /// assert_eq!(rebound.get_input_mapping(&0).unwrap().true_index, state_index);
 /// assert_eq!(rebound.get_output_mapping(&0).unwrap().true_index, state_index);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn bind_linear_operator_indices<T, V>(
     operator: &LinearOperator<T, V>,
@@ -862,7 +871,7 @@ where
 /// input_mapping.insert(0usize, IndexMapping { true_index: op_input.clone(), internal_index: input_internal });
 /// let mut output_mapping = HashMap::new();
 /// output_mapping.insert(0usize, IndexMapping { true_index: op_output.clone(), internal_index: output_internal });
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let result = apply_linear_operator_to_indices(
 ///     &operator,
@@ -872,6 +881,7 @@ where
 ///     ApplyOptions::naive(),
 /// ).unwrap();
 /// assert!(result.to_dense().unwrap().distance(&state.to_dense().unwrap()).unwrap() < 1.0e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn apply_linear_operator_to_indices<T, V>(
     operator: &LinearOperator<T, V>,
@@ -954,7 +964,7 @@ where
 /// input_mapping.insert(0usize, IndexMapping { true_index: op_input.clone(), internal_index: input_internal });
 /// let mut output_mapping = HashMap::new();
 /// output_mapping.insert(0usize, IndexMapping { true_index: op_output.clone(), internal_index: output_internal });
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let result = apply_linear_operator_to_indices_on_session(
 ///     &operator,
@@ -1047,7 +1057,7 @@ where
 ///     mpo,
 ///     [(0, IndexMapping { true_index: true_in.clone(), internal_index: input })].into(),
 ///     [(0, IndexMapping { true_index: true_out.clone(), internal_index: output })].into(),
-/// );
+/// )?;
 /// let mut engine = CpuEngine::serial();
 /// let mut session = Session::new(&mut engine);
 /// let (image, overlap) = apply_linear_operator_to_indices_with_overlap_on_session(
@@ -1202,7 +1212,7 @@ where
 ///     true_index: true_output,
 ///     internal_index: internal_output,
 /// });
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let result = apply_linear_operator_to_numbered_tags(
 ///     &operator,
@@ -1212,6 +1222,7 @@ where
 ///     ApplyOptions::naive(),
 /// ).unwrap();
 /// assert!(result.to_dense().unwrap().distance(&state.to_dense().unwrap()).unwrap() < 1.0e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn apply_linear_operator_to_numbered_tags<V>(
     operator: &LinearOperator<IdxTensor, V>,
@@ -1931,7 +1942,7 @@ where
         mpo,
         input_mappings,
         output_mappings,
-    ))
+    )?)
 }
 
 /// Transform state's site indices to operator's input indices.

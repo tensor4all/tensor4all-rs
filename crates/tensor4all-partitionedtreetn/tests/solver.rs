@@ -766,7 +766,8 @@ fn patch_local_honours_check_residual_false_and_truncated_residual() {
     // Compute the analytical bound |a1| * ||(A x)_naive - (A x)_trunc|| / ||b||
     // on patch 0 (patch 1 has no operator block).
     let op_p0 = op.iter().next().unwrap().1.data();
-    let lin_op = LinearOperator::new(op_p0.clone(), input_mapping.clone(), output_mapping.clone());
+    let lin_op =
+        LinearOperator::new(op_p0.clone(), input_mapping.clone(), output_mapping.clone()).unwrap();
     let x_p0 = res_naive.solution.get(&p0).unwrap().data();
     let b_norm = rhs.norm().unwrap();
     let ax_naive = apply_linear_operator(&lin_op, x_p0, ApplyOptions::naive()).unwrap();

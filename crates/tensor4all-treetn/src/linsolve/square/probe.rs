@@ -129,18 +129,16 @@ where
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let mut mpo = operator.mpo().clone();
-    for node in mpo.node_indices() {
-        let tensor = mpo
-            .tensor_mut(node)
-            .context("random probe: adjoint operator node has no tensor")?;
-        *tensor = tensor.conj();
-    }
-    Ok(LinearOperator::new_multi(
-        mpo,
-        operator.output_mappings().clone(),
-        operator.input_mappings().clone(),
-    ))
+    let adjoint = operator.clone().transpose().map_mpo(|mut mpo| {
+        for node in mpo.node_indices() {
+            let tensor = mpo
+                .tensor_mut(node)
+                .context("random probe: adjoint operator node has no tensor")?;
+            *tensor = tensor.conj();
+        }
+        Ok::<_, anyhow::Error>(mpo)
+    })?;
+    Ok(adjoint)
 }
 
 pub(crate) fn adjoint_operator_on_session<V>(
@@ -150,18 +148,16 @@ pub(crate) fn adjoint_operator_on_session<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let mut mpo = operator.mpo().clone();
-    for node in mpo.node_indices() {
-        let tensor = mpo
-            .tensor_mut(node)
-            .context("random probe: adjoint operator node has no tensor")?;
-        *tensor = tensor4all_core::conj_on_session(session, tensor)?;
-    }
-    Ok(LinearOperator::new_multi(
-        mpo,
-        operator.output_mappings().clone(),
-        operator.input_mappings().clone(),
-    ))
+    let adjoint = operator.clone().transpose().map_mpo(|mut mpo| {
+        for node in mpo.node_indices() {
+            let tensor = mpo
+                .tensor_mut(node)
+                .context("random probe: adjoint operator node has no tensor")?;
+            *tensor = tensor4all_core::conj_on_session(session, tensor)?;
+        }
+        Ok::<_, anyhow::Error>(mpo)
+    })?;
+    Ok(adjoint)
 }
 
 /// Draw one random probe state `z` with bond dimension `rank`.

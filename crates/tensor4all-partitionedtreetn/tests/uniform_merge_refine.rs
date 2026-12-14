@@ -171,7 +171,7 @@ where
         );
     }
     let mpo = TreeTN::from_tensors(tensors, (0..n_sites).collect()).unwrap();
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 /// Partition `state` uniformly across all assignments of `partition_sites`.
@@ -1537,7 +1537,8 @@ fn uniform_canonical_input_key_summation_order_is_pinned() {
         TreeTN::from_tensors(tensors, vec![0usize, 1]).unwrap(),
         in_map,
         out_map,
-    );
+    )
+    .unwrap();
 
     // CoordinateGroup with 2 axes of 1 bit each merges all 4 siblings in one
     // level in canonical InputKey order [(0,0), (0,1), (1,0), (1,1)]:
@@ -3609,7 +3610,7 @@ pub(crate) fn build_diagonal_mpo(n_sites: usize) -> LinearOperator<IdxTensor, us
         );
     }
     let mpo = TreeTN::from_tensors(tensors, (0..n_sites).collect()).unwrap();
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 /// Two-axis fixture with one sharp peak and a broad low-amplitude background:

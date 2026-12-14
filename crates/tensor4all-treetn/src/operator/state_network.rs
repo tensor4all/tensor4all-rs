@@ -9,6 +9,7 @@ use tensor4all_core::{IndexLike, TensorLike};
 
 use super::apply::extend_operator_on_network;
 use super::linear_operator::LinearOperator;
+use super::mapping_check::check_inputs_cover_node;
 use super::Operator;
 use crate::error::TreeTNOperationError;
 use crate::site_index_network::SiteIndexNetwork;
@@ -52,7 +53,7 @@ use crate::treetn::TreeTN;
 ///     TreeTN::<IdxTensor, &str>::from_tensors(vec![swap], vec!["a"])?,
 ///     HashMap::from([("a", IndexMapping { true_index: a.clone(), internal_index: input })]),
 ///     HashMap::from([("a", IndexMapping { true_index: a.clone(), internal_index: output })]),
-/// );
+/// )?;
 ///
 /// let converted = operator.to_state_network(state.site_index_network())?;
 /// assert_eq!(converted.network().node_count(), 2);
@@ -126,8 +127,9 @@ where
     /// node must already have the state's edges. Identities and real
     /// operator tensors are complex when any operator tensor is complex, so the
     /// network has one scalar type. Each input mapping's true index must be a
-    /// site index of the state at the same node, and every site index of a node
-    /// the operator acts on must be one of its inputs.
+    /// site index of the state at the same node, of the dimension the state
+    /// holds it with, and every site index of a node the operator acts on must
+    /// be one of its inputs.
     ///
     /// # Arguments
     ///
@@ -145,6 +147,7 @@ where
     /// not a state node, when an input's true index is not a site index of the
     /// state at that node, or when a node the operator acts on has a site index
     /// that no input maps; [`TreeTNOperationError::InvalidConfiguration`] when
+    /// the state holds an input's true index there with another dimension, or
     /// the operator's bonds cannot be routed on the state's tree (two bonds
     /// would share a state edge, or an operator on every node has other edges
     /// than the state); and the
@@ -162,25 +165,11 @@ where
         };
         let op_nodes = self.node_names();
         for node in &op_nodes {
-            let site_space = state.site_space(node).ok_or_else(|| {
-                invalid_graph(format!("operator node {node:?} is not a node of the state"))
-            })?;
-            let inputs: HashSet<&T::Index> = self
-                .get_input_mappings(node)
-                .unwrap_or_default()
-                .iter()
-                .map(|mapping| &mapping.true_index)
-                .collect();
-            if let Some(index) = inputs.iter().find(|index| !site_space.contains(**index)) {
-                return Err(invalid_graph(format!(
-                    "operator input {index:?} at node {node:?} is not a site index of the state there"
-                )));
-            }
-            if let Some(index) = site_space.iter().find(|index| !inputs.contains(index)) {
-                return Err(invalid_graph(format!(
-                    "state site index {index:?} at operator node {node:?} is not an operator input"
-                )));
-            }
+            check_inputs_cover_node(
+                state,
+                node,
+                self.get_input_mappings(node).unwrap_or_default(),
+            )?;
         }
 
         let state_nodes: HashSet<V> = state.node_names().into_iter().cloned().collect();

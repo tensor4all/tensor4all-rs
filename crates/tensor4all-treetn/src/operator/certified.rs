@@ -173,8 +173,13 @@ where
 ///   factors still resident;
 /// - [`CertifiedApplyError::BudgetUnreachable`] when a step cannot be certified
 ///   within its share even at full rank (a budget at roundoff level);
-/// - [`CertifiedApplyError::Operation`] when the operator's nodes are not a
-///   subset of the state's, the state is empty, or extending the operator,
+/// - [`CertifiedApplyError::Operation`] holding
+///   [`TreeTNOperationError::InvalidGraph`] when an operator node is not a node
+///   of the state, or an input mapping's true index is not a site index of the
+///   state at that mapping's node, or [`TreeTNOperationError::InvalidConfiguration`]
+///   when the state holds it there with another dimension (checked before any
+///   index is rebound); and
+///   [`CertifiedApplyError::Operation`] when the state is empty, or extending the operator,
 ///   transforming indices, or a tensor operation fails.
 ///
 /// # Examples
@@ -204,7 +209,7 @@ where
 ///     TreeTN::<IdxTensor, &str>::from_tensors(vec![diagonal], vec!["a"])?,
 ///     HashMap::from([("a", IndexMapping { true_index: a.clone(), internal_index: input })]),
 ///     HashMap::from([("a", IndexMapping { true_index: a.clone(), internal_index: output })]),
-/// );
+/// )?;
 ///
 /// let certified = apply_linear_operator_certified(
 ///     &operator,
@@ -290,16 +295,20 @@ where
             "apply_linear_operator_certified: empty state"
         ))
     })?;
+    super::mapping_check::check_operator_inputs(
+        operator.mpo().site_index_network(),
+        operator.input_mappings(),
+        state.site_index_network(),
+    )
+    .map_err(|source| CertifiedApplyError::Operation { source })?;
     let state_nodes: HashSet<V> = state.node_names().into_iter().collect();
     let op_nodes: HashSet<V> = operator.node_names();
     let full_operator = if op_nodes == state_nodes {
         operator.clone()
-    } else if op_nodes.is_subset(&state_nodes) {
-        extend(operator, state).map_err(operation)?
     } else {
-        return Err(operation(anyhow::anyhow!(
-            "operator nodes {op_nodes:?} are not a subset of state nodes {state_nodes:?}"
-        )));
+        // `check_operator_inputs` refused every operator node that is not a
+        // state node, so the operator covers a subset of the state.
+        extend(operator, state).map_err(operation)?
     };
     let state = transform_state_to_input(&full_operator, state).map_err(operation)?;
     Ok(PreparedCertifiedInput {
@@ -374,7 +383,7 @@ where
 ///     TreeTN::<IdxTensor, usize>::from_tensors(vec![negate], vec![0])?,
 ///     HashMap::from([(0, IndexMapping { true_index: op_input.clone(), internal_index: input })]),
 ///     HashMap::from([(0, IndexMapping { true_index: op_output.clone(), internal_index: output })]),
-/// );
+/// )?;
 /// let certified = apply_linear_operator_certified_to_indices(
 ///     &operator,
 ///     &state,
@@ -413,8 +422,9 @@ where
 ///
 /// # Errors
 ///
-/// Propagates index-binding, chain validation, memory-limit, certificate and
-/// numerical errors. Returns [`CertifiedApplyError::InvalidOptions`] for tracked
+/// Propagates index-binding, input-placement (an input bound at another node
+/// than its mapping's, as in [`apply_linear_operator_certified`]), chain
+/// validation, memory-limit, certificate and numerical errors. Returns [`CertifiedApplyError::InvalidOptions`] for tracked
 /// inputs.
 ///
 /// # Examples
@@ -435,7 +445,7 @@ where
 ///     vec![output.clone(), input.clone()], vec![-1.0, 0.0, 0.0, -1.0])?], vec![0usize])?;
 /// let operator = LinearOperator::new(mpo,
 ///     [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
-///     [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into());
+///     [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into())?;
 /// let mut engine = CpuEngine::serial();
 /// let result = apply_linear_operator_certified_to_indices_on_session(
 ///     &operator, &state, &[], &[], CertifiedApplyOptions::new(0.0),

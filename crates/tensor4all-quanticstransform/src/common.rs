@@ -282,7 +282,7 @@ fn chain_operator<C>(
     let mut node_names = try_vec_with_capacity::<usize>("operator node-name list", n)?;
     node_names.extend(0..n);
     let treetn = TreeTN::from_tensors(tensors, node_names)?;
-    Ok(LinearOperator::new(treetn, input_mapping, output_mapping))
+    Ok(LinearOperator::new(treetn, input_mapping, output_mapping)?)
 }
 
 #[cfg(feature = "simplett-transforms")]

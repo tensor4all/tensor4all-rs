@@ -344,7 +344,7 @@ fn compute_residual(
     x: &TreeTN<IdxTensor, String>,
     rhs: &TreeTN<IdxTensor, String>,
 ) -> anyhow::Result<(f64, f64)> {
-    let linop = LinearOperator::new(op.clone(), im.clone(), om.clone());
+    let linop = LinearOperator::new(op.clone(), im.clone(), om.clone())?;
     let ax = apply_linear_operator(&linop, x, ApplyOptions::default())?;
     let ax_full = ax.contract_to_tensor()?;
     let x_full = x.contract_to_tensor()?;

@@ -18,8 +18,8 @@ use tensor4all_quanticstransform::{quantics_fourier_operator, FourierOptions};
 use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
 use tensor4all_treetn::{
     apply_linear_operator_to_indices, apply_linear_operator_to_indices_on_session,
-    bind_linear_operator_indices, compose_exclusive_linear_operators, ApplyOptions, IndexMapping,
-    LinearOperator, RestructureOptions, SiteIndexNetwork,
+    compose_exclusive_linear_operators, ApplyOptions, IndexMapping, LinearOperator,
+    OutputPlacement, RestructureOptions, SiteIndexNetwork,
 };
 
 const TOL: f64 = 1e-8;
@@ -251,7 +251,7 @@ fn one_site_matrix(site: &DynIndex, data: [f64; 4]) -> LinearOperator<IdxTensor,
             internal_index: internal_output,
         },
     );
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 /// Split `tree` into two disjoint patches that fix `site` to 0 and 1.
@@ -1805,7 +1805,7 @@ fn identity_plus_scaled_x_tensor(
             },
         );
     }
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 #[test]
@@ -2396,34 +2396,17 @@ fn merge_refine_schedule_bound_does_not_grow_with_the_level_count() {
 /// A one-dimensional Fourier transform whose operator nodes are `nodes`, bound to
 /// the corresponding state indices.
 fn axis_fourier_operator(nodes: &[usize], sites: &[DynIndex]) -> LinearOperator<IdxTensor, usize> {
-    let renamed: Vec<(usize, usize)> = (0..nodes.len())
-        .map(|position| (position, nodes[position]))
-        .collect();
-    let operator = quantics_fourier_operator(nodes.len(), FourierOptions::default())
-        .expect("fourier")
-        .rename_nodes(&renamed)
-        .expect("rename");
-    let mut inputs = Vec::new();
-    let mut outputs = Vec::new();
+    let mut target: SiteIndexNetwork<usize, DynIndex> = SiteIndexNetwork::new();
     for (node, site) in nodes.iter().zip(sites) {
-        inputs.push((
-            operator
-                .get_input_mapping(node)
-                .expect("input mapping")
-                .true_index
-                .clone(),
-            site.clone(),
-        ));
-        outputs.push((
-            operator
-                .get_output_mapping(node)
-                .expect("output mapping")
-                .true_index
-                .clone(),
-            site.clone(),
-        ));
+        target
+            .add_node(*node, HashSet::from([site.clone()]))
+            .expect("target node");
     }
-    bind_linear_operator_indices(&operator, &inputs, &outputs).expect("bind")
+    let renamed: Vec<(usize, usize)> = nodes.iter().copied().enumerate().collect();
+    quantics_fourier_operator(nodes.len(), FourierOptions::default())
+        .expect("fourier")
+        .place_on(&target, &renamed, &[], OutputPlacement::StateIndices)
+        .expect("place")
 }
 
 /// A chain network over `sites` with one node per site.
@@ -2586,6 +2569,7 @@ fn chain_identity_operator(sites: &[DynIndex], compact: bool) -> LinearOperator<
         inputs,
         outputs,
     )
+    .unwrap()
 }
 
 #[test]

@@ -417,7 +417,7 @@ fn compute_residual(
     x: &TreeTN<IdxTensor, String>,
     rhs: &TreeTN<IdxTensor, String>,
 ) -> anyhow::Result<(f64, f64)> {
-    let linop = LinearOperator::new(op.clone(), im.clone(), om.clone());
+    let linop = LinearOperator::new(op.clone(), im.clone(), om.clone())?;
     let ax = apply_linear_operator(&linop, x, ApplyOptions::default())?;
     let ax_full = ax.contract_to_tensor()?;
     let x_full = x.contract_to_tensor()?;
@@ -593,7 +593,7 @@ fn main() -> anyhow::Result<()> {
         operator_a.clone(),
         a_input_mapping.clone(),
         a_output_mapping.clone(),
-    );
+    )?;
     let b_tree_1 = apply_linear_operator(&linop_a, &x_true, ApplyOptions::default())?;
     print_bond_dims(&b_tree_1, "b = A*x_true bond dimensions");
     println!();
@@ -685,7 +685,7 @@ fn main() -> anyhow::Result<()> {
         operator_i.clone(),
         i_input_mapping.clone(),
         i_output_mapping.clone(),
-    );
+    )?;
     let i_x = apply_linear_operator(&linop_i, &x_true, ApplyOptions::default())?;
     let a_x = apply_linear_operator(&linop_a, &x_true, ApplyOptions::default())?;
 

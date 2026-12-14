@@ -55,7 +55,7 @@ fn create_linear_operator_from_treetn(
         );
     }
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 #[test]
@@ -471,8 +471,8 @@ fn test_compose_exclusive_linear_operators_overlap_error() {
     let mpo1 = random_treetn::<f64, _, _>(&mut rng, &op1_net, link_space.clone()).unwrap();
     let mpo2 = random_treetn::<f64, _, _>(&mut rng, &op2_net, link_space.clone()).unwrap();
 
-    let lin_op1 = LinearOperator::new(mpo1, HashMap::new(), HashMap::new());
-    let lin_op2 = LinearOperator::new(mpo2, HashMap::new(), HashMap::new());
+    let lin_op1 = LinearOperator::new(mpo1, HashMap::new(), HashMap::new()).unwrap();
+    let lin_op2 = LinearOperator::new(mpo2, HashMap::new(), HashMap::new()).unwrap();
 
     let gap_site_indices: HashMap<String, Vec<(DynIndex, DynIndex)>> = HashMap::new();
 

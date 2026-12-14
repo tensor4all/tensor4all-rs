@@ -167,7 +167,7 @@ fn four_product_operator(sites: &[DynIndex]) -> LinearOperator<IdxTensor, usize>
             },
         );
     }
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 #[test]

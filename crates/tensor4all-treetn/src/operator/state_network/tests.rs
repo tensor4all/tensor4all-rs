@@ -93,7 +93,7 @@ fn random_operator(
         random_treetn::<f64, _, _>(&mut rng, &mpo_sites, LinkSpace::uniform(2))
     }
     .unwrap();
-    LinearOperator::new(mpo, inputs, outputs)
+    LinearOperator::new(mpo, inputs, outputs).unwrap()
 }
 
 /// `A x` computed from the operator's dense tensor alone: contract its inputs
@@ -296,7 +296,8 @@ fn an_output_outside_the_state_keeps_its_index() {
                 internal_index: internal_out,
             },
         )]),
-    );
+    )
+    .unwrap();
     let converted = operator.to_state_network(&chain).unwrap();
     assert!(converted
         .outputs()

@@ -197,7 +197,7 @@ fn chain_diagonal_operator(
         );
     }
     let mpo = TreeTN::from_tensors(tensors, (0..factors.len()).collect()).unwrap();
-    LinearOperator::new(mpo, input_map, output_map)
+    LinearOperator::new(mpo, input_map, output_map).unwrap()
 }
 
 #[test]

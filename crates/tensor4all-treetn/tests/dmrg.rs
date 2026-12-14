@@ -2,10 +2,10 @@ use std::collections::HashMap;
 
 use num_complex::Complex64;
 use tensor4all_core::krylov::{HermitianLanczosOptions, KrylovError};
-use tensor4all_core::{DynIndex, FactorizeOptions, IdxTensor};
+use tensor4all_core::{outer_product, DynIndex, FactorizeOptions, IdxTensor};
 use tensor4all_treetn::{
     dmrg, dmrg_with_treetn_operator, DmrgError, DmrgOptions, IndexMapping, LinearOperator, TreeTN,
-    TreeTopology,
+    TreeTNOperationError, TreeTopology,
 };
 
 fn col_major_offset(coords: &[usize], dims: &[usize]) -> usize {
@@ -109,7 +109,7 @@ fn diagonal_two_site_operator(
         ),
     ]);
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 fn single_site_state() -> (TreeTN<IdxTensor, &'static str>, DynIndex) {
@@ -143,6 +143,7 @@ fn single_site_identity_operator(state_site: &DynIndex) -> LinearOperator<IdxTen
             },
         )]),
     )
+    .unwrap()
 }
 
 fn complex_two_site_operator(
@@ -214,7 +215,7 @@ fn complex_two_site_operator(
         ),
     ]);
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 fn heisenberg_dense_operator(
@@ -301,7 +302,7 @@ fn heisenberg_dense_operator(
         })
         .collect();
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 fn site_name(i: usize) -> &'static str {
@@ -464,7 +465,7 @@ fn star_sum_z_operator(state_sites: &[DynIndex; 3]) -> LinearOperator<IdxTensor,
         ),
     ]);
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 #[test]
@@ -584,7 +585,8 @@ fn dmrg_rejects_missing_mapping() {
         operator.mpo().clone(),
         input_mapping,
         operator.output_mappings().clone(),
-    );
+    )
+    .unwrap();
 
     let err = dmrg(&operator, state, &"site0", DmrgOptions::default()).unwrap_err();
     assert!(matches!(
@@ -606,7 +608,8 @@ fn dmrg_rejects_mapping_with_same_dimension_but_different_true_index() {
         operator.mpo().clone(),
         input_mapping,
         operator.output_mappings().clone(),
-    );
+    )
+    .unwrap();
 
     let err = dmrg(&operator, state, &"site0", DmrgOptions::default()).unwrap_err();
     assert!(matches!(
@@ -619,25 +622,75 @@ fn dmrg_rejects_mapping_with_same_dimension_but_different_true_index() {
 }
 
 #[test]
-fn dmrg_rejects_mapping_dimension_mismatch() {
-    let (state, sites) = two_site_state(&[0.3, 0.4, 0.5, 0.6]);
+fn dmrg_operator_with_mapping_dimension_mismatch_is_refused_at_construction() {
+    // An internal index of another dimension than its true index (and outside
+    // the MPO) used to reach dmrg's own mapping check; the constructor refuses
+    // it now, so dmrg never sees such an operator.
+    let (_state, sites) = two_site_state(&[0.3, 0.4, 0.5, 0.6]);
     let operator = diagonal_two_site_operator(&sites, [1.0, 2.0, 3.0, 4.0]);
     let mut input_mapping = operator.input_mappings().clone();
     input_mapping.get_mut("site0").unwrap()[0].internal_index = DynIndex::new_dyn(3);
-    let operator = LinearOperator::new_multi(
+    let error = LinearOperator::new_multi(
         operator.mpo().clone(),
         input_mapping,
         operator.output_mappings().clone(),
-    );
+    )
+    .unwrap_err();
+    assert!(matches!(error, TreeTNOperationError::InvalidGraph { .. }));
+    assert!(format!("{error:#}").contains("input mapping at node \"site0\""));
+}
 
+/// An identity operator on `two_site_state`'s nodes whose legs at `site0`
+/// have dimension 3 and whose true indices there carry `sites[0]`'s identity
+/// (dimension 2): index equality ignores the dimension.
+fn operator_with_another_dimension_at_site0(
+    sites: &[DynIndex; 2],
+) -> LinearOperator<IdxTensor, &'static str> {
+    let site0 = DynIndex::new(sites[0].id, 3);
+    assert_eq!(site0, sites[0]);
+    let (in0, out0) = (DynIndex::new_dyn(3), DynIndex::new_dyn(3));
+    let (in1, out1) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let bond = DynIndex::new_dyn(1);
+    let identity = |dim: usize| -> Vec<f64> {
+        (0..dim * dim)
+            .map(|k| if k % (dim + 1) == 0 { 1.0 } else { 0.0 })
+            .collect()
+    };
+    let t0 =
+        IdxTensor::from_dense(vec![out0.clone(), in0.clone(), bond.clone()], identity(3)).unwrap();
+    let t1 = IdxTensor::from_dense(vec![bond, out1.clone(), in1.clone()], identity(2)).unwrap();
+    let mpo = TreeTN::from_tensors(vec![t0, t1], vec!["site0", "site1"]).unwrap();
+    let mapping = |true_index: &DynIndex, internal_index: &DynIndex| IndexMapping {
+        true_index: true_index.clone(),
+        internal_index: internal_index.clone(),
+    };
+    LinearOperator::new(
+        mpo,
+        HashMap::from([
+            ("site0", mapping(&site0, &in0)),
+            ("site1", mapping(&sites[1], &in1)),
+        ]),
+        HashMap::from([
+            ("site0", mapping(&site0, &out0)),
+            ("site1", mapping(&sites[1], &out1)),
+        ]),
+    )
+    .unwrap()
+}
+
+#[test]
+fn dmrg_rejects_a_mapping_of_another_dimension_than_the_state_site() {
+    let (state, sites) = two_site_state(&[0.3, 0.4, 0.5, 0.6]);
+    let operator = operator_with_another_dimension_at_site0(&sites);
     let err = dmrg(&operator, state, &"site0", DmrgOptions::default()).unwrap_err();
-    assert!(matches!(
-        err,
-        DmrgError::InvalidMapping {
-            node,
-            reason
-        } if node == "\"site0\"" && reason.contains("dimensions")
-    ));
+    match err {
+        DmrgError::InvalidMapping { node, reason } => {
+            assert_eq!(node, "\"site0\"");
+            assert!(reason.contains("dimension 3"), "{reason}");
+            assert!(reason.contains("dimension 2"), "{reason}");
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
 }
 
 #[test]
@@ -694,15 +747,22 @@ fn dmrg_rejects_multiple_site_mappings_per_node() {
     let (state, sites) = two_site_state(&[0.2, 0.3, 0.4, 0.5]);
     let operator = diagonal_two_site_operator(&sites, [1.0, 2.0, 3.0, 4.0]);
 
+    // Give site0's MPO tensor a second input leg (a constant vector on it), so
+    // the operator is valid but has two input mappings at site0.
     let extra_true = DynIndex::new_dyn(2);
     let extra_internal = DynIndex::new_dyn(2);
+    let mut mpo = operator.mpo().clone();
+    let site0 = mpo.node_index(&"site0").unwrap();
+    let leg = IdxTensor::from_dense(vec![extra_internal.clone()], vec![1.0, 0.0]).unwrap();
+    let widened = outer_product(mpo.tensor(site0).unwrap(), &leg).unwrap();
+    mpo.replace_tensor(site0, widened).unwrap();
     let mut input_mapping = operator.input_mappings().clone();
     input_mapping.get_mut("site0").unwrap().push(IndexMapping {
         true_index: extra_true.clone(),
         internal_index: extra_internal.clone(),
     });
     let output_mapping = operator.output_mappings().clone();
-    let operator = LinearOperator::new_multi(operator.mpo().clone(), input_mapping, output_mapping);
+    let operator = LinearOperator::new_multi(mpo, input_mapping, output_mapping).unwrap();
 
     let err = dmrg(&operator, state, &"site0", DmrgOptions::default()).unwrap_err();
     assert!(matches!(

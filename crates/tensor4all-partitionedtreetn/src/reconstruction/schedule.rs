@@ -833,7 +833,7 @@ where
 /// # Ok(schedule_merge_refine(
 /// #     &preimage,
 /// #     &0,
-/// #     &LinearOperator::new(mpo, input, output),
+/// #     &LinearOperator::new(mpo, input, output)?,
 /// #     std::slice::from_ref(&site),
 /// #     &SubsetOperatorOptions { unitary: true },
 /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
@@ -907,7 +907,7 @@ where
     /// # Ok(schedule_merge_refine(
     /// #     &preimage,
     /// #     &0,
-    /// #     &LinearOperator::new(mpo, input, output),
+    /// #     &LinearOperator::new(mpo, input, output)?,
     /// #     std::slice::from_ref(&site),
     /// #     &SubsetOperatorOptions { unitary: true },
     /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
@@ -980,7 +980,7 @@ where
     /// # Ok(schedule_merge_refine(
     /// #     &preimage,
     /// #     &0,
-    /// #     &LinearOperator::new(mpo, input, output),
+    /// #     &LinearOperator::new(mpo, input, output)?,
     /// #     std::slice::from_ref(&site),
     /// #     &SubsetOperatorOptions { unitary: true },
     /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
@@ -1050,7 +1050,7 @@ where
     /// # Ok(schedule_merge_refine(
     /// #     &preimage,
     /// #     &0,
-    /// #     &LinearOperator::new(mpo, input, output),
+    /// #     &LinearOperator::new(mpo, input, output)?,
     /// #     std::slice::from_ref(&site),
     /// #     &SubsetOperatorOptions { unitary: true },
     /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
@@ -1113,7 +1113,7 @@ where
     /// # Ok(schedule_merge_refine(
     /// #     &preimage,
     /// #     &0,
-    /// #     &LinearOperator::new(mpo, input, output),
+    /// #     &LinearOperator::new(mpo, input, output)?,
     /// #     std::slice::from_ref(&site),
     /// #     &SubsetOperatorOptions { unitary: true },
     /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
@@ -1182,7 +1182,7 @@ where
     /// # Ok(schedule_merge_refine(
     /// #     &preimage,
     /// #     &0,
-    /// #     &LinearOperator::new(mpo, input, output),
+    /// #     &LinearOperator::new(mpo, input, output)?,
     /// #     std::slice::from_ref(&site),
     /// #     &SubsetOperatorOptions { unitary: true },
     /// #     ReconstructionTolerance { rtol: 1e-12, atol: 0.0 },
@@ -1955,7 +1955,7 @@ fn prefixes_overlap(key: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
 ///     0usize,
 ///     IndexMapping { true_index: site.clone(), internal_index: internal_output },
 /// );
-/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+/// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 ///
 /// let result = schedule_merge_refine(
 ///     &preimage,

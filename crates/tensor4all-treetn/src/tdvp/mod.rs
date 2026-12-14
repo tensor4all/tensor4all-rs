@@ -1090,7 +1090,7 @@ where
 ///     mpo,
 ///     HashMap::from([(0, IndexMapping { true_index: site.clone(), internal_index: input })]),
 ///     HashMap::from([(0, IndexMapping { true_index: site, internal_index: output })]),
-/// );
+/// )?;
 ///
 /// let result = tdvp(
 ///     &operator,

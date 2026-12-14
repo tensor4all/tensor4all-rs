@@ -32,7 +32,7 @@ fn naive_local_apply_allows_nonempty_disjoint_site_spaces() {
         .unwrap()
         .contract_pair(&mpo.to_dense().unwrap())
         .unwrap();
-    let operator = LinearOperator::new_multi(mpo, HashMap::new(), HashMap::new());
+    let operator = LinearOperator::new_multi(mpo, HashMap::new(), HashMap::new()).unwrap();
     let result = apply_linear_operator(&operator, &state, ApplyOptions::naive()).unwrap();
     assert_eq!(result.link_dims(), vec![2]);
     assert!(

@@ -167,7 +167,7 @@ fn build_branch_operator(
         );
     }
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 /// Largest absolute difference between two dense results of the same apply.

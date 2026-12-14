@@ -135,7 +135,7 @@ fn identity_operator(
         .unwrap();
     }
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 fn diagonal_sum_z_operator(
@@ -195,7 +195,7 @@ fn diagonal_sum_z_operator(
     )
     .unwrap();
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 fn heisenberg_operator(
@@ -279,7 +279,7 @@ fn heisenberg_operator(
     )
     .unwrap();
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 fn add_dense_operator_entry(

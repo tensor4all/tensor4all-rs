@@ -123,7 +123,7 @@ fn random_operator(
         random_treetn::<f64, _, _>(&mut rng, &mpo_sites, LinkSpace::uniform(bond))
     }
     .unwrap();
-    LinearOperator::new(mpo, inputs, outputs)
+    LinearOperator::new(mpo, inputs, outputs).unwrap()
 }
 
 fn one_site_compact_identity_operator(true_site: &DynIndex) -> LinearOperator<IdxTensor, usize> {
@@ -153,6 +153,7 @@ fn one_site_compact_identity_operator(true_site: &DynIndex) -> LinearOperator<Id
             },
         )]),
     )
+    .unwrap()
 }
 
 fn chain_edges(nodes: &[usize]) -> Vec<(usize, usize)> {

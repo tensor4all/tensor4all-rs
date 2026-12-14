@@ -19,7 +19,9 @@ use tensor4all_core::{DenseBudgetError, DenseElementBudget, IdxTensor, IndexLike
 use tensor4all_simplett::{
     types::tensor3_zeros, AbstractTensorTrain, SimpleTensorTrain, Tensor3Ops,
 };
-use tensor4all_treetn::{apply_linear_operator, ApplyOptions, LinearOperator, TreeTN};
+use tensor4all_treetn::{
+    apply_linear_operator, ApplyOptions, LinearOperator, OutputPlacement, TreeTN,
+};
 
 use tensor4all_quanticstransform::{
     difference_kernel_mpo, difference_kernel_operator, flip_operator, flip_operator_multivar,
@@ -2882,4 +2884,83 @@ fn test_upper_plus_lower_is_complement() {
             }
         }
     }
+}
+
+/// A Fourier operator built on nodes `0..r` and placed, in reversed bit order,
+/// on the inner nodes `r, r-1, ..., 1` of a chain of `r + 2` nodes, matches the
+/// dense DFT on those sites and is the identity on the two end nodes.
+#[test]
+fn test_fourier_placed_on_reversed_nodes_matches_dense_dft() {
+    let r: usize = 3;
+    let n = 1usize << r;
+    let len = r + 2;
+    let sites: Vec<DynIndex> = (0..len).map(|_| Index::new_dyn(2)).collect();
+    let bonds: Vec<DynIndex> = (1..len).map(|_| Index::new_dyn(2)).collect();
+    let tensors = (0..len)
+        .map(|node| {
+            let indices: Vec<DynIndex> = node
+                .checked_sub(1)
+                .map(|left| bonds[left].clone())
+                .into_iter()
+                .chain([sites[node].clone()])
+                .chain(bonds.get(node).cloned())
+                .collect();
+            let size: usize = indices.iter().map(|index| index.dim()).product();
+            let data = (0..size)
+                .map(|k| {
+                    let t = (node * 7 + k) as f64;
+                    Complex64::new((0.7 * t).sin() + 0.2, (1.3 * t).cos())
+                })
+                .collect();
+            IdxTensor::from_dense(indices, data).expect("state tensor")
+        })
+        .collect();
+    let state =
+        TreeTN::<IdxTensor, usize>::from_tensors(tensors, (0..len).collect()).expect("state");
+
+    // Operator node b (bit b, node 0 the most significant input bit) goes to
+    // state node r - b.
+    let nodes: Vec<(usize, usize)> = (0..r).map(|b| (b, r - b)).collect();
+    let placed = quantics_fourier_operator(r, FourierOptions::forward())
+        .expect("fourier")
+        .place_on(
+            state.site_index_network(),
+            &nodes,
+            &[],
+            OutputPlacement::StateIndices,
+        )
+        .expect("place");
+    let result = apply_linear_operator(&placed, &state, ApplyOptions::naive()).expect("apply");
+
+    // Big-endian dense vectors over sites 0..len (site 0 the most significant).
+    let psi = contract_treetn_to_vector(&state, &sites);
+    let phi = contract_treetn_to_vector(&result, &sites);
+    let dft = reference_dft_matrix(n, -1.0);
+    // The input value at state node `node` is bit `r - node` of x; the output
+    // at that node is bit `r - node` of k, counted from the least significant
+    // (the Fourier output is bit-reversed).
+    let flat = |first: usize, inner: [usize; 3], last: usize| {
+        (first << (len - 1)) | (inner[0] << 3) | (inner[1] << 2) | (inner[2] << 1) | last
+    };
+    let mut deviation = 0.0_f64;
+    for first in 0..2 {
+        for last in 0..2 {
+            for k in 0..n {
+                // Output bits at nodes 1, 2, 3: k = t3 + 2 t2 + 4 t1.
+                let out = [(k >> 2) & 1, (k >> 1) & 1, k & 1];
+                let expected: Complex64 = (0..n)
+                    .map(|x| {
+                        // Input bits at nodes 1, 2, 3: x = 4 v3 + 2 v2 + v1.
+                        let input = [x & 1, (x >> 1) & 1, (x >> 2) & 1];
+                        dft[k][x] * psi[flat(first, input, last)]
+                    })
+                    .sum();
+                deviation = deviation.max((phi[flat(first, out, last)] - expected).norm());
+            }
+        }
+    }
+    assert!(
+        deviation < 1e-10,
+        "max deviation from the dense DFT: {deviation:e}"
+    );
 }

@@ -21,7 +21,8 @@ use tensor4all_quanticstransform::{
     quantics_fourier_layout, quantics_fourier_operator, FourierOptions,
 };
 use tensor4all_treetn::{
-    apply_linear_operator, tensor_train_to_treetn, ApplyOptions, LinearOperator, TreeTN,
+    apply_linear_operator, tensor_train_to_treetn, ApplyOptions, LinearOperator, OutputPlacement,
+    TreeTN,
 };
 
 pub type SiteIndex = Index<DynId, TagSet>;
@@ -222,12 +223,13 @@ pub fn build_source_qtt(
         options,
     )?)
 }
+/// Builds the one-dimensional Fourier operator on nodes `0..bits`;
+/// [`transform_x_dimension`] places it on the x-sites of the 2D state.
+///
 /// # Errors
 ///
 /// Returns [`tensor4all_quanticstransform::QuanticsTransformError`] when the
-/// Fourier operator configuration is invalid or its construction fails, and
-/// [`tensor4all_treetn::TreeTNOperationError`] when renaming the x-sites fails
-/// (for example an unknown or duplicate node).
+/// Fourier operator configuration is invalid or its construction fails.
 ///
 pub fn build_partial_fourier_operator(
     config: &PartialFourier2dConfig,
@@ -237,8 +239,7 @@ pub fn build_partial_fourier_operator(
         tolerance: config.tolerance,
         ..FourierOptions::forward()
     };
-    let operator = quantics_fourier_operator(config.bits, options)?;
-    Ok(operator.rename_nodes(&x_site_node_mapping(config.bits))?)
+    Ok(quantics_fourier_operator(config.bits, options)?)
 }
 
 fn single_site_index_from_state(
@@ -265,7 +266,8 @@ fn single_site_index_from_state(
 /// # Errors
 ///
 /// Returns [`tensor4all_treetn::TreeTNOperationError`] when the train conversion,
-/// operator alignment, or backend contraction fails, and an error when a
+/// placing the operator on the x-sites (a node or site index that does not
+/// fit), or backend contraction fails, and an error when a
 /// transformed node has no single site index (missing, more than one, or an empty
 /// site space).
 ///
@@ -275,11 +277,16 @@ pub fn transform_x_dimension(
 ) -> Result<PartialFourier2dTransformOutput, Box<dyn Error>> {
     let tt = qtci.tensor_train();
     let (state, _state_site_indices) = tensor_train_to_treetn(&tt)?;
-    let mut aligned_operator = operator.clone();
-    aligned_operator.align_to_state(&state)?;
+    let bits = operator.mpo().node_count();
+    let placed = operator.clone().place_on(
+        state.site_index_network(),
+        &x_site_node_mapping(bits),
+        &[],
+        OutputPlacement::StateIndices,
+    )?;
 
-    let transformed = apply_linear_operator(&aligned_operator, &state, ApplyOptions::naive())?;
-    let output_site_indices = (0..(2 * operator.input_mappings().len()))
+    let transformed = apply_linear_operator(&placed, &state, ApplyOptions::naive())?;
+    let output_site_indices = (0..(2 * bits))
         .map(|node| single_site_index_from_state(&transformed, node))
         .collect::<Result<Vec<_>, _>>()?;
     Ok((transformed, output_site_indices))

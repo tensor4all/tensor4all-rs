@@ -67,7 +67,7 @@ fn make_linear_operator() -> (
         },
     );
 
-    let op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let op = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
     (op, s, s_in_tmp, s_out_tmp)
 }
 
@@ -147,7 +147,7 @@ fn make_three_node_linear_operator() -> LinearOperator<IdxTensor, usize> {
         },
     );
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 fn make_fused_identity_operator() -> (
@@ -189,7 +189,7 @@ fn make_fused_identity_operator() -> (
     );
 
     (
-        LinearOperator::new(mpo, input_mapping, output_mapping),
+        LinearOperator::new(mpo, input_mapping, output_mapping).unwrap(),
         input_true,
         output_true,
         input_internal,
@@ -527,7 +527,7 @@ fn make_two_node_mpo_and_operator() -> (
         },
     );
 
-    let op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let op = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
     (op, s0, s1)
 }
 

@@ -189,7 +189,7 @@ fn issue192_regression_no_svd_nan_n5_identity_ones() -> anyhow::Result<()> {
     let (input_mapping, output_mapping) =
         create_n_site_index_mappings(&site_indices, &s_in_tmp, &s_out_tmp);
 
-    let linop = LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone());
+    let linop = LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone())?;
 
     // x0 = b
     let center = "site0".to_string();

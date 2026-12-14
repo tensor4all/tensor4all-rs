@@ -621,7 +621,7 @@ where
 ///     (0, IndexMapping { true_index: site0, internal_index: out0 }),
 ///     (1, IndexMapping { true_index: site1, internal_index: out1 }),
 /// ]);
-/// let operator = LinearOperator::new(mpo, input, output);
+/// let operator = LinearOperator::new(mpo, input, output)?;
 ///
 /// let result = dmrg(&operator, state, &0, DmrgOptions::default().with_nsweeps(1))?;
 /// assert!((result.energy - 1.0).abs() < 1e-10);

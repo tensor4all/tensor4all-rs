@@ -124,7 +124,7 @@ pub(crate) fn random_operator<T: TensorElement>(
             },
         );
     }
-    LinearOperator::new(mpo, inputs, outputs)
+    LinearOperator::new(mpo, inputs, outputs).unwrap()
 }
 
 /// The dense `A x`: the dense operator contracted with the dense state over the
@@ -565,6 +565,7 @@ fn explicit_subset_application_rejects_a_tracked_preimage_or_operator() {
             )]
             .into(),
         )
+        .unwrap()
     };
     let mut engine = CpuEngine::serial();
     for (preimage, operator) in [
@@ -624,7 +625,8 @@ fn explicit_subset_application_rejects_a_non_host_engine() {
             },
         )]
         .into(),
-    );
+    )
+    .unwrap();
 
     let domain: Arc<dyn tenferro_tensor::SharedTensorAllocationDomain> = Arc::new(NeverAllocates {
         id: tenferro_tensor::AllocationDomainId::fresh(),

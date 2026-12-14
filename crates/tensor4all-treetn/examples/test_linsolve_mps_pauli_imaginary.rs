@@ -269,7 +269,7 @@ fn compute_residual(
     x: &TreeTN<IdxTensor, String>,
     rhs: &TreeTN<IdxTensor, String>,
 ) -> anyhow::Result<(f64, f64)> {
-    let linop = LinearOperator::new(op.clone(), im.clone(), om.clone());
+    let linop = LinearOperator::new(op.clone(), im.clone(), om.clone())?;
     let ax = apply_linear_operator(&linop, x, ApplyOptions::default())?;
 
     let ax_full = ax.contract_to_tensor()?;
@@ -393,7 +393,7 @@ fn main() -> anyhow::Result<()> {
         operator_i_x.clone(),
         a_input_mapping.clone(),
         a_output_mapping.clone(),
-    );
+    )?;
 
     // x_true: random complex MPS (canonicalized before forming b to keep apply gauge-consistent).
     let mut rng = ChaCha8Rng::seed_from_u64(99999);

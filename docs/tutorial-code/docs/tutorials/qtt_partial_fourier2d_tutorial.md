@@ -173,7 +173,7 @@ The interleaved scheme alternates bits from `x` and `t` in the tensor train.
 
 ### Node renaming for partial operators
 
-The 1D Fourier operator has nodes named `0, 1, 2, ...`. The tutorial renames them to match the `x` sites in the 2D interleaved layout:
+The 1D Fourier operator has nodes named `0, 1, 2, ...`. The tutorial places them on the `x` sites in the 2D interleaved layout:
 
 ```rust
 pub fn x_site_node_mapping(bits: usize) -> Vec<(usize, usize)> {
@@ -181,7 +181,7 @@ pub fn x_site_node_mapping(bits: usize) -> Vec<(usize, usize)> {
 }
 ```
 
-After renaming, `transform_x_dimension(...)` expands the operator across the intervening `t` sites with identity tensors, then `align_to_state(...)` aligns it to the 2D state.
+`transform_x_dimension(...)` places the operator on the 2D state with `place_on(...)`, which renames the nodes with this mapping and binds each node's input and output to the state's site index there in one checked call; applying it then fills the intervening `t` sites with identity tensors.
 
 ### `apply_linear_operator`
 
@@ -199,8 +199,8 @@ This function applies the partial operator. Sites that the operator doesn't touc
 | `src/qtt_partial_fourier2d_common.rs` | `build_input_grid` | creates 2D interleaved input grid |
 | `src/qtt_partial_fourier2d_common.rs` | `build_frequency_grid` | creates 2D interleaved frequency grid |
 | `src/qtt_partial_fourier2d_common.rs` | `build_source_qtt` | builds QTT using cross-interpolation |
-| `src/qtt_partial_fourier2d_common.rs` | `build_partial_fourier_operator` | builds 1D Fourier and renames nodes |
-| `src/qtt_partial_fourier2d_common.rs` | `transform_x_dimension` | applies partial operator |
+| `src/qtt_partial_fourier2d_common.rs` | `build_partial_fourier_operator` | builds the 1D Fourier operator |
+| `src/qtt_partial_fourier2d_common.rs` | `transform_x_dimension` | places the operator on the x-sites and applies it |
 | `src/qtt_partial_fourier2d_common.rs` | `collect_samples` | evaluates transformed QTT on grid |
 | `docs/plotting/qtt_partial_fourier2d_plot.jl` | `plot_values` | renders analytic vs QTT heatmaps |
 | `docs/plotting/qtt_partial_fourier2d_plot.jl` | `plot_error` | renders absolute error heatmap |

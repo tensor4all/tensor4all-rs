@@ -97,7 +97,7 @@ use crate::Result;
 ///     )?], vec![0usize])?;
 ///     Ok(LinearOperator::new(mpo,
 ///         [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
-///         [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into()))
+///         [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into())?)
 /// };
 /// let (left, right) = (scale_op(&sites[0], 1.0)?, scale_op(&sites[1], 2.0)?);
 /// let factors = [(&left, &sites[0..1]), (&right, &sites[1..2])];
@@ -121,7 +121,7 @@ use crate::Result;
 ///     )?], vec![0usize])?;
 ///     Ok(LinearOperator::new(mpo,
 ///         [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
-///         [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into()))
+///         [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into())?)
 /// };
 /// let (left, right) = (hadamard(&sites[0])?, hadamard(&sites[1])?);
 /// let factors = [(&left, &sites[0..1]), (&right, &sites[1..2])];
@@ -250,7 +250,7 @@ where
 ///     )?], vec![0usize])?;
 ///     Ok(LinearOperator::new(mpo,
 ///         [(0, IndexMapping { true_index: site.clone(), internal_index: input })].into(),
-///         [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into()))
+///         [(0, IndexMapping { true_index: site.clone(), internal_index: output })].into())?)
 /// };
 /// let (left, right) = (scale_op(&sites[0], 1.0)?, scale_op(&sites[1], 2.0)?);
 /// let factors = [(&left, &sites[0..1]), (&right, &sites[1..2])];

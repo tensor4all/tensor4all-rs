@@ -1064,7 +1064,7 @@ fn test_linear_operator_creation() {
         },
     );
 
-    let linear_op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let linear_op = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     // Verify structure
     assert!(linear_op.get_input_mapping(&"site0").is_some());
@@ -1119,7 +1119,7 @@ fn test_linear_operator_apply_local() {
         },
     );
 
-    let linear_op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let linear_op = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     // Create a local tensor for site0 only
     // v = [1.0, 0.0] representing |0⟩ at site0
@@ -1206,7 +1206,7 @@ fn test_linear_operator_apply_local_two_sites() {
         },
     );
 
-    let linear_op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let linear_op = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     // Create a local tensor for both sites (merged region)
     // v = |00⟩ = [1, 0, 0, 0] in (s0, s1) basis
@@ -1289,7 +1289,7 @@ fn test_linear_operator_replaceind_dimension_mismatch() {
         },
     );
 
-    let linear_op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let linear_op = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     // Try to replace with index of different dimension
     let wrong_size = DynIndex::new_dyn(5);
@@ -2496,7 +2496,7 @@ fn test_relative_linear_system_residual_with_mapped_coefficients() {
     let (mpo, s_in_tmp, s_out_tmp) = create_mpo_with_internal_indices(&[2.0, 2.0], phys_dim);
     let (input_mapping, output_mapping) =
         create_fixed_site_index_mappings(["site0", "site1"], &site_indices, &s_in_tmp, &s_out_tmp);
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
     let mut rhs = solution.clone();
     rhs.scale_mut(AnyScalar::new_real(7.0)).unwrap();
 
@@ -2523,7 +2523,7 @@ fn test_relative_linear_system_residual_rejects_an_rhs_whose_norm_overflows() {
     let (mpo, s_in_tmp, s_out_tmp) = create_mpo_with_internal_indices(&[2.0, 2.0], phys_dim);
     let (input_mapping, output_mapping) =
         create_fixed_site_index_mappings(["site0", "site1"], &site_indices, &s_in_tmp, &s_out_tmp);
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
     let mut rhs = state.clone();
     rhs.scale_mut(AnyScalar::new_real(f64::MAX / 4.5)).unwrap();
 
@@ -2550,7 +2550,7 @@ fn test_relative_linear_system_residual_stays_relative_for_tiny_rhs() {
     let (mpo, s_in_tmp, s_out_tmp) = create_mpo_with_internal_indices(&[2.0, 2.0], phys_dim);
     let (input_mapping, output_mapping) =
         create_fixed_site_index_mappings(["site0", "site1"], &site_indices, &s_in_tmp, &s_out_tmp);
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
     let mut rhs = state.clone();
     rhs.scale_mut(AnyScalar::new_real(1.0e-20)).unwrap();
     let mut zero = state;
@@ -2576,7 +2576,7 @@ fn relative_residual_with_identity_operator(solution_scale: f64, rhs_scale: f64)
     let (mpo, s_in_tmp, s_out_tmp) = create_mpo_with_internal_indices(&[1.0, 1.0], phys_dim);
     let (input_mapping, output_mapping) =
         create_fixed_site_index_mappings(["site0", "site1"], &site_indices, &s_in_tmp, &s_out_tmp);
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
     let mut rhs = state.clone();
     rhs.scale_mut(AnyScalar::new_real(rhs_scale)).unwrap();
     let mut solution = state;

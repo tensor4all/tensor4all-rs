@@ -34,6 +34,42 @@ fn make_mapping() -> IndexMapping<DynIndex> {
     }
 }
 
+/// An operator whose node `name` has `inputs` input and `outputs` output
+/// mappings of dimension 2, each internal index a site index of that node's MPO
+/// tensor, and fresh true indices.
+fn operator_with_mapping_counts(
+    nodes: &[(&str, usize, usize)],
+) -> LinearOperator<IdxTensor, String> {
+    let mut mpo = TreeTN::new();
+    let mut input_mapping = HashMap::new();
+    let mut output_mapping = HashMap::new();
+    for &(name, inputs, outputs) in nodes {
+        let fresh = |count: usize| -> Vec<IndexMapping<DynIndex>> {
+            (0..count).map(|_| make_mapping()).collect()
+        };
+        let (ins, outs) = (fresh(inputs), fresh(outputs));
+        let legs: Vec<DynIndex> = ins
+            .iter()
+            .chain(&outs)
+            .map(|mapping| mapping.internal_index.clone())
+            .collect();
+        let size = 1usize << legs.len();
+        mpo.add_tensor(
+            name.to_string(),
+            IdxTensor::from_dense(legs, vec![1.0; size]).unwrap(),
+        )
+        .unwrap();
+        // A node without mappings on one side has no entry there.
+        if !ins.is_empty() {
+            input_mapping.insert(name.to_string(), ins);
+        }
+        if !outs.is_empty() {
+            output_mapping.insert(name.to_string(), outs);
+        }
+    }
+    LinearOperator::new_multi(mpo, input_mapping, output_mapping).unwrap()
+}
+
 fn build_identity_operator(sites: &[(String, DynIndex)]) -> LinearOperator<IdxTensor, String> {
     let mut mpo = TreeTN::new();
     let mut input_mapping = HashMap::new();
@@ -65,7 +101,7 @@ fn build_identity_operator(sites: &[(String, DynIndex)]) -> LinearOperator<IdxTe
         );
     }
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 fn build_bonded_identity_operator(
@@ -124,7 +160,7 @@ fn build_bonded_identity_operator(
     let n1 = mpo.node_index(&sites[1].0).unwrap();
     mpo.connect(n0, &bond, n1, &bond).unwrap();
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 fn build_redundant_bonded_identity_operator(
@@ -198,7 +234,7 @@ fn build_redundant_bonded_identity_operator(
     let n1 = mpo.node_index(&sites[1].0).unwrap();
     mpo.connect(n0, &bond, n1, &bond).unwrap();
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 fn build_chain_state() -> (TreeTN<IdxTensor, String>, Vec<(String, DynIndex)>) {
@@ -331,7 +367,7 @@ fn apply_linear_operator_supports_multiple_index_mappings_per_node() {
         ],
     );
 
-    let operator = LinearOperator::new_multi(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new_multi(mpo, input_mapping, output_mapping).unwrap();
     let result = apply_linear_operator(&operator, &state, ApplyOptions::naive()).unwrap();
 
     assert!(
@@ -380,7 +416,7 @@ fn apply_linear_operator_to_indices_binds_explicit_external_indices() {
             internal_index: internal_output,
         },
     );
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     let result = apply_linear_operator_to_indices(
         &operator,
@@ -610,7 +646,7 @@ fn build_numbered_tag_chain_operator(
 
     let mpo = TreeTN::from_tensors(tensors, names).unwrap();
     (
-        LinearOperator::new(mpo, input_mapping, output_mapping),
+        LinearOperator::new(mpo, input_mapping, output_mapping).unwrap(),
         true_indices,
     )
 }
@@ -733,7 +769,7 @@ fn apply_linear_operator_to_numbered_tags_respects_within_node_tag_order() {
             },
         ],
     );
-    let operator = LinearOperator::new_multi(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new_multi(mpo, input_mapping, output_mapping).unwrap();
 
     let result =
         apply_linear_operator_to_numbered_tags(&operator, &state, "k", 1, ApplyOptions::naive())
@@ -791,21 +827,9 @@ fn apply_linear_operator_to_numbered_tags_reports_missing_node_mapping() {
         } if tag == "k=1"
     ));
 
-    // Input mappings on the state nodes but an output mapping keyed elsewhere
+    // Input mappings on both state nodes but both output mappings at site0
     // exercises the output-side missing-node path.
-    let mut input_mapping = HashMap::new();
-    input_mapping.insert("site0".to_string(), vec![make_mapping()]);
-    input_mapping.insert("site1".to_string(), vec![make_mapping()]);
-    let mut output_mapping = HashMap::new();
-    output_mapping.insert("site0".to_string(), vec![make_mapping()]);
-    output_mapping.insert("other".to_string(), vec![make_mapping()]);
-    let mpo = build_identity_operator(&[
-        ("site0".to_string(), make_index(2)),
-        ("site1".to_string(), make_index(2)),
-    ])
-    .mpo()
-    .clone();
-    let operator = LinearOperator::new_multi(mpo, input_mapping, output_mapping);
+    let operator = operator_with_mapping_counts(&[("site0", 1, 2), ("site1", 1, 0)]);
     let err =
         apply_linear_operator_to_numbered_tags(&operator, &state, "k", 1, ApplyOptions::naive())
             .unwrap_err();
@@ -871,19 +895,7 @@ fn apply_linear_operator_to_numbered_tags_reports_per_node_count_mismatch() {
     )
     .unwrap();
 
-    let mut input_mapping = HashMap::new();
-    input_mapping.insert("site0".to_string(), vec![make_mapping(), make_mapping()]);
-    input_mapping.insert("site1".to_string(), vec![make_mapping()]);
-    let mut output_mapping = HashMap::new();
-    output_mapping.insert("site0".to_string(), vec![make_mapping()]);
-    output_mapping.insert("site1".to_string(), vec![make_mapping(), make_mapping()]);
-    let mpo = build_identity_operator(&[
-        ("site0".to_string(), make_index(2)),
-        ("site1".to_string(), make_index(2)),
-    ])
-    .mpo()
-    .clone();
-    let operator = LinearOperator::new_multi(mpo, input_mapping, output_mapping);
+    let operator = operator_with_mapping_counts(&[("site0", 2, 1), ("site1", 1, 2)]);
     let err =
         apply_linear_operator_to_numbered_tags(&operator, &state, "k", 1, ApplyOptions::naive())
             .unwrap_err();
@@ -1038,7 +1050,7 @@ fn build_uniform_chain_state_and_identity_operator(
 
     (
         state,
-        LinearOperator::new(mpo, input_mapping, output_mapping),
+        LinearOperator::new(mpo, input_mapping, output_mapping).unwrap(),
         sites,
     )
 }
@@ -1219,7 +1231,7 @@ fn test_linear_operator_tensor_index() {
         },
     );
 
-    let lin_op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let lin_op = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     // Test external_indices
     let ext_indices = lin_op.external_indices();
@@ -1362,7 +1374,7 @@ fn test_apply_linear_operator_full_coverage() {
         },
     );
 
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     // Test apply with default options
     let result = apply_linear_operator(&operator, &state, ApplyOptions::default()).unwrap();
@@ -1581,7 +1593,7 @@ fn test_apply_linear_operator_partial() {
         },
     );
 
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     // Test apply with partial operator (should extend with identity on site2)
     let result = apply_linear_operator(&operator, &state, ApplyOptions::default()).unwrap();
@@ -1662,7 +1674,7 @@ fn test_apply_linear_operator_partial_preserves_site_index_set() {
         },
     );
 
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     let result = apply_linear_operator(&operator, &state, ApplyOptions::default()).unwrap();
     let (result_site_indices, _) = result.all_site_indices().unwrap();
@@ -1745,7 +1757,7 @@ fn test_apply_linear_operator_partial_shift_factorized_rooted_state_intermediate
         },
     );
 
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     let (full_operator, _) = extend_operator_to_full_space(&operator, &state).unwrap();
     let mut output_keys: Vec<_> = full_operator.output_mappings().keys().cloned().collect();
@@ -1935,7 +1947,7 @@ fn test_apply_linear_operator_error_cases() {
         },
     );
 
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     // Should error because operator has node "site2" not in state
     let result = apply_linear_operator(&operator, &state, ApplyOptions::default());
@@ -2081,7 +2093,7 @@ fn test_compose_operator_along_state_paths_missing_state_node() {
         },
     );
 
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
     let gap_site_indices: HashMap<String, Vec<(DynIndex, DynIndex)>> = HashMap::new();
 
     let err = compose_operator_along_state_paths(
@@ -2168,7 +2180,7 @@ fn test_linear_operator_replace_indices() {
         },
     );
 
-    let lin_op = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let lin_op = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     // Test replace_indices
     let new_idx1 = make_index(2);
@@ -2452,7 +2464,7 @@ fn build_branch_operator(sites: &[(String, DynIndex)]) -> LinearOperator<IdxTens
         );
     }
 
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 fn tensor_bits(tensor: &IdxTensor) -> Vec<u64> {
@@ -2688,7 +2700,7 @@ fn build_chain_state_and_operator() -> (TreeTN<IdxTensor, String>, LinearOperato
 
     (
         state,
-        LinearOperator::new(mpo, input_mapping, output_mapping),
+        LinearOperator::new(mpo, input_mapping, output_mapping).unwrap(),
     )
 }
 
@@ -2913,7 +2925,7 @@ fn build_four_node_star() -> (TreeTN<IdxTensor, String>, LinearOperator<IdxTenso
 
     (
         state,
-        LinearOperator::new(mpo, input_mapping, output_mapping),
+        LinearOperator::new(mpo, input_mapping, output_mapping).unwrap(),
     )
 }
 

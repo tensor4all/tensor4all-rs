@@ -320,7 +320,7 @@ fn restructure_chain_on_session(
         mpo,
         input_mapping,
         output_mapping,
-    ))
+    )?)
 }
 
 /// Whether an axis's bits appear in strictly increasing or decreasing order.

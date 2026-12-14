@@ -151,7 +151,7 @@ fn build_case_b_comment_counterexample(
 
     (
         state,
-        LinearOperator::new(mpo, input_mapping, output_mapping),
+        LinearOperator::new(mpo, input_mapping, output_mapping).unwrap(),
     )
 }
 
@@ -488,7 +488,7 @@ fn site_free_gap_child_of_center_does_not_mark_its_identity_leaf_for_truncating_
             internal_index: output_op,
         },
     );
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     let options = ApplyOptions {
         center: Some("hub".to_string()),
@@ -586,7 +586,7 @@ fn truncating_zipup_skips_single_child_untouched_subtree_under_leaf_center() {
             internal_index: out_s1,
         },
     );
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     let options = ApplyOptions {
         center: Some("site1".to_string()),
@@ -805,7 +805,7 @@ fn truncating_zipup_skips_untouched_leaves_under_site_free_gap_center_with_cap()
             internal_index: out_op,
         },
     );
-    let operator = LinearOperator::new(mpo, input_mapping, output_mapping);
+    let operator = LinearOperator::new(mpo, input_mapping, output_mapping).unwrap();
 
     let options = ApplyOptions {
         center: Some("gap_hub".to_string()),

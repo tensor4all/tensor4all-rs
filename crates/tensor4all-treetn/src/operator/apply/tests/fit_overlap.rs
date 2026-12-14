@@ -68,7 +68,7 @@ fn random_chain_operator<T: RandomScalar>(
             },
         );
     }
-    LinearOperator::new(mpo, input_mapping, output_mapping)
+    LinearOperator::new(mpo, input_mapping, output_mapping).unwrap()
 }
 
 /// Fit with a capped bond so that `y != A x`, then compare the returned

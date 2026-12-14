@@ -347,7 +347,7 @@ fn momentum_operator(
                 },
             );
         }
-        Ok(LinearOperator::new(op.mpo().clone(), inputs, outs))
+        Ok(LinearOperator::new(op.mpo().clone(), inputs, outs)?)
     };
     let operators = match topology {
         "tt_nblock" => {

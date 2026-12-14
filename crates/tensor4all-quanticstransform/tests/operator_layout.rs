@@ -17,7 +17,7 @@ use tensor4all_quanticstransform::{
     QuanticsOperator, QuanticsTransformError, TriangleType,
 };
 use tensor4all_simplett::{tensor3_zeros, SimpleTensorTrain, Tensor3Ops};
-use tensor4all_treetn::LinearOperator;
+use tensor4all_treetn::{LinearOperator, TreeTNOperationError};
 
 const TOLERANCE: f64 = 1e-10;
 
@@ -168,8 +168,12 @@ fn fourier_multiaxis_layout_rejects_what_the_constructor_rejects() {
 }
 
 /// Multiply the output leg of `node` by `diag(1, -1)`, an MPO edit made with
-/// the operator's public tensors and mappings.
-fn sign_output_node(operator: &QuanticsOperator, node: usize) -> QuanticsOperator {
+/// the operator's public tensors and mappings; the rebuilt operator goes
+/// through the checked constructor.
+fn sign_output_node(
+    operator: &QuanticsOperator,
+    node: usize,
+) -> Result<QuanticsOperator, TreeTNOperationError> {
     let output = operator
         .get_output_mapping(&node)
         .unwrap()
@@ -201,7 +205,8 @@ fn sign_output_node(operator: &QuanticsOperator, node: usize) -> QuanticsOperato
 }
 
 #[test]
-fn sign_on_reported_least_significant_fourier_output_matches_signed_dft() {
+fn sign_on_reported_least_significant_fourier_output_matches_signed_dft(
+) -> Result<(), TreeTNOperationError> {
     let r = 4;
     let layout = quantics_fourier_layout(r);
     let lsb = AxisBit {
@@ -210,11 +215,12 @@ fn sign_on_reported_least_significant_fourier_output_matches_signed_dft() {
     };
     let node = layout.iter().position(|node| node.output == [lsb]).unwrap();
     let operator = quantics_fourier_operator(r, FourierOptions::forward()).unwrap();
-    let signed = sign_output_node(&operator, node);
+    let signed = sign_output_node(&operator, node)?;
     assert_layout(&signed, &layout, |y, x| {
         let sign = if y[0] & 1 == 1 { -1.0 } else { 1.0 };
         dft(y, x, &[r], -1.0, true) * sign
     });
+    Ok(())
 }
 
 fn product_qtt(values: &[[f64; 2]]) -> SimpleTensorTrain<Complex64> {

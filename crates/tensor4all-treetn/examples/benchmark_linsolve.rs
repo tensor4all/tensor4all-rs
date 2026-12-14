@@ -221,7 +221,7 @@ fn main() -> anyhow::Result<()> {
         .with_max_bond_dim(max_bond_dim)
         .with_svd_policy(tensor4all_core::SvdTruncationPolicy::new(rtol));
     let linop_for_rhs =
-        LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone());
+        LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone())?;
     let rhs = apply_linear_operator(&linop_for_rhs, &x_true, apply_opts)?;
 
     let center = "site0".to_string();
@@ -241,7 +241,8 @@ fn main() -> anyhow::Result<()> {
         .with_coefficients(a0, a1);
 
     let compute_rel_residual = |x: &TreeTN<IdxTensor, String>| -> anyhow::Result<f64> {
-        let linop = LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone());
+        let linop =
+            LinearOperator::new(mpo.clone(), input_mapping.clone(), output_mapping.clone())?;
         let ax = apply_linear_operator(&linop, x, ApplyOptions::default())?;
 
         let ax_full = ax.contract_to_tensor()?;

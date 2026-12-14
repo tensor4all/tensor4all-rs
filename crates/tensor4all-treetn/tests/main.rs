@@ -28,6 +28,8 @@ mod linsolve;
 mod linsolve_local_solver;
 mod linsolve_mpo_xb;
 mod linsolve_one_site;
+mod operator_mappings;
+mod operator_placement;
 mod ops;
 mod random_rng_stream;
 mod randomized_factorization;
