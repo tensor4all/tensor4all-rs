@@ -891,6 +891,75 @@ where
         }
     }
 
+    /// Edit the operator's MPO and check the index mappings against the result.
+    ///
+    /// The operator is consumed: `f` receives its MPO by value and returns the
+    /// edited MPO, which must still serve every input and output mapping (the
+    /// check of [`Self::new_multi`]). The mappings themselves cannot be edited
+    /// here; [`Self::transpose`] and [`Self::rename_nodes`] change them. Use it to
+    /// scale an operator, conjugate its tensors, or change one site tensor.
+    ///
+    /// On any error no operator is returned, so an operator whose mappings its
+    /// MPO cannot serve never exists. Clone the operator first to keep the
+    /// original.
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The edit. It may fail with any error convertible to
+    ///   [`anyhow::Error`], for example [`TreeTNOperationError`] or
+    ///   `anyhow::Error` itself.
+    ///
+    /// # Returns
+    ///
+    /// The operator with the edited MPO and its original mappings.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `f`: as it was when `f` returned a
+    /// [`TreeTNOperationError`], otherwise as [`TreeTNOperationError::Operation`]
+    /// with `f`'s error in the source chain. Returns the mapping errors of
+    /// [`Self::new_multi`] when the edited MPO no longer serves a mapping, for
+    /// example after `f` renamed a node or a mapped internal index.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    /// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorIndex};
+    /// use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN};
+    ///
+    /// let site = DynIndex::new_dyn(2);
+    /// let (s_in, s_out) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// let tensor = IdxTensor::from_dense(vec![s_in.clone(), s_out.clone()], vec![1.0, 2.0, 3.0, 4.0])?;
+    /// let mpo = TreeTN::<IdxTensor, usize>::from_tensors(vec![tensor], vec![0])?;
+    /// let input = HashMap::from([(0, IndexMapping { true_index: site.clone(), internal_index: s_in.clone() })]);
+    /// let output = HashMap::from([(0, IndexMapping { true_index: site, internal_index: s_out })]);
+    /// let operator = LinearOperator::new(mpo, input, output)?;
+    ///
+    /// // Scale the operator by -2.
+    /// let scaled = operator.clone().map_mpo(|mpo| mpo.scale(AnyScalar::new_real(-2.0)))?;
+    /// let expected = operator.mpo().to_dense()?.scale(AnyScalar::new_real(-2.0))?;
+    /// assert!(scaled.mpo().to_dense()?.sub(&expected)?.maxabs()? < 1e-12);
+    ///
+    /// // An edit that drops a mapped internal index returns no operator.
+    /// let renamed = operator.map_mpo(|mpo| mpo.replaceind(&s_in, &DynIndex::new_dyn(2)));
+    /// assert!(renamed.is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn map_mpo<F, E>(self, f: F) -> std::result::Result<Self, TreeTNOperationError>
+    where
+        F: FnOnce(TreeTN<T, V>) -> std::result::Result<TreeTN<T, V>, E>,
+        E: Into<anyhow::Error>,
+    {
+        let Self {
+            mpo,
+            input_mapping,
+            output_mapping,
+        } = self;
+        let mpo = f(mpo).map_err(|error| TreeTNOperationError::from(error.into()))?;
+        Self::new_multi(mpo, input_mapping, output_mapping)
+    }
+
     /// Restructure the internal MPO while preserving input and output mappings.
     ///
     /// This is the operator-level counterpart of [`TreeTN::restructure_to`].
