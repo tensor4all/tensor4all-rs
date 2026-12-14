@@ -1343,7 +1343,7 @@ fn same_index_multiset(left: &[DynIndex], right: &[DynIndex]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let mut counts: std::collections::HashMap<&DynIndex, isize> = std::collections::HashMap::new();
+    let mut counts: rustc_hash::FxHashMap<&DynIndex, isize> = rustc_hash::FxHashMap::default();
     for index in left {
         *counts.entry(index).or_insert(0) += 1;
     }

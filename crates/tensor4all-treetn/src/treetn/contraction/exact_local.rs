@@ -118,7 +118,7 @@ fn prepare_local_exact<T, V>(
     b: &TreeTN<T, V>,
     center: &V,
     topology: ContractionTopology,
-) -> std::result::Result<HashSet<V>, TreeTNOperationError>
+) -> std::result::Result<FxHashSet<V>, TreeTNOperationError>
 where
     T: TensorLike,
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
@@ -132,7 +132,7 @@ where
         )));
     }
     let (b_indices, b_nodes) = b.all_site_indices()?;
-    let b_sites: HashMap<_, _> = b_indices.into_iter().zip(b_nodes).collect();
+    let b_sites: FxHashMap<_, _> = b_indices.into_iter().zip(b_nodes).collect();
     let (a_indices, a_nodes) = a.all_site_indices()?;
     for (index, node) in a_indices.into_iter().zip(a_nodes) {
         // Full conjugate identity pairs directed bra/ket indices; undirected
@@ -283,8 +283,8 @@ where
 }
 
 pub(super) fn distinct_site_spaces<I: IndexLike>(
-    a: Option<&HashSet<I>>,
-    b: Option<&HashSet<I>>,
+    a: Option<&std::collections::HashSet<I>>,
+    b: Option<&std::collections::HashSet<I>>,
 ) -> bool {
     match (a, b) {
         (None, _) => false,
@@ -306,7 +306,7 @@ pub(super) fn checked_product_bond_dimension(
 }
 
 /// Nodes with surviving local axes, using full contractable index identities.
-pub(super) fn output_site_nodes<T, V>(a: &TreeTN<T, V>, b: &TreeTN<T, V>) -> HashSet<V>
+pub(super) fn output_site_nodes<T, V>(a: &TreeTN<T, V>, b: &TreeTN<T, V>) -> FxHashSet<V>
 where
     T: TensorLike,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
@@ -335,8 +335,8 @@ pub(super) fn output_nodes<T, V>(
     center: &V,
     topology: ContractionTopology,
     chain: Option<&[V]>,
-    mut retained: HashSet<V>,
-) -> Result<HashSet<V>>
+    mut retained: FxHashSet<V>,
+) -> Result<FxHashSet<V>>
 where
     T: TensorLike,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
@@ -346,7 +346,7 @@ where
     }
     if let Some(chain) = chain.filter(|chain| chain.len() >= 2) {
         let n = chain.len();
-        let mut emitted = HashSet::with_capacity(n);
+        let mut emitted = FxHashSet::with_capacity_and_hasher(n, Default::default());
         let mut has_left_bond = false;
         for node in &chain[..n - 2] {
             has_left_bond |= retained.contains(node);
@@ -379,7 +379,7 @@ where
 fn prune_to_nodes<T, V>(
     mut tree: TreeTN<T, V>,
     center: &V,
-    retained: &HashSet<V>,
+    retained: &FxHashSet<V>,
     mut contract_pair: impl FnMut(&T, &T) -> Result<T>,
 ) -> Result<TreeTN<T, V>>
 where
@@ -402,7 +402,7 @@ where
         .edges_to_canonicalize_by_names(root)
         .ok_or_else(|| anyhow::anyhow!("exact cleanup root is absent"))?;
     let names = tree.node_names();
-    let mut tensors: HashMap<_, _> = names
+    let mut tensors: FxHashMap<_, _> = names
         .iter()
         .map(|name| {
             // INVARIANT: traversal and node names were captured above; this
@@ -459,7 +459,8 @@ where
     let mut node_names = state.node_names();
     node_names.sort();
 
-    let mut tensors_by_node: HashMap<V, T> = HashMap::with_capacity(node_names.len());
+    let mut tensors_by_node: FxHashMap<V, T> =
+        FxHashMap::with_capacity_and_hasher(node_names.len(), Default::default());
     for node in &node_names {
         let state_node = state.node_index(node).ok_or_else(|| {
             anyhow::anyhow!("contract_local_exact: missing state node {:?}", node)

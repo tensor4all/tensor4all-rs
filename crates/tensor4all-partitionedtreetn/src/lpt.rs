@@ -7,7 +7,7 @@
 //! and first-error ordering. Single-lane calls (`lane_count <= 1`) bypass
 //! reordering and follow the existing canonical path unchanged.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -93,7 +93,7 @@ pub(crate) struct PartitionCostLookup<'a, V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    data: &'a HashMap<Projector, SubDomainTreeTN<V>>,
+    data: &'a FxHashMap<Projector, SubDomainTreeTN<V>>,
     fallback: Option<(Vec<&'a SubDomainTreeTN<V>>, ProjectorIndex)>,
 }
 
@@ -101,7 +101,10 @@ impl<'a, V> PartitionCostLookup<'a, V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    pub(crate) fn new(data: &'a HashMap<Projector, SubDomainTreeTN<V>>, needs_index: bool) -> Self {
+    pub(crate) fn new(
+        data: &'a FxHashMap<Projector, SubDomainTreeTN<V>>,
+        needs_index: bool,
+    ) -> Self {
         let fallback = if needs_index {
             let patches: Vec<&'a SubDomainTreeTN<V>> = data.values().collect();
             let projectors: Vec<&Projector> = patches.iter().map(|p| p.projector()).collect();

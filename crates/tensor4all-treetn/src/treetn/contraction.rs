@@ -41,7 +41,7 @@ use crate::error::TreeTNOperationError;
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::Hash;
 
 use anyhow::{Context, Result};
@@ -195,7 +195,7 @@ fn sum_out_identity_legs<T: TensorLike>(
 /// pairs per node.
 ///
 /// Empty for every other contract caller.
-pub(crate) type IdentityNodes<I, V> = HashMap<V, Vec<(I, I)>>;
+pub(crate) type IdentityNodes<I, V> = std::collections::HashMap<V, Vec<(I, I)>>;
 
 fn zipup_factorize_options(
     alg: FactorizeAlg,
@@ -1422,7 +1422,7 @@ where
         let edges = self.site_index_network.edges_to_canonicalize(None, root);
 
         // Initialize with original tensors
-        let mut tensors: HashMap<NodeIndex, T> = self
+        let mut tensors: FxHashMap<NodeIndex, T> = self
             .graph
             .graph()
             .node_indices()
@@ -1934,7 +1934,7 @@ where
                 _ => leaves.factorize(tensor, left, options),
             };
         let mut remainder: Option<T> = None;
-        let mut result_tensors: HashMap<V, T> = HashMap::new();
+        let mut result_tensors: FxHashMap<V, T> = FxHashMap::default();
         let mut result_bonds: Vec<Option<T::Index>> = vec![None; node_count - 1];
 
         // Contract and factorize all but the final two sites. The multi-tensor
@@ -2059,7 +2059,7 @@ where
                 .context("contract_zipup: final operand contraction failed")?
         };
         let final_indices = final_block.external_indices();
-        let last_sites: HashSet<T::Index> = tn_a
+        let last_sites: FxHashSet<T::Index> = tn_a
             .site_space(last)
             .into_iter()
             .flatten()
@@ -2396,15 +2396,15 @@ where
         }
 
         // 5. Initialize intermediate tensors storage: HashMap<node_name, Vec<intermediate_tensor>>
-        let mut intermediate_tensors: HashMap<V, Vec<T>> = HashMap::new();
+        let mut intermediate_tensors: FxHashMap<V, Vec<T>> = FxHashMap::default();
 
         // Identity bonds of skipped nodes, per parent: nothing will contract the
         // parent's copy of such a bond, so it is summed out when the parent is
         // processed instead of surviving as a stray leg of the result.
-        let mut orphan_identity_legs: HashMap<V, Vec<T::Index>> = HashMap::new();
+        let mut orphan_identity_legs: FxHashMap<V, Vec<T::Index>> = FxHashMap::default();
 
         // 6. Initialize result tensors: HashMap<node_name, tensor>
-        let mut result_tensors: HashMap<V, T> = HashMap::new();
+        let mut result_tensors: FxHashMap<V, T> = FxHashMap::default();
 
         // 7. Determine which nodes are leaves (for processing logic)
         let root_name = center.clone();
@@ -2436,7 +2436,7 @@ where
                 identity_nodes,
             )
         } else {
-            HashSet::new()
+            std::collections::HashSet::new()
         };
 
         // 8. Process edges from leaves towards root
@@ -2913,7 +2913,7 @@ where
         }
 
         // Validate all canonical_region nodes exist and convert to NodeIndex
-        let mut center_indices = HashSet::new();
+        let mut center_indices = std::collections::HashSet::new();
         for c in &self.canonical_region {
             let idx = self
                 .graph
@@ -2937,7 +2937,7 @@ where
             .edges_to_canonicalize_to_region(&center_indices);
 
         // Build a set of expected (bond, expected_direction) pairs
-        let mut expected_directions: HashMap<T::Index, V> = HashMap::new();
+        let mut expected_directions: FxHashMap<T::Index, V> = FxHashMap::default();
         for (src, dst) in expected_edges.iter() {
             // Find the edge between src and dst
             let edge = self
@@ -2993,7 +2993,7 @@ where
 
         // Verify no unexpected bond ortho_towards entries
         // (site index ortho_towards are allowed even if not in expected_directions)
-        let bond_indices: HashSet<T::Index> = self
+        let bond_indices: FxHashSet<T::Index> = self
             .graph
             .graph()
             .edge_indices()
@@ -3122,7 +3122,7 @@ fn find_common_indices<T: TensorLike>(a: &T, b: &T) -> Vec<T::Index>
 where
     T::Index: Eq + std::hash::Hash,
 {
-    let a_indices: HashSet<_> = a.external_indices().into_iter().collect();
+    let a_indices: FxHashSet<_> = a.external_indices().into_iter().collect();
     b.external_indices()
         .into_iter()
         .filter(|i| a_indices.contains(i))
@@ -4525,9 +4525,9 @@ where
     // Build topology using full indices (not positions).
     // Consider site indices from BOTH tn_a and tn_b, since the contracted result
     // may contain indices from either network (non-contracted ones remain).
-    let mut nodes: HashMap<V, Vec<T::Index>> = HashMap::new();
+    let mut nodes: std::collections::HashMap<V, Vec<T::Index>> = std::collections::HashMap::new();
     let contracted_indices = contracted_tensor.external_indices();
-    let contracted_index_set: HashSet<_> = contracted_indices.iter().cloned().collect();
+    let contracted_index_set: FxHashSet<_> = contracted_indices.iter().cloned().collect();
 
     // Collect node names in sorted order for deterministic assignment
     let mut node_names: Vec<_> = tn_a.node_names();

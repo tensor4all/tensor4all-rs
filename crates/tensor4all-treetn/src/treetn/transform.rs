@@ -5,7 +5,7 @@
 //! - [`split_to`](TreeTN::split_to): Split nodes to match a target structure
 
 use crate::error::TreeTNOperationError;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::Hash;
 
 use anyhow::{Context, Result};
@@ -19,7 +19,7 @@ use super::TreeTN;
 use crate::options::SplitOptions;
 use crate::site_index_network::SiteIndexNetwork;
 
-type SplitBoundaryIndices<V, TargetV, I> = HashMap<V, HashMap<TargetV, HashSet<I>>>;
+type SplitBoundaryIndices<V, TargetV, I> = FxHashMap<V, FxHashMap<TargetV, FxHashSet<I>>>;
 
 /// Compute the Steiner tree in the full graph spanning a set of terminal nodes.
 ///
@@ -27,14 +27,14 @@ type SplitBoundaryIndices<V, TargetV, I> = HashMap<V, HashMap<TargetV, HashSet<I
 /// from one terminal node to every other terminal node.
 pub(super) fn steiner_tree_indices<T: TensorLike>(
     graph: &StableGraph<T, T::Index, petgraph::Undirected>,
-    terminals: &HashSet<NodeIndex>,
-) -> HashSet<NodeIndex> {
+    terminals: &FxHashSet<NodeIndex>,
+) -> FxHashSet<NodeIndex> {
     if terminals.len() <= 1 {
         return terminals.clone();
     }
     let terms: Vec<NodeIndex> = terminals.iter().copied().collect();
     let root = terms[0];
-    let mut result = HashSet::new();
+    let mut result = FxHashSet::default();
     result.insert(root);
     for &term in &terms[1..] {
         if let Some((_, path)) =
@@ -61,8 +61,8 @@ where
 }
 
 pub(super) fn choose_site_free_absorption_target<NodeName>(
-    neighbor_targets: &HashSet<NodeName>,
-    target_edges: &HashSet<(NodeName, NodeName)>,
+    neighbor_targets: &FxHashSet<NodeName>,
+    target_edges: &FxHashSet<(NodeName, NodeName)>,
 ) -> Option<NodeName>
 where
     NodeName: Clone + Hash + Eq + Ord,
@@ -84,7 +84,7 @@ where
 /// DFS restricted to edges where both endpoints are in `nodes`.
 fn is_connected_subset_on_graph<T: TensorLike>(
     graph: &StableGraph<T, T::Index, petgraph::Undirected>,
-    nodes: &HashSet<NodeIndex>,
+    nodes: &FxHashSet<NodeIndex>,
 ) -> bool {
     if nodes.is_empty() || nodes.len() == 1 {
         return true;
@@ -92,7 +92,7 @@ fn is_connected_subset_on_graph<T: TensorLike>(
     let Some(&start) = nodes.iter().next() else {
         return true;
     };
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut stack = vec![start];
     seen.insert(start);
     while let Some(v) = stack.pop() {
@@ -170,7 +170,7 @@ where
         TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     {
         // Step 1: Build a mapping from site index to current node name
-        let mut site_to_current_node: HashMap<T::Index, V> = HashMap::new();
+        let mut site_to_current_node: FxHashMap<T::Index, V> = FxHashMap::default();
         for current_node_name in self.node_names() {
             if let Some(site_space) = self.site_space(&current_node_name) {
                 for site_idx in site_space {
@@ -181,14 +181,14 @@ where
 
         // Step 2: For each target node, find which current nodes should be merged
         // Map: target node name -> set of current node names
-        let mut target_to_current: HashMap<TargetV, HashSet<V>> = HashMap::new();
+        let mut target_to_current: FxHashMap<TargetV, FxHashSet<V>> = FxHashMap::default();
 
         for target_node_name in target.node_names() {
             let target_site_space = target.site_space(target_node_name).ok_or_else(|| {
                 anyhow::anyhow!("Target node {:?} has no site space", target_node_name)
             })?;
 
-            let mut current_nodes_for_target: HashSet<V> = HashSet::new();
+            let mut current_nodes_for_target: FxHashSet<V> = FxHashSet::default();
             for target_site_idx in target_site_space {
                 if let Some(current_node) = site_to_current_node.get(target_site_idx) {
                     current_nodes_for_target.insert(current_node.clone());
@@ -209,7 +209,7 @@ where
         }
 
         // Step 3: Validate that every current node maps to exactly one target node
-        let mut current_to_target: HashMap<V, TargetV> = HashMap::new();
+        let mut current_to_target: FxHashMap<V, TargetV> = FxHashMap::default();
         for (target_name, current_nodes) in &target_to_current {
             for current_node in current_nodes {
                 if let Some(existing_target) = current_to_target.get(current_node) {
@@ -250,7 +250,7 @@ where
         // (nodes without site indices that serve as connectors between site-bearing members).
         let g = self.graph.graph();
         for current_nodes in target_to_current.values_mut() {
-            let seed_indices: HashSet<NodeIndex> = current_nodes
+            let seed_indices: FxHashSet<NodeIndex> = current_nodes
                 .iter()
                 .filter_map(|name| self.graph.node_index(name))
                 .collect();
@@ -273,11 +273,11 @@ where
         // target group, or into an adjacent target group that preserves all
         // requested quotient edges. These nodes carry only gauge/internal
         // factors; dropping them would change values.
-        let target_edges: HashSet<_> = target
+        let target_edges: FxHashSet<_> = target
             .edges()
             .map(|(left, right)| canonical_node_pair(&left, &right))
             .collect();
-        let mut current_to_target = HashMap::<V, TargetV>::new();
+        let mut current_to_target = FxHashMap::<V, TargetV>::default();
         for (target_name, current_nodes) in &target_to_current {
             for current_node in current_nodes {
                 current_to_target.insert(current_node.clone(), target_name.clone());
@@ -294,7 +294,7 @@ where
                     continue;
                 }
 
-                let neighbor_targets: HashSet<TargetV> = self
+                let neighbor_targets: FxHashSet<TargetV> = self
                     .site_index_network
                     .neighbors(&current_name)
                     .filter_map(|neighbor| current_to_target.get(&neighbor).cloned())
@@ -320,7 +320,7 @@ where
         }
 
         // Step 5: For each target node, contract all its current nodes into one tensor
-        let mut result_tensors: HashMap<TargetV, T> = HashMap::new();
+        let mut result_tensors: FxHashMap<TargetV, T> = FxHashMap::default();
 
         for (target_name, current_nodes) in &target_to_current {
             let contracted = self
@@ -361,7 +361,7 @@ where
     /// keeping external bonds and site indices.
     fn contract_node_group(
         &self,
-        nodes: &HashSet<V>,
+        nodes: &FxHashSet<V>,
         contract_pair: &mut impl FnMut(&T, &T) -> Result<T>,
     ) -> Result<T>
     where
@@ -372,7 +372,7 @@ where
         }
 
         // Convert node names to NodeIndex
-        let node_indices: HashSet<NodeIndex> = nodes
+        let node_indices: FxHashSet<NodeIndex> = nodes
             .iter()
             .filter_map(|name| self.graph.node_index(name))
             .collect();
@@ -413,7 +413,7 @@ where
         // equivalent to the post-order list alone: the post-order gives the
         // contraction sequence, while parents orient each edge for the
         // einsum pairing.
-        let mut parent: HashMap<NodeIndex, NodeIndex> = HashMap::new();
+        let mut parent: FxHashMap<NodeIndex, NodeIndex> = FxHashMap::default();
         let mut bfs = petgraph::visit::Bfs::new(g, root_idx);
         while let Some(node) = bfs.next(g) {
             for neighbor in g.neighbors(node) {
@@ -436,7 +436,7 @@ where
             .collect();
 
         // Initialize with cloned tensors
-        let mut tensors: HashMap<NodeIndex, T> = node_indices
+        let mut tensors: FxHashMap<NodeIndex, T> = node_indices
             .iter()
             .filter_map(|&idx| self.tensor(idx).cloned().map(|t| (idx, t)))
             .collect();
@@ -553,7 +553,7 @@ where
         ) -> std::result::Result<TreeTN<T, TargetV>, TreeTNOperationError>,
     {
         // Step 1: Build mapping from site index to target node name
-        let mut site_to_target: HashMap<T::Index, TargetV> = HashMap::new();
+        let mut site_to_target: FxHashMap<T::Index, TargetV> = FxHashMap::default();
         for target_node_name in target.node_names() {
             if let Some(site_space) = target.site_space(target_node_name) {
                 for site_idx in site_space {
@@ -562,7 +562,7 @@ where
             }
         }
 
-        let mut site_to_current: HashMap<T::Index, V> = HashMap::new();
+        let mut site_to_current: FxHashMap<T::Index, V> = FxHashMap::default();
         for current_node_name in self.node_names() {
             let site_space = self.site_space(&current_node_name).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -575,7 +575,7 @@ where
             }
         }
 
-        let mut target_to_current: HashMap<TargetV, V> = HashMap::new();
+        let mut target_to_current: FxHashMap<TargetV, V> = FxHashMap::default();
         for target_node_name in target.node_names() {
             let site_space = target.site_space(target_node_name).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -583,7 +583,7 @@ where
                     target_node_name
                 )
             })?;
-            let current_names: HashSet<_> = site_space
+            let current_names: FxHashSet<_> = site_space
                 .iter()
                 .map(|site_idx| {
                     site_to_current.get(site_idx).cloned().ok_or_else(|| {
@@ -610,7 +610,7 @@ where
         }
 
         let boundary_indices = if target.edge_count() == 0 {
-            HashMap::new()
+            FxHashMap::default()
         } else {
             self.split_boundary_indices_by_target(target, &target_to_current)
                 .context("split_to: assign current bonds to target boundary fragments")?
@@ -618,10 +618,10 @@ where
 
         // Step 2: For each current node, determine which target nodes it maps to
         // and validate the mapping
-        let mut current_to_targets: HashMap<V, HashSet<TargetV>> = HashMap::new();
+        let mut current_to_targets: FxHashMap<V, FxHashSet<TargetV>> = FxHashMap::default();
         for current_node_name in self.node_names() {
             if let Some(site_space) = self.site_space(&current_node_name) {
-                let mut targets_for_node: HashSet<TargetV> = HashSet::new();
+                let mut targets_for_node: FxHashSet<TargetV> = FxHashSet::default();
                 for site_idx in site_space {
                     if let Some(target_name) = site_to_target.get(site_idx) {
                         targets_for_node.insert(target_name.clone());
@@ -736,12 +736,12 @@ where
     fn split_boundary_indices_by_target<TargetV>(
         &self,
         target: &SiteIndexNetwork<TargetV, T::Index>,
-        target_to_current: &HashMap<TargetV, V>,
+        target_to_current: &FxHashMap<TargetV, V>,
     ) -> Result<SplitBoundaryIndices<V, TargetV, T::Index>>
     where
         TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     {
-        let mut boundary_indices: SplitBoundaryIndices<V, TargetV, T::Index> = HashMap::new();
+        let mut boundary_indices: SplitBoundaryIndices<V, TargetV, T::Index> = FxHashMap::default();
 
         for edge in self.graph.graph().edge_indices() {
             let (node_a, node_b) = self.graph.graph().edge_endpoints(edge).ok_or_else(|| {
@@ -814,8 +814,8 @@ where
     fn split_tensor_for_targets_with<TargetV, Factorize>(
         &self,
         tensor: &T,
-        site_to_target: &HashMap<T::Index, TargetV>,
-        boundary_indices: Option<&HashMap<TargetV, HashSet<T::Index>>>,
+        site_to_target: &FxHashMap<T::Index, TargetV>,
+        boundary_indices: Option<&FxHashMap<TargetV, FxHashSet<T::Index>>>,
         fragment_target: &SiteIndexNetwork<TargetV, T::Index>,
         factorize: &mut Factorize,
     ) -> Result<Vec<(TargetV, T)>>
@@ -828,7 +828,7 @@ where
         ) -> Result<tensor4all_core::FactorizeResult<T>>,
     {
         // Group tensor's site indices by their target node
-        let mut partition: HashMap<TargetV, HashSet<T::Index>> = HashMap::new();
+        let mut partition: FxHashMap<TargetV, FxHashSet<T::Index>> = FxHashMap::default();
         for idx in tensor.external_indices() {
             if let Some(target_name) = site_to_target.get(&idx) {
                 partition
@@ -838,7 +838,7 @@ where
             }
         }
         if let Some(boundary_indices) = boundary_indices {
-            let tensor_index_set: HashSet<_> = tensor.external_indices().into_iter().collect();
+            let tensor_index_set: FxHashSet<_> = tensor.external_indices().into_iter().collect();
             for (target_name, indices) in boundary_indices {
                 let target_partition = partition.entry(target_name.clone()).or_default();
                 for index in indices {
@@ -909,7 +909,7 @@ where
 
         // Build children_by_parent from target edges. The endpoint closer to
         // the root (higher position in post-order) is the parent.
-        let mut children_by_parent: HashMap<TargetV, Vec<TargetV>> = HashMap::new();
+        let mut children_by_parent: FxHashMap<TargetV, Vec<TargetV>> = FxHashMap::default();
         for (ref parent_name, ref child_name) in fragment_target.edges() {
             let pos_a = traversal
                 .iter()
@@ -945,7 +945,7 @@ where
         // Process nodes in post-order (skip root — it gets the remaining tensor)
         let mut remaining_tensor = tensor.clone();
         let mut result: Vec<(TargetV, T)> = Vec::new();
-        let mut child_bonds: HashMap<TargetV, T::Index> = HashMap::new();
+        let mut child_bonds: FxHashMap<TargetV, T::Index> = FxHashMap::default();
 
         for node in traversal.iter().take(traversal.len() - 1) {
             let node_indices = partition.get(node).cloned().unwrap_or_default();
@@ -1017,7 +1017,7 @@ where
     fn split_tensor_for_targets_sequential_with<TargetV, Factorize>(
         &self,
         tensor: &T,
-        partition: &HashMap<TargetV, HashSet<T::Index>>,
+        partition: &FxHashMap<TargetV, FxHashSet<T::Index>>,
         target_names: &[TargetV],
         factorize: &mut Factorize,
     ) -> Result<Vec<(TargetV, T)>>
@@ -1079,7 +1079,7 @@ where
 /// belong to a given current node, preserving edges between them.
 fn build_fragment_sub_target<TargetV, I>(
     target: &SiteIndexNetwork<TargetV, I>,
-    fragment_names: &HashSet<TargetV>,
+    fragment_names: &FxHashSet<TargetV>,
 ) -> Result<SiteIndexNetwork<TargetV, I>>
 where
     TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,

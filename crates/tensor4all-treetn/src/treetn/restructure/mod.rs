@@ -13,7 +13,7 @@
 //! subsequent swap/move phase may still remain staged behind placeholder
 //! errors.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::Hash;
 
 use crate::named_graph::NamedGraph;
@@ -49,10 +49,10 @@ where
     FuseOnly,
     SplitOnly,
     SwapOnly {
-        target_assignment: HashMap<I, CurrentV>,
+        target_assignment: FxHashMap<I, CurrentV>,
     },
     SwapThenFuse {
-        target_assignment: HashMap<I, CurrentV>,
+        target_assignment: FxHashMap<I, CurrentV>,
     },
     SplitThenFuse {
         split_target: Box<SplitThenFuseTarget<CurrentV, TargetV, I>>,
@@ -71,13 +71,13 @@ where
 
 fn collect_site_targets<T, TargetV>(
     target: &SiteIndexNetwork<TargetV, T::Index>,
-) -> Result<HashMap<T::Index, TargetV>>
+) -> Result<FxHashMap<T::Index, TargetV>>
 where
     T: TensorLike,
     TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
 {
-    let mut site_to_target = HashMap::new();
+    let mut site_to_target = FxHashMap::default();
     for target_node_name in target.node_names() {
         let site_space = target.site_space(target_node_name).ok_or_else(|| {
             anyhow::anyhow!(
@@ -102,13 +102,13 @@ where
 
 fn collect_current_site_indices<T, CurrentV>(
     current: &SiteIndexNetwork<CurrentV, T::Index>,
-) -> Result<HashSet<T::Index>>
+) -> Result<FxHashSet<T::Index>>
 where
     T: TensorLike,
     CurrentV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
 {
-    let mut site_indices = HashSet::new();
+    let mut site_indices = FxHashSet::default();
     for current_node_name in current.node_names() {
         let site_space = current.site_space(current_node_name).ok_or_else(|| {
             anyhow::anyhow!(
@@ -125,7 +125,7 @@ where
 
 fn current_nodes_map_uniquely_to_targets<T, CurrentV, TargetV>(
     current: &SiteIndexNetwork<CurrentV, T::Index>,
-    site_to_target: &HashMap<T::Index, TargetV>,
+    site_to_target: &FxHashMap<T::Index, TargetV>,
 ) -> Result<bool>
 where
     T: TensorLike,
@@ -140,7 +140,7 @@ where
                 current_node_name
             )
         })?;
-        let target_names: HashSet<_> = site_space
+        let target_names: FxHashSet<_> = site_space
             .iter()
             .map(|site_idx| {
                 site_to_target
@@ -163,13 +163,13 @@ where
 
 fn collect_site_currents<T, CurrentV>(
     current: &SiteIndexNetwork<CurrentV, T::Index>,
-) -> Result<HashMap<T::Index, CurrentV>>
+) -> Result<FxHashMap<T::Index, CurrentV>>
 where
     T: TensorLike,
     CurrentV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
 {
-    let mut site_to_current = HashMap::new();
+    let mut site_to_current = FxHashMap::default();
     for current_node_name in current.node_names() {
         let site_space = current.site_space(current_node_name).ok_or_else(|| {
             anyhow::anyhow!(
@@ -194,7 +194,7 @@ where
 
 fn target_nodes_map_uniquely_to_currents<T, CurrentV, TargetV>(
     target: &SiteIndexNetwork<TargetV, T::Index>,
-    site_to_current: &HashMap<T::Index, CurrentV>,
+    site_to_current: &FxHashMap<T::Index, CurrentV>,
 ) -> Result<bool>
 where
     T: TensorLike,
@@ -209,7 +209,7 @@ where
                 target_node_name
             )
         })?;
-        let current_names: HashSet<_> = site_space
+        let current_names: FxHashSet<_> = site_space
             .iter()
             .map(|site_idx| {
                 site_to_current
@@ -233,7 +233,7 @@ where
 fn target_nodes_span_connected_currents<T, CurrentV, TargetV>(
     current: &SiteIndexNetwork<CurrentV, T::Index>,
     target: &SiteIndexNetwork<TargetV, T::Index>,
-    site_to_current: &HashMap<T::Index, CurrentV>,
+    site_to_current: &FxHashMap<T::Index, CurrentV>,
     full_graph: &NamedGraph<CurrentV, T, T::Index>,
 ) -> Result<bool>
 where
@@ -249,7 +249,7 @@ where
                 target_node_name
             )
         })?;
-        let current_names: HashSet<CurrentV> = site_space
+        let current_names: FxHashSet<CurrentV> = site_space
             .iter()
             .map(|site_idx| {
                 site_to_current.get(site_idx).cloned().ok_or_else(|| {
@@ -263,7 +263,7 @@ where
         // Check connectivity through the full graph. Nodes that are connected
         // through internal nodes (nodes with empty site space) are considered
         // connected — those internals will be pulled in during contraction.
-        let full_node_indices: HashSet<NodeIndex> = current_names
+        let full_node_indices: FxHashSet<NodeIndex> = current_names
             .iter()
             .filter_map(|n| full_graph.node_index(n))
             .collect();
@@ -300,15 +300,15 @@ where
 
 fn collect_shared_targets<T, CurrentV, TargetV>(
     target: &SiteIndexNetwork<TargetV, T::Index>,
-    site_to_current: &HashMap<T::Index, CurrentV>,
-) -> Result<HashSet<TargetV>>
+    site_to_current: &FxHashMap<T::Index, CurrentV>,
+) -> Result<FxHashSet<TargetV>>
 where
     T: TensorLike,
     CurrentV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
 {
-    let mut shared_targets = HashSet::new();
+    let mut shared_targets = FxHashSet::default();
     for target_node_name in target.node_names() {
         let site_space = target.site_space(target_node_name).ok_or_else(|| {
             anyhow::anyhow!(
@@ -316,7 +316,7 @@ where
                 target_node_name
             )
         })?;
-        let current_names: HashSet<_> = site_space
+        let current_names: FxHashSet<_> = site_space
             .iter()
             .map(|site_idx| {
                 site_to_current
@@ -340,8 +340,8 @@ where
 fn build_split_then_fuse_target<T, CurrentV, TargetV>(
     current: &SiteIndexNetwork<CurrentV, T::Index>,
     target: &SiteIndexNetwork<TargetV, T::Index>,
-    site_to_target: &HashMap<T::Index, TargetV>,
-    site_to_current: &HashMap<T::Index, CurrentV>,
+    site_to_target: &FxHashMap<T::Index, TargetV>,
+    site_to_current: &FxHashMap<T::Index, CurrentV>,
     full_graph: &NamedGraph<CurrentV, T, T::Index>,
 ) -> Result<Option<SplitThenFuseTarget<CurrentV, TargetV, T::Index>>>
 where
@@ -371,7 +371,7 @@ where
                 current_node_name
             )
         })?;
-        let mut fragments: HashMap<TargetV, HashSet<T::Index>> = HashMap::new();
+        let mut fragments: FxHashMap<TargetV, FxHashSet<T::Index>> = FxHashMap::default();
         for site_idx in site_space {
             let target_node_name = site_to_target.get(site_idx).cloned().ok_or_else(|| {
                 anyhow::anyhow!(
@@ -414,7 +414,9 @@ where
                         split_rank,
                         target: target_node_name,
                     },
-                    fragment_site_space,
+                    fragment_site_space
+                        .into_iter()
+                        .collect::<std::collections::HashSet<_>>(),
                 )
                 .map_err(anyhow::Error::msg)?;
         }
@@ -478,8 +480,8 @@ where
 fn build_path_swap_then_fuse_assignment<T, CurrentV, TargetV>(
     current: &SiteIndexNetwork<CurrentV, T::Index>,
     target: &SiteIndexNetwork<TargetV, T::Index>,
-    site_to_target: &HashMap<T::Index, TargetV>,
-) -> Result<Option<HashMap<T::Index, CurrentV>>>
+    site_to_target: &FxHashMap<T::Index, TargetV>,
+) -> Result<Option<FxHashMap<T::Index, CurrentV>>>
 where
     T: TensorLike,
     CurrentV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
@@ -495,7 +497,7 @@ where
         None => return Ok(None),
     };
 
-    let mut contributor_counts: HashMap<TargetV, usize> = HashMap::new();
+    let mut contributor_counts: FxHashMap<TargetV, usize> = FxHashMap::default();
     for current_node_name in &current_path {
         let site_space = current.site_space(current_node_name).ok_or_else(|| {
             anyhow::anyhow!(
@@ -536,7 +538,7 @@ where
         return Ok(None);
     }
 
-    let mut contiguous_blocks: HashMap<TargetV, Vec<CurrentV>> = HashMap::new();
+    let mut contiguous_blocks: FxHashMap<TargetV, Vec<CurrentV>> = FxHashMap::default();
     let mut cursor = 0usize;
     for target_node_name in &target_path {
         let block_len = *contributor_counts.get(target_node_name).unwrap_or(&0);
@@ -553,7 +555,7 @@ where
         return Ok(None);
     }
 
-    let mut target_assignment = HashMap::new();
+    let mut target_assignment = FxHashMap::default();
     for target_node_name in &target_path {
         let block = contiguous_blocks.get(target_node_name).ok_or_else(|| {
             anyhow::anyhow!(
@@ -605,7 +607,7 @@ fn rooted_signature<V>(
     topology: &NodeNameNetwork<V>,
     node: NodeIndex,
     parent: Option<NodeIndex>,
-    cache: &mut HashMap<(usize, Option<usize>), String>,
+    cache: &mut FxHashMap<(usize, Option<usize>), String>,
 ) -> String
 where
     V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
@@ -628,9 +630,9 @@ where
 
 #[derive(Default)]
 struct IsomorphicMatchState {
-    current_cache: HashMap<(usize, Option<usize>), String>,
-    target_cache: HashMap<(usize, Option<usize>), String>,
-    mapping: HashMap<NodeIndex, NodeIndex>,
+    current_cache: FxHashMap<(usize, Option<usize>), String>,
+    target_cache: FxHashMap<(usize, Option<usize>), String>,
+    mapping: FxHashMap<NodeIndex, NodeIndex>,
 }
 
 fn match_isomorphic_subtrees<CurrentV, TargetV>(
@@ -658,7 +660,7 @@ where
         return false;
     }
 
-    let mut current_groups: HashMap<String, Vec<NodeIndex>> = HashMap::new();
+    let mut current_groups: FxHashMap<String, Vec<NodeIndex>> = FxHashMap::default();
     for child in current_children {
         let signature = rooted_signature(
             current_topology,
@@ -669,7 +671,7 @@ where
         current_groups.entry(signature).or_default().push(child);
     }
 
-    let mut target_groups: HashMap<String, Vec<NodeIndex>> = HashMap::new();
+    let mut target_groups: FxHashMap<String, Vec<NodeIndex>> = FxHashMap::default();
     for child in target_children {
         let signature = rooted_signature(
             target_topology,
@@ -723,7 +725,7 @@ where
 fn match_tree_topologies<CurrentV, TargetV>(
     current_topology: &NodeNameNetwork<CurrentV>,
     target_topology: &NodeNameNetwork<TargetV>,
-) -> Option<HashMap<NodeIndex, NodeIndex>>
+) -> Option<FxHashMap<NodeIndex, NodeIndex>>
 where
     CurrentV: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
     TargetV: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
@@ -740,7 +742,7 @@ where
         .node_indices()
         .map(|node| {
             (
-                rooted_signature(current_topology, node, None, &mut HashMap::new()),
+                rooted_signature(current_topology, node, None, &mut FxHashMap::default()),
                 node,
             )
         })
@@ -752,7 +754,7 @@ where
         .node_indices()
         .map(|node| {
             (
-                rooted_signature(target_topology, node, None, &mut HashMap::new()),
+                rooted_signature(target_topology, node, None, &mut FxHashMap::default()),
                 node,
             )
         })
@@ -787,7 +789,7 @@ where
 fn build_swap_assignment<T, CurrentV, TargetV>(
     current: &SiteIndexNetwork<CurrentV, T::Index>,
     target: &SiteIndexNetwork<TargetV, T::Index>,
-) -> Result<Option<HashMap<T::Index, CurrentV>>>
+) -> Result<Option<FxHashMap<T::Index, CurrentV>>>
 where
     T: TensorLike,
     CurrentV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
@@ -799,7 +801,7 @@ where
         None => return Ok(None),
     };
 
-    let mut assignment = HashMap::new();
+    let mut assignment = FxHashMap::default();
     for target_node in target.graph().node_indices() {
         let target_name = target.node_name(target_node).ok_or_else(|| {
             anyhow::anyhow!(
@@ -836,7 +838,7 @@ where
 fn target_quotient_matches_topology<T, CurrentV, TargetV>(
     current: &SiteIndexNetwork<CurrentV, T::Index>,
     target: &SiteIndexNetwork<TargetV, T::Index>,
-    site_to_target: &HashMap<T::Index, TargetV>,
+    site_to_target: &FxHashMap<T::Index, TargetV>,
     full_graph: &NamedGraph<CurrentV, T, T::Index>,
 ) -> Result<bool>
 where
@@ -845,7 +847,7 @@ where
     TargetV: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
 {
-    let mut target_to_current: HashMap<TargetV, HashSet<CurrentV>> = HashMap::new();
+    let mut target_to_current: FxHashMap<TargetV, FxHashSet<CurrentV>> = FxHashMap::default();
     for current_node_name in current.node_names() {
         let site_space = current.site_space(current_node_name).ok_or_else(|| {
             anyhow::anyhow!(
@@ -857,7 +859,7 @@ where
             continue;
         }
 
-        let target_names: HashSet<_> = site_space
+        let target_names: FxHashSet<_> = site_space
             .iter()
             .map(|site_idx| {
                 site_to_target.get(site_idx).cloned().ok_or_else(|| {
@@ -884,7 +886,7 @@ where
     }
 
     for current_nodes in target_to_current.values_mut() {
-        let seed_indices: HashSet<_> = current_nodes
+        let seed_indices: FxHashSet<_> = current_nodes
             .iter()
             .filter_map(|name| full_graph.node_index(name))
             .collect();
@@ -904,7 +906,7 @@ where
         }
     }
 
-    let mut current_to_target: HashMap<CurrentV, TargetV> = HashMap::new();
+    let mut current_to_target: FxHashMap<CurrentV, TargetV> = FxHashMap::default();
     for (target_name, current_nodes) in &target_to_current {
         for current_node_name in current_nodes {
             if let Some(existing) =
@@ -917,7 +919,7 @@ where
         }
     }
 
-    let target_edges: HashSet<_> = target
+    let target_edges: FxHashSet<_> = target
         .edges()
         .map(|(left, right)| canonical_node_pair(&left, &right))
         .collect();
@@ -933,7 +935,7 @@ where
                 continue;
             }
 
-            let neighbor_targets: HashSet<TargetV> = current
+            let neighbor_targets: FxHashSet<TargetV> = current
                 .neighbors(current_node_name)
                 .filter_map(|neighbor| current_to_target.get(&neighbor).cloned())
                 .collect();
@@ -953,7 +955,7 @@ where
         }
     }
 
-    let mut quotient_edges = HashSet::new();
+    let mut quotient_edges = FxHashSet::default();
     for edge in full_graph.graph().edge_indices() {
         let Some((left_idx, right_idx)) = full_graph.graph().edge_endpoints(edge) else {
             continue;
@@ -1030,7 +1032,7 @@ where
     let site_to_target = collect_site_targets::<T, TargetV>(target)?;
     let site_to_current = collect_site_currents::<T, CurrentV>(current)?;
     let current_site_indices = collect_current_site_indices::<T, CurrentV>(current)?;
-    let target_site_indices: HashSet<_> = site_to_target.keys().cloned().collect();
+    let target_site_indices: FxHashSet<_> = site_to_target.keys().cloned().collect();
 
     if current_site_indices != target_site_indices {
         bail!("restructure_to: current and target must contain the same site indices");
@@ -1123,8 +1125,10 @@ where
         RestructurePlanKind::SplitOnly => tree.split_to(target, &options.split),
         RestructurePlanKind::SwapOnly { target_assignment } => {
             let mut working = clone_tree(tree)?;
+            let target_std: std::collections::HashMap<_, _> =
+                target_assignment.into_iter().collect();
             working
-                .swap_site_indices(&target_assignment, &options.swap)
+                .swap_site_indices(&target_std, &options.swap)
                 .context("restructure_to: swap phase")?;
             Ok(working
                 .fuse_to(target)
@@ -1132,8 +1136,10 @@ where
         }
         RestructurePlanKind::SwapThenFuse { target_assignment } => {
             let mut working = clone_tree(tree)?;
+            let target_std: std::collections::HashMap<_, _> =
+                target_assignment.into_iter().collect();
             working
-                .swap_site_indices(&target_assignment, &options.swap)
+                .swap_site_indices(&target_std, &options.swap)
                 .context("restructure_to: swap phase")?;
             Ok(working
                 .fuse_to(target)
@@ -1312,8 +1318,10 @@ where
         RestructurePlanKind::SplitOnly => tree.split_to_on_session(target, &options.split, session),
         RestructurePlanKind::SwapOnly { target_assignment } => {
             let mut working = clone_tree(tree)?;
+            let target_std: std::collections::HashMap<_, _> =
+                target_assignment.into_iter().collect();
             working
-                .swap_site_indices_on_session(&target_assignment, &options.swap, session)
+                .swap_site_indices_on_session(&target_std, &options.swap, session)
                 .context("restructure_to_on_session: swap phase")?;
             Ok(working
                 .fuse_to_on_session(target, session)
@@ -1321,8 +1329,10 @@ where
         }
         RestructurePlanKind::SwapThenFuse { target_assignment } => {
             let mut working = clone_tree(tree)?;
+            let target_std: std::collections::HashMap<_, _> =
+                target_assignment.into_iter().collect();
             working
-                .swap_site_indices_on_session(&target_assignment, &options.swap, session)
+                .swap_site_indices_on_session(&target_std, &options.swap, session)
                 .context("restructure_to_on_session: swap phase")?;
             Ok(working
                 .fuse_to_on_session(target, session)

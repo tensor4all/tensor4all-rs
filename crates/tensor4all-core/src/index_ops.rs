@@ -90,8 +90,9 @@ impl std::error::Error for ReplaceIndsError {}
 /// assert!(check_unique_indices(&duplicate).is_err());
 /// ```
 pub fn check_unique_indices<I: IndexLike>(indices: &[I]) -> Result<(), ReplaceIndsError> {
-    use std::collections::HashMap;
-    let mut seen: HashMap<&I, usize> = HashMap::with_capacity(indices.len());
+    use rustc_hash::FxHashMap;
+    let mut seen: FxHashMap<&I, usize> =
+        FxHashMap::with_capacity_and_hasher(indices.len(), Default::default());
     for (pos, idx) in indices.iter().enumerate() {
         if let Some(&first_pos) = seen.get(idx) {
             return Err(ReplaceIndsError::DuplicateIndices {
@@ -145,7 +146,8 @@ pub fn replace_indices<I: IndexLike>(
     check_unique_indices(&indices)?;
 
     // Build a map from old index to new index for fast lookup.
-    let mut replacement_map = std::collections::HashMap::with_capacity(replacements.len());
+    let mut replacement_map =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(replacements.len(), Default::default());
     for (old, new) in replacements {
         // Validate dimension match
         if old.dim() != new.dim() {
@@ -211,7 +213,8 @@ pub fn replace_indices_mut<I: IndexLike>(
     check_unique_indices(indices)?;
 
     // Build a map from old index to new index for fast lookup.
-    let mut replacement_map = std::collections::HashMap::with_capacity(replacements.len());
+    let mut replacement_map =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(replacements.len(), Default::default());
     for (old, new) in replacements {
         // Validate dimension match
         if old.dim() != new.dim() {
@@ -354,8 +357,10 @@ pub fn noncommon_inds<I: IndexLike>(indices_a: &[I], indices_b: &[I]) -> Vec<I> 
 /// assert_eq!(union.len(), 3);  // i, j, k
 /// ```
 pub fn union_inds<I: IndexLike>(indices_a: &[I], indices_b: &[I]) -> Vec<I> {
-    let mut seen: std::collections::HashSet<&I> =
-        std::collections::HashSet::with_capacity(indices_a.len() + indices_b.len());
+    let mut seen: rustc_hash::FxHashSet<&I> = rustc_hash::FxHashSet::with_capacity_and_hasher(
+        indices_a.len() + indices_b.len(),
+        Default::default(),
+    );
     let mut result = Vec::with_capacity(indices_a.len() + indices_b.len());
 
     for idx in indices_a {

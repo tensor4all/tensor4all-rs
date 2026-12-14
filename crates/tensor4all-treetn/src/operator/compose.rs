@@ -4,7 +4,7 @@
 //! non-overlapping regions into a single operator on the full target space.
 
 use crate::error::TreeTNOperationError;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -39,7 +39,8 @@ where
     O: Operator<T, V>,
 {
     // Collect node sets for each operator
-    let node_sets: Vec<HashSet<V>> = operators.iter().map(|op| op.node_names()).collect();
+    let node_sets: Vec<std::collections::HashSet<V>> =
+        operators.iter().map(|op| op.node_names()).collect();
 
     // 1. Check vertex-disjoint
     for i in 0..node_sets.len() {
@@ -57,7 +58,7 @@ where
         }
 
         // Convert to NodeIndex set
-        let node_indices: HashSet<NodeIndex> = node_set
+        let node_indices: std::collections::HashSet<NodeIndex> = node_set
             .iter()
             .filter_map(|name| target.node_index(name))
             .collect();
@@ -87,9 +88,9 @@ where
 /// Check if paths between two operator regions don't cross other operators.
 fn check_path_exclusive<T, V>(
     target: &SiteIndexNetwork<V, T::Index>,
-    set_a: &HashSet<V>,
-    set_b: &HashSet<V>,
-    all_sets: &[HashSet<V>],
+    set_a: &std::collections::HashSet<V>,
+    set_b: &std::collections::HashSet<V>,
+    all_sets: &[std::collections::HashSet<V>],
 ) -> bool
 where
     T: TensorLike,
@@ -121,7 +122,7 @@ where
     };
 
     // Check that path nodes (excluding endpoints) don't belong to other operators
-    let other_operator_nodes: HashSet<&V> = all_sets
+    let other_operator_nodes: FxHashSet<&V> = all_sets
         .iter()
         .filter(|s| *s != set_a && *s != set_b)
         .flat_map(|s| s.iter())
@@ -317,7 +318,7 @@ pub(crate) fn identity_factor<T: TensorLike>(
 pub fn compose_exclusive_linear_operators<T, V>(
     target: &SiteIndexNetwork<V, T::Index>,
     operators: &[&LinearOperator<T, V>],
-    gap_site_indices: &HashMap<V, Vec<(T::Index, T::Index)>>,
+    gap_site_indices: &std::collections::HashMap<V, Vec<(T::Index, T::Index)>>,
 ) -> std::result::Result<LinearOperator<T, V>, TreeTNOperationError>
 where
     T: TensorLike,
@@ -392,7 +393,10 @@ where
 pub fn compose_exclusive_linear_operators_on_session<V>(
     target: &SiteIndexNetwork<V, tensor4all_core::DynIndex>,
     operators: &[&LinearOperator<tensor4all_core::IdxTensor, V>],
-    gap_site_indices: &HashMap<V, Vec<(tensor4all_core::DynIndex, tensor4all_core::DynIndex)>>,
+    gap_site_indices: &std::collections::HashMap<
+        V,
+        Vec<(tensor4all_core::DynIndex, tensor4all_core::DynIndex)>,
+    >,
     session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
 ) -> std::result::Result<LinearOperator<tensor4all_core::IdxTensor, V>, TreeTNOperationError>
 where
@@ -408,7 +412,7 @@ where
 pub(crate) fn compose_exclusive_linear_operators_unchecked_with<T, V>(
     target: &SiteIndexNetwork<V, T::Index>,
     operators: &[&LinearOperator<T, V>],
-    gap_site_indices: &HashMap<V, Vec<(T::Index, T::Index)>>,
+    gap_site_indices: &std::collections::HashMap<V, Vec<(T::Index, T::Index)>>,
     ops: &mut impl ComposeOps<T>,
 ) -> Result<LinearOperator<T, V>>
 where
@@ -425,7 +429,7 @@ where
 pub(crate) fn compose_exclusive_linear_operators_with<T, V>(
     target: &SiteIndexNetwork<V, T::Index>,
     operators: &[&LinearOperator<T, V>],
-    gap_site_indices: &HashMap<V, Vec<(T::Index, T::Index)>>,
+    gap_site_indices: &std::collections::HashMap<V, Vec<(T::Index, T::Index)>>,
     ops: &mut impl ComposeOps<T>,
 ) -> Result<LinearOperator<T, V>>
 where
@@ -441,7 +445,7 @@ where
 fn compose_exclusive_linear_operators_inner<T, V>(
     target: &SiteIndexNetwork<V, T::Index>,
     operators: &[&LinearOperator<T, V>],
-    gap_site_indices: &HashMap<V, Vec<(T::Index, T::Index)>>,
+    gap_site_indices: &std::collections::HashMap<V, Vec<(T::Index, T::Index)>>,
     validate_exclusivity: bool,
     ops: &mut impl ComposeOps<T>,
 ) -> Result<LinearOperator<T, V>>
@@ -460,9 +464,9 @@ where
     }
 
     // 2. Collect covered nodes and build node-to-operator map
-    let covered: HashSet<V> = operators.iter().flat_map(|op| op.node_names()).collect();
+    let covered: FxHashSet<V> = operators.iter().flat_map(|op| op.node_names()).collect();
 
-    let mut node_to_operator: HashMap<V, usize> = HashMap::new();
+    let mut node_to_operator: FxHashMap<V, usize> = FxHashMap::default();
     for (op_idx, op) in operators.iter().enumerate() {
         for name in op.node_names() {
             node_to_operator.insert(name, op_idx);
@@ -470,16 +474,16 @@ where
     }
 
     // 3. Identify gap nodes
-    let all_target_nodes: HashSet<V> = target.node_names().into_iter().cloned().collect();
+    let all_target_nodes: FxHashSet<V> = target.node_names().into_iter().cloned().collect();
     // Sorted so the composed MPO's node order (and hence its from_tensors edge
     // order) does not depend on hash-set iteration order.
     let mut gaps: Vec<V> = all_target_nodes.difference(&covered).cloned().collect();
     gaps.sort();
-    let gap_set: HashSet<V> = gaps.iter().cloned().collect();
+    let gap_set: FxHashSet<V> = gaps.iter().cloned().collect();
 
     // 4. Identify cross-component edges and create dummy link pairs
     // An edge is cross-component if endpoints are in different operators or one is a gap
-    let mut dummy_links_for_node: HashMap<V, Vec<T::Index>> = HashMap::new();
+    let mut dummy_links_for_node: FxHashMap<V, Vec<T::Index>> = FxHashMap::default();
 
     for (node_a, node_b) in target.edges() {
         let comp_a = node_to_operator.get(&node_a);
@@ -509,8 +513,10 @@ where
     let complex = any_complex_operator(operators);
     let mut tensors: Vec<T> = Vec::new();
     let mut result_node_names: Vec<V> = Vec::new();
-    let mut combined_input_mapping: HashMap<V, Vec<IndexMapping<T::Index>>> = HashMap::new();
-    let mut combined_output_mapping: HashMap<V, Vec<IndexMapping<T::Index>>> = HashMap::new();
+    let mut combined_input_mapping: FxHashMap<V, Vec<IndexMapping<T::Index>>> =
+        FxHashMap::default();
+    let mut combined_output_mapping: FxHashMap<V, Vec<IndexMapping<T::Index>>> =
+        FxHashMap::default();
 
     // 5a. Add tensors from operators (with dummy links added via outer product).
     // `Operator::node_names` is a HashSet; visit it sorted for a deterministic
@@ -615,8 +621,8 @@ where
 
     Ok(LinearOperator::new_multi(
         mpo,
-        combined_input_mapping,
-        combined_output_mapping,
+        combined_input_mapping.into_iter().collect(),
+        combined_output_mapping.into_iter().collect(),
     ))
 }
 

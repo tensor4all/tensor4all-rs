@@ -3,6 +3,7 @@
 //! This module provides methods for canonicalizing tree tensor networks.
 
 use crate::error::TreeTNOperationError;
+use rustc_hash::FxHashSet;
 use std::collections::HashSet;
 use std::hash::Hash;
 
@@ -479,9 +480,9 @@ where
                 .node_name(node)
                 .is_some_and(|name| identity_nodes.contains_key(name))
         };
-        let sweep_edges: HashSet<(NodeIndex, NodeIndex)> =
+        let sweep_edges: FxHashSet<(NodeIndex, NodeIndex)> =
             sweep_ctx.edges.iter().copied().collect();
-        let mut handled: HashSet<(NodeIndex, NodeIndex)> = HashSet::new();
+        let mut handled: FxHashSet<(NodeIndex, NodeIndex)> = FxHashSet::default();
         for &(src, dst) in &sweep_ctx.edges {
             if handled.contains(&(src, dst)) || is_identity(self, src) {
                 continue;
@@ -543,7 +544,7 @@ where
         src: NodeIndex,
         first: NodeIndex,
         identity_nodes: &super::contraction::IdentityNodes<DynIndex, V>,
-        sweep_edges: &HashSet<(NodeIndex, NodeIndex)>,
+        sweep_edges: &FxHashSet<(NodeIndex, NodeIndex)>,
     ) -> Option<Vec<NodeIndex>> {
         let mut chain = vec![first];
         let mut prev = src;

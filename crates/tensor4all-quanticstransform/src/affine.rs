@@ -7,7 +7,7 @@
 //! Based on the algorithm from Quantics.jl/src/affine.jl
 
 use crate::error::QuanticsTransformError;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use anyhow::Result;
 use num_bigint::BigInt;
@@ -1646,7 +1646,7 @@ struct AffineCoreData {
 }
 
 fn record_affine_core_transition(
-    carry_out_map: &mut HashMap<Vec<BigInt>, BoolTensor2>,
+    carry_out_map: &mut FxHashMap<Vec<BigInt>, BoolTensor2>,
     carry_out: &mut Vec<BigInt>,
     carry_len: usize,
     num_carry_in: usize,
@@ -1686,7 +1686,7 @@ fn affine_transform_core(
     carries_in: &[Vec<BigInt>],
     activebit: bool,
 ) -> Result<AffineCoreData> {
-    let mut carry_out_map: HashMap<Vec<BigInt>, BoolTensor2> = HashMap::new();
+    let mut carry_out_map: FxHashMap<Vec<BigInt>, BoolTensor2> = FxHashMap::default();
     let x_range = if activebit {
         checked_pow2(n, "input variable count")?
     } else {

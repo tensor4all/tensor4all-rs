@@ -1,7 +1,7 @@
 //! Patch-wise scaling and truncated linear combination (`axpby`) on
 //! caller-owned scheduler lanes (#1495, #1498, #1575).
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -92,7 +92,7 @@ where
         self.validate_contents()?;
         let Some(template) = self.data.values().next() else {
             return Ok(Self {
-                data: HashMap::new(),
+                data: FxHashMap::default(),
                 coverage: self.coverage.clone(),
                 derived_regions: self.derived_regions.clone(),
                 site_indices: self.site_indices.clone(),
@@ -137,7 +137,7 @@ where
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
 
-        let mut data = HashMap::with_capacity(self.data.len());
+        let mut data = FxHashMap::with_capacity_and_hasher(self.data.len(), Default::default());
         for (projector, patch) in results {
             data.insert(projector, patch);
         }
@@ -390,7 +390,7 @@ where
                     }
                 }
             }
-            let mut positions = HashMap::new();
+            let mut positions = FxHashMap::default();
             for (name, sites) in merged {
                 for (axis, index) in sites.into_iter().enumerate() {
                     positions.insert(index.clone(), (name.clone(), axis, index.dim));
@@ -587,7 +587,10 @@ where
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
 
-        let mut data = HashMap::with_capacity(self.data.len() + other.data.len());
+        let mut data = FxHashMap::with_capacity_and_hasher(
+            self.data.len() + other.data.len(),
+            Default::default(),
+        );
         for group in group_results {
             for (projector, patch) in group {
                 data.insert(projector, patch);

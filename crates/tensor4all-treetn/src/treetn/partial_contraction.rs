@@ -5,7 +5,7 @@
 //! structure before calling the existing TreeTN contraction pipeline.
 
 use crate::error::TreeTNOperationError;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -91,11 +91,11 @@ where
     V: Clone + Hash + Eq + Send + Sync + Debug + Ord,
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Debug + Send + Sync + Ord,
 {
-    let a_external_indices: HashSet<_> = a.external_indices().into_iter().collect();
-    let b_external_indices: HashSet<_> = b.external_indices().into_iter().collect();
+    let a_external_indices: FxHashSet<_> = a.external_indices().into_iter().collect();
+    let b_external_indices: FxHashSet<_> = b.external_indices().into_iter().collect();
 
-    let mut seen_a_indices = HashSet::new();
-    let mut seen_b_indices = HashSet::new();
+    let mut seen_a_indices = FxHashSet::default();
+    let mut seen_b_indices = FxHashSet::default();
 
     for (kind, pairs) in [
         ("contract_pairs", &spec.contract_pairs),
@@ -192,7 +192,7 @@ where
         bail!("partial_contract: networks have incompatible topologies");
     }
 
-    let mut adjacency: HashMap<V, Vec<V>> = node_names
+    let mut adjacency: FxHashMap<V, Vec<V>> = node_names
         .iter()
         .cloned()
         .map(|name| (name, Vec::new()))
@@ -208,7 +208,7 @@ where
         neighbors_v.push(u.clone());
     }
 
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut stack = vec![node_names[0].clone()];
     while let Some(node) = stack.pop() {
         if !seen.insert(node.clone()) {
@@ -272,9 +272,10 @@ where
     union_edges.dedup();
     validate_union_topology(&node_names, &union_edges)?;
 
-    let surviving_indices: HashSet<_> = contracted_tensor.external_indices().into_iter().collect();
+    let surviving_indices: FxHashSet<_> =
+        contracted_tensor.external_indices().into_iter().collect();
 
-    let mut nodes = HashMap::new();
+    let mut nodes = FxHashMap::default();
     for node_name in &node_names {
         let mut indices = Vec::new();
 
@@ -297,7 +298,7 @@ where
         nodes.insert(node_name.clone(), indices);
     }
 
-    Ok(TreeTopology::new(nodes, union_edges))
+    Ok(TreeTopology::new(nodes.into_iter().collect(), union_edges))
 }
 
 fn align_to_union_topology<V>(
@@ -309,9 +310,9 @@ where
     V: Clone + Hash + Eq + Send + Sync + Debug + Ord,
     <DynIndex as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
 {
-    let existing_nodes: HashSet<_> = tn.node_names().into_iter().collect();
-    let existing_edges: HashSet<_> = sorted_edge_set(tn).into_iter().collect();
-    let mut structural_links = HashMap::<V, Vec<DynIndex>>::new();
+    let existing_nodes: FxHashSet<_> = tn.node_names().into_iter().collect();
+    let existing_edges: FxHashSet<_> = sorted_edge_set(tn).into_iter().collect();
+    let mut structural_links = FxHashMap::<V, Vec<DynIndex>>::default();
 
     for (u, v) in union_edges {
         if existing_edges.contains(&(u.clone(), v.clone())) {
@@ -487,8 +488,8 @@ where
         );
     }
 
-    let current_index_set: HashSet<_> = current_indices.iter().cloned().collect();
-    let requested_index_set: HashSet<_> = output_order.iter().cloned().collect();
+    let current_index_set: FxHashSet<_> = current_indices.iter().cloned().collect();
+    let requested_index_set: FxHashSet<_> = output_order.iter().cloned().collect();
     if current_index_set != requested_index_set {
         bail!("partial_contract: output_order must contain exactly the surviving external indices");
     }
@@ -504,16 +505,16 @@ where
         current_nodes.push(node.clone());
     }
 
-    let unique_current_nodes: HashSet<_> = current_nodes.iter().cloned().collect();
+    let unique_current_nodes: FxHashSet<_> = current_nodes.iter().cloned().collect();
     if unique_current_nodes.len() != current_nodes.len() {
         bail!(
             "partial_contract: output_order currently requires at most one surviving site index per node; use partial_contract_to_site_network with an explicit target network to split surviving indices across nodes"
         );
     }
 
-    let mut seen_requested = HashSet::new();
+    let mut seen_requested = FxHashSet::default();
     let mut ordered_nodes = Vec::with_capacity(result.node_count());
-    let mut ordered_node_set = HashSet::new();
+    let mut ordered_node_set = FxHashSet::default();
 
     for index in output_order {
         if !seen_requested.insert(index.clone()) {
@@ -682,7 +683,7 @@ where
     V: Clone + Hash + Eq + Send + Sync + Debug + Ord,
     <DynIndex as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
 {
-    let mut target_assignment = HashMap::new();
+    let mut target_assignment = FxHashMap::default();
 
     for (idx_a, _) in contract_pairs {
         let left_node = a
@@ -711,7 +712,9 @@ where
         }
     }
 
-    b.swap_site_indices(&target_assignment, &SwapOptions::default())
+    let target_assignment_std: std::collections::HashMap<_, _> =
+        target_assignment.into_iter().collect();
+    b.swap_site_indices(&target_assignment_std, &SwapOptions::default())
         .context("partial_contract: failed to move aligned contract indices to matching nodes")?;
     Ok(())
 }
@@ -1234,7 +1237,7 @@ where
         return Ok(state.clone());
     }
 
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     for index in sum_indices {
         if !seen.insert(index.clone()) {
             return Err(SelectedIndexContractionError::DuplicateIndex {
@@ -1246,7 +1249,7 @@ where
     let mut node_names = state.node_names();
     node_names.sort();
 
-    let mut state_index_to_node: HashMap<DynIndex, V> = HashMap::new();
+    let mut state_index_to_node: FxHashMap<DynIndex, V> = FxHashMap::default();
     for node in &node_names {
         let Some(site_space) = state.site_space(node) else {
             continue;
@@ -1264,7 +1267,7 @@ where
         }
     }
 
-    let mut weight_indices_by_node: HashMap<V, Vec<DynIndex>> = HashMap::new();
+    let mut weight_indices_by_node: FxHashMap<V, Vec<DynIndex>> = FxHashMap::default();
     let mut index_pairs = Vec::with_capacity(sum_indices.len());
     for index in sum_indices {
         let node = state_index_to_node.get(index).ok_or_else(|| {
@@ -1280,7 +1283,7 @@ where
         index_pairs.push((index.clone(), weight_index));
     }
 
-    let mut link_indices_by_node: HashMap<V, Vec<DynIndex>> = HashMap::new();
+    let mut link_indices_by_node: FxHashMap<V, Vec<DynIndex>> = FxHashMap::default();
     let mut edges: Vec<_> = state.site_index_network().edges().collect();
     edges.sort();
     for (left, right) in edges {
