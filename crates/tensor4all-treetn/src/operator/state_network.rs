@@ -127,8 +127,9 @@ where
     /// node must already have the state's edges. Identities and real
     /// operator tensors are complex when any operator tensor is complex, so the
     /// network has one scalar type. Each input mapping's true index must be a
-    /// site index of the state at the same node, and every site index of a node
-    /// the operator acts on must be one of its inputs.
+    /// site index of the state at the same node, of the dimension the state
+    /// holds it with, and every site index of a node the operator acts on must
+    /// be one of its inputs.
     ///
     /// # Arguments
     ///
@@ -146,6 +147,7 @@ where
     /// not a state node, when an input's true index is not a site index of the
     /// state at that node, or when a node the operator acts on has a site index
     /// that no input maps; [`TreeTNOperationError::InvalidConfiguration`] when
+    /// the state holds an input's true index there with another dimension, or
     /// the operator's bonds cannot be routed on the state's tree (two bonds
     /// would share a state edge, or an operator on every node has other edges
     /// than the state); and the

@@ -33,6 +33,7 @@ mod identity;
 mod index_mapping;
 mod linear_operator;
 mod mapping_check;
+pub(crate) use mapping_check::{held_index, HeldIndex};
 mod placement;
 mod state_network;
 

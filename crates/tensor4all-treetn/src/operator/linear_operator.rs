@@ -186,8 +186,9 @@ where
     /// Returns [`TreeTNOperationError::InvalidGraph`] when a mapping's node is
     /// not a node of `mpo`, or its internal index is not a site index of `mpo`
     /// at that node; [`TreeTNOperationError::InvalidConfiguration`] when a
-    /// mapping's true and internal indices differ in dimension, or an internal
-    /// index is mapped more than once. The message names the node.
+    /// mapping's internal index differs in dimension from its true index or
+    /// from the index `mpo` holds (index equality ignores the dimension), or an
+    /// internal index is mapped more than once. The message names the node.
     ///
     /// # Examples
     /// ```

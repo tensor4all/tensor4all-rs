@@ -9,7 +9,7 @@ use tensor4all_core::{IndexLike, TensorLike};
 
 use super::index_mapping::IndexMapping;
 use super::linear_operator::LinearOperator;
-use super::mapping_check::check_inputs_cover_node;
+use super::mapping_check::{check_inputs_cover_node, held_index, HeldIndex};
 use crate::error::TreeTNOperationError;
 use crate::site_index_network::SiteIndexNetwork;
 
@@ -67,10 +67,17 @@ where
         list.iter()
             .enumerate()
             .filter(|(_, mapping)| mapping.true_index == *index)
-            .map(move |(position, _)| (node.clone(), position))
+            .map(move |(position, mapping)| (node.clone(), position, mapping.true_index.dim()))
     });
     match (hits.next(), hits.next()) {
-        (Some(hit), None) => Ok(hit),
+        // Index equality ignores the dimension: the pair must name the
+        // operator's index with its own dimension.
+        (Some((_, _, dim)), None) if dim != index.dim() => Err(invalid_configuration(format!(
+            "{role} pair names {index:?} with dimension {}, but the operator's {role} true \
+             index has dimension {dim}",
+            index.dim()
+        ))),
+        (Some((node, position, _)), None) => Ok((node, position)),
         (None, _) => Err(invalid_configuration(format!(
             "{role} pair names {index:?}, which is not an {role} true index of the operator"
         ))),
@@ -106,7 +113,9 @@ where
     /// indices `outputs` selects. The result is accepted by
     /// [`apply_linear_operator`](crate::apply_linear_operator) and
     /// [`Self::to_state_network`] on that state's site space. Indices are
-    /// compared by full index equality.
+    /// compared by full index equality and by dimension: index equality ignores
+    /// the dimension, so an index the state or the operator holds with another
+    /// dimension is refused, not bound.
     ///
     /// # Arguments
     ///
@@ -133,7 +142,9 @@ where
     /// site index at an operator node has no input (the message names the node
     /// and the index). Returns [`TreeTNOperationError::InvalidConfiguration`]
     /// when a pair names an index that is not exactly one mapping's true index,
-    /// an index is paired twice, a dimension differs from the internal index,
+    /// a paired index differs in dimension from the index the state or the
+    /// operator holds, an index is paired twice, a dimension differs from the
+    /// internal index,
     /// an input has no state site index of its dimension at its node, a node
     /// is ambiguous without pairs, [`OutputPlacement::StateIndices`] meets a
     /// node without exactly one input and one output mapping, two outputs get
@@ -278,15 +289,26 @@ where
         let site_space = state.site_space(&node).ok_or_else(|| {
             invalid_graph(format!("operator node {node:?} is not a node of the state"))
         })?;
-        if !site_space.contains(state_index) {
-            let location = match state.find_node_by_index(state_index) {
-                Some(other) => format!("it is a site index of state node {other:?}"),
-                None => "it is not a site index of the state".to_string(),
-            };
-            return Err(invalid_graph(format!(
-                "input pair ({operator_index:?}, {state_index:?}): the state index is not a site \
-                 index of the state at node {node:?}; {location}"
-            )));
+        match held_index(site_space, state_index) {
+            HeldIndex::Same => {}
+            HeldIndex::OtherDim(held) => {
+                return Err(invalid_configuration(format!(
+                    "input pair ({operator_index:?}, {state_index:?}): the state index has \
+                     dimension {} but the state holds it at node {node:?} with dimension {}",
+                    state_index.dim(),
+                    held.dim()
+                )));
+            }
+            HeldIndex::Absent => {
+                let location = match state.find_node_by_index(state_index) {
+                    Some(other) => format!("it is a site index of state node {other:?}"),
+                    None => "it is not a site index of the state".to_string(),
+                };
+                return Err(invalid_graph(format!(
+                    "input pair ({operator_index:?}, {state_index:?}): the state index is not a \
+                     site index of the state at node {node:?}; {location}"
+                )));
+            }
         }
         if state_index.dim() != internal.dim() {
             return Err(invalid_configuration(format!(

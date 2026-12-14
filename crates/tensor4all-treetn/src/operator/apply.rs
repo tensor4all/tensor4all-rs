@@ -438,8 +438,10 @@ impl<V> ApplyOptions<V> {
 ///
 /// Returns [`TreeTNOperationError::InvalidGraph`] when an operator node is not a
 /// node of the state, or an input mapping's true index is not a site index of the
-/// state at that mapping's node (the message names both nodes); this is checked
-/// before any index is rebound. Returns [`TreeTNOperationError`] when the state
+/// state at that mapping's node (the message names both nodes), and
+/// [`TreeTNOperationError::InvalidConfiguration`] when the state holds that
+/// index there with another dimension (the message names both dimensions);
+/// this is checked before any index is rebound. Returns [`TreeTNOperationError`] when the state
 /// is empty, or when extending/embedding the operator,
 /// transforming the state's site indices, contracting the two networks, or
 /// transforming the output indices fails.

@@ -61,6 +61,58 @@ fn chain_operator(inputs: [&DynIndex; 2]) -> LinearOperator<IdxTensor, usize> {
     LinearOperator::new(mpo, input, output).unwrap()
 }
 
+/// `index`'s identity (id, tags, prime level) with another dimension: index
+/// equality ignores the dimension, so the two compare equal.
+fn same_identity_other_dim(index: &DynIndex, dim: usize) -> DynIndex {
+    DynIndex::new(index.id, dim)
+}
+
+/// A two-node operator whose inputs and outputs have dimension 3 and whose
+/// true inputs carry the identity of the state's sites (dimension 2).
+fn operator_on_sites_with_another_dim(sites: &[DynIndex; 2]) -> LinearOperator<IdxTensor, usize> {
+    let built = chain_operator_with(&[vec![3], vec![3]], 0.9);
+    let mut inputs = built.operator.input_mappings().clone();
+    for (node, site) in sites.iter().enumerate() {
+        inputs.get_mut(&node).unwrap()[0].true_index = same_identity_other_dim(site, 3);
+    }
+    LinearOperator::new_multi(
+        built.operator.mpo().clone(),
+        inputs,
+        built.operator.output_mappings().clone(),
+    )
+    .unwrap()
+}
+
+fn assert_input_dimension_mismatch(error: &TreeTNOperationError) {
+    assert!(matches!(
+        error,
+        TreeTNOperationError::InvalidConfiguration { .. }
+    ));
+    let text = format!("{error:#}");
+    assert!(text.contains("at node 0 has dimension 3"), "{text}");
+    assert!(text.contains("with dimension 2"), "{text}");
+}
+
+#[test]
+fn apply_refuses_an_input_the_state_holds_with_another_dimension() {
+    let (state, sites) = chain_state();
+    let operator = operator_on_sites_with_another_dim(&sites);
+    let error = apply_linear_operator(&operator, &state, ApplyOptions::naive()).unwrap_err();
+    assert_input_dimension_mismatch(&error);
+}
+
+#[test]
+fn certified_apply_refuses_an_input_the_state_holds_with_another_dimension() {
+    let (state, sites) = chain_state();
+    let operator = operator_on_sites_with_another_dim(&sites);
+    let error = apply_linear_operator_certified(&operator, &state, CertifiedApplyOptions::new(0.0))
+        .unwrap_err();
+    match error {
+        CertifiedApplyError::Operation { source } => assert_input_dimension_mismatch(&source),
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
 fn assert_crossed_input(error: &TreeTNOperationError) {
     assert!(matches!(error, TreeTNOperationError::InvalidGraph { .. }));
     let text = format!("{error:#}");
@@ -550,4 +602,61 @@ fn place_on_state_indices_refuses_a_node_with_several_mappings() {
         message.contains("one input and one output mapping"),
         "{message}"
     );
+}
+
+#[test]
+fn place_on_refuses_a_pair_state_index_the_state_holds_with_another_dimension() {
+    let sites = vec![vec![DynIndex::new_dyn(2)]];
+    let state = chain_with_sites(&sites, 0.3);
+    let built = chain_operator_with(&[vec![3]], 0.7);
+    // The state holds the site with dimension 2; the pair names it with the
+    // operator input's dimension 3.
+    let pairs = [(
+        built.inputs[0][0].clone(),
+        same_identity_other_dim(&sites[0][0], 3),
+    )];
+    let error = built
+        .operator
+        .place_on(
+            state.site_index_network(),
+            &[],
+            &pairs,
+            OutputPlacement::Own,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        TreeTNOperationError::InvalidConfiguration { .. }
+    ));
+    let text = text(&error);
+    assert!(text.contains("has dimension 3"), "{text}");
+    assert!(text.contains("at node 0 with dimension 2"), "{text}");
+}
+
+#[test]
+fn place_on_refuses_a_pair_operator_index_of_another_dimension() {
+    let sites = vec![vec![DynIndex::new_dyn(2)]];
+    let state = chain_with_sites(&sites, 0.3);
+    let built = chain_operator_with(&[vec![2]], 0.7);
+    // The pair names the operator's input with dimension 5.
+    let pairs = [(
+        same_identity_other_dim(&built.inputs[0][0], 5),
+        sites[0][0].clone(),
+    )];
+    let error = built
+        .operator
+        .place_on(
+            state.site_index_network(),
+            &[],
+            &pairs,
+            OutputPlacement::Own,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        TreeTNOperationError::InvalidConfiguration { .. }
+    ));
+    let text = text(&error);
+    assert!(text.contains("with dimension 5"), "{text}");
+    assert!(text.contains("has dimension 2"), "{text}");
 }

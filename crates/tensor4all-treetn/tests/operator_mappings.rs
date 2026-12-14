@@ -147,6 +147,32 @@ fn constructors_refuse_a_true_index_of_another_dimension() {
     assert!(text.contains("dimension 2 but its true index"), "{text}");
 }
 
+/// `index`'s identity (id, tags, prime level) with another dimension: index
+/// equality ignores the dimension, so the two compare equal.
+fn same_identity_other_dim(index: &DynIndex, dim: usize) -> DynIndex {
+    DynIndex::new(index.id, dim)
+}
+
+#[test]
+fn constructors_refuse_an_internal_index_the_mpo_holds_with_another_dimension() {
+    let (mpo, internal) = two_node_chain();
+    let (mut inputs, outputs) = valid_mappings(&internal);
+    // The MPO holds `in1` with dimension 2; this mapping names it with
+    // dimension 3, the dimension of its true index.
+    let renamed = same_identity_other_dim(&internal[1].0, 3);
+    assert_eq!(renamed, internal[1].0);
+    inputs.insert(1, vec![mapping(&DynIndex::new_dyn(3), &renamed)]);
+    let error = LinearOperator::new_multi(mpo, inputs, outputs).unwrap_err();
+    assert!(matches!(
+        error,
+        TreeTNOperationError::InvalidConfiguration { .. }
+    ));
+    let text = message(&error);
+    assert!(text.contains("input mapping at node 1"), "{text}");
+    assert!(text.contains("has dimension 3"), "{text}");
+    assert!(text.contains("with dimension 2"), "{text}");
+}
+
 #[test]
 fn constructors_refuse_an_internal_index_mapped_twice() {
     let (mpo, internal) = two_node_chain();

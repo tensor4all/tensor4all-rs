@@ -640,6 +640,59 @@ fn dmrg_operator_with_mapping_dimension_mismatch_is_refused_at_construction() {
     assert!(format!("{error:#}").contains("input mapping at node \"site0\""));
 }
 
+/// An identity operator on `two_site_state`'s nodes whose legs at `site0`
+/// have dimension 3 and whose true indices there carry `sites[0]`'s identity
+/// (dimension 2): index equality ignores the dimension.
+fn operator_with_another_dimension_at_site0(
+    sites: &[DynIndex; 2],
+) -> LinearOperator<IdxTensor, &'static str> {
+    let site0 = DynIndex::new(sites[0].id, 3);
+    assert_eq!(site0, sites[0]);
+    let (in0, out0) = (DynIndex::new_dyn(3), DynIndex::new_dyn(3));
+    let (in1, out1) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let bond = DynIndex::new_dyn(1);
+    let identity = |dim: usize| -> Vec<f64> {
+        (0..dim * dim)
+            .map(|k| if k % (dim + 1) == 0 { 1.0 } else { 0.0 })
+            .collect()
+    };
+    let t0 =
+        IdxTensor::from_dense(vec![out0.clone(), in0.clone(), bond.clone()], identity(3)).unwrap();
+    let t1 = IdxTensor::from_dense(vec![bond, out1.clone(), in1.clone()], identity(2)).unwrap();
+    let mpo = TreeTN::from_tensors(vec![t0, t1], vec!["site0", "site1"]).unwrap();
+    let mapping = |true_index: &DynIndex, internal_index: &DynIndex| IndexMapping {
+        true_index: true_index.clone(),
+        internal_index: internal_index.clone(),
+    };
+    LinearOperator::new(
+        mpo,
+        HashMap::from([
+            ("site0", mapping(&site0, &in0)),
+            ("site1", mapping(&sites[1], &in1)),
+        ]),
+        HashMap::from([
+            ("site0", mapping(&site0, &out0)),
+            ("site1", mapping(&sites[1], &out1)),
+        ]),
+    )
+    .unwrap()
+}
+
+#[test]
+fn dmrg_rejects_a_mapping_of_another_dimension_than_the_state_site() {
+    let (state, sites) = two_site_state(&[0.3, 0.4, 0.5, 0.6]);
+    let operator = operator_with_another_dimension_at_site0(&sites);
+    let err = dmrg(&operator, state, &"site0", DmrgOptions::default()).unwrap_err();
+    match err {
+        DmrgError::InvalidMapping { node, reason } => {
+            assert_eq!(node, "\"site0\"");
+            assert!(reason.contains("dimension 3"), "{reason}");
+            assert!(reason.contains("dimension 2"), "{reason}");
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
 #[test]
 fn dmrg_two_site_diagonal_hamiltonian_finds_lowest_energy() {
     let (state, sites) = two_site_state(&[0.2, 0.3, 0.4, 0.5]);

@@ -13,7 +13,7 @@ use anyhow::Result;
 use tensor4all_core::{IndexLike, TensorLike};
 use thiserror::Error;
 
-use crate::operator::{IndexMapping, LinearOperator};
+use crate::operator::{held_index, HeldIndex, IndexMapping, LinearOperator};
 use crate::treetn::{get_boundary_edges, LocalUpdateStep, TreeTN, TreeTopology};
 
 pub(crate) type SiteMappings<V, I> = (HashMap<V, IndexMapping<I>>, HashMap<V, IndexMapping<I>>);
@@ -65,12 +65,6 @@ where
                 count: state_sites.len(),
             });
         }
-        let state_site = state_sites.iter().next().ok_or_else(|| {
-            SquareSiteMappingError::UnsupportedStateSiteCount {
-                node: node_name.clone(),
-                count: 0,
-            }
-        })?;
 
         let in_mapping = single_mapping(
             operator.input_mappings().get(&node).map(Vec::as_slice),
@@ -83,22 +77,46 @@ where
             "output",
         )?;
 
-        if &in_mapping.true_index != state_site {
-            return Err(SquareSiteMappingError::InvalidMapping {
-                node: format!("{node:?}"),
-                reason: "input true index does not match the state site index".to_string(),
-            });
+        let invalid = |reason: String| SquareSiteMappingError::InvalidMapping {
+            node: format!("{node:?}"),
+            reason,
+        };
+        // Index equality ignores the dimension, so each true index is looked
+        // up together with the dimension the state holds it with.
+        match held_index(state_sites, &in_mapping.true_index) {
+            HeldIndex::Same => {}
+            HeldIndex::OtherDim(held) => {
+                return Err(invalid(format!(
+                    "input true index has dimension {} but the state site index has dimension {}",
+                    in_mapping.true_index.dim(),
+                    held.dim()
+                )));
+            }
+            HeldIndex::Absent => {
+                return Err(invalid(
+                    "input true index does not match the state site index".to_string(),
+                ));
+            }
         }
-        if &out_mapping.true_index != state_site {
-            return Err(SquareSiteMappingError::InvalidMapping {
-                node: format!("{node:?}"),
-                reason:
+        match held_index(state_sites, &out_mapping.true_index) {
+            HeldIndex::Same => {}
+            HeldIndex::OtherDim(held) => {
+                return Err(invalid(format!(
+                    "output true index has dimension {} but the state site index has dimension {}",
+                    out_mapping.true_index.dim(),
+                    held.dim()
+                )));
+            }
+            HeldIndex::Absent => {
+                return Err(invalid(
                     "output true index must equal the state site index for square local updates"
                         .to_string(),
-            });
+                ));
+            }
         }
-        // The internal indices have the dimension of the true indices, which
-        // equal the state site index: `LinearOperator`'s constructors check it.
+        // The internal indices have the dimension of the true indices
+        // (`LinearOperator`'s constructors check it), and the true indices
+        // have the state site's dimension (checked just above).
 
         input.insert(node.clone(), in_mapping.clone());
         output.insert(node, out_mapping.clone());

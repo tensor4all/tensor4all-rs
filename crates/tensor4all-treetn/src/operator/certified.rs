@@ -176,7 +176,9 @@ where
 /// - [`CertifiedApplyError::Operation`] holding
 ///   [`TreeTNOperationError::InvalidGraph`] when an operator node is not a node
 ///   of the state, or an input mapping's true index is not a site index of the
-///   state at that mapping's node (checked before any index is rebound); and
+///   state at that mapping's node, or [`TreeTNOperationError::InvalidConfiguration`]
+///   when the state holds it there with another dimension (checked before any
+///   index is rebound); and
 ///   [`CertifiedApplyError::Operation`] when the state is empty, or extending the operator,
 ///   transforming indices, or a tensor operation fails.
 ///
