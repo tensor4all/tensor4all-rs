@@ -8,10 +8,16 @@ use crate::error::QuanticsTransformError;
 use anyhow::Result;
 use num_complex::Complex64;
 use std::f64::consts::PI;
-use tensor4all_core::{compress_chain_lu_mut, ChainLuOptions, ColMajorArray};
+use tensor4all_core::{
+    compress_chain_lu_observed, compress_chain_lu_on_session_observed, ChainLuOptions,
+    ChainSweepStep, ColMajorArray,
+};
 
 use crate::layout::quantics_fourier_layout;
 
+pub(crate) mod compression_bound;
+#[cfg(test)]
+mod dense_reference;
 pub(crate) mod error_bound;
 
 use crate::common::{
@@ -406,7 +412,24 @@ fn fourier_cores_with(
     session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
 ) -> std::result::Result<Vec<ColMajorArray<Complex64>>, QuanticsTransformError> {
     let mut cores = raw_fourier_cores(r, options)?;
+    compress_fourier_cores(&mut cores, options, session, |_| {})?;
+    if options.normalize {
+        normalize_fourier_cores(&mut cores);
+    }
+    Ok(cores)
+}
 
+/// Compress raw Fourier cores in place with the two LU sweeps of
+/// [`FourierOptions`], reporting every sweep step to `observe`.
+///
+/// This is the only place the production cores are compressed;
+/// [`compression_bound`] observes the same call.
+fn compress_fourier_cores(
+    cores: &mut [ColMajorArray<Complex64>],
+    options: &FourierOptions,
+    session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
+    observe: impl FnMut(ChainSweepStep<'_, Complex64>),
+) -> std::result::Result<(), QuanticsTransformError> {
     let compression = ChainLuOptions {
         tolerance: options.tolerance,
         max_bond_dim: options.max_bond_dim,
@@ -415,20 +438,15 @@ fn fourier_cores_with(
     };
     match session {
         Some(session) => {
-            tensor4all_core::compress_chain_lu_on_session(session, &mut cores, &compression)
+            compress_chain_lu_on_session_observed(session, cores, &compression, observe)
                 .map_err(|err| anyhow::Error::new(err).context("Fourier MPO compression failed"))?;
         }
         None => {
-            compress_chain_lu_mut(&mut cores, &compression)
+            compress_chain_lu_observed(cores, &compression, observe)
                 .map_err(|err| anyhow::Error::new(err).context("Fourier MPO compression failed"))?;
         }
     }
-
-    if options.normalize {
-        normalize_fourier_cores(&mut cores);
-    }
-
-    Ok(cores)
+    Ok(())
 }
 
 /// Get Chebyshev grid points and barycentric weights.

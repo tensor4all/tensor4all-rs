@@ -41,12 +41,12 @@ use std::f64::consts::{PI, SQRT_2};
 use tensor4all_core::ColMajorArray;
 
 /// Unit roundoff of binary64.
-const U: f64 = f64::EPSILON / 2.0;
+pub(super) const U: f64 = f64::EPSILON / 2.0;
 
 /// Covers the rounding of the bound arithmetic itself: every bound quantity is
 /// a sum or product of nonnegative numbers with fewer than `10^4` roundings in
 /// any chain, far below `2^30` unit roundoffs.
-const SAFETY: f64 = 1.0 + 1.0 / (1u64 << 30) as f64;
+pub(super) const SAFETY: f64 = 1.0 + 1.0 / (1u64 << 30) as f64;
 
 /// Absolute slack added to a computed modulus, covering underflow in
 /// `re^2 + im^2` for components below about `1e-154`.
@@ -134,19 +134,19 @@ pub(crate) fn uncompressed_fourier_error_bound(
     FourierBoundCertificate::new(options)?.bound(r)
 }
 
-fn refused(message: impl Into<String>) -> QuanticsTransformError {
+pub(super) fn refused(message: impl Into<String>) -> QuanticsTransformError {
     QuanticsTransformError::InvalidConfiguration {
         message: format!("Fourier error bound: {}", message.into()),
     }
 }
 
-fn gamma(k: usize) -> f64 {
+pub(super) fn gamma(k: usize) -> f64 {
     let ku = k as f64 * U;
     ku / (1.0 - ku)
 }
 
 /// Upper bound on `|z|`: `sqrt(re^2 + im^2)` has relative error below `3u`.
-fn modulus_up(z: Complex64) -> f64 {
+pub(super) fn modulus_up(z: Complex64) -> f64 {
     (z.re * z.re + z.im * z.im).sqrt() * (1.0 + 4.0 * U) + MODULUS_SLACK
 }
 

@@ -237,6 +237,48 @@ impl ChainLuOptions {
     }
 }
 
+/// One step of the two compression sweeps, as passed to the observer of
+/// [`compress_chain_lu_observed`] and [`compress_chain_lu_on_session_observed`].
+///
+/// A step factorizes the bond between `site` and `site + 1` and replaces both
+/// cores. The views show both cores before and after the step, so an observer
+/// can bound what the step changed in the represented chain (for example the
+/// two-site block `old_left * old_right - new_left * new_right` over the
+/// bond). The steps run forward over bonds `0..n-1`, then backward.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{compress_chain_lu_observed, ChainLuOptions, ColMajorArray};
+/// let mut cores = [
+///     ColMajorArray::new(vec![2.0_f64, 2.0], vec![1, 1, 2])?,
+///     ColMajorArray::new(vec![3.0, 3.0], vec![2, 1, 1])?,
+/// ];
+/// let mut steps = Vec::new();
+/// compress_chain_lu_observed(&mut cores, &ChainLuOptions::default(), |step| {
+///     steps.push((step.site, step.forward, step.old_left.shape()[2], step.new_left.shape()[2]));
+/// })?;
+/// // One bond, visited once per sweep; the forward step already finds rank 1.
+/// assert_eq!(steps, vec![(0, true, 2, 1), (0, false, 1, 1)]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct ChainSweepStep<'a, T> {
+    /// Zero-based site to the left of the factorized bond.
+    pub site: usize,
+    /// `true` in the forward (left-to-right) sweep, `false` in the backward one.
+    pub forward: bool,
+    /// Core at `site` before the step.
+    pub old_left: ColMajorArrayRef<'a, T>,
+    /// Core at `site + 1` before the step.
+    pub old_right: ColMajorArrayRef<'a, T>,
+    /// Core at `site` after the step.
+    pub new_left: ColMajorArrayRef<'a, T>,
+    /// Core at `site + 1` after the step.
+    pub new_right: ColMajorArrayRef<'a, T>,
+}
+
 /// Compress a chain of rank-3 cores in place with pivoted LU.
 ///
 /// Each core has shape `[left_bond, site, right_bond]`. Neighboring bond
@@ -274,12 +316,51 @@ pub fn compress_chain_lu_mut<T: MatrixLuciScalar, C: ChainCore<T>>(
     cores: &mut [C],
     options: &ChainLuOptions,
 ) -> Result<(), C::Error> {
+    compress_chain_lu_observed(cores, options, |_| {})
+}
+
+/// [`compress_chain_lu_mut`] that reports every sweep step to `observe`.
+///
+/// The compression, its validation and its errors are those of
+/// [`compress_chain_lu_mut`]; the result is identical. `observe` receives each
+/// [`ChainSweepStep`] after the step's factors are computed and before the
+/// new cores are stored.
+///
+/// # Errors
+///
+/// As [`compress_chain_lu_mut`].
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{compress_chain_lu_mut, compress_chain_lu_observed, ChainLuOptions, ColMajorArray};
+/// let chain = || -> Result<_, Box<dyn std::error::Error>> {
+///     Ok([
+///         ColMajorArray::new(vec![1.0_f64, 2.0, 3.0, 4.0], vec![1, 2, 2])?,
+///         ColMajorArray::new(vec![5.0, 6.0, 7.0, 8.0], vec![2, 2, 1])?,
+///     ])
+/// };
+/// let mut observed = chain()?;
+/// let mut steps = 0;
+/// compress_chain_lu_observed(&mut observed, &ChainLuOptions::default(), |_| steps += 1)?;
+/// let mut plain = chain()?;
+/// compress_chain_lu_mut(&mut plain, &ChainLuOptions::default())?;
+/// assert_eq!(observed, plain);
+/// assert_eq!(steps, 2);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn compress_chain_lu_observed<T: MatrixLuciScalar, C: ChainCore<T>>(
+    cores: &mut [C],
+    options: &ChainLuOptions,
+    observe: impl FnMut(ChainSweepStep<'_, T>),
+) -> Result<(), C::Error> {
     options.validate()?;
-    compress_chain_cores_mut(
+    compress_chain_cores_observed(
         cores,
         &mut (),
         |(), matrix, left_orthogonal| Ok(options.factorize(matrix, left_orthogonal, None)?),
         |(), left, right| mat_mul(left, right),
+        observe,
     )
 }
 
@@ -322,14 +403,53 @@ pub fn compress_chain_lu_on_session<T: MatrixLuciScalar, C: ChainCore<T>>(
     cores: &mut [C],
     options: &ChainLuOptions,
 ) -> Result<(), C::Error> {
+    compress_chain_lu_on_session_observed(session, cores, options, |_| {})
+}
+
+/// [`compress_chain_lu_on_session`] that reports every sweep step to
+/// `observe`, as [`compress_chain_lu_observed`] does.
+///
+/// # Errors
+///
+/// As [`compress_chain_lu_on_session`].
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{compress_chain_lu_on_session_observed, ChainLuOptions, ColMajorArray};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+/// let mut backend = CpuBackend::with_threads(1)?;
+/// let mut session = Session::new(backend.engine_mut());
+/// let mut cores = [
+///     ColMajorArray::new(vec![2.0_f64, 2.0], vec![1, 1, 2])?,
+///     ColMajorArray::new(vec![3.0, 3.0], vec![2, 1, 1])?,
+/// ];
+/// let mut sites = Vec::new();
+/// compress_chain_lu_on_session_observed(
+///     &mut session,
+///     &mut cores,
+///     &ChainLuOptions::default(),
+///     |step| sites.push((step.site, step.forward)),
+/// )?;
+/// assert_eq!(sites, vec![(0, true), (0, false)]);
+/// assert_eq!(cores[0].data()[0] * cores[1].data()[0], 12.0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn compress_chain_lu_on_session_observed<T: MatrixLuciScalar, C: ChainCore<T>>(
+    session: &mut Session<'_>,
+    cores: &mut [C],
+    options: &ChainLuOptions,
+    observe: impl FnMut(ChainSweepStep<'_, T>),
+) -> Result<(), C::Error> {
     options.validate()?;
-    compress_chain_cores_mut(
+    compress_chain_cores_observed(
         cores,
         session,
         |session, matrix, left_orthogonal| {
             Ok(options.factorize(matrix, left_orthogonal, Some(session))?)
         },
         |session, left, right| session.mat_mul(left, right),
+        observe,
     )
 }
 
@@ -429,8 +549,19 @@ impl<T> ChainCore<T> for ColMajorArray<T> {
 pub fn compress_chain_cores_mut<T: Copy, C: ChainCore<T>, S>(
     cores: &mut [C],
     state: &mut S,
+    factorize: impl FnMut(&mut S, Matrix<T>, bool) -> Result<(Matrix<T>, Matrix<T>), C::Error>,
+    multiply: impl FnMut(&mut S, &Matrix<T>, &Matrix<T>) -> Result<Matrix<T>, MatrixMulError>,
+) -> Result<(), C::Error> {
+    compress_chain_cores_observed(cores, state, factorize, multiply, |_| {})
+}
+
+/// [`compress_chain_cores_mut`] with an observer of every sweep step.
+fn compress_chain_cores_observed<T: Copy, C: ChainCore<T>, S>(
+    cores: &mut [C],
+    state: &mut S,
     mut factorize: impl FnMut(&mut S, Matrix<T>, bool) -> Result<(Matrix<T>, Matrix<T>), C::Error>,
     mut multiply: impl FnMut(&mut S, &Matrix<T>, &Matrix<T>) -> Result<Matrix<T>, MatrixMulError>,
+    mut observe: impl FnMut(ChainSweepStep<'_, T>),
 ) -> Result<(), C::Error> {
     let n = cores.len();
     let mut first_left = 1;
@@ -512,6 +643,14 @@ pub fn compress_chain_cores_mut<T: Copy, C: ChainCore<T>, S>(
             [rank, right_site, r],
             swap_blocks(matrix_data(&right, rank, cols)?, rank, r, right_site)?,
         )?;
+        observe(ChainSweepStep {
+            site,
+            forward: left_orthogonal,
+            old_left: cores[site].view()?,
+            old_right: cores[site + 1].view()?,
+            new_left: left.view()?,
+            new_right: right.view()?,
+        });
         cores[site] = left;
         cores[site + 1] = right;
     }

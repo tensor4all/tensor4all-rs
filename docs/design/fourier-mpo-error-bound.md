@@ -1,11 +1,16 @@
-# Certified error bound for the uncompressed Fourier MPO (route A)
+# Certified error bound for the Fourier MPO (routes A and B)
 
 Issue: [#1777](https://github.com/tensor4all/tensor4all-rs/issues/1777).
-Status: route A is derived here and implemented as
-`uncompressed_fourier_error_bound` in
-`crates/tensor4all-quanticstransform/src/fourier/error_bound.rs`. It is not yet
-called by `patched_fourier_transform`. Route B (the two LU compression sweeps) is
-still open.
+
+Status:
+
+- **Route A** (the uncompressed interpolant) is derived in the first part of this
+  note. It is implemented as `uncompressed_fourier_error_bound` in
+  `crates/tensor4all-quanticstransform/src/fourier/error_bound.rs`.
+- **Route B** (the two LU compression sweeps on top of route A) is derived under
+  [Route B](#route-b-the-compressed-mpo). It is implemented as
+  `certified_fourier_cores` in `.../fourier/compression_bound.rs`.
+- Neither is called by `patched_fourier_transform` yet.
 
 ## Goal and scope
 
@@ -334,11 +339,150 @@ When interpolation dominates, the bound is much tighter. At `K = 12` the ratio i
 `6.1e2` at `n = 7`, and at `K = 6` it is `1.8e2`. The large ratio at `K = 25` is
 the `sqrt(N)` conversion applied to worst-case rounding.
 
+## Route B: the compressed MPO
+
+The production cores come from three steps:
+
+```text
+raw  --(forward and backward LU sweeps)-->  P  --(normalize)-->  A_c
+raw  --(normalize)-->  A_u                                    (route A)
+```
+
+`raw` are the unnormalized stored cores of route A (`Ch`), and `P` the
+unnormalized compressed cores. Let `Mu = contraction(raw)` and
+`Mc = contraction(P)`. Then
+
+```text
+||A_c - F||_2 <= ||A_c - fh^n Mc||_2  +  fh^n ||Mc - Mu||_2  +  ||fh^n Mu - A_u||_2  +  ||A_u - F||_2
+                 (normalization of P)    (sweeps)               (normalization of raw)   (route A: eps_A)
+```
+
+The bound does not depend on how the pivots were chosen or on any pivot
+threshold. It is computed from the cores that the sweeps actually produced, so
+`FourierOptions::tolerance` and `max_bond_dim` only change its size. A
+truncation that drops a large pivot gives a large, honest bound.
+
+### Lemma 5 (one local change)
+
+Let a chain of cores `C_1..C_n` (each `[left, 4, right]`, physical index
+`(out, in)`) represent the operator `Op(C)`. Suppose a step replaces cores `j`
+and `j+1`, and the two-site block over the bond between them changes by
+`Delta_ab` (a `4 x 4` block for each outer bond pair `(a, b)`). Then
+
+```text
+Op(new) - Op(old) = - sum_(a,b) Pre_a ⊗ Delta_ab ⊗ Suf_b
+||Op(new) - Op(old)||_2 <= sum_(a,b) ||Pre_a||_F ||Delta_ab||_F ||Suf_b||_F
+```
+
+Here `Pre_a` is the operator of the cores before `j` with open right bond `a`,
+and `Suf_b` is the operator of the cores after `j + 1` with open left bond `b`.
+
+**Proof.** The first identity holds because the contraction is multilinear. The
+norm of a Kronecker product is the product of the norms. Use `||X||_2 <= ||X||_F`
+on each factor and the triangle inequality over `(a, b)`. ∎
+
+`||Pre_a||_F^2` is the diagonal of the left Gram environment
+`G_j = sum_(s,t) Pre(s,t)^H Pre(s,t)`, computed by the transfer recursion
+`G_(j+1) = sum_p C[.,p,.]^H G_j C[.,p,.]`. `||Suf_b||_F^2` is the diagonal of the
+right Gram environment, computed the same way.
+
+The full Gram quadratic form
+`sum G_pre[a,a'] <Delta_ab, Delta_a'b'> G_suf[b,b']` is tighter, by about 10x in
+the prototype. It is not used: its rounding enclosure would need the
+off-diagonal Gram entries, which suffer cancellation.
+
+### Lemma 6 (the sweeps)
+
+`compress_chain_lu_observed` reports every step of both sweeps, with the two cores
+before and after the step. The steps form a path from `raw` to `P`, so
+
+```text
+||Mc - Mu||_2 <= sum_steps sum_(a,b) ||Pre_a||_F ||Delta_ab||_F ||Suf_b||_F
+```
+
+Here `Delta_ab = old_left · old_right - new_left · new_right` over the bond, and
+`Pre`/`Suf` are taken from the chain as it is at that step:
+
+- forward step at bond `j`: the prefix is the forward-swept cores `F_1..F_(j-1)`,
+  the suffix is `raw_(j+2..n)`;
+- backward step at bond `j`: the prefix is `F_1..F_(j-1)`, the suffix is
+  `P_(j+2..n)`.
+
+Only the endpoints `raw` and `P` matter for the bound. It does not depend on
+whether a later run would make the same intermediate choices.
+
+### Lemma 7 (normalization)
+
+Let the stored cores be `S_j = fl(fh C_j)` for a chain `C`. Then `S_j = fh Ct_j`
+with `|Ct_j - C_j| <= u |C_j|` entrywise. Telescoping site by site, with the
+prefix in `Ct` and the suffix in `C`, gives
+
+```text
+||Op(S) - fh^n Op(C)||_2 <= fh^n sum_j sum_(a,b) ||Pre^Ct_a||_F · u ||C_j,ab||_F · ||Suf^C_b||_F
+```
+
+The Gram environment of `Ct = S / fh` is that of `S`, multiplied by
+`fh^(-2 · length)`. This lemma is applied to `C = raw` and to `C = P`.
+
+### Rounding of the bound itself
+
+- **Delta.** Each entry of `Delta` is computed as one real dot product per
+  component, over both bonds, with the compensated `Dot2` of Ogita, Rump and
+  Oishi (*Accurate sum and dot product*, SIAM J. Sci. Comput. 26 (2005),
+  Algorithm 5.3 and Proposition 5.5). Its error is at most
+  `u |value| + gamma_m^2 sum |x_i y_i|`, so the enclosure is second order in
+  `u`.
+
+  A plain evaluation would err by up to `sqrt(2) gamma_(m+2)` times the sum of the
+  moduli, about `4e-15` per entry. That is as large as the true change, and it
+  made the sweep term about 5x larger in a first implementation.
+- **Gram environments.** The recursion computes `T = G C` (length `l`), then
+  `C^H T` (length `4l`). An entrywise error matrix `E` is carried along:
+
+  ```text
+  E' = |C|^T (E + sqrt(2) gamma_(l+2) |G|) |C| + sqrt(2) gamma_(4l+2) |C|^T |T|
+  ```
+
+  The diagonal bound is `Re G[a,a] + E[a,a]`. In the prototype the absolute
+  environments exceed the Gram environments by at most `3e7` at `n = 14`, so this
+  enclosure costs a relative `1e-7` at most.
+- All remaining arithmetic is on nonnegative numbers and is covered by the
+  safety factor of route A.
+
+### Numbers (K = 25)
+
+From the Rust implementation (`fourier::compression_bound` unit tests). The
+"sweeps" column is `fh^n` times the lemma 6 sum. "Change" is the dense
+`||A_c - A_u||_2`.
+
+| case | `eps` | route A | sweeps | normalization | observed `||A_c - F||_2` | eps/observed | sweeps/change |
+|---|---|---|---|---|---|---|---|
+| R=7, tol 1e-14 | 1.03e-11 | 9.6e-12 | 5.2e-13 | 1.0e-13 | 7.5e-15 | 1.4e3 | 66 |
+| R=8, tol 1e-14 | 1.69e-11 | 1.6e-11 | 9.7e-13 | 1.7e-13 | 7.9e-15 | 2.1e3 | 124 |
+| R=10, tol 1e-14 | 6.52e-11 | 5.9e-11 | 6.2e-12 | 4.6e-13 | 3.8e-14 | 1.7e3 | 158 |
+| R=12, tol 1e-14 | 1.91e-10 | 1.7e-10 | 2.3e-11 | 1.2e-12 | | | |
+| R=14, tol 1e-14 | 6.56e-10 | 5.6e-10 | 9.3e-11 | 2.8e-12 | | | |
+| R=20, tol 1e-14 | 1.80e-8 | 1.7e-8 | 8.7e-10 | 3.4e-11 | | | |
+| R=7, tol 1e-6 | 3.25e-5 | 9.6e-12 | 3.3e-5 | 1.0e-13 | 1.7e-6 | 19 | 19 |
+| R=7, cap 4 | 2.11e-1 | 9.6e-12 | 2.1e-1 | 1.0e-13 | 9.0e-3 | 23 | 23 |
+
+With the default options, compression adds 5–17% to route A. The compressed MPO
+(bond 13–14) is certified at about the same `eps` as the uncompressed one, so
+Level 0 does not need bond 26. When truncation actually removes something (a
+looser tolerance, or a rank cap), the sweep term dominates and stays within a
+factor of about 20 of the true error.
+
 ## Not covered, and possible tightening
 
-- **Compression (route B).** The production `quantics_fourier_operator`
-  compresses with two LU sweeps. `eps` here does **not** apply to it.
-- **The `sqrt(N)` factor.** It could probably be removed for the rounding part.
-  The idea is to telescope in the operator norm, using the Kronecker structure:
-  the exact prefix is a scaled unitary twisted DFT of norm `2^((j-1)/2)`, and the
-  exact tail has norm about `2^((n-j)/2)`. This is not derived here.
+- **The `sqrt(N)` factor in route A.** It could probably be removed for the
+  rounding part. The idea is to telescope in the operator norm, using the
+  Kronecker structure: the exact prefix is a scaled unitary twisted DFT of norm
+  `2^((j-1)/2)`, and the exact tail has norm about `2^((n-j)/2)`. This is not
+  derived here.
+- **Route A by the Lemma 5 technique.** Route A could also bound its rounding term
+  per site with Gram environments, instead of the entrywise worst case. Doing so
+  needs the Gram of the ideal suffix, which is not stored. Not derived.
+- **Products of core norms do not work.** `||MPO||_2 <= prod_j ||W_j||_2`, where
+  `W_j` is a core reshaped as `(left, out) x (right, in)`, gives `2.9^n` for the
+  Chen–Lindsey gauge (`||W|| = 2.94` at `K = 25`). This is why the Frobenius
+  environments above are used instead.
