@@ -1,6 +1,7 @@
 //! Fixed-layout patch-wise contraction on caller-owned scheduler lanes (#1495).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,7 +30,7 @@ pub(super) static LANE_CONTRACTED_PAIRS: AtomicUsize = AtomicUsize::new(0);
 /// Logical position `(node_name, side, axis, dim)` of an output site index in
 /// the contraction's uncontracted site space (`side = 0` for left operand,
 /// `side = 1` for right operand), independent of `DynIndex` allocation IDs.
-type OutputSitePositions<V> = HashMap<DynIndex, (V, u8, usize, usize)>;
+type OutputSitePositions<V> = FxHashMap<DynIndex, (V, u8, usize, usize)>;
 type LogicalKey<V> = Vec<(V, u8, usize, usize)>;
 type PairList<'a, V> = Vec<(&'a SubDomainTreeTN<V>, &'a SubDomainTreeTN<V>)>;
 type OutputGroup<'a, V> = (Projector, PairList<'a, V>);
@@ -44,10 +45,10 @@ fn output_site_positions<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let output_set: HashSet<&DynIndex> = output_sites.iter().collect();
+    let output_set: FxHashSet<&DynIndex> = output_sites.iter().collect();
     let left_union = left.union_node_sites();
     let right_union = right.union_node_sites();
-    let mut positions = HashMap::with_capacity(output_sites.len());
+    let mut positions = FxHashMap::with_capacity_and_hasher(output_sites.len(), Default::default());
     for (name, sites) in &left_union {
         for (axis, index) in sites.iter().enumerate() {
             if output_set.contains(index) {
@@ -378,7 +379,7 @@ where
         item_sites: Option<&[DynIndex]>,
         lanes: &mut TenferroLanes,
     ) -> Result<Self> {
-        let wanted: HashSet<Projector> = wanted.iter().cloned().collect();
+        let wanted: FxHashSet<Projector> = wanted.iter().cloned().collect();
         self.contract_with_selection_on_lanes(
             other,
             center,
@@ -466,7 +467,7 @@ where
         wanted: &[Projector],
         session: &mut Session<'_>,
     ) -> Result<Self> {
-        let wanted: HashSet<Projector> = wanted.iter().cloned().collect();
+        let wanted: FxHashSet<Projector> = wanted.iter().cloned().collect();
         self.contract_with_selection_with(
             other,
             center,
@@ -561,7 +562,7 @@ where
         other: &Self,
         center: &V,
         options: PartitionedContractionOptions,
-        wanted: Option<&HashSet<Projector>>,
+        wanted: Option<&FxHashSet<Projector>>,
         item_sites: Option<&[DynIndex]>,
         lanes: &mut TenferroLanes,
     ) -> Result<Self> {
@@ -580,7 +581,7 @@ where
         other: &Self,
         center: &V,
         options: PartitionedContractionOptions,
-        wanted: Option<&HashSet<Projector>>,
+        wanted: Option<&FxHashSet<Projector>>,
         item_sites: Option<&[DynIndex]>,
         runner: &mut PatchRunner<'_, '_>,
     ) -> Result<Self> {
@@ -632,7 +633,7 @@ where
         // group them by output projector without changing pair order inside any
         // output projector group.
         let mut groups: Vec<OutputGroup<'_, V>> = Vec::new();
-        let mut positions: HashMap<Projector, usize> = HashMap::new();
+        let mut positions: FxHashMap<Projector, usize> = FxHashMap::default();
         self.for_each_planned_pair(other, center, wanted, |(left, right, output)| {
             match positions.get(&output) {
                 Some(&position) => groups[position].1.push((left, right)),

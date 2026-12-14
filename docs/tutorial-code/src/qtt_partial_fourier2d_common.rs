@@ -17,7 +17,9 @@ use tensor4all_quanticstci::{
     pointwise_coordinate_batch, quanticscrossinterpolate_batch, DiscretizedGrid, QtciOptions,
     QuanticsTensorCI2, UnfoldingScheme,
 };
-use tensor4all_quanticstransform::{quantics_fourier_operator, FourierOptions};
+use tensor4all_quanticstransform::{
+    quantics_fourier_layout, quantics_fourier_operator, FourierOptions,
+};
 use tensor4all_treetn::{
     apply_linear_operator, tensor_train_to_treetn, ApplyOptions, LinearOperator, TreeTN,
 };
@@ -323,13 +325,17 @@ pub fn collect_samples(
     let t_coords = frequency_grid.grid_origcoords(1)?;
     let npoints = point_count(config);
     let delta_x = input_spacing(config);
+    let layout = quantics_fourier_layout(config.bits);
     let mut rows = Vec::with_capacity(k_coords.len() * t_coords.len());
 
     for (k_offset, &k) in k_coords.iter().enumerate() {
         let centered_bin = k_offset as isize - (npoints as isize / 2);
         let coefficient_index = centered_bin.rem_euclid(npoints as isize) as usize;
-        let mut k_sites = global_index_to_quantics_sites(coefficient_index, config.bits);
-        k_sites.reverse();
+        let k_bits = global_index_to_quantics_sites(coefficient_index, config.bits);
+        let k_sites: Vec<usize> = layout
+            .iter()
+            .map(|node| k_bits[node.output[0].bit])
+            .collect();
 
         for (t_offset, &t) in t_coords.iter().enumerate() {
             let t_sites = global_index_to_quantics_sites(t_offset, config.bits);

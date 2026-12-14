@@ -35,6 +35,7 @@ hataori-tenferro.workspace = true
 # Wire types of the MPI fan-out (`hataori-mpi*` features).
 serde = { workspace = true, optional = true }
 num-complex.workspace = true
+rustc-hash.workspace = true
 # The MPI communicator of the `hataori-mpi` backend; `mpi-rt` is the same crate
 # built by hataori's runtime backend (`hataori-mpi-rsmpi-rt`).
 mpi = { workspace = true, optional = true }

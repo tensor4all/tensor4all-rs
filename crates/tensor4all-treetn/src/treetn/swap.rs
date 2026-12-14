@@ -4,6 +4,7 @@
 //! so that the network reaches a target assignment (index -> node name).
 
 use crate::error::TreeTNOperationError;
+use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 
@@ -331,7 +332,7 @@ where
 
 pub(crate) struct IndexedTree<V> {
     names: Vec<V>,
-    name_to_id: HashMap<V, usize>,
+    name_to_id: FxHashMap<V, usize>,
     adj: Vec<Vec<usize>>,
     in_time: Vec<usize>,
     out_time: Vec<usize>,
@@ -352,8 +353,8 @@ where
         let node_count = graph.node_count();
 
         let mut names = Vec::with_capacity(node_count);
-        let mut name_to_id = HashMap::with_capacity(node_count);
-        let mut graph_to_id = HashMap::with_capacity(node_count);
+        let mut name_to_id = FxHashMap::with_capacity_and_hasher(node_count, Default::default());
+        let mut graph_to_id = FxHashMap::with_capacity_and_hasher(node_count, Default::default());
         let mut id_to_graph = Vec::with_capacity(node_count);
 
         // Assign IDs in BFS order from root, verifying connectivity.

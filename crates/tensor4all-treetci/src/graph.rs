@@ -48,6 +48,13 @@ impl TreeTciEdge {
 /// Tree graph metadata for TreeTCI.
 /// A tree graph is a connected, acyclic undirected graph. Each site corresponds
 /// to a node and each bond is an undirected edge.
+///
+/// While a one-site graph with no edges is a valid tree,
+/// [`TreeTCI2`](crate::TreeTCI2) and
+/// [`crossinterpolate2`](crate::crossinterpolate2) operate on edge
+/// bipartitions and require at least two sites (at least one edge);
+/// single-node problems are handled by
+/// [`TreeTciInterpolator`](crate::TreeTciInterpolator).
 /// # Examples
 /// ```
 /// use tensor4all_treetci::{TreeTciEdge, TreeTciGraph};
@@ -437,6 +444,9 @@ impl TreeTciGraph {
     /// Create a linear chain graph: 0--1--2--...--(*n*-1).
     ///
     /// This is a convenience constructor for the most common topology.
+    /// Note that [`TreeTCI2`](crate::TreeTCI2) and
+    /// [`crossinterpolate2`](crate::crossinterpolate2) require at least two
+    /// sites.
     ///
     /// # Errors
     /// Returns [`TreeTciError::InvalidGraph`] when `n_sites` is zero.

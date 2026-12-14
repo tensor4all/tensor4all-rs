@@ -328,7 +328,7 @@ pub struct TreeTciOptions {
     /// Maximum number of edge-order iterations (outer sweeps).
     ///
     /// Each iteration visits all edges twice (two inner passes, in opposite
-    /// directions with the default [`AllEdges`](crate::AllEdges)) and updates
+    /// directions with the default [`AllEdges`]) and updates
     /// pivot sets. Typical values: 10--50. Default: `20`.
     pub max_iter: usize,
 
@@ -572,8 +572,7 @@ impl Default for TreeTciOptions {
 /// let graph = TreeTciGraph::new(2, &[TreeTciEdge::new(0, 1)]).unwrap();
 /// let local_dims = vec![2, 2];
 /// let mut state = TreeTCI2::<f64>::new(local_dims, graph).unwrap();
-/// state.add_global_pivots(&[vec![0, 0]]).unwrap();
-/// state.set_max_sample_value(1.0);
+/// state.start(&[vec![0, 0]], &[1.0]).unwrap();
 ///
 /// let evaluate = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
 ///     let mut vals = Vec::with_capacity(batch.n_points());
@@ -689,8 +688,7 @@ where
 ///
 /// let graph = TreeTciGraph::new(2, &[TreeTciEdge::new(0, 1)]).unwrap();
 /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], graph).unwrap();
-/// state.add_global_pivots(&[vec![0, 0]]).unwrap();
-/// state.set_max_sample_value(1.0);
+/// state.start(&[vec![0, 0]], &[1.0]).unwrap();
 ///
 /// let evaluate = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
 ///     let mut vals = Vec::with_capacity(batch.n_points());
@@ -871,8 +869,7 @@ where
 ///
 /// let graph = TreeTciGraph::new(2, &[TreeTciEdge::new(0, 1)]).unwrap();
 /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], graph).unwrap();
-/// state.add_global_pivots(&[vec![0, 0]]).unwrap();
-/// state.set_max_sample_value(1.0);
+/// state.start(&[vec![0, 0]], &[1.0]).unwrap();
 ///
 /// let evaluate = |batch: GlobalIndexBatch<'_>| -> Result<Vec<f64>> {
 ///     let mut vals = Vec::with_capacity(batch.n_points());

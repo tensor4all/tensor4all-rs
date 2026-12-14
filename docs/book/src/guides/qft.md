@@ -133,6 +133,34 @@ configuration (b_0, b_1, ..., b_{R-1}) corresponds to frequency index
 k = b_{R-1} * 2^{R-1} + ... + b_1 * 2 + b_0 (i.e., the bit-reversal of
 b_0 * 2^{R-1} + ... + b_{R-1}).
 
+`quantics_fourier_layout(r)` returns this order per operator node, so a caller
+reads it instead of reversing by hand. Each node lists the `AxisBit`s of its
+input and output legs (`bit = 0` is the most significant bit):
+
+```rust
+use tensor4all_quanticstransform::{quantics_fourier_layout, AxisBit};
+
+let r = 4;
+let layout = quantics_fourier_layout(r);
+// The node that carries the least significant frequency bit.
+let lsb = AxisBit { axis: 0, bit: r - 1 };
+assert_eq!(layout.iter().position(|node| node.output == [lsb]), Some(0));
+// Site values of the transformed state for frequency k = 3.
+let k = 3usize;
+let msb_first: Vec<usize> = (0..r).rev().map(|shift| (k >> shift) & 1).collect();
+let site_values: Vec<usize> = layout
+    .iter()
+    .map(|node| msb_first[node.output[0].bit])
+    .collect();
+assert_eq!(site_values, [1, 1, 0, 0]);
+```
+
+The layout describes the operator as constructed. After `rename_nodes`,
+`transpose` (which swaps the input and output lists) or an edit of the
+operator, the caller carries the map. `quantics_fourier_layout_multiaxis`,
+`big_endian_layout`, `big_endian_layout_multivar` and `affine_layout` do the
+same for the multi-axis QFT and the other constructors.
+
 ## Multi-axis QFT
 
 `quantics_fourier_operator_multiaxis` builds a product transform with one

@@ -169,3 +169,183 @@ fn enrich_records_candidates_without_adding_pivots_when_bonds_are_not_pinned() {
     tci.enrich_pivots_around_unit_vertices().unwrap();
     assert!(tci.enrichment_candidates.is_empty());
 }
+
+#[test]
+fn shared_validator_accepts_finite_nonzero_and_rejects_empty_non_finite_and_all_zero() {
+    use super::{validate_initial_samples, InitialSampleValidationError};
+    use num_complex::Complex64;
+
+    assert_eq!(
+        validate_initial_samples::<f64>(&[]),
+        Err(InitialSampleValidationError::Empty)
+    );
+    assert_eq!(
+        validate_initial_samples(&[0.0_f64]),
+        Err(InitialSampleValidationError::AllZero)
+    );
+    assert_eq!(
+        validate_initial_samples(&[0.0_f64, -0.0]),
+        Err(InitialSampleValidationError::AllZero)
+    );
+    assert_eq!(
+        validate_initial_samples(&[Complex64::new(0.0, 0.0)]),
+        Err(InitialSampleValidationError::AllZero)
+    );
+
+    // Non-finite samples, including infinity and mixed finite/NaN or zero/NaN.
+    assert_eq!(
+        validate_initial_samples(&[f64::INFINITY]),
+        Err(InitialSampleValidationError::NonFinite { index: 0 })
+    );
+    assert_eq!(
+        validate_initial_samples(&[f64::NEG_INFINITY]),
+        Err(InitialSampleValidationError::NonFinite { index: 0 })
+    );
+    assert_eq!(
+        validate_initial_samples(&[f64::NAN]),
+        Err(InitialSampleValidationError::NonFinite { index: 0 })
+    );
+    assert_eq!(
+        validate_initial_samples(&[1.0_f64, f64::NAN]),
+        Err(InitialSampleValidationError::NonFinite { index: 1 })
+    );
+    assert_eq!(
+        validate_initial_samples(&[1.0_f64, f64::INFINITY]),
+        Err(InitialSampleValidationError::NonFinite { index: 1 })
+    );
+    assert_eq!(
+        validate_initial_samples(&[0.0_f64, f64::NAN]),
+        Err(InitialSampleValidationError::NonFinite { index: 1 })
+    );
+    for bad in [
+        Complex64::new(f64::NAN, 1.0),
+        Complex64::new(1.0, f64::INFINITY),
+        Complex64::new(f64::MAX, f64::MAX),
+    ] {
+        assert_eq!(
+            validate_initial_samples(&[Complex64::new(1.0, 0.0), bad]),
+            Err(InitialSampleValidationError::NonFinite { index: 1 })
+        );
+    }
+
+    // Valid starts, including mixed zero + finite nonzero.
+    assert_eq!(validate_initial_samples(&[0.0_f64, -3.5]), Ok(3.5));
+    assert_eq!(
+        validate_initial_samples(&[Complex64::new(0.0, 0.0), Complex64::new(3.0, 4.0)]),
+        Ok(5.0)
+    );
+}
+
+#[test]
+fn start_accepts_valid_pivots_and_values_and_sets_scale() {
+    use num_complex::Complex64;
+
+    let mut real =
+        TreeTCI2::<f64>::new(vec![2, 3], TreeTciGraph::linear_chain(2).unwrap()).unwrap();
+    let scale = real.start(&[vec![0, 0], vec![1, 2]], &[0.0, -3.5]).unwrap();
+    assert_eq!(scale, 3.5);
+    assert_eq!(real.max_sample_value(), 3.5);
+    assert_eq!(real.max_bond_dim(), 2);
+
+    let mut complex =
+        TreeTCI2::<Complex64>::new(vec![2, 2], TreeTciGraph::linear_chain(2).unwrap()).unwrap();
+    let scale = complex
+        .start(&[vec![0, 0]], &[Complex64::new(3.0, 4.0)])
+        .unwrap();
+    assert_eq!(scale, 5.0);
+    assert_eq!(complex.max_sample_value(), 5.0);
+    assert_eq!(complex.max_bond_dim(), 1);
+}
+
+#[test]
+fn start_rejects_every_invalid_rule_without_modifying_state() {
+    use num_complex::Complex64;
+
+    let check_untouched = |state: &TreeTCI2<f64>| {
+        assert_eq!(state.max_bond_dim(), 0);
+        assert_eq!(state.max_sample_value(), 0.0);
+        assert!(state.ijset.is_empty());
+    };
+
+    // 1. Empty pivots.
+    let mut state =
+        TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2).unwrap()).unwrap();
+    let err = state.start(&[], &[]).unwrap_err();
+    assert!(err.to_string().contains("must not be empty"), "{err}");
+    check_untouched(&state);
+
+    // 2. Pivot/value count mismatch (too few and too many).
+    let err = state.start(&[vec![0, 0], vec![1, 1]], &[1.0]).unwrap_err();
+    assert!(
+        err.to_string().contains("expected 2 initial sample values"),
+        "{err}"
+    );
+    check_untouched(&state);
+
+    let err = state.start(&[vec![0, 0]], &[1.0, 2.0]).unwrap_err();
+    assert!(
+        err.to_string().contains("expected 1 initial sample values"),
+        "{err}"
+    );
+    check_untouched(&state);
+
+    // 3. Pivot with wrong site count.
+    let err = state.start(&[vec![0]], &[1.0]).unwrap_err();
+    assert!(err.to_string().contains("one index per site"), "{err}");
+    check_untouched(&state);
+
+    // 4. Pivot with out-of-bounds coordinate.
+    let err = state.start(&[vec![2, 0]], &[1.0]).unwrap_err();
+    assert!(err.to_string().contains("out of bounds"), "{err}");
+    check_untouched(&state);
+
+    // 5. Non-finite samples: inf, -inf, NaN, mixed finite/NaN, mixed finite/inf.
+    for (pivots, values, expected_index) in [
+        (vec![vec![0, 0]], vec![f64::INFINITY], 0),
+        (vec![vec![0, 0]], vec![f64::NEG_INFINITY], 0),
+        (vec![vec![0, 0]], vec![f64::NAN], 0),
+        (vec![vec![0, 0], vec![1, 1]], vec![1.0, f64::NAN], 1),
+        (vec![vec![0, 0], vec![1, 1]], vec![1.0, f64::INFINITY], 1),
+    ] {
+        let err = state.start(&pivots, &values).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("initial pivot {expected_index}"))
+                && msg.contains("non-finite value or magnitude"),
+            "{msg}"
+        );
+        check_untouched(&state);
+    }
+
+    // 6. All-zero samples.
+    for (pivots, values) in [
+        (vec![vec![0, 0]], vec![0.0]),
+        (vec![vec![0, 0], vec![1, 1]], vec![0.0, -0.0]),
+    ] {
+        let err = state.start(&pivots, &values).unwrap_err();
+        assert!(
+            err.to_string().contains("must not all evaluate to zero"),
+            "{err}"
+        );
+        check_untouched(&state);
+    }
+
+    // Complex non-finite component and overflowing magnitude.
+    let mut complex =
+        TreeTCI2::<Complex64>::new(vec![2, 2], TreeTciGraph::linear_chain(2).unwrap()).unwrap();
+    for bad in [
+        Complex64::new(f64::NAN, 1.0),
+        Complex64::new(1.0, f64::INFINITY),
+        Complex64::new(f64::MAX, f64::MAX),
+    ] {
+        let err = complex
+            .start(&[vec![0, 0], vec![1, 1]], &[Complex64::new(1.0, 0.0), bad])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("non-finite value or magnitude"),
+            "{err}"
+        );
+        assert_eq!(complex.max_bond_dim(), 0);
+        assert_eq!(complex.max_sample_value(), 0.0);
+    }
+}

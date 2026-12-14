@@ -1,7 +1,8 @@
 //! Patch-wise addition and truncated addition on caller-owned scheduler lanes
 //! (#1495, #1498).
 
-use std::collections::{BTreeMap, HashMap};
+use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -21,7 +22,7 @@ use crate::lpt::{PartitionCostLookup, WorkCost};
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
 
-pub(crate) type SitePositions<V> = HashMap<DynIndex, (V, usize, usize)>;
+pub(crate) type SitePositions<V> = FxHashMap<DynIndex, (V, usize, usize)>;
 pub(crate) type LogicalKey<V> = Vec<(V, usize, usize)>;
 
 /// Map every site index in `template` to its logical `(node_name, axis, dim)`
@@ -32,7 +33,7 @@ where
 {
     let mut names = template.node_names();
     names.sort();
-    let mut positions = HashMap::new();
+    let mut positions = FxHashMap::default();
     for name in names {
         for (axis, index) in template
             .node_site_indices(&name)
@@ -403,7 +404,7 @@ where
                     }
                 }
             }
-            let mut positions = HashMap::new();
+            let mut positions = FxHashMap::default();
             for (name, sites) in merged {
                 for (axis, index) in sites.into_iter().enumerate() {
                     positions.insert(index.clone(), (name.clone(), axis, index.dim));
@@ -582,7 +583,10 @@ where
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
 
-        let mut data = HashMap::with_capacity(self.data.len() + other.data.len());
+        let mut data = FxHashMap::with_capacity_and_hasher(
+            self.data.len() + other.data.len(),
+            Default::default(),
+        );
         for group in group_results {
             for (projector, patch) in group {
                 data.insert(projector, patch);

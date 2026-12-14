@@ -8,9 +8,10 @@ use tensor4all_simplett::{tensor3_from_data, AbstractTensorTrain, SimpleTensorTr
 
 use crate::affine::{affine_transform_tensors_unfused, AffineParams};
 use crate::common::{
-    checked_allocation_len, tensortrain_to_linear_operator, try_vec_with_capacity,
+    checked_allocation_len, tensortrain_to_layout_operator, try_vec_with_capacity,
     BoundaryCondition, QuanticsOperator,
 };
+use crate::layout::big_endian_layout;
 
 /// Build an MPO for the one-dimensional difference kernel `A[x, x'] = f(x - x')`.
 ///
@@ -129,6 +130,8 @@ fn checked_difference_tensor_dims(
 /// See [`difference_kernel_mpo`] for the exact boundary convention and tensor
 /// layout.
 ///
+/// [`big_endian_layout`](crate::big_endian_layout) returns the axis bits of every node.
+///
 /// # Errors
 ///
 /// Returns [`QuanticsTransformError::Operation`] under the same conditions as
@@ -139,10 +142,7 @@ pub fn difference_kernel_operator(
     boundary: BoundaryCondition,
 ) -> std::result::Result<QuanticsOperator, QuanticsTransformError> {
     let mpo = difference_kernel_mpo(f, boundary)?;
-    let mut site_dims =
-        try_vec_with_capacity::<usize>("difference-kernel site dimensions", f.len())?;
-    site_dims.resize(f.len(), 2);
-    tensortrain_to_linear_operator(&mpo, &site_dims)
+    tensortrain_to_layout_operator(&mpo, &big_endian_layout(f.len()))
 }
 
 #[cfg(test)]

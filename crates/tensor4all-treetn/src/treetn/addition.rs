@@ -6,7 +6,7 @@
 
 use crate::error::TreeTNOperationError;
 use petgraph::visit::EdgeRef;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::FxHashMap;
 use std::hash::Hash;
 
 use anyhow::Result;
@@ -33,7 +33,7 @@ where
     T: TensorLike,
     V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
 {
-    fn sorted_site_space(site_space: &HashSet<T::Index>) -> Vec<T::Index>
+    fn sorted_site_space(site_space: &std::collections::HashSet<T::Index>) -> Vec<T::Index>
     where
         T::Index: Clone,
         <T::Index as IndexLike>::Id: Ord,
@@ -208,11 +208,11 @@ where
     pub fn compute_merged_bond_indices(
         &self,
         other: &Self,
-    ) -> std::result::Result<HashMap<(V, V), MergedBondInfo>, TreeTNOperationError>
+    ) -> std::result::Result<std::collections::HashMap<(V, V), MergedBondInfo>, TreeTNOperationError>
     where
         V: Ord,
     {
-        let mut result = HashMap::new();
+        let mut result = std::collections::HashMap::new();
 
         for edge in self.graph.graph().edge_indices() {
             let (src, tgt) = self
@@ -441,7 +441,7 @@ where
         // Track merged indices for each edge.
         // Key: (smaller_node_name, larger_node_name) for canonical ordering
         // Value: the merged bond index to use for this edge
-        let mut edge_merged_indices: HashMap<(V, V), T::Index> = HashMap::new();
+        let mut edge_merged_indices: FxHashMap<(V, V), T::Index> = FxHashMap::default();
 
         // For each node, compute the direct sum of tensors
         let mut result_tensors: Vec<T> = Vec::new();

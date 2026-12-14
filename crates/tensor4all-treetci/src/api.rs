@@ -76,6 +76,10 @@ pub struct TreeTciRunResult {
 /// [`TreeTciRunResult`] with the network, iteration histories, and stopping
 /// reason; see [`TreeTciTermination`] for its sampled convergence criterion.
 ///
+/// TreeTCI operates on edge bipartitions and requires at least two sites (at
+/// least one edge); single-node problems are handled by
+/// [`crate::TreeTciInterpolator`].
+///
 /// # Examples
 ///
 /// ```
@@ -128,9 +132,10 @@ pub struct TreeTciRunResult {
 /// # Errors
 ///
 /// Returns [`crate::TreeTciError::InvalidConfiguration`] for invalid options.
-/// Dimension mismatches, invalid initial pivots, an all-zero initial sample,
-/// callback failures, and materialization/backend failures return
-/// [`crate::TreeTciError::Operation`] with the underlying diagnostic.
+/// Fewer than two sites, dimension mismatches, invalid initial pivots, a
+/// non-finite or all-zero initial sample, callback failures, and
+/// materialization/backend failures return [`crate::TreeTciError::Operation`]
+/// with the underlying diagnostic.
 ///
 pub fn crossinterpolate2<T, F, P, O, E>(
     evaluate: F,
@@ -460,8 +465,9 @@ where
 /// # Errors
 /// Returns [`TreeTciError::InvalidConfiguration`](crate::TreeTciError::InvalidConfiguration)
 /// for invalid options, and [`TreeTciError::Operation`](crate::TreeTciError::Operation)
-/// for dimension mismatches, invalid initial pivots, an all-zero initial
-/// sample, callback failures, and materialization/backend failures.
+/// for fewer than two sites, dimension mismatches, invalid initial pivots, a
+/// non-finite or all-zero initial sample, callback failures, and
+/// materialization/backend failures.
 ///
 /// # Examples
 ///
@@ -568,12 +574,12 @@ where
     };
 
     let mut tci = TreeTCI2::<T>::new(local_dims, graph)?;
-    tci.add_global_pivots(&pivots)?;
+    tci.validate_global_pivots(&pivots)?;
 
     let mut evaluator =
         CachedExecution::new(execution, &tci.local_dims, options.evaluation_cache_bytes)?;
 
-    // Initialize max_sample_value via batch evaluate
+    // Evaluate start pivots and apply the shared checked start step.
     let n_sites = tci.local_dims.len();
     let flat_len = checked_batch_len(n_sites, pivots.len())?;
     let mut flat = Vec::with_capacity(flat_len);
@@ -582,16 +588,7 @@ where
     }
     let batch = GlobalIndexBatch::new(&flat, n_sites, pivots.len())?;
     let init_vals = evaluator.evaluate_given(batch, "initial evaluator", "pivots")?;
-    tci.max_sample_value = init_vals
-        .iter()
-        .map(|v| CommonScalar::abs_val(*v))
-        .fold(0.0f64, f64::max);
-    if !matches!(
-        tci.max_sample_value.partial_cmp(&0.0),
-        Some(std::cmp::Ordering::Greater)
-    ) {
-        return Err(anyhow::anyhow!("initial pivots must not all evaluate to zero").into());
-    }
+    tci.start(&pivots, &init_vals)?;
 
     let result = optimize_with_streams(
         &mut tci,

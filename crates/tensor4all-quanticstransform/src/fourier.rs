@@ -10,6 +10,8 @@ use num_complex::Complex64;
 use std::f64::consts::PI;
 use tensor4all_core::{compress_chain_lu_mut, ChainLuOptions, ColMajorArray};
 
+use crate::layout::quantics_fourier_layout;
+
 use crate::common::{
     binary_cores_to_operator, checked_allocation_len, try_vec_with_capacity, QuanticsOperator,
 };
@@ -213,7 +215,7 @@ impl FTCore {
     /// Returns [`QuanticsTransformError::Operation`] when the cached cores
     /// cannot be assembled into a linear operator.
     pub fn forward(&self) -> std::result::Result<QuanticsOperator, QuanticsTransformError> {
-        binary_cores_to_operator(&self.forward_cores)
+        binary_cores_to_operator(&self.forward_cores, &quantics_fourier_layout(self.r))
     }
 
     /// Get the backward (inverse) Fourier transform operator.
@@ -229,7 +231,10 @@ impl FTCore {
             normalize: self.options.normalize,
             ..self.options.clone()
         };
-        binary_cores_to_operator(&fourier_cores(self.r, &inverse_options)?)
+        binary_cores_to_operator(
+            &fourier_cores(self.r, &inverse_options)?,
+            &quantics_fourier_layout(self.r),
+        )
     }
 
     /// Get the number of bits.
@@ -246,7 +251,8 @@ impl FTCore {
 /// Before the Fourier transform, the leftmost index corresponds to the most significant
 /// bit (largest length scale). After transformation, the leftmost index corresponds to
 /// the least significant bit (smallest length scale) - this allows for a small bond
-/// dimension construction.
+/// dimension construction. [`quantics_fourier_layout`](crate::quantics_fourier_layout)
+/// returns the input and output bit of every node.
 /// # Arguments
 /// * `r` - Number of bits
 /// * `options` - Fourier transform options
@@ -270,7 +276,7 @@ pub fn quantics_fourier_operator(
     r: usize,
     options: FourierOptions,
 ) -> std::result::Result<QuanticsOperator, QuanticsTransformError> {
-    binary_cores_to_operator(&fourier_cores(r, &options)?)
+    binary_cores_to_operator(&fourier_cores(r, &options)?, &quantics_fourier_layout(r))
 }
 
 #[cfg(feature = "partitioned")]
@@ -279,7 +285,10 @@ pub(crate) fn quantics_fourier_operator_on_session(
     options: FourierOptions,
     session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
 ) -> std::result::Result<QuanticsOperator, QuanticsTransformError> {
-    binary_cores_to_operator(&fourier_cores_on_session(r, &options, session)?)
+    binary_cores_to_operator(
+        &fourier_cores_on_session(r, &options, session)?,
+        &quantics_fourier_layout(r),
+    )
 }
 
 pub(crate) fn fourier_cores(

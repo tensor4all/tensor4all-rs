@@ -13,7 +13,8 @@ use petgraph::algo::astar;
 use petgraph::stable_graph::{EdgeIndex, NodeIndex, StableGraph};
 use petgraph::visit::{Bfs, DfsPostOrder, EdgeRef, IntoEdgeReferences};
 use petgraph::Undirected;
-use std::collections::{HashMap, HashSet, VecDeque};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -347,7 +348,7 @@ where
         let Some(&start) = nodes.iter().next() else {
             return true;
         };
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut stack = vec![start];
         seen.insert(start);
 
@@ -496,7 +497,7 @@ where
         // Build parent map using BFS from root: a single O(V + E) pass where
         // each vertex's first discoverer becomes its parent, yielding a rooted
         // tree orientation over the connected component.
-        let mut parent: HashMap<NodeIndex, NodeIndex> = HashMap::new();
+        let mut parent: FxHashMap<NodeIndex, NodeIndex> = FxHashMap::default();
         let mut bfs = Bfs::new(g, root);
         while let Some(node) = bfs.next(g) {
             for neighbor in g.neighbors(node) {
@@ -552,8 +553,8 @@ where
         let g = self.graph.graph();
 
         // Multi-source BFS from target_region to compute distances and parent pointers
-        let mut dist: HashMap<NodeIndex, usize> = HashMap::new();
-        let mut parent: HashMap<NodeIndex, NodeIndex> = HashMap::new();
+        let mut dist: FxHashMap<NodeIndex, usize> = FxHashMap::default();
+        let mut parent: FxHashMap<NodeIndex, NodeIndex> = FxHashMap::default();
         let mut queue = VecDeque::new();
 
         // Initialize all target region nodes at distance 0, seeded in NodeIndex
@@ -653,12 +654,12 @@ where
             return false;
         }
 
-        // Check all nodes exist in both
-        for name in self
-            .graph()
-            .node_indices()
-            .filter_map(|node| self.node_name(node))
-        {
+        // Check all nodes exist in both (iterate graph indices directly to avoid allocating a Vec).
+        let self_graph = self.graph.graph();
+        for self_idx in self_graph.node_indices() {
+            let Some(name) = self.node_name(self_idx) else {
+                return false;
+            };
             if !other.has_node(name) {
                 return false;
             }

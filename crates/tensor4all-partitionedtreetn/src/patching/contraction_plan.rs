@@ -7,10 +7,11 @@
 
 use super::*;
 use crate::partitioned_tree_tn::{bounded_value_grid, fixed_projector_indices};
+use rustc_hash::{FxHashMap, FxHashSet};
 use tensor4all_core::DynIndex;
 
 type ContractGroup<V> = Vec<(SubDomainTreeTN<V>, SubDomainTreeTN<V>)>;
-type ProjectionCache<V> = HashMap<(Projector, Projector), SubDomainTreeTN<V>>;
+type ProjectionCache<V> = FxHashMap<(Projector, Projector), SubDomainTreeTN<V>>;
 
 /// Select original tasks first, then refine overlapping outputs without adding
 /// contributions from an unselected original output key.
@@ -18,7 +19,7 @@ pub(super) fn plan_groups<V>(
     left: &PartitionedTreeTN<V>,
     right: &PartitionedTreeTN<V>,
     center: &V,
-    wanted: Option<&HashSet<Projector>>,
+    wanted: Option<&FxHashSet<Projector>>,
     limit: usize,
 ) -> Result<Vec<ContractGroup<V>>>
 where
@@ -26,7 +27,7 @@ where
 {
     let mut plan = Vec::new();
     let mut outputs = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     left.for_each_planned_pair(right, center, wanted, |(left, right, output)| {
         if seen.insert(output.clone()) {
             outputs.push(output.clone());
@@ -59,10 +60,10 @@ where
         None
     };
 
-    let mut left_cache = ProjectionCache::new();
-    let mut right_cache = ProjectionCache::new();
+    let mut left_cache = ProjectionCache::default();
+    let mut right_cache = ProjectionCache::default();
     let mut groups = Vec::new();
-    let mut positions = HashMap::new();
+    let mut positions = FxHashMap::default();
     // Outer iteration is the canonical original pair order. In particular,
     // summing a refined cell never changes to hash or old-group-major order.
     for (left, right, output) in plan {
@@ -86,7 +87,7 @@ where
 
 fn push_group<V>(
     groups: &mut Vec<ContractGroup<V>>,
-    positions: &mut HashMap<Projector, usize>,
+    positions: &mut FxHashMap<Projector, usize>,
     output: Projector,
     pair: (SubDomainTreeTN<V>, SubDomainTreeTN<V>),
 ) where
