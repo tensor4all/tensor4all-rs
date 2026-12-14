@@ -16,7 +16,9 @@ use tensor4all_quanticstci::{
     pointwise_coordinate_batch, quanticscrossinterpolate_batch, DiscretizedGrid, QtciOptions,
     QuanticsTensorCI2, UnfoldingScheme,
 };
-use tensor4all_quanticstransform::{quantics_fourier_operator, FourierOptions};
+use tensor4all_quanticstransform::{
+    quantics_fourier_layout, quantics_fourier_operator, FourierOptions,
+};
 use tensor4all_treetn::{
     apply_linear_operator, tensor_train_to_treetn, ApplyOptions, LinearOperator, TreeTN,
 };
@@ -221,13 +223,16 @@ pub fn collect_samples(
     let k_coords = frequency_grid.grid_origcoords(0)?;
     let delta_x = input_spacing(config);
     let npoints = x_coords.len();
+    // The transformed state carries the operator's output bits: node `j`
+    // holds frequency bit `layout[j].output[0].bit`, most significant first.
+    let layout = quantics_fourier_layout(config.bits);
     let mut rows = Vec::with_capacity(k_coords.len());
 
     for (row_index, &k) in k_coords.iter().enumerate() {
         let centered_bin = row_index as isize - (npoints as isize / 2);
         let coefficient_index = centered_bin.rem_euclid(npoints as isize) as usize;
-        let mut site_values = global_index_to_quantics_sites(coefficient_index, config.bits);
-        site_values.reverse();
+        let bits = global_index_to_quantics_sites(coefficient_index, config.bits);
+        let site_values: Vec<usize> = layout.iter().map(|node| bits[node.output[0].bit]).collect();
         // this is the actual extraction, the rest is just scaling and phase factors to match the continuous Fourier convention
         let raw_qtt = evaluate_tree_point(transformed, site_indices, &site_values)?;
         let qtt = raw_qtt

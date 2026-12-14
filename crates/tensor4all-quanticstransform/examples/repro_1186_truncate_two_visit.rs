@@ -44,7 +44,9 @@ use tensor4all_core::{
     Canonical, ColMajorArrayRef, DynIndex, FactorizeOptions, IdxTensor, IndexLike,
     SvdTruncationPolicy, TensorContractionLike, TensorIndex,
 };
-use tensor4all_quanticstransform::{quantics_fourier_operator, FourierOptions};
+use tensor4all_quanticstransform::{
+    quantics_fourier_layout, quantics_fourier_operator, FourierOptions,
+};
 use tensor4all_treetn::{
     apply_linear_operator, apply_local_update_sweep, ApplyOptions, CachedEvaluatorOptions,
     CanonicalizationOptions, EvaluationHint, LinearOperator, LocalUpdateStep, LocalUpdateSweepPlan,
@@ -154,7 +156,13 @@ fn fourier_op(
         },
     )?
     .transpose();
-    let mapping: Vec<(usize, usize)> = (0..r).map(|b| (b, (r - 1 - b) * d + branch)).collect();
+    // The transpose takes its input bits from the forward output: node `b`
+    // reads bit `output[0].bit` of the branch, placed at that depth.
+    let mapping: Vec<(usize, usize)> = quantics_fourier_layout(r)
+        .iter()
+        .enumerate()
+        .map(|(b, node)| (b, node.output[0].bit * d + branch))
+        .collect();
     let mut on_branch = op.rename_nodes(&mapping)?;
     on_branch.align_to_state(tn)?;
     Ok(on_branch)

@@ -87,6 +87,11 @@ name = "multiaxis_fourier"
 path = "tests/multiaxis_fourier.rs"
 
 [[test]]
+name = "operator_layout"
+path = "tests/operator_layout.rs"
+required-features = ["simplett-transforms"]
+
+[[test]]
 name = "patched_fourier"
 path = "tests/patched_fourier.rs"
 

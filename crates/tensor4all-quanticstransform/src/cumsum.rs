@@ -8,7 +8,8 @@ use num_complex::Complex64;
 use num_traits::{One, Zero};
 use tensor4all_simplett::{types::tensor3_zeros, SimpleTensorTrain, Tensor3Ops};
 
-use crate::common::{tensortrain_to_linear_operator, try_vec_with_capacity, QuanticsOperator};
+use crate::common::{tensortrain_to_layout_operator, try_vec_with_capacity, QuanticsOperator};
+use crate::layout::big_endian_layout;
 
 /// Type of triangular matrix for cumsum-like operators.
 ///
@@ -56,6 +57,8 @@ pub enum TriangleType {
 /// # Returns
 /// LinearOperator representing the cumulative sum
 ///
+/// [`big_endian_layout`](crate::big_endian_layout) returns the axis bits of every node.
+///
 /// # Errors
 ///
 /// Returns [`QuanticsTransformError::InvalidConfiguration`] when `r < 2`, or
@@ -82,9 +85,7 @@ pub fn cumsum_operator(r: usize) -> std::result::Result<QuanticsOperator, Quanti
     }
 
     let mpo = cumsum_mpo(r)?;
-    let mut site_dims = try_vec_with_capacity::<usize>("cumsum operator site dimensions", r)?;
-    site_dims.resize(r, 2);
-    tensortrain_to_linear_operator(&mpo, &site_dims)
+    tensortrain_to_layout_operator(&mpo, &big_endian_layout(r))
 }
 
 /// Create a triangular matrix operator with the specified triangle type.
@@ -95,6 +96,8 @@ pub fn cumsum_operator(r: usize) -> std::result::Result<QuanticsOperator, Quanti
 /// # Arguments
 /// * `r` - Number of bits (sites). Must be at least 2.
 /// * `triangle` - Which triangle to use
+///
+/// [`big_endian_layout`](crate::big_endian_layout) returns the axis bits of every node.
 ///
 /// # Errors
 ///
@@ -124,9 +127,7 @@ pub fn triangle_operator(
     }
 
     let mpo = triangle_mpo(r, triangle)?;
-    let mut site_dims = try_vec_with_capacity::<usize>("triangle operator site dimensions", r)?;
-    site_dims.resize(r, 2);
-    tensortrain_to_linear_operator(&mpo, &site_dims)
+    tensortrain_to_layout_operator(&mpo, &big_endian_layout(r))
 }
 
 /// Create the cumulative sum MPO as a SimpleTensorTrain.
