@@ -1,4 +1,4 @@
-//! Tolerance-only metadata planning and serial candidate selection.
+//! Tolerance-only metadata planning and candidate selection.
 
 use super::*;
 
@@ -242,6 +242,9 @@ where
     }
 }
 
+/// Candidates of one region already merged on the lanes, not yet consumed.
+type Wave<V> = Vec<(Kind, Result<parallel::CandidateBatchResult<V>>)>;
+
 /// Immutable inputs and allocation shared by alternative probes of one region.
 ///
 /// The retained prefix of earlier regions is not stored here: each call to
@@ -342,17 +345,80 @@ where
         self.accept_candidate(regions, kind, retained)
     }
 
+    /// Merge `candidates` together on the lanes, for [`Self::take`] to consume.
+    ///
+    /// Returns an empty wave on one engine or one lane. `take` then computes each
+    /// candidate when it is needed, so only the incumbent and one probe are live.
+    fn prepare(
+        &self,
+        candidates: &[(Kind, &[usize])],
+        execution: &mut MergeExecution<'_, '_>,
+    ) -> Result<Wave<V>> {
+        let MergeExecution::Lanes(lanes) = execution else {
+            return Ok(Vec::new());
+        };
+        if lanes.lane_count() < 2 {
+            return Ok(Vec::new());
+        }
+        // A planning error belongs to its own candidate and is met in `take`.
+        let mut wave = Vec::with_capacity(candidates.len());
+        let mut requests = Vec::with_capacity(candidates.len());
+        let mut planned = Vec::with_capacity(candidates.len());
+        for &(kind, axes) in candidates {
+            match self.batch_request(axes) {
+                Ok(request) => {
+                    requests.push(request);
+                    planned.push(kind);
+                }
+                Err(error) => wave.push((kind, Err(error))),
+            }
+        }
+        let batches = parallel::restrict_and_merge_candidate_requests_on_lanes(
+            lanes,
+            requests,
+            self.context.options.max_parallel_leaf_applications,
+        )?;
+        if batches.len() != planned.len() {
+            return Err(invalid("a candidate wave changed its length"));
+        }
+        wave.extend(planned.into_iter().zip(batches));
+        Ok(wave)
+    }
+
+    /// The candidate of `kind`, from `wave` if it was prepared there.
+    ///
+    /// INVARIANT: only planning, before any merge, and admission, after all of
+    /// them, raise `ResourceLimit`. A rejected probe thus charges the same work
+    /// whether it was prepared or not.
+    fn take(
+        &self,
+        wave: &mut Wave<V>,
+        axes: &[usize],
+        kind: Kind,
+        retained: RetainedWork,
+        counters: &mut MergeCounters,
+        execution: &mut MergeExecution<'_, '_>,
+    ) -> Result<Candidate<V>> {
+        let Some(position) = wave.iter().position(|(prepared, _)| *prepared == kind) else {
+            return self.candidate(axes, kind, retained, counters, execution);
+        };
+        let batch = wave.swap_remove(position).1?;
+        batch.accounting.replay(counters)?;
+        self.accept_candidate(batch.regions, kind, retained)
+    }
+
     /// Resource limits reject an optional split, not the feasible incumbent.
     /// Numerical, validation and backend errors still abort the schedule.
     fn probe(
         &self,
+        wave: &mut Wave<V>,
         axes: &[usize],
         kind: Kind,
         retained: RetainedWork,
         counters: &mut MergeCounters,
         execution: &mut MergeExecution<'_, '_>,
     ) -> Result<Option<Candidate<V>>> {
-        match self.candidate(axes, kind, retained, counters, execution) {
+        match self.take(wave, axes, kind, retained, counters, execution) {
             Ok(candidate) => Ok(Some(candidate)),
             Err(PartitionedTreeTNError::ResourceLimit { .. }) => Ok(None),
             Err(error) => Err(error),
@@ -362,7 +428,10 @@ where
     /// Select the unsplit candidate, a single-axis split or the joint split.
     ///
     /// Every candidate and probe starts from the same incoming `retained`
-    /// prefix, never from the incumbent's ledger.
+    /// prefix, never from the incumbent's ledger. With several lanes the
+    /// candidates are prepared in three waves: the unsplit one, all single-axis
+    /// probes (or the forced split), and the joint probe. They are consumed here
+    /// in the same order as without lanes.
     fn choose(
         &self,
         level_index: usize,
@@ -373,7 +442,9 @@ where
         let context = self.context;
         let region = self.region;
 
-        let mut incumbent = self.candidate(&[], Kind::Unsplit, retained, counters, execution)?;
+        let mut wave = self.prepare(&[(Kind::Unsplit, &[])], execution)?;
+        let mut incumbent =
+            self.take(&mut wave, &[], Kind::Unsplit, retained, counters, execution)?;
         let unsplit_parameters = incumbent.parameters;
         let axes = context.geometry.refining_axes_with_cap(
             region,
@@ -388,14 +459,26 @@ where
             // A requested shallow layout is part of the output contract: split
             // every eligible axis through that depth even when an adaptive probe
             // would retain fewer parameters without splitting.
-            let forced = self.candidate(&axes, Kind::Joint, retained, counters, execution)?;
+            let mut wave = self.prepare(&[(Kind::Joint, &axes)], execution)?;
+            let forced = self.take(&mut wave, &axes, Kind::Joint, retained, counters, execution)?;
             counters.record_refinement(axes.len(), forced.regions.len())?;
             return Ok(forced);
         }
+        let singles: Vec<_> = axes
+            .iter()
+            .map(|axis| (Kind::Single(*axis), std::slice::from_ref(axis)))
+            .collect();
+        let mut wave = self.prepare(&singles, execution)?;
         let mut passing = Vec::new();
         for &axis in &axes {
-            let Some(probe) =
-                self.probe(&[axis], Kind::Single(axis), retained, counters, execution)?
+            let Some(probe) = self.probe(
+                &mut wave,
+                &[axis],
+                Kind::Single(axis),
+                retained,
+                counters,
+                execution,
+            )?
             else {
                 continue;
             };
@@ -410,11 +493,20 @@ where
                     incumbent = probe;
                 }
             }
-            // The losing probe (or replaced incumbent) is released here. Only the
-            // incumbent and a single probe own candidate tensors at any instant.
+            // The losing probe (or replaced incumbent) is released here. Besides the
+            // incumbent and this probe, only the wave's later probes own candidate
+            // tensors, and without a wave there are none.
         }
         if let Some(probe) = if passing.len() > 1 {
-            self.probe(&passing, Kind::Joint, retained, counters, execution)?
+            let mut wave = self.prepare(&[(Kind::Joint, &passing)], execution)?;
+            self.probe(
+                &mut wave,
+                &passing,
+                Kind::Joint,
+                retained,
+                counters,
+                execution,
+            )?
         } else {
             None
         } {

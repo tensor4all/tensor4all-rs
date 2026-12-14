@@ -25,8 +25,9 @@
 //! lanes. With a lane executor, a [`MergePolicy::Tolerance`] level whose regions
 //! need no adaptive probe (every eligible axis is forced by `output_split_depth`,
 //! or no axis is left to refine) also batches its sibling-pair jobs across the
-//! level; other merge-refine work remains serial on one lane. It applies the
-//! complete transform
+//! level. In a `Tolerance` level with an adaptive probe the regions run in order,
+//! and the candidates of one region share the lanes; other merge-refine work
+//! remains serial on one lane. It applies the complete transform
 //! once per input leaf, keeps each region's retained terms as an explicit
 //! superposition, compresses a merged item only against a measured residual that
 //! fits that item's share of the global allowance, and drops a contribution only
@@ -71,8 +72,10 @@
 //! [`MergeRefineLevelReport`]. The session API processes candidates serially. With
 //! caller-owned lanes, a level without adaptive probes batches its candidates'
 //! sibling-pair jobs across the level while preserving the canonical fold and
-//! accounting order; a level with an adaptive single-axis or joint probe runs
-//! serially.
+//! accounting order. A level with an adaptive single-axis or joint probe takes its
+//! regions in order and merges the candidates of one region together: first the
+//! unsplit one, then all single-axis probes, then the joint probe if it is needed.
+//! The single-axis probes of a region are then live at the same time.
 //! A merged or unpaired contribution is dropped only when
 //! its measured norm fits its share of the global allowance, and that norm stays in
 //! the report. One or more coordinate axes may be transformed in one synchronized
@@ -262,7 +265,7 @@ pub struct MergeRefineOptions<V> {
     /// value to fit concurrent leaf workspaces into the caller's memory budget.
     /// For certified applications, `memory_limit` applies separately to each
     /// leaf; it is not an aggregate limit. The same bound applies to the
-    /// sibling-pair merges of a level batched on lanes (see
+    /// sibling-pair merges that run on lanes (see
     /// [`schedule_merge_refine_on_lanes`]). Serial schedules ignore this field.
     /// All merge-refine `_on_lanes` entries require serial CPU engines
     /// (`num_threads() == 1`) on every lane when more than one lane is supplied,
@@ -1748,14 +1751,22 @@ fn validate_leaf_geometry<'a>(
 /// than `other` while axis 1 has it longer. Two regions overlap exactly when every
 /// axis overlaps, because then they share a sub-rectangle of the coordinates.
 /// Output requests use the same selected-coordinate prefix representation.
-fn prefixes_overlap(key: &InputKey, other: &InputKey) -> bool {
+fn prefixes_overlap(key: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
     key.iter()
         .zip(other)
-        .all(|((depth, value), (other_depth, other_value))| {
+        .all(|(&(depth, value), &(other_depth, other_value))| {
             if depth <= other_depth {
-                *value == other_value >> (other_depth - depth)
+                u32::try_from(other_depth - depth)
+                    .ok()
+                    .and_then(|shift| other_value.checked_shr(shift))
+                    .unwrap_or(0)
+                    == value
             } else {
-                *other_value == value >> (depth - other_depth)
+                u32::try_from(depth - other_depth)
+                    .ok()
+                    .and_then(|shift| value.checked_shr(shift))
+                    .unwrap_or(0)
+                    == other_value
             }
         })
 }

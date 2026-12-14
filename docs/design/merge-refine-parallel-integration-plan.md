@@ -5,20 +5,13 @@
 This accompanies the [design proposal](./merge-refine-parallel-execution.md)
 and the [whole-region](../experiments/1497-baseline/README.md) and
 [finer merge](../experiments/1497-merge-granularity/README.md) diagnostics.
-The [adaptive scope decision](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7275542014)
-selected incoming region jobs for the next adaptive implementation.
-The [sequencing decision](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7284576670)
-puts the fixed-output-layout butterfly (#1566) first in merge order and
-continues [region design](./merge-refine-parallel-execution.md#parallel-incoming-regions)
-review in parallel.
-
-First extract the shared serial trial and pin its prefix invariant and
-first-fault order. The explicit engine migration follows only the operations
-the adaptive scheduler consumes. Enable dispatch after the owners can
-bound allocating operations and the same numerical path passes explicit
-serial and lane equivalence checks. The
-[memory contract](./merge-refine-parallel-execution.md#aggregate-in-flight-memory)
-governs batch admission and serial fallback.
+The fixed-output-layout butterfly (#1566), the lane entries and the level-wide
+sibling-pair pool (tensor4all/tensor4all-meta#184) have landed. The current step is
+[region-ordered candidate waves](./merge-refine-parallel-execution.md#region-ordered-candidate-waves),
+decided on 2026-12-14. It reuses that pool for the adaptive regions of a
+`Tolerance` level, one region at a time, and needs no new engine seam or memory
+option. It replaces the earlier
+[fan-out over incoming regions](./merge-refine-parallel-execution.md#parallel-incoming-regions).
 
 The plan below records the earlier input-parent option for future review.
 

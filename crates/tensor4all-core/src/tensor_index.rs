@@ -40,6 +40,30 @@ pub trait TensorIndex: Sized + Clone + Debug + Send + Sync {
     /// This ensures consistent behavior for hashing, serialization, and comparison.
     fn external_indices(&self) -> Vec<Self::Index>;
 
+    /// Borrow the external indices when the tensor stores them contiguously, or
+    /// fall back to [`Self::external_indices`].
+    ///
+    /// # Returns
+    ///
+    /// `Cow::Borrowed` when the implementing tensor stores its external indices
+    /// as a contiguous slice, or `Cow::Owned` otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::borrow::Cow;
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorIndex};
+    ///
+    /// let i = DynIndex::new_dyn(2);
+    /// let t = IdxTensor::from_dense(vec![i.clone()], vec![1.0_f64, 2.0]).unwrap();
+    /// let indices = t.external_indices_cow();
+    /// assert!(matches!(indices, Cow::Borrowed(_)));
+    /// assert_eq!(indices.as_ref(), &[i]);
+    /// ```
+    fn external_indices_cow(&self) -> std::borrow::Cow<'_, [Self::Index]> {
+        std::borrow::Cow::Owned(self.external_indices())
+    }
+
     /// Number of external indices.
     ///
     /// Default implementation calls `external_indices().len()`, but implementations

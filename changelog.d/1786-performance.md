@@ -1,0 +1,1 @@
+- Zero-copy dense views (`StorageScalar::dense_values_cow`, `Storage::to_dense_storage`, `IdxTensor::host_dense_permuted`), stack-allocated contraction dims, single-pass `TreeTN::checked_site_space_update`, and 1/2-node `TreeTN::extract_subtree` fast paths reduce hot-path allocations (#1786).
