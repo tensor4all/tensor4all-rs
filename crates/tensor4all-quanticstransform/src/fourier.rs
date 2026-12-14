@@ -16,6 +16,10 @@ use tensor4all_core::{
 use crate::layout::quantics_fourier_layout;
 
 pub(crate) mod compression_bound;
+#[cfg(feature = "partitioned")]
+pub(crate) use compression_bound::{
+    certified_fourier_cores_on_session, fourier_axis_product_bound, CompressedFourierErrorBound,
+};
 #[cfg(test)]
 mod dense_reference;
 pub(crate) mod error_bound;

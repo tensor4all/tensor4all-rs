@@ -63,10 +63,11 @@ fn isometric_axis_products_match_the_dense_dft_within_their_share() {
             (FourierOptions::forward(), -1.0),
             (FourierOptions::inverse(), 1.0),
         ] {
-            // 1e-5 is near the overlap's floor: each of the eight passes gets
-            // 0.5e-5 / 8 of the norm, against a roundoff charge of about
-            // 2.4e-7 of a leaf's norm.
-            for rtol in [1e-5, 0.4] {
+            // 1e-4 is near the floor the certified defect sets: each pass is
+            // charged sqrt(m^2 + defect ||x||^2), and with eps ~ 1e-12 per axis
+            // sqrt(defect) is about 1.4e-6 of a leaf's norm, against
+            // 0.5e-4 / 8 of the norm per pass.
+            for rtol in [1e-4, 0.4] {
                 let mut options = PatchedFourierOptions::default();
                 options.tolerance.rtol = rtol;
                 options.merge_refine.application =
@@ -96,8 +97,8 @@ fn isometric_axis_products_match_the_dense_dft_within_their_share() {
                     .unwrap()
                     .norm()
                     .unwrap();
-                // The Fourier MPO's own isometry defect is not charged; at this
-                // size it is below ROUND_OFF.
+                // The certified defect is charged, so this also covers the
+                // operator's distance from the DFT (far below ROUND_OFF here).
                 assert!(
                     error <= measured + ROUND_OFF,
                     "error={error:e}, measured={measured:e}"
@@ -123,7 +124,8 @@ fn one_axis_isometric_fourier_matches_the_dense_dft() {
         &[vec![(sites[0].clone(), 0)], vec![(sites[0].clone(), 1)]],
     );
     let mut options = PatchedFourierOptions::default();
-    options.tolerance.rtol = 1e-6;
+    // Above the certified-defect floor of about sqrt(2 eps) ~ 2e-6 per leaf.
+    options.tolerance.rtol = 1e-4;
     options.merge_refine.application = OperatorApplication::isometric(ApplyOptions::fit(), 0.5);
     options.merge_refine.output_depth = Some(0);
     let result = patched_fourier_transform(
@@ -218,4 +220,165 @@ fn an_unreachable_isometric_axis_budget_is_reported_not_fused() {
         ),
         "{error}"
     );
+}
+
+fn isometric_run(
+    state: &PartitionedTreeTN<usize>,
+    axes: &[Vec<DynIndex>],
+    application: OperatorApplication<usize>,
+) -> Result<tensor4all_quanticstransform::MergeRefineResult<usize>, QuanticsTransformError> {
+    let mut options = PatchedFourierOptions::default();
+    options.tolerance.rtol = 1e-3;
+    options.merge_refine.application = application;
+    options.merge_refine.output_depth = Some(0);
+    patched_fourier_transform(
+        state,
+        &0,
+        axes,
+        FourierOptions::forward(),
+        &options,
+        &mut CpuEngine::serial(),
+    )
+}
+
+/// #1777: the transform charges `max_i eta_i` exactly, keeps
+/// `prod_i (1 + eps_i) - 1` out of `error_bound`, and the two together bound
+/// the distance from the exact DFT.
+#[test]
+fn isometric_charges_the_certified_defect_and_keeps_the_approximation_separate() {
+    let (sites, two_axes, input) = two_axis_fixture(true);
+    let tree = tree_of(&sites, &input, true);
+    for axes in [two_axes.clone(), vec![sites.clone()]] {
+        let state = first_bit_patches(&tree, &axes);
+        let bits: Vec<usize> = axes.iter().map(Vec::len).collect();
+        let bound = fourier_operator_error_bound(
+            &bits,
+            &FourierOptions::forward(),
+            &mut CpuEngine::serial(),
+        )
+        .unwrap();
+        assert_eq!(bound.axis_eps.len(), axes.len());
+        assert!(bound.defect > 0.0 && bound.approximation_error > 0.0);
+
+        let automatic = isometric_run(
+            &state,
+            &axes,
+            OperatorApplication::isometric(ApplyOptions::fit(), 0.5),
+        )
+        .unwrap();
+        // Charging the reported defect by hand gives the same run bit for bit,
+        // so exactly `defect` was charged, and nothing else.
+        let explicit = isometric_run(
+            &state,
+            &axes,
+            OperatorApplication::isometric_with_defect(ApplyOptions::fit(), 0.5, bound.defect),
+        )
+        .unwrap();
+        let report = automatic.report();
+        assert_eq!(
+            report.error_bound.to_bits(),
+            explicit.report().error_bound.to_bits()
+        );
+        // And not 0: each leaf is charged at least sqrt(defect) ||x_l||, and
+        // the leaf norms sum to at least ||x|| (the reference scale).
+        assert_eq!(report.error_bound, report.application_error_bound.unwrap());
+        let floor = bound.defect.sqrt() * report.reference_scale * (1.0 - 1e-12);
+        assert!(report.error_bound >= floor, "{report:?}");
+
+        // A larger caller defect wins.
+        let larger = isometric_run(
+            &state,
+            &axes,
+            OperatorApplication::isometric_with_defect(
+                ApplyOptions::fit(),
+                0.5,
+                100.0 * bound.defect,
+            ),
+        )
+        .unwrap();
+        assert!(larger.report().error_bound > report.error_bound);
+
+        // error_bound + approximation_error ||x|| bounds the distance from the
+        // exact DFT; the scale of x is the reference scale (amplification 1).
+        let expected = IdxTensor::from_dense(
+            sites.clone(),
+            dft(&input, &logical_layout(&sites, &axes), -1.0, true),
+        )
+        .unwrap();
+        let error = result_dense(&automatic)
+            .sub(&expected)
+            .unwrap()
+            .norm()
+            .unwrap();
+        let total = report.error_bound + bound.approximation_error * report.reference_scale;
+        assert!(
+            error <= total + ROUND_OFF,
+            "error={error:e}, total={total:e}"
+        );
+        eprintln!(
+            "axes={bits:?}: eps={:?} defect={:.3e} approximation={:.3e} error_bound={:.3e} observed={error:.3e}",
+            bound.axis_eps, bound.defect, bound.approximation_error, report.error_bound
+        );
+    }
+}
+
+#[test]
+fn isometric_refuses_an_axis_it_cannot_certify() {
+    // Bits listed out of path order are restructured by site swaps, which the
+    // certified bound does not cover.
+    let sites: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let input = values(4);
+    let tree = chain(&sites, &input, &[0, 1, 2, 3]);
+    let axes = vec![vec![
+        sites[0].clone(),
+        sites[2].clone(),
+        sites[1].clone(),
+        sites[3].clone(),
+    ]];
+    let state = partition(
+        &tree,
+        &[vec![(sites[0].clone(), 0)], vec![(sites[0].clone(), 1)]],
+    );
+    let error = isometric_run(
+        &state,
+        &axes,
+        OperatorApplication::isometric(ApplyOptions::fit(), 0.5),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            QuanticsTransformError::InvalidConfiguration { message }
+                if message.contains("axis 0") && message.contains("monotone")
+        ),
+        "{error}"
+    );
+    // The certified application needs no Fourier bound and still runs.
+    isometric_run(&state, &axes, OperatorApplication::certified(0.5)).unwrap();
+}
+
+#[test]
+fn fourier_operator_error_bound_refuses_what_it_cannot_certify() {
+    let mut engine = CpuEngine::serial();
+    let unnormalized = FourierOptions {
+        normalize: false,
+        ..FourierOptions::forward()
+    };
+    assert!(matches!(
+        fourier_operator_error_bound(&[4], &unnormalized, &mut engine),
+        Err(QuanticsTransformError::InvalidConfiguration { .. })
+    ));
+    assert!(matches!(
+        fourier_operator_error_bound(&[4, 1], &FourierOptions::forward(), &mut engine),
+        Err(QuanticsTransformError::InvalidConfiguration { message }) if message.contains("axis 1")
+    ));
+    // The bound overflows long before the construction does.
+    assert!(matches!(
+        fourier_operator_error_bound(&[3, 300], &FourierOptions::forward(), &mut engine),
+        Err(QuanticsTransformError::InvalidConfiguration { message })
+            if message.contains("axis 1") && message.contains("overflows")
+    ));
+    // An empty product is the identity.
+    let empty = fourier_operator_error_bound(&[], &FourierOptions::forward(), &mut engine).unwrap();
+    assert_eq!((empty.defect, empty.approximation_error), (0.0, 0.0));
 }

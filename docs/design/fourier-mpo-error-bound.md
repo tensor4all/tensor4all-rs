@@ -10,7 +10,11 @@ Status:
 - **Route B** (the two LU compression sweeps on top of route A) is derived under
   [Route B](#route-b-the-compressed-mpo). It is implemented as
   `certified_fourier_cores` in `.../fourier/compression_bound.rs`.
-- Neither is called by `patched_fourier_transform` yet.
+- **Wiring.** Under `OperatorApplication::Isometric`, `patched_fourier_transform`
+  builds every axis operator from `certified_fourier_cores_on_session`. It
+  charges `max(defect, max_i eta_i)`, where `defect` is the caller's value.
+  The separate value `prod_i (1 + eps_i) - 1` comes from the public
+  `fourier_operator_error_bound`.
 
 **Wiring requirement.** `FourierBoundCertificate::new` rebuilds the bulk core and
 runs the checks below on that copy, not on cores built elsewhere. A bound is

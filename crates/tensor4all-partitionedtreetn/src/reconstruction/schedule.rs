@@ -389,8 +389,9 @@ pub enum OperatorApplication<V> {
     /// - it is exact for the stored operator up to roundoff, but `defect` is
     ///   the caller's claim: the schedule neither computes nor checks
     ///   `||A^H A - I||_2`. With `defect = 0` (as from [`Self::isometric`]),
-    ///   how far a compressed operator (for example a Fourier MPO) is from an
-    ///   isometry is not included;
+    ///   how far a compressed operator is from an isometry is not included.
+    ///   For the Fourier MPO, `tensor4all-quanticstransform`'s
+    ///   `patched_fourier_transform` supplies a proved defect itself;
     /// - the subtraction cancels, so errors below about
     ///   `sqrt(f64::EPSILON) * ||x||` are not resolved. A roundoff term is
     ///   charged instead, so a leaf budget near that floor fails rather than
@@ -633,8 +634,9 @@ pub struct MergeRefineReport {
     /// application error is the sum of the leaves' certified bounds, so it is
     /// proved rather than measured; the rest of the bound is still measured.
     /// For [`OperatorApplication::Isometric`] it is the sum of the leaves'
-    /// overlap-measured errors, each with its caller-supplied defect term;
-    /// with `defect = 0` they exclude the operator's own isometry defect.
+    /// overlap-measured errors, each with its defect term; with `defect = 0`
+    /// they exclude the operator's own isometry defect (the patched Fourier
+    /// transform charges a proved one).
     /// Under [`OperatorApplication::Exact`], the uniform scheduler leaves
     /// Stage 0 leaf operator truncation unmeasured
     /// (`application_error_bound == None` when Stage 0 truncates, `Some(0.0)`

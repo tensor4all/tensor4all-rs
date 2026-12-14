@@ -203,6 +203,36 @@ fn certified_fourier_cores_with(
     })
 }
 
+/// Combine per-axis bounds `eps_i` into the two values a product of axis
+/// operators reports, both rounded up:
+///
+/// - `max_i eta_i`, `eta_i = 2 eps_i + eps_i^2 >= ||A_i^H A_i - I||_2`, the defect
+///   charged for every factor;
+/// - `prod_i (1 + eps_i) - 1 >= ||⊗A_i - ⊗F_i||_2`, the distance of the product
+///   from the exact multi-axis DFT.
+///
+/// The second inequality follows by telescoping
+/// `⊗A_i - ⊗F_i = sum_k A_1 ⊗ … ⊗ A_(k-1) ⊗ (A_k - F_k) ⊗ F_(k+1) ⊗ …`, with
+/// `||A_i||_2 <= 1 + eps_i` and `||F_i||_2 = 1`.
+pub(crate) fn fourier_axis_product_bound(eps: &[f64]) -> (f64, f64) {
+    let defect = eps
+        .iter()
+        .map(|&e| (2.0 * e + e * e) * SAFETY)
+        .fold(0.0, f64::max);
+    // Each step rounds `1 + e` and the product once; `1 + 8u` covers both and
+    // the scaling itself. `p - 1` is exact for `p <= 2` (Sterbenz) and within
+    // `u` otherwise.
+    let product = eps
+        .iter()
+        .fold(1.0_f64, |p, &e| p * (1.0 + e) * (1.0 + 8.0 * U));
+    let approximation = if eps.is_empty() {
+        0.0
+    } else {
+        (product - 1.0) * (1.0 + 2.0 * U) * SAFETY
+    };
+    (defect, approximation)
+}
+
 /// Entry `(a, p, b)` of a core `[left, 4, right]`.
 fn entry(core: &ColMajorArray<Complex64>, a: usize, p: usize, b: usize) -> Complex64 {
     let left = core.shape()[0];

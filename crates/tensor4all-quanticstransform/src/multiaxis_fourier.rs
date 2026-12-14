@@ -6,9 +6,12 @@ use tensor4all_core::{DynIndex, IdxTensor};
 use tensor4all_treetn::{compose_exclusive_linear_operators, RestructureOptions, SiteIndexNetwork};
 
 use crate::common::{binary_cores_to_operator, try_vec_with_capacity};
-use crate::fourier::{fourier_cores, zero_fourier_core};
 #[cfg(feature = "partitioned")]
-use crate::fourier::{fourier_cores_on_session, quantics_fourier_operator_on_session};
+use crate::fourier::{
+    certified_fourier_cores_on_session, fourier_cores_on_session,
+    quantics_fourier_operator_on_session, CompressedFourierErrorBound,
+};
+use crate::fourier::{fourier_cores, zero_fourier_core};
 use crate::layout::{fourier_multiaxis_plan, AxisBit, NodeAxisBits};
 use crate::{quantics_fourier_operator, FourierOptions, QuanticsOperator, QuanticsTransformError};
 
@@ -354,6 +357,17 @@ fn interleaved_fourier_operator(
         };
         trains.push(cores);
     }
+    assemble_interleaved_trains(nodes, axes, &trains)
+}
+
+/// Embed per-axis trains (`trains[a]` for `axes[a]`) in `nodes` order. Each
+/// product core only copies entries of one axis core, so the result represents
+/// exactly the product of the trains' operators.
+fn assemble_interleaved_trains(
+    nodes: &[NodeAxisBits],
+    axes: &[Vec<usize>],
+    trains: &[Vec<tensor4all_core::ColMajorArray<num_complex::Complex64>>],
+) -> Result<QuanticsOperator, QuanticsTransformError> {
     let mut bonds = vec![1usize; axes.len()];
     let mut cores = try_vec_with_capacity("Fourier product cores", nodes.len())?;
     // Each node of a multi-axis Fourier layout carries exactly one input bit.
@@ -396,6 +410,43 @@ fn interleaved_fourier_operator(
         bonds = right_bonds;
     }
     binary_cores_to_operator(&cores, nodes)
+}
+
+/// A one-axis Fourier operator on `layout`, built from the certified cores of
+/// [`certified_fourier_cores_on_session`], together with their bound
+/// `eps >= ||A - F||_2`.
+///
+/// The operator is the direct embedding of those cores, so the bound applies
+/// to it unchanged. A layout whose bits are not monotone along the chain would
+/// need site swaps the bound does not cover, and is refused.
+///
+/// # Errors
+///
+/// [`QuanticsTransformError::InvalidConfiguration`] for a layout with more than
+/// one axis, a non-monotone axis, or any refusal of
+/// [`certified_fourier_cores_on_session`].
+#[cfg(feature = "partitioned")]
+pub(crate) fn certified_fourier_operator_on_session(
+    layout: &[AxisBit],
+    options: &FourierOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> Result<(QuanticsOperator, CompressedFourierErrorBound), QuanticsTransformError> {
+    options.validate()?;
+    let (nodes, axes) = fourier_multiaxis_plan(layout)?;
+    let [positions] = axes.as_slice() else {
+        return Err(invalid(
+            "a certified Fourier operator covers one axis; build one per axis",
+        ));
+    };
+    if !is_monotone(positions) {
+        return Err(invalid(
+            "the certified Fourier bound needs the axis bits in monotone order along the path; \
+             other orders are restructured by site swaps it does not cover",
+        ));
+    }
+    let certified = certified_fourier_cores_on_session(positions.len(), options, session)?;
+    let operator = assemble_interleaved_trains(&nodes, &axes, &[certified.cores])?;
+    Ok((operator, certified.bound))
 }
 
 fn checked_product(dims: &[usize]) -> Result<usize, QuanticsTransformError> {

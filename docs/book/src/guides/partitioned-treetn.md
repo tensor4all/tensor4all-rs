@@ -701,7 +701,30 @@ Writing `m` for the measured value above, each leaf is then charged
 `sqrt(m^2 + defect ||x||^2)`, which bounds `||A x - y||` because
 `m^2 = ||A x - y||^2 + ||x||^2 - ||A x||^2`. In a product, every later factor
 amplifies an earlier pass's error by `sqrt(1 + defect)`. The schedule does not
-check the supplied `defect`. It is opt-in and never the default. Every other entry point applies
+check the supplied `defect`, and it is never the scheduler's default.
+
+`patched_fourier_transform` supplies the defect itself under
+`OperatorApplication::Isometric`. Each axis operator is built from cores with a
+certified bound `eps_i >= ||A_i - F_i||_2` against the unitary DFT, and every
+factor is charged `max(defect, max_i (2 eps_i + eps_i^2))`. Taking the maximum
+over axes is a deliberate, conservative collapse to the one number the
+scheduler takes. The derivation is in `docs/design/fourier-mpo-error-bound.md`.
+Chen and Lindsey prove only an entrywise bound for the interpolant; the
+conversion to the operator norm (a factor `sqrt(2^R)`) and the bound on the LU
+compression are ours. No sampled defect is ever charged.
+
+The distance of the whole transform from the exact DFT,
+`prod_i (1 + eps_i) - 1`, is a separate value from
+`fourier_operator_error_bound` and is not part of `error_bound`. Neither value
+includes discretization error: both compare with the DFT on the same `2^R`
+grid, and whether that grid resolves the function, for example a
+low-temperature Fermi surface, is a separate question. The proved defect has a
+cost. With `eps ≈ 1.9e-10` at `R = 12`, `sqrt(defect)` is about `2e-5`, so each
+leaf is charged at least that fraction of its norm. An axis that cannot be
+certified (its bits are not monotone along the path, or the bound overflows by
+`R = 299`) is refused. `OperatorApplication::Certified` needs no such bound.
+
+Every other entry point applies
 exactly. `MergeRefineReport` records the schedule shape
 (`level_count`, `applied_operator_count`, `additions`, `projections`,
 `compression_attempts`, `compressions`, `work_items_per_level`, `peak_work_items`,

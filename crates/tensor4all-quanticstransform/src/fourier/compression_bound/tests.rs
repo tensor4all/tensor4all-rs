@@ -240,3 +240,21 @@ fn compensated_dot_product_encloses_cancellation() {
     let exact = 0.1 * 0.3 - 0.2 * 0.15;
     assert!((value - exact).abs() <= error + 1e-17);
 }
+
+#[test]
+fn axis_product_bound_keeps_the_two_values_apart() {
+    let eps = [1e-10, 3e-10, 2e-11];
+    let (defect, approximation) = fourier_axis_product_bound(&eps);
+    // The defect is the largest factor's eta, not a sum or product over axes.
+    let eta = 2.0 * 3e-10 + 3e-10 * 3e-10;
+    assert!(defect >= eta && defect <= eta * (1.0 + 1e-8));
+    // The approximation error is prod (1 + eps) - 1 ≈ sum eps, rounded up.
+    let product = eps.iter().fold(1.0, |p, e| p * (1.0 + e)) - 1.0;
+    assert!(approximation >= product);
+    assert!(approximation <= product + 1e-14);
+    // One axis: eta = 2 eps + eps^2 and approximation = eps, both rounded up.
+    let (defect, approximation) = fourier_axis_product_bound(&[0.5]);
+    assert!((1.25..1.25 * (1.0 + 1e-8)).contains(&defect));
+    assert!((0.5..0.5 * (1.0 + 1e-8)).contains(&approximation));
+    assert_eq!(fourier_axis_product_bound(&[]), (0.0, 0.0));
+}

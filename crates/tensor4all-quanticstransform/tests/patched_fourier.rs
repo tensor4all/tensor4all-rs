@@ -24,7 +24,7 @@ use tensor4all_partitionedtreetn::{
     PartitionedTreeTN, PartitionedTreeTNError, PatchingOptions, Projector, SubDomainTreeTN,
 };
 use tensor4all_quanticstransform::{
-    patched_fourier_transform, patched_fourier_transform_uniform,
+    fourier_operator_error_bound, patched_fourier_transform, patched_fourier_transform_uniform,
     patched_fourier_transform_uniform_on_lanes, quantics_fourier_operator,
     quantics_fourier_operator_multiaxis, AxisBit, AxisOrder, CoordinateGroup, FourierOptions,
     MergeRefineOptions, PartitionedContractionOptions, PatchedFourierOptions,
