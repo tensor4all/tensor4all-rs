@@ -6,7 +6,9 @@
 //! `I - 2 v v^H / |v|^2` with a product vector `v`, a unitary chain operator of
 //! bond 2, and compare the scheduled result with the dense product, check that
 //! the lane schedules are bitwise identical to the serial one, and check the
-//! option validation and the budget failure.
+//! option validation and the budget failure. A scaled reflection `c H`, with
+//! isometry defect `||A^H A - I||_2 = c^2 - 1`, checks the caller-supplied
+//! defect term (#1772).
 
 use std::collections::HashMap;
 
@@ -60,6 +62,16 @@ fn householder<T: Entry>(
     selection: &[DynIndex],
     random: &mut ChaCha8Rng,
 ) -> LinearOperator<IdxTensor, usize> {
+    scaled_householder::<T>(selection, random, 1.0)
+}
+
+/// The reflection of [`householder`] times `factor`, written into the first
+/// node, so `A^H A = factor^2 I`.
+fn scaled_householder<T: Entry>(
+    selection: &[DynIndex],
+    random: &mut ChaCha8Rng,
+    factor: f64,
+) -> LinearOperator<IdxTensor, usize> {
     let count = selection.len();
     assert!(count >= 2, "the chain form needs two nodes");
     let internal: Vec<(DynIndex, DynIndex)> = (0..count)
@@ -111,6 +123,7 @@ fn householder<T: Entry>(
                                     _ => Complex64::new(0.0, 0.0),
                                 },
                             };
+                            let value = if node == 0 { value * factor } else { value };
                             data.push(T::from_complex(value));
                         }
                     }
@@ -457,6 +470,21 @@ fn isometric_application_rejects_invalid_options_before_application() {
             OperatorApplication::isometric(fit(), f64::NAN),
             "(0, 1]",
         ),
+        (
+            UNITARY,
+            OperatorApplication::isometric_with_defect(fit(), 0.5, -1e-12),
+            "nonnegative defect",
+        ),
+        (
+            UNITARY,
+            OperatorApplication::isometric_with_defect(fit(), 0.5, f64::NAN),
+            "nonnegative defect",
+        ),
+        (
+            UNITARY,
+            OperatorApplication::isometric_with_defect(fit(), 0.5, f64::INFINITY),
+            "nonnegative defect",
+        ),
     ];
     for (subset, application, needle) in cases {
         let error = schedule(&case, 1e-3, subset, application).unwrap_err();
@@ -579,4 +607,311 @@ fn a_zero_leaf_with_a_large_budget_is_applied() {
     assert_eq!(report.applied_operator_count, 2);
     assert_eq!(report.error_bound, 0.0);
     assert_eq!(dense_result(&result, &base.state).norm().unwrap(), 0.0);
+}
+
+/// Fit options that keep the whole spectrum, so every fit is the exact image
+/// up to roundoff.
+fn untruncated_fit() -> ApplyOptions<usize> {
+    ApplyOptions::fit()
+        .with_initial_max_bond_dim(64)
+        .with_svd_policy(SvdTruncationPolicy::new(0.0))
+}
+
+/// The norms `||x_l||` of the two input leaves of [`case`].
+fn leaf_norms(case: &Case) -> [f64; 2] {
+    [0, 1].map(|value| {
+        SubDomainTreeTN::new(
+            case.state.clone(),
+            Projector::from_pairs([(case.selection[0].clone(), value)]).unwrap(),
+        )
+        .unwrap()
+        .data()
+        .to_dense()
+        .unwrap()
+        .norm()
+        .unwrap()
+    })
+}
+
+fn assert_close(actual: f64, expected: f64, what: &str) {
+    assert!(
+        (actual - expected).abs() <= 1e-9 * expected,
+        "{what}: {actual:e}, expected {expected:e}"
+    );
+}
+
+/// Scale of the deliberately defective reflections, and their isometry
+/// defect `||(c H)^H (c H) - I||_2 = c^2 - 1`.
+const SCALE: f64 = 1.01;
+const DEFECT: f64 = SCALE * SCALE - 1.0;
+
+#[test]
+fn a_zero_defect_gives_the_isometric_numbers() {
+    let case = case(real);
+    let mut random = ChaCha8Rng::seed_from_u64(0x188);
+    let left = householder::<f64>(&case.selection[..2], &mut random);
+    let right = householder::<f64>(&case.selection[2..], &mut random);
+    let factors = [
+        (&left, &case.selection[..2]),
+        (&right, &case.selection[2..]),
+    ];
+    let tolerance = ReconstructionTolerance {
+        rtol: 0.3,
+        atol: 0.0,
+    };
+    let run = |application: OperatorApplication<usize>| {
+        let options = options(application);
+        let single = schedule_merge_refine(
+            &case.preimage,
+            &0,
+            &case.operator,
+            &case.selection,
+            &UNITARY,
+            tolerance,
+            &options,
+            &mut CpuEngine::serial(),
+        )
+        .unwrap();
+        let product = schedule_merge_refine_product(
+            &case.preimage,
+            &0,
+            &factors,
+            &case.selection,
+            &UNITARY,
+            tolerance,
+            &options,
+            &mut CpuEngine::serial(),
+        )
+        .unwrap();
+        [single, product].map(|result| {
+            let report = result.report();
+            (
+                dense_bits(&dense_result(&result, &case.state)),
+                report.error_bound.to_bits(),
+                report.application_error_bound.unwrap().to_bits(),
+            )
+        })
+    };
+    let plain = run(OperatorApplication::isometric(ApplyOptions::fit(), 0.5));
+    let explicit = run(OperatorApplication::isometric_with_defect(
+        ApplyOptions::fit(),
+        0.5,
+        0.0,
+    ));
+    assert!(plain == explicit, "defect 0 changed the isometric result");
+}
+
+#[test]
+fn a_scaled_operator_is_charged_its_defect_term() {
+    let case = case(real);
+    let mut random = ChaCha8Rng::seed_from_u64(0x189);
+    let operator = scaled_householder::<f64>(&case.selection, &mut random, SCALE);
+    let expected = dense_reference(&operator, &case.state, &case.selection);
+    let run = |defect| {
+        schedule_merge_refine(
+            &case.preimage,
+            &0,
+            &operator,
+            &case.selection,
+            &UNITARY,
+            ReconstructionTolerance {
+                rtol: 0.9,
+                atol: 0.0,
+            },
+            &options(OperatorApplication::isometric_with_defect(
+                untruncated_fit(),
+                1.0,
+                defect,
+            )),
+            &mut CpuEngine::serial(),
+        )
+        .unwrap()
+    };
+
+    // The fit is exact, so `m^2 = ||A x - y||^2 + (1 - c^2) ||x||^2` is
+    // negative and clamped: without a defect only the roundoff is charged.
+    let blind = run(0.0);
+    let blind_bound = blind.report().application_error_bound.unwrap();
+    assert!(
+        blind_bound <= 1e-6 * expected.norm().unwrap(),
+        "{blind_bound:e}"
+    );
+
+    // With the defect, each leaf is charged sqrt(m^2 + defect ||x_l||^2),
+    // here sqrt(defect) ||x_l|| up to the roundoff term.
+    let charged = run(DEFECT);
+    let report = charged.report();
+    let [x0, x1] = leaf_norms(&case);
+    let formula = DEFECT.sqrt() * (x0 + x1);
+    assert_close(
+        report.application_error_bound.unwrap(),
+        formula,
+        "single-operator application error",
+    );
+    assert_eq!(report.error_bound, report.application_error_bound.unwrap());
+    let error = dense_result(&charged, &case.state)
+        .sub(&expected)
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(error <= report.error_bound, "{error:e}");
+}
+
+#[test]
+fn a_product_of_defective_factors_follows_the_conservative_recurrence() {
+    let case = case(real);
+    let mut random = ChaCha8Rng::seed_from_u64(0x18a);
+    let left = scaled_householder::<f64>(&case.selection[..2], &mut random, SCALE);
+    let right = scaled_householder::<f64>(&case.selection[2..], &mut random, SCALE);
+    let factors = [
+        (&left, &case.selection[..2]),
+        (&right, &case.selection[2..]),
+    ];
+    let partial = dense_reference(&left, &case.state, &case.selection[..2]);
+    let partial = TreeTN::from_tensors(vec![partial], vec![0]).unwrap();
+    let expected = dense_reference(&right, &partial, &case.selection[2..]);
+    let result = schedule_merge_refine_product(
+        &case.preimage,
+        &0,
+        &factors,
+        &case.selection,
+        &UNITARY,
+        ReconstructionTolerance {
+            rtol: 0.9,
+            atol: 0.0,
+        },
+        &options(OperatorApplication::isometric_with_defect(
+            untruncated_fit(),
+            1.0,
+            DEFECT,
+        )),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    let report = result.report();
+
+    // Exact fits: pass 1 is charged e1 = sqrt(defect) ||x_l|| and pass 2,
+    // whose input A_1 x_l has norm c ||x_l||, e2 = sqrt(defect) c ||x_l||.
+    // The second factor amplifies e1 by sqrt(1 + defect) = c, so each leaf
+    // is charged c e1 + e2 = 2 c sqrt(defect) ||x_l||.
+    let [x0, x1] = leaf_norms(&case);
+    let formula = 2.0 * SCALE * DEFECT.sqrt() * (x0 + x1);
+    assert_close(
+        report.application_error_bound.unwrap(),
+        formula,
+        "product application error",
+    );
+    let error = dense_result(&result, &case.state)
+        .sub(&expected)
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(error <= report.error_bound, "{error:e}");
+}
+
+#[test]
+fn a_contractive_operator_with_default_fits_stays_within_its_charge() {
+    // A contraction `c H` with `c < 1` has `defect = 1 - c^2`. Its measured
+    // `m^2 = ||A x - y||^2 + (1 - c^2) ||x||^2` is not clamped, so each leaf
+    // is charged at least `sqrt(2 defect) ||x_l||`. The default fit threshold
+    // is derived from what the defect term leaves of the budget.
+    const CONTRACTION: f64 = 0.995;
+    let defect = 1.0 - CONTRACTION * CONTRACTION;
+    let case = case(real);
+    let [x0, x1] = leaf_norms(&case);
+    let tolerance = ReconstructionTolerance {
+        rtol: 0.9,
+        atol: 0.0,
+    };
+    let application =
+        || OperatorApplication::isometric_with_defect(ApplyOptions::fit(), 1.0, defect);
+
+    let mut random = ChaCha8Rng::seed_from_u64(0x18b);
+    let operator = scaled_householder::<f64>(&case.selection, &mut random, CONTRACTION);
+    let expected = dense_reference(&operator, &case.state, &case.selection);
+    let single = schedule_merge_refine(
+        &case.preimage,
+        &0,
+        &operator,
+        &case.selection,
+        &UNITARY,
+        tolerance,
+        &options(application()),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    let report = single.report();
+    let charged = report.application_error_bound.unwrap();
+    assert!(
+        charged >= (2.0 * defect).sqrt() * (x0 + x1) * (1.0 - 1e-9),
+        "{charged:e}"
+    );
+    let error = dense_result(&single, &case.state)
+        .sub(&expected)
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(error <= report.error_bound, "{error:e}");
+
+    let left = scaled_householder::<f64>(&case.selection[..2], &mut random, CONTRACTION);
+    let right = scaled_householder::<f64>(&case.selection[2..], &mut random, CONTRACTION);
+    let factors = [
+        (&left, &case.selection[..2]),
+        (&right, &case.selection[2..]),
+    ];
+    let partial = dense_reference(&left, &case.state, &case.selection[..2]);
+    let partial = TreeTN::from_tensors(vec![partial], vec![0]).unwrap();
+    let expected = dense_reference(&right, &partial, &case.selection[2..]);
+    let product = schedule_merge_refine_product(
+        &case.preimage,
+        &0,
+        &factors,
+        &case.selection,
+        &UNITARY,
+        tolerance,
+        &options(application()),
+        &mut CpuEngine::serial(),
+    )
+    .unwrap();
+    let report = product.report();
+    let error = dense_result(&product, &case.state)
+        .sub(&expected)
+        .unwrap()
+        .norm()
+        .unwrap();
+    assert!(error <= report.error_bound, "{error:e}");
+}
+
+#[test]
+fn a_defect_term_above_the_budget_is_refused_before_any_fit() {
+    let case = case(real);
+    // sqrt(100) ||x_l|| exceeds every leaf budget at rtol 0.5.
+    let error = schedule(
+        &case,
+        0.5,
+        UNITARY,
+        OperatorApplication::isometric_with_defect(ApplyOptions::fit(), 1.0, 100.0),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PartitionedTreeTNError::IsometricBudgetUnreachable {
+                residual,
+                budget,
+                attempts: 0,
+                ..
+            } if residual > budget
+        ),
+        "{error}"
+    );
+    // The serial schedule refuses the first leaf, charged its defect term alone.
+    let PartitionedTreeTNError::IsometricBudgetUnreachable { residual, .. } = error else {
+        unreachable!()
+    };
+    assert_close(
+        residual,
+        100.0_f64.sqrt() * leaf_norms(&case)[0],
+        "defect term",
+    );
 }

@@ -55,7 +55,7 @@ feature.
 | `itensorlike` | `benchmark_tt_ops`; TreeTN-backed ITensors-style facade |
 | `hdf5` | `inspect_mps_inputs`; HDF5 plus the ITensors-style facade |
 | `diagnostics` | TreeACI branch counters (no legacy dependencies) |
-| `cuda` | `benchmark_treersi_cuda_step1`; CUDA sketch execution |
+| `cuda` | `benchmark_treersi_cuda_step1` and optional CUDA mode of `benchmark_treersi_sketch`; CUDA sketch execution |
 
 Select a feature with `--features <name>` when building the corresponding
 example. The TreeTN crate's separate `cached_evaluator` comparison benchmark
@@ -477,6 +477,101 @@ Pass `--dtype c64` or `--dtype both` for complex runs, or `--include-fixed-tree`
 to also time fixed-rank rooted-tree SRC, which uses `EnvironmentCache::batch`.
 Recorded output:
 [`2026-12-12-src-copy-share-1752.md`](results/2026-12-12-src-copy-share-1752.md).
+
+#### Tree-RSI sketch scaling (#1753)
+
+`benchmark_treersi_sketch` measures the step-1 `hadamard_many_with_rng_in` path
+(dispatch through `ExecutionContext`, host-resident `Dense<T>`, merged in
+`#1217`) across `chi_max` in `{256, 512, 1024, 2048, 4096}`, physical dimension
+`d = 2`, scalar types `f64` and `c64`, and CPU thread counts `1` and all
+available cores, with `k = ceil(chi_max / d) + oversampling` (`oversampling = 5`
+by default, per `crates/tensor4all-treersi/src/plan.rs`). The workload is the
+Hadamard product of two deterministic random 28-site `d = 2` chains rooted at
+node `27` with bond dimensions tapered to `min(chi_max, 2^j, 2^(28 - j))`. In
+addition to end-to-end `hadamard_many_with_rng_in` timing, it times one
+representative full-size interior sketched edge's public primitives
+(`contract_axis_to_probe` GEMM, the `contract_axis_diag_probe` einsum and,
+separately, its readback, and the `matrix_luci_row_interpolation_owned_on_session`
+row ID, whose pivot search is sequential but whose dense kernels use the
+cell's thread count) on the same shapes, and (under `--features cuda` with `--backend cuda` or `--backend both`)
+splits the step-1 CUDA sketch contractions into explicit host-to-device
+(`upload_cuda`), device kernel (`Session::einsum` + `synchronize`), and
+device-to-host (`download`) times. The source lives in
+`rust/benchmark_treersi_sketch.rs`.
+
+Every record line carries its measurement environment: host, CPU model,
+`nproc` (CPUs in the affinity mask), governor, sysfs boost flag, SMT state,
+`cpuinfo_max_freq`, the `scaling_cur_freq` of the allowed CPUs sampled while
+the record's runs execute (range over all CPUs and over the busiest core), the
+`rustc` on `PATH`, the source commit and dirty flag, the build features and the
+exact command line (each argument quoted). CUDA records add the GPU driver and
+SM / memory clocks read with `nvidia-smi` (`gpu_*`). Firmware settings such as the BIOS CPB switch are not
+readable from sysfs and the harness does not report them; the Slurm wrapper
+below states the host owner's setting (`T4A_BIOS_CPB`). Do not infer boost
+from sysfs `cpufreq/boost`. `--output PATH` truncates the file (`--append`
+keeps it).
+
+The sketch share that decides #1158 step 2 comes from the bench-only
+`tensor4all-treersi` feature `phase-timing` (`phase_timing` module): built with
+`--features treersi-phase-timing`, the harness also prints `record=rsi_phases`,
+the same runs attributed to setup, sketch (with its nested `to_probe` and
+`diag_probe` contractions), exact, candidate, local matmul, Hadamard, row ID,
+gather and publish, plus the sketch and row-ID shares and the sum of the dense
+contraction phases. Measure production wall time with the default build and
+report the phase build's overhead against it.
+`rust/treersi_sketch_tables.py CLEAN.log PHASES.log` prints the results tables
+from the record files, including a per-row metadata table.
+`rust/benchmark_treersi_sketch/slurm/cell.sbatch` runs one cell as a Slurm job
+from a clean checkout and brackets the harness records with
+`record=job_env phase=start|end` lines: Asia/Tokyo wall clock with offset,
+host, `nproc`, governor, BIOS CPB, SMT, `scaling_cur_freq` of a CPU under a
+one-core full load, `rustc -V`, commit, the exact command line and the
+`squeue` snapshot taken at submit. `submit.sh` there submits one job per cell
+and build, `--warmup 1 --reps 3`; the #1753 results were taken with
+
+```bash
+T4A_BIOS_CPB=Disabled benchmarks/rust/benchmark_treersi_sketch/slurm/submit.sh all
+```
+
+run on `evo2` from the repository root of the measured commit.
+
+Default sweep (full CPU matrix `chi_max = 256..=4096`, `f64` + `c64`, `1` and
+all available cores, `--warmup 1 --reps 3`; no extra flags required):
+
+```bash
+cargo run --release -p tensor4all-benchmarks --example benchmark_treersi_sketch
+```
+
+Single-point run (for per-cell Slurm jobs):
+
+```bash
+cargo run --release -p tensor4all-benchmarks --example benchmark_treersi_sketch -- \
+  --chis 256 --dtypes f64 --threads 1 --warmup 1 --reps 3
+```
+
+Optional CUDA run (requires `--features cuda` and visible CUDA ordinal 0):
+
+```bash
+cargo run --release -p tensor4all-benchmarks --features cuda \
+  --example benchmark_treersi_sketch -- --backend cuda --chis 256,512,1024,2048,4096
+```
+
+Phase attribution build:
+
+```bash
+cargo run --release -p tensor4all-benchmarks --features treersi-phase-timing \
+  --example benchmark_treersi_sketch -- --chis 4096 --warmup 1 --reps 3
+```
+
+Recorded CPU output (`evo2`):
+[`2026-12-13-treersi-sketch-1753.md`](results/2026-12-13-treersi-sketch-1753.md).
+Every row in that file is generated from the committed tree via
+`slurm/submit.sh` / `slurm/cell.sbatch` (`--warmup 1 --reps 3`, clean and
+`treersi-phase-timing` builds) and tabulated verbatim by
+`treersi_sketch_tables.py`. The file currently holds all four decisive `chi_max = 4096` cells (`f64` and
+`c64`, 1 and 16 threads, jobs `66`–`73`); the remaining `chi_max = 256..2048`
+cells (jobs `74`–`105`) are running or queued on `evo2` and added as they
+finish.
 
 #### Other Rust benchmarks
 

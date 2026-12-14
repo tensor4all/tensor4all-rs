@@ -19,10 +19,11 @@
 //! explicitly request dense values; contraction itself preserves compact
 //! representation whenever the result remains structured.
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "tenferro-cuda")]
@@ -1058,14 +1059,14 @@ pub(crate) fn build_contraction_plan(
     options: ContractionOptions<'_>,
 ) -> Result<ContractionPlan> {
     let has_retained = !options.retain_indices.is_empty();
-    let retained_indices: HashSet<DynIndex> = if has_retained {
+    let retained_indices: FxHashSet<DynIndex> = if has_retained {
         options.retain_indices.iter().cloned().collect()
     } else {
-        HashSet::new()
+        FxHashSet::default()
     };
     let (input_ids, internal_id_to_original) = build_internal_ids(tensors, &retained_indices)?;
 
-    let mut counts: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut counts: FxHashMap<usize, (usize, usize)> = FxHashMap::default();
     for (tensor, ids) in tensors.iter().zip(&input_ids) {
         for (index, &internal_id) in tensor.indices().iter().zip(ids) {
             let (count, dim) = counts.entry(internal_id).or_insert((0, index.dim()));
@@ -1081,11 +1082,11 @@ pub(crate) fn build_contraction_plan(
         }
     }
     let mut output_ids = Vec::new();
-    let mut seen_output = HashSet::new();
+    let mut seen_output = FxHashSet::default();
     let mut found_retained = if has_retained {
-        HashSet::with_capacity(retained_indices.len())
+        FxHashSet::with_capacity_and_hasher(retained_indices.len(), Default::default())
     } else {
-        HashSet::new()
+        FxHashSet::default()
     };
 
     for (tensor_idx, tensor) in tensors.iter().enumerate() {
@@ -1151,7 +1152,7 @@ fn validate_retained_indices_exist(
 }
 
 fn validate_unique_output_indices(indices: &[DynIndex]) -> Result<()> {
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     for idx in indices {
         if !seen.insert(idx.clone()) {
             return Err(anyhow::anyhow!(
@@ -1166,7 +1167,7 @@ fn output_axis_classes(
     tensors: &[&IdxTensor],
     ixs: &[Vec<usize>],
     output: &[usize],
-    internal_id_to_original: &HashMap<usize, (usize, usize)>,
+    internal_id_to_original: &FxHashMap<usize, (usize, usize)>,
 ) -> Result<Vec<usize>> {
     fn find(parent: &mut [usize], value: usize) -> usize {
         if parent[value] != value {
@@ -1197,7 +1198,7 @@ fn output_axis_classes(
         next_node += payload_rank;
     }
     let mut parent: Vec<usize> = (0..next_node).collect();
-    let mut axes_by_internal_id: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut axes_by_internal_id: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
 
     for (tensor_idx, tensor) in tensors.iter().enumerate() {
         for (axis, &internal_id) in ixs[tensor_idx].iter().enumerate() {
@@ -1218,7 +1219,7 @@ fn output_axis_classes(
         }
     }
 
-    let mut root_to_class = HashMap::new();
+    let mut root_to_class = FxHashMap::default();
     let mut next_class = 0usize;
     output
         .iter()
@@ -1246,13 +1247,13 @@ fn output_axis_classes(
 #[allow(clippy::type_complexity)]
 fn build_internal_ids(
     tensors: &[&IdxTensor],
-    retained_indices: &HashSet<DynIndex>,
-) -> Result<(Vec<Vec<usize>>, HashMap<usize, (usize, usize)>)> {
+    retained_indices: &FxHashSet<DynIndex>,
+) -> Result<(Vec<Vec<usize>>, FxHashMap<usize, (usize, usize)>)> {
     let mut next_id = 0usize;
-    let mut index_to_internal: HashMap<DynIndex, usize> = HashMap::new();
-    let mut retained_index_to_internal: HashMap<DynIndex, usize> = HashMap::new();
-    let mut assigned: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut internal_id_to_original: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut index_to_internal: FxHashMap<DynIndex, usize> = FxHashMap::default();
+    let mut retained_index_to_internal: FxHashMap<DynIndex, usize> = FxHashMap::default();
+    let mut assigned: FxHashMap<(usize, usize), usize> = FxHashMap::default();
+    let mut internal_id_to_original: FxHashMap<usize, (usize, usize)> = FxHashMap::default();
 
     for ti in 0..tensors.len() {
         for tj in (ti + 1)..tensors.len() {

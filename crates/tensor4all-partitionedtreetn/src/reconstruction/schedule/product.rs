@@ -46,11 +46,16 @@ use crate::Result;
 /// bounds `M_k` are always enforced regardless of `subset.unitary`.
 ///
 /// Under [`OperatorApplication::Isometric`], `subset.unitary` must be `true`:
-/// it asserts that every factor is an isometry, so no factor amplifies an
-/// earlier pass's error (`M_k = 1`) and the pass errors add. Each pass fits its
-/// factor and measures its error from the overlap, as described on
-/// [`OperatorApplication::Isometric`]; the factors' own isometry defects are
-/// not included. Neither mode forms the product MPO or falls back to it.
+/// it asserts that every factor is an isometry up to the caller's `defect`,
+/// a bound on `||A_k^H A_k - I||_2` that the scheduler does not check (see
+/// [`OperatorApplication::isometric_with_defect`]). Each pass fits its factor
+/// and charges its error from the overlap plus the defect term
+/// `defect ||x||^2` on its own input, as described on
+/// [`OperatorApplication::Isometric`]. Each factor amplifies an earlier pass's
+/// error by `M_k = sqrt(1 + defect)`, rounded up by one ULP, so the leaf
+/// contribution is again `sum_k W_k e_k`. With `defect = 0` (the default of
+/// [`OperatorApplication::isometric`]), `M_k` is exactly `1` and the pass
+/// errors add. Neither mode forms the product MPO or falls back to it.
 ///
 /// `center`, `selection`, `tolerance`, `options`, and `exec` otherwise have the
 /// same meaning as in [`super::schedule_merge_refine`]. Operator construction

@@ -313,33 +313,35 @@ pub(crate) fn contract_axis_to_probe<T: TreeRsiScalar>(
     weights: &[T],
     k: usize,
 ) -> Result<Dense<T>> {
-    let n = input.dims[axis];
-    let rank = input.dims.len();
-    let rest_dims = input
-        .dims
-        .iter()
-        .enumerate()
-        .filter(|&(position, _)| position != axis)
-        .map(|(_, &dim)| dim)
-        .collect::<Vec<_>>();
-    let rest = product(&rest_dims);
-    let data = if axis + 1 == rank {
-        input.data.clone()
-    } else {
-        let mut to_back = (0..rank).filter(|&other| other != axis).collect::<Vec<_>>();
-        to_back.push(axis);
-        permute(input, &to_back).data
-    };
-    let out = gemm(
-        exec,
-        matrix(rest, n, data)?,
-        matrix(n, k, weights.to_vec())?,
-    )?;
-    let mut dims = rest_dims;
-    dims.push(k);
-    Ok(Dense {
-        dims,
-        data: out.into_col_major_vec(),
+    crate::phase_timing::timed(crate::phase_timing::Phase::ToProbe, || {
+        let n = input.dims[axis];
+        let rank = input.dims.len();
+        let rest_dims = input
+            .dims
+            .iter()
+            .enumerate()
+            .filter(|&(position, _)| position != axis)
+            .map(|(_, &dim)| dim)
+            .collect::<Vec<_>>();
+        let rest = product(&rest_dims);
+        let data = if axis + 1 == rank {
+            input.data.clone()
+        } else {
+            let mut to_back = (0..rank).filter(|&other| other != axis).collect::<Vec<_>>();
+            to_back.push(axis);
+            permute(input, &to_back).data
+        };
+        let out = gemm(
+            exec,
+            matrix(rest, n, data)?,
+            matrix(n, k, weights.to_vec())?,
+        )?;
+        let mut dims = rest_dims;
+        dims.push(k);
+        Ok(Dense {
+            dims,
+            data: out.into_col_major_vec(),
+        })
     })
 }
 
@@ -353,45 +355,47 @@ pub(crate) fn contract_axis_diag_probe<T: TreeRsiScalar>(
     axis: usize,
     weights: &[T],
 ) -> Result<Dense<T>> {
-    let last = input.dims.len() - 1;
-    let k = input.dims[last];
-    let n = input.dims[axis];
-    let mut order = (0..last).filter(|&a| a != axis).collect::<Vec<_>>();
-    order.extend([axis, last]);
-    let input = permute(&input, &order);
-    let rows = product(&input.dims[..last - 1]);
-    let mut dims = input.dims[..last - 1].to_vec();
-    dims.push(k);
-    let input_batch_len = input.data.len() / k;
-    let weights_batch_len = weights.len() / k;
-    for batch in 0..k {
-        ensure_matmul_products_representable(
-            &input.data[batch * input_batch_len..(batch + 1) * input_batch_len],
-            rows,
-            n,
-            &weights[batch * weights_batch_len..(batch + 1) * weights_batch_len],
-            1,
+    crate::phase_timing::timed(crate::phase_timing::Phase::DiagProbe, || {
+        let last = input.dims.len() - 1;
+        let k = input.dims[last];
+        let n = input.dims[axis];
+        let mut order = (0..last).filter(|&a| a != axis).collect::<Vec<_>>();
+        order.extend([axis, last]);
+        let input = permute(&input, &order);
+        let rows = product(&input.dims[..last - 1]);
+        let mut dims = input.dims[..last - 1].to_vec();
+        dims.push(k);
+        let input_batch_len = input.data.len() / k;
+        let weights_batch_len = weights.len() / k;
+        for batch in 0..k {
+            ensure_matmul_products_representable(
+                &input.data[batch * input_batch_len..(batch + 1) * input_batch_len],
+                rows,
+                n,
+                &weights[batch * weights_batch_len..(batch + 1) * weights_batch_len],
+                1,
+            )?;
+        }
+        // One einsum for every probe label: the input is `rows x n x k` and each
+        // probe label has its own weight column, so the input read `r...,a,l`
+        // against the weight read `a,l` gives `r...,l` for the whole diag-probe
+        // contraction.
+        let rank = input.dims.len();
+        let contracted_label = rank - 2;
+        let probe_label = rank - 1;
+        let input_ids = (0..rank).collect::<Vec<usize>>();
+        let weight_ids = [contracted_label, probe_label];
+        let mut output_ids = (0..contracted_label).collect::<Vec<usize>>();
+        output_ids.push(probe_label);
+        let labels = [input_ids.as_slice(), weight_ids.as_slice()];
+        let (data, _) = einsum_host(
+            exec,
+            &[(input.data.as_slice(), &input.dims), (weights, &[n, k])],
+            &labels,
+            &output_ids,
         )?;
-    }
-    // One einsum for every probe label: the input is `rows x n x k` and each
-    // probe label has its own weight column, so the input read `r...,a,l`
-    // against the weight read `a,l` gives `r...,l` for the whole diag-probe
-    // contraction.
-    let rank = input.dims.len();
-    let contracted_label = rank - 2;
-    let probe_label = rank - 1;
-    let input_ids = (0..rank).collect::<Vec<usize>>();
-    let weight_ids = [contracted_label, probe_label];
-    let mut output_ids = (0..contracted_label).collect::<Vec<usize>>();
-    output_ids.push(probe_label);
-    let labels = [input_ids.as_slice(), weight_ids.as_slice()];
-    let (data, _) = einsum_host(
-        exec,
-        &[(input.data.as_slice(), &input.dims), (weights, &[n, k])],
-        &labels,
-        &output_ids,
-    )?;
-    Ok(Dense { dims, data })
+        Ok(Dense { dims, data })
+    })
 }
 
 /// Gathers `rows` of a column-major `nrows x ncols` matrix.

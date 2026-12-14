@@ -48,6 +48,10 @@ mod engine;
 mod error;
 mod interpolator;
 mod options;
+#[cfg(feature = "phase-timing")]
+pub mod phase_timing;
+#[cfg(not(feature = "phase-timing"))]
+mod phase_timing;
 mod plan;
 mod result;
 mod scalar;

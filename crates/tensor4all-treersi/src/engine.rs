@@ -8,6 +8,7 @@
 
 use crate::{
     dense::{self, Dense, Exec},
+    phase_timing::{timed, Phase},
     plan::{build_plan, checked_product, enforce_limit, node_tensor, Plan},
     scalar::{magnitude, product_underflows},
     scaled::{add_exponents, Scaled},
@@ -733,7 +734,9 @@ pub(crate) fn run_in<T: TreeRsiScalar, V: TreeRsiNode, R: Rng + ?Sized>(
             })
         }
     };
-    output.publish(|indices, data| IdxTensor::from_dense_in(context, indices, data))
+    timed(Phase::Publish, || {
+        output.publish(|indices, data| IdxTensor::from_dense_in(context, indices, data))
+    })
 }
 
 /// The session entry: every numerical step runs on `session`, and the output
@@ -744,8 +747,10 @@ pub(crate) fn run_on_session<T: TreeRsiScalar, V: TreeRsiNode, R: Rng + ?Sized>(
     rng: &mut R,
     session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
 ) -> Result<TreeRsiResult<V>> {
-    run::<T, V, R>(inputs, options, rng, &mut Exec::Session(session))?
-        .publish(IdxTensor::from_dense_compact)
+    let output = run::<T, V, R>(inputs, options, rng, &mut Exec::Session(session))?;
+    timed(Phase::Publish, || {
+        output.publish(IdxTensor::from_dense_compact)
+    })
 }
 
 /// The one tree RSI implementation; `exec` decides where it runs.
@@ -755,33 +760,42 @@ fn run<T: TreeRsiScalar, V: TreeRsiNode, R: Rng + ?Sized>(
     rng: &mut R,
     exec: &mut Exec<'_, '_>,
 ) -> Result<Output<T, V>> {
-    let plan = build_plan(inputs, options)?;
     let limit = options.max_local_elements;
-    let cores = inputs
-        .iter()
-        .map(|x| read_cores::<T, V>(&plan, x, limit, exec))
-        .collect::<Result<Vec<_>>>()?;
-    let probes = probes::<T, V, R>(&plan, inputs.len(), options, rng)?;
-    let mut sketches = cores
-        .iter()
-        .zip(&probes)
-        .map(|(c, p)| sketch_environments(exec, &plan, c, p, limit))
-        .collect::<Result<Vec<_>>>()?;
-    let exact = cores
-        .iter()
-        .map(|c| Exact::build(exec, &plan, c, limit))
-        .collect::<Result<Vec<_>>>()?;
+    let (plan, cores, probes) = timed(Phase::Setup, || -> Result<_> {
+        let plan = build_plan(inputs, options)?;
+        let cores = inputs
+            .iter()
+            .map(|x| read_cores::<T, V>(&plan, x, limit, exec))
+            .collect::<Result<Vec<_>>>()?;
+        let probes = probes::<T, V, R>(&plan, inputs.len(), options, rng)?;
+        Ok((plan, cores, probes))
+    })?;
+    let mut sketches = timed(Phase::Sketch, || {
+        cores
+            .iter()
+            .zip(&probes)
+            .map(|(c, p)| sketch_environments(exec, &plan, c, p, limit))
+            .collect::<Result<Vec<_>>>()
+    })?;
+    let exact = timed(Phase::Exact, || {
+        cores
+            .iter()
+            .map(|c| Exact::build(exec, &plan, c, limit))
+            .collect::<Result<Vec<_>>>()
+    })?;
     let n = plan.nodes.len();
     let mut frames = vec![vec![None; n]; inputs.len()];
     let mut bonds: Vec<Option<DynIndex>> = vec![None; n];
     let mut output: Vec<Option<(Vec<DynIndex>, Vec<T>)>> = vec![None; n];
     let mut edges = Vec::with_capacity(n - 1);
     for &v in plan.postorder.iter().chain(std::iter::once(&plan.root)) {
-        let candidates = cores
-            .iter()
-            .zip(&frames)
-            .map(|(c, f)| candidate(exec, &plan, c, f, v, limit))
-            .collect::<Result<Vec<_>>>()?;
+        let candidates = timed(Phase::Candidate, || {
+            cores
+                .iter()
+                .zip(&frames)
+                .map(|(c, f)| candidate(exec, &plan, c, f, v, limit))
+                .collect::<Result<Vec<_>>>()
+        })?;
         let mut product: Option<Scaled<T>> = None;
         let is_root = v == plan.root;
         let mut rows = 0;
@@ -798,7 +812,9 @@ fn run<T: TreeRsiScalar, V: TreeRsiNode, R: Rng + ?Sized>(
                     .ok_or_else(|| missing("empty candidate shape"))?;
                 rows = c.array.data.len() / chi;
                 let env = if plan.exact[v] {
-                    exact[a].environment(exec, &plan, &cores[a], v, limit)?
+                    timed(Phase::Exact, || {
+                        exact[a].environment(exec, &plan, &cores[a], v, limit)
+                    })?
                 } else {
                     sketches[a][v]
                         .take()
@@ -810,23 +826,25 @@ fn run<T: TreeRsiScalar, V: TreeRsiNode, R: Rng + ?Sized>(
                     checked_product([rows, columns], "local matrix")?,
                     limit,
                 )?;
-                Scaled::new(
-                    Dense {
-                        dims: vec![rows, columns],
-                        data: dense::mat_mul_cols(
-                            exec,
-                            c.array.data.clone(),
-                            rows,
-                            chi,
-                            env.array.data,
-                            columns,
-                        )?,
-                    },
-                    add_exponents(c.exponent, env.exponent)?,
-                )?
+                timed(Phase::LocalMatMul, || {
+                    Scaled::new(
+                        Dense {
+                            dims: vec![rows, columns],
+                            data: dense::mat_mul_cols(
+                                exec,
+                                c.array.data.clone(),
+                                rows,
+                                chi,
+                                env.array.data,
+                                columns,
+                            )?,
+                        },
+                        add_exponents(c.exponent, env.exponent)?,
+                    )
+                })?
             };
             product = Some(match product {
-                Some(p) => p.multiply(&value)?,
+                Some(p) => timed(Phase::Hadamard, || p.multiply(&value))?,
                 None => value,
             });
         }
@@ -855,17 +873,19 @@ fn run<T: TreeRsiScalar, V: TreeRsiNode, R: Rng + ?Sized>(
             .unwrap_or(usize::MAX)
             .min(rows)
             .min(columns);
-        let id = row_interpolation(
-            exec,
-            Matrix::try_from_col_major_vec(rows, columns, product.array.data)
-                .map_err(TreeRsiError::numerical)?,
-            RrLUOptions {
-                max_bond_dim: cap,
-                rel_tol: options.rel_tol,
-                abs_tol: 0.0,
-                left_orthogonal: true,
-            },
-        )?;
+        let id = timed(Phase::RowId, || {
+            row_interpolation(
+                exec,
+                Matrix::try_from_col_major_vec(rows, columns, product.array.data)
+                    .map_err(TreeRsiError::numerical)?,
+                RrLUOptions {
+                    max_bond_dim: cap,
+                    rel_tol: options.rel_tol,
+                    abs_tol: 0.0,
+                    left_orthogonal: true,
+                },
+            )
+        })?;
         let (pivots, left) = if id.rows.is_empty() {
             let mut unit = vec![T::zero(); rows];
             unit[0] = T::one();
@@ -874,25 +894,28 @@ fn run<T: TreeRsiScalar, V: TreeRsiNode, R: Rng + ?Sized>(
             (id.rows, id.interpolation.into_col_major_vec())
         };
         let rank = pivots.len();
-        for a in 0..inputs.len() {
-            let c = &candidates[a];
-            let chi = *c
-                .array
-                .dims
-                .last()
-                .ok_or_else(|| missing("empty candidate shape"))?;
-            frames[a][v] = Some(Scaled::new(
-                Dense {
-                    dims: vec![rank, chi],
-                    data: dense::gather_rows(&c.array.data, rows, chi, &pivots),
-                },
-                c.exponent,
-            )?);
-            // Each child frame is used once by its parent; release it here.
-            for &child in &plan.children[v] {
-                frames[a][child] = None;
+        timed(Phase::Gather, || -> Result<()> {
+            for a in 0..inputs.len() {
+                let c = &candidates[a];
+                let chi = *c
+                    .array
+                    .dims
+                    .last()
+                    .ok_or_else(|| missing("empty candidate shape"))?;
+                frames[a][v] = Some(Scaled::new(
+                    Dense {
+                        dims: vec![rank, chi],
+                        data: dense::gather_rows(&c.array.data, rows, chi, &pivots),
+                    },
+                    c.exponent,
+                )?);
+                // Each child frame is used once by its parent; release it here.
+                for &child in &plan.children[v] {
+                    frames[a][child] = None;
+                }
             }
-        }
+            Ok(())
+        })?;
         let bond = DynIndex::new_dyn(rank);
         indices.push(bond.clone());
         bonds[v] = Some(bond);

@@ -87,6 +87,17 @@ jobs:
       - name: Check opt-in benchmark targets
         run: cargo clippy --locked -p tensor4all-benchmarks -p tensor4all-treetn --all-targets --features tensor4all-benchmarks/fourier,tensor4all-benchmarks/patched-fourier,tensor4all-benchmarks/legacy-comparisons,tensor4all-benchmarks/itensorlike -- -D warnings -D clippy::missing_errors_doc -D clippy::missing_panics_doc
 
+      - name: Check and smoke-test the treersi phase-timing feature (#1753)
+        # The workspace steps build `benchmark_treersi_sketch` and
+        # `tensor4all-treersi` with the bench-only `phase-timing` feature off;
+        # this builds them with it on and runs the small-chain smoke tests that
+        # exercise the phase attribution (`record=rsi_phases`).
+        run: |
+          cargo clippy --locked -p tensor4all-treersi -p tensor4all-benchmarks --lib --example benchmark_treersi_sketch --tests --features tensor4all-benchmarks/treersi-phase-timing -- -D warnings
+          cargo test --locked -p tensor4all-treersi --features phase-timing --lib phase_timing
+          cargo test --locked -p tensor4all-benchmarks --features treersi-phase-timing --example benchmark_treersi_sketch
+          python3 -m unittest discover -s benchmarks/rust -p 'test_treersi_sketch_tables.py'
+
   doctest:
     name: Doctests
     runs-on: ubuntu-22.04
