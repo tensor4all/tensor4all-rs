@@ -165,7 +165,7 @@ where
     Stack: Fn(&T, T::Index, isize) -> Result<T>,
     Select: Fn(&T, &T::Index, usize) -> Result<T>,
 {
-    let tensor_indices = tensor.external_indices();
+    let tensor_indices = tensor.external_indices_cow();
     if let Some(missing) = left_indices
         .iter()
         .find(|index| !tensor_indices.contains(index))
@@ -638,7 +638,8 @@ where
         // Extract physical indices: initially all indices are physical (no connections yet).
         // The site space only records membership; ordered views of the site legs
         // (`node_site_indices`) are read from the tensor's own leg order.
-        let physical_indices: HashSet<T::Index> = tensor.external_indices().into_iter().collect();
+        let physical_indices: HashSet<T::Index> =
+            tensor.external_indices_cow().iter().cloned().collect();
 
         // Add to graph
         let node_idx = self.graph.add_node(node_name.clone(), tensor)?;
@@ -684,27 +685,39 @@ where
             .tensor(node_b)
             .ok_or_else(|| anyhow::anyhow!("Tensor for node_b not found"))?;
 
-        // Check that indices exist in tensors
-        let has_index_a = tensor_a
-            .external_indices_cow()
+        // Check that indices exist in tensors and validate their actual leg dimensions
+        let indices_a = tensor_a.external_indices_cow();
+        let found_a = indices_a
             .iter()
-            .any(|idx| idx == index_a);
-        let has_index_b = tensor_b
-            .external_indices_cow()
+            .find(|idx| *idx == index_a)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Index not found in tensor_a")
+                    .context("Failed to connect: index_a must exist in tensor_a")
+            })?;
+        let indices_b = tensor_b.external_indices_cow();
+        let found_b = indices_b
             .iter()
-            .any(|idx| idx == index_b);
-
-        if !has_index_a {
-            return Err(anyhow::anyhow!("Index not found in tensor_a")
-                .context("Failed to connect: index_a must exist in tensor_a"));
+            .find(|idx| *idx == index_b)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Index not found in tensor_b")
+                    .context("Failed to connect: index_b must exist in tensor_b")
+            })?;
+        if found_a.dim() != found_b.dim()
+            || index_a.dim() != found_a.dim()
+            || index_b.dim() != found_b.dim()
+        {
+            return Err(anyhow::anyhow!(
+                "Bond index dimension mismatch: index_a={}, tensor_a leg={}, index_b={}, tensor_b leg={}",
+                index_a.dim(),
+                found_a.dim(),
+                index_b.dim(),
+                found_b.dim(),
+            ))
+            .context("Failed to connect tensors");
         }
-        if !has_index_b {
-            return Err(anyhow::anyhow!("Index not found in tensor_b")
-                .context("Failed to connect: index_b must exist in tensor_b"));
-        }
 
-        // Clone the bond index (`index_a == index_b` and present in `tensor_a`).
-        let bond_index = index_a.clone();
+        // Clone the matched bond index from tensor_a.
+        let bond_index = found_a.clone();
 
         // Get node names for site_index_network (before mutable borrow)
         let node_name_a = self
@@ -946,7 +959,7 @@ where
             .with_context(|| format!("{}: tensor not found", context_name))?;
 
         // Build left_inds = all indices except dst bond
-        let tensor_external_indices = tensor_src.external_indices();
+        let tensor_external_indices = tensor_src.external_indices_cow();
         let left_inds: Vec<T::Index> = tensor_external_indices
             .iter()
             .filter(|idx| *idx != bond_on_src)

@@ -964,6 +964,34 @@ fn test_dense_values_cow_borrows_contiguous_and_materializes_diag() {
     let diag_cow = <f64 as StorageScalar>::dense_values_cow(&diag, &[2, 2]).unwrap();
     assert!(matches!(diag_cow, Cow::Owned(_)));
     assert_eq!(diag_cow.as_ref(), &[3.0, 0.0, 0.0, 7.0]);
+
+    // Complex64 contiguous dense borrows; diagonal materializes.
+    let c_dense = Storage::from_dense_col_major(
+        vec![Complex64::new(1.0, 2.0), Complex64::new(3.0, -4.0)],
+        &[2],
+    )
+    .unwrap();
+    let c_cow = <Complex64 as StorageScalar>::dense_values_cow(&c_dense, &[2]).unwrap();
+    assert!(matches!(c_cow, Cow::Borrowed(_)));
+    assert_eq!(
+        c_cow.as_ref(),
+        &[Complex64::new(1.0, 2.0), Complex64::new(3.0, -4.0)]
+    );
+
+    // Strided non-contiguous dense (row-major strides [2, 1] on [2, 2]) must
+    // materialize into column-major order rather than borrowing raw backing data.
+    let strided = StructuredStorage::new(
+        vec![1.0_f64, 2.0, 3.0, 4.0],
+        vec![2, 2],
+        vec![2, 1],
+        vec![0, 1],
+    )
+    .unwrap();
+    let strided_storage = Storage::from_repr(StorageRepr::F64(strided));
+    assert!(strided_storage.is_dense());
+    let strided_cow = <f64 as StorageScalar>::dense_values_cow(&strided_storage, &[2, 2]).unwrap();
+    assert!(matches!(strided_cow, Cow::Owned(_)));
+    assert_eq!(strided_cow.as_ref(), &[1.0, 3.0, 2.0, 4.0]);
 }
 
 // ===== Storage to_dense_*_col_major_vec for structured non-diag =====

@@ -639,7 +639,7 @@ where
         .ok_or_else(|| anyhow::anyhow!("Tensor not found for node {:?} in subtree", node_b))?;
 
     let left_inds: Vec<_> = tensor_a
-        .external_indices()
+        .external_indices_cow()
         .iter()
         .filter(|idx| *idx != &bond_ab)
         .cloned()
@@ -659,7 +659,7 @@ where
     // Condition A by an exact QR before contracting when the bond is smaller
     // than both matricization dimensions of the block.
     let columns: usize = tensor_b
-        .external_indices()
+        .external_indices_cow()
         .iter()
         .filter(|index| *index != &bond_ab)
         .map(|index| index.dim())

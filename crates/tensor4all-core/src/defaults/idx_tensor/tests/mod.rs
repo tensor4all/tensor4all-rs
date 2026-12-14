@@ -1513,4 +1513,46 @@ mod permute_host_col_major_strided {
             assert_eq!(a.to_bits(), b.to_bits());
         }
     }
+
+    #[test]
+    fn host_dense_permuted_on_materialized_storage_matches_reference() {
+        let dims = [3usize, 2, 4];
+        let indices: Vec<DynIndex> = dims.iter().map(|&d| DynIndex::new_dyn(d)).collect();
+        let storage =
+            tensor4all_tensorbackend::Storage::from_dense_col_major(f64_data(24), &dims).unwrap();
+        let tensor = IdxTensor::from_storage(indices.clone(), storage.into()).unwrap();
+        let new_order = vec![indices[2].clone(), indices[0].clone(), indices[1].clone()];
+
+        let (new_dims, values) = tensor.host_dense_permuted::<f64>(&new_order).unwrap();
+        let reference = tensor.permute_indices(&new_order).unwrap();
+        assert_eq!(new_dims, vec![4, 3, 2]);
+        let expected = reference.to_vec::<f64>().unwrap();
+        assert_eq!(values, expected);
+    }
+
+    #[test]
+    fn contract_pair_on_session_rank_above_stack_rank() {
+        use crate::defaults::contract_pair_on_session;
+        use crate::PairwiseContractionOptions;
+        use tensor4all_tensorbackend::{CpuBackend, CpuExecutionContext};
+
+        let shared = DynIndex::new_dyn(2);
+        let mut lhs_indices: Vec<DynIndex> = (0..16).map(|_| DynIndex::new_dyn(1)).collect();
+        lhs_indices.push(shared.clone());
+        let mut rhs_indices: Vec<DynIndex> = vec![shared];
+        rhs_indices.extend((0..16).map(|_| DynIndex::new_dyn(1)));
+
+        let lhs = IdxTensor::from_dense(lhs_indices, vec![2.0_f64, 3.0]).unwrap();
+        let rhs = IdxTensor::from_dense(rhs_indices, vec![5.0_f64, 7.0]).unwrap();
+
+        let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(1).unwrap());
+        let product = context
+            .with_concrete_session(|session| {
+                contract_pair_on_session(session, &lhs, &rhs, PairwiseContractionOptions::default())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(product.indices().len(), 32);
+        assert_eq!(product.to_vec::<f64>().unwrap(), vec![31.0]);
+    }
 }

@@ -248,6 +248,28 @@ pub trait StorageScalar: TensorElement + Default + PartialEq + num_traits::Num {
     /// contiguous column-major dense, or materialize them into an owned buffer
     /// otherwise.
     ///
+    /// # Arguments
+    ///
+    /// * `storage` - Storage to read from.
+    /// * `logical_dims` - Expected logical dimensions of the tensor.
+    ///
+    /// # Returns
+    ///
+    /// `Cow::Borrowed` when `storage` is already contiguous column-major dense
+    /// with matching `logical_dims`, or `Cow::Owned` otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::borrow::Cow;
+    /// use tensor4all_tensorbackend::{Storage, StorageScalar};
+    ///
+    /// let dense = Storage::from_dense_col_major(vec![1.0_f64, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
+    /// let borrowed = <f64 as StorageScalar>::dense_values_cow(&dense, &[2, 2]).unwrap();
+    /// assert!(matches!(borrowed, Cow::Borrowed(_)));
+    /// assert_eq!(borrowed.as_ref(), &[1.0, 2.0, 3.0, 4.0]);
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns [`StorageError::ScalarKindMismatch`] when `storage` holds a
@@ -258,7 +280,9 @@ pub trait StorageScalar: TensorElement + Default + PartialEq + num_traits::Num {
     fn dense_values_cow<'a>(
         storage: &'a Storage,
         logical_dims: &[usize],
-    ) -> StorageResult<std::borrow::Cow<'a, [Self]>>;
+    ) -> StorageResult<std::borrow::Cow<'a, [Self]>> {
+        Self::dense_values(storage, logical_dims).map(std::borrow::Cow::Owned)
+    }
 
     /// Build a dense [`Storage`] from column-major data.
     /// # Errors
