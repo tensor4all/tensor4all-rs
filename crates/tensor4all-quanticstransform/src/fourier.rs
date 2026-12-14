@@ -23,6 +23,7 @@ pub(crate) use compression_bound::{
 #[cfg(test)]
 mod dense_reference;
 pub(crate) mod error_bound;
+mod trig_check;
 
 use crate::common::{
     binary_cores_to_operator, checked_allocation_len, try_vec_with_capacity, QuanticsOperator,
@@ -514,9 +515,15 @@ fn core_point(sigma: usize, point: f64) -> f64 {
     (sigma as f64 + point) / 2.0
 }
 
-/// The phase factor `exp(2 pi i sign x tau)` of a core entry.
+/// The argument `2 pi sign x tau` of a core entry's phase, as rounded.
+fn core_phase_argument(sign: f64, x: f64, tau: usize) -> f64 {
+    2.0 * PI * sign * x * tau as f64
+}
+
+/// The phase factor `exp(2 pi i sign x tau)` of a core entry, from the
+/// platform `cos` and `sin`.
 fn core_phase(sign: f64, x: f64, tau: usize) -> Complex64 {
-    let phase = 2.0 * PI * sign * x * tau as f64;
+    let phase = core_phase_argument(sign, x, tau);
     Complex64::new(phase.cos(), phase.sin())
 }
 

@@ -25,7 +25,6 @@ partitioned = ["dep:tensor4all-partitionedtreetn", "dep:hataori"]
 default = ["simplett-transforms"]
 simplett-transforms = [
     "dep:tensor4all-simplett",
-    "dep:num-bigint",
     "dep:num-integer",
     "dep:num-rational",
     "dep:num-traits",
@@ -45,7 +44,8 @@ num-complex.workspace = true
 rustc-hash.workspace = true
 num-traits = { workspace = true, optional = true }
 thiserror.workspace = true
-num-bigint = { version = "0.4", optional = true }
+# Also checks the platform sin/cos values of the certified Fourier bound exactly.
+num-bigint = "0.4"
 num-rational = { version = "0.4", optional = true }
 num-integer = { version = "0.1", optional = true }
 anyhow.workspace = true

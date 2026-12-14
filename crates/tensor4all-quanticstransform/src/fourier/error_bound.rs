@@ -19,9 +19,14 @@
 //!   stored nodes, the propagation constants computed from the stored cores
 //!   and the `sqrt(N)` conversion to the operator norm are ours; the paper has
 //!   no operator-norm, rounding or compression bound.
-//! - The proof assumes IEEE binary64 arithmetic and a platform `sin`/`cos`
-//!   with absolute error at most `4u`; everything else it needs is checked
-//!   here, and a failed check is an error, never a weaker bound.
+//! - The proof assumes IEEE binary64 arithmetic (A1). Its other assumption,
+//!   that the platform `sin` and `cos` err by at most `4u` (A2), is not taken
+//!   on trust: Rust does not specify their accuracy, so every phase value the
+//!   cores use is checked exactly against the true function
+//!   (`trig_check`), and a value that misses returns
+//!   [`QuanticsTransformError::InaccurateTrigonometry`]. Everything else the
+//!   proof needs is checked here too, and a failed check is an error, never a
+//!   weaker bound.
 #![cfg_attr(
     not(test),
     expect(
@@ -30,10 +35,11 @@
     )
 )]
 
+use super::trig_check::check_phase;
 use super::{
-    build_dft_core_tensor, chebyshev_grid, core_entry, core_phase, core_point, first_fourier_core,
-    fourier_normalization_factor, lagrange_formula, lagrange_polynomial, last_fourier_core,
-    node_polynomial, normalize_fourier_cores, FourierOptions,
+    build_dft_core_tensor, chebyshev_grid, core_entry, core_phase, core_phase_argument, core_point,
+    first_fourier_core, fourier_normalization_factor, lagrange_formula, lagrange_polynomial,
+    last_fourier_core, node_polynomial, normalize_fourier_cores, FourierOptions,
 };
 use crate::error::QuanticsTransformError;
 use num_complex::Complex64;
@@ -490,6 +496,15 @@ fn column_bounds(
             let interpolation = remainder_factor * node_bound + f64::MIN_POSITIVE;
             bounds.interpolation = bounds.interpolation.max(interpolation);
 
+            // Assumption A2, checked rather than assumed: the angle-zero phase
+            // is exactly 1, and the other is within MU of the exact cos and
+            // sin of its (rounded) argument.
+            let phases = [core_phase(sign, x, 0), core_phase(sign, x, 1)];
+            if phases[0] != Complex64::new(1.0, 0.0) {
+                return Err(refused("cos(0) or sin(0) is not exact"));
+            }
+            check_phase(core_phase_argument(sign, x, 1), phases[1])?;
+
             let mut rho = [0.0_f64; 2];
             let mut rho_unnormalized = [0.0_f64; 2];
             let mut moduli = [0.0_f64; 2];
@@ -510,8 +525,7 @@ fn column_bounds(
                     }
                     ((p - f).abs() + gamma_p * f.abs(), f.abs() * (1.0 + gamma_p))
                 };
-                for tau in 0..2 {
-                    let phase = core_phase(sign, x, tau);
+                for (tau, &phase) in phases.iter().enumerate() {
                     let entry = core_entry(p, phase);
                     let stored = bulk.data()[alpha + count * (2 * tau + sigma + 4 * beta)];
                     if !same_entry_bits(stored, entry) {
@@ -520,9 +534,6 @@ fn column_bounds(
                         ));
                     }
                     let term = if tau == 0 {
-                        if phase != Complex64::new(1.0, 0.0) {
-                            return Err(refused("cos(0) or sin(0) is not exact"));
-                        }
                         dp
                     } else {
                         U * p.abs() * (1.0 + 6.0 * U) + dp * (1.0 + 6.0 * U) + exact_abs * 19.0 * U

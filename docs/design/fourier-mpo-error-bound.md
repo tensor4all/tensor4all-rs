@@ -180,11 +180,15 @@ None of this is in the cited paper.
   is correctly rounded, so `fl(a op b) = (a op b)(1 + d)` with `|d| <= u` while
   no underflow or overflow occurs. Rust does not contract `a*b + c` into an FMA.
 - **(A2)** At the arguments used, the platform `sin` and `cos` return results
-  with absolute error at most `mu = 4u` (two units in the last place of 1). They
-  also return `cos(±0) = 1` and `sin(±0) = ±0` exactly. This is an assumption on
-  libm and is not checked by the code. Correctly rounded and faithful (< 1 ulp)
-  implementations satisfy it. The nodes `c_alpha` are also computed with `cos`,
-  but the proof does not need them to be accurate.
+  with absolute error at most `mu = 4u = 2^-51` (two units in the last place
+  of 1). They also return `cos(±0) = 1` and `sin(±0) = ±0` exactly. Rust does
+  not specify the accuracy of `f64::sin` and `f64::cos`, so this is **checked,
+  not assumed**: the certificate verifies every value it charges, exactly
+  (see [Checks](#checks-a3)). On a platform whose library misses it, the
+  certificate returns `QuanticsTransformError::InaccurateTrigonometry` and no
+  bound. Correctly rounded and faithful (< 1 ulp) implementations pass. The
+  nodes `c_alpha` are also computed with `cos`, but the proof does not need
+  them to be accurate.
 - **(A3)** The a posteriori checks listed under "Checks" pass. Otherwise the
   function returns an error instead of a bound.
 
@@ -259,7 +263,7 @@ gives:
 Call the resulting bound `dp >= |p - P_alpha(xh)|`, and note that
 `|P_alpha(xh)| <= |f| (1 + gamma')`.
 
-**Phase.** If `s = 0`, then `phi = ±0`, `et = 1` exactly by (A2), and
+**Phase.** If `s = 0`, then `phi = ±0`, `et = 1` exactly by (A2, checked), and
 `Ch = p` exactly. If `s = 1`:
 
 - `|phi - 2 pi sigma xh| <= u · 2 pi_h xh + 2 xh |pi_h - pi| <= 4 pi (1 + u) u <= 13 u`;
@@ -367,7 +371,22 @@ all of the following hold:
   shared helpers. The comparison is on the bit patterns of both components, so
   `+0` and `-0` count as different. This ties the proof to the code that builds
   the cores.
-- `cos(±0) = 1` and `sin(±0) = ±0` exactly.
+- (A2) For every evaluation point, the phase of angle zero is exactly 1, and
+  each component of the other phase is within `mu = 2^-51` of the true `cos` or
+  `sin` of its argument `phi`, the rounded value the code passes to the
+  platform function. This is decided exactly, without floating-point
+  functions:
+  - `phi`, the returned value `v` and `mu` are dyadic rationals. The check
+    compares, as big integers over one common denominator,
+    `|v - T_61(phi)| + |phi|^62 / 62!` with `mu`, where `T_61` is the Taylor
+    polynomial of degree 61. Every derivative of `sin` and `cos` has modulus
+    at most 1, so the Lagrange remainder bounds `|f(phi) - T_61(phi)|`, and a
+    pass proves `|v - f(phi)| <= mu`. For `|phi| <= 2 pi (1 + 4u)` the
+    remainder is below `10^-35`.
+  - A value that does not pass returns `InaccurateTrigonometry`; the bound is
+    never weakened to accept it.
+  - `K = 25` uses 52 such arguments per sign. The check takes about 1 ms per
+    certificate in an optimized build.
 - `n kappa < 1`.
 
 Every bound quantity is a sum or product of nonnegative numbers, with fewer than
