@@ -35,6 +35,15 @@ def worker_result(config, seconds=1.0, error=1e-12):
                 thread_env={key: "1" for key in MODULE.THREADS})
 
 
+POLICY = dict(scaling_governor="performance", scaling_driver="acpi-cpufreq", scaling_min_freq="2000000",
+              scaling_max_freq="2000000", cpuinfo_max_freq="3500000", boost=None)
+BOOST = {"cpufreq/boost": "0", "intel_pstate/no_turbo": None}
+
+
+def snapshot(khz="2000000", cpus=(2, 3)):
+    return {str(cpu): {"scaling_cur_freq": khz} | POLICY for cpu in cpus}
+
+
 def report_fixture(smoke=False):
     protocol = MODULE.make_protocol(repetitions=5, prime_seconds=2.0, smoke=smoke)
     protocol["provenance"] = {"commit": "a" * 40}
@@ -188,14 +197,15 @@ class AnalysisTests(unittest.TestCase):
             protocol["host"] = dict(measured_cpu=2, observer_cpus=[0], protected_cpus=[2, 3],
                                     initial_affinity=[0, 2], runner_affinity=[0], affinity_audit=audit,
                                     kernel=dict(system="Linux"), clock_ticks_per_second=100,
-                                    frequencies={str(cpu): {"scaling_cur_freq": "2000000"} for cpu in (2, 3)})
+                                    frequencies=snapshot(), boost=BOOST,
+                                    toolchain=dict(rustc="rustc 1.96.0", cargo="cargo 1.96.0"))
             for index, record in enumerate(records):
                 record.update(index=index, pid=101, process_seconds=2.1, user_seconds=2.0, system_seconds=0.0,
                               timed_out=False, idle_busy_fraction={"2": 0.0, "3": 0.0},
                               external_busy_seconds=0.0, protected_busy_seconds={"2": 2.0, "3": 0.0},
                               affinity_audit_before=audit, affinity_audit_after=audit,
-                              frequency_before={str(cpu): {"scaling_cur_freq": "2000000"} for cpu in (2, 3)},
-                              frequency_after={str(cpu): {"scaling_cur_freq": "2000000"} for cpu in (2, 3)},
+                              started_utc="2026-12-14T00:00:00+00:00", boost_before=BOOST, boost_after=BOOST,
+                              frequency_before=snapshot(), frequency_after=snapshot(),
                               frequency_during={str(cpu): [2000000.0, 2000000.0] for cpu in (2, 3)},
                               runtime_affinity_audits=[dict(monotonic=1.0, tasks_sha256="e" * 64,
                                   task_count=2, worker_thread_count=1, worker_cpus=[2], other_protected_thread_count=0)])
@@ -209,12 +219,21 @@ class AnalysisTests(unittest.TestCase):
             completion = dict(complete=True, final_provenance=protocol["provenance"], final_affinity_audit=[dict(pid=100, tid=100, affinity=[0])], validity_failures=[],
                 protocol_sha256=MODULE.digest(root / "protocol.json"), samples_sha256=MODULE.digest(root / "samples.jsonl"))
             MODULE.write_json(root / "completion.json", completion)
-            self.assertEqual(MODULE.analyze_saved(root)["status"], "PASS")
+            saved = MODULE.analyze_saved(root)
+            self.assertEqual(saved["status"], "PASS")
+            # summary.json carries the run's provenance, toolchain, clock policy and spread.
+            self.assertEqual(saved["provenance"]["commit"], "a" * 40)
+            self.assertEqual(saved["provenance"]["binary_sha256"], "d" * 64)
+            self.assertEqual(saved["provenance"]["toolchain"]["rustc"], "rustc 1.96.0")
+            self.assertEqual(saved["provenance"]["boost"], BOOST)
+            self.assertEqual(saved["provenance"]["clock_policy"]["2"]["scaling_governor"], "performance")
+            self.assertEqual(saved["frequency_ratio"], 1.0)
+            self.assertTrue(all(row["frequency_ratio"] == 1.0 for row in saved["principal"]))
 
             def at_frequency(record, khz, during=None):
-                snapshot = record["frequency_before"] | {"2": {"scaling_cur_freq": khz}}
+                endpoints = record["frequency_before"] | {"2": record["frequency_before"]["2"] | {"scaling_cur_freq": khz}}
                 span = during or [float(khz), float(khz)]
-                return record | {"frequency_before": snapshot, "frequency_after": snapshot,
+                return record | {"frequency_before": endpoints, "frequency_after": endpoints,
                                  "frequency_during": record["frequency_during"] | {"2": span}}
 
             # The default bound is 0.8 ** -0.5 = 1.118: a 1.25x clock gap (4.0 vs
@@ -235,6 +254,22 @@ class AnalysisTests(unittest.TestCase):
             # A ramp inside a sample is seen by the in-sample polls even when both endpoints agree.
             with self.assertRaisesRegex(ValueError, "frequency drift"):
                 MODULE.verify_saved_host(protocol, [at_frequency(aci, "2000000", [1600000.0, 2000000.0])], completion)
+            # Clock policy and host boost state must stay as frozen at preflight.
+            for key, value in (
+                ("frequency_after", snapshot() | {"2": snapshot()["2"] | {"scaling_max_freq": "3500000"}}),
+                ("frequency_before", snapshot() | {"3": snapshot()["3"] | {"scaling_governor": "schedutil"}}),
+                ("frequency_after", snapshot() | {"2": snapshot()["2"] | {"boost": "1"}}),
+                ("boost_after", BOOST | {"cpufreq/boost": "1"}),
+                ("boost_before", BOOST | {"intel_pstate/no_turbo": "0"}),
+            ):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, "policy|boost"):
+                    MODULE.verify_saved_host(protocol, [records[0] | {key: value}], completion)
+            for missing in ("started_utc", "boost_before", "boost_after"):
+                with self.subTest(missing=missing), self.assertRaises((KeyError, ValueError)):
+                    MODULE.verify_saved_host(protocol, [{k: v for k, v in records[0].items() if k != missing}],
+                                             completion)
+            with self.assertRaises(ValueError):
+                MODULE.verify_saved_host(protocol, [records[0] | {"started_utc": "yesterday"}], completion)
             for during in ({}, {"2": [2000000.0, 2000000.0]}, records[0]["frequency_during"] | {"2": [2000000.0]},
                            records[0]["frequency_during"] | {"2": [0.0, 2000000.0]}):
                 with self.subTest(during=during), self.assertRaises(ValueError):
@@ -375,16 +410,25 @@ class AnalysisTests(unittest.TestCase):
         protocol, records = report_fixture()
         records[0]["result"]["checksum"]["sum_sq"] = float("inf")
         self.assertEqual(MODULE.analyze(protocol, records)["status"], "INCONCLUSIVE")
+        # Two outlier repetitions are retained, and the median absolute
+        # deviation ignores them: the run still passes.
         protocol, records = report_fixture()
         for record in records:
             if record["repetition"] in (0, 1):
                 record["result"]["seconds"] *= 10
-        protocol["max_relative_mad"] = 0.01
-        # Two outliers are retained; MAD is robust, but a deliberately spread
-        # central triplet must invalidate the experiment.
+        summary = MODULE.analyze(protocol, records)
+        self.assertEqual(summary["status"], "PASS", summary["validity_failures"])
+        self.assertTrue(all(arm["relative_mad"] == 0 for arm in summary["arms"]))
+        # A spread central triplet (1, 2, 3, 4, 5: relative MAD 1/3 > 0.20)
+        # invalidates the experiment, for the dispersion reason alone.
+        protocol, records = report_fixture()
         for record in records:
             record["result"]["seconds"] *= (1 + record["repetition"])
-        self.assertEqual(MODULE.analyze(protocol, records)["status"], "INCONCLUSIVE")
+        summary = MODULE.analyze(protocol, records)
+        self.assertEqual(summary["status"], "INCONCLUSIVE")
+        self.assertTrue(summary["validity_failures"])
+        self.assertTrue(all(failure.startswith("relative MAD") for failure in summary["validity_failures"]),
+                        summary["validity_failures"])
 
 
 
@@ -441,6 +485,13 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(env["CARGO_REGISTRIES_PRIVATE_TOKEN"], "secret")
         self.assertNotIn("secret", json.dumps(recorded))
         self.assertEqual(recorded["CARGO_TARGET_DIR"], "/tmp/target")
+        # C toolchain inputs a build script reads are recorded, per-target forms included.
+        compilers = {"CC": "clang", "CFLAGS": "-O2", "CC_x86_64_unknown_linux_gnu": "gcc-14",
+                     "TARGET_CFLAGS": "-march=x86-64-v2", "CXXFLAGS": "-O3", "HOME": "/home/me"}
+        _, recorded = MODULE.build_environment(compilers, "a" * 40)
+        self.assertEqual({key: recorded[key] for key in compilers if key != "HOME"},
+                         {key: value for key, value in compilers.items() if key != "HOME"})
+        self.assertNotIn("HOME", recorded)
 
     def test_existing_output_is_not_modified(self):
         with tempfile.TemporaryDirectory() as directory:

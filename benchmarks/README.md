@@ -132,6 +132,18 @@ like 1/frequency, so a 1.25x clock gap could by itself produce a 0.8 time
 ratio, while at the ceiling the clock explains at most half of the gate's
 logarithmic gap. `summary.json` reports each arm's measured-CPU frequency
 range and, for each principal case, the spread across the selected arms.
+The clock policy is frozen at preflight and checked at every sample: each
+protected CPU's governor, driver, `scaling_min_freq`, `scaling_max_freq`,
+`cpuinfo_max_freq` and per-policy `boost`, and the host-wide
+`cpufreq/boost` and `intel_pstate/no_turbo` switches (`None` where a file
+does not exist). A change invalidates the run. Each sample records its UTC
+start time. `build.json` records `rustc -Vv` and `cargo -V` as the build ran
+them, and the C toolchain variables a build script reads (`CC`, `CFLAGS`,
+`CXX`, `CXXFLAGS`, ... and their per-target forms). Cargo configuration
+files are recorded by path and SHA-256 rather than by content, since a
+`config.toml` may hold a registry token. `summary.json` repeats the run's
+provenance (commit, source, lockfile, binary and build hashes, toolchain,
+clock policy, boost state) and the run-wide frequency spread.
 Missing frequency observations invalidate the run. Configure
 a stable performance governor or frequency on the isolated host if observed
 clock changes violate the declared bound.

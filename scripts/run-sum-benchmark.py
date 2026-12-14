@@ -462,7 +462,13 @@ def analyze(protocol, records):
             principal.append(row)
     if len(principal) != 3:
         failures.append("all three principal Fourier seeds are required")
+    host = protocol.get("host", {})
+    provenance = dict(protocol.get("provenance", {}), started_utc=protocol.get("started_utc"),
+                      toolchain=host.get("toolchain"), boost=host.get("boost"),
+                      clock_policy=clock_policy(host["frequencies"]) if "frequencies" in host else None)
     return dict(schema_version=1, status="INCONCLUSIVE" if failures else ("FAIL" if gate_failures else "PASS"),
+                provenance=provenance,
+                frequency_ratio=frequency_spread(arm["frequency_khz"] for arm in summaries),
                 validity_failures=failures, gate_failures=gate_failures,
                 expected_samples=len(expected), recorded_samples=len(records), arms=summaries,
                 principal=principal)
@@ -490,15 +496,33 @@ def cpu_busy_fraction(before, after):
     return (total - delta[3] - delta[4]) / total
 
 
+# Everything in a cpufreq snapshot except the current frequency is clock
+# policy, which must not change during a run.
+POLICY_KEYS = ("scaling_governor", "scaling_driver", "scaling_min_freq", "scaling_max_freq",
+               "cpuinfo_max_freq", "boost")
+# Host-wide turbo/boost switches (acpi-cpufreq/amd-pstate, intel_pstate); absent ones read as None.
+BOOST_FILES = ("cpufreq/boost", "intel_pstate/no_turbo")
+
+
 def frequencies(cpus):
     result = {}
     for cpu in sorted(cpus):
         root = Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq")
         result[str(cpu)] = {}
-        for key in ("scaling_cur_freq", "scaling_governor", "scaling_driver", "cpuinfo_max_freq"):
+        for key in ("scaling_cur_freq", *POLICY_KEYS):
             path = root / key
             result[str(cpu)][key] = path.read_text().strip() if path.exists() else None
     return result
+
+
+def boost_state(root=Path("/sys/devices/system/cpu")):
+    return {name: (root / name).read_text().strip() if (root / name).exists() else None for name in BOOST_FILES}
+
+
+def clock_policy(snapshot):
+    """Per-CPU clock policy of a `frequencies` snapshot: every key but the current frequency."""
+    return {cpu: {key: value for key, value in fields.items() if key != "scaling_cur_freq"}
+            for cpu, fields in snapshot.items()}
 
 
 def frequency_values(snapshot, protected):
@@ -557,6 +581,14 @@ def host_noise_failures(record, protocol, frequency_bounds):
     for sibling in protected - {cpu}:
         if busy[sibling] > allowance + budget:
             failures.append(f"SMT sibling {sibling} busy during sample")
+    host = protocol["host"]
+    frozen_policy = clock_policy(host["frequencies"])
+    for endpoint in ("frequency_before", "frequency_after"):
+        if clock_policy(record[endpoint]) != frozen_policy:
+            failures.append(f"cpufreq policy (governor, driver, min/max, boost) changed at {endpoint}")
+    for endpoint in ("boost_before", "boost_after"):
+        if record[endpoint] != host["boost"]:
+            failures.append(f"host boost/turbo state changed at {endpoint}: {record[endpoint]} vs {host['boost']}")
     limit = protocol["max_frequency_ratio"]
     finite(limit, "max_frequency_ratio", minimum=1.0)
     observed = [frequency_values(record[endpoint], protected) for endpoint in ("frequency_before", "frequency_after")]
@@ -622,7 +654,7 @@ def preflight(cpu, observers):
                 cpuinfo=Path("/proc/cpuinfo").read_text(),
                 proc_mounts=Path("/proc/mounts").read_text(),
                 kernel_command_line=Path("/proc/cmdline").read_text(),
-                frequencies=frequency,
+                frequencies=frequency, boost=boost_state(),
                 toolchain={name: subprocess.check_output([name, "-Vv" if name == "rustc" else "-V"], text=True).strip()
                            for name in ("rustc", "cargo")})
 
@@ -653,7 +685,14 @@ def build_environment(inherited, commit):
     # Registry credentials remain available to Cargo, but never enter evidence.
     safe = (*THREADS, "T4A_BENCH_GIT_COMMIT", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL",
             "RUSTUP_TOOLCHAIN", "CARGO_HOME", "RUSTUP_HOME")
-    return env, {key: env[key] for key in safe if key in env}
+    recorded = {key: env[key] for key in safe if key in env}
+    # C/C++ toolchain inputs a build script (the cc crate) reads, including the
+    # per-target forms such as CC_x86_64_unknown_linux_gnu and TARGET_CFLAGS.
+    compiler = ("CC", "CXX", "AR", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "ARFLAGS", "CRATE_CC_NO_DEFAULTS")
+    recorded |= {key: value for key, value in env.items()
+                 if key in compiler or any(key.startswith(base + "_") or key == "TARGET_" + base or key == "HOST_" + base
+                                           for base in compiler)}
+    return env, recorded
 
 
 def valid_cpu_backend(value):
@@ -701,7 +740,9 @@ def build_worker(repo, output):
         (output / "build.stdout").read_text().splitlines())
     if clean_checkout(repo) | {"cargo_config_sha256": cargo_config_snapshot(repo)} != source:
         raise ValueError("checkout or Cargo configuration changed during release build")
-    build = source | dict(profile="release", cpu_backend=cpu_backend,
+    toolchain = {name: subprocess.check_output([name, "-Vv" if name == "rustc" else "-V"], cwd=repo, env=env,
+                                               text=True).strip() for name in ("rustc", "cargo")}
+    build = source | dict(profile="release", cpu_backend=cpu_backend, toolchain=toolchain,
                           features=features, build_command=BUILD_COMMAND,
                           binary_sha256=digest(binary),
                           environment=recorded_environment, cargo_profile=cargo_profile,
@@ -772,6 +813,8 @@ def observe(binary, config, repetition, index, output, protocol, repo, manifest,
     idle_busy = {str(key): cpu_busy_fraction(idle_before[key], idle_after[key]) for key in protected}
     record["idle_busy_fraction"] = idle_busy
     record["affinity_audit_before"] = audit_before
+    record["started_utc"] = datetime.now(timezone.utc).isoformat()
+    record["boost_before"] = boost_state()
     record["frequency_before"] = frequencies(protected)
     frequency_values(record["frequency_before"], protected)
     if any(value > protocol["max_idle_busy_fraction"] for value in idle_busy.values()):
@@ -796,6 +839,7 @@ def observe(binary, config, repetition, index, output, protocol, repo, manifest,
     record["runtime_affinity_audits"] = worker_audits
     record["affinity_audit_after"] = audit_affinities(Path("/proc"), observers, protected)
     record["frequency_after"] = frequencies(protected)
+    record["boost_after"] = boost_state()
     after = frequency_values(record["frequency_after"], protected)
     # A sample shorter than one poll still has its endpoints as its range.
     record["frequency_during"] = {core: list(during.get(core, (after[core], after[core]))) for core in sorted(after)}
@@ -853,6 +897,7 @@ def verify_saved_host(protocol, records, completion):
             finite(record[key], key, positive=True)
         for key in ("user_seconds", "system_seconds", "external_busy_seconds"):
             finite(record[key], key)
+        datetime.fromisoformat(record["started_utc"])
         if record["timed_out"] or record["process_seconds"] < protocol["prime_seconds"]:
             raise ValueError("missing full per-child priming or terminated child")
         noise = host_noise_failures(record, protocol, frequency_bounds)
