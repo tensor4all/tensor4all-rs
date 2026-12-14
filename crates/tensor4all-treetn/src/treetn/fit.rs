@@ -27,7 +27,7 @@
 //! - ITensorNetworks.jl: `contract` with fitting algorithm
 
 use crate::error::TreeTNOperationError;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
@@ -151,7 +151,7 @@ where
 /// fit run, so the per-node sort and `node_index` lookups happen once per
 /// (node, topology) instead of on every environment access.
 fn cached_sorted_neighbors<T, V>(
-    cache: &mut HashMap<V, Vec<V>>,
+    cache: &mut FxHashMap<V, Vec<V>>,
     tn: &TreeTN<T, V>,
     node: &V,
     context: &str,
@@ -301,9 +301,9 @@ where
     V: Clone + Hash + Eq,
 {
     /// Environment tensors: from -> to -> tensor.
-    envs: HashMap<V, HashMap<V, T>>,
+    envs: FxHashMap<V, FxHashMap<V, T>>,
     /// Sorted neighbor lists (by `TreeTN` node index), cached per node.
-    neighbor_order: HashMap<V, Vec<V>>,
+    neighbor_order: FxHashMap<V, Vec<V>>,
 }
 
 impl<T, V> FitEnvironment<T, V>
@@ -315,8 +315,8 @@ where
     /// Create an empty environment cache.
     pub fn new() -> Self {
         Self {
-            envs: HashMap::new(),
-            neighbor_order: HashMap::new(),
+            envs: FxHashMap::default(),
+            neighbor_order: FxHashMap::default(),
         }
     }
 
@@ -338,7 +338,7 @@ where
 
     /// Get the number of cached environments.
     pub fn len(&self) -> usize {
-        self.envs.values().map(HashMap::len).sum()
+        self.envs.values().map(FxHashMap::len).sum()
     }
 
     /// Check if the cache is empty.
@@ -479,7 +479,7 @@ where
             .get_mut(from)
             .and_then(|to_envs| to_envs.remove(to))
             .is_some();
-        if self.envs.get(from).is_some_and(HashMap::is_empty) {
+        if self.envs.get(from).is_some_and(FxHashMap::is_empty) {
             self.envs.remove(from);
         }
         if removed {
@@ -564,8 +564,8 @@ where
     T: TensorLike,
     V: Clone + Hash + Eq,
 {
-    envs: HashMap<V, HashMap<V, T>>,
-    neighbor_order: HashMap<V, Vec<V>>,
+    envs: FxHashMap<V, FxHashMap<V, T>>,
+    neighbor_order: FxHashMap<V, Vec<V>>,
 }
 
 impl<T, V> SumFitEnvironment<T, V>
@@ -576,8 +576,8 @@ where
 {
     pub(super) fn new() -> Self {
         Self {
-            envs: HashMap::new(),
-            neighbor_order: HashMap::new(),
+            envs: FxHashMap::default(),
+            neighbor_order: FxHashMap::default(),
         }
     }
 
@@ -659,7 +659,7 @@ where
             .get_mut(from)
             .and_then(|to_envs| to_envs.remove(to))
             .is_some();
-        if self.envs.get(from).is_some_and(HashMap::is_empty) {
+        if self.envs.get(from).is_some_and(FxHashMap::is_empty) {
             self.envs.remove(from);
         }
         if removed {
@@ -2347,10 +2347,11 @@ where
         .ok_or_else(|| anyhow::anyhow!("fit target overlap could not traverse the tree"))?;
 
     // Parent of every node toward the root; children in ascending name order.
-    let mut parent_of: HashMap<V, V> = HashMap::new();
-    let mut children_of: HashMap<V, Vec<V>> = HashMap::new();
+    let mut parent_of: FxHashMap<V, V> = FxHashMap::default();
+    let mut children_of: FxHashMap<V, Vec<V>> = FxHashMap::default();
     let mut stack = vec![root.clone()];
-    let mut seen: HashSet<V> = HashSet::from([root.clone()]);
+    let mut seen: FxHashSet<V> = FxHashSet::default();
+    seen.insert(root.clone());
     while let Some(node) = stack.pop() {
         let mut neighbors: Vec<V> = network.neighbors(&node).collect();
         neighbors.sort();
@@ -2366,8 +2367,8 @@ where
         }
     }
 
-    let mut environments: HashMap<V, IdxTensor> = HashMap::new();
-    let take_children = |node: &V, environments: &mut HashMap<V, IdxTensor>| {
+    let mut environments: FxHashMap<V, IdxTensor> = FxHashMap::default();
+    let take_children = |node: &V, environments: &mut FxHashMap<V, IdxTensor>| {
         children_of
             .get(node)
             .map(|children| {
@@ -2752,7 +2753,8 @@ where
     // 1. Fresh bond indices for each edge, with the requested dimension.
     let mut edges: Vec<(V, V)> = tn_a.site_index_network().edges().collect();
     edges.sort();
-    let mut edge_bond: HashMap<(V, V), DynIndex> = HashMap::with_capacity(edges.len());
+    let mut edge_bond: FxHashMap<(V, V), DynIndex> =
+        FxHashMap::with_capacity_and_hasher(edges.len(), Default::default());
     for (a, b) in &edges {
         let key = if a < b {
             (a.clone(), b.clone())
@@ -2774,17 +2776,18 @@ where
 
     let mut tensors: Vec<IdxTensor> = Vec::with_capacity(node_names.len());
     for node in &node_names {
-        let a_sites: HashSet<DynIndex> = tn_a
+        let a_sites: std::collections::HashSet<DynIndex> = tn_a
             .site_index_network()
             .site_space(node)
             .cloned()
             .unwrap_or_default();
-        let b_sites: HashSet<DynIndex> = tn_b
+        let b_sites: std::collections::HashSet<DynIndex> = tn_b
             .site_index_network()
             .site_space(node)
             .cloned()
             .unwrap_or_default();
-        let shared: HashSet<DynIndex> = a_sites.intersection(&b_sites).cloned().collect();
+        let shared: std::collections::HashSet<DynIndex> =
+            a_sites.intersection(&b_sites).cloned().collect();
 
         let mut indices: Vec<DynIndex> = Vec::new();
         indices.extend(a_sites.iter().filter(|s| !shared.contains(*s)).cloned());

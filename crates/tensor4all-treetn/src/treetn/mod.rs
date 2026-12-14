@@ -35,6 +35,7 @@ mod vector_space;
 use crate::error::TreeTNOperationError;
 use petgraph::stable_graph::{EdgeIndex, NodeIndex};
 use petgraph::visit::{Dfs, EdgeRef};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -335,7 +336,7 @@ where
     /// - For site indices: points to the node that owns the index (always towards canonical center)
     ///
     /// Note: Uses the full index as the key (via `IndexLike: Eq + Hash`).
-    pub(crate) ortho_towards: HashMap<T::Index, V>,
+    pub(crate) ortho_towards: FxHashMap<T::Index, V>,
 }
 
 /// Internal context for sweep-to-center operations.
@@ -366,7 +367,7 @@ where
             canonical_form: None,
             site_index_network: SiteIndexNetwork::new(),
             link_index_network: crate::link_index_network::LinkIndexNetwork::new(),
-            ortho_towards: HashMap::new(),
+            ortho_towards: FxHashMap::default(),
         }
     }
 
@@ -1511,7 +1512,7 @@ where
         }
 
         // Check if graph is connected
-        let mut visited = std::collections::HashSet::new();
+        let mut visited = FxHashSet::default();
         let start_node = g
             .node_indices()
             .next()
@@ -2138,13 +2139,13 @@ where
             .clone();
 
         // Structural bonds of A and B (bonds other than bond_ab).
-        let other_bonds_a: HashSet<T::Index> = self
+        let other_bonds_a: FxHashSet<T::Index> = self
             .edges_for_node(node_a_idx)
             .iter()
             .filter_map(|(e, _)| self.bond_index(*e).cloned())
             .filter(|b| b != &bond_ab)
             .collect();
-        let other_bonds_b: HashSet<T::Index> = self
+        let other_bonds_b: FxHashSet<T::Index> = self
             .edges_for_node(node_b_idx)
             .iter()
             .filter_map(|(e, _)| self.bond_index(*e).cloned())
@@ -2161,20 +2162,22 @@ where
             .clone();
 
         // Sites currently at each node (all non-bond indices).
-        let site_indices_a: HashSet<T::Index> = tensor_a
+        let site_indices_a: FxHashSet<T::Index> = tensor_a
             .external_indices()
             .iter()
             .filter(|i| *i != &bond_ab && !other_bonds_a.contains(*i))
             .cloned()
             .collect();
-        let site_indices_b: HashSet<T::Index> = tensor_b
+        let site_indices_b: FxHashSet<T::Index> = tensor_b
             .external_indices()
             .iter()
             .filter(|i| *i != &bond_ab && !other_bonds_b.contains(*i))
             .cloned()
             .collect();
-        let all_site_indices: HashSet<_> = site_indices_a.union(&site_indices_b).cloned().collect();
-        let assigned_site_indices: HashSet<_> = a_side_sites.union(b_side_sites).cloned().collect();
+        let all_site_indices: FxHashSet<_> =
+            site_indices_a.union(&site_indices_b).cloned().collect();
+        let assigned_site_indices: FxHashSet<_> =
+            a_side_sites.union(b_side_sites).cloned().collect();
 
         if !a_side_sites.is_disjoint(b_side_sites) {
             return Err(anyhow::anyhow!(
@@ -2623,13 +2626,13 @@ where
             .ok_or_else(|| anyhow::anyhow!("swap_on_edge_on_session: bond not found"))?
             .clone();
 
-        let other_bonds_a: HashSet<tensor4all_core::DynIndex> = self
+        let other_bonds_a: FxHashSet<tensor4all_core::DynIndex> = self
             .edges_for_node(node_a_idx)
             .iter()
             .filter_map(|(e, _)| self.bond_index(*e).cloned())
             .filter(|b| b != &bond_ab)
             .collect();
-        let other_bonds_b: HashSet<tensor4all_core::DynIndex> = self
+        let other_bonds_b: FxHashSet<tensor4all_core::DynIndex> = self
             .edges_for_node(node_b_idx)
             .iter()
             .filter_map(|(e, _)| self.bond_index(*e).cloned())
@@ -2645,18 +2648,20 @@ where
             .ok_or_else(|| anyhow::anyhow!("swap_on_edge_on_session: tensor_b not found"))?
             .clone();
 
-        let site_indices_a: HashSet<tensor4all_core::DynIndex> =
+        let site_indices_a: FxHashSet<tensor4all_core::DynIndex> =
             tensor4all_core::TensorIndex::external_indices(&tensor_a)
                 .into_iter()
                 .filter(|i| i != &bond_ab && !other_bonds_a.contains(i))
                 .collect();
-        let site_indices_b: HashSet<tensor4all_core::DynIndex> =
+        let site_indices_b: FxHashSet<tensor4all_core::DynIndex> =
             tensor4all_core::TensorIndex::external_indices(&tensor_b)
                 .into_iter()
                 .filter(|i| i != &bond_ab && !other_bonds_b.contains(i))
                 .collect();
-        let all_site_indices: HashSet<_> = site_indices_a.union(&site_indices_b).cloned().collect();
-        let assigned_site_indices: HashSet<_> = a_side_sites.union(b_side_sites).cloned().collect();
+        let all_site_indices: FxHashSet<_> =
+            site_indices_a.union(&site_indices_b).cloned().collect();
+        let assigned_site_indices: FxHashSet<_> =
+            a_side_sites.union(b_side_sites).cloned().collect();
 
         if !a_side_sites.is_disjoint(b_side_sites) {
             return Err(anyhow::anyhow!(

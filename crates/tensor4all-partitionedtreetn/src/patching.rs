@@ -17,7 +17,7 @@ mod report;
 
 pub use report::{PatchCapRecord, PatchingReport};
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -874,7 +874,7 @@ pub fn contract_adaptive_selected<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let wanted: HashSet<Projector> = wanted.iter().cloned().collect();
+    let wanted: FxHashSet<Projector> = wanted.iter().cloned().collect();
     contract_adaptive_with_selection(
         left,
         right,
@@ -892,7 +892,7 @@ fn contract_adaptive_with_selection<V>(
     center: &V,
     contract_options: &ContractionOptions,
     patching_options: &PatchingOptions,
-    wanted: Option<&HashSet<Projector>>,
+    wanted: Option<&FxHashSet<Projector>>,
     records: Option<&mut CapRecords<V>>,
 ) -> Result<PartitionedTreeTN<V>>
 where
@@ -1123,8 +1123,8 @@ where
     let mut children = Vec::with_capacity(index.dim);
     for value in 0..index.dim {
         let mut child_pairs = Vec::with_capacity(pairs.len());
-        let mut projected_left = HashMap::new();
-        let mut projected_right = HashMap::new();
+        let mut projected_left = FxHashMap::default();
+        let mut projected_right = FxHashMap::default();
         for (left, right) in pairs {
             let left_key = left.projector().clone();
             if !projected_left.contains_key(&left_key) {
@@ -1870,7 +1870,7 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     // Patches with one key are summed in input order.
-    let mut by_key: HashMap<Projector, Vec<SubDomainTreeTN<V>>> = HashMap::new();
+    let mut by_key: FxHashMap<Projector, Vec<SubDomainTreeTN<V>>> = FxHashMap::default();
     for subdomain in subdomains {
         by_key
             .entry(subdomain.projector().clone())

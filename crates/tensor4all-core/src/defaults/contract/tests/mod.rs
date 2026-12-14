@@ -1166,3 +1166,94 @@ fn test_contract_three_dense() {
     sorted_dims.sort();
     assert_eq!(sorted_dims, vec![2, 5]); // i=2, l=5
 }
+
+#[test]
+fn test_build_contraction_plan_small_matches_hashed() {
+    let assert_plans_equal = |lhs: &IdxTensor, rhs: &IdxTensor| {
+        let fast = build_contraction_plan(&[lhs, rhs], ContractionOptions::new());
+        let hashed = build_contraction_plan_hashed(&[lhs, rhs], ContractionOptions::new());
+        match (fast, hashed) {
+            (Ok(f), Ok(h)) => {
+                assert_eq!(f.input_ids, h.input_ids);
+                assert_eq!(f.output_ids, h.output_ids);
+                assert_eq!(f.result_indices, h.result_indices);
+                assert_eq!(f.result_axis_classes, h.result_axis_classes);
+            }
+            (Err(_), Err(_)) => {}
+            (f, h) => panic!("small vs hashed mismatch: fast={f:?}, hashed={h:?}"),
+        }
+    };
+
+    // Rank 4 pair (well inside <= 8 fast path)
+    let a = make_dense_tensor(&[2, 2, 2, 2], &[1, 2, 3, 4]);
+    let b = make_dense_tensor(&[2, 2, 2, 2], &[3, 4, 5, 6]);
+    assert_plans_equal(&a, &b);
+
+    // Rank 8 boundary (still uses small-rank linear path)
+    let a8 = make_dense_tensor(&[1; 8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let b8 = make_dense_tensor(&[1; 8], &[5, 6, 7, 8, 9, 10, 11, 12]);
+    assert_plans_equal(&a8, &b8);
+
+    // Asymmetric (8, 9) ranks, scalar (0, 0) / (0, 3), and self-contraction (&a, &a)
+    let b9 = make_dense_tensor(&[1; 9], &[6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    assert_plans_equal(&a8, &b9);
+    let s0 = IdxTensor::from_dense(vec![], vec![2.5_f64]).unwrap();
+    let v3 = make_dense_tensor(&[2, 2, 2], &[1, 2, 3]);
+    assert_plans_equal(&s0, &s0);
+    assert_plans_equal(&s0, &v3);
+    assert_plans_equal(&a, &a);
+
+    // Same-ID indices differing by prime level, tags, or dim must NOT contract
+    // (kills `is_contractable -> same_id` mutation).
+    let shared = DynIndex::new(DynId(10), 2);
+    let extra_a = DynIndex::new(DynId(20), 2);
+    let extra_b_prime = extra_a.prime();
+    let extra_b_tags =
+        DynIndex::new_with_tags(DynId(20), 2, crate::TagSet::from_str("alt").unwrap());
+    let extra_b_dim = DynIndex::new(DynId(20), 3);
+
+    let ta = IdxTensor::from_dense(vec![shared.clone(), extra_a.clone()], vec![1.0; 4]).unwrap();
+    let tb_prime =
+        IdxTensor::from_dense(vec![shared.clone(), extra_b_prime.clone()], vec![1.0; 4]).unwrap();
+    let tb_tags =
+        IdxTensor::from_dense(vec![shared.clone(), extra_b_tags.clone()], vec![1.0; 4]).unwrap();
+    let tb_dim =
+        IdxTensor::from_dense(vec![shared.clone(), extra_b_dim.clone()], vec![1.0; 6]).unwrap();
+
+    assert_plans_equal(&ta, &tb_prime);
+    assert_plans_equal(&ta, &tb_tags);
+    assert_plans_equal(&ta, &tb_dim);
+    // Explicitly verify that the non-contractable same-ID pairs stay in the output
+    let p_prime = build_contraction_plan(&[&ta, &tb_prime], ContractionOptions::new()).unwrap();
+    assert_eq!(p_prime.result_indices, vec![extra_a.clone(), extra_b_prime]);
+    let p_tags = build_contraction_plan(&[&ta, &tb_tags], ContractionOptions::new()).unwrap();
+    assert_eq!(p_tags.result_indices, vec![extra_a, extra_b_tags]);
+    assert!(build_contraction_plan(&[&ta, &tb_dim], ContractionOptions::new()).is_err());
+
+    // Diagonal/structured operands whose contracted bond merges axis_classes
+    // (kills `union` deletion in `build_contraction_plan_pair_small`).
+    let i_out = DynIndex::new(DynId(101), 2);
+    let j_bond = DynIndex::new(DynId(102), 2);
+    let k_out = DynIndex::new(DynId(103), 2);
+    let diag_a = IdxTensor::from_diag(vec![i_out.clone(), j_bond.clone()], vec![2.0, 3.0]).unwrap();
+    let diag_b = IdxTensor::from_diag(vec![j_bond, k_out.clone()], vec![5.0, 7.0]).unwrap();
+    assert_plans_equal(&diag_a, &diag_b);
+    let diag_plan = build_contraction_plan(&[&diag_a, &diag_b], ContractionOptions::new()).unwrap();
+    assert_eq!(diag_plan.result_indices, vec![i_out, k_out]);
+    assert_eq!(diag_plan.result_axis_classes, vec![0, 0]);
+}
+
+#[test]
+fn test_build_contraction_plan_small_duplicate_output_error() {
+    // Test validate_unique_output_indices on both <= 8 (linear) and > 8 (FxHashSet) paths.
+    let i1 = DynIndex::new(DynId(1), 2);
+    let i2 = DynIndex::new(DynId(2), 2);
+    assert!(validate_unique_output_indices(&[i1.clone(), i2.clone()]).is_ok());
+    assert!(validate_unique_output_indices(&[i1.clone(), i1.clone()]).is_err());
+
+    let unique9: Vec<DynIndex> = (1..=9).map(|k| DynIndex::new(DynId(k), 2)).collect();
+    assert!(validate_unique_output_indices(&unique9).is_ok());
+    let mut dup9 = unique9;
+    dup9[8] = dup9[0].clone();
+    assert!(validate_unique_output_indices(&dup9).is_err());
+}

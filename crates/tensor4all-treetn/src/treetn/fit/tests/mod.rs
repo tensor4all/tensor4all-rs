@@ -1,5 +1,6 @@
 use super::*;
 use crate::treetn::localupdate::{LocalUpdateStep, LocalUpdater};
+use std::collections::HashSet;
 use tensor4all_core::{sort_indices_deterministic, DynIndex, IdxTensor, IndexLike, TensorIndex};
 
 /// Create a simple 2-node TreeTN: A -- bond -- B

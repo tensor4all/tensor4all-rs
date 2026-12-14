@@ -11,7 +11,8 @@ use crate::error::TreeTNOperationError;
 use crate::node_name_network::{CanonicalizeEdges, NodeNameNetwork};
 use petgraph::stable_graph::{EdgeIndex, NodeIndex, StableGraph};
 use petgraph::Undirected;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::FxHashMap;
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::hash::Hash;
 use tensor4all_core::IndexLike;
@@ -58,9 +59,9 @@ where
     /// Graph topology (node names and connections only).
     topology: NodeNameNetwork<NodeName>,
     /// Site space (physical indices) for each node.
-    site_spaces: HashMap<NodeName, HashSet<I>>,
+    site_spaces: FxHashMap<NodeName, HashSet<I>>,
     /// Reverse lookup: full index metadata → node name containing this index.
-    index_to_node: HashMap<I, NodeName>,
+    index_to_node: FxHashMap<I, NodeName>,
 }
 
 impl<NodeName, I> SiteIndexNetwork<NodeName, I>
@@ -72,8 +73,8 @@ where
     pub fn new() -> Self {
         Self {
             topology: NodeNameNetwork::new(),
-            site_spaces: HashMap::new(),
-            index_to_node: HashMap::new(),
+            site_spaces: FxHashMap::default(),
+            index_to_node: FxHashMap::default(),
         }
     }
 
@@ -81,8 +82,8 @@ where
     pub fn with_capacity(nodes: usize, edges: usize) -> Self {
         Self {
             topology: NodeNameNetwork::with_capacity(nodes, edges),
-            site_spaces: HashMap::with_capacity(nodes),
-            index_to_node: HashMap::new(),
+            site_spaces: FxHashMap::with_capacity_and_hasher(nodes, Default::default()),
+            index_to_node: FxHashMap::default(),
         }
     }
 

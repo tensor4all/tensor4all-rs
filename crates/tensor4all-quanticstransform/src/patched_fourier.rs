@@ -2,8 +2,9 @@
 
 use crate::multiaxis_fourier::{invalid, quantics_fourier_operator_multiaxis_on_session};
 use crate::{AxisBit, FourierOptions, QuanticsTransformError};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashSet},
     convert::Infallible,
     fmt::Debug,
     hash::Hash,
@@ -941,8 +942,8 @@ where
             "provide at least one Fourier axis, each with at least two bits",
         ));
     }
-    let mut seen = HashSet::new();
-    let mut by_owner: HashMap<V, Vec<(DynIndex, AxisBit)>> = HashMap::new();
+    let mut seen = FxHashSet::default();
+    let mut by_owner: FxHashMap<V, Vec<(DynIndex, AxisBit)>> = FxHashMap::default();
     let mut terminals = HashSet::new();
     for (axis, indices) in axes.iter().enumerate() {
         for (bit, index) in indices.iter().enumerate() {
@@ -971,7 +972,7 @@ where
         }
     }
     let span = network.steiner_tree_nodes(&terminals);
-    let names: HashSet<V> = span
+    let names: FxHashSet<V> = span
         .iter()
         .filter_map(|&node| network.node_name(node).cloned())
         .collect();

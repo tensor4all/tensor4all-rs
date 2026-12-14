@@ -17,8 +17,9 @@
 //!   independent job that runs in parallel on caller-owned [`TenferroLanes`]
 //!   with zero process-global backend re-entry.
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
-    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fmt::Debug,
     hash::Hash,
     num::NonZeroUsize,
@@ -435,7 +436,8 @@ pub struct UniformMergeRefineOptions<V> {
     /// constrain only spectator indices and match one of the realized disjoint
     /// spectator cells of the preimage; unknown or selected-axis keys return
     /// [`PartitionedTreeTNError::InvalidOptions`].
-    pub output_regions_by_spectator: Option<HashMap<Projector, Vec<OutputRegion>>>,
+    pub output_regions_by_spectator:
+        Option<std::collections::HashMap<Projector, Vec<OutputRegion>>>,
     /// Global L2 error tolerance (`max(atol, rtol * reference_scale)`), used
     /// when `merge_refine.application` is [`OperatorApplication::Certified`].
     ///
@@ -929,7 +931,7 @@ struct MergeAllowancePlan {
     region_allocations: Vec<f64>,
     planned_spectators: BTreeSet<usize>,
     planned_regions: Vec<BTreeSet<OutputKey>>,
-    planned_parent_inputs: HashMap<usize, Vec<BTreeSet<InputKey>>>,
+    planned_parent_inputs: FxHashMap<usize, Vec<BTreeSet<InputKey>>>,
     planned_job_counts: Vec<usize>,
 }
 
@@ -1147,7 +1149,7 @@ struct PlannedRegionWalk {
     planned_spectators: BTreeSet<usize>,
     planned_regions: Vec<BTreeSet<OutputKey>>,
     planned_job_counts: Vec<usize>,
-    planned_parent_inputs: HashMap<usize, Vec<BTreeSet<InputKey>>>,
+    planned_parent_inputs: FxHashMap<usize, Vec<BTreeSet<InputKey>>>,
 }
 
 /// Walk every planned child output region, per-region sibling group, and job
@@ -1167,8 +1169,8 @@ where
     let mut planned_spectators = BTreeSet::new();
     let mut planned_regions = vec![BTreeSet::new(); output_depth];
     let mut planned_job_counts = vec![0usize; output_depth];
-    let mut planned_parent_inputs: HashMap<usize, Vec<BTreeSet<InputKey>>> =
-        HashMap::with_capacity(stage0_level.len());
+    let mut planned_parent_inputs: FxHashMap<usize, Vec<BTreeSet<InputKey>>> =
+        FxHashMap::with_capacity_and_hasher(stage0_level.len(), Default::default());
 
     for (root_key, items) in stage0_level {
         let spectator = root_key.spectator;
@@ -1306,7 +1308,7 @@ struct MergeVolumePlan {
     planned_regions: Vec<BTreeSet<OutputKey>>,
     /// Per spectator cell and level, the planned parent sibling groups whose
     /// jobs build each child region.
-    planned_parent_inputs: HashMap<usize, Vec<BTreeSet<InputKey>>>,
+    planned_parent_inputs: FxHashMap<usize, Vec<BTreeSet<InputKey>>>,
 }
 
 impl MergeVolumePlan {
@@ -1387,7 +1389,7 @@ fn free_spectator_volume<V>(
 where
     V: Clone + Hash + Eq + Send + Sync + Debug,
 {
-    let selected: HashSet<&DynIndex> = geometry
+    let selected: FxHashSet<&DynIndex> = geometry
         .axes
         .iter()
         .flat_map(|axis| axis.inputs.iter().chain(axis.outputs.iter()))
@@ -1522,7 +1524,8 @@ where
         filter,
         stage0_level,
     )?;
-    let mut spectator_volumes: HashMap<usize, f64> = HashMap::with_capacity(stage0_level.len());
+    let mut spectator_volumes: FxHashMap<usize, f64> =
+        FxHashMap::with_capacity_and_hasher(stage0_level.len(), Default::default());
     for (root_key, items) in stage0_level {
         if let Some(image) = items.values().next() {
             let cell = geometry.spectators.get(root_key.spectator).ok_or_else(|| {
@@ -2031,7 +2034,7 @@ where
     enum RawFilter {
         All,
         Uniform(Vec<InputKey>),
-        BySpectator(HashMap<Projector, Vec<InputKey>>),
+        BySpectator(FxHashMap<Projector, Vec<InputKey>>),
     }
     let raw_filter = if let Some(regions) = options.merge_refine.output_regions.as_deref() {
         RawFilter::Uniform(
@@ -2043,7 +2046,7 @@ where
     } else if let Some(map) = &options.output_regions_by_spectator {
         let mut entries: Vec<(&Projector, &Vec<OutputRegion>)> = map.iter().collect();
         entries.sort_by(|(left, _), (right, _)| left.canonical_cmp(right));
-        let mut validated = HashMap::with_capacity(entries.len());
+        let mut validated = FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
         for (spectator_proj, regions) in entries {
             if geometry.spectator_part(spectator_proj) != *spectator_proj {
                 return Err(invalid(

@@ -393,7 +393,7 @@ fn merge_plan_verifier_enforces_exact_unit_correspondence_and_rejects_drops_or_d
         region_allocations: vec![equal_l2_share(1.0, 2)],
         planned_spectators: BTreeSet::from([0, 1]),
         planned_regions: vec![BTreeSet::from([r0.clone(), r1.clone()])],
-        planned_parent_inputs: HashMap::from([
+        planned_parent_inputs: FxHashMap::from_iter([
             (0usize, vec![BTreeSet::from([p0.clone()])]),
             (1usize, vec![BTreeSet::from([p0.clone()])]),
         ]),
@@ -517,7 +517,7 @@ fn merge_volume_plan_job_budget_looks_up_planned_regions_and_rejects_unplanned()
         region_budgets_squared: vec![BTreeMap::from([(r0.clone(), 0.25), (r1.clone(), 0.75)])],
         planned_regions: vec![BTreeSet::from([r0.clone(), r1.clone()])],
         // Cell 0 builds its region from one parent group, cell 1 from two.
-        planned_parent_inputs: HashMap::from([
+        planned_parent_inputs: FxHashMap::from_iter([
             (0usize, vec![BTreeSet::from([p0.clone()])]),
             (1usize, vec![BTreeSet::from([p0.clone(), p1.clone()])]),
         ]),
@@ -1117,7 +1117,7 @@ fn volume_region_drop_on_lanes_matches_serial_and_never_enters_global_backend() 
         level_budgets_squared: vec![batch.iter().map(|(_, b, _)| *b).sum()],
         region_budgets_squared: vec![batch.iter().map(|(k, b, _)| (k.clone(), *b)).collect()],
         planned_regions: vec![batch.iter().map(|(k, _, _)| k.clone()).collect()],
-        planned_parent_inputs: HashMap::new(),
+        planned_parent_inputs: FxHashMap::default(),
     };
     let flat_outcomes: Vec<ButterflyOutcome<usize>> =
         batch.into_iter().flat_map(|(_, _, os)| os).collect();
@@ -1276,7 +1276,7 @@ fn volume_region_drop_multiterm_gram_matches_exact_sum() {
                 prefix: vec![(1, 0)],
             })
             .collect()],
-        planned_parent_inputs: HashMap::new(),
+        planned_parent_inputs: FxHashMap::default(),
     };
 
     // Baseline: exact_sum + QR per region on lanes (warmup + 5 timed iterations).

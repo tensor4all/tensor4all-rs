@@ -11,7 +11,7 @@
 //! This ensures all bonds are optimally truncated in both directions.
 
 use crate::error::TreeTNOperationError;
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 use std::hash::Hash;
 
 use anyhow::{Context, Result};
@@ -376,7 +376,7 @@ where
         validate_svd_truncation_options(max_bond_dim, svd_policy)
             .with_context(|| format!("{context_name}: invalid truncation options"))?;
 
-        let center_nodes: HashSet<V> = canonical_region.into_iter().collect();
+        let center_nodes: FxHashSet<V> = canonical_region.into_iter().collect();
         if center_nodes.is_empty() {
             return Ok(());
         }

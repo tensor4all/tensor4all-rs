@@ -1005,6 +1005,25 @@ fn non_finite_initial_samples_are_evaluator_errors() {
             run_engine(&engine, &single, evaluator(&f, site_dims(&single))),
             "non-finite value or magnitude at batch point 0",
         );
+
+        // Single-node mixed finite + non-finite initial pivots.
+        let single_two_pivots = InterpolationProblem::new(
+            single.topology().clone(),
+            single.node_sites().clone(),
+            pivots_from(&[vec![1, 0, 0], vec![0, 0, 0]]),
+            1e-12,
+            None,
+            0,
+        )
+        .unwrap();
+        expect_evaluator_error(
+            run_engine(
+                &engine,
+                &single_two_pivots,
+                evaluator(&f, site_dims(&single_two_pivots)),
+            ),
+            "non-finite value or magnitude at batch point 1",
+        );
     }
 }
 

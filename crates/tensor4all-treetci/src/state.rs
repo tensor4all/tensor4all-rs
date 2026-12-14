@@ -5,7 +5,52 @@ use anyhow::Result;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::marker::PhantomData;
-use tensor4all_core::ColMajorArray;
+use tensor4all_core::{ColMajorArray, CommonScalar};
+
+/// Failure reported by [`validate_initial_samples`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitialSampleValidationError {
+    /// No initial samples were provided.
+    Empty,
+    /// The sample at `index` has a non-finite component or a non-finite magnitude.
+    NonFinite { index: usize },
+    /// Every initial sample evaluated to zero.
+    AllZero,
+}
+
+/// Return the index of the first sample with a non-finite component or a
+/// non-finite magnitude, if any.
+pub(crate) fn first_non_finite_sample<T: CommonScalar>(values: &[T]) -> Option<usize> {
+    values.iter().position(|&value| {
+        // Multiplication by zero detects non-finite components even when a
+        // scalar's magnitude implementation masks a NaN component.
+        (value * T::from_f64(0.0)).abs_val() != 0.0 || !value.abs_val().is_finite()
+    })
+}
+
+/// Validate initial sample values and return their largest magnitude.
+///
+/// Usable without a [`TreeTCI2`] instance (for example on single-node
+/// problems in [`crate::TreeTciInterpolator`]). Rejects an empty slice, any
+/// sample with a non-finite component or magnitude, and an all-zero slice.
+pub(crate) fn validate_initial_samples<T: CommonScalar>(
+    values: &[T],
+) -> std::result::Result<f64, InitialSampleValidationError> {
+    if values.is_empty() {
+        return Err(InitialSampleValidationError::Empty);
+    }
+    if let Some(index) = first_non_finite_sample(values) {
+        return Err(InitialSampleValidationError::NonFinite { index });
+    }
+    let scale = values
+        .iter()
+        .map(|value| CommonScalar::abs_val(*value))
+        .fold(0.0_f64, f64::max);
+    if scale == 0.0 {
+        return Err(InitialSampleValidationError::AllZero);
+    }
+    Ok(scale)
+}
 
 /// TreeTCI state mirroring the upstream `SimpleTCI` layout.
 ///
@@ -14,9 +59,11 @@ use tensor4all_core::ColMajorArray;
 /// scalar type (e.g., `f64`, `Complex64`).
 ///
 /// Use [`TreeTCI2::new`] to create a fresh state, then seed it with
-/// [`TreeTCI2::add_global_pivots`] before passing to
-/// [`optimize_default`](crate::optimize_default) or
-/// [`crossinterpolate2`](crate::crossinterpolate2).
+/// [`TreeTCI2::start`] (the checked start step that validates the starting
+/// pivots and sample values together before updating the state) before passing
+/// it to [`optimize_default`](crate::optimize_default) or
+/// [`optimize_with_proposer`](crate::optimize_with_proposer); or use
+/// [`crossinterpolate2`](crate::crossinterpolate2) for a full run.
 ///
 /// Continue optimization on the same function, topology and local dimensions
 /// by calling an `optimize_*` function again with a larger `max_bond_dim` or
@@ -51,7 +98,7 @@ use tensor4all_core::ColMajorArray;
 /// };
 /// // Use a two-site identity so the required rank is known to be two.
 /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
-/// state.add_global_pivots(&[vec![0, 0]])?;
+/// state.start(&[vec![0, 0]], &[1.0])?;
 /// let capped = tensor4all_treetci::TreeTciOptions {
 ///     max_bond_dim: Some(1), max_iter: 3, enable_global_pivots: false,
 ///     ..Default::default()
@@ -98,6 +145,11 @@ pub type SimpleTreeTci<T> = TreeTCI2<T>;
 
 impl<T> TreeTCI2<T> {
     /// Create a new TreeTCI state from local dimensions and a tree graph.
+    ///
+    /// TreeTCI operates on edge bipartitions and therefore requires at least
+    /// two sites (at least one edge). Single-node problems are handled by
+    /// [`crate::TreeTciInterpolator`].
+    ///
     /// # Errors
     ///
     /// Returns [`crate::TreeTciError::Operation`] when `local_dims` has fewer
@@ -139,7 +191,110 @@ impl<T> TreeTCI2<T> {
         })
     }
 
+    /// Seed the state with starting pivots and their evaluated sample values,
+    /// returning the validated starting sample scale.
+    ///
+    /// This is the single checked start step shared by
+    /// [`crossinterpolate2`](crate::crossinterpolate2),
+    /// [`TreeTciInterpolator`](crate::TreeTciInterpolator) (for multi-node
+    /// problems), and hand-driven runs. Evaluate the starting pivots first
+    /// (for example with
+    /// [`TreeTciEvaluationMemo::evaluate_batch`](crate::TreeTciEvaluationMemo::evaluate_batch)),
+    /// then call `start` before optimizing.
+    ///
+    /// Every check runs before the state is modified: on error, neither the
+    /// stored pivot sets nor [`Self::max_sample_value`] changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::TreeTciError::Operation`] when:
+    /// - `pivots` is empty;
+    /// - `values.len()` differs from `pivots.len()`;
+    /// - a pivot has the wrong length or an out-of-range coordinate;
+    /// - any sample has a non-finite component or a non-finite magnitude; or
+    /// - every sample evaluates to zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_treetci::{TreeTCI2, TreeTciGraph};
+    ///
+    /// let mut state = TreeTCI2::<f64>::new(vec![2, 2], TreeTciGraph::linear_chain(2)?)?;
+    /// let scale = state.start(&[vec![0, 0], vec![1, 1]], &[0.0, -3.5])?;
+    /// assert_eq!(scale, 3.5);
+    /// assert_eq!(state.max_sample_value(), 3.5);
+    /// assert_eq!(state.max_bond_dim(), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn start(&mut self, pivots: &[MultiIndex], values: &[T]) -> TreeTciResult<f64>
+    where
+        T: CommonScalar,
+    {
+        if pivots.is_empty() {
+            return Err(anyhow::anyhow!("initial pivots must not be empty").into());
+        }
+        if values.len() != pivots.len() {
+            return Err(anyhow::anyhow!(
+                "expected {} initial sample values for {} pivots, got {}",
+                pivots.len(),
+                pivots.len(),
+                values.len()
+            )
+            .into());
+        }
+        self.validate_global_pivots(pivots)?;
+        let scale = match validate_initial_samples(values) {
+            Ok(scale) => scale,
+            Err(InitialSampleValidationError::Empty) => {
+                return Err(anyhow::anyhow!("initial pivots must not be empty").into());
+            }
+            Err(InitialSampleValidationError::NonFinite { index }) => {
+                let message = match pivots.get(index) {
+                    Some(pivot) => format!(
+                        "initial pivot {index} ({pivot:?}) evaluated to a non-finite value or magnitude"
+                    ),
+                    None => format!(
+                        "initial pivot {index} evaluated to a non-finite value or magnitude"
+                    ),
+                };
+                return Err(anyhow::anyhow!(message).into());
+            }
+            Err(InitialSampleValidationError::AllZero) => {
+                return Err(anyhow::anyhow!("initial pivots must not all evaluate to zero").into());
+            }
+        };
+
+        self.add_global_pivots(pivots)?;
+        self.max_sample_value = scale;
+        Ok(scale)
+    }
+
+    /// Validate that every pivot has one in-range coordinate per site.
+    pub(crate) fn validate_global_pivots(&self, pivots: &[MultiIndex]) -> TreeTciResult<()> {
+        let n_sites = self.local_dims.len();
+        if !(pivots.iter().all(|pivot| pivot.len() == n_sites)) {
+            return Err(
+                anyhow::anyhow!("each global pivot must contain one index per site").into(),
+            );
+        }
+        for pivot in pivots {
+            for (site, (&value, &dim)) in pivot.iter().zip(&self.local_dims).enumerate() {
+                if value >= dim {
+                    return Err(anyhow::anyhow!(
+                        "global pivot value {value} is out of bounds for site {site} with dimension {dim}"
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Add global pivots and project them to every edge bipartition.
+    ///
+    /// For starting a fresh run, prefer [`TreeTCI2::start`], which validates
+    /// the starting pivots together with their sample values and sets the
+    /// starting sample scale in one step.
     ///
     /// Each side of an edge is deduplicated independently, so pivots added
     /// this way are only paired consistently across each edge (both sides
@@ -156,22 +311,7 @@ impl<T> TreeTCI2<T> {
     /// appended.
     pub fn add_global_pivots(&mut self, pivots: &[MultiIndex]) -> TreeTciResult<()> {
         let n_sites = self.local_dims.len();
-        if !(pivots.iter().all(|pivot| pivot.len() == n_sites)) {
-            return Err(
-                anyhow::anyhow!("each global pivot must contain one index per site").into(),
-            );
-        };
-        for pivot in pivots {
-            for (site, &value) in pivot.iter().enumerate() {
-                if value >= self.local_dims[site] {
-                    return Err(anyhow::anyhow!(
-                        "global pivot value {value} is out of bounds for site {site} with dimension {}",
-                        self.local_dims[site]
-                    )
-                    .into());
-                }
-            }
-        }
+        self.validate_global_pivots(pivots)?;
 
         for pivot in pivots {
             for edge in self.graph.edges() {
@@ -483,9 +623,10 @@ impl<T> TreeTCI2<T> {
     /// Set the maximum sample magnitude that normalizes the error when
     /// [`TreeTciOptions::scale_tolerance`](crate::TreeTciOptions::scale_tolerance) is on.
     ///
-    /// Call it before optimizing a state built by hand, with the largest absolute value of the target seen so far;
-    /// the high-level entry points do this themselves. Pass a finite positive value: zero, a negative value and NaN
-    /// leave the error unscaled, and an infinite value would scale every error to zero.
+    /// Call [`TreeTCI2::start`] for the checked start step of a fresh run; use
+    /// this lower-level setter only when overriding the scale directly. Pass a
+    /// finite positive value: zero, a negative value and NaN leave the error
+    /// unscaled, and an infinite value would scale every error to zero.
     ///
     /// # Examples
     ///

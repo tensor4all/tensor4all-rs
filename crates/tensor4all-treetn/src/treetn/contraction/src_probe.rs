@@ -19,7 +19,7 @@ use rand::Rng;
 use rand::SeedableRng;
 #[cfg(test)]
 use rand_chacha::ChaCha8Rng;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::Hash;
 use tensor4all_core::{IndexLike, TensorLike};
 #[cfg(test)]
@@ -39,7 +39,7 @@ use crate::algorithm::CanonicalForm;
 /// with the same seed and index order.
 pub(super) struct ProbeBank<I, R> {
     indices: Vec<I>,
-    coefficients: HashMap<I, Vec<f64>>,
+    coefficients: FxHashMap<I, Vec<f64>>,
     rng: R,
     width: usize,
 }
@@ -65,8 +65,9 @@ where
         if width == 0 {
             anyhow::bail!("SRC probe bank width must be at least 1");
         }
-        let mut seen = HashSet::with_capacity(indices.len());
-        let mut coefficients = HashMap::with_capacity(indices.len());
+        let mut seen = FxHashSet::with_capacity_and_hasher(indices.len(), Default::default());
+        let mut coefficients =
+            FxHashMap::with_capacity_and_hasher(indices.len(), Default::default());
         for index in &indices {
             if index.dim() == 0 {
                 anyhow::bail!("SRC probe index {:?} has zero dimension", index);
@@ -620,7 +621,7 @@ where
         anyhow::bail!("contract_src: local contraction has no factors");
     }
     let mut components = UnionFind::new(tensors.len());
-    let mut first_factor = HashMap::<T::Index, usize>::new();
+    let mut first_factor = FxHashMap::<T::Index, usize>::default();
     for (position, tensor) in tensors.iter().enumerate() {
         for index in tensor.external_indices() {
             let conjugate = index.conj();
@@ -748,7 +749,7 @@ where
     <T::Index as IndexLike>::Id: Ord,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
-    let mut bonds = HashSet::new();
+    let mut bonds = FxHashSet::default();
     for neighbor in tn_a.site_index_network().neighbors(node) {
         let edge = tn_a
             .edge_between(node, &neighbor)
@@ -782,12 +783,12 @@ where
     // below are only used for O(1) `contains` probes.
     let a_indices = tensor_a.external_indices();
     let b_indices = tensor_b.external_indices();
-    let a_external: HashSet<_> = a_indices
+    let a_external: FxHashSet<_> = a_indices
         .iter()
         .filter(|index| !bonds.contains(*index))
         .cloned()
         .collect();
-    let b_external: HashSet<_> = b_indices
+    let b_external: FxHashSet<_> = b_indices
         .iter()
         .filter(|index| !bonds.contains(*index))
         .cloned()
