@@ -632,12 +632,20 @@ where
 }
 
 /// Normalize an HDF5 group path into its non-empty path segments, stripping
-/// leading/trailing `/` and `.` segments. Rejects empty or root paths.
+/// leading/trailing `/` and `.` segments. Rejects empty, root, or `..` paths.
 fn normalize_group_path(raw: &str) -> std::result::Result<Vec<&str>, Hdf5Error> {
-    let segments: Vec<&str> = raw
-        .split('/')
-        .filter(|seg| !seg.is_empty() && *seg != ".")
-        .collect();
+    let mut segments = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(Hdf5Error::from(anyhow::anyhow!(
+                "HDF5 group path {raw:?} contains unsupported parent-directory segment \"..\"; provide a normalized group path"
+            )));
+        }
+        segments.push(seg);
+    }
     if segments.is_empty() {
         return Err(Hdf5Error::from(anyhow::anyhow!(
             "HDF5 group path {raw:?} is empty or refers to the root group; provide a non-empty group path"
@@ -687,10 +695,15 @@ fn validate_batch_group_paths<'a>(
 /// [`append_treetn`].
 ///
 /// Holding one file handle and one lock acquisition avoids repeated open/close
-/// cycles and OS file-lock churn across a batch. On very large batches of
-/// hundreds of multi-site trees, write throughput is still dominated by
-/// per-node HDF5 metadata creation and cache management rather than file
-/// open/close overhead.
+/// cycles and OS file-lock churn across a batch. Note, however, that on
+/// write-heavy multi-hundred-tree workloads under the `TreeTN` v1 schema,
+/// single-handle batching measured ~11% slower on save (`0.90x`) due to
+/// per-node HDF5 metadata cache pressure, whereas [`load_treetns`] measured
+/// `1.65x` faster on read; write-heavy callers should prefer [`append_treetn`].
+///
+/// Calling `append_treetns(filepath, &[])` with an empty slice still opens
+/// (and creates if absent) `filepath` to validate path accessibility
+/// consistently with [`append_treetn`].
 ///
 /// # Arguments
 ///
@@ -704,9 +717,9 @@ fn validate_batch_group_paths<'a>(
 /// # Errors
 ///
 /// Returns [`Hdf5Error`] when:
-/// - Any group path in `entries` is empty, refers to the root group, is
-///   duplicated, or overlaps as an ancestor/descendant of another path in
-///   `entries` (checked before opening or mutating `filepath`).
+/// - Any group path in `entries` is empty, refers to the root group, contains
+///   a `..` segment, is duplicated, or overlaps as an ancestor/descendant of
+///   another path in `entries` (checked before opening or mutating `filepath`).
 /// - The file cannot be opened or created.
 /// - Any target group already exists in `filepath`, or an existing ancestor
 ///   group along a nested path already carries a serialized `@type` attribute

@@ -1472,6 +1472,25 @@ fn test_treetn_batch_empty_and_single() {
     assert_treetn_bitwise_equal(&tn, &loaded[0]);
 }
 
+fn assert_complex_treetn_equal(
+    expected: &tensor4all_treetn::TreeTN<IdxTensor, String>,
+    actual: &tensor4all_treetn::TreeTN<IdxTensor, String>,
+) {
+    assert_eq!(actual.node_names(), expected.node_names());
+    assert_eq!(actual.edge_count(), expected.edge_count());
+    for name in expected.node_names() {
+        let orig = expected
+            .tensor(expected.node_index(&name).unwrap())
+            .unwrap();
+        let load = actual.tensor(actual.node_index(&name).unwrap()).unwrap();
+        assert_eq!(
+            load.to_vec::<Complex64>().unwrap(),
+            orig.to_vec::<Complex64>().unwrap(),
+            "Complex64 payload mismatch on node {name}"
+        );
+    }
+}
+
 #[test]
 fn test_treetn_batch_multi_f64_complex_and_nested_paths() {
     let path = TempHdf5Path::new("treetn_batch_multi");
@@ -1494,31 +1513,9 @@ fn test_treetn_batch_multi_f64_complex_and_nested_paths() {
         load_treetns::<String>(path.as_str(), &["deep/nested/c2", "group/f64", "group/c1"])
             .unwrap();
     assert_eq!(loaded.len(), 3);
-    assert_eq!(loaded[0].node_names(), tn_c2.node_names());
+    assert_complex_treetn_equal(&tn_c2, &loaded[0]);
     assert_treetn_bitwise_equal(&tn_f64, &loaded[1]);
-    assert_eq!(loaded[2].node_names(), tn_c1.node_names());
-
-    let orig_c2_left = tn_c2
-        .tensor(tn_c2.node_index(&"left".to_string()).unwrap())
-        .unwrap();
-    let load_c2_left = loaded[0]
-        .tensor(loaded[0].node_index(&"left".to_string()).unwrap())
-        .unwrap();
-    assert_eq!(
-        load_c2_left.to_vec::<Complex64>().unwrap(),
-        orig_c2_left.to_vec::<Complex64>().unwrap()
-    );
-
-    let orig_c1_right = tn_c1
-        .tensor(tn_c1.node_index(&"right".to_string()).unwrap())
-        .unwrap();
-    let load_c1_right = loaded[2]
-        .tensor(loaded[2].node_index(&"right".to_string()).unwrap())
-        .unwrap();
-    assert_eq!(
-        load_c1_right.to_vec::<Complex64>().unwrap(),
-        orig_c1_right.to_vec::<Complex64>().unwrap()
-    );
+    assert_complex_treetn_equal(&tn_c1, &loaded[2]);
 }
 
 #[test]
@@ -1532,14 +1529,14 @@ fn test_treetn_batch_interoperability() {
     let single_a = load_treetn::<String>(path.as_str(), "batch_a").unwrap();
     let single_b = load_treetn::<String>(path.as_str(), "batch_b").unwrap();
     assert_treetn_bitwise_equal(&tn_a, &single_a);
-    assert_eq!(single_b.node_names(), tn_b.node_names());
+    assert_complex_treetn_equal(&tn_b, &single_b);
 
     // Written via single append_treetn, read via batch load_treetns.
     append_treetn(path.as_str(), "single_c", &tn_a).unwrap();
     let batch = load_treetns::<String>(path.as_str(), &["single_c", "batch_b"]).unwrap();
     assert_eq!(batch.len(), 2);
     assert_treetn_bitwise_equal(&tn_a, &batch[0]);
-    assert_eq!(batch[1].node_names(), tn_b.node_names());
+    assert_complex_treetn_equal(&tn_b, &batch[1]);
 }
 
 #[test]
@@ -1551,8 +1548,8 @@ fn test_treetn_batch_errors() {
     assert!(load_treetns::<String>(path.as_str(), &["a"]).is_err());
     assert!(load_treetns::<String>(path.as_str(), &[]).is_err());
 
-    // Empty or root paths rejected before creating the file.
-    for bad in ["", "/", ".", "///./"] {
+    // Empty, root, or `..` paths rejected before creating the file.
+    for bad in ["", "/", ".", "///./", "../x", "a/../b", ".."] {
         assert!(append_treetns(path.as_str(), &[(bad, &tn)]).is_err());
         assert!(!std::path::Path::new(path.as_str()).exists());
     }
