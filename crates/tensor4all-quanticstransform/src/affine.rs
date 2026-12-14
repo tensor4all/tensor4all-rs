@@ -21,9 +21,10 @@ use tensor4all_core::LinearizationOrder;
 use tensor4all_simplett::{AbstractTensorTrain, SimpleTensorTrain, Tensor3Ops};
 
 use crate::common::{
-    checked_allocation_len, checked_pow2, tensortrain_to_linear_operator_asymmetric,
-    try_vec_with_capacity, BoundaryCondition, QuanticsOperator,
+    checked_allocation_len, checked_pow2, tensortrain_to_layout_operator, try_vec_with_capacity,
+    BoundaryCondition, QuanticsOperator,
 };
+use crate::layout::affine_layout;
 use tensor4all_simplett::{tensor::Tensor3 as GenericTensor3, tensor3_from_data};
 
 #[derive(Clone, Debug)]
@@ -641,6 +642,9 @@ fn remap_affine_site_indices(
 ///
 ///   `Periodic` wraps output coordinates modulo `2^r`; `Open` zeroes the
 ///   out-of-range contributions.
+///
+/// [`affine_layout`](crate::affine_layout) returns the axis bits of every node.
+///
 /// # Errors
 /// Returns [`QuanticsTransformError::Operation`] when `r` is zero, when `bc`
 /// has a different length than `params.m()`, when `params` is invalid (a zero
@@ -693,21 +697,17 @@ pub fn affine_operator(
     // Output dimension per site: 2^M (M output bits)
     let m = params.m;
     let n = params.n;
-    let (input_dim, output_dim, site_dim) = checked_affine_site_dims(m, n)?;
+    let (_, _, site_dim) = checked_affine_site_dims(m, n)?;
 
     let mpo = affine_transform_mpo(r, params, bc)?;
 
     // The internal affine MPO uses site encoding: site_idx = y_bits | (x_bits << m)
-    // (y-minor, x-major). But tensortrain_to_linear_operator_asymmetric expects
+    // (y-minor, x-major). But tensortrain_to_layout_operator expects
     // s = s_out * in_dim + s_in = y_bits * 2^N + x_bits (x-minor, y-major).
     // We need to remap the site indices.
     let remapped_mpo = remap_affine_site_indices(&mpo, m, n, site_dim)?;
 
-    let mut input_dims = try_vec_with_capacity::<usize>("affine input site dimensions", r)?;
-    input_dims.resize(r, input_dim);
-    let mut output_dims = try_vec_with_capacity::<usize>("affine output site dimensions", r)?;
-    output_dims.resize(r, output_dim);
-    tensortrain_to_linear_operator_asymmetric(&remapped_mpo, &input_dims, &output_dims)
+    tensortrain_to_layout_operator(&remapped_mpo, &affine_layout(r, params))
 }
 
 /// Create an affine operator with interleaved binary variable indices.
@@ -725,6 +725,9 @@ pub fn affine_operator(
 /// # Returns
 /// A [`LinearOperator`](tensor4all_treetn::LinearOperator) whose node `i` has `params.n()` input mappings and
 /// `params.m()` output mappings, all with binary dimension.
+///
+/// [`affine_layout`](crate::affine_layout) returns the axis bits of every node.
+///
 /// # Errors
 /// Returns [`QuanticsTransformError::Operation`] under the same conditions as
 /// [`affine_operator`], or when a per-site mapping is missing or a vector
@@ -765,24 +768,38 @@ pub fn affine_operator_interleaved(
         fused_input_indices.push(mapping.true_index.clone());
     }
 
-    for site in 0..r {
-        let mut output_indices =
-            try_vec_with_capacity::<Index<DynId, TagSet>>("affine output indices", params.m)?;
-        output_indices.extend((0..params.m).map(|_| Index::<DynId, TagSet>::new_dyn(2)));
+    // One binary index per layout entry; column-major unfusing keeps entry
+    // `k` as the digit of weight `2^k` of the fused index.
+    let layout = affine_layout(r, params);
+    let nodes = layout
+        .iter()
+        .zip(fused_output_indices.iter().zip(&fused_input_indices));
+    for (node, (fused_output, fused_input)) in nodes {
+        let mut output_indices = try_vec_with_capacity::<Index<DynId, TagSet>>(
+            "affine output indices",
+            node.output.len(),
+        )?;
+        output_indices.extend(
+            node.output
+                .iter()
+                .map(|_| Index::<DynId, TagSet>::new_dyn(2)),
+        );
         op = op.unfuse_output_index(
-            &fused_output_indices[site],
+            fused_output,
             &output_indices,
             LinearizationOrder::ColumnMajor,
         )?;
 
-        let mut input_indices =
-            try_vec_with_capacity::<Index<DynId, TagSet>>("affine input indices", params.n)?;
-        input_indices.extend((0..params.n).map(|_| Index::<DynId, TagSet>::new_dyn(2)));
-        op = op.unfuse_input_index(
-            &fused_input_indices[site],
-            &input_indices,
-            LinearizationOrder::ColumnMajor,
+        let mut input_indices = try_vec_with_capacity::<Index<DynId, TagSet>>(
+            "affine input indices",
+            node.input.len(),
         )?;
+        input_indices.extend(
+            node.input
+                .iter()
+                .map(|_| Index::<DynId, TagSet>::new_dyn(2)),
+        );
+        op = op.unfuse_input_index(fused_input, &input_indices, LinearizationOrder::ColumnMajor)?;
     }
 
     Ok(op)

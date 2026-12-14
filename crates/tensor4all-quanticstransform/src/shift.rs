@@ -14,10 +14,10 @@ use tensor4all_simplett::{
 };
 
 use crate::common::{
-    checked_multivar_dims, embed_single_var_mpo, tensortrain_to_linear_operator,
-    tensortrain_to_linear_operator_asymmetric, try_vec_with_capacity, BoundaryCondition,
-    QuanticsOperator,
+    checked_multivar_dims, embed_single_var_mpo, tensortrain_to_layout_operator,
+    try_vec_with_capacity, BoundaryCondition, QuanticsOperator,
 };
+use crate::layout::{big_endian_layout, big_endian_layout_multivar};
 
 /// Create a shift operator for `|x> -> |x + offset>`.
 ///
@@ -31,6 +31,8 @@ use crate::common::{
 ///
 /// # Returns
 /// LinearOperator representing the shift transformation
+///
+/// [`big_endian_layout`](crate::big_endian_layout) returns the axis bits of every node.
 ///
 /// # Errors
 /// Returns an error when `r` is zero, when `r > 63` would overflow the integer
@@ -57,9 +59,7 @@ pub fn shift_operator(
     }
 
     let mpo = shift_mpo(r, offset, bc)?;
-    let mut site_dims = try_vec_with_capacity::<usize>("shift operator site dimensions", r)?;
-    site_dims.resize(r, 2);
-    tensortrain_to_linear_operator(&mpo, &site_dims)
+    tensortrain_to_layout_operator(&mpo, &big_endian_layout(r))
 }
 
 /// Create a shift operator for one variable in a multi-variable system.
@@ -75,6 +75,9 @@ pub fn shift_operator(
 /// * `nvariables` - Total number of variables (must be at least 2)
 /// * `target_var` - Which variable to shift (0-indexed, must be < nvariables)
 /// * `budget` - Element-count budget for the embedded operator sites
+///
+/// [`big_endian_layout_multivar`](crate::big_endian_layout_multivar) returns the
+/// axis bits of every node.
 ///
 /// # Errors
 ///
@@ -113,12 +116,10 @@ pub fn shift_operator_multivar(
         return Err(anyhow::anyhow!("Number of sites must be positive").into());
     }
 
-    let (dim_multi, _) = checked_multivar_dims(nvariables)?;
+    checked_multivar_dims(nvariables)?;
     let mpo = shift_mpo(r, offset, bc)?;
     let embedded = embed_single_var_mpo(&mpo, nvariables, target_var, budget)?;
-    let mut dims = try_vec_with_capacity::<usize>("shift multivariable site dimensions", r)?;
-    dims.resize(r, dim_multi);
-    tensortrain_to_linear_operator_asymmetric(&embedded, &dims, &dims)
+    tensortrain_to_layout_operator(&embedded, &big_endian_layout_multivar(r, nvariables))
 }
 
 /// Create the shift MPO as a SimpleTensorTrain.

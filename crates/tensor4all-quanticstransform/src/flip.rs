@@ -10,10 +10,10 @@ use tensor4all_core::DenseElementBudget;
 use tensor4all_simplett::{types::tensor3_zeros, SimpleTensorTrain, Tensor3Ops};
 
 use crate::common::{
-    checked_multivar_dims, embed_single_var_mpo, tensortrain_to_linear_operator,
-    tensortrain_to_linear_operator_asymmetric, try_vec_with_capacity, BoundaryCondition,
-    QuanticsOperator,
+    checked_multivar_dims, embed_single_var_mpo, tensortrain_to_layout_operator,
+    try_vec_with_capacity, BoundaryCondition, QuanticsOperator,
 };
+use crate::layout::{big_endian_layout, big_endian_layout_multivar};
 
 /// Create a flip operator: f(x) = g(2^R - x)
 ///
@@ -25,6 +25,8 @@ use crate::common::{
 ///
 /// # Returns
 /// LinearOperator representing the flip transformation
+///
+/// [`big_endian_layout`](crate::big_endian_layout) returns the axis bits of every node.
 ///
 /// # Errors
 ///
@@ -56,9 +58,7 @@ pub fn flip_operator(
     }
 
     let mpo = flip_mpo(r, bc)?;
-    let mut site_dims = try_vec_with_capacity::<usize>("flip operator site dimensions", r)?;
-    site_dims.resize(r, 2);
-    tensortrain_to_linear_operator(&mpo, &site_dims)
+    tensortrain_to_layout_operator(&mpo, &big_endian_layout(r))
 }
 
 /// Create a flip operator for one variable in a multi-variable system.
@@ -73,6 +73,9 @@ pub fn flip_operator(
 /// * `nvariables` - Total number of variables (must be at least 2)
 /// * `target_var` - Which variable to flip (0-indexed, must be < nvariables)
 /// * `budget` - Element-count budget for the embedded operator sites
+///
+/// [`big_endian_layout_multivar`](crate::big_endian_layout_multivar) returns the
+/// axis bits of every node.
 ///
 /// # Errors
 ///
@@ -114,12 +117,10 @@ pub fn flip_operator_multivar(
         );
     }
 
-    let (dim_multi, _) = checked_multivar_dims(nvariables)?;
+    checked_multivar_dims(nvariables)?;
     let mpo = flip_mpo(r, bc)?;
     let embedded = embed_single_var_mpo(&mpo, nvariables, target_var, budget)?;
-    let mut dims = try_vec_with_capacity::<usize>("flip multivariable site dimensions", r)?;
-    dims.resize(r, dim_multi);
-    tensortrain_to_linear_operator_asymmetric(&embedded, &dims, &dims)
+    tensortrain_to_layout_operator(&embedded, &big_endian_layout_multivar(r, nvariables))
 }
 
 /// Create the flip MPO as a SimpleTensorTrain.

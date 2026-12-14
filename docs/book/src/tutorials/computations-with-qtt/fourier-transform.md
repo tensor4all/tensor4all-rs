@@ -59,7 +59,7 @@ assert_eq!(result.node_count(), bits);
 The plotted frequency axis is scaled back to physical units, so the curve can
 be compared with the analytic Gaussian transform. The quantics Fourier operator
 follows the bit-reversed output convention described in the Quantum Fourier
-Transform guide.
+Transform guide; the example reads that order from `quantics_fourier_layout`.
 
 ## What It Computes
 

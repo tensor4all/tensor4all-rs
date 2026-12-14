@@ -1,6 +1,7 @@
 //! Common types and helper functions for quantics transformations.
 
 use crate::error::QuanticsTransformError;
+use crate::layout::{layout_site_dims, NodeAxisBits};
 use std::collections::HashMap;
 use std::mem::size_of;
 
@@ -173,12 +174,32 @@ pub fn tensortrain_to_linear_operator_asymmetric(
     )
 }
 
+/// Convert a tensor train into an operator whose nodes carry `layout`.
+#[cfg(feature = "simplett-transforms")]
+pub(crate) fn tensortrain_to_layout_operator(
+    tt: &SimpleTensorTrain<Complex64>,
+    layout: &[NodeAxisBits],
+) -> std::result::Result<QuanticsOperator, QuanticsTransformError> {
+    let (input_dims, output_dims): (Vec<_>, Vec<_>) = layout_site_dims(layout)?.into_iter().unzip();
+    tensortrain_to_linear_operator_asymmetric(tt, &input_dims, &output_dims)
+}
+
+/// Assemble binary cores into an operator whose nodes carry `layout`.
 pub(crate) fn binary_cores_to_operator(
     cores: &[ColMajorArray<Complex64>],
+    layout: &[NodeAxisBits],
 ) -> std::result::Result<QuanticsOperator, QuanticsTransformError> {
+    if cores.len() != layout.len() {
+        return Err(anyhow::anyhow!(
+            "operator has {} cores but its layout has {} nodes",
+            cores.len(),
+            layout.len()
+        )
+        .into());
+    }
     chain_operator(
         cores,
-        std::iter::repeat_n((2, 2), cores.len()),
+        layout_site_dims(layout)?.into_iter(),
         |core| {
             core.shape()
                 .try_into()
