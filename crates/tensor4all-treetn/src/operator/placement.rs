@@ -394,7 +394,13 @@ where
     match outputs {
         OutputPlacement::Own => Ok(()),
         OutputPlacement::StateIndices => {
-            let mut nodes: Vec<&V> = output_mapping.keys().collect();
+            // A node with an empty output list is a node without outputs, as
+            // if it were omitted.
+            let mut nodes: Vec<&V> = output_mapping
+                .iter()
+                .filter(|(_, list)| !list.is_empty())
+                .map(|(node, _)| node)
+                .collect();
             nodes.sort();
             let bindings = nodes
                 .into_iter()

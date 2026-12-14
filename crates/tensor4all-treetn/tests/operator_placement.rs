@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tensor4all_core::{DynIndex, IdxTensor, IndexLike, TensorIndex};
+use tensor4all_core::{DynIndex, IdxTensor, IndexLike, TagSet, TensorIndex};
 use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
 use tensor4all_treetn::{
     apply_linear_operator, apply_linear_operator_certified,
@@ -110,6 +110,37 @@ fn certified_apply_refuses_an_input_the_state_holds_with_another_dimension() {
     match error {
         CertifiedApplyError::Operation { source } => assert_input_dimension_mismatch(&source),
         other => panic!("unexpected error {other:?}"),
+    }
+}
+
+/// Indices with `index`'s id that differ from it by prime level or by tags;
+/// full index equality keeps them distinct from `index`.
+fn same_id_variants(index: &DynIndex) -> [(&'static str, DynIndex); 2] {
+    [
+        ("prime level", index.prime()),
+        (
+            "tags",
+            DynIndex::new_with_tags(*index.id(), index.dim(), TagSet::from_str("Other").unwrap()),
+        ),
+    ]
+}
+
+#[test]
+fn apply_refuses_an_input_of_the_same_id_with_other_prime_level_or_tags() {
+    let (state, sites) = chain_state();
+    for (differs_by, variant) in same_id_variants(&sites[0]) {
+        assert_ne!(variant, sites[0], "{differs_by}");
+        let operator = chain_operator([&variant, &sites[1]]);
+        let error = apply_linear_operator(&operator, &state, ApplyOptions::naive()).unwrap_err();
+        assert!(
+            matches!(error, TreeTNOperationError::InvalidGraph { .. }),
+            "{differs_by}"
+        );
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("at node 0 is not a site index of the state there"),
+            "{differs_by}: {text}"
+        );
     }
 }
 
@@ -659,4 +690,85 @@ fn place_on_refuses_a_pair_operator_index_of_another_dimension() {
     let text = text(&error);
     assert!(text.contains("with dimension 5"), "{text}");
     assert!(text.contains("has dimension 2"), "{text}");
+}
+
+#[test]
+fn place_on_refuses_a_pair_state_index_of_the_same_id_with_other_prime_level_or_tags() {
+    let sites = vec![vec![DynIndex::new_dyn(2)]];
+    let state = chain_with_sites(&sites, 0.3);
+    let built = chain_operator_with(&[vec![2]], 0.7);
+    for (differs_by, variant) in same_id_variants(&sites[0][0]) {
+        assert_ne!(variant, sites[0][0], "{differs_by}");
+        let pairs = [(built.inputs[0][0].clone(), variant)];
+        let error = built
+            .operator
+            .clone()
+            .place_on(
+                state.site_index_network(),
+                &[],
+                &pairs,
+                OutputPlacement::Own,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, TreeTNOperationError::InvalidGraph { .. }),
+            "{differs_by}"
+        );
+        let text = text(&error);
+        assert!(
+            text.contains("is not a site index of the state at node 0"),
+            "{differs_by}: {text}"
+        );
+    }
+}
+
+#[test]
+fn place_on_state_indices_treats_an_empty_mapping_list_like_an_omitted_node() {
+    // Node 1 has no site index in the state and no leg in the operator.
+    let site = DynIndex::new_dyn(2);
+    let state = chain_with_sites(&[vec![site.clone()], vec![]], 0.3);
+    let (internal_in, internal_out) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let mpo = chain_with_sites(
+        &[vec![internal_in.clone(), internal_out.clone()], vec![]],
+        0.7,
+    );
+    let (true_in, true_out) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let place = |empty_lists_at_node_1: bool| {
+        let mut inputs = HashMap::from([(
+            0,
+            vec![IndexMapping {
+                true_index: true_in.clone(),
+                internal_index: internal_in.clone(),
+            }],
+        )]);
+        let mut outputs = HashMap::from([(
+            0,
+            vec![IndexMapping {
+                true_index: true_out.clone(),
+                internal_index: internal_out.clone(),
+            }],
+        )]);
+        if empty_lists_at_node_1 {
+            inputs.insert(1, Vec::new());
+            outputs.insert(1, Vec::new());
+        }
+        LinearOperator::new_multi(mpo.clone(), inputs, outputs)
+            .unwrap()
+            .place_on(
+                state.site_index_network(),
+                &[],
+                &[],
+                OutputPlacement::StateIndices,
+            )
+    };
+    let omitted = place(false).unwrap();
+    let empty = place(true).unwrap();
+    for placed in [&omitted, &empty] {
+        assert_eq!(placed.get_input_mapping(&0).unwrap().true_index, site);
+        assert_eq!(placed.get_output_mapping(&0).unwrap().true_index, site);
+        assert!(placed
+            .output_mappings()
+            .get(&1)
+            .is_none_or(|list| list.is_empty()));
+    }
 }

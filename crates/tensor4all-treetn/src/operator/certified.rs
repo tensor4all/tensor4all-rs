@@ -305,12 +305,10 @@ where
     let op_nodes: HashSet<V> = operator.node_names();
     let full_operator = if op_nodes == state_nodes {
         operator.clone()
-    } else if op_nodes.is_subset(&state_nodes) {
-        extend(operator, state).map_err(operation)?
     } else {
-        return Err(operation(anyhow::anyhow!(
-            "operator nodes {op_nodes:?} are not a subset of state nodes {state_nodes:?}"
-        )));
+        // `check_operator_inputs` refused every operator node that is not a
+        // state node, so the operator covers a subset of the state.
+        extend(operator, state).map_err(operation)?
     };
     let state = transform_state_to_input(&full_operator, state).map_err(operation)?;
     Ok(PreparedCertifiedInput {

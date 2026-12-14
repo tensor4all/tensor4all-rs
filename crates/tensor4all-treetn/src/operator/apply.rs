@@ -560,16 +560,10 @@ where
             operator.clone()
         };
         (operator, IdentityNodes::new())
-    } else if op_nodes.is_subset(&state_nodes) {
-        // Partial operator - need to compose with identity on gaps
-        extend_operator_to_full_space(operator, state)?
     } else {
-        return Err(anyhow::anyhow!(
-            "Operator nodes {:?} are not a subset of state nodes {:?}",
-            op_nodes,
-            state_nodes
-        )
-        .into());
+        // Partial operator - compose with identity on the gaps. Step 1 refused
+        // every operator node that is not a state node.
+        extend_operator_to_full_space(operator, state)?
     };
 
     // 3. Transform state's site indices to operator's input indices
@@ -739,15 +733,10 @@ where
             operator.clone()
         };
         (operator, IdentityNodes::new())
-    } else if op_nodes.is_subset(&state_nodes) {
-        extend_operator_to_full_space_on_session(operator, state, session)?
     } else {
-        return Err(anyhow::anyhow!(
-            "Operator nodes {:?} are not a subset of state nodes {:?}",
-            op_nodes,
-            state_nodes
-        )
-        .into());
+        // `check_operator_inputs` refused every operator node that is not a
+        // state node, so the operator covers a subset of the state.
+        extend_operator_to_full_space_on_session(operator, state, session)?
     };
 
     let transformed_state = transform_state_to_input(&full_operator, state)?;

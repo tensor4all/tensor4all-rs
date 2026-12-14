@@ -900,9 +900,9 @@ where
     /// here; [`Self::transpose`] and [`Self::rename_nodes`] change them. Use it to
     /// scale an operator, conjugate its tensors, or change one site tensor.
     ///
-    /// On any error no operator is returned, so an operator whose mappings its
-    /// MPO cannot serve never exists. Clone the operator first to keep the
-    /// original.
+    /// On any error no operator is returned, so `map_mpo` never yields an
+    /// operator whose mappings its MPO cannot serve. Clone the operator first to
+    /// keep the original.
     ///
     /// # Arguments
     ///

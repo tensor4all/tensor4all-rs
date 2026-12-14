@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorIndex};
+use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TagSet, TensorIndex};
 use tensor4all_treetn::{IndexMapping, LinearOperator, TreeTN, TreeTNOperationError};
 
 /// A two-node MPO on nodes 0 - 1 with internal indices
@@ -171,6 +171,38 @@ fn constructors_refuse_an_internal_index_the_mpo_holds_with_another_dimension() 
     assert!(text.contains("input mapping at node 1"), "{text}");
     assert!(text.contains("has dimension 3"), "{text}");
     assert!(text.contains("with dimension 2"), "{text}");
+}
+
+/// Indices with `index`'s id that differ from it by prime level or by tags;
+/// full index equality keeps them distinct from `index`.
+fn same_id_variants(index: &DynIndex) -> [(&'static str, DynIndex); 2] {
+    [
+        ("prime level", index.prime()),
+        (
+            "tags",
+            DynIndex::new_with_tags(index.id, index.dim, TagSet::from_str("Other").unwrap()),
+        ),
+    ]
+}
+
+#[test]
+fn constructors_refuse_an_internal_index_of_the_same_id_with_other_prime_level_or_tags() {
+    let (mpo, internal) = two_node_chain();
+    for (differs_by, variant) in same_id_variants(&internal[1].0) {
+        assert_ne!(variant, internal[1].0, "{differs_by}");
+        let (mut inputs, outputs) = valid_mappings(&internal);
+        inputs.insert(1, vec![mapping(&DynIndex::new_dyn(2), &variant)]);
+        let error = LinearOperator::new_multi(mpo.clone(), inputs, outputs).unwrap_err();
+        assert!(
+            matches!(error, TreeTNOperationError::InvalidGraph { .. }),
+            "{differs_by}"
+        );
+        let text = message(&error);
+        assert!(
+            text.contains("is not a site index of the MPO"),
+            "{differs_by}: {text}"
+        );
+    }
 }
 
 #[test]

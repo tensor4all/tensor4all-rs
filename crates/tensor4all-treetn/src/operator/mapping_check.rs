@@ -1,8 +1,10 @@
 //! Checks of a [`LinearOperator`](super::LinearOperator)'s index mappings.
 //!
 //! [`validate_operator_mappings`] checks the mappings against the operator's
-//! own MPO; every constructor and [`map_mpo`](super::LinearOperator::map_mpo)
-//! go through it, so a `LinearOperator` always holds mappings its MPO serves.
+//! own MPO; `LinearOperator`'s constructors and
+//! [`map_mpo`](super::LinearOperator::map_mpo) go through it.
+//! `ArcLinearOperator::into_linear_operator` does not: it rebuilds an operator
+//! from an `ArcLinearOperator`'s public fields as they are.
 //! [`check_inputs_at_node`] checks one operator node's true input indices
 //! against the site space of the state the operator is applied to; the
 //! application entries, `to_state_network` and `place_on` share it, and
