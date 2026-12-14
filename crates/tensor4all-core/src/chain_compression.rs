@@ -328,7 +328,13 @@ pub fn compress_chain_lu_mut<T: MatrixLuciScalar, C: ChainCore<T>>(
 ///
 /// # Errors
 ///
-/// As [`compress_chain_lu_mut`].
+/// Returns [`ChainCompressionError::InvalidTolerance`] for a negative or
+/// nonfinite tolerance and [`ChainCompressionError::ZeroBondCap`] for
+/// `max_bond_dim: Some(0)`, before touching any core or calling `observe`.
+/// Invalid core shapes and factorization, multiplication or allocation
+/// failures return the other [`ChainCompressionError`] variants, converted
+/// into the storage type's error. If a numerical operation fails, bonds
+/// updated before the failure keep their compressed values.
 ///
 /// # Examples
 ///
@@ -411,7 +417,14 @@ pub fn compress_chain_lu_on_session<T: MatrixLuciScalar, C: ChainCore<T>>(
 ///
 /// # Errors
 ///
-/// As [`compress_chain_lu_on_session`].
+/// Returns [`ChainCompressionError::InvalidTolerance`] for a negative or
+/// nonfinite tolerance and [`ChainCompressionError::ZeroBondCap`] for
+/// `max_bond_dim: Some(0)`, before touching any core or calling `observe`.
+/// Returns [`ChainCompressionError::Multiply`] when a product fails on
+/// `session`. Invalid core shapes and factorization or allocation failures
+/// return the other [`ChainCompressionError`] variants, converted into the
+/// storage type's error. If a numerical operation fails, bonds updated before
+/// the failure keep their compressed values.
 ///
 /// # Examples
 ///
