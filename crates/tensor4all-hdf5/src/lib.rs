@@ -631,6 +631,81 @@ where
     })
 }
 
+/// Append multiple [`TreeTN`] objects to an HDF5 file using a single file handle.
+///
+/// Opens `filepath` read/write once (creating it if it does not exist), then
+/// writes each `(name, tn)` entry under its group path using the same
+/// `TreeTN` v1 schema as [`save_treetn`] and [`append_treetn`]. Intermediate
+/// groups in nested paths (such as `"group/child"`) are created automatically,
+/// matching [`append_treetn`].
+///
+/// Prefer this over calling [`append_treetn`] in a loop when writing many trees
+/// to the same file, as it avoids reopening and flushing the HDF5 file on every
+/// entry.
+///
+/// # Arguments
+///
+/// - `filepath`: path to the HDF5 file to open or create.
+/// - `entries`: slice of `(group_name, treetn)` pairs to write in order.
+///
+/// # Returns
+///
+/// `Ok(())` once all entries have been written.
+///
+/// # Errors
+///
+/// Returns [`Hdf5Error`] when the file cannot be opened or created, when any
+/// target group already exists (including duplicate names within `entries`), or
+/// when writing a node tensor or tree structure fails (for example an
+/// unsupported storage type; only `f64` and `Complex64` are supported).
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_hdf5::{append_treetns, load_treetns};
+/// use tensor4all_treetn::TreeTN;
+///
+/// # fn main() -> anyhow::Result<()> {
+/// let s0 = DynIndex::new_dyn(2);
+/// let s1 = DynIndex::new_dyn(2);
+/// let b01 = DynIndex::new_dyn(2);
+/// let t0 = IdxTensor::from_dense(vec![s0, b01.clone()], vec![1.0, 2.0, 3.0, 4.0])?;
+/// let t1 = IdxTensor::from_dense(vec![b01, s1], vec![5.0, 6.0, 7.0, 8.0])?;
+/// let tn = TreeTN::<IdxTensor, String>::from_tensors(
+///     vec![t0, t1],
+///     vec!["left".to_string(), "right".to_string()],
+/// )?;
+///
+/// let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("batch_treetn.h5");
+/// let path = path.to_str().ok_or_else(|| anyhow::anyhow!("non-UTF-8 path"))?;
+///
+/// append_treetns(path, &[("trees/a", &tn), ("trees/b", &tn)])?;
+/// let loaded = load_treetns::<String>(path, &["trees/a", "trees/b"])?;
+/// assert_eq!(loaded.len(), 2);
+/// assert_eq!(loaded[0].node_names(), vec!["left".to_string(), "right".to_string()]);
+/// assert_eq!(loaded[1].edge_count(), 1);
+/// # Ok(())
+/// # }
+/// ```
+pub fn append_treetns<V>(
+    filepath: &str,
+    entries: &[(&str, &TreeTN<IdxTensor, V>)],
+) -> std::result::Result<(), Hdf5Error>
+where
+    V: ToString + Clone + Hash + Eq + Send + Sync + Debug,
+{
+    backend::hdf5_sync(|| {
+        let file = File::append(filepath)?;
+        for &(name, tn) in entries {
+            let group = file.create_group(name)?;
+            treetn::write_treetn(&group, tn).map_err(Hdf5Error::from)?;
+        }
+        Ok(())
+    })
+}
+
 /// Load a [`TreeTN`] from a tensor4all-rs `TreeTN` in an HDF5 file.
 ///
 /// Opens the file in read-only mode and reads the tree from the group named
@@ -658,5 +733,75 @@ where
         let file = File::open(filepath)?;
         let group = file.group(name)?;
         treetn::read_treetn(&group).map_err(Hdf5Error::from)
+    })
+}
+
+/// Load multiple [`TreeTN`] objects from an HDF5 file using a single file handle.
+///
+/// Opens `filepath` once in read-only mode and reads each group in `names`
+/// using the `TreeTN` v1 schema, returning the loaded trees in the exact order
+/// of `names`.
+///
+/// Prefer this over calling [`load_treetn`] in a loop when reading many trees
+/// from the same file, as it avoids reopening the HDF5 file on every entry.
+///
+/// # Arguments
+///
+/// - `filepath`: path to the HDF5 file to open.
+/// - `names`: slice of group paths to load in order.
+///
+/// # Returns
+///
+/// A [`Vec`] of loaded [`TreeTN`] objects in the same order as `names`.
+///
+/// # Errors
+///
+/// Returns [`Hdf5Error`] if:
+/// - The file does not exist or cannot be opened
+/// - Any named group is missing or has an incompatible schema
+/// - Any group's type/version metadata does not match `TreeTN` v1
+/// - Any `node_name` attribute fails to parse as `V`
+/// - Any stored set of tensors does not form a consistent tree
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_hdf5::{append_treetns, load_treetns};
+/// use tensor4all_treetn::TreeTN;
+///
+/// # fn main() -> anyhow::Result<()> {
+/// let s0 = DynIndex::new_dyn(2);
+/// let t0 = IdxTensor::from_dense(vec![s0], vec![1.0, 2.0])?;
+/// let tn = TreeTN::<IdxTensor, usize>::from_tensors(vec![t0], vec![0])?;
+///
+/// let dir = tempfile::tempdir()?;
+/// let path = dir.path().join("load_treetns.h5");
+/// let path = path.to_str().ok_or_else(|| anyhow::anyhow!("non-UTF-8 path"))?;
+///
+/// append_treetns(path, &[("first", &tn), ("second", &tn)])?;
+/// let loaded = load_treetns::<usize>(path, &["second", "first"])?;
+/// assert_eq!(loaded.len(), 2);
+/// assert_eq!(loaded[0].node_names(), vec![0]);
+/// assert_eq!(loaded[1].node_names(), vec![0]);
+/// # Ok(())
+/// # }
+/// ```
+pub fn load_treetns<V>(
+    filepath: &str,
+    names: &[&str],
+) -> std::result::Result<Vec<TreeTN<IdxTensor, V>>, Hdf5Error>
+where
+    V: FromStr + Ord + Clone + Hash + Eq + Send + Sync + Debug,
+    V::Err: std::fmt::Display,
+{
+    backend::hdf5_sync(|| {
+        let file = File::open(filepath)?;
+        let mut result = Vec::with_capacity(names.len());
+        for &name in names {
+            let group = file.group(name)?;
+            result.push(treetn::read_treetn(&group).map_err(Hdf5Error::from)?);
+        }
+        Ok(result)
     })
 }

@@ -6,8 +6,8 @@ use std::str::FromStr;
 use tensor4all_core::index::{DynId, DynIndex, Index, TagSet};
 use tensor4all_core::IdxTensor;
 use tensor4all_hdf5::{
-    append_itensor, append_mps, append_treetn, load_itensor, load_mps, load_treetn, save_itensor,
-    save_mps, save_treetn,
+    append_itensor, append_mps, append_treetn, append_treetns, load_itensor, load_mps, load_treetn,
+    load_treetns, save_itensor, save_mps, save_treetn,
 };
 use tensor4all_itensorlike::{CanonicalForm, TensorTrain};
 
@@ -1424,4 +1424,139 @@ fn concurrent_save_load_roundtrips() {
     for handle in handles {
         handle.join().unwrap();
     }
+}
+
+fn make_complex_treetn(scale: f64) -> tensor4all_treetn::TreeTN<IdxTensor, String> {
+    let s0 = DynIndex::new_dyn(2);
+    let s1 = DynIndex::new_dyn(2);
+    let b01 = DynIndex::new_dyn(2);
+    let t0 = IdxTensor::from_dense(
+        vec![s0, b01.clone()],
+        vec![
+            Complex64::new(1.0 * scale, 0.5 * scale),
+            Complex64::new(2.0 * scale, -0.5 * scale),
+            Complex64::new(3.0 * scale, 1.0 * scale),
+            Complex64::new(4.0 * scale, -scale),
+        ],
+    )
+    .unwrap();
+    let t1 = IdxTensor::from_dense(
+        vec![b01, s1],
+        vec![
+            Complex64::new(-scale, 0.25 * scale),
+            Complex64::new(0.5 * scale, 1.5 * scale),
+            Complex64::new(2.5 * scale, -0.75 * scale),
+            Complex64::new(-3.0 * scale, 2.0 * scale),
+        ],
+    )
+    .unwrap();
+    tensor4all_treetn::TreeTN::from_tensors(
+        vec![t0, t1],
+        vec!["left".to_string(), "right".to_string()],
+    )
+    .unwrap()
+}
+
+#[test]
+fn test_treetn_batch_empty_and_single() {
+    let path = TempHdf5Path::new("treetn_batch_empty_single");
+
+    append_treetns::<String>(path.as_str(), &[]).unwrap();
+    let empty = load_treetns::<String>(path.as_str(), &[]).unwrap();
+    assert!(empty.is_empty());
+
+    let tn = make_test_treetn();
+    append_treetns(path.as_str(), &[("only", &tn)]).unwrap();
+    let loaded = load_treetns::<String>(path.as_str(), &["only"]).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].node_count(), tn.node_count());
+    assert_eq!(loaded[0].node_names(), tn.node_names());
+}
+
+#[test]
+fn test_treetn_batch_multi_f64_complex_and_nested_paths() {
+    let path = TempHdf5Path::new("treetn_batch_multi");
+    let tn_f64 = make_test_treetn();
+    let tn_c1 = make_complex_treetn(1.0);
+    let tn_c2 = make_complex_treetn(3.5);
+
+    append_treetns(
+        path.as_str(),
+        &[
+            ("group/f64", &tn_f64),
+            ("group/c1", &tn_c1),
+            ("deep/nested/c2", &tn_c2),
+        ],
+    )
+    .unwrap();
+
+    // Load in a different order to verify exact output ordering matches `names`.
+    let loaded =
+        load_treetns::<String>(path.as_str(), &["deep/nested/c2", "group/f64", "group/c1"])
+            .unwrap();
+    assert_eq!(loaded.len(), 3);
+    assert_eq!(loaded[0].node_names(), tn_c2.node_names());
+    assert_eq!(loaded[1].node_names(), tn_f64.node_names());
+    assert_eq!(loaded[2].node_names(), tn_c1.node_names());
+
+    let orig_c2_left = tn_c2
+        .tensor(tn_c2.node_index(&"left".to_string()).unwrap())
+        .unwrap();
+    let load_c2_left = loaded[0]
+        .tensor(loaded[0].node_index(&"left".to_string()).unwrap())
+        .unwrap();
+    assert_eq!(
+        load_c2_left.to_vec::<Complex64>().unwrap(),
+        orig_c2_left.to_vec::<Complex64>().unwrap()
+    );
+
+    let orig_c1_right = tn_c1
+        .tensor(tn_c1.node_index(&"right".to_string()).unwrap())
+        .unwrap();
+    let load_c1_right = loaded[2]
+        .tensor(loaded[2].node_index(&"right".to_string()).unwrap())
+        .unwrap();
+    assert_eq!(
+        load_c1_right.to_vec::<Complex64>().unwrap(),
+        orig_c1_right.to_vec::<Complex64>().unwrap()
+    );
+}
+
+#[test]
+fn test_treetn_batch_interoperability() {
+    let path = TempHdf5Path::new("treetn_batch_interop");
+    let tn_a = make_test_treetn();
+    let tn_b = make_complex_treetn(2.0);
+
+    // Written via append_treetns, read via single load_treetn.
+    append_treetns(path.as_str(), &[("batch_a", &tn_a), ("batch_b", &tn_b)]).unwrap();
+    let single_a = load_treetn::<String>(path.as_str(), "batch_a").unwrap();
+    let single_b = load_treetn::<String>(path.as_str(), "batch_b").unwrap();
+    assert_eq!(single_a.node_names(), tn_a.node_names());
+    assert_eq!(single_b.node_names(), tn_b.node_names());
+
+    // Written via single append_treetn, read via batch load_treetns.
+    append_treetn(path.as_str(), "single_c", &tn_a).unwrap();
+    let batch = load_treetns::<String>(path.as_str(), &["single_c", "batch_b"]).unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].node_names(), tn_a.node_names());
+    assert_eq!(batch[1].node_names(), tn_b.node_names());
+}
+
+#[test]
+fn test_treetn_batch_errors() {
+    let path = TempHdf5Path::new("treetn_batch_errors");
+    let tn = make_test_treetn();
+
+    // Missing file.
+    assert!(load_treetns::<String>(path.as_str(), &["a"]).is_err());
+
+    // Duplicate group name within one call.
+    assert!(append_treetns(path.as_str(), &[("dup", &tn), ("dup", &tn)]).is_err());
+
+    // Duplicate group name against an already-written group.
+    assert!(append_treetns(path.as_str(), &[("dup", &tn)]).is_err());
+
+    // Missing group name in an existing file.
+    assert!(load_treetns::<String>(path.as_str(), &["dup", "nonexistent"]).is_err());
 }
