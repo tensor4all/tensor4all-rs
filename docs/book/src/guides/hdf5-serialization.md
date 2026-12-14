@@ -87,8 +87,9 @@ assert_eq!(loaded.node_names(), vec!["left".to_string(), "center".to_string(), "
 
 - **Chains (MPS/MPO)**: use `save_mps` / `load_mps` for ITensorMPS.jl
   compatibility, or `save_treetn` for the general TreeTN representation.
-- **General trees**: `save_treetn` / `load_treetn` is the only option — no
-  upstream ITensorNetworks.jl format exists.
+- **General trees**: `save_treetn` / `append_treetn` / `append_treetns` /
+  `load_treetn` / `load_treetns` is the only option — no upstream
+  ITensorNetworks.jl format exists.
 
 ## Thread safety
 
