@@ -12,6 +12,15 @@ Status:
   `certified_fourier_cores` in `.../fourier/compression_bound.rs`.
 - Neither is called by `patched_fourier_transform` yet.
 
+**Wiring requirement.** `FourierBoundCertificate::new` rebuilds the bulk core and
+runs the checks below on that copy, not on cores built elsewhere. A bound is
+valid for a set of cores only if those cores are the ones it analyzed.
+`FourierBoundCertificate::check_raw_cores` compares raw cores against the
+checked core bit for bit, and `certified_fourier_cores` calls it before
+compressing. When `patched_fourier_transform` adopts the bound, it must use the
+cores that `certified_fourier_cores_on_session` returns, never cores from a
+separate construction. The same holds for any other caller.
+
 ## Goal and scope
 
 For one axis with `R = n` bits and the given `FourierOptions`, let `A` be the
@@ -300,15 +309,24 @@ all of the following hold:
   - Multiplying by `|w| >= 1` and dividing by a factor of modulus at most 1 cannot
     underflow. Overflow shows up as a non-finite entry.
   - Subtraction with a subnormal result is exact.
-- Every stored core entry equals, bit for bit, `Complex(p, 0) * et` recomputed
-  through the shared helpers. This ties the proof to the code that builds the
-  cores.
+- Every stored core entry equals `Complex(p, 0) * et` recomputed through the
+  shared helpers. The comparison is on the bit patterns of both components, so
+  `+0` and `-0` count as different. This ties the proof to the code that builds
+  the cores.
 - `cos(±0) = 1` and `sin(±0) = ±0` exactly.
 - `n kappa < 1`.
 
 Every bound quantity is a sum or product of nonnegative numbers, with fewer than
 `10^4` roundings in any chain. A final factor of `1 + 2^-30` covers the rounding
 of the bound arithmetic itself.
+
+The checks above exclude underflow up to `p`. They do not cover the last two
+multiplications: `p * cos` or `p * sin` when the core entry is formed, and the
+product with `fh` when it is normalized. If either underflows, it adds an
+absolute error of at most `2^-1075` per component, beyond the relative error
+`u` that the lemmas charge. Summed over every entry of every column, that is
+below `10^-300`, far inside the margin that the factor `1 + 2^-30` leaves on any
+`eps` this note produces (at least `10^-13 · 2^-30 ≈ 10^-22`).
 
 ## Numbers (K = 25)
 
@@ -448,6 +466,13 @@ The Gram environment of `Ct = S / fh` is that of `S`, multiplied by
   enclosure costs a relative `1e-7` at most.
 - All remaining arithmetic is on nonnegative numbers and is covered by the
   safety factor of route A.
+- **Underflow.** The Gram recursion and the normalization of `P` can underflow
+  in the same way as the last two products of route A. Each such event adds at
+  most `2^-1075` absolute error per operation. That is covered by the same
+  margin, and for `Dot2` by an explicit absolute term of `10^-290` per summand.
+- **Binding.** Route A is evaluated on the certificate's rebuilt core.
+  `certified_fourier_cores` checks the raw cores it compresses against that core,
+  bit for bit, so both routes describe the same cores.
 
 ### Numbers (K = 25)
 

@@ -32,8 +32,8 @@
 
 use super::{
     build_dft_core_tensor, chebyshev_grid, core_entry, core_phase, core_point, first_fourier_core,
-    fourier_normalization_factor, lagrange_formula, lagrange_polynomial, node_polynomial,
-    normalize_fourier_cores, FourierOptions,
+    fourier_normalization_factor, lagrange_formula, lagrange_polynomial, last_fourier_core,
+    node_polynomial, normalize_fourier_cores, FourierOptions,
 };
 use crate::error::QuanticsTransformError;
 use num_complex::Complex64;
@@ -110,6 +110,9 @@ pub(crate) struct FourierBoundCertificate {
     /// Entries where the near-node shortcut returned 1 at a point that is not
     /// exactly the node; lemma 2 charges them separately.
     pub(crate) inexact_shortcut_entries: usize,
+    /// The unnormalized bulk core the checks ran on. Cores used with this
+    /// certificate must match it bit for bit ([`Self::check_raw_cores`]).
+    bulk: ColMajorArray<Complex64>,
 }
 
 /// `eps >= ||A - F||_2` for the operator that
@@ -132,6 +135,21 @@ pub(crate) fn uncompressed_fourier_error_bound(
     options: &FourierOptions,
 ) -> Result<FourierInterpolantErrorBound, QuanticsTransformError> {
     FourierBoundCertificate::new(options)?.bound(r)
+}
+
+/// Equal shape and bit-identical entries; unlike `==`, this tells `+0` from
+/// `-0`.
+pub(super) fn same_bits(a: &ColMajorArray<Complex64>, b: &ColMajorArray<Complex64>) -> bool {
+    a.shape() == b.shape()
+        && a.data().len() == b.data().len()
+        && a.data()
+            .iter()
+            .zip(b.data())
+            .all(|(x, y)| same_entry_bits(*x, *y))
+}
+
+fn same_entry_bits(a: Complex64, b: Complex64) -> bool {
+    a.re.to_bits() == b.re.to_bits() && a.im.to_bits() == b.im.to_bits()
 }
 
 pub(super) fn refused(message: impl Into<String>) -> QuanticsTransformError {
@@ -173,7 +191,7 @@ impl FourierBoundCertificate {
         let bulk = build_dft_core_tensor(&grid, &weights, options.sign)?;
         let columns = column_bounds(&grid, &weights, &bulk, options.sign)?;
 
-        let mut normalized = bulk;
+        let mut normalized = bulk.clone();
         normalize_fourier_cores(std::slice::from_mut(&mut normalized));
         let count = grid.len();
         let matrices = bit_matrices(&normalized, count);
@@ -223,7 +241,42 @@ impl FourierBoundCertificate {
             block_growth,
             block_length,
             inexact_shortcut_entries: columns.inexact_shortcuts,
+            bulk,
         })
+    }
+
+    /// Check that raw (unnormalized, uncompressed) cores are the ones this
+    /// certificate analyzed: the first core is the column sum of the checked
+    /// bulk core, every middle core is that core, and the last core is its
+    /// `beta = 0` column, all bit for bit (`+0` and `-0` differ).
+    ///
+    /// The certificate rebuilds its own core, so a caller that certifies cores
+    /// built elsewhere must call this to bind the bound to them.
+    ///
+    /// # Errors
+    ///
+    /// [`QuanticsTransformError::InvalidConfiguration`] if any core differs.
+    pub(crate) fn check_raw_cores(
+        &self,
+        cores: &[ColMajorArray<Complex64>],
+    ) -> Result<(), QuanticsTransformError> {
+        let first = first_fourier_core(&self.bulk).map_err(QuanticsTransformError::from)?;
+        let last = last_fourier_core(&self.bulk).map_err(QuanticsTransformError::from)?;
+        let matches = match cores {
+            [head, middle @ .., tail] => {
+                same_bits(head, &first)
+                    && same_bits(tail, &last)
+                    && middle.iter().all(|core| same_bits(core, &self.bulk))
+            }
+            _ => false,
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(refused(
+                "the cores differ from the cores the certificate analyzed",
+            ))
+        }
     }
 
     /// Upper bound on `H(m)`, the largest 1-norm of a product of `m - 1` bulk
@@ -461,7 +514,7 @@ fn column_bounds(
                     let phase = core_phase(sign, x, tau);
                     let entry = core_entry(p, phase);
                     let stored = bulk.data()[alpha + count * (2 * tau + sigma + 4 * beta)];
-                    if stored != entry {
+                    if !same_entry_bits(stored, entry) {
                         return Err(refused(
                             "a core entry differs from the arithmetic the proof analyzes",
                         ));

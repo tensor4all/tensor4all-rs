@@ -1,5 +1,6 @@
 use super::*;
 use crate::fourier::dense_reference::{dense_dft, dense_operator, frobenius, spectral_norm};
+use crate::fourier::error_bound::same_bits;
 use crate::fourier::{fourier_cores, fourier_cores_with, uncompressed_fourier_cores};
 use tensor4all_tensorbackend::CpuBackend;
 
@@ -115,7 +116,13 @@ fn certified_cores_are_the_production_cores() {
     for options in [FourierOptions::forward(), FourierOptions::inverse()] {
         for r in [2, 3, 6, 12] {
             let certified = certified_fourier_cores(r, &options).unwrap();
-            assert_eq!(certified.cores, fourier_cores(r, &options).unwrap());
+            let production = fourier_cores(r, &options).unwrap();
+            assert_eq!(certified.cores.len(), production.len());
+            assert!(certified
+                .cores
+                .iter()
+                .zip(&production)
+                .all(|(a, b)| same_bits(a, b)));
         }
     }
 }
@@ -127,7 +134,12 @@ fn certified_session_cores_are_the_session_production_cores() {
     let mut session = Session::new(backend.engine_mut());
     let certified = certified_fourier_cores_on_session(10, &options, &mut session).unwrap();
     let production = fourier_cores_with(10, &options, Some(&mut session)).unwrap();
-    assert_eq!(certified.cores, production);
+    assert_eq!(certified.cores.len(), production.len());
+    assert!(certified
+        .cores
+        .iter()
+        .zip(&production)
+        .all(|(a, b)| same_bits(a, b)));
     let global = certified_fourier_cores(10, &options).unwrap();
     assert!(certified.bound.eps.is_finite());
     if certified.cores == global.cores {

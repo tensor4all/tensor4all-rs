@@ -127,8 +127,12 @@ fn certified_fourier_cores_with(
     options: &FourierOptions,
     session: Option<&mut Session<'_>>,
 ) -> Result<CertifiedFourierCores, QuanticsTransformError> {
-    let interpolant = FourierBoundCertificate::new(options)?.bound(r)?;
+    let certificate = FourierBoundCertificate::new(options)?;
+    let interpolant = certificate.bound(r)?;
     let raw = raw_fourier_cores(r, options)?;
+    // Route A was proved on the certificate's own rebuilt core; bind it to the
+    // cores compressed here.
+    certificate.check_raw_cores(&raw)?;
 
     let mut compressed = raw.clone();
     let mut steps = Vec::new();

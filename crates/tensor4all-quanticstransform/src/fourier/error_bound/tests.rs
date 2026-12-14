@@ -241,3 +241,26 @@ mod heavy_dense {
         }
     }
 }
+
+#[test]
+fn certificate_binds_to_the_raw_cores_it_analyzed() {
+    for options in [FourierOptions::forward(), FourierOptions::inverse()] {
+        let certificate = FourierBoundCertificate::new(&options).unwrap();
+        for r in [2, 3, 5] {
+            let raw = crate::fourier::raw_fourier_cores(r, &options).unwrap();
+            certificate.check_raw_cores(&raw).unwrap();
+        }
+    }
+    let certificate = FourierBoundCertificate::new(&FourierOptions::forward()).unwrap();
+    let mut raw = crate::fourier::raw_fourier_cores(4, &FourierOptions::forward()).unwrap();
+    // Cores of the other sign were not analyzed by this certificate.
+    let inverse = crate::fourier::raw_fourier_cores(4, &FourierOptions::inverse()).unwrap();
+    assert!(certificate.check_raw_cores(&inverse).is_err());
+    // A sign flip of a zero is caught: `==` would accept it.
+    let index = raw[1].data().iter().position(|z| z.im == 0.0).unwrap();
+    let z = raw[1].data()[index];
+    raw[1].data_mut()[index] = Complex64::new(z.re, -z.im);
+    assert_eq!(raw[1].data()[index], z);
+    assert!(certificate.check_raw_cores(&raw).is_err());
+    assert!(certificate.check_raw_cores(&raw[..1]).is_err());
+}
