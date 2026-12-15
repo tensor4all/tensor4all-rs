@@ -903,7 +903,9 @@ where
 /// `None` uses the routine's own grouping, and `Some(sites)` bundles jobs by
 /// spectator projected sites carried by every patch (transformed-axis sites in
 /// `item_sites` return [`PartitionedTreeTNError::ItemSitesNotSpectators`] via
-/// [`QuanticsTransformError::Reconstruction`]).
+/// [`QuanticsTransformError::Reconstruction`]). With `AxisOrder::Sequential`
+/// and two or more axes, it is forwarded to every per-axis pass, and a site of
+/// any transformed axis is refused before the first pass runs.
 ///
 /// # Errors
 ///
@@ -982,7 +984,7 @@ where
     uniform.validate_for_axes(&axis_lengths)?;
     if uniform.axis_order == AxisOrder::Sequential && axes.len() >= 2 {
         return patched_fourier_transform_uniform_sequential_on_lanes(
-            lanes, state, center, axes, &selection, &layout, options, uniform,
+            lanes, state, center, axes, &selection, &layout, options, uniform, item_sites,
         );
     }
     // Build the operator on one of the caller's lanes, like every other step of
@@ -1033,10 +1035,23 @@ fn patched_fourier_transform_uniform_sequential_on_lanes<V>(
     layout: &[AxisBit],
     options: FourierOptions,
     uniform: &UniformMergeRefineOptions<V>,
+    item_sites: Option<&[DynIndex]>,
 ) -> Result<MergeRefineResult<V>, QuanticsTransformError>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    // Each pass sees only its own axis as transformed, so a later axis's site
+    // would pass the first pass's check. Refuse it here, before any pass runs.
+    if let Some(site) = item_sites
+        .into_iter()
+        .flatten()
+        .find(|site| selection.contains(site))
+    {
+        return Err(PartitionedTreeTNError::ItemSitesNotSpectators {
+            index: site.clone(),
+        }
+        .into());
+    }
     if uniform.output_regions_by_spectator.is_some() {
         return Err(PartitionedTreeTNError::InvalidOptions {
             operation: "schedule_merge_refine",
@@ -1163,7 +1178,7 @@ where
             &axis_selections[axis_idx],
             &subset,
             &pass_schedule,
-            None,
+            item_sites,
         )?)
     };
 
