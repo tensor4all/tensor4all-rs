@@ -1,0 +1,60 @@
+diff --git a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/parallel.rs b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/parallel.rs
+--- a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/parallel.rs
++++ b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/parallel.rs
+@@ -205,6 +205,9 @@
+     })
+ }
+ 
++static PROF_CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++static PROF_ROUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
+ fn pair_job_cost<V>(left: &Item<V>, right: Option<&Item<V>>) -> u128
+ where
+     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+@@ -236,11 +239,18 @@
+     jobs.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+     let indexed: Vec<_> = jobs
+         .into_iter()
+-        .map(|(order, _, job)| (order, job))
++        .map(|(order, cost, job)| ((order, cost), job))
+         .collect();
+-    let mut results = run_bounded_jobs_on_lanes(lanes, indexed, limit, |(order, job), session| {
+-        Ok((order, f(job, session)))
++    let call = PROF_CALL.load(std::sync::atomic::Ordering::Relaxed);
++    let round = PROF_ROUND.load(std::sync::atomic::Ordering::Relaxed);
++    let t_round = std::time::Instant::now();
++    let mut results = run_bounded_jobs_on_lanes(lanes, indexed, limit, |((order, cost), job), session| {
++        let t0 = std::time::Instant::now();
++        let out = f(job, session);
++        eprintln!("PROFJOB call={call} round={round} req={} ord={:?} cost={cost} secs={:.3}", order.0, order.1, t0.elapsed().as_secs_f64());
++        Ok((order, out))
+     })?;
++    eprintln!("PROFROUND call={call} round={round} wall={:.3}", t_round.elapsed().as_secs_f64());
+     results.sort_by_key(|result| result.0);
+     Ok(results)
+ }
+@@ -454,6 +464,8 @@
+         }
+     }
+ 
++    PROF_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    PROF_ROUND.store(1, std::sync::atomic::Ordering::Relaxed);
+     let start_results =
+         run_cost_ordered_jobs_on_lanes(lanes, start_jobs, limit, |job, session| {
+             Ok(start_candidate_job(job, session))
+@@ -540,6 +552,7 @@
+                 }
+             }
+         }
++        PROF_ROUND.store(child_index, std::sync::atomic::Ordering::Relaxed);
+         let step_results =
+             run_cost_ordered_jobs_on_lanes(lanes, step_jobs, limit, |job, session| {
+                 Ok(step_candidate_job(job, session))
+@@ -609,6 +622,7 @@
+                 }
+             }
+         }
++        PROF_ROUND.store(round, std::sync::atomic::Ordering::Relaxed);
+         let combine_results =
+             run_cost_ordered_jobs_on_lanes(lanes, combine_jobs, limit, |job, session| {
+                 Ok(combine_candidate_job(job, session))

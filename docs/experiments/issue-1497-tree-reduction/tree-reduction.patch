@@ -1,0 +1,1259 @@
+diff --git a/benchmarks/rust/benchmark_fermi_lanes.rs b/benchmarks/rust/benchmark_fermi_lanes.rs
+index 3d98e13d..bb6b9469 100644
+--- a/benchmarks/rust/benchmark_fermi_lanes.rs
++++ b/benchmarks/rust/benchmark_fermi_lanes.rs
+@@ -27,7 +27,8 @@ use tensor4all_partitionedtreetn::{
+     adaptive_interpolation::{merge_sibling_patches, PatchErrorBound, SiblingPatchMergeOptions},
+     reconstruction::{
+         schedule_merge_refine_product_on_lanes, CoordinateGroup, MergePolicy, MergeRefineResult,
+-        OperatorApplication, ReconstructionTarget, ReconstructionTolerance, SubsetOperatorOptions,
++        OperatorApplication, ReconstructionTarget, ReconstructionTolerance, ReductionOrder,
++        SubsetOperatorOptions,
+     },
+     PartitionedTreeTN, Projector, SubDomainTreeTN, TenferroLanes,
+ };
+@@ -448,6 +449,7 @@ fn bench(
+     application: &str,
+     signature: &Path,
+     split_depth: Option<usize>,
++    reduction_order: ReductionOrder,
+ ) -> Result<()> {
+     ensure!([1, 2, 4, 8].contains(&lanes_count), "invalid lane count");
+     ensure!(
+@@ -468,6 +470,7 @@ fn bench(
+         ..Default::default()
+     };
+     options.merge_refine.merge_policy = MergePolicy::Tolerance;
++    options.merge_refine.reduction_order = reduction_order;
+     // Fit from a zip-up start; the leaf budget sets the SVD threshold.
+     let proved_defect = || -> Result<f64> {
+         Ok(fourier_operator_error_bound(
+@@ -551,6 +554,7 @@ fn bench(
+         json!({
+             "bits": bits, "temperature": metadata["temperature"], "patches": state.len(),
+             "lanes": lanes_count, "mode": mode, "application": application, "split_depth": split_depth,
++            "reduction_order": format!("{reduction_order:?}"),
+             "qft_seconds": seconds,
+             "report_debug": format!("{:?}", result.report()),
+             "reference_scale_bits": result.report().reference_scale.to_bits(),
+@@ -563,16 +567,24 @@ fn bench(
+ }
+ 
+ fn main() -> Result<()> {
+-    let args: Vec<_> = std::env::args().skip(1).collect();
++    let mut args: Vec<_> = std::env::args().skip(1).collect();
++    // `--tree` anywhere selects `ReductionOrder::Tree` (#1497).
++    let before = args.len();
++    args.retain(|arg| arg != "--tree");
++    let order = if args.len() < before {
++        ReductionOrder::Tree
++    } else {
++        ReductionOrder::Sequential
++    };
+     match args.as_slice() {
+         [command, dir, bits, temperature] if command == "prepare" => prepare(Path::new(dir), bits.parse()?, temperature.parse()?),
+         [command, dir] if command == "validate" => validate_fixture(Path::new(dir)),
+         // The application is optional before SIGNATURE and `[SPLIT_DEPTH]`
+         // after it; six arguments are told apart by the fifth.
+-        [command, dir, lanes, mode, signature] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), None),
+-        [command, dir, lanes, mode, application, signature] if command == "bench" && APPLICATIONS.contains(&application.as_str()) => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), None),
+-        [command, dir, lanes, mode, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), Some(split.parse()?)),
+-        [command, dir, lanes, mode, application, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), Some(split.parse()?)),
+-        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T | validate DIR | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric|isometric-defect|isometric-measured] SIGNATURE [SPLIT_DEPTH]")),
++        [command, dir, lanes, mode, signature] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), None, order),
++        [command, dir, lanes, mode, application, signature] if command == "bench" && APPLICATIONS.contains(&application.as_str()) => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), None, order),
++        [command, dir, lanes, mode, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), Some(split.parse()?), order),
++        [command, dir, lanes, mode, application, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), Some(split.parse()?), order),
++        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T | validate DIR | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric|isometric-defect|isometric-measured] SIGNATURE [SPLIT_DEPTH] [--tree]")),
+     }
+ }
+diff --git a/crates/tensor4all-partitionedtreetn/src/reconstruction/mod.rs b/crates/tensor4all-partitionedtreetn/src/reconstruction/mod.rs
+index abd5040c..c02c5a65 100644
+--- a/crates/tensor4all-partitionedtreetn/src/reconstruction/mod.rs
++++ b/crates/tensor4all-partitionedtreetn/src/reconstruction/mod.rs
+@@ -36,7 +36,7 @@ pub use schedule::{
+     schedule_merge_refine_product_on_lanes, schedule_merge_refine_uniform,
+     schedule_merge_refine_uniform_on_lanes, AxisOrder, CoordinateGroup, CoverageContract,
+     IsometricNorm, MergeBudget, MergePolicy, MergeRefineLevelReport, MergeRefineOptions,
+-    MergeRefineReport, MergeRefineResult, OperatorApplication, OutputRegion,
++    MergeRefineReport, MergeRefineResult, OperatorApplication, OutputRegion, ReductionOrder,
+     UniformMergeRefineOptions,
+ };
+ pub use target::ReconstructionTarget;
+diff --git a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule.rs b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule.rs
+index abe6cca9..4bbe64f6 100644
+--- a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule.rs
++++ b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule.rs
+@@ -72,7 +72,8 @@
+ //! [`MergeRefineLevelReport`]. The session API processes candidates serially. With
+ //! caller-owned lanes, a level without adaptive probes batches its candidates'
+ //! sibling-pair jobs across the level while preserving the canonical fold and
+-//! accounting order. A level with an adaptive single-axis or joint probe takes its
++//! accounting order. [`ReductionOrder::Tree`] replaces the fold of each input
++//! parent's siblings by a pairwise tree, on lanes and serially alike. A level with an adaptive single-axis or joint probe takes its
+ //! regions in order and merges the candidates of one region together: first the
+ //! unsplit one, then all single-axis probes, then the joint probe if it is needed.
+ //! The single-axis probes of a region are then live at the same time.
+@@ -144,6 +145,45 @@ impl MergePolicy {
+     }
+ }
+ 
++/// Order in which the siblings of one input parent are added, under
++/// [`MergePolicy::Tolerance`].
++///
++/// Every addition is compressed within its share of the allowance, so the order
++/// changes the truncations. `Sequential` adds the siblings one after another in
++/// input-key order, `((c0 + c1) + c2) + c3`. `Tree` adds neighbouring pairs and
++/// then the pairs of those sums, `(c0 + c1) + (c2 + c3)`: a parent with `n`
++/// siblings needs `ceil(log2 n)` rounds instead of `n - 1`, so the additions of
++/// one parent can run on several lanes at once.
++///
++/// Both orders keep the error accounting of [`MergeRefineReport::error_bound`],
++/// and each is deterministic: its result does not depend on the number of
++/// lanes. They differ from each other within the truncation tolerance, not bit
++/// for bit. With at most two siblings per parent they add the same tensors.
++///
++/// # Examples
++///
++/// ```
++/// use tensor4all_partitionedtreetn::reconstruction::{
++///     MergePolicy, MergeRefineOptions, ReductionOrder,
++/// };
++/// assert_eq!(ReductionOrder::default(), ReductionOrder::Sequential);
++/// let options = MergeRefineOptions::<usize> {
++///     merge_policy: MergePolicy::Tolerance,
++///     reduction_order: ReductionOrder::Tree,
++///     ..Default::default()
++/// };
++/// assert_eq!(options.reduction_order, ReductionOrder::Tree);
++/// ```
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub enum ReductionOrder {
++    /// Add the siblings one after another in input-key order (the default).
++    #[default]
++    Sequential,
++    /// Add neighbouring siblings in pairs, then the pairs of those sums, so the
++    /// additions of one parent can run on several lanes at once.
++    Tree,
++}
++
+ /// Output-refinement depth, resource limits, and pair-merging policy for
+ /// [`schedule_merge_refine`].
+ ///
+@@ -155,7 +195,7 @@ impl MergePolicy {
+ ///
+ /// ```
+ /// use tensor4all_partitionedtreetn::reconstruction::{
+-///     CoverageContract, MergePolicy, MergeRefineOptions, OperatorApplication,
++///     CoverageContract, MergePolicy, MergeRefineOptions, OperatorApplication, ReductionOrder,
+ /// };
+ /// let options = MergeRefineOptions::<usize>::default();
+ /// assert_eq!(options.output_depth, None);
+@@ -166,6 +206,7 @@ impl MergePolicy {
+ /// assert_eq!(options.coverage, CoverageContract::Complete);
+ /// assert!(options.output_regions.is_none());
+ /// assert!(matches!(options.application, OperatorApplication::Exact));
++/// assert_eq!(options.reduction_order, ReductionOrder::Sequential);
+ /// ```
+ #[derive(Debug, Clone)]
+ pub struct MergeRefineOptions<V> {
+@@ -281,6 +322,11 @@ pub struct MergeRefineOptions<V> {
+     /// depth-two regions (or fewer when `output_regions` filters them), then
+     /// continues merging inside those regions.
+     pub output_split_depth: Option<usize>,
++    /// Order in which the siblings of one input parent are added, default
++    /// [`ReductionOrder::Sequential`]. [`ReductionOrder::Tree`] needs
++    /// [`MergePolicy::Tolerance`]; other policies return
++    /// [`PartitionedTreeTNError::InvalidOptions`] for it.
++    pub reduction_order: ReductionOrder,
+ }
+ 
+ /// How [`schedule_merge_refine`] applies the operator to each input leaf, and
+@@ -580,6 +626,7 @@ impl<V> Default for MergeRefineOptions<V> {
+             application: OperatorApplication::Exact,
+             max_parallel_leaf_applications: None,
+             output_split_depth: None,
++            reduction_order: ReductionOrder::Sequential,
+         }
+     }
+ }
+@@ -2194,6 +2241,13 @@ where
+             "output_split_depth must not exceed the longest coordinate group",
+         ));
+     }
++    if options.reduction_order == ReductionOrder::Tree
++        && options.merge_policy != MergePolicy::Tolerance
++    {
++        return Err(invalid(
++            "ReductionOrder::Tree needs MergePolicy::Tolerance; use ReductionOrder::Sequential with other policies",
++        ));
++    }
+     // A requested output region is a prefix key. `None` computes every region, so
+     // the unselected trajectory is untouched.
+     let wanted: Option<Vec<InputKey>> = match options.output_regions.as_deref() {
+@@ -2996,6 +3050,9 @@ fn restrict_and_merge<V>(
+ where
+     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+ {
++    if context.options.reduction_order == ReductionOrder::Tree {
++        return restrict_and_merge_tree(context, items, projector, counters, incurred, execution);
++    }
+     let mut children: BTreeMap<InputKey, Item<V>> = BTreeMap::new();
+     for (input_key, item) in items {
+         let restricted = item.restrict(projector, execution)?;
+@@ -3031,6 +3088,112 @@ where
+     Ok(children)
+ }
+ 
++/// The partial sums of one parent, each with the input key of its first item.
++type PartialSums<V> = Vec<(InputKey, Item<V>)>;
++
++/// [`restrict_and_merge`] under [`ReductionOrder::Tree`].
++///
++/// Round 1 visits the items in input-key order, restricts each one, and adds the
++/// sibling at an odd position of its parent to the sibling just before it. Every
++/// later round adds neighbouring partial sums of each parent, `2i` and `2i + 1`,
++/// and carries an odd last one unchanged. Within a round the additions run in the
++/// key order of their right operand's first item. The lane pool
++/// (`tolerance::parallel`) keeps that order for its charges and errors, so both
++/// return the same bits.
++fn restrict_and_merge_tree<V>(
++    context: &ProbeContext<'_, V>,
++    items: &BTreeMap<InputKey, Item<V>>,
++    projector: &Projector,
++    counters: &mut MergeCounters,
++    incurred: &mut f64,
++    execution: &mut MergeExecution<'_, '_>,
++) -> Result<BTreeMap<InputKey, Item<V>>>
++where
++    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
++{
++    // Per parent: the partial sums of this round, each with the key of its first
++    // item, and the number of siblings visited so far.
++    let mut groups: BTreeMap<InputKey, (PartialSums<V>, usize)> = BTreeMap::new();
++    for (input_key, item) in items {
++        let restricted = item.restrict(projector, execution)?;
++        let (nodes, visited) = groups
++            .entry(ScheduleGeometry::input_parent(input_key))
++            .or_default();
++        let position = *visited;
++        *visited = checked_add(position, 1)?;
++        if position % 2 == 0 {
++            nodes.push((input_key.clone(), restricted));
++            continue;
++        }
++        let (left_key, left) = nodes
++            .pop()
++            .ok_or_else(|| invalid("tree reduction lost the left sibling of a pair"))?;
++        let combined = merge_items(&left, &restricted, context, counters, incurred, execution)?;
++        counters.additions = checked_add(counters.additions, 1)?;
++        nodes.push((left_key, combined));
++    }
++    let projections = items
++        .len()
++        .checked_mul(2)
++        .ok_or(PartitionedTreeTNError::LogicalParameterCountOverflow)?;
++    counters.projections = checked_add(counters.projections, projections)?;
++
++    let mut nodes_by_parent: BTreeMap<InputKey, PartialSums<V>> = groups
++        .into_iter()
++        .map(|(parent, (nodes, _))| (parent, nodes))
++        .collect();
++    while nodes_by_parent.values().any(|nodes| nodes.len() > 1) {
++        // (right operand's first key, parent, pair index), in that key order.
++        let mut pairs: Vec<(InputKey, InputKey, usize)> = Vec::new();
++        for (parent, nodes) in &nodes_by_parent {
++            for pair in 0..nodes.len() / 2 {
++                pairs.push((nodes[2 * pair + 1].0.clone(), parent.clone(), pair));
++            }
++        }
++        pairs.sort();
++        let mut sums: BTreeMap<(InputKey, usize), Item<V>> = BTreeMap::new();
++        for (_, parent, pair) in pairs {
++            let nodes = nodes_by_parent
++                .get(&parent)
++                .ok_or_else(|| invalid("tree reduction lost a parent"))?;
++            let combined = merge_items(
++                &nodes[2 * pair].1,
++                &nodes[2 * pair + 1].1,
++                context,
++                counters,
++                incurred,
++                execution,
++            )?;
++            counters.additions = checked_add(counters.additions, 1)?;
++            sums.insert((parent, pair), combined);
++        }
++        for (parent, nodes) in &mut nodes_by_parent {
++            if nodes.len() < 2 {
++                continue;
++            }
++            let carried = (nodes.len() % 2 == 1).then(|| nodes.pop()).flatten();
++            let mut next = Vec::with_capacity(nodes.len() / 2 + 1);
++            for (pair, (key, _)) in nodes.iter().step_by(2).enumerate() {
++                let sum = sums
++                    .remove(&(parent.clone(), pair))
++                    .ok_or_else(|| invalid("tree reduction lost a pair sum"))?;
++                next.push((key.clone(), sum));
++            }
++            next.extend(carried);
++            *nodes = next;
++        }
++    }
++    nodes_by_parent
++        .into_iter()
++        .map(|(parent, mut nodes)| {
++            let (_, item) = nodes
++                .pop()
++                .ok_or_else(|| invalid("tree reduction left a parent without a sum"))?;
++            Ok((parent, item))
++        })
++        .collect()
++}
++
+ /// One kept output region of a level: its prefix, its merged items, and the
+ /// accuracy component its merges measured.
+ type ChildRegion<V> = (OutputKey, BTreeMap<InputKey, Item<V>>, f64);
+diff --git a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/parallel.rs b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/parallel.rs
+index d105220e..91aad954 100644
+--- a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/parallel.rs
++++ b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/parallel.rs
+@@ -28,10 +28,17 @@ use crate::{DynIndex, Result};
+ /// probe. One region then holds up to `1 + D` candidates for `D` coordinate axes,
+ /// against two on one lane. All other merge-refine work runs on one lane.
+ ///
++/// The siblings of one input parent are added in the order of
++/// [`MergeRefineOptions::reduction_order`]. Under
++/// [`ReductionOrder::Tree`](super::ReductionOrder::Tree) the pairs of one parent
++/// also run at once, so a parent with many siblings no longer takes one round per
++/// sibling.
++///
+ /// Arguments and result have the same meaning as [`super::schedule_merge_refine`].
+ /// A single lane executes the same implementation as that function. With
+ /// multiple lanes every engine must be serial; canonical error accumulation
+-/// makes results bit-identical across lane counts on the same host and build.
++/// makes results bit-identical across lane counts on the same host and build,
++/// for either reduction order.
+ /// [`MergeRefineOptions::max_parallel_leaf_applications`] bounds concurrent
+ /// work; a certified `memory_limit` applies to each leaf independently.
+ ///
+diff --git a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/parallel.rs b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/parallel.rs
+index 553d0945..56c538d7 100644
+--- a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/parallel.rs
++++ b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/parallel.rs
+@@ -5,13 +5,19 @@
+ //! it, or has no axis left to refine and only merges its input siblings. In a
+ //! level with an adaptive probe the regions run in order, and
+ //! [`RegionTrial::choose`] pools the candidates of one region in waves.
++//!
++//! The siblings of one parent are added one per round under
++//! `ReductionOrder::Sequential`, and pairwise under `ReductionOrder::Tree`, the
++//! order of `restrict_and_merge`.
+ 
+ use std::num::NonZeroUsize;
+ 
+ use super::super::super::lanes::run_bounded_jobs_on_lanes;
+ use super::*;
+ 
+-type OrderedJobResults<Out> = Vec<((usize, usize), Result<Out>)>;
++/// The job order is `(request, (parent group, pair))`.
++type JobOrder = (usize, (usize, usize));
++type OrderedJobResults<Out> = Vec<(JobOrder, Result<Out>)>;
+ type CandidateOutputMap<V> = BTreeMap<OutputKey, (BTreeMap<InputKey, Item<V>>, f64)>;
+ type AdvancedLevel<V> = Option<(Level<V>, BTreeMap<OutputKey, f64>)>;
+ 
+@@ -35,6 +41,10 @@ where
+     left_key: InputKey,
+     left: &'a Item<V>,
+     right: Option<(InputKey, &'a Item<V>)>,
++    /// `0` under `ReductionOrder::Sequential`; the round under `Tree`.
++    round: usize,
++    /// The position of the produced partial sum among its parent's.
++    slot: usize,
+ }
+ 
+ struct CandidateStepJob<'a, 'ctx, V>
+@@ -47,8 +57,28 @@ where
+     parent: InputKey,
+     projector: Projector,
+     left: Item<V>,
++    left_key: InputKey,
+     right_key: InputKey,
+     right: &'a Item<V>,
++    round: usize,
++    slot: usize,
++}
++
++/// A later round of `ReductionOrder::Tree`: add two partial sums of one parent.
++struct CandidateCombineJob<'ctx, V>
++where
++    V: Clone + Hash + Eq + Send + Sync + Debug,
++{
++    request_index: usize,
++    context: ProbeContext<'ctx, V>,
++    output: OutputKey,
++    parent: InputKey,
++    left_key: InputKey,
++    left: Item<V>,
++    right_key: InputKey,
++    right: Item<V>,
++    round: usize,
++    slot: usize,
+ }
+ 
+ /// One pair job's place in the serial order, and what it produced.
+@@ -59,10 +89,15 @@ where
+     request_index: usize,
+     output: OutputKey,
+     parent: InputKey,
+-    /// The input item at which the serial loop performs this merge, or meets its
+-    /// error.
+-    operation_key: InputKey,
+-    /// The parent's running sum, and the charge of the merge if there was one.
++    /// The position of this partial sum among its parent's, and the key of its
++    /// first item. Always `0` and the first sibling under `Sequential`.
++    slot: usize,
++    first_key: InputKey,
++    /// Where the serial loop performs this merge, or meets its error: the round
++    /// (`0` under `Sequential`), then the input key of the right operand's first
++    /// item.
++    operation_key: (usize, InputKey),
++    /// The parent's partial sum, and the charge of the merge if there was one.
+     merged: Result<(Item<V>, Option<CandidatePairCharge>)>,
+ }
+ 
+@@ -185,7 +220,7 @@ where
+ 
+ fn run_cost_ordered_jobs_on_lanes<Job, Out, F>(
+     lanes: &mut hataori_tenferro::TenferroLanes,
+-    jobs: Vec<(usize, usize, u128, Job)>,
++    jobs: Vec<(usize, (usize, usize), u128, Job)>,
+     limit: Option<NonZeroUsize>,
+     f: F,
+ ) -> Result<OrderedJobResults<Out>>
+@@ -230,8 +265,11 @@ where
+                 parent: job.parent,
+                 projector: job.projector,
+                 left,
++                left_key: job.left_key,
+                 right_key,
+                 right,
++                round: job.round,
++                slot: job.slot,
+             },
+             session,
+         ),
+@@ -239,7 +277,9 @@ where
+             request_index: job.request_index,
+             output: job.output,
+             parent: job.parent,
+-            operation_key: job.left_key,
++            slot: job.slot,
++            first_key: job.left_key.clone(),
++            operation_key: (job.round, job.left_key),
+             merged: left.map(|left| (left, None)),
+         },
+     }
+@@ -274,7 +314,44 @@ where
+         request_index: job.request_index,
+         output: job.output,
+         parent: job.parent,
+-        operation_key: job.right_key,
++        slot: job.slot,
++        first_key: job.left_key,
++        operation_key: (job.round, job.right_key),
++        merged,
++    }
++}
++
++/// Add two partial sums of one parent, both already restricted.
++fn combine_candidate_job<V>(
++    job: CandidateCombineJob<'_, V>,
++    session: &mut Session<'_>,
++) -> CandidateJobOutcome<V>
++where
++    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
++{
++    let mut execution = MergeExecution::Session(session);
++    let mut merge = || {
++        let mut counters = MergeCounters::default();
++        let mut incurred = 0.0;
++        let item = merge_items(
++            &job.left,
++            &job.right,
++            &job.context,
++            &mut counters,
++            &mut incurred,
++            &mut execution,
++        )?;
++        counters.additions = checked_add(counters.additions, 1)?;
++        Ok((item, Some(CandidatePairCharge { counters, incurred })))
++    };
++    let merged = merge();
++    CandidateJobOutcome {
++        request_index: job.request_index,
++        output: job.output,
++        parent: job.parent,
++        slot: job.slot,
++        first_key: job.left_key,
++        operation_key: (job.round, job.right_key),
+         merged,
+     }
+ }
+@@ -321,6 +398,10 @@ where
+         );
+     }
+ 
++    let tree_by_request: Vec<bool> = requests
++        .iter()
++        .map(|request| request.context.options.reduction_order == ReductionOrder::Tree)
++        .collect();
+     let mut start_jobs = Vec::new();
+     for (request_index, request) in requests.iter().enumerate() {
+         let groups = &groups_by_request[request_index];
+@@ -328,35 +409,47 @@ where
+             projectors_by_request[request_index].iter().enumerate()
+         {
+             for (group_index, group) in groups.iter().enumerate() {
+-                let Some((left_key, left)) = group.children.first() else {
++                if group.children.is_empty() {
+                     return Err(invalid("pair-level parent group has no source items"));
+-                };
+-                let right = group
+-                    .children
+-                    .get(1)
+-                    .map(|(key, item)| (key.clone(), *item));
++                }
+                 let local_order = checked_add(
+                     output_index
+                         .checked_mul(groups.len())
+                         .ok_or(PartitionedTreeTNError::LogicalParameterCountOverflow)?,
+                     group_index,
+                 )?;
+-                let cost = pair_job_cost(left, right.as_ref().map(|(_, item)| *item));
+-                start_jobs.push((
+-                    request_index,
+-                    local_order,
+-                    cost,
+-                    CandidateStartJob {
++                // `Sequential` starts with the first pair and adds the rest one by
++                // one below; `Tree` starts with every pair `(2i, 2i + 1)`.
++                let (round, pairs) = if tree_by_request[request_index] {
++                    (1, group.children.len().div_ceil(2))
++                } else {
++                    (0, 1)
++                };
++                for slot in 0..pairs {
++                    let (left_key, left) = &group.children[2 * slot];
++                    let right = group
++                        .children
++                        .get(2 * slot + 1)
++                        .map(|(key, item)| (key.clone(), *item));
++                    let cost = pair_job_cost(left, right.as_ref().map(|(_, item)| *item));
++                    start_jobs.push((
+                         request_index,
+-                        context: request.context.clone(),
+-                        output: output.clone(),
+-                        parent: group.parent.clone(),
+-                        projector: projector.clone(),
+-                        left_key: left_key.clone(),
+-                        left,
+-                        right,
+-                    },
+-                ));
++                        (local_order, slot),
++                        cost,
++                        CandidateStartJob {
++                            request_index,
++                            context: request.context.clone(),
++                            output: output.clone(),
++                            parent: group.parent.clone(),
++                            projector: projector.clone(),
++                            left_key: left_key.clone(),
++                            left,
++                            right,
++                            round,
++                            slot,
++                        },
++                    ));
++                }
+             }
+         }
+     }
+@@ -379,8 +472,13 @@ where
+             Ok((item, charge)) => {
+                 charges.extend(charge.map(|charge| (operation, charge)));
+                 states.insert(
+-                    (outcome.request_index, outcome.output, outcome.parent),
+-                    item,
++                    (
++                        outcome.request_index,
++                        outcome.output,
++                        outcome.parent,
++                        outcome.slot,
++                    ),
++                    (outcome.first_key, item),
+                 );
+             }
+             Err(error) => errors.push((operation, error)),
+@@ -403,12 +501,15 @@ where
+             for (output_index, (output, projector)) in
+                 projectors_by_request[request_index].iter().enumerate()
+             {
++                if tree_by_request[request_index] {
++                    continue;
++                }
+                 for (group_index, group) in groups.iter().enumerate() {
+                     let Some((right_key, right)) = group.children.get(child_index) else {
+                         continue;
+                     };
+-                    let state_key = (request_index, output.clone(), group.parent.clone());
+-                    let Some(left) = states.remove(&state_key) else {
++                    let state_key = (request_index, output.clone(), group.parent.clone(), 0);
++                    let Some((left_key, left)) = states.remove(&state_key) else {
+                         continue;
+                     };
+                     let local_order = checked_add(
+@@ -420,7 +521,7 @@ where
+                     let cost = pair_job_cost(&left, Some(*right));
+                     step_jobs.push((
+                         request_index,
+-                        local_order,
++                        (local_order, 0),
+                         cost,
+                         CandidateStepJob {
+                             request_index,
+@@ -429,8 +530,11 @@ where
+                             parent: group.parent.clone(),
+                             projector: projector.clone(),
+                             left,
++                            left_key,
+                             right_key: right_key.clone(),
+                             right,
++                            round: 0,
++                            slot: 0,
+                         },
+                     ));
+                 }
+@@ -444,6 +548,78 @@ where
+             collect(&mut states, outcome?);
+         }
+     }
++    // `Tree`: add neighbouring partial sums of each parent, round by round, until
++    // one is left. `counts` holds how many partial sums each parent had after the
++    // previous round, so a sum lost to an error does not shift the others.
++    let mut counts: BTreeMap<(usize, OutputKey, InputKey), usize> = BTreeMap::new();
++    for (request_index, request_groups) in groups_by_request.iter().enumerate() {
++        if !tree_by_request[request_index] {
++            continue;
++        }
++        for (output, _) in &projectors_by_request[request_index] {
++            for group in request_groups {
++                counts.insert(
++                    (request_index, output.clone(), group.parent.clone()),
++                    group.children.len().div_ceil(2),
++                );
++            }
++        }
++    }
++    let mut round = 1usize;
++    while counts.values().any(|&count| count > 1) {
++        round = checked_add(round, 1)?;
++        let mut combine_jobs = Vec::new();
++        for (local_order, ((request_index, output, parent), count)) in counts.iter().enumerate() {
++            let request_index = *request_index;
++            for pair in 0..count / 2 {
++                let left =
++                    states.remove(&(request_index, output.clone(), parent.clone(), 2 * pair));
++                let right =
++                    states.remove(&(request_index, output.clone(), parent.clone(), 2 * pair + 1));
++                let (Some((left_key, left)), Some((right_key, right))) = (left, right) else {
++                    // An earlier error of this request; its result is that error.
++                    continue;
++                };
++                let cost = pair_job_cost(&left, Some(&right));
++                combine_jobs.push((
++                    request_index,
++                    (local_order, pair),
++                    cost,
++                    CandidateCombineJob {
++                        request_index,
++                        context: requests[request_index].context.clone(),
++                        output: output.clone(),
++                        parent: parent.clone(),
++                        left_key,
++                        left,
++                        right_key,
++                        right,
++                        round,
++                        slot: pair,
++                    },
++                ));
++            }
++            if count % 2 == 1 {
++                let last = (request_index, output.clone(), parent.clone(), count - 1);
++                if let Some(carried) = states.remove(&last) {
++                    states.insert(
++                        (request_index, output.clone(), parent.clone(), count / 2),
++                        carried,
++                    );
++                }
++            }
++        }
++        let combine_results =
++            run_cost_ordered_jobs_on_lanes(lanes, combine_jobs, limit, |job, session| {
++                Ok(combine_candidate_job(job, session))
++            })?;
++        for (_, outcome) in combine_results {
++            collect(&mut states, outcome?);
++        }
++        for count in counts.values_mut() {
++            *count = count.div_ceil(2);
++        }
++    }
+     // The serial loop visits a candidate's output children in key order and, for
+     // each, the input items in key order. With several axes the items of different
+     // parents interleave, so the parent and the round do not give this order.
+@@ -505,7 +681,7 @@ where
+                 .collect()
+         })
+         .collect();
+-    for ((request_index, region, parent), item) in states {
++    for ((request_index, region, parent, _), (_, item)) in states {
+         let Some((region_items, _)) = outputs
+             .get_mut(request_index)
+             .and_then(|candidate| candidate.get_mut(&region))
+diff --git a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/tests.rs b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/tests.rs
+index 11b40ca8..23aae929 100644
+--- a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/tests.rs
++++ b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/tests.rs
+@@ -1811,3 +1811,341 @@ fn candidate_waves_need_several_lanes() {
+         [(Kind::Single(0), 2), (Kind::Single(1), 2)]
+     );
+ }
++
++/// Items with mixed input depths, so that their parents collect six, three and
++/// two siblings and one has a single child: every round of `ReductionOrder::Tree`
++/// meets pairs, a carried odd sum, and restriction-only jobs.
++fn tree_items(geometry: &ScheduleGeometry) -> BTreeMap<InputKey, Item<usize>> {
++    let keys = [
++        // Parent [(0, 0), (1, 0)]: six siblings.
++        vec![(1, 0), (2, 0)],
++        vec![(1, 0), (2, 1)],
++        vec![(1, 1), (2, 0)],
++        vec![(1, 1), (2, 1)],
++        vec![(0, 0), (2, 0)],
++        vec![(0, 0), (2, 1)],
++        // Parent [(0, 0), (1, 1)]: three siblings.
++        vec![(1, 0), (2, 2)],
++        vec![(1, 1), (2, 2)],
++        vec![(0, 0), (2, 3)],
++        // Parent [(1, 1), (1, 0)]: two siblings.
++        vec![(2, 2), (2, 0)],
++        vec![(2, 3), (2, 0)],
++        // Parent [(1, 1), (1, 1)]: one child.
++        vec![(2, 3), (2, 3)],
++    ];
++    keys.into_iter()
++        .enumerate()
++        .map(|(slot, key)| {
++            let values = (1..=16)
++                .map(|value| ((slot * 7 + value * 3) % 11) as f64 - 4.5 + 0.1 * slot as f64)
++                .collect();
++            (key, dense_item(geometry, values))
++        })
++        .collect()
++}
++
++fn counters_signature(counters: &MergeCounters) -> [u64; 6] {
++    [
++        counters.additions as u64,
++        counters.projections as u64,
++        counters.compression_attempts as u64,
++        counters.compressions as u64,
++        counters.dropped_terms as u64,
++        counters.dropped_error.to_bits(),
++    ]
++}
++
++#[test]
++fn tree_pair_jobs_match_the_serial_tree_and_its_accounting() {
++    let mut geom = geometry(&[2, 2]);
++    geom.spectators = vec![Projector::new()];
++    let items = tree_items(&geom);
++    let options = MergeRefineOptions {
++        merge_policy: MergePolicy::Tolerance,
++        output_split_depth: Some(1),
++        reduction_order: ReductionOrder::Tree,
++        max_work_items: 64,
++        ..Default::default()
++    };
++    let root = geom.root_output(0);
++    let output_keys = geom
++        .child_keys(&root, &[0, 1], None, (4, "max_work_items"))
++        .unwrap();
++    // A share that compresses, and one so small that contributions are kept
++    // exactly or dropped: both fold their charges in the tree order.
++    for share in [4.0, 0.25, 1e-3] {
++        let context = ProbeContext {
++            geometry: &geom,
++            center: &0,
++            options: &options,
++            share,
++        };
++        let mut serial = BTreeMap::new();
++        let mut serial_counters = MergeCounters::default();
++        for output in &output_keys {
++            let projector = geom.output_projector(output).unwrap();
++            let mut incurred = 0.0;
++            let merged = restrict_and_merge(
++                &context,
++                &items,
++                &projector,
++                &mut serial_counters,
++                &mut incurred,
++                &mut MergeExecution::Legacy,
++            )
++            .unwrap();
++            serial.insert(
++                output.clone(),
++                (item_value_bits(&merged), incurred.to_bits()),
++            );
++        }
++        // Six siblings: three, then two, then one partial sum. Every parent
++        // still adds `n - 1` times.
++        assert_eq!(serial_counters.additions, 4 * (5 + 2 + 1));
++        for (count, limit) in [(2, None), (2, std::num::NonZeroUsize::new(1)), (4, None)] {
++            let mut lanes = serial_lanes(count);
++            let batch = parallel::restrict_and_merge_candidate_requests_on_lanes(
++                &mut lanes,
++                vec![parallel::CandidateBatchRequest {
++                    context,
++                    items: &items,
++                    keys: output_keys.clone(),
++                }],
++                limit,
++            )
++            .unwrap()
++            .into_iter()
++            .next()
++            .unwrap()
++            .unwrap();
++            let pooled: BTreeMap<_, _> = batch
++                .regions
++                .into_iter()
++                .map(|(key, items, incurred)| (key, (item_value_bits(&items), incurred.to_bits())))
++                .collect();
++            assert_eq!(
++                pooled, serial,
++                "share={share} lanes={count} limit={limit:?}"
++            );
++            let mut counters = MergeCounters::default();
++            batch.accounting.replay(&mut counters).unwrap();
++            assert_eq!(
++                counters_signature(&counters),
++                counters_signature(&serial_counters),
++                "share={share} lanes={count} limit={limit:?}"
++            );
++        }
++    }
++
++    // The level-wide pool of a forced level runs the same tree.
++    let fixed_options = MergeRefineOptions {
++        output_split_depth: Some(2),
++        ..options.clone()
++    };
++    let context = ProbeContext {
++        geometry: &geom,
++        center: &0,
++        options: &fixed_options,
++        share: 4.0,
++    };
++    let source_level = BTreeMap::from([(root, items.clone())]);
++    let mut serial_counters = MergeCounters::default();
++    let (serial_level, serial_components) = advance(
++        &context,
++        source_level.clone(),
++        1,
++        None,
++        4.0,
++        &mut serial_counters,
++        &mut MergeExecution::Legacy,
++    )
++    .unwrap();
++    let level_bits = |level: &Level<usize>| {
++        level
++            .iter()
++            .map(|(region, items)| (region.clone(), item_value_bits(items)))
++            .collect::<Vec<_>>()
++    };
++    for count in [2, 4] {
++        let mut lanes = serial_lanes(count);
++        let mut counters = MergeCounters::default();
++        let (pooled_level, pooled_components) = parallel::advance_level_wide_pair_parallelism(
++            &context,
++            &source_level,
++            1,
++            None,
++            4.0,
++            &mut counters,
++            &mut lanes,
++        )
++        .unwrap()
++        .unwrap();
++        assert_eq!(level_bits(&pooled_level), level_bits(&serial_level));
++        assert_eq!(pooled_components, serial_components);
++        assert_eq!(
++            counters_signature(&counters),
++            counters_signature(&serial_counters)
++        );
++    }
++}
++
++#[test]
++fn tree_and_sequential_orders_add_the_same_siblings() {
++    let mut geom = geometry(&[2, 2]);
++    geom.spectators = vec![Projector::new()];
++    let items = tree_items(&geom);
++    let dense = |order: ReductionOrder| {
++        let options = MergeRefineOptions {
++            merge_policy: MergePolicy::Tolerance,
++            reduction_order: order,
++            ..Default::default()
++        };
++        // A zero share drops only exact zeros and compresses nothing away.
++        let context = ProbeContext {
++            geometry: &geom,
++            center: &0,
++            options: &options,
++            share: 0.0,
++        };
++        let mut counters = MergeCounters::default();
++        let merged = restrict_and_merge(
++            &context,
++            &items,
++            &Projector::new(),
++            &mut counters,
++            &mut 0.0,
++            &mut MergeExecution::Legacy,
++        )
++        .unwrap();
++        let values: BTreeMap<_, _> = merged
++            .into_iter()
++            .map(|(parent, item)| {
++                let sum = item
++                    .terms
++                    .iter()
++                    .map(|term| term.data().to_dense().unwrap().to_vec::<f64>().unwrap())
++                    .reduce(|left, right| left.iter().zip(&right).map(|(a, b)| a + b).collect())
++                    .unwrap();
++                (parent, sum)
++            })
++            .collect();
++        (values, counters.additions)
++    };
++    let (sequential, sequential_additions) = dense(ReductionOrder::Sequential);
++    let (tree, tree_additions) = dense(ReductionOrder::Tree);
++    assert_eq!(tree_additions, sequential_additions);
++    assert_eq!(
++        tree.keys().collect::<Vec<_>>(),
++        sequential.keys().collect::<Vec<_>>()
++    );
++    for (parent, values) in &sequential {
++        for (left, right) in values.iter().zip(&tree[parent]) {
++            assert!(
++                (left - right).abs() <= 1e-12 * left.abs().max(1.0),
++                "{parent:?}"
++            );
++        }
++    }
++}
++
++/// Parent `[(1, 0), (1, 0)]` has three children and the last one is foreign, so
++/// its merge fails in round 2 of the tree. Parent `[(1, 0), (1, 1)]` has four,
++/// and its last pair overflows in round 1. In key order the foreign item comes
++/// first, so the sequential order meets it first, and the tree meets the
++/// overflow first. Both the serial tree and the pool report that one.
++#[test]
++fn tree_pool_reports_the_first_serial_error() {
++    let mut geom = geometry(&[2, 2]);
++    geom.spectators = vec![Projector::new()];
++    let good = || dense_item(&geom, (1..=16).map(f64::from).collect());
++    let foreign = {
++        let tensor = IdxTensor::from_dense(vec![DynIndex::new_dyn(2)], vec![1.0, 2.0]).unwrap();
++        let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
++        Item::single(SubDomainTreeTN::from_treetn(tree).unwrap())
++    };
++    let overflowing = dense_item(&geom, vec![f64::MAX; 16]);
++    let items = BTreeMap::from([
++        (vec![(2, 0), (2, 0)], good()),
++        (vec![(2, 0), (2, 1)], good()),
++        (vec![(2, 0), (2, 2)], good()),
++        (vec![(2, 0), (2, 3)], good()),
++        (vec![(2, 1), (2, 0)], foreign),
++        (vec![(2, 1), (2, 2)], good()),
++        (vec![(2, 1), (2, 3)], overflowing),
++    ]);
++    let serial_error = |order: ReductionOrder| {
++        let options = MergeRefineOptions {
++            merge_policy: MergePolicy::Tolerance,
++            reduction_order: order,
++            ..Default::default()
++        };
++        let context = ProbeContext {
++            geometry: &geom,
++            center: &0,
++            options: &options,
++            share: 0.0,
++        };
++        restrict_and_merge(
++            &context,
++            &items,
++            &Projector::new(),
++            &mut MergeCounters::default(),
++            &mut 0.0,
++            &mut MergeExecution::Legacy,
++        )
++        .unwrap_err()
++    };
++    let sequential = serial_error(ReductionOrder::Sequential);
++    assert!(
++        !matches!(sequential, PartitionedTreeTNError::NonFiniteAdaptiveValue),
++        "{sequential:?}"
++    );
++    let options = MergeRefineOptions {
++        merge_policy: MergePolicy::Tolerance,
++        reduction_order: ReductionOrder::Tree,
++        ..Default::default()
++    };
++    let context = ProbeContext {
++        geometry: &geom,
++        center: &0,
++        options: &options,
++        share: 0.0,
++    };
++    let serial = restrict_and_merge(
++        &context,
++        &items,
++        &Projector::new(),
++        &mut MergeCounters::default(),
++        &mut 0.0,
++        &mut MergeExecution::Legacy,
++    )
++    .unwrap_err();
++    assert!(
++        matches!(serial, PartitionedTreeTNError::NonFiniteAdaptiveValue),
++        "{serial:?}"
++    );
++    for count in [2, 4] {
++        let mut lanes = serial_lanes(count);
++        let pooled = parallel::restrict_and_merge_candidate_requests_on_lanes(
++            &mut lanes,
++            vec![parallel::CandidateBatchRequest {
++                context,
++                items: &items,
++                keys: vec![geom.root_output(0)],
++            }],
++            None,
++        )
++        .unwrap()
++        .into_iter()
++        .next()
++        .unwrap()
++        .err()
++        .unwrap();
++        assert_eq!(
++            format!("{pooled:?}"),
++            format!("{serial:?}"),
++            "{count} lanes"
++        );
++    }
++}
+diff --git a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/uniform.rs b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/uniform.rs
+index 3d9ae43c..0320eee6 100644
+--- a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/uniform.rs
++++ b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/uniform.rs
+@@ -52,7 +52,7 @@ use super::super::{
+ use super::{
+     spectators, InputKey, MergeCounters, MergePolicy, MergeRefineLevelReport, MergeRefineOptions,
+     MergeRefineRegion, MergeRefineReport, MergeRefineResult, OperatorApplication, OutputKey,
+-    OutputRegion, ScheduleGeometry,
++    OutputRegion, ReductionOrder, ScheduleGeometry,
+ };
+ use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
+ use crate::partitioned_tree_tn::{resolve_item_sites, LogicalKey};
+@@ -507,7 +507,8 @@ impl<V> UniformMergeRefineOptions<V> {
+     /// Validate uniform-schedule options that depend only on `self` and the
+     /// per-axis bit lengths `axis_lengths`.
+     ///
+-    /// Checks `merge_refine.merge_policy`, `merge_refine.application` /
++    /// Checks `merge_refine.merge_policy`, `merge_refine.reduction_order`,
++    /// `merge_refine.application` /
+     /// `tolerance` / `compute_error_bound`, `merge_budget` and whether
+     /// `merge_budget_sites` may be set with it, `contraction`, `truncation`,
+     /// `merge_refine.output_depth`, and `merge_refine.output_regions`
+@@ -1932,6 +1933,11 @@ fn validate_uniform_knobs<V>(options: &UniformMergeRefineOptions<V>) -> Result<U
+             "uniform merge-refine requires MergePolicy::Exact; use schedule_merge_refine for adaptive merge policies",
+         ));
+     }
++    if options.merge_refine.reduction_order != ReductionOrder::Sequential {
++        return Err(invalid(
++            "uniform merge-refine adds siblings in its own fixed order; leave reduction_order at ReductionOrder::Sequential",
++        ));
++    }
+     let application = match &options.merge_refine.application {
+         OperatorApplication::Exact => {
+             if options.tolerance.is_some() {
+@@ -3659,7 +3665,8 @@ where
+ /// Returns [`PartitionedTreeTNError::InvalidOptions`] for
+ /// `options.axis_order != AxisOrder::Fused` ([`AxisOrder::Sequential`] is not
+ /// supported here), unsupported adaptive knobs
+-/// (`merge_policy != MergePolicy::Exact`, [`OperatorApplication::Measured`]),
++/// (`merge_policy != MergePolicy::Exact`, `reduction_order !=
++/// ReductionOrder::Sequential`, [`OperatorApplication::Measured`]),
+ /// invalid `Certified` options (`share` outside `(0, 1]`, missing/invalid
+ /// `tolerance`, `tolerance` set with `Exact`, `compute_error_bound == false`
+ /// with `Certified` merge truncation, non-chain preimage, or unreachable leaf
+diff --git a/crates/tensor4all-partitionedtreetn/tests/merge_refine_level_pool.rs b/crates/tensor4all-partitionedtreetn/tests/merge_refine_level_pool.rs
+index b1def415..a8900262 100644
+--- a/crates/tensor4all-partitionedtreetn/tests/merge_refine_level_pool.rs
++++ b/crates/tensor4all-partitionedtreetn/tests/merge_refine_level_pool.rs
+@@ -4,7 +4,8 @@
+ //! Under `MergePolicy::Tolerance`, a level whose regions need no adaptive probe
+ //! is merged on all lanes at once. The pool must reproduce the serial schedule
+ //! bit for bit, for every `output_split_depth` and lane count, and the result
+-//! must stay within its bound of the dense product.
++//! must stay within its bound of the dense product. This holds for both
++//! `ReductionOrder`s: each is compared with the serial schedule of the same order.
+ 
+ use std::num::NonZeroUsize;
+ 
+@@ -17,9 +18,9 @@ use tensor4all_partitionedtreetn::{
+     reconstruction::{
+         schedule_merge_refine, schedule_merge_refine_on_lanes, CoordinateGroup, MergePolicy,
+         MergeRefineOptions, MergeRefineResult, ReconstructionTarget, ReconstructionTolerance,
+-        SubsetOperatorOptions,
++        ReductionOrder, SubsetOperatorOptions, UniformMergeRefineOptions,
+     },
+-    PartitionedTreeTN, Projector, SubDomainTreeTN, TreeTN,
++    PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN, TreeTN,
+ };
+ use tensor4all_tensorbackend::CpuEngine;
+ use tensor4all_treetn::LinearOperator;
+@@ -132,7 +133,10 @@ fn signature(result: &MergeRefineResult<usize>) -> (String, Vec<u64>, Vec<Vec<u6
+     (format!("{report:?}"), floats, terms)
+ }
+ 
+-fn pool_matches_serial<T: TensorElement>(entry: fn(&mut ChaCha8Rng) -> T) {
++fn pool_matches_serial<T: TensorElement>(
++    entry: fn(&mut ChaCha8Rng) -> T,
++    reduction_order: ReductionOrder,
++) {
+     let case = case(entry);
+     let expected = dense_reference(&case.operator, &case.state, &case.selection);
+     let scale = expected.norm().unwrap();
+@@ -146,6 +150,7 @@ fn pool_matches_serial<T: TensorElement>(entry: fn(&mut ChaCha8Rng) -> T) {
+             merge_policy: MergePolicy::Tolerance,
+             coordinate_groups: Some(case.groups.clone()),
+             output_split_depth: split_depth,
++            reduction_order,
+             ..Default::default()
+         };
+         let serial = schedule_merge_refine(
+@@ -206,10 +211,62 @@ fn pool_matches_serial<T: TensorElement>(entry: fn(&mut ChaCha8Rng) -> T) {
+ 
+ #[test]
+ fn level_pool_matches_the_serial_schedule_real() {
+-    pool_matches_serial(real);
++    pool_matches_serial(real, ReductionOrder::Sequential);
+ }
+ 
+ #[test]
+ fn level_pool_matches_the_serial_schedule_complex() {
+-    pool_matches_serial(complex);
++    pool_matches_serial(complex, ReductionOrder::Sequential);
++}
++
++/// The sixteen leaves form parents of four siblings, so the tree order adds
++/// `(c0 + c1) + (c2 + c3)` where the sequential order adds them one by one.
++#[test]
++fn tree_order_pool_matches_the_serial_tree_real() {
++    pool_matches_serial(real, ReductionOrder::Tree);
++}
++
++#[test]
++fn tree_order_pool_matches_the_serial_tree_complex() {
++    pool_matches_serial(complex, ReductionOrder::Tree);
++}
++
++#[test]
++fn tree_order_needs_the_tolerance_policy() {
++    let case = case(real);
++    for merge_policy in [
++        MergePolicy::Exact,
++        MergePolicy::RankGoal(NonZeroUsize::new(4).unwrap()),
++    ] {
++        let options = MergeRefineOptions {
++            merge_policy,
++            coordinate_groups: Some(case.groups.clone()),
++            reduction_order: ReductionOrder::Tree,
++            ..Default::default()
++        };
++        let error = schedule_merge_refine(
++            &case.preimage,
++            &0,
++            &case.operator,
++            &case.selection,
++            &SubsetOperatorOptions::default(),
++            ReconstructionTolerance {
++                rtol: 1e-3,
++                atol: 0.0,
++            },
++            &options,
++            &mut CpuEngine::serial(),
++        )
++        .unwrap_err();
++        assert!(
++            matches!(error, PartitionedTreeTNError::InvalidOptions { .. }),
++            "{merge_policy:?}: {error:?}"
++        );
++    }
++    let mut uniform = UniformMergeRefineOptions::<usize>::default();
++    uniform.merge_refine.reduction_order = ReductionOrder::Tree;
++    assert!(matches!(
++        uniform.validate_for_axes(&[3, 3]),
++        Err(PartitionedTreeTNError::InvalidOptions { .. })
++    ));
+ }
+diff --git a/crates/tensor4all-quanticstransform/src/lib.rs b/crates/tensor4all-quanticstransform/src/lib.rs
+index 47114ac3..a4e28f52 100644
+--- a/crates/tensor4all-quanticstransform/src/lib.rs
++++ b/crates/tensor4all-quanticstransform/src/lib.rs
+@@ -138,7 +138,7 @@ pub use patched_fourier::{
+ pub use tensor4all_partitionedtreetn::reconstruction::{
+     AxisOrder, CoordinateGroup, CoverageContract, MergePolicy, MergeRefineLevelReport,
+     MergeRefineOptions, MergeRefineReport, MergeRefineResult, OutputRegion,
+-    ReconstructionTolerance, UniformMergeRefineOptions,
++    ReconstructionTolerance, ReductionOrder, UniformMergeRefineOptions,
+ };
+ #[cfg(feature = "partitioned")]
+ pub use tensor4all_partitionedtreetn::{PartitionedContractionOptions, SumEngine, TenferroLanes};
+diff --git a/docs/book/src/guides/qft.md b/docs/book/src/guides/qft.md
+index cfcd4d60..7bcccd80 100644
+--- a/docs/book/src/guides/qft.md
++++ b/docs/book/src/guides/qft.md
+@@ -210,8 +210,12 @@ with other selected indices or spectators. Branching selections are rejected.
+ State node names need not be integers.
+ 
+ For parallel leaf applications, pass caller-owned `TenferroLanes` to
+-`patched_fourier_transform_on_lanes`. Use a serial CPU engine for each lane;
+-the later merge-refine levels remain serial. Set
++`patched_fourier_transform_on_lanes`. Use a serial CPU engine for each lane.
++With `MergePolicy::Tolerance` the sibling-pair merges of the later levels run
++on the lanes too; set `merge_refine.reduction_order` to `ReductionOrder::Tree`
++to also run the additions of one input parent at once. That order truncates
++differently, so its result agrees with the default order within the tolerance,
++not bit for bit. Set
+ `merge_refine.max_parallel_leaf_applications` to a nonzero limit when the
+ number of concurrent leaf workspaces must be smaller than the lane count.
+ Certified `memory_limit` applies per leaf, so choose the concurrency limit using

@@ -1,0 +1,63 @@
+diff --git a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/parallel.rs b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/parallel.rs
+index 553d0945..f64dba07 100644
+--- a/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/parallel.rs
++++ b/crates/tensor4all-partitionedtreetn/src/reconstruction/schedule/tolerance/parallel.rs
+@@ -170,6 +170,9 @@ where
+     })
+ }
+ 
++static PROF_CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++static PROF_ROUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
+ fn pair_job_cost<V>(left: &Item<V>, right: Option<&Item<V>>) -> u128
+ where
+     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+@@ -203,9 +206,16 @@ where
+         .into_iter()
+         .map(|(order, _, job)| (order, job))
+         .collect();
++    let call = PROF_CALL.load(std::sync::atomic::Ordering::Relaxed);
++    let round = PROF_ROUND.load(std::sync::atomic::Ordering::Relaxed);
++    let t_round = std::time::Instant::now();
+     let mut results = run_bounded_jobs_on_lanes(lanes, indexed, limit, |(order, job), session| {
+-        Ok((order, f(job, session)))
++        let t0 = std::time::Instant::now();
++        let out = f(job, session);
++        eprintln!("PROFJOB call={call} round={round} req={} ord={} secs={:.3}", order.0, order.1, t0.elapsed().as_secs_f64());
++        Ok((order, out))
+     })?;
++    eprintln!("PROFROUND call={call} round={round} wall={:.3}", t_round.elapsed().as_secs_f64());
+     results.sort_by_key(|result| result.0);
+     Ok(results)
+ }
+@@ -361,6 +371,14 @@ where
+         }
+     }
+ 
++    {
++        let call = PROF_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++        PROF_ROUND.store(1, std::sync::atomic::Ordering::Relaxed);
++        let mut hist = std::collections::BTreeMap::new();
++        for groups in &groups_by_request { for g in groups { *hist.entry(g.children.len()).or_insert(0usize) += 1; } }
++        let outputs: usize = projectors_by_request.iter().map(Vec::len).sum();
++        eprintln!("PROFCALL call={call} requests={} outputs={outputs} children_hist={hist:?} start_jobs={}", requests.len(), start_jobs.len());
++    }
+     let start_results =
+         run_cost_ordered_jobs_on_lanes(lanes, start_jobs, limit, |job, session| {
+             Ok(start_candidate_job(job, session))
+@@ -436,6 +454,7 @@ where
+                 }
+             }
+         }
++        PROF_ROUND.store(child_index, std::sync::atomic::Ordering::Relaxed);
+         let step_results =
+             run_cost_ordered_jobs_on_lanes(lanes, step_jobs, limit, |job, session| {
+                 Ok(step_candidate_job(job, session))
+@@ -547,6 +566,7 @@ pub(super) fn advance_level_wide_pair_parallelism<V>(
+ where
+     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+ {
++    eprintln!("PROFLEVEL level={level_index} regions={}", level.len());
+     if level.is_empty() {
+         return Ok(None);
+     }

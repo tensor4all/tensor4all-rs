@@ -142,8 +142,41 @@ On the R=12 Fermi-surface case of #1680 the full transform on four lanes takes
 adaptive level is 3.2x faster
 ([results](../experiments/issue-1497-candidate-waves/results.md)). The deep merge-only
 levels are now the larger part: the siblings of one input parent are added one
-after another, which this slice does not change. Not measured: a case whose regions
-keep refining at deeper levels.
+after another, which this slice does not change. Adding them as a tree was measured
+next and dropped: see [Tree-shaped sibling reduction: measured and
+dropped](#tree-shaped-sibling-reduction-measured-and-dropped). Not measured: a case
+whose regions keep refining at deeper levels.
+
+## Tree-shaped sibling reduction: measured and dropped
+
+Decided on 2026-12-15
+([decision](https://github.com/tensor4all/tensor4all-rs/issues/1497#issuecomment-7750253218)):
+the siblings of one input parent keep the sequential fold. There is no
+`reduction_order` option, and the lane pool is unchanged.
+
+The candidate was an opt-in `ReductionOrder::Tree` under `MergePolicy::Tolerance`.
+It added neighbouring siblings in pairs, then neighbouring pair sums, so a parent
+with `n` siblings took `ceil(log2 n)` rounds on lanes instead of `n - 1`. The serial
+schedule and the pool used the same order, so the result did not depend on the lane
+count. Against the sequential order it agreed only within the tolerance, because
+every addition is truncated.
+
+On the R=12 Fermi-surface case it saved 2.9% on four lanes (263.4 s to 255.6 s), was
+2.3% slower on one lane, and used 0.24–0.27 GiB more peak memory
+([results](../experiments/issue-1497-tree-reduction/results.md)). Per-level timing
+shows why. Tree removes rounds, but the last round adds two large partial sums, and
+compressing a sum costs roughly the cube of its bond dimension. At level 6 (seven
+siblings) the last Tree round is one 31.1 s job, against six sequential rounds of
+57.6 s in total. The critical path of a deep level is the large parent's last merge
+job, not the number of rounds.
+
+Consequences for later work:
+
+- A balanced sum does not pay for its public option and pool code on this workload.
+  Revisit it only for a workload whose siblings stay small after merging.
+- Shortening the deep levels needs the largest merge job to use more than one thread.
+  That is a separate design question. `ensure_serial_cpu_lanes` stays as it is.
+- The code and tests are kept as a patch with the results, not on a branch.
 
 ## Parallel incoming regions
 
@@ -602,6 +635,8 @@ before deciding whether probes are needed; expose only the probes the serial
 algorithm would execute; join before axis/joint selection and resource
 admission. Within an input-parent job, preserve the original sibling fold.
 Never nest lane fan-out inside a callback or turn it into a balanced sum.
+(A balanced sum of one parent's siblings was measured later and dropped: see
+[Tree-shaped sibling reduction](#tree-shaped-sibling-reduction-measured-and-dropped).)
 
 Such a split must reconstruct `incurred`, global dropped norms and counters
 in the original input/term/probe order, preserving early-error boundaries.
