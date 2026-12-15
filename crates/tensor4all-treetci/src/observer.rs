@@ -35,39 +35,32 @@ pub struct TreeTciIteration<'a> {
 /// order and so the numerical result. The entry points take it as `&mut O`, so a
 /// collector needs no interior mutability, and `&mut ()` observes nothing.
 ///
+/// Any `FnMut(&TreeTciIteration<'_>)` closure is an observer, so a log line or
+/// a record per iteration needs no struct; a type that implements the trait
+/// itself is the choice when the observer carries its own state and methods.
+///
 /// # Examples
 ///
 /// ```
 /// use tensor4all_treetci::{
 ///     optimize_with_proposer, AllEdges, DefaultProposer, GlobalIndexBatch, TreeTCI2,
-///     TreeTciGraph, TreeTciIteration, TreeTciObserver, TreeTciOptions,
+///     TreeTciGraph, TreeTciIteration, TreeTciOptions,
 /// };
-///
-/// /// Remembers the bond dimension after each iteration.
-/// #[derive(Default)]
-/// struct Progress {
-///     max_bond_dims: Vec<usize>,
-/// }
-///
-/// impl TreeTciObserver for Progress {
-///     fn iteration(&mut self, it: &TreeTciIteration<'_>) {
-///         self.max_bond_dims.push(it.max_bond_dim);
-///     }
-/// }
 ///
 /// let graph = TreeTciGraph::linear_chain(3)?;
 /// let mut state = TreeTCI2::<f64>::new(vec![2, 2, 2], graph)?;
 /// state.start(&[vec![0, 0, 0]], &[2.0])?;
-/// let mut progress = Progress::default();
+/// // Remember the bond dimension after each iteration.
+/// let mut max_bond_dims = Vec::new();
 /// let result = optimize_with_proposer(
 ///     &mut state,
 ///     |batch: GlobalIndexBatch<'_>| Ok(vec![2.0; batch.n_points()]),
 ///     &TreeTciOptions::default(),
 ///     &DefaultProposer,
 ///     &AllEdges,
-///     &mut progress,
+///     &mut |it: &TreeTciIteration<'_>| max_bond_dims.push(it.max_bond_dim),
 /// )?;
-/// assert_eq!(progress.max_bond_dims, result.ranks);
+/// assert_eq!(max_bond_dims, result.ranks);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub trait TreeTciObserver {
@@ -83,4 +76,14 @@ pub trait TreeTciObserver {
 /// The observer that ignores every iteration: pass `&mut ()` to observe nothing.
 impl TreeTciObserver for () {
     fn iteration(&mut self, _it: &TreeTciIteration<'_>) {}
+}
+
+/// A closure observer: each completed iteration calls it once.
+impl<F> TreeTciObserver for F
+where
+    F: FnMut(&TreeTciIteration<'_>),
+{
+    fn iteration(&mut self, it: &TreeTciIteration<'_>) {
+        self(it)
+    }
 }

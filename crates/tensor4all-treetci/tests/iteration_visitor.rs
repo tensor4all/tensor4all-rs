@@ -137,6 +137,23 @@ fn the_observer_reports_every_iteration_exactly_as_recorded() {
 }
 
 #[test]
+fn a_closure_observer_receives_the_same_calls_as_a_struct_observer() {
+    let mut recorder = Recorder::default();
+    let observed = run_optimizer(&mut recorder);
+    let mut seen = Vec::new();
+    let by_closure = run_optimizer(&mut |it: &TreeTciIteration<'_>| {
+        seen.push((it.iteration, it.max_bond_dim, it.error.to_bits()));
+    });
+    let expected: Vec<_> = recorder
+        .calls
+        .iter()
+        .map(|c| (c.iteration, c.max_bond_dim, c.error.to_bits()))
+        .collect();
+    assert_eq!(seen, expected);
+    assert_eq!(by_closure.result.ranks, observed.result.ranks);
+}
+
+#[test]
 fn evaluation_stats_never_decrease_and_stay_below_the_final_stats() {
     let mut recorder = Recorder::default();
     let run = run_optimizer(&mut recorder);
