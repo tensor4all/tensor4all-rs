@@ -3553,40 +3553,49 @@ fn patched_fourier_transform_uniform_on_lanes_item_sites_parity_and_validation()
     );
 }
 
-/// #1812: multi-axis `AxisOrder::Sequential` on lanes forwards `item_sites` to
-/// every pass and refuses a transformed site of any axis before the first pass.
-#[test]
-fn patched_fourier_transform_uniform_on_lanes_sequential_forwards_item_sites() {
-    let sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+/// Seven binary sites on one node: axes `[s0, s1]` and `[s2, s3]`, spectators
+/// `s4` and `s5`, and `s6`, which no patch projects. There is one patch per
+/// assignment of the sites at positions `fixed`; `value(i)` gives the dense
+/// entry at column-major position `i`.
+fn sequential_spectator_partition(
+    fixed: &[usize],
+    value: impl Fn(usize) -> f64,
+) -> (Vec<DynIndex>, Vec<Vec<DynIndex>>, PartitionedTreeTN<usize>) {
+    let sites: Vec<DynIndex> = (0..7).map(|_| DynIndex::new_dyn(2)).collect();
     let axes = vec![
         vec![sites[0].clone(), sites[1].clone()],
         vec![sites[2].clone(), sites[3].clone()],
     ];
-    let spec0 = sites[4].clone();
-    let spec1 = sites[5].clone();
-
-    let values: Vec<f64> = (0..(1usize << 6))
-        .map(|i| ((i * 7 % 11) as f64 + 1.0) * 0.125)
-        .collect();
+    let values: Vec<f64> = (0..(1usize << 7)).map(value).collect();
     let tensor = IdxTensor::from_dense(sites.clone(), values).unwrap();
     let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
     let full = SubDomainTreeTN::from_treetn(tree).unwrap();
-
-    let mut patches = Vec::new();
-    for b0 in 0..2 {
-        for s0 in 0..2 {
-            for s1 in 0..2 {
-                let proj = Projector::from_pairs([
-                    (sites[0].clone(), b0),
-                    (spec0.clone(), s0),
-                    (spec1.clone(), s1),
-                ])
-                .unwrap();
-                patches.push(full.project(&proj).unwrap().unwrap());
-            }
-        }
-    }
+    let patches = (0..1usize << fixed.len())
+        .map(|bits| {
+            let proj = Projector::from_pairs(
+                fixed
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &site)| (sites[site].clone(), (bits >> k) & 1)),
+            )
+            .unwrap();
+            full.project(&proj).unwrap().unwrap()
+        })
+        .collect();
     let state = PartitionedTreeTN::from_subdomains(patches).unwrap();
+    (sites, axes, state)
+}
+
+/// #1812: multi-axis `AxisOrder::Sequential` on lanes forwards `item_sites` to
+/// every pass and refuses a transformed site of any axis before the first pass.
+#[test]
+fn patched_fourier_transform_uniform_on_lanes_sequential_forwards_item_sites() {
+    let (sites, axes, state) =
+        sequential_spectator_partition(&[0, 4, 5], |i| ((i * 7 % 11) as f64 + 1.0) * 0.125);
+    let spec0 = sites[4].clone();
+    let spec1 = sites[5].clone();
+    // In the layout, but projected by no patch.
+    let unprojected = sites[6].clone();
     let uniform = UniformMergeRefineOptions {
         axis_order: AxisOrder::Sequential,
         ..Default::default()
@@ -3601,6 +3610,7 @@ fn patched_fourier_transform_uniform_on_lanes_sequential_forwards_item_sites() {
         None,
         Some(vec![spec0.clone()]),
         Some(vec![spec1.clone(), spec0.clone()]),
+        Some(vec![]),
     ];
     for n_lanes in [1usize, 2, 4] {
         for item_sites in &groupings {
@@ -3672,6 +3682,194 @@ fn patched_fourier_transform_uniform_on_lanes_sequential_forwards_item_sites() {
             } if *index == foreign
         ),
         "expected InvalidItemSites(foreign), got {err:?}"
+    );
+
+    // As on the fused path, an unknown site is reported before a transformed
+    // one, and a site no patch projects is refused too.
+    for (item_sites, expected) in [
+        (vec![foreign.clone(), sites[2].clone()], &foreign),
+        (vec![unprojected.clone()], &unprojected),
+    ] {
+        let err = patched_fourier_transform_uniform_on_lanes(
+            &mut lanes,
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &uniform,
+            Some(&item_sites),
+        )
+        .expect_err("an invalid item site must be rejected");
+        assert!(
+            matches!(
+                err,
+                QuanticsTransformError::Reconstruction {
+                    source: PartitionedTreeTNError::InvalidItemSites { ref index },
+                } if index == expected
+            ),
+            "expected InvalidItemSites({expected:?}) for {item_sites:?}, got {err:?}"
+        );
+    }
+}
+
+/// Volume-budget options for the `merge_budget_sites` tests of #1820.
+fn volume_budget_options(
+    axis_order: AxisOrder,
+    merge_budget_sites: Vec<DynIndex>,
+) -> UniformMergeRefineOptions<usize> {
+    use tensor4all_core::SvdTruncationPolicy;
+    use tensor4all_partitionedtreetn::reconstruction::MergeBudget;
+
+    let cutoff = 1.0e-10;
+    let policy = SvdTruncationPolicy::new(cutoff)
+        .with_squared_values()
+        .with_discarded_tail_sum();
+    UniformMergeRefineOptions {
+        truncation: TruncationOptions::default().with_svd_policy(policy),
+        merge_budget: MergeBudget::Volume {
+            cutoff,
+            reference_norm_squared: None,
+        },
+        merge_budget_sites: Some(merge_budget_sites),
+        axis_order,
+        ..Default::default()
+    }
+}
+
+/// Run the two-lane entry, and the serial entry when `item_sites` is `None`,
+/// and check that each returns an error that `expected` accepts.
+fn assert_uniform_entries_refuse(
+    state: &PartitionedTreeTN<usize>,
+    axes: &[Vec<DynIndex>],
+    uniform: &UniformMergeRefineOptions<usize>,
+    item_sites: Option<&[DynIndex]>,
+    expected: impl Fn(&PartitionedTreeTNError) -> bool,
+) {
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    let on_lanes = patched_fourier_transform_uniform_on_lanes(
+        &mut lanes,
+        state,
+        &0,
+        axes,
+        FourierOptions::forward(),
+        uniform,
+        item_sites,
+    )
+    .expect_err("the lane entry must refuse these options");
+    let mut errors = vec![on_lanes];
+    if item_sites.is_none() {
+        errors.push(
+            patched_fourier_transform_uniform(state, &0, axes, FourierOptions::forward(), uniform)
+                .expect_err("the serial entry must refuse these options"),
+        );
+    }
+    for err in errors {
+        match &err {
+            QuanticsTransformError::Reconstruction { source } if expected(source) => {}
+            _ => panic!(
+                "unexpected error for axis_order={:?}, merge_budget_sites={:?}, item_sites={item_sites:?}: {err:?}",
+                uniform.axis_order, uniform.merge_budget_sites
+            ),
+        }
+    }
+}
+
+fn is_not_spectator(site: &DynIndex) -> impl Fn(&PartitionedTreeTNError) -> bool + '_ {
+    move |err| matches!(err, PartitionedTreeTNError::ItemSitesNotSpectators { index } if index == site)
+}
+
+fn is_invalid_item_site(site: &DynIndex) -> impl Fn(&PartitionedTreeTNError) -> bool + '_ {
+    move |err| matches!(err, PartitionedTreeTNError::InvalidItemSites { index } if index == site)
+}
+
+/// #1820: multi-axis `AxisOrder::Sequential` refuses a `merge_budget_sites`
+/// site of any transformed axis before the first pass, with the error and in
+/// the order of checks of the fused path.
+#[test]
+fn patched_fourier_transform_uniform_sequential_refuses_transformed_merge_budget_sites() {
+    let (sites, axes, state) =
+        sequential_spectator_partition(&[0, 4, 5], |i| ((i * 7 % 11) as f64 + 1.0) * 0.125);
+    let spec0 = sites[4].clone();
+    let unprojected = sites[6].clone();
+    let foreign = DynIndex::new_dyn(2);
+
+    // Spectator budget sites run on both axis orders.
+    for axis_order in [AxisOrder::Fused, AxisOrder::Sequential] {
+        let result = patched_fourier_transform_uniform(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &volume_budget_options(axis_order, vec![spec0.clone()]),
+        )
+        .unwrap();
+        assert!(result.regions().next().is_some(), "{axis_order:?}");
+    }
+
+    for axis_order in [AxisOrder::Fused, AxisOrder::Sequential] {
+        // A site of either axis, the second one included, is refused.
+        for transformed in [&sites[0], &sites[2]] {
+            assert_uniform_entries_refuse(
+                &state,
+                &axes,
+                &volume_budget_options(axis_order, vec![spec0.clone(), transformed.clone()]),
+                None,
+                is_not_spectator(transformed),
+            );
+        }
+        // Every site is looked up before any is checked against the axes, and
+        // a site no patch projects is refused.
+        for (budget_sites, site) in [
+            (vec![sites[2].clone(), foreign.clone()], &foreign),
+            (vec![unprojected.clone()], &unprojected),
+        ] {
+            assert_uniform_entries_refuse(
+                &state,
+                &axes,
+                &volume_budget_options(axis_order, budget_sites),
+                None,
+                is_invalid_item_site(site),
+            );
+        }
+        // item_sites is checked before merge_budget_sites.
+        assert_uniform_entries_refuse(
+            &state,
+            &axes,
+            &volume_budget_options(axis_order, vec![sites[2].clone()]),
+            Some(std::slice::from_ref(&sites[3])),
+            is_not_spectator(&sites[3]),
+        );
+    }
+}
+
+/// #1820: when the first `AxisOrder::Sequential` pass drops every region, the
+/// later passes never run; a `merge_budget_sites` site of a later axis must
+/// still be refused rather than returning `Ok`. Every patch fixes `s2`, the
+/// first bit of the second axis, so the first pass alone accepts it.
+#[test]
+fn patched_fourier_transform_uniform_sequential_refuses_merge_budget_sites_after_early_return() {
+    let (sites, axes, zero) = sequential_spectator_partition(&[0, 2, 4, 5], |_| 0.0);
+    let early = patched_fourier_transform_uniform(
+        &zero,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &volume_budget_options(AxisOrder::Sequential, vec![sites[4].clone()]),
+    )
+    .unwrap();
+    assert!(
+        early.regions().next().is_none(),
+        "the first pass must return no regions for this case to reach the early return"
+    );
+    assert_uniform_entries_refuse(
+        &zero,
+        &axes,
+        &volume_budget_options(
+            AxisOrder::Sequential,
+            vec![sites[4].clone(), sites[2].clone()],
+        ),
+        None,
+        is_not_spectator(&sites[2]),
     );
 }
 
