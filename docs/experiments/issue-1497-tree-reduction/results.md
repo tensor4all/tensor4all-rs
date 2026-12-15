@@ -43,13 +43,15 @@ bit for bit.
 
 | Order | Lanes | Full QFT (s) | Peak memory (GiB) | `error_bound` | Compressions |
 |---|---:|---:|---:|---:|---:|
-| Sequential | 4 | 263.36 | 4.48 | 2.1704 | 660 |
-| Tree | 4 | 255.63 | 4.75 | 2.1550 | 660 |
-| Sequential | 1 | 470.02 | 2.95 | 2.1704 | 660 |
-| Tree | 1 | 481.05 | 3.19 | 2.1550 | 660 |
+| Sequential | 4 | 263.36 | 4.48 | 2.1704 | 799 |
+| Tree | 4 | 255.63 | 4.75 | 2.1550 | 799 |
+| Sequential | 1 | 470.02 | 2.95 | 2.1704 | 799 |
+| Tree | 1 | 481.05 | 3.19 | 2.1550 | 799 |
 
-The allowance (`absolute_tolerance`) is 2.3017 in every run. Tree is 2.9% faster on
-four lanes and 2.3% slower on one lane, with 0.24–0.27 GiB more peak memory.
+The allowance (`absolute_tolerance`) is 2.3017 in every run. Compressions is the
+transform's total, `MergeRefineReport::compressions` (660 of them at level 1).
+Tree is 2.9% faster on four lanes and 2.3% slower on one lane, with 0.24–0.27 GiB
+more peak memory.
 
 Within each order, both lane counts write the same output signature:
 
@@ -60,8 +62,9 @@ Within each order, both lane counts write the same output signature:
 
 Two more runs on four lanes print the wall time of every lane-pool round and of
 every job in it. The instrumentation is [`profiling-sequential.patch`](profiling-sequential.patch)
-(against `1eb0185b`) and [`profiling-tree.patch`](profiling-tree.patch) (against `c5ff1dcc`),
-and it is not part of any change. Full QFT in these runs: 262.05 s Sequential and
+(against `1eb0185b`) and [`profiling-tree.patch`](profiling-tree.patch) (against
+`1eb0185b` with `tree-reduction.patch` applied, the tree being `c5ff1dcc`), and it is
+not part of any change. Full QFT in these runs: 262.05 s Sequential and
 254.35 s Tree. Level 1 is the adaptive level (two candidate calls). The other levels
 have one output region and one large input parent.
 
@@ -74,7 +77,7 @@ have one output region and one large input parent.
 | 5 | 5 | 4 / 3 | 39.8 | 36.3 | 9.8, 10.0, 10.1, 9.9 | 12.0, 13.1, 11.3 |
 | 6 | 7 | 6 / 3 | 57.6 | 54.4 | 13.3, 8.2, 6.7, 13.1, 8.5, 7.8 | 14.5, 8.9, **31.1** |
 | 7 | 3 | 2 / 2 | 18.3 | 24.4 | 11.0, 7.3 | 17.1, 7.3 |
-| 1–7 | | | 236.9 | 228.7 | | |
+| 1–7 | | | 236.9 | 229.1 | | |
 
 Levels 8 to 12 have one item and take no time.
 
