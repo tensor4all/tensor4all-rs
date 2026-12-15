@@ -1040,18 +1040,7 @@ fn patched_fourier_transform_uniform_sequential_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    // Each pass sees only its own axis as transformed, so a later axis's site
-    // would pass the first pass's check. Refuse it here, before any pass runs.
-    if let Some(site) = item_sites
-        .into_iter()
-        .flatten()
-        .find(|site| selection.contains(site))
-    {
-        return Err(PartitionedTreeTNError::ItemSitesNotSpectators {
-            index: site.clone(),
-        }
-        .into());
-    }
+    refuse_transformed_item_sites(state, selection, item_sites)?;
     if uniform.output_regions_by_spectator.is_some() {
         return Err(PartitionedTreeTNError::InvalidOptions {
             operation: "schedule_merge_refine",
@@ -1203,6 +1192,48 @@ where
     total_error_bound += final_result.report().error_bound;
     final_result.set_error_bound(total_error_bound);
     Ok(final_result)
+}
+
+/// Refuse `item_sites` naming a site of any transformed axis, before the first
+/// per-axis pass of `AxisOrder::Sequential` runs. Each pass sees only its own
+/// axis as transformed, so a later axis's site would pass the first pass's
+/// check. The order of the checks follows the fused path: every site is first
+/// looked up in the layout (`InvalidItemSites`, `SiteIndexMismatch`), then
+/// checked against `selection` (`ItemSitesNotSpectators`). Whether every patch
+/// projects the sites is left to the first pass.
+fn refuse_transformed_item_sites<V>(
+    state: &PartitionedTreeTN<V>,
+    selection: &[DynIndex],
+    item_sites: Option<&[DynIndex]>,
+) -> Result<(), PartitionedTreeTNError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    let Some(sites) = item_sites else {
+        return Ok(());
+    };
+    let Some(patch) = state.values().next() else {
+        return Ok(());
+    };
+    let network = patch.data().site_index_network();
+    for site in sites {
+        let stored = network
+            .find_node_by_index(site)
+            .and_then(|node| network.site_space(node))
+            .and_then(|space| space.get(site))
+            .ok_or_else(|| PartitionedTreeTNError::InvalidItemSites {
+                index: site.clone(),
+            })?;
+        if stored.dim != site.dim {
+            return Err(PartitionedTreeTNError::SiteIndexMismatch);
+        }
+    }
+    match sites.iter().find(|site| selection.contains(site)) {
+        Some(site) => Err(PartitionedTreeTNError::ItemSitesNotSpectators {
+            index: site.clone(),
+        }),
+        None => Ok(()),
+    }
 }
 
 fn split_axis_selections_and_layouts(

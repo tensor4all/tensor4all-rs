@@ -3557,15 +3557,17 @@ fn patched_fourier_transform_uniform_on_lanes_item_sites_parity_and_validation()
 /// every pass and refuses a transformed site of any axis before the first pass.
 #[test]
 fn patched_fourier_transform_uniform_on_lanes_sequential_forwards_item_sites() {
-    let sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let sites: Vec<DynIndex> = (0..7).map(|_| DynIndex::new_dyn(2)).collect();
     let axes = vec![
         vec![sites[0].clone(), sites[1].clone()],
         vec![sites[2].clone(), sites[3].clone()],
     ];
     let spec0 = sites[4].clone();
     let spec1 = sites[5].clone();
+    // In the layout, but projected by no patch.
+    let unprojected = sites[6].clone();
 
-    let values: Vec<f64> = (0..(1usize << 6))
+    let values: Vec<f64> = (0..(1usize << 7))
         .map(|i| ((i * 7 % 11) as f64 + 1.0) * 0.125)
         .collect();
     let tensor = IdxTensor::from_dense(sites.clone(), values).unwrap();
@@ -3601,6 +3603,7 @@ fn patched_fourier_transform_uniform_on_lanes_sequential_forwards_item_sites() {
         None,
         Some(vec![spec0.clone()]),
         Some(vec![spec1.clone(), spec0.clone()]),
+        Some(vec![]),
     ];
     for n_lanes in [1usize, 2, 4] {
         for item_sites in &groupings {
@@ -3673,6 +3676,33 @@ fn patched_fourier_transform_uniform_on_lanes_sequential_forwards_item_sites() {
         ),
         "expected InvalidItemSites(foreign), got {err:?}"
     );
+
+    // As on the fused path, an unknown site is reported before a transformed
+    // one, and a site no patch projects is refused too.
+    for (item_sites, expected) in [
+        (vec![foreign.clone(), sites[2].clone()], &foreign),
+        (vec![unprojected.clone()], &unprojected),
+    ] {
+        let err = patched_fourier_transform_uniform_on_lanes(
+            &mut lanes,
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &uniform,
+            Some(&item_sites),
+        )
+        .expect_err("an invalid item site must be rejected");
+        assert!(
+            matches!(
+                err,
+                QuanticsTransformError::Reconstruction {
+                    source: PartitionedTreeTNError::InvalidItemSites { ref index },
+                } if index == expected
+            ),
+            "expected InvalidItemSites({expected:?}) for {item_sites:?}, got {err:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
