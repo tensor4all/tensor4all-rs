@@ -821,6 +821,13 @@ where
 /// - `uniform.merge_refine.output_depth` must be `None` or at least each
 ///   intermediate axis's maximum input prefix depth so intermediate passes
 ///   collapse to a single term per output region.
+/// - `uniform.merge_budget_sites` is checked against every transformed axis,
+///   not only the current pass's, before the first pass runs, with the errors
+///   and in the order of the fused path: an unknown site returns
+///   [`PartitionedTreeTNError::InvalidItemSites`], a transformed site
+///   [`PartitionedTreeTNError::ItemSitesNotSpectators`], and a site that no
+///   patch projects (checked by the first pass)
+///   [`PartitionedTreeTNError::InvalidItemSites`].
 ///
 /// # Errors
 ///
@@ -1040,7 +1047,10 @@ fn patched_fourier_transform_uniform_sequential_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    // Each pass sees only its own axis as transformed, so check both site
+    // lists against every axis here, in the fused path's order.
     refuse_transformed_item_sites(state, selection, item_sites)?;
+    refuse_transformed_item_sites(state, selection, uniform.merge_budget_sites.as_deref())?;
     if uniform.output_regions_by_spectator.is_some() {
         return Err(PartitionedTreeTNError::InvalidOptions {
             operation: "schedule_merge_refine",
@@ -1194,7 +1204,8 @@ where
     Ok(final_result)
 }
 
-/// Refuse `item_sites` naming a site of any transformed axis, before the first
+/// Refuse `item_sites` (or `merge_budget_sites`, which the fused path checks
+/// the same way) naming a site of any transformed axis, before the first
 /// per-axis pass of `AxisOrder::Sequential` runs. Each pass sees only its own
 /// axis as transformed, so a later axis's site would pass the first pass's
 /// check. The order of the checks follows the fused path: every site is first
