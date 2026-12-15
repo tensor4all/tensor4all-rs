@@ -1,4 +1,4 @@
-//! `replace_tensor`, the per-bond step of every sweep: connection-index check,
+//! `replace_tensor` and `replace_tensor_by_name`, the per-bond step of every sweep: connection-index check,
 //! site-space update (rewritten only when it changes), and sweep consistency.
 
 use super::super::TreeTN;
@@ -233,4 +233,48 @@ fn connect_rejects_stale_or_mismatched_bond_dimensions() {
     let n0 = tree.add_tensor(0, t0).unwrap();
     let n1 = tree.add_tensor(1, t1).unwrap();
     assert!(tree.connect(n0, &stale_bond, n1, &stale_bond).is_err());
+}
+
+#[test]
+fn replace_tensor_by_name_follows_replace_tensor() {
+    use crate::CanonicalizationOptions;
+
+    let (mut tree, sites) = chain(3);
+    tree.canonicalize_mut([2usize], CanonicalizationOptions::default())
+        .unwrap();
+    let node1 = tree.node_index(&1).unwrap();
+    let tensor = tree.tensor(node1).unwrap().clone();
+    assert_eq!(
+        tree.tensor_by_name(&1).unwrap().external_indices(),
+        tensor.external_indices()
+    );
+
+    // An unknown name changes nothing, gauge state included.
+    assert!(tree.tensor_by_name(&7).is_none());
+    assert!(tree
+        .replace_tensor_by_name(&7, tensor.clone())
+        .unwrap()
+        .is_none());
+    assert_eq!(tree.canonical_region(), &HashSet::from([2usize]));
+
+    // A missing connection index is refused, as by `replace_tensor`.
+    let right = tree
+        .bond_index(tree.edge_between(&1, &2).unwrap())
+        .unwrap()
+        .clone();
+    let bad = tensor
+        .replaceind(&right, &DynIndex::new_dyn(right.dim()))
+        .unwrap();
+    let error = tree.replace_tensor_by_name(&1, bad).unwrap_err();
+    assert!(matches!(error, TreeTNOperationError::InvalidGraph { .. }));
+    assert_eq!(tree.canonical_region(), &HashSet::from([2usize]));
+
+    // A node outside the canonical region clears the gauge state.
+    let old = tree
+        .replace_tensor_by_name(&1, tensor.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.external_indices(), tensor.external_indices());
+    assert!(tree.canonical_region().is_empty());
+    assert_site_space(&tree, 1, &[&sites[1]]);
 }
