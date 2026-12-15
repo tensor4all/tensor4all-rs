@@ -158,23 +158,30 @@ pub(crate) fn shift_mpo(
 
     let shift = u32::try_from(r)
         .map_err(|_| anyhow::anyhow!("number of sites {r} exceeds signed shift width"))?;
-    let n_max = 1i64
+    // The modulus is `2^r`. At `r == 63` that is not representable in `i64`
+    // (`1i64 << 63` wraps to `i64::MIN`), so normalize in `i128`.
+    let n_max = 1i128
         .checked_shl(shift)
-        .ok_or_else(|| anyhow::anyhow!("number of sites {r} exceeds signed shift width"))?;
+        .ok_or_else(|| anyhow::anyhow!("number of sites {r} exceeds shift width"))?;
+    let offset = i128::from(offset);
 
     // Normalize offset to [0, 2^R)
     let (nbc, offset_mod) = {
         let offset_mod = offset.rem_euclid(n_max);
         let nbc = (offset - offset_mod) / n_max;
-        (nbc, offset_mod as usize)
+        (nbc, offset_mod)
     };
+    let offset_mod = u64::try_from(offset_mod)
+        .map_err(|_| anyhow::anyhow!("number of sites {r} exceeds shift width"))?;
 
     // Convert offset to binary (big-endian: MSB first)
     // Site n contains bit 2^(R-1-n)
     // offset_bits[n] = bit at position (R-1-n)
     let mut offset_bits = try_vec_with_capacity::<usize>("shift offset bits", r)?;
     for n in 0..r {
-        offset_bits.push((offset_mod >> (r - 1 - n)) & 1);
+        let bit = (offset_mod >> (r - 1 - n)) & 1;
+        offset_bits
+            .push(usize::try_from(bit).map_err(|_| anyhow::anyhow!("shift offset bit width"))?);
     }
 
     let mut tensors =
