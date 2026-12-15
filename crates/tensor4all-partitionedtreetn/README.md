@@ -272,6 +272,10 @@ include the proved Fourier defect in `error_bound`. To include it, take
 `patched_fourier_transform` builds each axis from cores with a certified bound
 `eps_i >= ||A_i - F_i||_2` and charges `max(defect, max_i (2 eps_i + eps_i^2))`.
 That charge costs accuracy, so splits that pass by default can be rejected.
+`OperatorApplication::isometric_measured` instead measures `||A x||^2` per leaf
+and pass and charges `||A x - y||` itself, so `defect` only sets the
+amplification between product factors; a measurement over its memory limit
+falls back to the defect charge.
 An application error above the allowance is rejected.
 `schedule_merge_refine_product` applies several square factors pass by pass
 under either certified or isometric application. Several coordinate axes may be transformed in one synchronized level through
