@@ -728,8 +728,9 @@ negative and infinite defects are rejected; `patched_fourier_transform_uniform`
 rejects `OperatorApplication::Isometric` altogether, so it has no such path.
 The derivation is in `docs/design/fourier-mpo-error-bound.md`.
 Chen and Lindsey prove only an entrywise bound for the interpolant; the
-conversion to the operator norm (a factor `sqrt(2^R)`) and the bound on the LU
-compression are ours. No sampled defect is ever charged.
+conversion to the operator norm and the bound on the LU compression are ours.
+With the default options `eps` stays within a factor of about 100 of the true
+Frobenius distance up to `R = 70` and passes `1e-3` near `R = 56`. No sampled defect is ever charged.
 
 The distance of the whole transform from the exact DFT,
 `prod_i (1 + eps_i) - 1`, is a separate value from
@@ -737,11 +738,11 @@ The distance of the whole transform from the exact DFT,
 includes discretization error: both compare with the DFT on the same `2^R`
 grid, and whether that grid resolves the function, for example a
 low-temperature Fermi surface, is a separate question. The proved defect has a
-cost. With `eps ≈ 1.9e-10` at `R = 12`, `sqrt(defect)` is about `2e-5`, so each
+cost. With `eps ≈ 5.6e-11` at `R = 12`, `sqrt(defect)` is about `1e-5`, so each
 leaf is charged at least that fraction of its norm; at `rtol = 1e-4` a split
 into a few leaves that passes by default can then be rejected. On the explicit
 path an axis that cannot be certified (its bits are not monotone along the
-path, or the bound overflows by `R = 299`) is refused; the default does not
+path, or the bound overflows, from `R = 260`) is refused; the default does not
 ask for a certificate. `OperatorApplication::Certified` needs no such bound.
 `OperatorApplication::isometric_measured` with the same proved `defect` builds the
 same certified operators but charges each leaf its measured `||A x - y||`, so the
