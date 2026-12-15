@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 use tensor4all_core::{
-    conj_on_session, contract_pair_on_session, DynIndex, IdxTensor, IndexLike,
-    PairwiseContractionOptions, TensorConstructionLike,
+    contract_pair_on_session, DynIndex, IdxTensor, IndexLike, PairwiseContractionOptions,
+    TensorConstructionLike,
 };
 use tensor4all_tensorbackend::explicit::Session;
 
@@ -23,14 +23,14 @@ use super::{
 };
 use crate::error::{format_anyhow_error, LinearOperatorIndexApplyError, TreeTNOperationError};
 use crate::operator::linear_operator::LinearOperator;
-use crate::treetn::contraction::{ContractionMethod, IdentityNodes};
+use crate::treetn::contraction::ContractionMethod;
 use crate::TreeTN;
 
 const OPERATION: &str = "linear_operator_image_norm_squared_on_session";
 
 /// Bytes per entry assumed by the memory estimate: complex double precision,
 /// the larger of the two scalar kinds.
-const ENTRY_BYTES: usize = 16;
+const ENTRY_BYTES: u128 = 16;
 
 /// Compute `||A x||^2 = <x | A^H A | x>` for `operator` applied to `state`,
 /// without forming the image `A x`.
@@ -44,13 +44,16 @@ const ENTRY_BYTES: usize = 16;
 /// order, so the result is reproducible bit for bit on one host and build.
 ///
 /// Before contracting, the peak memory of that order is computed from the
-/// index dimensions, counting every live environment, twice each pairwise
-/// operand (for a possible transposed copy) and the result, at 16 bytes per
-/// entry. When it exceeds `memory_limit` bytes, nothing is contracted and the
-/// function returns `Ok(None)`.
+/// index dimensions, counting every live environment (including the
+/// siblings of a child being absorbed), twice each pairwise operand (for a
+/// possible transposed or conjugated copy) and the result, at 16 bytes per
+/// entry. The estimate is exact integer arithmetic; when it exceeds
+/// `memory_limit` bytes, including when it does not fit in `u128`, nothing is
+/// contracted and the function returns `Ok(None)`.
 ///
 /// The value is a floating-point contraction: its rounding error is not
-/// bounded here.
+/// bounded here. A negative rounding result (possible when `A x` is close to
+/// zero) is returned as `0.0`.
 ///
 /// # Arguments
 /// * `operator` - Operator `A`.
@@ -68,7 +71,7 @@ const ENTRY_BYTES: usize = 16;
 /// # Errors
 /// [`LinearOperatorIndexApplyError::BindIndices`] when the bindings are
 /// invalid, and [`LinearOperatorIndexApplyError::ApplyFailed`] when the
-/// operator does not fit the state, the estimate overflows `usize`, a
+/// operator does not fit the state, the state is not a connected tree, a
 /// contraction fails, or the result is not finite.
 ///
 /// # Examples
@@ -134,7 +137,6 @@ where
     let PreparedSessionApplication {
         full_operator,
         transformed_state,
-        identity_nodes,
         ..
     } = prepare_session_application(
         &rebound,
@@ -145,10 +147,11 @@ where
         session,
     )
     .map_err(|error: TreeTNOperationError| failed(anyhow::Error::new(error)))?;
-    let layers =
-        Layers::new(&full_operator, &transformed_state, &identity_nodes).map_err(failed)?;
+    let layers = Layers::new(&full_operator, &transformed_state).map_err(failed)?;
     let order = layers.order(&transformed_state).map_err(failed)?;
-    if layers.estimated_peak(&order).map_err(failed)? > memory_limit {
+    // `usize` always fits in `u128`; an estimate that overflows `u128` is
+    // `u128::MAX` and therefore refused too.
+    if layers.estimated_peak(&order).map_err(failed)? > memory_limit as u128 {
         return Ok(None);
     }
     let value = layers.contract(&order, session).map_err(failed)?;
@@ -168,9 +171,6 @@ struct Layers<V> {
     operator_bra: HashMap<V, IdxTensor>,
     /// `x` with fresh bonds and the fresh input indices, not yet conjugated.
     ket_bra: HashMap<V, IdxTensor>,
-    /// Nodes where the operator is the identity extension: their real,
-    /// structured tensors are their own conjugates.
-    identity: HashSet<V>,
 }
 
 /// The post-order traversal and each node's children, in a fixed order.
@@ -186,7 +186,6 @@ where
     fn new(
         operator: &LinearOperator<IdxTensor, V>,
         state: &TreeTN<IdxTensor, V>,
-        identity_nodes: &IdentityNodes<DynIndex, V>,
     ) -> anyhow::Result<Self> {
         let mpo = operator.mpo();
         // Fresh bonds for every layer, so no two layers share a bond.
@@ -199,7 +198,6 @@ where
             operator: HashMap::new(),
             operator_bra: HashMap::new(),
             ket_bra: HashMap::new(),
-            identity: identity_nodes.keys().cloned().collect(),
         };
         for name in state.node_names() {
             let tensor_of = |tn: &TreeTN<IdxTensor, V>, layer: &str| {
@@ -231,35 +229,54 @@ where
         Ok(layers)
     }
 
+    /// A post-order traversal from the smallest node name, with every
+    /// node's children sorted, so the order depends neither on the graph's
+    /// edge insertion order nor on the host. Refuses a state that is not a
+    /// connected tree: a traversal of one component would silently drop the
+    /// others.
     fn order(&self, state: &TreeTN<IdxTensor, V>) -> anyhow::Result<Order<V>> {
+        state
+            .validate_tree()
+            .map_err(|error| anyhow::anyhow!("{OPERATION}: the state is not a tree: {error}"))?;
         let root = state
             .node_names()
             .into_iter()
             .min()
             .ok_or_else(|| anyhow::anyhow!("{OPERATION}: empty state"))?;
         let network = state.site_index_network();
-        let post_order = network
-            .post_order_dfs(&root)
-            .ok_or_else(|| anyhow::anyhow!("{OPERATION}: root {root:?} not found"))?;
-        let mut parent: HashMap<V, V> = HashMap::new();
+        let mut children: HashMap<V, Vec<V>> = HashMap::new();
+        let mut seen = HashSet::from([root.clone()]);
         let mut stack = vec![root.clone()];
-        let mut seen = std::collections::HashSet::from([root]);
         while let Some(node) = stack.pop() {
-            let mut neighbors: Vec<V> = network.neighbors(&node).collect();
-            neighbors.sort();
-            for neighbor in neighbors {
-                if seen.insert(neighbor.clone()) {
-                    parent.insert(neighbor.clone(), node.clone());
-                    stack.push(neighbor);
+            let mut below: Vec<V> = network
+                .neighbors(&node)
+                .filter(|neighbor| !seen.contains(neighbor))
+                .collect();
+            below.sort();
+            for child in &below {
+                seen.insert(child.clone());
+                stack.push(child.clone());
+            }
+            children.insert(node, below);
+        }
+        let mut post_order = Vec::with_capacity(seen.len());
+        let mut pending = vec![(root, 0_usize)];
+        while let Some((node, next)) = pending.pop() {
+            match children.get(&node).and_then(|list| list.get(next)) {
+                Some(child) => {
+                    let child = child.clone();
+                    pending.push((node, next + 1));
+                    pending.push((child, 0));
                 }
+                None => post_order.push(node),
             }
         }
-        let mut children: HashMap<V, Vec<V>> = HashMap::new();
-        for (child, node) in parent {
-            children.entry(node).or_default().push(child);
-        }
-        for list in children.values_mut() {
-            list.sort();
+        if post_order.len() != state.node_count() {
+            anyhow::bail!(
+                "{OPERATION}: the traversal reached {} of {} nodes",
+                post_order.len(),
+                state.node_count()
+            );
         }
         Ok(Order {
             post_order,
@@ -277,82 +294,78 @@ where
         ])
     }
 
-    /// The peak memory of [`Self::contract`], replayed on index sets.
-    fn estimated_peak(&self, order: &Order<V>) -> anyhow::Result<usize> {
-        let mut envs: HashMap<V, (Vec<DynIndex>, usize)> = HashMap::new();
-        let mut live = 0_usize;
-        let mut peak = 0_usize;
-        for node in &order.post_order {
-            let ket = self
-                .ket
-                .get(node)
-                .ok_or_else(|| anyhow::anyhow!("{OPERATION}: missing tensor at node {node:?}"))?;
-            let mut current = ket.indices().to_vec();
-            let mut current_bytes = bytes(&current)?;
-            let mut operands: Vec<(Vec<DynIndex>, usize)> = Vec::new();
-            for child in order.children.get(node).into_iter().flatten() {
-                let env = envs
-                    .remove(child)
-                    .ok_or_else(|| anyhow::anyhow!("{OPERATION}: missing environment"))?;
-                // The child's environment leaves the live set as it is consumed.
-                live -= env.1;
-                operands.push(env);
-            }
-            for tensor in self.local(node)? {
-                let indices = tensor.indices().to_vec();
-                let size = bytes(&indices)?;
-                operands.push((indices, size));
-            }
-            for (indices, size) in operands {
-                let result = contracted(&current, &indices);
-                let result_bytes = bytes(&result)?;
-                let step = live
-                    .checked_add(2 * current_bytes)
-                    .and_then(|total| total.checked_add(2 * size))
-                    .and_then(|total| total.checked_add(result_bytes))
-                    .ok_or_else(|| anyhow::anyhow!("{OPERATION}: memory estimate overflows"))?;
-                peak = peak.max(step);
-                current = result;
-                current_bytes = result_bytes;
-            }
-            live = live
-                .checked_add(current_bytes)
-                .ok_or_else(|| anyhow::anyhow!("{OPERATION}: memory estimate overflows"))?;
-            envs.insert(node.clone(), (current, current_bytes));
-        }
-        Ok(peak)
+    /// The peak memory of [`Self::contract`] in bytes, replayed on index
+    /// sets: `u128::MAX` when it does not fit in `u128`.
+    fn estimated_peak(&self, order: &Order<V>) -> anyhow::Result<u128> {
+        Ok(self.checked_peak(order)?.unwrap_or(u128::MAX))
     }
 
+    /// [`Self::estimated_peak`], or `None` when a size overflows `u128`.
+    fn checked_peak(&self, order: &Order<V>) -> anyhow::Result<Option<u128>> {
+        let mut envs: HashMap<V, (Vec<DynIndex>, u128)> = HashMap::new();
+        let mut live = 0_u128;
+        let mut peak = 0_u128;
+        for node in &order.post_order {
+            let mut current = tensor_at(&self.ket, node)?.indices().to_vec();
+            let Some(mut current_bytes) = bytes(&current) else {
+                return Ok(None);
+            };
+            for child in order.children.get(node).into_iter().flatten() {
+                let (indices, size) = envs
+                    .remove(child)
+                    .ok_or_else(|| anyhow::anyhow!("{OPERATION}: missing environment"))?;
+                // This environment leaves the live set as it is absorbed;
+                // its later siblings are still live, as in `contract`.
+                live -= size;
+                let Some(next) = step(live, &current, current_bytes, &indices, size, &mut peak)
+                else {
+                    return Ok(None);
+                };
+                (current, current_bytes) = next;
+            }
+            for tensor in self.local(node)? {
+                let indices = tensor.indices();
+                let Some(size) = bytes(indices) else {
+                    return Ok(None);
+                };
+                let Some(next) = step(live, &current, current_bytes, indices, size, &mut peak)
+                else {
+                    return Ok(None);
+                };
+                (current, current_bytes) = next;
+            }
+            let Some(total) = live.checked_add(current_bytes) else {
+                return Ok(None);
+            };
+            live = total;
+            envs.insert(node.clone(), (current, current_bytes));
+        }
+        Ok(Some(peak))
+    }
+
+    /// Contract the four layers in `order`; see the module documentation.
     fn contract(&self, order: &Order<V>, session: &mut Session<'_>) -> anyhow::Result<f64> {
         let mut envs: HashMap<V, IdxTensor> = HashMap::new();
-        let pair = |session: &mut Session<'_>, lhs: &IdxTensor, rhs: &IdxTensor| {
-            contract_pair_on_session(session, lhs, rhs, PairwiseContractionOptions::new())
+        // Conjugation is an operand option of the pairwise contraction, which
+        // also covers structured payloads such as the identity extension and
+        // the bridge deltas of a partial operator.
+        let pair = |session: &mut Session<'_>, lhs: &IdxTensor, rhs: &IdxTensor, conj: bool| {
+            let options = PairwiseContractionOptions::new().with_rhs_conj(conj);
+            contract_pair_on_session(session, lhs, rhs, options)
                 .map_err(|error| anyhow::anyhow!("{OPERATION}: contraction failed: {error}"))
         };
         for node in &order.post_order {
-            let mut current = self
-                .ket
-                .get(node)
-                .ok_or_else(|| anyhow::anyhow!("{OPERATION}: missing tensor at node {node:?}"))?
-                .clone();
+            let mut current = tensor_at(&self.ket, node)?.clone();
             for child in order.children.get(node).into_iter().flatten() {
                 let env = envs
                     .remove(child)
                     .ok_or_else(|| anyhow::anyhow!("{OPERATION}: missing environment"))?;
-                current = pair(session, &current, &env)?;
+                current = pair(session, &current, &env, false)?;
             }
             let [operator, operator_bra, ket_bra] = self.local(node)?;
-            current = pair(session, &current, operator)?;
-            // The identity extension is real; the session conjugation would
-            // refuse its structured payload.
-            let operator_bra = if self.identity.contains(node) {
-                operator_bra.clone()
-            } else {
-                conjugate(session, operator_bra)?
-            };
-            current = pair(session, &current, &operator_bra)?;
-            let ket_bra = conjugate(session, ket_bra)?;
-            current = pair(session, &current, &ket_bra)?;
+            current = pair(session, &current, operator, false)?;
+            current = pair(session, &current, operator_bra, operator_bra.is_complex())?;
+            current = pair(session, &current, ket_bra, ket_bra.is_complex())?;
             envs.insert(node.clone(), current);
         }
         let root = order
@@ -362,22 +375,40 @@ where
         let total = envs
             .remove(root)
             .ok_or_else(|| anyhow::anyhow!("{OPERATION}: no root environment"))?;
+        if !envs.is_empty() {
+            anyhow::bail!(
+                "{OPERATION}: {} environments were not absorbed by the root",
+                envs.len()
+            );
+        }
         let value = total
             .to_scalar()
             .map_err(|error| anyhow::anyhow!("{OPERATION}: {error}"))?;
-        // <x|A^H A|x> is real; the imaginary part is rounding only.
-        Ok(value.real())
+        // <x|A^H A|x> is real and nonnegative; the imaginary part and a
+        // negative value near zero are rounding only.
+        Ok(value.real().max(0.0))
     }
 }
 
-/// The complex conjugate of `tensor`; a real tensor is its own conjugate.
-fn conjugate(session: &mut Session<'_>, tensor: &IdxTensor) -> anyhow::Result<IdxTensor> {
-    if tensor.is_complex() {
-        conj_on_session(session, tensor)
-            .map_err(|error| anyhow::anyhow!("{OPERATION}: conj failed: {error}"))
-    } else {
-        Ok(tensor.clone())
-    }
+/// One pairwise step of the estimate: the live environments, both operands
+/// twice and the result. Updates `peak` and returns the result's indices and
+/// bytes, or `None` on overflow.
+fn step(
+    live: u128,
+    current: &[DynIndex],
+    current_bytes: u128,
+    operand: &[DynIndex],
+    operand_bytes: u128,
+    peak: &mut u128,
+) -> Option<(Vec<DynIndex>, u128)> {
+    let result = contracted(current, operand);
+    let result_bytes = bytes(&result)?;
+    let total = live
+        .checked_add(current_bytes.checked_mul(2)?)?
+        .checked_add(operand_bytes.checked_mul(2)?)?
+        .checked_add(result_bytes)?;
+    *peak = (*peak).max(total);
+    Some((result, result_bytes))
 }
 
 fn tensor_at<'a, V: Hash + Eq + std::fmt::Debug>(
@@ -389,7 +420,7 @@ fn tensor_at<'a, V: Hash + Eq + std::fmt::Debug>(
         .ok_or_else(|| anyhow::anyhow!("{OPERATION}: missing tensor at node {node:?}"))
 }
 
-/// The indices left after contracting tensors on `lhs` and `rhs`.
+/// The indices left after contracting `lhs` with `rhs`.
 fn contracted(lhs: &[DynIndex], rhs: &[DynIndex]) -> Vec<DynIndex> {
     lhs.iter()
         .filter(|index| !rhs.iter().any(|other| index.is_contractable(other)))
@@ -401,12 +432,12 @@ fn contracted(lhs: &[DynIndex], rhs: &[DynIndex]) -> Vec<DynIndex> {
         .collect()
 }
 
-/// Bytes of a dense tensor on `indices` at [`ENTRY_BYTES`] per entry.
-fn bytes(indices: &[DynIndex]) -> anyhow::Result<usize> {
-    indices
-        .iter()
-        .try_fold(ENTRY_BYTES, |total, index| total.checked_mul(index.dim()))
-        .ok_or_else(|| anyhow::anyhow!("{OPERATION}: memory estimate overflows"))
+/// Bytes of a dense tensor over `indices`, or `None` when they overflow
+/// `u128`.
+fn bytes(indices: &[DynIndex]) -> Option<u128> {
+    indices.iter().try_fold(ENTRY_BYTES, |total, index| {
+        total.checked_mul(index.dim() as u128)
+    })
 }
 
 #[cfg(test)]

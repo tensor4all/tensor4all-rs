@@ -125,7 +125,10 @@ pub struct FourierOperatorErrorBound {
 /// charges none, so its `report().error_bound` excludes it; pass
 /// [`FourierOperatorErrorBound::defect`] to
 /// [`OperatorApplication::isometric_with_defect`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric_with_defect)
-/// to include it. The operators are built on `exec` exactly as the transform
+/// to include it, or to
+/// [`OperatorApplication::isometric_measured`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric_measured),
+/// which measures `||A x||^2` per leaf instead and uses the defect only for
+/// the amplification between axis factors. The operators are built on `exec` exactly as the transform
 /// builds them on that path on the same engine, so the values match the
 /// defect it charges. Each `eps_i`
 /// is proved, not sampled. The proof assumes IEEE binary64 arithmetic and
