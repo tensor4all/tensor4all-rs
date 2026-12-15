@@ -2200,3 +2200,24 @@ fn level1_frozen_singleton_is_still_compressed_under_volume_budget() {
     .expect("execute");
     assert_eq!(outcome.compression_attempts, 1);
 }
+
+#[test]
+fn multiterm_intermediate_judge_and_probe_share_one_predicate() {
+    // Every level above the final one passes multi-term regions through
+    // unjudged, and the volume-norm probe gate reads the same predicate, so a
+    // level can never be probed for a norm but left unjudged.
+    assert!(skips_multiterm_intermediate(true, 0, 3));
+    assert!(skips_multiterm_intermediate(true, 1, 3));
+    assert!(
+        !skips_multiterm_intermediate(true, 2, 3),
+        "the final level is judged"
+    );
+    assert!(
+        !skips_multiterm_intermediate(true, 0, 1),
+        "a single-level run judges its only level"
+    );
+    assert!(
+        !skips_multiterm_intermediate(false, 0, 3),
+        "without stop_at_output_regions every level is judged"
+    );
+}

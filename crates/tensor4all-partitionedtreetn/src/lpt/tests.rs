@@ -852,3 +852,43 @@ fn work_cost_weights_bonds_cubically_not_by_the_largest_bond() {
     );
     assert_eq!(dispatched[0].0, "medium");
 }
+
+#[test]
+fn work_cost_breaks_cubic_ties_by_parameter_count() {
+    // `param_count` is the documented tie-break: two trees with the same
+    // Σ D³ must rank by total tensor size, so equal-cost items are not ordered
+    // arbitrarily.
+    //
+    // Both chains carry one D=2 bond (Σ D³ = 8), so only the site dimensions
+    // differ: 2x2 sites give 2 * (2 * 2) = 8 parameters, 1x4 sites give
+    // 1 * 2 + 4 * 2 = 10.
+    let square_sites = [DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
+    let oblong_sites = [DynIndex::new_dyn(1), DynIndex::new_dyn(4)];
+    let chain = |sites: &[DynIndex]| make_chain_with_bonds(sites, &[2], 1.0);
+
+    let square_cost = WorkCost::of_subdomain(&chain(&square_sites));
+    let oblong_cost = WorkCost::of_subdomain(&chain(&oblong_sites));
+    assert_eq!(
+        square_cost.cubic_bond_cost, oblong_cost.cubic_bond_cost,
+        "the tie-break case must have equal cubic bond cost"
+    );
+    assert!(
+        oblong_cost > square_cost,
+        "equal Σ D³ must rank the wider parameter count higher"
+    );
+
+    let (dispatched, order) = reorder_for_lpt(
+        2,
+        vec![
+            ("square", chain(&square_sites)),
+            ("oblong", chain(&oblong_sites)),
+        ],
+        |(_, patch)| WorkCost::of_subdomain(patch),
+    );
+    assert_eq!(
+        order.expect("two items on two lanes are reordered"),
+        vec![1usize, 0],
+        "the tie-break decides the dispatch order"
+    );
+    assert_eq!(dispatched[0].0, "oblong");
+}

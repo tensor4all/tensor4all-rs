@@ -730,9 +730,12 @@ fn estimate_spectator_level_work<'a>(
 
 /// Estimated work items per lane a spectator batch packs before sealing it.
 ///
-/// LPT hides duration variance across patches only when every level hands each
-/// lane several independent jobs; with one or two jobs per lane a single
-/// straggler sets the barrier time at every level of every batch (#1794).
+/// The previous rule sealed a batch as soon as every level reached *one* job
+/// per lane, capped at `2 * lane_budget` items per level. With one job per lane
+/// LPT cannot hide duration variance and a single straggler sets the barrier
+/// time at every level of every batch (#1794). Two is the smallest target that
+/// gives LPT a second job to overlap the straggler with, and it keeps a batch
+/// small enough that the per-level transient tree set stays near `2 * L`.
 const SPECTATOR_BATCH_ITEMS_PER_LANE: usize = 2;
 
 /// Ceiling on a batch's accumulated estimated work per level, as a multiple of
@@ -775,6 +778,21 @@ fn next_spectator_batch_len(work_per_spectator: &[Vec<usize>], lane_budget: usiz
         count += 1;
     }
     count
+}
+
+/// Whether level `slot` (0-based) passes multi-term intermediate regions
+/// through unjudged under `stop_at_output_regions`.
+///
+/// Both the volume-norm probe gate and the region judge read this one
+/// predicate, so a level can never be probed for a norm but left unjudged (or
+/// the other way round): the probe canonicalizes the tree and would fail on a
+/// value the pass-through has to hand on intact (#1794).
+fn skips_multiterm_intermediate(
+    stop_at_output_regions: bool,
+    slot: usize,
+    output_depth: usize,
+) -> bool {
+    stop_at_output_regions && slot + 1 < output_depth
 }
 
 /// Validated Stage 0 operator-application mode for a uniform butterfly run.
@@ -3005,6 +3023,28 @@ where
         norm_sqs: Vec<Option<f64>>,
     }
 
+    /// One squared norm per live term, in `live_outcome_indices` order.
+    ///
+    /// Stage 1 and Stage 2 both need a norm for *every* live term; silently
+    /// dropping an unfilled one would shorten the vector and under-estimate the
+    /// term sum, which could certify a drop too eagerly. The inline butterfly
+    /// norm and the Stage-1 fan-out fill every live term, so a hole here is a
+    /// bug, not an input.
+    fn live_norm_sqs<V>(region: &RegionDropState<V>) -> Result<Vec<f64>>
+    where
+        V: Clone + Hash + Eq + Send + Sync + Debug,
+    {
+        region
+            .norm_sqs
+            .iter()
+            .map(|norm_sq| {
+                norm_sq.ok_or_else(|| PartitionedTreeTNError::LaneFanOut {
+                    message: "missing live term norm during volume-budget drop".to_string(),
+                })
+            })
+            .collect()
+    }
+
     let mut grouped: BTreeMap<OutputKey, Vec<ButterflyOutcome<V>>> = BTreeMap::new();
     for outcome in outcomes {
         grouped
@@ -3120,11 +3160,7 @@ where
     for (region_idx, region) in regions.iter_mut().enumerate() {
         // Every live term of a judged region holds a norm by now: it was either
         // cached inline by the butterfly job or filled in by the fan-out above.
-        let norm_sqs: Vec<f64> = region
-            .norm_sqs
-            .iter()
-            .filter_map(|norm_sq| *norm_sq)
-            .collect();
+        let norm_sqs = live_norm_sqs(region)?;
         match decide_stage1_drop(&norm_sqs, region.budget_squared, region.eps) {
             Stage1DropDecision::Drop(dropped_norm) => {
                 apply_region_drop(
@@ -3191,11 +3227,7 @@ where
             let cross_re = &pair_results[offset..offset + n_pairs];
             offset += n_pairs;
             let region = &mut regions[region_idx];
-            let norm_sqs: Vec<f64> = region
-                .norm_sqs
-                .iter()
-                .filter_map(|norm_sq| *norm_sq)
-                .collect();
+            let norm_sqs = live_norm_sqs(region)?;
             match decide_stage2_drop(
                 &norm_sqs,
                 cross_re,
@@ -4060,8 +4092,11 @@ where
                 // canonicalizes the tree and can fail (e.g. a non-finite value that
                 // the final merge would cancel), which the unjudged pass-through
                 // never did.
-                let skip_multiterm_intermediate =
-                    options.stop_at_output_regions && slot + 1 < plan.output_depth;
+                let skip_multiterm_intermediate = skips_multiterm_intermediate(
+                    options.stop_at_output_regions,
+                    slot,
+                    plan.output_depth,
+                );
                 let probe_volume_norm = volume_plan.is_some() && !skip_multiterm_intermediate;
                 let jobs = build_level_jobs(
                     std::mem::take(&mut batch_level),
