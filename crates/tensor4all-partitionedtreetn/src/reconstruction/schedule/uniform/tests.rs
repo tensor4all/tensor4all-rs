@@ -181,6 +181,7 @@ fn build_level_jobs_shares_sibling_subdomains_via_arc() {
         level,
         &geometry,
         1,
+        LevelSchedule::new(1, false, 1, 1),
         None,
         false,
         &OutputFilter::All,
@@ -224,7 +225,7 @@ fn dynamic_spectator_batch_packing_packs_more_small_spectators_than_full_rows_in
             .map(|s| {
                 estimate_spectator_level_work(
                     &geometry,
-                    depth,
+                    LevelSchedule::new(depth, false, depth, depth),
                     None,
                     false,
                     &tri_filter,
@@ -237,7 +238,7 @@ fn dynamic_spectator_batch_packing_packs_more_small_spectators_than_full_rows_in
             .map(|s| {
                 estimate_spectator_level_work(
                     &geometry,
-                    depth,
+                    LevelSchedule::new(depth, false, depth, depth),
                     None,
                     false,
                     &full_filter,
@@ -617,8 +618,15 @@ fn planned_job_budget_sums(
     level: &BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<usize>>>,
     plan: &MergeVolumePlan,
 ) -> Vec<(f64, usize)> {
-    let walk =
-        walk_planned_regions(geometry, 2, None, false, &OutputFilter::All, level).expect("walk");
+    let walk = walk_planned_regions(
+        geometry,
+        LevelSchedule::new(2, false, 2, 2),
+        None,
+        false,
+        &OutputFilter::All,
+        level,
+    )
+    .expect("walk");
     (0..2)
         .map(|slot| {
             let mut sum = 0.0_f64;
@@ -642,7 +650,7 @@ fn merge_volume_plan_splits_each_region_budget_over_its_parent_sibling_groups() 
     let global_budget_squared = 0.75;
     let plan = plan_merge_volume_budgets(
         &geometry,
-        2,
+        LevelSchedule::new(2, false, 2, 2),
         None,
         false,
         &OutputFilter::All,
@@ -696,7 +704,7 @@ fn merge_volume_plan_splits_each_budget_group_over_its_own_regions() {
     };
     let plan = plan_merge_volume_budgets(
         &geometry,
-        2,
+        LevelSchedule::new(2, false, 2, 2),
         None,
         false,
         &OutputFilter::All,
@@ -704,8 +712,15 @@ fn merge_volume_plan_splits_each_budget_group_over_its_own_regions() {
         &groups,
     )
     .expect("volume plan");
-    let walk =
-        walk_planned_regions(&geometry, 2, None, false, &OutputFilter::All, &level).expect("walk");
+    let walk = walk_planned_regions(
+        &geometry,
+        LevelSchedule::new(2, false, 2, 2),
+        None,
+        false,
+        &OutputFilter::All,
+        &level,
+    )
+    .expect("walk");
     for slot in 0..2 {
         let mut group_sums = [0.0_f64; 2];
         for region in &walk.planned_regions[slot] {
@@ -733,7 +748,7 @@ fn merge_volume_plan_measures_free_spectator_volume_beyond_64_binary_sites() {
     let (geometry, level) = two_bit_stage0_level(66);
     let plan = plan_merge_volume_budgets(
         &geometry,
-        2,
+        LevelSchedule::new(2, false, 2, 2),
         None,
         false,
         &OutputFilter::All,
@@ -1970,8 +1985,16 @@ fn volume_budget_variable_depth_tiling_shares_sum_to_one() {
 
     let total_budget_sq = 1.0e-8_f64;
     let groups = VolumeBudgetGroups::whole_output(1, total_budget_sq);
-    let plan = plan_merge_volume_budgets(&geometry, 5, None, true, &filter, &stage0_level, &groups)
-        .expect("volume plan");
+    let plan = plan_merge_volume_budgets(
+        &geometry,
+        LevelSchedule::new(5, false, 5, 5),
+        None,
+        true,
+        &filter,
+        &stage0_level,
+        &groups,
+    )
+    .expect("volume plan");
 
     // At the final level (slot 4), all 10 graded regions are present and their
     // volume-weighted budgets must equal `total_budget_sq * 2^(-depth)` and sum to `total_budget_sq`.
@@ -2100,7 +2123,7 @@ fn branch_child_keys_handles_deferred_anisotropic_guillotine_and_rejects_3d_pinw
             .map(|r| geometry.output_prefix(r).expect("prefix"))
             .collect();
 
-        let (lvl1, _) = branch_child_keys(
+        let (lvl1, _, _) = branch_child_keys(
             &geometry,
             &geometry.root_output(0),
             1,
@@ -2113,7 +2136,7 @@ fn branch_child_keys_handles_deferred_anisotropic_guillotine_and_rejects_3d_pinw
 
         let mut lvl2 = Vec::new();
         for key in &lvl1 {
-            let (children, _) =
+            let (children, _, _) =
                 branch_child_keys(&geometry, key, 2, None, Some(&wanted), true).expect("level 2");
             lvl2.extend(children);
         }
@@ -2169,8 +2192,17 @@ fn level1_frozen_singleton_is_still_compressed_under_volume_budget() {
     let wanted = vec![vec![(0usize, 0usize)]];
     let filter = OutputFilter::Uniform(wanted);
     let mut counters = MergeCounters::default();
-    let jobs = build_level_jobs(level, &geometry, 1, None, true, &filter, &mut counters)
-        .expect("level 1 jobs");
+    let jobs = build_level_jobs(
+        level,
+        &geometry,
+        1,
+        LevelSchedule::new(1, true, 0, 0),
+        None,
+        true,
+        &filter,
+        &mut counters,
+    )
+    .expect("level 1 jobs");
     assert_eq!(jobs.len(), 1);
     assert!(
         !jobs[0].is_output_frozen,
@@ -2265,4 +2297,262 @@ fn level_skip_flag_passes_multiterm_regions_through_the_volume_judge() {
         2,
         "a skipped level passes every term of a multi-term region through untouched"
     );
+}
+
+#[test]
+fn level_schedule_asymmetric_depths_and_edge_cases() {
+    // Deep-to-shallow: 8 > 3 => 5 pre-merge levels at output_cap = 0, then 1..=3.
+    let d2s = LevelSchedule::new(8, true, 8, 3);
+    assert_eq!(d2s.total_levels, 8);
+    assert_eq!(d2s.pre_merge_levels, 5);
+    assert_eq!(
+        (1..=d2s.total_levels)
+            .map(|l| d2s.output_cap(l))
+            .collect::<Vec<_>>(),
+        vec![0, 0, 0, 0, 0, 1, 2, 3]
+    );
+
+    // Shallow-to-deep: 3 < 8 => 3 levels with proportional multi-bit output cap.
+    let s2d = LevelSchedule::new(8, true, 3, 8);
+    assert_eq!(s2d.total_levels, 3);
+    assert_eq!(s2d.pre_merge_levels, 0);
+    assert_eq!(
+        (1..=s2d.total_levels)
+            .map(|l| s2d.output_cap(l))
+            .collect::<Vec<_>>(),
+        vec![3, 6, 8]
+    );
+
+    // Shallow-to-deep: 5 < 21 => 5 levels: 5, 9, 13, 17, 21.
+    let s2d_21 = LevelSchedule::new(21, true, 5, 21);
+    assert_eq!(s2d_21.total_levels, 5);
+    assert_eq!(
+        (1..=s2d_21.total_levels)
+            .map(|l| s2d_21.output_cap(l))
+            .collect::<Vec<_>>(),
+        vec![5, 9, 13, 17, 21]
+    );
+
+    // Degenerate no-merge case: input_depth = 0 < output_depth = 4 => 1 level at cap 4.
+    let zero_in = LevelSchedule::new(4, true, 0, 4);
+    assert_eq!(zero_in.total_levels, 1);
+    assert_eq!(zero_in.output_cap(1), 4);
+
+    // Uniform / equal depth / output_depth == 0 stay on the 1-bit-per-level schedule.
+    let eq = LevelSchedule::new(5, true, 5, 5);
+    assert_eq!(eq.total_levels, 5);
+    assert_eq!(
+        (1..=5).map(|l| eq.output_cap(l)).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+
+    // Equal depth < output_depth (e.g. 5 -> 5 with output_depth = 21) caps total_levels to 5.
+    let eq_capped = LevelSchedule::new(21, true, 5, 5);
+    assert_eq!(eq_capped.total_levels, 5);
+    assert_eq!(
+        (1..=5).map(|l| eq_capped.output_cap(l)).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+
+    let no_stop = LevelSchedule::new(8, false, 3, 8);
+    assert_eq!(no_stop.total_levels, 8);
+    assert_eq!(
+        (1..=8).map(|l| no_stop.output_cap(l)).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5, 6, 7, 8]
+    );
+
+    let zero_depth = LevelSchedule::new(0, true, 4, 0);
+    assert_eq!(zero_depth.total_levels, 0);
+}
+
+#[test]
+fn pre_merge_level1_passes_through_without_reprojection() {
+    let sites: Vec<DynIndex> = (0..2).map(|_| DynIndex::new_dyn(2)).collect();
+    let geometry = ScheduleGeometry::new(&sites, None).expect("geometry");
+    let root = geometry.root_output(0);
+    let mut level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<usize>>> =
+        BTreeMap::new();
+    level
+        .entry(root)
+        .or_default()
+        .insert(vec![(0, 0)], product_chain(&sites));
+
+    let wanted = vec![vec![(1usize, 0usize)], vec![(1usize, 1usize)]];
+    let filter = OutputFilter::Uniform(wanted);
+    let mut counters = MergeCounters::default();
+    let pre_merge_sched = LevelSchedule::new(3, true, 3, 1);
+    assert_eq!(pre_merge_sched.pre_merge_levels, 2);
+    assert_eq!(pre_merge_sched.first_refine_level(), 3);
+    let jobs = build_level_jobs(
+        level.clone(),
+        &geometry,
+        1,
+        pre_merge_sched,
+        None,
+        true,
+        &filter,
+        &mut counters,
+    )
+    .expect("pre-merge level 1 jobs");
+    assert_eq!(jobs.len(), 1);
+    assert!(
+        jobs[0].is_output_frozen,
+        "pre-merge level 1 (before first_refine_level) must mark root pass-through as frozen"
+    );
+
+    // Unsplit root target [OutputRegion::new(0, 0)] with pre_merge_levels >= 1 must
+    // still unfreeze at first_refine_level so MergeBudget::Volume compresses it once.
+    let unsplit_sched = LevelSchedule::new(3, true, 3, 0);
+    assert_eq!(unsplit_sched.pre_merge_levels, 3);
+    assert_eq!(unsplit_sched.first_refine_level(), 3);
+    let unsplit_filter = OutputFilter::Uniform(vec![vec![(0usize, 0usize)]]);
+    let jobs_pre = build_level_jobs(
+        level.clone(),
+        &geometry,
+        1,
+        unsplit_sched,
+        None,
+        true,
+        &unsplit_filter,
+        &mut counters,
+    )
+    .expect("unsplit pre-merge level 1");
+    assert!(jobs_pre[0].is_output_frozen);
+    let jobs_final = build_level_jobs(
+        level,
+        &geometry,
+        3,
+        unsplit_sched,
+        None,
+        true,
+        &unsplit_filter,
+        &mut counters,
+    )
+    .expect("unsplit final level");
+    assert!(
+        !jobs_final[0].is_output_frozen,
+        "unsplit root target must unfreeze at first_refine_level for Volume compression"
+    );
+}
+
+#[test]
+fn branch_child_keys_counts_exact_pruned_children_on_multibit_splits() {
+    let sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let geometry = ScheduleGeometry::new(&sites, None).expect("geometry");
+    let root = geometry.root_output(0);
+    // Full-coverage graded tiling of depth 6: 0 pruned children on a multi-bit split (output_cap = 6).
+    let mut full_graded = Vec::new();
+    for d in 2..=6 {
+        full_graded.push(vec![(d, 1usize)]);
+        full_graded.push(vec![(d, ((1usize << d) - 1) ^ 1usize)]);
+    }
+    full_graded.push(vec![(6, 0usize)]);
+    full_graded.push(vec![(6, (1usize << 6) - 1)]);
+    let (children, did_refine, pruned) =
+        branch_child_keys(&geometry, &root, 6, None, Some(&full_graded), true)
+            .expect("full graded");
+    assert!(did_refine);
+    assert_eq!(children.len(), full_graded.len());
+    assert_eq!(
+        pruned, 0,
+        "full-coverage multi-bit split must report 0 pruned children"
+    );
+
+    // Exclude one leaf: exactly 1 pruned child.
+    let partial: Vec<InputKey> = full_graded[1..].to_vec();
+    let (p_children, p_refined, p_pruned) =
+        branch_child_keys(&geometry, &root, 6, None, Some(&partial), true).expect("partial graded");
+    assert!(p_refined);
+    assert_eq!(p_children.len(), partial.len());
+    assert_eq!(
+        p_pruned, 1,
+        "excluding one target region must report exactly 1 pruned child"
+    );
+}
+
+#[test]
+fn asymmetric_depth_graded_scaling_levels_and_work_items() {
+    // Build a 1D graded dyadic tiling of depth `d_max` around both endpoints:
+    // depth-1..d_max shells on the 0-branch and 1-branch (2 * d_max target regions).
+    fn graded_1d_regions(d_max: usize) -> Vec<InputKey> {
+        let mut regions = Vec::with_capacity(2 * d_max);
+        // 0-side shells: 00..01 at depth 2..=d_max, plus 00..00 at depth d_max.
+        for d in 2..=d_max {
+            regions.push(vec![(d, 1usize)]);
+        }
+        regions.push(vec![(d_max, 0usize)]);
+        // 1-side shells: 11..10 at depth 2..=d_max, plus 11..11 at depth d_max.
+        for d in 2..=d_max {
+            let mask = (1usize << d) - 1;
+            regions.push(vec![(d, mask ^ 1usize)]);
+        }
+        regions.push(vec![(d_max, (1usize << d_max) - 1)]);
+        regions
+    }
+
+    for d_max in [16usize, 21usize] {
+        let d_u = 5usize;
+        let sites: Vec<DynIndex> = (0..d_max).map(|_| DynIndex::new_dyn(2)).collect();
+        let geometry = ScheduleGeometry::new(&sites, None).expect("geometry");
+
+        // 1. Shallow-to-deep: uniform input depth 5 -> graded output depth d_max.
+        let uniform_inputs: Vec<InputKey> = (0..(1usize << d_u)).map(|p| vec![(d_u, p)]).collect();
+        let graded_targets = graded_1d_regions(d_max);
+        let filter_s2d = OutputFilter::Uniform(graded_targets);
+        let sched_s2d = LevelSchedule::new(d_max, true, d_u, d_max);
+        assert_eq!(sched_s2d.total_levels, d_u);
+        let work_s2d = estimate_spectator_level_work(
+            &geometry,
+            sched_s2d,
+            None,
+            true,
+            &filter_s2d,
+            0,
+            uniform_inputs.iter(),
+        );
+        assert_eq!(
+            work_s2d.len(),
+            d_u,
+            "d_max={d_max}: zero post-merge slicing levels"
+        );
+        // At level l (1..=d_u), remaining input keys = 2^(d_u - l), and output patches <= 2 * d_max.
+        for (slot, &items) in work_s2d.iter().enumerate() {
+            let rem_inputs = 1usize << (d_u - (slot + 1));
+            let patches = items / rem_inputs;
+            assert!(
+                patches <= 2 * d_max,
+                "d_max={d_max} level {}: patches={patches} must stay O(d_max) <= {}",
+                slot + 1,
+                2 * d_max
+            );
+        }
+
+        // 2. Deep-to-shallow: graded input depth d_max -> uniform output depth 5.
+        let graded_inputs = graded_1d_regions(d_max);
+        let uniform_targets: Vec<InputKey> = (0..(1usize << d_u)).map(|p| vec![(d_u, p)]).collect();
+        let filter_d2s = OutputFilter::Uniform(uniform_targets);
+        let sched_d2s = LevelSchedule::new(d_max, true, d_max, d_u);
+        assert_eq!(sched_d2s.total_levels, d_max);
+        assert_eq!(sched_d2s.pre_merge_levels, d_max - d_u);
+        let work_d2s = estimate_spectator_level_work(
+            &geometry,
+            sched_d2s,
+            None,
+            true,
+            &filter_d2s,
+            0,
+            graded_inputs.iter(),
+        );
+        assert_eq!(work_d2s.len(), d_max);
+        // During pre-merge levels 0..(d_max - d_u), output stays at 1 root region per spectator,
+        // so work items <= graded_inputs.len() (never multiplied by 2^d_u = 32).
+        for (slot, &items) in work_d2s.iter().take(d_max - d_u).enumerate() {
+            assert!(
+                items <= graded_inputs.len(),
+                "d_max={d_max} pre-merge level {}: work={items} must stay at 1 output region (<= {})",
+                slot + 1,
+                graded_inputs.len()
+            );
+        }
+    }
 }

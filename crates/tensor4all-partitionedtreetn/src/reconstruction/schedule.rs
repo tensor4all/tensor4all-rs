@@ -3151,6 +3151,11 @@ impl MergeCounters {
         // INVARIANT: ScheduleGeometry::new accepts fewer than usize::BITS
         // selected bits, and child_keys only filters that split's binary grid.
         let pruned = (1usize << axes) - kept_children;
+        self.record_refinement_pruned(pruned)
+    }
+
+    /// Record a refinement with an already-counted number of pruned child branches.
+    fn record_refinement_pruned(&mut self, pruned: usize) -> Result<()> {
         self.refined_regions = checked_add(self.refined_regions, 1)?;
         self.pruned_regions = checked_add(self.pruned_regions, pruned)?;
         Ok(())
