@@ -778,8 +778,8 @@ fn lpt_grouped_item_sites_sums_work_cost_per_group() {
 }
 
 /// Build a bare chain of `sites.len()` nodes with the given internal bond
-/// dimensions and an empty projector; only the bond dimensions matter for
-/// `WorkCost`.
+/// dimensions and an empty projector. `bonds` sets `cubic_bond_cost`; `sites`
+/// and `bonds` together set `param_count`, the `WorkCost` tie-break.
 fn make_chain_with_bonds(
     sites: &[DynIndex],
     bonds: &[usize],

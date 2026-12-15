@@ -734,8 +734,8 @@ fn estimate_spectator_level_work<'a>(
 /// per lane, capped at `2 * lane_budget` items per level. With one job per lane
 /// LPT cannot hide duration variance and a single straggler sets the barrier
 /// time at every level of every batch (#1794). Two is the smallest target that
-/// gives LPT a second job to overlap the straggler with, and it keeps a batch
-/// small enough that the per-level transient tree set stays near `2 * L`.
+/// gives LPT a second job to overlap the straggler with. The ceiling below
+/// bounds a batch's accumulated estimated butterfly jobs per level.
 const SPECTATOR_BATCH_ITEMS_PER_LANE: usize = 2;
 
 /// Ceiling on a batch's accumulated estimated work per level, as a multiple of
@@ -783,9 +783,11 @@ fn next_spectator_batch_len(work_per_spectator: &[Vec<usize>], lane_budget: usiz
 /// Whether level `slot` (0-based) passes multi-term intermediate regions
 /// through unjudged under `stop_at_output_regions`.
 ///
-/// Both the volume-norm probe gate and the region judge read this one
-/// predicate, so a level can never be probed for a norm but left unjudged (or
-/// the other way round): the probe canonicalizes the tree and would fail on a
+/// The probe gate computes this once per level and passes the result to
+/// `drop_negligible_regions_on_lanes`. A region is either passed through
+/// untouched or judged; on a skipped level only its multi-term regions skip the
+/// probe, so a judged single-term region still gets its norm from the Stage-1
+/// fan-out. A probe on a pass-through tree would canonicalize it and fail on a
 /// value the pass-through has to hand on intact (#1794).
 fn skips_multiterm_intermediate(
     stop_at_output_regions: bool,
@@ -3025,12 +3027,13 @@ where
 
     /// One squared norm per live term, in `live_outcome_indices` order.
     ///
-    /// Stage 1 and Stage 2 both need a norm for *every* live term; silently
+    /// Stage 1 and Stage 2 both need a norm for *every* live term: silently
     /// dropping an unfilled one would shorten the vector and under-estimate the
     /// term sum, which could certify a drop too eagerly. The inline butterfly
     /// norm and the Stage-1 fan-out fill every live term, so a hole here is a
-    /// bug, not an input.
-    fn live_norm_sqs<V>(region: &RegionDropState<V>) -> Result<Vec<f64>>
+    /// bug; debug builds catch it, and a hole degrades to the exact-sum
+    /// fallback instead of a wrong drop.
+    fn live_norm_sqs<V>(region: &RegionDropState<V>) -> Vec<f64>
     where
         V: Clone + Hash + Eq + Send + Sync + Debug,
     {
@@ -3038,11 +3041,19 @@ where
             .norm_sqs
             .iter()
             .map(|norm_sq| {
-                norm_sq.ok_or_else(|| PartitionedTreeTNError::LaneFanOut {
-                    message: "missing live term norm during volume-budget drop".to_string(),
-                })
+                debug_assert!(
+                    norm_sq.is_some(),
+                    "live term without a norm at the drop judge"
+                );
+                norm_sq.unwrap_or(f64::INFINITY)
             })
             .collect()
+    }
+
+    /// Whether this region is passed through unjudged on a skipped level: a
+    /// multi-term intermediate region is, a single-term one is still judged.
+    fn region_is_skipped(skip_multiterm_intermediate: bool, live_count: usize) -> bool {
+        skip_multiterm_intermediate && live_count > 1
     }
 
     let mut grouped: BTreeMap<OutputKey, Vec<ButterflyOutcome<V>>> = BTreeMap::new();
@@ -3076,7 +3087,7 @@ where
             region_jobs,
             |(mut outcomes, budget_squared), session| {
                 let live_count = outcomes.iter().filter(|o| o.value.is_some()).count();
-                if !(skip_multiterm_intermediate && live_count > 1) {
+                if !region_is_skipped(skip_multiterm_intermediate, live_count) {
                     drop_negligible_region_on_session(
                         &mut outcomes,
                         budget_squared,
@@ -3101,7 +3112,7 @@ where
     let mut term_jobs: Vec<(usize, usize, WorkCost, SubDomainTreeTN<V>)> = Vec::new();
     for (region_idx, region) in regions.iter_mut().enumerate() {
         let live_count = region.outcomes.iter().filter(|o| o.value.is_some()).count();
-        if skip_multiterm_intermediate && live_count > 1 {
+        if region_is_skipped(skip_multiterm_intermediate, live_count) {
             continue;
         }
         for outcome_idx in 0..region.outcomes.len() {
@@ -3160,7 +3171,7 @@ where
     for (region_idx, region) in regions.iter_mut().enumerate() {
         // Every live term of a judged region holds a norm by now: it was either
         // cached inline by the butterfly job or filled in by the fan-out above.
-        let norm_sqs = live_norm_sqs(region)?;
+        let norm_sqs = live_norm_sqs(region);
         match decide_stage1_drop(&norm_sqs, region.budget_squared, region.eps) {
             Stage1DropDecision::Drop(dropped_norm) => {
                 apply_region_drop(
@@ -3227,7 +3238,7 @@ where
             let cross_re = &pair_results[offset..offset + n_pairs];
             offset += n_pairs;
             let region = &mut regions[region_idx];
-            let norm_sqs = live_norm_sqs(region)?;
+            let norm_sqs = live_norm_sqs(region);
             match decide_stage2_drop(
                 &norm_sqs,
                 cross_re,

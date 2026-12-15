@@ -2202,7 +2202,7 @@ fn level1_frozen_singleton_is_still_compressed_under_volume_budget() {
 }
 
 #[test]
-fn multiterm_intermediate_judge_and_probe_share_one_predicate() {
+fn level_skip_predicate_truth_table() {
     // Every level above the final one passes multi-term regions through
     // unjudged, and the volume-norm probe gate reads the same predicate, so a
     // level can never be probed for a norm but left unjudged.
@@ -2219,5 +2219,50 @@ fn multiterm_intermediate_judge_and_probe_share_one_predicate() {
     assert!(
         !skips_multiterm_intermediate(false, 0, 3),
         "without stop_at_output_regions every level is judged"
+    );
+}
+
+#[test]
+fn level_skip_flag_passes_multiterm_regions_through_the_volume_judge() {
+    // The judge honours the level's `skip_multiterm_intermediate` flag: the same
+    // two-term negligible region is dropped when the flag is clear and handed on
+    // intact when it is set.
+    let site = DynIndex::new_dyn(2);
+    let region = OutputKey {
+        spectator: 0,
+        prefix: vec![(1, 0)],
+    };
+    let outcomes = || {
+        vec![
+            butterfly_outcome(&region, 0, &site, [0.0, 1.0e-8]),
+            butterfly_outcome(&region, 1, &site, [0.0, 1.0e-8]),
+        ]
+    };
+    let volume = MergeVolumePlan {
+        level_budgets_squared: vec![1.0e-12],
+        region_budgets_squared: vec![[(region.clone(), 1.0e-12)].into_iter().collect()],
+        planned_regions: vec![[region.clone()].into_iter().collect()],
+        planned_parent_inputs: FxHashMap::default(),
+    };
+    let options = UniformMergeRefineOptions::<usize>::default();
+    let mut lanes =
+        TenferroLanes::new((0..2).map(|_| CpuEngine::serial()).collect()).expect("two lanes");
+
+    let judged =
+        drop_negligible_regions_on_lanes(&mut lanes, outcomes(), &volume, 0, false, &options)
+            .expect("judged level");
+    assert_eq!(
+        judged.iter().filter(|o| o.value.is_some()).count(),
+        0,
+        "the judged two-term region drops as negligible"
+    );
+
+    let skipped =
+        drop_negligible_regions_on_lanes(&mut lanes, outcomes(), &volume, 0, true, &options)
+            .expect("skipped level");
+    assert_eq!(
+        skipped.iter().filter(|o| o.value.is_some()).count(),
+        2,
+        "a skipped level passes every term of a multi-term region through untouched"
     );
 }
