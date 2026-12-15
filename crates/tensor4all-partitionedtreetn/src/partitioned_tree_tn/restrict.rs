@@ -4,8 +4,8 @@ use std::fmt::Debug;
 use std::hash::Hash;
 
 use super::{
-    ensure_covered, ensure_disjoint_from_derived, intersect_coverages, projector_covered_by,
-    validate_coverage, PartitionedTreeTN,
+    ensure_covered, ensure_disjoint_from_derived, intersect_coverages,
+    projector_covered_by_disjoint, validate_coverage, PartitionedTreeTN,
 };
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::projector::Projector;
@@ -147,7 +147,7 @@ where
             }
         }
 
-        let selects_all = projector_covered_by(&Projector::new(), selection);
+        let selects_all = projector_covered_by_disjoint(selection);
         let coverage = if self.coverage().is_none() && selects_all {
             None
         } else {

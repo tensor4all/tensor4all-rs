@@ -8,8 +8,8 @@ use hataori_tenferro::TenferroLanes;
 
 use super::lanes_map::run_in_lanes_lpt;
 use super::{
-    ensure_covered, intersect_coverages, projector_covered_by, refine_coverage, validate_coverage,
-    PartitionedTreeTN,
+    ensure_covered, intersect_coverages, projector_covered_by_disjoint, refine_coverage,
+    validate_coverage, PartitionedTreeTN,
 };
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::lpt::WorkCost;
@@ -306,7 +306,7 @@ where
 
         let projected_patches = self.project_pairs_on_lanes(selection, lanes)?;
 
-        let selects_all = projector_covered_by(&Projector::new(), selection);
+        let selects_all = projector_covered_by_disjoint(selection);
         let coverage = if self.coverage().is_none() && selects_all {
             None
         } else {
