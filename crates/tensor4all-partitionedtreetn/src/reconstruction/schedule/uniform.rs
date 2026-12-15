@@ -316,6 +316,7 @@ pub enum MergeBudget {
 /// assert_eq!(options.merge_budget, MergeBudget::Norm);
 /// assert!(options.output_regions_by_spectator.is_none());
 /// assert!(options.tolerance.is_none());
+/// assert!(options.max_parallel_merges.is_none());
 /// ```
 #[derive(Debug, Clone)]
 pub struct UniformMergeRefineOptions<V> {
@@ -480,6 +481,26 @@ pub struct UniformMergeRefineOptions<V> {
     /// supplied operator and reject [`AxisOrder::Sequential`] with
     /// [`PartitionedTreeTNError::InvalidOptions`].
     pub axis_order: AxisOrder,
+    /// Maximum simultaneous butterfly-level jobs on scheduler lanes, default
+    /// `None` (all supplied lanes, today's behavior).
+    ///
+    /// The bound covers every lane fan-out after Stage 0: the butterfly merge
+    /// jobs of each level, and under [`MergeBudget::Volume`] the drop judge's
+    /// term-norm, pairwise inner-product and exact-sum fallback jobs. Set a
+    /// smaller nonzero value to fit concurrent merge workspaces into the
+    /// caller's memory budget; a value at or above the lane count changes
+    /// nothing. Stage 0 leaf applications are bounded separately by
+    /// [`MergeRefineOptions::max_parallel_leaf_applications`], because a leaf
+    /// application and a merge have different memory profiles, so the two
+    /// caps compose: neither bounds the other's jobs.
+    ///
+    /// The cap changes only how many jobs run at once, never which jobs run or
+    /// in which order their results combine, so results are bit-for-bit
+    /// identical for every value. The serial entries
+    /// ([`schedule_merge_refine_uniform`] and the patched-Fourier front end
+    /// without lanes) run one job at a time and ignore it. Under
+    /// [`AxisOrder::Sequential`] every per-axis pass applies the same bound.
+    pub max_parallel_merges: Option<NonZeroUsize>,
 }
 
 impl<V> Default for UniformMergeRefineOptions<V> {
@@ -495,6 +516,7 @@ impl<V> Default for UniformMergeRefineOptions<V> {
             stop_at_output_regions: false,
             tolerance: None,
             axis_order: AxisOrder::Fused,
+            max_parallel_merges: None,
         }
     }
 }
@@ -3284,7 +3306,7 @@ where
         let term_results = run_jobs_on_lanes_lpt(
             lanes,
             term_jobs,
-            None,
+            options.max_parallel_merges,
             |(_, _, cost, _)| *cost,
             |(region_idx, position, _, mut value), session| {
                 let norm_sq = finite(value.norm_squared_on_session(session)?)?;
@@ -3338,7 +3360,7 @@ where
         let pair_results = run_jobs_on_lanes_lpt(
             lanes,
             pair_jobs,
-            None,
+            options.max_parallel_merges,
             |&(region_idx, i, j)| {
                 let region = &regions[region_idx];
                 region.term_costs[i].add(region.term_costs[j])
@@ -3404,7 +3426,7 @@ where
         let fallback_norms = run_jobs_on_lanes_lpt(
             lanes,
             fallback_regions.clone(),
-            None,
+            options.max_parallel_merges,
             |&region_idx| {
                 regions[region_idx]
                     .term_costs
@@ -3883,14 +3905,14 @@ where
 /// # Examples
 ///
 /// ```
-/// use std::collections::HashMap;
+/// use std::{collections::HashMap, num::NonZeroUsize};
 /// use hataori_tenferro::TenferroLanes;
 /// use tenferro_cpu::CpuEngine;
 /// use tensor4all_core::{DynIndex, IdxTensor};
 /// use tensor4all_partitionedtreetn::{
 ///     reconstruction::{
-///         schedule_merge_refine_uniform_on_lanes, ReconstructionTarget, SubsetOperatorOptions,
-///         UniformMergeRefineOptions,
+///         schedule_merge_refine_uniform_on_lanes, MergeRefineResult, ReconstructionTarget,
+///         SubsetOperatorOptions, UniformMergeRefineOptions,
 ///     },
 ///     PartitionedTreeTN, Projector, SubDomainTreeTN,
 /// };
@@ -3923,19 +3945,39 @@ where
 /// let operator = LinearOperator::new(mpo, input_mapping, output_mapping)?;
 /// let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()])?;
 ///
-/// let result = schedule_merge_refine_uniform_on_lanes(
-///     &mut lanes,
-///     &preimage,
-///     &0,
-///     &operator,
-///     std::slice::from_ref(&site),
-///     &SubsetOperatorOptions { unitary: true },
-///     &UniformMergeRefineOptions::default(),
-///     None,
-/// )?;
+/// let mut run = |options: &UniformMergeRefineOptions<usize>| {
+///     schedule_merge_refine_uniform_on_lanes(
+///         &mut lanes,
+///         &preimage,
+///         &0,
+///         &operator,
+///         std::slice::from_ref(&site),
+///         &SubsetOperatorOptions { unitary: true },
+///         options,
+///         None,
+///     )
+/// };
+/// let result = run(&UniformMergeRefineOptions::default())?;
 /// assert_eq!(result.report().stopped_regions, 0);
 /// assert_eq!(result.report().region_count, 2);
 /// assert_eq!(result.report().error_bound, 0.0);
+///
+/// // One butterfly merge at a time: the same tensors, bit for bit.
+/// let capped = run(&UniformMergeRefineOptions {
+///     max_parallel_merges: NonZeroUsize::new(1),
+///     ..Default::default()
+/// })?;
+/// let dense = |result: &MergeRefineResult<usize>| -> Result<Vec<Vec<f64>>, Box<dyn std::error::Error>> {
+///     let mut values = Vec::new();
+///     for (_, terms) in result.regions() {
+///         for term in terms {
+///             values.push(term.data().to_dense()?.dense_host_values::<f64>()?);
+///         }
+///     }
+///     Ok(values)
+/// };
+/// assert_eq!(dense(&capped)?, dense(&result)?);
+/// assert_eq!(format!("{:?}", capped.report()), format!("{:?}", result.report()));
 /// assert!((result.into_partition()?.norm()? - 5.0).abs() < 1e-12);
 /// # Ok(())
 /// # }
@@ -4302,7 +4344,7 @@ where
                 let outcomes: Vec<ButterflyOutcome<V>> = run_jobs_on_lanes_lpt(
                     lanes,
                     level_groups,
-                    None,
+                    options.max_parallel_merges,
                     |group| {
                         group.iter().fold(WorkCost::ZERO, |acc, (job, _)| {
                             acc.add(WorkCost::sum_subdomains(job.siblings.iter()))

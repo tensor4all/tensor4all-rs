@@ -63,5 +63,6 @@ mod subset_operator_isometric_measured;
 mod sum_engine;
 mod summaries;
 mod truncate_budget_sites;
+mod uniform_max_parallel_merges;
 mod uniform_merge_budget_sites;
 mod uniform_merge_refine;
