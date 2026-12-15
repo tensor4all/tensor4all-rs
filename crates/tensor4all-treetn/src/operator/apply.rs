@@ -2326,5 +2326,8 @@ where
     }
 }
 
+mod image_norm;
+pub use image_norm::linear_operator_image_norm_squared_on_session;
+
 #[cfg(test)]
 mod tests;
