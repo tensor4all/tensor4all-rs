@@ -140,8 +140,8 @@ pub struct FourierOperatorErrorBound {
 /// (a factor `sqrt(2^R)`), the rounding analysis and the bound on the LU
 /// compression are ours. The derivation is in
 /// `docs/design/fourier-mpo-error-bound.md`. The values grow with `R`: with the
-/// default options `eps` is about `6.5e-11` at `R = 10` and `1.8e-8` at
-/// `R = 20`, and it stops being informative near `R = 35`.
+/// default options `eps` is about `2.2e-11` at `R = 10` and `1.4e-9` at
+/// `R = 20`, and it stays below `1e-3` up to about `R = 56`.
 ///
 /// # Errors
 ///
@@ -149,7 +149,8 @@ pub struct FourierOperatorErrorBound {
 /// `options.normalize == false`, an axis with fewer than two bits, an axis
 /// whose bound cannot be certified (from `R = 260` bits the unnormalized Gram
 /// environments of the proof overflow `f64`, while `eps` itself is still only
-/// about `1e27`), or axes whose finite bounds combine to a value that is not
+/// about `1.7e28` at `R = 259`, the largest certified size), or axes whose
+/// finite bounds combine to a value that is not
 /// finite (for example twelve axes of 250 bits: each `eps_i` is about `7e26`,
 /// and `prod_i (1 + eps_i) - 1` overflows); [`QuanticsTransformError::InaccurateTrigonometry`] when the
 /// platform `cos` or `sin` misses `4u` at an argument the cores use;

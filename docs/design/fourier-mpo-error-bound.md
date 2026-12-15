@@ -853,7 +853,8 @@ understates how far `eps` is above the operator norm.
   site. Once their entries pass about `1e154`, the squared modulus used for
   their rounding bounds overflows, and `certified_fourier_cores` refuses: from
   `R = 260`, against `R = 254` before #1798 (the earlier version of this note
-  said 299). `eps` is about `1e27` there.
+  said 299). `eps` is `1.7e28` at `R = 259`, the largest size that is
+  certified (`6.7e26` at `R = 250`).
 
 The conclusion that Level 0 can use the compressed MPO (bond 13–14), at a few
 times the uncompressed `eps` and without bond 26, now holds up to about
