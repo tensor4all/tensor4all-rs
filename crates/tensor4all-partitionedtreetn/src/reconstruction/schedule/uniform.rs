@@ -611,12 +611,18 @@ impl LevelSchedule {
         max_target_output_depth: usize,
     ) -> Self {
         let effective_input_depth = max_input_depth.min(output_depth);
-        if !stop_at_output_regions
-            || output_depth == 0
-            || effective_input_depth == max_target_output_depth
-        {
+        if !stop_at_output_regions || output_depth == 0 {
             return Self {
                 total_levels: output_depth,
+                pre_merge_levels: 0,
+                effective_input_depth,
+                max_target_output_depth,
+                asymmetric_stop_at: false,
+            };
+        }
+        if effective_input_depth == max_target_output_depth {
+            return Self {
+                total_levels: effective_input_depth.max(1).min(output_depth),
                 pre_merge_levels: 0,
                 effective_input_depth,
                 max_target_output_depth,
@@ -642,6 +648,12 @@ impl LevelSchedule {
         }
     }
 
+    /// 1-based level index at which output refinement begins (or the final
+    /// level when `max_target_output_depth == 0`).
+    fn first_refine_level(&self) -> usize {
+        (self.pre_merge_levels + 1).min(self.total_levels)
+    }
+
     /// Output prefix depth cap for 1-based `level_index` (`1..=self.total_levels`).
     fn output_cap(&self, level_index: usize) -> usize {
         if !self.asymmetric_stop_at {
@@ -662,8 +674,9 @@ impl LevelSchedule {
 
 /// Expand `region` into its child output keys at `level_index`.
 ///
-/// Returns `(children, split_axis_count)` where `split_axis_count` is the
-/// number of axes that split for `region` (used for refinement accounting).
+/// Returns `(children, did_refine, pruned_children)` where `did_refine` is
+/// `true` when `region` split along at least one axis and `pruned_children` is
+/// the exact count of discarded child branches (for refinement accounting).
 ///
 /// In filter mode (`stop_at_output_regions == false`), every axis with an
 /// available output bit at `level_index` (and within `output_split_depth`, when
@@ -684,18 +697,18 @@ fn branch_child_keys(
     output_split_depth: Option<usize>,
     wanted: Option<&[InputKey]>,
     stop_at_output_regions: bool,
-) -> Result<(Vec<OutputKey>, usize)> {
+) -> Result<(Vec<OutputKey>, bool, usize)> {
     if stop_at_output_regions && output_cap == 0 {
         let Some(targets) = wanted else {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), false, 0));
         };
         if !targets
             .iter()
             .any(|target| super::prefixes_overlap(&region.prefix, target))
         {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), false, 0));
         }
-        return Ok((vec![region.clone()], 0));
+        return Ok((vec![region.clone()], false, 0));
     }
     let eligible_axes: Vec<usize> = geometry
         .axes
@@ -721,21 +734,30 @@ fn branch_child_keys(
             wanted,
             (usize::MAX, "max_work_items"),
         )?;
-        return Ok((children, eligible_axes.len()));
+        let did_refine = !eligible_axes.is_empty();
+        // INVARIANT: ScheduleGeometry::new accepts fewer than usize::BITS
+        // selected bits, and child_keys only filters that split's binary grid.
+        let pruned = if did_refine {
+            (1usize << eligible_axes.len()) - children.len()
+        } else {
+            0
+        };
+        return Ok((children, did_refine, pruned));
     }
     let Some(targets) = wanted else {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), false, 0));
     };
     if !targets
         .iter()
         .any(|target| super::prefixes_overlap(&region.prefix, target))
     {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), false, 0));
     }
 
     let mut pending = vec![region.clone()];
     let mut finished = Vec::new();
-    let mut max_split_axes = 0usize;
+    let mut did_refine = false;
+    let mut pruned = 0usize;
     while let Some(current) = pending.pop() {
         let overlapping: Vec<&InputKey> = targets
             .iter()
@@ -768,14 +790,8 @@ fn branch_child_keys(
                 wanted,
                 (usize::MAX, "max_work_items"),
             )?;
-            let depth_gain: usize = current
-                .prefix
-                .iter()
-                .zip(&region.prefix)
-                .map(|(&(d, _), &(d0, _))| d.saturating_sub(d0))
-                .sum::<usize>()
-                + 1;
-            max_split_axes = max_split_axes.max(depth_gain);
+            did_refine = true;
+            pruned = checked_add(pruned, 2usize.saturating_sub(children.len()))?;
             // Push in reverse so `pop()` visits children in canonical order.
             for child in children.into_iter().rev() {
                 pending.push(child);
@@ -798,7 +814,7 @@ fn branch_child_keys(
             finished.push(current);
         }
     }
-    Ok((finished, max_split_axes))
+    Ok((finished, did_refine, pruned))
 }
 
 /// Estimate the number of live butterfly work items at each level
@@ -820,7 +836,7 @@ fn estimate_spectator_level_work<'a>(
         let output_cap = level_schedule.output_cap(level_index);
         let mut next_keys = Vec::new();
         for key in &keys {
-            if let Ok((children, _)) = branch_child_keys(
+            if let Ok((children, _, _)) = branch_child_keys(
                 geometry,
                 key,
                 output_cap,
@@ -1334,7 +1350,7 @@ where
             let output_cap = level_schedule.output_cap(slot + 1);
             let mut next_keys = Vec::new();
             for key in &keys {
-                let (children, _) = branch_child_keys(
+                let (children, _, _) = branch_child_keys(
                     geometry,
                     key,
                     output_cap,
@@ -2605,13 +2621,13 @@ where
     })
 }
 
-// INVARIANT: private helper taking level_index and output_cap separately for pre-merge pass-through.
+// INVARIANT: private helper taking level_index and level_schedule for output_cap and first_refine_level.
 #[allow(clippy::too_many_arguments)]
 fn build_level_jobs<V>(
     level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>>,
     geometry: &ScheduleGeometry,
     level_index: usize,
-    output_cap: usize,
+    level_schedule: LevelSchedule,
     output_split_depth: Option<usize>,
     stop_at_output_regions: bool,
     filter: &OutputFilter,
@@ -2620,10 +2636,12 @@ fn build_level_jobs<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    let output_cap = level_schedule.output_cap(level_index);
+    let first_refine_level = level_schedule.first_refine_level();
     let mut jobs = Vec::new();
     for (region, items) in level {
         let wanted = filter.wanted_for(region.spectator);
-        let (child_keys, split_axes) = branch_child_keys(
+        let (child_keys, did_refine, pruned) = branch_child_keys(
             geometry,
             &region,
             output_cap,
@@ -2631,8 +2649,8 @@ where
             wanted,
             stop_at_output_regions,
         )?;
-        if split_axes > 0 {
-            counters.record_refinement(split_axes, child_keys.len())?;
+        if did_refine {
+            counters.record_refinement_pruned(pruned)?;
         }
 
         // Group sibling input items by their parent input key. Because `items`
@@ -2652,9 +2670,8 @@ where
             .collect();
 
         for child_key in child_keys {
-            let is_output_frozen = stop_at_output_regions
-                && (output_cap == 0 || level_index > 1)
-                && child_key == region;
+            let is_output_frozen =
+                stop_at_output_regions && level_index != first_refine_level && child_key == region;
             let child_projector = geometry.output_projector(&child_key)?;
             for (parent_input, siblings) in &shared_inputs {
                 jobs.push(ButterflyJob {
@@ -4231,7 +4248,6 @@ where
                 work_items_per_level.iter_mut().enumerate().skip(1)
             {
                 let slot = level_index - 1;
-                let output_cap = level_schedule.output_cap(level_index);
                 // Intermediate multi-term regions are passed through unjudged, so
                 // they must not be probed for a volume norm either: measuring one
                 // canonicalizes the tree and can fail (e.g. a non-finite value that
@@ -4247,7 +4263,7 @@ where
                     std::mem::take(&mut batch_level),
                     &plan.geometry,
                     level_index,
-                    output_cap,
+                    level_schedule,
                     options.merge_refine.output_split_depth,
                     options.stop_at_output_regions,
                     &plan.filter,

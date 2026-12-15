@@ -784,7 +784,7 @@ fn asymmetric_depth_stop_at_output_regions_parity_and_structure() {
             "norm_exact",
             MergeBudget::Norm,
             OperatorApplication::Exact,
-            trunc.clone(),
+            trunc,
             None,
             1.0e-12,
         ),
@@ -795,7 +795,7 @@ fn asymmetric_depth_stop_at_output_regions_parity_and_structure() {
                 reference_norm_squared: None,
             },
             OperatorApplication::Exact,
-            trunc.clone(),
+            trunc,
             None,
             1.0e-12,
         ),
@@ -824,7 +824,7 @@ fn asymmetric_depth_stop_at_output_regions_parity_and_structure() {
                     ..Default::default()
                 },
                 merge_budget,
-                truncation: truncation.clone(),
+                truncation,
                 tolerance,
                 stop_at_output_regions: true,
                 ..Default::default()
@@ -853,11 +853,11 @@ fn asymmetric_depth_stop_at_output_regions_parity_and_structure() {
                 "{mode_name} L={lane_count} d2s levels.len"
             );
             // Pre-merge levels 1..=5 keep 1 output region per spectator (never 8x).
-            for level_idx in 1..=5 {
+            for (offset, &work) in rep_d2s.work_items_per_level[1..=5].iter().enumerate() {
+                let level_idx = offset + 1;
                 assert!(
-                    rep_d2s.work_items_per_level[level_idx] <= n_spec * graded_8.len(),
-                    "{mode_name} L={lane_count} d2s pre-merge level {level_idx}: work={} > {}",
-                    rep_d2s.work_items_per_level[level_idx],
+                    work <= n_spec * graded_8.len(),
+                    "{mode_name} L={lane_count} d2s pre-merge level {level_idx}: work={work} > {}",
                     n_spec * graded_8.len()
                 );
             }
@@ -878,7 +878,7 @@ fn asymmetric_depth_stop_at_output_regions_parity_and_structure() {
                     ..Default::default()
                 },
                 merge_budget,
-                truncation: truncation.clone(),
+                truncation,
                 tolerance,
                 stop_at_output_regions: true,
                 ..Default::default()
@@ -907,6 +907,10 @@ fn asymmetric_depth_stop_at_output_regions_parity_and_structure() {
                 rep_s2d.region_count,
                 n_spec * graded_8.len(),
                 "{mode_name} L={lane_count} s2d region_count"
+            );
+            assert_eq!(
+                rep_s2d.pruned_regions, 0,
+                "{mode_name} L={lane_count} s2d full-coverage must report 0 pruned regions"
             );
             let part_s2d = res_s2d.into_partition().expect("s2d part");
             let actual_s2d = partition_to_dense(&part_s2d, &rev_all_sites);

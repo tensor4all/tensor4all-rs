@@ -181,7 +181,7 @@ fn build_level_jobs_shares_sibling_subdomains_via_arc() {
         level,
         &geometry,
         1,
-        1,
+        LevelSchedule::new(1, false, 1, 1),
         None,
         false,
         &OutputFilter::All,
@@ -2123,7 +2123,7 @@ fn branch_child_keys_handles_deferred_anisotropic_guillotine_and_rejects_3d_pinw
             .map(|r| geometry.output_prefix(r).expect("prefix"))
             .collect();
 
-        let (lvl1, _) = branch_child_keys(
+        let (lvl1, _, _) = branch_child_keys(
             &geometry,
             &geometry.root_output(0),
             1,
@@ -2136,7 +2136,7 @@ fn branch_child_keys_handles_deferred_anisotropic_guillotine_and_rejects_3d_pinw
 
         let mut lvl2 = Vec::new();
         for key in &lvl1 {
-            let (children, _) =
+            let (children, _, _) =
                 branch_child_keys(&geometry, key, 2, None, Some(&wanted), true).expect("level 2");
             lvl2.extend(children);
         }
@@ -2192,8 +2192,17 @@ fn level1_frozen_singleton_is_still_compressed_under_volume_budget() {
     let wanted = vec![vec![(0usize, 0usize)]];
     let filter = OutputFilter::Uniform(wanted);
     let mut counters = MergeCounters::default();
-    let jobs = build_level_jobs(level, &geometry, 1, 1, None, true, &filter, &mut counters)
-        .expect("level 1 jobs");
+    let jobs = build_level_jobs(
+        level,
+        &geometry,
+        1,
+        LevelSchedule::new(1, true, 0, 0),
+        None,
+        true,
+        &filter,
+        &mut counters,
+    )
+    .expect("level 1 jobs");
     assert_eq!(jobs.len(), 1);
     assert!(
         !jobs[0].is_output_frozen,
@@ -2337,6 +2346,14 @@ fn level_schedule_asymmetric_depths_and_edge_cases() {
         vec![1, 2, 3, 4, 5]
     );
 
+    // Equal depth < output_depth (e.g. 5 -> 5 with output_depth = 21) caps total_levels to 5.
+    let eq_capped = LevelSchedule::new(21, true, 5, 5);
+    assert_eq!(eq_capped.total_levels, 5);
+    assert_eq!(
+        (1..=5).map(|l| eq_capped.output_cap(l)).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+
     let no_stop = LevelSchedule::new(8, false, 3, 8);
     assert_eq!(no_stop.total_levels, 8);
     assert_eq!(
@@ -2363,12 +2380,93 @@ fn pre_merge_level1_passes_through_without_reprojection() {
     let wanted = vec![vec![(1usize, 0usize)], vec![(1usize, 1usize)]];
     let filter = OutputFilter::Uniform(wanted);
     let mut counters = MergeCounters::default();
-    let jobs = build_level_jobs(level, &geometry, 1, 0, None, true, &filter, &mut counters)
-        .expect("pre-merge level 1 jobs");
+    let pre_merge_sched = LevelSchedule::new(3, true, 3, 1);
+    assert_eq!(pre_merge_sched.pre_merge_levels, 2);
+    assert_eq!(pre_merge_sched.first_refine_level(), 3);
+    let jobs = build_level_jobs(
+        level.clone(),
+        &geometry,
+        1,
+        pre_merge_sched,
+        None,
+        true,
+        &filter,
+        &mut counters,
+    )
+    .expect("pre-merge level 1 jobs");
     assert_eq!(jobs.len(), 1);
     assert!(
         jobs[0].is_output_frozen,
-        "pre-merge level 1 (output_cap == 0) must mark root pass-through as frozen"
+        "pre-merge level 1 (before first_refine_level) must mark root pass-through as frozen"
+    );
+
+    // Unsplit root target [OutputRegion::new(0, 0)] with pre_merge_levels >= 1 must
+    // still unfreeze at first_refine_level so MergeBudget::Volume compresses it once.
+    let unsplit_sched = LevelSchedule::new(3, true, 3, 0);
+    assert_eq!(unsplit_sched.pre_merge_levels, 3);
+    assert_eq!(unsplit_sched.first_refine_level(), 3);
+    let unsplit_filter = OutputFilter::Uniform(vec![vec![(0usize, 0usize)]]);
+    let jobs_pre = build_level_jobs(
+        level.clone(),
+        &geometry,
+        1,
+        unsplit_sched,
+        None,
+        true,
+        &unsplit_filter,
+        &mut counters,
+    )
+    .expect("unsplit pre-merge level 1");
+    assert!(jobs_pre[0].is_output_frozen);
+    let jobs_final = build_level_jobs(
+        level,
+        &geometry,
+        3,
+        unsplit_sched,
+        None,
+        true,
+        &unsplit_filter,
+        &mut counters,
+    )
+    .expect("unsplit final level");
+    assert!(
+        !jobs_final[0].is_output_frozen,
+        "unsplit root target must unfreeze at first_refine_level for Volume compression"
+    );
+}
+
+#[test]
+fn branch_child_keys_counts_exact_pruned_children_on_multibit_splits() {
+    let sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let geometry = ScheduleGeometry::new(&sites, None).expect("geometry");
+    let root = geometry.root_output(0);
+    // Full-coverage graded tiling of depth 6: 0 pruned children on a multi-bit split (output_cap = 6).
+    let mut full_graded = Vec::new();
+    for d in 2..=6 {
+        full_graded.push(vec![(d, 1usize)]);
+        full_graded.push(vec![(d, ((1usize << d) - 1) ^ 1usize)]);
+    }
+    full_graded.push(vec![(6, 0usize)]);
+    full_graded.push(vec![(6, (1usize << 6) - 1)]);
+    let (children, did_refine, pruned) =
+        branch_child_keys(&geometry, &root, 6, None, Some(&full_graded), true)
+            .expect("full graded");
+    assert!(did_refine);
+    assert_eq!(children.len(), full_graded.len());
+    assert_eq!(
+        pruned, 0,
+        "full-coverage multi-bit split must report 0 pruned children"
+    );
+
+    // Exclude one leaf: exactly 1 pruned child.
+    let partial: Vec<InputKey> = full_graded[1..].to_vec();
+    let (p_children, p_refined, p_pruned) =
+        branch_child_keys(&geometry, &root, 6, None, Some(&partial), true).expect("partial graded");
+    assert!(p_refined);
+    assert_eq!(p_children.len(), partial.len());
+    assert_eq!(
+        p_pruned, 1,
+        "excluding one target region must report exactly 1 pruned child"
     );
 }
 
