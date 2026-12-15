@@ -247,10 +247,10 @@ fn dynamic_spectator_batch_packing_packs_more_small_spectators_than_full_rows_in
             })
             .collect();
 
-        // With 16 lanes, triangular-tip rows pack strictly more spectators than
+        // With 4 lanes, triangular-tip rows pack strictly more spectators than
         // full rows even when the active input axis is split to full depth.
-        let tri_batch = next_spectator_batch_len(&tri_work, 16);
-        let full_batch = next_spectator_batch_len(&full_work, 16);
+        let tri_batch = next_spectator_batch_len(&tri_work, 4);
+        let full_batch = next_spectator_batch_len(&full_work, 4);
         assert!(
             tri_batch > full_batch,
             "{label}: expected triangular tip batch ({tri_batch}) > full batch ({full_batch}); tri_work={tri_work:?}, full_work={full_work:?}"
@@ -272,11 +272,12 @@ fn dynamic_spectator_batch_packing_packs_more_small_spectators_than_full_rows_in
         );
     }
 
-    // Reversed-direction pin: at lane_budget = 4, smaller uniform rows ([2, 2])
-    // pack more spectators (2) than a heavy leading row ([8, 8]) (1).
+    // Reversed-direction pin: at lane_budget = 4 (target 8 items per level),
+    // smaller uniform rows ([2, 2]) pack more spectators (all three, 6 items
+    // per level) than a heavy leading row ([8, 8]) (1).
     assert_eq!(
         next_spectator_batch_len(&[vec![2, 2], vec![2, 2], vec![2, 2]], 4),
-        2
+        3
     );
     assert_eq!(next_spectator_batch_len(&[vec![8, 8], vec![1, 1]], 4), 1);
 
@@ -300,6 +301,26 @@ fn dynamic_spectator_batch_packing_packs_more_small_spectators_than_full_rows_in
 
     // Empty pending list returns 0.
     assert_eq!(next_spectator_batch_len(&[], 16), 0);
+}
+
+#[test]
+fn spectator_batch_packs_past_the_old_two_lane_cap_until_every_level_reaches_target() {
+    // At lane_budget = 4 the old rule capped a level at `2 * L = 8` accumulated
+    // items and sealed the batch as soon as every level held `L = 4`. A
+    // spectator whose levels are uneven therefore blocked every following
+    // spectator, leaving one or two butterfly jobs per lane at each level of
+    // every batch and a straggler tail per level (#1794).
+
+    // Level 1 is far over the old 8-item cap but level 0 is under the target,
+    // so the batch keeps packing: 2 spectators instead of the old 1.
+    let uneven = vec![vec![2, 5, 5], vec![2, 5, 5]];
+    assert_eq!(next_spectator_batch_len(&uneven, 4), 2);
+
+    // The widened ceiling still seals a batch: a second [2, 9] row would push
+    // level 1 to 18, above the 4 * L = 16 ceiling, while level 0 (4) is still
+    // below the target, so the batch stays 1 long.
+    let ceiling = vec![vec![2, 9], vec![2, 9], vec![2, 9]];
+    assert_eq!(next_spectator_batch_len(&ceiling, 4), 1);
 }
 
 #[test]
@@ -752,6 +773,7 @@ fn butterfly_outcome(
         compression_attempts: 1,
         compressions: 0,
         residual: 0.0,
+        norm_squared: None,
         dropped_region_norm: None,
     }
 }
@@ -832,6 +854,7 @@ fn butterfly_outcome_c64(
         compression_attempts: 1,
         compressions: 0,
         residual: 0.0,
+        norm_squared: None,
         dropped_region_norm: None,
     }
 }
@@ -1105,6 +1128,7 @@ fn volume_region_drop_on_lanes_matches_serial_and_never_enters_global_backend() 
                 compression_attempts: 1,
                 compressions: 0,
                 residual: 0.0,
+                norm_squared: None,
                 dropped_region_norm: None,
             })
             .collect()
@@ -1140,6 +1164,7 @@ fn volume_region_drop_on_lanes_matches_serial_and_never_enters_global_backend() 
                 compression_attempts: o.compression_attempts,
                 compressions: o.compressions,
                 residual: o.residual,
+                norm_squared: o.norm_squared,
                 dropped_region_norm: o.dropped_region_norm,
             });
     }
@@ -1188,6 +1213,233 @@ fn volume_region_drop_on_lanes_matches_serial_and_never_enters_global_backend() 
     }
 }
 
+/// Copy one outcome so the same executed batch can be judged twice: with the
+/// squared norms the butterfly jobs stored inline and with them stripped.
+fn copy_butterfly_outcome(outcome: &ButterflyOutcome<usize>) -> ButterflyOutcome<usize> {
+    ButterflyOutcome {
+        child_key: outcome.child_key.clone(),
+        parent_input: outcome.parent_input.clone(),
+        value: outcome.value.clone(),
+        projections: outcome.projections,
+        additions: outcome.additions,
+        max_transient_bond_dim: outcome.max_transient_bond_dim,
+        compression_attempts: outcome.compression_attempts,
+        compressions: outcome.compressions,
+        residual: outcome.residual,
+        norm_squared: outcome.norm_squared,
+        dropped_region_norm: outcome.dropped_region_norm,
+    }
+}
+
+#[test]
+fn volume_butterfly_jobs_store_inline_norm_squared_and_skip_the_stage1_lane_fanout() {
+    let sites: Vec<DynIndex> = (0..3).map(|_| DynIndex::new_dyn(2)).collect();
+    let region = |spectator: usize| OutputKey {
+        spectator,
+        prefix: vec![(1, 0)],
+    };
+    let child_projector = Projector::from_pairs([(sites[0].clone(), 0usize)]).expect("projector");
+    let options = UniformMergeRefineOptions::<usize> {
+        merge_budget: MergeBudget::Volume {
+            cutoff: 1.0e-12,
+            reference_norm_squared: Some(1.0),
+        },
+        ..Default::default()
+    };
+    let make_job = |spectator: usize, parent: usize| ButterflyJob {
+        child_key: region(spectator),
+        child_projector: child_projector.clone(),
+        parent_input: vec![(1, parent)],
+        siblings: Arc::from(vec![
+            make_chain_subdomain(&sites, 3, 11 + spectator as u64, 1.0),
+            make_chain_subdomain(&sites, 3, 23 + spectator as u64, 0.5),
+        ]) as Arc<[SubDomainTreeTN<usize>]>,
+        is_output_frozen: false,
+    };
+
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let mut outcomes: Vec<ButterflyOutcome<usize>> = Vec::new();
+    for &(spectator, parent) in &[(0usize, 0usize), (0, 1), (1, 0), (1, 1)] {
+        let outcome = execute_butterfly_job_on_session(
+            make_job(spectator, parent),
+            &0,
+            &options,
+            MergeBudgetMode::Volume {
+                budget_squared: 1.0e-12,
+            },
+            true,
+            &mut session,
+        )
+        .expect("volume butterfly job");
+        // The job measured the squared norm of its own truncated tree, so the
+        // volume drop judge never has to measure it again on a lane.
+        let mut probe = outcome.value.clone().expect("live region");
+        let expected = probe
+            .norm_squared_on_session(&mut session)
+            .expect("independent norm");
+        let stored = outcome.norm_squared.expect("inline norm");
+        assert!((stored - expected).abs() <= 1.0e-12 * expected.max(1.0));
+        outcomes.push(outcome);
+    }
+
+    // A non-volume budget asks for no norm, so the job stores none.
+    let exact = execute_butterfly_job_on_session(
+        make_job(2, 0),
+        &0,
+        &options,
+        MergeBudgetMode::Exact,
+        true,
+        &mut session,
+    )
+    .expect("exact butterfly job");
+    assert!(exact.norm_squared.is_none());
+
+    let volume = MergeVolumePlan {
+        level_budgets_squared: vec![2.0e-12],
+        region_budgets_squared: vec![[(region(0), 1.0e-12), (region(1), 1.0e-12)]
+            .into_iter()
+            .collect()],
+        planned_regions: vec![[region(0), region(1)].into_iter().collect()],
+        planned_parent_inputs: FxHashMap::default(),
+    };
+    let mut lanes = TenferroLanes::new((0..2).map(|_| CpuEngine::serial()).collect())
+        .expect("two serial lanes");
+
+    // Reference: the same batch with the inline norms stripped must still work
+    // through the Stage-1 fan-out, so the counter observes the difference.
+    let batch_source: Vec<ButterflyOutcome<usize>> =
+        outcomes.iter().map(copy_butterfly_outcome).collect();
+    let stripped: Vec<ButterflyOutcome<usize>> = batch_source
+        .iter()
+        .map(|outcome| {
+            let mut copy = copy_butterfly_outcome(outcome);
+            copy.norm_squared = None;
+            copy
+        })
+        .collect();
+    STAGE1_TERM_JOBS.with(|count| count.set(0));
+    let dispatched =
+        drop_negligible_regions_on_lanes(&mut lanes, stripped, &volume, 0, false, &options)
+            .expect("stripped volume drop");
+    assert_eq!(
+        STAGE1_TERM_JOBS.with(|count| count.get()),
+        4,
+        "a batch without inline norms dispatches one Stage-1 job per live term"
+    );
+
+    STAGE1_TERM_JOBS.with(|count| count.set(0));
+    let judged =
+        drop_negligible_regions_on_lanes(&mut lanes, outcomes, &volume, 0, false, &options)
+            .expect("inline volume drop");
+    assert_eq!(
+        STAGE1_TERM_JOBS.with(|count| count.get()),
+        0,
+        "inline norms must remove the second lane fan-out over the butterflies just produced"
+    );
+
+    assert_eq!(judged.len(), dispatched.len());
+    for (inline, dispatched) in judged.iter().zip(dispatched.iter()) {
+        assert_eq!(inline.child_key, dispatched.child_key);
+        assert_eq!(inline.parent_input, dispatched.parent_input);
+        assert_eq!(inline.value.is_some(), dispatched.value.is_some());
+        assert_eq!(
+            inline.dropped_region_norm.map(f64::to_bits),
+            dispatched.dropped_region_norm.map(f64::to_bits)
+        );
+        assert_eq!(inline.residual.to_bits(), dispatched.residual.to_bits());
+    }
+
+    // A partly cached region dispatches only the term it has no norm for, and
+    // that term's norm still lands in its own canonical slot: the decision
+    // matches the fully cached run.
+    let mut mixed: Vec<ButterflyOutcome<usize>> =
+        batch_source.iter().map(copy_butterfly_outcome).collect();
+    mixed[0].norm_squared = None;
+    STAGE1_TERM_JOBS.with(|count| count.set(0));
+    let mixed_judged =
+        drop_negligible_regions_on_lanes(&mut lanes, mixed, &volume, 0, false, &options)
+            .expect("mixed volume drop");
+    assert_eq!(
+        STAGE1_TERM_JOBS.with(|count| count.get()),
+        1,
+        "only the term without a cached norm is dispatched"
+    );
+    for (mixed, cached) in mixed_judged.iter().zip(judged.iter()) {
+        assert_eq!(mixed.value.is_some(), cached.value.is_some());
+        assert_eq!(
+            mixed.dropped_region_norm.map(f64::to_bits),
+            cached.dropped_region_norm.map(f64::to_bits)
+        );
+        assert_eq!(mixed.residual.to_bits(), cached.residual.to_bits());
+    }
+}
+
+#[test]
+fn volume_norm_probe_is_skipped_for_terms_that_are_not_judged() {
+    // A patch carrying an implicit identity node cannot be norm-measured
+    // (`ImplicitIdentityUnsupported`) but is a valid butterfly merge input.
+    // Intermediate multi-term regions are passed through unjudged, so the
+    // butterfly job must not probe them for a volume norm: probing would
+    // canonicalize and fail on a value the pass-through has to hand on intact.
+    let s_out = DynIndex::new_dyn(2);
+    let s_in = DynIndex::new_dyn(2);
+    let bond = DynIndex::new_dyn(1);
+    let t0 = IdxTensor::from_dense(
+        vec![s_out, s_in, bond.clone()],
+        vec![2.0_f64, 0.0, 0.0, 3.0],
+    )
+    .expect("t0");
+    let t1 = IdxTensor::from_dense(vec![bond], vec![1.0_f64]).expect("t1");
+    let tree = TreeTN::from_tensors(vec![t0, t1], vec![0usize, 1usize]).expect("tree");
+    let patch = SubDomainTreeTN::with_implicit_identity_nodes(tree, Projector::new(), [1usize])
+        .expect("implicit identity patch");
+    assert!(patch.has_implicit_identity_nodes());
+
+    let make_job = |spectator: usize| ButterflyJob {
+        child_key: OutputKey {
+            spectator,
+            prefix: vec![(1, 0)],
+        },
+        child_projector: Projector::new(),
+        parent_input: vec![(1, 0)],
+        siblings: Arc::from(vec![patch.clone()]) as Arc<[SubDomainTreeTN<usize>]>,
+        is_output_frozen: false,
+    };
+    let options = UniformMergeRefineOptions::<usize>::default();
+    let volume_mode = MergeBudgetMode::Volume {
+        budget_squared: 1.0e-12,
+    };
+
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let unprobed = execute_butterfly_job_on_session(
+        make_job(0),
+        &0,
+        &options,
+        volume_mode,
+        false,
+        &mut session,
+    )
+    .expect("unjudged pass-through must not measure a volume norm");
+    assert!(unprobed.norm_squared.is_none());
+    assert!(unprobed.value.is_some());
+
+    let probed = execute_butterfly_job_on_session(
+        make_job(1),
+        &0,
+        &options,
+        volume_mode,
+        true,
+        &mut session,
+    );
+    match probed {
+        Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. }) => {}
+        Err(other) => panic!("expected an implicit-identity failure, got {other:?}"),
+        Ok(_) => panic!("probing the same tree must fail on the implicit identity node"),
+    }
+}
+
 #[test]
 fn volume_region_drop_multiterm_gram_matches_exact_sum() {
     let sites: Vec<DynIndex> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
@@ -1217,6 +1469,7 @@ fn volume_region_drop_multiterm_gram_matches_exact_sum() {
                 compression_attempts: 1,
                 compressions: 0,
                 residual: 0.0,
+                norm_squared: None,
                 dropped_region_norm: None,
             });
         }
@@ -1310,6 +1563,7 @@ fn volume_region_drop_multiterm_gram_matches_exact_sum() {
                 compression_attempts: o.compression_attempts,
                 compressions: o.compressions,
                 residual: o.residual,
+                norm_squared: o.norm_squared,
                 dropped_region_norm: o.dropped_region_norm,
             })
             .collect()
@@ -1424,6 +1678,7 @@ fn volume_region_drop_error_bound_soundness_and_f32_c32_and_nan() {
             compression_attempts: 1,
             compressions: 0,
             residual: 0.0,
+            norm_squared: None,
             dropped_region_norm: None,
         }
     };
@@ -1450,6 +1705,7 @@ fn volume_region_drop_error_bound_soundness_and_f32_c32_and_nan() {
             compression_attempts: 1,
             compressions: 0,
             residual: 0.0,
+            norm_squared: None,
             dropped_region_norm: None,
         }
     };
@@ -1644,6 +1900,7 @@ fn volume_region_drop_stage1_and_stage2_counters_and_f32_multisite_cancellation(
                 compression_attempts: 1,
                 compressions: 0,
                 residual: 0.0,
+                norm_squared: None,
                 dropped_region_norm: None,
             })
             .collect::<Vec<_>>()
@@ -1937,6 +2194,7 @@ fn level1_frozen_singleton_is_still_compressed_under_volume_budget() {
         MergeBudgetMode::Volume {
             budget_squared: 1.0e-12,
         },
+        true,
         &mut session,
     )
     .expect("execute");
