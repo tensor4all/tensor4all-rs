@@ -1,6 +1,8 @@
 # Certified error bound for the Fourier MPO (routes A and B)
 
-Issue: [#1777](https://github.com/tensor4all/tensor4all-rs/issues/1777).
+Issues: [#1777](https://github.com/tensor4all/tensor4all-rs/issues/1777),
+[#1798](https://github.com/tensor4all/tensor4all-rs/issues/1798) (range beyond
+`R = 30`).
 
 Status:
 
@@ -10,6 +12,13 @@ Status:
 - **Route B** (the two LU compression sweeps on top of route A) is derived under
   [Route B](#route-b-the-compressed-mpo). It is implemented as
   `certified_fourier_cores` in `.../fourier/compression_bound.rs`.
+- **Range (#1798).** Two tightenings keep the bound informative beyond
+  `R = 30`: [theorem 2](#theorem-2-telescoped-conversion-1798) converts route A
+  to the operator norm site by site, and
+  [lemma 8](#lemma-8-loewner-enclosure-of-the-gram-environments-1798) encloses
+  the Gram environments in the Loewner order (`.../fourier/gram.rs`). Each
+  keeps the #1777 bound as an alternative and uses the smaller, so no `eps`
+  grows. See [Range of usefulness](#range-of-usefulness).
 - **Wiring (opt-in).** The public `fourier_operator_error_bound` reports
   `max_i eta_i` (with `eta_i = 2 eps_i + eps_i^2`) and the separate value
   `prod_i (1 + eps_i) - 1`. `patched_fourier_transform` charges the proved
@@ -29,25 +38,34 @@ Status:
   and for two, while the uncharged transform passed all 22 tested
   configurations (1 to 64 leaves, `rtol = 1e-4` and `1e-3`).
   That would have broken callers that work today, so the charge is opt-in
-  (agreed in #1777).
+  (agreed in #1777). The tighter bound of #1798 (`eps = 5.6e-11` instead of
+  `1.9e-10` at `R = 12`) moves the limit but does not remove it: at
+  `rtol = 1e-4` the charged path now accepts 4 leaves on one 12-bit axis and
+  still rejects 16 or more, and on two axes it rejects every split into 4 or
+  more leaves.
 - **Measured norm (#1797, opt-in).** `OperatorApplication::isometric_measured`
   with the proved defect measures `||A x||^2` per leaf and pass, so the leaf
   charge is `||A x - y||` for the constructed operator and the defect enters
   only as the `sqrt(1 + defect)` amplification between axis factors. On the
   same 22 configurations it passes all 22, each `error_bound` within about 1%
-  of the uncharged transform's; the defect charge passes 13.
+  of the uncharged transform's; the defect charge passed 13 with the bound of
+  #1777.
 
-**Where the bound is informative.** With the default options the route B
-bound is informative only up to about `R <= 30`. Its ratio to the true error
-grows with `R`: 19–23 at `R = 7` and 45–70 at `R = 10`. It also depends on
-the truncation setting (at `R = 10`: 45 with `max_bond_dim = 4`, 57 with
-`max_bond_dim = 8`, 66–70 with tolerances), and it does not grow
+**Where the bound is informative.** With the default options `eps` stays
+within a factor 58–92 of the true `||A_c - F||_F` (computed in ball arithmetic)
+from `R = 10` to `R = 70`, and it grows like `sqrt(N)`, as that norm does:
+`eps = 6.6e-8` at `R = 30`, `1.1e-4` at `R = 50`, `3.9e-3` at `R = 60`. It
+passes `1` near `R = 75`. Before #1798 it was informative only up to about
+`R = 30` (`eps = 4.1e2` at `R = 50`). Against the dense operator norm
+(`R <= 10`) the ratio is larger, because `||A_c - F||_2` is several times
+smaller than the Frobenius norm: 730 at `R = 7`, 580 at `R = 10` with the default
+options. When truncation removes something the sweep term dominates and the
+ratio to the operator norm is 19–23 at `R = 7` and 45–70 at `R = 10`; it
+depends on the truncation setting (at `R = 10`: 45 with `max_bond_dim = 4`, 57
+with `max_bond_dim = 8`, 66–70 with tolerances) and does not grow
 monotonically: with `max_bond_dim = 4` it is 10, 23, 36, 50 and 45 for
 `R = 6..10`. `eps` excludes discretization error (see
-[Goal and scope](#goal-and-scope)). Beyond about `R = 30` both routes are
-uninformative: route A through its `sqrt(N)` conversion, route B through the
-rounding enclosure of its Gram environments. The Gram enclosure is the open
-item (see [Not covered](#not-covered-and-possible-tightening)).
+[Goal and scope](#goal-and-scope)).
 
 **Wiring requirement.** `FourierBoundCertificate::new` rebuilds the bulk core and
 runs the checks below on that copy, not on cores built elsewhere. A bound is
@@ -130,7 +148,10 @@ else is ours:
 3. Propagation constants computed from the stored cores (lemma 4). They replace
    `Lambda_K^(n-1)`.
 4. The conversion to the operator norm through the Frobenius norm, which costs
-   a factor `sqrt(N)` (theorem).
+   a factor `sqrt(N)` (theorem), and the telescoped conversion that uses the
+   exact prefix structure instead (theorem 2, #1798).
+5. Route B (lemmas 5–7) and the Loewner enclosure of its Gram environments
+   (lemma 8, #1798).
 
 None of this is in the cited paper.
 
@@ -364,8 +385,88 @@ The code evaluates the slightly larger `(sqrt(N) delta + n kappa) / (1 - n kappa
 using `(1 + kappa)^n <= 1 / (1 - n kappa)`.
 
 Converting through the Frobenius norm costs `sqrt(N)`. Bounding row and column
-sums instead gives the same factor. For this reason `eps` grows like `sqrt(N)`
-while the observed error grows roughly linearly in `n`.
+sums instead gives the same factor. Every local error is also multiplied by a
+propagation constant `H(m)`, which grows by `G(q) ≈ 3.01` per `q = 5` sites
+beyond `p`. Together they make this bound grow by about
+`sqrt(2) · 3.01^(1/5) ≈ 1.8x` per bit at large `n`, while the observed error
+grows roughly linearly in `n`. Theorem 2 removes the `H(m)` factor.
+
+## Theorem 2 (telescoped conversion; #1798)
+
+The theorem above takes the entrywise bound of lemma 3 to the operator norm as
+a whole. Theorem 2 instead converts each site's local error on its own, using
+the exact structure of the prefix in front of it.
+
+**The local error as an operator.** Fix a site `j`, a column `beta` and the
+bits `(s_j, t_j)`. Write `S = sum_(m<j) s_m 2^(m-1)` for the output prefix and
+`T` for the input prefix `t_<j`, read as an integer with `t_1` most
+significant. From the definition of `K`,
+
+```text
+K_(j-1)(y)[S,T] = e(S T / 2^(j-1)) · e(omega_S y),    omega_S = S / 2^(j-1) in [0, 1).
+```
+
+The first factor is an entry of `D_(j-1) = [e(S T / 2^(j-1))]`, the
+unnormalized DFT on `2^(j-1)` points up to a permutation of its columns, so
+`||D_(j-1)||_2 = 2^((j-1)/2)`. Let `ell_j[beta]` be the operator on the first
+`j` bits whose entries are the `ell_j(beta)` of lemma 3. With
+`x = (t_j + c_beta)/2` and `K_j(c_beta) = e(s_j x) K_(j-1)(x)`,
+
+```text
+ell_j[beta](s_j, t_j) = diag_S(g_S) · D_(j-1),
+g_S = sum_alpha e(omega_S c_alpha) Ct[alpha,beta](s_j,t_j) - e(s_j x) e(omega_S x).
+```
+
+`g_S` is the left-hand side of lemma 1 for `K_(j-1) = e(omega_S y)`, so
+`|g_S| <= tau(s_j, t_j, beta)` for every `S`. Over the bits `(s_j, t_j)`,
+`ell_j[beta]` is the 2 x 2 block matrix `Gamma (I_2 ⊗ D_(j-1))`; after a
+permutation, `Gamma` is block diagonal with one 2 x 2 block
+`[g_S(s, t, beta)]_(s,t)` per `S`. Hence
+
+```text
+||ell_j[beta]||_2 <= 2^((j-1)/2) T_(j,beta),    T_(j,beta) = sqrt( sum_(s,t) tau(s,t,beta)^2 ).
+```
+
+For `j = 1` the prefix is empty and `tau1` replaces `tau`. For `j = n` only
+`beta = 0` occurs.
+
+**Telescoping.** Unrolling lemma 3 for whole operators gives
+
+```text
+M - Fu = sum_(j=1)^n sum_beta ell_j[beta] ⊗ Suf_(j,beta),
+```
+
+where `Suf_(j,beta)` is the operator of the stored cores
+`Ct_(j+1) ... Ct_(n-1) Ct_n[:,0]` with open left bond `beta`, and
+`Suf_(n,0) = 1`. The Kronecker product is over the prefix and suffix bits, up
+to a permutation of rows and columns. Then
+
+```text
+||M - Fu||_2 <= sum_j 2^((j-1)/2) sum_beta T_(j,beta) ||Suf_(j,beta)||_F.
+```
+
+`||Suf_(j,beta)||_F^2 = fh^(-2(n-j)) Gs_j[beta,beta]`, where `Gs_j` is the right
+Gram environment of the stored normalized cores `S` after site `j` (as in lemma
+7), enclosed by [lemma 8](#lemma-8-loewner-enclosure-of-the-gram-environments-1798).
+Since `fh^n 2^((j-1)/2) fh^(-(n-j)) = fh (fh sqrt 2)^(j-1) <= fh (1 + kappa)^(j-1)`,
+the decomposition of the theorem gives
+
+```text
+||A - F||_2 <= eps_tel := ( fh sum_j sum_beta T_(j,beta) sqrt(Gs_j[beta,beta]) + n kappa ) / (1 - n kappa). ∎
+```
+
+`uncompressed_fourier_error_bound` returns `min(eps, eps_tel)`. Both are
+proved, and with the default options `eps_tel` is the smaller one from `n = 2`.
+
+**What it removes, and what remains.** Each local error is charged
+`2^((j-1)/2)` for its prefix, exactly, and the Frobenius norm of its suffix,
+about `2^(n-j)` at the scale where the prefix costs `2^((j-1)/2)`. At the
+normalized scale the term of site `j` is about `2^((n-j)/2)` times the local
+error, so the sum is dominated by the first sites and grows like `sqrt(N)`:
+`1.41x` per bit instead of `1.8x`, and without the `H(m)` constants. The
+remaining `sqrt(N)` comes from the Frobenius norm of the suffix; see
+[Not covered](#not-covered-and-possible-tightening) for what replacing it
+would need.
 
 ## Checks (A3)
 
@@ -444,13 +545,26 @@ below `10^-300`, far inside the margin that the factor `1 + 2^-30` leaves on any
 
 From the Rust implementation (`fourier::error_bound` unit tests). The local
 term is `tau_bulk = 4.29e-14`; rounding dominates it, and the interpolation term
-is only `E = 1.25e-21`. The two signs give identical numbers.
+is only `E = 1.25e-21`. The two signs give identical numbers. "Theorem" is the
+entrywise bound of #1777, "theorem 2" the telescoped one; `eps` is the smaller.
+`||A - F||_F` for `n >= 12` is computed in ball arithmetic (320 bits) against a
+Chen–Lindsey interpolant of order 60, whose own error is far below the digits
+shown.
 
-| n | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 20 | 30 |
-|---|---|---|---|---|---|---|---|---|---|
-| `eps` | 4.1e-13 | 1.9e-12 | 5.8e-12 | 1.6e-11 | 5.9e-11 | 1.7e-10 | 5.6e-10 | 1.7e-8 | 5.0e-6 |
-| observed `||A - F||_2` | 7.2e-16 | 1.6e-15 | 2.6e-15 | 3.5e-15 | 4.0e-15 | | | | |
-| ratio | 5.7e2 | 1.1e3 | 2.2e3 | 4.4e3 | 1.5e4 | | | | |
+| n | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 20 | 30 | 50 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| theorem | 4.1e-13 | 1.9e-12 | 5.8e-12 | 1.6e-11 | 5.9e-11 | 1.7e-10 | 5.6e-10 | 1.7e-8 | 5.0e-6 | 4.2e-1 |
+| theorem 2 | 2.5e-13 | 1.2e-12 | 3.2e-12 | 7.3e-12 | 1.6e-11 | 3.2e-11 | 6.5e-11 | 5.3e-10 | 1.7e-8 | 1.7e-5 |
+| observed `||A - F||_2` | 7.2e-16 | 1.6e-15 | 2.6e-15 | 3.5e-15 | 4.0e-15 | | | | | |
+| `eps` / observed | 3.5e2 | 7.4e2 | 1.2e3 | 2.1e3 | 3.9e3 | | | | | |
+| `||A - F||_F` | 7.6e-16 | 3.6e-15 | 9.4e-15 | 2.3e-14 | 5.5e-14 | 1.3e-13 | | 3.0e-12 | 1.3e-10 | 2.2e-7 |
+| `eps` / `||A - F||_F` | 3.3e2 | 3.3e2 | 3.4e2 | 3.2e2 | 2.8e2 | 2.6e2 | | 1.8e2 | 1.3e2 | 81 |
+
+In the same ball-arithmetic check, for five option sets (both signs, a pivot
+tolerance of `1e-6`, a rank cap of 4, and `k = 12`) and `R = 2..70`, 85 cases,
+route A was never below `||A_u - F||_F` (smallest ratio 5.1) and the route B
+`eps` was never below `||A_c - F||_F` (smallest ratio 1.9, with the tolerance
+`1e-6` at `R = 6`).
 
 "Observed" is the largest singular value of `dense(A) - F`, computed in double
 precision. Two other sources of rounding are of the same order as the observed
@@ -566,27 +680,28 @@ The Gram environment of `Ct = S / fh` is that of `S`, multiplied by
   A plain evaluation would err by up to `sqrt(2) gamma_(m+2)` times the sum of the
   moduli, about `4e-15` per entry. That is as large as the true change, and it
   made the sweep term about 5x larger in a first implementation.
-- **Gram environments.** The recursion computes `T = G C` (length `l`), then
-  `C^H T` (length `4l`). An entrywise error matrix `E` is carried along:
+- **Gram environments.** Two enclosures are carried, and each diagonal bound is
+  the smaller of the two.
+  - *Entrywise (#1777).* The recursion computes `T = G C` (length `l`), then
+    `C^H T` (length `4l`). An entrywise error matrix `E` is carried along:
 
-  ```text
-  E' = |C|^T (E + sqrt(2) gamma_(l+2) |G|) |C| + sqrt(2) gamma_(4l+2) |C|^T |T|
-  ```
+    ```text
+    E' = |C|^T (E + sqrt(2) gamma_(l+2) |G|) |C| + sqrt(2) gamma_(4l+2) |C|^T |T|
+    ```
 
-  The diagonal bound is `Re G[a,a] + E[a,a]`. In the prototype the absolute
-  environments exceed the Gram environments by at most `3e7` at `n = 14`.
+    The diagonal bound is `Re G[a,a] + E[a,a]`. The error matrix propagates
+    through `|C|`, while the Gram values propagate through `C` with
+    cancellation, so the relative enclosure on the diagonal grows by about
+    `2.4x` per site:
 
-  This makes the enclosure cheap only for short chains. The error matrix
-  propagates through `|C|`, while the Gram values propagate through `C` with
-  cancellation, so the relative enclosure on the diagonal grows by about `2.4x`
-  per site:
+    | R (default options) | 20 | 30 | 35 | 38 | 40 | 45 | 50 |
+    |---|---|---|---|---|---|---|---|
+    | largest `E[a,a] / G[a,a]` | 1.6e-7 | 3.1e-4 | 1.6e-2 | 0.34 | 2.1 | 2.1e2 | 4.0e4 |
 
-  | R (default options) | 20 | 30 | 35 | 38 | 40 | 45 | 50 |
-  |---|---|---|---|---|---|---|---|
-  | largest `E[a,a] / G[a,a]` | 1.6e-7 | 3.1e-4 | 1.6e-2 | 0.34 | 2.1 | 2.1e2 | 4.0e4 |
-
-  Near `R = 14`, then, it costs at most a relative `1e-7`. At large `R` it
-  dominates the whole bound; see [Range](#range-of-usefulness).
+    Before #1798 this was the only enclosure, and beyond `R ≈ 35` it dominated
+    the whole bound.
+  - *Loewner (#1798).* [Lemma 8](#lemma-8-loewner-enclosure-of-the-gram-environments-1798)
+    below. Its relative excess does not grow geometrically.
 - All remaining arithmetic is on nonnegative numbers and is covered by the
   safety factor of route A. The scale `2^(-n/2)` is an exact power of two and
   `fh^(-2j)` an upward-rounded power, as in
@@ -600,22 +715,96 @@ The Gram environment of `Ct = S / fh` is that of `S`, multiplied by
   `certified_fourier_cores` checks the raw cores it compresses against that core,
   bit for bit, so both routes describe the same cores.
 
+### Lemma 8 (Loewner enclosure of the Gram environments; #1798)
+
+Let `T(X) = sum_p C_p^H X C_p`, with `C_p = C[.,p,.]` the `l x l'` bond matrix
+of physical index `p`, so that `G_(j+1) = T(G_j)` (the right environments use
+`C_p X C_p^H`; everything below carries over). Suppose `G_j <= X` in the
+Loewner order, for a Hermitian matrix `X` of floats. The code computes
+`t_p = fl(X C_p)` and `Y = fl(sum_p C_p^H t_p)`, keeps the upper triangle of
+`Y`, mirrors it and takes the real part of its diagonal. Let
+
+```text
+R = sqrt(2) gamma_(l+2) |C|^T |X| |C|  +  sqrt(2) gamma_(4l+2) |C|^T |t|      (upper triangle, mirrored)
+r_a = sum_b R[a,b]
+X' = Y + diag(r), each diagonal entry rounded upward.
+```
+
+Then `G_(j+1) <= X'`.
+
+**Proof.** `T` is completely positive, so it preserves the Loewner order:
+`G_(j+1) = T(G_j) <= T(X)`. `T(X)` is Hermitian with a real diagonal. Let
+`D = T(X) - Y`. Each entry of `Y` is a complex inner product of length `l`
+followed by one of length `4l`, so `|D[a,b]| <= R[a,b]` (Higham, *Accuracy and
+Stability of Numerical Algorithms*, 2nd ed., §3.6; the second stage also
+carries the first stage's error through `|C|`). Mirroring and dropping the
+imaginary part of the diagonal keep this bound, because `T(X)` is Hermitian.
+For any vector `v`,
+`v^H D v <= sum_(a,b) |v_a| |v_b| R[a,b] <= sum_a |v_a|^2 r_a`, using
+`2 |v_a| |v_b| <= |v_a|^2 + |v_b|^2` and the symmetry of `R` (Gershgorin). So
+`D <= diag(r)`, and `T(X) = Y + D <= Y + diag(r) <= X'`. ∎
+
+`G_0 = X_0 = [1]` is exact, so by induction `||Pre_a||_F^2 = G_j[a,a] <= X_j[a,a]`.
+
+**Rounding of the enclosure itself.** `R` and `r` are sums of nonnegative
+terms, fewer than `5l + l' + 8` in any chain. The code multiplies `r` by
+`1 + gamma_(4(5l + l' + 8))`, four times what that chain needs, and adds
+`2^-1022`, which covers any underflow in `fl(T(X))` and in `R` (each underflow
+loses at most `2^-1075`, and there are fewer than `2^40` of them). The diagonal
+sum is rounded upward with `add_up(a, b) = fl(s + 4u |s|)`, `s = fl(a + b)`,
+plus `2^-1022` when the result is below `2^-1021`. Without underflow
+`|s - (a + b)| <= u |s| / (1 - u)`, and adding `4u |s|` and rounding once more
+stays above `a + b` for either sign of `s`; a sum in the subnormal range is
+exact. The unit tests compare `add_up` with exact sums.
+
+**Why it does not drift.** The rounding of each step enters `X` as a diagonal
+term of relative size about `l gamma_(4l)` times the step's own cancellation,
+and from then on propagates through `T` itself, with the same cancellation as
+`G`. Both grow, asymptotically, with the spectral radius of `T` (a positive
+map), so their ratio does not grow geometrically. The entrywise `E` propagates
+through `E -> |C|^T E |C|`, whose spectral radius is about `2.4` times larger
+per site.
+
+**Checks.** Unit tests compare both enclosures with the exact environments of
+the stored cores, computed with big integers (the cores are dyadic rationals):
+24 sites at `k = 6`, 4 sites at the default `k = 25`, and random cancelling
+cores of mixed scale. At `n = 59` with the default options the Loewner bound
+exceeds the computed Gram diagonal of the uncompressed chain by a relative
+`1e-8` at most, where the entrywise bound is above `1e3`. An independent check
+in ball arithmetic (320 bits) compared every Gram diagonal bound that the
+reported numbers use against the exact diagonal: the left environments of the
+compressed chains and the right environments of the uncompressed chains, for
+five option sets and `R = 2..70`, 68,387 entries, none below. On the
+compressed chains a few diagonal entries are overestimated by up to a factor
+`2.85`. All of them, and every other entry overestimated by more than a
+relative `1e-3`, have at most `5e-22` of the weight of the largest diagonal
+entry at their site, so the absolute excess, set by the largest entries, is
+still tiny.
+
 ### Numbers (K = 25)
 
 From the Rust implementation (`fourier::compression_bound` unit tests). The
 "sweeps" column is `fh^n` times the lemma 6 sum. "Change" is the dense
 `||A_c - A_u||_2`.
 
+Route A here is the smaller of the two route A bounds (theorem 2 for every row).
+
 | case | `eps` | route A | sweeps | normalization | observed `||A_c - F||_2` | eps/observed | sweeps/change |
 |---|---|---|---|---|---|---|---|
-| R=7, tol 1e-14 | 1.03e-11 | 9.6e-12 | 5.2e-13 | 1.0e-13 | 7.5e-15 | 1.4e3 | 66 |
-| R=8, tol 1e-14 | 1.69e-11 | 1.6e-11 | 9.7e-13 | 1.7e-13 | 7.9e-15 | 2.1e3 | 124 |
-| R=10, tol 1e-14 | 6.52e-11 | 5.9e-11 | 6.2e-12 | 4.6e-13 | 3.8e-14 | 1.7e3 | 158 |
-| R=12, tol 1e-14 | 1.91e-10 | 1.7e-10 | 2.3e-11 | 1.2e-12 | | | |
-| R=14, tol 1e-14 | 6.56e-10 | 5.6e-10 | 9.3e-11 | 2.8e-12 | | | |
-| R=20, tol 1e-14 | 1.80e-8 | 1.7e-8 | 8.7e-10 | 3.4e-11 | | | |
-| R=7, tol 1e-6 | 3.25e-5 | 9.6e-12 | 3.3e-5 | 1.0e-13 | 1.7e-6 | 19 | 19 |
-| R=7, cap 4 | 2.11e-1 | 9.6e-12 | 2.1e-1 | 1.0e-13 | 9.0e-3 | 23 | 23 |
+| R=7, tol 1e-14 | 5.48e-12 | 4.9e-12 | 5.2e-13 | 1.0e-13 | 7.5e-15 | 7.3e2 | 66 |
+| R=8, tol 1e-14 | 8.46e-12 | 7.3e-12 | 9.7e-13 | 1.7e-13 | 7.9e-15 | 1.1e3 | 124 |
+| R=10, tol 1e-14 | 2.23e-11 | 1.6e-11 | 6.2e-12 | 4.6e-13 | 3.8e-14 | 5.8e2 | 158 |
+| R=12, tol 1e-14 | 5.64e-11 | 3.2e-11 | 2.3e-11 | 1.2e-12 | | | |
+| R=14, tol 1e-14 | 1.61e-10 | 6.5e-11 | 9.3e-11 | 2.8e-12 | | | |
+| R=20, tol 1e-14 | 1.43e-9 | 5.3e-10 | 8.7e-10 | 3.4e-11 | | | |
+| R=7, tol 1e-6 | 3.25e-5 | 4.9e-12 | 3.3e-5 | 1.0e-13 | 1.7e-6 | 19 | 19 |
+| R=7, cap 4 | 2.11e-1 | 4.9e-12 | 2.1e-1 | 1.0e-13 | 9.0e-3 | 23 | 23 |
+
+Before #1798 the first six rows read `eps` = 1.03e-11, 1.69e-11, 6.52e-11,
+1.91e-10, 6.56e-10 and 1.80e-8, with route A at 9.6e-12, 1.6e-11, 5.9e-11,
+1.7e-10, 5.6e-10 and 1.7e-8; the sweep and normalization terms are unchanged
+at these sizes. With the default options the sweep term now exceeds route A
+from about `R = 14`.
 
 When truncation actually removes something, the sweep term dominates.
 `eps / ||A_c - F||_2` measured against dense `F`:
@@ -633,50 +822,95 @@ for `R = 6..10`.
 
 ### Range of usefulness
 
-With the default options, compression adds 5–17% to route A for `R = 7..20`,
-and 2% at `R = 30`. Beyond that, the Gram enclosure takes over (see
-[Rounding of the bound itself](#rounding-of-the-bound-itself)):
+With the default options, before and after #1798. "Reference" is
+`||A_c - F||_F` in ball arithmetic (320 bits, against a Chen–Lindsey
+interpolant of order 60; the ball radius is at most `4e-6` of the value, at
+`R = 70`); it bounds `||A_c - F||_2` from above, so `eps / reference`
+understates how far `eps` is above the operator norm.
 
-| R (default options) | 30 | 35 | 38 | 40 | 45 | 50 |
-|---|---|---|---|---|---|---|
-| `eps` | 5.1e-6 | 1.0e-4 | 9.5e-4 | 6.8e-3 | 1.5 | 4.1e2 |
-| route A | 5.0e-6 | 8.5e-5 | 3.9e-4 | 1.4e-3 | 2.5e-2 | 0.42 |
-| (sweeps + normalization) / route A | 0.02 | 0.23 | 1.4 | 3.7 | 60 | 970 |
+| R | 30 | 35 | 40 | 45 | 50 | 60 | 70 | 80 | 100 |
+|---|---|---|---|---|---|---|---|---|---|
+| `eps` before | 5.1e-6 | 1.0e-4 | 6.8e-3 | 1.5 | 4.1e2 | 3.1e7 | 2.4e12 | 1.8e17 | 1.1e27 |
+| `eps` after | 6.6e-8 | 4.1e-7 | 2.4e-6 | 1.7e-5 | 1.1e-4 | 3.9e-3 | 1.5e-1 | 5.4 | 7.3e3 |
+| route A after | 1.7e-8 | 9.6e-8 | 5.4e-7 | 3.1e-6 | 1.7e-5 | 5.6e-4 | 1.8e-2 | 5.7e-1 | 5.8e2 |
+| sweeps + normalization after | 4.9e-8 | 3.2e-7 | 1.9e-6 | 1.4e-5 | 9.4e-5 | 3.3e-3 | 1.3e-1 | 4.8 | 6.7e3 |
+| reference `||A_c - F||_F` | 8.7e-10 | 5.5e-9 | 3.0e-8 | 2.1e-7 | 1.4e-6 | 4.6e-5 | 1.6e-3 | | |
+| `eps` after / reference | 76 | 75 | 82 | 81 | 80 | 84 | 92 | | |
 
-- **The bound is still correct, but no longer useful.** At `R = 50` the true
-  `||A_c - F||_F` is about `1.4e-6`, while `eps = 4.1e2`.
-- **Overflow.** By `R = 299` the bound overflows, and `certified_fourier_cores`
-  refuses.
-- **Route A degrades too.** Its `sqrt(N)` conversion makes it grow as well, at
-  about 1.8x per bit for `R = 38..45`.
+- **`eps` now grows like the true error.** Both grow by about `sqrt(2)` per
+  bit: the Frobenius norm of `A_c - F` because rounding errors of similar size
+  sit in every entry, and `eps` because theorem 2 and lemmas 5–7 measure one
+  side of each local change in the Frobenius norm. Their ratio stays between
+  58 and 92 from `R = 10` to `R = 70`.
+- **Where it stops being informative.** `eps` passes `1e-3` near `R = 56` and
+  `1` near `R = 75`. A defect of `2 eps` is charged per factor, so for the
+  isometric application the useful range is about `R <= 50`, where
+  `sqrt(defect) <= 1.5e-2`.
+- **The sweep term now dominates** from about `R = 14`, by a factor that grows
+  from 1.4 at `R = 14` to about 5 at `R = 50`. It is bounded with the diagonal of the Gram environments only; see
+  [Not covered](#not-covered-and-possible-tightening).
+- **Overflow.** The raw (unnormalized) Gram environments grow by about `4` per
+  site. Once their entries pass about `1e154`, the squared modulus used for
+  their rounding bounds overflows, and `certified_fourier_cores` refuses: from
+  `R = 260`, against `R = 254` before #1798 (the earlier version of this note
+  said 299). `eps` is about `1e27` there.
 
-The conclusion that Level 0 can use the compressed MPO (bond 13–14), at about
-the uncompressed `eps` and without bond 26, therefore holds for about `R <= 30`.
+The conclusion that Level 0 can use the compressed MPO (bond 13–14), at a few
+times the uncompressed `eps` and without bond 26, now holds up to about
+`R = 50` (within a factor 6.5 of route A).
 
 That range only describes where `eps` is informative. It does not say that a
 given `R` is enough: whether the grid resolves the function is a separate
 question (see [Goal and scope](#goal-and-scope)). At low temperature, the
 small-`R` end of the range may be under-resolved.
-For larger `R`, both routes need the tightening listed below before the bound
-is informative.
 
 ## Not covered, and possible tightening
 
-- **The Gram enclosure at large `R`.** The entrywise error matrix grows by about
-  `2.4x` per site relative to the Gram value. Possible fixes, none of them
-  derived here:
-  - evaluate the environments in double-double, for example with `Dot2`;
-  - restart the enclosure from a re-orthogonalized gauge;
-  - bound the environments in a way that does not pass through `|C|`.
+The candidates listed in #1798, and what became of them:
 
-- **The `sqrt(N)` factor in route A.** It could probably be removed for the
-  rounding part. The idea is to telescope in the operator norm, using the
-  Kronecker structure: the exact prefix is a scaled unitary twisted DFT of norm
-  `2^((j-1)/2)`, and the exact tail has norm about `2^((n-j)/2)`. This is not
-  derived here.
-- **Route A by the Lemma 5 technique.** Route A could also bound its rounding term
-  per site with Gram environments, instead of the entrywise worst case. Doing so
-  needs the Gram of the ideal suffix, which is not stored. Not derived.
+- **The Gram enclosure at large `R` — done (lemma 8).** Of the three
+  candidates, the third (bound the environments without passing through
+  `|C|`) is lemma 8.
+  - *Double-double environments* were not pursued. They lower the starting
+    size of `E` from about `u` to about `u^2`, but `E` still grows by `2.4x` per
+    site relative to `G`, so the limit would only move from `R ≈ 38` to about
+    `R ≈ 80`, at several times the arithmetic.
+  - *Restarting from a re-orthogonalized gauge* was not pursued. The gauge
+    change is itself computed with rounding and would need its own lemma 5
+    term; lemma 8 makes it unnecessary.
+- **The `sqrt(N)` factor in route A — partly done (theorem 2).** Telescoping in
+  the operator norm with the exact prefix removes the `H(m)` growth, but not
+  `sqrt(N)`: the suffix is still measured in the Frobenius norm.
+  - *An operator-norm suffix* would make route A grow linearly in `n`. The
+    natural candidate is the ideal suffix `P_beta(x_(j+1)) · prod_(m>j) e(s_m x_m)`,
+    with `x_(j+1) = 0.t_(j+1)...t_n`, whose stacked operator norm is at most
+    `2^((n-j)/2) max_y (sum_beta |P_beta(y)|^2)^(1/2)` (a diagonal between two
+    scaled twisted DFTs). The stored suffix differs from it, and that
+    difference has to be bounded too. Its local error is the interpolation
+    remainder of `y -> P_alpha((t + y)/2) e(s (t + y)/2)`, a degree-`K`
+    polynomial times `e^(i pi y)`. The remainder's leading part is about
+    `pi / (K 2^K) ≈ 4e-9` per site at `K = 25`, not the `1e-21` of lemma 1.
+    It enters only at second order (a local error times a suffix difference),
+    which stays small up to about `R = 100` by this estimate. The bound would
+    also need a certified maximum of the Lebesgue-type function over `[0, 1]`
+    and certified derivative bounds of the Lagrange basis. **Not implemented:**
+    with the default options the sweep term, not route A, sets `eps` from
+    `R ≈ 14`, so this would not lower `eps` until the sweep term is tightened
+    as well. This is an estimate, not a derivation.
+  - *Route A by the lemma 5 technique* (per-site Gram environments of the
+    ideal suffix) meets the same obstacle: the ideal suffix is not stored.
+- **The sweep and normalization terms (lemmas 5–7)** measure both the prefix
+  and the suffix of every local change in the Frobenius norm, so they grow like
+  `sqrt(N)` as well and now set `eps`.
+  - *The full Gram quadratic form*,
+    `sum G_pre[a,a'] <Delta_ab, Delta_a'b'> G_suf[b,b']`, was about 10x
+    tighter in the #1777 prototype. It was not used because the entrywise
+    enclosure would have needed off-diagonal Gram entries, which cancel.
+    With lemma 8 it becomes possible: `G_pre <= X_pre` and `G_suf <= X_suf`
+    (both positive semidefinite) give
+    `G_pre ⊗ G_suf <= X_pre ⊗ X_suf`, so the quadratic form computed with
+    `X` is an upper bound, up to its own rounding. Not done here: it
+    changes the constant, not the `sqrt(N)` growth.
 - **Products of core norms do not work.** `||MPO||_2 <= prod_j ||W_j||_2`, where
   `W_j` is a core reshaped as `(left, out) x (right, in)`, gives `2.9^n` for the
   Chen–Lindsey gauge (`||W|| = 2.94` at `K = 25`). This is why the Frobenius

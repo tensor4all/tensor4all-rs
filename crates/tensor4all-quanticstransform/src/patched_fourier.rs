@@ -147,10 +147,11 @@ pub struct FourierOperatorErrorBound {
 ///
 /// [`QuanticsTransformError::InvalidConfiguration`] for invalid options,
 /// `options.normalize == false`, an axis with fewer than two bits, an axis
-/// whose bound cannot be certified (it overflows by `R = 299`), or axes whose
-/// finite bounds combine to a value that is not finite (for example four axes
-/// of 250 bits: each `eps_i` is about `2e100`, and `prod_i (1 + eps_i) - 1`
-/// overflows); [`QuanticsTransformError::InaccurateTrigonometry`] when the
+/// whose bound cannot be certified (from `R = 260` bits the unnormalized Gram
+/// environments of the proof overflow `f64`, while `eps` itself is still only
+/// about `1e27`), or axes whose finite bounds combine to a value that is not
+/// finite (for example twelve axes of 250 bits: each `eps_i` is about `7e26`,
+/// and `prod_i (1 + eps_i) - 1` overflows); [`QuanticsTransformError::InaccurateTrigonometry`] when the
 /// platform `cos` or `sin` misses `4u` at an argument the cores use;
 /// [`QuanticsTransformError::Reconstruction`] for a device engine.
 ///
@@ -340,7 +341,8 @@ fn certified_isometric_operators(
 ///   deliberate, conservative collapse to the one defect the scheduler takes.
 ///   If an axis's bound cannot be certified (its bits are not monotone along
 ///   the path, so the operator would need site swaps the proof does not
-///   cover, or the bound overflows by `R = 299`), the transform returns
+///   cover, or, from `R = 260` bits, the proof's unnormalized Gram
+///   environments overflow `f64`), the transform returns
 ///   [`QuanticsTransformError::InvalidConfiguration`] rather than charging
 ///   less, and if the platform `cos` or `sin` misses the `4u` accuracy the
 ///   proof assumes at an argument the cores use (checked exactly), it returns

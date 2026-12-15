@@ -17,8 +17,13 @@
 //!   that induction.
 //! - The rounding analysis of each core entry, the Hermite remainder at the
 //!   stored nodes, the propagation constants computed from the stored cores
-//!   and the `sqrt(N)` conversion to the operator norm are ours; the paper has
-//!   no operator-norm, rounding or compression bound.
+//!   and the two conversions to the operator norm are ours; the paper has no
+//!   operator-norm, rounding or compression bound. The first conversion goes
+//!   through the entrywise maximum and the Frobenius norm (theorem). The
+//!   second (theorem 2, #1798) charges each site's local error the operator
+//!   norm of its exact prefix and the Frobenius norm of the stored suffix,
+//!   read from the Gram environments of [`super::gram`]; it avoids the
+//!   propagation constants. `eps` is the smaller of the two.
 //! - The proof assumes IEEE binary64 arithmetic (A1): only `+ - * /`, `sqrt`
 //!   and `mul_add`, which Rust documents as correctly rounded. No other
 //!   floating-point function (`powi`, `exp`, ...) computes a bound quantity; a
@@ -40,6 +45,7 @@
     )
 )]
 
+use super::gram::right_gram_diagonals;
 use super::trig_check::check_phase;
 use super::{
     build_dft_core_tensor, chebyshev_grid, checked_fourier_order, core_entry, core_phase,
@@ -82,8 +88,8 @@ pub(crate) struct FourierInterpolantErrorBound {
     /// and `F` the unitary DFT.
     pub(crate) eps: f64,
     /// Bound on the largest entry of `M - Fu`, where `Fu` is the unnormalized
-    /// DFT and `M` is the unnormalized operator; `eps` is about `sqrt(N)` times
-    /// this.
+    /// DFT and `M` is the unnormalized operator; `entrywise_eps` is about
+    /// `sqrt(N)` times this.
     pub(crate) max_entry_error: f64,
     /// Largest local error a bulk core injects per site (lemma 1).
     pub(crate) local_error: f64,
@@ -91,6 +97,14 @@ pub(crate) struct FourierInterpolantErrorBound {
     pub(crate) interpolation_error: f64,
     /// Largest propagation constant `H(m)` used, `m <= r - 1`.
     pub(crate) max_propagation: f64,
+    /// The bound through the entrywise maximum and the Frobenius norm
+    /// (theorem of the design note), `sqrt(N)` times `max_entry_error` plus
+    /// the normalization term.
+    pub(crate) entrywise_eps: f64,
+    /// The telescoped bound (theorem 2 of the design note, #1798): each
+    /// site's local error in the operator norm of its exact prefix, times the
+    /// Frobenius norm of the stored suffix. `eps` is the smaller of the two.
+    pub(crate) telescoped_eps: f64,
 }
 
 impl FourierInterpolantErrorBound {
@@ -111,6 +125,11 @@ pub(crate) struct FourierBoundCertificate {
     pub(crate) local_error: f64,
     /// Local error of the last core, column `beta = 0` (`tau_last`).
     pub(crate) last_error: f64,
+    /// `tau1(s, t, beta)` per column `beta` and physical index `p = 2 s + t`.
+    pub(crate) first_columns: Vec<[f64; 4]>,
+    /// `tau(s, t, beta)` per column `beta` and physical index `p = 2 s + t`;
+    /// the last core uses column `0`.
+    pub(crate) bulk_columns: Vec<[f64; 4]>,
     /// Largest interpolation remainder over the evaluation points.
     pub(crate) interpolation_error: f64,
     /// `H(m)` for `m = 1..=propagation.len()`, from enumerated products.
@@ -318,6 +337,8 @@ impl FourierBoundCertificate {
             first_error: columns.first,
             local_error: columns.bulk,
             last_error: columns.last,
+            first_columns: columns.first_columns,
+            bulk_columns: columns.bulk_columns,
             interpolation_error: columns.interpolation,
             propagation,
             block_growth,
@@ -412,7 +433,13 @@ impl FourierBoundCertificate {
         }
         // kappa >= |fh sqrt(2) - 1|; (1 + kappa)^r <= 1 / (1 - r kappa).
         let r_kappa = r as f64 * (2.0 * U / (1.0 - U));
-        let eps = (sqrt_n * delta + r_kappa) / (1.0 - r_kappa) * SAFETY;
+        let entrywise_eps = (sqrt_n * delta + r_kappa) / (1.0 - r_kappa) * SAFETY;
+        let telescoped_eps = (fourier_normalization_factor() * self.telescoped_sum(r)? + r_kappa)
+            / (1.0 - r_kappa)
+            * SAFETY;
+        // Both are proved; a non-finite one (overflow) is never chosen while
+        // the other is finite (`f64::min` also ignores a NaN).
+        let eps = entrywise_eps.min(telescoped_eps);
         if !eps.is_finite() {
             return Err(refused(format!("the bound overflows at r = {r}")));
         }
@@ -422,7 +449,48 @@ impl FourierBoundCertificate {
             local_error: self.local_error,
             interpolation_error: self.interpolation_error,
             max_propagation,
+            entrywise_eps,
+            telescoped_eps,
         })
+    }
+
+    /// `sum_j sum_beta T_(j,beta) ||Suf^S_(j,beta)||_F` (theorem 2): `T` is the
+    /// Frobenius norm of the four local errors of column `beta` at site `j`,
+    /// and `Suf^S_(j,beta)` the stored normalized suffix after site `j` with
+    /// open left bond `beta`. The caller multiplies by `fh` and adds the
+    /// normalization term; `2^((j-1)/2) fh^n fh^-(n-j) = fh (fh sqrt 2)^(j-1)`
+    /// is at most `fh / (1 - n kappa)`.
+    fn telescoped_sum(&self, r: usize) -> Result<f64, QuanticsTransformError> {
+        let first = first_fourier_core(&self.bulk)?;
+        let last = last_fourier_core(&self.bulk)?;
+        let mut chain = Vec::with_capacity(r);
+        chain.push(first);
+        chain.extend((0..r - 2).map(|_| self.bulk.clone()));
+        chain.push(last);
+        normalize_fourier_cores(&mut chain);
+        let suffix = right_gram_diagonals(&chain);
+        let column_norm =
+            |columns: &[f64; 4]| -> f64 { columns.iter().map(|tau| tau * tau).sum::<f64>().sqrt() };
+        let mut total = 0.0;
+        for site in 0..r {
+            let columns: &[[f64; 4]] = if site == 0 {
+                &self.first_columns
+            } else if site == r - 1 {
+                &self.bulk_columns[..1]
+            } else {
+                &self.bulk_columns
+            };
+            let diagonal = &suffix[site + 1];
+            if diagonal.len() != columns.len() {
+                return Err(refused("a suffix bond does not match the core columns"));
+            }
+            total += columns
+                .iter()
+                .zip(diagonal)
+                .map(|(columns, &norm_sq)| column_norm(columns) * norm_sq.sqrt())
+                .sum::<f64>();
+        }
+        Ok(total)
     }
 }
 
@@ -517,6 +585,8 @@ struct ColumnBounds {
     first: f64,
     bulk: f64,
     last: f64,
+    first_columns: Vec<[f64; 4]>,
+    bulk_columns: Vec<[f64; 4]>,
     interpolation: f64,
     inexact_shortcuts: usize,
 }
@@ -548,6 +618,8 @@ fn column_bounds(
         first: 0.0,
         bulk: 0.0,
         last: 0.0,
+        first_columns: vec![[0.0; 4]; count],
+        bulk_columns: vec![[0.0; 4]; count],
         interpolation: 0.0,
         inexact_shortcuts: 0,
     };
@@ -623,6 +695,7 @@ fn column_bounds(
             let first_shift = if sigma == 1 { 4.0 * U } else { 0.0 };
             for tau in 0..2 {
                 let local = rho[tau] + interpolation + shift;
+                bounds.bulk_columns[beta][2 * tau + sigma] = local * SAFETY;
                 bounds.bulk = bounds.bulk.max(local);
                 if beta == 0 {
                     bounds.last = bounds.last.max(local);
@@ -632,6 +705,7 @@ fn column_bounds(
                     + SQRT_2 * gamma(k) * moduli[tau]
                     + U * modulus_up(sum)
                     + first_shift;
+                bounds.first_columns[beta][2 * tau + sigma] = first_local * SAFETY;
                 bounds.first = bounds.first.max(first_local);
             }
         }

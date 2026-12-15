@@ -3,7 +3,7 @@ use crate::fourier::dense_reference::{dense_dft, dense_operator, frobenius, spec
 use crate::fourier::uncompressed_fourier_cores;
 
 struct DenseCheck {
-    eps: f64,
+    bound: FourierInterpolantErrorBound,
     /// `||A - F||_2` from a dense SVD of the left-to-right contraction.
     observed: f64,
     /// `||A - F||_F` of the same matrix, an upper bound on `observed`.
@@ -24,40 +24,50 @@ fn dense_check(
     let dft = dense_dft(r, options.sign);
     let difference: Vec<_> = ltr.iter().zip(&dft).map(|(a, f)| a - f).collect();
     DenseCheck {
-        eps: certificate.bound(r).unwrap().eps,
+        bound: certificate.bound(r).unwrap(),
         observed: spectral_norm(1 << r, difference),
         observed_frobenius: frobenius(&ltr, &dft),
         contraction_spread: frobenius(&ltr, &rtl),
     }
 }
 
-/// Route A acceptance for #1777: the bound holds against the dense
-/// `||A - F||_2` for every size up to `max_r`, and the ratio bound/observed is
-/// printed so that a vacuous bound is visible.
+/// Route A acceptance for #1777 and #1798: each of the two bounds (entrywise
+/// and telescoped) holds on its own against the dense `||A - F||_2` for every
+/// size up to `max_r`, and the ratio bound/observed is printed so that a
+/// vacuous bound is visible.
 fn assert_bound_holds_against_dense(options: FourierOptions, max_r: usize) {
     let certificate = FourierBoundCertificate::new(&options).unwrap();
     for r in 2..=max_r {
         let check = dense_check(r, &options, &certificate);
+        let bound = &check.bound;
         eprintln!(
-            "k={} sign={} R={r}: eps={:.3e} observed={:.3e} frobenius={:.3e} spread={:.1e} ratio={:.2e}",
+            "k={} sign={} R={r}: eps={:.3e} (entrywise {:.3e}, telescoped {:.3e}) observed={:.3e} \
+             frobenius={:.3e} spread={:.1e} ratio={:.2e}",
             options.k,
             options.sign,
-            check.eps,
+            bound.eps,
+            bound.entrywise_eps,
+            bound.telescoped_eps,
             check.observed,
             check.observed_frobenius,
             check.contraction_spread,
-            check.eps / check.observed,
+            bound.eps / check.observed,
         );
+        assert_eq!(bound.eps, bound.entrywise_eps.min(bound.telescoped_eps));
         // The Frobenius norm bounds the spectral norm from above, so this is
         // the stricter form of `observed <= eps`. Adding the contraction
         // spread charges the dense check's own rounding against the bound.
-        assert!(
-            check.observed_frobenius + check.contraction_spread <= check.eps,
-            "R={r}: ||A - F||_F = {:.3e} (+ spread {:.1e}) exceeds eps = {:.3e}",
-            check.observed_frobenius,
-            check.contraction_spread,
-            check.eps
-        );
+        for (name, eps) in [
+            ("entrywise", bound.entrywise_eps),
+            ("telescoped", bound.telescoped_eps),
+        ] {
+            assert!(
+                check.observed_frobenius + check.contraction_spread <= eps,
+                "R={r}: ||A - F||_F = {:.3e} (+ spread {:.1e}) exceeds the {name} eps = {eps:.3e}",
+                check.observed_frobenius,
+                check.contraction_spread,
+            );
+        }
         assert!(check.observed <= check.observed_frobenius * (1.0 + 1e-12));
     }
 }
@@ -144,6 +154,38 @@ fn propagation_constants_do_not_grow_with_product_length() {
 }
 
 #[test]
+fn telescoped_bound_grows_like_sqrt_n() {
+    // #1798: the telescoped bound charges each site's local error in the
+    // operator norm of its exact prefix (a scaled unitary DFT) and the
+    // Frobenius norm of the stored suffix. It grows like sqrt(N), without the
+    // G(q)^(n/q) factor of the entrywise route (1.8x per bit near R = 40).
+    let certificate = FourierBoundCertificate::new(&FourierOptions::forward()).unwrap();
+    let telescoped: Vec<f64> = (10..=60)
+        .step_by(10)
+        .map(|r| certificate.bound(r).unwrap().telescoped_eps)
+        .collect();
+    for pair in telescoped.windows(2) {
+        // Ten bits: at most 2^5 = 32 from sqrt(N), with room for the suffix
+        // norms' slower drift; the entrywise route grows about 300x.
+        let growth = pair[1] / pair[0];
+        assert!(growth < 40.0, "{telescoped:?}");
+    }
+    let r50 = certificate.bound(50).unwrap();
+    eprintln!(
+        "k=25 R=50: entrywise {:.3e}, telescoped {:.3e}",
+        r50.entrywise_eps, r50.telescoped_eps
+    );
+    assert!(r50.telescoped_eps < 1e-4);
+    assert!(r50.entrywise_eps > 1e-2);
+    // With the default options the telescoped bound is the smaller one from
+    // R = 2 on; the minimum of the two is still what is charged.
+    for r in 2..=12 {
+        let bound = certificate.bound(r).unwrap();
+        assert!(bound.telescoped_eps <= bound.entrywise_eps, "R={r}");
+    }
+}
+
+#[test]
 fn bound_matches_its_closed_form() {
     let certificate = FourierBoundCertificate::new(&FourierOptions::forward()).unwrap();
     for r in [2, 3, 10, 40] {
@@ -157,8 +199,9 @@ fn bound_matches_its_closed_form() {
         assert!(bound.max_entry_error >= delta);
         assert!(bound.max_entry_error <= delta * (1.0 + 1e-8));
         let sqrt_n = 2.0_f64.powi(r as i32).sqrt();
-        assert!(bound.eps >= sqrt_n * delta);
-        assert!(bound.eps <= sqrt_n * delta * (1.0 + 1e-8) + 1e-14);
+        assert!(bound.entrywise_eps >= sqrt_n * delta);
+        assert!(bound.entrywise_eps <= sqrt_n * delta * (1.0 + 1e-8) + 1e-14);
+        assert_eq!(bound.eps, bound.entrywise_eps.min(bound.telescoped_eps));
         assert!(bound.defect() >= 2.0 * bound.eps + bound.eps * bound.eps);
     }
 }
@@ -432,6 +475,7 @@ fn the_bound_code_calls_only_correctly_rounded_functions() {
             include_str!("../compression_bound.rs"),
         ),
         ("trig_check.rs", include_str!("../trig_check.rs")),
+        ("gram.rs", include_str!("../gram.rs")),
     ];
     for (file, source) in sources {
         for (number, line) in source.lines().enumerate() {

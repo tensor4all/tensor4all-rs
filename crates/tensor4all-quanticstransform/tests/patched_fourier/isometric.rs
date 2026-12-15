@@ -376,13 +376,17 @@ fn product_state_leaves(
 
 /// #1777 regression: charging the proved defect by default rejected splits
 /// that `isometric()` accepts at `rtol = 1e-4`. The default must keep
-/// accepting them. The explicit path still rejects these splits, which shows
-/// that they would have caught the automatic charge; it is the cost the
-/// explicit path states.
+/// accepting them. The explicit path rejects the one-axis split, which shows
+/// that it would have caught the automatic charge; it is the cost the explicit
+/// path states.
 #[test]
 fn the_default_isometric_keeps_accepting_many_leaves_at_rtol_1e_4() {
-    // (axes, bits per axis, split bits per axis): 16 and 4 leaves.
-    for (n_axes, bits, depth) in [(1, 10, 4), (2, 10, 1)] {
+    // (axes, bits per axis, split bits per axis, whether the charged path is
+    // run): 32 and 4 leaves. The charged path rejected 4 leaves on two axes
+    // until the tighter bound of #1798 (it now passes them with about a third
+    // of the budget, which takes long to run here); it still rejects 32
+    // leaves on one axis.
+    for (n_axes, bits, depth, charged) in [(1, 10, 5, true), (2, 10, 1, false)] {
         let (state, axes) = product_state_leaves(n_axes, bits, depth);
         let run = |application| {
             let mut options = PatchedFourierOptions::default();
@@ -404,6 +408,9 @@ fn the_default_isometric_keeps_accepting_many_leaves_at_rtol_1e_4() {
             report.error_bound <= report.absolute_tolerance,
             "{report:?}"
         );
+        if !charged {
+            continue;
+        }
 
         let bound = fourier_operator_error_bound(
             &vec![bits; n_axes],
@@ -605,10 +612,11 @@ fn fourier_operator_error_bound_refuses_what_it_cannot_certify() {
         Err(QuanticsTransformError::InvalidConfiguration { message })
             if message.contains("axis 1") && message.contains("overflows")
     ));
-    // Each axis of 250 bits has a finite bound (about 2e100; a per-axis
-    // failure would name the axis), but four of them overflow the product.
+    // Each axis of 250 bits has a finite bound (about 7e26; a per-axis
+    // failure would name the axis), but twelve of them overflow the product.
+    // Equal axes share one certificate.
     assert!(matches!(
-        fourier_operator_error_bound(&[250; 4], &FourierOptions::forward(), &mut engine),
+        fourier_operator_error_bound(&[250; 12], &FourierOptions::forward(), &mut engine),
         Err(QuanticsTransformError::InvalidConfiguration { message })
             if message.contains("combined bound overflows")
     ));
