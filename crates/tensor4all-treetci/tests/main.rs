@@ -33,3 +33,4 @@ mod stage_context;
 mod termination;
 mod tree_interpolator;
 mod truncated_proposer_junction;
+mod typed_errors;
