@@ -131,11 +131,14 @@ pub struct TreeTciRunResult {
 #[allow(clippy::too_many_arguments)]
 /// # Errors
 ///
-/// Returns [`crate::TreeTciError::InvalidConfiguration`] for invalid options.
-/// Fewer than two sites, dimension mismatches, invalid initial pivots, a
-/// non-finite or all-zero initial sample, callback failures, and
-/// materialization/backend failures return [`crate::TreeTciError::Operation`]
-/// with the underlying diagnostic.
+/// Returns [`crate::TreeTciError::InvalidConfiguration`] for invalid options,
+/// [`crate::TreeTciError::NonFiniteStart`] or [`crate::TreeTciError::ZeroStart`]
+/// when the initial samples are non-finite or all zero, and
+/// [`crate::TreeTciError::CacheKey`] when memoization is enabled and the
+/// evaluation cache cannot key the index space (before any evaluation).
+/// Fewer than two sites, dimension mismatches, other invalid initial pivots,
+/// callback failures, and materialization/backend failures return
+/// [`crate::TreeTciError::Operation`] with the underlying diagnostic.
 ///
 pub fn crossinterpolate2<T, F, P, O, E>(
     evaluate: F,
@@ -295,7 +298,9 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`crate::TreeTciError::InvalidConfiguration`] for invalid options, and
+/// Returns [`crate::TreeTciError::InvalidConfiguration`] for invalid options, the
+/// start and cache errors of [`crossinterpolate2`] ([`crate::TreeTciError::NonFiniteStart`],
+/// [`crate::TreeTciError::ZeroStart`], [`crate::TreeTciError::CacheKey`]), and
 /// [`crate::TreeTciError::Operation`] for the dimension mismatches, invalid initial pivots, callback failures
 /// and backend failures [`crossinterpolate2`] reports - including the concrete-session entry refusal when a
 /// Rayon worker calls this entry point, because neither the optimizer's global-pivot work nor the
@@ -377,7 +382,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`crate::TreeTciError::InvalidConfiguration`] for invalid options, and
+/// Returns [`crate::TreeTciError::InvalidConfiguration`] for invalid options, the
+/// start and cache errors of [`crossinterpolate2`], and
 /// [`crate::TreeTciError::Operation`] for the same dimension mismatches, invalid initial pivots, callback
 /// failures, backend failures and concrete-session entry refusal [`crossinterpolate2_in`] reports.
 ///
@@ -464,10 +470,14 @@ where
 ///
 /// # Errors
 /// Returns [`TreeTciError::InvalidConfiguration`](crate::TreeTciError::InvalidConfiguration)
-/// for invalid options, and [`TreeTciError::Operation`](crate::TreeTciError::Operation)
-/// for fewer than two sites, dimension mismatches, invalid initial pivots, a
-/// non-finite or all-zero initial sample, callback failures, and
-/// materialization/backend failures.
+/// for invalid options,
+/// [`crate::TreeTciError::NonFiniteStart`] or [`crate::TreeTciError::ZeroStart`]
+/// when the initial samples are non-finite or all zero, and
+/// [`crate::TreeTciError::CacheKey`] when memoization is enabled and the
+/// evaluation cache cannot key the index space (before any evaluation).
+/// [`TreeTciError::Operation`](crate::TreeTciError::Operation) for fewer than
+/// two sites, dimension mismatches, other invalid initial pivots, callback
+/// failures, and materialization/backend failures.
 ///
 /// # Examples
 ///

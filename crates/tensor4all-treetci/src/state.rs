@@ -1,5 +1,7 @@
 use crate::error::Result as TreeTciResult;
-use crate::{assemble::MultiIndex, column_2d, ncols_2d, SubtreeKey, TreeTciEdge, TreeTciGraph};
+use crate::{
+    assemble::MultiIndex, column_2d, ncols_2d, SubtreeKey, TreeTciEdge, TreeTciError, TreeTciGraph,
+};
 use anyhow::Result;
 
 use std::collections::hash_map::Entry;
@@ -207,12 +209,13 @@ impl<T> TreeTCI2<T> {
     ///
     /// # Errors
     ///
+    /// Returns [`crate::TreeTciError::NonFiniteStart`] naming the first sample
+    /// with a non-finite component or a non-finite magnitude, and
+    /// [`crate::TreeTciError::ZeroStart`] when every sample evaluates to zero.
     /// Returns [`crate::TreeTciError::Operation`] when:
     /// - `pivots` is empty;
-    /// - `values.len()` differs from `pivots.len()`;
-    /// - a pivot has the wrong length or an out-of-range coordinate;
-    /// - any sample has a non-finite component or a non-finite magnitude; or
-    /// - every sample evaluates to zero.
+    /// - `values.len()` differs from `pivots.len()`; or
+    /// - a pivot has the wrong length or an out-of-range coordinate.
     ///
     /// # Examples
     ///
@@ -249,19 +252,9 @@ impl<T> TreeTCI2<T> {
                 return Err(anyhow::anyhow!("initial pivots must not be empty").into());
             }
             Err(InitialSampleValidationError::NonFinite { index }) => {
-                let message = match pivots.get(index) {
-                    Some(pivot) => format!(
-                        "initial pivot {index} ({pivot:?}) evaluated to a non-finite value or magnitude"
-                    ),
-                    None => format!(
-                        "initial pivot {index} evaluated to a non-finite value or magnitude"
-                    ),
-                };
-                return Err(anyhow::anyhow!(message).into());
+                return Err(TreeTciError::NonFiniteStart { pivot: index });
             }
-            Err(InitialSampleValidationError::AllZero) => {
-                return Err(anyhow::anyhow!("initial pivots must not all evaluate to zero").into());
-            }
+            Err(InitialSampleValidationError::AllZero) => return Err(TreeTciError::ZeroStart),
         };
 
         self.add_global_pivots(pivots)?;

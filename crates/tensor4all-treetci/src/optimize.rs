@@ -468,10 +468,10 @@ pub struct TreeTciOptions {
     /// Edge candidate matrices are looked up through cache-owned side keys,
     /// which exist for the `u64` and `u128` key widths only, so an index space
     /// whose selected width exceeds 128 bits (but still fits the cache's 1024
-    /// bits) returns [`crate::TreeTciError::Operation`] holding
+    /// bits) returns [`crate::TreeTciError::CacheKey`] holding
     /// `CacheKeyError::SideKeyUnsupported` at run setup rather than falling back
-    /// to whole-point lookups; a space beyond 1024 bits fails at cache
-    /// construction with `CacheKeyError::Overflow`. Callback errors and wrong
+    /// to whole-point lookups; a space beyond 1024 bits returns `CacheKey`
+    /// holding `CacheKeyError::Overflow`. Callback errors and wrong
     /// output lengths are never cached. The cache belongs to this run, is
     /// shared across updates/searches/final materialization, and is dropped
     /// at return; use [`crate::TreeTciEvaluationMemo`] to keep it across
@@ -562,9 +562,12 @@ impl Default for TreeTciOptions {
 /// # Errors
 ///
 /// Returns [`TreeTciError::InvalidConfiguration`](crate::TreeTciError::InvalidConfiguration)
-/// for invalid options, and [`TreeTciError::Operation`](crate::TreeTciError::Operation)
-/// when the evaluator fails, a pivot set is missing or malformed, or
-/// materialization fails.
+/// for invalid options,
+/// [`TreeTciError::CacheKey`](crate::TreeTciError::CacheKey) when memoization
+/// is enabled and the evaluation cache cannot key the index space, and
+/// [`TreeTciError::Operation`](crate::TreeTciError::Operation) when the
+/// evaluator fails, a pivot set is missing or malformed, or materialization
+/// fails.
 ///
 /// # Examples
 ///
@@ -679,9 +682,12 @@ where
 ///
 /// Returns [`TreeTciError::InvalidConfiguration`](crate::TreeTciError::InvalidConfiguration)
 /// for invalid options or a visitor order that is not a permutation of the
-/// graph's edges, and [`TreeTciError::Operation`](crate::TreeTciError::Operation)
-/// when the evaluator fails, a pivot set is missing or malformed, or
-/// materialization fails.
+/// graph's edges,
+/// [`TreeTciError::CacheKey`](crate::TreeTciError::CacheKey) when memoization
+/// is enabled and the evaluation cache cannot key the index space, and
+/// [`TreeTciError::Operation`](crate::TreeTciError::Operation) when the
+/// evaluator fails, a pivot set is missing or malformed, or materialization
+/// fails.
 ///
 /// # Examples
 ///
@@ -795,7 +801,9 @@ where
 ///
 /// Returns [`crate::TreeTciError::InvalidConfiguration`] for invalid options,
 /// [`crate::TreeTciError::InvalidGraph`] for a malformed topology,
-/// [`crate::TreeTciError::IndexOutOfBounds`] for an out-of-range candidate, and
+/// [`crate::TreeTciError::IndexOutOfBounds`] for an out-of-range candidate,
+/// [`crate::TreeTciError::CacheKey`] when memoization is enabled and the
+/// evaluation cache cannot key the index space, and
 /// [`crate::TreeTciError::Operation`] when the evaluator or the pivot search's materialization solve fails.
 /// A failing evaluator can leave a partially updated state.
 pub fn optimize_with_proposer_in<T, F, P, O>(
@@ -859,9 +867,12 @@ where
 ///
 /// # Errors
 /// Returns [`TreeTciError::InvalidConfiguration`](crate::TreeTciError::InvalidConfiguration)
-/// for invalid options, and [`TreeTciError::Operation`](crate::TreeTciError::Operation)
-/// when the evaluator fails, a pivot set is missing or malformed, or
-/// materialization fails.
+/// for invalid options,
+/// [`TreeTciError::CacheKey`](crate::TreeTciError::CacheKey) when memoization
+/// is enabled and the evaluation cache cannot key the index space, and
+/// [`TreeTciError::Operation`](crate::TreeTciError::Operation) when the
+/// evaluator fails, a pivot set is missing or malformed, or materialization
+/// fails.
 /// # Examples
 ///
 /// ```

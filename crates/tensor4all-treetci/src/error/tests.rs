@@ -44,3 +44,25 @@ fn from_treetn_operation_error_preserves_source() {
     let source = <dyn std::error::Error>::source(&e).unwrap().to_string();
     assert!(source.contains("TreeTN operation failed: treetn root cause"));
 }
+
+#[test]
+fn start_and_cache_variants_display_and_keep_their_source() {
+    assert_eq!(
+        TreeTciError::ZeroStart.to_string(),
+        "initial pivots must not all evaluate to zero"
+    );
+    assert_eq!(
+        TreeTciError::NonFiniteStart { pivot: 2 }.to_string(),
+        "initial pivot 2 evaluated to a non-finite value or magnitude"
+    );
+    let e = TreeTciError::CacheKey {
+        source: tensor4all_core::CacheKeyError::SideKeyUnsupported { key_type: "U256" },
+    };
+    let source = <dyn std::error::Error>::source(&e).unwrap();
+    assert!(source
+        .downcast_ref::<tensor4all_core::CacheKeyError>()
+        .is_some());
+    assert!(e
+        .to_string()
+        .starts_with("tree-TCI evaluation cache cannot key"));
+}

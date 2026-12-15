@@ -3,7 +3,7 @@
 use crate::assemble::MultiIndex;
 use crate::batch::{assemble_candidate_points, candidate_entries};
 use crate::batch_evaluator::{CandidateEntries, CandidateRequest, CandidateSide};
-use crate::{GlobalIndexBatch, TreeTciBatchEvaluator, TreeTciResult};
+use crate::{GlobalIndexBatch, TreeTciBatchEvaluator, TreeTciError, TreeTciResult};
 use tensor4all_core::{ColMajorArrayRef, LeftSide, MultiIndexCache, RightSide, SideKeys};
 use tensor4all_tensorbackend::{BackendLinalgError, FullPivLuScalar};
 use tensor4all_treetn::interpolation::EvalContext;
@@ -408,18 +408,17 @@ pub(crate) fn build_cache<T>(
 where
     T: Clone + Send + Sync + 'static,
 {
-    let cache =
-        MultiIndexCache::with_retained_byte_limit(local_dims, bytes).map_err(anyhow::Error::new)?;
+    let cache = MultiIndexCache::with_retained_byte_limit(local_dims, bytes)
+        .map_err(|source| TreeTciError::CacheKey { source })?;
     // Edge candidate matrices are served through cache-owned side keys, and
     // only u64/u128 caches build them. Fail here rather than part-way
     // through a run, and never fall back to whole-point lookups.
     if !cache.supports_side_keys() {
-        return Err(
-            anyhow::Error::new(tensor4all_core::CacheKeyError::SideKeyUnsupported {
+        return Err(TreeTciError::CacheKey {
+            source: tensor4all_core::CacheKeyError::SideKeyUnsupported {
                 key_type: cache.key_type(),
-            })
-            .into(),
-        );
+            },
+        });
     }
     Ok(cache)
 }

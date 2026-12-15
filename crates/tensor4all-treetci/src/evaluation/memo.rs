@@ -374,9 +374,9 @@ where
     /// `options.evaluation_cache_bytes` disagrees with an earlier call on this
     /// memo; [`TreeTciError::IndexOutOfBounds`] when a coordinate is out of
     /// range for its site. These checks run before the memo is bound. Returns
-    /// [`TreeTciError::Operation`] when cache construction fails (such as
-    /// `CacheKeyError::SideKeyUnsupported`), or when `evaluate` fails or
-    /// returns the wrong number of values.
+    /// [`TreeTciError::CacheKey`] when cache construction fails (such as
+    /// `CacheKeyError::SideKeyUnsupported`), and [`TreeTciError::Operation`]
+    /// when `evaluate` fails or returns the wrong number of values.
     ///
     /// # Examples
     ///
@@ -472,10 +472,11 @@ where
     /// `options.global_search_starts` are invalid, when `visitor` does not
     /// return a permutation of the graph's edges, or when `state.local_dims()`
     /// or `options.evaluation_cache_bytes` disagrees with an earlier call on
-    /// this memo. Returns [`TreeTciError::Operation`] when cache construction
+    /// this memo. Returns [`TreeTciError::CacheKey`] when cache construction
     /// fails (such as `CacheKeyError::SideKeyUnsupported` or
-    /// `CacheKeyError::Overflow`), when `evaluate` fails or returns the wrong
-    /// number of values, or when pivot bookkeeping or materialization fails.
+    /// `CacheKeyError::Overflow`), and [`TreeTciError::Operation`] when
+    /// `evaluate` fails or returns the wrong number of values, or when pivot
+    /// bookkeeping or materialization fails.
     ///
     /// # Examples
     ///
@@ -652,10 +653,11 @@ where
     /// Returns [`TreeTciError::InvalidConfiguration`] when `options` or
     /// `options.global_search_starts` are invalid, or when `state.local_dims()`
     /// or `options.evaluation_cache_bytes` disagrees with an earlier call on
-    /// this memo. Returns [`TreeTciError::Operation`] when cache construction
+    /// this memo. Returns [`TreeTciError::CacheKey`] when cache construction
     /// fails (such as `CacheKeyError::SideKeyUnsupported` or
-    /// `CacheKeyError::Overflow`), when `evaluate` fails or returns the wrong
-    /// number of values, or when pivot bookkeeping or materialization fails.
+    /// `CacheKeyError::Overflow`), and [`TreeTciError::Operation`] when
+    /// `evaluate` fails or returns the wrong number of values, or when pivot
+    /// bookkeeping or materialization fails.
     ///
     /// # Examples
     ///
