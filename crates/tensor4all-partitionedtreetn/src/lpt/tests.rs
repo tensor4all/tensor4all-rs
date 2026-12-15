@@ -5,7 +5,7 @@ use tenferro_cpu::CpuEngine;
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
 use tensor4all_treetn::{contraction::ContractionOptions, IndexMapping, LinsolveOptions, TreeTN};
 
-use super::dispatch_trace;
+use super::{dispatch_trace, reorder_for_lpt, WorkCost};
 use crate::{
     partitioned_linsolve, partitioned_linsolve_on_lanes, truncate_adaptive,
     truncate_adaptive_on_lanes, BudgetAllocation, LinsolveRoute, PartitionedTreeTN, Projector,
@@ -775,4 +775,120 @@ fn lpt_grouped_item_sites_sums_work_cost_per_group() {
             "grouped partitioned_linsolve_on_lanes dispatch order lanes={lane_count}"
         );
     }
+}
+
+/// Build a bare chain of `sites.len()` nodes with the given internal bond
+/// dimensions and an empty projector. `bonds` sets `cubic_bond_cost`; `sites`
+/// and `bonds` together set `param_count`, the `WorkCost` tie-break.
+fn make_chain_with_bonds(
+    sites: &[DynIndex],
+    bonds: &[usize],
+    scale: f64,
+) -> SubDomainTreeTN<usize> {
+    assert_eq!(sites.len(), bonds.len() + 1);
+    let bond_indices: Vec<DynIndex> = bonds.iter().map(|&d| DynIndex::new_dyn(d)).collect();
+    let mut tensors = Vec::with_capacity(sites.len());
+    for i in 0..sites.len() {
+        let mut inds = Vec::new();
+        let mut dim = sites[i].dim;
+        if i > 0 {
+            inds.push(bond_indices[i - 1].clone());
+            dim *= bonds[i - 1];
+        }
+        inds.push(sites[i].clone());
+        if i + 1 < sites.len() {
+            inds.push(bond_indices[i].clone());
+            dim *= bonds[i];
+        }
+        let data: Vec<f64> = (0..dim).map(|k| scale * (1.0 + k as f64)).collect();
+        tensors.push(IdxTensor::from_dense(inds, data).expect("chain tensor"));
+    }
+    let tree = TreeTN::from_tensors(tensors, (0..sites.len()).collect()).expect("chain tree");
+    SubDomainTreeTN::from_treetn(tree).expect("chain subdomain")
+}
+
+#[test]
+fn work_cost_weights_bonds_cubically_not_by_the_largest_bond() {
+    let sites: Vec<DynIndex> = (0..5).map(|_| DynIndex::new_dyn(2)).collect();
+
+    // `wide`: bonds (3, 1) -> max 3, Σ D = 4, Σ D³ = 27 + 1 = 28.
+    let wide = make_chain_with_bonds(&sites[..3], &[3, 1], 1.0);
+    // `medium`: bonds (2, 2, 2, 2) -> max 2, Σ D = 8, Σ D³ = 4 * 8 = 32.
+    let medium = make_chain_with_bonds(&sites, &[2, 2, 2, 2], 1.0);
+    assert!(
+        wide.max_bond_dim() > medium.max_bond_dim(),
+        "the old max-bond ranking must prefer the one-wide-bond chain"
+    );
+    assert!(
+        WorkCost::of_subdomain(&wide) < WorkCost::of_subdomain(&medium),
+        "four D=2 bond sweeps (32) cost more than one D=3 sweep (28)"
+    );
+
+    // `big`: bonds (4, 1) -> max 4, Σ D = 5, Σ D³ = 65.
+    // `three_medium`: bonds (2, 2, 2) -> max 2, Σ D = 6, Σ D³ = 24.
+    let big = make_chain_with_bonds(&sites[..3], &[4, 1], 1.0);
+    let three_medium = make_chain_with_bonds(&sites[..4], &[2, 2, 2], 1.0);
+    assert!(
+        WorkCost::of_subdomain(&big) > WorkCost::of_subdomain(&three_medium),
+        "a D=4 bond (64) outweighs three D=2 bonds (24) although its linear sum is smaller"
+    );
+
+    // The same `wide` (Σ D³ = 28) also beats `three_medium`, while squared
+    // weights would invert that ranking (Σ D² = 10 < 12), so the ordering is
+    // pinned to the cube and not to any lower power.
+    assert!(
+        WorkCost::of_subdomain(&wide) > WorkCost::of_subdomain(&three_medium),
+        "a D=3 bond (27) outweighs three D=2 bonds (24) although its squared sum is smaller"
+    );
+
+    // Dispatch order follows the cubic cost, not the old max-bond order.
+    let (dispatched, order) =
+        reorder_for_lpt(2, vec![("wide", wide), ("medium", medium)], |(_, patch)| {
+            WorkCost::of_subdomain(patch)
+        });
+    assert_eq!(
+        order.expect("two items on two lanes are reordered"),
+        vec![1usize, 0]
+    );
+    assert_eq!(dispatched[0].0, "medium");
+}
+
+#[test]
+fn work_cost_breaks_cubic_ties_by_parameter_count() {
+    // `param_count` is the documented tie-break: two trees with the same
+    // Σ D³ must rank by total tensor size, so equal-cost items are not ordered
+    // arbitrarily.
+    //
+    // Both chains carry one D=2 bond (Σ D³ = 8), so only the site dimensions
+    // differ: 2x2 sites give 2 * (2 * 2) = 8 parameters, 1x4 sites give
+    // 1 * 2 + 4 * 2 = 10.
+    let square_sites = [DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
+    let oblong_sites = [DynIndex::new_dyn(1), DynIndex::new_dyn(4)];
+    let chain = |sites: &[DynIndex]| make_chain_with_bonds(sites, &[2], 1.0);
+
+    let square_cost = WorkCost::of_subdomain(&chain(&square_sites));
+    let oblong_cost = WorkCost::of_subdomain(&chain(&oblong_sites));
+    assert_eq!(
+        square_cost.cubic_bond_cost, oblong_cost.cubic_bond_cost,
+        "the tie-break case must have equal cubic bond cost"
+    );
+    assert!(
+        oblong_cost > square_cost,
+        "equal Σ D³ must rank the wider parameter count higher"
+    );
+
+    let (dispatched, order) = reorder_for_lpt(
+        2,
+        vec![
+            ("square", chain(&square_sites)),
+            ("oblong", chain(&oblong_sites)),
+        ],
+        |(_, patch)| WorkCost::of_subdomain(patch),
+    );
+    assert_eq!(
+        order.expect("two items on two lanes are reordered"),
+        vec![1usize, 0],
+        "the tie-break decides the dispatch order"
+    );
+    assert_eq!(dispatched[0].0, "oblong");
 }

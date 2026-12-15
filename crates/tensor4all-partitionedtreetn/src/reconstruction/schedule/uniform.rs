@@ -728,22 +728,42 @@ fn estimate_spectator_level_work<'a>(
     per_level
 }
 
+/// Estimated work items per lane a spectator batch packs before sealing it.
+///
+/// The previous rule sealed a batch as soon as every level reached *one* job
+/// per lane, capped at `2 * lane_budget` items per level. With one job per lane
+/// LPT cannot hide duration variance and a single straggler sets the barrier
+/// time at every level of every batch (#1794). Two is the smallest target that
+/// gives LPT a second job to overlap the straggler with. The ceiling below
+/// bounds a batch's accumulated estimated butterfly jobs per level.
+const SPECTATOR_BATCH_ITEMS_PER_LANE: usize = 2;
+
+/// Ceiling on a batch's accumulated estimated work per level, as a multiple of
+/// the lane budget, so a batch stops growing once one level is saturated and
+/// further spectators only enlarge that level's transient tree set. It bounds
+/// estimated butterfly jobs, not bytes, and does not count the Gram pair jobs or
+/// the retained Stage 0 and output trees.
+const SPECTATOR_BATCH_CEILING_PER_LANE: usize = 4;
+
 /// Return how many contiguous spectators from the front of `work_per_spectator`
 /// to pack into the next batch (always at least 1 when non-empty).
 ///
-/// Invariant: each added spectator after the first keeps every level's
-/// accumulated work `<= 2 * lane_budget.max(1)` (`cap`), and packing stops as
-/// soon as every level has reached at least `lane_budget.max(1)` or the next
-/// spectator would push any level above `cap`.
+/// Invariant: the first spectator is always admitted, packing continues while
+/// some level's accumulated work is still below
+/// `SPECTATOR_BATCH_ITEMS_PER_LANE * lane_budget.max(1)`, and packing stops
+/// before adding a spectator that would push any level above
+/// `SPECTATOR_BATCH_CEILING_PER_LANE * lane_budget.max(1)` (a single spectator
+/// may already exceed that ceiling on its own).
 fn next_spectator_batch_len(work_per_spectator: &[Vec<usize>], lane_budget: usize) -> usize {
     if work_per_spectator.is_empty() {
         return 0;
     }
     let budget = lane_budget.max(1);
-    let cap = budget.saturating_mul(2);
+    let target = budget.saturating_mul(SPECTATOR_BATCH_ITEMS_PER_LANE);
+    let cap = budget.saturating_mul(SPECTATOR_BATCH_CEILING_PER_LANE);
     let mut count = 1usize;
     let mut batch_levels = work_per_spectator[0].clone();
-    while count < work_per_spectator.len() && batch_levels.iter().any(|&w| w < budget) {
+    while count < work_per_spectator.len() && batch_levels.iter().any(|&w| w < target) {
         let next_levels = &work_per_spectator[count];
         if !batch_levels
             .iter()
@@ -758,6 +778,23 @@ fn next_spectator_batch_len(work_per_spectator: &[Vec<usize>], lane_budget: usiz
         count += 1;
     }
     count
+}
+
+/// Whether level `slot` (0-based) passes multi-term intermediate regions
+/// through unjudged under `stop_at_output_regions`.
+///
+/// The probe gate computes this once per level and passes the result to
+/// `drop_negligible_regions_on_lanes`. A region is either passed through
+/// untouched or judged; on a skipped level only its multi-term regions skip the
+/// probe, so a judged single-term region still gets its norm from the Stage-1
+/// fan-out. A probe on a pass-through tree would canonicalize it and fail on a
+/// value the pass-through has to hand on intact (#1794).
+fn skips_multiterm_intermediate(
+    stop_at_output_regions: bool,
+    slot: usize,
+    output_depth: usize,
+) -> bool {
+    stop_at_output_regions && slot + 1 < output_depth
 }
 
 /// Validated Stage 0 operator-application mode for a uniform butterfly run.
@@ -1639,6 +1676,13 @@ where
     compression_attempts: usize,
     compressions: usize,
     residual: f64,
+    /// Squared norm of `value` after its own truncation, filled in by
+    /// [`execute_butterfly_job_on_session`] when a volume budget is active and
+    /// the level judges its regions, so the volume drop judge reuses it instead
+    /// of dispatching a second lane fan-out over the same trees (#1794). `None`
+    /// when no volume budget was active, or when the level passes multi-term
+    /// intermediate regions through unjudged and therefore never reads it.
+    norm_squared: Option<f64>,
     /// Certified upper bound on the norm (or exact norm when evaluated
     /// directly) of the output region the volume merge budget dropped as
     /// negligible, carried by the region's first outcome; `None` when nothing
@@ -2512,6 +2556,7 @@ fn execute_butterfly_job_on_session<V>(
     center: &V,
     options: &UniformMergeRefineOptions<V>,
     budget_mode: MergeBudgetMode,
+    probe_volume_norm: bool,
     session: &mut Session<'_>,
 ) -> Result<ButterflyOutcome<V>>
 where
@@ -2522,8 +2567,10 @@ where
     // `child_projector` and no addition occurs, so skip redundant re-projection
     // and SVD sweeps.
     if job.is_output_frozen && job.siblings.len() == 1 {
-        let value = job.siblings[0].clone();
+        let mut value = job.siblings[0].clone();
         let transient = value.max_bond_dim();
+        let norm_squared =
+            volume_norm_squared_on_session(&mut value, budget_mode, probe_volume_norm, session)?;
         return Ok(ButterflyOutcome {
             child_key: job.child_key,
             parent_input: job.parent_input,
@@ -2534,6 +2581,7 @@ where
             compression_attempts: 0,
             compressions: 0,
             residual: 0.0,
+            norm_squared,
             dropped_region_norm: None,
         });
     }
@@ -2555,6 +2603,7 @@ where
             compression_attempts: 0,
             compressions: 0,
             residual: 0.0,
+            norm_squared: None,
             dropped_region_norm: None,
         });
     };
@@ -2640,6 +2689,8 @@ where
             }
         }
     }
+    let norm_squared =
+        volume_norm_squared_on_session(&mut value, budget_mode, probe_volume_norm, session)?;
     Ok(ButterflyOutcome {
         child_key: job.child_key,
         parent_input: job.parent_input,
@@ -2650,8 +2701,41 @@ where
         compression_attempts,
         compressions,
         residual,
+        norm_squared,
         dropped_region_norm: None,
     })
+}
+
+/// Inline Stage-1 volume norm: the squared norm of a freshly produced butterfly
+/// tree, evaluated on the same lane session that just truncated it.
+///
+/// Under [`MergeBudgetMode::Volume`] the volume drop judge needs each term's
+/// squared norm. Measuring it here keeps the tree hot on the lane and removes
+/// the second lane fan-out over the very trees the butterfly level produced
+/// (#1794).
+///
+/// `probe` is false when the level's regions are passed through unjudged (an
+/// intermediate level with [`stop_at_output_regions`] merging several terms),
+/// and for every non-volume budget: the measured norm would never be read, and
+/// measuring it canonicalizes the tree and can fail on a value the unjudged
+/// pass-through must hand on untouched.
+///
+/// [`stop_at_output_regions`]: UniformMergeRefineOptions::stop_at_output_regions
+fn volume_norm_squared_on_session<V>(
+    value: &mut SubDomainTreeTN<V>,
+    budget_mode: MergeBudgetMode,
+    probe: bool,
+    session: &mut Session<'_>,
+) -> Result<Option<f64>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    match budget_mode {
+        MergeBudgetMode::Volume { .. } if probe => {
+            Ok(Some(finite(value.norm_squared_on_session(session)?)?))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Multiplier on machine epsilon per term when judging a multi-term region's
@@ -2667,6 +2751,9 @@ const MAX_PAIRWISE_GRAM_TERMS: usize = 64;
 #[cfg(test)]
 thread_local! {
     static STAGE2_GRAM_INNERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Live terms whose squared norm had to be dispatched to a Stage-1 lane
+    /// fan-out because the butterfly job had not stored it inline.
+    static STAGE1_TERM_JOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 enum Stage1DropDecision {
@@ -2809,7 +2896,10 @@ where
 /// For multi-term regions, the squared norm is decided in two stages to avoid
 /// forming an exact direct sum unless needed:
 /// 1. Individual term norms with both the triangle inequality (certified drop)
-///    and the reverse triangle inequality (certified keep).
+///    and the reverse triangle inequality (certified keep). When the caller
+///    already stored a term's squared norm on the outcome (the butterfly jobs
+///    do this inline, see [`volume_norm_squared_on_session`]), it is reused
+///    instead of measuring the tree again.
 /// 2. Pairwise inner products `Re(<T_i, T_j>)` accumulated in canonical `(i, j)`
 ///    order with a dtype-scaled cancellation tolerance, falling back to an
 ///    exact sum when `gram <= tol`, when `gram` lies within `tol` of
@@ -2823,19 +2913,32 @@ fn drop_negligible_region_on_session<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let mut values: Vec<&mut SubDomainTreeTN<V>> = outcomes
-        .iter_mut()
-        .filter_map(|outcome| outcome.value.as_mut())
+    let live_indices: Vec<usize> = outcomes
+        .iter()
+        .enumerate()
+        .filter(|(_, outcome)| outcome.value.is_some())
+        .map(|(idx, _)| idx)
         .collect();
-    if values.is_empty() {
+    if live_indices.is_empty() {
         return Ok(());
     }
-    let eps = values[0]
-        .scalar_kind()?
-        .map_or(f64::EPSILON, crate::subdomain_tree_tn::ScalarKind::epsilon);
-    let mut norm_sqs = Vec::with_capacity(values.len());
-    for value in values.iter_mut() {
-        norm_sqs.push(finite(value.norm_squared_on_session(session)?)?);
+    let mut eps = f64::EPSILON;
+    let mut norm_sqs = Vec::with_capacity(live_indices.len());
+    for (position, &outcome_idx) in live_indices.iter().enumerate() {
+        let outcome = &mut outcomes[outcome_idx];
+        let Some(value) = outcome.value.as_mut() else {
+            continue;
+        };
+        if position == 0 {
+            eps = value
+                .scalar_kind()?
+                .map_or(f64::EPSILON, crate::subdomain_tree_tn::ScalarKind::epsilon);
+        }
+        let norm_squared = match outcome.norm_squared.take() {
+            Some(stored) => finite(stored)?,
+            None => finite(value.norm_squared_on_session(session)?)?,
+        };
+        norm_sqs.push(norm_squared);
     }
     let sum_norm = match decide_stage1_drop(&norm_sqs, budget_squared, eps) {
         Stage1DropDecision::Drop(dropped_norm) => {
@@ -2845,7 +2948,10 @@ where
         Stage1DropDecision::Undecided { sum_norm } => sum_norm,
     };
 
-    let refs: Vec<&SubDomainTreeTN<V>> = values.iter().map(|value| &**value).collect();
+    let refs: Vec<&SubDomainTreeTN<V>> = live_indices
+        .iter()
+        .filter_map(|&outcome_idx| outcomes[outcome_idx].value.as_ref())
+        .collect();
     let k = refs.len();
     let decision = if k > MAX_PAIRWISE_GRAM_TERMS {
         Stage2DropDecision::Fallback
@@ -2887,11 +2993,13 @@ where
 /// Apply the two-stage volume-budget drop decision to every child region of one
 /// executed level across `lanes`, keeping `outcomes` in canonical order.
 ///
-/// Stage 1 dispatches one job per live term across all regions in the batch;
-/// Stage 2 dispatches one job per `(i, j)` pair across all undecided multi-term
-/// regions in the batch (up to `MAX_PAIRWISE_GRAM_TERMS` terms); regions with
-/// `gram <= tol`, within `tol` of `budget_squared`, or with
-/// `k > MAX_PAIRWISE_GRAM_TERMS` fall back to an exact sum on lanes.
+/// Stage 1 uses each live term's squared norm, preferring the norm the
+/// butterfly job measured inline and dispatching one job per live term only
+/// for terms that lack one; Stage 2 dispatches one job per `(i, j)` pair across
+/// all undecided multi-term regions in the batch (up to
+/// `MAX_PAIRWISE_GRAM_TERMS` terms); regions with `gram <= tol`, within `tol` of
+/// `budget_squared`, or with `k > MAX_PAIRWISE_GRAM_TERMS` fall back to an
+/// exact sum on lanes.
 fn drop_negligible_regions_on_lanes<V>(
     lanes: &mut TenferroLanes,
     outcomes: Vec<ButterflyOutcome<V>>,
@@ -2912,7 +3020,40 @@ where
         eps: f64,
         live_outcome_indices: Vec<usize>,
         term_costs: Vec<WorkCost>,
-        norm_sqs: Vec<f64>,
+        /// Squared norm per live term, in `live_outcome_indices` order; `None`
+        /// until the term's Stage-1 job fills it in.
+        norm_sqs: Vec<Option<f64>>,
+    }
+
+    /// One squared norm per live term, in `live_outcome_indices` order.
+    ///
+    /// Stage 1 and Stage 2 both need a norm for *every* live term: silently
+    /// dropping an unfilled one would shorten the vector and under-estimate the
+    /// term sum, which could certify a drop too eagerly. The inline butterfly
+    /// norm and the Stage-1 fan-out fill every live term, so a hole here is a
+    /// bug; debug builds catch it, and a hole degrades to the exact-sum
+    /// fallback instead of a wrong drop.
+    fn live_norm_sqs<V>(region: &RegionDropState<V>) -> Vec<f64>
+    where
+        V: Clone + Hash + Eq + Send + Sync + Debug,
+    {
+        region
+            .norm_sqs
+            .iter()
+            .map(|norm_sq| {
+                debug_assert!(
+                    norm_sq.is_some(),
+                    "live term without a norm at the drop judge"
+                );
+                norm_sq.unwrap_or(f64::INFINITY)
+            })
+            .collect()
+    }
+
+    /// Whether this region is passed through unjudged on a skipped level: a
+    /// multi-term intermediate region is, a single-term one is still judged.
+    fn region_is_skipped(skip_multiterm_intermediate: bool, live_count: usize) -> bool {
+        skip_multiterm_intermediate && live_count > 1
     }
 
     let mut grouped: BTreeMap<OutputKey, Vec<ButterflyOutcome<V>>> = BTreeMap::new();
@@ -2946,7 +3087,7 @@ where
             region_jobs,
             |(mut outcomes, budget_squared), session| {
                 let live_count = outcomes.iter().filter(|o| o.value.is_some()).count();
-                if !(skip_multiterm_intermediate && live_count > 1) {
+                if !region_is_skipped(skip_multiterm_intermediate, live_count) {
                     drop_negligible_region_on_session(
                         &mut outcomes,
                         budget_squared,
@@ -2960,47 +3101,78 @@ where
         return Ok(judged.into_iter().flatten().collect());
     }
 
-    // Stage 1: evaluate individual term norms across all regions in one LPT fan-out.
+    // Stage 1: collect each live term's squared norm. Butterfly jobs already
+    // measured it inline while the tree was hot on their lane
+    // (`volume_norm_squared_on_session`), so only terms without a stored norm
+    // need one dispatched here — typically none, which removes the second lane
+    // fan-out over the trees this level just produced (#1794).
+    // Each dispatched job carries the term's position in
+    // `live_outcome_indices`, so a cached and a dispatched norm for the same
+    // region land in the same canonical order.
     let mut term_jobs: Vec<(usize, usize, WorkCost, SubDomainTreeTN<V>)> = Vec::new();
     for (region_idx, region) in regions.iter_mut().enumerate() {
         let live_count = region.outcomes.iter().filter(|o| o.value.is_some()).count();
-        if skip_multiterm_intermediate && live_count > 1 {
+        if region_is_skipped(skip_multiterm_intermediate, live_count) {
             continue;
         }
-        for (outcome_idx, outcome) in region.outcomes.iter_mut().enumerate() {
-            if let Some(value) = outcome.value.take() {
-                if region.live_outcome_indices.is_empty() {
-                    region.eps = value
-                        .scalar_kind()?
-                        .map_or(f64::EPSILON, crate::subdomain_tree_tn::ScalarKind::epsilon);
+        for outcome_idx in 0..region.outcomes.len() {
+            let outcome = &mut region.outcomes[outcome_idx];
+            let Some(value) = outcome.value.as_ref() else {
+                continue;
+            };
+            if region.live_outcome_indices.is_empty() {
+                region.eps = value
+                    .scalar_kind()?
+                    .map_or(f64::EPSILON, crate::subdomain_tree_tn::ScalarKind::epsilon);
+            }
+            let cost = WorkCost::of_subdomain(value);
+            let stored_norm_squared = outcome.norm_squared.take();
+            let position = region.live_outcome_indices.len();
+            region.live_outcome_indices.push(outcome_idx);
+            region.term_costs.push(cost);
+            match stored_norm_squared {
+                Some(norm_squared) => region.norm_sqs.push(Some(finite(norm_squared)?)),
+                None => {
+                    let Some(value) = outcome.value.take() else {
+                        continue;
+                    };
+                    region.norm_sqs.push(None);
+                    #[cfg(test)]
+                    STAGE1_TERM_JOBS.with(|count| count.set(count.get() + 1));
+                    term_jobs.push((region_idx, position, cost, value));
                 }
-                let cost = WorkCost::of_subdomain(&value);
-                region.live_outcome_indices.push(outcome_idx);
-                region.term_costs.push(cost);
-                term_jobs.push((region_idx, outcome_idx, cost, value));
             }
         }
     }
-    let term_results = run_jobs_on_lanes_lpt(
-        lanes,
-        term_jobs,
-        None,
-        |(_, _, cost, _)| *cost,
-        |(region_idx, outcome_idx, _, mut value), session| {
-            let norm_sq = finite(value.norm_squared_on_session(session)?)?;
-            Ok((region_idx, outcome_idx, value, norm_sq))
-        },
-    )?;
-    for (region_idx, outcome_idx, value, norm_sq) in term_results {
-        regions[region_idx].outcomes[outcome_idx].value = Some(value);
-        regions[region_idx].norm_sqs.push(norm_sq);
+    if !term_jobs.is_empty() {
+        let term_results = run_jobs_on_lanes_lpt(
+            lanes,
+            term_jobs,
+            None,
+            |(_, _, cost, _)| *cost,
+            |(region_idx, position, _, mut value), session| {
+                let norm_sq = finite(value.norm_squared_on_session(session)?)?;
+                Ok((region_idx, position, value, norm_sq))
+            },
+        )?;
+        for (region_idx, position, value, norm_sq) in term_results {
+            let region = &mut regions[region_idx];
+            let Some(&outcome_idx) = region.live_outcome_indices.get(position) else {
+                continue;
+            };
+            region.outcomes[outcome_idx].value = Some(value);
+            region.norm_sqs[position] = Some(norm_sq);
+        }
     }
 
     let mut undecided: Vec<(usize, f64)> = Vec::new();
     let mut pair_jobs: Vec<(usize, usize, usize)> = Vec::new();
     let mut fallback_regions: Vec<usize> = Vec::new();
     for (region_idx, region) in regions.iter_mut().enumerate() {
-        match decide_stage1_drop(&region.norm_sqs, region.budget_squared, region.eps) {
+        // Every live term of a judged region holds a norm by now: it was either
+        // cached inline by the butterfly job or filled in by the fan-out above.
+        let norm_sqs = live_norm_sqs(region);
+        match decide_stage1_drop(&norm_sqs, region.budget_squared, region.eps) {
             Stage1DropDecision::Drop(dropped_norm) => {
                 apply_region_drop(
                     &mut region.outcomes,
@@ -3066,8 +3238,9 @@ where
             let cross_re = &pair_results[offset..offset + n_pairs];
             offset += n_pairs;
             let region = &mut regions[region_idx];
+            let norm_sqs = live_norm_sqs(region);
             match decide_stage2_drop(
-                &region.norm_sqs,
+                &norm_sqs,
                 cross_re,
                 sum_norm,
                 region.budget_squared,
@@ -3888,7 +4061,9 @@ where
         // Stream independent spectator groups in contiguous batches sized by
         // each spectator's estimated peak filtered work across levels, so
         // non-uniform filters (such as triangular regions) pack small
-        // spectators together to saturate `lanes` while bounding peak memory.
+        // spectators together until every level feeds each lane several
+        // independent butterfly jobs, while the per-level ceiling keeps one
+        // level from growing unbounded.
         let mut pending_spectators: Vec<(OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>)> =
             level.into_iter().collect();
         let mut pending_work: Vec<Vec<usize>> = pending_spectators
@@ -3923,6 +4098,17 @@ where
                 work_items_per_level.iter_mut().enumerate().skip(1)
             {
                 let slot = level_index - 1;
+                // Intermediate multi-term regions are passed through unjudged, so
+                // they must not be probed for a volume norm either: measuring one
+                // canonicalizes the tree and can fail (e.g. a non-finite value that
+                // the final merge would cancel), which the unjudged pass-through
+                // never did.
+                let skip_multiterm_intermediate = skips_multiterm_intermediate(
+                    options.stop_at_output_regions,
+                    slot,
+                    plan.output_depth,
+                );
+                let probe_volume_norm = volume_plan.is_some() && !skip_multiterm_intermediate;
                 let jobs = build_level_jobs(
                     std::mem::take(&mut batch_level),
                     &plan.geometry,
@@ -3980,6 +4166,7 @@ where
                                     center,
                                     options,
                                     budget_mode,
+                                    probe_volume_norm,
                                     session,
                                 )
                             })
@@ -3990,18 +4177,14 @@ where
                 .flatten()
                 .collect();
                 let outcomes = match &volume_plan {
-                    Some(volume) => {
-                        let skip_multiterm_intermediate =
-                            options.stop_at_output_regions && slot + 1 < plan.output_depth;
-                        drop_negligible_regions_on_lanes(
-                            lanes,
-                            outcomes,
-                            volume,
-                            slot,
-                            skip_multiterm_intermediate,
-                            options,
-                        )?
-                    }
+                    Some(volume) => drop_negligible_regions_on_lanes(
+                        lanes,
+                        outcomes,
+                        volume,
+                        slot,
+                        skip_multiterm_intermediate,
+                        options,
+                    )?,
                     None => outcomes,
                 };
                 let assembled = assemble_level(outcomes, &mut counters)?;

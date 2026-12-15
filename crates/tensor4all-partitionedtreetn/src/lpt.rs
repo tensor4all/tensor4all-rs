@@ -18,29 +18,36 @@ use crate::subdomain_tree_tn::SubDomainTreeTN;
 
 /// Cheap pre-dispatch cost estimate for one lane work item.
 ///
-/// Ordered descending by `max_bond_dim` first and total tensor `param_count`
-/// second (fallback when bond dimensions tie or trees are bondless).
+/// Ordered descending by the cubic bond cost `Σ_e D_e³` first and total tensor
+/// `param_count` second (fallback when bond costs tie or trees are bondless).
+///
+/// A butterfly SVD/truncation sweep on a tree costs `O(Σ_e D_e³)`: the work of
+/// an edge scales with the cube of its bond dimension, so ranking by the
+/// largest bond dimension alone over-rates a tree with one wide bond and
+/// under-rates a tree with several medium bonds (#1794).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct WorkCost {
-    max_bond_dim: usize,
+    cubic_bond_cost: usize,
     param_count: usize,
 }
 
 impl WorkCost {
     /// Zero work cost.
     pub(crate) const ZERO: Self = Self {
-        max_bond_dim: 0,
+        cubic_bond_cost: 0,
         param_count: 0,
     };
 
-    /// Cheap cost estimate for a single patch: its largest internal bond
-    /// dimension and total logical tensor parameter count across all nodes.
+    /// Cheap cost estimate for a single patch: `Σ_e D_e³` over its internal
+    /// bonds and its total logical tensor parameter count across all nodes.
     pub(crate) fn of_subdomain<V>(subdomain: &SubDomainTreeTN<V>) -> Self
     where
         V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     {
-        let max_bond_dim = subdomain.max_bond_dim();
         let data = subdomain.data();
+        let cubic_bond_cost = data.link_dims().into_iter().fold(0usize, |acc, dim| {
+            acc.saturating_add(dim.saturating_mul(dim).saturating_mul(dim))
+        });
         let mut param_count = 0usize;
         for node in data.node_indices() {
             if let Some(tensor) = data.tensor(node) {
@@ -52,7 +59,7 @@ impl WorkCost {
             }
         }
         Self {
-            max_bond_dim,
+            cubic_bond_cost,
             param_count,
         }
     }
@@ -60,7 +67,7 @@ impl WorkCost {
     /// Combine two work costs with saturating addition.
     pub(crate) fn add(self, other: Self) -> Self {
         Self {
-            max_bond_dim: self.max_bond_dim.saturating_add(other.max_bond_dim),
+            cubic_bond_cost: self.cubic_bond_cost.saturating_add(other.cubic_bond_cost),
             param_count: self.param_count.saturating_add(other.param_count),
         }
     }
@@ -69,7 +76,7 @@ impl WorkCost {
     /// multiplication.
     pub(crate) fn scale(self, factor: usize) -> Self {
         Self {
-            max_bond_dim: self.max_bond_dim.saturating_mul(factor),
+            cubic_bond_cost: self.cubic_bond_cost.saturating_mul(factor),
             param_count: self.param_count.saturating_mul(factor),
         }
     }
