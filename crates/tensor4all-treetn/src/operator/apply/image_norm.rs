@@ -154,13 +154,17 @@ where
     if layers.estimated_peak(&order).map_err(failed)? > memory_limit as u128 {
         return Ok(None);
     }
-    let value = layers.contract(&order, session).map_err(failed)?;
-    if !value.is_finite() {
+    let (real, imag) = layers.contract(&order, session).map_err(failed)?;
+    // Checked before the clamp below: `f64::max` would turn NaN and -inf
+    // into 0.0.
+    if !real.is_finite() || !imag.is_finite() {
         return Err(failed(anyhow::anyhow!(
-            "{OPERATION}: the contraction is not finite ({value})"
+            "{OPERATION}: the contraction is not finite ({real} + {imag}i)"
         )));
     }
-    Ok(Some(value))
+    // <x|A^H A|x> is real and nonnegative; the imaginary part and a negative
+    // value near zero are rounding only.
+    Ok(Some(real.max(0.0)))
 }
 
 /// The four layers of `<x | A^H A | x>`, with bonds that no two layers share.
@@ -344,7 +348,8 @@ where
     }
 
     /// Contract the four layers in `order`; see the module documentation.
-    fn contract(&self, order: &Order<V>, session: &mut Session<'_>) -> anyhow::Result<f64> {
+    /// Returns the real and imaginary parts of `<x|A^H A|x>`, unchecked.
+    fn contract(&self, order: &Order<V>, session: &mut Session<'_>) -> anyhow::Result<(f64, f64)> {
         let mut envs: HashMap<V, IdxTensor> = HashMap::new();
         // Conjugation is an operand option of the pairwise contraction, which
         // also covers structured payloads such as the identity extension and
@@ -384,9 +389,7 @@ where
         let value = total
             .to_scalar()
             .map_err(|error| anyhow::anyhow!("{OPERATION}: {error}"))?;
-        // <x|A^H A|x> is real and nonnegative; the imaginary part and a
-        // negative value near zero are rounding only.
-        Ok(value.real().max(0.0))
+        Ok((value.real(), value.imag()))
     }
 }
 

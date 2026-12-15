@@ -437,3 +437,60 @@ fn a_spectator_site_on_an_operator_node_is_traced_with_the_state() {
         "measured {measured} differs from <Ax|Ax> = {reference}"
     );
 }
+
+#[test]
+fn a_non_finite_contraction_is_an_error_not_zero() {
+    // `f64::max` maps NaN and -inf to 0.0, so the finiteness check must come
+    // before the clamp at zero: NaN and inf in a real or complex state fail.
+    let site = DynIndex::new_dyn(2);
+    let (input, output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let mpo = TreeTN::<IdxTensor, usize>::from_tensors(
+        vec![IdxTensor::from_dense(
+            vec![input.clone(), output.clone()],
+            vec![1.0_f64, 0.0, 0.0, 2.0],
+        )
+        .unwrap()],
+        vec![0],
+    )
+    .unwrap();
+    let mapping = |internal_index| {
+        HashMap::from([(
+            0,
+            IndexMapping {
+                true_index: site.clone(),
+                internal_index,
+            },
+        )])
+    };
+    let operator = LinearOperator::new(mpo, mapping(input), mapping(output)).unwrap();
+    let states = [
+        IdxTensor::from_dense(vec![site.clone()], vec![f64::NAN, 1.0]).unwrap(),
+        IdxTensor::from_dense(vec![site.clone()], vec![f64::INFINITY, 1.0]).unwrap(),
+        IdxTensor::from_dense(
+            vec![site.clone()],
+            vec![Complex64::new(1.0, f64::NAN), Complex64::new(0.0, 1.0)],
+        )
+        .unwrap(),
+    ];
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    for tensor in states {
+        let state = TreeTN::<IdxTensor, usize>::from_tensors(vec![tensor], vec![0]).unwrap();
+        let result = linear_operator_image_norm_squared_on_session(
+            &operator,
+            &state,
+            &[],
+            &[],
+            usize::MAX,
+            &mut session,
+        );
+        assert!(
+            matches!(
+                &result,
+                Err(LinearOperatorIndexApplyError::ApplyFailed { message })
+                    if message.contains("not finite")
+            ),
+            "{result:?}"
+        );
+    }
+}
