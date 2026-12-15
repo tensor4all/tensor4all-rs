@@ -3553,6 +3553,128 @@ fn patched_fourier_transform_uniform_on_lanes_item_sites_parity_and_validation()
     );
 }
 
+/// #1812: multi-axis `AxisOrder::Sequential` on lanes forwards `item_sites` to
+/// every pass and refuses a transformed site of any axis before the first pass.
+#[test]
+fn patched_fourier_transform_uniform_on_lanes_sequential_forwards_item_sites() {
+    let sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let axes = vec![
+        vec![sites[0].clone(), sites[1].clone()],
+        vec![sites[2].clone(), sites[3].clone()],
+    ];
+    let spec0 = sites[4].clone();
+    let spec1 = sites[5].clone();
+
+    let values: Vec<f64> = (0..(1usize << 6))
+        .map(|i| ((i * 7 % 11) as f64 + 1.0) * 0.125)
+        .collect();
+    let tensor = IdxTensor::from_dense(sites.clone(), values).unwrap();
+    let tree = TreeTN::from_tensors(vec![tensor], vec![0usize]).unwrap();
+    let full = SubDomainTreeTN::from_treetn(tree).unwrap();
+
+    let mut patches = Vec::new();
+    for b0 in 0..2 {
+        for s0 in 0..2 {
+            for s1 in 0..2 {
+                let proj = Projector::from_pairs([
+                    (sites[0].clone(), b0),
+                    (spec0.clone(), s0),
+                    (spec1.clone(), s1),
+                ])
+                .unwrap();
+                patches.push(full.project(&proj).unwrap().unwrap());
+            }
+        }
+    }
+    let state = PartitionedTreeTN::from_subdomains(patches).unwrap();
+    let uniform = UniformMergeRefineOptions {
+        axis_order: AxisOrder::Sequential,
+        ..Default::default()
+    };
+
+    let serial =
+        patched_fourier_transform_uniform(&state, &0, &axes, FourierOptions::forward(), &uniform)
+            .unwrap();
+    let serial_dense = result_dense(&serial);
+
+    let groupings: Vec<Option<Vec<DynIndex>>> = vec![
+        None,
+        Some(vec![spec0.clone()]),
+        Some(vec![spec1.clone(), spec0.clone()]),
+    ];
+    for n_lanes in [1usize, 2, 4] {
+        for item_sites in &groupings {
+            let mut lanes =
+                TenferroLanes::new((0..n_lanes).map(|_| CpuEngine::serial()).collect()).unwrap();
+            let res = patched_fourier_transform_uniform_on_lanes(
+                &mut lanes,
+                &state,
+                &0,
+                &axes,
+                FourierOptions::forward(),
+                &uniform,
+                item_sites.as_deref(),
+            )
+            .unwrap();
+            assert_eq!(
+                serial_dense
+                    .sub(&result_dense(&res))
+                    .unwrap()
+                    .norm()
+                    .unwrap(),
+                0.0,
+                "Sequential on lanes mismatch for n_lanes={n_lanes}, item_sites={item_sites:?}"
+            );
+        }
+    }
+
+    let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
+    // A site of the second axis is a spectator in the first pass only.
+    for transformed in [&sites[0], &sites[2]] {
+        let err = patched_fourier_transform_uniform_on_lanes(
+            &mut lanes,
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &uniform,
+            Some(&[spec0.clone(), transformed.clone()]),
+        )
+        .expect_err("a transformed site in item_sites must be rejected");
+        assert!(
+            matches!(
+                err,
+                QuanticsTransformError::Reconstruction {
+                    source: PartitionedTreeTNError::ItemSitesNotSpectators { ref index },
+                } if index == transformed
+            ),
+            "expected ItemSitesNotSpectators({transformed:?}), got {err:?}"
+        );
+    }
+
+    // Before #1812 the Sequential path dropped item_sites, so this returned Ok.
+    let foreign = DynIndex::new_dyn(2);
+    let err = patched_fourier_transform_uniform_on_lanes(
+        &mut lanes,
+        &state,
+        &0,
+        &axes,
+        FourierOptions::forward(),
+        &uniform,
+        Some(std::slice::from_ref(&foreign)),
+    )
+    .expect_err("an outside-layout site in item_sites must be rejected");
+    assert!(
+        matches!(
+            err,
+            QuanticsTransformError::Reconstruction {
+                source: PartitionedTreeTNError::InvalidItemSites { ref index },
+            } if *index == foreign
+        ),
+        "expected InvalidItemSites(foreign), got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Volume-weighted merge budget on the uniform butterfly merges (#1738)
 // ---------------------------------------------------------------------------
