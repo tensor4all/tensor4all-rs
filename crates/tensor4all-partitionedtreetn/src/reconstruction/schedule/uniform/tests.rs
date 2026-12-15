@@ -2668,3 +2668,242 @@ fn volume_judge_fan_outs_are_bit_identical_under_every_max_parallel_merges() {
         );
     }
 }
+
+/// A bond-dimension-two chain over binary `sites` with deterministic,
+/// non-separable values, so merges and truncations have real work to do.
+fn sine_chain(sites: &[DynIndex]) -> SubDomainTreeTN<usize> {
+    let bonds: Vec<DynIndex> = (1..sites.len()).map(|_| DynIndex::new_dyn(2)).collect();
+    let tensors: Vec<IdxTensor> = sites
+        .iter()
+        .enumerate()
+        .map(|(position, site)| {
+            let mut indices = Vec::with_capacity(3);
+            if position > 0 {
+                indices.push(bonds[position - 1].clone());
+            }
+            indices.push(site.clone());
+            if position + 1 < sites.len() {
+                indices.push(bonds[position].clone());
+            }
+            let values = (0..1usize << indices.len())
+                .map(|k| (1.3 * (k + 7 * position) as f64 + 0.4).sin() + 0.3)
+                .collect();
+            IdxTensor::from_dense(indices, values).expect("site tensor")
+        })
+        .collect();
+    let tree = TreeTN::from_tensors(tensors, (0..sites.len()).collect()).expect("chain");
+    SubDomainTreeTN::from_treetn(tree).expect("free subdomain")
+}
+
+/// The identity on `n_sites` binary sites as a bond-one subset operator.
+fn identity_operator(n_sites: usize) -> LinearOperator<IdxTensor, usize> {
+    use std::collections::HashMap;
+    use tensor4all_treetn::IndexMapping;
+
+    let bonds: Vec<DynIndex> = (1..n_sites).map(|_| DynIndex::new_dyn(1)).collect();
+    let mut tensors = Vec::with_capacity(n_sites);
+    let mut input_mapping = HashMap::new();
+    let mut output_mapping = HashMap::new();
+    for position in 0..n_sites {
+        let internal_in = DynIndex::new_dyn(2);
+        let internal_out = DynIndex::new_dyn(2);
+        let mut indices = Vec::with_capacity(4);
+        if position > 0 {
+            indices.push(bonds[position - 1].clone());
+        }
+        indices.push(internal_in.clone());
+        indices.push(internal_out.clone());
+        if position + 1 < n_sites {
+            indices.push(bonds[position].clone());
+        }
+        // Column-major over [left, in, out, right]: the identity on the pair.
+        tensors.push(IdxTensor::from_dense(indices, vec![1.0, 0.0, 0.0, 1.0]).expect("tensor"));
+        input_mapping.insert(
+            position,
+            IndexMapping {
+                true_index: DynIndex::new_dyn(2),
+                internal_index: internal_in,
+            },
+        );
+        output_mapping.insert(
+            position,
+            IndexMapping {
+                true_index: DynIndex::new_dyn(2),
+                internal_index: internal_out,
+            },
+        );
+    }
+    let mpo = TreeTN::from_tensors(tensors, (0..n_sites).collect()).expect("operator chain");
+    LinearOperator::new(mpo, input_mapping, output_mapping).expect("operator")
+}
+
+/// The bits of every tensor of every stored region, in canonical order.
+fn region_bits(result: &MergeRefineResult<usize>) -> Vec<(String, Vec<Vec<u64>>)> {
+    result
+        .regions()
+        .map(|(projector, terms)| {
+            let bits = terms
+                .iter()
+                .flat_map(|term| {
+                    let mut nodes = term.data().node_names();
+                    nodes.sort();
+                    nodes
+                        .into_iter()
+                        .map(|node| {
+                            let index = term.data().node_index(&node).expect("node");
+                            term.data()
+                                .tensor(index)
+                                .expect("tensor")
+                                .to_vec::<f64>()
+                                .expect("f64 tensor")
+                                .into_iter()
+                                .map(f64::to_bits)
+                                .collect::<Vec<u64>>()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            (format!("{projector:?}"), bits)
+        })
+        .collect()
+}
+
+#[test]
+fn spectator_batches_are_sized_for_max_parallel_merges_without_changing_results() {
+    const LANES: usize = 4;
+    // Sites in chain order: one selected axis `a0 a1 a2` and three spectator
+    // bits `c0 c1 c2`. Partitioning on `a0 a1 c0 c1 c2` gives eight spectator
+    // cells with two butterfly levels each, enough to fill several batches.
+    let sites: Vec<DynIndex> = (0..6).map(|_| DynIndex::new_dyn(2)).collect();
+    let partition_sites: Vec<DynIndex> = [0, 1, 3, 4, 5]
+        .into_iter()
+        .map(|position| sites[position].clone())
+        .collect();
+    let base = sine_chain(&sites);
+    let patches: Vec<SubDomainTreeTN<usize>> = (0..1usize << partition_sites.len())
+        .filter_map(|code| {
+            let pairs: Vec<_> = partition_sites
+                .iter()
+                .enumerate()
+                .map(|(bit, site)| (site.clone(), (code >> bit) & 1))
+                .collect();
+            let projector = Projector::from_pairs(pairs).expect("projector");
+            base.project(&projector).expect("projection")
+        })
+        .collect();
+    let spectator_count = 8;
+    let partition = crate::PartitionedTreeTN::from_subdomains(patches).expect("partition");
+    let preimage =
+        ReconstructionTarget::from_partition(&partition, &mut CpuEngine::serial()).expect("target");
+    let selection = sites[0..3].to_vec();
+    let op = identity_operator(3);
+    let subset = SubsetOperatorOptions { unitary: true };
+
+    // Run once and return the result with the `(lane budget, spectator count)`
+    // of every batch; `lanes = None` runs the serial entry.
+    let run = |lanes: Option<usize>, options: &UniformMergeRefineOptions<usize>| {
+        SPECTATOR_BATCHES.with(|batches| batches.borrow_mut().clear());
+        let result = match lanes {
+            None => schedule_merge_refine_uniform(&preimage, &0, &op, &selection, &subset, options),
+            Some(count) => schedule_merge_refine_uniform_on_lanes(
+                &mut TenferroLanes::new((0..count).map(|_| CpuEngine::serial()).collect())
+                    .expect("serial lanes"),
+                &preimage,
+                &0,
+                &op,
+                &selection,
+                &subset,
+                options,
+                None,
+            ),
+        }
+        .expect("uniform merge-refine");
+        let batches = SPECTATOR_BATCHES.with(|batches| batches.take());
+        let spectators: usize = batches.iter().map(|&(_, take)| take).sum();
+        assert_eq!(spectators, spectator_count, "every spectator in one batch");
+        (result, batches)
+    };
+    let budgets = |batches: &[(usize, usize)]| -> Vec<usize> {
+        batches.iter().map(|&(budget, _)| budget).collect()
+    };
+
+    let volume = UniformMergeRefineOptions {
+        merge_budget: MergeBudget::Volume {
+            cutoff: 1.0e-4,
+            reference_norm_squared: None,
+        },
+        truncation: TruncationOptions::default().with_svd_policy(
+            SvdTruncationPolicy::new(1.0e-4)
+                .with_squared_values()
+                .with_discarded_tail_sum(),
+        ),
+        ..Default::default()
+    };
+    for (name, base) in [
+        ("exact", UniformMergeRefineOptions::default()),
+        ("volume", volume),
+    ] {
+        let (serial, serial_batches) = run(None, &base);
+        let (unbounded, unbounded_batches) = run(Some(LANES), &base);
+        assert!(serial.report().region_count > 1, "{name}");
+        assert_eq!(budgets(&serial_batches), vec![1; serial_batches.len()]);
+        assert_eq!(
+            budgets(&unbounded_batches),
+            vec![LANES; unbounded_batches.len()]
+        );
+        // The fixture is large enough for the lane budget to matter.
+        assert!(
+            serial_batches.len() > unbounded_batches.len(),
+            "{name}: serial {serial_batches:?}, {LANES} lanes {unbounded_batches:?}"
+        );
+        assert_eq!(region_bits(&unbounded), region_bits(&serial), "{name}");
+        assert_eq!(
+            format!("{:?}", unbounded.report()),
+            format!("{:?}", serial.report()),
+            "{name}"
+        );
+
+        for (cap, budget) in [(1, 1), (2, 2), (LANES, LANES), (LANES + 3, LANES)] {
+            let options = UniformMergeRefineOptions {
+                max_parallel_merges: NonZeroUsize::new(cap),
+                ..base.clone()
+            };
+            let (capped, batches) = run(Some(LANES), &options);
+            assert_eq!(budgets(&batches), vec![budget; batches.len()], "{name}");
+            if budget == 1 {
+                // One job at a time batches exactly like the serial entry.
+                assert_eq!(batches, serial_batches, "{name}: cap {cap}");
+            } else if budget == LANES {
+                // A cap at or above the lane count changes nothing.
+                assert_eq!(batches, unbounded_batches, "{name}: cap {cap}");
+            } else {
+                assert!(
+                    batches.len() > unbounded_batches.len(),
+                    "{name}: cap {cap} {batches:?}, unbounded {unbounded_batches:?}"
+                );
+            }
+            assert_eq!(
+                region_bits(&capped),
+                region_bits(&serial),
+                "{name}: cap {cap}"
+            );
+            assert_eq!(
+                format!("{:?}", capped.report()),
+                format!("{:?}", serial.report()),
+                "{name}: cap {cap}"
+            );
+        }
+    }
+}
+
+#[test]
+fn spectator_batch_lane_budget_is_the_capped_lane_count() {
+    let cap = NonZeroUsize::new;
+    assert_eq!(spectator_batch_lane_budget(4, None), 4);
+    assert_eq!(spectator_batch_lane_budget(4, cap(1)), 1);
+    assert_eq!(spectator_batch_lane_budget(4, cap(3)), 3);
+    assert_eq!(spectator_batch_lane_budget(4, cap(4)), 4);
+    assert_eq!(spectator_batch_lane_budget(4, cap(9)), 4);
+    assert_eq!(spectator_batch_lane_budget(0, None), 1);
+    assert_eq!(spectator_batch_lane_budget(0, cap(2)), 1);
+}

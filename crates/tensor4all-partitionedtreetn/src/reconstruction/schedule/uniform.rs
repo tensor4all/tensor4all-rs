@@ -494,6 +494,11 @@ pub struct UniformMergeRefineOptions<V> {
     /// application and a merge have different memory profiles, so the two
     /// caps compose: neither bounds the other's jobs.
     ///
+    /// The cap also sizes the spectator batches the butterfly streams through:
+    /// a batch packs enough spectator groups to keep `min(cap, lane count)`
+    /// jobs busy rather than every lane, so a smaller cap also keeps fewer
+    /// intermediate trees resident at once.
+    ///
     /// The cap changes only how many jobs run at once, never which jobs run or
     /// in which order their results combine, so results are bit-for-bit
     /// identical for every value. The serial entries
@@ -881,6 +886,9 @@ fn estimate_spectator_level_work<'a>(
 
 /// Estimated work items per lane a spectator batch packs before sealing it.
 ///
+/// "Lane" here means one unit of the lane budget from
+/// [`spectator_batch_lane_budget`]: the butterfly jobs that can run at once.
+///
 /// The previous rule sealed a batch as soon as every level reached *one* job
 /// per lane, capped at `2 * lane_budget` items per level. With one job per lane
 /// LPT cannot hide duration variance and a single straggler sets the barrier
@@ -929,6 +937,21 @@ fn next_spectator_batch_len(work_per_spectator: &[Vec<usize>], lane_budget: usiz
         count += 1;
     }
     count
+}
+
+/// Lane budget that spectator batches are sized for: the butterfly jobs that
+/// can run at once, `min(max_parallel_merges, lane_count)`, and at least 1.
+///
+/// Sizing a batch for more jobs than can run at once would only keep more
+/// intermediate trees resident. `None`, or a cap at or above the lane count,
+/// gives the lane count.
+fn spectator_batch_lane_budget(
+    lane_count: usize,
+    max_parallel_merges: Option<NonZeroUsize>,
+) -> usize {
+    max_parallel_merges
+        .map_or(lane_count, |cap| cap.get().min(lane_count))
+        .max(1)
 }
 
 /// Whether level `slot` (0-based) passes multi-term intermediate regions
@@ -2912,6 +2935,10 @@ thread_local! {
     /// Live terms whose squared norm had to be dispatched to a Stage-1 lane
     /// fan-out because the butterfly job had not stored it inline.
     static STAGE1_TERM_JOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// `(lane budget, spectator count)` of every spectator batch the uniform
+    /// butterfly ran on this thread, in order.
+    static SPECTATOR_BATCHES: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 enum Stage1DropDecision {
@@ -3893,7 +3920,9 @@ where
 /// exceeds `max_work_items` or `max_terms`;
 /// [`PartitionedTreeTNError::ResourceLimit`] when live work items or retained
 /// terms exceed their limits (under spectator-group batching, `value` is the
-/// accumulated per-level count at the batch that tripped the limit), or when an
+/// accumulated per-level count at the batch that tripped the limit; batches
+/// are sized for `min(max_parallel_merges, lane count)` concurrent jobs, so
+/// `value` can differ between lane counts and caps), or when an
 /// exact zip-up block on a non-chain tree
 /// exceeds `2^28` elements; [`PartitionedTreeTNError::GroupSumLimit`] when a
 /// butterfly group's estimated exact sum exceeds
@@ -4255,7 +4284,8 @@ where
         // non-uniform filters (such as triangular regions) pack small
         // spectators together until every level feeds each lane several
         // independent butterfly jobs, while the per-level ceiling keeps one
-        // level from growing unbounded.
+        // level from growing unbounded. "Each lane" counts only the jobs that
+        // can run at once, so `max_parallel_merges` shrinks the batches too.
         let mut pending_spectators: Vec<(OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>)> =
             level.into_iter().collect();
         let mut pending_work: Vec<Vec<usize>> = pending_spectators
@@ -4272,13 +4302,16 @@ where
                 )
             })
             .collect();
-        let lane_budget = lanes.lane_count().max(1);
+        let lane_budget =
+            spectator_batch_lane_budget(lanes.lane_count(), options.max_parallel_merges);
 
         let mut merge_plan_verifier = merge_allowance_plan.as_ref().map(MergePlanVerifier::new);
         let mut assembled_final: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> =
             BTreeMap::new();
         while !pending_spectators.is_empty() {
             let take = next_spectator_batch_len(&pending_work, lane_budget);
+            #[cfg(test)]
+            SPECTATOR_BATCHES.with(|batches| batches.borrow_mut().push((lane_budget, take)));
             pending_work.drain(..take);
             let mut batch_level: BTreeMap<OutputKey, BTreeMap<InputKey, SubDomainTreeTN<V>>> =
                 pending_spectators.drain(..take).collect();
