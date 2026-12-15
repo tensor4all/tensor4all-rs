@@ -235,6 +235,7 @@ with their default features.
 | interpolativeqtt-parallel | `-p tensor4all-interpolativeqtt --features parallel` | Nightly feature matrix, lane tests, and a panic audit |
 | interpolativeqtt-mpi-runtime | `-p tensor4all-interpolativeqtt --features hataori-mpi-rsmpi-rt` | Nightly feature matrix (compile and panic audit); local launched tests use `MPI_RT_LIB=/absolute/path/libmpiwrapper.so scripts/check-interpolativeqtt-mpi.sh hataori-mpi-rsmpi-rt` |
 | diagnostics | `-p tensor4all-treetn -p tensor4all-treeaci --features diagnostics` | Nightly feature matrix, including a panic audit |
+| treetci-serde | `-p tensor4all-treetci --features serde` | Nightly feature matrix, JSON round-trip tests, and a panic audit |
 | hdf5-runtime-loading | `-p tensor4all-hdf5 --no-default-features --features runtime-loading` | Nightly feature matrix, including a panic audit |
 | cuda | `-p tensor4all-core -p tensor4all-treetn -p tensor4all-treersi --features tenferro-cuda` | Nightly feature matrix, compile only; CUDA execution is verified locally on a GPU only |
 

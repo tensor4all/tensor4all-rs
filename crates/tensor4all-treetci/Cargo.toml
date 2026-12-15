@@ -11,6 +11,11 @@ repository.workspace = true
 description = "Tree Tensor Cross Interpolation on tree graphs"
 autotests = false
 
+[features]
+# Serialize and Deserialize derives for the run summaries
+# (`TreeTciEvaluationStats`, `TreeTciTermination`). Off by default.
+serde = ["dep:serde"]
+
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true
@@ -18,6 +23,7 @@ petgraph.workspace = true
 num-complex.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+serde = { workspace = true, optional = true }
 tenferro-linalg.workspace = true
 tenferro-tensor.workspace = true
 tensor4all-core = { path = "../tensor4all-core", default-features = false }
@@ -40,6 +46,7 @@ tenferro-cpu.workspace = true
 rayon.workspace = true
 approx.workspace = true
 quanticsgrids.workspace = true
+serde_json.workspace = true
 
 [[test]]
 name = "integration"

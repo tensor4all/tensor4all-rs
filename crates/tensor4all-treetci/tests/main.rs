@@ -28,6 +28,8 @@ mod iteration_visitor;
 mod materialize_context;
 mod optimizer_context;
 mod rng_stream_contract;
+#[cfg(feature = "serde")]
+mod serde_roundtrip;
 mod simple_parity;
 mod stage_context;
 mod termination;

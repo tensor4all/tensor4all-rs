@@ -78,6 +78,12 @@ jobs:
             audit: true
             check: >
               -p tensor4all-treetn -p tensor4all-treeaci --features diagnostics
+          # Serialize/Deserialize for the TreeTCI run summaries.
+          - name: treetci-serde
+            apt: ""
+            audit: true
+            check: >
+              -p tensor4all-treetci --features serde
           # HDF5 runtime loading (dlopen) instead of link-time binding.
           - name: hdf5-runtime-loading
             apt: ""
@@ -127,6 +133,10 @@ jobs:
         # Bit-identical lane layouts are asserted on tenferro's CPU backend,
         # whose kernels stay within each lane's thread budget.
         run: cargo test --locked -p tensor4all-interpolativeqtt --features parallel
+
+      - name: Test TreeTCI serde round trips
+        if: matrix.name == 'treetci-serde'
+        run: cargo test --locked -p tensor4all-treetci --features serde --test integration serde_roundtrip
 
       - name: Run Fourier regression suites without SimpleTT
         if: matrix.name == 'fourier-without-simplett'

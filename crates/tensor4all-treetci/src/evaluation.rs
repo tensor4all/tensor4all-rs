@@ -19,6 +19,10 @@ pub use memo::TreeTciEvaluationMemo;
 /// [`TreeTciEvaluationMemo`] to share one across continued calls and final
 /// materialization.
 ///
+/// With the `serde` feature it implements `Serialize` and `Deserialize`; a
+/// field missing from the input (a record written before that counter existed)
+/// takes its `Default` value.
+///
 /// # Examples
 /// ```
 /// use tensor4all_treetci::{crossinterpolate2, DefaultProposer, TreeTciGraph, TreeTciOptions};
@@ -33,6 +37,9 @@ pub use memo::TreeTciEvaluationMemo;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+// A record written before a counter was added still loads, with that counter zero.
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct TreeTciEvaluationStats {
     /// Points requested by TreeTCI, including duplicates and cache hits.
     pub requested_points: usize,
