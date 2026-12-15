@@ -32,21 +32,36 @@ pub(crate) fn canonicalize_coverage(mut coverage: Vec<Projector>) -> Vec<Project
 /// active covers, pruning any branch covered by a single projector and
 /// returning immediately on the first uncovered branch.
 pub(crate) fn first_uncovered_in(target: &Projector, coverage: &[Projector]) -> Option<Projector> {
+    let (witness, _) = first_uncovered_in_counted(target, coverage);
+    witness
+}
+
+pub(crate) fn first_uncovered_in_counted(
+    target: &Projector,
+    coverage: &[Projector],
+) -> (Option<Projector>, usize) {
     let active: Vec<&Projector> = coverage
         .iter()
         .filter(|cov| target.is_compatible_with(cov))
         .collect();
     if active.is_empty() {
-        return Some(target.clone());
+        return (Some(target.clone()), 0);
     }
     if active.iter().any(|cov| target.is_subset_of(cov)) {
-        return None;
+        return (None, 0);
     }
     let mut current = target.clone();
-    first_uncovered_dfs(&mut current, &active)
+    let mut visits = 0;
+    let witness = first_uncovered_dfs(&mut current, &active, &mut visits);
+    (witness, visits)
 }
 
-fn first_uncovered_dfs(current: &mut Projector, active: &[&Projector]) -> Option<Projector> {
+fn first_uncovered_dfs(
+    current: &mut Projector,
+    active: &[&Projector],
+    visits: &mut usize,
+) -> Option<Projector> {
+    *visits += 1;
     // Pick the unfixed site index referenced by the largest number of active
     // covers, tie-breaking deterministically by canonical index order.
     let mut counts: FxHashMap<&DynIndex, usize> = FxHashMap::default();
@@ -109,7 +124,7 @@ fn first_uncovered_dfs(current: &mut Projector, active: &[&Projector]) -> Option
                 current.remove(&split_idx);
                 return Some(witness);
             }
-            if let Some(witness) = first_uncovered_dfs(current, &child_active) {
+            if let Some(witness) = first_uncovered_dfs(current, &child_active, visits) {
                 current.remove(&split_idx);
                 return Some(witness);
             }

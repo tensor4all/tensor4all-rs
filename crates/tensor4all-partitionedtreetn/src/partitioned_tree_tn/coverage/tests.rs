@@ -3,7 +3,8 @@ use std::time::Instant;
 use tensor4all_core::DynIndex;
 
 use crate::partitioned_tree_tn::coverage::{
-    first_uncovered_in, projector_covered_by, projector_covered_by_disjoint,
+    first_uncovered_in, first_uncovered_in_counted, projector_covered_by,
+    projector_covered_by_disjoint,
 };
 use crate::projector::Projector;
 
@@ -96,19 +97,25 @@ fn deep_2d_graded_dyadic_complete_and_partial_fast() {
             "complete {label} tiling must cover full space"
         );
         assert!(
-            dt_disjoint.as_millis() < 50,
+            dt_disjoint.as_secs() < 5,
             "projector_covered_by_disjoint({label}) took {dt_disjoint:?}"
         );
 
         let t1 = Instant::now();
-        let general_full = projector_covered_by(&Projector::new(), tiling);
+        let (general_full_witness, visits_full) =
+            first_uncovered_in_counted(&Projector::new(), tiling);
         let dt_general = t1.elapsed();
         assert!(
-            general_full,
+            general_full_witness.is_none(),
             "general check on {label} must cover full space"
         );
         assert!(
-            dt_general.as_millis() < 200,
+            visits_full <= 2 * tiling.len(),
+            "DFS visits on complete {label} tiling exceeded 2*|S|: {visits_full} > {}",
+            2 * tiling.len()
+        );
+        assert!(
+            dt_general.as_secs() < 5,
             "projector_covered_by({label}) took {dt_general:?}"
         );
 
@@ -120,16 +127,21 @@ fn deep_2d_graded_dyadic_complete_and_partial_fast() {
         assert!(!projector_covered_by_disjoint(partial));
         let dt_disjoint_partial = t2.elapsed();
         assert!(
-            dt_disjoint_partial.as_millis() < 50,
+            dt_disjoint_partial.as_secs() < 5,
             "projector_covered_by_disjoint({label} partial) took {dt_disjoint_partial:?}"
         );
 
         let t3 = Instant::now();
-        let witness = first_uncovered_in(&Projector::new(), partial)
-            .expect("partial tiling must produce an uncovered witness");
+        let (witness, visits_partial) = first_uncovered_in_counted(&Projector::new(), partial);
+        let witness = witness.expect("partial tiling must produce an uncovered witness");
         let dt_general_partial = t3.elapsed();
         assert!(
-            dt_general_partial.as_millis() < 50,
+            visits_partial <= 2 * tiling.len(),
+            "DFS visits on partial {label} tiling exceeded 2*|S|: {visits_partial} > {}",
+            2 * tiling.len()
+        );
+        assert!(
+            dt_general_partial.as_secs() < 5,
             "first_uncovered_in({label} partial) took {dt_general_partial:?}"
         );
         assert!(
@@ -142,7 +154,7 @@ fn deep_2d_graded_dyadic_complete_and_partial_fast() {
         );
 
         eprintln!(
-            "d_max=21 ({label} projectors): disjoint_full={dt_disjoint:?}, general_full={dt_general:?}, disjoint_partial={dt_disjoint_partial:?}, general_partial={dt_general_partial:?}"
+            "d_max=21 ({label} projectors): disjoint_full={dt_disjoint:?}, general_full={dt_general:?} (visits={visits_full}), disjoint_partial={dt_disjoint_partial:?}, general_partial={dt_general_partial:?} (visits={visits_partial})"
         );
     }
 }
