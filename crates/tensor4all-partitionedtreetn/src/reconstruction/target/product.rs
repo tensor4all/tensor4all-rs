@@ -20,7 +20,7 @@ use super::super::application::{
 };
 use super::super::engine::MergeExecution;
 use super::super::lanes::{run_bounded_jobs_on_lanes, run_on_one_lane};
-use super::super::{absolute_allowance, finite, invalid, SubsetOperatorOptions};
+use super::super::{absolute_allowance, finite, invalid, IsometricNorm, SubsetOperatorOptions};
 use super::{merging, spectator_projector, PreparedImage, PreparedImages, ReconstructionTarget};
 use crate::{PartitionedTreeTNError, Result, SubDomainTreeTN};
 
@@ -353,10 +353,12 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
                 options,
                 budget,
                 defect,
+                norm,
             } => (
                 ProductPasses::Isometric {
                     options: options.clone(),
                     defect,
+                    norm,
                 },
                 budget,
             ),
@@ -517,10 +519,12 @@ where
 enum ProductPasses<V> {
     /// Certified truncation with a proved bound per pass.
     Certified { memory_limit: usize },
-    /// Fit with an overlap-measured error plus the defect term per pass.
+    /// Fit with an overlap-measured error plus, unless `||A x||^2` is
+    /// measured, the defect term per pass.
     Isometric {
         options: ApplyOptions<V>,
         defect: f64,
+        norm: IsometricNorm,
     },
 }
 
@@ -556,14 +560,21 @@ where
                 let bound = certified.bound();
                 (certified.into_network(), bound)
             }
-            ProductPasses::Isometric { options, defect } => super::apply_isometric_fit_on_session(
+            ProductPasses::Isometric {
+                options,
+                defect,
+                norm,
+            } => super::apply_isometric_fit_on_session(
                 operator,
                 &data,
                 &[],
                 &[],
                 options,
-                budget,
-                *defect,
+                super::IsometricCharge {
+                    budget,
+                    defect: *defect,
+                    norm: *norm,
+                },
                 session,
             )?,
         };

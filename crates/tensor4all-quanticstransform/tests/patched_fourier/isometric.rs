@@ -426,6 +426,79 @@ fn the_default_isometric_keeps_accepting_many_leaves_at_rtol_1e_4() {
             ),
             "axes={n_axes}: {error}"
         );
+
+        // #1797: measuring ||A x||^2 removes the defect from the leaf charge,
+        // so the proved defect is included and the split passes again.
+        let measured = run(OperatorApplication::isometric_measured(
+            ApplyOptions::fit(),
+            0.5,
+            bound.defect,
+        ))
+        .unwrap();
+        let report = measured.report();
+        assert!(
+            report.error_bound <= report.absolute_tolerance,
+            "axes={n_axes}: {report:?}"
+        );
+    }
+}
+
+/// #1797: with `isometric_measured` and the proved defect, the certified
+/// operators are applied, every leaf is charged `||A x - y||` measured on
+/// them (no defect term), and `error_bound + approximation_error ||x||`
+/// still bounds the distance from the exact DFT.
+#[test]
+fn the_measured_norm_charges_the_certified_operators_without_their_defect() {
+    let (sites, two_axes, input) = two_axis_fixture(true);
+    let tree = tree_of(&sites, &input, true);
+    for axes in [two_axes.clone(), vec![sites.clone()]] {
+        let state = first_bit_patches(&tree, &axes);
+        let bits: Vec<usize> = axes.iter().map(Vec::len).collect();
+        let bound = fourier_operator_error_bound(
+            &bits,
+            &FourierOptions::forward(),
+            &mut CpuEngine::serial(),
+        )
+        .unwrap();
+        let charged = isometric_run(
+            &state,
+            &axes,
+            OperatorApplication::isometric_with_defect(ApplyOptions::fit(), 0.5, bound.defect),
+        )
+        .unwrap();
+        let measured = isometric_run(
+            &state,
+            &axes,
+            OperatorApplication::isometric_measured(ApplyOptions::fit(), 0.5, bound.defect),
+        )
+        .unwrap();
+        let report = measured.report();
+        assert_eq!(report.error_bound, report.application_error_bound.unwrap());
+        // The defect charge is at least sqrt(defect) ||x||; the measured one
+        // is not.
+        let defect_floor = bound.defect.sqrt() * report.reference_scale;
+        assert!(charged.report().error_bound >= defect_floor * (1.0 - 1e-12));
+        assert!(
+            report.error_bound < defect_floor,
+            "measured {:e}, defect term {defect_floor:e}",
+            report.error_bound
+        );
+
+        let expected = IdxTensor::from_dense(
+            sites.clone(),
+            dft(&input, &logical_layout(&sites, &axes), -1.0, true),
+        )
+        .unwrap();
+        let error = result_dense(&measured)
+            .sub(&expected)
+            .unwrap()
+            .norm()
+            .unwrap();
+        let total = report.error_bound + bound.approximation_error * report.reference_scale;
+        assert!(
+            error <= total + ROUND_OFF,
+            "error={error:e}, total={total:e}"
+        );
     }
 }
 

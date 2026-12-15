@@ -10,15 +10,15 @@ use tensor4all_treetn::{
     apply_linear_operator_certified_to_indices_on_session, apply_linear_operator_to_indices,
     apply_linear_operator_to_indices_on_session,
     apply_linear_operator_to_indices_with_overlap_on_session, contraction::ContractionOptions,
-    partial_contract, ApplyOptions, LinearOperator, PartialContractionSpec, RestructureOptions,
-    SiteIndexNetwork, TreeTN, TruncationOptions,
+    linear_operator_image_norm_squared_on_session, partial_contract, ApplyOptions, LinearOperator,
+    PartialContractionSpec, RestructureOptions, SiteIndexNetwork, TreeTN, TruncationOptions,
 };
 
 use super::application::{certified_failure, LeafApplication, PreparedLeafApplication};
 mod product;
 use super::engine::{ensure_untracked_tree, host_session, MergeExecution};
 use super::lanes::{run_bounded_jobs_on_lanes, run_on_one_lane};
-use super::{finite, invalid, SubsetOperatorOptions};
+use super::{finite, invalid, IsometricNorm, SubsetOperatorOptions};
 use crate::lpt::{reorder_for_lpt, restore_canonical_order, WorkCost};
 use crate::subdomain_tree_tn::{
     ensure_center, ensure_same_dtype, ensure_same_topology, ensure_same_tree_structure,
@@ -1307,14 +1307,18 @@ where
             options,
             budget,
             defect,
+            norm,
         } => apply_isometric_fit_on_session(
             operator,
             term.data(),
             input_pairs,
             output_pairs,
             options,
-            budget,
-            defect,
+            IsometricCharge {
+                budget,
+                defect,
+                norm,
+            },
             session,
         )?,
         PreparedLeafApplication::Exact => {
@@ -1364,9 +1368,44 @@ fn isometric_residual(
     finite((squared.max(0.0) + roundoff + defect * input_sq).sqrt())
 }
 
-/// Fit `operator` to `state` within `budget`, charging each attempt the error
-/// measured from its overlap plus the caller's defect term
-/// `defect ||x||^2` (see [`isometric_residual`]).
+/// The charged error of a fit `y` when `||A x||^2` was measured:
+/// `sqrt(||A x||^2 + ||y||^2 - 2 Re <y|A|x>)`, which is `||A x - y||` for the
+/// stored operator, plus the roundoff charge of [`isometric_residual`] taken
+/// on `max(||x||^2, ||A x||^2)`, so it is never below that charge's
+/// roundoff term. No defect term.
+fn measured_isometric_residual(
+    input_norm: f64,
+    image_sq: f64,
+    output_norm: f64,
+    overlap: AnyScalar,
+) -> Result<f64> {
+    let input_sq = input_norm * input_norm;
+    let output_sq = output_norm * output_norm;
+    let squared = image_sq + output_sq - 2.0 * overlap.real();
+    let roundoff = ISOMETRIC_ROUNDOFF_FACTOR
+        * f64::EPSILON
+        * (input_sq.max(image_sq) + output_sq + 2.0 * overlap.real().abs());
+    finite((squared.max(0.0) + roundoff).sqrt())
+}
+
+/// What an isometric fit may spend and how its error is charged.
+#[derive(Clone, Copy)]
+pub(super) struct IsometricCharge {
+    /// The leaf's (or pass's) error budget.
+    pub(super) budget: f64,
+    /// The caller's bound on `||A^H A - I||_2`.
+    pub(super) defect: f64,
+    /// Whether `||A x||^2` is measured instead of charging `defect`.
+    pub(super) norm: IsometricNorm,
+}
+
+/// Fit `operator` to `state` within `charge.budget`, charging each attempt
+/// the error measured from its overlap plus the caller's defect term
+/// `defect ||x||^2` (see [`isometric_residual`]). With
+/// [`IsometricNorm::Measured`], `||A x||^2` is measured once, before the
+/// attempts, and no defect term is charged
+/// (see [`measured_isometric_residual`]); when the measurement's estimated
+/// peak exceeds its memory limit, the defect term is charged instead.
 ///
 /// The first attempt takes the caller's SVD policy, or by default a relative
 /// discarded-tail threshold of `b / (||x|| sqrt(edges))`, where
@@ -1384,15 +1423,36 @@ pub(super) fn apply_isometric_fit_on_session<V>(
     input_pairs: &[(DynIndex, DynIndex)],
     output_pairs: &[(DynIndex, DynIndex)],
     options: &ApplyOptions<V>,
-    budget: f64,
-    defect: f64,
+    charge: IsometricCharge,
     session: &mut Session<'_>,
 ) -> Result<(TreeTN<IdxTensor, V>, f64)>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    let IsometricCharge {
+        budget,
+        defect,
+        norm,
+    } = charge;
     let input_norm = finite(state.clone().norm_on_session(session).map_err(merging)?)?;
-    let defect_sq = finite(defect * input_norm * input_norm)?;
+    // ||A x||^2 does not depend on the fit, so every attempt shares it.
+    let image_sq = match norm {
+        IsometricNorm::Defect => None,
+        IsometricNorm::Measured { memory_limit } => linear_operator_image_norm_squared_on_session(
+            operator,
+            state,
+            input_pairs,
+            output_pairs,
+            memory_limit,
+            session,
+        )
+        .map_err(|error| PartitionedTreeTNError::tree(format!("isometric image norm: {error}")))?,
+    };
+    let defect_sq = if image_sq.is_some() {
+        0.0
+    } else {
+        finite(defect * input_norm * input_norm)?
+    };
     if defect_sq.sqrt() > budget {
         return Err(PartitionedTreeTNError::IsometricBudgetUnreachable {
             operation: "isometric operator application",
@@ -1446,7 +1506,12 @@ where
         )
         .map_err(|error| PartitionedTreeTNError::tree(format!("isometric fit: {error}")))?;
         let output_norm = finite(image.clone().norm_on_session(session).map_err(merging)?)?;
-        residual = isometric_residual(input_norm, output_norm, overlap, defect)?;
+        residual = match image_sq {
+            Some(image_sq) => {
+                measured_isometric_residual(input_norm, image_sq, output_norm, overlap)?
+            }
+            None => isometric_residual(input_norm, output_norm, overlap, defect)?,
+        };
         if residual <= budget {
             return Ok((image, residual));
         }
