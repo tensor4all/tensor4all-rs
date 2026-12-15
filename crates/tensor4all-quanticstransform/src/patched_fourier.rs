@@ -906,6 +906,10 @@ where
 /// application truncation (so it can be `0.0` at `output_depth = Some(0)` even
 /// when Stage 0 truncates).
 ///
+/// `uniform.merge_refine.max_parallel_leaf_applications` bounds the Stage 0
+/// leaf applications in flight and `uniform.max_parallel_merges` the butterfly
+/// jobs; neither changes the result.
+///
 /// `item_sites` is forwarded to [`schedule_merge_refine_uniform_on_lanes`]:
 /// `None` uses the routine's own grouping, and `Some(sites)` bundles jobs by
 /// spectator projected sites carried by every patch (transformed-axis sites in

@@ -2556,3 +2556,115 @@ fn asymmetric_depth_graded_scaling_levels_and_work_items() {
         }
     }
 }
+
+#[test]
+fn volume_judge_fan_outs_are_bit_identical_under_every_max_parallel_merges() {
+    // Each case is one region's terms, its budget, and whether the judge drops
+    // it; every case appears three times so each fan-out has more jobs than a
+    // small cap. Together they dispatch all three judge fan-outs: Stage 1 term
+    // norms (no term carries an inline norm), Stage 2 pairwise inner products,
+    // and the exact-sum fallback (after Stage 2, and directly for k > 64).
+    let site = DynIndex::new_dyn(2);
+    let cases: Vec<(Vec<[f64; 2]>, f64, bool)> = vec![
+        // Stage 2 Gram drop.
+        (vec![[0.8, 0.1], [-0.8, 0.1]], 1.0, true),
+        // Stage 2, then the exact-sum fallback, then a drop.
+        (vec![[1.0, 0.0], [-1.0, 1.0e-7]], 1.01e-14, true),
+        // k = 65 > MAX_PAIRWISE_GRAM_TERMS goes straight to the fallback.
+        (
+            (0..65)
+                .map(|p| if p % 2 == 0 { [0.5, 0.0] } else { [-0.5, 0.0] })
+                .collect(),
+            1.0,
+            true,
+        ),
+        // Stage 1 reverse-triangle keep.
+        (vec![[3.0, 0.0], [-0.5, 0.0], [0.0, 0.5]], 1.0, false),
+    ];
+    let mut regions = Vec::new();
+    for copy in 0..3 {
+        for (case, (terms, budget_squared, dropped)) in cases.iter().enumerate() {
+            let key = OutputKey {
+                spectator: copy * cases.len() + case,
+                prefix: vec![(1, 0)],
+            };
+            regions.push((key, terms.clone(), *budget_squared, *dropped));
+        }
+    }
+    let term_count: usize = regions.iter().map(|(_, terms, _, _)| terms.len()).sum();
+    let budgets: BTreeMap<OutputKey, f64> = regions
+        .iter()
+        .map(|(key, _, budget_squared, _)| (key.clone(), *budget_squared))
+        .collect();
+    let volume = MergeVolumePlan {
+        level_budgets_squared: vec![budgets.values().sum()],
+        region_budgets_squared: vec![budgets],
+        planned_regions: vec![regions.iter().map(|(key, ..)| key.clone()).collect()],
+        planned_parent_inputs: FxHashMap::default(),
+    };
+    let outcomes = || -> Vec<ButterflyOutcome<usize>> {
+        regions
+            .iter()
+            .flat_map(|(key, terms, _, _)| {
+                terms
+                    .iter()
+                    .enumerate()
+                    .map(|(parent, &values)| butterfly_outcome(key, parent, &site, values))
+            })
+            .collect()
+    };
+    type Judged = Vec<(OutputKey, Option<Vec<u64>>, Option<u64>)>;
+    let judge = |cap: Option<NonZeroUsize>| -> (Judged, usize) {
+        let options = UniformMergeRefineOptions::<usize> {
+            max_parallel_merges: cap,
+            ..Default::default()
+        };
+        let mut lanes = TenferroLanes::new((0..4).map(|_| CpuEngine::serial()).collect())
+            .expect("four serial lanes");
+        STAGE1_TERM_JOBS.with(|count| count.set(0));
+        let judged =
+            drop_negligible_regions_on_lanes(&mut lanes, outcomes(), &volume, 0, false, &options)
+                .expect("judged level");
+        let term_jobs = STAGE1_TERM_JOBS.with(|count| count.get());
+        let judged = judged
+            .into_iter()
+            .map(|outcome| {
+                let bits = outcome.value.as_ref().map(|value| {
+                    let node = value.data().node_index(&0).expect("node 0");
+                    value
+                        .data()
+                        .tensor(node)
+                        .expect("tensor")
+                        .to_vec::<f64>()
+                        .expect("f64 values")
+                        .into_iter()
+                        .map(f64::to_bits)
+                        .collect()
+                });
+                (
+                    outcome.child_key,
+                    bits,
+                    outcome.dropped_region_norm.map(f64::to_bits),
+                )
+            })
+            .collect();
+        (judged, term_jobs)
+    };
+
+    let (reference, term_jobs) = judge(None);
+    assert_eq!(term_jobs, term_count, "every term goes through Stage 1");
+    for (key, _, _, dropped) in &regions {
+        let live = reference
+            .iter()
+            .filter(|(child, bits, _)| child == key && bits.is_some())
+            .count();
+        assert_eq!(live == 0, *dropped, "region {key:?}");
+    }
+    for cap in [1usize, 2, 4, 9] {
+        assert_eq!(
+            judge(NonZeroUsize::new(cap)),
+            (reference.clone(), term_jobs),
+            "max_parallel_merges = {cap}"
+        );
+    }
+}
