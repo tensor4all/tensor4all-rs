@@ -2735,6 +2735,8 @@ dependencies = [
  "rand",
  "rand_chacha",
  "rayon",
+ "serde",
+ "serde_json",
  "tenferro-cpu",
  "tenferro-linalg",
  "tenferro-tensor",

@@ -24,6 +24,10 @@ mod local_threshold;
 /// bound on the error over the entire index space.
 /// Additional reasons may be added; exhaustive matches need a fallback arm.
 ///
+/// With the `serde` feature it implements `Serialize` and `Deserialize` as a
+/// unit variant name (`"Converged"` in JSON); a name this version does not
+/// know fails to deserialize rather than mapping to another reason.
+///
 /// # Examples
 ///
 /// ```
@@ -33,6 +37,8 @@ mod local_threshold;
 /// assert_ne!(reason, TreeTciTermination::Converged);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// No `serde(default)` or catch-all variant: an unknown reason fails to deserialize.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum TreeTciTermination {
     /// The trailing `ncheck_history` iterations have error strictly below
