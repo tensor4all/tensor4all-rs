@@ -90,6 +90,33 @@ fn test_shift_r_63_ok() {
 }
 
 #[test]
+fn test_shift_r_63_negative_offset_does_not_overflow() {
+    // `2^63` does not fit in `i64`; negative offsets used to reach
+    // `i64::MIN.rem_euclid(-i64::MIN)` and panic (or wrap in release).
+    for bc in [
+        BoundaryCondition::Periodic,
+        BoundaryCondition::AntiPeriodic,
+        BoundaryCondition::Open,
+    ] {
+        let mpo = shift_mpo(63, -1, bc).unwrap();
+        assert_eq!(mpo.len(), 63);
+        assert!(shift_operator(63, -1, bc).is_ok());
+    }
+}
+
+#[test]
+fn test_shift_r_63_negative_offset_matches_modular_representative() {
+    // -1 mod 2^63 == i64::MAX, so the periodic operator is identical. The
+    // anti-periodic one differs by one full cycle (a sign on the last core).
+    let negative = shift_mpo(63, -1, BoundaryCondition::Periodic).unwrap();
+    let positive = shift_mpo(63, i64::MAX, BoundaryCondition::Periodic).unwrap();
+    assert_eq!(negative.len(), positive.len());
+    for site in 0..negative.len() {
+        assert_eq!(negative.site_tensor(site), positive.site_tensor(site));
+    }
+}
+
+#[test]
 fn shift_multivar_rejects_usize_shift_width() {
     let error = shift_operator_multivar(
         1,
