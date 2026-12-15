@@ -1,0 +1,1 @@
+- `tensor4all-quanticstransform`: `patched_fourier_transform_uniform_on_lanes` with `AxisOrder::Sequential` and two or more axes now forwards `item_sites` to every per-axis pass and refuses a site of any transformed axis with `ItemSitesNotSpectators`; it used to ignore `item_sites` and return `Ok` for invalid sites.
