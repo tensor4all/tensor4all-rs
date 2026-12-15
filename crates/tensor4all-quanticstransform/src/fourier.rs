@@ -25,6 +25,7 @@ mod dense_reference;
 pub(crate) mod error_bound;
 #[cfg(feature = "partitioned")]
 pub(crate) use error_bound::validate_certified_options;
+mod gram;
 mod trig_check;
 
 use crate::common::{

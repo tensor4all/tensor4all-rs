@@ -13,8 +13,8 @@
 //!
 //! Each term is a sum over local changes of
 //! `sum_(a,b) ||Pre_a||_F ||Delta_ab||_F ||Suf_b||_F`, where the norms of the
-//! prefix and suffix come from Gram environments. The derivation (lemmas 5–7)
-//! is in `docs/design/fourier-mpo-error-bound.md`.
+//! prefix and suffix come from Gram environments ([`super::gram`]). The
+//! derivation (lemmas 5–7) is in `docs/design/fourier-mpo-error-bound.md`.
 //!
 //! The arithmetic follows assumption A1 of route A (correctly rounded
 //! `+ - * /`, `sqrt` and `mul_add` only): the scale `2^(-n/2)` is an exact
@@ -36,13 +36,13 @@ use super::error_bound::{
     gamma, modulus_up, pow2_up, powi_up, refused, FourierBoundCertificate,
     FourierInterpolantErrorBound, SAFETY, U,
 };
+use super::gram::{entry, left_gram_diagonals, right_gram_diagonals};
 use super::{
     compress_fourier_cores, fourier_normalization_factor, normalize_fourier_cores,
     raw_fourier_cores, FourierOptions,
 };
 use crate::error::QuanticsTransformError;
 use num_complex::Complex64;
-use std::f64::consts::SQRT_2;
 use tensor4all_core::{ChainSweepStep, ColMajorArray, ColMajorArrayRef};
 use tensor4all_tensorbackend::explicit::Session;
 
@@ -239,12 +239,6 @@ pub(crate) fn fourier_axis_product_bound(eps: &[f64]) -> (f64, f64) {
     (defect, approximation)
 }
 
-/// Entry `(a, p, b)` of a core `[left, 4, right]`.
-fn entry(core: &ColMajorArray<Complex64>, a: usize, p: usize, b: usize) -> Complex64 {
-    let left = core.shape()[0];
-    core.data()[a + left * (p + 4 * b)]
-}
-
 /// Compensated real dot product (Ogita, Rump and Oishi, *Accurate sum and
 /// dot product*, SIAM J. Sci. Comput. 26 (2005), Algorithm 5.3 `Dot2`).
 ///
@@ -364,114 +358,6 @@ fn normalization_bound(chain: &[ColMajorArray<Complex64>], suffix: &[Vec<f64>]) 
         total += local_change_bound(&scaled_prefix, &perturbation, &suffix[j + 1]);
     }
     total
-}
-
-/// A Gram environment `G` (column-major, `dim x dim`) with an entrywise bound
-/// `error` on `|G_computed - G_exact|`.
-struct Gram {
-    dim: usize,
-    value: Vec<Complex64>,
-    error: Vec<f64>,
-}
-
-impl Gram {
-    fn boundary() -> Self {
-        Self {
-            dim: 1,
-            value: vec![Complex64::new(1.0, 0.0)],
-            error: vec![0.0],
-        }
-    }
-
-    /// Upper bounds on the exact diagonal, `||Pre_a||_F^2` or `||Suf_b||_F^2`.
-    fn diagonal(&self) -> Vec<f64> {
-        (0..self.dim)
-            .map(|a| {
-                let index = a + self.dim * a;
-                (self.value[index].re.max(0.0) + self.error[index]) * (1.0 + 2.0 * U)
-            })
-            .collect()
-    }
-}
-
-/// One step of the Gram recursion through `core`, from the side with bond
-/// `inner` to the side with bond `outer`. `at(core, inner, p, outer)` reads
-/// the core with the inner bond first.
-///
-/// `G'[b,c] = sum_(x,p) conj(C[x,p,b]) T[x,p,c]` with
-/// `T[x,p,c] = sum_y G[x,y] C[y,p,c]`. The error matrix follows
-/// `E' = |C|^T (E + sqrt(2) gamma_(l+2) |G|) |C| + sqrt(2) gamma_(4l+2) |C|^T |T|`.
-fn gram_step(gram: &Gram, outer: usize, at: impl Fn(usize, usize, usize) -> Complex64) -> Gram {
-    let inner = gram.dim;
-    let first = SQRT_2 * gamma(inner + 2);
-    let second = SQRT_2 * gamma(4 * inner + 2);
-    let index = |x: usize, p: usize, c: usize| x + inner * (p + 4 * c);
-    let mut t = vec![Complex64::new(0.0, 0.0); inner * 4 * outer];
-    let mut t_error = vec![0.0; inner * 4 * outer];
-    for c in 0..outer {
-        for p in 0..4 {
-            for x in 0..inner {
-                let mut value = Complex64::new(0.0, 0.0);
-                let mut error = 0.0;
-                for y in 0..inner {
-                    let g = gram.value[x + inner * y];
-                    let core = at(y, p, c);
-                    value += g * core;
-                    error += (gram.error[x + inner * y] + first * modulus_up(g)) * modulus_up(core);
-                }
-                t[index(x, p, c)] = value;
-                t_error[index(x, p, c)] = error;
-            }
-        }
-    }
-    let mut value = vec![Complex64::new(0.0, 0.0); outer * outer];
-    let mut error = vec![0.0; outer * outer];
-    for c in 0..outer {
-        for b in 0..outer {
-            let mut sum = Complex64::new(0.0, 0.0);
-            let mut bound = 0.0;
-            for p in 0..4 {
-                for x in 0..inner {
-                    let core = at(x, p, b);
-                    let tv = t[index(x, p, c)];
-                    sum += core.conj() * tv;
-                    bound += modulus_up(core) * (t_error[index(x, p, c)] + second * modulus_up(tv));
-                }
-            }
-            value[b + outer * c] = sum;
-            error[b + outer * c] = bound * (1.0 + gamma(4 * inner + inner + 8));
-        }
-    }
-    Gram {
-        dim: outer,
-        value,
-        error,
-    }
-}
-
-/// `result[j]`: upper bounds on `||Pre_a||_F^2` for the prefix `chain[..j]`,
-/// `j = 0..=chain.len()`.
-fn left_gram_diagonals(chain: &[ColMajorArray<Complex64>]) -> Vec<Vec<f64>> {
-    let mut gram = Gram::boundary();
-    let mut result = vec![gram.diagonal()];
-    for core in chain {
-        gram = gram_step(&gram, core.shape()[2], |x, p, c| entry(core, x, p, c));
-        result.push(gram.diagonal());
-    }
-    result
-}
-
-/// `result[j]`: upper bounds on `||Suf_b||_F^2` for the suffix `chain[j..]`,
-/// `j = 0..=chain.len()`.
-fn right_gram_diagonals(chain: &[ColMajorArray<Complex64>]) -> Vec<Vec<f64>> {
-    let mut gram = Gram::boundary();
-    let mut result = vec![gram.diagonal()];
-    for core in chain.iter().rev() {
-        gram = gram_step(&gram, core.shape()[0], |y, p, b| entry(core, b, p, y));
-        result.push(gram.diagonal());
-    }
-    result.reverse();
-    result
 }
 
 #[cfg(test)]
