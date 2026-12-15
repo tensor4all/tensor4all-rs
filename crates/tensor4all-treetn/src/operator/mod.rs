@@ -42,8 +42,8 @@ pub use apply::{
     apply_linear_operator, apply_linear_operator_to_indices,
     apply_linear_operator_to_indices_on_session,
     apply_linear_operator_to_indices_with_overlap_on_session,
-    apply_linear_operator_to_numbered_tags, bind_linear_operator_indices, ApplyOptions,
-    ArcLinearOperator,
+    apply_linear_operator_to_numbered_tags, bind_linear_operator_indices,
+    linear_operator_image_norm_squared_on_session, ApplyOptions, ArcLinearOperator,
 };
 pub use certified::{
     apply_linear_operator_certified, apply_linear_operator_certified_to_indices,

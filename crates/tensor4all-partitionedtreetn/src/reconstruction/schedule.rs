@@ -295,7 +295,7 @@ pub struct MergeRefineOptions<V> {
 /// # Examples
 ///
 /// ```
-/// use tensor4all_partitionedtreetn::reconstruction::OperatorApplication;
+/// use tensor4all_partitionedtreetn::reconstruction::{IsometricNorm, OperatorApplication};
 /// use tensor4all_treetn::ApplyOptions;
 ///
 /// let exact = OperatorApplication::<usize>::default();
@@ -319,8 +319,11 @@ pub struct MergeRefineOptions<V> {
 /// );
 /// assert!(matches!(
 ///     isometric,
-///     OperatorApplication::Isometric { ref options, share, defect }
-///         if share == 0.5 && options.initial_max_bond_dim == Some(8) && defect == 0.0
+///     OperatorApplication::Isometric { ref options, share, defect, norm }
+///         if share == 0.5
+///             && options.initial_max_bond_dim == Some(8)
+///             && defect == 0.0
+///             && norm == IsometricNorm::Defect
 /// ));
 ///
 /// // The same, for an operator whose `||A^H A - I||_2` is at most 1e-12.
@@ -329,6 +332,18 @@ pub struct MergeRefineOptions<V> {
 /// assert!(matches!(
 ///     defective,
 ///     OperatorApplication::Isometric { defect, .. } if defect == 1e-12
+/// ));
+///
+/// // Opt-in: measure ||A x||^2 per leaf, so the leaf charge has no defect
+/// // term; the defect then only bounds the amplification between factors.
+/// let measured_norm =
+///     OperatorApplication::<usize>::isometric_measured(ApplyOptions::fit(), 0.5, 1e-12);
+/// assert!(matches!(
+///     measured_norm,
+///     OperatorApplication::Isometric {
+///         norm: IsometricNorm::Measured { memory_limit },
+///         ..
+///     } if memory_limit == 4 << 30
 /// ));
 /// ```
 #[derive(Debug, Clone, Default)]
@@ -357,15 +372,20 @@ pub enum OperatorApplication<V> {
     /// second application per leaf and needs the exact image in memory.
     Measured(ApplyOptions<V>),
     /// Fit each leaf, and charge the error measured from the overlap
-    /// `<y | A | x>` plus the caller's bound on the operator's isometry
-    /// defect.
+    /// `<y | A | x>` plus, by default, the caller's bound on the operator's
+    /// isometry defect.
     ///
     /// With `m^2 = ||x||^2 + ||y||^2 - 2 Re <y|A|x>`, the error satisfies
     /// `||A x - y||^2 = m^2 - (||x||^2 - ||A x||^2) <= m^2 + defect ||x||^2`
     /// whenever `defect >= ||A^H A - I||_2`. Each leaf is charged
-    /// `sqrt(m^2 + defect ||x||^2)`. In an operator product, each pass is
-    /// charged the same way on its own input, and every later factor
-    /// amplifies an earlier pass's error by at most `sqrt(1 + defect)`.
+    /// `sqrt(m^2 + defect ||x||^2)` ([`IsometricNorm::Defect`]). With
+    /// [`IsometricNorm::Measured`] (see [`Self::isometric_measured`]), each
+    /// leaf and pass measures `||A x||^2 = <x|A^H A|x>` instead and is
+    /// charged `sqrt(||A x||^2 + ||y||^2 - 2 Re <y|A|x>)`, which equals
+    /// `||A x - y||` for the stored operator: no defect term. In an operator
+    /// product, each pass is charged the same way on its own input, and every
+    /// later factor amplifies an earlier pass's error by at most
+    /// `sqrt(1 + defect)`, in both modes.
     ///
     /// The exact image is never formed: one fit and one overlap contraction
     /// per attempt, with memory for one block and its environments. `share` of
@@ -411,7 +431,57 @@ pub enum OperatorApplication<V> {
         /// The caller's upper bound on `||A^H A - I||_2` for every factor,
         /// finite and nonnegative; 0 asserts an exact isometry.
         defect: f64,
+        /// How the leaf charge accounts for `||A x|| != ||x||`.
+        norm: IsometricNorm,
     },
+}
+
+/// How [`OperatorApplication::Isometric`] accounts for an operator that is
+/// not exactly an isometry, `||A x|| != ||x||`.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_partitionedtreetn::reconstruction::IsometricNorm;
+///
+/// assert_eq!(IsometricNorm::default(), IsometricNorm::Defect);
+/// assert_eq!(
+///     IsometricNorm::measured(),
+///     IsometricNorm::Measured { memory_limit: IsometricNorm::DEFAULT_MEMORY_LIMIT }
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IsometricNorm {
+    /// Charge `defect ||x||^2` on every leaf and pass (the default).
+    #[default]
+    Defect,
+    /// Measure `||A x||^2 = <x|A^H A|x>` on every leaf and pass, with
+    /// [`linear_operator_image_norm_squared_on_session`](tensor4all_treetn::linear_operator_image_norm_squared_on_session),
+    /// and charge no defect term. One extra contraction per leaf and pass,
+    /// shared by its fit retries; its environment holds
+    /// `chi_x^2 chi_A^2` entries on a chain. A leaf or pass whose estimated
+    /// peak exceeds `memory_limit` bytes falls back to the defect charge.
+    ///
+    /// The measured norm is a floating-point contraction; its rounding is
+    /// covered only by the same roundoff charge as the overlap, taken on
+    /// `max(||x||^2, ||A x||^2)`.
+    Measured {
+        /// Largest estimated peak memory of one measurement, in bytes.
+        memory_limit: usize,
+    },
+}
+
+impl IsometricNorm {
+    /// Default memory limit of one measurement: 4 GiB, as for certified
+    /// application.
+    pub const DEFAULT_MEMORY_LIMIT: usize = CertifiedApplyOptions::DEFAULT_MEMORY_LIMIT;
+
+    /// [`Self::Measured`] with [`Self::DEFAULT_MEMORY_LIMIT`].
+    pub fn measured() -> Self {
+        Self::Measured {
+            memory_limit: Self::DEFAULT_MEMORY_LIMIT,
+        }
+    }
 }
 
 impl<V> OperatorApplication<V> {
@@ -439,6 +509,22 @@ impl<V> OperatorApplication<V> {
             options,
             share,
             defect,
+            norm: IsometricNorm::Defect,
+        }
+    }
+
+    /// Fit application that measures `||A x||^2` for every leaf and pass
+    /// ([`IsometricNorm::measured`]), so the leaf charge has no defect term.
+    /// `defect`, the caller's upper bound on `||A^H A - I||_2`, still bounds
+    /// the amplification `sqrt(1 + defect)` between the factors of a
+    /// product, and is charged on a leaf that exceeds the measurement's
+    /// memory limit; see [`Self::Isometric`].
+    pub fn isometric_measured(options: ApplyOptions<V>, share: f64, defect: f64) -> Self {
+        Self::Isometric {
+            options,
+            share,
+            defect,
+            norm: IsometricNorm::measured(),
         }
     }
 
@@ -2196,10 +2282,12 @@ where
             options: apply_options,
             share,
             defect,
+            norm,
         } => LeafApplication::Isometric {
             options: apply_options,
             share: *share,
             defect: *defect,
+            norm: *norm,
             tolerance,
         },
     };

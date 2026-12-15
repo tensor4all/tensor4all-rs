@@ -4,7 +4,7 @@ use tensor4all_treetn::{
     contraction::ContractionMethod, ApplyOptions, CertifiedApplyError, CertifiedApplyOptions,
 };
 
-use super::{absolute_allowance, finite, ReconstructionTolerance};
+use super::{absolute_allowance, finite, IsometricNorm, ReconstructionTolerance};
 use crate::{PartitionedTreeTNError, Result};
 
 /// How [`ReconstructionTarget::prepare_subset_images`](super::ReconstructionTarget) applies the operator to
@@ -31,6 +31,7 @@ pub(super) enum LeafApplication<'a, V> {
         options: &'a ApplyOptions<V>,
         share: f64,
         defect: f64,
+        norm: IsometricNorm,
         tolerance: ReconstructionTolerance,
     },
 }
@@ -49,12 +50,13 @@ pub(super) enum PreparedLeafApplication<'a, V> {
     Exact,
     Measured(&'a ApplyOptions<V>),
     Certified(CertifiedApplyOptions),
-    /// Fit options, the per-leaf error budget, and the caller's isometry
-    /// defect bound.
+    /// Fit options, the per-leaf error budget, the caller's isometry
+    /// defect bound, and how the charge accounts for it.
     Isometric {
         options: &'a ApplyOptions<V>,
         budget: f64,
         defect: f64,
+        norm: IsometricNorm,
     },
 }
 
@@ -97,6 +99,7 @@ impl<'a, V> LeafApplication<'a, V> {
                 options,
                 share,
                 defect,
+                norm,
                 tolerance,
             } => {
                 validate_isometric_options(options, defect)?;
@@ -107,6 +110,7 @@ impl<'a, V> LeafApplication<'a, V> {
                     options,
                     budget,
                     defect,
+                    norm,
                 }
             }
         })

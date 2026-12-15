@@ -702,6 +702,17 @@ Writing `m` for the measured value above, each leaf is then charged
 `m^2 = ||A x - y||^2 + ||x||^2 - ||A x||^2`. In a product, every later factor
 amplifies an earlier pass's error by `sqrt(1 + defect)`. The schedule does not
 check the supplied `defect`, and it is never the scheduler's default.
+`OperatorApplication::isometric_measured(fit_options, share, defect)` removes the
+defect term instead: every leaf and pass measures `||A x||^2 = <x|A^H A|x>` by
+one more sweep and is charged
+`sqrt(||A x||^2 + ||y||^2 - 2 Re <y|A|x>) = ||A x - y||` for the stored operator,
+plus the same roundoff term (taken on the larger of `||x||^2` and `||A x||^2`).
+The `defect` then only sets the `sqrt(1 + defect)` amplification between the
+factors of a product. The sweep's environment holds `chi_x^2 chi_A^2` entries
+and peaks at a few times that; a leaf whose estimated peak exceeds the memory
+limit of `IsometricNorm::Measured` (4 GiB by default) is charged the defect term
+as under `isometric_with_defect`, so the result is never less safe. The
+measurement is opt-in; `isometric` and `isometric_with_defect` are unchanged.
 
 **For `patched_fourier_transform`, the default `error_bound` does not include
 the proved Fourier defect.** `OperatorApplication::isometric` sets `defect = 0`,
@@ -732,6 +743,11 @@ into a few leaves that passes by default can then be rejected. On the explicit
 path an axis that cannot be certified (its bits are not monotone along the
 path, or the bound overflows by `R = 299`) is refused; the default does not
 ask for a certificate. `OperatorApplication::Certified` needs no such bound.
+`OperatorApplication::isometric_measured` with the same proved `defect` builds the
+same certified operators but charges each leaf its measured `||A x - y||`, so the
+defect no longer costs accuracy per leaf; its `error_bound` is a proved bound
+for the constructed operator up to backend roundoff, and the splits that the
+defect charge rejects pass again.
 
 Every other entry point applies
 exactly. `MergeRefineReport` records the schedule shape

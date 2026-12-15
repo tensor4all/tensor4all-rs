@@ -32,8 +32,8 @@ use tensor4all_partitionedtreetn::{
     PartitionedTreeTN, Projector, SubDomainTreeTN, TenferroLanes,
 };
 use tensor4all_quanticstransform::{
-    patched_fourier_transform_on_lanes, quantics_fourier_operator_multiaxis, AxisBit,
-    FourierOptions, PatchedFourierOptions,
+    fourier_operator_error_bound, patched_fourier_transform_on_lanes,
+    quantics_fourier_operator_multiaxis, AxisBit, FourierOptions, PatchedFourierOptions,
 };
 use tensor4all_tensorbackend::{CpuBackend, CpuEngine, CpuExecutionContext};
 use tensor4all_treetn::{ApplyOptions, SiteIndexNetwork, SplitOptions, TreeTN};
@@ -42,8 +42,16 @@ const DEGREE: usize = 8;
 const RTOL: f64 = 1e-4;
 const MEMORY_LIMIT: usize = 512 << 20;
 const LEAF_SHARE: f64 = 0.5;
-/// Level-0 leaf applications the `bench` command accepts.
-const APPLICATIONS: [&str; 2] = ["certified", "isometric"];
+/// Level-0 leaf applications the `bench` command accepts. `isometric` charges
+/// no defect; `isometric-defect` charges the proved Fourier defect on every
+/// leaf; `isometric-measured` measures `||A x||^2` per leaf and pass, with the
+/// proved defect bounding only the amplification between the two axes (#1797).
+const APPLICATIONS: [&str; 4] = [
+    "certified",
+    "isometric",
+    "isometric-defect",
+    "isometric-measured",
+];
 const PI: f64 = std::f64::consts::PI;
 
 fn green(x: &[f64], temperature: f64) -> Complex64 {
@@ -460,14 +468,31 @@ fn bench(
         ..Default::default()
     };
     options.merge_refine.merge_policy = MergePolicy::Tolerance;
-    options.merge_refine.application = if application == "isometric" {
-        // Fit from a zip-up start; the leaf budget sets the SVD threshold.
-        OperatorApplication::isometric(ApplyOptions::fit(), LEAF_SHARE)
-    } else {
-        OperatorApplication::Certified {
+    // Fit from a zip-up start; the leaf budget sets the SVD threshold.
+    let proved_defect = || -> Result<f64> {
+        Ok(fourier_operator_error_bound(
+            &[bits, bits],
+            &FourierOptions::forward(),
+            &mut CpuEngine::serial(),
+        )?
+        .defect)
+    };
+    options.merge_refine.application = match application {
+        "isometric" => OperatorApplication::isometric(ApplyOptions::fit(), LEAF_SHARE),
+        "isometric-defect" => OperatorApplication::isometric_with_defect(
+            ApplyOptions::fit(),
+            LEAF_SHARE,
+            proved_defect()?,
+        ),
+        "isometric-measured" => OperatorApplication::isometric_measured(
+            ApplyOptions::fit(),
+            LEAF_SHARE,
+            proved_defect()?,
+        ),
+        _ => OperatorApplication::Certified {
             share: LEAF_SHARE,
             memory_limit: MEMORY_LIMIT,
-        }
+        },
     };
     options.merge_refine.max_parallel_leaf_applications = NonZeroUsize::new(lanes_count);
     // Some(2) is the shallow four-corner output layout of tensor4all-meta#184.
@@ -542,12 +567,12 @@ fn main() -> Result<()> {
     match args.as_slice() {
         [command, dir, bits, temperature] if command == "prepare" => prepare(Path::new(dir), bits.parse()?, temperature.parse()?),
         [command, dir] if command == "validate" => validate_fixture(Path::new(dir)),
-        // `[certified|isometric]` is optional before SIGNATURE and `[SPLIT_DEPTH]`
+        // The application is optional before SIGNATURE and `[SPLIT_DEPTH]`
         // after it; six arguments are told apart by the fifth.
         [command, dir, lanes, mode, signature] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), None),
         [command, dir, lanes, mode, application, signature] if command == "bench" && APPLICATIONS.contains(&application.as_str()) => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), None),
         [command, dir, lanes, mode, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), Some(split.parse()?)),
         [command, dir, lanes, mode, application, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), Some(split.parse()?)),
-        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T | validate DIR | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric] SIGNATURE [SPLIT_DEPTH]")),
+        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T | validate DIR | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric|isometric-defect|isometric-measured] SIGNATURE [SPLIT_DEPTH]")),
     }
 }

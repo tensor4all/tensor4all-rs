@@ -29,8 +29,13 @@ Status:
   and for two, while the uncharged transform passed all 22 tested
   configurations (1 to 64 leaves, `rtol = 1e-4` and `1e-3`).
   That would have broken callers that work today, so the charge is opt-in
-  (agreed in #1777). Measuring `||A x||^2` per leaf would remove the defect
-  from the leaf charge altogether; that is a follow-up.
+  (agreed in #1777).
+- **Measured norm (#1797, opt-in).** `OperatorApplication::isometric_measured`
+  with the proved defect measures `||A x||^2` per leaf and pass, so the leaf
+  charge is `||A x - y||` for the constructed operator and the defect enters
+  only as the `sqrt(1 + defect)` amplification between axis factors. On the
+  same 22 configurations it passes all 22, each `error_bound` within about 1%
+  of the uncharged transform's; the defect charge passes 13.
 
 **Where the bound is informative.** With the default options the route B
 bound is informative only up to about `R <= 30`. Its ratio to the true error

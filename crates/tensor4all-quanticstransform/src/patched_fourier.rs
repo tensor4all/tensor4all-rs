@@ -96,7 +96,11 @@ pub struct FourierOperatorErrorBound {
     /// [`OperatorApplication::isometric_with_defect`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric_with_defect)
     /// to have [`patched_fourier_transform`] charge the proved defect: with a
     /// positive caller `defect` it charges every axis factor the larger of the
-    /// two. [`OperatorApplication::isometric`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric)
+    /// two. [`OperatorApplication::isometric_measured`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric_measured)
+    /// with the same defect builds the same operators but charges each leaf
+    /// its measured `||A x - y||` and uses the defect only for the
+    /// amplification between axis factors.
+    /// [`OperatorApplication::isometric`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric)
     /// (`defect = 0`) charges nothing. Taking the maximum over axes is a
     /// deliberate, conservative collapse: each factor is charged the largest
     /// factor's defect, so that the scheduler needs one number. Per-factor
@@ -121,7 +125,10 @@ pub struct FourierOperatorErrorBound {
 /// charges none, so its `report().error_bound` excludes it; pass
 /// [`FourierOperatorErrorBound::defect`] to
 /// [`OperatorApplication::isometric_with_defect`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric_with_defect)
-/// to include it. The operators are built on `exec` exactly as the transform
+/// to include it, or to
+/// [`OperatorApplication::isometric_measured`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric_measured),
+/// which measures `||A x||^2` per leaf instead and uses the defect only for
+/// the amplification between axis factors. The operators are built on `exec` exactly as the transform
 /// builds them on that path on the same engine, so the values match the
 /// defect it charges. Each `eps_i`
 /// is proved, not sampled. The proof assumes IEEE binary64 arithmetic and
@@ -347,6 +354,17 @@ fn certified_isometric_operators(
 /// already costs about `1e-5 ||x||` per leaf, and a split that passes with
 /// `defect = 0` can fail with
 /// [`IsometricBudgetUnreachable`](tensor4all_partitionedtreetn::PartitionedTreeTNError::IsometricBudgetUnreachable).
+/// [`OperatorApplication::isometric_measured`](tensor4all_partitionedtreetn::reconstruction::OperatorApplication::isometric_measured)
+/// with the same positive `defect` avoids that cost: the same certified
+/// operators are built, but every leaf and pass measures `||A x||^2` and is
+/// charged `||A x - y||` itself, with no defect term. The defect then only
+/// bounds the amplification `sqrt(1 + defect)` of earlier pass errors by the
+/// later axis factors, and `report().error_bound` is again a proved bound for
+/// the constructed operator up to backend roundoff. With `defect = 0` the
+/// measured charge is exact per pass but the amplification is taken as 1.
+/// The measurement costs one more sweep over `<x|A^H A|x>` per leaf and pass;
+/// a leaf whose sweep would exceed its memory limit is charged the defect
+/// term instead.
 /// The operator's distance from the exact DFT, `prod_i (1 + eps_i) - 1`, is
 /// reported separately by [`fourier_operator_error_bound`] and is never part
 /// of `error_bound`. Neither value covers discretization: they compare with

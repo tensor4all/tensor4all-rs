@@ -246,12 +246,17 @@ pub enum PartitionedTreeTNError {
     /// defect ||x||^2)` plus a roundoff term, so it cannot resolve errors
     /// below about `sqrt(f64::EPSILON) * ||x||`; a share near that floor fails
     /// here. When the defect term `sqrt(defect) ||x||` alone exceeds the
-    /// budget, no fit is attempted (`attempts == 0`).
+    /// budget, no fit is attempted (`attempts == 0`). Under
+    /// [`IsometricNorm::Measured`](crate::reconstruction::IsometricNorm::Measured)
+    /// the charge is `sqrt(||A x||^2 + ||y||^2 - 2 Re <y|A|x>)` with
+    /// `||A x||^2` measured, plus the roundoff term; there is no defect term
+    /// unless the measurement exceeded its memory limit.
     ///
     /// # Remedy
     /// Raise the application share or the tolerance, use a finer input
-    /// partition, whose leaves have smaller norms, or supply a tighter
-    /// `defect` bound.
+    /// partition, whose leaves have smaller norms, supply a tighter `defect`
+    /// bound, or measure `||A x||^2` with
+    /// [`OperatorApplication::isometric_measured`](crate::reconstruction::OperatorApplication::isometric_measured).
     #[error(
         "{operation}: a leaf's charged error {residual:e} stays above its budget {budget:e} \
          after {attempts} attempts; raise the share or the tolerance, use finer patches, or \

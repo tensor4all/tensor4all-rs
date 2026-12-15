@@ -28,7 +28,7 @@ use tensor4all_treetn::{ApplyOptions, IndexMapping, LinearOperator};
 use crate::subset_operator_exact::{complex, dense_reference, random_tree, real};
 
 /// A scalar type the Householder operator can be written in.
-trait Entry: TensorElement + Copy {
+pub(crate) trait Entry: TensorElement + Copy {
     fn from_complex(value: Complex64) -> Self;
     fn random_vector_entry(random: &mut ChaCha8Rng) -> Complex64;
 }
@@ -58,7 +58,7 @@ impl Entry for Complex64 {
 /// act on, where `P = p_1 (x) ... (x) p_m` and `p_k` projects onto a random
 /// unit vector. Node `k` acts on `selection[k]`; true indices are fresh, as for
 /// `random_operator`, and bound by the scheduler's selection.
-fn householder<T: Entry>(
+pub(crate) fn householder<T: Entry>(
     selection: &[DynIndex],
     random: &mut ChaCha8Rng,
 ) -> LinearOperator<IdxTensor, usize> {
@@ -67,7 +67,7 @@ fn householder<T: Entry>(
 
 /// The reflection of [`householder`] times `factor`, written into the first
 /// node, so `A^H A = factor^2 I`.
-fn scaled_householder<T: Entry>(
+pub(crate) fn scaled_householder<T: Entry>(
     selection: &[DynIndex],
     random: &mut ChaCha8Rng,
     factor: f64,
@@ -157,15 +157,15 @@ fn scaled_householder<T: Entry>(
 /// A six-node binary chain, a random state of bond 3 split into two prefix
 /// patches on the first selected site, and a Householder reflection on the
 /// first four sites.
-struct Case {
-    state: TreeTN<IdxTensor, usize>,
-    patches: PartitionedTreeTN<usize>,
-    preimage: ReconstructionTarget,
-    operator: LinearOperator<IdxTensor, usize>,
-    selection: Vec<DynIndex>,
+pub(crate) struct Case {
+    pub(crate) state: TreeTN<IdxTensor, usize>,
+    pub(crate) patches: PartitionedTreeTN<usize>,
+    pub(crate) preimage: ReconstructionTarget,
+    pub(crate) operator: LinearOperator<IdxTensor, usize>,
+    pub(crate) selection: Vec<DynIndex>,
 }
 
-fn case<T: Entry>(entry: fn(&mut ChaCha8Rng) -> T) -> Case {
+pub(crate) fn case<T: Entry>(entry: fn(&mut ChaCha8Rng) -> T) -> Case {
     let mut random = ChaCha8Rng::seed_from_u64(0x184);
     let sites: Vec<Vec<DynIndex>> = (0..6).map(|_| vec![DynIndex::new_dyn(2)]).collect();
     let edges: Vec<(usize, usize)> = (1..6).map(|node| (node - 1, node)).collect();
@@ -191,14 +191,14 @@ fn case<T: Entry>(entry: fn(&mut ChaCha8Rng) -> T) -> Case {
     }
 }
 
-fn options(application: OperatorApplication<usize>) -> MergeRefineOptions<usize> {
+pub(crate) fn options(application: OperatorApplication<usize>) -> MergeRefineOptions<usize> {
     MergeRefineOptions {
         application,
         ..Default::default()
     }
 }
 
-fn schedule(
+pub(crate) fn schedule(
     case: &Case,
     rtol: f64,
     subset: SubsetOperatorOptions,
@@ -216,10 +216,10 @@ fn schedule(
     )
 }
 
-const UNITARY: SubsetOperatorOptions = SubsetOperatorOptions { unitary: true };
+pub(crate) const UNITARY: SubsetOperatorOptions = SubsetOperatorOptions { unitary: true };
 
 /// The sum of every retained term, as one dense tensor.
-fn dense_result(
+pub(crate) fn dense_result(
     result: &MergeRefineResult<usize>,
     template: &TreeTN<IdxTensor, usize>,
 ) -> IdxTensor {
@@ -232,7 +232,7 @@ fn dense_result(
     sum.to_dense().unwrap()
 }
 
-fn dense_bits(tensor: &IdxTensor) -> Vec<u64> {
+pub(crate) fn dense_bits(tensor: &IdxTensor) -> Vec<u64> {
     if let Ok(values) = tensor.to_vec::<f64>() {
         return values.into_iter().map(f64::to_bits).collect();
     }
@@ -611,14 +611,14 @@ fn a_zero_leaf_with_a_large_budget_is_applied() {
 
 /// Fit options that keep the whole spectrum, so every fit is the exact image
 /// up to roundoff.
-fn untruncated_fit() -> ApplyOptions<usize> {
+pub(crate) fn untruncated_fit() -> ApplyOptions<usize> {
     ApplyOptions::fit()
         .with_initial_max_bond_dim(64)
         .with_svd_policy(SvdTruncationPolicy::new(0.0))
 }
 
 /// The norms `||x_l||` of the two input leaves of [`case`].
-fn leaf_norms(case: &Case) -> [f64; 2] {
+pub(crate) fn leaf_norms(case: &Case) -> [f64; 2] {
     [0, 1].map(|value| {
         SubDomainTreeTN::new(
             case.state.clone(),
@@ -633,7 +633,7 @@ fn leaf_norms(case: &Case) -> [f64; 2] {
     })
 }
 
-fn assert_close(actual: f64, expected: f64, what: &str) {
+pub(crate) fn assert_close(actual: f64, expected: f64, what: &str) {
     assert!(
         (actual - expected).abs() <= 1e-9 * expected,
         "{what}: {actual:e}, expected {expected:e}"
@@ -642,8 +642,8 @@ fn assert_close(actual: f64, expected: f64, what: &str) {
 
 /// Scale of the deliberately defective reflections, and their isometry
 /// defect `||(c H)^H (c H) - I||_2 = c^2 - 1`.
-const SCALE: f64 = 1.01;
-const DEFECT: f64 = SCALE * SCALE - 1.0;
+pub(crate) const SCALE: f64 = 1.01;
+pub(crate) const DEFECT: f64 = SCALE * SCALE - 1.0;
 
 #[test]
 fn a_zero_defect_gives_the_isometric_numbers() {

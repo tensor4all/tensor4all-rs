@@ -87,9 +87,9 @@ pub use operator::{
     apply_linear_operator_to_indices_with_overlap_on_session,
     apply_linear_operator_to_numbered_tags, are_exclusive_operators, bind_linear_operator_indices,
     build_identity_operator_tensor, compose_exclusive_linear_operators,
-    compose_exclusive_linear_operators_on_session, ApplyOptions, ArcLinearOperator,
-    CertifiedApplication, CertifiedApplyOptions, IndexMapping, LinearOperator, Operator,
-    OutputPlacement, StateOperatorNetwork,
+    compose_exclusive_linear_operators_on_session, linear_operator_image_norm_squared_on_session,
+    ApplyOptions, ArcLinearOperator, CertifiedApplication, CertifiedApplyOptions, IndexMapping,
+    LinearOperator, Operator, OutputPlacement, StateOperatorNetwork,
 };
 pub use options::{CanonicalizationOptions, RestructureOptions, SplitOptions, TruncationOptions};
 pub use random::{random_treetn, LinkSpace};
