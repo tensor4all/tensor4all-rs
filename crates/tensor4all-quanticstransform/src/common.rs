@@ -185,10 +185,13 @@ pub(crate) fn tensortrain_to_layout_operator(
 }
 
 /// Assemble binary cores into an operator whose nodes carry `layout`.
-pub(crate) fn binary_cores_to_operator(
-    cores: &[ColMajorArray<Complex64>],
+pub(crate) fn binary_cores_to_operator<T>(
+    cores: &[ColMajorArray<T>],
     layout: &[NodeAxisBits],
-) -> std::result::Result<QuanticsOperator, QuanticsTransformError> {
+) -> std::result::Result<QuanticsOperator, QuanticsTransformError>
+where
+    T: Copy + tensor4all_tensorbackend::TensorElement,
+{
     if cores.len() != layout.len() {
         return Err(anyhow::anyhow!(
             "operator has {} cores but its layout has {} nodes",
@@ -203,18 +206,21 @@ pub(crate) fn binary_cores_to_operator(
         |core| {
             core.shape()
                 .try_into()
-                .map_err(|_| anyhow::anyhow!("Fourier core must have rank three").into())
+                .map_err(|_| anyhow::anyhow!("operator core must have rank three").into())
         },
         |core, l, s, r| core.data()[l + core.shape()[0] * (s + core.shape()[1] * r)],
     )
 }
 
-fn chain_operator<C>(
+fn chain_operator<C, T>(
     cores: &[C],
     site_dims: impl Iterator<Item = (usize, usize)>,
     shape: impl Fn(&C) -> std::result::Result<[usize; 3], QuanticsTransformError>,
-    value: impl Fn(&C, usize, usize, usize) -> Complex64,
-) -> std::result::Result<QuanticsOperator, QuanticsTransformError> {
+    value: impl Fn(&C, usize, usize, usize) -> T,
+) -> std::result::Result<QuanticsOperator, QuanticsTransformError>
+where
+    T: tensor4all_tensorbackend::TensorElement,
+{
     let n = cores.len();
     if n == 0 {
         return Err(anyhow::anyhow!("Empty tensor train").into());
@@ -229,17 +235,15 @@ fn chain_operator<C>(
             return Err(anyhow::anyhow!("Site {i} has incompatible bond dimensions").into());
         }
         let expected =
-            checked_allocation_len::<Complex64>(&[output, input], "operator physical dimensions")?;
+            checked_allocation_len::<T>(&[output, input], "operator physical dimensions")?;
         if site != expected {
             return Err(anyhow::anyhow!(
                 "Site {i} has dimension {site} but expected {expected} ({output}x{input})"
             )
             .into());
         }
-        let total = checked_allocation_len::<Complex64>(
-            &[left, output, input, right],
-            "operator site data",
-        )?;
+        let total =
+            checked_allocation_len::<T>(&[left, output, input, right], "operator site data")?;
         let input_index = Index::new_dyn(input);
         let output_index = Index::new_dyn(output);
         let right_bond = (i + 1 < n).then(|| Index::new_dyn(right));
@@ -250,7 +254,7 @@ fn chain_operator<C>(
 
         // The source fuses input fastest. Emit output fastest for named
         // column-major axes [left, output, input, right].
-        let mut data = try_vec_with_capacity::<Complex64>("operator site data", total)?;
+        let mut data = try_vec_with_capacity::<T>("operator site data", total)?;
         if total != 0 {
             for r in 0..right {
                 for s_in in 0..input {

@@ -79,6 +79,7 @@ pub struct ReadmeDoctests;
 #[cfg(feature = "simplett-transforms")]
 mod affine;
 mod common;
+mod cosine;
 #[cfg(feature = "simplett-transforms")]
 mod cumsum;
 #[cfg(feature = "simplett-transforms")]
@@ -108,6 +109,7 @@ pub use common::{
     identity_mpo, tensortrain_to_linear_operator, tensortrain_to_linear_operator_asymmetric,
     BoundaryCondition, CarryDirection,
 };
+pub use cosine::{quantics_cosine_operator, CosineOptions};
 #[cfg(feature = "simplett-transforms")]
 pub use cumsum::{cumsum_operator, triangle_operator, TriangleType};
 #[cfg(feature = "simplett-transforms")]
@@ -127,7 +129,9 @@ pub use layout::{
     big_endian_layout, big_endian_layout_multivar, quantics_fourier_layout,
     quantics_fourier_layout_multiaxis, AxisBit, NodeAxisBits,
 };
-pub use multiaxis_fourier::quantics_fourier_operator_multiaxis;
+pub use multiaxis_fourier::{
+    quantics_cosine_operator_multiaxis, quantics_fourier_operator_multiaxis,
+};
 #[cfg(feature = "partitioned")]
 pub use patched_fourier::{
     fourier_operator_error_bound, patched_fourier_transform, patched_fourier_transform_on_lanes,

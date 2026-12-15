@@ -347,7 +347,7 @@ pub(crate) fn uncompressed_fourier_cores(
 }
 
 /// Validated, unnormalized and uncompressed Chen–Lindsey cores.
-fn raw_fourier_cores(
+pub(crate) fn raw_fourier_cores(
     r: usize,
     options: &FourierOptions,
 ) -> std::result::Result<Vec<ColMajorArray<Complex64>>, QuanticsTransformError> {
@@ -400,7 +400,7 @@ fn last_fourier_core(bulk: &ColMajorArray<Complex64>) -> Result<ColMajorArray<Co
 }
 
 /// The per-core normalization factor `fl(1 / fl(sqrt 2))`.
-fn fourier_normalization_factor() -> f64 {
+pub(crate) fn fourier_normalization_factor() -> f64 {
     1.0 / 2.0_f64.sqrt()
 }
 
