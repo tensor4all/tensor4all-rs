@@ -1,0 +1,1 @@
+- `tensor4all-partitionedtreetn`: add an asymmetric-depth `LevelSchedule` for `stop_at_output_regions = true` in `schedule_merge_refine_uniform_on_lanes` (pre-merging excess deep input levels at root output depth `0` for deep-to-shallow transforms, and using proportional multi-bit output depth caps for shallow-to-deep transforms to eliminate post-merge slicing levels).
