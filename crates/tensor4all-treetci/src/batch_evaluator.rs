@@ -187,6 +187,159 @@ pub struct CandidateRequest<'a> {
 }
 
 impl<'a> CandidateRequest<'a> {
+    /// Build a request from caller-supplied sides, checking every invariant
+    /// TreeTCI guarantees for the requests it builds itself.
+    ///
+    /// Use it to replay a recorded request against an evaluator outside a
+    /// TreeTCI run, for example to benchmark
+    /// [`Self::evaluate_as_points`] against a structured
+    /// [`TreeTciBatchEvaluator::evaluate_candidates`]. `local_dims` holds one
+    /// local dimension per TreeTCI site, so `local_dims.len()` is
+    /// [`Self::n_sites`]. The check does not need the tree: it does not test
+    /// whether an edge separates the two sides. An evaluator that relies on
+    /// that, such as
+    /// [`TreeTNCachedEvaluator::evaluate_candidates_typed`](tensor4all_treetn::TreeTNCachedEvaluator::evaluate_candidates_typed),
+    /// checks it itself.
+    ///
+    /// # Errors
+    ///
+    /// [`TreeTciError::IndexOutOfBounds`](crate::TreeTciError::IndexOutOfBounds)
+    /// when a site is not below `local_dims.len()`, a candidate value is not
+    /// below its site's dimension, or a pair names a candidate that does not
+    /// exist.
+    /// [`TreeTciError::InvalidConfiguration`](crate::TreeTciError::InvalidConfiguration)
+    /// when a site is listed twice or on neither side, a side has no site or no
+    /// candidate, a candidate does not have one value per site of its side,
+    /// [`CandidateEntries::Pairs`] is empty, or the request is too large to
+    /// assemble as points.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_treetci::{CandidateEntries, CandidateRequest, CandidateSide, TreeTciError};
+    ///
+    /// // Three sites of dimension 2; sites 2 and 0 on the left, site 1 on the right.
+    /// let left = vec![vec![1, 0], vec![0, 1]];
+    /// let right = vec![vec![0], vec![1]];
+    /// let request = CandidateRequest::try_new(
+    ///     &[2, 2, 2],
+    ///     CandidateSide { sites: &[2, 0], candidates: &left },
+    ///     CandidateSide { sites: &[1], candidates: &right },
+    ///     CandidateEntries::All,
+    /// )?;
+    /// assert_eq!((request.n_sites(), request.n_entries()), (3, 4));
+    /// // The flat points, left candidate fastest: (site 0, site 1, site 2).
+    /// let points = request.evaluate_as_points(|batch| {
+    ///     Ok::<_, TreeTciError>(batch.data().chunks_exact(3).map(|p| p.to_vec()).collect())
+    /// })?;
+    /// assert_eq!(points, [vec![0, 0, 1], vec![1, 0, 0], vec![0, 1, 1], vec![1, 1, 0]]);
+    ///
+    /// // Site 0 is on neither side.
+    /// let one_site = vec![vec![1]];
+    /// let refused = CandidateRequest::try_new(
+    ///     &[2, 2, 2],
+    ///     CandidateSide { sites: &[2], candidates: &one_site },
+    ///     CandidateSide { sites: &[1], candidates: &right },
+    ///     CandidateEntries::All,
+    /// );
+    /// assert!(matches!(refused, Err(TreeTciError::InvalidConfiguration { .. })));
+    /// # Ok::<(), TreeTciError>(())
+    /// ```
+    pub fn try_new(
+        local_dims: &[usize],
+        left: CandidateSide<'a>,
+        right: CandidateSide<'a>,
+        entries: CandidateEntries<'a>,
+    ) -> crate::TreeTciResult<Self> {
+        use crate::TreeTciError;
+        let invalid = |message: String| TreeTciError::InvalidConfiguration { message };
+        let out_of_bounds = |message: String| TreeTciError::IndexOutOfBounds { message };
+        let n_sites = local_dims.len();
+        let mut seen = vec![false; n_sites];
+        for (name, side) in [("left", left), ("right", right)] {
+            if side.sites.is_empty() || side.candidates.is_empty() {
+                return Err(invalid(format!(
+                    "the {name} side of a candidate request needs at least one site and one \
+                     candidate"
+                )));
+            }
+            for &site in side.sites {
+                let slot = seen.get_mut(site).ok_or_else(|| {
+                    out_of_bounds(format!(
+                        "{name} site {site} is not below the number of sites {n_sites}"
+                    ))
+                })?;
+                if std::mem::replace(slot, true) {
+                    return Err(invalid(format!(
+                        "site {site} is listed more than once; give every site to exactly one \
+                         side, once"
+                    )));
+                }
+            }
+        }
+        if let Some(site) = seen.iter().position(|&seen| !seen) {
+            return Err(invalid(format!(
+                "site {site} is on neither side; the two sides together must list every site"
+            )));
+        }
+        for (name, side) in [("left", left), ("right", right)] {
+            for (candidate, values) in side.candidates.iter().enumerate() {
+                if values.len() != side.sites.len() {
+                    return Err(invalid(format!(
+                        "{name} candidate {candidate} has {} values but its side has {} sites",
+                        values.len(),
+                        side.sites.len()
+                    )));
+                }
+                for (&site, &value) in side.sites.iter().zip(values) {
+                    if value >= local_dims[site] {
+                        return Err(out_of_bounds(format!(
+                            "{name} candidate {candidate} has value {value} at site {site} of \
+                             dimension {}",
+                            local_dims[site]
+                        )));
+                    }
+                }
+            }
+        }
+        let (n_left, n_right) = (left.candidates.len(), right.candidates.len());
+        let n_entries = match entries {
+            CandidateEntries::Pairs(pairs) => {
+                if pairs.is_empty() {
+                    return Err(invalid(
+                        "CandidateEntries::Pairs needs at least one pair".to_string(),
+                    ));
+                }
+                if let Some((pair, &(l, r))) = pairs
+                    .iter()
+                    .enumerate()
+                    .find(|&(_, &(l, r))| l >= n_left || r >= n_right)
+                {
+                    return Err(out_of_bounds(format!(
+                        "pair {pair} = ({l}, {r}) names a candidate outside {n_left} left x \
+                         {n_right} right"
+                    )));
+                }
+                pairs.len()
+            }
+            _ => n_left.checked_mul(n_right).ok_or_else(|| {
+                invalid(format!(
+                    "a {n_left} x {n_right} candidate matrix has more entries than usize holds"
+                ))
+            })?,
+        };
+        // `evaluate_as_points` assembles at most one chunk of points at a time.
+        n_sites
+            .checked_mul(EVALUATION_CHUNK_POINTS.min(n_entries))
+            .filter(|&len| len <= isize::MAX as usize / std::mem::size_of::<usize>())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "a chunk of {n_sites}-site points is too large to assemble"
+                ))
+            })?;
+        Ok(Self::new(n_sites, left, right, entries))
+    }
+
     /// Build a request; TreeTCI has validated the sides and the entries.
     pub(crate) fn new(
         n_sites: usize,

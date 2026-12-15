@@ -107,3 +107,130 @@ fn an_empty_request_makes_no_call() {
         .unwrap();
     assert!(values.is_empty());
 }
+
+#[test]
+fn try_new_accepts_what_treetci_builds_and_assembles_the_same_points() {
+    let left = vec![vec![7, 1], vec![8, 2]];
+    let right = vec![vec![5], vec![6], vec![9]];
+    let (l, r) = sides(&left, &right);
+    let dims = [10, 10, 10];
+    let pairs = [(1, 2), (0, 0), (1, 2)];
+    for entries in [CandidateEntries::All, CandidateEntries::Pairs(&pairs)] {
+        let checked = CandidateRequest::try_new(&dims, l, r, entries).unwrap();
+        let internal = CandidateRequest::new(3, l, r, entries);
+        assert_eq!(checked.n_sites(), 3);
+        assert_eq!(checked.n_entries(), internal.n_entries());
+        assert_eq!(
+            checked.entries().collect::<Vec<_>>(),
+            internal.entries().collect::<Vec<_>>()
+        );
+        let assemble = |request: CandidateRequest<'_>| {
+            request
+                .evaluate_as_points(|batch| Ok::<_, ()>(encode(batch)))
+                .unwrap()
+        };
+        assert_eq!(assemble(checked), assemble(internal));
+    }
+}
+
+#[test]
+fn try_new_refuses_each_broken_invariant_with_its_kind() {
+    use crate::TreeTciError;
+    let good_left = vec![vec![1, 0]];
+    let right = vec![vec![1]];
+    let dims = [2, 2, 2];
+    let side = |sites: &'static [usize], candidates| CandidateSide { sites, candidates };
+    let short = vec![vec![1]];
+    let too_big = vec![vec![1, 2]];
+    let bad_pairs = [(0, 1)];
+    let whole = vec![vec![0, 0, 0]];
+    let cases: Vec<(&str, crate::TreeTciResult<CandidateRequest<'_>>, bool)> = vec![
+        (
+            "site out of range",
+            CandidateRequest::try_new(
+                &dims,
+                side(&[3, 0], &good_left),
+                side(&[1], &right),
+                CandidateEntries::All,
+            ),
+            true,
+        ),
+        (
+            "duplicate site",
+            CandidateRequest::try_new(
+                &dims,
+                side(&[1, 0], &good_left),
+                side(&[1], &right),
+                CandidateEntries::All,
+            ),
+            false,
+        ),
+        (
+            "missing site",
+            CandidateRequest::try_new(
+                &dims,
+                side(&[2], &short),
+                side(&[1], &right),
+                CandidateEntries::All,
+            ),
+            false,
+        ),
+        (
+            "empty side",
+            CandidateRequest::try_new(
+                &dims,
+                side(&[2, 0, 1], &whole),
+                side(&[], &[]),
+                CandidateEntries::All,
+            ),
+            false,
+        ),
+        (
+            "candidate length",
+            CandidateRequest::try_new(
+                &dims,
+                side(&[2, 0], &short),
+                side(&[1], &right),
+                CandidateEntries::All,
+            ),
+            false,
+        ),
+        (
+            "value out of range",
+            CandidateRequest::try_new(
+                &dims,
+                side(&[2, 0], &too_big),
+                side(&[1], &right),
+                CandidateEntries::All,
+            ),
+            true,
+        ),
+        (
+            "pair out of range",
+            CandidateRequest::try_new(
+                &dims,
+                side(&[2, 0], &good_left),
+                side(&[1], &right),
+                CandidateEntries::Pairs(&bad_pairs),
+            ),
+            true,
+        ),
+        (
+            "empty pairs",
+            CandidateRequest::try_new(
+                &dims,
+                side(&[2, 0], &good_left),
+                side(&[1], &right),
+                CandidateEntries::Pairs(&[]),
+            ),
+            false,
+        ),
+    ];
+    for (name, result, bounds) in cases {
+        match result {
+            Err(TreeTciError::IndexOutOfBounds { .. }) if bounds => {}
+            Err(TreeTciError::InvalidConfiguration { .. }) if !bounds => {}
+            other => panic!("{name}: unexpected {other:?}"),
+        }
+    }
+}
