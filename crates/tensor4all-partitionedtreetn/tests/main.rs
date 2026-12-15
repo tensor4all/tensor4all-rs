@@ -20,6 +20,7 @@ mod adaptive_rounding_calibration;
 mod builder;
 mod certified_disjoint_replace_selected;
 mod coverage;
+mod coverage_deep_graded;
 mod dense_restrict_coverage;
 mod derived_regions;
 mod group_sum;

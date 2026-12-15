@@ -6,6 +6,8 @@
 //! - outside the coverage, the value is unknown (uncomputed);
 //! - `None` means the partition is defined everywhere.
 
+use rustc_hash::FxHashMap;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -14,7 +16,7 @@ use tensor4all_core::DynIndex;
 
 use crate::error::{PartitionedTreeTNError, Result};
 use crate::partitioned_tree_tn::PartitionedTreeTN;
-use crate::projector::Projector;
+use crate::projector::{canonical_index_cmp, Projector};
 
 /// Canonicalize a list of coverage projectors: deterministic order, no duplicates.
 pub(crate) fn canonicalize_coverage(mut coverage: Vec<Projector>) -> Vec<Projector> {
@@ -23,30 +25,162 @@ pub(crate) fn canonicalize_coverage(mut coverage: Vec<Projector>) -> Vec<Project
     coverage
 }
 
-/// Return the first canonically ordered sub-projector of `target` not covered
-/// by the union of `coverage`, or `None` when `target` is completely covered.
+/// Return a deterministic sub-projector of `target` not covered by the union
+/// of `coverage`, or `None` when `target` is completely covered.
+///
+/// Uses depth-first branching over the highest-frequency projected site among
+/// active covers, pruning any branch covered by a single projector and
+/// returning immediately on the first uncovered branch.
 pub(crate) fn first_uncovered_in(target: &Projector, coverage: &[Projector]) -> Option<Projector> {
-    let mut pending = vec![target.clone()];
-    for cov in coverage {
-        let mut next = Vec::new();
-        for piece in pending {
-            match piece.split_by(cov) {
-                Some(cells) => next.extend(cells.into_iter().skip(1)),
-                None => next.push(piece),
+    let active: Vec<&Projector> = coverage
+        .iter()
+        .filter(|cov| target.is_compatible_with(cov))
+        .collect();
+    if active.is_empty() {
+        return Some(target.clone());
+    }
+    if active.iter().any(|cov| target.is_subset_of(cov)) {
+        return None;
+    }
+    let mut current = target.clone();
+    first_uncovered_dfs(&mut current, &active)
+}
+
+fn first_uncovered_dfs(current: &mut Projector, active: &[&Projector]) -> Option<Projector> {
+    // Pick the unfixed site index referenced by the largest number of active
+    // covers, tie-breaking deterministically by canonical index order.
+    let mut counts: FxHashMap<&DynIndex, usize> = FxHashMap::default();
+    for cov in active {
+        for idx in cov.projected_indices() {
+            if !current.is_projected_at(idx) {
+                *counts.entry(idx).or_insert(0) += 1;
             }
         }
-        pending = next;
-        if pending.is_empty() {
-            return None;
+    }
+
+    let mut best: Option<(&DynIndex, usize)> = None;
+    for (idx, count) in counts {
+        let better = match best {
+            None => true,
+            Some((best_idx, best_count)) => {
+                count > best_count
+                    || (count == best_count && canonical_index_cmp(idx, best_idx) == Ordering::Less)
+            }
+        };
+        if better {
+            best = Some((idx, count));
         }
     }
-    pending.sort_by(Projector::canonical_cmp);
-    pending.into_iter().next()
+
+    let (split_idx, _) = best?;
+    let split_idx = split_idx.clone();
+    let dim = split_idx.dim;
+
+    let mut by_val: FxHashMap<usize, Vec<&Projector>> = FxHashMap::default();
+    let mut wildcards: Vec<&Projector> = Vec::new();
+    for &cov in active {
+        match cov.get(&split_idx) {
+            Some(v) => by_val.entry(v).or_default().push(cov),
+            None => wildcards.push(cov),
+        }
+    }
+
+    // Fast witness: if no wildcard cover leaves `split_idx` free and some
+    // coordinate `v` has no cover fixing `split_idx = v`, return immediately.
+    if wildcards.is_empty() && by_val.len() < dim {
+        for v in 0..dim {
+            if !by_val.contains_key(&v) {
+                let mut witness = current.clone();
+                let _ = witness.insert(split_idx, v);
+                return Some(witness);
+            }
+        }
+    }
+
+    for v in 0..dim {
+        let _ = current.insert(split_idx.clone(), v);
+        let matching = by_val.remove(&v).unwrap_or_default();
+        let covered = matching.iter().any(|cov| current.is_subset_of(cov));
+        if !covered {
+            let mut child_active = matching;
+            child_active.extend(wildcards.iter().copied());
+            if child_active.is_empty() {
+                let witness = current.clone();
+                current.remove(&split_idx);
+                return Some(witness);
+            }
+            if let Some(witness) = first_uncovered_dfs(current, &child_active) {
+                current.remove(&split_idx);
+                return Some(witness);
+            }
+        }
+        current.remove(&split_idx);
+    }
+
+    None
 }
 
 /// Return whether `target` is completely covered by the union of `coverage`.
 pub(crate) fn projector_covered_by(target: &Projector, coverage: &[Projector]) -> bool {
     first_uncovered_in(target, coverage).is_none()
+}
+
+/// Return whether a pairwise-disjoint `coverage` completely covers the full
+/// domain (`Projector::new()`).
+///
+/// # Precondition
+///
+/// Callers must guarantee that `coverage` is pairwise disjoint (for example
+/// via [`Projector::are_disjoint`]).
+///
+/// When all projected indices have dimension 1 or 2, decides full coverage in
+/// `O(sum |p| + k_max)` time and `O(k_max)` memory using an exact carry-bit
+/// binary volume sum with zero overflow for arbitrary depth `k_max`. Falls
+/// back to [`projector_covered_by`] when any projected index has `dim > 2` or
+/// `dim == 0`.
+pub(crate) fn projector_covered_by_disjoint(coverage: &[Projector]) -> bool {
+    if coverage.is_empty() {
+        return false;
+    }
+
+    let mut depths: Vec<usize> = Vec::with_capacity(coverage.len());
+    let mut max_depth: usize = 0;
+
+    for projector in coverage {
+        let mut binary_depth: usize = 0;
+        for (idx, _) in projector.iter() {
+            match idx.dim {
+                1 => {}
+                2 => binary_depth += 1,
+                _ => return projector_covered_by(&Projector::new(), coverage),
+            }
+        }
+        if binary_depth == 0 {
+            return true;
+        }
+        if binary_depth > max_depth {
+            max_depth = binary_depth;
+        }
+        depths.push(binary_depth);
+    }
+
+    // Carry-bit radix accumulator: `bits[b]` represents `2^(-b)`, so `bits[0]`
+    // represents volume `1`. Adding `2^(-k)` flips `bits[k]` and propagates
+    // carries toward `0`.
+    let mut bits = vec![false; max_depth + 1];
+    for depth in depths {
+        let mut pos = depth;
+        while bits[pos] {
+            bits[pos] = false;
+            if pos == 0 {
+                return false;
+            }
+            pos -= 1;
+        }
+        bits[pos] = true;
+    }
+
+    bits[0] && bits[1..].iter().all(|&b| !b)
 }
 
 /// Decompose the union of `coverage` into pairwise-disjoint projectors in
@@ -237,3 +371,6 @@ where
         Ok(self)
     }
 }
+
+#[cfg(test)]
+mod tests;

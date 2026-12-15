@@ -28,7 +28,8 @@ pub use lanes_truncate::{
 
 pub(crate) use coverage::{
     canonicalize_coverage, derive_contraction_coverage, disjoint_cover, ensure_covered,
-    intersect_coverages, projector_covered_by, refine_coverage, validate_coverage,
+    intersect_coverages, projector_covered_by, projector_covered_by_disjoint, refine_coverage,
+    validate_coverage,
 };
 pub(crate) use derived::{
     canonicalize_derived_regions, derived_region_error, ensure_contraction_derived_allowed,
