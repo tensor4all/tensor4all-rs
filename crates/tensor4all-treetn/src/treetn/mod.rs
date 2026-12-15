@@ -1110,6 +1110,75 @@ where
         Ok(old_tensor)
     }
 
+    /// Get a reference to the tensor of the node named `name`.
+    ///
+    /// The name-keyed form of [`Self::tensor`]. Every node holds a tensor, so
+    /// `None` means exactly that no node is named `name`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorIndex};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let (s0, b, s1) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// let t0 = IdxTensor::from_dense(vec![s0.clone(), b.clone()], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    /// let t1 = IdxTensor::from_dense(vec![b.clone(), s1], vec![5.0, 6.0, 7.0, 8.0]).unwrap();
+    /// let tn = TreeTN::<_, &str>::from_tensors(vec![t0, t1], vec!["a", "b"]).unwrap();
+    ///
+    /// assert_eq!(tn.tensor_by_name(&"a").unwrap().external_indices(), vec![s0, b]);
+    /// assert!(tn.tensor_by_name(&"c").is_none());
+    /// ```
+    pub fn tensor_by_name(&self, name: &V) -> Option<&T> {
+        self.tensor(self.node_index(name)?)
+    }
+
+    /// Replace the tensor of the node named `name` with `new_tensor`.
+    ///
+    /// The name-keyed form of [`Self::replace_tensor`], with the same
+    /// contract: the connection indices are validated, and the cached gauge
+    /// state is cleared unless the node is inside [`Self::canonical_region`].
+    /// Returns the old tensor.
+    ///
+    /// # Errors
+    /// Returns [`TreeTNOperationError`] when `new_tensor` is missing a connection
+    /// index. An unknown `name` returns `Ok(None)` without changing the network,
+    /// as an unknown node does for [`Self::replace_tensor`]; use
+    /// [`Self::node_index`] to tell the two outcomes apart before the call.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor};
+    /// use tensor4all_treetn::TreeTN;
+    ///
+    /// let (s0, b, s1) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    /// let t0 = IdxTensor::from_dense(vec![s0.clone(), b.clone()], vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+    /// let t1 = IdxTensor::from_dense(vec![b.clone(), s1], vec![5.0, 6.0, 7.0, 8.0]).unwrap();
+    /// let mut tn = TreeTN::<_, &str>::from_tensors(vec![t0, t1], vec!["a", "b"]).unwrap();
+    ///
+    /// let doubled = tn.tensor_by_name(&"a").unwrap().scale(AnyScalar::new_real(2.0)).unwrap();
+    /// let old = tn.replace_tensor_by_name(&"a", doubled).unwrap().unwrap();
+    /// assert_eq!(old.to_vec::<f64>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+    /// assert_eq!(
+    ///     tn.tensor_by_name(&"a").unwrap().to_vec::<f64>().unwrap(),
+    ///     vec![2.0, 4.0, 6.0, 8.0]
+    /// );
+    ///
+    /// let unknown = IdxTensor::from_dense(vec![b], vec![1.0, 1.0]).unwrap();
+    /// assert!(tn.replace_tensor_by_name(&"c", unknown).unwrap().is_none());
+    /// ```
+    pub fn replace_tensor_by_name(
+        &mut self,
+        name: &V,
+        new_tensor: T,
+    ) -> std::result::Result<Option<T>, TreeTNOperationError> {
+        match self.node_index(name) {
+            Some(node) => self.replace_tensor(node, new_tensor),
+            None => Ok(None),
+        }
+    }
+
     /// Replace a tensor at `node` without clearing the cached gauge state
     /// (`canonical_region`, `canonical_form`, `ortho_towards`).
     ///
