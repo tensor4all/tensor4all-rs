@@ -55,7 +55,7 @@ use tensor4all_quanticstransform::{
 use tensor4all_quanticstransform::{
     patched_fourier_transform_uniform_on_lanes, TruncationOptions, UniformMergeRefineOptions,
 };
-use tensor4all_tensorbackend::{CpuBackend, CpuEngine, CpuExecutionContext};
+use tensor4all_tensorbackend::{explicit::Session, CpuBackend, CpuEngine, CpuExecutionContext};
 use tensor4all_treetn::contraction::SrcOptions;
 use tensor4all_treetn::{
     apply_linear_operator, ApplyOptions, IndexMapping, LinearOperator, PairwiseSumOrder,
@@ -189,8 +189,21 @@ fn sample_error(
     temperature: f64,
     rms: f64,
 ) -> Result<f64> {
-    let mut rng = ChaCha8Rng::seed_from_u64(1680);
-    let npoints = 500;
+    sample_error_with(partition, sites, bits, temperature, rms, 500, 1680)
+}
+
+/// Relative RMS error against the true function at `npoints` random grid
+/// points drawn with `seed`; `bond_vs_r` draws the same points for seed 1497.
+fn sample_error_with(
+    partition: &PartitionedTreeTN<usize>,
+    sites: &[DynIndex],
+    bits: usize,
+    temperature: f64,
+    rms: f64,
+    npoints: usize,
+    seed: u64,
+) -> Result<f64> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let n = 1usize << bits;
     let mut digits = Vec::with_capacity(npoints * sites.len());
     let mut exact = Vec::with_capacity(npoints);
@@ -390,6 +403,53 @@ fn load_fixture(dir: &Path) -> Result<(PartitionedTreeTN<usize>, Vec<DynIndex>, 
         sites,
         metadata,
     ))
+}
+
+/// Recompresses a one-patch fixture with one SVD sweep at `rtol` (relative
+/// to the largest singular value on each bond, as `bond_vs_r` compresses) and
+/// prints the bonds and the sampled error before and after.
+fn recompress(dir: &Path, rtol: f64) -> Result<()> {
+    let (state, sites, metadata) = load_fixture(dir)?;
+    ensure!(
+        state.values().count() == 1,
+        "recompress needs a one-patch fixture"
+    );
+    let bits = metadata["bits"].as_u64().context("missing bits")? as usize;
+    let temperature = metadata["temperature"]
+        .as_f64()
+        .context("missing temperature")?;
+    let rms = grid_rms(temperature);
+    let path = dir.join("patches.h5");
+    let tree: TreeTN<IdxTensor, usize> =
+        load_treetn(path.to_str().context("non-UTF8 fixture path")?, "patch_0")?;
+    let before_bonds = tree.link_dims();
+    let before_error = sample_error_with(&state, &sites, bits, temperature, rms, 4000, 1497)?;
+    drop(state);
+    let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(1)?);
+    let start = Instant::now();
+    let tree = context.with_session(|exec| {
+        tree.compress_chain_on_session(rtol, None, &mut Session::new(exec))
+    })??;
+    let seconds = start.elapsed().as_secs_f64();
+    let after_bonds = tree.link_dims();
+    let partition = PartitionedTreeTN::from_subdomains(vec![SubDomainTreeTN::new(
+        tree,
+        Projector::from_pairs(Vec::<(DynIndex, usize)>::new())?,
+    )?])?;
+    let after_error = sample_error_with(&partition, &sites, bits, temperature, rms, 4000, 1497)?;
+    // Bond k joins nodes k and k + 1; odd k separates two bit levels.
+    let level_max = |bonds: &[usize]| bonds.iter().skip(1).step_by(2).copied().max();
+    println!(
+        "{}",
+        json!({
+            "rtol": rtol, "seconds": seconds,
+            "before": {"bonds": before_bonds, "max": before_bonds.iter().max(),
+                       "level_cut_max": level_max(&before_bonds), "sample_rel_rms": before_error},
+            "after": {"bonds": after_bonds, "max": after_bonds.iter().max(),
+                      "level_cut_max": level_max(&after_bonds), "sample_rel_rms": after_error},
+        })
+    );
+    Ok(())
 }
 
 fn validate_fixture(dir: &Path) -> Result<()> {
@@ -979,6 +1039,7 @@ fn main() -> Result<()> {
         [command, dir, lanes, arm, rtol] if command == "route" => route(Path::new(dir), lanes.parse()?, arm, rtol.parse()?, None),
         [command, dir, lanes, arm, rtol, split] if command == "route" => route(Path::new(dir), lanes.parse()?, arm, rtol.parse()?, Some(split.parse()?)),
         [command, dir] if command == "validate" => validate_fixture(Path::new(dir)),
+        [command, dir, rtol] if command == "recompress" => recompress(Path::new(dir), rtol.parse()?),
         // The application is optional before SIGNATURE and `[SPLIT_DEPTH]`
         // after it; six arguments are told apart by the fifth.
         [command, dir, lanes, mode, signature] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), None),
