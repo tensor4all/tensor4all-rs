@@ -405,48 +405,63 @@ fn load_fixture(dir: &Path) -> Result<(PartitionedTreeTN<usize>, Vec<DynIndex>, 
     ))
 }
 
-/// Recompresses a one-patch fixture with one SVD sweep at `rtol` (relative
-/// to the largest singular value on each bond, as `bond_vs_r` compresses) and
-/// prints the bonds and the sampled error before and after.
+/// Recompresses every patch of a fixture with one SVD sweep at `rtol`
+/// (relative to the largest singular value on each bond of that patch, as
+/// `bond_vs_r` compresses) and prints the bonds, parameter counts and the
+/// sampled error before and after. It checks whether a merge-built fixture is
+/// optimally compressed.
 fn recompress(dir: &Path, rtol: f64) -> Result<()> {
     let (state, sites, metadata) = load_fixture(dir)?;
-    ensure!(
-        state.values().count() == 1,
-        "recompress needs a one-patch fixture"
-    );
     let bits = metadata["bits"].as_u64().context("missing bits")? as usize;
     let temperature = metadata["temperature"]
         .as_f64()
         .context("missing temperature")?;
     let rms = grid_rms(temperature);
-    let path = dir.join("patches.h5");
-    let tree: TreeTN<IdxTensor, usize> =
-        load_treetn(path.to_str().context("non-UTF8 fixture path")?, "patch_0")?;
-    let before_bonds = tree.link_dims();
     let before_error = sample_error_with(&state, &sites, bits, temperature, rms, 4000, 1497)?;
-    drop(state);
-    let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(1)?);
-    let start = Instant::now();
-    let tree = context.with_session(|exec| {
-        tree.compress_chain_on_session(rtol, None, &mut Session::new(exec))
-    })??;
-    let seconds = start.elapsed().as_secs_f64();
-    let after_bonds = tree.link_dims();
-    let partition = PartitionedTreeTN::from_subdomains(vec![SubDomainTreeTN::new(
-        tree,
-        Projector::from_pairs(Vec::<(DynIndex, usize)>::new())?,
-    )?])?;
-    let after_error = sample_error_with(&partition, &sites, bits, temperature, rms, 4000, 1497)?;
+    // Site dimension 2 on every node of the chain.
+    let params = |bonds: &[usize]| -> usize {
+        (0..=bonds.len())
+            .map(|node| {
+                let left = if node == 0 { 1 } else { bonds[node - 1] };
+                let right = bonds.get(node).copied().unwrap_or(1);
+                left * 2 * right
+            })
+            .sum()
+    };
     // Bond k joins nodes k and k + 1; odd k separates two bit levels.
     let level_max = |bonds: &[usize]| bonds.iter().skip(1).step_by(2).copied().max();
+    let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(1)?);
+    let start = Instant::now();
+    let mut patches = Vec::new();
+    let mut rows = Vec::new();
+    for (projector, patch) in state.iter() {
+        let tree = patch.data().clone();
+        let before = tree.link_dims();
+        let tree = context.with_session(|exec| {
+            tree.compress_chain_on_session(rtol, None, &mut Session::new(exec))
+        })??;
+        let after = tree.link_dims();
+        rows.push(json!({
+            "before_max": before.iter().max(), "after_max": after.iter().max(),
+            "before_level_max": level_max(&before), "after_level_max": level_max(&after),
+            "before_params": params(&before), "after_params": params(&after),
+        }));
+        patches.push(SubDomainTreeTN::new(tree, projector.clone())?);
+    }
+    let seconds = start.elapsed().as_secs_f64();
+    let partition = PartitionedTreeTN::from_subdomains(patches)?;
+    let after_error = sample_error_with(&partition, &sites, bits, temperature, rms, 4000, 1497)?;
+    let total = |key: &str| rows.iter().filter_map(|row| row[key].as_u64()).sum::<u64>();
+    let largest = |key: &str| rows.iter().filter_map(|row| row[key].as_u64()).max();
     println!(
         "{}",
         json!({
-            "rtol": rtol, "seconds": seconds,
-            "before": {"bonds": before_bonds, "max": before_bonds.iter().max(),
-                       "level_cut_max": level_max(&before_bonds), "sample_rel_rms": before_error},
-            "after": {"bonds": after_bonds, "max": after_bonds.iter().max(),
-                      "level_cut_max": level_max(&after_bonds), "sample_rel_rms": after_error},
+            "rtol": rtol, "seconds": seconds, "patches": rows.len(),
+            "before": {"max": largest("before_max"), "level_cut_max": largest("before_level_max"),
+                       "params": total("before_params"), "sample_rel_rms": before_error},
+            "after": {"max": largest("after_max"), "level_cut_max": largest("after_level_max"),
+                      "params": total("after_params"), "sample_rel_rms": after_error},
+            "per_patch": rows,
         })
     );
     Ok(())
