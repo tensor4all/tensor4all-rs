@@ -1,0 +1,1 @@
+- `tensor4all-treetn`: `TreeTNCachedEvaluator` now chooses its automatic centre by a cost model over every node and every node's edge cut to its smallest neighbour, from a sample of the whole batch (#1835). Strided planes and full lines on quantics combs run up to 5× faster; values change only in the last bits.
