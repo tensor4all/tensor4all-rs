@@ -18,6 +18,15 @@
 //! - `adaptive`: `patched_fourier_transform_on_lanes`, `MergePolicy::Tolerance`;
 //! - `uniform`: `patched_fourier_transform_uniform_on_lanes`.
 //!
+//! `rpatch MODEL R T EPS CAPS` asks whether the exact output of the Fourier
+//! step, G(r) of the n = 0 plane, can be patched in r (tensor4all-meta#194,
+//! stage 1). It builds G(r) by dense DFT and compresses it by TT-SVD, once
+//! as one train and once per comma-separated bond cap in CAPS with adaptive
+//! patches: a patch whose train exceeds the cap is split on its next site.
+//! Sites are interleaved with the most significant bit first, so patches are
+//! boxes in r. Every patch gets the share `EPS ||G|| sqrt(points / 4^R)` of
+//! the Frobenius error budget, and a patch below its share is dropped.
+//!
 //! The two merge-refine arms apply the operator certified at Level 0 with
 //! share 0.5 and a 512 MiB per-leaf limit, as `bench` does.
 use std::{
@@ -36,7 +45,8 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde_json::{json, Value};
 use tensor4all_core::{
-    outer_product, AnyScalar, ColMajorArrayRef, DynIndex, IdxTensor, LinearizationOrder,
+    outer_product, AnyScalar, ColMajorArrayRef, DynIndex, FactorizeOptions, IdxTensor,
+    LinearizationOrder, SvdTruncationPolicy,
 };
 use tensor4all_hdf5::{append_treetn, load_treetn, save_treetn};
 use tensor4all_interpolativeqtt::{
@@ -64,6 +74,7 @@ use tensor4all_treetn::{
     apply_linear_operator, ApplyOptions, IndexMapping, LinearOperator, PairwiseSumOrder,
     PerAddCutoff, SiteIndexNetwork, SplitOptions, TreeTN,
 };
+use tensor4all_treetn::{factorize_tensor_to_treetn_with_on_session, TreeTopology};
 
 #[path = "dense_fft.rs"]
 mod dense_fft;
@@ -1228,6 +1239,220 @@ fn route(
     Ok(())
 }
 
+/// One r patch of `rpatch`: the leading `prefix` sites are fixed.
+struct RPatch {
+    prefix: Vec<usize>,
+    bonds: Vec<usize>,
+    params: usize,
+    error2: f64,
+}
+
+/// Values of G(r) with the leading `prefix` sites fixed, column-major over
+/// the free sites. Node `2l + a` carries bit `l`, most significant first, of
+/// `r_a`; `data` is row-major `[r0][r1]`.
+fn rpatch_values(data: &[Complex64], bits: usize, prefix: &[usize]) -> Vec<Complex64> {
+    let size = 1usize << bits;
+    let mut base = [0usize; 2];
+    for (node, &bit) in prefix.iter().enumerate() {
+        base[node % 2] |= bit << (bits - 1 - node / 2);
+    }
+    let shifts: Vec<(usize, usize)> = (prefix.len()..2 * bits)
+        .map(|node| (node % 2, bits - 1 - node / 2))
+        .collect();
+    (0..1usize << shifts.len())
+        .map(|j| {
+            let mut r = base;
+            for (t, &(axis, shift)) in shifts.iter().enumerate() {
+                r[axis] |= ((j >> t) & 1) << shift;
+            }
+            data[r[0] * size + r[1]]
+        })
+        .collect()
+}
+
+/// TT-SVD of one r patch, discarding at most `budget2` squared Frobenius
+/// norm: each of the `free - 1` bonds may discard `budget2 / (free - 1)`. A
+/// patch whose norm is within the budget is dropped.
+fn compress_rpatch(
+    data: &[Complex64],
+    bits: usize,
+    prefix: Vec<usize>,
+    budget2: f64,
+    context: &CpuExecutionContext,
+) -> Result<RPatch> {
+    let values = rpatch_values(data, bits, &prefix);
+    let norm2: f64 = values.iter().map(Complex64::norm_sqr).sum();
+    let free = 2 * bits - prefix.len();
+    if norm2 <= budget2 {
+        return Ok(RPatch {
+            prefix,
+            bonds: Vec::new(),
+            params: 0,
+            error2: norm2,
+        });
+    }
+    if free <= 1 {
+        return Ok(RPatch {
+            prefix,
+            bonds: Vec::new(),
+            params: 1 << free,
+            error2: 0.0,
+        });
+    }
+    let sites: Vec<DynIndex> = (0..free).map(|_| DynIndex::new_dyn(2)).collect();
+    let tensor = IdxTensor::from_dense(sites.clone(), values)?;
+    let topology = TreeTopology::new(
+        sites
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(node, site)| (node, vec![site]))
+            .collect(),
+        (1..free).map(|node| (node - 1, node)).collect(),
+    );
+    let policy = SvdTruncationPolicy::new(budget2 / (free - 1) as f64)
+        .with_absolute()
+        .with_squared_values()
+        .with_discarded_tail_sum();
+    let options = FactorizeOptions::svd().with_svd_policy(policy);
+    let mut tree = context.with_session(|exec| {
+        factorize_tensor_to_treetn_with_on_session(
+            &tensor,
+            &topology,
+            options,
+            &(free - 1),
+            &mut Session::new(exec),
+        )
+    })??;
+    let kept2 =
+        context.with_session(|exec| tree.norm_squared_on_session(&mut Session::new(exec)))??;
+    let bonds = tree.link_dims();
+    let params = (0..free)
+        .map(|node| {
+            let left = if node == 0 { 1 } else { bonds[node - 1] };
+            let right = bonds.get(node).copied().unwrap_or(1);
+            left * 2 * right
+        })
+        .sum();
+    Ok(RPatch {
+        prefix,
+        bonds,
+        params,
+        error2: (norm2 - kept2).max(0.0),
+    })
+}
+
+/// Distance from r = 0 (periodic, in grid steps) of the nearest point of the
+/// box a prefix fixes, per axis.
+fn rpatch_distance(bits: usize, prefix: &[usize]) -> [usize; 2] {
+    let size = 1usize << bits;
+    let mut low = [0usize; 2];
+    let mut fixed = [0usize; 2];
+    for (node, &bit) in prefix.iter().enumerate() {
+        low[node % 2] |= bit << (bits - 1 - node / 2);
+        fixed[node % 2] += 1;
+    }
+    let mut distance = [0usize; 2];
+    for axis in 0..2 {
+        let high = low[axis] + (1usize << (bits - fixed[axis])) - 1;
+        // The box [low, high] holds 0 only if low = 0; its nearest point to
+        // the origin from above is `size - high` when it lies in the upper half.
+        distance[axis] = if low[axis] == 0 {
+            0
+        } else {
+            low[axis].min(size - high)
+        };
+    }
+    distance
+}
+
+fn rpatch(model: Model, bits: usize, temperature: f64, eps: f64, caps: &[usize]) -> Result<()> {
+    let size = 1usize << bits;
+    let start = Instant::now();
+    let mut data: Vec<Complex64> = (0..size * size)
+        .map(|i| {
+            green(
+                &[
+                    2.0 * PI * (i / size) as f64 / size as f64,
+                    2.0 * PI * (i % size) as f64 / size as f64,
+                ],
+                model,
+                temperature,
+            )
+        })
+        .collect();
+    dense_fft::fft2_normalized(&mut data, size);
+    let norm2: f64 = data.iter().map(Complex64::norm_sqr).sum();
+    let total2 = eps * eps * norm2;
+    let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(4)?);
+    let full = compress_rpatch(&data, bits, Vec::new(), total2, &context)?;
+    let header = json!({
+        "model": model.name(), "bits": bits, "temperature": temperature, "eps": eps,
+        "norm": norm2.sqrt(), "dft_seconds": start.elapsed().as_secs_f64(),
+    });
+    println!(
+        "{}",
+        json!({
+            "run": header, "kind": "unpatched", "max_bond": full.bonds.iter().max(),
+            "bonds": full.bonds, "params": full.params,
+            "relative_error": (full.error2 / norm2).sqrt(),
+        })
+    );
+    for &cap in caps {
+        let start = Instant::now();
+        let mut stack = vec![(Vec::new(), total2)];
+        let mut kept = Vec::new();
+        let mut dropped = 0usize;
+        let mut dropped2 = 0.0;
+        while let Some((prefix, budget2)) = stack.pop() {
+            let patch = compress_rpatch(&data, bits, prefix, budget2, &context)?;
+            if patch.params == 0 {
+                dropped += 1;
+                dropped2 += patch.error2;
+            } else if patch.bonds.iter().any(|&bond| bond > cap) {
+                for bit in [1, 0] {
+                    let mut child = patch.prefix.clone();
+                    child.push(bit);
+                    stack.push((child, budget2 / 2.0));
+                }
+            } else {
+                kept.push(patch);
+            }
+        }
+        let error2 = dropped2 + kept.iter().map(|patch| patch.error2).sum::<f64>();
+        let mut depths = std::collections::BTreeMap::<usize, usize>::new();
+        for patch in &kept {
+            *depths.entry(patch.prefix.len()).or_default() += 1;
+        }
+        let rows: Vec<_> = kept
+            .iter()
+            .map(|patch| {
+                json!([
+                    patch.prefix.len(),
+                    patch.bonds.iter().max().copied().unwrap_or(1),
+                    patch.params,
+                    rpatch_distance(bits, &patch.prefix),
+                ])
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({
+                "run": header, "kind": "patched", "cap": cap, "patches": kept.len(),
+                "dropped": dropped,
+                "params": kept.iter().map(|patch| patch.params).sum::<usize>(),
+                "sum_bond3": kept.iter().map(|patch| patch.bonds.iter().max().copied().unwrap_or(1).pow(3)).sum::<usize>(),
+                "n_cap3": kept.len() * cap.pow(3),
+                "relative_error": (error2 / norm2).sqrt(),
+                "depths": depths, "seconds": start.elapsed().as_secs_f64(),
+                "rows": "[depth, max_bond, params, [distance_r0, distance_r1]]",
+                "patch_rows": rows,
+            })
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -1238,6 +1463,13 @@ fn main() -> Result<()> {
         [command, dir, lanes, arm, rtol] if command == "route" => route(Path::new(dir), lanes.parse()?, arm, rtol.parse()?, None),
         [command, dir, lanes, arm, rtol, split] if command == "route" => route(Path::new(dir), lanes.parse()?, arm, rtol.parse()?, Some(split.parse()?)),
         [command, dir] if command == "validate" => validate_fixture(Path::new(dir)),
+        [command, model, bits, temperature, eps, caps] if command == "rpatch" => rpatch(
+            Model::parse(model)?,
+            bits.parse()?,
+            temperature.parse()?,
+            eps.parse()?,
+            &caps.split(',').map(str::parse).collect::<Result<Vec<usize>, _>>()?,
+        ),
         [command, dir, rtol] if command == "recompress" => recompress(Path::new(dir), rtol.parse()?, None),
         [command, dir, rtol, out] if command == "recompress" => recompress(Path::new(dir), rtol.parse()?, Some(Path::new(out))),
         // The application is optional before SIGNATURE and `[SPLIT_DEPTH]`
@@ -1246,6 +1478,6 @@ fn main() -> Result<()> {
         [command, dir, lanes, mode, application, signature] if command == "bench" && APPLICATIONS.contains(&application.as_str()) => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), None),
         [command, dir, lanes, mode, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), Some(split.parse()?)),
         [command, dir, lanes, mode, application, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), Some(split.parse()?)),
-        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T [MERGE_CAP [s0|s0-shift|s1|s2|t0]] | validate DIR | recompress DIR RTOL [OUT] | reference DIR SAMPLES | route DIR LANES unpatched-src|src-each|adaptive|uniform RTOL [SPLIT_DEPTH] | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric|isometric-defect|isometric-measured] SIGNATURE [SPLIT_DEPTH]")),
+        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T [MERGE_CAP [s0|s0-shift|s1|s2|t0]] | validate DIR | recompress DIR RTOL [OUT] | rpatch MODEL R T EPS CAP,CAP,... | reference DIR SAMPLES | route DIR LANES unpatched-src|src-each|adaptive|uniform RTOL [SPLIT_DEPTH] | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric|isometric-defect|isometric-measured] SIGNATURE [SPLIT_DEPTH]")),
     }
 }
