@@ -1,7 +1,7 @@
 use super::*;
 use crate::defaults::idx_tensor::IdxTensor;
 use crate::defaults::DynIndex;
-use crate::tensor_index::TensorIndex;
+use crate::tensor_index::{TensorErrorType, TensorIndex};
 use crate::{TensorVectorSpace, TensorVectorSpaceError};
 use num_complex::Complex64;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,9 +21,12 @@ struct PlainVector {
     data: Vec<f64>,
 }
 
+impl TensorErrorType for PlainVector {
+    type Error = TensorVectorSpaceError;
+}
+
 impl TensorIndex for PlainVector {
     type Index = DynIndex;
-    type Error = TensorVectorSpaceError;
 
     fn external_indices(&self) -> Vec<Self::Index> {
         Vec::new()

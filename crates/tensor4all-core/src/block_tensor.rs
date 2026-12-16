@@ -32,7 +32,7 @@
 use std::collections::HashSet;
 
 use crate::any_scalar::AnyScalar;
-use crate::tensor_index::TensorIndex;
+use crate::tensor_index::{TensorErrorType, TensorIndex};
 use crate::tensor_like::{
     DirectSumResult, FactorizeError, FactorizeOptions, FactorizeResult, LinearizationOrder,
     TensorConstructionLike, TensorContractionLike, TensorFactorizationLike, TensorLike,
@@ -385,9 +385,12 @@ impl<T: TensorLike> BlockTensor<T> {
 // TensorIndex implementation
 // ============================================================================
 
+impl<T: TensorLike> TensorErrorType for BlockTensor<T> {
+    type Error = TensorVectorSpaceError;
+}
+
 impl<T: TensorLike> TensorIndex for BlockTensor<T> {
     type Index = T::Index;
-    type Error = TensorVectorSpaceError;
 
     fn external_indices(&self) -> Vec<Self::Index> {
         // Collect unique external indices across all blocks (deduplicated by full index).

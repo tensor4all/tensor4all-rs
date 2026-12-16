@@ -7082,11 +7082,14 @@ fn unfold_split_inner_scoped(
 // TensorIndex implementation for IdxTensor
 // ============================================================================
 
-use crate::tensor_index::TensorIndex;
+use crate::tensor_index::{TensorErrorType, TensorIndex};
+
+impl TensorErrorType for IdxTensor {
+    type Error = IdxTensorError;
+}
 
 impl TensorIndex for IdxTensor {
     type Index = DynIndex;
-    type Error = IdxTensorError;
 
     fn external_indices(&self) -> Vec<DynIndex> {
         // For IdxTensor, all indices are external.

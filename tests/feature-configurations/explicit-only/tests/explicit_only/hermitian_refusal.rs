@@ -3,7 +3,7 @@ use tensor4all_core::krylov::{
     HermitianLanczosOptions, KrylovError,
 };
 use tensor4all_core::{
-    AnyScalar, DynIndex, TensorIndex, TensorVectorSpace, TensorVectorSpaceError,
+    AnyScalar, DynIndex, TensorErrorType, TensorIndex, TensorVectorSpace, TensorVectorSpaceError,
 };
 use tensor4all_tensorbackend::{ExecutionContextEntryError, HermitianEigenError};
 
@@ -12,9 +12,12 @@ use tensor4all_tensorbackend::{ExecutionContextEntryError, HermitianEigenError};
 #[derive(Clone, Debug)]
 struct ScalarVector(f64);
 
+impl TensorErrorType for ScalarVector {
+    type Error = TensorVectorSpaceError;
+}
+
 impl TensorIndex for ScalarVector {
     type Index = DynIndex;
-    type Error = TensorVectorSpaceError;
 
     fn external_indices(&self) -> Vec<Self::Index> {
         Vec::new()

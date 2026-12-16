@@ -73,7 +73,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use tensor4all_core::{
-    AnyScalar, DynIndex, IdxTensor, IndexLike, SvdTruncationPolicy, TensorIndex, TensorLike,
+    AnyScalar, DynIndex, IdxTensor, IndexLike, SvdTruncationPolicy, TensorErrorType, TensorIndex,
+    TensorLike,
 };
 
 use super::index_mapping::IndexMapping;
@@ -1997,6 +1998,16 @@ where
 // TensorIndex implementation for LinearOperator
 // ============================================================================
 
+impl<T, V> TensorErrorType for LinearOperator<T, V>
+where
+    T: TensorLike,
+    T::Index: IndexLike + Clone + Hash + Eq + std::fmt::Debug,
+    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    type Error = crate::TreeTNOperationError;
+}
+
 impl<T, V> TensorIndex for LinearOperator<T, V>
 where
     T: TensorLike,
@@ -2005,7 +2016,6 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
     type Index = T::Index;
-    type Error = crate::TreeTNOperationError;
 
     /// Return all external indices (true input and output indices).
     fn external_indices(&self) -> Vec<Self::Index> {

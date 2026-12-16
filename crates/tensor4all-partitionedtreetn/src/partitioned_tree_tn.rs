@@ -54,7 +54,7 @@ use crate::subdomain_tree_tn::{
     SubDomainTreeTN,
 };
 use tensor4all_core::{
-    AnyScalar, DynIndex, TensorIndex, TensorVectorSpace, TensorVectorSpaceError,
+    AnyScalar, DynIndex, TensorErrorType, TensorIndex, TensorVectorSpace, TensorVectorSpaceError,
 };
 use tensor4all_treetn::{
     contraction::ContractionOptions, ExactSum, SumEngine, TreeTN, TruncationOptions,
@@ -3308,12 +3308,18 @@ where
     }
 }
 
+impl<V> TensorErrorType for PartitionedTreeTN<V>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    type Error = TensorVectorSpaceError;
+}
+
 impl<V> TensorIndex for PartitionedTreeTN<V>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     type Index = DynIndex;
-    type Error = TensorVectorSpaceError;
 
     /// Return the site indices in the same order as [`Self::to_dense`].
     fn external_indices(&self) -> Vec<Self::Index> {

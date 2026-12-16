@@ -14,7 +14,7 @@
 
 use crate::any_scalar::AnyScalar;
 use crate::index_like::IndexLike;
-use crate::tensor_index::TensorIndex;
+use crate::tensor_index::{TensorErrorType, TensorIndex};
 use crate::truncation::{
     validate_svd_truncation_options, SvdTruncationOptionsError, SvdTruncationPolicy,
 };
@@ -709,8 +709,10 @@ impl From<anyhow::Error> for TensorVectorSpaceError {
 /// This trait intentionally does not require tensor contraction/einsum,
 /// factorization, or tensor-network construction. Krylov solvers should depend
 /// on this trait instead of [`TensorLike`] so block vectors and other abstract
-/// state types do not have to provide unrelated tensor-network operations.
-pub trait TensorVectorSpace: TensorIndex {
+/// state types do not have to provide unrelated tensor-network operations,
+/// index operations ([`TensorIndex`]) included. Its error type is
+/// [`TensorErrorType::Error`].
+pub trait TensorVectorSpace: TensorErrorType {
     /// Compute the squared Frobenius norm of the tensor.
     ///
     /// # Errors

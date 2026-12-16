@@ -127,7 +127,7 @@ pub use tagset::{Tag, TagSetError, TagSetLike};
 pub mod tensor_index;
 pub mod tensor_like;
 
-pub use tensor_index::TensorIndex;
+pub use tensor_index::{TensorErrorType, TensorIndex};
 
 // Krylov subspace methods (GMRES, etc.)
 pub mod krylov;

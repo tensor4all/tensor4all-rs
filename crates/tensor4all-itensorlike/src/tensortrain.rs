@@ -20,8 +20,8 @@ use tensor4all_core::{
 use tensor4all_core::{
     AnyScalar, Canonical, CommonScalar, DirectSumResult, FactorizeAlg, FactorizeError,
     FactorizeOptions, FactorizeResult, IdxTensor, IdxTensorError, LinearizationOrder, SvdOptions,
-    TensorConstructionLike, TensorContractionLike, TensorElement, TensorFactorizationLike,
-    TensorIndex, TensorVectorSpace,
+    TensorConstructionLike, TensorContractionLike, TensorElement, TensorErrorType,
+    TensorFactorizationLike, TensorIndex, TensorVectorSpace,
 };
 use tensor4all_tensorbackend::invariant_violated;
 use tensor4all_treetn::{
@@ -2336,9 +2336,12 @@ impl Default for TensorTrain {
 // TensorIndex implementation for TensorTrain
 // ============================================================================
 
+impl TensorErrorType for TensorTrain {
+    type Error = TensorTrainError;
+}
+
 impl TensorIndex for TensorTrain {
     type Index = DynIndex;
-    type Error = TensorTrainError;
 
     fn external_indices(&self) -> Vec<Self::Index> {
         // Delegate to the internal TreeTN's TensorIndex implementation
