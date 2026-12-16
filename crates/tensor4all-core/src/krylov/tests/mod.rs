@@ -3678,4 +3678,5 @@ fn krylov_workspace_too_large_to_allocate_is_an_invalid_options_error() {
     );
 }
 
+mod gmres_observed;
 mod gmres_zero_rhs;
