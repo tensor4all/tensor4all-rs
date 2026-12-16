@@ -2,6 +2,20 @@ use super::*;
 use crate::{DynIndex, IdxTensor};
 
 #[test]
+fn error_type_is_unambiguous_for_a_type_implementing_both_traits() {
+    // Compiles only while `T::Error` names a single associated type for
+    // `T: TensorVectorSpace + TensorIndex` (declared on `TensorErrorType` only).
+    fn error_of<T: TensorVectorSpace + TensorIndex>(source: anyhow::Error) -> T::Error {
+        source.into()
+    }
+    let error: crate::IdxTensorError = error_of::<IdxTensor>(anyhow::anyhow!("both traits"));
+    assert!(
+        matches!(error, crate::IdxTensorError::Operation { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn default_scalar_extraction_requires_rank_zero() {
     let scalar = DefaultOnlyTensor::scalar_one()
         .unwrap()
@@ -132,9 +146,12 @@ impl DefaultOnlyTensor {
     }
 }
 
+impl TensorErrorType for DefaultOnlyTensor {
+    type Error = TensorVectorSpaceError;
+}
+
 impl TensorIndex for DefaultOnlyTensor {
     type Index = DynIndex;
-    type Error = TensorVectorSpaceError;
 
     fn external_indices(&self) -> Vec<DynIndex> {
         self.indices.clone()

@@ -715,9 +715,12 @@ impl FaultyVector {
     }
 }
 
+impl TensorErrorType for FaultyVector {
+    type Error = TensorVectorSpaceError;
+}
+
 impl TensorIndex for FaultyVector {
     type Index = DynIndex;
-    type Error = TensorVectorSpaceError;
 
     fn external_indices(&self) -> Vec<Self::Index> {
         Vec::new()

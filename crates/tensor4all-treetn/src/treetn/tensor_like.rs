@@ -27,7 +27,7 @@
 use std::hash::Hash;
 
 use tensor4all_core::{
-    DynIndex, IdxTensor, IndexLike, LinearizationOrder, TensorIndex, TensorLike,
+    DynIndex, IdxTensor, IndexLike, LinearizationOrder, TensorErrorType, TensorIndex, TensorLike,
 };
 
 use crate::error::{NumberedTagSelectionError, TreeTNOperationError};
@@ -38,6 +38,15 @@ use super::TreeTN;
 // TensorIndex implementation for TreeTN
 // ============================================================================
 
+impl<T, V> TensorErrorType for TreeTN<T, V>
+where
+    T: TensorLike,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+{
+    type Error = crate::TreeTNOperationError;
+}
+
 impl<T, V> TensorIndex for TreeTN<T, V>
 where
     T: TensorLike,
@@ -45,7 +54,6 @@ where
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
 {
     type Index = T::Index;
-    type Error = crate::TreeTNOperationError;
 
     /// Return all external (site/physical) indices from all nodes.
     ///

@@ -7,6 +7,70 @@
 use crate::IndexLike;
 use std::fmt::Debug;
 
+/// The error type and marker bounds shared by [`TensorIndex`] and
+/// [`TensorVectorSpace`](crate::TensorVectorSpace).
+///
+/// Both traits extend this one, so a type implementing both has exactly one
+/// `Error` and `T::Error` is unambiguous for `T: TensorVectorSpace + TensorIndex`.
+/// A type used only as a Krylov vector implements this trait and
+/// `TensorVectorSpace`, without index operations.
+///
+/// # Examples
+///
+/// A scalar vector, with no indices, solved by GMRES:
+///
+/// ```
+/// use tensor4all_core::krylov::{gmres_with_truncation, GmresOptions};
+/// use tensor4all_core::{AnyScalar, TensorErrorType, TensorVectorSpace, TensorVectorSpaceError};
+///
+/// #[derive(Clone, Debug)]
+/// struct Scalar(f64);
+///
+/// impl TensorErrorType for Scalar {
+///     type Error = TensorVectorSpaceError;
+/// }
+///
+/// impl TensorVectorSpace for Scalar {
+///     fn norm_squared(&self) -> Result<f64, Self::Error> {
+///         Ok(self.0 * self.0)
+///     }
+///     fn axpby(&self, a: AnyScalar, other: &Self, b: AnyScalar) -> Result<Self, Self::Error> {
+///         Ok(Self(a.real() * self.0 + b.real() * other.0))
+///     }
+///     fn scale(&self, scalar: AnyScalar) -> Result<Self, Self::Error> {
+///         Ok(Self(scalar.real() * self.0))
+///     }
+///     fn inner_product(&self, other: &Self) -> Result<AnyScalar, Self::Error> {
+///         Ok(AnyScalar::new_real(self.0 * other.0))
+///     }
+///     fn maxabs(&self) -> Result<f64, Self::Error> {
+///         Ok(self.0.abs())
+///     }
+///     fn is_single_precision(&self) -> bool {
+///         false
+///     }
+///     fn is_complex(&self) -> bool {
+///         false
+///     }
+/// }
+///
+/// // Solve 2 x = 6.
+/// let apply_a = |x: &Scalar| Ok(Scalar(2.0 * x.0));
+/// let options = GmresOptions::default();
+/// let result =
+///     gmres_with_truncation(apply_a, &Scalar(6.0), &Scalar(0.0), &options, |_| Ok(())).unwrap();
+/// assert!(result.converged);
+/// assert!((result.solution.0 - 3.0).abs() < 1e-12);
+/// ```
+pub trait TensorErrorType: Sized + Clone + Debug + Send + Sync {
+    /// Error type for fallible index and vector-space operations.
+    ///
+    /// Implementations map their internal diagnostics into a typed,
+    /// source-preserving error; callers propagating into `anyhow::Result`
+    /// keep working through `From`.
+    type Error: std::error::Error + Send + Sync + 'static + From<anyhow::Error>;
+}
+
 /// Trait for objects that have external indices and support index operations.
 ///
 /// This is a minimal trait that can be implemented by:
@@ -14,20 +78,15 @@ use std::fmt::Debug;
 /// - Tensor networks (`TreeTN`)
 /// - Any other structure that organizes tensors with indices
 ///
+/// Its error type is [`TensorErrorType::Error`].
+///
 /// # Design
 ///
 /// This trait is separate from `TensorLike` to allow tensor networks to implement
 /// index operations without needing to implement contraction/factorization operations.
-pub trait TensorIndex: Sized + Clone + Debug + Send + Sync {
+pub trait TensorIndex: TensorErrorType {
     /// The index type used by this object.
     type Index: IndexLike;
-
-    /// Error type for fallible index operations.
-    ///
-    /// Implementations map their internal diagnostics into a typed,
-    /// source-preserving error; callers propagating into `anyhow::Result`
-    /// keep working through `From`.
-    type Error: std::error::Error + Send + Sync + 'static + From<anyhow::Error>;
 
     /// Return flattened external indices for this object.
     ///
