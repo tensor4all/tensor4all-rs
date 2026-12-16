@@ -1,5 +1,22 @@
 //! Full patched Fourier lane validation on a two-dimensional Fermi surface.
 //! See `docs/experiments/issue-1680-fermi/protocol.md` for the fixed protocol.
+//!
+//! `prepare DIR R T [MERGE_CAP]` takes the strict sibling-merge bond threshold
+//! (default 17); a very large one merges the patches into one network, the
+//! unpatched input of the route comparison. `reference DIR SAMPLES` samples
+//! output points once and stores, per point, the exact normalized DFT of the
+//! true function and of the fixture itself (dense, so small enough R only).
+//! `route DIR LANES ARM RTOL [SPLIT_DEPTH]` runs one route of the comparison
+//! on the fixture and scores it against that reference:
+//! - `unpatched-src`: `apply_linear_operator` with adaptive SRC (rank cap 1024)
+//!   on a one-patch fixture;
+//! - `src-each`: the same SRC on every patch, then a balanced truncated
+//!   pairwise sum of the overlapping images;
+//! - `adaptive`: `patched_fourier_transform_on_lanes`, `MergePolicy::Tolerance`;
+//! - `uniform`: `patched_fourier_transform_uniform_on_lanes`.
+//!
+//! The two merge-refine arms apply the operator certified at Level 0 with
+//! share 0.5 and a 512 MiB per-leaf limit, as `bench` does.
 use std::{
     collections::HashSet,
     convert::Infallible,
@@ -35,8 +52,18 @@ use tensor4all_quanticstransform::{
     fourier_operator_error_bound, patched_fourier_transform_on_lanes,
     quantics_fourier_operator_multiaxis, AxisBit, FourierOptions, PatchedFourierOptions,
 };
+use tensor4all_quanticstransform::{
+    patched_fourier_transform_uniform_on_lanes, TruncationOptions, UniformMergeRefineOptions,
+};
 use tensor4all_tensorbackend::{CpuBackend, CpuEngine, CpuExecutionContext};
-use tensor4all_treetn::{ApplyOptions, SiteIndexNetwork, SplitOptions, TreeTN};
+use tensor4all_treetn::contraction::SrcOptions;
+use tensor4all_treetn::{
+    apply_linear_operator, ApplyOptions, IndexMapping, LinearOperator, PairwiseSumOrder,
+    PerAddCutoff, SiteIndexNetwork, SplitOptions, TreeTN,
+};
+
+#[path = "dense_fft.rs"]
+mod dense_fft;
 
 const DEGREE: usize = 8;
 const RTOL: f64 = 1e-4;
@@ -195,7 +222,7 @@ fn sample_error(
     Ok((squared / npoints as f64).sqrt() / rms)
 }
 
-fn prepare(dir: &Path, bits: usize, temperature: f64) -> Result<()> {
+fn prepare(dir: &Path, bits: usize, temperature: f64, merge_cap: usize) -> Result<()> {
     ensure!(
         !dir.exists(),
         "fixture directory already exists: {}",
@@ -261,7 +288,7 @@ fn prepare(dir: &Path, bits: usize, temperature: f64) -> Result<()> {
         &sites,
         tau,
         &0,
-        &SiblingPatchMergeOptions::new(17).with_leaf_slack_share(LEAF_SHARE),
+        &SiblingPatchMergeOptions::new(merge_cap).with_leaf_slack_share(LEAF_SHARE),
     )?;
     let partition = merged.partition;
     let sample_rel_rms = sample_error(&partition, &sites, bits, temperature, rms)?;
@@ -313,7 +340,7 @@ fn prepare(dir: &Path, bits: usize, temperature: f64) -> Result<()> {
         );
     }
     let metadata = json!({
-        "bits": bits, "temperature": temperature, "degree": DEGREE, "rtol": RTOL,
+        "bits": bits, "temperature": temperature, "degree": DEGREE, "rtol": RTOL, "merge_cap": merge_cap,
         "rms_quadrature": rms, "tau": tau, "raw_chebyshev_patches": raw_count,
         "patches": patches.len(), "depth_range": [depth_range.0, depth_range.1],
         "bond_range": [bond_range.0, bond_range.1], "sample_count": 500,
@@ -562,10 +589,395 @@ fn bench(
     Ok(())
 }
 
+/// Site values of output point `(rx, ry)` in node order: the transformed bits
+/// are bit-reversed, so node `2 b + a` carries bit `b` (least significant
+/// first) of `r_a`.
+fn output_point(bits: usize, rx: usize, ry: usize) -> Vec<usize> {
+    let mut point = vec![0; 2 * bits];
+    for bit in 0..bits {
+        point[2 * bit] = (rx >> bit) & 1;
+        point[2 * bit + 1] = (ry >> bit) & 1;
+    }
+    point
+}
+
+/// Site values of input point `(x, y)` in node order, most significant first.
+fn input_point(bits: usize, x: usize, y: usize) -> Vec<usize> {
+    let mut point = Vec::with_capacity(2 * bits);
+    for level in 0..bits {
+        let shift = bits - level - 1;
+        point.push((x >> shift) & 1);
+        point.push((y >> shift) & 1);
+    }
+    point
+}
+
+fn evaluate_points(
+    partition: &PartitionedTreeTN<usize>,
+    sites: &[DynIndex],
+    digits: &[usize],
+) -> Result<Vec<Complex64>> {
+    let count = digits.len() / sites.len();
+    Ok(partition
+        .evaluate_batched(sites, ColMajorArrayRef::new(digits, &[sites.len(), count])?)?
+        .into_iter()
+        .map(|value| Complex64::new(value.real(), value.imag()))
+        .collect())
+}
+
+/// Exact normalized DFTs of the true function and of the fixture, sampled at
+/// `samples` seeded output points, written to `DIR/reference.json`.
+fn reference(dir: &Path, samples: usize) -> Result<()> {
+    let (state, sites, metadata) = load_fixture(dir)?;
+    let bits = metadata["bits"].as_u64().context("missing bits")? as usize;
+    let temperature = metadata["temperature"]
+        .as_f64()
+        .context("missing temperature")?;
+    ensure!(bits <= 13, "the dense reference needs R <= 13");
+    let size = 1usize << bits;
+    let start = Instant::now();
+    let mut exact: Vec<Complex64> = (0..size * size)
+        .map(|i| {
+            green(
+                &[
+                    2.0 * PI * (i / size) as f64 / size as f64,
+                    2.0 * PI * (i % size) as f64 / size as f64,
+                ],
+                temperature,
+            )
+        })
+        .collect();
+    dense_fft::fft2_normalized(&mut exact, size);
+    // Materialize the fixture once (column-major over its external indices),
+    // then reorder to the row-major [x][y] grid.
+    let dense = state.to_dense::<Complex64>()?;
+    let order = tensor4all_core::TensorIndex::external_indices(&dense);
+    let flat = dense.to_vec::<Complex64>()?;
+    drop(dense);
+    let stride: Vec<usize> = sites
+        .iter()
+        .map(|site| {
+            order
+                .iter()
+                .position(|index| index == site)
+                .map(|p| 1usize << p)
+                .context("site missing from the dense fixture")
+        })
+        .collect::<Result<_>>()?;
+    let mut input = Vec::with_capacity(size * size);
+    for x in 0..size {
+        for y in 0..size {
+            let flat_index: usize = input_point(bits, x, y)
+                .iter()
+                .zip(&stride)
+                .map(|(digit, s)| digit * s)
+                .sum();
+            input.push(flat[flat_index]);
+        }
+    }
+    drop(flat);
+    dense_fft::fft2_normalized(&mut input, size);
+    let norm2 = |values: &[Complex64]| values.iter().map(Complex64::norm_sqr).sum::<f64>();
+    let input_error = (exact
+        .iter()
+        .zip(&input)
+        .map(|(a, b)| (a - b).norm_sqr())
+        .sum::<f64>()
+        / norm2(&exact))
+    .sqrt();
+    let mut rng = ChaCha8Rng::seed_from_u64(1497);
+    let mut points = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        let (rx, ry) = (rng.random_range(0..size), rng.random_range(0..size));
+        let i = rx * size + ry;
+        points.push(json!([
+            rx,
+            ry,
+            exact[i].re,
+            exact[i].im,
+            input[i].re,
+            input[i].im
+        ]));
+    }
+    let value = json!({
+        "bits": bits, "temperature": temperature, "samples": samples, "seed": 1497,
+        "input_relative_l2_full_grid": input_error,
+        "exact_norm": norm2(&exact).sqrt(), "input_norm": norm2(&input).sqrt(),
+        "seconds": start.elapsed().as_secs_f64(),
+        "points": points,
+    });
+    fs::write(dir.join("reference.json"), serde_json::to_vec(&value)?)?;
+    println!(
+        "{}",
+        json!({"bits": bits, "samples": samples, "input_relative_l2_full_grid": input_error, "seconds": value["seconds"]})
+    );
+    Ok(())
+}
+
+/// Sampled relative L2 and max errors of `values` against `exact`.
+fn errors(values: &[Complex64], exact: &[Complex64]) -> Value {
+    let mut diff2 = 0.0;
+    let mut norm2 = 0.0;
+    let mut max_diff: f64 = 0.0;
+    let mut max_exact: f64 = 0.0;
+    for (a, e) in values.iter().zip(exact) {
+        diff2 += (a - e).norm_sqr();
+        norm2 += e.norm_sqr();
+        max_diff = max_diff.max((a - e).norm());
+        max_exact = max_exact.max(e.norm());
+    }
+    json!({"rel_l2": (diff2 / norm2).sqrt(), "rel_max": max_diff / max_exact})
+}
+
+fn partition_stats(partition: &PartitionedTreeTN<usize>) -> Value {
+    let params: usize = partition
+        .values()
+        .map(|patch| {
+            let data = patch.data();
+            data.node_names()
+                .iter()
+                .filter_map(|node| data.node_index(node))
+                .filter_map(|index| data.tensor(index))
+                .map(|tensor| tensor.dims().iter().product::<usize>())
+                .sum::<usize>()
+        })
+        .sum();
+    json!({
+        "patches": partition.len(),
+        "params": params,
+        "max_bond": partition.values().map(SubDomainTreeTN::max_bond_dim).max().unwrap_or(0),
+    })
+}
+
+/// The normalized forward 2D Fourier operator on the fixture's interleaved
+/// chain, reading `sites` and writing fresh output indices.
+fn fourier_operator(
+    sites: &[DynIndex],
+    bits: usize,
+) -> Result<(LinearOperator<IdxTensor, usize>, Vec<DynIndex>)> {
+    let layout: Vec<AxisBit> = (0..bits)
+        .flat_map(|bit| (0..2).map(move |axis| AxisBit { axis, bit }))
+        .collect();
+    let op = quantics_fourier_operator_multiaxis(&layout, FourierOptions::forward())?;
+    let outputs: Vec<DynIndex> = sites.iter().map(|_| DynIndex::new_dyn(2)).collect();
+    let mut inputs = std::collections::HashMap::new();
+    let mut outs = std::collections::HashMap::new();
+    for node in 0..sites.len() {
+        let input = op
+            .get_input_mapping(&node)
+            .context("operator input mapping")?;
+        let output = op
+            .get_output_mapping(&node)
+            .context("operator output mapping")?;
+        inputs.insert(
+            node,
+            IndexMapping {
+                true_index: sites[node].clone(),
+                internal_index: input.internal_index.clone(),
+            },
+        );
+        outs.insert(
+            node,
+            IndexMapping {
+                true_index: outputs[node].clone(),
+                internal_index: output.internal_index.clone(),
+            },
+        );
+    }
+    Ok((
+        LinearOperator::new(op.mpo().clone(), inputs, outs)?,
+        outputs,
+    ))
+}
+
+fn src_options(rtol: f64) -> ApplyOptions<usize> {
+    const SRC_CAP: usize = 1024;
+    ApplyOptions::src()
+        .with_src_options(SrcOptions::adaptive(rtol, SRC_CAP).with_final_svd(false))
+        .with_max_bond_dim(SRC_CAP)
+        .with_svd_policy(tensor4all_core::SvdTruncationPolicy::new(rtol))
+}
+
+fn one_patch(tree: TreeTN<IdxTensor, usize>) -> Result<PartitionedTreeTN<usize>> {
+    Ok(PartitionedTreeTN::from_subdomain(
+        SubDomainTreeTN::from_treetn(tree)?,
+    )?)
+}
+
+fn certified() -> OperatorApplication<usize> {
+    OperatorApplication::Certified {
+        share: LEAF_SHARE,
+        memory_limit: MEMORY_LIMIT,
+    }
+}
+
+fn route(
+    dir: &Path,
+    lanes_count: usize,
+    arm: &str,
+    rtol: f64,
+    split_depth: Option<usize>,
+) -> Result<()> {
+    let (state, sites, metadata) = load_fixture(dir)?;
+    let bits = metadata["bits"].as_u64().context("missing bits")? as usize;
+    let axes: Vec<Vec<DynIndex>> = (0..2)
+        .map(|axis| (0..bits).map(|b| sites[2 * b + axis].clone()).collect())
+        .collect();
+    let mut lanes = TenferroLanes::new((0..lanes_count).map(|_| CpuEngine::serial()).collect())?;
+    let tolerance = ReconstructionTolerance { rtol, atol: 0.0 };
+    let start = Instant::now();
+    let (out, out_sites, mut extra) = match arm {
+        "unpatched-src" => {
+            ensure!(
+                state.len() == 1,
+                "unpatched-src needs a one-patch fixture, not {}",
+                state.len()
+            );
+            let tree = state
+                .values()
+                .next()
+                .context("empty fixture")?
+                .data()
+                .clone();
+            let (op, outputs) = fourier_operator(&sites, bits)?;
+            let image = apply_linear_operator(&op, &tree, src_options(rtol))?;
+            (one_patch(image)?, outputs, json!({}))
+        }
+        "src-each" => {
+            let (op, outputs) = fourier_operator(&sites, bits)?;
+            let mut images = Vec::with_capacity(state.len());
+            for patch in state.values() {
+                images.push(apply_linear_operator(&op, patch.data(), src_options(rtol))?);
+            }
+            let each_seconds = start.elapsed().as_secs_f64();
+            let max_image_bond = images
+                .iter()
+                .map(|image| image.link_dims().into_iter().max().unwrap_or(1))
+                .max();
+            // Balanced adds, each truncated to (rtol / levels)^2, levels = ceil(log2 N).
+            let levels = (images.len() as f64).log2().ceil().max(1.0);
+            let cutoff = (rtol / levels).powi(2);
+            let refs: Vec<&TreeTN<IdxTensor, usize>> = images.iter().collect();
+            let begin = Instant::now();
+            let sum = TreeTN::pairwise_sum(
+                &refs,
+                PairwiseSumOrder::Balanced,
+                Some(PerAddCutoff {
+                    center: &0,
+                    cutoff,
+                    max_bond_dim: None,
+                }),
+            )?;
+            let sum_seconds = begin.elapsed().as_secs_f64();
+            (
+                one_patch(sum)?,
+                outputs,
+                json!({"each_seconds": each_seconds, "sum_seconds": sum_seconds,
+                       "sum_cutoff": cutoff, "max_image_bond": max_image_bond}),
+            )
+        }
+        "adaptive" => {
+            let mut options = PatchedFourierOptions {
+                tolerance,
+                ..Default::default()
+            };
+            options.merge_refine.merge_policy = MergePolicy::Tolerance;
+            options.merge_refine.application = certified();
+            options.merge_refine.max_parallel_leaf_applications = NonZeroUsize::new(lanes_count);
+            options.merge_refine.output_split_depth = split_depth;
+            let result = patched_fourier_transform_on_lanes(
+                &mut lanes,
+                &state,
+                &0,
+                &axes,
+                FourierOptions::forward(),
+                &options,
+            )?;
+            let report = json!({"error_bound": result.report().error_bound,
+                "absolute_tolerance": result.report().absolute_tolerance,
+                "application_error_bound": result.report().application_error_bound});
+            (
+                result.into_partition()?,
+                sites.clone(),
+                json!({"merge_refine": report}),
+            )
+        }
+        "uniform" => {
+            let mut uniform = UniformMergeRefineOptions::default();
+            uniform.merge_refine.application = certified();
+            uniform.merge_refine.max_parallel_leaf_applications = NonZeroUsize::new(lanes_count);
+            uniform.merge_refine.output_split_depth = split_depth;
+            uniform.tolerance = Some(tolerance);
+            uniform.truncation = TruncationOptions::default()
+                .with_svd_policy(tensor4all_core::SvdTruncationPolicy::new(rtol));
+            let result = patched_fourier_transform_uniform_on_lanes(
+                &mut lanes,
+                &state,
+                &0,
+                &axes,
+                FourierOptions::forward(),
+                &uniform,
+                None,
+            )?;
+            let report = json!({"error_bound": result.report().error_bound,
+                "absolute_tolerance": result.report().absolute_tolerance,
+                "application_error_bound": result.report().application_error_bound});
+            (
+                result.into_partition()?,
+                sites.clone(),
+                json!({"merge_refine": report}),
+            )
+        }
+        other => return Err(anyhow!("unknown route arm {other}")),
+    };
+    let seconds = start.elapsed().as_secs_f64();
+    let reference: Value = serde_json::from_slice(&fs::read(dir.join("reference.json"))?)?;
+    ensure!(
+        reference["bits"].as_u64() == Some(bits as u64),
+        "reference.json was made for another R"
+    );
+    let points = reference["points"].as_array().context("missing points")?;
+    let mut digits = Vec::with_capacity(points.len() * out_sites.len());
+    let mut exact = Vec::with_capacity(points.len());
+    let mut input = Vec::with_capacity(points.len());
+    for point in points {
+        let p: Vec<f64> = point
+            .as_array()
+            .context("invalid point")?
+            .iter()
+            .map(|v| v.as_f64().unwrap_or(f64::NAN))
+            .collect();
+        digits.extend(output_point(bits, p[0] as usize, p[1] as usize));
+        exact.push(Complex64::new(p[2], p[3]));
+        input.push(Complex64::new(p[4], p[5]));
+    }
+    let values = evaluate_points(&out, &out_sites, &digits)?;
+    if let Some(object) = extra.as_object_mut() {
+        object.insert("bits".into(), json!(bits));
+        object.insert("temperature".into(), metadata["temperature"].clone());
+        object.insert("input".into(), json!({"patches": state.len(), "max_bond": state.values().map(SubDomainTreeTN::max_bond_dim).max()}));
+        object.insert("arm".into(), json!(arm));
+        object.insert("lanes".into(), json!(lanes_count));
+        object.insert("rtol".into(), json!(rtol));
+        object.insert("split_depth".into(), json!(split_depth));
+        object.insert("transform_seconds".into(), json!(seconds));
+        object.insert("output".into(), partition_stats(&out));
+        object.insert("error_vs_true".into(), errors(&values, &exact));
+        object.insert("error_vs_input_dft".into(), errors(&values, &input));
+        object.insert("samples".into(), json!(points.len()));
+    }
+    println!("{extra}");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [command, dir, bits, temperature] if command == "prepare" => prepare(Path::new(dir), bits.parse()?, temperature.parse()?),
+        [command, dir, bits, temperature] if command == "prepare" => prepare(Path::new(dir), bits.parse()?, temperature.parse()?, 17),
+        [command, dir, bits, temperature, cap] if command == "prepare" => prepare(Path::new(dir), bits.parse()?, temperature.parse()?, cap.parse()?),
+        [command, dir, samples] if command == "reference" => reference(Path::new(dir), samples.parse()?),
+        [command, dir, lanes, arm, rtol] if command == "route" => route(Path::new(dir), lanes.parse()?, arm, rtol.parse()?, None),
+        [command, dir, lanes, arm, rtol, split] if command == "route" => route(Path::new(dir), lanes.parse()?, arm, rtol.parse()?, Some(split.parse()?)),
         [command, dir] if command == "validate" => validate_fixture(Path::new(dir)),
         // The application is optional before SIGNATURE and `[SPLIT_DEPTH]`
         // after it; six arguments are told apart by the fifth.
@@ -573,6 +985,6 @@ fn main() -> Result<()> {
         [command, dir, lanes, mode, application, signature] if command == "bench" && APPLICATIONS.contains(&application.as_str()) => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), None),
         [command, dir, lanes, mode, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), Some(split.parse()?)),
         [command, dir, lanes, mode, application, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), Some(split.parse()?)),
-        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T | validate DIR | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric|isometric-defect|isometric-measured] SIGNATURE [SPLIT_DEPTH]")),
+        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T [MERGE_CAP] | validate DIR | reference DIR SAMPLES | route DIR LANES unpatched-src|src-each|adaptive|uniform RTOL [SPLIT_DEPTH] | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric|isometric-defect|isometric-measured] SIGNATURE [SPLIT_DEPTH]")),
     }
 }
