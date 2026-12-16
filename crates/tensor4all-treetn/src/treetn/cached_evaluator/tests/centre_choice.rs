@@ -32,10 +32,15 @@ fn sample_size_follows_the_batch() {
 
 /// [AI Supplied] With the whole batch sampled, every directed edge's distinct
 /// keys (batch and first chunk) equal a brute-force count of the distinct site
-/// assignments on that edge's side of the tree.
+/// assignments on that edge's side of the tree: on a comb whose sites fit one
+/// 64-bit word (masked words) and on one with 66 sites (folded ids).
 #[test]
 fn edge_counts_match_a_brute_force_count_on_a_comb() {
-    let (tree, indices) = quantics_comb(3, 4);
+    assert_edge_counts(quantics_comb(3, 4));
+    assert_edge_counts(quantics_comb(22, 2));
+}
+
+fn assert_edge_counts((tree, indices): (TreeTN<IdxTensor, usize>, Vec<DynIndex>)) {
     // Deterministic pseudo-random points drawn with repeats from a pool of 60.
     let n_points = 300;
     let mut state = 0x9E37_79B9_u64;
@@ -114,13 +119,14 @@ fn edge_counts_match_a_brute_force_count_on_a_comb() {
 fn distinct_keys_are_estimated_from_colliding_pairs() {
     // First chunk: two keys. Spread: four keys, each twice (four pairs).
     let keys = [0, 1, 0, 0, 1, 1, 2, 2, 3, 3];
-    let edge = edge_statistics(0, 1, 2.0, &keys, 2, 500, 1000, false);
+    let mut counts = FxHashMap::default();
+    let edge = edge_statistics(0, 1, 2.0, &keys, 2, 500, 1000, false, &mut counts);
     assert_eq!(edge.dbar, 2.0);
     assert_eq!(edge.distinct, 7.0);
     assert_eq!(edge.new_key_chunks, 4.0);
 
     let unique = [0, 1, 2, 3, 4, 5];
-    let edge = edge_statistics(0, 1, 2.0, &unique, 2, 500, 1000, false);
+    let edge = edge_statistics(0, 1, 2.0, &unique, 2, 500, 1000, false, &mut counts);
     assert_eq!(edge.distinct, 1000.0);
     assert_eq!(edge.new_key_chunks, 500.0);
 }

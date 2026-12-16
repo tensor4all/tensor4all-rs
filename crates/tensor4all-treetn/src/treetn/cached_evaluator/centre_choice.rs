@@ -247,11 +247,22 @@ where
         .collect::<Result<Vec<_>>>()?;
     let (edges, edge_of) = directed_edges(tree, names, &neighbors)?;
     let keys = directed_keys(&neighbors, &edge_of, &local, edges.len())?;
+    let mut counts = FxHashMap::default();
     let edges = edges
         .into_iter()
         .zip(&keys)
         .map(|((from, to, bond), keys)| {
-            edge_statistics(from, to, bond, keys, chunk, chunks, n_points, exact)
+            edge_statistics(
+                from,
+                to,
+                bond,
+                keys,
+                chunk,
+                chunks,
+                n_points,
+                exact,
+                &mut counts,
+            )
         })
         .collect::<Vec<_>>();
 
@@ -288,14 +299,15 @@ fn gcd(a: u128, b: u128) -> u128 {
     }
 }
 
-/// The key of each sampled point on one node's own sites: a mixed-radix code
-/// of its site values, or a dense id when the code would not fit in 64 bits.
+/// The key of each sampled point on one node's own sites, and its width: the
+/// site values bit-packed when they fit in 64 bits (`Some(width)`), otherwise
+/// a dense id of the value tuple (`None`).
 fn local_keys<V>(
     plan: &CachedEvaluatorPlanInner<V>,
     node: &V,
     values: ColMajorArrayRef<'_, usize>,
     sample: &[usize],
-) -> Result<Vec<u64>>
+) -> Result<(Vec<u64>, Option<u32>)>
 where
     V: Clone + Eq + Hash + Ord + Debug + Send + Sync,
 {
@@ -315,37 +327,44 @@ where
                 entry.index,
                 entry.index.dim()
             );
-            Ok((value, entry.index.dim()))
+            Ok(value)
         })
     };
-    let fits = entries
+    let widths = entries
         .iter()
-        .try_fold(1u64, |radix, entry| {
-            radix.checked_mul(u64::try_from(entry.index.dim()).ok()?)
-        })
-        .is_some();
-    if fits {
-        return sample
+        .map(|entry| tensor4all_core::index_key::dimension_bits(entry.index.dim()).ok())
+        .collect::<Option<Vec<u32>>>();
+    let width = widths
+        .as_ref()
+        .map(|widths| widths.iter().sum::<u32>())
+        .filter(|&width| width <= 64);
+    if let (Some(widths), Some(width)) = (widths, width) {
+        let codes = sample
             .iter()
             .map(|&point| {
-                site_values(point).try_fold(0u64, |code, site| {
-                    let (value, dim) = site?;
-                    Ok(code * dim as u64 + value as u64)
-                })
+                site_values(point)
+                    .zip(&widths)
+                    .try_fold((0u64, 0u32), |(code, shift), (value, &bits)| {
+                        Ok((
+                            code | (value? as u64).checked_shl(shift).unwrap_or(0),
+                            shift + bits,
+                        ))
+                    })
+                    .map(|(code, _)| code)
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
+        return Ok((codes, Some(width)));
     }
     let mut ids = FxHashMap::<Vec<usize>, u64>::default();
-    sample
+    let codes = sample
         .iter()
         .map(|&point| {
-            let key = site_values(point)
-                .map(|site| site.map(|(value, _)| value))
-                .collect::<Result<Vec<_>>>()?;
+            let key = site_values(point).collect::<Result<Vec<_>>>()?;
             let next = ids.len() as u64;
             Ok(*ids.entry(key).or_insert(next))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((codes, None))
 }
 
 /// Every directed edge `(from, to, bond dimension)` and the id of each.
@@ -381,15 +400,18 @@ where
     Ok((edges, edge_of))
 }
 
-/// Dense key ids of every sampled point on every directed edge `u -> p`,
-/// folded pairwise from `u`'s own key and the keys of the edges into `u`.
-/// Ids are numbered in order of first appearance.
+/// A key of every sampled point on every directed edge `u -> p`, equal for two
+/// points exactly when they agree on every site on `u`'s side of the edge.
+///
+/// When all sites fit in one 64-bit word, a key is that word masked to the
+/// side's sites; otherwise it is a dense id folded pairwise from `u`'s own key
+/// and the keys of the edges into `u`.
 fn directed_keys(
     neighbors: &[Vec<usize>],
     edge_of: &FxHashMap<(usize, usize), usize>,
-    local: &[Vec<u64>],
+    local: &[(Vec<u64>, Option<u32>)],
     edge_count: usize,
-) -> Result<Vec<Vec<u32>>> {
+) -> Result<Vec<Vec<u64>>> {
     // Edges toward node 0 in post-order, then away from it in pre-order, so
     // every edge's inputs are ready before it.
     let (parent, order) = rooted_order(neighbors)?;
@@ -405,68 +427,120 @@ fn directed_keys(
             .filter(move |&&v| parent[v] == u && v != 0)
             .map(move |&v| (u, v))
     });
-    let mut keys: Vec<Vec<u32>> = vec![Vec::new(); edge_count];
-    let mut interned = FxHashMap::<(u64, u32), u32>::default();
-    for (u, p) in upward.chain(downward).collect::<Vec<_>>() {
-        let inputs = neighbors[u]
+    let edge_order = upward.chain(downward).collect::<Vec<_>>();
+    let inputs = |u: usize, p: usize| {
+        neighbors[u]
             .iter()
-            .filter(|&&y| y != p)
-            .map(|&y| edge_of[&(y, u)])
-            .collect::<Vec<_>>();
-        let mut acc = local[u].clone();
-        let steps = inputs.len().max(1);
-        let mut ids = Vec::new();
-        for step in 0..steps {
+            .filter(move |&&y| y != p)
+            .map(move |&y| edge_of[&(y, u)])
+    };
+
+    let widths = local
+        .iter()
+        .map(|(_, width)| *width)
+        .collect::<Option<Vec<u32>>>();
+    if let Some(offsets) = widths.and_then(|widths| {
+        widths
+            .iter()
+            .try_fold((Vec::new(), 0u32), |(mut offsets, total), &width| {
+                offsets.push((total, width));
+                Some((offsets, total.checked_add(width).filter(|&t| t <= 64)?))
+            })
+            .map(|(offsets, _)| offsets)
+    }) {
+        let word_mask = |(offset, width): (u32, u32)| {
+            1u64.checked_shl(width)
+                .map_or(u64::MAX, |bit| bit - 1)
+                .checked_shl(offset)
+                .unwrap_or(0)
+        };
+        let words = (0..local.first().map_or(0, |(codes, _)| codes.len()))
+            .map(|point| {
+                local
+                    .iter()
+                    .zip(&offsets)
+                    .fold(0u64, |word, ((codes, _), &(offset, _))| {
+                        word | codes[point].checked_shl(offset).unwrap_or(0)
+                    })
+            })
+            .collect::<Vec<u64>>();
+        let mut masks = vec![0u64; edge_count];
+        for &(u, p) in &edge_order {
+            masks[edge_of[&(u, p)]] =
+                inputs(u, p).fold(word_mask(offsets[u]), |mask, e| mask | masks[e]);
+        }
+        return Ok(masks
+            .iter()
+            .map(|&mask| words.iter().map(|&word| word & mask).collect())
+            .collect());
+    }
+
+    let mut keys: Vec<Vec<u64>> = vec![Vec::new(); edge_count];
+    let mut interned = FxHashMap::<(u64, u64), u64>::default();
+    for &(u, p) in &edge_order {
+        let id = edge_of[&(u, p)];
+        // A leaf folds its own key with a constant, so every edge gets ids.
+        let mut acc = local[u].0.clone();
+        let mut folds = inputs(u, p).peekable();
+        let leaf = folds.peek().is_none();
+        for input in folds.map(Some).chain(leaf.then_some(None)) {
             interned.clear();
-            let input = inputs.get(step).map(|&e| keys[e].as_slice());
-            ids = acc
+            acc = acc
                 .iter()
                 .enumerate()
                 .map(|(i, &a)| {
-                    let k = input.map_or(u32::MAX, |input| input[i]);
-                    let next = interned.len() as u32;
+                    let k = input.map_or(u64::MAX, |e| keys[e][i]);
+                    let next = interned.len() as u64;
                     *interned.entry((a, k)).or_insert(next)
                 })
-                .collect::<Vec<u32>>();
-            acc = ids.iter().map(|&id| u64::from(id)).collect();
+                .collect();
         }
-        keys[edge_of[&(u, p)]] = ids;
+        keys[id] = acc;
     }
     Ok(keys)
 }
 
 /// `dbar`, the estimated distinct keys and the chunks with a new key of one
-/// directed edge, from its sampled key ids (first chunk first).
+/// directed edge, from its sampled keys (first chunk first). `counts` is
+/// scratch space, reused across edges.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn edge_statistics(
     from: usize,
     to: usize,
     bond: f64,
-    keys: &[u32],
+    keys: &[u64],
     chunk: usize,
     chunks: usize,
     n_points: usize,
     exact: bool,
+    counts: &mut FxHashMap<u64, u64>,
 ) -> DirectedEdge {
-    let count = |ids: &[u32]| ids.iter().max().map_or(0, |&m| m as usize + 1);
-    let first = &keys[..chunk.min(keys.len())];
-    let dbar = count(first).max(1) as f64;
-    let sampled = count(keys);
+    let (first, rest) = keys.split_at(chunk.min(keys.len()));
+    counts.clear();
+    first
+        .iter()
+        .for_each(|&key| *counts.entry(key).or_default() += 1);
+    let dbar = counts.len().max(1) as f64;
     let distinct = if exact {
-        sampled as f64
+        rest.iter()
+            .for_each(|&key| *counts.entry(key).or_default() += 1);
+        counts.len() as f64
     } else {
         // Colliding pairs in the spread part: about s^2 / (2 g) for g keys.
-        let spread = &keys[chunk.min(keys.len())..];
-        let mut seen = vec![0u64; sampled];
-        spread.iter().for_each(|&id| seen[id as usize] += 1);
-        let pairs: u64 = seen.iter().map(|&c| c * c.saturating_sub(1) / 2).sum();
-        let s = spread.len() as f64;
+        counts.clear();
+        rest.iter()
+            .for_each(|&key| *counts.entry(key).or_default() += 1);
+        let pairs: u64 = counts.values().map(|&c| c * c.saturating_sub(1) / 2).sum();
+        first.iter().for_each(|&key| {
+            counts.entry(key).or_default();
+        });
+        let s = rest.len() as f64;
         let estimate = if pairs == 0 {
             n_points as f64
         } else {
             (s * (s - 1.0) / (2.0 * pairs as f64)).min(n_points as f64)
         };
-        estimate.max(sampled as f64)
+        estimate.max(counts.len() as f64)
     };
     DirectedEdge {
         from,
