@@ -36,6 +36,7 @@ use crate::any_scalar::AnyScalar;
 use crate::{IdxTensor, TensorVectorSpace};
 use anyhow::Result;
 use num_complex::Complex64;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tensor4all_tensorbackend::explicit::Session;
@@ -2330,6 +2331,9 @@ where
 /// not produce an error.
 /// A right-hand side whose norm is not finite, which would make every relative
 /// residual zero, is a [`KrylovError::NumericalBreakdown`].
+/// # See also
+/// [`gmres_with_truncation_observed`] runs the same solve and calls back after
+/// each restart, to save the iterate or stop the solve.
 /// # Examples
 /// Solve `2x = b` with a no-op truncation function:
 /// ```
@@ -2362,7 +2366,121 @@ where
     F: Fn(&T) -> Result<T>,
     Tr: Fn(&mut T) -> Result<()>,
 {
-    gmres_with_truncation_impl(apply_a, b, x0, options, truncate)
+    gmres_with_truncation_observed(apply_a, b, x0, options, truncate, |_, _| {
+        ControlFlow::Continue(())
+    })
+}
+
+/// Progress of [`gmres_with_truncation_observed`] after one restart.
+///
+/// The callback of [`gmres_with_truncation_observed`] receives it together
+/// with the iterate the next restart starts from.
+///
+/// # Examples
+/// ```
+/// use std::ops::ControlFlow;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_core::krylov::{gmres_with_truncation_observed, GmresOptions, GmresProgress};
+/// let i = DynIndex::new_dyn(3);
+/// let b = IdxTensor::from_dense(vec![i.clone()], vec![1.0, 2.0, 3.0]).unwrap();
+/// let x0 = IdxTensor::from_dense(vec![i.clone()], vec![0.0, 0.0, 0.0]).unwrap();
+/// // A = diag(1, 2, 3): one iteration per restart cannot solve it.
+/// let apply_a = |x: &IdxTensor| -> anyhow::Result<IdxTensor> {
+///     let v = x.to_vec::<f64>()?;
+///     Ok(IdxTensor::from_dense(x.indices().to_vec(), vec![v[0], 2.0 * v[1], 3.0 * v[2]])?)
+/// };
+/// let options = GmresOptions { max_iter: 1, max_restarts: 4, ..Default::default() };
+/// let mut seen: Vec<GmresProgress> = Vec::new();
+/// gmres_with_truncation_observed(apply_a, &b, &x0, &options, |_| Ok(()), |_, progress| {
+///     seen.push(progress);
+///     ControlFlow::Continue(())
+/// })
+/// .unwrap();
+/// assert_eq!(seen.iter().map(|p| p.restart).collect::<Vec<_>>(), vec![0, 1, 2]);
+/// assert_eq!(seen.iter().map(|p| p.iterations).collect::<Vec<_>>(), vec![1, 2, 3]);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GmresProgress {
+    /// Index, from 0, of the restart that has just finished.
+    pub restart: usize,
+
+    /// Total number of GMRES iterations completed so far, over all restarts
+    /// (not since the last restart).
+    pub iterations: usize,
+
+    /// Relative norm `|truncate(b - A x)| / |b|` of the truncated residual of
+    /// the iterate: the quantity the solver compares with `options.rtol`.
+    pub residual_norm: f64,
+}
+
+/// Solve `A x = b` like [`gmres_with_truncation`], calling `on_restart` after
+/// each restart so the caller can save the iterate or stop the solve.
+///
+/// # Arguments
+/// * `apply_a`, `b`, `x0`, `options`, `truncate` - as in [`gmres_with_truncation`].
+/// * `on_restart` - called with the iterate and its [`GmresProgress`] once
+///   after each restart that the solve continues from: after the restart's
+///   truncated solution update, on the iterate the next restart starts from,
+///   once its truncated residual has been computed and found above
+///   `options.rtol`. It is not called when that residual meets the tolerance
+///   (the solve returns converged), after the last restart allowed by
+///   `options.max_restarts` (the solve ends there), or when a restart ends the
+///   solve itself (convergence or breakdown). Returning
+///   [`ControlFlow::Break`] stops the solve.
+///
+/// # Returns
+/// The same [`GmresResult`] as [`gmres_with_truncation`]. When `on_restart`
+/// returns [`ControlFlow::Break`], the result holds the iterate it was given,
+/// with `converged: false`; `iterations` and `residual_norm` keep their
+/// meaning (the total iterations so far and the truncated relative residual of
+/// that iterate, as in the [`GmresProgress`] passed). With a callback that
+/// always returns [`ControlFlow::Continue`], the result is that of
+/// [`gmres_with_truncation`], which is this function with such a callback.
+///
+/// # Errors
+/// The errors of [`gmres_with_truncation`]. The callback cannot fail.
+///
+/// # Examples
+/// Stop a solve of `diag(1, 2, 3) x = b` after its second restart:
+/// ```
+/// use std::ops::ControlFlow;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_core::krylov::{gmres_with_truncation_observed, GmresOptions};
+/// let i = DynIndex::new_dyn(3);
+/// let b = IdxTensor::from_dense(vec![i.clone()], vec![1.0, 2.0, 3.0]).unwrap();
+/// let x0 = IdxTensor::from_dense(vec![i.clone()], vec![0.0, 0.0, 0.0]).unwrap();
+/// let apply_a = |x: &IdxTensor| -> anyhow::Result<IdxTensor> {
+///     let v = x.to_vec::<f64>()?;
+///     Ok(IdxTensor::from_dense(x.indices().to_vec(), vec![v[0], 2.0 * v[1], 3.0 * v[2]])?)
+/// };
+/// let options = GmresOptions { max_iter: 1, max_restarts: 10, ..Default::default() };
+/// let mut saved = None;
+/// let result = gmres_with_truncation_observed(apply_a, &b, &x0, &options, |_| Ok(()), |x, progress| {
+///     saved = Some((x.clone(), progress));
+///     if progress.restart == 1 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+/// })
+/// .unwrap();
+/// let (x, progress) = saved.unwrap();
+/// assert!(!result.converged);
+/// assert_eq!(result.iterations, 2);
+/// assert_eq!(result.residual_norm, progress.residual_norm);
+/// assert_eq!(result.solution.to_vec::<f64>().unwrap(), x.to_vec::<f64>().unwrap());
+/// ```
+pub fn gmres_with_truncation_observed<T, F, Tr, C>(
+    apply_a: F,
+    b: &T,
+    x0: &T,
+    options: &GmresOptions,
+    truncate: Tr,
+    on_restart: C,
+) -> std::result::Result<GmresResult<T>, KrylovError>
+where
+    T: TensorVectorSpace,
+    F: Fn(&T) -> Result<T>,
+    Tr: Fn(&mut T) -> Result<()>,
+    C: FnMut(&T, GmresProgress) -> ControlFlow<()>,
+{
+    gmres_with_truncation_observed_impl(apply_a, b, x0, options, truncate, on_restart)
         .map_err(KrylovError::from_anyhow_with_classification)
 }
 
@@ -2377,6 +2495,25 @@ where
     T: TensorVectorSpace,
     F: Fn(&T) -> Result<T>,
     Tr: Fn(&mut T) -> Result<()>,
+{
+    gmres_with_truncation_observed_impl(apply_a, b, x0, options, truncate, |_, _| {
+        ControlFlow::Continue(())
+    })
+}
+
+fn gmres_with_truncation_observed_impl<T, F, Tr, C>(
+    apply_a: F,
+    b: &T,
+    x0: &T,
+    options: &GmresOptions,
+    truncate: Tr,
+    mut on_restart: C,
+) -> Result<GmresResult<T>>
+where
+    T: TensorVectorSpace,
+    F: Fn(&T) -> Result<T>,
+    Tr: Fn(&mut T) -> Result<()>,
+    C: FnMut(&T, GmresProgress) -> ControlFlow<()>,
 {
     checked_krylov_capacity(options.max_iter, "gmres_with_truncation")?;
 
@@ -2399,10 +2536,10 @@ where
     let mut x = x0.clone();
     let mut total_iters = 0;
 
-    for _restart in 0..options.max_restarts {
+    for restart in 0..options.max_restarts {
         let ax = apply_a(&x)?;
         // Validate operator output on first restart
-        if _restart == 0 {
+        if restart == 0 {
             ax.validate()?;
         }
         let mut r = b.axpby(AnyScalar::new_real(1.0), &ax, AnyScalar::new_real(-1.0))?;
@@ -2413,7 +2550,7 @@ where
         if options.verbose {
             eprintln!(
                 "GMRES restart {}: initial residual = {:.6e}",
-                _restart, rel_res
+                restart, rel_res
             );
         }
 
@@ -2425,6 +2562,24 @@ where
                 residual_norm: rel_res,
                 converged: true,
             });
+        }
+
+        // `x` is the truncated update of the previous restart, and `rel_res`
+        // its truncated residual: report them before this restart starts.
+        if let Some(finished) = restart.checked_sub(1) {
+            let progress = GmresProgress {
+                restart: finished,
+                iterations: total_iters,
+                residual_norm: rel_res,
+            };
+            if on_restart(&x, progress).is_break() {
+                return Ok(GmresResult {
+                    solution: x,
+                    iterations: total_iters,
+                    residual_norm: rel_res,
+                    converged: false,
+                });
+            }
         }
 
         let mut v_basis: Vec<T> = krylov_workspace(
