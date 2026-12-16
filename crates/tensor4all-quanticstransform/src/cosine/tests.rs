@@ -141,16 +141,27 @@ fn cosine_pre_lu_and_post_lu_error_sources_r2_to_r8() {
             );
         }
 
-        // (b) Post-LU compression delta stays bounded by O(N^(1/2) * r * tol).
-        let scale = (1usize << r) as f64;
+        // (b) Post-LU compression delta stays strictly within options.tolerance
+        // relative to ||C_uncomp||_F across R = 2..=8.
+        let c_norm = frobenius_diff(&c_uncomp, &vec![0.0; c_uncomp.len()]);
         assert!(
-            delta_lu_1e14 < 1e-11 * scale.sqrt(),
-            "R={r}: delta_lu(1e-14) = {delta_lu_1e14:e}"
+            delta_lu_1e14 / c_norm <= opts_default.tolerance,
+            "R={r}: relative delta_lu(1e-14) = {:e} > {:e}",
+            delta_lu_1e14 / c_norm,
+            opts_default.tolerance
         );
         assert!(
-            delta_lu_1e10 < 1e-7 * scale.sqrt(),
-            "R={r}: delta_lu(1e-10) = {delta_lu_1e10:e}"
+            delta_lu_1e10 / c_norm <= opts_1e10.tolerance,
+            "R={r}: relative delta_lu(1e-10) = {:e} > {:e}",
+            delta_lu_1e10 / c_norm,
+            opts_1e10.tolerance
         );
+        if r == 8 {
+            assert!(
+                delta_lu_1e10 > 100.0 * delta_lu_1e14,
+                "R=8: expected tolerance=1e-10 to produce >100x larger delta than 1e-14 (got {delta_lu_1e10:e} vs {delta_lu_1e14:e})"
+            );
+        }
     }
 }
 

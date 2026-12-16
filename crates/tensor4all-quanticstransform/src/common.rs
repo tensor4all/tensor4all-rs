@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 use anyhow::Result;
+#[cfg(feature = "simplett-transforms")]
 use num_complex::Complex64;
 #[cfg(feature = "simplett-transforms")]
 use num_traits::One;

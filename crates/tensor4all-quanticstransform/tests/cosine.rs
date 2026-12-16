@@ -419,17 +419,33 @@ fn cosine_operator_multiaxis_grouped_reversed_nonmonotone_and_errors() {
             (qct.mpo().clone().norm().unwrap() - 3.0).abs() < 1e-10,
             "{name}: expected Frobenius norm 3.0"
         );
-        // Compare against 2D even state application via QFT.
+        // Compare against anisotropic per-axis periodic-even 4x4 state decoded from `layout`,
+        // so any bit or axis permutation fails immediately.
         let qct_in: Vec<DynIndex> = (0..4)
             .map(|node| qct.get_input_mapping(&node).unwrap().true_index.clone())
             .collect();
         let qft_in: Vec<DynIndex> = (0..4)
             .map(|node| qft.get_input_mapping(&node).unwrap().true_index.clone())
             .collect();
-        let ones_f64 = vec![1.0_f64; 16];
-        let ones_c64 = vec![Complex64::new(1.0, 0.0); 16];
+        let mut state_f64 = vec![0.0_f64; 16];
+        let mut state_c64 = vec![Complex64::new(0.0, 0.0); 16];
+        for flat in 0..16usize {
+            let mut m = [0usize; 2];
+            for (node, entry) in layout.iter().enumerate() {
+                if (flat >> node) & 1 != 0 {
+                    // Big-endian within each 2-bit axis: bit 0 is MSB (weight 2), bit 1 is LSB (weight 1).
+                    m[entry.axis] |= 1 << (1 - entry.bit);
+                }
+            }
+            let val =
+                (1.0 + 0.7 * (2.0 * PI * m[0] as f64 / 4.0).cos() + 0.3 * (PI * m[0] as f64).cos())
+                    * (1.0 - 0.4 * (2.0 * PI * m[1] as f64 / 4.0).cos()
+                        + 0.2 * (PI * m[1] as f64).cos());
+            state_f64[flat] = val;
+            state_c64[flat] = Complex64::new(val, 0.0);
+        }
         let s_qct = TreeTN::from_tensors(
-            vec![IdxTensor::from_dense(qct_in.clone(), ones_f64).unwrap()],
+            vec![IdxTensor::from_dense(qct_in.clone(), state_f64).unwrap()],
             vec![0usize],
         )
         .unwrap()
@@ -439,7 +455,7 @@ fn cosine_operator_multiaxis_grouped_reversed_nonmonotone_and_errors() {
         )
         .unwrap();
         let s_qft = TreeTN::from_tensors(
-            vec![IdxTensor::from_dense(qft_in.clone(), ones_c64).unwrap()],
+            vec![IdxTensor::from_dense(qft_in.clone(), state_c64).unwrap()],
             vec![0usize],
         )
         .unwrap()
