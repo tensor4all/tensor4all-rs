@@ -1,9 +1,12 @@
 //! Full patched Fourier lane validation on a two-dimensional Fermi surface.
 //! See `docs/experiments/issue-1680-fermi/protocol.md` for the fixed protocol.
 //!
-//! `prepare DIR R T [MERGE_CAP]` takes the strict sibling-merge bond threshold
-//! (default 17); a very large one merges the patches into one network, the
-//! unpatched input of the route comparison. `reference DIR SAMPLES` samples
+//! `prepare DIR R T [MERGE_CAP [MODEL]]` takes the strict sibling-merge bond
+//! threshold (default 17); a very large one merges the patches into one
+//! network, the unpatched input of the route comparison. `MODEL` picks the
+//! dispersion (`s0`, the default, `s0-shift`, `s1`, `s2` or `t0`; see
+//! [`Model`]) and is stored in the fixture metadata, which every later command
+//! reads; fixtures without it are `s0`. `reference DIR SAMPLES` samples
 //! output points once and stores, per point, the exact normalized DFT of the
 //! true function and of the fixture itself (dense, so small enough R only).
 //! `route DIR LANES ARM RTOL [SPLIT_DEPTH]` runs one route of the comparison
@@ -81,12 +84,91 @@ const APPLICATIONS: [&str; 4] = [
 ];
 const PI: f64 = std::f64::consts::PI;
 
-fn green(x: &[f64], temperature: f64) -> Complex64 {
-    Complex64::new(1.0, 0.0) / Complex64::new(2.0 * (x[0].cos() + x[1].cos()), PI * temperature)
+/// Generic offset of `Model::S0Shift`, 1/π and 1/e radians: not a dyadic
+/// fraction of 2π at any R.
+const SHIFT: [f64; 2] = [1.0 / PI, 0.367_879_441_171_442_3];
+
+/// Single-band dispersions of the Fermi-surface comparison,
+/// G(k) = 1 / (ε(k) − μ + iπT) on [0, 2π)². `S0` is the original fixture;
+/// the others test whether its results depend on a Fermi surface aligned with
+/// the dyadic grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Model {
+    /// Square lattice, nearest neighbour, μ = 0: a straight, nested Fermi
+    /// surface with its van Hove points on grid points.
+    S0,
+    /// `S0` at k + `SHIFT`: the same physics, not aligned with the grid.
+    S0Shift,
+    /// Square lattice, μ = −1: a curved Fermi surface.
+    S1,
+    /// Square lattice with next-nearest hopping, ε = 2(cos kx + cos ky)
+    /// − 1.2 cos kx cos ky (t' = −0.3), μ = 0: curved and not nested.
+    S2,
+    /// Triangular lattice in reduced coordinates,
+    /// ε = 2(cos k1 + cos k2 + cos(k1 + k2)), μ = 0.
+    T0,
 }
 
-fn grid_rms(temperature: f64) -> f64 {
+impl Model {
+    const ALL: [Model; 5] = [Model::S0, Model::S0Shift, Model::S1, Model::S2, Model::T0];
+
+    fn name(self) -> &'static str {
+        match self {
+            Model::S0 => "s0",
+            Model::S0Shift => "s0-shift",
+            Model::S1 => "s1",
+            Model::S2 => "s2",
+            Model::T0 => "t0",
+        }
+    }
+
+    fn parse(name: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|model| model.name() == name)
+            .ok_or_else(|| anyhow!("unknown model {name}"))
+    }
+
+    /// The model a fixture was built for; fixtures without one are `S0`.
+    fn of(metadata: &Value) -> Result<Self> {
+        metadata["model"]
+            .as_str()
+            .map_or(Ok(Model::S0), Self::parse)
+    }
+
+    /// ε(k) − μ.
+    fn energy(self, k: &[f64]) -> f64 {
+        let (x, y) = (k[0], k[1]);
+        match self {
+            Model::S0 => 2.0 * (x.cos() + y.cos()),
+            Model::S0Shift => 2.0 * ((x + SHIFT[0]).cos() + (y + SHIFT[1]).cos()),
+            Model::S1 => 2.0 * (x.cos() + y.cos()) + 1.0,
+            Model::S2 => 2.0 * (x.cos() + y.cos()) - 1.2 * x.cos() * y.cos(),
+            Model::T0 => 2.0 * (x.cos() + y.cos() + (x + y).cos()),
+        }
+    }
+}
+
+fn green(x: &[f64], model: Model, temperature: f64) -> Complex64 {
+    Complex64::new(1.0, 0.0) / Complex64::new(model.energy(x), PI * temperature)
+}
+
+/// RMS of |G| on a 2048 × 2048 grid, the scale of every relative error. `S0`
+/// keeps the separable sum the original fixtures were built with.
+fn grid_rms(model: Model, temperature: f64) -> f64 {
     let n = 2048;
+    if model != Model::S0 {
+        let omega = PI * temperature;
+        let step = 2.0 * PI / n as f64;
+        let mut squares = 0.0;
+        for i in 0..n {
+            for j in 0..n {
+                let energy = model.energy(&[step * i as f64, step * j as f64]);
+                squares += 1.0 / (energy * energy + omega * omega);
+            }
+        }
+        return (squares / (n * n) as f64).sqrt();
+    }
     let values: Vec<_> = (0..n)
         .map(|i| 2.0 * (2.0 * PI * i as f64 / n as f64).cos())
         .collect();
@@ -186,18 +268,21 @@ fn sample_error(
     partition: &PartitionedTreeTN<usize>,
     sites: &[DynIndex],
     bits: usize,
+    model: Model,
     temperature: f64,
     rms: f64,
 ) -> Result<f64> {
-    sample_error_with(partition, sites, bits, temperature, rms, 500, 1680)
+    sample_error_with(partition, sites, bits, model, temperature, rms, 500, 1680)
 }
 
 /// Relative RMS error against the true function at `npoints` random grid
 /// points drawn with `seed`; `bond_vs_r` draws the same points for seed 1497.
+#[allow(clippy::too_many_arguments)]
 fn sample_error_with(
     partition: &PartitionedTreeTN<usize>,
     sites: &[DynIndex],
     bits: usize,
+    model: Model,
     temperature: f64,
     rms: f64,
     npoints: usize,
@@ -220,6 +305,7 @@ fn sample_error_with(
                 2.0 * PI * x as f64 / n as f64,
                 2.0 * PI * y as f64 / n as f64,
             ],
+            model,
             temperature,
         ));
     }
@@ -235,7 +321,13 @@ fn sample_error_with(
     Ok((squared / npoints as f64).sqrt() / rms)
 }
 
-fn prepare(dir: &Path, bits: usize, temperature: f64, merge_cap: usize) -> Result<()> {
+fn prepare(
+    dir: &Path,
+    bits: usize,
+    temperature: f64,
+    merge_cap: usize,
+    model: Model,
+) -> Result<()> {
     ensure!(
         !dir.exists(),
         "fixture directory already exists: {}",
@@ -252,9 +344,12 @@ fn prepare(dir: &Path, bits: usize, temperature: f64, merge_cap: usize) -> Resul
             target.add_edge(&(node - 1), &node)?;
         }
     }
-    let rms = grid_rms(temperature);
+    let rms = grid_rms(model, temperature);
     let tau = RTOL * rms;
-    eprintln!("preparing R={bits}, T={temperature}, rms={rms:.9e}");
+    eprintln!(
+        "preparing {} R={bits}, T={temperature}, rms={rms:.9e}",
+        model.name()
+    );
     let cheb = interpolate_chebyshev_patches(
         &context,
         |points: ColMajorArrayRef<'_, f64>, _| {
@@ -264,7 +359,7 @@ fn prepare(dir: &Path, bits: usize, temperature: f64, merge_cap: usize) -> Resul
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|p| green(p, temperature))
+                    .map(|p| green(p, model, temperature))
                     .collect(),
             )
         },
@@ -304,7 +399,7 @@ fn prepare(dir: &Path, bits: usize, temperature: f64, merge_cap: usize) -> Resul
         &SiblingPatchMergeOptions::new(merge_cap).with_leaf_slack_share(LEAF_SHARE),
     )?;
     let partition = merged.partition;
-    let sample_rel_rms = sample_error(&partition, &sites, bits, temperature, rms)?;
+    let sample_rel_rms = sample_error(&partition, &sites, bits, model, temperature, rms)?;
     ensure!(
         sample_rel_rms <= RTOL,
         "sampled input relative RMS error {sample_rel_rms:e} exceeds {RTOL:e}"
@@ -353,7 +448,7 @@ fn prepare(dir: &Path, bits: usize, temperature: f64, merge_cap: usize) -> Resul
         );
     }
     let metadata = json!({
-        "bits": bits, "temperature": temperature, "degree": DEGREE, "rtol": RTOL, "merge_cap": merge_cap,
+        "model": model.name(), "bits": bits, "temperature": temperature, "degree": DEGREE, "rtol": RTOL, "merge_cap": merge_cap,
         "rms_quadrature": rms, "tau": tau, "raw_chebyshev_patches": raw_count,
         "patches": patches.len(), "depth_range": [depth_range.0, depth_range.1],
         "bond_range": [bond_range.0, bond_range.1], "sample_count": 500,
@@ -416,8 +511,10 @@ fn recompress(dir: &Path, rtol: f64, out: Option<&Path>) -> Result<()> {
     let temperature = metadata["temperature"]
         .as_f64()
         .context("missing temperature")?;
-    let rms = grid_rms(temperature);
-    let before_error = sample_error_with(&state, &sites, bits, temperature, rms, 4000, 1497)?;
+    let model = Model::of(&metadata)?;
+    let rms = grid_rms(model, temperature);
+    let before_error =
+        sample_error_with(&state, &sites, bits, model, temperature, rms, 4000, 1497)?;
     // Site dimension 2 on every node of the chain.
     let params = |bonds: &[usize]| -> usize {
         (0..=bonds.len())
@@ -453,7 +550,16 @@ fn recompress(dir: &Path, rtol: f64, out: Option<&Path>) -> Result<()> {
         save_recompressed(out, &patches, &sites, &metadata, rtol)?;
     }
     let partition = PartitionedTreeTN::from_subdomains(patches)?;
-    let after_error = sample_error_with(&partition, &sites, bits, temperature, rms, 4000, 1497)?;
+    let after_error = sample_error_with(
+        &partition,
+        &sites,
+        bits,
+        model,
+        temperature,
+        rms,
+        4000,
+        1497,
+    )?;
     let total = |key: &str| rows.iter().filter_map(|row| row[key].as_u64()).sum::<u64>();
     let largest = |key: &str| rows.iter().filter_map(|row| row[key].as_u64()).max();
     println!(
@@ -516,7 +622,15 @@ fn save_recompressed(
     let temperature = source["temperature"]
         .as_f64()
         .context("missing temperature")?;
-    let error = sample_error(&partition, sites, bits, temperature, grid_rms(temperature))?;
+    let model = Model::of(source)?;
+    let error = sample_error(
+        &partition,
+        sites,
+        bits,
+        model,
+        temperature,
+        grid_rms(model, temperature),
+    )?;
     object.insert("norm".into(), json!(partition.norm()?));
     object.insert("sample_relative_rms_error".into(), json!(error));
     fs::write(
@@ -538,7 +652,14 @@ fn validate_fixture(dir: &Path) -> Result<()> {
         .context("missing sampled error")?;
     let expected_norm = metadata["norm"].as_f64().context("missing norm")?;
     let norm = state.norm()?;
-    let error = sample_error(&state, &sites, bits, temperature, rms)?;
+    let error = sample_error(
+        &state,
+        &sites,
+        bits,
+        Model::of(&metadata)?,
+        temperature,
+        rms,
+    )?;
     ensure!(
         (norm - expected_norm).abs() <= 1e-12 * expected_norm.max(1.0),
         "fixture norm changed after round trip"
@@ -768,6 +889,7 @@ fn reference(dir: &Path, samples: usize) -> Result<()> {
         .as_f64()
         .context("missing temperature")?;
     ensure!(bits <= 13, "the dense reference needs R <= 13");
+    let model = Model::of(&metadata)?;
     let size = 1usize << bits;
     let start = Instant::now();
     let mut exact: Vec<Complex64> = (0..size * size)
@@ -777,6 +899,7 @@ fn reference(dir: &Path, samples: usize) -> Result<()> {
                     2.0 * PI * (i / size) as f64 / size as f64,
                     2.0 * PI * (i % size) as f64 / size as f64,
                 ],
+                model,
                 temperature,
             )
         })
@@ -1089,6 +1212,7 @@ fn route(
     if let Some(object) = extra.as_object_mut() {
         object.insert("bits".into(), json!(bits));
         object.insert("temperature".into(), metadata["temperature"].clone());
+        object.insert("model".into(), json!(Model::of(&metadata)?.name()));
         object.insert("input".into(), json!({"patches": state.len(), "max_bond": state.values().map(SubDomainTreeTN::max_bond_dim).max()}));
         object.insert("arm".into(), json!(arm));
         object.insert("lanes".into(), json!(lanes_count));
@@ -1107,8 +1231,9 @@ fn route(
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [command, dir, bits, temperature] if command == "prepare" => prepare(Path::new(dir), bits.parse()?, temperature.parse()?, 17),
-        [command, dir, bits, temperature, cap] if command == "prepare" => prepare(Path::new(dir), bits.parse()?, temperature.parse()?, cap.parse()?),
+        [command, dir, bits, temperature] if command == "prepare" => prepare(Path::new(dir), bits.parse()?, temperature.parse()?, 17, Model::S0),
+        [command, dir, bits, temperature, cap] if command == "prepare" => prepare(Path::new(dir), bits.parse()?, temperature.parse()?, cap.parse()?, Model::S0),
+        [command, dir, bits, temperature, cap, model] if command == "prepare" => prepare(Path::new(dir), bits.parse()?, temperature.parse()?, cap.parse()?, Model::parse(model)?),
         [command, dir, samples] if command == "reference" => reference(Path::new(dir), samples.parse()?),
         [command, dir, lanes, arm, rtol] if command == "route" => route(Path::new(dir), lanes.parse()?, arm, rtol.parse()?, None),
         [command, dir, lanes, arm, rtol, split] if command == "route" => route(Path::new(dir), lanes.parse()?, arm, rtol.parse()?, Some(split.parse()?)),
@@ -1121,6 +1246,6 @@ fn main() -> Result<()> {
         [command, dir, lanes, mode, application, signature] if command == "bench" && APPLICATIONS.contains(&application.as_str()) => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), None),
         [command, dir, lanes, mode, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), Some(split.parse()?)),
         [command, dir, lanes, mode, application, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), Some(split.parse()?)),
-        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T [MERGE_CAP] | validate DIR | reference DIR SAMPLES | route DIR LANES unpatched-src|src-each|adaptive|uniform RTOL [SPLIT_DEPTH] | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric|isometric-defect|isometric-measured] SIGNATURE [SPLIT_DEPTH]")),
+        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T [MERGE_CAP [s0|s0-shift|s1|s2|t0]] | validate DIR | recompress DIR RTOL [OUT] | reference DIR SAMPLES | route DIR LANES unpatched-src|src-each|adaptive|uniform RTOL [SPLIT_DEPTH] | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric|isometric-defect|isometric-measured] SIGNATURE [SPLIT_DEPTH]")),
     }
 }
