@@ -291,114 +291,6 @@ fn three_node_chain() -> (TreeTN<IdxTensor, usize>, Vec<DynIndex>) {
 }
 
 #[test]
-fn component_cost_index_counts_unique_directed_components() {
-    let (tree, indices) = three_node_chain();
-    let values = vec![0, 0, 0, 0, 1, 1, 1, 1, 1];
-    let shape = [3, 3];
-    let points = ColMajorArrayRef::new(&values, &shape).unwrap();
-
-    let cost_index = ComponentCostIndex::new(&tree, &indices, points).unwrap();
-
-    assert_eq!(cost_index.component_count(&(0, 1)).unwrap(), 2);
-    assert_eq!(cost_index.component_count(&(1, 0)).unwrap(), 2);
-    assert_eq!(cost_index.component_count(&(1, 2)).unwrap(), 3);
-    assert_eq!(cost_index.component_count(&(2, 1)).unwrap(), 2);
-    assert_eq!(cost_index.center_cost(&0).unwrap(), 2);
-    assert_eq!(cost_index.center_cost(&1).unwrap(), 4);
-    assert_eq!(cost_index.center_cost(&2).unwrap(), 3);
-}
-
-#[test]
-fn component_cost_index_rejects_wrong_batch_row_count() {
-    let (tree, indices) = three_node_chain();
-    let values = vec![0, 1, 1, 0];
-    let shape = [2, 2];
-    let points = ColMajorArrayRef::new(&values, &shape).unwrap();
-
-    let err = ComponentCostIndex::new(&tree, &indices, points)
-        .err()
-        .unwrap();
-    assert!(err.to_string().contains("row count"));
-}
-
-#[test]
-fn greedy_center_search_descends_to_lower_cost_neighbor() {
-    let cost_index = ComponentCostIndex::from_parts_for_test(
-        HashMap::from_iter([(0, vec![1]), (1, vec![0, 2]), (2, vec![1, 3]), (3, vec![2])]),
-        HashMap::from_iter([(0, 40), (1, 20), (2, 10), (3, 15)]),
-    );
-
-    let result = GreedyCenterSearch::<usize>::default()
-        .search(&cost_index, &[0])
-        .unwrap();
-
-    assert_eq!(result.center, 2);
-    assert_eq!(result.cost, 10);
-    assert_eq!(result.path, vec![0, 1, 2]);
-}
-
-#[test]
-fn greedy_center_search_uses_best_of_multiple_starts() {
-    let cost_index = ComponentCostIndex::from_parts_for_test(
-        HashMap::from_iter([
-            ("a", vec!["b"]),
-            ("b", vec!["a", "c"]),
-            ("c", vec!["b", "d"]),
-            ("d", vec!["c"]),
-        ]),
-        HashMap::from_iter([("a", 8), ("b", 6), ("c", 5), ("d", 2)]),
-    );
-
-    let result = GreedyCenterSearch::<&str>::with_max_steps(Some(1))
-        .search(&cost_index, &["a", "d"])
-        .unwrap();
-
-    assert_eq!(result.center, "d");
-    assert_eq!(result.cost, 2);
-}
-
-#[test]
-fn cached_evaluator_selects_greedy_center_when_center_is_not_fixed() {
-    let (tree, indices) = three_node_chain();
-    let values = vec![0, 0, 0, 0, 1, 1, 1, 1, 1];
-    let shape = [3, 3];
-    let points = ColMajorArrayRef::new(&values, &shape).unwrap();
-
-    let expected = tree.evaluate(&indices, points).unwrap();
-    let mut evaluator = TreeTNCachedEvaluator::new(
-        &tree,
-        &indices,
-        CachedEvaluatorOptions {
-            initial_centers: vec![1],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    let actual = evaluator.evaluate_batched(points).unwrap();
-
-    assert_eq!(evaluator.center(), Some(&0));
-    assert_scalars_close(&actual, &expected);
-}
-
-#[test]
-fn cached_evaluator_rejects_unknown_initial_center() {
-    let (tree, indices) = three_node_chain();
-    let err = TreeTNCachedEvaluator::new(
-        &tree,
-        &indices,
-        CachedEvaluatorOptions {
-            initial_centers: vec![99],
-            ..Default::default()
-        },
-    )
-    .err()
-    .unwrap();
-
-    assert!(err.to_string().contains("initial center"));
-}
-
-#[test]
 fn cached_evaluator_computes_one_environment_per_unique_subtree_assignment() {
     let (tree, indices) = three_node_chain();
     let values = vec![0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 1, 1];
@@ -476,4 +368,62 @@ fn cached_evaluator_batches_directed_messages() {
 
     assert_scalars_close(&actual, &expected);
     assert!(stats.batched_message_contract_count < stats.directed_message_count);
+}
+
+/// [AI Supplied] #1835: on a strided plane over many chunks, the per-point
+/// centre contraction of any node costs more than the messages of an edge cut
+/// on the slow coordinate's chain, whose two sides are warm after the first
+/// rows. The automatic choice must take that cut, deterministically, and keep
+/// the values of the node-centre route.
+#[test]
+fn automatic_centre_takes_an_edge_cut_on_a_strided_plane() {
+    let (tree, indices) = quantics_comb(8, 32);
+    let values = quantics_plane(8, 32);
+    let shape = [indices.len(), values.len() / indices.len()];
+    let points = ColMajorArrayRef::new(&values, &shape).unwrap();
+    let options = || CachedEvaluatorOptions {
+        max_batch_points: Some(8),
+        ..Default::default()
+    };
+    let mut pinned = TreeTNCachedEvaluator::new(
+        &tree,
+        &indices,
+        CachedEvaluatorOptions {
+            center: Some(24),
+            ..options()
+        },
+    )
+    .unwrap();
+    let expected = pinned.evaluate_batched(points).unwrap();
+
+    let mut automatic = TreeTNCachedEvaluator::new(&tree, &indices, options()).unwrap();
+    let actual = automatic.evaluate_batched(points).unwrap();
+    let chosen = automatic.center().copied();
+    let cut_visits = automatic.stats_for_test().warm_edge_cut_assembly_visits;
+
+    let mut again = TreeTNCachedEvaluator::new(&tree, &indices, options()).unwrap();
+    again.evaluate_batched(points).unwrap();
+
+    assert!(
+        chosen.is_some_and(|node| node % 3 == 1 && node < 24),
+        "automatic centre {chosen:?} is not on the slow coordinate's chain"
+    );
+    assert!(
+        cut_visits > 0,
+        "automatic centre {chosen:?} did not take the edge-cut route"
+    );
+    assert_eq!(again.center().copied(), chosen);
+    let scale = expected
+        .iter()
+        .map(|value| value.real().hypot(value.imag()))
+        .fold(0.0, f64::max);
+    let worst = actual
+        .iter()
+        .zip(&expected)
+        .map(|(a, e)| (a.real() - e.real()).hypot(a.imag() - e.imag()))
+        .fold(0.0, f64::max);
+    assert!(
+        worst <= 1.0e-14 * scale,
+        "max |diff| {worst:e} against max |f| {scale:e}"
+    );
 }

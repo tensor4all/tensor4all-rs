@@ -130,7 +130,6 @@ pub use treetn::{
     CandidateEntries,
     CandidateInputError,
     CandidateSide,
-    CenterSearchResult,
     DensityMatrixSumResult,
     EvaluatedScalarKindMismatch,
     EvaluationHint,
@@ -139,7 +138,6 @@ pub use treetn::{
     FitSumResult,
     FitTruncation,
     // Core type
-    GreedyCenterSearch,
     LocalUpdateStep,
     LocalUpdateSweepPlan,
     LocalUpdater,
