@@ -1,0 +1,1 @@
+- `tensor4all-quanticstransform`: add native real `f64` periodic symmetric Quantics Cosine Transform constructors `CosineOptions`, `quantics_cosine_operator`, and `quantics_cosine_operator_multiaxis` (#1831)
