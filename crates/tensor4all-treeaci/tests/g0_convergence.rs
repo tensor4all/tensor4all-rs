@@ -68,7 +68,7 @@ fn low_temperature_g0_full_grid() -> g0::TestResult<()> {
 /// recorded residuals had seen. The stop now re-measures those residuals on
 /// the current output and the current local matrices. Seed 1 is the run the
 /// diagnosis traced (on `main` before #1450 it stopped after pass 3 at 4.73;
-/// since #1450 it no longer reaches that state). Seed 50 (cttn) and seed 16
+/// since #1450 it no longer reaches that state). Seed 93 (cttn) and seed 16
 /// (swap) reach it on the current code: the re-measured pass-3 residual is
 /// the wrong plane's error, the stop is refused, and pass 4 converges.
 #[test]
@@ -78,7 +78,7 @@ fn one_pass_stop_rereads_residuals_the_later_commits_made_stale() -> g0::TestRes
     // dense error of the returned tree)
     let cases: [(&str, u64, Option<f64>, f64); 3] = [
         ("cttn", 1, None, 9.450715517665529e-4),
-        ("cttn", 50, Some(4.730515133088), 9.450715517665529e-4),
+        ("cttn", 93, Some(4.730515133088), 9.450715517665529e-4),
         ("swap", 16, Some(4.730515133088), 6.017484583886214e-4),
     ];
     for (mode, seed, refused, dense_error) in cases {
