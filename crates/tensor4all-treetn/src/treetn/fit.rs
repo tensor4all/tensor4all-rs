@@ -1003,8 +1003,8 @@ where
         svd_policy: Option<SvdTruncationPolicy>,
     ) -> Self {
         Self {
-            tn_a,
-            tn_b,
+            tn_a: tn_a.sim_internal_inds(),
+            tn_b: tn_b.sim_internal_inds(),
             envs: FitEnvironment::new(),
             max_bond_dim,
             svd_policy,
@@ -2336,6 +2336,10 @@ where
     if !tn_a.same_topology(tn_b) || !tn_a.same_topology(tn_c) {
         anyhow::bail!("fit target overlap requires matching tree topologies");
     }
+    let tn_a = tn_a.sim_internal_inds();
+    let tn_b = tn_b.sim_internal_inds();
+    let tn_a = &tn_a;
+    let tn_b = &tn_b;
     let network = tn_c.site_index_network();
     let root = tn_c
         .node_names()
