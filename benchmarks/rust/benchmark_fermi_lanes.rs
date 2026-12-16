@@ -410,7 +410,7 @@ fn load_fixture(dir: &Path) -> Result<(PartitionedTreeTN<usize>, Vec<DynIndex>, 
 /// `bond_vs_r` compresses) and prints the bonds, parameter counts and the
 /// sampled error before and after. It checks whether a merge-built fixture is
 /// optimally compressed.
-fn recompress(dir: &Path, rtol: f64) -> Result<()> {
+fn recompress(dir: &Path, rtol: f64, out: Option<&Path>) -> Result<()> {
     let (state, sites, metadata) = load_fixture(dir)?;
     let bits = metadata["bits"].as_u64().context("missing bits")? as usize;
     let temperature = metadata["temperature"]
@@ -449,6 +449,9 @@ fn recompress(dir: &Path, rtol: f64) -> Result<()> {
         patches.push(SubDomainTreeTN::new(tree, projector.clone())?);
     }
     let seconds = start.elapsed().as_secs_f64();
+    if let Some(out) = out {
+        save_recompressed(out, &patches, &sites, &metadata, rtol)?;
+    }
     let partition = PartitionedTreeTN::from_subdomains(patches)?;
     let after_error = sample_error_with(&partition, &sites, bits, temperature, rms, 4000, 1497)?;
     let total = |key: &str| rows.iter().filter_map(|row| row[key].as_u64()).sum::<u64>();
@@ -464,6 +467,62 @@ fn recompress(dir: &Path, rtol: f64) -> Result<()> {
             "per_patch": rows,
         })
     );
+    Ok(())
+}
+
+/// Writes recompressed patches as a fixture `load_fixture` reads, keeping the
+/// source metadata and recording the recompression tolerance.
+fn save_recompressed(
+    out: &Path,
+    patches: &[SubDomainTreeTN<usize>],
+    sites: &[DynIndex],
+    source: &Value,
+    rtol: f64,
+) -> Result<()> {
+    ensure!(
+        !out.exists(),
+        "output directory already exists: {}",
+        out.display()
+    );
+    fs::create_dir_all(out)?;
+    let tensor_file = out.join("patches.h5");
+    let tensor_path = tensor_file.to_str().context("non-UTF8 fixture path")?;
+    let mut projectors = Vec::with_capacity(patches.len());
+    for (i, patch) in patches.iter().enumerate() {
+        let name = format!("patch_{i}");
+        if i == 0 {
+            save_treetn(tensor_path, &name, patch.data())?;
+        } else {
+            append_treetn(tensor_path, &name, patch.data())?;
+        }
+        projectors.push(
+            sites
+                .iter()
+                .map(|site| patch.projector().get(site))
+                .collect::<Vec<_>>(),
+        );
+    }
+    let bonds = patches.iter().map(|patch| patch.max_bond_dim());
+    let bond_range = bonds.fold((usize::MAX, 0), |(lo, hi), d| (lo.min(d), hi.max(d)));
+    let mut metadata = source.clone();
+    let object = metadata
+        .as_object_mut()
+        .context("metadata is not an object")?;
+    object.insert("projectors".into(), json!(projectors));
+    object.insert("bond_range".into(), json!([bond_range.0, bond_range.1]));
+    object.insert("recompressed_rtol".into(), json!(rtol));
+    let partition = PartitionedTreeTN::from_subdomains(patches.to_vec())?;
+    let bits = source["bits"].as_u64().context("missing bits")? as usize;
+    let temperature = source["temperature"]
+        .as_f64()
+        .context("missing temperature")?;
+    let error = sample_error(&partition, sites, bits, temperature, grid_rms(temperature))?;
+    object.insert("norm".into(), json!(partition.norm()?));
+    object.insert("sample_relative_rms_error".into(), json!(error));
+    fs::write(
+        out.join("metadata.json"),
+        serde_json::to_vec_pretty(&metadata)?,
+    )?;
     Ok(())
 }
 
@@ -1054,7 +1113,8 @@ fn main() -> Result<()> {
         [command, dir, lanes, arm, rtol] if command == "route" => route(Path::new(dir), lanes.parse()?, arm, rtol.parse()?, None),
         [command, dir, lanes, arm, rtol, split] if command == "route" => route(Path::new(dir), lanes.parse()?, arm, rtol.parse()?, Some(split.parse()?)),
         [command, dir] if command == "validate" => validate_fixture(Path::new(dir)),
-        [command, dir, rtol] if command == "recompress" => recompress(Path::new(dir), rtol.parse()?),
+        [command, dir, rtol] if command == "recompress" => recompress(Path::new(dir), rtol.parse()?, None),
+        [command, dir, rtol, out] if command == "recompress" => recompress(Path::new(dir), rtol.parse()?, Some(Path::new(out))),
         // The application is optional before SIGNATURE and `[SPLIT_DEPTH]`
         // after it; six arguments are told apart by the fifth.
         [command, dir, lanes, mode, signature] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), None),
