@@ -2400,6 +2400,7 @@ where
 /// assert_eq!(seen.iter().map(|p| p.iterations).collect::<Vec<_>>(), vec![1, 2, 3]);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct GmresProgress {
     /// Index, from 0, of the restart that has just finished.
     pub restart: usize,
@@ -2409,7 +2410,10 @@ pub struct GmresProgress {
     pub iterations: usize,
 
     /// Relative norm `|truncate(b - A x)| / |b|` of the truncated residual of
-    /// the iterate: the quantity the solver compares with `options.rtol`.
+    /// the iterate, computed at the restart boundary: the quantity the
+    /// solver's restart-boundary check compares with `options.rtol`. Inside a
+    /// restart with `check_true_residual: true`, convergence is instead
+    /// confirmed on the truncated true residual of the updated iterate.
     pub residual_norm: f64,
 }
 

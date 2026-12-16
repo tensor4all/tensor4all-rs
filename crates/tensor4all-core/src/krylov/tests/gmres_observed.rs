@@ -97,7 +97,7 @@ fn observed_gmres_break_after_restart_k_returns_that_iterate() {
         ControlFlow::Continue(())
     })
     .unwrap();
-    assert!(seen.len() >= 4, "only {} restarts observed", seen.len());
+    assert_eq!(seen.len(), 25);
     for (restart, (_, progress)) in seen.iter().enumerate() {
         assert_eq!(progress.restart, restart);
         assert_eq!(progress.iterations, restart + 1);
@@ -141,4 +141,53 @@ fn observed_gmres_break_after_restart_k_returns_that_iterate() {
             "k = {k}"
         );
     }
+}
+
+#[test]
+fn observed_gmres_break_after_a_false_convergence_returns_the_mid_restart_iterate() {
+    // A = diag(1, 1e8): with `check_true_residual` the Arnoldi estimate passes
+    // `rtol` at the second iteration while the true residual does not, so the
+    // first restart ends early on the false-convergence path, after 2 <
+    // `max_iter` iterations, and the second restart starts from the iterate
+    // updated inside the first one rather than at the end of the cycle. The
+    // second restart then converges.
+    let idx = DynIndex::new_dyn(2);
+    let b = make_vector_with_index(vec![1.0, 1.0], &idx);
+    let x0 = make_vector_with_index(vec![0.0, 0.0], &idx);
+    let diag = [1.0, 1e8];
+    let apply_a = |x: &IdxTensor| scale_vector_f64(x, &diag);
+    let no_op = |_: &mut IdxTensor| -> Result<()> { Ok(()) };
+    let options = GmresOptions {
+        max_iter: 5,
+        rtol: 1e-12,
+        max_restarts: 4,
+        verbose: false,
+        check_true_residual: true,
+    };
+
+    let mut seen: Vec<(IdxTensor, GmresProgress)> = Vec::new();
+    let plain = gmres_with_truncation_observed(apply_a, &b, &x0, &options, no_op, |x, progress| {
+        seen.push((x.clone(), progress));
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert!(plain.converged);
+    assert_eq!(plain.iterations, 4);
+    assert_eq!(seen.len(), 1);
+    let (iterate, progress) = &seen[0];
+    assert_eq!(progress.restart, 0);
+    assert_eq!(progress.iterations, 2);
+    assert!(progress.residual_norm >= options.rtol);
+
+    let stopped = gmres_with_truncation_observed(apply_a, &b, &x0, &options, no_op, |_, _| {
+        ControlFlow::Break(())
+    })
+    .unwrap();
+    assert!(!stopped.converged);
+    assert_eq!(bits(&stopped.solution), bits(iterate));
+    assert_eq!(stopped.iterations, 2);
+    assert_eq!(
+        stopped.residual_norm.to_bits(),
+        progress.residual_norm.to_bits()
+    );
 }
