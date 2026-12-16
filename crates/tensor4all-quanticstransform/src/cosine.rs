@@ -10,7 +10,10 @@
 
 use anyhow::Result;
 use num_complex::Complex64;
-use tensor4all_core::{compress_chain_lu_observed, ChainLuOptions, ColMajorArray};
+use tensor4all_core::{
+    compress_chain_lu_observed, compress_chain_lu_on_session_observed, ChainLuOptions,
+    ColMajorArray,
+};
 
 use crate::common::{
     binary_cores_to_operator, checked_allocation_len, try_vec_with_capacity, QuanticsOperator,
@@ -55,10 +58,12 @@ pub(crate) fn zero_cosine_core(
 ///
 /// Because `Re(.)` is a contraction in operator 2-norm on real inputs
 /// (`||(Re(F̃_R) - Re(F_R)) x||_2 <= ||(F̃_R - F_R) x||_2`), the uncompressed
-/// complex Chen–Lindsey interpolation bound transfers without weakening to the
-/// uncompressed real block cores `Re(F̃_R)`. Real `f64` rank-revealing LU
-/// compression (`tolerance` and optional `max_bond_dim`) then adds the
-/// standard second-stage compression tolerance on top.
+/// complex Chen–Lindsey interpolation bound (as certified for the complex QFT
+/// by `fourier_operator_error_bound` when the `partitioned` feature is enabled)
+/// transfers without weakening to the uncompressed real block cores `Re(F̃_R)`.
+/// Real `f64` rank-revealing LU compression (`ChainLuOptions` driven by
+/// `tolerance` and optional `max_bond_dim`) then adds the standard second-stage
+/// compression tolerance on top.
 ///
 /// | Field | Default | Meaning |
 /// |-------|---------|---------|
@@ -136,7 +141,8 @@ impl CosineOptions {
 ///
 /// Constructs the periodic symmetric discrete cosine transform
 /// `C_{r, m} = cos(2 * pi * r * m / 2^R)` (scaled by `2^{-R/2}` when
-/// `options.normalize` is `true`) as a real `f64` matrix product operator.
+/// `options.normalize` is `true`) as a state-free real `f64` matrix product
+/// operator.
 ///
 /// # Mathematical assumptions and error bound
 ///
@@ -148,10 +154,11 @@ impl CosineOptions {
 /// Raw real cores are formed from the Chen–Lindsey complex cores `F̃_R` via the
 /// exact `2 x 2` real block ring homomorphism `phi(R + i I) = [[R, -I], [I, R]]`,
 /// giving `Re(F̃_R)` identically. Since `||(Re(F̃_R) - Re(F_R)) x||_2 <= ||(F̃_R - F_R) x||_2`
-/// for real `x`, the complex Chen–Lindsey operator-norm bound is not weakened
-/// by taking `Re(F̃_R)`. Subsequent `f64` rank-revealing LU compression
-/// (`options.tolerance`) adds the standard second-stage compression tolerance
-/// on top.
+/// for real `x`, the complex Chen–Lindsey operator-norm bound (as certified for
+/// the complex QFT by `fourier_operator_error_bound` when the `partitioned`
+/// feature is enabled) is not weakened by taking `Re(F̃_R)`. Subsequent `f64`
+/// rank-revealing LU compression (`options.tolerance`) adds the standard
+/// second-stage compression tolerance on top.
 ///
 /// # Index ordering
 ///
@@ -175,9 +182,17 @@ impl CosineOptions {
 /// # Examples
 /// ```
 /// use tensor4all_quanticstransform::{quantics_cosine_operator, CosineOptions};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let op = quantics_cosine_operator(4, CosineOptions::default())?;
 /// assert_eq!(op.mpo().node_count(), 4);
-/// # Ok::<(), tensor4all_quanticstransform::QuanticsTransformError>(())
+/// // Normalized 16-by-16 periodic cosine transform has Frobenius norm sqrt(2^3 + 1) = 3.0.
+/// assert!((op.mpo().clone().norm()? - 3.0).abs() < 1e-10);
+/// for node in 0..4 {
+///     let idx = op.mpo().node_index(&node).unwrap();
+///     assert!(op.mpo().tensor(idx).unwrap().is_f64());
+/// }
+/// # Ok(())
+/// # }
 /// ```
 pub fn quantics_cosine_operator(
     r: usize,
@@ -186,7 +201,40 @@ pub fn quantics_cosine_operator(
     binary_cores_to_operator(&cosine_cores(r, &options)?, &quantics_fourier_layout(r))
 }
 
+#[cfg(feature = "partitioned")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by Slice 2 patched cosine front ends")
+)]
+pub(crate) fn quantics_cosine_operator_on_session(
+    r: usize,
+    options: CosineOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<QuanticsOperator, QuanticsTransformError> {
+    binary_cores_to_operator(
+        &cosine_cores_on_session(r, &options, session)?,
+        &quantics_fourier_layout(r),
+    )
+}
+
 pub(crate) fn cosine_cores(
+    r: usize,
+    options: &CosineOptions,
+) -> std::result::Result<Vec<ColMajorArray<f64>>, QuanticsTransformError> {
+    cosine_cores_with(r, options, None)
+}
+
+#[cfg(feature = "partitioned")]
+pub(crate) fn cosine_cores_on_session(
+    r: usize,
+    options: &CosineOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<Vec<ColMajorArray<f64>>, QuanticsTransformError> {
+    cosine_cores_with(r, options, Some(session))
+}
+
+#[cfg(test)]
+pub(crate) fn uncompressed_cosine_cores(
     r: usize,
     options: &CosineOptions,
 ) -> std::result::Result<Vec<ColMajorArray<f64>>, QuanticsTransformError> {
@@ -194,7 +242,22 @@ pub(crate) fn cosine_cores(
     let fourier_opts = options.to_fourier_options();
     let complex_cores = raw_fourier_cores(r, &fourier_opts)?;
     let mut cores = real_part_mpo_cores(&complex_cores)?;
-    compress_cosine_cores(&mut cores, options)?;
+    if options.normalize {
+        normalize_cosine_cores(&mut cores);
+    }
+    Ok(cores)
+}
+
+fn cosine_cores_with(
+    r: usize,
+    options: &CosineOptions,
+    session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
+) -> std::result::Result<Vec<ColMajorArray<f64>>, QuanticsTransformError> {
+    options.validate()?;
+    let fourier_opts = options.to_fourier_options();
+    let complex_cores = raw_fourier_cores(r, &fourier_opts)?;
+    let mut cores = real_part_mpo_cores(&complex_cores)?;
+    compress_cosine_cores(&mut cores, options, session)?;
     if options.normalize {
         normalize_cosine_cores(&mut cores);
     }
@@ -216,7 +279,6 @@ fn real_part_mpo_cores(
         let src = core.data();
 
         if j == 0 {
-            // First core: [R_0, -I_0] of shape [1, 4, 2 * d_r].
             let out_r = d_r
                 .checked_mul(2)
                 .ok_or_else(|| anyhow::anyhow!("Cosine first core bond dimension overflows"))?;
@@ -231,7 +293,6 @@ fn real_part_mpo_cores(
             }
             real_cores.push(out);
         } else if j + 1 == n {
-            // Last core: [R_{n-1}; I_{n-1}] of shape [2 * d_l, 4, 1].
             let out_l = d_l
                 .checked_mul(2)
                 .ok_or_else(|| anyhow::anyhow!("Cosine last core bond dimension overflows"))?;
@@ -246,7 +307,6 @@ fn real_part_mpo_cores(
             }
             real_cores.push(out);
         } else {
-            // Bulk core: [[R_j, -I_j], [I_j, R_j]] of shape [2 * d_l, 4, 2 * d_r].
             let out_l = d_l
                 .checked_mul(2)
                 .ok_or_else(|| anyhow::anyhow!("Cosine bulk core left bond overflows"))?;
@@ -285,6 +345,7 @@ fn normalize_cosine_cores(cores: &mut [ColMajorArray<f64>]) {
 fn compress_cosine_cores(
     cores: &mut [ColMajorArray<f64>],
     options: &CosineOptions,
+    session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
 ) -> std::result::Result<(), QuanticsTransformError> {
     let compression = ChainLuOptions {
         tolerance: options.tolerance,
@@ -292,7 +353,18 @@ fn compress_cosine_cores(
         normalize_error: true,
         ..ChainLuOptions::default()
     };
-    compress_chain_lu_observed(cores, &compression, |_| {})
-        .map_err(|err| anyhow::Error::new(err).context("Cosine MPO compression failed"))?;
+    match session {
+        Some(session) => {
+            compress_chain_lu_on_session_observed(session, cores, &compression, |_| {})
+                .map_err(|err| anyhow::Error::new(err).context("Cosine MPO compression failed"))?;
+        }
+        None => {
+            compress_chain_lu_observed(cores, &compression, |_| {})
+                .map_err(|err| anyhow::Error::new(err).context("Cosine MPO compression failed"))?;
+        }
+    }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

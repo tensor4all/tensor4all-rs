@@ -21,6 +21,7 @@
 //! ## Available Transformations
 //!
 //! - **Fourier Transform**: Quantics Fourier Transform (QFT)
+//! - **Cosine Transform**: Native real `f64` periodic symmetric Quantics Cosine Transform (QCT)
 //!
 //! The default `simplett-transforms` feature provides the following operators.
 //!
