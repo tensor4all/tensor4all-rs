@@ -38,9 +38,10 @@ mod weights {
     pub(super) const CENTRE: f64 = 3.6;
 }
 
-/// Points of the spread sample that estimates each edge's distinct keys: a
-/// quarter of the batch, within these bounds, so that the sample costs a
-/// fraction of one pass over the batch.
+/// Bounds on the points of the spread sample that estimates each edge's
+/// distinct keys: a quarter of the batch, raised to at least 512 and capped at
+/// 2048, so that a large batch's sample costs a fraction of one pass over it.
+/// A batch no larger than the clamped size is sampled whole.
 const SPREAD_SAMPLE_POINTS: std::ops::RangeInclusive<usize> = 512..=2048;
 
 /// The automatic centre: a node and whether it is read through its edge cut.
@@ -48,6 +49,9 @@ const SPREAD_SAMPLE_POINTS: std::ops::RangeInclusive<usize> = 512..=2048;
 pub(super) struct CentreChoice<V> {
     pub(super) node: V,
     pub(super) edge_cut: bool,
+    /// Every candidate's predicted message cache exceeded the budget, so the
+    /// cheapest one was taken anyway and its messages will be evicted.
+    pub(super) over_cache_budget: bool,
 }
 
 /// Per directed edge `u -> p`: endpoints, bond dimension, and sample statistics.
@@ -67,7 +71,8 @@ pub(super) struct DirectedEdge {
 /// model, reading `chunk` points per evaluator chunk.
 ///
 /// Candidates whose predicted message cache exceeds `cache_budget` bytes are
-/// skipped unless every candidate does.
+/// skipped unless every candidate does; the choice then records it in
+/// [`CentreChoice::over_cache_budget`].
 ///
 /// # Errors
 ///
@@ -91,6 +96,7 @@ where
         return Ok(CentreChoice {
             node: first.clone(),
             edge_cut: false,
+            over_cache_budget: false,
         });
     }
     let SampledEdges {
@@ -181,12 +187,14 @@ where
             }
         }
     }
+    let over_cache_budget = best.is_none();
     let (_, edge_cut, node) = best
         .or(best_any)
         .ok_or_else(|| anyhow::anyhow!("TreeTNCachedEvaluator: no centre candidate"))?;
     Ok(CentreChoice {
         node: names[node].clone(),
         edge_cut,
+        over_cache_budget,
     })
 }
 
@@ -275,9 +283,10 @@ where
     })
 }
 
-/// The first chunk, then a Weyl sequence `k * p mod n` (with `p` coprime to
-/// `n`, near the golden ratio of `n`) spread over the whole batch; the whole
-/// batch in order when it is no larger than the spread sample.
+/// The first chunk, then a Weyl sequence `k * p mod n` for `k = 1..=spread`
+/// (with `p` coprime to `n`, near the golden ratio of `n`) spread over the
+/// whole batch; `k = 0` is left out because it repeats the first point. The
+/// whole batch in order when it is no larger than the spread sample.
 pub(super) fn sample_points(n_points: usize, chunk: usize) -> Vec<usize> {
     let spread = (n_points / 4).clamp(*SPREAD_SAMPLE_POINTS.start(), *SPREAD_SAMPLE_POINTS.end());
     if n_points <= spread {
@@ -287,7 +296,7 @@ pub(super) fn sample_points(n_points: usize, chunk: usize) -> Vec<usize> {
     let start = (n * 618_034 / 1_000_000).max(1);
     let step = (start..n).find(|&p| gcd(p, n) == 1).unwrap_or(1);
     (0..chunk)
-        .chain((0..spread as u128).map(|k| ((k * step) % n) as usize))
+        .chain((1..=spread as u128).map(|k| ((k * step) % n) as usize))
         .collect()
 }
 

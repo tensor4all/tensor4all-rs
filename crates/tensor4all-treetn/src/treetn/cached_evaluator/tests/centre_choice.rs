@@ -14,14 +14,16 @@ fn sample_spreads_over_a_row_major_plane() {
     assert_eq!(sample[..256], (0..256).collect::<Vec<_>>()[..]);
     let spread = &sample[256..];
     assert_eq!(spread.len(), 2048);
+    assert!(!spread.contains(&0), "the spread repeats the first point");
     let columns: std::collections::BTreeSet<_> = spread.iter().map(|p| p % side).collect();
     let rows: std::collections::BTreeSet<_> = spread.iter().map(|p| p / side).collect();
     assert!(columns.len() > 256, "{} columns", columns.len());
     assert!(rows.len() > 256, "{} rows", rows.len());
 }
 
-/// [AI Supplied] The spread part is a quarter of the batch within 512..=2048
-/// points; a batch no larger than that is sampled whole, in order.
+/// [AI Supplied] The spread part is a quarter of the batch, raised to 512 and
+/// capped at 2048 points; a batch no larger than that is sampled whole, in
+/// order.
 #[test]
 fn sample_size_follows_the_batch() {
     assert_eq!(sample_points(500, 256), (0..500).collect::<Vec<_>>());

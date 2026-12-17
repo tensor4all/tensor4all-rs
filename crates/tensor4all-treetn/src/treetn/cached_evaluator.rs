@@ -871,6 +871,9 @@ struct CachedEvaluationStats {
     /// product. Kept in the private stats record so the complexity gate does
     /// not alter the public evaluator API.
     warm_edge_cut_assembly_visits: usize,
+    /// The batch ran at an automatic centre whose predicted message cache
+    /// exceeded `message_cache_max_bytes` for every candidate (#1835).
+    centre_over_cache_budget: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -957,7 +960,10 @@ pub struct CachedEvaluatorOptions<V> {
     /// When set, the automatic choice is skipped and every batch contracts at
     /// this node. When `None`, the first batch chooses the node centre or edge
     /// cut that a count model of the evaluator's work predicts cheapest for it,
-    /// from its first chunk and a sample spread over the whole batch.
+    /// from its first chunk and a sample spread over the whole batch. That
+    /// choice is kept for every later batch of the evaluator without an
+    /// [`EvaluationHint`], whatever its shape; a batch of a different shape
+    /// can pass [`EvaluationHint::around`] or use a new evaluator.
     pub center: Option<V>,
     /// Explicit maximum points processed together in one internal batch.
     ///
@@ -1402,6 +1408,9 @@ where
     /// route of [`EvaluationHint::around`]) instead of the node centre. Only an
     /// automatic choice sets it.
     center_edge_cut: bool,
+    /// Whether the automatic choice found every candidate over the message
+    /// cache budget.
+    center_over_cache_budget: bool,
     batch_point_limit: usize,
     last_stats: CachedEvaluationStats,
     /// Run-scoped, per-directed-edge persistent message cache. Lives as long
@@ -1590,6 +1599,7 @@ where
             options,
             center,
             center_edge_cut: false,
+            center_over_cache_budget: false,
             batch_point_limit,
             last_stats: CachedEvaluationStats::default(),
             message_caches: FxHashMap::default(),
@@ -1978,6 +1988,7 @@ where
         }
         let chunk_size = self.batch_point_limit.min(values.shape()[1]);
         let n_indices = self.layout().n_indices;
+        let hinted = hint.center.is_some();
         let (center, edge_cut) = match hint.center {
             Some(node) => {
                 if self.tree.node_index(&node).is_none() {
@@ -1991,7 +2002,10 @@ where
             None => self.ensure_center(values, chunk_size)?,
         };
         let mut results = Vec::with_capacity(values.shape()[1]);
-        let mut stats = CachedEvaluationStats::default();
+        let mut stats = CachedEvaluationStats {
+            centre_over_cache_budget: !hinted && self.center_over_cache_budget,
+            ..CachedEvaluationStats::default()
+        };
         for start in (0..values.shape()[1]).step_by(chunk_size) {
             let end = start.saturating_add(chunk_size).min(values.shape()[1]);
             let shape = [n_indices, end - start];
@@ -2150,6 +2164,7 @@ where
         )?;
         self.center = Some(choice.node.clone());
         self.center_edge_cut = choice.edge_cut;
+        self.center_over_cache_budget = choice.over_cache_budget;
         Ok((choice.node, choice.edge_cut))
     }
 

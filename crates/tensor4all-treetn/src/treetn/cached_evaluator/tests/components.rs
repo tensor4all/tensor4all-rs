@@ -413,13 +413,146 @@ fn automatic_centre_takes_an_edge_cut_on_a_strided_plane() {
         "automatic centre {chosen:?} did not take the edge-cut route"
     );
     assert_eq!(again.center().copied(), chosen);
+    assert_relative_gap(&actual, &expected);
+}
+
+/// [AI Supplied] #1835: a caller's choice wins over the model. On the strided
+/// plane where the model takes an edge cut, a fixed `center` keeps the node
+/// route at that node, and an [`EvaluationHint::around`] call reads the batch
+/// around its node without choosing or storing a centre: the next unhinted
+/// call still makes the automatic choice.
+#[test]
+fn caller_centre_and_hint_win_over_the_model() {
+    let (tree, indices) = quantics_comb(8, 32);
+    let values = quantics_plane(8, 32);
+    let shape = [indices.len(), values.len() / indices.len()];
+    let points = ColMajorArrayRef::new(&values, &shape).unwrap();
+    let options = || CachedEvaluatorOptions {
+        max_batch_points: Some(8),
+        ..Default::default()
+    };
+    let mut automatic = TreeTNCachedEvaluator::new(&tree, &indices, options()).unwrap();
+    let expected = automatic.evaluate_batched(points).unwrap();
+    let chosen = automatic.center().copied();
+
+    let mut fixed = TreeTNCachedEvaluator::new(
+        &tree,
+        &indices,
+        CachedEvaluatorOptions {
+            center: Some(24),
+            ..options()
+        },
+    )
+    .unwrap();
+    let fixed_values = fixed.evaluate_batched(points).unwrap();
+    let fixed_cut_visits = fixed.stats_for_test().warm_edge_cut_assembly_visits;
+
+    let mut hinted = TreeTNCachedEvaluator::new(&tree, &indices, options()).unwrap();
+    let hinted_values = hinted
+        .evaluate_batched_with_hint(points, EvaluationHint::around(0))
+        .unwrap();
+    let centre_after_hint = hinted.center().copied();
+    hinted.evaluate_batched(points).unwrap();
+
+    assert_ne!(chosen, Some(24));
+    assert_ne!(chosen, Some(0));
+    assert_eq!(fixed.center(), Some(&24));
+    assert_eq!(
+        fixed_cut_visits, 0,
+        "a fixed centre took the edge-cut route"
+    );
+    assert_eq!(centre_after_hint, None, "a hinted call chose a centre");
+    assert_eq!(hinted.center().copied(), chosen);
+    assert_relative_gap(&fixed_values, &expected);
+    assert_relative_gap(&hinted_values, &expected);
+}
+
+/// [AI Supplied] #1835: the automatic choice is made once, on the first batch,
+/// and kept for the evaluator's life. After a strided plane chose an edge cut,
+/// a full-line batch on the same evaluator keeps that centre and gives the
+/// values of a fresh evaluator reading the line through the same cut.
+/// Against a fresh automatic choice the line's values (at most 4.4e-11, from
+/// cancellation) differ by 1.1e-14 relative; cross-route agreement is pinned
+/// by `caller_centre_and_hint_win_over_the_model`.
+#[test]
+fn automatic_choice_is_fixed_by_the_first_batch() {
+    let (tree, indices) = quantics_comb(8, 32);
+    let plane_values = quantics_plane(8, 32);
+    let plane_shape = [indices.len(), plane_values.len() / indices.len()];
+    let plane = ColMajorArrayRef::new(&plane_values, &plane_shape).unwrap();
+    let n = 1usize << 8;
+    let line_values: Vec<usize> = (0..n)
+        .flat_map(|x| {
+            let point = [x, 0, n / 2];
+            (0..3 * 8)
+                .map(move |node| (point[node % 3] >> (node / 3)) & 1)
+                .chain(std::iter::once(0))
+        })
+        .collect();
+    let line_shape = [indices.len(), n];
+    let line = ColMajorArrayRef::new(&line_values, &line_shape).unwrap();
+    let options = || CachedEvaluatorOptions {
+        max_batch_points: Some(8),
+        ..Default::default()
+    };
+
+    let mut evaluator = TreeTNCachedEvaluator::new(&tree, &indices, options()).unwrap();
+    evaluator.evaluate_batched(plane).unwrap();
+    let chosen = evaluator.center().copied();
+    let plane_cut_visits = evaluator.stats_for_test().warm_edge_cut_assembly_visits;
+    let actual = evaluator.evaluate_batched(line).unwrap();
+
+    let mut fresh = TreeTNCachedEvaluator::new(&tree, &indices, options()).unwrap();
+    let expected = fresh
+        .evaluate_batched_with_hint(line, EvaluationHint::around(chosen.unwrap()))
+        .unwrap();
+
+    assert!(plane_cut_visits > 0, "the plane did not choose an edge cut");
+    assert_eq!(evaluator.center().copied(), chosen);
+    assert_relative_gap(&actual, &expected);
+}
+
+/// [AI Supplied] #1835: with no message cache budget every candidate's
+/// predicted cache is over it; the cheapest is still taken, and each unhinted
+/// batch's stats record it. Under the default budget, and on a hinted call,
+/// nothing is recorded.
+#[test]
+fn automatic_centre_over_the_cache_budget_is_recorded() {
+    let (tree, indices) = quantics_comb(8, 32);
+    let values = quantics_plane(8, 32);
+    let shape = [indices.len(), values.len() / indices.len()];
+    let points = ColMajorArrayRef::new(&values, &shape).unwrap();
+    let options = |message_cache_max_bytes| CachedEvaluatorOptions {
+        max_batch_points: Some(8),
+        message_cache_max_bytes,
+        ..Default::default()
+    };
+    let mut default_budget =
+        TreeTNCachedEvaluator::new(&tree, &indices, options(64 << 20)).unwrap();
+    let expected = default_budget.evaluate_batched(points).unwrap();
+    let mut no_budget = TreeTNCachedEvaluator::new(&tree, &indices, options(0)).unwrap();
+    let actual = no_budget.evaluate_batched(points).unwrap();
+    let recorded = no_budget.stats_for_test().centre_over_cache_budget;
+    no_budget
+        .evaluate_batched_with_hint(points, EvaluationHint::around(0))
+        .unwrap();
+
+    assert!(recorded, "an over-budget choice was not recorded");
+    assert!(!default_budget.stats_for_test().centre_over_cache_budget);
+    assert!(!no_budget.stats_for_test().centre_over_cache_budget);
+    assert_relative_gap(&actual, &expected);
+}
+
+/// Asserts `max |actual - expected| <= 1e-14 * max |expected|`.
+fn assert_relative_gap(actual: &[AnyScalar], expected: &[AnyScalar]) {
+    assert_eq!(actual.len(), expected.len());
     let scale = expected
         .iter()
         .map(|value| value.real().hypot(value.imag()))
         .fold(0.0, f64::max);
     let worst = actual
         .iter()
-        .zip(&expected)
+        .zip(expected)
         .map(|(a, e)| (a.real() - e.real()).hypot(a.imag() - e.imag()))
         .fold(0.0, f64::max);
     assert!(
