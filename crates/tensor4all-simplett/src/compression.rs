@@ -9,7 +9,7 @@ use tenferro_tensor::TensorScalar;
 use tensor4all_core::legacy::mat_mul;
 use tensor4all_core::{
     compress_chain_cores_mut, compress_chain_lu_mut, ChainCompressionError, ChainCore,
-    ChainLuFactorization, ChainLuOptions, ColMajorArrayRef, Scalar,
+    ChainLuFactorization, ChainLuOptions, ColMajorArrayRef, Scalar, SvdTruncationPolicy,
 };
 use tensor4all_tensorbackend::{explicit::Session, BackendLinalgScalar, Matrix};
 
@@ -128,6 +128,70 @@ impl Default for CompressionOptions {
     }
 }
 
+/// Truncation error of one policy-driven SVD compression call.
+///
+/// Returned by [`SimpleTensorTrain::compress_svd_with_policy`],
+/// [`SimpleTensorTrain::compress_svd_with_policy_and_session`] and
+/// [`SimpleTensorTrain::compressed_svd_with_policy`]. Every value is computed
+/// from the singular values that the truncating (right-to-left) sweep
+/// discarded, never from inner products of the compressed and the original
+/// train, which cancel catastrophically for small errors.
+///
+/// The truncating sweep factorizes bond `b` with every core left of it
+/// left-orthogonal and every core right of it right-orthogonal, so the bond
+/// errors are mutually orthogonal and
+/// `‖F − F̃‖_F <= truncation_error = sqrt(Σ_b discarded_norms[b]²)`.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_simplett::{AbstractTensorTrain, SimpleTensorTrain, Tensor3};
+/// use tensor4all_core::SvdTruncationPolicy;
+///
+/// // Two cores whose two-site matrix is diag(1, 0.08, 0.08, 0.001).
+/// let s = [1.0, 0.08, 0.08, 0.001];
+/// let a = Tensor3::from_fn([1, 4, 4], |[_, i, k]| if i == k { 1.0 } else { 0.0 })?;
+/// let b = Tensor3::from_fn([4, 4, 1], |[k, j, _]| if k == j { s[k] } else { 0.0 })?;
+/// let mut tt = SimpleTensorTrain::new(vec![a, b])?;
+///
+/// // Frobenius budget 0.1: discard a tail with sum(sigma^2) <= 0.1^2.
+/// let policy = SvdTruncationPolicy::new(0.01)
+///     .with_absolute()
+///     .with_squared_values()
+///     .with_discarded_tail_sum();
+/// let report = tt.compress_svd_with_policy(policy, None)?;
+/// assert_eq!(tt.rank(), 2);
+/// let expected = (0.08_f64 * 0.08 + 0.001 * 0.001).sqrt();
+/// assert!((report.truncation_error - expected).abs() <= 1e-12 * expected);
+/// assert_eq!(report.discarded_norms.len(), 1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvdTruncationReport {
+    /// `sqrt(Σ σ_i²)` over the singular values discarded at each bond;
+    /// entry `b` is the bond between sites `b` and `b + 1`. Empty for a train
+    /// with fewer than two sites.
+    pub discarded_norms: Vec<f64>,
+    /// Truncation error of the whole call, `sqrt(Σ_b discarded_norms[b]²)`.
+    /// It bounds the Frobenius norm of the difference between the input and
+    /// the compressed train.
+    pub truncation_error: f64,
+}
+
+impl SvdTruncationReport {
+    fn from_discarded_norms(discarded_norms: Vec<f64>) -> Self {
+        let truncation_error = discarded_norms
+            .iter()
+            .map(|norm| norm * norm)
+            .sum::<f64>()
+            .sqrt();
+        Self {
+            discarded_norms,
+            truncation_error,
+        }
+    }
+}
+
 impl<T: TTScalar> ChainCore<T> for Tensor3<T> {
     type Error = SimpleTensorTrainError;
 
@@ -183,7 +247,8 @@ pub(crate) fn descending_order<S: Copy>(
     Some(order)
 }
 
-/// SVD-based factorization for TT compression
+/// SVD-based factorization for TT compression with the scalar-tolerance rule
+/// of [`CompressionOptions`].
 fn factorize_svd_impl<T>(
     matrix: &Matrix<T>,
     tolerance: f64,
@@ -192,6 +257,47 @@ fn factorize_svd_impl<T>(
     left_orthogonal: bool,
     session: &mut Option<&mut Session<'_>>,
 ) -> Result<(Matrix<T>, Matrix<T>, usize)>
+where
+    T: TTScalar + Scalar + Default + Copy + BackendLinalgScalar + TensorScalar,
+    f64: From<<T as TensorScalar>::Real>,
+{
+    let (left, right, rank, _) = factorize_svd_ranked(
+        matrix,
+        SvdRankRule::Tolerance {
+            tolerance,
+            normalize_error,
+        },
+        max_bond_dim,
+        left_orthogonal,
+        session,
+    )?;
+    Ok((left, right, rank))
+}
+
+/// How [`factorize_svd_ranked`] picks the retained rank from the sorted spectrum.
+#[derive(Debug, Clone, Copy)]
+enum SvdRankRule<'a> {
+    /// Keep the prefix with `sigma >= threshold`, where the threshold is
+    /// `tolerance * sigma_max` with `normalize_error` and `tolerance` otherwise.
+    Tolerance {
+        tolerance: f64,
+        normalize_error: bool,
+    },
+    /// Keep [`SvdTruncationPolicy::retained_rank`] values.
+    Policy(&'a SvdTruncationPolicy),
+}
+
+/// SVD-based factorization for TT compression.
+///
+/// Returns `(left, right, rank, discarded_norm)`, where `discarded_norm` is
+/// `sqrt(sum of sigma_i^2)` over the singular values that were not kept.
+fn factorize_svd_ranked<T>(
+    matrix: &Matrix<T>,
+    rule: SvdRankRule<'_>,
+    max_bond_dim: Option<usize>,
+    left_orthogonal: bool,
+    session: &mut Option<&mut Session<'_>>,
+) -> Result<(Matrix<T>, Matrix<T>, usize, f64)>
 where
     T: TTScalar + Scalar + Default + Copy + BackendLinalgScalar + TensorScalar,
     f64: From<<T as TensorScalar>::Real>,
@@ -257,23 +363,43 @@ where
     let min_dim = m.min(n);
     let s_max = if !s_data.is_empty() { s_data[0] } else { 0.0 };
 
-    let threshold = if normalize_error {
-        tolerance * s_max
-    } else {
-        tolerance
-    };
+    let rank = match rule {
+        SvdRankRule::Tolerance {
+            tolerance,
+            normalize_error,
+        } => {
+            let threshold = if normalize_error {
+                tolerance * s_max
+            } else {
+                tolerance
+            };
 
-    let mut rank = 0;
-    for &singular_value in s_data.iter().take(min_dim) {
-        if max_bond_dim.is_some_and(|cap| rank >= cap) {
-            break;
+            let mut rank = 0;
+            for &singular_value in s_data.iter().take(min_dim) {
+                if max_bond_dim.is_some_and(|cap| rank >= cap) {
+                    break;
+                }
+                if singular_value < threshold {
+                    break;
+                }
+                rank += 1;
+            }
+            rank
         }
-        if singular_value < threshold {
-            break;
+        SvdRankRule::Policy(policy) => {
+            let spectrum = &s_data[..s_data.len().min(min_dim)];
+            let rank = policy.retained_rank(spectrum).min(spectrum.len());
+            max_bond_dim.map_or(rank, |cap| rank.min(cap))
         }
-        rank += 1;
-    }
-    rank = rank.max(1);
+    };
+    let rank = rank.max(1);
+    let discarded_norm = s_data
+        .iter()
+        .take(min_dim)
+        .skip(rank)
+        .map(|value| value * value)
+        .sum::<f64>()
+        .sqrt();
 
     // Build result matrices
     let mut left = Matrix::zeros(m, rank);
@@ -307,7 +433,15 @@ where
         }
     }
 
-    Ok((left, right, rank))
+    Ok((left, right, rank, discarded_norm))
+}
+
+fn validate_policy(policy: SvdTruncationPolicy, max_bond_dim: Option<usize>) -> Result<()> {
+    tensor4all_core::validate_svd_truncation_options(max_bond_dim, Some(policy)).map_err(|error| {
+        SimpleTensorTrainError::InvalidOperation {
+            message: format!("compression requires a valid truncation policy: {error}"),
+        }
+    })
 }
 
 fn validate_truncation(tolerance: f64, max_bond_dim: Option<usize>) -> Result<()> {
@@ -488,6 +622,215 @@ impl<T: TTScalar + Scalar + Default> SimpleTensorTrain<T> {
             },
             multiply_for_sweep,
         )
+    }
+
+    /// Compress in place by SVD, truncating each bond by `policy`, and report
+    /// the truncation error.
+    ///
+    /// The sweeps are those of [`Self::compress`] with
+    /// [`CompressionMethod::SVD`]: a lossless left-orthogonalizing pass, then a
+    /// right-to-left pass that truncates each bond. At each bond the retained
+    /// rank is [`SvdTruncationPolicy::retained_rank`] of that bond's singular
+    /// values, capped by `max_bond_dim`, and at least 1.
+    ///
+    /// For a Frobenius budget `‖F − F̃‖_F <= δ_b` per bond use
+    /// `SvdTruncationPolicy::new(δ_b²).with_absolute().with_squared_values()
+    /// .with_discarded_tail_sum()`. With `.with_relative()` instead the
+    /// reference is the bond's `Σ σ_i²`, the squared norm of the train in
+    /// that gauge (after the truncations of the bonds to its right), so
+    /// `threshold = ε²` bounds each bond's discarded norm by `ε ‖F̃‖_F`.
+    ///
+    /// The per-value relative rule keeps `σ_i / σ_max > threshold` (strict),
+    /// while the scalar tolerance of [`Self::compress`] keeps
+    /// `σ_i >= tolerance · σ_max`; they differ on ties and on exact zeros with
+    /// a zero threshold. They can also differ at a value one ulp away from the
+    /// boundary, because one rule divides `σ_i / σ_max` and the other compares
+    /// `σ_i` with the product `tolerance · σ_max`. The scalar-tolerance entry
+    /// points are unchanged.
+    ///
+    /// # Arguments
+    ///
+    /// * `policy` - truncation policy; its threshold must be finite and
+    ///   nonnegative.
+    /// * `max_bond_dim` - optional positive rank cap.
+    ///
+    /// # Returns
+    ///
+    /// The per-bond discarded norms and the total truncation error, see
+    /// [`SvdTruncationReport`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimpleTensorTrainError::InvalidOperation`] for an invalid
+    /// policy threshold or `max_bond_dim: Some(0)`, before changing any
+    /// tensor, and otherwise the errors of [`Self::compress`] with
+    /// [`CompressionMethod::SVD`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_simplett::{AbstractTensorTrain, SimpleTensorTrain};
+    /// use tensor4all_core::SvdTruncationPolicy;
+    ///
+    /// // A sum of two constants has rank 1, so nothing is discarded.
+    /// let mut tt = SimpleTensorTrain::<f64>::constant(&[2, 3, 2], 2.0)
+    ///     .add(&SimpleTensorTrain::constant(&[2, 3, 2], 1.0))?;
+    /// let policy = SvdTruncationPolicy::new(1e-20)
+    ///     .with_squared_values()
+    ///     .with_discarded_tail_sum();
+    /// let report = tt.compress_svd_with_policy(policy, None)?;
+    /// assert_eq!(tt.rank(), 1);
+    /// assert_eq!(report.discarded_norms.len(), 2);
+    /// assert!(report.truncation_error < 1e-12);
+    /// assert!((tt.evaluate(&[1, 2, 0])? - 3.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn compress_svd_with_policy(
+        &mut self,
+        policy: SvdTruncationPolicy,
+        max_bond_dim: Option<usize>,
+    ) -> Result<SvdTruncationReport>
+    where
+        T: Copy + BackendLinalgScalar + TensorScalar,
+        f64: From<<T as TensorScalar>::Real>,
+    {
+        validate_policy(policy, max_bond_dim)?;
+        self.compress_svd_policy_impl(&policy, max_bond_dim, &mut None)
+    }
+
+    /// [`Self::compress_svd_with_policy`] with every decomposition and product
+    /// on a caller-held `session`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimpleTensorTrainError::InvalidOperation`] for a nonfinite or
+    /// negative policy threshold or `max_bond_dim: Some(0)`, before changing
+    /// any tensor, and otherwise the errors of [`Self::compress`] with
+    /// [`CompressionMethod::SVD`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_simplett::{AbstractTensorTrain, SimpleTensorTrain, Tensor3};
+    /// use tensor4all_core::SvdTruncationPolicy;
+    /// use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+    ///
+    /// let mut backend = CpuBackend::with_threads(1)?;
+    /// let mut session = Session::new(backend.engine_mut());
+    /// // Two-site matrix diag(1, 0.5, 0.01): a per-value relative 0.1 drops 0.01.
+    /// let s = [1.0, 0.5, 0.01];
+    /// let a = Tensor3::from_fn([1, 3, 3], |[_, i, k]| if i == k { 1.0 } else { 0.0 })?;
+    /// let b = Tensor3::from_fn([3, 3, 1], |[k, j, _]| if k == j { s[k] } else { 0.0 })?;
+    /// let mut tt = SimpleTensorTrain::new(vec![a, b])?;
+    /// let report = tt.compress_svd_with_policy_and_session(
+    ///     &mut session,
+    ///     SvdTruncationPolicy::new(0.1),
+    ///     None,
+    /// )?;
+    /// assert_eq!(tt.rank(), 2);
+    /// assert!((report.truncation_error - 0.01).abs() <= 1e-12 * 0.01);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn compress_svd_with_policy_and_session(
+        &mut self,
+        session: &mut Session<'_>,
+        policy: SvdTruncationPolicy,
+        max_bond_dim: Option<usize>,
+    ) -> Result<SvdTruncationReport>
+    where
+        T: Copy + BackendLinalgScalar + TensorScalar,
+        f64: From<<T as TensorScalar>::Real>,
+    {
+        validate_policy(policy, max_bond_dim)?;
+        self.compress_svd_policy_impl(&policy, max_bond_dim, &mut Some(session))
+    }
+
+    /// Return a copy compressed by [`Self::compress_svd_with_policy`],
+    /// together with its truncation error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SimpleTensorTrainError::InvalidOperation`] for a nonfinite or
+    /// negative policy threshold or `max_bond_dim: Some(0)`, and otherwise the
+    /// errors of [`Self::compress`] with [`CompressionMethod::SVD`]; `self` is
+    /// never changed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_simplett::{AbstractTensorTrain, SimpleTensorTrain};
+    /// use tensor4all_core::SvdTruncationPolicy;
+    ///
+    /// let tt = SimpleTensorTrain::<f64>::constant(&[2, 2], 1.0)
+    ///     .add(&SimpleTensorTrain::constant(&[2, 2], 1.0))?;
+    /// let (compressed, report) =
+    ///     tt.compressed_svd_with_policy(SvdTruncationPolicy::new(1e-12), Some(1))?;
+    /// assert_eq!(tt.rank(), 2);
+    /// assert_eq!(compressed.rank(), 1);
+    /// assert!(report.truncation_error < 1e-12);
+    /// assert!((compressed.evaluate(&[1, 0])? - 2.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn compressed_svd_with_policy(
+        &self,
+        policy: SvdTruncationPolicy,
+        max_bond_dim: Option<usize>,
+    ) -> Result<(Self, SvdTruncationReport)>
+    where
+        T: Copy + BackendLinalgScalar + TensorScalar,
+        f64: From<<T as TensorScalar>::Real>,
+    {
+        let mut result = self.clone();
+        let report = result.compress_svd_with_policy(policy, max_bond_dim)?;
+        Ok((result, report))
+    }
+
+    fn compress_svd_policy_impl(
+        &mut self,
+        policy: &SvdTruncationPolicy,
+        max_bond_dim: Option<usize>,
+        session: &mut Option<&mut Session<'_>>,
+    ) -> Result<SvdTruncationReport>
+    where
+        T: BackendLinalgScalar,
+        f64: From<<T as TensorScalar>::Real>,
+    {
+        // The truncating sweep visits the bonds from the right end to the left.
+        let mut discarded_norms =
+            Vec::with_capacity(self.site_tensors_mut().len().saturating_sub(1));
+        compress_chain_cores_mut(
+            self.site_tensors_mut(),
+            session,
+            |session, matrix, left_orthogonal| {
+                let (left, right, _, discarded_norm) = if left_orthogonal {
+                    factorize_svd_ranked(
+                        &matrix,
+                        SvdRankRule::Tolerance {
+                            tolerance: 0.0,
+                            normalize_error: true,
+                        },
+                        None,
+                        true,
+                        session,
+                    )?
+                } else {
+                    factorize_svd_ranked(
+                        &matrix,
+                        SvdRankRule::Policy(policy),
+                        max_bond_dim,
+                        false,
+                        session,
+                    )?
+                };
+                if !left_orthogonal {
+                    discarded_norms.push(discarded_norm);
+                }
+                Ok((left, right))
+            },
+            multiply_for_sweep,
+        )?;
+        discarded_norms.reverse();
+        Ok(SvdTruncationReport::from_discarded_norms(discarded_norms))
     }
 
     /// Return a compressed copy of the tensor train (non-mutating).

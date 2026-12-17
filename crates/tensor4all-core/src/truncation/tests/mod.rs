@@ -40,3 +40,17 @@ fn test_decomposition_alg_default() {
     let alg: DecompositionAlg = Default::default();
     assert_eq!(alg, DecompositionAlg::SVD);
 }
+
+#[test]
+fn test_svd_truncation_policy_retained_rank() {
+    let s = [1.0, 0.09, 0.09, 0.09, 0.001];
+    assert_eq!(SvdTruncationPolicy::new(0.1).retained_rank(&s), 1);
+    let tail = SvdTruncationPolicy::new(0.01)
+        .with_squared_values()
+        .with_discarded_tail_sum();
+    // Relative to sum(s^2) = 1.0243: dropping 0.09, 0.09 and 0.001 gives
+    // 0.016201 / 1.0243 > 0.01, dropping 0.09 and 0.001 gives 0.008101 / 1.0243 <= 0.01.
+    assert_eq!(tail.retained_rank(&s), 3);
+    assert_eq!(SvdTruncationPolicy::new(0.5).retained_rank(&[]), 1);
+    assert_eq!(SvdTruncationPolicy::new(0.5).retained_rank(&[0.0, 0.0]), 1);
+}

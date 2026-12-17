@@ -18,6 +18,7 @@
 pub use crate::{
     center_canonicalize, inner_product, tensor3_from_data, tensor3_zeros, AbstractTensorTrain,
     CompressionMethod, CompressionOptions, ContractionOptions, DiagMatrix, InverseTensorTrain,
-    LocalIndex, MultiIndex, SimpleTensorTrain, SiteTensorTrain, TTCache, TTScalar, Tensor3,
-    Tensor3Ops, VidalTensorTrain,
+    LocalIndex, MultiIndex, SimpleTensorTrain, SingularValueMeasure, SiteTensorTrain,
+    SvdTruncationPolicy, TTCache, TTScalar, Tensor3, Tensor3Ops, ThresholdScale, TruncationRule,
+    VidalTensorTrain,
 };
