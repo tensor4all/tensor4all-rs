@@ -1,0 +1,1 @@
+- `tensor4all-treetn`: `contract` with `ContractionOptions::fit()` now returns the same result as the Zipup method when the two operands share internal bond index IDs. Before, the fit gave a wrong result for such operands; the operands' internal indices are now made distinct before the fit.
