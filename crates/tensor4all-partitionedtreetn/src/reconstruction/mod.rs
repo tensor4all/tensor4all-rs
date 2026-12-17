@@ -35,8 +35,8 @@ pub use schedule::{
     schedule_merge_refine, schedule_merge_refine_on_lanes, schedule_merge_refine_product,
     schedule_merge_refine_product_on_lanes, schedule_merge_refine_uniform,
     schedule_merge_refine_uniform_on_lanes, AxisOrder, CoordinateGroup, CoverageContract,
-    IsometricNorm, MergeBudget, MergePolicy, MergeRefineLevelReport, MergeRefineOptions,
-    MergeRefineReport, MergeRefineResult, OperatorApplication, OutputRegion,
+    IsometricNorm, MergeBudget, MergePolicy, MergeRefineLevelReport, MergeRefineLiveRegion,
+    MergeRefineOptions, MergeRefineReport, MergeRefineResult, OperatorApplication, OutputRegion,
     UniformMergeRefineOptions,
 };
 pub use target::ReconstructionTarget;

@@ -207,6 +207,11 @@ path = "benchmark_fermi_lanes.rs"
 required-features = ["fermi-lanes"]
 
 [[example]]
+name = "benchmark_fourier_1d"
+path = "benchmark_fourier_1d.rs"
+required-features = ["fermi-lanes"]
+
+[[example]]
 name = "benchmark_src_copy_share"
 path = "benchmark_src_copy_share.rs"
 
