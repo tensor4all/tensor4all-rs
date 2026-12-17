@@ -297,16 +297,16 @@ fn two_bond_train(a: &[f64], b: &[f64], t: &[f64]) -> SimpleTensorTrain<f64> {
 
 /// `discarded_norms` is indexed by bond, not by the (reverse) order in which the
 /// truncating sweep visits the bonds. Both values are analytic and far above
-/// rounding: bond 0 discards `‖b‖·‖t_kept‖ = 0.0559…` and bond 1 `t[2] = 0.01`,
-/// a factor 5.6 apart, so a reversed or rotated vector fails on both entries.
+/// rounding: bond 0 discards `‖b‖·‖t_kept‖ = 0.0559…` and bond 1 `t[2] = 1e-6`,
+/// a factor 5.6·10⁴ apart, so a reversed or rotated vector fails on both entries.
 #[test]
 fn discarded_norms_are_indexed_by_bond() {
     let norm_b: f64 = 0.05;
     let a = [(1.0 - norm_b * norm_b).sqrt(), 0.0, 0.0];
     let b = [0.0, norm_b, 0.0];
-    // Per-value relative 0.1: bond 1 keeps `1, 0.5` and drops `0.01`; bond 0 then
+    // Per-value relative 0.1: bond 1 keeps `1, 0.5` and drops `1e-6`; bond 0 then
     // keeps the `‖a‖` block and drops the `‖b‖` one.
-    let t = [1.0, 0.5, 0.01];
+    let t = [1.0, 0.5, 1e-6];
     let mut tt = two_bond_train(&a, &b, &t);
     let report = tt
         .compress_svd_with_policy(SvdTruncationPolicy::new(0.1), None)
