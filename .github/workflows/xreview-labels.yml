@@ -13,6 +13,7 @@ permissions:
   issues: write
   pull-requests: write
   checks: write
+  statuses: write
 jobs:
   labels:
     uses: tensor4all/.github/.github/workflows/xreview-labels.yml@main
