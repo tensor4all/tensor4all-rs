@@ -200,6 +200,38 @@ impl SvdTruncationPolicy {
         self.rule = TruncationRule::DiscardedTailSum;
         self
     }
+
+    /// Number of leading singular values this policy retains.
+    ///
+    /// This is the rank rule the SVD wrappers of this crate apply, exposed so
+    /// other decompositions (for example the tensor-train compression of
+    /// `tensor4all-simplett`) can truncate by the same policy. The result is
+    /// at least 1, also for an empty or all-zero spectrum; a `max_bond_dim`
+    /// cap is not part of the policy and is applied by the caller.
+    ///
+    /// # Arguments
+    ///
+    /// * `singular_values` - singular values in nonincreasing order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::SvdTruncationPolicy;
+    ///
+    /// let s = [1.0, 0.08, 0.08, 0.001];
+    /// // Per value: 0.08 <= 0.1 * 1.0, so only the first value is kept.
+    /// assert_eq!(SvdTruncationPolicy::new(0.1).retained_rank(&s), 1);
+    /// // Discarded tail: 0.08^2 + 0.001^2 <= 0.1^2 but adding the other 0.08^2 is not.
+    /// let tail = SvdTruncationPolicy::new(0.01)
+    ///     .with_absolute()
+    ///     .with_squared_values()
+    ///     .with_discarded_tail_sum();
+    /// assert_eq!(tail.retained_rank(&s), 2);
+    /// ```
+    #[must_use]
+    pub fn retained_rank(&self, singular_values: &[f64]) -> usize {
+        crate::defaults::svd::compute_retained_rank(singular_values, self)
+    }
 }
 
 /// Error for invalid SVD truncation thresholds.
