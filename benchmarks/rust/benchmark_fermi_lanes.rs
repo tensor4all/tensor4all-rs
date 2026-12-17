@@ -36,6 +36,14 @@
 //! box by TT-SVD within the stage 1 budget, and its weight relative to the
 //! whole G on the box is recorded.
 //!
+//! `block DIR RTOL BOXES` measures the cost model of stage 2: the operator
+//! with its output masked to single r boxes (`rx,ry,depth`, separated by
+//! `;`), applied to the fixture's train or to each of its patches; see
+//! [`block`].
+//!
+//! `rroute DIR RTOL ALPHA MAX_DEPTH` is stage 2 route D, the transform with an
+//! r-patched output; see [`rroute`].
+//!
 //! The two merge-refine arms apply the operator certified at Level 0 with
 //! share 0.5 and a 512 MiB per-leaf limit, as `bench` does.
 use std::{
@@ -92,6 +100,8 @@ const DEGREE: usize = 8;
 const RTOL: f64 = 1e-4;
 const MEMORY_LIMIT: usize = 512 << 20;
 const LEAF_SHARE: f64 = 0.5;
+/// Rank of the fixed-rank SRC pass that estimates an r box's norm in `rroute`.
+const ESTIMATE_RANK: usize = 4;
 /// Level-0 leaf applications the `bench` command accepts. `isometric` charges
 /// no defect; `isometric-defect` charges the proved Fourier defect on every
 /// leaf; `isometric-measured` measures `||A x||^2` per leaf and pass, with the
@@ -1075,6 +1085,13 @@ fn src_options(rtol: f64) -> ApplyOptions<usize> {
         .with_svd_policy(tensor4all_core::SvdTruncationPolicy::new(rtol))
 }
 
+/// Fixed-rank SRC options of `rroute`'s norm-estimate pass.
+fn estimate_src_options() -> ApplyOptions<usize> {
+    ApplyOptions::src()
+        .with_src_options(SrcOptions::fixed())
+        .with_max_bond_dim(ESTIMATE_RANK)
+}
+
 fn one_patch(tree: TreeTN<IdxTensor, usize>) -> Result<PartitionedTreeTN<usize>> {
     Ok(PartitionedTreeTN::from_subdomain(
         SubDomainTreeTN::from_treetn(tree)?,
@@ -1596,6 +1613,369 @@ fn butterfly(model: Model, bits: usize, temperature: f64, eps: f64) -> Result<()
     Ok(())
 }
 
+/// Output nodes and values that fix the r box of `prefix` (interleaved sites,
+/// most significant bit first): output node `2 b + a` carries bit `b` of `r_a`.
+fn output_prefix_nodes(bits: usize, prefix: &[usize]) -> Vec<(usize, usize)> {
+    prefix
+        .iter()
+        .enumerate()
+        .map(|(site, &value)| (2 * (bits - 1 - site / 2) + site % 2, value))
+        .collect()
+}
+
+/// The Fourier operator with its output masked to one r box, recompressed at
+/// `mpo_rtol` per bond.
+fn masked_operator(
+    op: &LinearOperator<IdxTensor, usize>,
+    fixed: &[(usize, usize)],
+    mpo_rtol: f64,
+) -> Result<LinearOperator<IdxTensor, usize>> {
+    let pairs = fixed
+        .iter()
+        .map(|&(node, value)| {
+            Ok((
+                op.get_output_mapping(&node)
+                    .context("output mapping")?
+                    .internal_index
+                    .clone(),
+                value,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let projector = Projector::from_pairs(pairs)?;
+    Ok(op
+        .clone()
+        .map_mpo(|mpo| -> Result<TreeTN<IdxTensor, usize>> {
+            let masked = SubDomainTreeTN::from_treetn(mpo)?
+                .project(&projector)?
+                .context("conflicting projector")?
+                .data()
+                .clone();
+            Ok(masked.truncate(
+                [0usize],
+                TruncationOptions::default().with_svd_policy(SvdTruncationPolicy::new(mpo_rtol)),
+            )?)
+        })?)
+}
+
+/// Stage 2 cost model: the Fourier operator restricted to single r boxes.
+///
+/// For every box `rx,ry,depth` (the dyadic box of `depth` interleaved sites
+/// holding grid point (rx, ry)) it masks the operator output to the box and
+/// applies it by SRC, to the one train of an unpatched fixture or to every
+/// patch of a patched one. The SRC tolerance of a box is `rtol` scaled by the
+/// box's volume share of ‖G‖² over its own norm, so every box spends the error
+/// density that `rtol` gives on the whole grid. For a patched fixture, the
+/// smallest blocks are dropped while the sum of their norms stays within that
+/// density, and the rest are summed. Errors are measured on every point of the
+/// box against the exact DFT of the true function; `error_density` is
+/// comparable to the whole-grid relative error of a route.
+fn block(dir: &Path, rtol: f64, boxes: &str) -> Result<()> {
+    let (state, sites, metadata) = load_fixture(dir)?;
+    let bits = metadata["bits"].as_u64().context("missing bits")? as usize;
+    let temperature = metadata["temperature"]
+        .as_f64()
+        .context("missing temperature")?;
+    let model = Model::of(&metadata)?;
+    let size = 1usize << bits;
+    let mut exact: Vec<Complex64> = (0..size * size)
+        .map(|i| {
+            green(
+                &[
+                    2.0 * PI * (i / size) as f64 / size as f64,
+                    2.0 * PI * (i % size) as f64 / size as f64,
+                ],
+                model,
+                temperature,
+            )
+        })
+        .collect();
+    dense_fft::fft2_normalized(&mut exact, size);
+    let full2: f64 = exact.iter().map(Complex64::norm_sqr).sum();
+    let (op, outputs) = fourier_operator(&sites, bits)?;
+    let mpo_bond = op.mpo().link_dims().into_iter().max().unwrap_or(1);
+    for spec in boxes.split(';') {
+        let v: Vec<usize> = spec.split(',').map(str::parse).collect::<Result<_, _>>()?;
+        ensure!(v.len() == 3, "a box is rx,ry,depth, not {spec}");
+        let prefix = box_prefix(bits, [v[0], v[1]], v[2]);
+        let sides = box_sides(bits, v[2]);
+        let origin = [v[0] / sides[0] * sides[0], v[1] / sides[1] * sides[1]];
+        let points = sides[0] * sides[1];
+        let mut digits = Vec::with_capacity(points * 2 * bits);
+        let mut truth = Vec::with_capacity(points);
+        for x in origin[0]..origin[0] + sides[0] {
+            for y in origin[1]..origin[1] + sides[1] {
+                digits.extend(output_point(bits, x, y));
+                truth.push(exact[x * size + y]);
+            }
+        }
+        let box2: f64 = truth.iter().map(Complex64::norm_sqr).sum();
+        let share2 = full2 * points as f64 / (size * size) as f64;
+        let box_rtol = (rtol * (share2 / box2).sqrt()).min(0.5);
+        let begin = Instant::now();
+        let op_q = masked_operator(&op, &output_prefix_nodes(bits, &prefix), 1e-12)?;
+        let mask_seconds = begin.elapsed().as_secs_f64();
+        let score = |image: TreeTN<IdxTensor, usize>| -> Result<(f64, usize)> {
+            let bond = image.link_dims().into_iter().max().unwrap_or(1);
+            let values = evaluate_points(&one_patch(image)?, &outputs, &digits)?;
+            let err2: f64 = values
+                .iter()
+                .zip(&truth)
+                .map(|(a, b)| (a - b).norm_sqr())
+                .sum();
+            Ok(((err2 / share2).sqrt(), bond))
+        };
+        let distance = rpatch_distance(bits, &prefix);
+        let mut row = json!({
+            "model": model.name(), "bits": bits, "temperature": temperature, "rtol": rtol,
+            "box": v, "sides": sides, "distance": distance, "box_weight": box2 / full2,
+            "box_rtol": box_rtol, "mpo_bond": mpo_bond,
+            "masked_mpo_bond": op_q.mpo().link_dims().into_iter().max().unwrap_or(1),
+            "mask_seconds": mask_seconds, "input_patches": state.len(),
+        });
+        let extra = if state.len() == 1 {
+            let tree = state.values().next().context("empty fixture")?.data();
+            let begin = Instant::now();
+            let image = apply_linear_operator(&op_q, tree, src_options(box_rtol))?;
+            let seconds = begin.elapsed().as_secs_f64();
+            let (error_density, bond) = score(image)?;
+            json!({"mode": "unpatched", "seconds": seconds, "bond": bond,
+                   "error_density": error_density})
+        } else {
+            let mut blocks = Vec::with_capacity(state.len());
+            let begin = Instant::now();
+            for patch in state.values() {
+                let start = Instant::now();
+                let mut image = apply_linear_operator(&op_q, patch.data(), src_options(box_rtol))?;
+                let norm = image.norm()?;
+                blocks.push((norm, start.elapsed().as_secs_f64(), image));
+            }
+            let apply_seconds = begin.elapsed().as_secs_f64();
+            blocks.sort_by(|a, b| b.0.total_cmp(&a.0));
+            // Drop the smallest blocks while the sum of their norms fits the
+            // box's error density (triangle inequality, so conservative).
+            let allowance = rtol * share2.sqrt();
+            let mut dropped = 0.0;
+            let mut keep = blocks.len();
+            while keep > 0 && dropped + blocks[keep - 1].0 <= allowance {
+                dropped += blocks[keep - 1].0;
+                keep -= 1;
+            }
+            blocks.truncate(keep.max(1));
+            let kept_seconds: f64 = blocks.iter().map(|b| b.1).sum();
+            let max_block_bond = blocks
+                .iter()
+                .map(|b| b.2.link_dims().into_iter().max().unwrap_or(1))
+                .max();
+            let norms: Vec<f64> = blocks.iter().map(|b| b.0).collect();
+            let levels = (blocks.len() as f64).log2().ceil().max(1.0);
+            let begin = Instant::now();
+            let sum = if blocks.len() == 1 {
+                blocks.pop().context("no block")?.2
+            } else {
+                let refs: Vec<&TreeTN<IdxTensor, usize>> = blocks.iter().map(|b| &b.2).collect();
+                TreeTN::pairwise_sum(
+                    &refs,
+                    PairwiseSumOrder::Balanced,
+                    Some(PerAddCutoff {
+                        center: &0,
+                        cutoff: (box_rtol / levels).powi(2),
+                        max_bond_dim: None,
+                    }),
+                )?
+            };
+            let sum_seconds = begin.elapsed().as_secs_f64();
+            let (error_density, bond) = score(sum)?;
+            json!({"mode": "patched", "apply_seconds": apply_seconds,
+                   "kept": keep.max(1), "kept_apply_seconds": kept_seconds,
+                   "max_block_bond": max_block_bond, "sum_seconds": sum_seconds,
+                   "bond": bond, "error_density": error_density,
+                   "dropped_norm_over_allowance": dropped / allowance,
+                   "kept_norms": norms})
+        };
+        if let (Some(row), Some(extra)) = (row.as_object_mut(), extra.as_object()) {
+            row.extend(extra.clone());
+        }
+        println!("{row}");
+    }
+    Ok(())
+}
+
+/// Leaves of the a-priori r partition of `rroute`: a box is split on its next
+/// site while its periodic distance from r = 0 is below `alpha` times its
+/// longer side and it is shallower than `max_depth` sites.
+fn rroute_partition(bits: usize, alpha: f64, max_depth: usize) -> Vec<Vec<usize>> {
+    let mut leaves = Vec::new();
+    let mut stack = vec![Vec::new()];
+    while let Some(prefix) = stack.pop() {
+        let sides = box_sides(bits, prefix.len());
+        let [dx, dy] = rpatch_distance(bits, &prefix);
+        let distance = (dx as f64).hypot(dy as f64);
+        if prefix.len() < max_depth && distance < alpha * sides[0].max(sides[1]) as f64 {
+            for value in [1, 0] {
+                let mut child = prefix.clone();
+                child.push(value);
+                stack.push(child);
+            }
+        } else {
+            leaves.push(prefix);
+        }
+    }
+    leaves
+}
+
+/// Stage 2 route D: the Fourier transform with an r-patched output.
+///
+/// The r plane is cut a priori by [`rroute_partition`]. For each box the
+/// operator output is masked to the box and recompressed (`mask_seconds`;
+/// it depends on the operator only, so a pipeline can reuse it). Every box
+/// gets an equal share of `rtol ‖G‖` in L2 as its absolute allowance (‖G‖ is
+/// the input norm, the DFT being unitary). A fixed-rank SRC pass at rank
+/// [`ESTIMATE_RANK`] estimates the box norm; a box below half its allowance
+/// is dropped, and the others are applied by SRC to the one train of an
+/// unpatched fixture at the allowance over the estimate. (SRC's own `atol`
+/// is measured on its probe scale, so it cannot express this allowance.)
+/// The output is one train per box. It is
+/// scored on the route reference points (`reference.json`), like `route`.
+fn rroute(dir: &Path, rtol: f64, alpha: f64, max_depth: usize) -> Result<()> {
+    let (state, sites, metadata) = load_fixture(dir)?;
+    ensure!(
+        state.len() == 1,
+        "rroute needs a one-patch fixture, not {}",
+        state.len()
+    );
+    let tree = state.values().next().context("empty fixture")?.data();
+    let bits = metadata["bits"].as_u64().context("missing bits")? as usize;
+    let leaves = rroute_partition(bits, alpha, max_depth);
+    let start = Instant::now();
+    // The normalized DFT is unitary, so ||G|| is the input norm.
+    let full2 = tree.clone().norm_squared()?;
+    let (op, outputs) = fourier_operator(&sites, bits)?;
+    let op = op.map_mpo(|mpo| {
+        mpo.truncate(
+            [0usize],
+            TruncationOptions::default().with_svd_policy(SvdTruncationPolicy::new(1e-12)),
+        )
+    })?;
+    let mut mask_seconds = 0.0;
+    let mut images = Vec::with_capacity(leaves.len());
+    let mut per_box = Vec::with_capacity(leaves.len());
+    for prefix in &leaves {
+        let begin = Instant::now();
+        let op_q = masked_operator(&op, &output_prefix_nodes(bits, prefix), 1e-12)?;
+        mask_seconds += begin.elapsed().as_secs_f64();
+        // Every box gets the same absolute allowance, an equal share of
+        // rtol ||G|| in L2: the squared errors add up to (rtol ||G||)^2, the
+        // measure `route` scores. A fixed-rank SRC pass estimates the box norm
+        // (SRC's own atol is measured on its probe scale, not on the result);
+        // a box below half its allowance is dropped, and the others are
+        // applied at the allowance over that estimate.
+        let allowance = rtol * (full2 / leaves.len() as f64).sqrt();
+        let begin = Instant::now();
+        let estimate = apply_linear_operator(&op_q, tree, estimate_src_options())?.norm()?;
+        let first_seconds = begin.elapsed().as_secs_f64();
+        let distance = rpatch_distance(bits, prefix);
+        if estimate < 0.5 * allowance {
+            per_box.push(
+                json!({"depth": prefix.len(), "distance": distance, "dropped": true,
+                                "estimate_over_allowance": estimate / allowance,
+                                "seconds": first_seconds}),
+            );
+            images.push(None);
+            continue;
+        }
+        let box_rtol = (allowance / estimate).min(0.5);
+        let image = apply_linear_operator(&op_q, tree, src_options(box_rtol))?;
+        let seconds = begin.elapsed().as_secs_f64();
+        let bond = image.link_dims().into_iter().max().unwrap_or(1);
+        let params: usize = image
+            .node_names()
+            .iter()
+            .filter_map(|node| image.node_index(node))
+            .filter_map(|index| image.tensor(index))
+            .map(|tensor| tensor.dims().iter().product::<usize>())
+            .sum();
+        per_box.push(
+            json!({"depth": prefix.len(), "distance": distance, "dropped": false,
+                            "estimate_over_allowance": estimate / allowance,
+                            "box_rtol": box_rtol, "first_seconds": first_seconds,
+                            "bond": bond, "params": params, "seconds": seconds}),
+        );
+        images.push(Some(image));
+    }
+    let seconds = start.elapsed().as_secs_f64();
+    let reference: Value = serde_json::from_slice(&fs::read(dir.join("reference.json"))?)?;
+    ensure!(
+        reference["bits"].as_u64() == Some(bits as u64),
+        "reference.json was made for another R"
+    );
+    let index: std::collections::HashMap<&[usize], usize> = leaves
+        .iter()
+        .enumerate()
+        .map(|(i, prefix)| (prefix.as_slice(), i))
+        .collect();
+    let mut digits = vec![Vec::new(); leaves.len()];
+    let mut exact = vec![Vec::new(); leaves.len()];
+    let mut input = vec![Vec::new(); leaves.len()];
+    for point in reference["points"].as_array().context("missing points")? {
+        let p: Vec<f64> = point
+            .as_array()
+            .context("invalid point")?
+            .iter()
+            .map(|v| v.as_f64().unwrap_or(f64::NAN))
+            .collect();
+        let (rx, ry) = (p[0] as usize, p[1] as usize);
+        let full = box_prefix(bits, [rx, ry], 2 * bits);
+        let leaf = (0..=2 * bits)
+            .find_map(|depth| index.get(&full[..depth]).copied())
+            .context("point outside the partition")?;
+        digits[leaf].extend(output_point(bits, rx, ry));
+        exact[leaf].push(Complex64::new(p[2], p[3]));
+        input[leaf].push(Complex64::new(p[4], p[5]));
+    }
+    let mut values = Vec::new();
+    let (mut all_exact, mut all_input) = (Vec::new(), Vec::new());
+    for (i, image) in images.into_iter().enumerate() {
+        if digits[i].is_empty() {
+            continue;
+        }
+        match image {
+            Some(image) => {
+                values.extend(evaluate_points(&one_patch(image)?, &outputs, &digits[i])?)
+            }
+            None => values.extend(std::iter::repeat_n(
+                Complex64::new(0.0, 0.0),
+                exact[i].len(),
+            )),
+        }
+        all_exact.extend(&exact[i]);
+        all_input.extend(&input[i]);
+    }
+    let params: usize = per_box
+        .iter()
+        .filter_map(|b| b["params"].as_u64())
+        .sum::<u64>() as usize;
+    let max_bond = per_box.iter().filter_map(|b| b["bond"].as_u64()).max();
+    println!(
+        "{}",
+        json!({
+            "model": Model::of(&metadata)?.name(), "bits": bits,
+            "temperature": metadata["temperature"], "arm": "rroute", "rtol": rtol,
+            "alpha": alpha, "max_depth": max_depth, "boxes": leaves.len(),
+            "input": {"patches": state.len(),
+                      "max_bond": state.values().map(SubDomainTreeTN::max_bond_dim).max()},
+            "mpo_bond": op.mpo().link_dims().into_iter().max(),
+            "transform_seconds": seconds, "mask_seconds": mask_seconds,
+            "dropped": per_box.iter().filter(|b| b["dropped"] == json!(true)).count(),
+            "output": {"patches": leaves.len(), "params": params, "max_bond": max_bond},
+            "error_vs_true": errors(&values, &all_exact),
+            "error_vs_input_dft": errors(&values, &all_input),
+            "samples": values.len(), "per_box": per_box,
+        })
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -1619,6 +1999,8 @@ fn main() -> Result<()> {
             eps.parse()?,
             &caps.split(',').map(str::parse).collect::<Result<Vec<usize>, _>>()?,
         ),
+        [command, dir, rtol, alpha, depth] if command == "rroute" => rroute(Path::new(dir), rtol.parse()?, alpha.parse()?, depth.parse()?),
+        [command, dir, rtol, boxes] if command == "block" => block(Path::new(dir), rtol.parse()?, boxes),
         [command, dir, rtol] if command == "recompress" => recompress(Path::new(dir), rtol.parse()?, None),
         [command, dir, rtol, out] if command == "recompress" => recompress(Path::new(dir), rtol.parse()?, Some(Path::new(out))),
         // The application is optional before SIGNATURE and `[SPLIT_DEPTH]`
@@ -1627,6 +2009,6 @@ fn main() -> Result<()> {
         [command, dir, lanes, mode, application, signature] if command == "bench" && APPLICATIONS.contains(&application.as_str()) => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), None),
         [command, dir, lanes, mode, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), Some(split.parse()?)),
         [command, dir, lanes, mode, application, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), Some(split.parse()?)),
-        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T [MERGE_CAP [s0|s0-shift|s1|s2|t0]] | validate DIR | recompress DIR RTOL [OUT] | rpatch MODEL R T EPS CAP,CAP,... | butterfly MODEL R T EPS | reference DIR SAMPLES | route DIR LANES unpatched-src|src-each|adaptive|uniform RTOL [SPLIT_DEPTH] | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric|isometric-defect|isometric-measured] SIGNATURE [SPLIT_DEPTH]")),
+        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T [MERGE_CAP [s0|s0-shift|s1|s2|t0]] | validate DIR | recompress DIR RTOL [OUT] | rpatch MODEL R T EPS CAP,CAP,... | butterfly MODEL R T EPS | block DIR RTOL RX,RY,DEPTH;... | rroute DIR RTOL ALPHA MAX_DEPTH | reference DIR SAMPLES | route DIR LANES unpatched-src|src-each|adaptive|uniform RTOL [SPLIT_DEPTH] | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric|isometric-defect|isometric-measured] SIGNATURE [SPLIT_DEPTH]")),
     }
 }
