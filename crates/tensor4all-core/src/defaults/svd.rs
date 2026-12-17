@@ -160,8 +160,25 @@ fn singular_value_measure(value: f64, measure: SingularValueMeasure) -> f64 {
 /// Compute the retained rank based on an explicit SVD truncation policy.
 ///
 /// `s_vec` must be nonincreasing: the rank is a count of leading values. The SVD wrappers sort the
-/// backend output with [`descending_order`] first. Every other truncation site that accepts a
-/// [`SvdTruncationPolicy`] uses this function, so a policy means the same rank everywhere.
+/// backend output with `descending_order` first. This is the rank rule of this crate's SVD and
+/// factorization entry points; callers that keep their own rule (for example treetn's chain
+/// truncation) do not go through it.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_core::{compute_retained_rank, SvdTruncationPolicy};
+///
+/// let values = [1.0, 0.08, 0.08, 0.001];
+/// // Per value: only the leading value survives a 0.1 relative cutoff.
+/// assert_eq!(compute_retained_rank(&values, &SvdTruncationPolicy::new(0.1)), 1);
+/// // Discarded tail: drop the suffix while `Σ σ²_dropped ≤ 0.01`.
+/// let policy = SvdTruncationPolicy::new(0.01)
+///     .with_absolute()
+///     .with_squared_values()
+///     .with_discarded_tail_sum();
+/// assert_eq!(compute_retained_rank(&values, &policy), 2);
+/// ```
 pub fn compute_retained_rank(s_vec: &[f64], policy: &SvdTruncationPolicy) -> usize {
     if s_vec.is_empty() {
         return 1;

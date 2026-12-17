@@ -338,7 +338,7 @@ fn factorize_svd_keeps_a_larger_value_that_follows_a_smaller_one() {
         matrix[[row, col]] = value;
     }
     for left_orthogonal in [true, false] {
-        let (left, right, rank, discarded) = factorize_svd_impl(
+        let (left, right, rank, _) = factorize_svd_impl(
             &matrix,
             RankRule::Legacy {
                 tolerance: 1e-12,
@@ -350,7 +350,6 @@ fn factorize_svd_keeps_a_larger_value_that_follows_a_smaller_one() {
         )
         .unwrap();
         assert_eq!(rank, 2, "left_orthogonal = {left_orthogonal}");
-        assert!(discarded >= 0.0);
         let mut error = 0.0;
         for i in 0..n {
             for j in 0..n {
@@ -553,9 +552,10 @@ fn session_compression_rejects_unsupported_methods_before_mutation_or_shortcuts(
             let original = tt.site_tensors().to_vec();
             let error = tt
                 .compress_svd_impl(
-                    &CompressionOptions {
-                        method,
-                        ..Default::default()
+                    method,
+                    RankRule::Legacy {
+                        tolerance: 1e-12,
+                        normalize_error: true,
                     },
                     None,
                     &mut Some(&mut session),
@@ -640,7 +640,7 @@ fn discarded_tail_policy_reports_the_discarded_norm() {
 }
 
 #[test]
-fn default_policy_reproduces_the_legacy_ranks() {
+fn default_policy_reproduces_the_legacy_ranks_on_the_issue_trains() {
     use tensor4all_core::SvdTruncationPolicy;
     use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
 
@@ -692,4 +692,113 @@ fn policy_compression_validates_before_touching_the_train() {
         .compress_svd_with_session_policy(&mut session, SvdTruncationPolicy::new(0.1), Some(0),)
         .is_err());
     assert_eq!(tt.site_tensors(), original);
+}
+
+/// The report indexes `per_bond` by bond; a three-core train pins that order,
+/// because a swap of the two entries fails here (they differ by a factor eight).
+#[test]
+fn per_bond_reports_every_bond_of_a_three_core_train() {
+    use tensor4all_core::SvdTruncationPolicy;
+    use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+    let cores = vec![
+        Tensor3::from_fn([1, 2, 3], |[_, s, r]| (1 + s + 2 * r) as f64).unwrap(),
+        Tensor3::from_fn([3, 2, 3], |[l, s, r]| (1 + 3 * l + s + r * r) as f64).unwrap(),
+        Tensor3::from_fn([3, 2, 1], |[l, s, _]| (2 + l + s * s) as f64).unwrap(),
+    ];
+    let mut tt = SimpleTensorTrain::new(cores).unwrap();
+    let (reference, _) = tt.full_tensor().unwrap();
+    let policy = SvdTruncationPolicy::new(1e-2)
+        .with_relative()
+        .with_squared_values()
+        .with_discarded_tail_sum();
+    let report = tt
+        .compress_svd_with_session_policy(&mut session, policy, None)
+        .unwrap();
+
+    assert_eq!(report.per_bond.len(), 2);
+    let expected = [10.990_579_340_044_391, 1.346_350_681_294_026_2];
+    for (bond, (actual, expected)) in report.per_bond.iter().zip(expected).enumerate() {
+        assert!(
+            (actual - expected).abs() < 1e-12,
+            "bond {bond}: {actual} != {expected}"
+        );
+    }
+    assert_eq!(report.total, report.per_bond[0] + report.per_bond[1]);
+
+    let (compressed, _) = tt.full_tensor().unwrap();
+    let error: f64 = reference
+        .iter()
+        .zip(&compressed)
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum();
+    assert!(
+        (error - report.total).abs() < 1e-10 * report.total,
+        "squared error {error} != reported weight {}",
+        report.total
+    );
+}
+
+/// A `max_bond_dim` below the policy's rank still caps it, and the report then
+/// covers the values the cap dropped.
+#[test]
+fn bond_cap_rank_is_reported_in_the_discarded_weight() {
+    use tensor4all_core::SvdTruncationPolicy;
+    use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+    let s = [1.0, 0.08, 0.08, 0.001];
+    let policy = SvdTruncationPolicy::new(0.01)
+        .with_absolute()
+        .with_squared_values()
+        .with_discarded_tail_sum();
+
+    let mut uncapped = diag_train(&s);
+    let report = uncapped
+        .compress_svd_with_session_policy(&mut session, policy, None)
+        .unwrap();
+    assert_eq!(uncapped.rank(), 2);
+    assert!((report.total - 0.006_401).abs() < 1e-15);
+
+    let mut capped = diag_train(&s);
+    let report = capped
+        .compress_svd_with_session_policy(&mut session, policy, Some(1))
+        .unwrap();
+    assert_eq!(capped.rank(), 1);
+    assert!(
+        (report.total - 0.012_801).abs() < 1e-15,
+        "capped weight {} != 0.012801",
+        report.total
+    );
+}
+
+/// The legacy cutoff keeps a value equal to the threshold (`σ >= threshold`),
+/// the core policy does not (`σ / σ_max > threshold`). This pins the boundary
+/// between `RankRule::Legacy` and `RankRule::Policy`.
+#[test]
+fn legacy_cutoff_and_policy_differ_on_a_value_equal_to_the_threshold() {
+    use tensor4all_core::SvdTruncationPolicy;
+
+    let mut matrix = Matrix::<f64>::zeros(2, 2);
+    matrix[[0, 0]] = 1.0;
+    matrix[[1, 1]] = 0.1;
+    let legacy = RankRule::Legacy {
+        tolerance: 0.1,
+        normalize_error: true,
+    };
+    let (_, _, legacy_rank, _) =
+        factorize_svd_impl(&matrix, legacy, None, false, &mut None).unwrap();
+    let (_, _, policy_rank, _) = factorize_svd_impl(
+        &matrix,
+        RankRule::Policy(SvdTruncationPolicy::new(0.1)),
+        None,
+        false,
+        &mut None,
+    )
+    .unwrap();
+    assert_eq!(legacy_rank, 2);
+    assert_eq!(policy_rank, 1);
 }
