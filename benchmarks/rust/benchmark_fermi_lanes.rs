@@ -27,6 +27,15 @@
 //! boxes in r. Every patch gets the share `EPS ||G|| sqrt(points / 4^R)` of
 //! the Frobenius error budget, and a patch below its share is dropped.
 //!
+//! `butterfly MODEL R T EPS` checks the butterfly condition of stage 2. For
+//! two Fermi-surface points it takes r boxes along their normal, at distance
+//! 64, 128 and 256 and no nearer to r = 0 than their side. It transforms G
+//! restricted to dyadic k boxes around the point (`plus`), its inversion image
+//! through (π, π) (`minus`, the other stationary point of that direction) and
+//! a point 90° away (`off`), by dense DFT. Each piece is compressed on each r
+//! box by TT-SVD within the stage 1 budget, and its weight relative to the
+//! whole G on the box is recorded.
+//!
 //! The two merge-refine arms apply the operator certified at Level 0 with
 //! share 0.5 and a 512 MiB per-leaf limit, as `bench` does.
 use std::{
@@ -1453,6 +1462,140 @@ fn rpatch(model: Model, bits: usize, temperature: f64, eps: f64, caps: &[usize])
     Ok(())
 }
 
+/// Prefix of the first `depth` interleaved sites (most significant bit first)
+/// of the box holding grid point `point`.
+fn box_prefix(bits: usize, point: [usize; 2], depth: usize) -> Vec<usize> {
+    (0..depth)
+        .map(|node| (point[node % 2] >> (bits - 1 - node / 2)) & 1)
+        .collect()
+}
+
+/// Side lengths, in grid steps, of the box a depth-`depth` prefix fixes.
+fn box_sides(bits: usize, depth: usize) -> [usize; 2] {
+    [1 << (bits - depth.div_ceil(2)), 1 << (bits - depth / 2)]
+}
+
+/// A Fermi-surface point on the ray from (π, π) at angle `angle`, by
+/// bisection, with the unit normal (gradient direction) there.
+fn fermi_point(model: Model, angle: f64) -> Result<([f64; 2], [f64; 2])> {
+    let at = |t: f64| [PI + t * angle.cos(), PI + t * angle.sin()];
+    let (mut low, mut high) = (0.0, PI);
+    let sign = model.energy(&at(low)).signum();
+    ensure!(
+        model.energy(&at(high)).signum() != sign,
+        "no Fermi crossing on the ray at angle {angle}"
+    );
+    for _ in 0..100 {
+        let mid = 0.5 * (low + high);
+        if model.energy(&at(mid)).signum() == sign {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let k = at(0.5 * (low + high));
+    let h = 1e-6;
+    let grad = [
+        (model.energy(&[k[0] + h, k[1]]) - model.energy(&[k[0] - h, k[1]])) / (2.0 * h),
+        (model.energy(&[k[0], k[1] + h]) - model.energy(&[k[0], k[1] - h])) / (2.0 * h),
+    ];
+    let length = grad[0].hypot(grad[1]);
+    Ok((k, [grad[0] / length, grad[1] / length]))
+}
+
+fn butterfly(model: Model, bits: usize, temperature: f64, eps: f64) -> Result<()> {
+    let size = 1usize << bits;
+    let green_k: Vec<Complex64> = (0..size * size)
+        .map(|i| {
+            green(
+                &[
+                    2.0 * PI * (i / size) as f64 / size as f64,
+                    2.0 * PI * (i % size) as f64 / size as f64,
+                ],
+                model,
+                temperature,
+            )
+        })
+        .collect();
+    let mut full = green_k.clone();
+    dense_fft::fft2_normalized(&mut full, size);
+    let total2: f64 = full.iter().map(Complex64::norm_sqr).sum();
+    // The stage 1 budget: an r box of `points` gets eps^2 ||G||^2 points / 4^R.
+    let density = eps * eps * total2 / (size * size) as f64;
+    let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(4)?);
+    let to_grid = |x: f64| {
+        ((x / (2.0 * PI) * size as f64).round() as isize).rem_euclid(size as isize) as usize
+    };
+    let wrap = |x: f64| (x.round() as isize).rem_euclid(size as isize) as usize;
+    for angle_degrees in [200.0_f64, 245.0] {
+        let (k_plus, normal) = fermi_point(model, angle_degrees.to_radians())?;
+        // The other stationary point of direction `normal`: the inversion image
+        // through (π, π), where the normal is reversed.
+        let k_minus = [2.0 * PI - k_plus[0], 2.0 * PI - k_plus[1]];
+        let (k_off, _) = fermi_point(model, (angle_degrees + 90.0).to_radians())?;
+        // r boxes along the normal that stay away from r = 0 by at least their side.
+        let mut boxes = Vec::new();
+        for distance in [64.0, 128.0, 256.0] {
+            let point = [wrap(distance * normal[0]), wrap(distance * normal[1])];
+            for r_depth in [10usize, 12, 14, 16] {
+                let prefix = box_prefix(bits, point, r_depth);
+                let sides = box_sides(bits, r_depth);
+                let gap = rpatch_distance(bits, &prefix);
+                if (gap[0] as f64).hypot(gap[1] as f64) < sides[0] as f64 {
+                    continue;
+                }
+                let values = rpatch_values(&full, bits, &prefix);
+                let norm2: f64 = values.iter().map(Complex64::norm_sqr).sum();
+                let budget2 = density * values.len() as f64;
+                let patch = compress_rpatch(&full, bits, prefix.clone(), budget2, &context)?;
+                println!(
+                    "{}",
+                    json!({
+                        "model": model.name(), "bits": bits, "temperature": temperature, "eps": eps,
+                        "angle": angle_degrees, "k_point": k_plus, "normal": normal,
+                        "piece": "full", "k_depth": 0, "distance": distance, "r_depth": r_depth,
+                        "r_sides": sides, "max_bond": patch.bonds.iter().max().copied().unwrap_or(0),
+                        "params": patch.params, "box_weight": norm2 / total2, "weight": 1.0,
+                    })
+                );
+                boxes.push((distance, r_depth, prefix, sides, norm2, budget2));
+            }
+        }
+        for k_depth in [2usize, 4, 6, 8, 10, 12] {
+            let sides = box_sides(bits, k_depth);
+            for (label, k_point) in [("plus", k_plus), ("minus", k_minus), ("off", k_off)] {
+                let k_grid = [to_grid(k_point[0]), to_grid(k_point[1])];
+                let low = [k_grid[0] & !(sides[0] - 1), k_grid[1] & !(sides[1] - 1)];
+                let mut piece = vec![Complex64::new(0.0, 0.0); size * size];
+                for x in low[0]..low[0] + sides[0] {
+                    for y in low[1]..low[1] + sides[1] {
+                        piece[x * size + y] = green_k[x * size + y];
+                    }
+                }
+                dense_fft::fft2_normalized(&mut piece, size);
+                for (distance, r_depth, prefix, r_sides, full2, budget2) in &boxes {
+                    let values = rpatch_values(&piece, bits, prefix);
+                    let norm2: f64 = values.iter().map(Complex64::norm_sqr).sum();
+                    let patch = compress_rpatch(&piece, bits, prefix.clone(), *budget2, &context)?;
+                    println!(
+                        "{}",
+                        json!({
+                            "model": model.name(), "bits": bits, "temperature": temperature, "eps": eps,
+                            "angle": angle_degrees, "k_point": k_point, "normal": normal,
+                            "piece": label, "k_depth": k_depth, "k_sides": sides,
+                            "distance": distance, "r_depth": r_depth, "r_sides": r_sides,
+                            "kr_over_n": [sides[0] * r_sides[0] / size, sides[1] * r_sides[1] / size],
+                            "max_bond": patch.bonds.iter().max().copied().unwrap_or(0),
+                            "params": patch.params, "weight": norm2 / full2,
+                        })
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -1463,6 +1606,12 @@ fn main() -> Result<()> {
         [command, dir, lanes, arm, rtol] if command == "route" => route(Path::new(dir), lanes.parse()?, arm, rtol.parse()?, None),
         [command, dir, lanes, arm, rtol, split] if command == "route" => route(Path::new(dir), lanes.parse()?, arm, rtol.parse()?, Some(split.parse()?)),
         [command, dir] if command == "validate" => validate_fixture(Path::new(dir)),
+        [command, model, bits, temperature, eps] if command == "butterfly" => butterfly(
+            Model::parse(model)?,
+            bits.parse()?,
+            temperature.parse()?,
+            eps.parse()?,
+        ),
         [command, model, bits, temperature, eps, caps] if command == "rpatch" => rpatch(
             Model::parse(model)?,
             bits.parse()?,
@@ -1478,6 +1627,6 @@ fn main() -> Result<()> {
         [command, dir, lanes, mode, application, signature] if command == "bench" && APPLICATIONS.contains(&application.as_str()) => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), None),
         [command, dir, lanes, mode, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, "certified", Path::new(signature), Some(split.parse()?)),
         [command, dir, lanes, mode, application, signature, split] if command == "bench" => bench(Path::new(dir), lanes.parse()?, mode, application, Path::new(signature), Some(split.parse()?)),
-        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T [MERGE_CAP [s0|s0-shift|s1|s2|t0]] | validate DIR | recompress DIR RTOL [OUT] | rpatch MODEL R T EPS CAP,CAP,... | reference DIR SAMPLES | route DIR LANES unpatched-src|src-each|adaptive|uniform RTOL [SPLIT_DEPTH] | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric|isometric-defect|isometric-measured] SIGNATURE [SPLIT_DEPTH]")),
+        _ => Err(anyhow!("usage: benchmark_fermi_lanes prepare DIR R T [MERGE_CAP [s0|s0-shift|s1|s2|t0]] | validate DIR | recompress DIR RTOL [OUT] | rpatch MODEL R T EPS CAP,CAP,... | butterfly MODEL R T EPS | reference DIR SAMPLES | route DIR LANES unpatched-src|src-each|adaptive|uniform RTOL [SPLIT_DEPTH] | bench DIR LANES full|frontend-leaf|product-leaf [certified|isometric|isometric-defect|isometric-measured] SIGNATURE [SPLIT_DEPTH]")),
     }
 }
