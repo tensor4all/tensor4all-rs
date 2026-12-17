@@ -469,8 +469,9 @@ fn caller_centre_and_hint_win_over_the_model() {
 
 /// [AI Supplied] #1835: the automatic choice is made once, on the first batch,
 /// and kept for the evaluator's life. After a strided plane chose an edge cut,
-/// a full-line batch on the same evaluator keeps that centre and gives the
-/// values of a fresh evaluator reading the line through the same cut.
+/// a full-line batch on the same evaluator keeps that centre (the line alone
+/// picks another) and gives the values of a fresh evaluator reading the line
+/// through the same cut.
 /// Against a fresh automatic choice the line's values (at most 4.4e-11, from
 /// cancellation) differ by 1.1e-14 relative; cross-route agreement is pinned
 /// by `caller_centre_and_hint_win_over_the_model`.
@@ -506,8 +507,15 @@ fn automatic_choice_is_fixed_by_the_first_batch() {
     let expected = fresh
         .evaluate_batched_with_hint(line, EvaluationHint::around(chosen.unwrap()))
         .unwrap();
+    let mut line_first = TreeTNCachedEvaluator::new(&tree, &indices, options()).unwrap();
+    line_first.evaluate_batched(line).unwrap();
 
     assert!(plane_cut_visits > 0, "the plane did not choose an edge cut");
+    assert_ne!(
+        line_first.center().copied(),
+        chosen,
+        "the line alone picks the same centre"
+    );
     assert_eq!(evaluator.center().copied(), chosen);
     assert_relative_gap(&actual, &expected);
 }
@@ -543,13 +551,21 @@ fn automatic_centre_over_the_cache_budget_is_recorded() {
     assert_relative_gap(&actual, &expected);
 }
 
-/// Asserts `max |actual - expected| <= 1e-14 * max |expected|`.
+/// Asserts that every value is finite and
+/// `max |actual - expected| <= 1e-14 * max |expected|`.
 fn assert_relative_gap(actual: &[AnyScalar], expected: &[AnyScalar]) {
     assert_eq!(actual.len(), expected.len());
     let scale = expected
         .iter()
         .map(|value| value.real().hypot(value.imag()))
         .fold(0.0, f64::max);
+    assert!(
+        actual
+            .iter()
+            .chain(expected)
+            .all(|value| value.real().is_finite() && value.imag().is_finite()),
+        "a value is not finite"
+    );
     let worst = actual
         .iter()
         .zip(expected)

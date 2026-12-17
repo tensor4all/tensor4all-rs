@@ -1,6 +1,9 @@
-//! The automatic centre model's sample and per-edge statistics (#1835).
+//! The automatic centre model's sample, per-edge statistics and choice among
+//! candidates (#1835).
 
-use super::super::centre_choice::{edge_statistics, sample_edges, sample_points};
+use super::super::centre_choice::{
+    cheapest, edge_statistics, sample_edges, sample_points, Candidate,
+};
 use super::*;
 
 /// [AI Supplied] A row-major plane read in 256-point chunks: a plain stride of
@@ -22,11 +25,13 @@ fn sample_spreads_over_a_row_major_plane() {
 }
 
 /// [AI Supplied] The spread part is a quarter of the batch, raised to 512 and
-/// capped at 2048 points; a batch no larger than that is sampled whole, in
-/// order.
+/// capped at 2048 points; a batch no larger than the first chunk plus that is
+/// sampled whole, in order, so the sample is never larger than the batch.
 #[test]
 fn sample_size_follows_the_batch() {
     assert_eq!(sample_points(500, 256), (0..500).collect::<Vec<_>>());
+    assert_eq!(sample_points(600, 256), (0..600).collect::<Vec<_>>());
+    assert_eq!(sample_points(768, 256), (0..768).collect::<Vec<_>>());
     assert_eq!(sample_points(1000, 256).len(), 256 + 512);
     assert_eq!(sample_points(4000, 256).len(), 256 + 1000);
     assert_eq!(sample_points(100_000, 38).len(), 38 + 2048);
@@ -38,13 +43,25 @@ fn sample_size_follows_the_batch() {
 /// 64-bit word (masked words) and on one with 66 sites (folded ids).
 #[test]
 fn edge_counts_match_a_brute_force_count_on_a_comb() {
-    assert_edge_counts(quantics_comb(3, 4));
-    assert_edge_counts(quantics_comb(22, 2));
+    assert_edge_counts(quantics_comb(3, 4), 300, 64, 60);
+    assert_edge_counts(quantics_comb(22, 2), 300, 64, 60);
 }
 
-fn assert_edge_counts((tree, indices): (TreeTN<IdxTensor, usize>, Vec<DynIndex>)) {
-    // Deterministic pseudo-random points drawn with repeats from a pool of 60.
-    let n_points = 300;
+/// [AI Supplied] A batch of exactly the first chunk plus the spread (768
+/// points read in chunks of 256) is read whole: its counts are exact, not a
+/// first chunk overlapping a spread that misses part of the batch.
+#[test]
+fn edge_counts_are_exact_at_the_first_chunk_plus_the_spread() {
+    assert_edge_counts(quantics_comb(5, 4), 768, 256, 4096);
+}
+
+fn assert_edge_counts(
+    (tree, indices): (TreeTN<IdxTensor, usize>, Vec<DynIndex>),
+    n_points: usize,
+    chunk: usize,
+    pool_size: usize,
+) {
+    // Deterministic pseudo-random points drawn with repeats from a pool.
     let mut state = 0x9E37_79B9_u64;
     let mut next = move |bound: usize| {
         state = state
@@ -52,7 +69,7 @@ fn assert_edge_counts((tree, indices): (TreeTN<IdxTensor, usize>, Vec<DynIndex>)
             .wrapping_add(1);
         ((state >> 33) % bound as u64) as usize
     };
-    let pool: Vec<Vec<usize>> = (0..60)
+    let pool: Vec<Vec<usize>> = (0..pool_size)
         .map(|_| indices.iter().map(|index| next(index.dim())).collect())
         .collect();
     let values: Vec<usize> = (0..n_points)
@@ -61,7 +78,6 @@ fn assert_edge_counts((tree, indices): (TreeTN<IdxTensor, usize>, Vec<DynIndex>)
     let shape = [indices.len(), n_points];
     let points = ColMajorArrayRef::new(&values, &shape).unwrap();
     let plan = CachedEvaluatorPlan::new(&tree, &indices).unwrap();
-    let chunk = 64;
 
     let sampled = sample_edges(&tree, &plan.inner, points, chunk).unwrap();
 
@@ -108,9 +124,10 @@ fn assert_edge_counts((tree, indices): (TreeTN<IdxTensor, usize>, Vec<DynIndex>)
             edge.to
         );
     }
-    assert_eq!(sampled.chunks, 5);
-    assert!(sampled.edges.iter().any(|edge| edge.distinct > 30.0));
-    assert!(sampled.edges.iter().all(|edge| edge.distinct <= 60.0));
+    let most = pool_size.min(n_points) as f64;
+    assert_eq!(sampled.chunks, n_points.div_ceil(chunk));
+    assert!(sampled.edges.iter().any(|edge| edge.distinct > most / 2.0));
+    assert!(sampled.edges.iter().all(|edge| edge.distinct <= most));
 }
 
 /// [AI Supplied] Beyond the whole batch, a spread sample of `s` points with
@@ -131,4 +148,49 @@ fn distinct_keys_are_estimated_from_colliding_pairs() {
     let edge = edge_statistics(0, 1, 2.0, &unique, 2, 500, 1000, false, &mut counts);
     assert_eq!(edge.distinct, 1000.0);
     assert_eq!(edge.new_key_chunks, 500.0);
+}
+
+fn candidate(cost: f64, edge_cut: bool, node: usize, bytes: f64) -> Candidate {
+    Candidate {
+        cost,
+        edge_cut,
+        node,
+        bytes,
+    }
+}
+
+/// [AI Supplied] The count model's choice: the cheapest candidate over the
+/// cache budget is skipped for the cheapest one within it; with none within
+/// it, the cheapest of all is taken and flagged.
+#[test]
+fn cheapest_candidate_within_the_cache_budget_is_taken() {
+    let candidates = [
+        candidate(3.0, false, 0, 100.0),
+        candidate(1.0, true, 0, 900.0),
+        candidate(2.0, false, 1, 400.0),
+        candidate(2.5, true, 1, 300.0),
+    ];
+
+    assert_eq!(cheapest(candidates, 1000), Some((candidates[1], false)));
+    assert_eq!(cheapest(candidates, 500), Some((candidates[2], false)));
+    assert_eq!(cheapest(candidates, 50), Some((candidates[1], true)));
+    assert_eq!(cheapest([], 500), None);
+}
+
+/// [AI Supplied] Equal costs go to the first candidate in order: the lower
+/// node, and a node before its edge cut.
+#[test]
+fn equal_costs_go_to_the_first_candidate() {
+    let candidates = [
+        candidate(1.0, false, 0, 10.0),
+        candidate(1.0, true, 0, 10.0),
+        candidate(1.0, false, 1, 10.0),
+    ];
+
+    assert_eq!(cheapest(candidates, 100), Some((candidates[0], false)));
+    assert_eq!(
+        cheapest(candidates[1..].to_vec(), 100),
+        Some((candidates[1], false))
+    );
+    assert_eq!(cheapest(candidates, 0), Some((candidates[0], true)));
 }

@@ -41,7 +41,8 @@ mod weights {
 /// Bounds on the points of the spread sample that estimates each edge's
 /// distinct keys: a quarter of the batch, raised to at least 512 and capped at
 /// 2048, so that a large batch's sample costs a fraction of one pass over it.
-/// A batch no larger than the clamped size is sampled whole.
+/// A batch no larger than the first chunk plus the clamped size is sampled
+/// whole.
 const SPREAD_SAMPLE_POINTS: std::ops::RangeInclusive<usize> = 512..=2048;
 
 /// The automatic centre: a node and whether it is read through its edge cut.
@@ -137,22 +138,19 @@ where
     let n = n_points as f64;
     let c_chunks = chunks as f64;
     let others = (names.len() - 1) as f64;
-    let mut best: Option<(f64, bool, usize)> = None;
-    let mut best_any: Option<(f64, bool, usize)> = None;
-    for (c, list) in neighbors.iter().enumerate() {
+    let candidates = neighbors.iter().enumerate().flat_map(|(c, list)| {
         let [lookups, work, bytes] = toward[c];
         let into_c = incoming_dbar(c, None);
-        let centre = if list.len() == 1 {
-            edges[edge_of[&(list[0], c)]].bond
-        } else {
-            bond_product[c]
+        let node = Candidate {
+            cost: weights::KEY * n * others
+                + weights::LOOKUP * (c_chunks * into_c + lookups)
+                + weights::MESSAGE * work
+                + weights::CENTRE * n * bond_product[c],
+            edge_cut: false,
+            node: c,
+            bytes,
         };
-        let node_cost = weights::KEY * n * others
-            + weights::LOOKUP * (c_chunks * into_c + lookups)
-            + weights::MESSAGE * work
-            + weights::CENTRE * n * centre;
-        let mut candidates = vec![(node_cost, false, bytes)];
-        if let Some(&m) = list.first() {
+        let cut = list.first().map(|&m| {
             let out = &edges[edge_of[&(c, m)]];
             let back = &edges[edge_of[&(m, c)]];
             // Chunks with a new key on either side of the cut take the full
@@ -165,37 +163,59 @@ where
                 + cold * c_chunks * (into_c + out.dbar)
                 + lookups
                 + out.new_key_chunks * incoming_dbar(c, Some(m));
-            let cut_cost = weights::KEY * keys_built
-                + weights::LOOKUP * looked_up
-                + weights::MESSAGE * (work + out.distinct * bond_product[c])
-                + weights::CENTRE * n * out.bond;
-            candidates.push((
-                cut_cost,
-                true,
-                bytes + out.distinct * out.bond * scalar_bytes,
-            ));
-        }
-        for (cost, edge_cut, bytes) in candidates {
-            let better = |current: &Option<(f64, bool, usize)>| {
-                current.is_none_or(|(best_cost, _, _)| cost.total_cmp(&best_cost).is_lt())
-            };
-            if better(&best_any) {
-                best_any = Some((cost, edge_cut, c));
+            Candidate {
+                cost: weights::KEY * keys_built
+                    + weights::LOOKUP * looked_up
+                    + weights::MESSAGE * (work + out.distinct * bond_product[c])
+                    + weights::CENTRE * n * out.bond,
+                edge_cut: true,
+                node: c,
+                bytes: bytes + out.distinct * out.bond * scalar_bytes,
             }
-            if bytes <= cache_budget as f64 && better(&best) {
-                best = Some((cost, edge_cut, c));
-            }
-        }
-    }
-    let over_cache_budget = best.is_none();
-    let (_, edge_cut, node) = best
-        .or(best_any)
+        });
+        std::iter::once(node).chain(cut)
+    });
+    let (best, over_cache_budget) = cheapest(candidates, cache_budget)
         .ok_or_else(|| anyhow::anyhow!("TreeTNCachedEvaluator: no centre candidate"))?;
     Ok(CentreChoice {
-        node: names[node].clone(),
-        edge_cut,
+        node: names[best.node].clone(),
+        edge_cut: best.edge_cut,
         over_cache_budget,
     })
+}
+
+/// One centre candidate of the count model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Candidate {
+    pub(super) cost: f64,
+    pub(super) edge_cut: bool,
+    /// Position of the centre node in the plan's sorted node names.
+    pub(super) node: usize,
+    /// Predicted message cache, in bytes.
+    pub(super) bytes: f64,
+}
+
+/// The cheapest candidate whose predicted cache fits `cache_budget` bytes,
+/// the first one in order on a tie; when none fits, the cheapest of all,
+/// flagged `true` as over the budget. `None` only without candidates.
+pub(super) fn cheapest(
+    candidates: impl IntoIterator<Item = Candidate>,
+    cache_budget: usize,
+) -> Option<(Candidate, bool)> {
+    let budget = cache_budget as f64;
+    let lower = |best: Option<Candidate>, c: Candidate| match best {
+        Some(b) if b.cost.total_cmp(&c.cost).is_le() => Some(b),
+        _ => Some(c),
+    };
+    let (fit, any) = candidates.into_iter().fold((None, None), |(fit, any), c| {
+        let fit = if c.bytes <= budget {
+            lower(fit, c)
+        } else {
+            fit
+        };
+        (fit, lower(any, c))
+    });
+    fit.map(|c| (c, false)).or_else(|| any.map(|c| (c, true)))
 }
 
 /// The tree as index lists and the sampled statistics of its directed edges.
@@ -247,6 +267,8 @@ where
     let chunk = chunk.clamp(1, n_points.max(1));
     let chunks = n_points.div_ceil(chunk);
     let sample = sample_points(n_points, chunk);
+    // INVARIANT: `sample_points` returns either the whole batch or a sample
+    // shorter than it, so the length tells which.
     let exact = sample.len() == n_points;
 
     let local = names
@@ -286,10 +308,11 @@ where
 /// The first chunk, then a Weyl sequence `k * p mod n` for `k = 1..=spread`
 /// (with `p` coprime to `n`, near the golden ratio of `n`) spread over the
 /// whole batch; `k = 0` is left out because it repeats the first point. The
-/// whole batch in order when it is no larger than the spread sample.
+/// whole batch in order when it is no larger than the first chunk plus the
+/// spread, so a sample is never larger than the batch.
 pub(super) fn sample_points(n_points: usize, chunk: usize) -> Vec<usize> {
     let spread = (n_points / 4).clamp(*SPREAD_SAMPLE_POINTS.start(), *SPREAD_SAMPLE_POINTS.end());
-    if n_points <= spread {
+    if n_points <= chunk.saturating_add(spread) {
         return (0..n_points).collect();
     }
     let n = n_points as u128;
