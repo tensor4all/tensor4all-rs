@@ -297,16 +297,16 @@ fn two_bond_train(a: &[f64], b: &[f64], t: &[f64]) -> SimpleTensorTrain<f64> {
 
 /// `discarded_norms` is indexed by bond, not by the (reverse) order in which the
 /// truncating sweep visits the bonds. Both values are analytic and far above
-/// rounding: bond 0 discards `‖b‖·‖t_kept‖ = 0.0559…` and bond 1 `t[2] = 0.02`,
-/// so a reversed or rotated vector fails on both entries.
+/// rounding: bond 0 discards `‖b‖·‖t_kept‖ = 0.0559…` and bond 1 `t[2] = 0.01`,
+/// a factor 5.6 apart, so a reversed or rotated vector fails on both entries.
 #[test]
 fn discarded_norms_are_indexed_by_bond() {
     let norm_b: f64 = 0.05;
     let a = [(1.0 - norm_b * norm_b).sqrt(), 0.0, 0.0];
     let b = [0.0, norm_b, 0.0];
-    // Per-value relative 0.1: bond 1 keeps `1, 0.5` and drops `0.02`; bond 0 then
+    // Per-value relative 0.1: bond 1 keeps `1, 0.5` and drops `0.01`; bond 0 then
     // keeps the `‖a‖` block and drops the `‖b‖` one.
-    let t = [1.0, 0.5, 0.02];
+    let t = [1.0, 0.5, 0.01];
     let mut tt = two_bond_train(&a, &b, &t);
     let report = tt
         .compress_svd_with_policy(SvdTruncationPolicy::new(0.1), None)
@@ -330,4 +330,35 @@ fn discarded_norms_are_indexed_by_bond() {
     );
     let total = (expected_bond_0 * expected_bond_0 + expected_bond_1 * expected_bond_1).sqrt();
     assert!((report.truncation_error - total).abs() <= 1e-12 * total);
+}
+
+/// A bond that keeps every singular value reports an exact `0.0` at its own
+/// index, while the other bond still reports its discarded norm at the other.
+#[test]
+fn a_bond_that_discards_nothing_reports_zero_at_its_index() {
+    let norm_b: f64 = 0.05;
+    let a = [(1.0 - norm_b * norm_b).sqrt(), 0.0, 0.0];
+    let b = [0.0, norm_b, 0.0];
+    // Every ratio is above 0.1, so bond 1 keeps all three values; bond 0 then
+    // keeps the `‖a‖` block and drops the `‖b‖` one.
+    let t = [1.0, 0.5, 0.4];
+    let mut tt = two_bond_train(&a, &b, &t);
+    let report = tt
+        .compress_svd_with_policy(SvdTruncationPolicy::new(0.1), None)
+        .unwrap();
+
+    assert_eq!(tt.link_dims(), vec![1, 3]);
+    assert_eq!(report.discarded_norms.len(), 2);
+    assert_eq!(
+        report.discarded_norms[1], 0.0,
+        "bond 1 keeps every singular value, so it must report an exact zero"
+    );
+    let norm_t = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+    let expected_bond_0 = norm_b * norm_t;
+    assert!(
+        (report.discarded_norms[0] - expected_bond_0).abs() <= 1e-12 * expected_bond_0,
+        "bond 0: reported {:e}, expected {expected_bond_0:e}",
+        report.discarded_norms[0]
+    );
+    assert!((report.truncation_error - expected_bond_0).abs() <= 1e-12 * expected_bond_0);
 }
