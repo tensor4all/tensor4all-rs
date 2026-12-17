@@ -160,8 +160,9 @@ fn singular_value_measure(value: f64, measure: SingularValueMeasure) -> f64 {
 /// Compute the retained rank based on an explicit SVD truncation policy.
 ///
 /// `s_vec` must be nonincreasing: the rank is a count of leading values. The SVD wrappers sort the
-/// backend output with [`descending_order`] first.
-pub(crate) fn compute_retained_rank(s_vec: &[f64], policy: &SvdTruncationPolicy) -> usize {
+/// backend output with [`descending_order`] first. Every other truncation site that accepts a
+/// [`SvdTruncationPolicy`] uses this function, so a policy means the same rank everywhere.
+pub fn compute_retained_rank(s_vec: &[f64], policy: &SvdTruncationPolicy) -> usize {
     if s_vec.is_empty() {
         return 1;
     }

@@ -208,8 +208,8 @@ pub mod qr {
 pub mod svd {
     //! Re-export of SVD decomposition operations.
     pub use crate::defaults::svd::{
-        default_svd_truncation_policy, set_default_svd_truncation_policy, svd, svd_with,
-        svd_with_in, SvdError, SvdOptions,
+        compute_retained_rank, default_svd_truncation_policy, set_default_svd_truncation_policy,
+        svd, svd_with, svd_with_in, SvdError, SvdOptions,
     };
 }
 
@@ -228,8 +228,8 @@ pub use defaults::qr::{
     default_qr_rtol, qr, qr_with, qr_with_on_session, set_default_qr_rtol, QrError, QrOptions,
 };
 pub use defaults::svd::{
-    default_svd_truncation_policy, set_default_svd_truncation_policy, svd, svd_with, SvdError,
-    SvdOptions,
+    compute_retained_rank, default_svd_truncation_policy, set_default_svd_truncation_policy, svd,
+    svd_with, SvdError, SvdOptions,
 };
 
 // Global default and truncation utilities

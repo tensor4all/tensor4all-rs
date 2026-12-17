@@ -338,9 +338,19 @@ fn factorize_svd_keeps_a_larger_value_that_follows_a_smaller_one() {
         matrix[[row, col]] = value;
     }
     for left_orthogonal in [true, false] {
-        let (left, right, rank) =
-            factorize_svd_impl(&matrix, 1e-12, true, None, left_orthogonal, &mut None).unwrap();
+        let (left, right, rank, discarded) = factorize_svd_impl(
+            &matrix,
+            RankRule::Legacy {
+                tolerance: 1e-12,
+                normalize_error: true,
+            },
+            None,
+            left_orthogonal,
+            &mut None,
+        )
+        .unwrap();
         assert_eq!(rank, 2, "left_orthogonal = {left_orthogonal}");
+        assert!(discarded >= 0.0);
         let mut error = 0.0;
         for i in 0..n {
             for j in 0..n {
@@ -547,6 +557,7 @@ fn session_compression_rejects_unsupported_methods_before_mutation_or_shortcuts(
                         method,
                         ..Default::default()
                     },
+                    None,
                     &mut Some(&mut session),
                 )
                 .unwrap_err();
@@ -557,4 +568,128 @@ fn session_compression_rejects_unsupported_methods_before_mutation_or_shortcuts(
             assert!(error.to_string().contains("use CompressionMethod::SVD"));
         }
     }
+}
+
+/// The two-core train of tensor4all/tensor4all-rs#1538: the two-site matrix is
+/// `diag(s)`, so the bond's singular values are exactly `s`.
+fn diag_train(s: &[f64]) -> SimpleTensorTrain<f64> {
+    let n = s.len();
+    let a = Tensor3::from_fn([1, n, n], |[_, i, k]| if i == k { 1.0 } else { 0.0 }).unwrap();
+    let b = Tensor3::from_fn([n, n, 1], |[k, j, _]| if k == j { s[k] } else { 0.0 }).unwrap();
+    SimpleTensorTrain::new(vec![a, b]).unwrap()
+}
+
+/// The three singular-value spectra of the issue's reproduction, with the rank
+/// that keeps `Σ σ_dropped² ≤ δ²` (`δ = 0.1`).
+const ISSUE_TRAINS: [(&[f64], usize); 3] = [
+    (&[1.0, 0.08, 0.08, 0.001], 2),
+    (&[1.0, 0.09, 0.09, 0.09, 0.001], 3),
+    (&[1.0, 0.05, 0.05, 0.05, 0.05, 0.001], 2),
+];
+
+#[test]
+fn discarded_tail_policy_reports_the_discarded_norm() {
+    use tensor4all_core::SvdTruncationPolicy;
+    use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+    let delta = 0.1;
+    // `Absolute` compares the measured `σ²` tail against the threshold itself,
+    // so a Frobenius budget of `delta` is `threshold = delta²`.
+    let policy = SvdTruncationPolicy::new(delta * delta)
+        .with_absolute()
+        .with_squared_values()
+        .with_discarded_tail_sum();
+
+    for (s, expected_rank) in ISSUE_TRAINS {
+        let mut tt = diag_train(s);
+        let (reference, _) = tt.full_tensor().unwrap();
+        let report = tt
+            .compress_svd_with_session_policy(&mut session, policy, None)
+            .unwrap();
+
+        assert_eq!(tt.rank(), expected_rank, "rank for {s:?}");
+        let expected_weight: f64 = s[expected_rank..].iter().map(|x| x * x).sum();
+        assert_eq!(report.per_bond.len(), 1, "one bond for {s:?}");
+        assert!(
+            (report.total - expected_weight).abs() < 1e-15,
+            "{s:?}: discarded weight {} != {expected_weight}",
+            report.total
+        );
+        assert_eq!(report.per_bond[0], report.total);
+        assert!(
+            report.total <= delta * delta,
+            "{s:?}: discarded tail {} exceeds delta^2",
+            report.total
+        );
+
+        // The reported weight bounds the Frobenius error without any inner product.
+        let (compressed, _) = tt.full_tensor().unwrap();
+        let error: f64 = reference
+            .iter()
+            .zip(&compressed)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        assert!(
+            error <= report.total + 1e-15,
+            "{s:?}: squared error {error} exceeds the reported weight {}",
+            report.total
+        );
+    }
+}
+
+#[test]
+fn default_policy_reproduces_the_legacy_ranks() {
+    use tensor4all_core::SvdTruncationPolicy;
+    use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+    let delta = 0.1;
+
+    for (s, _) in ISSUE_TRAINS {
+        let mut legacy = diag_train(s);
+        legacy
+            .compress_svd_with_session(&mut session, delta, None)
+            .unwrap();
+        let mut policy = diag_train(s);
+        let report = policy
+            .compress_svd_with_session_policy(&mut session, SvdTruncationPolicy::new(delta), None)
+            .unwrap();
+
+        assert_eq!(policy.rank(), legacy.rank(), "rank for {s:?}");
+        // Today's per-value cutoff keeps only the leading value of these spectra.
+        assert_eq!(legacy.rank(), 1, "rank for {s:?}");
+        let expected_weight: f64 = s[1..].iter().map(|x| x * x).sum();
+        assert!(
+            (report.total - expected_weight).abs() < 1e-15,
+            "{s:?}: discarded weight {} != {expected_weight}",
+            report.total
+        );
+    }
+}
+
+#[test]
+fn policy_compression_validates_before_touching_the_train() {
+    use tensor4all_core::SvdTruncationPolicy;
+    use tensor4all_tensorbackend::{explicit::Session, CpuBackend};
+
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+    let mut tt = diag_train(&[1.0, 0.08, 0.08, 0.001]);
+    let original = tt.site_tensors().to_vec();
+    for threshold in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(tt
+            .compress_svd_with_session_policy(
+                &mut session,
+                SvdTruncationPolicy::new(threshold),
+                None,
+            )
+            .is_err());
+    }
+    assert!(tt
+        .compress_svd_with_session_policy(&mut session, SvdTruncationPolicy::new(0.1), Some(0),)
+        .is_err());
+    assert_eq!(tt.site_tensors(), original);
 }
