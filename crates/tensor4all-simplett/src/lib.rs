@@ -72,6 +72,12 @@ pub use canonical::{center_canonicalize, SiteTensorTrain};
 pub use compression::{CompressionMethod, CompressionOptions, SvdTruncationReport};
 pub use contraction::{inner_product, ContractionOptions};
 pub use error::{Result, SimpleTensorTrainError};
+// Re-export the truncation policy of the SVD compression API, so a caller of
+// [`SimpleTensorTrain::compress_svd_with_policy`] does not need a direct
+// `tensor4all-core` dependency to name it.
+pub use tensor4all_core::{
+    SingularValueMeasure, SvdTruncationPolicy, ThresholdScale, TruncationRule,
+};
 pub use tensortrain::SimpleTensorTrain;
 
 // Re-export the tenferro tensor type used by the public `from_tenferro` /

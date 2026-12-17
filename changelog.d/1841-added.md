@@ -7,4 +7,7 @@
   budget `δ`, use `SvdTruncationPolicy::new(δ²).with_absolute().with_squared_values()
   .with_discarded_tail_sum()`. The tolerance-based `compress` and
   `compress_svd_with_session` are unchanged. `tensor4all-core` adds
-  `SvdTruncationPolicy::retained_rank`, the rank rule its SVD wrappers apply.
+  `SvdTruncationPolicy::retained_rank`, the rank rule its SVD wrappers apply, and
+  `tensor4all-simplett` re-exports `SvdTruncationPolicy`, `SingularValueMeasure`,
+  `ThresholdScale` and `TruncationRule`, so callers of the new API need no
+  direct `tensor4all-core` dependency.

@@ -642,8 +642,11 @@ impl<T: TTScalar + Scalar + Default> SimpleTensorTrain<T> {
     ///
     /// The per-value relative rule keeps `σ_i / σ_max > threshold` (strict),
     /// while the scalar tolerance of [`Self::compress`] keeps
-    /// `σ_i >= tolerance · σ_max`; they differ only on ties and on exact zeros
-    /// with a zero threshold. The scalar-tolerance entry points are unchanged.
+    /// `σ_i >= tolerance · σ_max`; they differ on ties and on exact zeros with
+    /// a zero threshold. They can also differ at a value one ulp away from the
+    /// boundary, because one rule divides `σ_i / σ_max` and the other compares
+    /// `σ_i` with the product `tolerance · σ_max`. The scalar-tolerance entry
+    /// points are unchanged.
     ///
     /// # Arguments
     ///
@@ -700,7 +703,10 @@ impl<T: TTScalar + Scalar + Default> SimpleTensorTrain<T> {
     ///
     /// # Errors
     ///
-    /// As [`Self::compress_svd_with_policy`].
+    /// Returns [`SimpleTensorTrainError::InvalidOperation`] for a nonfinite or
+    /// negative policy threshold or `max_bond_dim: Some(0)`, before changing
+    /// any tensor, and otherwise the errors of [`Self::compress`] with
+    /// [`CompressionMethod::SVD`].
     ///
     /// # Examples
     ///
@@ -744,7 +750,10 @@ impl<T: TTScalar + Scalar + Default> SimpleTensorTrain<T> {
     ///
     /// # Errors
     ///
-    /// As [`Self::compress_svd_with_policy`]; `self` is never changed.
+    /// Returns [`SimpleTensorTrainError::InvalidOperation`] for a nonfinite or
+    /// negative policy threshold or `max_bond_dim: Some(0)`, and otherwise the
+    /// errors of [`Self::compress`] with [`CompressionMethod::SVD`]; `self` is
+    /// never changed.
     ///
     /// # Examples
     ///

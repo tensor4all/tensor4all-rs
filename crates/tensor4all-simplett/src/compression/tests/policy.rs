@@ -265,3 +265,69 @@ fn scalar_tolerance_path_is_unchanged() {
         .unwrap();
     assert_eq!(absolute.rank(), 3);
 }
+
+/// Three sites whose two bonds truncate known spectra.
+///
+/// All site and bond dimensions are 3. Core 0 is `δ(i0, r)`, so its left
+/// unfolding is the identity and the lossless pass leaves core 1 unchanged.
+/// Core 1 is `a[l]·δ(i1, r) + b[l]·δ(i1, r+1 mod 3)` with `a ⟂ b` and
+/// `‖a‖² + ‖b‖² = 1`, so its left unfolding has orthonormal columns: every
+/// singular value is 1, the right singular vector matrix is the identity, and
+/// the lossless pass leaves core 2 unchanged too. Core 2 is `t[k]·δ(i2, k)`.
+///
+/// The truncating pass therefore sees exactly `t` at bond 1, and at bond 0 an
+/// orthogonal sum of an `‖a‖·‖t_kept‖` and an `‖b‖·‖t_kept‖` block, because `a`
+/// and `b` are supported on different site indices `l`.
+fn two_bond_train(a: &[f64], b: &[f64], t: &[f64]) -> SimpleTensorTrain<f64> {
+    let n = a.len();
+    assert_eq!(b.len(), n);
+    assert_eq!(t.len(), n);
+    let cores = vec![
+        Tensor3::from_fn([1, n, n], |[_, i, k]| if i == k { 1.0 } else { 0.0 }).unwrap(),
+        Tensor3::from_fn([n, n, n], |[l, s, r]| {
+            let diagonal = if s == r { a[l] } else { 0.0 };
+            let shifted = if s == (r + 1) % n { b[l] } else { 0.0 };
+            diagonal + shifted
+        })
+        .unwrap(),
+        Tensor3::from_fn([n, n, 1], |[k, j, _]| if k == j { t[k] } else { 0.0 }).unwrap(),
+    ];
+    SimpleTensorTrain::new(cores).unwrap()
+}
+
+/// `discarded_norms` is indexed by bond, not by the (reverse) order in which the
+/// truncating sweep visits the bonds. Both values are analytic and far above
+/// rounding: bond 0 discards `‖b‖·‖t_kept‖ = 0.0559…` and bond 1 `t[2] = 0.02`,
+/// so a reversed or rotated vector fails on both entries.
+#[test]
+fn discarded_norms_are_indexed_by_bond() {
+    let norm_b: f64 = 0.05;
+    let a = [(1.0 - norm_b * norm_b).sqrt(), 0.0, 0.0];
+    let b = [0.0, norm_b, 0.0];
+    // Per-value relative 0.1: bond 1 keeps `1, 0.5` and drops `0.02`; bond 0 then
+    // keeps the `‖a‖` block and drops the `‖b‖` one.
+    let t = [1.0, 0.5, 0.02];
+    let mut tt = two_bond_train(&a, &b, &t);
+    let report = tt
+        .compress_svd_with_policy(SvdTruncationPolicy::new(0.1), None)
+        .unwrap();
+
+    assert_eq!(tt.link_dims(), vec![1, 2]);
+    assert_eq!(report.discarded_norms.len(), 2);
+
+    let norm_t_kept = (t[0] * t[0] + t[1] * t[1]).sqrt();
+    let expected_bond_0 = norm_b * norm_t_kept;
+    let expected_bond_1 = t[2];
+    assert!(
+        (report.discarded_norms[0] - expected_bond_0).abs() <= 1e-12 * expected_bond_0,
+        "bond 0: reported {:e}, expected {expected_bond_0:e}",
+        report.discarded_norms[0]
+    );
+    assert!(
+        (report.discarded_norms[1] - expected_bond_1).abs() <= 1e-12 * expected_bond_1,
+        "bond 1: reported {:e}, expected {expected_bond_1:e}",
+        report.discarded_norms[1]
+    );
+    let total = (expected_bond_0 * expected_bond_0 + expected_bond_1 * expected_bond_1).sqrt();
+    assert!((report.truncation_error - total).abs() <= 1e-12 * total);
+}
