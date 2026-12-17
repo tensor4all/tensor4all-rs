@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, ensure, Result};
 use num_complex::Complex64;
-use tenferro::Tensor;
+use tenferro::{Tensor, TensorRead};
 use tenferro_linalg::{LinalgOps, RankRevealingQrOptions};
 use tenferro_tensor::SliceConfig;
 use tensor4all_tensorbackend::{explicit::Session, Matrix, SrcErrorEstimate};
@@ -58,10 +58,13 @@ pub fn concatenate_along_index_on_session(
         .into_iter()
         .map(|operand| materialize_on_session(OP, session, operand))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let refs = values.iter().collect::<Vec<_>>();
+    let refs = values
+        .iter()
+        .map(TensorRead::from_tensor)
+        .collect::<Vec<_>>();
     let value = session
         .engine()
-        .concatenate(&refs, axis)
+        .concatenate_read(&refs, axis)
         .map_err(|error| session_error(OP, error))?;
     IdxTensor::publish_dense_session_result_owned(indices, value)
 }
@@ -162,9 +165,13 @@ fn factorize_src_batch(
             previous_batch.dim(),
         )?;
         let reconstructed = session.contraction(&q, &[1], &r, &[0])?;
-        session
-            .engine()
-            .concatenate(&[&reconstructed, &appended], 1)?
+        session.engine().concatenate_read(
+            &[
+                TensorRead::from_tensor(&reconstructed),
+                TensorRead::from_tensor(&appended),
+            ],
+            1,
+        )?
     } else {
         appended
     };
@@ -191,8 +198,8 @@ fn factorize_src_batch(
     let q = if decomposition.q.shape()[1] == rank {
         decomposition.q
     } else {
-        session.engine().slice(
-            &decomposition.q,
+        session.engine().slice_read(
+            TensorRead::from_tensor(&decomposition.q),
             &SliceConfig {
                 starts: vec![0, 0],
                 limits: vec![rows, rank],

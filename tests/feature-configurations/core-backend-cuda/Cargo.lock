@@ -89,33 +89,12 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "colmat"
-version = "0.34.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "377a0236b482724d72c85121804a30499ac73a38ae3d6b7a5e0e54a0e90264fc"
-dependencies = [
- "bytemuck",
- "colmat-traits 0.25.0",
- "dyn-stack",
- "equator 0.6.0",
- "generativity",
- "libm",
- "nano-gemm",
- "num-complex",
- "num-traits",
- "pulp",
- "reborrow",
- "t4a-gemm",
- "t4a-private-gemm-x86",
-]
-
-[[package]]
-name = "colmat"
 version = "0.36.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ac219f3025e58c5242235905a33584b763120a2f32d2f179b0977b2a90fc15c"
 dependencies = [
  "bytemuck",
- "colmat-traits 0.26.0",
+ "colmat-traits",
  "dyn-stack",
  "equator 0.6.0",
  "generativity",
@@ -129,23 +108,6 @@ dependencies = [
  "t4a-gemm",
  "t4a-private-gemm-x86",
  "threadteam",
-]
-
-[[package]]
-name = "colmat-traits"
-version = "0.25.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bbf08552b8f5b652984a82f5e67a4560528fdbe70db32f19fc3f6cb7b49414c"
-dependencies = [
- "bytemuck",
- "dyn-stack",
- "generativity",
- "libm",
- "num-complex",
- "num-traits",
- "pulp",
- "qd",
- "reborrow",
 ]
 
 [[package]]
@@ -302,9 +264,9 @@ checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 
 [[package]]
 name = "elem-simd-math"
-version = "0.1.1"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f47eb83592497208d6f4a5b064f6a9d5e5fd34ea4c4b6e8d3fa35be78ebc7f6b"
+checksum = "56e65152abe429db9028b2eb4338e1fa20a8e35322545d97a7615eebd58139fc"
 dependencies = [
  "fearless_simd",
 ]
@@ -1301,7 +1263,7 @@ version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7accab81acc273f8853d0f0bb1d2ba3063d52315b4098a1472b1967f6340e9a2"
 dependencies = [
- "colmat 0.36.0",
+ "colmat",
  "num-complex",
  "num-traits",
  "pulp",
@@ -1322,7 +1284,7 @@ version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d32ff75c182ffe17049946331efa33e358c25b4846dc6e55d3114d6b4203f8d"
 dependencies = [
- "colmat 0.36.0",
+ "colmat",
  "t4a-cost",
  "thiserror 1.0.69",
  "threadteam",
@@ -1369,7 +1331,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b395b26ac2fec56ff01ff2fd7bf727c9022c38a4aa2a9c2ef3e3572af8d2286"
 dependencies = [
- "colmat 0.36.0",
+ "colmat",
  "cpueinsum",
  "libm",
  "lru",
@@ -1379,6 +1341,7 @@ dependencies = [
  "strided-kernel",
  "tenferro-core-ops",
  "tenferro-cpu-basic",
+ "tenferro-cpu-fused",
  "tenferro-internal-cpu-kernels",
  "tenferro-runtime",
  "tenferro-tensor",
@@ -1396,6 +1359,21 @@ dependencies = [
  "num-complex",
  "num-traits",
  "strided-basic",
+ "tenferro-tensor",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "tenferro-cpu-fused"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25fb4848e3a47fe891d6d67238bb7bf8e8f79f4ebfcdc342fe36831172b018ca"
+dependencies = [
+ "num-complex",
+ "num-traits",
+ "strided-basic",
+ "strided-fused",
+ "tenferro-cpu-basic",
  "tenferro-tensor",
  "thiserror 2.0.20",
 ]
@@ -1488,7 +1466,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "15b87b9cfd0e1c0340725675552febbe724e7be56b57bf52caf10c74e3e6114c"
 dependencies = [
- "colmat 0.36.0",
+ "colmat",
  "computegraph",
  "cudarc",
  "num-complex",
@@ -1582,7 +1560,7 @@ name = "tensor4all-tensorbackend"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "colmat 0.34.0",
+ "colmat",
  "libc",
  "num-complex",
  "num-traits",
@@ -1682,7 +1660,7 @@ version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f7bdba608ac68c151f5e831ee721f8cfc68b15e11f2a00332b2e86b0ba9e8f48"
 dependencies = [
- "colmat 0.36.0",
+ "colmat",
  "num-complex",
  "strided-view",
  "tcontract-exec",
