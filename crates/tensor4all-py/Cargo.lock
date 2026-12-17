@@ -94,7 +94,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "377a0236b482724d72c85121804a30499ac73a38ae3d6b7a5e0e54a0e90264fc"
 dependencies = [
  "bytemuck",
- "colmat-traits",
+ "colmat-traits 0.25.0",
+ "dyn-stack",
+ "equator 0.6.0",
+ "generativity",
+ "libm",
+ "nano-gemm",
+ "num-complex",
+ "num-traits",
+ "pulp",
+ "reborrow",
+ "t4a-gemm",
+ "t4a-private-gemm-x86",
+]
+
+[[package]]
+name = "colmat"
+version = "0.36.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ac219f3025e58c5242235905a33584b763120a2f32d2f179b0977b2a90fc15c"
+dependencies = [
+ "bytemuck",
+ "colmat-traits 0.26.0",
  "dyn-stack",
  "equator 0.6.0",
  "generativity",
@@ -128,6 +149,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "colmat-traits"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "450e64513cadd0eb45ac9036cb85acc462044186f9b7f3b5ebb4d7b683419452"
+dependencies = [
+ "bytemuck",
+ "dyn-stack",
+ "generativity",
+ "libm",
+ "num-complex",
+ "num-traits",
+ "pulp",
+ "qd",
+ "reborrow",
+]
+
+[[package]]
 name = "computegraph"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -135,14 +173,16 @@ checksum = "450efd17194c59515cc81b1eb553d98c59e407c095a918c84aefbd71bec1eecc"
 
 [[package]]
 name = "cpueinsum"
-version = "0.13.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7a49bd4fd32207f2da1a85e0b0eb7a26ddf087ae14d17b302d6a7e603af1627"
+checksum = "d1d79ce8f24832c3d2c0b7fc09f5bbcfc907206038d5f7894270ecba48e8a951"
 dependencies = [
  "num-complex",
  "strided-view",
+ "t4a-desc",
  "tcontract",
  "tcontract-exec",
+ "tcontract-kernel",
  "thiserror 1.0.69",
 ]
 
@@ -1072,9 +1112,9 @@ dependencies = [
 
 [[package]]
 name = "strided-basic"
-version = "0.15.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ee5b76096b37b0cd304e6d3396a1959c58b1c17598fd1e72e62a453bb2ee312"
+checksum = "a6719a2b3596596506a9e99febd0ee69222ff2ed4379692d277580a7bbb621df"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1087,9 +1127,9 @@ dependencies = [
 
 [[package]]
 name = "strided-fused"
-version = "0.15.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc81c0c5753d8df3184aa43960062d09fbdf6cedbfe21fcb29655d518fe97944"
+checksum = "3cbdb2b4cacc4c2abe199adc441161b1abaab6341f81c663b4cce899b20332f6"
 dependencies = [
  "elem-simd-math",
  "num-complex",
@@ -1099,9 +1139,9 @@ dependencies = [
 
 [[package]]
 name = "strided-kernel"
-version = "0.15.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f10b0c7fe798e29cc666b45fb337c28b2f72a800c04c801eda442953385f5a34"
+checksum = "115b12449b9f362274d11dc05b6697d4587220248d662f7c840c48ca404dd0c1"
 dependencies = [
  "num-complex",
  "strided-basic",
@@ -1109,22 +1149,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "strided-nn"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c5e325f11a4991c488772173771b7f070908e13288dfed90c983d74df5dc9ce"
-dependencies = [
- "elem-simd-math",
- "pulp",
- "strided-basic",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "strided-perm"
-version = "0.15.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aec11d5cb220ad867434863a6fae429d3c3522727f662445cfa3e0f8b5f82a33"
+checksum = "00dd4a77043965b9fb55acf9b57d9b6e31774a07829c3ab13942a16e42fddf45"
 dependencies = [
  "strided-view",
  "thiserror 1.0.69",
@@ -1134,9 +1162,9 @@ dependencies = [
 
 [[package]]
 name = "strided-traits"
-version = "0.7.2"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "894ae73ede6508852f55968ea8bc4eaefd657c21c484e0ee41de59e69290b35d"
+checksum = "6af60bf671a48b2a2a4943de38b3de044ccaa777bf6b37a4a73561278fd6757b"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1144,9 +1172,9 @@ dependencies = [
 
 [[package]]
 name = "strided-view"
-version = "0.8.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4aed43695230aa8277516be44e94089a5ce711fd5444ec4df148e00ea3202da9"
+checksum = "63805e9db8975538f2acbd133a9b8d0045c58730fa481c34c0d6fccf35e7b334"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1207,6 +1235,12 @@ name = "t4a-cost"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23ab959ae1e239250950f298b1b3634f799f37d64ea9956111b7d78e3d5146f0"
+
+[[package]]
+name = "t4a-desc"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3faf22374528788c47e04804c102613a8f106758d54f410b3585bba065059cea"
 
 [[package]]
 name = "t4a-gemm"
@@ -1329,9 +1363,9 @@ dependencies = [
 
 [[package]]
 name = "t4a-private-gemm-x86"
-version = "0.1.28"
+version = "0.1.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90295f48b59ab213a5fa840a0342d7a16cfc71bb5905070414fd105fcc0fcba7"
+checksum = "e39b5949b98d1970156baadea3b9c58413969c0809c32fe6d55b48a8eb7c5ec0"
 dependencies = [
  "crossbeam",
  "defer",
@@ -1351,16 +1385,18 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "tcontract"
-version = "0.13.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d6fd3e201d39a4a8ff2b8abec8e919435ba5417e55639e19634f20f03f5b8a9"
+checksum = "7accab81acc273f8853d0f0bb1d2ba3063d52315b4098a1472b1967f6340e9a2"
 dependencies = [
- "colmat",
+ "colmat 0.36.0",
  "num-complex",
  "num-traits",
+ "pulp",
  "strided-basic",
  "strided-view",
  "t4a-cost",
+ "t4a-desc",
  "tcontract-exec",
  "tcontract-kernel",
  "thiserror 1.0.69",
@@ -1370,11 +1406,11 @@ dependencies = [
 
 [[package]]
 name = "tcontract-exec"
-version = "0.13.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05706e60e4e26b055438bd69fd200974339339230512111b810e04e7eed8a50d"
+checksum = "8d32ff75c182ffe17049946331efa33e358c25b4846dc6e55d3114d6b4203f8d"
 dependencies = [
- "colmat",
+ "colmat 0.36.0",
  "t4a-cost",
  "thiserror 1.0.69",
  "threadteam",
@@ -1382,17 +1418,18 @@ dependencies = [
 
 [[package]]
 name = "tcontract-kernel"
-version = "0.3.1"
+version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bc965f60442d295dad23199f770640babcac61b792a4c351b81b3d4bb09c3e6"
+checksum = "100368af396d5a248c070bd0cb5f40db1f6f7fab12d5055204587ef69a8e2256"
 dependencies = [
  "num-complex",
 ]
 
 [[package]]
 name = "tenferro-ad"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs.git?rev=2bd44458b819afe7eab2d71bbb97166c59fd4e1a#2bd44458b819afe7eab2d71bbb97166c59fd4e1a"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d701551f7e51d22af5d85cd4fc0352c738c45db0091abd1cdf668b00ebe73494"
 dependencies = [
  "computegraph",
  "lru",
@@ -1404,31 +1441,31 @@ dependencies = [
  "tenferro-runtime",
  "tenferro-tensor",
  "thiserror 2.0.20",
+ "tidu",
 ]
 
 [[package]]
 name = "tenferro-core-ops"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs.git?rev=2bd44458b819afe7eab2d71bbb97166c59fd4e1a#2bd44458b819afe7eab2d71bbb97166c59fd4e1a"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c748cc87000d9ce0d7454b39be980fad979d44696e07cbf210773622d4219a9d"
 
 [[package]]
 name = "tenferro-cpu"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs.git?rev=2bd44458b819afe7eab2d71bbb97166c59fd4e1a#2bd44458b819afe7eab2d71bbb97166c59fd4e1a"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b395b26ac2fec56ff01ff2fd7bf727c9022c38a4aa2a9c2ef3e3572af8d2286"
 dependencies = [
- "colmat",
+ "colmat 0.36.0",
  "cpueinsum",
- "elem-simd-math",
  "libm",
  "lru",
  "num-complex",
  "num-traits",
  "strided-basic",
  "strided-kernel",
- "strided-nn",
  "tenferro-core-ops",
  "tenferro-cpu-basic",
- "tenferro-cpu-fused",
  "tenferro-internal-cpu-kernels",
  "tenferro-runtime",
  "tenferro-tensor",
@@ -1439,34 +1476,22 @@ dependencies = [
 
 [[package]]
 name = "tenferro-cpu-basic"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs.git?rev=2bd44458b819afe7eab2d71bbb97166c59fd4e1a#2bd44458b819afe7eab2d71bbb97166c59fd4e1a"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "681a3e40e2933fe62fce72b61c329791196dc0b2adb244bfce62a58264990dbd"
 dependencies = [
  "num-complex",
  "num-traits",
  "strided-basic",
- "tenferro-tensor",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "tenferro-cpu-fused"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs.git?rev=2bd44458b819afe7eab2d71bbb97166c59fd4e1a#2bd44458b819afe7eab2d71bbb97166c59fd4e1a"
-dependencies = [
- "num-complex",
- "num-traits",
- "strided-basic",
- "strided-fused",
- "tenferro-cpu-basic",
  "tenferro-tensor",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "tenferro-einsum"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs.git?rev=2bd44458b819afe7eab2d71bbb97166c59fd4e1a#2bd44458b819afe7eab2d71bbb97166c59fd4e1a"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "020ba2df49572024cd75989bc3b4a7a45921ff15bc16d066bc94cb903bdcc5aa"
 dependencies = [
  "computegraph",
  "cpueinsum",
@@ -1474,9 +1499,7 @@ dependencies = [
  "omeco",
  "tenferro-ad",
  "tenferro-cpu",
- "tenferro-cpu-basic",
  "tenferro-internal-extension-macros",
- "tenferro-internal-ops",
  "tenferro-runtime",
  "tenferro-tensor",
  "thiserror 2.0.20",
@@ -1485,8 +1508,9 @@ dependencies = [
 
 [[package]]
 name = "tenferro-internal-cpu-kernels"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs.git?rev=2bd44458b819afe7eab2d71bbb97166c59fd4e1a#2bd44458b819afe7eab2d71bbb97166c59fd4e1a"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0f0fa570a5f943715335874579714eda7bdf7d526c73a1d2d7006c573490198"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1500,8 +1524,9 @@ dependencies = [
 
 [[package]]
 name = "tenferro-internal-extension-macros"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs.git?rev=2bd44458b819afe7eab2d71bbb97166c59fd4e1a#2bd44458b819afe7eab2d71bbb97166c59fd4e1a"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04e4ad76ba6a471dd6986834f9f926a1e58feee28701a255a45ddf966c7d9aa1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1510,8 +1535,9 @@ dependencies = [
 
 [[package]]
 name = "tenferro-internal-ops"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs.git?rev=2bd44458b819afe7eab2d71bbb97166c59fd4e1a#2bd44458b819afe7eab2d71bbb97166c59fd4e1a"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fadb8eba52d33f38cb18a1268c55463eaa113340d6da88767ca1a84680603b9"
 dependencies = [
  "computegraph",
  "num-complex",
@@ -1523,10 +1549,11 @@ dependencies = [
 
 [[package]]
 name = "tenferro-linalg"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs.git?rev=2bd44458b819afe7eab2d71bbb97166c59fd4e1a#2bd44458b819afe7eab2d71bbb97166c59fd4e1a"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b87b9cfd0e1c0340725675552febbe724e7be56b57bf52caf10c74e3e6114c"
 dependencies = [
- "colmat",
+ "colmat 0.36.0",
  "computegraph",
  "num-complex",
  "num-traits",
@@ -1544,8 +1571,9 @@ dependencies = [
 
 [[package]]
 name = "tenferro-runtime"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs.git?rev=2bd44458b819afe7eab2d71bbb97166c59fd4e1a#2bd44458b819afe7eab2d71bbb97166c59fd4e1a"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a72c1c834b8394d23e1a536168129d567cda375f6b21c2db93b76a8f9fb61edd"
 dependencies = [
  "computegraph",
  "lru",
@@ -1561,8 +1589,9 @@ dependencies = [
 
 [[package]]
 name = "tenferro-tensor"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs.git?rev=2bd44458b819afe7eab2d71bbb97166c59fd4e1a#2bd44458b819afe7eab2d71bbb97166c59fd4e1a"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8523f91757c32f142b3c30934f30cdc7088d71184f8f93868e955cb8e9e5319c"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1574,8 +1603,9 @@ dependencies = [
 
 [[package]]
 name = "tenferro-tensor-core"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tenferro-rs.git?rev=2bd44458b819afe7eab2d71bbb97166c59fd4e1a#2bd44458b819afe7eab2d71bbb97166c59fd4e1a"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81ae9b7cfc2c3a202a3914988ed35b8fb613839366125ca783929b7926d3f8c6"
 dependencies = [
  "num-complex",
  "strided-view",
@@ -1662,7 +1692,7 @@ name = "tensor4all-tensorbackend"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "colmat",
+ "colmat 0.34.0",
  "libc",
  "num-complex",
  "num-traits",
@@ -1776,6 +1806,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidu"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b1a04117c3c555fb0385ff0fa1df6100025be20b8693495574cf27663918993"
+dependencies = [
+ "computegraph",
+]
+
+[[package]]
 name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1783,11 +1822,11 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tlinalg"
-version = "0.12.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41ef12d305c5efaad90becf244952b3fd0883abfa70991f553bf103c03f1e25e"
+checksum = "f7bdba608ac68c151f5e831ee721f8cfc68b15e11f2a00332b2e86b0ba9e8f48"
 dependencies = [
- "colmat",
+ "colmat 0.36.0",
  "num-complex",
  "strided-view",
  "tcontract-exec",
