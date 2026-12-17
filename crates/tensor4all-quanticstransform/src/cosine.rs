@@ -58,12 +58,14 @@ pub(crate) fn zero_cosine_core(
 ///
 /// Because `Re(.)` is a contraction in operator 2-norm on real inputs
 /// (`||(Re(F̃_R) - Re(F_R)) x||_2 <= ||(F̃_R - F_R) x||_2`), the uncompressed
-/// complex Chen–Lindsey interpolation bound (as certified for the complex QFT
-/// by `fourier_operator_error_bound` when the `partitioned` feature is enabled)
-/// transfers without weakening to the uncompressed real block cores `Re(F̃_R)`.
-/// Real `f64` rank-revealing LU compression (`ChainLuOptions` driven by
-/// `tolerance` and optional `max_bond_dim`) then adds the standard second-stage
-/// compression tolerance on top.
+/// real block cores `Re(F̃_R)` inherit the interpolation error of the complex
+/// Chen–Lindsey cores `F̃_R`. `fourier_operator_error_bound` (enabled by the
+/// `partitioned` feature) certifies a different object: the compressed complex
+/// QFT (route B in `docs/design/fourier-mpo-error-bound.md`). Route B contains
+/// the interpolation error, so its bound also covers `Re(F̃_R)`.
+/// The compressed real QCT has no certified bound. `tolerance` is the relative
+/// LU pivot threshold of the real `f64` compression (`ChainLuOptions`, with
+/// optional `max_bond_dim`); its measured effect is tested, not bounded.
 ///
 /// | Field | Default | Meaning |
 /// |-------|---------|---------|
@@ -153,12 +155,13 @@ impl CosineOptions {
 ///
 /// Raw real cores are formed from the Chen–Lindsey complex cores `F̃_R` via the
 /// exact `2 x 2` real block ring homomorphism `phi(R + i I) = [[R, -I], [I, R]]`,
-/// giving `Re(F̃_R)` identically. Since `||(Re(F̃_R) - Re(F_R)) x||_2 <= ||(F̃_R - F_R) x||_2`
-/// for real `x`, the complex Chen–Lindsey operator-norm bound (as certified for
-/// the complex QFT by `fourier_operator_error_bound` when the `partitioned`
-/// feature is enabled) is not weakened by taking `Re(F̃_R)`. Subsequent `f64`
-/// rank-revealing LU compression (`options.tolerance`) adds the standard
-/// second-stage compression tolerance on top.
+/// giving `Re(F̃_R)` identically. For real `x`,
+/// `||(Re(F̃_R) - Re(F_R)) x||_2 <= ||(F̃_R - F_R) x||_2`, so the uncompressed
+/// real cores inherit the interpolation error of `F̃_R`. `fourier_operator_error_bound`
+/// (enabled by the `partitioned` feature) certifies the compressed complex QFT,
+/// whose bound also covers that error. The compressed real operator has no
+/// certified bound: `options.tolerance` is the LU pivot threshold, and its
+/// measured effect is tested, not bounded.
 ///
 /// # Index ordering
 ///

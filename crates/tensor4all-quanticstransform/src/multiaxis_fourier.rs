@@ -251,6 +251,9 @@ fn compose_separated_multiaxis(
         for j in offset.max(1)..next_offset {
             separated.add_edge(&(j - 1), &j)?;
         }
+        // Compose adjacent subtrees pairwise: composing three separated axes at
+        // once would fail path exclusivity because the middle axis lies between
+        // the outer two. The accumulated prefix is one connected subtree.
         product = Some(match product {
             None => operator,
             Some(prefix) => compose_exclusive_linear_operators::<IdxTensor, usize>(
@@ -300,6 +303,7 @@ fn compose_separated_multiaxis_on_session(
         for j in offset.max(1)..next_offset {
             separated.add_edge(&(j - 1), &j)?;
         }
+        // Pairwise composition as in `compose_separated_multiaxis`: see its comment.
         product = Some(match product {
             None => operator,
             Some(prefix) => tensor4all_treetn::compose_exclusive_linear_operators_on_session(

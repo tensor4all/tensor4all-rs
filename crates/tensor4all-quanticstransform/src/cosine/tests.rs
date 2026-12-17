@@ -141,8 +141,11 @@ fn cosine_pre_lu_and_post_lu_error_sources_r2_to_r8() {
             );
         }
 
-        // (b) Post-LU compression delta stays strictly within options.tolerance
-        // relative to ||C_uncomp||_F across R = 2..=8.
+        // (b) Post-LU compression delta relative to ||C_uncomp||_F is at most
+        // options.tolerance for R = 2..=8. At R = 8 with the default tolerance the
+        // measured ratio is 7.2e-15 against 1e-14, a 1.4x margin. The LU pivot
+        // threshold does not bound this ratio, so the check records a measurement;
+        // platform rounding could move it.
         let c_norm = frobenius_diff(&c_uncomp, &vec![0.0; c_uncomp.len()]);
         assert!(
             delta_lu_1e14 / c_norm <= opts_default.tolerance,
@@ -177,13 +180,23 @@ fn cosine_on_session_matches_default_constructors() {
     let d1 = materialize_op_f64(&op_default, 4);
     let d2 = materialize_op_f64(&op_session, 4);
     assert!(frobenius_diff(&d1, &d2) < 1e-14);
+    // Both paths compress: equal bonds, each below the uncompressed 2 * (k + 1).
+    let uncompressed_bond = 2 * (CosineOptions::default().k + 1);
+    assert_eq!(op_default.mpo().link_dims(), op_session.mpo().link_dims());
+    assert!(op_session
+        .mpo()
+        .link_dims()
+        .iter()
+        .all(|&bond| bond < uncompressed_bond));
 
-    // Non-monotone layout exercises compose_separated_multiaxis_on_session + restructure_chain_on_session.
+    // Axis 0 sits at positions [2, 0, 4], so the separated path runs:
+    // compose_separated_multiaxis_on_session + restructure_chain_on_session.
     let layout = [
         AxisBit { axis: 0, bit: 1 },
         AxisBit { axis: 1, bit: 0 },
         AxisBit { axis: 0, bit: 0 },
         AxisBit { axis: 1, bit: 1 },
+        AxisBit { axis: 0, bit: 2 },
     ];
     let m_default = quantics_cosine_operator_multiaxis(&layout, CosineOptions::default()).unwrap();
     let m_session = quantics_cosine_operator_multiaxis_on_session(
@@ -192,11 +205,11 @@ fn cosine_on_session_matches_default_constructors() {
         &mut session,
     )
     .unwrap();
-    for node in 0..4 {
+    for node in 0..5 {
         let idx = m_session.mpo().node_index(&node).unwrap();
         assert!(m_session.mpo().tensor(idx).unwrap().is_f64());
     }
-    let dm1 = materialize_op_f64(&m_default, 4);
-    let dm2 = materialize_op_f64(&m_session, 4);
+    let dm1 = materialize_op_f64(&m_default, 5);
+    let dm2 = materialize_op_f64(&m_session, 5);
     assert!(frobenius_diff(&dm1, &dm2) < 1e-13);
 }

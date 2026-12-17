@@ -373,8 +373,124 @@ fn cosine_operator_treetn_state_parity_vs_re_qft_r2_to_r8() {
     }
 }
 
+/// Applies the multi-axis cosine operator on `layout` to a real state and checks
+/// the result against the real part of the multi-axis QFT on the same state, both
+/// applied through `TreeTN`. `axis_bits[a]` is the bit count of axis `a`; bit 0 of
+/// each axis is its most significant bit. The state is even along each axis, the
+/// input class where `Re(QFT)` equals the cosine transform.
+fn assert_multiaxis_treetn_parity(name: &str, layout: &[AxisBit], axis_bits: [usize; 2]) {
+    let total = layout.len();
+    let qct = quantics_cosine_operator_multiaxis(layout, CosineOptions::default()).unwrap();
+    let qft = quantics_fourier_operator_multiaxis(layout, FourierOptions::forward()).unwrap();
+    for node in 0..total {
+        let idx = qct.mpo().node_index(&node).unwrap();
+        assert!(
+            qct.mpo().tensor(idx).unwrap().is_f64(),
+            "{name}: node {node} must remain f64"
+        );
+    }
+    // Normalized C_N has Frobenius norm sqrt((N + 2) / 2); the per-axis factors multiply.
+    let expected_norm = axis_bits
+        .iter()
+        .map(|&bits| ((1usize << bits) as f64 + 2.0) / 2.0)
+        .product::<f64>()
+        .sqrt();
+    assert!(
+        (qct.mpo().clone().norm().unwrap() - expected_norm).abs() < 1e-10,
+        "{name}: expected Frobenius norm {expected_norm}"
+    );
+    let qct_in: Vec<DynIndex> = (0..total)
+        .map(|node| qct.get_input_mapping(&node).unwrap().true_index.clone())
+        .collect();
+    let qft_in: Vec<DynIndex> = (0..total)
+        .map(|node| qft.get_input_mapping(&node).unwrap().true_index.clone())
+        .collect();
+    // Decode each flat index into per-axis integers through `layout`, so any bit or
+    // axis permutation fails immediately.
+    let mut state_f64 = vec![0.0_f64; 1 << total];
+    let mut state_c64 = vec![Complex64::new(0.0, 0.0); 1 << total];
+    for flat in 0..(1usize << total) {
+        let mut m = [0usize; 2];
+        for (node, entry) in layout.iter().enumerate() {
+            if (flat >> node) & 1 != 0 {
+                m[entry.axis] |= 1 << (axis_bits[entry.axis] - 1 - entry.bit);
+            }
+        }
+        let [n0, n1] = axis_bits.map(|bits| (1usize << bits) as f64);
+        let val = (1.0
+            + 0.7 * (2.0 * PI * m[0] as f64 / n0).cos()
+            + 0.3 * (PI * m[0] as f64).cos())
+            * (1.0 - 0.4 * (2.0 * PI * m[1] as f64 / n1).cos() + 0.2 * (PI * m[1] as f64).cos());
+        state_f64[flat] = val;
+        state_c64[flat] = Complex64::new(val, 0.0);
+    }
+    let s_qct = TreeTN::from_tensors(
+        vec![IdxTensor::from_dense(qct_in.clone(), state_f64).unwrap()],
+        vec![0usize],
+    )
+    .unwrap()
+    .restructure_to(
+        &chain_network(&qct_in),
+        &tensor4all_treetn::RestructureOptions::default(),
+    )
+    .unwrap();
+    let s_qft = TreeTN::from_tensors(
+        vec![IdxTensor::from_dense(qft_in.clone(), state_c64).unwrap()],
+        vec![0usize],
+    )
+    .unwrap()
+    .restructure_to(
+        &chain_network(&qft_in),
+        &tensor4all_treetn::RestructureOptions::default(),
+    )
+    .unwrap();
+
+    let o_qct = apply_linear_operator(&qct, &s_qct, ApplyOptions::default()).unwrap();
+    let o_qft = apply_linear_operator(&qft, &s_qft, ApplyOptions::default()).unwrap();
+    let qct_out: Vec<DynIndex> = (0..total)
+        .map(|node| qct.get_output_mapping(&node).unwrap().true_index.clone())
+        .collect();
+    let qft_out: Vec<DynIndex> = (0..total)
+        .map(|node| qft.get_output_mapping(&node).unwrap().true_index.clone())
+        .collect();
+    let v_qct = o_qct
+        .to_dense()
+        .unwrap()
+        .permuteinds(&qct_out)
+        .unwrap()
+        .to_vec::<f64>()
+        .unwrap();
+    let v_qft = o_qft
+        .to_dense()
+        .unwrap()
+        .permuteinds(&qft_out)
+        .unwrap()
+        .to_vec::<Complex64>()
+        .unwrap();
+    let max_err = v_qct
+        .iter()
+        .zip(v_qft.iter())
+        .map(|(a, b)| (a - b.re).abs().max(b.im.abs()))
+        .fold(0.0_f64, f64::max);
+    assert!(max_err < 1e-12, "{name}: max_err={max_err:e}");
+}
+
 #[test]
-fn cosine_operator_multiaxis_grouped_reversed_nonmonotone_and_errors() {
+fn cosine_operator_multiaxis_three_bit_axis_separated_path_treetn_parity() {
+    // Axis 0 has its three bits at positions [2, 0, 4]: not monotone, so the
+    // separated composition path runs on f64 tensors.
+    let layout = [
+        AxisBit { axis: 0, bit: 1 },
+        AxisBit { axis: 1, bit: 0 },
+        AxisBit { axis: 0, bit: 0 },
+        AxisBit { axis: 1, bit: 1 },
+        AxisBit { axis: 0, bit: 2 },
+    ];
+    assert_multiaxis_treetn_parity("three-bit axis", &layout, [3, 2]);
+}
+
+#[test]
+fn cosine_operator_multiaxis_two_bit_layouts_and_errors() {
     let layouts: [(&str, [AxisBit; 4]); 3] = [
         (
             "grouped",
@@ -395,7 +511,7 @@ fn cosine_operator_multiaxis_grouped_reversed_nonmonotone_and_errors() {
             ],
         ),
         (
-            "non-monotone",
+            "interleaved-mixed",
             [
                 AxisBit { axis: 0, bit: 1 },
                 AxisBit { axis: 1, bit: 0 },
@@ -406,93 +522,7 @@ fn cosine_operator_multiaxis_grouped_reversed_nonmonotone_and_errors() {
     ];
 
     for (name, layout) in layouts {
-        let qct = quantics_cosine_operator_multiaxis(&layout, CosineOptions::default()).unwrap();
-        let qft = quantics_fourier_operator_multiaxis(&layout, FourierOptions::forward()).unwrap();
-        for node in 0..4 {
-            let idx = qct.mpo().node_index(&node).unwrap();
-            assert!(
-                qct.mpo().tensor(idx).unwrap().is_f64(),
-                "{name}: node {node} must remain f64"
-            );
-        }
-        assert!(
-            (qct.mpo().clone().norm().unwrap() - 3.0).abs() < 1e-10,
-            "{name}: expected Frobenius norm 3.0"
-        );
-        // Compare against anisotropic per-axis periodic-even 4x4 state decoded from `layout`,
-        // so any bit or axis permutation fails immediately.
-        let qct_in: Vec<DynIndex> = (0..4)
-            .map(|node| qct.get_input_mapping(&node).unwrap().true_index.clone())
-            .collect();
-        let qft_in: Vec<DynIndex> = (0..4)
-            .map(|node| qft.get_input_mapping(&node).unwrap().true_index.clone())
-            .collect();
-        let mut state_f64 = vec![0.0_f64; 16];
-        let mut state_c64 = vec![Complex64::new(0.0, 0.0); 16];
-        for flat in 0..16usize {
-            let mut m = [0usize; 2];
-            for (node, entry) in layout.iter().enumerate() {
-                if (flat >> node) & 1 != 0 {
-                    // Big-endian within each 2-bit axis: bit 0 is MSB (weight 2), bit 1 is LSB (weight 1).
-                    m[entry.axis] |= 1 << (1 - entry.bit);
-                }
-            }
-            let val =
-                (1.0 + 0.7 * (2.0 * PI * m[0] as f64 / 4.0).cos() + 0.3 * (PI * m[0] as f64).cos())
-                    * (1.0 - 0.4 * (2.0 * PI * m[1] as f64 / 4.0).cos()
-                        + 0.2 * (PI * m[1] as f64).cos());
-            state_f64[flat] = val;
-            state_c64[flat] = Complex64::new(val, 0.0);
-        }
-        let s_qct = TreeTN::from_tensors(
-            vec![IdxTensor::from_dense(qct_in.clone(), state_f64).unwrap()],
-            vec![0usize],
-        )
-        .unwrap()
-        .restructure_to(
-            &chain_network(&qct_in),
-            &tensor4all_treetn::RestructureOptions::default(),
-        )
-        .unwrap();
-        let s_qft = TreeTN::from_tensors(
-            vec![IdxTensor::from_dense(qft_in.clone(), state_c64).unwrap()],
-            vec![0usize],
-        )
-        .unwrap()
-        .restructure_to(
-            &chain_network(&qft_in),
-            &tensor4all_treetn::RestructureOptions::default(),
-        )
-        .unwrap();
-
-        let o_qct = apply_linear_operator(&qct, &s_qct, ApplyOptions::default()).unwrap();
-        let o_qft = apply_linear_operator(&qft, &s_qft, ApplyOptions::default()).unwrap();
-        let qct_out: Vec<DynIndex> = (0..4)
-            .map(|node| qct.get_output_mapping(&node).unwrap().true_index.clone())
-            .collect();
-        let qft_out: Vec<DynIndex> = (0..4)
-            .map(|node| qft.get_output_mapping(&node).unwrap().true_index.clone())
-            .collect();
-        let v_qct = o_qct
-            .to_dense()
-            .unwrap()
-            .permuteinds(&qct_out)
-            .unwrap()
-            .to_vec::<f64>()
-            .unwrap();
-        let v_qft = o_qft
-            .to_dense()
-            .unwrap()
-            .permuteinds(&qft_out)
-            .unwrap()
-            .to_vec::<Complex64>()
-            .unwrap();
-        let max_err = v_qct
-            .iter()
-            .zip(v_qft.iter())
-            .map(|(a, b)| (a - b.re).abs().max(b.im.abs()))
-            .fold(0.0_f64, f64::max);
-        assert!(max_err < 1e-12, "{name}: max_err={max_err:e}");
+        assert_multiaxis_treetn_parity(name, &layout, [2, 2]);
     }
 
     // Error paths: empty, duplicate bit, short axis, invalid options.
