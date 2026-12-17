@@ -21,6 +21,7 @@ dist/
 build/
 *.egg-info/
 crates/tensor4all-py/target/
+tests/feature-configurations/*/target/
 
 # Julia
 Manifest.toml
