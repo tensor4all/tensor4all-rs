@@ -69,6 +69,121 @@ it makes no speedup claim.
 
 ### Rust
 
+#### ACI summation gate (#1127)
+
+`sum_benchmark` and `scripts/run-sum-benchmark.py` prepare the complete
+same-library comparison of one ACI run, sequential and balanced pairwise
+truncation, density-matrix summation, an exact N-ary sum, and an exact N-ary
+sum truncated once. They use existing public APIs; this harness does not add
+an ACI summation API or establish that the proposal passes its gate.
+Pull-request CI compiles the worker and runs the runner's tests
+(`scripts/test-run-sum-benchmark.py`). The worker's own tests need the
+`fourier` feature, so they run nightly in the feature matrix's
+`fourier-without-simplett` configuration:
+`cargo test --locked -p tensor4all-benchmarks --features fourier --example sum_benchmark`.
+
+Use a clean, committed checkout on **Linux** with Rust, Cargo and Python 3.9+.
+Choose CPU numbers from the actual machine's topology, for example with
+`lscpu -e=CPU,CORE,SOCKET,ONLINE`. Reserve the measured CPU and its SMT siblings
+for the experiment. Confine every other userspace process, including shells,
+editors and any agent, to observer CPUs before starting. The runner audits
+thread affinities and refuses overlapping or unverifiable placement; it does
+not reconfigure other processes or the machine. Merely running the command
+under `taskset` does not confine its ancestors or other agents.
+
+The launch mask must initially include both the measured and observer CPUs;
+the runner immediately confines itself to observers and gives only the child
+the measured CPU. From the repository root, substitute your reserved CPU sets
+and a new output directory. Keep it under ignored `target/` or outside the checkout so run
+artifacts cannot make the measured source dirty:
+
+```bash
+taskset -c 0-4 python3 scripts/run-sum-benchmark.py \
+  --cpu 4 --observer-cpus 0-3 \
+  --output target/sum-gate
+```
+
+The CPU numbers above are only an example. On many 4-core/8-thread hosts CPU 4
+is the SMT sibling of CPU 0, so that command is refused there. Take the
+measured CPU's siblings from
+`/sys/devices/system/cpu/cpu<N>/topology/thread_siblings_list` and choose
+observers outside that list.
+
+The runner builds the locked release example with the benchmark package’s
+`fourier` feature. It records the actual commit, build command, the worker's
+features and the resolved `tenferro-cpu` package and features as Cargo
+reported them, toolchain, source/lockfile and binary hashes, and freezes the
+protocol before sampling. Each operation runs in a fresh process with all seven
+CPU-library thread variables set to one. Identical time-based priming,
+input preparation and oracle construction are outside operation timing.
+Per-process peak RSS includes those phases and dense verification. The
+runner holds a checkout lock, checks provenance and host validity throughout,
+retains raw errors, and never overwrites an existing run or selectively
+retries a cell. Use host-visible `/proc` without `hidepid` in the initial PID
+namespace; container-only process visibility cannot prove host isolation. The
+default guards require readable, positive `scaling_cur_freq` observations on
+every protected CPU, stable frequency, low protected-core idle activity and
+low timing dispersion. For each protected CPU, the ratio of the highest to
+the lowest frequency across the frozen preflight observation, every sample's
+endpoints and the polls taken while each sample runs (about every 50 ms) must
+stay within `--max-frequency-ratio`. Its default and ceiling is
+`time-ratio-limit ** -0.5` (1.118 for the 0.8 gate): run time scales at most
+like 1/frequency, so a 1.25x clock gap could by itself produce a 0.8 time
+ratio, while at the ceiling the clock explains at most half of the gate's
+logarithmic gap. `summary.json` reports each arm's measured-CPU frequency
+range and, for each principal case, the spread across the selected arms.
+The clock policy is frozen at preflight and checked at every sample: each
+protected CPU's governor, driver, `scaling_min_freq`, `scaling_max_freq`,
+`cpuinfo_max_freq` and per-policy `boost`, and the host-wide
+`cpufreq/boost` and `intel_pstate/no_turbo` switches (`None` where a file
+does not exist). A change invalidates the run. Each sample records its UTC
+start time. `build.json` records `rustc -Vv` and `cargo -V` as the build ran
+them, and the C toolchain variables a build script reads (`CC`, `CFLAGS`,
+`CXX`, `CXXFLAGS`, ... and their per-target forms). Cargo configuration
+files are recorded by path and SHA-256 rather than by content, since a
+`config.toml` may hold a registry token. `summary.json` repeats the run's
+provenance (commit, source, lockfile, binary and build hashes, toolchain,
+clock policy, boost state) and the run-wide frequency spread.
+Missing frequency observations invalidate the run. Configure
+a stable performance governor or frequency on the isolated host if observed
+clock changes violate the declared bound.
+
+The full suite covers the seeded Fourier cancellation case with 4, 5 and 6
+Fourier qubits plus three spectators, including three input seeds at the
+principal 6-qubit case. It also covers #1107's smooth, random and mixed
+complex chains at `R=12`, `D=10`, and `N=8,16,32,64`. Input seed zero keeps
+#1107's original streams; each further input seed starts every #1107 term and
+every Fourier size from its own random stream, so neighbouring seeds do not
+reuse each other's draws. Every output is compared
+with a bounded dense reference; Fourier outputs also use an independent
+normalized DFT with the documented bit order. Pointwise cancellation is
+measured as `|sum_i t_i(x)| / sum_i |t_i(x)|`, with error on those entries
+reported separately.
+
+Defaults use five repetitions and a fixed grid of ACI tolerances
+`1e-8,1e-10` and squared discarded-weight cutoffs `1e-16,1e-20`. The declared
+accuracy limits are relative Frobenius error and maximum absolute error
+divided by the reference maximum, both at most `1e-8`. The summary selects
+the fastest configuration meeting those limits for every repetition; all
+inaccurate configurations remain in the raw record. These are comparisons
+within the declared grid, not a claim of globally optimal tuning.
+
+The proposed winning threshold is a time ratio at most `0.8` against both
+the fastest accurate pairwise method and density summation on every principal
+Fourier seed, using the upper 95% bootstrap bound. At least 10% of each
+principal grid must have a cancellation ratio at most `0.1`. This 20%
+threshold is the harness's declared proposal, not an additional requirement
+imposed by the maintainer. Missing accurate arms, incomplete samples or
+failed host/provenance checks make the result `INCONCLUSIVE`; accurate runs
+without the required advantage fail the proposed performance gate. A smoke
+run cannot pass the full gate.
+
+Use `--help` for settings, smoke execution and analysis of a preserved run.
+Commit any protocol changes before running; settings are frozen before the
+first sample. The complete suite launches hundreds of fresh processes and
+can take substantial time. A positive summary still needs maintainer review
+of the case, accuracy and resource costs before any new public API is added.
+
 #### Density-matrix sums (#1126)
 
 `density_sum_benchmark` compares two summation methods in the same library:
