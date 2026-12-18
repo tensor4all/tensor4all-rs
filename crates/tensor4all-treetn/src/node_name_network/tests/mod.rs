@@ -367,3 +367,31 @@ fn test_same_topology_different_node_names_and_parallel_edges() {
     assert!(!net1.same_topology(&net2));
     assert!(!net2.same_topology(&net1));
 }
+
+#[test]
+fn edges_to_canonicalize_starts_from_the_nearest_region_node() {
+    let mut net: NodeNameNetwork<usize> = NodeNameNetwork::new();
+    let nodes: Vec<NodeIndex> = (0..5).map(|i| net.add_node(i).unwrap()).collect();
+    for i in 1..5 {
+        net.add_edge(&(i - 1), &i).unwrap();
+    }
+    // Region {0, 1}, target 3: the path starts at 1 whatever the hash order.
+    let region: HashSet<NodeIndex> = [nodes[0], nodes[1]].into_iter().collect();
+    let edges: Vec<_> = net
+        .edges_to_canonicalize(Some(&region), nodes[3])
+        .into_iter()
+        .collect();
+    assert_eq!(edges, vec![(nodes[1], nodes[2]), (nodes[2], nodes[3])]);
+
+    // The same from the other end of a larger region.
+    let region: HashSet<NodeIndex> = [nodes[2], nodes[3], nodes[4]].into_iter().collect();
+    let edges: Vec<_> = net
+        .edges_to_canonicalize(Some(&region), nodes[0])
+        .into_iter()
+        .collect();
+    assert_eq!(edges, vec![(nodes[2], nodes[1]), (nodes[1], nodes[0])]);
+
+    assert!(net
+        .shortest_path_from_region(&HashSet::new(), nodes[0])
+        .is_none());
+}

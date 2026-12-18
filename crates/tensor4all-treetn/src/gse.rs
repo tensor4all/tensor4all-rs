@@ -622,19 +622,19 @@ where
         max_added_basis: 0,
     };
     for (child, parent) in edge_order {
-        move_center_to_region_full_rank(state, std::slice::from_ref(&child)).map_err(|source| {
-            GseError::Algorithm {
+        state
+            .move_center_towards_region(std::slice::from_ref(&child), "GSE center move")
+            .map_err(|source| GseError::Algorithm {
                 context: "GSE failed to move target center to edge child",
                 source,
-            }
-        })?;
+            })?;
         for reference in references.iter_mut() {
-            move_center_to_region_full_rank(reference, std::slice::from_ref(&child)).map_err(
-                |source| GseError::Algorithm {
+            reference
+                .move_center_towards_region(std::slice::from_ref(&child), "GSE center move")
+                .map_err(|source| GseError::Algorithm {
                     context: "GSE failed to move reference center to edge child",
                     source,
-                },
-            )?;
+                })?;
         }
         let added = expand_one_edge(state, references, &parent, &child, options)?;
         stats.edges_processed += 1;
@@ -1418,72 +1418,6 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     state.link_dims().into_iter().max().unwrap_or(1)
-}
-
-fn move_center_to_region_full_rank<V>(state: &mut TreeTN<IdxTensor, V>, region: &[V]) -> Result<()>
-where
-    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
-{
-    if region.is_empty() {
-        return Err(anyhow::anyhow!("GSE cannot move center to an empty region"));
-    }
-    let current = state.canonical_region();
-    if current.is_empty() {
-        return Err(anyhow::anyhow!("GSE state is not canonicalized"));
-    }
-    if region.iter().any(|node| current.contains(node)) {
-        return Ok(());
-    }
-
-    let (path, target) = {
-        let topology = state.site_index_network().topology();
-        let mut best_path = None;
-        for src in current {
-            let Some(src_idx) = topology.node_index(src) else {
-                continue;
-            };
-            for dst in region {
-                let Some(dst_idx) = topology.node_index(dst) else {
-                    continue;
-                };
-                let Some(path) = topology.path_between(src_idx, dst_idx) else {
-                    continue;
-                };
-                if best_path
-                    .as_ref()
-                    .is_none_or(|best: &Vec<_>| path.len() < best.len())
-                {
-                    best_path = Some(path);
-                }
-            }
-        }
-        let path = best_path.ok_or_else(|| {
-            anyhow::anyhow!(
-                "GSE could not find a path from canonical region {:?} to {:?}",
-                current,
-                region
-            )
-        })?;
-        let target = path
-            .last()
-            .and_then(|idx| topology.node_name(*idx))
-            .ok_or_else(|| anyhow::anyhow!("GSE center path ended at an unknown node"))?
-            .clone();
-        (path, target)
-    };
-    for pair in path.windows(2) {
-        let src = pair[0];
-        let dst = pair[1];
-        state.sweep_edge_full_rank(
-            src,
-            dst,
-            FactorizeAlg::QR,
-            Canonical::Left,
-            "GSE path-only center move",
-        )?;
-    }
-    state.set_canonical_region([target])?;
-    Ok(())
 }
 
 #[cfg(test)]

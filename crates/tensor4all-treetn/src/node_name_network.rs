@@ -442,18 +442,32 @@ where
                 CanonicalizeEdges::empty()
             }
             Some(current) => {
-                // Move from current to target: find path
-                if let Some(&start) = current.iter().next() {
-                    if let Some(path) = self.path_between(start, target) {
-                        Self::nodes_to_edges(&path)
-                    } else {
-                        CanonicalizeEdges::empty()
-                    }
-                } else {
-                    CanonicalizeEdges::empty()
+                // Move from current to target: shortest path from the region
+                match self.shortest_path_from_region(current, target) {
+                    Some(path) => Self::nodes_to_edges(&path),
+                    None => CanonicalizeEdges::empty(),
                 }
             }
         }
+    }
+
+    /// Shortest path from any node of `region` to `target`.
+    ///
+    /// Starts from the node of `region` nearest to `target`; ties (possible
+    /// only for a disconnected region) go to the smallest `NodeIndex`, not to
+    /// hash-set iteration order. Returns `None` when `region` is empty or no
+    /// node of it reaches `target`.
+    pub(crate) fn shortest_path_from_region(
+        &self,
+        region: &HashSet<NodeIndex>,
+        target: NodeIndex,
+    ) -> Option<Vec<NodeIndex>> {
+        let mut starts: Vec<NodeIndex> = region.iter().copied().collect();
+        starts.sort_unstable();
+        starts
+            .into_iter()
+            .filter_map(|start| self.path_between(start, target))
+            .min_by_key(Vec::len)
     }
 
     /// Compute edges to canonicalize from leaves to target, returning node names.

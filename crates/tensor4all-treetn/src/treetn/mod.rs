@@ -1054,7 +1054,25 @@ where
     }
 
     /// Get a mutable reference to a tensor by NodeIndex.
+    ///
+    /// Mutating a tensor through this accessor invalidates the recorded
+    /// canonical form. The cached gauge state (`canonical_region`,
+    /// `canonical_form`, `ortho_towards`) is cleared, as
+    /// [`Self::replace_tensor`] clears it, because the new tensor need not be
+    /// the isometry the recorded directions assume. A later non-forced
+    /// [`Self::canonicalize`] therefore sweeps every edge again instead of
+    /// moving along the recorded directions only.
     pub fn tensor_mut(&mut self, node: NodeIndex) -> Option<&mut T> {
+        if !self.graph.contains_node(node) {
+            return None;
+        }
+        // The caller may break the isometry the recorded directions rely on, so
+        // the cached gauge is no longer known: a non-forced canonicalize would
+        // otherwise skip every edge whose direction already points at its
+        // parent.
+        self.canonical_region.clear();
+        self.canonical_form = None;
+        self.ortho_towards.clear();
         self.graph.graph_mut().node_weight_mut(node)
     }
 

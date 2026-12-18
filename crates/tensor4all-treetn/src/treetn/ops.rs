@@ -437,9 +437,16 @@ where
     pub fn conj(&self) -> Self {
         let mut result = self.clone();
         for node in result.node_indices() {
-            if let Some(tensor) = result.tensor_mut(node) {
-                *tensor = tensor.conj();
-            }
+            let Some(conjugated) = result.tensor(node).map(|tensor| tensor.conj()) else {
+                continue;
+            };
+            // Conjugation keeps the index set and a left isometry, and the doc above
+            // promises the cached region and directions stay valid, so replace through
+            // the gauge-preserving path instead of `tensor_mut`, which invalidates the
+            // cache. Conjugation cannot change the external indices, so the connection
+            // check cannot reject the replacement; a rejection would leave that node
+            // unconjugated rather than panic in a method advertised as infallible.
+            let _ = result.replace_tensor_preserving_gauge(node, conjugated);
         }
         result
     }

@@ -20,6 +20,16 @@ use tensor4all_core::{
 use super::TreeTN;
 use crate::options::CanonicalizationOptions;
 
+/// Which edges a canonicalization sweep factorizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepScope {
+    /// Every edge, leaves towards the center.
+    Full,
+    /// Only the edges not already oriented towards the new region; requires a
+    /// network that is canonical in the requested (unitary) form.
+    FromCurrent,
+}
+
 impl<T, V> TreeTN<T, V>
 where
     T: TensorLike,
@@ -36,9 +46,21 @@ where
     ///
     ///   - Already at target with same form: returns unchanged (no-op)
     ///   - Different form: returns an error (use `options.force()` to override)
+    ///   - Already canonical in [`CanonicalForm::Unitary`] at another region:
+    ///     only the edges that are not already oriented towards the new region
+    ///     are factorized. An edge `(src, dst)` is swept when `src` is in the
+    ///     old region, when its recorded orthogonality direction does not name
+    ///     `dst`, or when an earlier swept edge absorbed a factor into `src`
+    ///     (that last rule carries a multi-edge path forward: every path edge
+    ///     after the first one already points at its parent). For a single-node
+    ///     move that is exactly the path from the old center to the new one,
+    ///     plus the internal edges of a multi-node old region. Every other
+    ///     tensor and bond index is left untouched.
+    ///   - Not canonical, or canonical in the LU/CI form: every edge is swept.
     /// - If `options.force` is true:
     ///
-    ///   - Always performs full canonicalization
+    ///   - Always performs full canonicalization (every edge is
+    ///     re-factorized), and the form may change
     ///
     /// # Site-free nodes
     ///
@@ -142,7 +164,8 @@ where
         }
 
         // Perform canonicalization
-        self.canonicalize_impl(center_v, options.form, "canonicalize")?;
+        let scope = self.sweep_scope_for(&options);
+        self.canonicalize_impl_scoped(center_v, options.form, "canonicalize", None, scope)?;
         Ok(self)
     }
 
@@ -198,7 +221,7 @@ where
         form: CanonicalForm,
         context_name: &str,
     ) -> Result<()> {
-        self.canonicalize_impl_scoped(canonical_region, form, context_name, None)
+        self.canonicalize_impl_scoped(canonical_region, form, context_name, None, SweepScope::Full)
     }
 
     /// Context-scoped canonicalization.
@@ -213,7 +236,173 @@ where
         context_name: &str,
         context: &tensor4all_tensorbackend::ExecutionContext,
     ) -> Result<()> {
-        self.canonicalize_impl_scoped(canonical_region, form, context_name, Some(context))
+        self.canonicalize_impl_scoped(
+            canonical_region,
+            form,
+            context_name,
+            Some(context),
+            SweepScope::Full,
+        )
+    }
+
+    /// Which edges a non-forced or forced `canonicalize` call has to sweep.
+    ///
+    /// The path-only move applies only when the call is not forced, the
+    /// network is already canonical in the requested form, and that form is
+    /// [`CanonicalForm::Unitary`]. Everything else sweeps every edge.
+    fn sweep_scope_for(&self, options: &CanonicalizationOptions) -> SweepScope {
+        if !options.force
+            && options.form == CanonicalForm::Unitary
+            && self.canonical_form == Some(CanonicalForm::Unitary)
+            && !self.canonical_region.is_empty()
+        {
+            SweepScope::FromCurrent
+        } else {
+            SweepScope::Full
+        }
+    }
+
+    /// Edges of a full sweep towards the new region that a network already
+    /// canonical at `old_region` still has to factorize.
+    ///
+    /// `full_edges` is the leaves-towards-center order of a full sweep. An
+    /// edge `(src, dst)` is kept when `src` belongs to the old region (its
+    /// tensor is not an isometry), when its recorded `ortho_towards` does not
+    /// name `dst`, or when an earlier kept edge absorbed a factor into `src`.
+    /// Children come before parents in `full_edges`, so the last rule
+    /// propagates every kept edge to the new region. Moving a single-node
+    /// center from `A` to `B` keeps exactly the edges of the path `A -> B`.
+    fn edges_not_oriented_towards_region(
+        &self,
+        old_region: &HashSet<V>,
+        full_edges: Vec<(NodeIndex, NodeIndex)>,
+    ) -> Vec<(NodeIndex, NodeIndex)> {
+        let mut absorbed: FxHashSet<NodeIndex> = FxHashSet::default();
+        let mut kept = Vec::new();
+        for (src, dst) in full_edges {
+            let in_old_region = self
+                .graph
+                .node_name(src)
+                .is_some_and(|name| old_region.contains(name));
+            let oriented = self
+                .graph
+                .graph()
+                .find_edge(src, dst)
+                .and_then(|edge| self.ortho_towards_node_index(edge))
+                == Some(dst);
+            if in_old_region || !oriented || absorbed.contains(&src) {
+                absorbed.insert(dst);
+                kept.push((src, dst));
+            }
+        }
+        kept
+    }
+
+    /// Prepare the sweep towards `canonical_region` and return the edges to
+    /// factorize under `scope`.
+    ///
+    /// Under [`SweepScope::FromCurrent`] the recorded `ortho_towards` entries
+    /// of bonds inside the new region are dropped, since those bonds are no
+    /// longer oriented.
+    fn sweep_edges_for_scope(
+        &mut self,
+        canonical_region: impl IntoIterator<Item = V>,
+        context_name: &str,
+        scope: SweepScope,
+    ) -> Result<Vec<(NodeIndex, NodeIndex)>> {
+        let old_region = self.canonical_region.clone();
+        let Some(sweep_ctx) = self.prepare_sweep_to_center(canonical_region, context_name)? else {
+            return Ok(Vec::new());
+        };
+        match scope {
+            SweepScope::Full => Ok(sweep_ctx.edges),
+            SweepScope::FromCurrent => {
+                let inside: Vec<T::Index> = self
+                    .graph
+                    .graph()
+                    .edge_indices()
+                    .filter(|&edge| {
+                        self.graph
+                            .graph()
+                            .edge_endpoints(edge)
+                            .is_some_and(|(a, b)| {
+                                [a, b].iter().all(|&n| {
+                                    self.graph
+                                        .node_name(n)
+                                        .is_some_and(|name| self.canonical_region.contains(name))
+                                })
+                            })
+                    })
+                    .filter_map(|edge| self.bond_index(edge).cloned())
+                    .collect();
+                for bond in &inside {
+                    self.ortho_towards.remove(bond);
+                }
+                Ok(self.edges_not_oriented_towards_region(&old_region, sweep_ctx.edges))
+            }
+        }
+    }
+
+    /// Move the orthogonality center of a unitary-canonical network to the
+    /// node of `region` nearest to the current canonical region, sweeping only
+    /// the edges that are not already oriented towards it.
+    ///
+    /// This is the shared path move of the sweeping algorithms (GSE, TDVP).
+    /// It is a no-op when `region` already overlaps the canonical region. The
+    /// recorded canonical form is left unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `region` is empty, the network is not canonicalized, no
+    /// node of `region` is reachable, or a QR factorization fails.
+    pub(crate) fn move_center_towards_region(
+        &mut self,
+        region: &[V],
+        context_name: &str,
+    ) -> Result<()> {
+        if region.is_empty() {
+            return Err(anyhow::anyhow!(
+                "{context_name}: cannot move center to an empty region"
+            ));
+        }
+        if self.canonical_region.is_empty() {
+            return Err(anyhow::anyhow!(
+                "{context_name}: state is not canonicalized"
+            ));
+        }
+        if region
+            .iter()
+            .any(|node| self.canonical_region.contains(node))
+        {
+            return Ok(());
+        }
+        let current: HashSet<NodeIndex> = self
+            .canonical_region
+            .iter()
+            .filter_map(|name| self.graph.node_index(name))
+            .collect();
+        let topology = self.site_index_network.topology();
+        let target = region
+            .iter()
+            .filter_map(|name| {
+                let idx = topology.node_index(name)?;
+                let len = topology.shortest_path_from_region(&current, idx)?.len();
+                Some((len, name))
+            })
+            .min_by_key(|(len, _)| *len)
+            .map(|(_, name)| name.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{context_name}: no path from canonical region {:?} to {:?}",
+                    self.canonical_region,
+                    region
+                )
+            })?;
+        let edges = self.sweep_edges_for_scope([target], context_name, SweepScope::FromCurrent)?;
+        for (src, dst) in edges {
+            self.sweep_edge_full_rank(src, dst, FactorizeAlg::QR, Canonical::Left, context_name)?;
+        }
+        Ok(())
     }
 
     fn canonicalize_impl_scoped(
@@ -222,6 +411,7 @@ where
         form: CanonicalForm,
         context_name: &str,
         context: Option<&tensor4all_tensorbackend::ExecutionContext>,
+        scope: SweepScope,
     ) -> Result<()> {
         // Determine algorithm from form
         let alg = match form {
@@ -236,17 +426,14 @@ where
             ));
         }
 
-        // Prepare sweep context
-        let sweep_ctx = self.prepare_sweep_to_center(canonical_region, context_name)?;
-
-        // If no centers (empty), nothing to do
-        let sweep_ctx = match sweep_ctx {
-            Some(ctx) => ctx,
-            None => return Ok(()),
-        };
+        // Edges to sweep, leaves towards center (empty region: nothing to do)
+        let edges = self.sweep_edges_for_scope(canonical_region, context_name, scope)?;
+        if self.canonical_region.is_empty() {
+            return Ok(());
+        }
 
         // Process edges in order (leaves towards center)
-        for (src, dst) in &sweep_ctx.edges {
+        for (src, dst) in &edges {
             match context {
                 Some(execution) => self.sweep_edge_full_rank_in(
                     *src,
@@ -349,11 +536,13 @@ where
             }
         }
 
-        self.canonicalize_impl_on_session(
+        let scope = self.sweep_scope_for(&options);
+        self.canonicalize_impl_on_session_scoped(
             center_v,
             options.form,
             "canonicalize_on_session",
             session,
+            scope,
         )?;
         Ok(self)
     }
@@ -400,6 +589,23 @@ where
         context_name: &str,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     ) -> Result<()> {
+        self.canonicalize_impl_on_session_scoped(
+            canonical_region,
+            form,
+            context_name,
+            session,
+            SweepScope::Full,
+        )
+    }
+
+    fn canonicalize_impl_on_session_scoped(
+        &mut self,
+        canonical_region: impl IntoIterator<Item = V>,
+        form: CanonicalForm,
+        context_name: &str,
+        session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+        scope: SweepScope,
+    ) -> Result<()> {
         let alg = match form {
             CanonicalForm::Unitary => FactorizeAlg::QR,
             CanonicalForm::CI => FactorizeAlg::CI,
@@ -411,13 +617,12 @@ where
             }
         };
 
-        let sweep_ctx = self.prepare_sweep_to_center(canonical_region, context_name)?;
-        let sweep_ctx = match sweep_ctx {
-            Some(ctx) => ctx,
-            None => return Ok(()),
-        };
+        let edges = self.sweep_edges_for_scope(canonical_region, context_name, scope)?;
+        if self.canonical_region.is_empty() {
+            return Ok(());
+        }
 
-        for (src, dst) in &sweep_ctx.edges {
+        for (src, dst) in &edges {
             self.sweep_edge_with_on_session(
                 *src,
                 *dst,
@@ -789,3 +994,6 @@ where
         )
     }
 }
+
+#[cfg(test)]
+mod tests;
