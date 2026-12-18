@@ -570,12 +570,12 @@ where
             profile.reference_init += elapsed;
         });
         let reference_move_started = tdvp_profile_enabled().then(Instant::now);
-        move_center_to_region_full_rank(&mut self.reference_state, &step.nodes).map_err(
-            |source| TdvpError::Algorithm {
+        self.reference_state
+            .move_center_towards_region(&step.nodes, "TDVP center move")
+            .map_err(|source| TdvpError::Algorithm {
                 context: "TDVP failed to move reference center to local region",
                 source,
-            },
-        )?;
+            })?;
         record_tdvp_profile(reference_move_started, |profile, elapsed| {
             profile.reference_move += elapsed;
         });
@@ -1179,12 +1179,12 @@ where
     for sweep in 0..options.nsweeps {
         for (step_index, step) in plan.steps.iter().enumerate() {
             let move_started = profile_enabled.then(Instant::now);
-            move_center_to_region_full_rank(&mut state, &step.nodes).map_err(|source| {
-                TdvpError::Algorithm {
+            state
+                .move_center_towards_region(&step.nodes, "TDVP center move")
+                .map_err(|source| TdvpError::Algorithm {
                     context: "TDVP failed to move canonical center to local region",
                     source,
-                }
-            })?;
+                })?;
             record_tdvp_profile(move_started, |profile, elapsed| {
                 profile.move_center += elapsed;
             });
@@ -1316,80 +1316,6 @@ fn validate_options(options: &TdvpOptions) -> Result<(), TdvpError> {
             });
         }
     }
-    Ok(())
-}
-
-fn move_center_to_region_full_rank<T, V>(
-    state: &mut TreeTN<T, V>,
-    region: &[V],
-) -> anyhow::Result<()>
-where
-    T: TensorLike,
-    T::Index: IndexLike,
-    <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + Debug + Send + Sync + 'static,
-    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
-{
-    if region.is_empty() {
-        return Err(anyhow::anyhow!(
-            "TDVP cannot move center to an empty region"
-        ));
-    }
-    let current = state.canonical_region();
-    if current.is_empty() {
-        return Err(anyhow::anyhow!("TDVP state is not canonicalized"));
-    }
-    if region.iter().any(|node| current.contains(node)) {
-        return Ok(());
-    }
-
-    let (path, target) = {
-        let topology = state.site_index_network().topology();
-        let mut best_path = None;
-        for src in current {
-            let Some(src_idx) = topology.node_index(src) else {
-                continue;
-            };
-            for dst in region {
-                let Some(dst_idx) = topology.node_index(dst) else {
-                    continue;
-                };
-                let Some(path) = topology.path_between(src_idx, dst_idx) else {
-                    continue;
-                };
-                if best_path
-                    .as_ref()
-                    .is_none_or(|best: &Vec<_>| path.len() < best.len())
-                {
-                    best_path = Some(path);
-                }
-            }
-        }
-        let path = best_path.ok_or_else(|| {
-            anyhow::anyhow!(
-                "TDVP could not find a path from canonical region {:?} to {:?}",
-                current,
-                region
-            )
-        })?;
-        let target = path
-            .last()
-            .and_then(|idx| topology.node_name(*idx))
-            .ok_or_else(|| anyhow::anyhow!("TDVP center path ended at an unknown node"))?
-            .clone();
-        (path, target)
-    };
-    for pair in path.windows(2) {
-        let src = pair[0];
-        let dst = pair[1];
-        state.sweep_edge_full_rank(
-            src,
-            dst,
-            FactorizeAlg::QR,
-            Canonical::Left,
-            "TDVP path-only center move",
-        )?;
-    }
-    state.set_canonical_region([target])?;
     Ok(())
 }
 

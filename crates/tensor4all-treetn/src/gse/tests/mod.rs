@@ -232,21 +232,29 @@ fn map_q_indices_rejects_parent_bond_and_child_bond_dimension_mismatch() {
 }
 
 #[test]
-fn move_center_to_region_full_rank_handles_errors_and_path_moves() {
+fn move_center_towards_region_handles_errors_and_path_moves() {
     let mut uncached = product_chain_state(2, 2);
-    let err = move_center_to_region_full_rank(&mut uncached, &[]).unwrap_err();
+    let err = uncached
+        .move_center_towards_region(&[], "GSE center move")
+        .unwrap_err();
     assert!(err.to_string().contains("empty region"));
 
-    let err = move_center_to_region_full_rank(&mut uncached, &["site0"]).unwrap_err();
+    let err = uncached
+        .move_center_towards_region(&["site0"], "GSE center move")
+        .unwrap_err();
     assert!(err.to_string().contains("not canonicalized"));
 
     let mut state = product_chain_state(2, 2)
         .canonicalize(["site0"], CanonicalizationOptions::forced())
         .unwrap();
-    move_center_to_region_full_rank(&mut state, &["site0"]).unwrap();
+    state
+        .move_center_towards_region(&["site0"], "GSE center move")
+        .unwrap();
     assert!(state.canonical_region().contains(&"site0"));
 
-    move_center_to_region_full_rank(&mut state, &["site1"]).unwrap();
+    state
+        .move_center_towards_region(&["site1"], "GSE center move")
+        .unwrap();
     assert!(state.canonical_region().contains(&"site1"));
 }
 
@@ -304,13 +312,15 @@ fn build_references_reports_operator_application_failure() {
 }
 
 #[test]
-fn move_center_to_region_full_rank_sweeps_along_the_path() {
+fn move_center_towards_region_sweeps_along_the_path() {
     let mut state = product_chain3_state(2)
         .canonicalize(["site0"], CanonicalizationOptions::forced())
         .unwrap();
     let dense_before = state.to_dense().unwrap();
 
-    move_center_to_region_full_rank(&mut state, &["site2"]).unwrap();
+    state
+        .move_center_towards_region(&["site2"], "GSE center move")
+        .unwrap();
 
     assert!(state.canonical_region().contains(&"site2"));
     assert!(state.is_canonicalized());
