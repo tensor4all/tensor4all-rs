@@ -6,7 +6,8 @@ use num_complex::Complex64;
 use tensor4all_core::tensor_like::TensorContractionLike;
 use tensor4all_core::{DynIndex, IdxTensor};
 use tensor4all_quanticstransform::{
-    quantics_cosine_operator, quantics_cosine_operator_multiaxis, quantics_fourier_operator,
+    quantics_cosine_operator, quantics_cosine_operator_multiaxis,
+    quantics_fourier_layout_multiaxis, quantics_fourier_operator,
     quantics_fourier_operator_multiaxis, AxisBit, CosineOptions, FourierOptions,
     QuanticsTransformError,
 };
@@ -119,17 +120,9 @@ fn cosine_operator_bond_dim_bound_r10() {
     }
 }
 
-#[test]
-fn cosine_operator_rejects_invalid_configurations() {
-    for r in [0, 1] {
-        let err = quantics_cosine_operator(r, CosineOptions::default()).unwrap_err();
-        assert!(
-            matches!(err, QuanticsTransformError::InvalidConfiguration { .. }),
-            "expected InvalidConfiguration for r={r}, got {err:?}"
-        );
-    }
-
-    let invalid_options = [
+/// Every `CosineOptions` that `validate` rejects, one per rule.
+fn invalid_cosine_options() -> Vec<CosineOptions> {
+    vec![
         CosineOptions {
             tolerance: -1e-12,
             ..CosineOptions::default()
@@ -150,7 +143,20 @@ fn cosine_operator_rejects_invalid_configurations() {
             max_bond_dim: Some(0),
             ..CosineOptions::default()
         },
-    ];
+    ]
+}
+
+#[test]
+fn cosine_operator_rejects_invalid_configurations() {
+    for r in [0, 1] {
+        let err = quantics_cosine_operator(r, CosineOptions::default()).unwrap_err();
+        assert!(
+            matches!(err, QuanticsTransformError::InvalidConfiguration { .. }),
+            "expected InvalidConfiguration for r={r}, got {err:?}"
+        );
+    }
+
+    let invalid_options = invalid_cosine_options();
     for opts in invalid_options {
         let err = quantics_cosine_operator(4, opts).unwrap_err();
         assert!(
@@ -476,21 +482,11 @@ fn assert_multiaxis_treetn_parity(name: &str, layout: &[AxisBit], axis_bits: [us
 }
 
 #[test]
-fn cosine_operator_multiaxis_three_bit_axis_separated_path_treetn_parity() {
-    // Axis 0 has its three bits at positions [2, 0, 4]: not monotone, so the
-    // separated composition path runs on f64 tensors.
-    let layout = [
-        AxisBit { axis: 0, bit: 1 },
-        AxisBit { axis: 1, bit: 0 },
-        AxisBit { axis: 0, bit: 0 },
-        AxisBit { axis: 1, bit: 1 },
-        AxisBit { axis: 0, bit: 2 },
-    ];
-    assert_multiaxis_treetn_parity("three-bit axis", &layout, [3, 2]);
-}
-
-#[test]
 fn cosine_operator_multiaxis_two_bit_layouts_and_errors() {
+    // With two bits per axis every axis is strictly increasing or decreasing,
+    // so all three layouts take the direct embedding, not the separated path;
+    // that path is covered by
+    // `cosine_operator_multiaxis_separated_and_decreasing_layouts_dense_and_spectator`.
     let layouts: [(&str, [AxisBit; 4]); 3] = [
         (
             "grouped",
@@ -554,4 +550,271 @@ fn cosine_operator_multiaxis_two_bit_layouts_and_errors() {
         ),
         Err(QuanticsTransformError::InvalidConfiguration { .. })
     ));
+}
+
+/// The dense multi-axis cosine matrix on the internal indices of `op`, built from
+/// the formula: entry `prod_a s_a cos(2 pi k_a m_a / N_a)`, with `m_a` decoded from
+/// the input bits and `k_a` from the output bits that
+/// `quantics_fourier_layout_multiaxis` reports for `layout`. Bit `b` of an axis
+/// with `R` bits has weight `2^(R - 1 - b)` on both sides.
+fn expected_multiaxis_cosine(
+    op: &tensor4all_quanticstransform::QuanticsOperator,
+    layout: &[AxisBit],
+    axis_bits: &[usize],
+    normalize: bool,
+) -> IdxTensor {
+    let total = layout.len();
+    let nodes = quantics_fourier_layout_multiaxis(layout).unwrap();
+    let dim = 1usize << total;
+    let decode = |flat: usize, bits: &dyn Fn(usize) -> AxisBit| {
+        let mut value = vec![0usize; axis_bits.len()];
+        for node in 0..total {
+            if (flat >> node) & 1 != 0 {
+                let entry = bits(node);
+                value[entry.axis] |= 1 << (axis_bits[entry.axis] - 1 - entry.bit);
+            }
+        }
+        value
+    };
+    let scale: f64 = if normalize {
+        axis_bits
+            .iter()
+            .map(|&bits| ((1usize << bits) as f64).sqrt().recip())
+            .product()
+    } else {
+        1.0
+    };
+    let mut data = vec![0.0_f64; dim * dim];
+    for in_flat in 0..dim {
+        let m = decode(in_flat, &|node| nodes[node].input[0]);
+        for out_flat in 0..dim {
+            let k = decode(out_flat, &|node| nodes[node].output[0]);
+            let value: f64 = axis_bits
+                .iter()
+                .enumerate()
+                .map(|(axis, &bits)| {
+                    let n = (1usize << bits) as f64;
+                    (2.0 * PI * (k[axis] * m[axis]) as f64 / n).cos()
+                })
+                .product();
+            data[out_flat + dim * in_flat] = scale * value;
+        }
+    }
+    let mut indices = Vec::with_capacity(2 * total);
+    for node in 0..total {
+        indices.push(op.get_output_mapping(&node).unwrap().internal_index.clone());
+    }
+    for node in 0..total {
+        indices.push(op.get_input_mapping(&node).unwrap().internal_index.clone());
+    }
+    IdxTensor::from_dense(indices, data).unwrap()
+}
+
+/// Checks the multi-axis cosine operator on `layout` against the dense formula
+/// for both normalizations, then applies it to a real chain state that carries
+/// one extra spectator site after the operator's nodes. The state is arbitrary
+/// (not even), because the reference is the dense cosine matrix itself. Every
+/// operator, state and result tensor must stay `f64`.
+fn assert_multiaxis_dense_and_spectator_parity(
+    name: &str,
+    layout: &[AxisBit],
+    axis_bits: &[usize],
+) {
+    let total = layout.len();
+    for normalize in [true, false] {
+        let options = CosineOptions {
+            normalize,
+            ..CosineOptions::default()
+        };
+        let op = quantics_cosine_operator_multiaxis(layout, options).unwrap();
+        assert_eq!(op.mpo().node_count(), total, "{name}");
+        for node in 0..total {
+            let idx = op.mpo().node_index(&node).unwrap();
+            assert!(
+                op.mpo().tensor(idx).unwrap().is_f64(),
+                "{name}: operator node {node} must remain f64 (normalize={normalize})"
+            );
+        }
+        let expected = expected_multiaxis_cosine(&op, layout, axis_bits, normalize);
+        let actual = op.mpo().to_dense().unwrap();
+        let max_err = actual.sub(&expected).unwrap().maxabs().unwrap();
+        let tol = if normalize {
+            1e-13
+        } else {
+            1e-13 * (1usize << total) as f64
+        };
+        assert!(
+            max_err < tol,
+            "{name}: dense parity failed (normalize={normalize}): max_err={max_err:e}"
+        );
+
+        // Real state on the operator's sites plus one spectator site at node `total`.
+        let spectator = DynIndex::new_dyn(2);
+        let mut state_inds: Vec<DynIndex> = (0..total)
+            .map(|node| op.get_input_mapping(&node).unwrap().true_index.clone())
+            .collect();
+        state_inds.push(spectator.clone());
+        let dim = 1usize << total;
+        let state_data: Vec<f64> = (0..2 * dim)
+            .map(|flat| 0.3 + (0.37 * flat as f64).sin() + 0.1 * (flat % 3) as f64)
+            .collect();
+        let state = TreeTN::from_tensors(
+            vec![IdxTensor::from_dense(state_inds.clone(), state_data.clone()).unwrap()],
+            vec![0usize],
+        )
+        .unwrap()
+        .restructure_to(
+            &chain_network(&state_inds),
+            &tensor4all_treetn::RestructureOptions::default(),
+        )
+        .unwrap();
+        for node in 0..=total {
+            let idx = state.node_index(&node).unwrap();
+            assert!(
+                state.tensor(idx).unwrap().is_f64(),
+                "{name}: state node {node} must be f64 after restructure_to"
+            );
+        }
+
+        let result = apply_linear_operator(&op, &state, ApplyOptions::default()).unwrap();
+        assert_eq!(result.node_count(), total + 1, "{name}");
+        for node in 0..=total {
+            let idx = result.node_index(&node).unwrap();
+            assert!(
+                result.tensor(idx).unwrap().is_f64(),
+                "{name}: result node {node} must remain f64 (normalize={normalize})"
+            );
+        }
+
+        // Expected: the dense matrix applied to each spectator slice.
+        let matrix = expected.to_vec::<f64>().unwrap();
+        let mut out = vec![0.0_f64; 2 * dim];
+        for s in 0..2 {
+            for col in 0..dim {
+                let x = state_data[col + dim * s];
+                for row in 0..dim {
+                    out[row + dim * s] += matrix[row + dim * col] * x;
+                }
+            }
+        }
+        let mut out_inds: Vec<DynIndex> = (0..total)
+            .map(|node| op.get_output_mapping(&node).unwrap().true_index.clone())
+            .collect();
+        out_inds.push(spectator);
+        let expected_out = IdxTensor::from_dense(out_inds, out).unwrap();
+        let max_err = result
+            .to_dense()
+            .unwrap()
+            .sub(&expected_out)
+            .unwrap()
+            .maxabs()
+            .unwrap();
+        assert!(
+            max_err < 1e-11 * (1usize << total) as f64,
+            "{name}: TreeTN apply with spectator failed (normalize={normalize}): max_err={max_err:e}"
+        );
+    }
+}
+
+#[test]
+fn cosine_operator_multiaxis_separated_and_decreasing_layouts_dense_and_spectator() {
+    // (name, layout, bits per axis). The first two have a non-monotone axis and
+    // take the separated path (compose + restructure_to); the third has one
+    // strictly decreasing and one increasing axis and takes the direct embedding.
+    let cases: [(&str, Vec<AxisBit>, Vec<usize>); 3] = [
+        (
+            "separated: axis 0 at [2, 0, 4]",
+            vec![
+                AxisBit { axis: 0, bit: 1 },
+                AxisBit { axis: 1, bit: 0 },
+                AxisBit { axis: 0, bit: 0 },
+                AxisBit { axis: 1, bit: 1 },
+                AxisBit { axis: 0, bit: 2 },
+            ],
+            vec![3, 2],
+        ),
+        (
+            "separated: axis 0 decreasing at [3, 1], axis 1 at [2, 0, 4]",
+            vec![
+                AxisBit { axis: 1, bit: 1 },
+                AxisBit { axis: 0, bit: 1 },
+                AxisBit { axis: 1, bit: 0 },
+                AxisBit { axis: 0, bit: 0 },
+                AxisBit { axis: 1, bit: 2 },
+            ],
+            vec![2, 3],
+        ),
+        (
+            "direct: axis 0 decreasing at [4, 2, 0], axis 1 at [1, 3]",
+            vec![
+                AxisBit { axis: 0, bit: 2 },
+                AxisBit { axis: 1, bit: 0 },
+                AxisBit { axis: 0, bit: 1 },
+                AxisBit { axis: 1, bit: 1 },
+                AxisBit { axis: 0, bit: 0 },
+            ],
+            vec![3, 2],
+        ),
+    ];
+    for (name, layout, axis_bits) in &cases {
+        assert_multiaxis_dense_and_spectator_parity(name, layout, axis_bits);
+    }
+    // Same layouts against Re(QFT) on a separately even state.
+    for (name, layout, axis_bits) in &cases {
+        assert_multiaxis_treetn_parity(name, layout, [axis_bits[0], axis_bits[1]]);
+    }
+}
+
+#[test]
+fn cosine_operator_multiaxis_rejects_invalid_layouts_and_options() {
+    let separated = [
+        AxisBit { axis: 0, bit: 1 },
+        AxisBit { axis: 1, bit: 0 },
+        AxisBit { axis: 0, bit: 0 },
+        AxisBit { axis: 1, bit: 1 },
+        AxisBit { axis: 0, bit: 2 },
+    ];
+    let invalid_layouts: [(&str, Vec<AxisBit>); 3] = [
+        (
+            "missing bit 1 of axis 0",
+            vec![AxisBit { axis: 0, bit: 0 }, AxisBit { axis: 0, bit: 2 }],
+        ),
+        (
+            "missing axis 0",
+            vec![AxisBit { axis: 1, bit: 0 }, AxisBit { axis: 1, bit: 1 }],
+        ),
+        (
+            "short axis 1 in a separated layout",
+            vec![
+                AxisBit { axis: 0, bit: 1 },
+                AxisBit { axis: 1, bit: 0 },
+                AxisBit { axis: 0, bit: 0 },
+                AxisBit { axis: 0, bit: 2 },
+            ],
+        ),
+    ];
+    for (name, layout) in invalid_layouts {
+        let err =
+            quantics_cosine_operator_multiaxis(&layout, CosineOptions::default()).unwrap_err();
+        assert!(
+            matches!(err, QuanticsTransformError::InvalidConfiguration { .. }),
+            "{name}: expected InvalidConfiguration, got {err:?}"
+        );
+    }
+    // Invalid options are refused on both the direct and the separated path.
+    let interleaved = [
+        AxisBit { axis: 0, bit: 0 },
+        AxisBit { axis: 1, bit: 0 },
+        AxisBit { axis: 0, bit: 1 },
+        AxisBit { axis: 1, bit: 1 },
+    ];
+    for opts in invalid_cosine_options() {
+        for layout in [&interleaved[..], &separated[..]] {
+            let err = quantics_cosine_operator_multiaxis(layout, opts.clone()).unwrap_err();
+            assert!(
+                matches!(err, QuanticsTransformError::InvalidConfiguration { .. }),
+                "expected InvalidConfiguration for {opts:?}, got {err:?}"
+            );
+        }
+    }
 }
