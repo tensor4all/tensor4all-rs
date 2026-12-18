@@ -18,6 +18,7 @@ mod deterministic_order;
 mod dmrg;
 mod enrichment_step;
 mod f7_zipup_context;
+mod fit_shared_bonds;
 mod fit_sum;
 mod gse;
 mod heavy_pairwise_sum;
