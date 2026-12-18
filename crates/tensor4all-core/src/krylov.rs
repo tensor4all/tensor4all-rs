@@ -612,22 +612,11 @@ where
             w.validate()?;
         }
 
-        let mut h_col = krylov_workspace(j + 2, "hermitian_lanczos_lowest_eigenpair")?;
-        let mut w_orth = w;
-
-        for v_i in basis.iter().take(j + 1) {
-            let h_ij = v_i.inner_product(&w_orth)?;
-            h_col.push(any_scalar_to_complex(&h_ij));
-            let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
-            w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
-        }
-
-        for (i, v_i) in basis.iter().take(j + 1).enumerate() {
-            let correction = v_i.inner_product(&w_orth)?;
-            h_col[i] += any_scalar_to_complex(&correction);
-            let neg_correction = AnyScalar::new_real(0.0) - correction;
-            w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_correction)?;
-        }
+        let (w_orth, mut h_col) = orthogonalize_hermitian_two_pass(
+            w,
+            &basis[..=j],
+            "hermitian_lanczos_lowest_eigenpair",
+        )?;
 
         let beta = w_orth.norm()?;
         h_col.push(Complex64::new(beta, 0.0));
@@ -928,22 +917,11 @@ where
             if j == 0 {
                 w.validate()?;
             }
-            let mut w_orth = w;
-            let mut h_col = krylov_workspace(j + 2, "hermitian_krylov_expm_multiply")?;
-
-            for v_i in workspace.basis.iter().take(j + 1) {
-                let h_ij = v_i.inner_product(&w_orth)?;
-                h_col.push(any_scalar_to_complex(&h_ij));
-                let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
-                w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
-            }
-
-            for (i, v_i) in workspace.basis.iter().take(j + 1).enumerate() {
-                let correction = v_i.inner_product(&w_orth)?;
-                h_col[i] += any_scalar_to_complex(&correction);
-                let neg_correction = AnyScalar::new_real(0.0) - correction;
-                w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_correction)?;
-            }
+            let (w_orth, mut h_col) = orthogonalize_hermitian_two_pass(
+                w,
+                &workspace.basis[..=j],
+                "hermitian_krylov_expm_multiply",
+            )?;
 
             let beta_next = w_orth.norm()?;
             h_col.push(Complex64::new(beta_next, 0.0));
@@ -3417,6 +3395,53 @@ where
     })
 }
 
+/// Orthogonalize `w` against `basis` for Hermitian Krylov solvers.
+///
+/// Uses an admitted dense CGS2 fast path when [`TensorVectorSpace::try_orthogonalize_cgs2_complex`]
+/// returns `Some`, and otherwise preserves the exact two-pass modified
+/// Gram-Schmidt (MGS2) fallback with `Complex64` projection accumulation.
+fn orthogonalize_hermitian_two_pass<T: TensorVectorSpace>(
+    w: T,
+    basis: &[T],
+    solver: &'static str,
+) -> Result<(T, Vec<Complex64>)> {
+    let mut basis_refs = krylov_workspace(basis.len(), solver)?;
+    basis_refs.extend(basis.iter());
+    let mut h_col = krylov_workspace(basis.len() + 1, solver)?;
+    if let Some((w_orth, projections)) = w.try_orthogonalize_cgs2_complex(&basis_refs)? {
+        if projections.len() != basis.len() {
+            return Err(anyhow::Error::new(KrylovError::Operation {
+                solver,
+                source: anyhow::anyhow!(
+                    "try_orthogonalize_cgs2_complex returned {} projections for basis of length {}",
+                    projections.len(),
+                    basis.len()
+                ),
+            }));
+        }
+        h_col.extend(projections);
+        return Ok((w_orth, h_col));
+    }
+
+    let mut w_orth = w;
+
+    for v_i in basis {
+        let h_ij = v_i.inner_product(&w_orth)?;
+        h_col.push(any_scalar_to_complex(&h_ij));
+        let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
+        w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
+    }
+
+    for (i, v_i) in basis.iter().enumerate() {
+        let correction = v_i.inner_product(&w_orth)?;
+        h_col[i] += any_scalar_to_complex(&correction);
+        let neg_correction = AnyScalar::new_real(0.0) - correction;
+        w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_correction)?;
+    }
+
+    Ok((w_orth, h_col))
+}
+
 fn combine_basis_with_coefficients<T>(basis: &[T], coefficients: &[Complex64]) -> Result<T>
 where
     T: TensorVectorSpace,
@@ -3445,15 +3470,15 @@ where
     );
 
     let imag_tol = real_coefficient_imag_tol(coefficients);
-    let mut result = basis[0].scale(any_scalar_from_complex(coefficients[0], imag_tol))?;
-    for (basis_vector, coefficient) in basis.iter().zip(coefficients.iter()).skip(1) {
-        result = result.axpby(
-            AnyScalar::new_real(1.0),
-            basis_vector,
-            any_scalar_from_complex(*coefficient, imag_tol),
-        )?;
-    }
-    Ok(result)
+    let mut basis_refs = krylov_workspace(basis.len(), context)?;
+    basis_refs.extend(basis.iter());
+    let mut scalar_coeffs = krylov_workspace(coefficients.len(), context)?;
+    scalar_coeffs.extend(
+        coefficients
+            .iter()
+            .map(|&coefficient| any_scalar_from_complex(coefficient, imag_tol)),
+    );
+    T::linear_combination(&basis_refs, &scalar_coeffs).map_err(anyhow::Error::from)
 }
 
 /// Compute Givens rotation coefficients to eliminate b in (a, b).

@@ -787,6 +787,317 @@ pub trait TensorVectorSpace: TensorErrorType {
     /// computation reports a failure.
     fn inner_product(&self, other: &Self) -> std::result::Result<AnyScalar, Self::Error>;
 
+    /// Compute inner products `⟨basis[i], vector⟩` for each vector in `basis`.
+    ///
+    /// Entry `i` of the returned vector equals `basis[i].inner_product(vector)`.
+    /// The default implementation calls [`Self::inner_product`] one basis vector
+    /// at a time; dense implementors such as [`IdxTensor`](crate::IdxTensor)
+    /// override this with a batched pass over contiguous host payloads.
+    ///
+    /// # Arguments
+    ///
+    /// * `basis` - Left-hand vectors (conjugated in the inner product).
+    /// * `vector` - Right-hand vector.
+    ///
+    /// # Returns
+    ///
+    /// A vector of length `basis.len()` containing `⟨basis[i], vector⟩` for each
+    /// basis vector, or an empty vector when `basis` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` when any basis vector fails [`Self::inner_product`]
+    /// against `vector` (for example an index-dimension mismatch, duplicate
+    /// indices, an unsupported storage layout, or a contraction or backend
+    /// computation failure).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorVectorSpace};
+    ///
+    /// let i = DynIndex::new_dyn(2);
+    /// let e0 = IdxTensor::from_dense(vec![i.clone()], vec![1.0_f64, 0.0])?;
+    /// let e1 = IdxTensor::from_dense(vec![i.clone()], vec![0.0_f64, 1.0])?;
+    /// let w = IdxTensor::from_dense(vec![i], vec![3.0_f64, -4.0])?;
+    /// let dots = IdxTensor::inner_products(&[&e0, &e1], &w)?;
+    /// assert!((dots[0].real() - 3.0).abs() < 1e-12);
+    /// assert!((dots[1].real() - (-4.0)).abs() < 1e-12);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn inner_products(
+        basis: &[&Self],
+        vector: &Self,
+    ) -> std::result::Result<Vec<AnyScalar>, Self::Error> {
+        let mut results = Vec::with_capacity(basis.len());
+        for basis_vector in basis {
+            results.push(basis_vector.inner_product(vector)?);
+        }
+        Ok(results)
+    }
+
+    /// Compute a linear combination `Σ_i coefficients[i] * vectors[i]`.
+    ///
+    /// The default implementation calls [`Self::scale`] on the first vector and
+    /// [`Self::axpby`] for each remaining term; dense implementors such as
+    /// [`IdxTensor`](crate::IdxTensor) override this with a single-allocation
+    /// batched pass over contiguous host payloads.
+    ///
+    /// # Arguments
+    ///
+    /// * `vectors` - Non-empty slice of vectors with compatible index spaces.
+    /// * `coefficients` - Scalar coefficients, one per vector in `vectors`.
+    ///
+    /// # Returns
+    ///
+    /// The combined vector `Σ_i coefficients[i] * vectors[i]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` when `vectors` is empty, when `vectors.len() !=
+    /// coefficients.len()` (an input length mismatch), when any operand has an
+    /// index-space mismatch, or when the underlying [`Self::scale`],
+    /// [`Self::axpby`], or backend computation reports a failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorVectorSpace};
+    ///
+    /// let i = DynIndex::new_dyn(2);
+    /// let e0 = IdxTensor::from_dense(vec![i.clone()], vec![1.0_f64, 0.0])?;
+    /// let e1 = IdxTensor::from_dense(vec![i], vec![0.0_f64, 1.0])?;
+    /// let combined = IdxTensor::linear_combination(
+    ///     &[&e0, &e1],
+    ///     &[AnyScalar::new_real(3.0), AnyScalar::new_real(-4.0)],
+    /// )?;
+    /// assert_eq!(combined.to_vec::<f64>()?, vec![3.0, -4.0]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn linear_combination(
+        vectors: &[&Self],
+        coefficients: &[AnyScalar],
+    ) -> std::result::Result<Self, Self::Error> {
+        if vectors.is_empty() {
+            return Err(anyhow::anyhow!("linear_combination requires at least one vector").into());
+        }
+        if vectors.len() != coefficients.len() {
+            return Err(anyhow::anyhow!(
+                "linear_combination: vector count {} does not match coefficient count {}",
+                vectors.len(),
+                coefficients.len()
+            )
+            .into());
+        }
+        let mut acc = vectors[0].scale(coefficients[0].clone())?;
+        for (vector, coefficient) in vectors[1..].iter().zip(&coefficients[1..]) {
+            acc = acc.axpby(AnyScalar::new_real(1.0), vector, coefficient.clone())?;
+        }
+        Ok(acc)
+    }
+
+    /// Compute `self - Σ_i coefficients[i] * vectors[i]`.
+    ///
+    /// The default implementation subtracts each term sequentially via
+    /// [`Self::axpby`]; dense implementors such as
+    /// [`IdxTensor`](crate::IdxTensor) override this with a single-allocation
+    /// batched pass over contiguous host payloads.
+    ///
+    /// # Arguments
+    ///
+    /// * `vectors` - Vectors to subtract from `self`.
+    /// * `coefficients` - Scalar coefficients, one per vector in `vectors`.
+    ///
+    /// # Returns
+    ///
+    /// The updated vector `self - Σ_i coefficients[i] * vectors[i]`. Returns a
+    /// clone of `self` when `vectors` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` when `vectors.len() != coefficients.len()` (an
+    /// input length mismatch), when any operand has an index-space mismatch
+    /// with `self`, or when the underlying [`Self::axpby`] or backend
+    /// computation reports a failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorVectorSpace};
+    ///
+    /// let i = DynIndex::new_dyn(2);
+    /// let e0 = IdxTensor::from_dense(vec![i.clone()], vec![1.0_f64, 0.0])?;
+    /// let w = IdxTensor::from_dense(vec![i], vec![3.0_f64, 4.0])?;
+    /// let residual = w.subtract_linear_combination(&[&e0], &[AnyScalar::new_real(3.0)])?;
+    /// assert_eq!(residual.to_vec::<f64>()?, vec![0.0, 4.0]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn subtract_linear_combination(
+        &self,
+        vectors: &[&Self],
+        coefficients: &[AnyScalar],
+    ) -> std::result::Result<Self, Self::Error> {
+        if vectors.len() != coefficients.len() {
+            return Err(anyhow::anyhow!(
+                "subtract_linear_combination: vector count {} does not match coefficient count {}",
+                vectors.len(),
+                coefficients.len()
+            )
+            .into());
+        }
+        let Some((first_vector, rest_vectors)) = vectors.split_first() else {
+            return Ok(self.clone());
+        };
+        let mut acc = self.axpby(
+            AnyScalar::new_real(1.0),
+            first_vector,
+            AnyScalar::new_real(0.0) - coefficients[0].clone(),
+        )?;
+        for (vector, coefficient) in rest_vectors.iter().zip(&coefficients[1..]) {
+            acc = acc.axpby(
+                AnyScalar::new_real(1.0),
+                vector,
+                AnyScalar::new_real(0.0) - coefficient.clone(),
+            )?;
+        }
+        Ok(acc)
+    }
+
+    /// Orthogonalize `self` against `basis` using two-pass classical
+    /// Gram-Schmidt (CGS2).
+    ///
+    /// Computes `h1 = ⟨basis, self⟩`, `w1 = self - Σ_i h1[i] * basis[i]`, then
+    /// a second reorthogonalization pass `h2 = ⟨basis, w1⟩`,
+    /// `w2 = w1 - Σ_i h2[i] * basis[i]`, returning `(w2, h1 + h2)`.
+    ///
+    /// For a well-conditioned orthonormal `basis` and a candidate vector `self`
+    /// with a non-negligible orthogonal component, two-pass CGS achieves
+    /// residual orthogonality to working precision. On a severely
+    /// ill-conditioned basis or a candidate vector `self` that is nearly
+    /// linearly dependent on `basis` (severe cancellation near breakdown),
+    /// finite-precision roundoff can still degrade orthogonality even when
+    /// `basis` itself is well conditioned.
+    ///
+    /// The default implementation delegates to [`Self::inner_products`] and
+    /// [`Self::subtract_linear_combination`], accumulating the two passes with
+    /// `AnyScalar` addition. Dense implementors such as
+    /// [`IdxTensor`](crate::IdxTensor) override this to perform both passes
+    /// in place in a single output buffer without intermediate tensor
+    /// allocations, accumulating untracked projection sums in the operands'
+    /// scalar dtype and owning execution runtime on both fast and fallback
+    /// paths (widening a single-precision sum to `f64`/`Complex64` in the same
+    /// runtime if finite pass projections overflow single precision), while
+    /// keeping tracked scalars on their autodiff path.
+    ///
+    /// # Arguments
+    ///
+    /// * `basis` - Well-conditioned orthonormal basis vectors to project out of
+    ///   `self`.
+    ///
+    /// # Returns
+    ///
+    /// `(residual, projections)` where `residual` is the result of the two
+    /// projection passes and `projections` has length `basis.len()` with the
+    /// accumulated projection coefficients across both passes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` when any basis vector has an index-space mismatch
+    /// with `self` or when an underlying inner-product, linear-combination, or
+    /// backend computation reports a failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorVectorSpace};
+    ///
+    /// let i = DynIndex::new_dyn(2);
+    /// let e0 = IdxTensor::from_dense(vec![i.clone()], vec![1.0_f64, 0.0])?;
+    /// let w = IdxTensor::from_dense(vec![i], vec![3.0_f64, 4.0])?;
+    /// let (residual, projections) = w.orthogonalize_cgs2(&[&e0])?;
+    /// assert!((projections[0].real() - 3.0).abs() < 1e-12);
+    /// assert!((residual.to_vec::<f64>()?[0]).abs() < 1e-12);
+    /// assert!((residual.to_vec::<f64>()?[1] - 4.0).abs() < 1e-12);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn orthogonalize_cgs2(
+        &self,
+        basis: &[&Self],
+    ) -> std::result::Result<(Self, Vec<AnyScalar>), Self::Error> {
+        if basis.is_empty() {
+            return Ok((self.clone(), Vec::new()));
+        }
+        let mut projections = Self::inner_products(basis, self)?;
+        let w1 = self.subtract_linear_combination(basis, &projections)?;
+        let corrections = Self::inner_products(basis, &w1)?;
+        let w2 = w1.subtract_linear_combination(basis, &corrections)?;
+        for (h_i, correction) in projections.iter_mut().zip(corrections) {
+            *h_i = h_i.clone() + correction;
+        }
+        Ok((w2, projections))
+    }
+
+    /// Attempt two-pass classical Gram-Schmidt (CGS2) orthogonalization against
+    /// `basis` with projections accumulated in `Complex64`, returning
+    /// `Ok(None)` when no batched dense fast path applies.
+    ///
+    /// Hermitian Krylov solvers call this method to use an admitted dense CGS2
+    /// fast path while preserving two-pass modified Gram-Schmidt (MGS2) as the
+    /// generic fallback for all other vector types, non-admitted operands, and
+    /// severe-cancellation near-breakdown cases where CGS2 can lose accuracy
+    /// relative to MGS2. The default implementation always returns `Ok(None)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `basis` - Orthonormal basis vectors to project out of `self`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(Some((residual, projections)))` when a batched dense fast path ran,
+    /// with `projections.len() == basis.len()` (one entry per basis vector in
+    /// order, widened to `Complex64` before summing the two passes);
+    /// `Ok(None)` when the caller should run its generic MGS2 fallback (for
+    /// example on unsupported layouts, nonfinite intermediates, or severe
+    /// cancellation near breakdown). Callers validate `projections.len() ==
+    /// basis.len()` and report a typed operation error if an override violates
+    /// this invariant.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` if an admitted dense fast-path operation
+    /// encounters a shape, storage, or backend publication failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorVectorSpace};
+    ///
+    /// let i = DynIndex::new_dyn(2);
+    /// let e0 = IdxTensor::from_dense(vec![i.clone()], vec![1.0_f64, 0.0])?;
+    /// let w = IdxTensor::from_dense(vec![i], vec![3.0_f64, 4.0])?;
+    /// let (residual, projections) = w.try_orthogonalize_cgs2_complex(&[&e0])?.unwrap();
+    /// assert!((projections[0].re - 3.0).abs() < 1e-12);
+    /// assert!(projections[0].im.abs() < 1e-12);
+    /// assert!((residual.to_vec::<f64>()?[1] - 4.0).abs() < 1e-12);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn try_orthogonalize_cgs2_complex(
+        &self,
+        _basis: &[&Self],
+    ) -> std::result::Result<Option<(Self, Vec<num_complex::Complex64>)>, Self::Error> {
+        Ok(None)
+    }
+
     /// Returns whether entries are stored in single precision (`f32` or
     /// `Complex32`).
     ///

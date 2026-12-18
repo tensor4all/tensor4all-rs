@@ -7234,6 +7234,42 @@ impl TensorVectorSpace for IdxTensor {
     fn inner_product(&self, other: &Self) -> std::result::Result<crate::AnyScalar, Self::Error> {
         IdxTensor::inner_product(self, other)
     }
+
+    fn inner_products(
+        basis: &[&Self],
+        vector: &Self,
+    ) -> std::result::Result<Vec<crate::AnyScalar>, Self::Error> {
+        IdxTensor::inner_products_batched(basis, vector)
+    }
+
+    fn linear_combination(
+        vectors: &[&Self],
+        coefficients: &[crate::AnyScalar],
+    ) -> std::result::Result<Self, Self::Error> {
+        IdxTensor::linear_combination_batched(vectors, coefficients)
+    }
+
+    fn subtract_linear_combination(
+        &self,
+        vectors: &[&Self],
+        coefficients: &[crate::AnyScalar],
+    ) -> std::result::Result<Self, Self::Error> {
+        IdxTensor::subtract_linear_combination_batched(self, vectors, coefficients)
+    }
+
+    fn orthogonalize_cgs2(
+        &self,
+        basis: &[&Self],
+    ) -> std::result::Result<(Self, Vec<crate::AnyScalar>), Self::Error> {
+        IdxTensor::orthogonalize_cgs2_batched(self, basis)
+    }
+
+    fn try_orthogonalize_cgs2_complex(
+        &self,
+        basis: &[&Self],
+    ) -> std::result::Result<Option<(Self, Vec<Complex64>)>, Self::Error> {
+        IdxTensor::try_orthogonalize_cgs2_complex_batched(self, basis)
+    }
 }
 
 impl TensorFactorizationLike for IdxTensor {
@@ -10562,6 +10598,7 @@ impl IdxTensor {
     }
 }
 
+mod block_ops;
 mod compact;
 pub(crate) use compact::payload_is_all_ones;
 mod probe_growth;
