@@ -372,6 +372,7 @@ macro_rules! impl_storage_scalar {
                 ($into_complex)(self)
             }
 
+            #[inline]
             fn conjugate(self) -> Self {
                 ($conj)(self)
             }

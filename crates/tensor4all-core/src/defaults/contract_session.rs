@@ -590,10 +590,9 @@ pub fn permute_indices_on_session(
 
 /// Compute the squared Euclidean norm of a dense host tensor on a caller-held explicit session.
 ///
-/// The compatibility entry point accumulates the norm over the tensor's payload through a scaled
-/// accumulator), so it computes the same value as the compatibility route rather than an algebraic
-/// shortcut. The session's part is the materialization: the operand is adapted and materialized on the
-/// caller's session instead of through the compatibility route.
+/// The dense compatibility entry point and this route share the same sum-of-squares reduction,
+/// with scaled accumulation for extreme magnitudes. The operand is adapted and materialized on
+/// the caller's session.
 ///
 /// Note what that accumulator does and does not change here: this API squares the accumulated norm, so for a
 /// tensor whose norm is representable but whose square is not - the `1e-200` scale - the returned value is
@@ -703,9 +702,8 @@ fn norm_on_session_impl<const SQUARED: bool>(
 
 /// Compute the Euclidean norm of a dense host tensor on a caller-held explicit session.
 ///
-/// Uses the same scaled accumulation as [`norm_squared_on_session`] and
-/// [`IdxTensor::norm`], finishing directly as a norm so its square cannot
-/// underflow or overflow before the result is returned.
+/// Uses the same reduction as [`norm_squared_on_session`] and [`IdxTensor::norm`],
+/// with scaled accumulation for extreme magnitudes to preserve finite representable norms.
 ///
 /// # Errors
 ///
