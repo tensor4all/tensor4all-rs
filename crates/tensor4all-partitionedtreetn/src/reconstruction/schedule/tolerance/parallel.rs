@@ -302,7 +302,12 @@ where
         let mut grouped: BTreeMap<InputKey, Vec<(InputKey, &Item<V>)>> = BTreeMap::new();
         for (key, item) in request.items {
             grouped
-                .entry(ScheduleGeometry::input_parent(key))
+                .entry(
+                    request
+                        .context
+                        .geometry
+                        .merged_input(key, request.context.level_index),
+                )
                 .or_default()
                 .push((key.clone(), item));
         }
@@ -555,7 +560,7 @@ where
     let mut plans = Vec::with_capacity(level.len());
     let shapes = level
         .values()
-        .map(|items| merge_shape(items))
+        .map(|items| merge_shape(context.geometry, level_index, items))
         .collect::<Result<Vec<_>>>()?;
     let total_pairs = shapes
         .iter()

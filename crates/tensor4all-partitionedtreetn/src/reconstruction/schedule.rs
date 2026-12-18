@@ -11,11 +11,13 @@
 //!
 //! A work item represents `P_B F_selected P_A w` for one input dyadic region `A`
 //! and one output prefix region `B`. The input regions form a dyadic prefix code
-//! over the selected indices, so their depths may differ: every item ascends one
-//! selected bit per level, a genuine sibling pair is summed, and a leaf whose
-//! sibling is absent keeps its own region, which is already the union of its
-//! subtree. For a uniform input partition of depth `d`, level `t` merges the
-//! constraint on `k_(d-t+1)` and fixes `r_t`.
+//! over the selected indices, so their depths may differ. The deepest regions
+//! merge first: after level `t` no item fixes more than `D - t` input bits on an
+//! axis whose deepest leaf fixes `D`, and a shallower item waits unchanged until
+//! its neighbours have merged up to its depth. A genuine sibling pair is summed,
+//! and a leaf whose sibling is absent keeps its own region, which is already the
+//! union of its subtree. For a uniform input partition of depth `d`, level `t`
+//! merges the constraint on `k_(d-t+1)` and fixes `r_t`.
 //! Input significance is `[k1, ..., kd]` in the operator's node order, while
 //! frequency significance `r_j` is carried by the selected position that
 //! previously carried `k_(d+1-j)`, matching the subset-operator output placement
@@ -1463,6 +1465,8 @@ struct ScheduleGeometry {
     axes: Vec<CoordinateGroup>,
     spectators: Vec<Projector>,
     source_groups: Vec<Vec<usize>>,
+    /// Per axis, the largest number of leading bits any input leaf fixes.
+    input_depths: Vec<usize>,
 }
 
 impl ScheduleGeometry {
@@ -1528,10 +1532,12 @@ impl ScheduleGeometry {
                 "coordinate groups must assign every selected index exactly once",
             ));
         }
+        let input_depths = axes.iter().map(|axis| axis.inputs.len()).collect();
         Ok(Self {
             axes,
             spectators: vec![Projector::new()],
             source_groups: Vec::new(),
+            input_depths,
         })
     }
 
@@ -1599,7 +1605,9 @@ impl ScheduleGeometry {
     /// The parent input region: one bit less on every axis that still fixes one.
     ///
     /// Every axis advances one bit per level, so the `2^axes` grandchildren of one
-    /// region all reach this key and are merged pairwise as they arrive.
+    /// region all reach this key and are merged pairwise as they arrive. Only the
+    /// uniform schedule uses this rule; the adaptive one uses
+    /// [`Self::merged_input`].
     fn input_parent(key: &InputKey) -> InputKey {
         key.iter()
             .map(|(depth, value)| {
@@ -1608,6 +1616,28 @@ impl ScheduleGeometry {
                 } else {
                     (depth - 1, value >> 1)
                 }
+            })
+            .collect()
+    }
+
+    /// The input region that `key` belongs to after `level_index` levels of the
+    /// adaptive schedule, which merges the deepest input regions first.
+    ///
+    /// After level `t` no item fixes more than `D - t` bits on an axis whose
+    /// deepest leaf fixes `D`. A shallower item keeps its key until the deeper
+    /// items around it have merged up to its depth. Removing one bit from every
+    /// item at every level instead would bring a shallow leaf to the root while
+    /// its neighbours are still split, and so sum input regions that do not
+    /// touch; such a union has holes, and its transform needs a much larger
+    /// rank than the transform of a full region.
+    ///
+    /// A uniform input partition has one depth per axis, so both rules agree.
+    fn merged_input(&self, key: &InputKey, level_index: usize) -> InputKey {
+        key.iter()
+            .zip(&self.input_depths)
+            .map(|(&(depth, value), &deepest)| {
+                let kept = depth.min(deepest.saturating_sub(level_index));
+                (kept, value >> (depth - kept))
             })
             .collect()
     }
@@ -2512,6 +2542,7 @@ where
                 geometry: &geometry,
                 center,
                 options,
+                level_index,
                 share: 0.0,
             };
             (next, level_components) = tolerance::advance(
@@ -2529,6 +2560,7 @@ where
                     geometry: &geometry,
                     center,
                     options,
+                    level_index,
                     share,
                 };
                 let axes = geometry.refining_axes_with_cap(
@@ -2792,6 +2824,7 @@ where
     geometry: &'a ScheduleGeometry,
     center: &'a V,
     options: &'a MergeRefineOptions<V>,
+    level_index: usize,
     share: f64,
 }
 
@@ -2908,7 +2941,7 @@ where
 {
     let mut charges = 0usize;
     for (region, items) in level {
-        let own = merge_charge_bound(items)?;
+        let own = merge_charge_bound(geometry, level_index, items)?;
         let axes = geometry.refining_axes(region, level_index);
         if axes.is_empty() {
             charges = checked_add(charges, own)?;
@@ -2948,14 +2981,18 @@ where
 /// `compress_item` per paired term index, and one for every single-sided term,
 /// which is exactly the summed term count of its operands. A merged result never
 /// holds more terms than that sum.
-fn merge_charge_bound<V>(items: &BTreeMap<InputKey, Item<V>>) -> Result<usize>
+fn merge_charge_bound<V>(
+    geometry: &ScheduleGeometry,
+    level_index: usize,
+    items: &BTreeMap<InputKey, Item<V>>,
+) -> Result<usize>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let mut groups: BTreeMap<InputKey, Vec<usize>> = BTreeMap::new();
     for (input_key, item) in items {
         groups
-            .entry(ScheduleGeometry::input_parent(input_key))
+            .entry(geometry.merged_input(input_key, level_index))
             .or_default()
             .push(item.terms.len());
     }
@@ -3002,11 +3039,15 @@ where
     let mut children: BTreeMap<InputKey, Item<V>> = BTreeMap::new();
     for (input_key, item) in items {
         let restricted = item.restrict(projector, execution)?;
-        // Every item ascends one selected bit per axis per level. Genuine siblings
-        // are summed pairwise as they arrive; a leaf whose sibling is absent keeps
+        // Only the deepest items ascend (`ScheduleGeometry::merged_input`). Genuine
+        // siblings are summed pairwise as they arrive; a leaf whose sibling is absent keeps
         // its own region, which is already the union of its subtree, so ascending
         // is exact and free.
-        match children.entry(ScheduleGeometry::input_parent(input_key)) {
+        match children.entry(
+            context
+                .geometry
+                .merged_input(input_key, context.level_index),
+        ) {
             Entry::Vacant(slot) => {
                 slot.insert(restricted);
             }

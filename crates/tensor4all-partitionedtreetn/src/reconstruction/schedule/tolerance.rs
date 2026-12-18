@@ -31,17 +31,21 @@ where
             cells.entry(group).or_default().insert(key.clone());
         }
     }
-    forecast(cells, depth)
+    forecast(geometry, cells, depth)
 }
 
-fn forecast(mut cells: BTreeMap<usize, BTreeSet<InputKey>>, depth: usize) -> Result<Vec<Plan>> {
+fn forecast(
+    geometry: &ScheduleGeometry,
+    mut cells: BTreeMap<usize, BTreeSet<InputKey>>,
+    depth: usize,
+) -> Result<Vec<Plan>> {
     let mut plans = Vec::with_capacity(depth);
-    for _ in 0..depth {
+    for level_index in 1..=depth {
         let mut active = false;
         for keys in cells.values_mut() {
             let mut parents = BTreeSet::new();
             for key in &*keys {
-                if !parents.insert(ScheduleGeometry::input_parent(key)) {
+                if !parents.insert(geometry.merged_input(key, level_index)) {
                     active = true;
                 }
             }
@@ -68,14 +72,18 @@ struct MergeShape {
     pairs: usize,
 }
 
-fn merge_shape<V>(items: &BTreeMap<InputKey, Item<V>>) -> Result<MergeShape>
+fn merge_shape<V>(
+    geometry: &ScheduleGeometry,
+    level_index: usize,
+    items: &BTreeMap<InputKey, Item<V>>,
+) -> Result<MergeShape>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
     let mut parents = BTreeSet::new();
     let mut pairs = 0usize;
     for key in items.keys() {
-        if !parents.insert(ScheduleGeometry::input_parent(key)) {
+        if !parents.insert(geometry.merged_input(key, level_index)) {
             pairs = checked_add(pairs, 1)?;
         }
     }
@@ -563,7 +571,7 @@ where
     }
     let shapes = level
         .values()
-        .map(|items| merge_shape(items))
+        .map(|items| merge_shape(context.geometry, level_index, items))
         .collect::<Result<Vec<_>>>()?;
     let total_pairs = shapes
         .iter()

@@ -8,8 +8,9 @@ fn forecast_truncates_depth_and_skips_inactive_levels() {
         .map(|value| vec![(4, value)])
         .collect();
     let cells = BTreeMap::from([(0, keys)]);
+    let line = geometry(&[4]);
     let observed = |depth| {
-        forecast(cells.clone(), depth)
+        forecast(&line, cells.clone(), depth)
             .unwrap()
             .into_iter()
             .map(|p| (p.active, p.merging_levels_left))
@@ -28,7 +29,9 @@ fn forecast_truncates_depth_and_skips_inactive_levels() {
             .flat_map(|a| (0..2).map(move |b| vec![(1, a), (1, b)]))
             .collect(),
     )]);
-    let plans = forecast(axes, 2).unwrap();
+    let mut plane = geometry(&[2, 2]);
+    plane.input_depths = vec![1, 1];
+    let plans = forecast(&plane, axes, 2).unwrap();
     assert!(plans[0].active);
     assert!(!plans[1].active);
     assert_eq!(plans[0].merging_levels_left, 1);
@@ -79,7 +82,9 @@ fn pair_jobs_preserve_serial_sibling_fold_and_accounting() {
         vec![(2, 1), (2, 0)],
         vec![(2, 1), (2, 1)],
         vec![(2, 0), (2, 2)],
-        vec![(1, 1), (1, 0)],
+        vec![(2, 2), (2, 0)],
+        vec![(2, 2), (2, 1)],
+        // A shallower leaf waits for its neighbours at this level.
         vec![(1, 1), (1, 1)],
     ];
     let sites: Vec<_> = geom
@@ -99,6 +104,8 @@ fn pair_jobs_preserve_serial_sibling_fold_and_accounting() {
             (key, Item { terms: vec![term] })
         })
         .collect::<BTreeMap<_, _>>();
+    let shape = merge_shape(&geom, 1, &items).unwrap();
+    assert_eq!((shape.parents, shape.pairs), (4, 4));
     let options = MergeRefineOptions {
         merge_policy: MergePolicy::Tolerance,
         output_split_depth: Some(1),
@@ -109,6 +116,7 @@ fn pair_jobs_preserve_serial_sibling_fold_and_accounting() {
         geometry: &geom,
         center: &0,
         options: &options,
+        level_index: 1,
         share: 4.0,
     };
     let tighter_context = ProbeContext {
@@ -120,7 +128,7 @@ fn pair_jobs_preserve_serial_sibling_fold_and_accounting() {
         .unwrap();
 
     // This nonuniform input has a four-sibling group, a two-sibling group, and
-    // a singleton parent, exercising both merge rounds and restriction-only jobs.
+    // two singletons, exercising both merge rounds and restriction-only jobs.
     let mut serial = BTreeMap::new();
     let mut serial_counters = MergeCounters::default();
     for output in &output_keys {
@@ -372,9 +380,10 @@ fn tolerance_prefix_changes_admission_only() {
         geometry: &geom,
         center: &0,
         options: &options,
+        level_index: 1,
         share: 0.0,
     };
-    let shape = merge_shape(&items).unwrap();
+    let shape = merge_shape(&geom, 1, &items).unwrap();
     assert_eq!((shape.parents, shape.pairs), (1, 1));
     let low = OutputKey {
         spectator: 0,
@@ -546,9 +555,10 @@ fn tolerance_candidates_ignore_the_prefix() {
             geometry: &geom,
             center: &0,
             options: &options,
+            level_index: 1,
             share: 0.0,
         };
-        let shape = merge_shape(&items).unwrap();
+        let shape = merge_shape(&geom, 1, &items).unwrap();
         let trial = RegionTrial {
             context: &context,
             region: &root,
@@ -612,9 +622,10 @@ fn tolerance_prefix_rejects_axis_before_joint_probe() {
         geometry: &geom,
         center: &0,
         options: &options,
+        level_index: 1,
         share: 0.0,
     };
-    let shape = merge_shape(&items).unwrap();
+    let shape = merge_shape(&geom, 1, &items).unwrap();
     let trial = RegionTrial {
         context: &context,
         region: &root,
@@ -677,6 +688,7 @@ fn tolerance_keeps_first_region_fault() {
         geometry: &geom,
         center: &0,
         options: &options,
+        level_index: 1,
         share: 0.0,
     };
     let later = BTreeMap::from([(geom.root_output(2), BTreeMap::new())]);
@@ -771,6 +783,7 @@ fn merge_refine_multi_node_uses_only_supplied_engines() {
             geometry: &geom,
             center: &0,
             options: &options,
+            level_index: 1,
             share: 0.0,
         };
 
@@ -877,6 +890,7 @@ fn candidate_limits_distinguish_planned_keys_from_retained_work() {
         geometry: &geom,
         center: &0,
         options,
+        level_index: 1,
         share: 0.0,
     };
     let shape = MergeShape {
@@ -996,10 +1010,11 @@ fn candidate_counts_only_children_retained_after_restriction() {
         geometry: &geom,
         center: &0,
         options: &options,
+        level_index: 1,
         share: 0.0,
     };
     let root = geom.root_output(0);
-    let shape = merge_shape(&items).unwrap();
+    let shape = merge_shape(&geom, 1, &items).unwrap();
     let trial = RegionTrial {
         context: &context,
         region: &root,
@@ -1065,7 +1080,7 @@ fn over_limit_split_preserves_feasible_nonuniform_unsplit_candidate() {
             (vec![(1, 0)], Item::single(term.clone())),
             (vec![(2, 2)], Item::single(term.clone())),
         ]);
-        let shape = merge_shape(&items).unwrap();
+        let shape = merge_shape(&geom, 1, &items).unwrap();
         assert_eq!((shape.parents, shape.pairs), (2, 0));
         for (max_work_items, max_terms, previous) in [(3, 8, 0), (8, 3, 0), (4, 4, 1)] {
             let options = MergeRefineOptions {
@@ -1078,6 +1093,7 @@ fn over_limit_split_preserves_feasible_nonuniform_unsplit_candidate() {
                 geometry: &geom,
                 center: &0,
                 options: &options,
+                level_index: 1,
                 share: 0.0,
             };
             let trial = RegionTrial {
@@ -1138,6 +1154,7 @@ fn over_limit_split_preserves_feasible_nonuniform_unsplit_candidate() {
 #[test]
 fn serial_joint_probes_keep_the_chosen_partition_and_its_ledger() {
     let mut geom = geometry(&[2, 2]);
+    geom.input_depths = vec![1, 1];
     geom.spectators = vec![Projector::new()];
     let root = geom.root_output(0);
     // Empty items are reachable after exact cancellation. Their zero storage
@@ -1147,7 +1164,7 @@ fn serial_joint_probes_keep_the_chosen_partition_and_its_ledger() {
             (0..2).map(move |b| (vec![(1, a), (1, b)], Item::<usize> { terms: Vec::new() }))
         })
         .collect();
-    let shape = merge_shape(&items).unwrap();
+    let shape = merge_shape(&geom, 1, &items).unwrap();
     assert_eq!((shape.parents, shape.pairs), (1, 3));
     let options = MergeRefineOptions {
         merge_policy: MergePolicy::Tolerance,
@@ -1157,6 +1174,7 @@ fn serial_joint_probes_keep_the_chosen_partition_and_its_ledger() {
         geometry: &geom,
         center: &0,
         options: &options,
+        level_index: 1,
         share: 0.0,
     };
     let mut counters = MergeCounters::default();
@@ -1271,6 +1289,7 @@ fn serial_joint_probes_keep_the_chosen_partition_and_its_ledger() {
 #[test]
 fn fully_pruned_region_counts_its_selected_split_and_every_child() {
     let mut geom = geometry(&[2, 2]);
+    geom.input_depths = vec![1, 1];
     geom.spectators = vec![Projector::new()];
     let region = OutputKey {
         spectator: 0,
@@ -1282,7 +1301,8 @@ fn fully_pruned_region_counts_its_selected_split_and_every_child() {
             (0..2).map(move |b| (vec![(1, a), (1, b)], Item::<usize> { terms: Vec::new() }))
         })
         .collect();
-    let shape = merge_shape(&items).unwrap();
+    let shape = merge_shape(&geom, 1, &items).unwrap();
+    assert_eq!((shape.parents, shape.pairs), (1, 3));
     let options = MergeRefineOptions {
         merge_policy: MergePolicy::Tolerance,
         ..Default::default()
@@ -1291,6 +1311,7 @@ fn fully_pruned_region_counts_its_selected_split_and_every_child() {
         geometry: &geom,
         center: &0,
         options: &options,
+        level_index: 1,
         share: 0.0,
     };
     let trial = RegionTrial {
@@ -1372,7 +1393,7 @@ fn joint_retained_limits_reject_only_resource_failures() {
         (vec![(1, 0), (0, 0)], Item::single(term.clone())),
         (vec![(2, 2), (0, 0)], Item::single(term)),
     ]);
-    let shape = merge_shape(&items).unwrap();
+    let shape = merge_shape(&geom, 1, &items).unwrap();
     for (max_work_items, max_terms) in [(5, 16), (16, 5)] {
         let options = MergeRefineOptions {
             merge_policy: MergePolicy::Tolerance,
@@ -1384,6 +1405,7 @@ fn joint_retained_limits_reject_only_resource_failures() {
             geometry: &geom,
             center: &0,
             options: &options,
+            level_index: 1,
             share: 0.0,
         };
         let trial = RegionTrial {
@@ -1571,6 +1593,7 @@ fn pooled_level_folds_dropped_norms_in_serial_order() {
         geometry: &geom,
         center: &0,
         options: &options,
+        level_index: 1,
         share: 0.0,
     };
     let run = |execution: &mut MergeExecution<'_, '_>| {
@@ -1630,6 +1653,7 @@ fn pooled_candidate_reports_the_first_serial_error() {
         geometry: &geom,
         center: &0,
         options: &options,
+        level_index: 1,
         share: 0.0,
     };
     let root = geom.root_output(0);
@@ -1719,6 +1743,7 @@ fn candidate_waves_match_the_serial_region() {
                 geometry: &geom,
                 center: &0,
                 options: &options,
+                level_index: 1,
                 share: 0.0,
             };
             let trial = RegionTrial {
@@ -1727,7 +1752,7 @@ fn candidate_waves_match_the_serial_region() {
                 items,
                 wanted: None,
                 budget: 4.0,
-                shape: merge_shape(items).unwrap(),
+                shape: merge_shape(&geom, 1, items).unwrap(),
                 max_children: (children, "max_work_items"),
             };
             let run = |execution: &mut MergeExecution<'_, '_>| {
@@ -1781,9 +1806,10 @@ fn candidate_waves_need_several_lanes() {
         geometry: &geom,
         center: &0,
         options: &options,
+        level_index: 1,
         share: 0.0,
     };
-    let shape = merge_shape(&items).unwrap();
+    let shape = merge_shape(&geom, 1, &items).unwrap();
     let trial = RegionTrial {
         context: &context,
         region: &root,

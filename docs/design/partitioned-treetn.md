@@ -791,8 +791,14 @@ For tolerance mode only, fix `D` to the validated effective `output_depth`
 (the longest coordinate group when unspecified). Predict potential merges
 without tensors: for each normalized spectator cell `g`, start with its set of
 input-prefix keys `K_g(0)`. At each level `s = 1..D`, apply the scheduler's
-`input_parent` map (remove one trailing fixed bit from every nonempty axis
-prefix), group equal parent keys, and retain one key per group as `K_g(s)`.
+`merged_input` map, group equal keys, and retain one key per group as `K_g(s)`.
+The map merges the deepest input regions first: with `D_a` the largest number of
+bits any leaf fixes on axis `a`, it shortens every prefix on that axis to at most
+`max(D_a - s, 0)` bits and leaves shorter prefixes unchanged. Removing one bit
+from every prefix instead would move shallow leaves to the root while their
+neighbours are still split, and sum input regions that do not touch. The
+transform of such a union has a much larger rank than that of a full region.
+Both maps agree on a uniform input partition.
 The potential pair count is `M_s = sum_g (|K_g(s-1)| - |K_g(s)|)`. Thus
 `S_D = {s in 1..D : M_s > 0}` is fixed before tensor work and
 `L_t = |{s in S_D : s >= t}|`. Output split/probe decisions do not change
