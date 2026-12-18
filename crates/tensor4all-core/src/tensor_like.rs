@@ -787,6 +787,247 @@ pub trait TensorVectorSpace: TensorErrorType {
     /// computation reports a failure.
     fn inner_product(&self, other: &Self) -> std::result::Result<AnyScalar, Self::Error>;
 
+    /// Compute inner products `⟨basis[i], vector⟩` for each vector in `basis`.
+    ///
+    /// Entry `i` of the returned vector equals `basis[i].inner_product(vector)`.
+    /// The default implementation calls [`Self::inner_product`] one basis vector
+    /// at a time; dense implementors such as [`IdxTensor`](crate::IdxTensor)
+    /// override this with a batched pass over contiguous host payloads.
+    ///
+    /// # Arguments
+    ///
+    /// * `basis` - Left-hand vectors (conjugated in the inner product).
+    /// * `vector` - Right-hand vector.
+    ///
+    /// # Returns
+    ///
+    /// A vector of length `basis.len()` containing `⟨basis[i], vector⟩` for each
+    /// basis vector, or an empty vector when `basis` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` when any basis vector has an index space
+    /// incompatible with `vector` or when an underlying contraction or backend
+    /// operation fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorVectorSpace};
+    ///
+    /// let i = DynIndex::new_dyn(2);
+    /// let e0 = IdxTensor::from_dense(vec![i.clone()], vec![1.0_f64, 0.0])?;
+    /// let e1 = IdxTensor::from_dense(vec![i.clone()], vec![0.0_f64, 1.0])?;
+    /// let w = IdxTensor::from_dense(vec![i], vec![3.0_f64, -4.0])?;
+    /// let dots = IdxTensor::inner_products(&[&e0, &e1], &w)?;
+    /// assert!((dots[0].real() - 3.0).abs() < 1e-12);
+    /// assert!((dots[1].real() - (-4.0)).abs() < 1e-12);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn inner_products(
+        basis: &[&Self],
+        vector: &Self,
+    ) -> std::result::Result<Vec<AnyScalar>, Self::Error> {
+        let mut results = Vec::with_capacity(basis.len());
+        for basis_vector in basis {
+            results.push(basis_vector.inner_product(vector)?);
+        }
+        Ok(results)
+    }
+
+    /// Compute a linear combination `Σ_i coefficients[i] * vectors[i]`.
+    ///
+    /// The default implementation calls [`Self::scale`] on the first vector and
+    /// [`Self::axpby`] for each remaining term; dense implementors such as
+    /// [`IdxTensor`](crate::IdxTensor) override this with a single-allocation
+    /// batched pass over contiguous host payloads.
+    ///
+    /// # Arguments
+    ///
+    /// * `vectors` - Non-empty slice of vectors with compatible index spaces.
+    /// * `coefficients` - Scalar coefficients, one per vector in `vectors`.
+    ///
+    /// # Returns
+    ///
+    /// The combined vector `Σ_i coefficients[i] * vectors[i]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` when `vectors` is empty, when `vectors.len() !=
+    /// coefficients.len()`, when the vectors have incompatible index spaces, or
+    /// when an underlying arithmetic or backend operation fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorVectorSpace};
+    ///
+    /// let i = DynIndex::new_dyn(2);
+    /// let e0 = IdxTensor::from_dense(vec![i.clone()], vec![1.0_f64, 0.0])?;
+    /// let e1 = IdxTensor::from_dense(vec![i], vec![0.0_f64, 1.0])?;
+    /// let combined = IdxTensor::linear_combination(
+    ///     &[&e0, &e1],
+    ///     &[AnyScalar::new_real(3.0), AnyScalar::new_real(-4.0)],
+    /// )?;
+    /// assert_eq!(combined.to_vec::<f64>()?, vec![3.0, -4.0]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn linear_combination(
+        vectors: &[&Self],
+        coefficients: &[AnyScalar],
+    ) -> std::result::Result<Self, Self::Error> {
+        if vectors.is_empty() {
+            return Err(anyhow::anyhow!("linear_combination requires at least one vector").into());
+        }
+        if vectors.len() != coefficients.len() {
+            return Err(anyhow::anyhow!(
+                "linear_combination: vector count {} does not match coefficient count {}",
+                vectors.len(),
+                coefficients.len()
+            )
+            .into());
+        }
+        let mut acc = vectors[0].scale(coefficients[0].clone())?;
+        for (vector, coefficient) in vectors[1..].iter().zip(&coefficients[1..]) {
+            acc = acc.axpby(AnyScalar::new_real(1.0), vector, coefficient.clone())?;
+        }
+        Ok(acc)
+    }
+
+    /// Compute `self - Σ_i coefficients[i] * vectors[i]`.
+    ///
+    /// The default implementation subtracts each term sequentially via
+    /// [`Self::axpby`]; dense implementors such as
+    /// [`IdxTensor`](crate::IdxTensor) override this with a single-allocation
+    /// batched pass over contiguous host payloads.
+    ///
+    /// # Arguments
+    ///
+    /// * `vectors` - Vectors to subtract from `self`.
+    /// * `coefficients` - Scalar coefficients, one per vector in `vectors`.
+    ///
+    /// # Returns
+    ///
+    /// The updated vector `self - Σ_i coefficients[i] * vectors[i]`. Returns a
+    /// clone of `self` when `vectors` is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` when `vectors.len() != coefficients.len()`, when
+    /// any vector has an incompatible index space, or when an underlying
+    /// arithmetic or backend operation fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorVectorSpace};
+    ///
+    /// let i = DynIndex::new_dyn(2);
+    /// let e0 = IdxTensor::from_dense(vec![i.clone()], vec![1.0_f64, 0.0])?;
+    /// let w = IdxTensor::from_dense(vec![i], vec![3.0_f64, 4.0])?;
+    /// let residual = w.subtract_linear_combination(&[&e0], &[AnyScalar::new_real(3.0)])?;
+    /// assert_eq!(residual.to_vec::<f64>()?, vec![0.0, 4.0]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn subtract_linear_combination(
+        &self,
+        vectors: &[&Self],
+        coefficients: &[AnyScalar],
+    ) -> std::result::Result<Self, Self::Error> {
+        if vectors.len() != coefficients.len() {
+            return Err(anyhow::anyhow!(
+                "subtract_linear_combination: vector count {} does not match coefficient count {}",
+                vectors.len(),
+                coefficients.len()
+            )
+            .into());
+        }
+        let Some((first_vector, rest_vectors)) = vectors.split_first() else {
+            return Ok(self.clone());
+        };
+        let mut acc = self.axpby(
+            AnyScalar::new_real(1.0),
+            first_vector,
+            AnyScalar::new_real(0.0) - coefficients[0].clone(),
+        )?;
+        for (vector, coefficient) in rest_vectors.iter().zip(&coefficients[1..]) {
+            acc = acc.axpby(
+                AnyScalar::new_real(1.0),
+                vector,
+                AnyScalar::new_real(0.0) - coefficient.clone(),
+            )?;
+        }
+        Ok(acc)
+    }
+
+    /// Orthogonalize `self` against `basis` using two-pass classical
+    /// Gram-Schmidt (CGS2).
+    ///
+    /// Computes `h1 = ⟨basis, self⟩`, `w1 = self - Σ_i h1[i] * basis[i]`, then
+    /// a second reorthogonalization pass `h2 = ⟨basis, w1⟩`,
+    /// `w2 = w1 - Σ_i h2[i] * basis[i]`, returning `(w2, h1 + h2)`.
+    ///
+    /// The default implementation delegates to [`Self::inner_products`] and
+    /// [`Self::subtract_linear_combination`]. Dense implementors such as
+    /// [`IdxTensor`](crate::IdxTensor) override this to perform both passes
+    /// in place in a single output buffer without intermediate tensor
+    /// allocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `basis` - Orthonormal basis vectors to project out of `self`.
+    ///
+    /// # Returns
+    ///
+    /// `(residual, projections)` where `residual` is orthogonal to `basis` and
+    /// `projections` has length `basis.len()` with the accumulated projection
+    /// coefficients across both passes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` when any basis vector has an index space
+    /// incompatible with `self` or when an underlying vector-space operation
+    /// fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorVectorSpace};
+    ///
+    /// let i = DynIndex::new_dyn(2);
+    /// let e0 = IdxTensor::from_dense(vec![i.clone()], vec![1.0_f64, 0.0])?;
+    /// let w = IdxTensor::from_dense(vec![i], vec![3.0_f64, 4.0])?;
+    /// let (residual, projections) = w.orthogonalize_cgs2(&[&e0])?;
+    /// assert!((projections[0].real() - 3.0).abs() < 1e-12);
+    /// assert!((residual.to_vec::<f64>()?[0]).abs() < 1e-12);
+    /// assert!((residual.to_vec::<f64>()?[1] - 4.0).abs() < 1e-12);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn orthogonalize_cgs2(
+        &self,
+        basis: &[&Self],
+    ) -> std::result::Result<(Self, Vec<AnyScalar>), Self::Error> {
+        if basis.is_empty() {
+            return Ok((self.clone(), Vec::new()));
+        }
+        let mut projections = Self::inner_products(basis, self)?;
+        let w1 = self.subtract_linear_combination(basis, &projections)?;
+        let corrections = Self::inner_products(basis, &w1)?;
+        let w2 = w1.subtract_linear_combination(basis, &corrections)?;
+        for (h_i, correction) in projections.iter_mut().zip(corrections) {
+            *h_i = h_i.clone() + correction;
+        }
+        Ok((w2, projections))
+    }
+
     /// Returns whether entries are stored in single precision (`f32` or
     /// `Complex32`).
     ///

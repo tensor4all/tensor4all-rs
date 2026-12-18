@@ -612,21 +612,11 @@ where
             w.validate()?;
         }
 
+        let basis_refs: Vec<&T> = basis.iter().take(j + 1).collect();
+        let (w_orth, h_entries) = w.orthogonalize_cgs2(&basis_refs)?;
         let mut h_col = krylov_workspace(j + 2, "hermitian_lanczos_lowest_eigenpair")?;
-        let mut w_orth = w;
-
-        for v_i in basis.iter().take(j + 1) {
-            let h_ij = v_i.inner_product(&w_orth)?;
-            h_col.push(any_scalar_to_complex(&h_ij));
-            let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
-            w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
-        }
-
-        for (i, v_i) in basis.iter().take(j + 1).enumerate() {
-            let correction = v_i.inner_product(&w_orth)?;
-            h_col[i] += any_scalar_to_complex(&correction);
-            let neg_correction = AnyScalar::new_real(0.0) - correction;
-            w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_correction)?;
+        for h_ij in &h_entries {
+            h_col.push(any_scalar_to_complex(h_ij));
         }
 
         let beta = w_orth.norm()?;
@@ -928,21 +918,11 @@ where
             if j == 0 {
                 w.validate()?;
             }
-            let mut w_orth = w;
+            let basis_refs: Vec<&T> = workspace.basis.iter().take(j + 1).collect();
+            let (w_orth, h_entries) = w.orthogonalize_cgs2(&basis_refs)?;
             let mut h_col = krylov_workspace(j + 2, "hermitian_krylov_expm_multiply")?;
-
-            for v_i in workspace.basis.iter().take(j + 1) {
-                let h_ij = v_i.inner_product(&w_orth)?;
-                h_col.push(any_scalar_to_complex(&h_ij));
-                let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
-                w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
-            }
-
-            for (i, v_i) in workspace.basis.iter().take(j + 1).enumerate() {
-                let correction = v_i.inner_product(&w_orth)?;
-                h_col[i] += any_scalar_to_complex(&correction);
-                let neg_correction = AnyScalar::new_real(0.0) - correction;
-                w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_correction)?;
+            for h_ij in &h_entries {
+                h_col.push(any_scalar_to_complex(h_ij));
             }
 
             let beta_next = w_orth.norm()?;
@@ -2625,15 +2605,9 @@ where
 
             let w = apply_a(&v_basis[j])?;
 
-            let mut h_col: Vec<AnyScalar> = krylov_workspace(j + 2, "gmres_with_truncation")?;
-            let mut w_orth = w;
-
-            for v_i in v_basis.iter().take(j + 1) {
-                let h_ij = v_i.inner_product(&w_orth)?;
-                h_col.push(h_ij.clone());
-                let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
-                w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
-            }
+            let basis_refs: Vec<&T> = v_basis.iter().take(j + 1).collect();
+            let mut h_col = T::inner_products(&basis_refs, &w)?;
+            let mut w_orth = w.subtract_linear_combination(&basis_refs, &h_col)?;
 
             // Iterative reorthogonalization with truncation
             // Truncation can change the direction of w_orth, breaking orthogonality.
@@ -2649,19 +2623,25 @@ where
                 truncate(&mut w_orth)?;
                 let norm_after_truncate = w_orth.norm()?;
 
+                let corrections = T::inner_products(&basis_refs, &w_orth)?;
                 let mut max_correction = 0.0;
-                for (i, v_i) in v_basis.iter().enumerate() {
-                    let correction = v_i.inner_product(&w_orth)?;
+                let mut active_basis: Vec<&T> = Vec::new();
+                let mut active_corrections: Vec<AnyScalar> = Vec::new();
+                for (i, (v_i, correction)) in v_basis.iter().zip(corrections).enumerate() {
                     let correction_abs = correction.abs();
                     if correction_abs > max_correction {
                         max_correction = correction_abs;
                     }
                     if correction_abs > REORTH_THRESHOLD {
-                        let neg_correction = AnyScalar::new_real(0.0) - correction.clone();
-                        w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_correction)?;
                         // Update Hessenberg matrix entry to include correction
-                        h_col[i] = h_col[i].clone() + correction;
+                        h_col[i] = h_col[i].clone() + correction.clone();
+                        active_basis.push(v_i);
+                        active_corrections.push(correction);
                     }
+                }
+                if !active_basis.is_empty() {
+                    w_orth =
+                        w_orth.subtract_linear_combination(&active_basis, &active_corrections)?;
                 }
 
                 if options.verbose {
@@ -3445,15 +3425,12 @@ where
     );
 
     let imag_tol = real_coefficient_imag_tol(coefficients);
-    let mut result = basis[0].scale(any_scalar_from_complex(coefficients[0], imag_tol))?;
-    for (basis_vector, coefficient) in basis.iter().zip(coefficients.iter()).skip(1) {
-        result = result.axpby(
-            AnyScalar::new_real(1.0),
-            basis_vector,
-            any_scalar_from_complex(*coefficient, imag_tol),
-        )?;
-    }
-    Ok(result)
+    let basis_refs: Vec<&T> = basis.iter().collect();
+    let scalar_coeffs: Vec<AnyScalar> = coefficients
+        .iter()
+        .map(|&coefficient| any_scalar_from_complex(coefficient, imag_tol))
+        .collect();
+    T::linear_combination(&basis_refs, &scalar_coeffs).map_err(anyhow::Error::from)
 }
 
 /// Compute Givens rotation coefficients to eliminate b in (a, b).

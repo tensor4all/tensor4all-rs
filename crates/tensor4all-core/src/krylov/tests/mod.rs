@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 mod bicgstab;
+mod block_orth;
 mod cg;
 mod expm_retries;
 mod hermitian_errors;
