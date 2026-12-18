@@ -1729,3 +1729,147 @@ fn block_ops_fallback_branches_ad_permutations_structured_mixed_dtypes_and_alias
     assert!((p_orth.data[1]).abs() < 1.0e-12);
     assert!((p_orth.data[2] - 5.0).abs() < 1.0e-12);
 }
+
+#[test]
+fn regression_cgs2_single_precision_projection_overflow_widens_in_owning_context() {
+    // Round-3 Finding: when single-precision (`Complex32` / `f32`) CGS2 pass
+    // projections are each finite but their narrow sum overflows `f32`, the
+    // fallback must preserve the finite widened `Complex64` / `f64` sum in the
+    // operands' owning runtime rather than narrowing back to infinity.
+    let ctx1 = fresh_cpu_context();
+    let ctx2 = fresh_cpu_context();
+    let i4 = DynIndex::new_dyn(4);
+    let two_102 = 2.0_f32.powi(102);
+
+    // 1. Exact norm-1 Complex32 basis, real-part overflow.
+    let e_c32 =
+        IdxTensor::from_dense_in(&ctx1, vec![i4.clone()], vec![Complex32::new(0.5, 0.0); 4])
+            .unwrap();
+    assert_eq!(e_c32.norm().unwrap(), 1.0);
+    let w_re = IdxTensor::from_dense_in(
+        &ctx1,
+        vec![i4.clone()],
+        vec![
+            Complex32::new(f32::MAX, 0.0),
+            Complex32::new(f32::MAX, 0.0),
+            Complex32::new(two_102, 0.0),
+            Complex32::new(two_102, 0.0),
+        ],
+    )
+    .unwrap();
+    let p1_re = e_c32.inner_product(&w_re).unwrap();
+    let w1_re = w_re
+        .axpby(
+            AnyScalar::new_real(1.0),
+            &e_c32,
+            AnyScalar::new_real(0.0) - p1_re.clone(),
+        )
+        .unwrap();
+    let p2_re = e_c32.inner_product(&w1_re).unwrap();
+    let expected_re = p1_re.real() + p2_re.real();
+    assert!(expected_re.is_finite());
+    assert!(!((p1_re.real() as f32) + (p2_re.real() as f32)).is_finite());
+
+    let (orth_re, h_re) = w_re.orthogonalize_cgs2(&[&e_c32]).unwrap();
+    orth_re.validate_context(&ctx1).unwrap();
+    assert!(orth_re.validate_context(&ctx2).is_err());
+    assert!(orth_re
+        .to_vec::<Complex32>()
+        .unwrap()
+        .iter()
+        .all(|z| z.re.is_finite() && z.im.is_finite()));
+    assert!(h_re[0].real().is_finite() && h_re[0].imag().is_finite());
+    assert_eq!(h_re[0].real(), expected_re);
+    assert_eq!(h_re[0].imag(), 0.0);
+    h_re[0]
+        .as_tensor()
+        .unwrap()
+        .validate_context(&ctx1)
+        .unwrap();
+    assert!(h_re[0]
+        .as_tensor()
+        .unwrap()
+        .validate_context(&ctx2)
+        .is_err());
+
+    // 2. Exact norm-1 Complex32 basis, imaginary-part overflow.
+    let w_im = IdxTensor::from_dense_in(
+        &ctx1,
+        vec![i4.clone()],
+        vec![
+            Complex32::new(0.0, f32::MAX),
+            Complex32::new(0.0, f32::MAX),
+            Complex32::new(0.0, two_102),
+            Complex32::new(0.0, two_102),
+        ],
+    )
+    .unwrap();
+    let (orth_im, h_im) = w_im.orthogonalize_cgs2(&[&e_c32]).unwrap();
+    orth_im.validate_context(&ctx1).unwrap();
+    assert!(h_im[0].real().is_finite() && h_im[0].imag().is_finite());
+    assert_eq!(h_im[0].real(), 0.0);
+    assert_eq!(h_im[0].imag(), expected_re);
+    h_im[0]
+        .as_tensor()
+        .unwrap()
+        .validate_context(&ctx1)
+        .unwrap();
+    assert!(h_im[0]
+        .as_tensor()
+        .unwrap()
+        .validate_context(&ctx2)
+        .is_err());
+
+    // 3. Smaller 2D Complex32 probe: `e = [1 - f32::EPSILON, 0]`, `w = [f32::MAX, 1]`.
+    let i2 = DynIndex::new_dyn(2);
+    let e2_c32 = IdxTensor::from_dense_in(
+        &ctx1,
+        vec![i2.clone()],
+        vec![
+            Complex32::new(1.0_f32 - f32::EPSILON, 0.0),
+            Complex32::new(0.0, 0.0),
+        ],
+    )
+    .unwrap();
+    let w2_c32 = IdxTensor::from_dense_in(
+        &ctx1,
+        vec![i2],
+        vec![Complex32::new(f32::MAX, 0.0), Complex32::new(1.0, 0.0)],
+    )
+    .unwrap();
+    let p1_2 = e2_c32.inner_product(&w2_c32).unwrap();
+    let w1_2 = w2_c32
+        .axpby(
+            AnyScalar::new_real(1.0),
+            &e2_c32,
+            AnyScalar::new_real(0.0) - p1_2.clone(),
+        )
+        .unwrap();
+    let p2_2 = e2_c32.inner_product(&w1_2).unwrap();
+    let expected_2 = p1_2.real() + p2_2.real();
+    let (orth_2, h_2) = w2_c32.orthogonalize_cgs2(&[&e2_c32]).unwrap();
+    orth_2.validate_context(&ctx1).unwrap();
+    assert!(h_2[0].real().is_finite());
+    assert_eq!(h_2[0].real(), expected_2);
+    h_2[0].as_tensor().unwrap().validate_context(&ctx1).unwrap();
+
+    // 4. Real `f32` exact norm-1 basis overflow widens to finite `f64` in owning runtime.
+    let e_f32 = IdxTensor::from_dense_in(&ctx1, vec![i4.clone()], vec![0.5_f32; 4]).unwrap();
+    let w_f32 =
+        IdxTensor::from_dense_in(&ctx1, vec![i4], vec![f32::MAX, f32::MAX, two_102, two_102])
+            .unwrap();
+    let (orth_f32, h_f32) = w_f32.orthogonalize_cgs2(&[&e_f32]).unwrap();
+    orth_f32.validate_context(&ctx1).unwrap();
+    assert!(h_f32[0].real().is_finite());
+    assert_eq!(h_f32[0].real(), expected_re);
+    h_f32[0]
+        .as_tensor()
+        .unwrap()
+        .validate_context(&ctx1)
+        .unwrap();
+    assert!(h_f32[0]
+        .as_tensor()
+        .unwrap()
+        .validate_context(&ctx2)
+        .is_err());
+}

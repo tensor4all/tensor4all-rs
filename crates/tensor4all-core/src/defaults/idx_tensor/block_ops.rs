@@ -302,20 +302,30 @@ fn add_projection_scalar(
     let any_complex = lhs.is_complex() || rhs.is_complex();
     let all_single = matches!(lhs_dtype, Some(DType::F32 | DType::C32))
         && matches!(rhs_dtype, Some(DType::F32 | DType::C32));
+    let re = lhs.real() + rhs.real();
+    let im = lhs.imag() + rhs.imag();
     match (any_complex, all_single) {
-        (false, true) => publish_scalar(owner, (lhs.real() as f32) + (rhs.real() as f32)),
-        (false, false) => publish_scalar(owner, lhs.real() + rhs.real()),
-        (true, true) => publish_scalar(
-            owner,
-            Complex32::new(
-                (lhs.real() as f32) + (rhs.real() as f32),
-                (lhs.imag() as f32) + (rhs.imag() as f32),
-            ),
-        ),
-        (true, false) => publish_scalar(
-            owner,
-            Complex64::new(lhs.real() + rhs.real(), lhs.imag() + rhs.imag()),
-        ),
+        (false, true) => {
+            let narrow = (lhs.real() as f32) + (rhs.real() as f32);
+            if re.is_finite() && !narrow.is_finite() {
+                publish_scalar(owner, re)
+            } else {
+                publish_scalar(owner, narrow)
+            }
+        }
+        (false, false) => publish_scalar(owner, re),
+        (true, true) => {
+            let narrow_re = (lhs.real() as f32) + (rhs.real() as f32);
+            let narrow_im = (lhs.imag() as f32) + (rhs.imag() as f32);
+            if (re.is_finite() && !narrow_re.is_finite())
+                || (im.is_finite() && !narrow_im.is_finite())
+            {
+                publish_scalar(owner, Complex64::new(re, im))
+            } else {
+                publish_scalar(owner, Complex32::new(narrow_re, narrow_im))
+            }
+        }
+        (true, false) => publish_scalar(owner, Complex64::new(re, im)),
     }
 }
 

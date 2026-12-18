@@ -991,7 +991,9 @@ pub trait TensorVectorSpace: TensorErrorType {
     /// in place in a single output buffer without intermediate tensor
     /// allocations, accumulating untracked projection sums in the operands'
     /// scalar dtype and owning execution runtime on both fast and fallback
-    /// paths while keeping tracked scalars on their autodiff path.
+    /// paths (widening a single-precision sum to `f64`/`Complex64` in the same
+    /// runtime if finite pass projections overflow single precision), while
+    /// keeping tracked scalars on their autodiff path.
     ///
     /// # Arguments
     ///
