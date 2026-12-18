@@ -1338,7 +1338,8 @@ where
 
 /// Fit attempts after the first one before an isometric leaf is refused.
 const ISOMETRIC_FIT_RETRIES: usize = 6;
-/// Factor applied to the SVD threshold on every isometric retry.
+/// Factor applied to the SVD threshold on an isometric retry whose larger
+/// start cap cannot change the fit (see [`next_isometric_attempt`]).
 const ISOMETRIC_RETRY_THRESHOLD_FACTOR: f64 = 0.1;
 /// Zip-up start cap of an isometric fit whose options set neither cap.
 const ISOMETRIC_DEFAULT_START_CAP: usize = 8;
@@ -1388,6 +1389,44 @@ fn measured_isometric_residual(
     finite((squared.max(0.0) + roundoff).sqrt())
 }
 
+/// The start cap and SVD threshold of the isometric retry after an attempt
+/// that missed its budget.
+///
+/// A fit misses its budget for one of two reasons. Its sweeps may not have
+/// converged from a start capped too low, so the image holds less rank than
+/// the threshold allows; a larger start fixes that, and a tighter threshold
+/// would only keep more rank than the budget needs (#1845). Or the threshold
+/// itself discards more than the budget; then a larger start changes nothing.
+/// The start therefore doubles on every retry, up to `max_bond_dim`, and the
+/// threshold shrinks by [`ISOMETRIC_RETRY_THRESHOLD_FACTOR`] only when the cap
+/// could not have limited the failed attempt: its image stayed below its
+/// start cap, or the start cannot grow any further.
+///
+/// # Arguments
+///
+/// * `start` - start cap of the failed attempt.
+/// * `image_bond` - largest bond of the failed attempt's image.
+/// * `threshold` - SVD threshold of the failed attempt.
+/// * `max_bond_dim` - the caller's cap on every bond, if any.
+///
+/// Returns the start cap and threshold of the next attempt.
+fn next_isometric_attempt(
+    start: usize,
+    image_bond: usize,
+    threshold: f64,
+    max_bond_dim: Option<usize>,
+) -> (usize, f64) {
+    let mut next = start.saturating_mul(2);
+    if let Some(cap) = max_bond_dim {
+        next = next.min(cap);
+    }
+    if next > start && image_bond >= start {
+        (next, threshold)
+    } else {
+        (next, threshold * ISOMETRIC_RETRY_THRESHOLD_FACTOR)
+    }
+}
+
 /// What an isometric fit may spend and how its error is charged.
 #[derive(Clone, Copy)]
 pub(super) struct IsometricCharge {
@@ -1412,9 +1451,11 @@ pub(super) struct IsometricCharge {
 /// `b = sqrt(budget^2 - defect ||x||^2)` is what the defect term leaves of
 /// the budget (`b = budget` when `defect = 0`), and the caller's start cap
 /// (`initial_max_bond_dim`, else `max_bond_dim`, else
-/// [`ISOMETRIC_DEFAULT_START_CAP`]). Each retry tightens the threshold by
-/// [`ISOMETRIC_RETRY_THRESHOLD_FACTOR`] and doubles the start cap, which never
-/// exceeds `max_bond_dim`. Returns the image and its charged error. When the
+/// [`ISOMETRIC_DEFAULT_START_CAP`]). Each retry doubles the start cap, which
+/// never exceeds `max_bond_dim`, and tightens the threshold by
+/// [`ISOMETRIC_RETRY_THRESHOLD_FACTOR`] only when a larger start cannot change
+/// the fit ([`next_isometric_attempt`]). Returns the image and its charged
+/// error. When the
 /// defect term alone exceeds the budget, no fit is attempted.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_isometric_fit_on_session<V>(
@@ -1483,14 +1524,21 @@ where
         .or(options.max_bond_dim)
         .unwrap_or(ISOMETRIC_DEFAULT_START_CAP);
     let mut residual = f64::INFINITY;
+    let mut start = match options.max_bond_dim {
+        Some(cap) => base_start.min(cap),
+        None => base_start,
+    };
+    let mut policy = base_policy;
+    let mut last_image_bond = 0;
     for attempt in 0..=ISOMETRIC_FIT_RETRIES {
-        let growth = 1_usize.checked_shl(attempt as u32).unwrap_or(usize::MAX);
-        let mut start = base_start.saturating_mul(growth);
-        if let Some(cap) = options.max_bond_dim {
-            start = start.min(cap);
+        if attempt > 0 {
+            (start, policy.threshold) = next_isometric_attempt(
+                start,
+                last_image_bond,
+                policy.threshold,
+                options.max_bond_dim,
+            );
         }
-        let mut policy = base_policy;
-        policy.threshold *= ISOMETRIC_RETRY_THRESHOLD_FACTOR.powi(attempt as i32);
         let attempt_options = ApplyOptions {
             initial_max_bond_dim: Some(start),
             svd_policy: Some(policy),
@@ -1515,6 +1563,7 @@ where
         if residual <= budget {
             return Ok((image, residual));
         }
+        last_image_bond = image.link_dims().into_iter().max().unwrap_or(1);
     }
     Err(PartitionedTreeTNError::IsometricBudgetUnreachable {
         operation: "isometric operator application",

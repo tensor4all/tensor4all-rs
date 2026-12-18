@@ -391,10 +391,13 @@ pub enum OperatorApplication<V> {
     /// per attempt, with memory for one block and its environments. `share` of
     /// the global absolute allowance is split equally over the input leaves as
     /// their budgets. A leaf that misses its budget is fitted again with a
-    /// tenfold tighter SVD threshold and a doubled zip-up start cap, up to six
-    /// times, before
+    /// doubled zip-up start cap, up to six times, before
     /// [`PartitionedTreeTNError::IsometricBudgetUnreachable`](crate::PartitionedTreeTNError::IsometricBudgetUnreachable)
-    /// is returned.
+    /// is returned. The SVD threshold is tightened tenfold on a retry only
+    /// when a larger start cannot change the fit: the failed image stayed below
+    /// its start cap, or the start cap reached `max_bond_dim`. A fit that misses
+    /// because its sweeps did not converge from a small start therefore keeps
+    /// the rank its budget needs (#1845).
     ///
     /// Requires `SubsetOperatorOptions::unitary = true`, which asserts that
     /// the operator keeps the state's scale (amplification 1); `defect` is
