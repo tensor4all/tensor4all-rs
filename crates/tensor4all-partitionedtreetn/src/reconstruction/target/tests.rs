@@ -3,7 +3,10 @@ use std::collections::HashSet;
 
 use tensor4all_treetn::SiteIndexNetwork;
 
-use super::{balanced_center, refuse_large_tree_block, tree_zipup_peak, EXACT_TREE_BLOCK_LIMIT};
+use super::{
+    balanced_center, next_isometric_attempt, refuse_large_tree_block, tree_zipup_peak,
+    EXACT_TREE_BLOCK_LIMIT, ISOMETRIC_RETRY_THRESHOLD_FACTOR,
+};
 use crate::{DynIndex, PartitionedTreeTNError};
 
 /// A network with one site of each listed dimension per node and the given edges.
@@ -240,4 +243,41 @@ fn spectral_norm_bound_is_tight_for_unitary_scaled_and_non_unitary_operators() {
         super::product::operator_spectral_norm_bound_on_session(&contractive, 1, &mut session)
             .unwrap();
     assert!((0.25..=0.5).contains(&bound));
+}
+
+/// An isometric retry grows the start cap and keeps the threshold while the
+/// cap may have limited the failed fit, and tightens the threshold only when
+/// a larger start cannot change the fit (#1845).
+#[test]
+fn isometric_retries_tighten_only_when_the_start_cannot_help() {
+    let threshold = 1e-3;
+    let tighter = threshold * ISOMETRIC_RETRY_THRESHOLD_FACTOR;
+    // The image reached its start cap: the cap may have stopped the sweeps.
+    assert_eq!(
+        next_isometric_attempt(8, 28, threshold, None),
+        (16, threshold)
+    );
+    assert_eq!(
+        next_isometric_attempt(8, 8, threshold, Some(64)),
+        (16, threshold)
+    );
+    // The image stayed below its start cap, so the threshold discarded too much.
+    assert_eq!(
+        next_isometric_attempt(16, 12, threshold, None),
+        (32, tighter)
+    );
+    // The start cannot grow past max_bond_dim.
+    assert_eq!(
+        next_isometric_attempt(8, 30, threshold, Some(12)),
+        (12, threshold)
+    );
+    assert_eq!(
+        next_isometric_attempt(12, 12, threshold, Some(12)),
+        (12, tighter)
+    );
+    // A saturated start does not overflow.
+    assert_eq!(
+        next_isometric_attempt(usize::MAX, usize::MAX, threshold, None),
+        (usize::MAX, tighter)
+    );
 }

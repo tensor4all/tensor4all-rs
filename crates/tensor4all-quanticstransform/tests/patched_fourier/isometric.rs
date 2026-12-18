@@ -683,3 +683,110 @@ fn an_invalid_caller_defect_is_still_rejected() {
         }
     }
 }
+
+/// `1 / (i pi T + 2 cos kx + 2 cos ky + 1)` at `T = 0.1` on `2^bits` points
+/// per axis, in the column-major order of `sites`. Site `2 l + a` carries bit
+/// `l` (most significant first) of `k_a`.
+fn square_lattice_green(bits: usize) -> Vec<Complex64> {
+    let n = 1usize << bits;
+    (0..1usize << (2 * bits))
+        .map(|flat| {
+            let mut k = [0usize; 2];
+            for site in 0..2 * bits {
+                let (level, axis) = (site / 2, site % 2);
+                k[axis] |= ((flat >> site) & 1) << (bits - 1 - level);
+            }
+            let cos = |j: usize| (2.0 * std::f64::consts::PI * j as f64 / n as f64).cos();
+            Complex64::new(
+                2.0 * (cos(k[0]) + cos(k[1])) + 1.0,
+                std::f64::consts::PI * 0.1,
+            )
+            .inv()
+        })
+        .collect()
+}
+
+/// A fit that needs retries ends near its budget with about the rank an SVD
+/// truncation at that budget keeps (#1845). Each leaf's two axis fits start
+/// from a zip-up of bond 2, too small for one sweep to converge. A retry that
+/// tightened the SVD threshold tenfold accepted images far below their
+/// budget and far above the needed rank.
+#[test]
+fn isometric_retries_keep_the_rank_their_budget_needs() {
+    let bits = 5;
+    let sites: Vec<_> = (0..2 * bits).map(|_| DynIndex::new_dyn(2)).collect();
+    let axes: Vec<Vec<DynIndex>> = (0..2)
+        .map(|a| (0..bits).map(|l| sites[2 * l + a].clone()).collect())
+        .collect();
+    let order: Vec<usize> = (0..sites.len()).collect();
+    let tree = chain(&sites, &square_lattice_green(bits), &order);
+    let state = first_bit_patches(&tree, &axes);
+    let leaves = state.len();
+    let run = |application| {
+        let mut options = PatchedFourierOptions::default();
+        options.tolerance.rtol = 1e-4;
+        options.merge_refine.application = application;
+        options.merge_refine.output_depth = Some(0);
+        patched_fourier_transform(
+            &state,
+            &0,
+            &axes,
+            FourierOptions::forward(),
+            &options,
+            &mut CpuEngine::serial(),
+        )
+        .unwrap()
+    };
+    let share = 0.5;
+    let fit = ApplyOptions {
+        initial_max_bond_dim: Some(2),
+        ..ApplyOptions::fit()
+    };
+    let isometric = run(OperatorApplication::isometric(fit, share));
+    let report = isometric.report();
+    let allowance = share * report.absolute_tolerance;
+    let charged = report.application_error_bound.unwrap();
+    assert!(charged <= allowance, "{report:?}");
+
+    // The reference: the exact image of every leaf, truncated once by SVD
+    // within the leaf's share of the allowance.
+    let exact = run(OperatorApplication::Exact);
+    let budget = allowance / leaves as f64;
+    let edges = (sites.len() - 1) as f64;
+    let policy = tensor4all_core::SvdTruncationPolicy::new(budget * budget / edges)
+        .with_absolute()
+        .with_squared_values()
+        .with_discarded_tail_sum();
+    let mut svd_bonds: Vec<usize> = exact
+        .regions()
+        .flat_map(|(_, terms)| terms.iter())
+        .map(|term| {
+            let cut = term
+                .data()
+                .clone()
+                .truncate([0], TruncationOptions::new().with_svd_policy(policy))
+                .unwrap();
+            cut.link_dims().into_iter().max().unwrap_or(1)
+        })
+        .collect();
+    let mut fit_bonds: Vec<usize> = isometric
+        .regions()
+        .flat_map(|(_, terms)| terms.iter().map(SubDomainTreeTN::max_bond_dim))
+        .collect();
+    svd_bonds.sort_unstable();
+    fit_bonds.sort_unstable();
+    assert_eq!(fit_bonds.len(), leaves);
+    // Measured on this input: the tenfold tightening kept bonds 23 against
+    // the SVD's 21-22 and charged 1.9% of the allowance; growing only the
+    // start cap keeps bonds 21-22 and charges 35% of it.
+    for (fit, svd) in fit_bonds.iter().zip(&svd_bonds) {
+        assert!(
+            *fit as f64 <= 1.25 * *svd as f64,
+            "fit bonds {fit_bonds:?}, SVD bonds {svd_bonds:?}"
+        );
+    }
+    assert!(
+        charged >= 0.25 * allowance,
+        "charged {charged:e} of {allowance:e}: the accepted fits ended far below their budget"
+    );
+}
