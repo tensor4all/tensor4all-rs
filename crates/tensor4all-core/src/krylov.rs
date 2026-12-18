@@ -3405,13 +3405,24 @@ fn orthogonalize_hermitian_two_pass<T: TensorVectorSpace>(
     basis: &[T],
     solver: &'static str,
 ) -> Result<(T, Vec<Complex64>)> {
-    let basis_refs: Vec<&T> = basis.iter().collect();
-    if let Some((w_orth, mut h_col)) = w.try_orthogonalize_cgs2_complex(&basis_refs)? {
-        h_col.reserve_exact(1);
+    let mut basis_refs = krylov_workspace(basis.len(), solver)?;
+    basis_refs.extend(basis.iter());
+    let mut h_col = krylov_workspace(basis.len() + 1, solver)?;
+    if let Some((w_orth, projections)) = w.try_orthogonalize_cgs2_complex(&basis_refs)? {
+        if projections.len() != basis.len() {
+            return Err(anyhow::Error::new(KrylovError::Operation {
+                solver,
+                source: anyhow::anyhow!(
+                    "try_orthogonalize_cgs2_complex returned {} projections for basis of length {}",
+                    projections.len(),
+                    basis.len()
+                ),
+            }));
+        }
+        h_col.extend(projections);
         return Ok((w_orth, h_col));
     }
 
-    let mut h_col = krylov_workspace(basis.len() + 1, solver)?;
     let mut w_orth = w;
 
     for v_i in basis {
@@ -3459,11 +3470,14 @@ where
     );
 
     let imag_tol = real_coefficient_imag_tol(coefficients);
-    let basis_refs: Vec<&T> = basis.iter().collect();
-    let scalar_coeffs: Vec<AnyScalar> = coefficients
-        .iter()
-        .map(|&coefficient| any_scalar_from_complex(coefficient, imag_tol))
-        .collect();
+    let mut basis_refs = krylov_workspace(basis.len(), context)?;
+    basis_refs.extend(basis.iter());
+    let mut scalar_coeffs = krylov_workspace(coefficients.len(), context)?;
+    scalar_coeffs.extend(
+        coefficients
+            .iter()
+            .map(|&coefficient| any_scalar_from_complex(coefficient, imag_tol)),
+    );
     T::linear_combination(&basis_refs, &scalar_coeffs).map_err(anyhow::Error::from)
 }
 

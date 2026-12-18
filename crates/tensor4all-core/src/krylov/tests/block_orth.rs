@@ -466,11 +466,20 @@ fn block_ops_match_independent_per_vector_oracle_across_shapes_and_dtypes() {
             );
 
             let (orth, h_any) = w.orthogonalize_cgs2(&refs).unwrap();
-            let (orth_c64, h_c64) = w.try_orthogonalize_cgs2_complex(&refs).unwrap().unwrap();
-            assert!(orth.sub(&orth_c64).unwrap().maxabs().unwrap() < 1.0e-13);
-            for (a, b) in h_any.iter().zip(&h_c64) {
-                let diff = (Complex64::new(a.real(), a.imag()) - *b).norm();
-                assert!(diff < 1.0e-13);
+            let hook_result = w.try_orthogonalize_cgs2_complex(&refs).unwrap();
+            if m < len {
+                let (orth_c64, h_c64) = hook_result.expect(
+                    "well-conditioned random vector with m < len should be admitted by CGS2 hook",
+                );
+                assert!(orth.sub(&orth_c64).unwrap().maxabs().unwrap() < 1.0e-13);
+                for (a, b) in h_any.iter().zip(&h_c64) {
+                    let diff = (Complex64::new(a.real(), a.imag()) - *b).norm();
+                    assert!(diff < 1.0e-13);
+                }
+            } else {
+                // When basis spans the full space, cancellation near breakdown
+                // causes the solver hook to decline so callers run MGS2.
+                assert!(hook_result.is_none(), "len={len} m={m} should decline CGS2");
             }
             for (col, v_col) in basis_c64.iter().enumerate() {
                 if v_col.norm().unwrap() > 0.5 {
@@ -660,10 +669,12 @@ fn regression_runtime_ownership_and_mixed_owned_unowned_operands() {
     sub.validate_context(&ctx1).unwrap();
     assert_eq!(sub.to_vec::<f64>().unwrap(), vec![1.0, 0.0]);
 
+    let a_unit_ctx1 =
+        IdxTensor::from_dense_in(&ctx1, vec![idx.clone()], vec![1.0_f64, 0.0]).unwrap();
     let (orth_c64, _) = b_ctx1
-        .try_orthogonalize_cgs2_complex(&[&a_ctx1])
+        .try_orthogonalize_cgs2_complex(&[&a_unit_ctx1])
         .unwrap()
-        .unwrap();
+        .expect("orthonormal caller-owned eager basis should be admitted");
     orth_c64.validate_context(&ctx1).unwrap();
 
     // Finding 2b: mixing runtime-free `Materialized` with non-default caller-owned
@@ -695,6 +706,39 @@ fn regression_runtime_ownership_and_mixed_owned_unowned_operands() {
         .try_orthogonalize_cgs2_complex(&[&b_ctx2])
         .unwrap()
         .is_none());
+
+    // Round-2 Finding 2: non-admitted strided `permute(&[1, 0])` views in a
+    // caller-owned context must keep BOTH the residual and CGS2 projection
+    // scalars in the operands' owning context (not the global default runtime).
+    let r = DynIndex::new_dyn(2);
+    let c = DynIndex::new_dyn(2);
+    let e_strided =
+        IdxTensor::from_dense_in(&ctx1, vec![r.clone(), c.clone()], vec![1.0, 0.0, 0.0, 0.0])
+            .unwrap()
+            .permute(&[1, 0])
+            .unwrap();
+    let w_strided = IdxTensor::from_dense_in(&ctx1, vec![r, c], vec![3.0, 4.0, 0.0, 0.0])
+        .unwrap()
+        .permute(&[1, 0])
+        .unwrap();
+    assert!(w_strided
+        .try_orthogonalize_cgs2_complex(&[&e_strided])
+        .unwrap()
+        .is_none());
+    let (strided_orth, strided_proj) = w_strided.orthogonalize_cgs2(&[&e_strided]).unwrap();
+    strided_orth.validate_context(&ctx1).unwrap();
+    assert!(strided_orth.validate_context(&ctx2).is_err());
+    assert!((strided_proj[0].real() - 3.0).abs() < 1.0e-12);
+    strided_proj[0]
+        .as_tensor()
+        .unwrap()
+        .validate_context(&ctx1)
+        .unwrap();
+    assert!(strided_proj[0]
+        .as_tensor()
+        .unwrap()
+        .validate_context(&ctx2)
+        .is_err());
 }
 
 #[test]
@@ -722,12 +766,20 @@ fn regression_compact_f32_and_c32_retain_widened_arithmetic() {
     assert!(new_val.is_finite(), "expected finite -1e10, got {new_val}");
     assert!((new_val - old_val).abs() <= 1.0e-5 * old_val.abs());
 
-    // Underflowing wide coefficient: `v=[1e30]`, `c=1e-40` -> `-1e-10`.
+    // Underflowing wide coefficients: `v=[1e30]`, `c=1e-40` -> `-1e-10` and
+    // `c=1e-50` (rounds to zero in f32) -> `-1e-20`.
     let v_big = IdxTensor::from_dense_compact(vec![idx.clone()], vec![1.0e30_f32]).unwrap();
     let c_tiny = AnyScalar::new_real(1.0e-40);
     let new_tiny = w.subtract_linear_combination(&[&v_big], &[c_tiny]).unwrap();
     let val_tiny = new_tiny.dense_host_values::<f32>().unwrap()[0];
     assert!((val_tiny - (-1.0e-10_f32)).abs() < 1.0e-15);
+
+    let c_underflow = AnyScalar::new_real(1.0e-50);
+    let new_underflow = w
+        .subtract_linear_combination(&[&v_big], &[c_underflow])
+        .unwrap();
+    let val_underflow = new_underflow.dense_host_values::<f32>().unwrap()[0];
+    assert!((val_underflow - (-1.0e-20_f32)).abs() < 1.0e-25);
 
     // Compact Complex32 with wide complex coefficient.
     let wc =
@@ -853,6 +905,47 @@ fn regression_strict_zero_hermitian_tol_identity_preserves_cancellation() {
     .unwrap();
     assert!(lanczos_res.converged);
     assert!((lanczos_res.eigenvalue - 1.0).abs() < 1.0e-14);
+
+    // Non-breakdown 4D Hermitian diagonal case with exact binary-representable
+    // unit vector and `hermitian_tol: 0.0`, exercising the admitted CGS2 fast
+    // path on step 0 with exact cancellation.
+    let i4 = DynIndex::new_dyn(4);
+    let v4 = IdxTensor::from_dense(
+        vec![i4.clone()],
+        vec![
+            Complex64::new(0.0, 0.5),
+            Complex64::new(0.5, 0.0),
+            Complex64::new(0.0, -0.5),
+            Complex64::new(0.5, 0.0),
+        ],
+    )
+    .unwrap();
+    let exp4_res = hermitian_krylov_expm_multiply(
+        |x: &IdxTensor| {
+            let vals = x.to_vec::<Complex64>()?;
+            Ok(IdxTensor::from_dense(
+                vec![i4.clone()],
+                vec![
+                    vals[0],
+                    vals[1] * Complex64::new(2.0, 0.0),
+                    vals[2],
+                    vals[3] * Complex64::new(2.0, 0.0),
+                ],
+            )?)
+        },
+        Complex64::new(0.0, 1.0),
+        &v4,
+        &exp_opts,
+    )
+    .unwrap();
+    assert!(exp4_res.converged);
+    let out4 = exp4_res.output.to_vec::<Complex64>().unwrap();
+    let e1 = Complex64::new(0.0, 1.0).exp();
+    let e2 = Complex64::new(0.0, 2.0).exp();
+    assert!((out4[0] - Complex64::new(0.0, 0.5) * e1).norm() < 1.0e-13);
+    assert!((out4[1] - Complex64::new(0.5, 0.0) * e2).norm() < 1.0e-13);
+    assert!((out4[2] - Complex64::new(0.0, -0.5) * e1).norm() < 1.0e-13);
+    assert!((out4[3] - Complex64::new(0.5, 0.0) * e2).norm() < 1.0e-13);
 }
 
 #[test]
@@ -953,30 +1046,430 @@ fn regression_generic_mgs2_fallback_and_nearly_dependent_dense_solver() {
         .fold(f64::INFINITY, f64::min);
     assert!((lanczos_res.eigenvalue - min_ev).abs() < 1.0e-7);
 
-    // Finding 6c: `f32` `try_orthogonalize_cgs2_complex` accumulates Pass 1 + Pass 2
-    // projections in `Complex64` rather than truncating the sum in `f32`.
+    // Finding 6c / Round-2 Non-blocking 2: `f32` and `Complex32`
+    // `try_orthogonalize_cgs2_complex` accumulate Pass 1 + Pass 2 projections
+    // in `Complex64`, matching the exact widened reference and strictly
+    // differing from the narrow `f32`/`Complex32` rounded sum.
     let i2 = DynIndex::new_dyn(2);
-    // Construct a slightly non-unit vector in f32 so pass 2 produces a small nonzero
-    // correction below f32 ULP of pass 1, verifying Complex64 keeps the low-order bits.
+    // Use an orthogonal component of 1e6 so `try_orthogonalize_cgs2_complex`
+    // passes the severe-cancellation reliability check while still producing a
+    // pass-2 correction below 1 ULP of pass-1 in `f32`.
     let v_f32 =
         IdxTensor::from_dense(vec![i2.clone()], vec![1.0_f32 - 2.0_f32.powi(-20), 0.0]).unwrap();
-    let w_f32 = IdxTensor::from_dense(vec![i2], vec![1.0e7_f32, 1.0_f32]).unwrap();
-    let (_, h_c64) = w_f32
+    let w_f32 = IdxTensor::from_dense(vec![i2.clone()], vec![1.0e7_f32, 1.0e6_f32]).unwrap();
+    let (_, h_f32_c64) = w_f32
         .try_orthogonalize_cgs2_complex(&[&v_f32])
         .unwrap()
-        .unwrap();
-    let pass1_dot = v_f32.inner_product(&w_f32).unwrap();
-    let w1_ref = w_f32
+        .expect("well-conditioned f32 input should be admitted by CGS2 hook");
+    let pass1_f32 = v_f32.inner_product(&w_f32).unwrap();
+    let w1_f32 = w_f32
         .axpby(
             AnyScalar::new_real(1.0),
             &v_f32,
-            AnyScalar::new_real(0.0) - pass1_dot.clone(),
+            AnyScalar::new_real(0.0) - pass1_f32.clone(),
         )
         .unwrap();
-    let pass2_dot = v_f32.inner_product(&w1_ref).unwrap();
-    let expected_sum =
-        Complex64::new(pass1_dot.real(), 0.0) + Complex64::new(pass2_dot.real(), 0.0);
-    assert!((h_c64[0] - expected_sum).norm() <= 1.0e-3 * expected_sum.norm().max(1.0));
+    let pass2_f32 = v_f32.inner_product(&w1_f32).unwrap();
+    let expected_widened_f32 =
+        Complex64::new(pass1_f32.real(), 0.0) + Complex64::new(pass2_f32.real(), 0.0);
+    let narrowed_f32 = Complex64::new(
+        f64::from((pass1_f32.real() as f32) + (pass2_f32.real() as f32)),
+        0.0,
+    );
+    assert_ne!(expected_widened_f32, narrowed_f32);
+    assert_eq!(h_f32_c64[0], expected_widened_f32);
+    assert_ne!(h_f32_c64[0], narrowed_f32);
+
+    // Complex32 equivalent.
+    let v_c32 = IdxTensor::from_dense(
+        vec![i2.clone()],
+        vec![
+            Complex32::new(1.0_f32 - 2.0_f32.powi(-20), 0.0),
+            Complex32::new(0.0, 0.0),
+        ],
+    )
+    .unwrap();
+    let w_c32 = IdxTensor::from_dense(
+        vec![i2],
+        vec![Complex32::new(1.0e7, -1.0e7), Complex32::new(1.0e6, 1.0e6)],
+    )
+    .unwrap();
+    let (_, h_c32_c64) = w_c32
+        .try_orthogonalize_cgs2_complex(&[&v_c32])
+        .unwrap()
+        .expect("well-conditioned Complex32 input should be admitted by CGS2 hook");
+    let pass1_c32 = v_c32.inner_product(&w_c32).unwrap();
+    let w1_c32 = w_c32
+        .axpby(
+            AnyScalar::new_real(1.0),
+            &v_c32,
+            AnyScalar::new_real(0.0) - pass1_c32.clone(),
+        )
+        .unwrap();
+    let pass2_c32 = v_c32.inner_product(&w1_c32).unwrap();
+    let expected_widened_c32 = Complex64::new(pass1_c32.real(), pass1_c32.imag())
+        + Complex64::new(pass2_c32.real(), pass2_c32.imag());
+    let narrowed_c32 = Complex64::new(
+        f64::from((pass1_c32.real() as f32) + (pass2_c32.real() as f32)),
+        f64::from((pass1_c32.imag() as f32) + (pass2_c32.imag() as f32)),
+    );
+    assert_ne!(expected_widened_c32, narrowed_c32);
+    assert_eq!(h_c32_c64[0], expected_widened_c32);
+    assert_ne!(h_c32_c64[0], narrowed_c32);
+}
+
+#[test]
+fn regression_dense_near_breakdown_falls_back_to_mgs2_for_expm_lanczos_and_primitive() {
+    // Round-2 Finding 1a: scaled 2x2 Hermitian diagonal operator on an exact
+    // 2D invariant subspace (`v = [1, 7]`, `A(x) = [1e30*x[0], 6e30*x[1]]`,
+    // exponent `1e-30`). The reliability guard declines CGS2 at near-breakdown
+    // so MGS2 cancels the second-step residual cleanly and both expm and
+    // Lanczos converge.
+    let i2 = DynIndex::new_dyn(2);
+    let v0 = IdxTensor::from_dense(vec![i2.clone()], vec![1.0_f64, 7.0]).unwrap();
+    let apply_scaled = |x: &IdxTensor| {
+        let vals = x.to_vec::<f64>()?;
+        Ok(IdxTensor::from_dense(
+            vec![i2.clone()],
+            vec![1.0e30 * vals[0], 6.0e30 * vals[1]],
+        )?)
+    };
+
+    let exp_opts = HermitianKrylovExpmOptions {
+        max_iter: 2,
+        max_time_splits: 1,
+        tol: 1.0e-10,
+        ..Default::default()
+    };
+    let exp_res =
+        hermitian_krylov_expm_multiply(apply_scaled, Complex64::new(1.0e-30, 0.0), &v0, &exp_opts)
+            .unwrap();
+    assert!(exp_res.converged);
+    assert_eq!(exp_res.iterations, 2);
+    assert_eq!(exp_res.matvecs, 2);
+    assert_eq!(exp_res.time_splits, 1);
+    assert_eq!(exp_res.error_estimate, 0.0);
+    let actual = exp_res.output.to_vec::<f64>().unwrap();
+    let expected = [1.0_f64.exp(), 7.0 * 6.0_f64.exp()];
+    for (a, e) in actual.iter().zip(expected.iter()) {
+        assert!(
+            (a - e).abs() <= 1.0e-12 * e.abs(),
+            "actual={a} expected={e}"
+        );
+    }
+
+    // Lanczos shares `orthogonalize_hermitian_two_pass` and also converges cleanly.
+    let lanczos_res = hermitian_lanczos_lowest_eigenpair(
+        apply_scaled,
+        &v0,
+        &HermitianLanczosOptions {
+            max_iter: 2,
+            rtol: 1.0e-10,
+            atol: 1.0e-10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(lanczos_res.converged);
+    assert!(
+        (lanczos_res.eigenvalue - 1.0e30).abs() <= 1.0e-12 * 1.0e30,
+        "eigenvalue={}",
+        lanczos_res.eigenvalue
+    );
+
+    // Round-2 Finding 1b: admitted dense `IdxTensor` near-breakdown primitive
+    // `v0=(1,0,0)`, `v1=(2^-52,1,0)`, `w=(2^104,0,1e-20)`. The dense CGS2 hook
+    // must decline (`Ok(None)`) so `orthogonalize_hermitian_two_pass` executes
+    // MGS2 and returns exact `(0, 0, 1e-20)`.
+    let i3 = DynIndex::new_dyn(3);
+    let eps = 2.0_f64.powi(-52);
+    let d_v0 = IdxTensor::from_dense(vec![i3.clone()], vec![1.0_f64, 0.0, 0.0]).unwrap();
+    let d_v1 = IdxTensor::from_dense(vec![i3.clone()], vec![eps, 1.0, 0.0]).unwrap();
+    let d_w = IdxTensor::from_dense(vec![i3], vec![2.0_f64.powi(104), 0.0, 1.0e-20]).unwrap();
+    assert!(d_w
+        .try_orthogonalize_cgs2_complex(&[&d_v0, &d_v1])
+        .unwrap()
+        .is_none());
+    let (orth_dense, h_dense) =
+        orthogonalize_hermitian_two_pass(d_w, &[d_v0, d_v1], "test").unwrap();
+    assert_eq!(orth_dense.to_vec::<f64>().unwrap(), vec![0.0, 0.0, 1.0e-20]);
+    assert_eq!(h_dense[0], Complex64::new(2.0_f64.powi(104), 0.0));
+}
+
+#[test]
+fn regression_real_to_complex_promotion_and_nonfinite_parity() {
+    // Round-2 Finding 3a: real `a=[+inf]`, `b=[1.0]` with mixed `[1.0, i]` must
+    // yield `inf + 1i`, matching per-vector `scale`/`axpby` (not `inf + NaN*i`).
+    let i1 = DynIndex::new_dyn(1);
+    let a_inf = IdxTensor::from_dense(vec![i1.clone()], vec![f64::INFINITY]).unwrap();
+    let b_one = IdxTensor::from_dense(vec![i1.clone()], vec![1.0_f64]).unwrap();
+    let mixed_coeffs = [AnyScalar::new_real(1.0), AnyScalar::new_complex(0.0, 1.0)];
+
+    let lc_inf = IdxTensor::linear_combination(&[&a_inf, &b_one], &mixed_coeffs).unwrap();
+    let lc_inf_ref = reference_linear_combination(&[&a_inf, &b_one], &mixed_coeffs);
+    assert_eq!(
+        lc_inf.to_vec::<Complex64>().unwrap(),
+        lc_inf_ref.to_vec::<Complex64>().unwrap()
+    );
+    assert_eq!(
+        lc_inf.to_vec::<Complex64>().unwrap(),
+        vec![Complex64::new(f64::INFINITY, 1.0)]
+    );
+
+    let sub_inf = a_inf
+        .subtract_linear_combination(&[&b_one], &[AnyScalar::new_complex(0.0, -1.0)])
+        .unwrap();
+    let sub_inf_ref = reference_subtract_linear_combination(
+        &a_inf,
+        &[&b_one],
+        &[AnyScalar::new_complex(0.0, -1.0)],
+    );
+    assert_eq!(
+        sub_inf.to_vec::<Complex64>().unwrap(),
+        sub_inf_ref.to_vec::<Complex64>().unwrap()
+    );
+
+    // Round-2 Finding 3b: eager f32 `[1]`, `[1e-30]` with `[1, 1e40+0i]` matches
+    // the per-vector oracle bit-for-bit (including NaN component semantics).
+    let a_f32 = IdxTensor::from_dense(vec![i1.clone()], vec![1.0_f32]).unwrap();
+    let b_f32 = IdxTensor::from_dense(vec![i1], vec![1.0e-30_f32]).unwrap();
+    let big_c_coeffs = [
+        AnyScalar::new_real(1.0),
+        AnyScalar::new_complex(1.0e40, 0.0),
+    ];
+    let assert_c32_eq = |actual: Complex32, expected: Complex32| {
+        assert_eq!(actual.re.is_nan(), expected.re.is_nan());
+        assert_eq!(actual.im.is_nan(), expected.im.is_nan());
+        if !expected.re.is_nan() {
+            assert_eq!(actual.re.to_bits(), expected.re.to_bits());
+        }
+        if !expected.im.is_nan() {
+            assert_eq!(actual.im.to_bits(), expected.im.to_bits());
+        }
+    };
+    let lc_big = IdxTensor::linear_combination(&[&a_f32, &b_f32], &big_c_coeffs).unwrap();
+    let lc_big_ref = reference_linear_combination(&[&a_f32, &b_f32], &big_c_coeffs);
+    assert_c32_eq(
+        lc_big.to_vec::<Complex32>().unwrap()[0],
+        lc_big_ref.to_vec::<Complex32>().unwrap()[0],
+    );
+    let sub_big = a_f32
+        .subtract_linear_combination(&[&b_f32], &[AnyScalar::new_complex(1.0e40, 0.0)])
+        .unwrap();
+    let sub_big_ref = reference_subtract_linear_combination(
+        &a_f32,
+        &[&b_f32],
+        &[AnyScalar::new_complex(1.0e40, 0.0)],
+    );
+    assert_c32_eq(
+        sub_big.to_vec::<Complex32>().unwrap()[0],
+        sub_big_ref.to_vec::<Complex32>().unwrap()[0],
+    );
+
+    // Independent per-vector oracle parity across eager f32, Complex32, and f64
+    // promotion (mixed real & complex coefficients, multiple lengths & columns).
+    for len in [1usize, 4, 5, 1025] {
+        for m in [1usize, 4, 5] {
+            let idx = DynIndex::new_dyn(len);
+            let mut rng = ChaCha8Rng::seed_from_u64((len as u64) * 31 + m as u64);
+
+            let f32_vecs: Vec<IdxTensor> = (0..m)
+                .map(|_| {
+                    let data: Vec<f32> = (0..len).map(|_| rng.random_range(-1.0..1.0)).collect();
+                    IdxTensor::from_dense(vec![idx.clone()], data).unwrap()
+                })
+                .collect();
+            let c32_vecs: Vec<IdxTensor> = (0..m)
+                .map(|_| {
+                    let data: Vec<Complex32> = (0..len)
+                        .map(|_| {
+                            Complex32::new(rng.random_range(-1.0..1.0), rng.random_range(-1.0..1.0))
+                        })
+                        .collect();
+                    IdxTensor::from_dense(vec![idx.clone()], data).unwrap()
+                })
+                .collect();
+            let f64_vecs: Vec<IdxTensor> = (0..m)
+                .map(|_| {
+                    let data: Vec<f64> = (0..len).map(|_| rng.random_range(-1.0..1.0)).collect();
+                    IdxTensor::from_dense(vec![idx.clone()], data).unwrap()
+                })
+                .collect();
+            let coeffs: Vec<AnyScalar> = (0..m)
+                .map(|k| {
+                    if k % 2 == 0 && m > 1 {
+                        AnyScalar::new_real(rng.random_range(-1.0..1.0))
+                    } else {
+                        AnyScalar::new_complex(
+                            rng.random_range(-1.0..1.0),
+                            rng.random_range(-1.0..1.0),
+                        )
+                    }
+                })
+                .collect();
+
+            let f32_refs: Vec<&IdxTensor> = f32_vecs.iter().collect();
+            let lc_f32 = IdxTensor::linear_combination(&f32_refs, &coeffs).unwrap();
+            let lc_f32_ref = reference_linear_combination(&f32_refs, &coeffs);
+            assert!(lc_f32.is_c32());
+            assert!(lc_f32.sub(&lc_f32_ref).unwrap().maxabs().unwrap() < 1.0e-4);
+            let sub_f32 = f32_vecs[0]
+                .subtract_linear_combination(&f32_refs, &coeffs)
+                .unwrap();
+            let sub_f32_ref =
+                reference_subtract_linear_combination(&f32_vecs[0], &f32_refs, &coeffs);
+            assert!(sub_f32.is_c32());
+            assert!(sub_f32.sub(&sub_f32_ref).unwrap().maxabs().unwrap() < 1.0e-4);
+
+            let c32_refs: Vec<&IdxTensor> = c32_vecs.iter().collect();
+            let lc_c32 = IdxTensor::linear_combination(&c32_refs, &coeffs).unwrap();
+            let lc_c32_ref = reference_linear_combination(&c32_refs, &coeffs);
+            assert!(lc_c32.is_c32());
+            assert!(lc_c32.sub(&lc_c32_ref).unwrap().maxabs().unwrap() < 1.0e-4);
+            let sub_c32 = c32_vecs[0]
+                .subtract_linear_combination(&c32_refs, &coeffs)
+                .unwrap();
+            let sub_c32_ref =
+                reference_subtract_linear_combination(&c32_vecs[0], &c32_refs, &coeffs);
+            assert!(sub_c32.is_c32());
+            assert!(sub_c32.sub(&sub_c32_ref).unwrap().maxabs().unwrap() < 1.0e-4);
+
+            let f64_refs: Vec<&IdxTensor> = f64_vecs.iter().collect();
+            let lc_f64 = IdxTensor::linear_combination(&f64_refs, &coeffs).unwrap();
+            let lc_f64_ref = reference_linear_combination(&f64_refs, &coeffs);
+            assert!(lc_f64.is_c64());
+            assert!(lc_f64.sub(&lc_f64_ref).unwrap().maxabs().unwrap() < 1.0e-11);
+            let sub_f64 = f64_vecs[0]
+                .subtract_linear_combination(&f64_refs, &coeffs)
+                .unwrap();
+            let sub_f64_ref =
+                reference_subtract_linear_combination(&f64_vecs[0], &f64_refs, &coeffs);
+            assert!(sub_f64.is_c64());
+            assert!(sub_f64.sub(&sub_f64_ref).unwrap().maxabs().unwrap() < 1.0e-11);
+        }
+    }
+}
+
+#[test]
+fn regression_malformed_cgs2_hook_returns_operation_error() {
+    // Round-2 Finding 4: custom `TensorVectorSpace` hook returning wrong number
+    // of projections (too short or too long) must return `KrylovError::Operation`
+    // rather than panicking or corrupting the projected column.
+    #[derive(Clone, Debug)]
+    struct MalformedHookVector {
+        inner: PlainVector,
+        extra_projections: isize,
+    }
+
+    impl crate::TensorErrorType for MalformedHookVector {
+        type Error = crate::TensorVectorSpaceError;
+    }
+
+    impl TensorVectorSpace for MalformedHookVector {
+        fn norm_squared(&self) -> std::result::Result<f64, Self::Error> {
+            self.inner.norm_squared()
+        }
+
+        fn norm(&self) -> std::result::Result<f64, Self::Error> {
+            self.inner.norm()
+        }
+
+        fn axpby(
+            &self,
+            a: AnyScalar,
+            other: &Self,
+            b: AnyScalar,
+        ) -> std::result::Result<Self, Self::Error> {
+            Ok(Self {
+                inner: self.inner.axpby(a, &other.inner, b)?,
+                extra_projections: self.extra_projections,
+            })
+        }
+
+        fn scale(&self, scalar: AnyScalar) -> std::result::Result<Self, Self::Error> {
+            Ok(Self {
+                inner: self.inner.scale(scalar)?,
+                extra_projections: self.extra_projections,
+            })
+        }
+
+        fn inner_product(&self, other: &Self) -> std::result::Result<AnyScalar, Self::Error> {
+            self.inner.inner_product(&other.inner)
+        }
+
+        fn is_single_precision(&self) -> bool {
+            self.inner.is_single_precision()
+        }
+
+        fn is_complex(&self) -> bool {
+            self.inner.is_complex()
+        }
+
+        fn maxabs(&self) -> std::result::Result<f64, Self::Error> {
+            self.inner.maxabs()
+        }
+
+        fn try_orthogonalize_cgs2_complex(
+            &self,
+            basis: &[&Self],
+        ) -> std::result::Result<Option<(Self, Vec<Complex64>)>, Self::Error> {
+            let bad_len = basis.len().saturating_add_signed(self.extra_projections);
+            Ok(Some((
+                self.clone(),
+                vec![Complex64::new(0.0, 0.0); bad_len],
+            )))
+        }
+    }
+
+    for extra in [-1isize, 1isize] {
+        let v = MalformedHookVector {
+            inner: PlainVector { data: vec![1.0] },
+            extra_projections: extra,
+        };
+        let exp_err = hermitian_krylov_expm_multiply(
+            |x: &MalformedHookVector| Ok(x.clone()),
+            Complex64::new(1.0, 0.0),
+            &v,
+            &HermitianKrylovExpmOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(exp_err, KrylovError::Operation { .. }),
+            "extra={extra}: expected Operation error, got {exp_err:?}"
+        );
+
+        let lanczos_err = hermitian_lanczos_lowest_eigenpair(
+            |x: &MalformedHookVector| Ok(x.clone()),
+            &v,
+            &HermitianLanczosOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(lanczos_err, KrylovError::Operation { .. }),
+            "extra={extra}: expected Operation error, got {lanczos_err:?}"
+        );
+    }
+}
+
+#[test]
+fn regression_dot_tail_reduction_matches_single_and_four_column_kernels() {
+    // Round-2 Non-blocking 1: 1-column and 4-column dot kernels must use the
+    // exact same tail reduction order so unrelated columns cannot change a dot.
+    let i5 = DynIndex::new_dyn(5);
+    let a = IdxTensor::from_dense(vec![i5.clone()], vec![1.0_f64; 5]).unwrap();
+    let w = IdxTensor::from_dense(vec![i5], vec![1.0e16_f64, -1.0e16, 0.0, 0.0, 1.0]).unwrap();
+
+    let single_scalar = a.inner_product(&w).unwrap().real();
+    let one_col = IdxTensor::inner_products(&[&a], &w).unwrap()[0].real();
+    let four_cols: Vec<f64> = IdxTensor::inner_products(&[&a, &a, &a, &a], &w)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.real())
+        .collect();
+
+    assert_eq!(single_scalar, 1.0);
+    assert_eq!(one_col, 1.0);
+    assert_eq!(four_cols, vec![1.0, 1.0, 1.0, 1.0]);
 }
 
 #[test]

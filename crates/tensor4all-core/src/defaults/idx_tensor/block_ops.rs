@@ -16,10 +16,11 @@
 //! validation, AD metadata, precision, ownership, and error semantics stay
 //! identical.
 
-use super::{IdxTensor, IdxTensorError};
+use super::{lassq_norm, IdxTensor, IdxTensorError};
 use crate::any_scalar::AnyScalar;
 use num_complex::{Complex32, Complex64};
 use num_traits::Zero;
+use std::sync::Arc;
 use tenferro::DType;
 use tensor4all_tensorbackend::{ScalarTensorElement, StorageScalar};
 
@@ -28,6 +29,9 @@ use tensor4all_tensorbackend::{ScalarTensorElement, StorageScalar};
 const BLOCK_TILE_LEN: usize = 1024;
 
 trait BlockScalar: Copy + ScalarTensorElement + StorageScalar {
+    /// Square root of this scalar type's machine epsilon, used for the CGS2
+    /// severe-cancellation reliability threshold.
+    fn sqrt_epsilon() -> f64;
     fn add_val(self, rhs: Self) -> Self;
     fn neg_val(self) -> Self;
     /// Compute `acc + conj(lhs) * rhs` with exact product grouping.
@@ -49,6 +53,11 @@ trait BlockScalar: Copy + ScalarTensorElement + StorageScalar {
 }
 
 impl BlockScalar for f32 {
+    #[inline(always)]
+    fn sqrt_epsilon() -> f64 {
+        f64::from(f32::EPSILON).sqrt()
+    }
+
     #[inline(always)]
     fn add_val(self, rhs: Self) -> Self {
         self + rhs
@@ -72,6 +81,11 @@ impl BlockScalar for f32 {
 
 impl BlockScalar for f64 {
     #[inline(always)]
+    fn sqrt_epsilon() -> f64 {
+        f64::EPSILON.sqrt()
+    }
+
+    #[inline(always)]
     fn add_val(self, rhs: Self) -> Self {
         self + rhs
     }
@@ -93,6 +107,11 @@ impl BlockScalar for f64 {
 }
 
 impl BlockScalar for Complex32 {
+    #[inline(always)]
+    fn sqrt_epsilon() -> f64 {
+        f64::from(f32::EPSILON).sqrt()
+    }
+
     #[inline(always)]
     fn add_val(self, rhs: Self) -> Self {
         Complex32::new(self.re + rhs.re, self.im + rhs.im)
@@ -121,6 +140,11 @@ impl BlockScalar for Complex32 {
 }
 
 impl BlockScalar for Complex64 {
+    #[inline(always)]
+    fn sqrt_epsilon() -> f64 {
+        f64::EPSILON.sqrt()
+    }
+
     #[inline(always)]
     fn add_val(self, rhs: Self) -> Self {
         Complex64::new(self.re + rhs.re, self.im + rhs.im)
@@ -227,6 +251,15 @@ fn collect_coefficients<T: BlockScalar>(coefficients: &[AnyScalar]) -> Option<Ve
     Some(out)
 }
 
+fn slice_all_finite<T: BlockScalar>(values: &[T]) -> bool {
+    values.iter().all(|&value| value.is_finite_scalar())
+}
+
+fn slice_norm<T: BlockScalar>(values: &[T]) -> Option<f64> {
+    let norm = lassq_norm::<false>(values.iter().map(|&value| value.to_complex64()))?;
+    norm.is_finite().then_some(norm)
+}
+
 fn publish_scalar<T: BlockScalar>(
     template: &IdxTensor,
     value: T,
@@ -234,6 +267,56 @@ fn publish_scalar<T: BlockScalar>(
     template
         .publish_vector(Vec::new(), vec![value])
         .map(|tensor| AnyScalar::from_published(value, tensor))
+}
+
+/// Add two CGS2 projection passes while preserving the operands' owning
+/// runtime and scalar dtype for untracked values and keeping tracked scalars
+/// on their AD path.
+fn add_projection_scalar(
+    template: &IdxTensor,
+    lhs: &AnyScalar,
+    rhs: AnyScalar,
+) -> std::result::Result<AnyScalar, IdxTensorError> {
+    if lhs.tracks_grad() || rhs.tracks_grad() {
+        return Ok(lhs.clone() + rhs);
+    }
+    let (Ok(lhs_tensor), Ok(rhs_tensor)) = (lhs.as_tensor(), rhs.as_tensor()) else {
+        return Ok(lhs.clone() + rhs);
+    };
+    let owner = if lhs_tensor.storage.eager().is_some() {
+        lhs_tensor
+    } else if template.storage.eager().is_some() {
+        template
+    } else {
+        return Ok(lhs.clone() + rhs);
+    };
+    let same_runtime = match (owner.eager_value(), rhs_tensor.eager_value()) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a.runtime(), b.runtime()),
+        _ => true,
+    };
+    if !same_runtime {
+        return Ok(lhs.clone() + rhs);
+    }
+    let lhs_dtype = lhs_tensor.storage.dtype();
+    let rhs_dtype = rhs_tensor.storage.dtype();
+    let any_complex = lhs.is_complex() || rhs.is_complex();
+    let all_single = matches!(lhs_dtype, Some(DType::F32 | DType::C32))
+        && matches!(rhs_dtype, Some(DType::F32 | DType::C32));
+    match (any_complex, all_single) {
+        (false, true) => publish_scalar(owner, (lhs.real() as f32) + (rhs.real() as f32)),
+        (false, false) => publish_scalar(owner, lhs.real() + rhs.real()),
+        (true, true) => publish_scalar(
+            owner,
+            Complex32::new(
+                (lhs.real() as f32) + (rhs.real() as f32),
+                (lhs.imag() as f32) + (rhs.imag() as f32),
+            ),
+        ),
+        (true, false) => publish_scalar(
+            owner,
+            Complex64::new(lhs.real() + rhs.real(), lhs.imag() + rhs.imag()),
+        ),
+    }
 }
 
 #[inline(always)]
@@ -303,29 +386,45 @@ fn inner_products_tiled<T: BlockScalar>(basis: &[&[T]], vector: &[T]) -> Vec<T> 
                     a3[lane] = T::mul_add_conj(a3[lane], c3[lane], wl);
                 }
             }
+            let mut r0 = T::zero();
+            let mut r1 = T::zero();
+            let mut r2 = T::zero();
+            let mut r3 = T::zero();
             for ((((&wk, &v0), &v1), &v2), &v3) in
                 w_rem.iter().zip(s0_rem).zip(s1_rem).zip(s2_rem).zip(s3_rem)
             {
-                a0[0] = T::mul_add_conj(a0[0], v0, wk);
-                a1[0] = T::mul_add_conj(a1[0], v1, wk);
-                a2[0] = T::mul_add_conj(a2[0], v2, wk);
-                a3[0] = T::mul_add_conj(a3[0], v3, wk);
+                r0 = T::mul_add_conj(r0, v0, wk);
+                r1 = T::mul_add_conj(r1, v1, wk);
+                r2 = T::mul_add_conj(r2, v2, wk);
+                r3 = T::mul_add_conj(r3, v3, wk);
             }
             out[col] = T::add_val(
                 out[col],
-                T::add_val(T::add_val(a0[0], a0[1]), T::add_val(a0[2], a0[3])),
+                T::add_val(
+                    T::add_val(T::add_val(a0[0], a0[1]), T::add_val(a0[2], a0[3])),
+                    r0,
+                ),
             );
             out[col + 1] = T::add_val(
                 out[col + 1],
-                T::add_val(T::add_val(a1[0], a1[1]), T::add_val(a1[2], a1[3])),
+                T::add_val(
+                    T::add_val(T::add_val(a1[0], a1[1]), T::add_val(a1[2], a1[3])),
+                    r1,
+                ),
             );
             out[col + 2] = T::add_val(
                 out[col + 2],
-                T::add_val(T::add_val(a2[0], a2[1]), T::add_val(a2[2], a2[3])),
+                T::add_val(
+                    T::add_val(T::add_val(a2[0], a2[1]), T::add_val(a2[2], a2[3])),
+                    r2,
+                ),
             );
             out[col + 3] = T::add_val(
                 out[col + 3],
-                T::add_val(T::add_val(a3[0], a3[1]), T::add_val(a3[2], a3[3])),
+                T::add_val(
+                    T::add_val(T::add_val(a3[0], a3[1]), T::add_val(a3[2], a3[3])),
+                    r3,
+                ),
             );
             col += 4;
         }
@@ -527,11 +626,17 @@ fn linear_combination_same_dtype<T: BlockScalar>(
 ) -> Option<std::result::Result<IdxTensor, IdxTensorError>> {
     let (first_slice, rest_slices) = collect_dense_slices::<T>(first, rest, true)?;
     let coeffs = collect_coefficients::<T>(coefficients)?;
+    if !slice_all_finite(&coeffs) {
+        return None;
+    }
     let mut slices = Vec::with_capacity(1 + rest_slices.len());
     slices.push(first_slice);
     slices.extend(rest_slices);
     let mut out = vec![T::zero(); first_slice.len()];
     axpy_many_in_place_tiled::<T, false>(&mut out, &slices, &coeffs);
+    if !slice_all_finite(&out) {
+        return None;
+    }
     Some(first.publish_vector(first.indices.clone(), out))
 }
 
@@ -542,11 +647,23 @@ fn linear_combination_real_to_complex<R: RealToComplexScalar>(
 ) -> Option<std::result::Result<IdxTensor, IdxTensorError>> {
     let (first_slice, rest_slices) = collect_dense_slices::<R>(first, rest, true)?;
     let coeffs = collect_coefficients::<R::PromotedComplex>(coefficients)?;
+    // Leave nonfinite inputs, overflowing narrowed coefficients, or nonfinite
+    // promotion results to the per-vector route so real-to-complex semantics
+    // match `scale`/`axpby` exactly.
+    if !slice_all_finite(&coeffs)
+        || !slice_all_finite(first_slice)
+        || !rest_slices.iter().all(|slice| slice_all_finite(slice))
+    {
+        return None;
+    }
     let mut slices = Vec::with_capacity(1 + rest_slices.len());
     slices.push(first_slice);
     slices.extend(rest_slices);
     let mut out = vec![R::PromotedComplex::zero(); first_slice.len()];
     axpy_many_real_to_complex_tiled::<R, false>(&mut out, &slices, &coeffs);
+    if !slice_all_finite(&out) {
+        return None;
+    }
     Some(first.publish_vector(first.indices.clone(), out))
 }
 
@@ -557,8 +674,14 @@ fn subtract_linear_combination_same_dtype<T: BlockScalar>(
 ) -> Option<std::result::Result<IdxTensor, IdxTensorError>> {
     let (self_slice, basis_slices) = collect_dense_slices::<T>(base, vectors, true)?;
     let coeffs = collect_coefficients::<T>(coefficients)?;
+    if !slice_all_finite(&coeffs) {
+        return None;
+    }
     let mut out = self_slice.to_vec();
     axpy_many_in_place_tiled::<T, true>(&mut out, &basis_slices, &coeffs);
+    if !slice_all_finite(&out) {
+        return None;
+    }
     Some(base.publish_vector(base.indices.clone(), out))
 }
 
@@ -569,12 +692,21 @@ fn subtract_linear_combination_real_to_complex<R: RealToComplexScalar>(
 ) -> Option<std::result::Result<IdxTensor, IdxTensorError>> {
     let (self_slice, basis_slices) = collect_dense_slices::<R>(base, vectors, true)?;
     let coeffs = collect_coefficients::<R::PromotedComplex>(coefficients)?;
+    if !slice_all_finite(&coeffs)
+        || !slice_all_finite(self_slice)
+        || !basis_slices.iter().all(|slice| slice_all_finite(slice))
+    {
+        return None;
+    }
     let mut out: Vec<R::PromotedComplex> = self_slice
         .iter()
         .copied()
         .map(R::to_promoted_complex)
         .collect();
     axpy_many_real_to_complex_tiled::<R, true>(&mut out, &basis_slices, &coeffs);
+    if !slice_all_finite(&out) {
+        return None;
+    }
     Some(base.publish_vector(base.indices.clone(), out))
 }
 
@@ -618,6 +750,21 @@ fn orthogonalize_cgs2_complex_typed<T: BlockScalar>(
     let (self_slice, basis_slices) = collect_dense_slices::<T>(base, basis, true)?;
     let mut out = self_slice.to_vec();
     let (h1, h2) = cgs2_in_place_tiled(&mut out, &basis_slices);
+    // Numerical reliability guard: decline CGS2 when cancellation reduces the
+    // residual norm below `sqrt(eps)` of the input/projection scale or when
+    // the second pass had to remove a correction larger than `sqrt(eps)` times
+    // the final residual norm. In those near-breakdown regimes the solver runs
+    // the exact two-pass MGS2 fallback, preserving stopping and breakdown
+    // decisions for both real/complex and f32/f64 inputs.
+    let input_norm = slice_norm(self_slice)?;
+    let residual_norm = slice_norm(&out)?;
+    let h1_norm = slice_norm(&h1)?;
+    let h2_norm = slice_norm(&h2)?;
+    let ref_norm = input_norm.max(h1_norm).max(h2_norm);
+    let sqrt_eps = T::sqrt_epsilon();
+    if residual_norm <= sqrt_eps * ref_norm || h2_norm > sqrt_eps * residual_norm {
+        return None;
+    }
     // Widen each pass's projection to `Complex64` before summing, matching the
     // Hermitian Krylov projected-column accumulation on `main`.
     let projections: Vec<Complex64> = h1
@@ -838,7 +985,7 @@ impl IdxTensor {
         let corrections = Self::inner_products_batched(basis, &w1)?;
         let w2 = w1.subtract_linear_combination_batched(basis, &corrections)?;
         for (h_i, correction) in projections.iter_mut().zip(corrections) {
-            *h_i = h_i.clone() + correction;
+            *h_i = add_projection_scalar(self, h_i, correction)?;
         }
         Ok((w2, projections))
     }

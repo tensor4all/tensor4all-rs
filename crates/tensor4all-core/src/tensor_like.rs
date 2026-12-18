@@ -976,16 +976,22 @@ pub trait TensorVectorSpace: TensorErrorType {
     /// a second reorthogonalization pass `h2 = ⟨basis, w1⟩`,
     /// `w2 = w1 - Σ_i h2[i] * basis[i]`, returning `(w2, h1 + h2)`.
     ///
-    /// For a well-conditioned orthonormal `basis`, two-pass CGS achieves
-    /// residual orthogonality to working precision; on a severely
-    /// ill-conditioned or nearly linearly dependent basis, finite-precision
-    /// roundoff can still degrade orthogonality.
+    /// For a well-conditioned orthonormal `basis` and a candidate vector `self`
+    /// with a non-negligible orthogonal component, two-pass CGS achieves
+    /// residual orthogonality to working precision. On a severely
+    /// ill-conditioned basis or a candidate vector `self` that is nearly
+    /// linearly dependent on `basis` (severe cancellation near breakdown),
+    /// finite-precision roundoff can still degrade orthogonality even when
+    /// `basis` itself is well conditioned.
     ///
     /// The default implementation delegates to [`Self::inner_products`] and
-    /// [`Self::subtract_linear_combination`]. Dense implementors such as
+    /// [`Self::subtract_linear_combination`], accumulating the two passes with
+    /// `AnyScalar` addition. Dense implementors such as
     /// [`IdxTensor`](crate::IdxTensor) override this to perform both passes
     /// in place in a single output buffer without intermediate tensor
-    /// allocations.
+    /// allocations, accumulating untracked projection sums in the operands'
+    /// scalar dtype and owning execution runtime on both fast and fallback
+    /// paths while keeping tracked scalars on their autodiff path.
     ///
     /// # Arguments
     ///
@@ -1043,8 +1049,9 @@ pub trait TensorVectorSpace: TensorErrorType {
     ///
     /// Hermitian Krylov solvers call this method to use an admitted dense CGS2
     /// fast path while preserving two-pass modified Gram-Schmidt (MGS2) as the
-    /// generic fallback for all other vector types and non-admitted operands.
-    /// The default implementation always returns `Ok(None)`.
+    /// generic fallback for all other vector types, non-admitted operands, and
+    /// severe-cancellation near-breakdown cases where CGS2 can lose accuracy
+    /// relative to MGS2. The default implementation always returns `Ok(None)`.
     ///
     /// # Arguments
     ///
@@ -1053,8 +1060,13 @@ pub trait TensorVectorSpace: TensorErrorType {
     /// # Returns
     ///
     /// `Ok(Some((residual, projections)))` when a batched dense fast path ran,
-    /// with the two passes' projections widened to `Complex64` before summing;
-    /// `Ok(None)` when the caller should run its generic MGS2 fallback.
+    /// with `projections.len() == basis.len()` (one entry per basis vector in
+    /// order, widened to `Complex64` before summing the two passes);
+    /// `Ok(None)` when the caller should run its generic MGS2 fallback (for
+    /// example on unsupported layouts, nonfinite intermediates, or severe
+    /// cancellation near breakdown). Callers validate `projections.len() ==
+    /// basis.len()` and report a typed operation error if an override violates
+    /// this invariant.
     ///
     /// # Errors
     ///
