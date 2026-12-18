@@ -2191,7 +2191,7 @@ fn orthogonalize_moves_an_orthogonal_train_along_the_path_only() {
 #[test]
 fn orthogonalize_heals_a_tensor_edited_through_tensor_mut() {
     use rand::SeedableRng;
-    use tensor4all_core::{AnyScalar, TensorLike};
+    use tensor4all_core::AnyScalar;
 
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(9);
     let n = 6;
