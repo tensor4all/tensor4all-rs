@@ -919,19 +919,6 @@ impl IdxTensorStorage {
         }
     }
 
-    fn payload_strides_vec(&self) -> Vec<isize> {
-        match self {
-            Self::Materialized(storage) => storage.payload_strides().to_vec(),
-            Self::Eager { inner, .. } => {
-                IdxTensor::col_major_strides(inner.shape()).unwrap_or_default()
-            }
-            Self::Compact(payload) => {
-                IdxTensor::col_major_strides(&payload.payload_dims).unwrap_or_default()
-            }
-            Self::Deferred { source, .. } => source.payload_strides_vec(),
-        }
-    }
-
     fn is_f64(&self) -> bool {
         match self {
             Self::Materialized(storage) => storage.is_f64(),
@@ -5473,7 +5460,11 @@ impl IdxTensor {
         other: &Self,
         b: AnyScalar,
     ) -> std::result::Result<Self, IdxTensorError> {
-        // Validate that both tensors have the same number of indices.
+        if let Some(result) = self.try_dense_axpby(&a, other, &b) {
+            return result;
+        }
+        // Matching ordered indices need neither a set search nor a permutation.
+        let same_order = self.same_ordered_indices(other);
         if self.indices.len() != other.indices.len() {
             return Err(anyhow::anyhow!(
                 "Index count mismatch: self has {} indices, other has {}",
@@ -5482,60 +5473,58 @@ impl IdxTensor {
             )
             .into());
         }
+        let aligned;
+        let other_aligned = if same_order {
+            other
+        } else {
+            if !same_index_set(&self.indices, &other.indices) {
+                return Err(anyhow::anyhow!(
+                    "Index set mismatch: tensors must have the same indices"
+                )
+                .into());
+            }
+            aligned = other.permute_indices(&self.indices)?;
+            let self_expected_dims = Self::expected_dims_from_indices(&self.indices);
+            let other_expected_dims = Self::expected_dims_from_indices(&aligned.indices);
+            if self_expected_dims != other_expected_dims {
+                return Err(anyhow::anyhow!(
+                    "Dimension mismatch after alignment: self={:?}, other_aligned={:?}",
+                    self_expected_dims,
+                    other_expected_dims
+                )
+                .into());
+            }
+            &aligned
+        };
 
-        // Validate that both tensors have the same set of indices.
-        if !same_index_set(&self.indices, &other.indices) {
-            return Err(
-                anyhow::anyhow!("Index set mismatch: tensors must have the same indices").into(),
-            );
+        if let (
+            IdxTensorStorage::Materialized(lhs_storage),
+            IdxTensorStorage::Materialized(rhs_storage),
+        ) = (&self.storage, &other_aligned.storage)
+        {
+            if lhs_storage.payload_dims() == rhs_storage.payload_dims()
+                && lhs_storage.payload_strides() == rhs_storage.payload_strides()
+                && lhs_storage.axis_classes() == rhs_storage.axis_classes()
+                && !self.tracks_grad()
+                && !other_aligned.tracks_grad()
+                && !a.tracks_grad()
+                && !b.tracks_grad()
+            {
+                let combined = lhs_storage
+                    .axpby(
+                        &a.to_backend_scalar(),
+                        rhs_storage.as_ref(),
+                        &b.to_backend_scalar(),
+                    )
+                    .map_err(|e| anyhow::anyhow!("storage axpby failed: {e}"))?;
+                return Self::from_storage(self.indices.clone(), Arc::new(combined));
+            }
         }
-
-        // Align other tensor axis order to self.
-        let other_aligned = other.permute_indices(&self.indices)?;
-
-        // Validate dimensions match after alignment.
-        let self_expected_dims = Self::expected_dims_from_indices(&self.indices);
-        let other_expected_dims = Self::expected_dims_from_indices(&other_aligned.indices);
-        if self_expected_dims != other_expected_dims {
-            return Err(anyhow::anyhow!(
-                "Dimension mismatch after alignment: self={:?}, other_aligned={:?}",
-                self_expected_dims,
-                other_expected_dims
-            )
-            .into());
-        }
-
         let axis_classes = if self.storage.axis_classes() == other_aligned.storage.axis_classes() {
             self.storage.axis_classes().to_vec()
         } else {
             Self::dense_axis_classes(self.indices.len())
         };
-
-        let same_compact_layout = self.storage.payload_dims()
-            == other_aligned.storage.payload_dims()
-            && self.storage.payload_strides_vec() == other_aligned.storage.payload_strides_vec()
-            && self.storage.axis_classes() == other_aligned.storage.axis_classes();
-        if same_compact_layout
-            && matches!(&self.storage, IdxTensorStorage::Materialized(_))
-            && matches!(&other_aligned.storage, IdxTensorStorage::Materialized(_))
-            && !self.tracks_grad()
-            && !other_aligned.tracks_grad()
-            && !a.tracks_grad()
-            && !b.tracks_grad()
-        {
-            let lhs_storage = self.storage.materialize(self.indices.len())?;
-            let rhs_storage = other_aligned
-                .storage
-                .materialize(other_aligned.indices.len())?;
-            let combined = lhs_storage
-                .axpby(
-                    &a.to_backend_scalar(),
-                    rhs_storage.as_ref(),
-                    &b.to_backend_scalar(),
-                )
-                .map_err(|e| anyhow::anyhow!("storage axpby failed: {e}"))?;
-            return Self::from_storage(self.indices.clone(), Arc::new(combined));
-        }
 
         let lhs = self.scale(a)?;
         let rhs = other_aligned.scale(b)?;
@@ -5569,6 +5558,9 @@ impl IdxTensor {
     /// assert_eq!(scaled.to_vec::<f64>().unwrap(), vec![2.0, 4.0, 6.0]);
     /// ```
     pub fn scale(&self, scalar: AnyScalar) -> std::result::Result<Self, IdxTensorError> {
+        if let Some(result) = self.try_dense_scale(&scalar) {
+            return result;
+        }
         if matches!(
             &self.storage,
             IdxTensorStorage::Eager { .. }
@@ -5669,6 +5661,9 @@ impl IdxTensor {
     /// assert!((ip.real() - 32.0).abs() < 1e-12);
     /// ```
     pub fn inner_product(&self, other: &Self) -> std::result::Result<AnyScalar, IdxTensorError> {
+        if let Some(result) = self.try_dense_inner_product(other) {
+            return result;
+        }
         if self.indices.len() == other.indices.len()
             && same_index_set(&self.indices, &other.indices)
         {
@@ -5932,15 +5927,25 @@ impl IdxTensor {
     }
 }
 
-/// The compatibility norm accumulation over host values, for the session route.
-///
-/// The same [`Lassq`] accumulator the compatibility entry point uses, so the session route reproduces its
-/// scaled accumulation exactly. The accumulator scales before squaring, so individually underflowing squares
-/// can still add up to a representable result; `None` means a NaN was observed, which the compatibility route
-/// reports as [`IdxTensorError::NaNInput`].
+/// Norm over contiguous host values, shared by the compatibility and session routes.
+/// A direct sum of squares is sufficient for ordinary magnitudes. Use LASSQ
+/// when the squares overflow or risk underflow, including when individually
+/// underflowing squares can add up to a representable result. `None` means
+/// a NaN was observed.
 pub(crate) fn lassq_norm<const SQUARED: bool>(
-    values: impl IntoIterator<Item = Complex64>,
-) -> std::option::Option<f64> {
+    values: impl ExactSizeIterator<Item = Complex64> + Clone,
+) -> Option<f64> {
+    let squared: f64 = values.clone().map(|value| value.norm_sqr()).sum();
+    if squared.is_nan() {
+        return None;
+    }
+    // Bound the relative rounding error from subnormal component squares.
+    // A normal sum above this threshold is large enough that their total
+    // rounding error is at most ordinary floating-point roundoff.
+    if squared.is_finite() && squared >= f64::MIN_POSITIVE * 2.0 * values.len().max(1) as f64 {
+        let norm = squared.sqrt();
+        return Some(if SQUARED { norm * norm } else { norm });
+    }
     let mut norm = Lassq::default();
     for value in values {
         if value.re.is_nan() || value.im.is_nan() {
@@ -6064,8 +6069,8 @@ impl IdxTensor {
     ///
     /// For real tensors: sum of squares of all elements.
     /// For complex tensors: sum of `|z|²` over the compact payload.
-    /// The reduction promotes source values to `f64` and uses a stable LASSQ
-    /// accumulator, so it does not form a source-dtype `self * conj(self)`.
+    /// The reduction promotes source values to `f64` before squaring, using
+    /// a stable LASSQ accumulator for extreme magnitudes and general layouts.
     ///
     /// # Errors
     /// Returns [`IdxTensorError`] when storage/materialization or scalar
@@ -6100,6 +6105,9 @@ impl IdxTensor {
                 actual: Self::dtype_name(dtype).to_string(),
             });
         }
+        if let Some(result) = self.try_dense_norm::<SQUARED>(dtype, operation) {
+            return result;
+        }
         let flags = self
             .compact_nonfinite_flags()
             .map_err(IdxTensorError::materialization)?;
@@ -6124,8 +6132,8 @@ impl IdxTensor {
 
     /// Compute the Frobenius norm of the tensor: ||T|| = sqrt(Σ|T_ijk...|²)
     ///
-    /// Scaled accumulation finishes directly as a norm, so a finite norm is
-    /// preserved even when its square would underflow or overflow `f64`.
+    /// When a sum of squares risks underflow or overflows, scaled accumulation
+    /// finishes directly as a norm, preserving finite representable norms.
     ///
     /// # Errors
     /// Returns [`IdxTensorError`] when norm evaluation fails or when the
@@ -9066,7 +9074,10 @@ impl IdxTensor {
     /// assert_eq!(scalar.only().unwrap().real(), 42.0);
     /// ```
     pub fn scalar<T: TensorElement>(value: T) -> std::result::Result<Self, IdxTensorError> {
-        Self::from_dense(vec![], vec![value])
+        // Rank zero has one value and no index metadata to validate.
+        let native = T::scalar_native_tensor(value)?;
+        Self::from_untracked_native_with_axis_classes(Vec::new(), native, Vec::new())
+            .map_err(IdxTensorError::from)
     }
 
     /// Create a tensor filled with zeros of a supported element type.
@@ -10554,6 +10565,7 @@ impl IdxTensor {
 mod compact;
 pub(crate) use compact::payload_is_all_ones;
 mod probe_growth;
+mod vector_ops;
 pub use compact::CompactLayout;
 
 #[cfg(test)]

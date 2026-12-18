@@ -1556,3 +1556,5 @@ mod permute_host_col_major_strided {
         assert_eq!(product.to_vec::<f64>().unwrap(), vec![31.0]);
     }
 }
+
+mod vector_ops;
