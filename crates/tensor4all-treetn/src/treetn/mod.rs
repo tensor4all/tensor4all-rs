@@ -1076,19 +1076,6 @@ where
         self.graph.graph_mut().node_weight_mut(node)
     }
 
-    /// Get a mutable reference to a tensor by NodeIndex without touching the
-    /// recorded gauge.
-    ///
-    /// The gauge-preserving counterpart of [`Self::tensor_mut`], for an edit that
-    /// keeps the index set and the isometry of the tensor (elementwise
-    /// conjugation, a relabelling of the tensor's own storage). Caller
-    /// obligation: the replacement must remain the isometry the recorded
-    /// `ortho_towards` direction assumes, or the caller must update the gauge
-    /// metadata in the same step.
-    pub(crate) fn tensor_mut_preserving_gauge(&mut self, node: NodeIndex) -> Option<&mut T> {
-        self.graph.graph_mut().node_weight_mut(node)
-    }
-
     #[cfg(feature = "simplett-bridge")]
     pub(crate) fn remove_tensor_by_name(&mut self, node_name: &V) -> Option<T> {
         self.graph.remove_node(node_name)
