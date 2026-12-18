@@ -2151,3 +2151,39 @@ fn is_complex_reports_any_complex_site_tensor() {
     assert!(!TensorVectorSpace::is_complex(&real));
     assert!(TensorVectorSpace::is_complex(&mixed));
 }
+
+#[test]
+fn orthogonalize_moves_an_orthogonal_train_along_the_path_only() {
+    use rand::SeedableRng;
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(7);
+    let n = 8;
+    let links: Vec<DynIndex> = (0..n - 1).map(|i| idx(100 + i as u64, 3)).collect();
+    let tensors = (0..n)
+        .map(|i: usize| {
+            let indices = std::iter::once(idx(i as u64, 2))
+                .chain(i.checked_sub(1).map(|l| links[l].clone()))
+                .chain(links.get(i).cloned())
+                .collect();
+            IdxTensor::random::<f64, _>(&mut rng, indices).unwrap()
+        })
+        .collect();
+    let mut tt = TensorTrain::new(tensors).unwrap();
+    let dense = tt.to_dense().unwrap();
+
+    tt.orthogonalize(3).unwrap();
+    let before = tt.link_indices();
+    tt.orthogonalize(4).unwrap();
+    let after = tt.link_indices();
+    let changed: Vec<usize> = (0..n - 1).filter(|&i| before[i] != after[i]).collect();
+    assert_eq!(changed, vec![3]);
+    assert_eq!(tt.ortho_center(), Some(4));
+    assert_eq!(tt.canonical_form(), Some(CanonicalForm::Unitary));
+    let moved = tt.to_dense().unwrap();
+    assert!(dense.distance(&moved).unwrap() / dense.norm().unwrap() < 1e-12);
+
+    // A form change still sweeps every bond.
+    tt.orthogonalize_with(5, CanonicalForm::LU).unwrap();
+    let lu = tt.link_indices();
+    assert!((0..n - 1).all(|i| after[i] != lu[i]));
+    assert_eq!(tt.canonical_form(), Some(CanonicalForm::LU));
+}
