@@ -1250,6 +1250,10 @@ impl TensorTrain {
 
     /// Orthogonalize with a specified canonical form.
     ///
+    /// When the train is already canonical in `form`, only the bonds between
+    /// the current center and `site` are re-factorized (for the unitary form);
+    /// otherwise every bond is swept.
+    ///
     /// # Arguments
     ///
     /// * `site` - The target site for the orthogonality center (0-indexed)
@@ -1276,8 +1280,17 @@ impl TensorTrain {
         }
 
         // Use TreeTN's canonicalize (accepts node names and CanonicalizationOptions)
-        // Since V = usize, node names are site indices
-        let options = CanonicalizationOptions::forced().with_form(form);
+        // Since V = usize, node names are site indices. When the train is
+        // already canonical in `form`, the non-forced options let TreeTN move
+        // the center along the path only; otherwise every bond is swept.
+        let options = if self.canonical_form == Some(form)
+            && self.treetn.canonical_form() == Some(form)
+            && self.treetn.is_canonicalized()
+        {
+            CanonicalizationOptions::default().with_form(form)
+        } else {
+            CanonicalizationOptions::forced().with_form(form)
+        };
         self.treetn = std::mem::take(&mut self.treetn)
             .canonicalize(vec![site], options)
             .map_err(|source| {

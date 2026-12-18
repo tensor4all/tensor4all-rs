@@ -46,9 +46,17 @@ where
     ///
     ///   - Already at target with same form: returns unchanged (no-op)
     ///   - Different form: returns an error (use `options.force()` to override)
+    ///   - Already canonical in [`CanonicalForm::Unitary`] at another region:
+    ///     only the edges whose recorded orthogonality direction does not point
+    ///     towards the new region are factorized (for a single-node move, the
+    ///     path from the old center to the new one, plus the internal edges of
+    ///     a multi-node old region). Every other tensor and bond index is left
+    ///     untouched.
+    ///   - Not canonical, or canonical in the LU/CI form: every edge is swept.
     /// - If `options.force` is true:
     ///
-    ///   - Always performs full canonicalization
+    ///   - Always performs full canonicalization (every edge is
+    ///     re-factorized), and the form may change
     ///
     /// # Site-free nodes
     ///
@@ -982,3 +990,6 @@ where
         )
     }
 }
+
+#[cfg(test)]
+mod tests;
