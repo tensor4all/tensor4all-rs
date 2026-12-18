@@ -856,8 +856,9 @@ pub trait TensorVectorSpace: TensorErrorType {
     /// # Errors
     ///
     /// Returns `Self::Error` when `vectors` is empty, when `vectors.len() !=
-    /// coefficients.len()`, when the vectors have incompatible index spaces, or
-    /// when an underlying arithmetic or backend operation fails.
+    /// coefficients.len()` (an input length mismatch), when any operand has an
+    /// index-space mismatch, or when the underlying [`Self::scale`],
+    /// [`Self::axpby`], or backend computation reports a failure.
     ///
     /// # Examples
     ///
@@ -917,9 +918,10 @@ pub trait TensorVectorSpace: TensorErrorType {
     ///
     /// # Errors
     ///
-    /// Returns `Self::Error` when `vectors.len() != coefficients.len()`, when
-    /// any vector has an incompatible index space, or when an underlying
-    /// arithmetic or backend operation fails.
+    /// Returns `Self::Error` when `vectors.len() != coefficients.len()` (an
+    /// input length mismatch), when any operand has an index-space mismatch
+    /// with `self`, or when the underlying [`Self::axpby`] or backend
+    /// computation reports a failure.
     ///
     /// # Examples
     ///
