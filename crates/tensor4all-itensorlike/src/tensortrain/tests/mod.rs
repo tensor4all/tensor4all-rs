@@ -2187,3 +2187,44 @@ fn orthogonalize_moves_an_orthogonal_train_along_the_path_only() {
     assert!((0..n - 1).all(|i| after[i] != lu[i]));
     assert_eq!(tt.canonical_form(), Some(CanonicalForm::LU));
 }
+
+#[test]
+fn orthogonalize_heals_a_tensor_edited_through_tensor_mut() {
+    use rand::SeedableRng;
+    use tensor4all_core::{AnyScalar, TensorLike};
+
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(9);
+    let n = 6;
+    let links: Vec<DynIndex> = (0..n - 1).map(|i| idx(200 + i as u64, 3)).collect();
+    let tensors: Vec<IdxTensor> = (0..n)
+        .map(|i: usize| {
+            let indices = std::iter::once(idx(i as u64, 2))
+                .chain(i.checked_sub(1).map(|l| links[l].clone()))
+                .chain(links.get(i).cloned())
+                .collect();
+            IdxTensor::random::<f64, _>(&mut rng, indices).unwrap()
+        })
+        .collect();
+    let mut tt = TensorTrain::new(tensors).unwrap();
+    tt.orthogonalize(2).unwrap();
+
+    // Site 0 stops being an isometry, but its recorded direction still points at 1.
+    {
+        let tensor = tt.tensor_mut(0).unwrap();
+        *tensor = tensor.scale(AnyScalar::new_real(3.0)).unwrap();
+    }
+    assert!(!tt.is_ortho());
+    assert_eq!(tt.canonical_form(), None);
+    let dense = tt.to_dense().unwrap();
+    let dense_norm = dense.norm().unwrap();
+
+    // The non-forced move sweeps the mutated bond again and heals the gauge.
+    tt.orthogonalize(4).unwrap();
+    assert!(tt.is_ortho());
+    assert_eq!(tt.ortho_center(), Some(4));
+    assert_eq!(tt.canonical_form(), Some(CanonicalForm::Unitary));
+    let center_norm = tt.tensor(4).unwrap().norm().unwrap();
+    assert!((center_norm - dense_norm).abs() / dense_norm < 1e-12);
+    let healed = tt.to_dense().unwrap();
+    assert!(dense.distance(&healed).unwrap() / dense_norm < 1e-12);
+}

@@ -47,11 +47,15 @@ where
     ///   - Already at target with same form: returns unchanged (no-op)
     ///   - Different form: returns an error (use `options.force()` to override)
     ///   - Already canonical in [`CanonicalForm::Unitary`] at another region:
-    ///     only the edges whose recorded orthogonality direction does not point
-    ///     towards the new region are factorized (for a single-node move, the
-    ///     path from the old center to the new one, plus the internal edges of
-    ///     a multi-node old region). Every other tensor and bond index is left
-    ///     untouched.
+    ///     only the edges that are not already oriented towards the new region
+    ///     are factorized. An edge `(src, dst)` is swept when `src` is in the
+    ///     old region, when its recorded orthogonality direction does not name
+    ///     `dst`, or when an earlier swept edge absorbed a factor into `src`
+    ///     (that last rule carries a multi-edge path forward: every path edge
+    ///     after the first one already points at its parent). For a single-node
+    ///     move that is exactly the path from the old center to the new one,
+    ///     plus the internal edges of a multi-node old region. Every other
+    ///     tensor and bond index is left untouched.
     ///   - Not canonical, or canonical in the LU/CI form: every edge is swept.
     /// - If `options.force` is true:
     ///

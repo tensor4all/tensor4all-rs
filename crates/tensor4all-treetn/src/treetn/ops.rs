@@ -437,7 +437,10 @@ where
     pub fn conj(&self) -> Self {
         let mut result = self.clone();
         for node in result.node_indices() {
-            if let Some(tensor) = result.tensor_mut(node) {
+            // Conjugation keeps the index set and the isometry, and the doc above
+            // promises the cached region and directions stay valid, so this is the
+            // gauge-preserving edit rather than `tensor_mut`.
+            if let Some(tensor) = result.tensor_mut_preserving_gauge(node) {
                 *tensor = tensor.conj();
             }
         }

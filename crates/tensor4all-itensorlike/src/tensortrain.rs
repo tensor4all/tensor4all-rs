@@ -794,6 +794,12 @@ impl TensorTrain {
 
     /// Get a mutable reference to the tensor at the given site.
     ///
+    /// Mutating a tensor through this accessor invalidates the recorded
+    /// canonical form: the train's form and the underlying gauge state are
+    /// cleared, because the new tensor need not be the isometry the recorded
+    /// directions assume. A later non-forced [`Self::orthogonalize`] therefore
+    /// sweeps every bond again instead of moving along the path only.
+    ///
     /// # Errors
     ///
     /// Returns [`TensorTrainError::SiteOutOfBounds`] when `site >= self.len()`,
@@ -829,11 +835,16 @@ impl TensorTrain {
             .treetn
             .node_index(&site)
             .ok_or(TensorTrainError::SiteOutOfBounds { site, length })?;
-        self.treetn
-            .tensor_mut(node_idx)
-            .ok_or_else(|| TensorTrainError::InvalidStructure {
-                message: format!("missing tensor storage for site {site}"),
-            })
+        let tensor =
+            self.treetn
+                .tensor_mut(node_idx)
+                .ok_or_else(|| TensorTrainError::InvalidStructure {
+                    message: format!("missing tensor storage for site {site}"),
+                })?;
+        // `TreeTN::tensor_mut` cleared the recorded gauge; the train's own form
+        // claim goes with it.
+        self.canonical_form = None;
+        Ok(tensor)
     }
 
     /// Get a reference to all tensors.
@@ -848,6 +859,12 @@ impl TensorTrain {
     }
 
     /// Get a mutable reference to all tensors.
+    ///
+    /// Mutating a tensor through this accessor invalidates the recorded
+    /// canonical form: the train's form and the underlying gauge state are
+    /// cleared, because a new tensor need not be the isometry the recorded
+    /// directions assume. A later non-forced [`Self::orthogonalize`] therefore
+    /// sweeps every bond again instead of moving along the path only.
     ///
     /// # Errors
     ///
@@ -875,6 +892,7 @@ impl TensorTrain {
     /// ```
     #[inline]
     pub fn tensors_mut(&mut self) -> Result<Vec<&mut IdxTensor>> {
+        self.canonical_form = None;
         let length = self.len();
         let node_indices: Vec<_> = (0..length)
             .map(|site| {

@@ -377,3 +377,51 @@ fn shared_center_move_goes_to_the_nearest_region_node() {
     let err = moved.move_center_towards_region(&[], "test").unwrap_err();
     assert!(err.to_string().contains("empty region"));
 }
+
+#[test]
+fn tensor_mut_invalidates_the_recorded_directions() {
+    use tensor4all_core::AnyScalar;
+
+    let n = 6;
+    let edges = chain_edges(n);
+    let mut at2 = random_tree(n, &edges, 3, 21)
+        .canonicalize([2], CanonicalizationOptions::default())
+        .unwrap();
+
+    // Break the isometry at the far end of the chain: site 0 no longer carries
+    // a unit-norm factor, but its recorded direction still points at 1.
+    let node0 = at2.node_index(&0).unwrap();
+    {
+        let tensor = at2.tensor_mut(node0).unwrap();
+        *tensor = tensor.scale(AnyScalar::new_real(3.0)).unwrap();
+    }
+    assert!(!at2.is_canonicalized());
+    assert_eq!(at2.canonical_form(), None);
+    assert!(at2.tensor(at2.node_index(&1).unwrap()).is_some());
+    let dense = at2.to_dense().unwrap();
+    let dense_norm = dense.norm().unwrap();
+
+    // A non-forced move may not trust the recorded directions any more: it
+    // sweeps the edge out of the mutated node and the centre carries the whole
+    // (tripled) norm again.
+    let moved = at2
+        .clone()
+        .canonicalize([3], CanonicalizationOptions::default())
+        .unwrap();
+    assert_eq!(region(&moved), vec![3]);
+    assert!(rewritten_edges(&at2, &moved, &edges).contains(&(0, 1)));
+    assert_center_carries_norm(&moved, 3);
+    let healed = moved.to_dense().unwrap();
+    assert!(healed.distance(&dense).unwrap() / dense_norm < 1e-12);
+    assert!(
+        (moved
+            .tensor(moved.node_index(&3).unwrap())
+            .unwrap()
+            .norm()
+            .unwrap()
+            - dense_norm)
+            .abs()
+            / dense_norm
+            < 1e-12
+    );
+}
