@@ -801,7 +801,9 @@ fn cosine_operator_multiaxis_rejects_invalid_layouts_and_options() {
             "{name}: expected InvalidConfiguration, got {err:?}"
         );
     }
-    // Invalid options are refused on both the direct and the separated path.
+    // Invalid options are refused for a monotone and a non-monotone layout alike.
+    // `CosineOptions::validate` runs before the layout picks the direct or the
+    // separated construction, so neither construction is reached here.
     let interleaved = [
         AxisBit { axis: 0, bit: 0 },
         AxisBit { axis: 1, bit: 0 },
