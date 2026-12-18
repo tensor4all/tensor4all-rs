@@ -806,9 +806,10 @@ pub trait TensorVectorSpace: TensorErrorType {
     ///
     /// # Errors
     ///
-    /// Returns `Self::Error` when any basis vector has an index space
-    /// incompatible with `vector` or when an underlying contraction or backend
-    /// operation fails.
+    /// Returns `Self::Error` when any basis vector fails [`Self::inner_product`]
+    /// against `vector` (for example an index-dimension mismatch, duplicate
+    /// indices, an unsupported storage layout, or a contraction or backend
+    /// computation failure).
     ///
     /// # Examples
     ///
@@ -975,6 +976,11 @@ pub trait TensorVectorSpace: TensorErrorType {
     /// a second reorthogonalization pass `h2 = ⟨basis, w1⟩`,
     /// `w2 = w1 - Σ_i h2[i] * basis[i]`, returning `(w2, h1 + h2)`.
     ///
+    /// For a well-conditioned orthonormal `basis`, two-pass CGS achieves
+    /// residual orthogonality to working precision; on a severely
+    /// ill-conditioned or nearly linearly dependent basis, finite-precision
+    /// roundoff can still degrade orthogonality.
+    ///
     /// The default implementation delegates to [`Self::inner_products`] and
     /// [`Self::subtract_linear_combination`]. Dense implementors such as
     /// [`IdxTensor`](crate::IdxTensor) override this to perform both passes
@@ -983,19 +989,20 @@ pub trait TensorVectorSpace: TensorErrorType {
     ///
     /// # Arguments
     ///
-    /// * `basis` - Orthonormal basis vectors to project out of `self`.
+    /// * `basis` - Well-conditioned orthonormal basis vectors to project out of
+    ///   `self`.
     ///
     /// # Returns
     ///
-    /// `(residual, projections)` where `residual` is orthogonal to `basis` and
-    /// `projections` has length `basis.len()` with the accumulated projection
-    /// coefficients across both passes.
+    /// `(residual, projections)` where `residual` is the result of the two
+    /// projection passes and `projections` has length `basis.len()` with the
+    /// accumulated projection coefficients across both passes.
     ///
     /// # Errors
     ///
-    /// Returns `Self::Error` when any basis vector has an index space
-    /// incompatible with `self` or when an underlying vector-space operation
-    /// fails.
+    /// Returns `Self::Error` when any basis vector has an index-space mismatch
+    /// with `self` or when an underlying inner-product, linear-combination, or
+    /// backend computation reports a failure.
     ///
     /// # Examples
     ///
@@ -1028,6 +1035,53 @@ pub trait TensorVectorSpace: TensorErrorType {
             *h_i = h_i.clone() + correction;
         }
         Ok((w2, projections))
+    }
+
+    /// Attempt two-pass classical Gram-Schmidt (CGS2) orthogonalization against
+    /// `basis` with projections accumulated in `Complex64`, returning
+    /// `Ok(None)` when no batched dense fast path applies.
+    ///
+    /// Hermitian Krylov solvers call this method to use an admitted dense CGS2
+    /// fast path while preserving two-pass modified Gram-Schmidt (MGS2) as the
+    /// generic fallback for all other vector types and non-admitted operands.
+    /// The default implementation always returns `Ok(None)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `basis` - Orthonormal basis vectors to project out of `self`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(Some((residual, projections)))` when a batched dense fast path ran,
+    /// with the two passes' projections widened to `Complex64` before summing;
+    /// `Ok(None)` when the caller should run its generic MGS2 fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` if an admitted dense fast-path operation
+    /// encounters a shape, storage, or backend publication failure.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorVectorSpace};
+    ///
+    /// let i = DynIndex::new_dyn(2);
+    /// let e0 = IdxTensor::from_dense(vec![i.clone()], vec![1.0_f64, 0.0])?;
+    /// let w = IdxTensor::from_dense(vec![i], vec![3.0_f64, 4.0])?;
+    /// let (residual, projections) = w.try_orthogonalize_cgs2_complex(&[&e0])?.unwrap();
+    /// assert!((projections[0].re - 3.0).abs() < 1e-12);
+    /// assert!(projections[0].im.abs() < 1e-12);
+    /// assert!((residual.to_vec::<f64>()?[1] - 4.0).abs() < 1e-12);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn try_orthogonalize_cgs2_complex(
+        &self,
+        _basis: &[&Self],
+    ) -> std::result::Result<Option<(Self, Vec<num_complex::Complex64>)>, Self::Error> {
+        Ok(None)
     }
 
     /// Returns whether entries are stored in single precision (`f32` or

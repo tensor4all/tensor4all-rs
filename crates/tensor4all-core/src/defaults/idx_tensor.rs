@@ -7263,6 +7263,13 @@ impl TensorVectorSpace for IdxTensor {
     ) -> std::result::Result<(Self, Vec<crate::AnyScalar>), Self::Error> {
         IdxTensor::orthogonalize_cgs2_batched(self, basis)
     }
+
+    fn try_orthogonalize_cgs2_complex(
+        &self,
+        basis: &[&Self],
+    ) -> std::result::Result<Option<(Self, Vec<Complex64>)>, Self::Error> {
+        IdxTensor::try_orthogonalize_cgs2_complex_batched(self, basis)
+    }
 }
 
 impl TensorFactorizationLike for IdxTensor {
@@ -10592,8 +10599,6 @@ impl IdxTensor {
 }
 
 mod block_ops;
-#[cfg(test)]
-pub(crate) use block_ops::with_forced_scalar_block_ops;
 mod compact;
 pub(crate) use compact::payload_is_all_ones;
 mod probe_growth;

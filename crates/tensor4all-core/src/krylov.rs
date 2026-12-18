@@ -612,12 +612,11 @@ where
             w.validate()?;
         }
 
-        let basis_refs: Vec<&T> = basis.iter().take(j + 1).collect();
-        let (w_orth, h_entries) = w.orthogonalize_cgs2(&basis_refs)?;
-        let mut h_col = krylov_workspace(j + 2, "hermitian_lanczos_lowest_eigenpair")?;
-        for h_ij in &h_entries {
-            h_col.push(any_scalar_to_complex(h_ij));
-        }
+        let (w_orth, mut h_col) = orthogonalize_hermitian_two_pass(
+            w,
+            &basis[..=j],
+            "hermitian_lanczos_lowest_eigenpair",
+        )?;
 
         let beta = w_orth.norm()?;
         h_col.push(Complex64::new(beta, 0.0));
@@ -918,12 +917,11 @@ where
             if j == 0 {
                 w.validate()?;
             }
-            let basis_refs: Vec<&T> = workspace.basis.iter().take(j + 1).collect();
-            let (w_orth, h_entries) = w.orthogonalize_cgs2(&basis_refs)?;
-            let mut h_col = krylov_workspace(j + 2, "hermitian_krylov_expm_multiply")?;
-            for h_ij in &h_entries {
-                h_col.push(any_scalar_to_complex(h_ij));
-            }
+            let (w_orth, mut h_col) = orthogonalize_hermitian_two_pass(
+                w,
+                &workspace.basis[..=j],
+                "hermitian_krylov_expm_multiply",
+            )?;
 
             let beta_next = w_orth.norm()?;
             h_col.push(Complex64::new(beta_next, 0.0));
@@ -2605,9 +2603,15 @@ where
 
             let w = apply_a(&v_basis[j])?;
 
-            let basis_refs: Vec<&T> = v_basis.iter().take(j + 1).collect();
-            let mut h_col = T::inner_products(&basis_refs, &w)?;
-            let mut w_orth = w.subtract_linear_combination(&basis_refs, &h_col)?;
+            let mut h_col: Vec<AnyScalar> = krylov_workspace(j + 2, "gmres_with_truncation")?;
+            let mut w_orth = w;
+
+            for v_i in v_basis.iter().take(j + 1) {
+                let h_ij = v_i.inner_product(&w_orth)?;
+                h_col.push(h_ij.clone());
+                let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
+                w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
+            }
 
             // Iterative reorthogonalization with truncation
             // Truncation can change the direction of w_orth, breaking orthogonality.
@@ -2623,25 +2627,19 @@ where
                 truncate(&mut w_orth)?;
                 let norm_after_truncate = w_orth.norm()?;
 
-                let corrections = T::inner_products(&basis_refs, &w_orth)?;
                 let mut max_correction = 0.0;
-                let mut active_basis: Vec<&T> = Vec::new();
-                let mut active_corrections: Vec<AnyScalar> = Vec::new();
-                for (i, (v_i, correction)) in v_basis.iter().zip(corrections).enumerate() {
+                for (i, v_i) in v_basis.iter().enumerate() {
+                    let correction = v_i.inner_product(&w_orth)?;
                     let correction_abs = correction.abs();
                     if correction_abs > max_correction {
                         max_correction = correction_abs;
                     }
                     if correction_abs > REORTH_THRESHOLD {
+                        let neg_correction = AnyScalar::new_real(0.0) - correction.clone();
+                        w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_correction)?;
                         // Update Hessenberg matrix entry to include correction
-                        h_col[i] = h_col[i].clone() + correction.clone();
-                        active_basis.push(v_i);
-                        active_corrections.push(correction);
+                        h_col[i] = h_col[i].clone() + correction;
                     }
-                }
-                if !active_basis.is_empty() {
-                    w_orth =
-                        w_orth.subtract_linear_combination(&active_basis, &active_corrections)?;
                 }
 
                 if options.verbose {
@@ -3395,6 +3393,42 @@ where
         residual_norm,
         converged,
     })
+}
+
+/// Orthogonalize `w` against `basis` for Hermitian Krylov solvers.
+///
+/// Uses an admitted dense CGS2 fast path when [`TensorVectorSpace::try_orthogonalize_cgs2_complex`]
+/// returns `Some`, and otherwise preserves the exact two-pass modified
+/// Gram-Schmidt (MGS2) fallback with `Complex64` projection accumulation.
+fn orthogonalize_hermitian_two_pass<T: TensorVectorSpace>(
+    w: T,
+    basis: &[T],
+    solver: &'static str,
+) -> Result<(T, Vec<Complex64>)> {
+    let basis_refs: Vec<&T> = basis.iter().collect();
+    if let Some((w_orth, mut h_col)) = w.try_orthogonalize_cgs2_complex(&basis_refs)? {
+        h_col.reserve_exact(1);
+        return Ok((w_orth, h_col));
+    }
+
+    let mut h_col = krylov_workspace(basis.len() + 1, solver)?;
+    let mut w_orth = w;
+
+    for v_i in basis {
+        let h_ij = v_i.inner_product(&w_orth)?;
+        h_col.push(any_scalar_to_complex(&h_ij));
+        let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
+        w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
+    }
+
+    for (i, v_i) in basis.iter().enumerate() {
+        let correction = v_i.inner_product(&w_orth)?;
+        h_col[i] += any_scalar_to_complex(&correction);
+        let neg_correction = AnyScalar::new_real(0.0) - correction;
+        w_orth = w_orth.axpby(AnyScalar::new_real(1.0), v_i, neg_correction)?;
+    }
+
+    Ok((w_orth, h_col))
 }
 
 fn combine_basis_with_coefficients<T>(basis: &[T], coefficients: &[Complex64]) -> Result<T>
