@@ -51,6 +51,7 @@ pub(super) fn prepare<'a>(
 
     let mut count = 0usize;
     let mut source_groups = vec![Vec::new(); projectors.len()];
+    let mut input_depths = vec![0usize; geometry.axes.len()];
     // Query only spectator metadata: indexing selected prefixes too would make
     // cell queries traverse irrelevant selected branches. Memberships are bounded
     // by the refined leaf budget and reused when images are initialized, avoiding
@@ -62,6 +63,11 @@ pub(super) fn prepare<'a>(
             geometry,
             coverage,
         )?;
+        for leaf in &leaves {
+            for (deepest, &(depth, _)) in input_depths.iter_mut().zip(leaf) {
+                *deepest = (*deepest).max(depth);
+            }
+        }
         count = checked_add(count, leaves.len())?;
         for (limit, maximum) in [("max_work_items", max_work_items), ("max_terms", max_terms)] {
             if count > maximum {
@@ -78,6 +84,7 @@ pub(super) fn prepare<'a>(
     }
     geometry.spectators = cells;
     geometry.source_groups = source_groups;
+    geometry.input_depths = input_depths;
     Ok(count)
 }
 

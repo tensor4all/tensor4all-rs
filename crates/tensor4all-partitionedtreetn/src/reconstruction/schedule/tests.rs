@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -593,4 +593,84 @@ fn split_pays_only_when_the_children_store_no_more() {
     // A region whose contributions were all dropped stores nothing.
     assert!(split_pays(0, 0));
     assert!(!split_pays(0, 1));
+}
+
+/// Leaves `(x depth, y depth, x prefix, y prefix)` of an uneven partition of the
+/// square, split on x and y in turn around the lower left corner.
+fn corner_refined_leaves(rounds: usize) -> Vec<InputKey> {
+    let mut leaves = Vec::new();
+    for depth in 1..=rounds {
+        // The x half away from the corner, then the y half away from it.
+        leaves.push(vec![(depth, 1), (depth - 1, 0)]);
+        leaves.push(vec![(depth, 0), (depth, 1)]);
+    }
+    leaves.push(vec![(rounds, 0), (rounds, 0)]);
+    leaves
+}
+
+/// Area covered by `leaves` and area of their bounding box, in units of `4^-bits`.
+fn covered_and_bounding_area(leaves: &[InputKey], bits: usize) -> (usize, usize) {
+    let span = |&(depth, value): &(usize, usize)| {
+        let width = 1usize << (bits - depth);
+        (value * width, (value + 1) * width)
+    };
+    let covered = leaves
+        .iter()
+        .map(|leaf| {
+            leaf.iter()
+                .map(|axis| 1usize << (bits - axis.0))
+                .product::<usize>()
+        })
+        .sum();
+    let bounding = (0..leaves[0].len())
+        .map(|axis| {
+            let low = leaves.iter().map(|leaf| span(&leaf[axis]).0).min().unwrap();
+            let high = leaves.iter().map(|leaf| span(&leaf[axis]).1).max().unwrap();
+            high - low
+        })
+        .product();
+    (covered, bounding)
+}
+
+#[test]
+fn uneven_input_leaves_merge_into_full_regions_only() {
+    let bits = 4;
+    let mut geometry = axis_lengths_geometry(&[bits, bits]);
+    geometry.input_depths = vec![bits, bits];
+    let leaves = corner_refined_leaves(bits);
+    let mut items: BTreeMap<InputKey, Vec<InputKey>> = leaves
+        .iter()
+        .map(|leaf| (leaf.clone(), vec![leaf.clone()]))
+        .collect();
+    assert_eq!(items.len(), leaves.len());
+    for level in 1..=bits {
+        let mut next: BTreeMap<InputKey, Vec<InputKey>> = BTreeMap::new();
+        for (key, members) in items {
+            next.entry(geometry.merged_input(&key, level))
+                .or_default()
+                .extend(members);
+        }
+        for members in next.values() {
+            let (covered, bounding) = covered_and_bounding_area(members, bits);
+            assert_eq!(covered, bounding, "level {level}: {members:?} has a hole");
+        }
+        items = next;
+    }
+    // Every leaf has reached the root.
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[&vec![(0, 0), (0, 0)]].len(), leaves.len());
+}
+
+#[test]
+fn merged_input_removes_one_bit_per_level_on_a_uniform_partition() {
+    let mut geometry = axis_lengths_geometry(&[4, 4]);
+    // The axes may have different depths; each one starts merging at level 1.
+    geometry.input_depths = vec![3, 2];
+    let mut key = vec![(3, 5), (2, 2)];
+    for level in 1..=4 {
+        let next = geometry.merged_input(&key, level);
+        assert_eq!(next, ScheduleGeometry::input_parent(&key));
+        key = next;
+    }
+    assert_eq!(key, vec![(0, 0), (0, 0)]);
 }
