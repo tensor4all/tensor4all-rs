@@ -13,7 +13,7 @@ use tensor4all_tensorbackend::{
 
 impl IdxTensor {
     /// A fast-path probe: never materialize, transfer, or detach a value.
-    fn dense_vector_slice<T: StorageScalar>(&self) -> Option<&[T]> {
+    pub(super) fn dense_vector_slice<T: StorageScalar>(&self) -> Option<&[T]> {
         if self.tracks_grad()
             || self.storage.storage_kind() != StorageKind::Dense
             || !self.has_unique_indices()
@@ -48,7 +48,7 @@ impl IdxTensor {
                 .all(|(a, b)| a == b && a.dim() == b.dim())
     }
 
-    fn compatible_vector_pair(&self, other: &Self) -> bool {
+    pub(super) fn compatible_vector_pair(&self, other: &Self) -> bool {
         // Preserve the runtime mismatch errors of the general path.
         self.same_ordered_indices(other)
             && match (self.eager_value(), other.eager_value()) {
@@ -90,7 +90,7 @@ impl IdxTensor {
     // Scale uses the payload's width, adding complexity when needed. Leave
     // changes of dtype, tracked coefficients, and coefficients that need
     // eager adoption to the existing route, preserving its error handling.
-    fn vector_coefficient<T: StorageScalar>(scalar: &AnyScalar) -> Option<T> {
+    pub(super) fn vector_coefficient<T: StorageScalar>(scalar: &AnyScalar) -> Option<T> {
         if scalar.tracks_grad() || (scalar.is_complex() && !T::IS_COMPLEX) {
             return None;
         }
@@ -98,7 +98,7 @@ impl IdxTensor {
         Some(T::from_widened_parts(scalar.real(), scalar.imag()))
     }
 
-    fn publish_vector<T: StorageScalar>(
+    pub(super) fn publish_vector<T: StorageScalar>(
         &self,
         indices: Vec<DynIndex>,
         values: Vec<T>,

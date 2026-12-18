@@ -637,12 +637,6 @@ fn regression_runtime_ownership_and_mixed_owned_unowned_operands() {
         .unwrap()
         .validate_context(&ctx2)
         .is_err());
-    let tracked_dot = dots[0].clone().enable_grad().unwrap();
-    tracked_dot
-        .as_tensor()
-        .unwrap()
-        .validate_context(&ctx1)
-        .unwrap();
 
     let (orth, proj) = b_ctx1.orthogonalize_cgs2(&[&a_ctx1]).unwrap();
     orth.validate_context(&ctx1).unwrap();
@@ -659,6 +653,12 @@ fn regression_runtime_ownership_and_mixed_owned_unowned_operands() {
     .unwrap();
     lc.validate_context(&ctx1).unwrap();
     assert_eq!(lc.to_vec::<f64>().unwrap(), vec![-1.0, 0.0]);
+
+    let sub = b_ctx1
+        .subtract_linear_combination(&[&a_ctx1], &[AnyScalar::new_real(2.0)])
+        .unwrap();
+    sub.validate_context(&ctx1).unwrap();
+    assert_eq!(sub.to_vec::<f64>().unwrap(), vec![1.0, 0.0]);
 
     let (orth_c64, _) = b_ctx1
         .try_orthogonalize_cgs2_complex(&[&a_ctx1])
@@ -956,7 +956,6 @@ fn regression_generic_mgs2_fallback_and_nearly_dependent_dense_solver() {
     // Finding 6c: `f32` `try_orthogonalize_cgs2_complex` accumulates Pass 1 + Pass 2
     // projections in `Complex64` rather than truncating the sum in `f32`.
     let i2 = DynIndex::new_dyn(2);
-    let e0_f32 = IdxTensor::from_dense(vec![i2.clone()], vec![1.0_f32, 0.0]).unwrap();
     // Construct a slightly non-unit vector in f32 so pass 2 produces a small nonzero
     // correction below f32 ULP of pass 1, verifying Complex64 keeps the low-order bits.
     let v_f32 =
@@ -978,7 +977,6 @@ fn regression_generic_mgs2_fallback_and_nearly_dependent_dense_solver() {
     let expected_sum =
         Complex64::new(pass1_dot.real(), 0.0) + Complex64::new(pass2_dot.real(), 0.0);
     assert!((h_c64[0] - expected_sum).norm() <= 1.0e-3 * expected_sum.norm().max(1.0));
-    let _ = e0_f32;
 }
 
 #[test]
@@ -1048,6 +1046,58 @@ fn block_ops_fallback_branches_ad_permutations_structured_mixed_dtypes_and_alias
         .try_orthogonalize_cgs2_complex(&[&sq_01])
         .unwrap()
         .is_none());
+
+    // Genuine strided/non-contiguous view via `permute(&[1, 0])` falls back cleanly.
+    let strided_view = a_rc.permute(&[1, 0]).unwrap();
+    assert!(strided_view
+        .try_orthogonalize_cgs2_complex(&[&strided_view])
+        .unwrap()
+        .is_none());
+    let strided_dots = IdxTensor::inner_products(&[&strided_view], &strided_view).unwrap();
+    assert!((strided_dots[0].real() - 91.0).abs() < 1.0e-12);
+    let strided_sub = a_rc
+        .subtract_linear_combination(&[&strided_view], &[AnyScalar::new_real(1.0)])
+        .unwrap();
+    assert!(strided_sub.maxabs().unwrap() < 1.0e-12);
+
+    // Nonfinite inner-product operands fall back to general contraction semantics.
+    let nonfinite = IdxTensor::from_dense(
+        vec![DynIndex::new_dyn(2)],
+        vec![
+            Complex64::new(f64::INFINITY, 2.0),
+            Complex64::new(1.0, f64::NAN),
+        ],
+    )
+    .unwrap();
+    assert!(nonfinite
+        .try_orthogonalize_cgs2_complex(&[&nonfinite])
+        .unwrap()
+        .is_none());
+    let nf_dot = IdxTensor::inner_products(&[&nonfinite], &nonfinite).unwrap()[0].clone();
+    let nf_ref = nonfinite.inner_product(&nonfinite).unwrap();
+    assert_eq!(nf_dot.real().is_nan(), nf_ref.real().is_nan());
+    assert_eq!(nf_dot.imag().is_nan(), nf_ref.imag().is_nan());
+
+    // Runtime-free coefficient (`AnyScalar::from_published` with compact rank-0 tensor)
+    // falls back cleanly through general adoption.
+    let unowned_coeff = || {
+        AnyScalar::from_published(
+            2.0_f64,
+            IdxTensor::from_dense_compact(vec![], vec![2.0_f64]).unwrap(),
+        )
+    };
+    let lc_unowned = IdxTensor::linear_combination(&[&sq_01], &[unowned_coeff()]).unwrap();
+    assert_eq!(
+        lc_unowned.to_vec::<f64>().unwrap(),
+        vec![2.0, 4.0, 6.0, 8.0]
+    );
+    let sub_unowned = sq_01
+        .subtract_linear_combination(&[&sq_01], &[unowned_coeff()])
+        .unwrap();
+    assert_eq!(
+        sub_unowned.to_vec::<f64>().unwrap(),
+        vec![-1.0, -2.0, -3.0, -4.0]
+    );
 
     // 3. Diagonal / structured (`Compact`) storage falls back cleanly.
     let diag_t = IdxTensor::from_diag(vec![s0.clone(), s1.clone()], vec![1.0_f64, 2.0]).unwrap();

@@ -5,67 +5,50 @@
 //! [`TensorVectorSpace::subtract_linear_combination`],
 //! [`TensorVectorSpace::orthogonalize_cgs2`], and
 //! [`TensorVectorSpace::try_orthogonalize_cgs2_complex`] with portable L1-tiled
-//! passes over borrowed host-contiguous payloads when all operands are dense,
-//! untracked, have unique indices with matching per-axis dimensions and order,
-//! homogeneous floating dtype, and homogeneous storage ownership (either all
-//! runtime-free `Materialized` or all `Eager` in the same `EagerRuntime`).
+//! passes over borrowed host-contiguous payloads, reusing the dense admission,
+//! runtime-ownership, coefficient, and publication guards from `vector_ops`.
 //!
 //! Any operand outside that fast path (tracked AD tensors/scalars, structured
 //! or diagonal storage, non-contiguous or device-resident payloads, permuted
 //! indices, duplicate indices, mismatched per-axis dimensions, mixed dtypes,
-//! mixed `Materialized`/`Eager` or distinct eager runtimes, or deferred errors)
-//! delegates to the generic per-vector path so validation, AD metadata,
-//! ownership, and error semantics stay identical.
+//! mixed storage ownership or distinct eager runtimes, nonfinite inner
+//! products, or deferred errors) delegates to the generic per-vector path so
+//! validation, AD metadata, precision, ownership, and error semantics stay
+//! identical.
 
-use super::{IdxTensor, IdxTensorError, IdxTensorStorage};
+use super::{IdxTensor, IdxTensorError};
 use crate::any_scalar::AnyScalar;
-use crate::defaults::DynIndex;
-use crate::index_like::IndexLike;
 use num_complex::{Complex32, Complex64};
-use std::sync::Arc;
-use tenferro::{DType, TensorRead};
-use tenferro_ad::EagerRuntime;
-use tensor4all_tensorbackend::{
-    dense_native_tensor_from_col_major_owned, ScalarTensorElement, Storage, StorageKind,
-    StorageScalar, TensorElement,
-};
+use num_traits::Zero;
+use tenferro::DType;
+use tensor4all_tensorbackend::{ScalarTensorElement, StorageScalar};
 
 /// Tile length (in elements) chosen so a single `Complex64` tile (16 KiB)
 /// remains resident in L1 data cache while sweeping across basis vectors.
 const BLOCK_TILE_LEN: usize = 1024;
 
-// Keep `Eager(TensorRead<'a>)` inline so a single `Vec<DenseSliceGuard<'a>>`
-// allocation holds all basis guards instead of boxing each `TensorRead` separately.
-#[allow(clippy::large_enum_variant)]
-enum DenseSliceGuard<'a> {
-    Materialized(&'a Storage),
-    Eager(TensorRead<'a>),
-}
-
-#[derive(Clone)]
-enum DenseOwnership {
-    Materialized,
-    Eager(Arc<EagerRuntime>),
-}
-
-trait BlockScalar: Copy + ScalarTensorElement + TensorElement + StorageScalar {
-    fn zero_val() -> Self;
+trait BlockScalar: Copy + ScalarTensorElement + StorageScalar {
     fn add_val(self, rhs: Self) -> Self;
     fn neg_val(self) -> Self;
     /// Compute `acc + conj(lhs) * rhs` with exact product grouping.
     fn mul_add_conj(acc: Self, lhs: Self, rhs: Self) -> Self;
     /// Compute `acc + coeff * val` with exact product grouping.
     fn mul_add(acc: Self, coeff: Self, val: Self) -> Self;
-    fn from_any_scalar(scalar: &AnyScalar) -> Self;
-    fn to_complex64(self) -> Complex64;
+
+    #[inline(always)]
+    fn is_finite_scalar(self) -> bool {
+        let (re, im) = self.widened_parts();
+        re.is_finite() && im.is_finite()
+    }
+
+    #[inline(always)]
+    fn to_complex64(self) -> Complex64 {
+        let (re, im) = self.widened_parts();
+        Complex64::new(re, im)
+    }
 }
 
 impl BlockScalar for f32 {
-    #[inline(always)]
-    fn zero_val() -> Self {
-        0.0
-    }
-
     #[inline(always)]
     fn add_val(self, rhs: Self) -> Self {
         self + rhs
@@ -84,26 +67,11 @@ impl BlockScalar for f32 {
     #[inline(always)]
     fn mul_add(acc: Self, coeff: Self, val: Self) -> Self {
         acc + (coeff * val)
-    }
-
-    #[inline(always)]
-    fn from_any_scalar(scalar: &AnyScalar) -> Self {
-        scalar.real() as f32
-    }
-
-    #[inline(always)]
-    fn to_complex64(self) -> Complex64 {
-        Complex64::new(f64::from(self), 0.0)
     }
 }
 
 impl BlockScalar for f64 {
     #[inline(always)]
-    fn zero_val() -> Self {
-        0.0
-    }
-
-    #[inline(always)]
     fn add_val(self, rhs: Self) -> Self {
         self + rhs
     }
@@ -122,24 +90,9 @@ impl BlockScalar for f64 {
     fn mul_add(acc: Self, coeff: Self, val: Self) -> Self {
         acc + (coeff * val)
     }
-
-    #[inline(always)]
-    fn from_any_scalar(scalar: &AnyScalar) -> Self {
-        scalar.real()
-    }
-
-    #[inline(always)]
-    fn to_complex64(self) -> Complex64 {
-        Complex64::new(self, 0.0)
-    }
 }
 
 impl BlockScalar for Complex32 {
-    #[inline(always)]
-    fn zero_val() -> Self {
-        Complex32::new(0.0, 0.0)
-    }
-
     #[inline(always)]
     fn add_val(self, rhs: Self) -> Self {
         Complex32::new(self.re + rhs.re, self.im + rhs.im)
@@ -165,24 +118,9 @@ impl BlockScalar for Complex32 {
             acc.im + (coeff.re * val.im + coeff.im * val.re),
         )
     }
-
-    #[inline(always)]
-    fn from_any_scalar(scalar: &AnyScalar) -> Self {
-        Complex32::new(scalar.real() as f32, scalar.imag() as f32)
-    }
-
-    #[inline(always)]
-    fn to_complex64(self) -> Complex64 {
-        Complex64::new(f64::from(self.re), f64::from(self.im))
-    }
 }
 
 impl BlockScalar for Complex64 {
-    #[inline(always)]
-    fn zero_val() -> Self {
-        Complex64::new(0.0, 0.0)
-    }
-
     #[inline(always)]
     fn add_val(self, rhs: Self) -> Self {
         Complex64::new(self.re + rhs.re, self.im + rhs.im)
@@ -207,16 +145,6 @@ impl BlockScalar for Complex64 {
             acc.re + (coeff.re * val.re - coeff.im * val.im),
             acc.im + (coeff.re * val.im + coeff.im * val.re),
         )
-    }
-
-    #[inline(always)]
-    fn from_any_scalar(scalar: &AnyScalar) -> Self {
-        Complex64::new(scalar.real(), scalar.imag())
-    }
-
-    #[inline(always)]
-    fn to_complex64(self) -> Complex64 {
-        self
     }
 }
 
@@ -258,184 +186,59 @@ impl RealToComplexScalar for f64 {
     }
 }
 
-fn checked_dense_len(tensor: &IdxTensor) -> Option<usize> {
-    tensor
-        .indices
-        .iter()
-        .try_fold(1usize, |acc, idx| acc.checked_mul(idx.dim()))
-}
-
-fn indices_match_with_dims(lhs: &[DynIndex], rhs: &[DynIndex]) -> bool {
-    lhs.len() == rhs.len()
-        && lhs
-            .iter()
-            .zip(rhs.iter())
-            .all(|(a, b)| a == b && a.dim() == b.dim())
-}
-
-fn payload_dims_match_indices(payload_dims: &[usize], indices: &[DynIndex]) -> bool {
-    payload_dims.len() == indices.len()
-        && payload_dims
-            .iter()
-            .zip(indices.iter())
-            .all(|(&pdim, idx)| pdim == idx.dim())
-}
-
-fn try_dense_guard(
-    tensor: &IdxTensor,
-) -> Option<(DenseSliceGuard<'_>, DenseOwnership, DType, usize)> {
-    if tensor.storage.deferred_error().is_some() || tensor.tracks_grad() {
-        return None;
-    }
-    let expected_len = checked_dense_len(tensor)?;
-    match &tensor.storage {
-        IdxTensorStorage::Materialized(storage) => {
-            if storage.storage_kind() != StorageKind::Dense
-                || !payload_dims_match_indices(storage.payload_dims(), &tensor.indices)
-            {
-                return None;
-            }
-            let dtype = storage.dtype();
-            if !matches!(dtype, DType::F32 | DType::F64 | DType::C32 | DType::C64) {
-                return None;
-            }
-            Some((
-                DenseSliceGuard::Materialized(storage),
-                DenseOwnership::Materialized,
-                dtype,
-                expected_len,
-            ))
-        }
-        IdxTensorStorage::Eager {
-            inner,
-            axis_classes,
-        } => {
-            if inner.tracks_grad()
-                || !axis_classes.iter().copied().eq(0..tensor.indices.len())
-                || !payload_dims_match_indices(inner.shape(), &tensor.indices)
-            {
-                return None;
-            }
-            let dtype = inner.dtype();
-            if !matches!(dtype, DType::F32 | DType::F64 | DType::C32 | DType::C64) {
-                return None;
-            }
-            Some((
-                DenseSliceGuard::Eager(inner.tensor_read()),
-                DenseOwnership::Eager(Arc::clone(inner.runtime())),
-                dtype,
-                expected_len,
-            ))
-        }
-        IdxTensorStorage::Compact(_) | IdxTensorStorage::Deferred { .. } => None,
-    }
-}
-
-fn ownership_matches(lhs: &DenseOwnership, rhs: &DenseOwnership) -> bool {
-    match (lhs, rhs) {
-        (DenseOwnership::Materialized, DenseOwnership::Materialized) => true,
-        (DenseOwnership::Eager(a), DenseOwnership::Eager(b)) => Arc::ptr_eq(a, b),
-        _ => false,
-    }
-}
-
-fn extract_slice<'a, T: BlockScalar>(
-    guard: &'a DenseSliceGuard<'a>,
-    expected_len: usize,
-) -> Option<&'a [T]> {
-    let slice = match guard {
-        DenseSliceGuard::Materialized(storage) => {
-            <T as StorageScalar>::payload_view(storage).ok().flatten()?
-        }
-        DenseSliceGuard::Eager(read) => read.as_slice::<T>().ok()?,
-    };
-    (slice.len() == expected_len).then_some(slice)
-}
-
-fn can_use_fast_scalars(coefficients: &[AnyScalar]) -> bool {
-    for scalar in coefficients {
-        if scalar.tracks_grad() {
-            return false;
-        }
-        #[cfg(feature = "global-defaults")]
-        if scalar.as_tensor().is_err() {
-            return false;
-        }
-    }
-    true
-}
-
-fn all_scalars_in_f32_range(coefficients: &[AnyScalar]) -> bool {
-    coefficients
-        .iter()
-        .all(AnyScalar::is_in_single_precision_range)
-}
-
-fn collect_matching_guards<'a>(
+/// Borrow matching dense host slices for `reference` and `others` using the
+/// pairwise index, payload-shape, uniqueness, and runtime-ownership checks
+/// from `vector_ops`.
+///
+/// When `require_eager_storage` is true, runtime-free `Materialized` operands
+/// are excluded so compact storage retains `Storage::axpby`'s widened
+/// arithmetic and ownership rules (matching `try_dense_axpby`).
+fn collect_dense_slices<'a, T: BlockScalar>(
     reference: &'a IdxTensor,
     others: &[&'a IdxTensor],
-) -> Option<(
-    DenseSliceGuard<'a>,
-    Vec<DenseSliceGuard<'a>>,
-    DenseOwnership,
-    DType,
-    usize,
-)> {
-    // Reject repeated indices (e.g. `[i, i]` produced by `replaceind`) before
-    // admitting any tensor to the batched dense fast path.
-    if !IdxTensor::indices_are_unique(&reference.indices) {
+    require_eager_storage: bool,
+) -> Option<(&'a [T], Vec<&'a [T]>)> {
+    if require_eager_storage && reference.storage.eager().is_none() {
         return None;
     }
-    let (ref_guard, ref_ownership, dtype, expected_len) = try_dense_guard(reference)?;
-    let mut other_guards = Vec::with_capacity(others.len());
+    let ref_slice = reference.dense_vector_slice::<T>()?;
+    let mut other_slices = Vec::with_capacity(others.len());
     for &tensor in others {
-        if !indices_match_with_dims(&tensor.indices, &reference.indices) {
+        if require_eager_storage && tensor.storage.eager().is_none() {
             return None;
         }
-        let (guard, other_ownership, other_dtype, other_len) = try_dense_guard(tensor)?;
-        if other_dtype != dtype
-            || other_len != expected_len
-            || !ownership_matches(&ref_ownership, &other_ownership)
-        {
+        if !reference.compatible_vector_pair(tensor) {
             return None;
         }
-        other_guards.push(guard);
+        let slice = tensor.dense_vector_slice::<T>()?;
+        if slice.len() != ref_slice.len() {
+            return None;
+        }
+        other_slices.push(slice);
     }
-    Some((ref_guard, other_guards, ref_ownership, dtype, expected_len))
+    Some((ref_slice, other_slices))
 }
 
-fn publish_dense_tensor<T: TensorElement + StorageScalar>(
-    ownership: &DenseOwnership,
-    indices: Vec<DynIndex>,
-    data: Vec<T>,
-) -> std::result::Result<IdxTensor, IdxTensorError> {
-    match ownership {
-        DenseOwnership::Materialized => IdxTensor::from_host_dense(indices, data),
-        DenseOwnership::Eager(runtime) => {
-            let dims = IdxTensor::expected_dims_from_indices(&indices);
-            IdxTensor::validate_indices(&indices)?;
-            IdxTensor::validate_dense_payload_len(data.len(), &dims)?;
-            let native = dense_native_tensor_from_col_major_owned(data, &dims)?;
-            IdxTensor::from_inner(
-                indices,
-                IdxTensor::untracked_inner(native, Arc::clone(runtime))?,
-            )
-            .map_err(IdxTensorError::from)
-        }
+fn collect_coefficients<T: BlockScalar>(coefficients: &[AnyScalar]) -> Option<Vec<T>> {
+    let mut out = Vec::with_capacity(coefficients.len());
+    for scalar in coefficients {
+        out.push(IdxTensor::vector_coefficient::<T>(scalar)?);
     }
+    Some(out)
 }
 
 fn publish_scalar<T: BlockScalar>(
-    ownership: &DenseOwnership,
+    template: &IdxTensor,
     value: T,
 ) -> std::result::Result<AnyScalar, IdxTensorError> {
-    let rank0 = publish_dense_tensor(ownership, Vec::new(), vec![value])?;
-    Ok(AnyScalar::from_published(value, rank0))
+    template
+        .publish_vector(Vec::new(), vec![value])
+        .map(|tensor| AnyScalar::from_published(value, tensor))
 }
 
 #[inline(always)]
 fn dot_conj_single<T: BlockScalar>(a: &[T], b: &[T]) -> T {
-    let mut acc = [T::zero_val(); 4];
+    let mut acc = [T::zero(); 4];
     let (a_chunks, a_rem) = a.as_chunks::<4>();
     let (b_chunks, b_rem) = b.as_chunks::<4>();
     // contraction-kernel-ok: operates on separate borrowed basis-vector slices without packing into a dense matrix copy.
@@ -444,7 +247,7 @@ fn dot_conj_single<T: BlockScalar>(a: &[T], b: &[T]) -> T {
             acc[lane] = T::mul_add_conj(acc[lane], ac[lane], bc[lane]);
         }
     }
-    let mut rem = T::zero_val();
+    let mut rem = T::zero();
     for (&av, &bv) in a_rem.iter().zip(b_rem.iter()) {
         rem = T::mul_add_conj(rem, av, bv);
     }
@@ -459,7 +262,7 @@ fn dot_conj_single<T: BlockScalar>(a: &[T], b: &[T]) -> T {
 fn inner_products_tiled<T: BlockScalar>(basis: &[&[T]], vector: &[T]) -> Vec<T> {
     let m = basis.len();
     let n = vector.len();
-    let mut out = vec![T::zero_val(); m];
+    let mut out = vec![T::zero(); m];
     if m == 0 || n == 0 {
         return out;
     }
@@ -475,10 +278,10 @@ fn inner_products_tiled<T: BlockScalar>(basis: &[&[T]], vector: &[T]) -> Vec<T> 
             let s1 = &basis[col + 1][tile_start..tile_end];
             let s2 = &basis[col + 2][tile_start..tile_end];
             let s3 = &basis[col + 3][tile_start..tile_end];
-            let mut a0 = [T::zero_val(); 4];
-            let mut a1 = [T::zero_val(); 4];
-            let mut a2 = [T::zero_val(); 4];
-            let mut a3 = [T::zero_val(); 4];
+            let mut a0 = [T::zero(); 4];
+            let mut a1 = [T::zero(); 4];
+            let mut a2 = [T::zero(); 4];
+            let mut a3 = [T::zero(); 4];
             let (w_chunks, w_rem) = w_tile.as_chunks::<4>();
             let (s0_chunks, s0_rem) = s0.as_chunks::<4>();
             let (s1_chunks, s1_rem) = s1.as_chunks::<4>();
@@ -688,88 +491,6 @@ fn axpy_many_real_to_complex_tiled<R: RealToComplexScalar, const SUBTRACT: bool>
     }
 }
 
-/// Widened `f64` accumulation for compact `Materialized` `f32` payloads so
-/// wide `AnyScalar` coefficients match `Storage::axpby`'s precision contract.
-fn axpy_many_f32_widened<const SUBTRACT: bool>(
-    initial: Option<&[f32]>,
-    basis: &[&[f32]],
-    coefficients: &[AnyScalar],
-    len: usize,
-) -> Vec<f32> {
-    let mut acc: Vec<f64> = match initial {
-        Some(slice) => slice.iter().map(|&x| f64::from(x)).collect(),
-        None => vec![0.0_f64; len],
-    };
-    for (&col_slice, scalar) in basis.iter().zip(coefficients.iter()) {
-        let c = if SUBTRACT {
-            -scalar.real()
-        } else {
-            scalar.real()
-        };
-        for (ok, &vk) in acc.iter_mut().zip(col_slice.iter()) {
-            *ok += c * f64::from(vk);
-        }
-    }
-    acc.into_iter().map(|x| x as f32).collect()
-}
-
-/// Widened `Complex64` accumulation for compact `Materialized` `f32` payloads
-/// promoted to `Complex32` by complex coefficients.
-fn axpy_many_f32_to_c32_widened<const SUBTRACT: bool>(
-    initial: Option<&[f32]>,
-    basis: &[&[f32]],
-    coefficients: &[AnyScalar],
-    len: usize,
-) -> Vec<Complex32> {
-    let mut acc: Vec<Complex64> = match initial {
-        Some(slice) => slice
-            .iter()
-            .map(|&x| Complex64::new(f64::from(x), 0.0))
-            .collect(),
-        None => vec![Complex64::new(0.0, 0.0); len],
-    };
-    for (&col_slice, scalar) in basis.iter().zip(coefficients.iter()) {
-        let c = Complex64::new(scalar.real(), scalar.imag());
-        let c = if SUBTRACT { -c } else { c };
-        for (ok, &vk) in acc.iter_mut().zip(col_slice.iter()) {
-            let v = f64::from(vk);
-            ok.re += c.re * v;
-            ok.im += c.im * v;
-        }
-    }
-    acc.into_iter()
-        .map(|z| Complex32::new(z.re as f32, z.im as f32))
-        .collect()
-}
-
-/// Widened `Complex64` accumulation for compact `Materialized` `Complex32`
-/// payloads so wide `AnyScalar` coefficients match `Storage::axpby`.
-fn axpy_many_c32_widened<const SUBTRACT: bool>(
-    initial: Option<&[Complex32]>,
-    basis: &[&[Complex32]],
-    coefficients: &[AnyScalar],
-    len: usize,
-) -> Vec<Complex32> {
-    let mut acc: Vec<Complex64> = match initial {
-        Some(slice) => slice
-            .iter()
-            .map(|&z| Complex64::new(f64::from(z.re), f64::from(z.im)))
-            .collect(),
-        None => vec![Complex64::new(0.0, 0.0); len],
-    };
-    for (&col_slice, scalar) in basis.iter().zip(coefficients.iter()) {
-        let c = Complex64::new(scalar.real(), scalar.imag());
-        let c = if SUBTRACT { -c } else { c };
-        for (ok, &vk) in acc.iter_mut().zip(col_slice.iter()) {
-            let v = Complex64::new(f64::from(vk.re), f64::from(vk.im));
-            *ok = Complex64::mul_add(*ok, c, v);
-        }
-    }
-    acc.into_iter()
-        .map(|z| Complex32::new(z.re as f32, z.im as f32))
-        .collect()
-}
-
 fn cgs2_in_place_tiled<T: BlockScalar>(w: &mut [T], basis: &[&[T]]) -> (Vec<T>, Vec<T>) {
     let h1 = inner_products_tiled(basis, w);
     axpy_many_in_place_tiled::<T, true>(w, basis, &h1);
@@ -779,20 +500,19 @@ fn cgs2_in_place_tiled<T: BlockScalar>(w: &mut [T], basis: &[&[T]]) -> (Vec<T>, 
 }
 
 fn inner_products_typed<T: BlockScalar>(
-    ownership: &DenseOwnership,
-    basis_guards: &[DenseSliceGuard<'_>],
-    vec_guard: &DenseSliceGuard<'_>,
-    expected_len: usize,
+    basis: &[&IdxTensor],
+    vector: &IdxTensor,
 ) -> Option<std::result::Result<Vec<AnyScalar>, IdxTensorError>> {
-    let w_slice = extract_slice::<T>(vec_guard, expected_len)?;
-    let mut basis_slices = Vec::with_capacity(basis_guards.len());
-    for guard in basis_guards {
-        basis_slices.push(extract_slice::<T>(guard, expected_len)?);
-    }
+    let (w_slice, basis_slices) = collect_dense_slices::<T>(vector, basis, false)?;
     let dots = inner_products_tiled(&basis_slices, w_slice);
+    // Leave overflow and nonfinite arithmetic to the original contraction
+    // kernel, matching `try_dense_inner_product`.
+    if !dots.iter().all(|&dot| dot.is_finite_scalar()) {
+        return None;
+    }
     let mut scalars = Vec::with_capacity(dots.len());
     for dot in dots {
-        match publish_scalar(ownership, dot) {
+        match publish_scalar(vector, dot) {
             Ok(scalar) => scalars.push(scalar),
             Err(err) => return Some(Err(err)),
         }
@@ -801,108 +521,89 @@ fn inner_products_typed<T: BlockScalar>(
 }
 
 fn linear_combination_same_dtype<T: BlockScalar>(
-    ownership: &DenseOwnership,
-    indices: &[DynIndex],
-    guards: &[DenseSliceGuard<'_>],
+    first: &IdxTensor,
+    rest: &[&IdxTensor],
     coefficients: &[AnyScalar],
-    expected_len: usize,
 ) -> Option<std::result::Result<IdxTensor, IdxTensorError>> {
-    let mut slices = Vec::with_capacity(guards.len());
-    for guard in guards {
-        slices.push(extract_slice::<T>(guard, expected_len)?);
-    }
-    let coeffs: Vec<T> = coefficients.iter().map(T::from_any_scalar).collect();
-    let mut out = vec![T::zero_val(); expected_len];
+    let (first_slice, rest_slices) = collect_dense_slices::<T>(first, rest, true)?;
+    let coeffs = collect_coefficients::<T>(coefficients)?;
+    let mut slices = Vec::with_capacity(1 + rest_slices.len());
+    slices.push(first_slice);
+    slices.extend(rest_slices);
+    let mut out = vec![T::zero(); first_slice.len()];
     axpy_many_in_place_tiled::<T, false>(&mut out, &slices, &coeffs);
-    Some(publish_dense_tensor(ownership, indices.to_vec(), out))
+    Some(first.publish_vector(first.indices.clone(), out))
 }
 
 fn linear_combination_real_to_complex<R: RealToComplexScalar>(
-    ownership: &DenseOwnership,
-    indices: &[DynIndex],
-    guards: &[DenseSliceGuard<'_>],
+    first: &IdxTensor,
+    rest: &[&IdxTensor],
     coefficients: &[AnyScalar],
-    expected_len: usize,
 ) -> Option<std::result::Result<IdxTensor, IdxTensorError>> {
-    let mut slices = Vec::with_capacity(guards.len());
-    for guard in guards {
-        slices.push(extract_slice::<R>(guard, expected_len)?);
-    }
-    let coeffs: Vec<R::PromotedComplex> = coefficients
-        .iter()
-        .map(R::PromotedComplex::from_any_scalar)
-        .collect();
-    let mut out = vec![R::PromotedComplex::zero_val(); expected_len];
+    let (first_slice, rest_slices) = collect_dense_slices::<R>(first, rest, true)?;
+    let coeffs = collect_coefficients::<R::PromotedComplex>(coefficients)?;
+    let mut slices = Vec::with_capacity(1 + rest_slices.len());
+    slices.push(first_slice);
+    slices.extend(rest_slices);
+    let mut out = vec![R::PromotedComplex::zero(); first_slice.len()];
     axpy_many_real_to_complex_tiled::<R, false>(&mut out, &slices, &coeffs);
-    Some(publish_dense_tensor(ownership, indices.to_vec(), out))
+    Some(first.publish_vector(first.indices.clone(), out))
 }
 
 fn subtract_linear_combination_same_dtype<T: BlockScalar>(
-    ownership: &DenseOwnership,
-    indices: &[DynIndex],
-    self_guard: &DenseSliceGuard<'_>,
-    basis_guards: &[DenseSliceGuard<'_>],
+    base: &IdxTensor,
+    vectors: &[&IdxTensor],
     coefficients: &[AnyScalar],
-    expected_len: usize,
 ) -> Option<std::result::Result<IdxTensor, IdxTensorError>> {
-    let self_slice = extract_slice::<T>(self_guard, expected_len)?;
-    let mut basis_slices = Vec::with_capacity(basis_guards.len());
-    for guard in basis_guards {
-        basis_slices.push(extract_slice::<T>(guard, expected_len)?);
-    }
-    let coeffs: Vec<T> = coefficients.iter().map(T::from_any_scalar).collect();
+    let (self_slice, basis_slices) = collect_dense_slices::<T>(base, vectors, true)?;
+    let coeffs = collect_coefficients::<T>(coefficients)?;
     let mut out = self_slice.to_vec();
     axpy_many_in_place_tiled::<T, true>(&mut out, &basis_slices, &coeffs);
-    Some(publish_dense_tensor(ownership, indices.to_vec(), out))
+    Some(base.publish_vector(base.indices.clone(), out))
 }
 
 fn subtract_linear_combination_real_to_complex<R: RealToComplexScalar>(
-    ownership: &DenseOwnership,
-    indices: &[DynIndex],
-    self_guard: &DenseSliceGuard<'_>,
-    basis_guards: &[DenseSliceGuard<'_>],
+    base: &IdxTensor,
+    vectors: &[&IdxTensor],
     coefficients: &[AnyScalar],
-    expected_len: usize,
 ) -> Option<std::result::Result<IdxTensor, IdxTensorError>> {
-    let self_slice = extract_slice::<R>(self_guard, expected_len)?;
-    let mut basis_slices = Vec::with_capacity(basis_guards.len());
-    for guard in basis_guards {
-        basis_slices.push(extract_slice::<R>(guard, expected_len)?);
-    }
-    let coeffs: Vec<R::PromotedComplex> = coefficients
-        .iter()
-        .map(R::PromotedComplex::from_any_scalar)
-        .collect();
+    let (self_slice, basis_slices) = collect_dense_slices::<R>(base, vectors, true)?;
+    let coeffs = collect_coefficients::<R::PromotedComplex>(coefficients)?;
     let mut out: Vec<R::PromotedComplex> = self_slice
         .iter()
         .copied()
         .map(R::to_promoted_complex)
         .collect();
     axpy_many_real_to_complex_tiled::<R, true>(&mut out, &basis_slices, &coeffs);
-    Some(publish_dense_tensor(ownership, indices.to_vec(), out))
+    Some(base.publish_vector(base.indices.clone(), out))
 }
 
 fn orthogonalize_cgs2_typed<T: BlockScalar>(
-    ownership: &DenseOwnership,
-    indices: &[DynIndex],
-    self_guard: &DenseSliceGuard<'_>,
-    basis_guards: &[DenseSliceGuard<'_>],
-    expected_len: usize,
+    base: &IdxTensor,
+    basis: &[&IdxTensor],
 ) -> Option<std::result::Result<(IdxTensor, Vec<AnyScalar>), IdxTensorError>> {
-    let self_slice = extract_slice::<T>(self_guard, expected_len)?;
-    let mut basis_slices = Vec::with_capacity(basis_guards.len());
-    for guard in basis_guards {
-        basis_slices.push(extract_slice::<T>(guard, expected_len)?);
-    }
+    let (self_slice, basis_slices) = collect_dense_slices::<T>(base, basis, true)?;
     let mut out = self_slice.to_vec();
     let (h1, h2) = cgs2_in_place_tiled(&mut out, &basis_slices);
-    let residual = match publish_dense_tensor(ownership, indices.to_vec(), out) {
+    let sums: Vec<T> = h1
+        .into_iter()
+        .zip(h2)
+        .map(|(p1, p2)| {
+            if p1.is_finite_scalar() && p2.is_finite_scalar() {
+                let sum = T::add_val(p1, p2);
+                sum.is_finite_scalar().then_some(sum)
+            } else {
+                None
+            }
+        })
+        .collect::<Option<Vec<T>>>()?;
+    let residual = match base.publish_vector(base.indices.clone(), out) {
         Ok(tensor) => tensor,
         Err(err) => return Some(Err(err)),
     };
-    let mut scalars = Vec::with_capacity(h1.len());
-    for (p1, p2) in h1.into_iter().zip(h2) {
-        match publish_scalar(ownership, T::add_val(p1, p2)) {
+    let mut scalars = Vec::with_capacity(sums.len());
+    for sum in sums {
+        match publish_scalar(base, sum) {
             Ok(scalar) => scalars.push(scalar),
             Err(err) => return Some(Err(err)),
         }
@@ -911,30 +612,30 @@ fn orthogonalize_cgs2_typed<T: BlockScalar>(
 }
 
 fn orthogonalize_cgs2_complex_typed<T: BlockScalar>(
-    ownership: &DenseOwnership,
-    indices: &[DynIndex],
-    self_guard: &DenseSliceGuard<'_>,
-    basis_guards: &[DenseSliceGuard<'_>],
-    expected_len: usize,
+    base: &IdxTensor,
+    basis: &[&IdxTensor],
 ) -> Option<std::result::Result<(IdxTensor, Vec<Complex64>), IdxTensorError>> {
-    let self_slice = extract_slice::<T>(self_guard, expected_len)?;
-    let mut basis_slices = Vec::with_capacity(basis_guards.len());
-    for guard in basis_guards {
-        basis_slices.push(extract_slice::<T>(guard, expected_len)?);
-    }
+    let (self_slice, basis_slices) = collect_dense_slices::<T>(base, basis, true)?;
     let mut out = self_slice.to_vec();
     let (h1, h2) = cgs2_in_place_tiled(&mut out, &basis_slices);
-    let residual = match publish_dense_tensor(ownership, indices.to_vec(), out) {
-        Ok(tensor) => tensor,
-        Err(err) => return Some(Err(err)),
-    };
     // Widen each pass's projection to `Complex64` before summing, matching the
     // Hermitian Krylov projected-column accumulation on `main`.
     let projections: Vec<Complex64> = h1
         .into_iter()
         .zip(h2)
-        .map(|(p1, p2)| p1.to_complex64() + p2.to_complex64())
-        .collect();
+        .map(|(p1, p2)| {
+            if p1.is_finite_scalar() && p2.is_finite_scalar() {
+                let sum = p1.to_complex64() + p2.to_complex64();
+                (sum.re.is_finite() && sum.im.is_finite()).then_some(sum)
+            } else {
+                None
+            }
+        })
+        .collect::<Option<Vec<Complex64>>>()?;
+    let residual = match base.publish_vector(base.indices.clone(), out) {
+        Ok(tensor) => tensor,
+        Err(err) => return Some(Err(err)),
+    };
     Some(Ok((residual, projections)))
 }
 
@@ -942,10 +643,9 @@ impl IdxTensor {
     /// Compute inner products `⟨basis[i], vector⟩` for each tensor in `basis`.
     ///
     /// Uses a tiled fast path over borrowed contiguous host slices when all
-    /// operands are dense, untracked, have unique indices with matching
-    /// per-axis dimensions and order, homogeneous dtype, and homogeneous
-    /// storage ownership; otherwise falls back to [`IdxTensor::inner_product`]
-    /// per basis vector.
+    /// operands satisfy the `vector_ops` dense admission and ownership checks
+    /// and produce finite inner products; otherwise falls back to
+    /// [`IdxTensor::inner_product`] per basis vector.
     ///
     /// # Errors
     /// Returns [`IdxTensorError`] when any operand fails during contraction,
@@ -957,28 +657,12 @@ impl IdxTensor {
         if basis.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some((vec_guard, basis_guards, ownership, dtype, expected_len)) =
-            collect_matching_guards(vector, basis)
-        {
-            let fast = match dtype {
-                DType::F32 => {
-                    inner_products_typed::<f32>(&ownership, &basis_guards, &vec_guard, expected_len)
-                }
-                DType::F64 => {
-                    inner_products_typed::<f64>(&ownership, &basis_guards, &vec_guard, expected_len)
-                }
-                DType::C32 => inner_products_typed::<Complex32>(
-                    &ownership,
-                    &basis_guards,
-                    &vec_guard,
-                    expected_len,
-                ),
-                DType::C64 => inner_products_typed::<Complex64>(
-                    &ownership,
-                    &basis_guards,
-                    &vec_guard,
-                    expected_len,
-                ),
+        if !vector.indices.is_empty() {
+            let fast = match vector.storage.dtype() {
+                Some(DType::F32) => inner_products_typed::<f32>(basis, vector),
+                Some(DType::F64) => inner_products_typed::<f64>(basis, vector),
+                Some(DType::C32) => inner_products_typed::<Complex32>(basis, vector),
+                Some(DType::C64) => inner_products_typed::<Complex64>(basis, vector),
                 _ => None,
             };
             if let Some(results) = fast {
@@ -1017,119 +701,31 @@ impl IdxTensor {
 
         let first = vectors[0];
         let rest = &vectors[1..];
-        if can_use_fast_scalars(coefficients) {
-            if let Some((first_guard, rest_guards, ownership, dtype, expected_len)) =
-                collect_matching_guards(first, rest)
-            {
-                let mut all_guards = Vec::with_capacity(vectors.len());
-                all_guards.push(first_guard);
-                all_guards.extend(rest_guards);
-                let any_complex = coefficients.iter().any(AnyScalar::is_complex);
-                let fast = match (&ownership, dtype, any_complex) {
-                    (DenseOwnership::Materialized, DType::F32, false) => {
-                        let slices: Option<Vec<&[f32]>> = all_guards
-                            .iter()
-                            .map(|g| extract_slice::<f32>(g, expected_len))
-                            .collect();
-                        slices.map(|s| {
-                            let out = axpy_many_f32_widened::<false>(
-                                None,
-                                &s,
-                                coefficients,
-                                expected_len,
-                            );
-                            publish_dense_tensor(&ownership, first.indices.clone(), out)
-                        })
-                    }
-                    (DenseOwnership::Materialized, DType::F32, true) => {
-                        let slices: Option<Vec<&[f32]>> = all_guards
-                            .iter()
-                            .map(|g| extract_slice::<f32>(g, expected_len))
-                            .collect();
-                        slices.map(|s| {
-                            let out = axpy_many_f32_to_c32_widened::<false>(
-                                None,
-                                &s,
-                                coefficients,
-                                expected_len,
-                            );
-                            publish_dense_tensor(&ownership, first.indices.clone(), out)
-                        })
-                    }
-                    (DenseOwnership::Materialized, DType::C32, _) => {
-                        let slices: Option<Vec<&[Complex32]>> = all_guards
-                            .iter()
-                            .map(|g| extract_slice::<Complex32>(g, expected_len))
-                            .collect();
-                        slices.map(|s| {
-                            let out = axpy_many_c32_widened::<false>(
-                                None,
-                                &s,
-                                coefficients,
-                                expected_len,
-                            );
-                            publish_dense_tensor(&ownership, first.indices.clone(), out)
-                        })
-                    }
-                    (DenseOwnership::Eager(_), DType::F32, false)
-                        if all_scalars_in_f32_range(coefficients) =>
-                    {
-                        linear_combination_same_dtype::<f32>(
-                            &ownership,
-                            &first.indices,
-                            &all_guards,
-                            coefficients,
-                            expected_len,
-                        )
-                    }
-                    (DenseOwnership::Eager(_), DType::F32, true)
-                        if all_scalars_in_f32_range(coefficients) =>
-                    {
-                        linear_combination_real_to_complex::<f32>(
-                            &ownership,
-                            &first.indices,
-                            &all_guards,
-                            coefficients,
-                            expected_len,
-                        )
-                    }
-                    (DenseOwnership::Eager(_), DType::C32, _)
-                        if all_scalars_in_f32_range(coefficients) =>
-                    {
-                        linear_combination_same_dtype::<Complex32>(
-                            &ownership,
-                            &first.indices,
-                            &all_guards,
-                            coefficients,
-                            expected_len,
-                        )
-                    }
-                    (_, DType::F64, false) => linear_combination_same_dtype::<f64>(
-                        &ownership,
-                        &first.indices,
-                        &all_guards,
-                        coefficients,
-                        expected_len,
-                    ),
-                    (_, DType::F64, true) => linear_combination_real_to_complex::<f64>(
-                        &ownership,
-                        &first.indices,
-                        &all_guards,
-                        coefficients,
-                        expected_len,
-                    ),
-                    (_, DType::C64, _) => linear_combination_same_dtype::<Complex64>(
-                        &ownership,
-                        &first.indices,
-                        &all_guards,
-                        coefficients,
-                        expected_len,
-                    ),
-                    _ => None,
-                };
-                if let Some(result) = fast {
-                    return result;
+        if let Some(dtype) = first.storage.dtype() {
+            let any_complex = coefficients.iter().any(AnyScalar::is_complex);
+            let fast = match (dtype, any_complex) {
+                (DType::F32, false) => {
+                    linear_combination_same_dtype::<f32>(first, rest, coefficients)
                 }
+                (DType::F32, true) => {
+                    linear_combination_real_to_complex::<f32>(first, rest, coefficients)
+                }
+                (DType::F64, false) => {
+                    linear_combination_same_dtype::<f64>(first, rest, coefficients)
+                }
+                (DType::F64, true) => {
+                    linear_combination_real_to_complex::<f64>(first, rest, coefficients)
+                }
+                (DType::C32, _) => {
+                    linear_combination_same_dtype::<Complex32>(first, rest, coefficients)
+                }
+                (DType::C64, _) => {
+                    linear_combination_same_dtype::<Complex64>(first, rest, coefficients)
+                }
+                _ => None,
+            };
+            if let Some(result) = fast {
+                return result;
             }
         }
 
@@ -1163,125 +759,31 @@ impl IdxTensor {
             return Ok(self.clone());
         }
 
-        if can_use_fast_scalars(coefficients) {
-            if let Some((self_guard, basis_guards, ownership, dtype, expected_len)) =
-                collect_matching_guards(self, vectors)
-            {
-                let any_complex = coefficients.iter().any(AnyScalar::is_complex);
-                let fast = match (&ownership, dtype, any_complex) {
-                    (DenseOwnership::Materialized, DType::F32, false) => {
-                        let self_s = extract_slice::<f32>(&self_guard, expected_len);
-                        let basis_s: Option<Vec<&[f32]>> = basis_guards
-                            .iter()
-                            .map(|g| extract_slice::<f32>(g, expected_len))
-                            .collect();
-                        self_s.zip(basis_s).map(|(ss, bs)| {
-                            let out = axpy_many_f32_widened::<true>(
-                                Some(ss),
-                                &bs,
-                                coefficients,
-                                expected_len,
-                            );
-                            publish_dense_tensor(&ownership, self.indices.clone(), out)
-                        })
-                    }
-                    (DenseOwnership::Materialized, DType::F32, true) => {
-                        let self_s = extract_slice::<f32>(&self_guard, expected_len);
-                        let basis_s: Option<Vec<&[f32]>> = basis_guards
-                            .iter()
-                            .map(|g| extract_slice::<f32>(g, expected_len))
-                            .collect();
-                        self_s.zip(basis_s).map(|(ss, bs)| {
-                            let out = axpy_many_f32_to_c32_widened::<true>(
-                                Some(ss),
-                                &bs,
-                                coefficients,
-                                expected_len,
-                            );
-                            publish_dense_tensor(&ownership, self.indices.clone(), out)
-                        })
-                    }
-                    (DenseOwnership::Materialized, DType::C32, _) => {
-                        let self_s = extract_slice::<Complex32>(&self_guard, expected_len);
-                        let basis_s: Option<Vec<&[Complex32]>> = basis_guards
-                            .iter()
-                            .map(|g| extract_slice::<Complex32>(g, expected_len))
-                            .collect();
-                        self_s.zip(basis_s).map(|(ss, bs)| {
-                            let out = axpy_many_c32_widened::<true>(
-                                Some(ss),
-                                &bs,
-                                coefficients,
-                                expected_len,
-                            );
-                            publish_dense_tensor(&ownership, self.indices.clone(), out)
-                        })
-                    }
-                    (DenseOwnership::Eager(_), DType::F32, false)
-                        if all_scalars_in_f32_range(coefficients) =>
-                    {
-                        subtract_linear_combination_same_dtype::<f32>(
-                            &ownership,
-                            &self.indices,
-                            &self_guard,
-                            &basis_guards,
-                            coefficients,
-                            expected_len,
-                        )
-                    }
-                    (DenseOwnership::Eager(_), DType::F32, true)
-                        if all_scalars_in_f32_range(coefficients) =>
-                    {
-                        subtract_linear_combination_real_to_complex::<f32>(
-                            &ownership,
-                            &self.indices,
-                            &self_guard,
-                            &basis_guards,
-                            coefficients,
-                            expected_len,
-                        )
-                    }
-                    (DenseOwnership::Eager(_), DType::C32, _)
-                        if all_scalars_in_f32_range(coefficients) =>
-                    {
-                        subtract_linear_combination_same_dtype::<Complex32>(
-                            &ownership,
-                            &self.indices,
-                            &self_guard,
-                            &basis_guards,
-                            coefficients,
-                            expected_len,
-                        )
-                    }
-                    (_, DType::F64, false) => subtract_linear_combination_same_dtype::<f64>(
-                        &ownership,
-                        &self.indices,
-                        &self_guard,
-                        &basis_guards,
-                        coefficients,
-                        expected_len,
-                    ),
-                    (_, DType::F64, true) => subtract_linear_combination_real_to_complex::<f64>(
-                        &ownership,
-                        &self.indices,
-                        &self_guard,
-                        &basis_guards,
-                        coefficients,
-                        expected_len,
-                    ),
-                    (_, DType::C64, _) => subtract_linear_combination_same_dtype::<Complex64>(
-                        &ownership,
-                        &self.indices,
-                        &self_guard,
-                        &basis_guards,
-                        coefficients,
-                        expected_len,
-                    ),
-                    _ => None,
-                };
-                if let Some(result) = fast {
-                    return result;
+        if let Some(dtype) = self.storage.dtype() {
+            let any_complex = coefficients.iter().any(AnyScalar::is_complex);
+            let fast = match (dtype, any_complex) {
+                (DType::F32, false) => {
+                    subtract_linear_combination_same_dtype::<f32>(self, vectors, coefficients)
                 }
+                (DType::F32, true) => {
+                    subtract_linear_combination_real_to_complex::<f32>(self, vectors, coefficients)
+                }
+                (DType::F64, false) => {
+                    subtract_linear_combination_same_dtype::<f64>(self, vectors, coefficients)
+                }
+                (DType::F64, true) => {
+                    subtract_linear_combination_real_to_complex::<f64>(self, vectors, coefficients)
+                }
+                (DType::C32, _) => {
+                    subtract_linear_combination_same_dtype::<Complex32>(self, vectors, coefficients)
+                }
+                (DType::C64, _) => {
+                    subtract_linear_combination_same_dtype::<Complex64>(self, vectors, coefficients)
+                }
+                _ => None,
+            };
+            if let Some(result) = fast {
+                return result;
             }
         }
 
@@ -1318,38 +820,12 @@ impl IdxTensor {
             return Ok((self.clone(), Vec::new()));
         }
 
-        if let Some((self_guard, basis_guards, ownership, dtype, expected_len)) =
-            collect_matching_guards(self, basis)
-        {
-            let fast = match dtype {
-                DType::F32 => orthogonalize_cgs2_typed::<f32>(
-                    &ownership,
-                    &self.indices,
-                    &self_guard,
-                    &basis_guards,
-                    expected_len,
-                ),
-                DType::F64 => orthogonalize_cgs2_typed::<f64>(
-                    &ownership,
-                    &self.indices,
-                    &self_guard,
-                    &basis_guards,
-                    expected_len,
-                ),
-                DType::C32 => orthogonalize_cgs2_typed::<Complex32>(
-                    &ownership,
-                    &self.indices,
-                    &self_guard,
-                    &basis_guards,
-                    expected_len,
-                ),
-                DType::C64 => orthogonalize_cgs2_typed::<Complex64>(
-                    &ownership,
-                    &self.indices,
-                    &self_guard,
-                    &basis_guards,
-                    expected_len,
-                ),
+        if !self.indices.is_empty() {
+            let fast = match self.storage.dtype() {
+                Some(DType::F32) => orthogonalize_cgs2_typed::<f32>(self, basis),
+                Some(DType::F64) => orthogonalize_cgs2_typed::<f64>(self, basis),
+                Some(DType::C32) => orthogonalize_cgs2_typed::<Complex32>(self, basis),
+                Some(DType::C64) => orthogonalize_cgs2_typed::<Complex64>(self, basis),
                 _ => None,
             };
             if let Some(result) = fast {
@@ -1380,42 +856,16 @@ impl IdxTensor {
         &self,
         basis: &[&Self],
     ) -> std::result::Result<Option<(Self, Vec<Complex64>)>, IdxTensorError> {
-        if basis.is_empty() {
+        if basis.is_empty() || self.indices.is_empty() {
             return Ok(None);
         }
 
-        if let Some((self_guard, basis_guards, ownership, dtype, expected_len)) =
-            collect_matching_guards(self, basis)
-        {
+        if let Some(dtype) = self.storage.dtype() {
             let fast = match dtype {
-                DType::F32 => orthogonalize_cgs2_complex_typed::<f32>(
-                    &ownership,
-                    &self.indices,
-                    &self_guard,
-                    &basis_guards,
-                    expected_len,
-                ),
-                DType::F64 => orthogonalize_cgs2_complex_typed::<f64>(
-                    &ownership,
-                    &self.indices,
-                    &self_guard,
-                    &basis_guards,
-                    expected_len,
-                ),
-                DType::C32 => orthogonalize_cgs2_complex_typed::<Complex32>(
-                    &ownership,
-                    &self.indices,
-                    &self_guard,
-                    &basis_guards,
-                    expected_len,
-                ),
-                DType::C64 => orthogonalize_cgs2_complex_typed::<Complex64>(
-                    &ownership,
-                    &self.indices,
-                    &self_guard,
-                    &basis_guards,
-                    expected_len,
-                ),
+                DType::F32 => orthogonalize_cgs2_complex_typed::<f32>(self, basis),
+                DType::F64 => orthogonalize_cgs2_complex_typed::<f64>(self, basis),
+                DType::C32 => orthogonalize_cgs2_complex_typed::<Complex32>(self, basis),
+                DType::C64 => orthogonalize_cgs2_complex_typed::<Complex64>(self, basis),
                 _ => None,
             };
             if let Some(result) = fast {
