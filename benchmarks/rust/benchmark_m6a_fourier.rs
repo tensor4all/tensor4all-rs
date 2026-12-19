@@ -10,6 +10,13 @@
 //! - `patched-merge-refine`: patched G0 with `patched_fourier_transform`
 //!   (the lazy merge-refine front end of #1275); `--certified-share` selects
 //!   the certified operator application of #1286, which needs a chain;
+//!   `--merge-policy tolerance` selects the adaptive `MergePolicy::Tolerance`
+//!   schedule (#1497) instead of `RankGoal(--cap)`, `--isometric-share` the
+//!   isometric zip-up + fit application (#1766), and `--lanes` runs it on that
+//!   many serial lanes (`patched_fourier_transform_on_lanes`);
+//! - `patched-uniform`: patched G0 with `patched_fourier_transform_uniform_on_lanes`
+//!   (the fixed-output-layout butterfly of #1572), SVD truncation at `--rtol`
+//!   and `--cap`, certified at Stage 0 when `--certified-share` is given;
 //! - `patched-src-each`: diagnostic, `apply_linear_operator` with adaptive SRC
 //!   on every patch of the patched G0 separately, then a truncated pairwise
 //!   sum when the images overlap.
@@ -30,9 +37,8 @@
 //!
 //! Output: one JSON record per line (`config`, `g0`, `operator`, `result`).
 use std::collections::HashMap;
-use std::f64::consts::PI;
 use std::time::Instant;
-use tensor4all_partitionedtreetn::reconstruction::MergePolicy;
+use tensor4all_partitionedtreetn::reconstruction::{MergePolicy, OperatorApplication};
 
 use anyhow::{bail, Context, Result};
 use num_complex::Complex64;
@@ -48,8 +54,10 @@ use tensor4all_partitionedtreetn::{
     Projector, SubDomainTreeTN,
 };
 use tensor4all_quanticstransform::{
-    patched_fourier_transform, quantics_fourier_operator, quantics_fourier_operator_multiaxis,
-    AxisBit, FourierOptions, PatchedFourierOptions,
+    patched_fourier_transform_on_lanes, patched_fourier_transform_uniform_on_lanes,
+    quantics_fourier_operator, quantics_fourier_operator_multiaxis, AxisBit, FourierOptions,
+    MergeRefineReport, PatchedFourierOptions, ReconstructionTolerance, TenferroLanes,
+    TruncationOptions, UniformMergeRefineOptions,
 };
 use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_tensorbackend::CpuBackend;
@@ -70,6 +78,8 @@ use tensor4all_treetn::{
 #[path = "g0_grid.rs"]
 mod g0_grid;
 use g0_grid::{frequency_sums, Grid, MU};
+#[path = "dense_fft.rs"]
+mod dense_fft;
 use tensor4all_tensorbackend::CpuEngine;
 
 type Tree = TreeTN<IdxTensor, usize>;
@@ -116,6 +126,16 @@ struct Args {
     /// Share of the allowance for a certified application in the
     /// `patched-merge-refine` arm (#1286); `None` applies exactly.
     certified_share: Option<f64>,
+    /// Share of the allowance for the isometric zip-up + fit application of
+    /// the `patched-merge-refine` arm (#1766); excludes `certified_share`.
+    isometric_share: Option<f64>,
+    /// Merge policy of the `patched-merge-refine` arm: `rank-goal` (target
+    /// bond `cap`) or `tolerance` (the adaptive schedule of #1497).
+    merge_policy: String,
+    /// Forced output split depth of the merge-refine arms (`None`: default).
+    output_split_depth: Option<usize>,
+    /// Serial scheduler lanes of the merge-refine arms.
+    lanes: usize,
     slices: usize,
     samples: usize,
     check_dense: bool,
@@ -137,6 +157,10 @@ fn parse_args() -> Result<Args> {
         out_patch_order: "sites".into(),
         contract: "svd".into(),
         certified_share: None,
+        isometric_share: None,
+        merge_policy: "rank-goal".into(),
+        output_split_depth: None,
+        lanes: 1,
         slices: 16,
         samples: 20000,
         check_dense: false,
@@ -161,6 +185,10 @@ fn parse_args() -> Result<Args> {
             "--out-patch-order" => args.out_patch_order = value.clone(),
             "--contract" => args.contract = value.clone(),
             "--certified-share" => args.certified_share = Some(value.parse()?),
+            "--isometric-share" => args.isometric_share = Some(value.parse()?),
+            "--merge-policy" => args.merge_policy = value.clone(),
+            "--output-split-depth" => args.output_split_depth = Some(value.parse()?),
+            "--lanes" => args.lanes = value.parse()?,
             "--slices" => args.slices = value.parse()?,
             "--samples" => args.samples = value.parse()?,
             "--check-dense" => args.check_dense = value.parse()?,
@@ -394,38 +422,6 @@ fn momentum_operator(
 // ---------------------------------------------------------------------------
 // Exact reference
 
-/// In-place iterative radix-2 FFT, `sum_k x_k exp(-2 pi i j k / N)`.
-fn fft(data: &mut [Complex64]) {
-    let n = data.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            data.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let w = Complex64::from_polar(1.0, -2.0 * PI / len as f64);
-        for start in (0..n).step_by(len) {
-            let mut factor = Complex64::new(1.0, 0.0);
-            for k in 0..len / 2 {
-                let a = data[start + k];
-                let b = data[start + k + len / 2] * factor;
-                data[start + k] = a + b;
-                data[start + k + len / 2] = a - b;
-                factor *= w;
-            }
-        }
-        len <<= 1;
-    }
-}
-
 /// `G(rx, ry, n) = (1/N) sum_k exp(-2 pi i (kx rx + ky ry) / N) G0(kx, ky, n)`,
 /// as a row-major `[rx][ry]` array.
 fn exact_slice(grid: &Grid, n: usize) -> Vec<Complex64> {
@@ -433,19 +429,7 @@ fn exact_slice(grid: &Grid, n: usize) -> Vec<Complex64> {
     let mut data: Vec<Complex64> = (0..size * size)
         .map(|i| grid.g0(i / size, i % size, n))
         .collect();
-    for row in data.chunks_mut(size) {
-        fft(row);
-    }
-    let mut column = vec![Complex64::new(0.0, 0.0); size];
-    for c in 0..size {
-        for (r, value) in column.iter_mut().enumerate() {
-            *value = data[r * size + c];
-        }
-        fft(&mut column);
-        for (r, value) in column.iter().enumerate() {
-            data[r * size + c] = value / size as f64;
-        }
-    }
+    dense_fft::fft2_normalized(&mut data, size);
     data
 }
 
@@ -648,28 +632,66 @@ fn run_arm(
             let axes: Vec<Vec<DynIndex>> = grid.variables().into_iter().take(2).collect();
             let mut options = PatchedFourierOptions::default();
             options.tolerance.rtol = args.rtol;
-            options.merge_refine.merge_policy = MergePolicy::RankGoal(args.cap.try_into()?);
-            if let Some(share) = args.certified_share {
-                options.merge_refine.application =
-                    tensor4all_partitionedtreetn::reconstruction::OperatorApplication::certified(
-                        share,
-                    );
-            }
+            options.merge_refine.merge_policy = match args.merge_policy.as_str() {
+                "rank-goal" => MergePolicy::RankGoal(args.cap.try_into()?),
+                "tolerance" => MergePolicy::Tolerance,
+                other => bail!("--merge-policy must be rank-goal or tolerance, not {other}"),
+            };
+            options.merge_refine.application = application(args)?;
+            options.merge_refine.output_split_depth = args.output_split_depth;
+            let mut lanes = serial_lanes(args.lanes)?;
             let start = Instant::now();
-            let result = patched_fourier_transform(
+            let result = patched_fourier_transform_on_lanes(
+                &mut lanes,
                 &g0,
                 &center,
                 &axes,
                 FourierOptions::forward(),
                 &options,
-                &mut CpuEngine::serial(),
             )?;
             let seconds = start.elapsed().as_secs_f64();
-            let report = json!({
-                "error_bound": result.report().error_bound,
-                "absolute_tolerance": result.report().absolute_tolerance,
-            });
+            let report = merge_refine_report(result.report());
             // The transform keeps the selected site indices.
+            Ok((
+                result.into_partition()?,
+                grid.sites.clone(),
+                json!({"g0_seconds": g0_seconds, "g0": partition_stats(&g0), "seconds": seconds, "merge_refine": report}),
+            ))
+        }
+        "patched-uniform" => {
+            if args.isometric_share.is_some() {
+                bail!("the uniform schedule does not accept --isometric-share");
+            }
+            let start = Instant::now();
+            let g0 = patched_g0(grid, args, norm)?;
+            let g0_seconds = start.elapsed().as_secs_f64();
+            eprintln!("g0: {} in {g0_seconds:.1}s", partition_stats(&g0));
+            let axes: Vec<Vec<DynIndex>> = grid.variables().into_iter().take(2).collect();
+            let mut uniform = UniformMergeRefineOptions::default();
+            uniform.merge_refine.output_split_depth = args.output_split_depth;
+            uniform.truncation = TruncationOptions::default()
+                .with_svd_policy(SvdTruncationPolicy::new(args.rtol))
+                .with_max_bond_dim(args.cap);
+            if let Some(share) = args.certified_share {
+                uniform.merge_refine.application = OperatorApplication::certified(share);
+                uniform.tolerance = Some(ReconstructionTolerance {
+                    rtol: args.rtol,
+                    ..ReconstructionTolerance::default()
+                });
+            }
+            let mut lanes = serial_lanes(args.lanes)?;
+            let start = Instant::now();
+            let result = patched_fourier_transform_uniform_on_lanes(
+                &mut lanes,
+                &g0,
+                &center,
+                &axes,
+                FourierOptions::forward(),
+                &uniform,
+                None,
+            )?;
+            let seconds = start.elapsed().as_secs_f64();
+            let report = merge_refine_report(result.report());
             Ok((
                 result.into_partition()?,
                 grid.sites.clone(),
@@ -785,6 +807,39 @@ fn run_arm(
     }
 }
 
+/// Level-0 application of the merge-refine arms from `--certified-share` and
+/// `--isometric-share` (exact when neither is given).
+fn application(args: &Args) -> Result<OperatorApplication<usize>> {
+    Ok(match (args.certified_share, args.isometric_share) {
+        (Some(_), Some(_)) => bail!("--certified-share and --isometric-share exclude each other"),
+        (Some(share), None) => OperatorApplication::certified(share),
+        (None, Some(share)) => OperatorApplication::isometric(ApplyOptions::fit(), share),
+        (None, None) => OperatorApplication::Exact,
+    })
+}
+
+/// `count` lanes, each a serial CPU engine.
+fn serial_lanes(count: usize) -> Result<TenferroLanes> {
+    if count == 0 {
+        bail!("--lanes must be at least 1");
+    }
+    Ok(TenferroLanes::new(
+        (0..count).map(|_| CpuEngine::serial()).collect(),
+    )?)
+}
+
+/// The merge-refine report fields the benchmark records.
+fn merge_refine_report(report: &MergeRefineReport) -> Value {
+    json!({
+        "error_bound": report.error_bound,
+        "absolute_tolerance": report.absolute_tolerance,
+        "application_error_bound": report.application_error_bound,
+        "level_count": report.level_count,
+        "applied_operator_count": report.applied_operator_count,
+        "additions": report.additions,
+    })
+}
+
 fn main() -> Result<()> {
     let args = parse_args()?;
     let grid = Grid::new(args.r, args.temperature, &args.topology)?;
@@ -793,6 +848,8 @@ fn main() -> Result<()> {
         "topology": args.topology, "seed": args.seed, "ref_seed": args.ref_seed, "g0_cap": args.g0_cap,
         "g0_rtol": args.g0_rtol, "g0_patch_order": args.g0_patch_order, "arm": args.arm, "cap": args.cap, "rtol": args.rtol,
         "out_patch_order": args.out_patch_order, "contract": args.contract, "certified_share": args.certified_share,
+        "isometric_share": args.isometric_share, "merge_policy": args.merge_policy,
+        "output_split_depth": args.output_split_depth, "lanes": args.lanes,
         "slices": args.slices, "samples": args.samples, "check_dense": args.check_dense,
     }));
     let norm = g0_norm(&grid);

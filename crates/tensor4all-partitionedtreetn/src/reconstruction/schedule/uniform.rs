@@ -4516,6 +4516,7 @@ where
             compression_attempts: level_compression_attempts[slot],
             compressions: level_compressions[slot],
             dropped_terms: level_dropped_terms[slot],
+            ..Default::default()
         });
     }
     let total_error_bound = finite(application_error + merge_error_bound)?;

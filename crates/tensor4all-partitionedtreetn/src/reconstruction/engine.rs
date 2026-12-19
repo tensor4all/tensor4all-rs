@@ -358,9 +358,7 @@ pub(crate) fn truncate_toward_allowance<V: Clone + Hash + Eq + Ord + Send + Sync
     MergeExecution::Legacy.truncate_toward_allowance(source, center, allowance)
 }
 
-pub(crate) fn truncate_toward_allowance_on_session<
-    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
->(
+pub fn truncate_toward_allowance_on_session<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
     source: &SubDomainTreeTN<V>,
     center: &V,
     allowance: f64,

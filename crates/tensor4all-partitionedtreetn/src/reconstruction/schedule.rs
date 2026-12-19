@@ -658,6 +658,83 @@ pub struct MergeRefineLevelReport {
     /// regions whose assembled sum had a squared norm within the region's
     /// volume budget and was dropped as negligible, zero-norm sums included.
     pub dropped_terms: usize,
+    /// Largest bond dimension of a pairwise sum formed during this level,
+    /// before its compression, discarded probes included. Filled by the
+    /// adaptive schedulers ([`schedule_merge_refine`] and its lane variant);
+    /// zero in the uniform scheduler.
+    pub max_transient_bond_dim: usize,
+    /// The output regions alive after this level, in output-key order, with
+    /// what each retains. Filled by the adaptive schedulers; empty in the
+    /// uniform scheduler. A diagnostic for how the output tree and the retained
+    /// ranks evolve level by level.
+    pub live_regions: Vec<MergeRefineLiveRegion>,
+}
+
+/// One output region alive after a merge-refine level, and what it retains.
+///
+/// `prefix` lists, per coordinate group, how many leading output bits the
+/// region fixes and their value (most significant first), as
+/// [`OutputRegion::per_axis`] does. `spectator` numbers the spectator cell.
+///
+/// # Examples
+/// ```
+/// use tensor4all_partitionedtreetn::reconstruction::MergeRefineLiveRegion;
+/// let region = MergeRefineLiveRegion {
+///     prefix: vec![(2, 3)],
+///     items: 1,
+///     terms: 1,
+///     max_bond_dim: 4,
+///     bond_cube_sum: 64.0,
+///     ..Default::default()
+/// };
+/// assert_eq!(region.bond_cube_sum, (region.max_bond_dim as f64).powi(3));
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MergeRefineLiveRegion {
+    /// Spectator cell of the region.
+    pub spectator: usize,
+    /// Per coordinate group: `(fixed output bits, their value)`.
+    pub prefix: Vec<(usize, usize)>,
+    /// Input prefixes not yet merged away in this region.
+    pub items: usize,
+    /// Retained terms over those items.
+    pub terms: usize,
+    /// Largest retained bond dimension over the terms.
+    pub max_bond_dim: usize,
+    /// Stored parameters over the terms.
+    pub parameters: usize,
+    /// Sum over the terms of the cube of each term's largest bond dimension,
+    /// a proxy for the cost of the next merge of this region.
+    pub bond_cube_sum: f64,
+}
+
+/// Snapshot of the live output regions of one level, for its level report.
+fn live_regions<V>(
+    level: &BTreeMap<OutputKey, BTreeMap<InputKey, Item<V>>>,
+) -> Result<Vec<MergeRefineLiveRegion>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    level
+        .iter()
+        .map(|(key, items)| {
+            let terms = items.values().map(|item| item.terms.len()).sum();
+            let bond_cube_sum = items
+                .values()
+                .flat_map(|item| item.terms.iter())
+                .map(|term| (term.max_bond_dim() as f64).powi(3))
+                .sum();
+            Ok(MergeRefineLiveRegion {
+                spectator: key.spectator,
+                prefix: key.prefix.clone(),
+                items: items.len(),
+                terms,
+                max_bond_dim: max_rank(items),
+                parameters: region_parameters(items)?,
+                bond_cube_sum,
+            })
+        })
+        .collect()
 }
 
 /// Structural counters of one merge-refine schedule run.
@@ -2500,6 +2577,8 @@ where
             counters.dropped_terms,
         );
         let remaining_before = remaining;
+        // Track this level's own transient peak; the run-wide peak is restored below.
+        let transient_before = std::mem::take(&mut counters.max_transient_bond_dim);
         let tolerance_plan = tolerance_plans
             .as_ref()
             .and_then(|plans| plans.get(level_index - 1));
@@ -2742,7 +2821,10 @@ where
             compression_attempts: counters.compression_attempts - before.1,
             compressions: counters.compressions - before.2,
             dropped_terms: counters.dropped_terms - before.3,
+            max_transient_bond_dim: counters.max_transient_bond_dim,
+            live_regions: live_regions(&level)?,
         });
+        counters.max_transient_bond_dim = counters.max_transient_bond_dim.max(transient_before);
     }
     // Regions that survived the last level keep the input prefixes they hold at
     // that depth, including the regions that stopped refining early and kept

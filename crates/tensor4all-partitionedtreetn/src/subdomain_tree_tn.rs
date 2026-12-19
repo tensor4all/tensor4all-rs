@@ -794,7 +794,7 @@ where
     /// [`tensor4all_core::axpby_on_session`], which aligns the axes and sums
     /// the compact host payloads, so no call enters the process-global
     /// execution backend.
-    pub(crate) fn add_on_session(
+    pub fn add_on_session(
         &self,
         other: &Self,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
@@ -1900,7 +1900,7 @@ where
         Ok(())
     }
 
-    pub(crate) fn norm_on_session(
+    pub fn norm_on_session(
         &self,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     ) -> Result<f64> {
