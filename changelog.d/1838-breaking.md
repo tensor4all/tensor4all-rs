@@ -1,0 +1,1 @@
+- `tensor4all-treetn`: `GreedyCenterSearch`, `CenterSearchResult`, `CachedEvaluatorOptions::initial_centers` and `CachedEvaluatorOptions::max_greedy_steps_per_start` are removed with the greedy centre search they configured (#1835). Set `CachedEvaluatorOptions::center` or pass `EvaluationHint::around` to fix the centre instead.

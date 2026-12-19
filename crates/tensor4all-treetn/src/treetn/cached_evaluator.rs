@@ -200,9 +200,9 @@ use crate::interpolation::Parallelism;
 use rayon::prelude::*;
 
 mod candidates;
+mod centre_choice;
 pub use candidates::{CandidateEntries, CandidateInputError, CandidateSide};
 
-type KeyId = usize;
 type EnvironmentCache<V> = FxHashMap<V, StackedMessage>;
 type CacheBuildResult<V> = (Vec<ComponentBatch<V>>, EnvironmentCache<V>);
 type ParentMap<V> = FxHashMap<V, Option<V>>;
@@ -605,24 +605,6 @@ struct EvaluatorLayout<V> {
     n_indices: usize,
 }
 
-#[derive(Default)]
-struct KeyInterner<T>
-where
-    T: Clone + Eq + Hash,
-{
-    ids: FxHashMap<T, KeyId>,
-}
-
-impl<T> KeyInterner<T>
-where
-    T: Clone + Eq + Hash,
-{
-    fn intern(&mut self, key: T) -> KeyId {
-        let next = self.ids.len();
-        *self.ids.entry(key).or_insert(next)
-    }
-}
-
 #[derive(Clone, Debug)]
 struct AssignmentBatch {
     point_to_assignment: Vec<usize>,
@@ -889,6 +871,9 @@ struct CachedEvaluationStats {
     /// product. Kept in the private stats record so the complexity gate does
     /// not alter the public evaluator API.
     warm_edge_cut_assembly_visits: usize,
+    /// The batch ran at an automatic centre whose predicted message cache
+    /// exceeded `message_cache_max_bytes` for every candidate (#1835).
+    centre_over_cache_budget: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -896,243 +881,6 @@ struct RootedMessagePlan<V> {
     children: FxHashMap<V, Vec<V>>,
     postorder: Vec<V>,
     parent: ParentMap<V>,
-}
-
-#[derive(Debug)]
-struct ComponentCostIndex<V> {
-    neighbors: FxHashMap<V, Vec<V>>,
-    directed_counts: FxHashMap<(V, V), usize>,
-    node_costs: Option<FxHashMap<V, usize>>,
-}
-
-impl<V> ComponentCostIndex<V>
-where
-    V: Clone + Eq + Hash + Ord + Debug + Send + Sync,
-{
-    /// # Errors
-    ///
-    /// Returns an error when `build_layout` rejects `tree`/`indices`, or when
-    /// `values` fails the shape or per-entry value checks.
-    ///
-    fn new(
-        tree: &TreeTN<IdxTensor, V>,
-        indices: &[DynIndex],
-        values: ColMajorArrayRef<'_, usize>,
-    ) -> Result<Self> {
-        let layout = build_layout(tree, indices)?;
-        Self::from_layout(tree, &layout, values)
-    }
-
-    fn from_layout(
-        tree: &TreeTN<IdxTensor, V>,
-        layout: &EvaluatorLayout<V>,
-        values: ColMajorArrayRef<'_, usize>,
-    ) -> Result<Self> {
-        validate_values_shape(values, layout.n_indices, "ComponentCostIndex::new")?;
-        let n_points = values.shape()[1];
-
-        let neighbors = sorted_neighbors(tree);
-        if neighbors.is_empty() {
-            return Ok(Self {
-                neighbors,
-                directed_counts: FxHashMap::default(),
-                node_costs: None,
-            });
-        }
-
-        let mut node_names: Vec<V> = neighbors.keys().cloned().collect();
-        node_names.sort();
-        let root = node_names[0].clone();
-
-        let (parent, order) = rooted_tree(&neighbors, &root)?;
-        let mut local_interner = KeyInterner::<Vec<usize>>::default();
-        let mut local_keys: FxHashMap<V, Vec<KeyId>> =
-            FxHashMap::with_capacity_and_hasher(node_names.len(), Default::default());
-        for node in &node_names {
-            let entries = layout
-                .entries_by_node
-                .get(node)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let mut keys = Vec::with_capacity(n_points);
-            for point in 0..n_points {
-                let key = entries
-                    .iter()
-                    .map(|entry| {
-                        value_at(
-                            values,
-                            entry.input_position,
-                            point,
-                            "ComponentCostIndex::new",
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                validate_entry_values(entries, &key, "ComponentCostIndex::new")?;
-                keys.push(local_interner.intern(key));
-            }
-            local_keys.insert(node.clone(), keys);
-        }
-
-        let mut component_interner = KeyInterner::<Vec<KeyId>>::default();
-        let mut directed_keys: FxHashMap<V, FxHashMap<V, Vec<KeyId>>> =
-            FxHashMap::with_capacity_and_hasher(neighbors.len(), Default::default());
-
-        for node in order.iter().rev() {
-            let Some(parent_node) = parent.get(node).and_then(Clone::clone) else {
-                continue;
-            };
-            let node_neighbors = neighbors.get(node).ok_or_else(|| {
-                anyhow::anyhow!("ComponentCostIndex::new: missing neighbors for {:?}", node)
-            })?;
-            let incoming = node_neighbors
-                .iter()
-                .filter(|neighbor| *neighbor != &parent_node)
-                .map(|neighbor| {
-                    directed_keys
-                        .get(neighbor)
-                        .and_then(|by_target| by_target.get(node))
-                        .with_context(|| {
-                            format!(
-                                "ComponentCostIndex::new: missing child key {:?}->{:?}",
-                                neighbor, node
-                            )
-                        })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let node_local_keys = local_keys.get(node).ok_or_else(|| {
-                anyhow::anyhow!("ComponentCostIndex::new: missing local keys for {:?}", node)
-            })?;
-            let keys = intern_component_keys(
-                node_local_keys,
-                &incoming,
-                n_points,
-                &mut component_interner,
-            );
-            directed_keys
-                .entry(node.clone())
-                .or_default()
-                .insert(parent_node, keys);
-        }
-
-        for node in &order {
-            let node_neighbors = neighbors.get(node).ok_or_else(|| {
-                anyhow::anyhow!("ComponentCostIndex::new: missing neighbors for {:?}", node)
-            })?;
-            for child in node_neighbors.iter().filter(|neighbor| {
-                parent.get(*neighbor).and_then(Clone::clone) == Some(node.clone())
-            }) {
-                let incoming = node_neighbors
-                    .iter()
-                    .filter(|neighbor| *neighbor != child)
-                    .map(|neighbor| {
-                        directed_keys
-                            .get(neighbor)
-                            .and_then(|by_target| by_target.get(node))
-                            .with_context(|| {
-                                format!(
-                                    "ComponentCostIndex::new: missing incoming key {:?}->{:?}",
-                                    neighbor, node
-                                )
-                            })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let node_local_keys = local_keys.get(node).ok_or_else(|| {
-                    anyhow::anyhow!("ComponentCostIndex::new: missing local keys for {:?}", node)
-                })?;
-                let keys = intern_component_keys(
-                    node_local_keys,
-                    &incoming,
-                    n_points,
-                    &mut component_interner,
-                );
-                directed_keys
-                    .entry(node.clone())
-                    .or_default()
-                    .insert(child.clone(), keys);
-            }
-        }
-
-        let mut directed_counts =
-            FxHashMap::with_capacity_and_hasher(tree.edge_count() * 2, Default::default());
-        for (source, targets) in directed_keys {
-            for (target, keys) in targets {
-                let count = keys.into_iter().collect::<FxHashSet<_>>().len();
-                directed_counts.insert((source.clone(), target), count);
-            }
-        }
-
-        Ok(Self {
-            neighbors,
-            directed_counts,
-            node_costs: None,
-        })
-    }
-
-    fn all_nodes(&self) -> Vec<V> {
-        let mut nodes: Vec<V> = self.neighbors.keys().cloned().collect();
-        nodes.sort();
-        nodes
-    }
-
-    fn component_count(&self, edge: &(V, V)) -> Option<usize> {
-        self.directed_counts.get(edge).copied()
-    }
-
-    fn center_cost(&self, center: &V) -> Result<usize> {
-        if let Some(node_costs) = &self.node_costs {
-            return node_costs.get(center).copied().ok_or_else(|| {
-                anyhow::anyhow!("center {:?} is not present in cost index", center)
-            });
-        }
-        let neighbors = self
-            .neighbors
-            .get(center)
-            .ok_or_else(|| anyhow::anyhow!("center {:?} is not present in cost index", center))?;
-        neighbors.iter().try_fold(0usize, |acc, neighbor| {
-            self.component_count(&(neighbor.clone(), center.clone()))
-                .map(|count| acc + count)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "missing component cost for directed edge {:?}->{:?}",
-                        neighbor,
-                        center
-                    )
-                })
-        })
-    }
-
-    #[cfg(test)]
-    fn from_parts_for_test(
-        mut neighbors: FxHashMap<V, Vec<V>>,
-        node_costs: FxHashMap<V, usize>,
-    ) -> Self {
-        for neighbor_list in neighbors.values_mut() {
-            neighbor_list.sort();
-        }
-        Self {
-            neighbors,
-            directed_counts: FxHashMap::default(),
-            node_costs: Some(node_costs),
-        }
-    }
-}
-
-fn intern_component_keys(
-    local_keys: &[KeyId],
-    incoming: &[&Vec<KeyId>],
-    n_points: usize,
-    interner: &mut KeyInterner<Vec<KeyId>>,
-) -> Vec<KeyId> {
-    let mut keys = Vec::with_capacity(n_points);
-    for point in 0..n_points {
-        let mut tuple = Vec::with_capacity(1 + incoming.len());
-        tuple.push(local_keys[point]);
-        for incoming_keys in incoming {
-            tuple.push(incoming_keys[point]);
-        }
-        keys.push(interner.intern(tuple));
-    }
-    keys
 }
 
 impl<V> RootedMessagePlan<V>
@@ -1186,8 +934,8 @@ where
 
 /// Options controlling cached batch evaluation for [`TreeTN`].
 ///
-/// Use this to pin the contraction center or to configure the greedy automatic
-/// center search. When in doubt, leave all fields at their defaults.
+/// Use this to pin the contraction center, bound the internal batch size, or
+/// set the cache budgets. When in doubt, leave all fields at their defaults.
 ///
 /// # Examples
 ///
@@ -1196,8 +944,6 @@ where
 ///
 /// let options = CachedEvaluatorOptions::<usize>::default();
 /// assert!(options.center.is_none());
-/// assert!(options.initial_centers.is_empty());
-/// assert!(options.max_greedy_steps_per_start.is_none());
 /// assert_eq!(options.max_batch_points, None);
 /// assert_eq!(options.message_cache_max_bytes, 64 * 1024 * 1024);
 /// assert_eq!(options.branch_slice_cache_max_bytes, 32 * 1024 * 1024);
@@ -1211,18 +957,14 @@ pub struct CachedEvaluatorOptions<V> {
     pub diagnostic_namespace: String,
     /// Fixed center node for evaluation.
     ///
-    /// When set, greedy center search is skipped. Use this when the caller
-    /// already knows where repeated batch structure is concentrated.
+    /// When set, the automatic choice is skipped and every batch contracts at
+    /// this node. When `None`, the first batch chooses the node centre or edge
+    /// cut that a count model of the evaluator's work predicts cheapest for it,
+    /// from its first chunk and a sample spread over the whole batch. That
+    /// choice is kept for every later batch of the evaluator without an
+    /// [`EvaluationHint`], whatever its shape; a batch of a different shape
+    /// can pass [`EvaluationHint::around`] or use a new evaluator.
     pub center: Option<V>,
-    /// Candidate starting centers for greedy automatic center search.
-    ///
-    /// Empty means all nodes are eligible as starts. Supplying a short list can
-    /// reduce center-search overhead for large trees.
-    pub initial_centers: Vec<V>,
-    /// Maximum number of greedy moves from each initial center.
-    ///
-    /// `None` means no explicit step limit; the search stops at a local minimum.
-    pub max_greedy_steps_per_start: Option<usize>,
     /// Explicit maximum points processed together in one internal batch.
     ///
     /// `None` (recommended) chooses at most 256 points and reduces the limit
@@ -1273,8 +1015,6 @@ impl<V> Default for CachedEvaluatorOptions<V> {
             #[cfg(feature = "diagnostics")]
             diagnostic_namespace: "tree".to_owned(),
             center: None,
-            initial_centers: Vec::new(),
-            max_greedy_steps_per_start: None,
             max_batch_points: None,
             message_cache_max_bytes: 64 * 1024 * 1024,
             branch_slice_cache_max_bytes: 32 * 1024 * 1024,
@@ -1299,8 +1039,8 @@ impl<V> Default for CachedEvaluatorOptions<V> {
 pub struct EvaluationHint<V> {
     /// The node this batch varies around, if the caller knows it.
     ///
-    /// `None` keeps the evaluator's existing centre, chosen from options or by
-    /// greedy search on the first batch.
+    /// `None` keeps the evaluator's existing centre, fixed by the options or
+    /// chosen automatically on the first batch.
     pub center: Option<V>,
 }
 
@@ -1320,185 +1060,6 @@ impl<V> EvaluationHint<V> {
         Self {
             center: Some(center),
         }
-    }
-}
-
-/// Result of greedy center search for cached TreeTN evaluation.
-///
-/// The result records the selected node, its estimated cost, and the path taken
-/// by greedy descent from the chosen start.
-///
-/// # Examples
-///
-/// ```
-/// use tensor4all_treetn::CenterSearchResult;
-///
-/// let result = CenterSearchResult {
-///     center: 2_usize,
-///     cost: 7,
-///     path: vec![0, 1, 2],
-/// };
-/// assert_eq!(result.center, 2);
-/// assert_eq!(result.cost, 7);
-/// assert_eq!(result.path.last(), Some(&2));
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CenterSearchResult<V> {
-    /// Selected center node.
-    pub center: V,
-    /// Estimated cache cost at `center`.
-    pub cost: usize,
-    /// Greedy descent path that produced `center`.
-    pub path: Vec<V>,
-}
-
-/// Greedy local search for TreeTN cached-evaluation centers.
-///
-/// This type is intentionally separate from [`TreeTNCachedEvaluator`] so future
-/// center-selection algorithms can share the same cost model.
-///
-/// # Examples
-///
-/// ```
-/// use tensor4all_treetn::GreedyCenterSearch;
-///
-/// let search = GreedyCenterSearch::<usize>::default();
-/// assert!(search.max_steps().is_none());
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GreedyCenterSearch<V> {
-    max_steps: Option<usize>,
-    _marker: std::marker::PhantomData<V>,
-}
-
-impl<V> Default for GreedyCenterSearch<V> {
-    fn default() -> Self {
-        Self {
-            max_steps: None,
-            _marker: std::marker::PhantomData,
-        }
-    }
-}
-
-impl<V> GreedyCenterSearch<V> {
-    /// Creates a greedy center search with an optional step limit.
-    ///
-    /// `max_steps` limits the number of edge moves from each start. `None`
-    /// searches until no neighbor has lower cost.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use tensor4all_treetn::GreedyCenterSearch;
-    ///
-    /// let search = GreedyCenterSearch::<usize>::with_max_steps(Some(3));
-    /// assert_eq!(search.max_steps(), Some(3));
-    /// ```
-    pub fn with_max_steps(max_steps: Option<usize>) -> Self {
-        Self {
-            max_steps,
-            _marker: std::marker::PhantomData,
-        }
-    }
-
-    /// Returns the optional greedy-step limit.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use tensor4all_treetn::GreedyCenterSearch;
-    ///
-    /// let search = GreedyCenterSearch::<usize>::with_max_steps(None);
-    /// assert_eq!(search.max_steps(), None);
-    /// ```
-    pub fn max_steps(&self) -> Option<usize> {
-        self.max_steps
-    }
-}
-
-impl<V> GreedyCenterSearch<V>
-where
-    V: Clone + Eq + Hash + Ord + Debug + Send + Sync,
-{
-    fn search(
-        &self,
-        cost_index: &ComponentCostIndex<V>,
-        starts: &[V],
-    ) -> Result<CenterSearchResult<V>> {
-        let owned_starts;
-        let starts = if starts.is_empty() {
-            owned_starts = cost_index.all_nodes();
-            owned_starts.as_slice()
-        } else {
-            starts
-        };
-        if starts.is_empty() {
-            bail!("GreedyCenterSearch::search: cost index has no nodes");
-        }
-
-        let mut best: Option<CenterSearchResult<V>> = None;
-        for start in starts {
-            if !cost_index.neighbors.contains_key(start) {
-                bail!(
-                    "GreedyCenterSearch::search: initial center {:?} is not present in TreeTN",
-                    start
-                );
-            }
-            let result = self.descend_from(cost_index, start)?;
-            match &best {
-                None => best = Some(result),
-                Some(current) => {
-                    if (result.cost, result.center.clone()) < (current.cost, current.center.clone())
-                    {
-                        best = Some(result);
-                    }
-                }
-            }
-        }
-
-        best.ok_or_else(|| anyhow::anyhow!("GreedyCenterSearch::search: no start centers"))
-    }
-
-    fn descend_from(
-        &self,
-        cost_index: &ComponentCostIndex<V>,
-        start: &V,
-    ) -> Result<CenterSearchResult<V>> {
-        let mut center = start.clone();
-        let mut cost = cost_index.center_cost(&center)?;
-        let mut path = vec![center.clone()];
-        let mut steps = 0usize;
-
-        loop {
-            if self.max_steps.is_some_and(|max_steps| steps >= max_steps) {
-                break;
-            }
-
-            let mut candidates = Vec::new();
-            let neighbors = cost_index.neighbors.get(&center).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "GreedyCenterSearch::descend_from: center {:?} is not present in cost index",
-                    center
-                )
-            })?;
-            for neighbor in neighbors {
-                candidates.push((cost_index.center_cost(neighbor)?, neighbor.clone()));
-            }
-            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            let Some((next_cost, next_center)) = candidates.into_iter().next() else {
-                break;
-            };
-            if next_cost >= cost {
-                break;
-            }
-
-            center = next_center;
-            cost = next_cost;
-            path.push(center.clone());
-            steps += 1;
-        }
-
-        Ok(CenterSearchResult { center, cost, path })
     }
 }
 
@@ -1843,6 +1404,13 @@ where
     plan: CachedEvaluatorPlan<V>,
     options: CachedEvaluatorOptions<V>,
     center: Option<V>,
+    /// Whether unhinted batches read through the edge cut at `center` (the
+    /// route of [`EvaluationHint::around`]) instead of the node centre. Only an
+    /// automatic choice sets it.
+    center_edge_cut: bool,
+    /// Whether the automatic choice found every candidate over the message
+    /// cache budget.
+    center_over_cache_budget: bool,
     batch_point_limit: usize,
     last_stats: CachedEvaluationStats,
     /// Run-scoped, per-directed-edge persistent message cache. Lives as long
@@ -1886,8 +1454,9 @@ where
     /// Creates a cached evaluator for `tree` and the requested physical indices.
     ///
     /// If `options.center` is set, that node is used directly. Otherwise, the
-    /// first internal batch of [`Self::evaluate_batched`] chooses a center
-    /// with greedy search using that batch's repeated-subtree structure.
+    /// first [`Self::evaluate_batched`] call chooses a node centre or an edge
+    /// cut for the rest of the evaluator's life, from a count model of the
+    /// work that batch costs (see [`CachedEvaluatorOptions::center`]).
     ///
     /// # Errors
     ///
@@ -1946,8 +1515,8 @@ where
     ///
     /// Returns a [`TreeTNOperationError`] when `tree` does not carry the
     /// plan's node set, neighbour structure, or physical index placement, so
-    /// that the plan and the tree mismatch, or when `options.center` or any
-    /// entry of `options.initial_centers` is not a node of `tree`, or when
+    /// that the plan and the tree mismatch, or when `options.center` is not a
+    /// node of `tree`, or when
     /// `options.max_batch_points` is `Some(0)`. Bond
     /// dimensions, tensor values, and dtype are deliberately not checked,
     /// because the plan does not describe them.
@@ -2010,13 +1579,6 @@ where
         if let Some(center) = &options.center {
             ensure_node_exists(tree, center, "TreeTNCachedEvaluator::new: center")?;
         }
-        for initial_center in &options.initial_centers {
-            ensure_node_exists(
-                tree,
-                initial_center,
-                "TreeTNCachedEvaluator::new: initial center",
-            )?;
-        }
         let batch_point_limit = match options.max_batch_points {
             Some(limit) => limit,
             None => automatic_batch_point_limit(tree, &plan.inner)?,
@@ -2036,6 +1598,8 @@ where
             plan: plan.clone(),
             options,
             center,
+            center_edge_cut: false,
+            center_over_cache_budget: false,
             batch_point_limit,
             last_stats: CachedEvaluationStats::default(),
             message_caches: FxHashMap::default(),
@@ -2092,7 +1656,9 @@ where
     /// Returns the selected center node, if one has been selected.
     ///
     /// A fixed center is available immediately after [`Self::new`]. An automatic
-    /// center is selected during the first [`Self::evaluate_batched`] call.
+    /// center is selected during the first [`Self::evaluate_batched`] call; it
+    /// may be read through the edge cut between this node and its smallest
+    /// neighbour, as [`EvaluationHint::around`] does.
     ///
     /// # Examples
     ///
@@ -2174,7 +1740,7 @@ where
     /// work count proportional to the batch size times that edge dimension.
     ///
     /// The hint applies to this call only and does not replace a centre already
-    /// chosen by [`CachedEvaluatorOptions::center`] or by greedy search, so a
+    /// chosen by [`CachedEvaluatorOptions::center`] or automatically, so a
     /// caller that knows nothing keeps the existing behaviour.
     ///
     /// # Errors
@@ -2422,11 +1988,8 @@ where
         }
         let chunk_size = self.batch_point_limit.min(values.shape()[1]);
         let n_indices = self.layout().n_indices;
-        let first_shape = [n_indices, chunk_size];
-        let first = ColMajorArrayRef::new(&values.data()[..n_indices * chunk_size], &first_shape)
-            .map_err(anyhow::Error::from)?;
-        let hinted_center = hint.center.is_some();
-        let center = match hint.center {
+        let hinted = hint.center.is_some();
+        let (center, edge_cut) = match hint.center {
             Some(node) => {
                 if self.tree.node_index(&node).is_none() {
                     return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
@@ -2434,25 +1997,22 @@ where
                         node
                     )));
                 }
-                node
+                (node, true)
             }
-            None => self.ensure_center(first)?.clone(),
+            None => self.ensure_center(values, chunk_size)?,
         };
         let mut results = Vec::with_capacity(values.shape()[1]);
-        let mut stats = CachedEvaluationStats::default();
+        let mut stats = CachedEvaluationStats {
+            centre_over_cache_budget: !hinted && self.center_over_cache_budget,
+            ..CachedEvaluationStats::default()
+        };
         for start in (0..values.shape()[1]).step_by(chunk_size) {
             let end = start.saturating_add(chunk_size).min(values.shape()[1]);
             let shape = [n_indices, end - start];
             let chunk =
                 ColMajorArrayRef::new(&values.data()[n_indices * start..n_indices * end], &shape)
                     .map_err(anyhow::Error::from)?;
-            results.extend(self.evaluate_chunk(
-                &center,
-                chunk,
-                hinted_center,
-                route,
-                parallelism,
-            )?);
+            results.extend(self.evaluate_chunk(&center, chunk, edge_cut, route, parallelism)?);
             stats.subtree_environment_count += self.last_stats.subtree_environment_count;
             stats.directed_message_count += self.last_stats.directed_message_count;
             stats.batched_message_contract_count += self.last_stats.batched_message_contract_count;
@@ -2484,18 +2044,18 @@ where
         &mut self,
         center: &V,
         values: ColMajorArrayRef<'_, usize>,
-        hinted_center: bool,
+        edge_cut: bool,
         route: &mut CachedEvaluationRoute<'_, '_>,
         parallelism: Parallelism<'_>,
     ) -> std::result::Result<Vec<CachedScalar>, TreeTNOperationError> {
-        if hinted_center {
+        if edge_cut {
             if let Some(result) = self.try_contract_cached_edge_cut(center, values)? {
                 return Ok(result);
             }
         }
         let (component_batches, environment_cache) =
             self.build_environment_cache(center, values, route)?;
-        let results = if hinted_center {
+        let results = if edge_cut {
             self.contract_edge_cut_or_center(
                 center,
                 values,
@@ -2585,17 +2145,27 @@ where
         result
     }
 
-    fn ensure_center(&mut self, values: ColMajorArrayRef<'_, usize>) -> Result<&V> {
-        if self.center.is_none() {
-            let cost_index = ComponentCostIndex::from_layout(self.tree, self.layout(), values)?;
-            let search =
-                GreedyCenterSearch::<V>::with_max_steps(self.options.max_greedy_steps_per_start);
-            let result = search.search(&cost_index, &self.options.initial_centers)?;
-            self.center = Some(result.center);
+    /// The fixed centre, or on the first batch the automatic choice of
+    /// [`centre_choice::choose_centre`] for `values` read in chunks of `chunk`.
+    fn ensure_center(
+        &mut self,
+        values: ColMajorArrayRef<'_, usize>,
+        chunk: usize,
+    ) -> Result<(V, bool)> {
+        if let Some(center) = &self.center {
+            return Ok((center.clone(), self.center_edge_cut));
         }
-        self.center.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("TreeTNCachedEvaluator::ensure_center: no center selected")
-        })
+        let choice = centre_choice::choose_centre(
+            self.tree,
+            &self.plan.inner,
+            values,
+            chunk,
+            self.options.message_cache_max_bytes,
+        )?;
+        self.center = Some(choice.node.clone());
+        self.center_edge_cut = choice.edge_cut;
+        self.center_over_cache_budget = choice.over_cache_budget;
+        Ok((choice.node, choice.edge_cut))
     }
 
     fn build_environment_cache(

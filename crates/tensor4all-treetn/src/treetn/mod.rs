@@ -57,8 +57,7 @@ pub use decompose::{
 // Re-export cached evaluator types
 pub use cached_evaluator::{
     CachedEvaluatorOptions, CachedEvaluatorPlan, CandidateEntries, CandidateInputError,
-    CandidateSide, CenterSearchResult, EvaluatedScalarKindMismatch, EvaluationHint,
-    GreedyCenterSearch, TreeTNCachedEvaluator,
+    CandidateSide, EvaluatedScalarKindMismatch, EvaluationHint, TreeTNCachedEvaluator,
 };
 
 // Re-export evaluator types

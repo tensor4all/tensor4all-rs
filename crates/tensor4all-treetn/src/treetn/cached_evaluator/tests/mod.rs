@@ -8,6 +8,7 @@ use num_complex::{Complex32, Complex64};
 use tensor4all_core::{ColMajorArrayRef, DynIndex, IdxTensor, TensorElement};
 
 mod candidates;
+mod centre_choice;
 mod chunking;
 mod components;
 mod edge_cut;
@@ -458,4 +459,59 @@ fn four_arm_star_tree() -> (TreeTN<IdxTensor, usize>, Vec<DynIndex>) {
     let mut indices = vec![sc];
     indices.extend(sites);
     (tree, indices)
+}
+
+/// [AI Supplied] A comb of three chains of `levels` nodes (node `3 * i + a` is
+/// level `i` of chain `a`, level 0 the leaf) joined at node `3 * levels`, the
+/// layout of a quantics grid in three dimensions. Bond `i` of a chain has
+/// dimension `min(2^(i + 1), chi)`; cores hold deterministic smooth values.
+fn quantics_comb(levels: usize, chi: usize) -> (TreeTN<IdxTensor, usize>, Vec<DynIndex>) {
+    let junction = 3 * levels;
+    let up: Vec<DynIndex> = (0..junction)
+        .map(|node| DynIndex::new_dyn((2usize << (node / 3)).min(chi)))
+        .collect();
+    let mut sites: Vec<DynIndex> = (0..junction).map(|_| DynIndex::new_dyn(2)).collect();
+    sites.push(DynIndex::new_dyn(1));
+    let core = |node: usize, indices: Vec<DynIndex>| {
+        let len: usize = indices.iter().map(DynIndex::dim).product();
+        let scale = (2.0 / len as f64).sqrt().sqrt();
+        let data = (0..len)
+            .map(|k| scale * (0.37 * k as f64 + 1.3 * node as f64).sin())
+            .collect();
+        IdxTensor::from_dense(indices, data).unwrap()
+    };
+    let tensors = (0..junction)
+        .map(|node| {
+            let below = (node >= 3).then(|| up[node - 3].clone());
+            let indices = [Some(sites[node].clone()), Some(up[node].clone()), below]
+                .into_iter()
+                .flatten()
+                .collect();
+            core(node, indices)
+        })
+        .chain(std::iter::once(core(
+            junction,
+            std::iter::once(sites[junction].clone())
+                .chain((0..3).map(|a| up[junction - 3 + a].clone()))
+                .collect(),
+        )))
+        .collect();
+    let tree = TreeTN::from_tensors(tensors, (0..=junction).collect()).unwrap();
+    (tree, sites)
+}
+
+/// [AI Supplied] Row-major points of a `side x side` plane over the first two
+/// coordinates of a [`quantics_comb`] grid (the third fixed at its middle), as
+/// column-major site values.
+fn quantics_plane(levels: usize, side: usize) -> Vec<usize> {
+    let n = 1usize << levels;
+    let stride = n / side;
+    (0..side)
+        .flat_map(|y| (0..side).map(move |x| [x * stride, y * stride, n / 2]))
+        .flat_map(|point| {
+            (0..3 * levels)
+                .map(move |node| (point[node % 3] >> (node / 3)) & 1)
+                .chain(std::iter::once(0))
+        })
+        .collect()
 }
