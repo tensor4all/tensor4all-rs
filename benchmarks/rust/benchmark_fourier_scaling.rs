@@ -722,7 +722,7 @@ fn main() -> Result<()> {
             )
         }
         _ => Err(anyhow!(
-            "usage: run MODEL R T EPS CAP LANES | method-c MODEL R T EPS CAP LANES WORK_RULE FINAL_RULE (a cap, work, params, cheap or grown) cert|half|round|quad"
+            "usage: run MODEL R T EPS CAP LANES | method-c MODEL R T EPS CAP LANES WORK_RULE FINAL_RULE (a cap, work, params, cheap, grown, look:LEVELS or level0) cert|half|round|quad"
         )),
     }
 }

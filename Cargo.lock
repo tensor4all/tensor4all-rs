@@ -2449,6 +2449,7 @@ name = "tensor4all-benchmarks"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "matrixmultiply",
  "num-complex 0.4.6",
  "rand",
  "rand_chacha",

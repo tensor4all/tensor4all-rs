@@ -45,6 +45,12 @@ enum Rule {
     /// As `Params`, but looks all the way down: split every box until no split
     /// can pay, then keep a split only where the best halves store less.
     Deep,
+    /// `Deep` limited to this many levels, for a merged box that stores more
+    /// than the larger of its two children did.
+    Look(usize),
+    /// `Params(Grown)` on Level 0, then a cap at the median bond of the
+    /// compressed Level 0 images.
+    Level0,
 }
 
 /// How [`Rule::Params`] looks for a split that pays.
@@ -67,6 +73,8 @@ impl Rule {
             "params" => Self::Params(Probe::Full),
             "cheap" => Self::Params(Probe::Cheap),
             "deep" => Self::Deep,
+            "level0" => Self::Level0,
+            look if look.starts_with("look:") => Self::Look(look[5..].parse()?),
             "grown" => Self::Params(Probe::Grown),
             cap => Self::Cap(cap.parse()?),
         })
@@ -81,7 +89,9 @@ impl Rule {
                 .iter()
                 .map(|&chi| (chi as f64).powi(3))
                 .sum(),
-            Self::Cap(_) | Self::Params(_) | Self::Deep => parameters(value) as f64,
+            Self::Cap(_) | Self::Params(_) | Self::Deep | Self::Look(_) | Self::Level0 => {
+                parameters(value) as f64
+            }
         }
     }
 }
@@ -251,6 +261,7 @@ impl Node<'_, '_> {
         source: Option<Sub>,
         lost: f64,
         done: (Option<Sub>, f64),
+        levels: usize,
     ) -> Result<(RTree, f64, f64)> {
         let (value, residual) = done;
         let error = (residual + lost).powi(2);
@@ -264,7 +275,7 @@ impl Node<'_, '_> {
             .collect();
         let smallest = (2 * self.layout.sites()) as f64;
         let mut guess: Option<(f64, usize)> = None;
-        if own > 2.0 * smallest {
+        if levels > 0 && own > 2.0 * smallest {
             if let [only] = axes[..] {
                 guess = Some((0.0, only));
             } else {
@@ -276,7 +287,7 @@ impl Node<'_, '_> {
                 }
             }
         }
-        let one_look = !matches!(self.rule, Rule::Deep);
+        let one_look = !matches!(self.rule, Rule::Deep | Rule::Look(_));
         if let Some((_, axis)) = guess.filter(|g| !one_look || g.0 < own) {
             let halves = self.reduced_halves(&source, region, axis)?;
             let now: f64 = halves
@@ -291,7 +302,7 @@ impl Node<'_, '_> {
             let mut children = Vec::with_capacity(2);
             let (mut total, mut error2) = (0.0, 0.0);
             for (child, part, less, done) in halves {
-                let (tree, cost, error) = self.deep(&child, part, lost + less, done)?;
+                let (tree, cost, error) = self.deep(&child, part, lost + less, done, levels - 1)?;
                 total += cost;
                 error2 += error;
                 children.push(tree);
@@ -317,7 +328,8 @@ impl Node<'_, '_> {
             RTree::Leaf(None) => Ok((RTree::Leaf(None), 0.0, 0.0, None)),
             RTree::Leaf(Some(source)) => {
                 let done = self.compress(&source, region)?;
-                let (tree, cost, error2) = self.deep(region, Some(source.clone()), 0.0, done)?;
+                let (tree, cost, error2) =
+                    self.deep(region, Some(source.clone()), 0.0, done, usize::MAX)?;
                 Ok((tree, cost, error2, Some(source)))
             }
             RTree::Split(axis, children) => {
@@ -416,8 +428,24 @@ impl Node<'_, '_> {
             Some(done) => done,
             None => self.compress(&source, region)?,
         };
-        if matches!(self.rule, Rule::Deep) {
-            let (tree, _, error2) = self.deep(region, Some(source), 0.0, (value, residual))?;
+        let levels = match self.rule {
+            Rule::Deep => Some(usize::MAX),
+            Rule::Look(levels) => {
+                let own = value.as_ref().map_or(0, parameters);
+                let grown = before.is_none_or(|b| own > b);
+                Some(if grown { levels } else { 0 })
+            }
+            _ => None,
+        };
+        if let Some(levels) = levels {
+            let bond = value.as_ref().map_or(0, Sub::max_bond_dim);
+            let (tree, _, error2) =
+                self.deep(region, Some(source), 0.0, (value, residual), levels)?;
+            let axis = match &tree {
+                RTree::Split(axis, _) => Some(*axis),
+                RTree::Leaf(_) => None,
+            };
+            self.trial = (bond, levels > 0, axis);
             self.error2 += error2;
             self.tally(&tree);
             return Ok(tree);
@@ -437,7 +465,8 @@ impl Node<'_, '_> {
         };
         let probe = match self.rule {
             Rule::Params(probe) => probe,
-            Rule::Cap(_) | Rule::Work | Rule::Deep => Probe::Full,
+            Rule::Level0 => Probe::Grown,
+            Rule::Cap(_) | Rule::Work | Rule::Deep | Rule::Look(_) => Probe::Full,
         };
         let limit =
             limit.filter(|&cost| probe != Probe::Grown || before.is_none_or(|b| cost > b as f64));
@@ -582,7 +611,7 @@ impl Node<'_, '_> {
         let bond = value.as_ref().map_or(0, Sub::max_bond_dim);
         let fits = match self.rule {
             Rule::Cap(cap) => bond <= cap,
-            Rule::Work | Rule::Params(_) | Rule::Deep => true,
+            Rule::Work | Rule::Params(_) | Rule::Deep | Rule::Look(_) | Rule::Level0 => true,
         };
         if fits && value.as_ref().map_or(0, parameters) <= stored {
             self.joins += 1;
@@ -651,7 +680,7 @@ pub(super) fn run(
         (_, Some(base)) => (base, false, true),
         _ => (policy, false, false),
     };
-    let (work, last) = (Rule::parse(work_rule)?, Rule::parse(final_rule)?);
+    let (mut work, last) = (Rule::parse(work_rule)?, Rule::parse(final_rule)?);
     let model = Model::parse(name)?;
     let layout = Layout {
         dims: model.dims(),
@@ -844,7 +873,7 @@ pub(super) fn run(
                                     }
                                     Source::Pair(a, b) => node.merge(&root, a, b)?,
                                 };
-                                if node.visited > 0 {
+                                if node.visited > 0 && job.prefix.is_empty() {
                                     eprintln!("deep search looked at {} boxes", node.visited);
                                 }
                                 node.stats.nodes = 1;
@@ -864,6 +893,18 @@ pub(super) fn run(
             Ok(all)
         })?;
         let mut stats = Stats::default();
+        if height == 0 && matches!(work, Rule::Level0) {
+            let mut bonds: Vec<usize> = results
+                .iter()
+                .flat_map(|r| &r.3)
+                .map(|c| c.bond)
+                .filter(|&b| b > 0)
+                .collect();
+            bonds.sort_unstable();
+            let cap = *bonds.get(bonds.len() / 2).context("no Level 0 image")?;
+            eprintln!("cap from Level 0: {cap}");
+            work = Rule::Cap(cap);
+        }
         for (prefix, tree, one, log) in results {
             // Widths multiply to 2^(2 bits - fixed k bits - fixed r bits), over N.
             let free: Vec<i64> = (0..layout.dims)
@@ -940,8 +981,8 @@ pub(super) fn run(
     let mut kept = Vec::new();
     visit(&root, &mut kept);
     let measured = overlap_error::measure(&kept, &patches, layout, &sites, lanes_count)?;
-    drop(kept);
     let measure_seconds = begin.elapsed().as_secs_f64();
+    drop(kept);
     let begin = Instant::now();
     let mut guaranteed = measured;
     if finish {
@@ -1005,7 +1046,7 @@ pub(super) fn run(
         "{}",
         json!({
             "method": "C", "model": name, "bits": bits, "temperature": temperature, "eps": eps,
-            "cap": cap, "lanes": lanes_count, "work_cap": work_rule, "final_cap": final_rule,
+            "cap": cap, "lanes": lanes_count, "work_cap": work_rule, "resolved_cap": match work { Rule::Cap(cap) => Some(cap), _ => None }, "final_cap": final_rule,
             "policy": policy, "patches": patches.len(), "level0_image_bond": image_bond,
             "level0_application": std::env::var("LEVEL0").unwrap_or_else(|_| "fit".into()),
             "level0_seconds": level0_seconds, "merge_seconds": merge_seconds,

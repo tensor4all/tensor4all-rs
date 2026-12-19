@@ -52,6 +52,8 @@ tensor4all-treetci = { path = "../../crates/tensor4all-treetci" }
 tensor4all-treetn = { path = "../../crates/tensor4all-treetn" }
 
 [dev-dependencies]
+# Strided complex GEMM for the overlap check of the Method C prototype.
+matrixmultiply = { version = "0.3", features = ["cgemm"] }
 tenferro.workspace = true
 tenferro-ad.workspace = true
 tenferro-cpu.workspace = true
