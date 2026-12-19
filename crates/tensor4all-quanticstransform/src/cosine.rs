@@ -59,10 +59,13 @@ pub(crate) fn zero_cosine_core(
 /// Because `Re(.)` is a contraction in operator 2-norm on real inputs
 /// (`||(Re(F̃_R) - Re(F_R)) x||_2 <= ||(F̃_R - F_R) x||_2`), the uncompressed
 /// real block cores `Re(F̃_R)` inherit the interpolation error of the complex
-/// Chen–Lindsey cores `F̃_R`. `fourier_operator_error_bound` (enabled by the
+/// Chen–Lindsey cores `F̃_R`. [`crate::fourier_operator_error_bound`] (enabled by the
 /// `partitioned` feature) certifies a different object: the compressed complex
 /// QFT (route B in `docs/design/fourier-mpo-error-bound.md`). Route B contains
-/// the interpolation error, so its bound also covers `Re(F̃_R)`.
+/// the interpolation error, so its bound also covers `Re(F̃_R)`. Slice 1
+/// exposes state-free operator constructors; rejecting non-f64 input states is
+/// left to the state-taking front ends, so the operator-norm bound does not
+/// apply to arbitrary complex input.
 /// The compressed real QCT has no certified bound. `tolerance` is the relative
 /// LU pivot threshold of the real `f64` compression (`ChainLuOptions`, with
 /// optional `max_bond_dim`); its measured effect is tested, not bounded.
@@ -157,9 +160,13 @@ impl CosineOptions {
 /// exact `2 x 2` real block ring homomorphism `phi(R + i I) = [[R, -I], [I, R]]`,
 /// giving `Re(F̃_R)` identically. For real `x`,
 /// `||(Re(F̃_R) - Re(F_R)) x||_2 <= ||(F̃_R - F_R) x||_2`, so the uncompressed
-/// real cores inherit the interpolation error of `F̃_R`. `fourier_operator_error_bound`
-/// (enabled by the `partitioned` feature) certifies the compressed complex QFT,
-/// whose bound also covers that error. The compressed real operator has no
+/// real cores inherit the interpolation error of `F̃_R`.
+/// [`crate::fourier_operator_error_bound`] (enabled by the `partitioned`
+/// feature) certifies the compressed complex QFT, whose bound also covers that
+/// error. Slice 1 exposes state-free operator constructors; rejecting non-f64
+/// input states is left to the state-taking front ends, so the operator-norm
+/// bound does not apply to arbitrary complex input.
+/// The compressed real operator has no
 /// certified bound: `options.tolerance` is the LU pivot threshold, and its
 /// measured effect is tested, not bounded.
 ///
