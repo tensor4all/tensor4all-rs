@@ -74,6 +74,10 @@ name = "patched_fourier_large"
 required-features = ["partitioned"]
 
 [[test]]
+name = "cosine"
+path = "tests/cosine.rs"
+
+[[test]]
 name = "integration_test"
 path = "tests/integration_test.rs"
 required-features = ["simplett-transforms"]
