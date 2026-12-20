@@ -5,13 +5,16 @@ use std::collections::{BTreeMap, HashMap};
 use tensor4all_core::{DynIndex, IdxTensor};
 use tensor4all_treetn::{compose_exclusive_linear_operators, RestructureOptions, SiteIndexNetwork};
 
-use crate::common::{binary_cores_to_operator, try_vec_with_capacity};
+use crate::common::{binary_cores_to_operator, checked_allocation_len, try_vec_with_capacity};
+use crate::cosine::{cosine_cores, quantics_cosine_operator, CosineOptions};
+#[cfg(feature = "partitioned")]
+use crate::cosine::{cosine_cores_on_session, quantics_cosine_operator_on_session};
+use crate::fourier::fourier_cores;
 #[cfg(feature = "partitioned")]
 use crate::fourier::{
     certified_fourier_cores_on_session, fourier_cores_on_session,
     quantics_fourier_operator_on_session, CompressedFourierErrorBound,
 };
-use crate::fourier::{fourier_cores, zero_fourier_core};
 use crate::layout::{fourier_multiaxis_plan, AxisBit, NodeAxisBits};
 use crate::{quantics_fourier_operator, FourierOptions, QuanticsOperator, QuanticsTransformError};
 
@@ -122,12 +125,116 @@ pub fn quantics_fourier_operator_multiaxis(
     if axes.iter().all(|positions| is_monotone(positions)) {
         return interleaved_fourier_operator(&nodes, &axes, &options, None);
     }
+    compose_separated_multiaxis(layout.len(), axes, |bits| {
+        quantics_fourier_operator(bits, options.clone())
+    })
+}
+
+/// [`quantics_fourier_operator_multiaxis`] executed on a caller-owned explicit
+/// [`Session`](tensor4all_tensorbackend::explicit::Session) without entering
+/// the process-global execution backend.
+#[cfg(feature = "partitioned")]
+pub(crate) fn quantics_fourier_operator_multiaxis_on_session(
+    layout: &[AxisBit],
+    options: FourierOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> Result<QuanticsOperator, QuanticsTransformError> {
+    options.validate()?;
+    let (nodes, axes) = fourier_multiaxis_plan(layout)?;
+    if axes.iter().all(|positions| is_monotone(positions)) {
+        return interleaved_fourier_operator(&nodes, &axes, &options, Some(session));
+    }
+    compose_separated_multiaxis_on_session(layout.len(), axes, session, |bits, session| {
+        quantics_fourier_operator_on_session(bits, options.clone(), session)
+    })
+}
+
+/// Construct a product of native real `f64` cosine operators on abstract nodes in
+/// `layout` order.
+///
+/// Mirrors [`quantics_fourier_operator_multiaxis`] with real `f64` periodic
+/// symmetric cosine cores from [`quantics_cosine_operator`].
+///
+/// # Per-axis reflection symmetry
+///
+/// This operator represents the tensor product of per-axis real cosine
+/// transforms `⊗_a Re(F_{R_a})`, which in general differs from
+/// `Re(⊗_a F_{R_a})` because `Re(z_1 z_2) = Re(z_1)Re(z_2) - Im(z_1)Im(z_2)`.
+/// It equals the multi-axis DFT `⊗_a F_{R_a}` when the real input is
+/// separately periodic-even along **every** transformed axis (i.e., invariant
+/// under each individual axis reflection `m_a -> (N_a - m_a) mod N_a`).
+///
+/// # Errors
+/// Returns [`QuanticsTransformError::InvalidConfiguration`] for an empty,
+/// duplicate, missing-bit, missing-axis, or short-axis layout, invalid cosine
+/// options, or a product bond that overflows `usize`. Underlying construction,
+/// composition and restructure errors retain their source chains in
+/// [`QuanticsTransformError::Operation`].
+///
+/// # Examples
+/// ```
+/// use tensor4all_quanticstransform::{quantics_cosine_operator_multiaxis, AxisBit, CosineOptions};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let layout = [AxisBit { axis: 0, bit: 0 }, AxisBit { axis: 1, bit: 0 },
+///               AxisBit { axis: 0, bit: 1 }, AxisBit { axis: 1, bit: 1 }];
+/// let operator = quantics_cosine_operator_multiaxis(&layout, CosineOptions::default())?;
+/// // Normalized 2-bit x 2-bit periodic cosine product has Frobenius norm sqrt(3) * sqrt(3) = 3.0.
+/// assert!((operator.mpo().clone().norm()? - 3.0).abs() < 1e-10);
+/// for node in 0..4 {
+///     let idx = operator.mpo().node_index(&node).unwrap();
+///     assert!(operator.mpo().tensor(idx).unwrap().is_f64());
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn quantics_cosine_operator_multiaxis(
+    layout: &[AxisBit],
+    options: CosineOptions,
+) -> Result<QuanticsOperator, QuanticsTransformError> {
+    options.validate()?;
+    let (nodes, axes) = fourier_multiaxis_plan(layout)?;
+    if axes.iter().all(|positions| is_monotone(positions)) {
+        return interleaved_cosine_operator(&nodes, &axes, &options, None);
+    }
+    compose_separated_multiaxis(layout.len(), axes, |bits| {
+        quantics_cosine_operator(bits, options.clone())
+    })
+}
+
+/// [`quantics_cosine_operator_multiaxis`] executed on a caller-owned explicit
+/// [`Session`](tensor4all_tensorbackend::explicit::Session) without entering
+/// the process-global execution backend.
+#[cfg(feature = "partitioned")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by Slice 2 patched cosine front ends")
+)]
+pub(crate) fn quantics_cosine_operator_multiaxis_on_session(
+    layout: &[AxisBit],
+    options: CosineOptions,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> Result<QuanticsOperator, QuanticsTransformError> {
+    options.validate()?;
+    let (nodes, axes) = fourier_multiaxis_plan(layout)?;
+    if axes.iter().all(|positions| is_monotone(positions)) {
+        return interleaved_cosine_operator(&nodes, &axes, &options, Some(session));
+    }
+    compose_separated_multiaxis_on_session(layout.len(), axes, session, |bits, session| {
+        quantics_cosine_operator_on_session(bits, options.clone(), session)
+    })
+}
+
+fn compose_separated_multiaxis(
+    total_nodes: usize,
+    axes: Vec<Vec<usize>>,
+    mut build_axis: impl FnMut(usize) -> Result<QuanticsOperator, QuanticsTransformError>,
+) -> Result<QuanticsOperator, QuanticsTransformError> {
     let mut product: Option<QuanticsOperator> = None;
     let mut separated = SiteIndexNetwork::<usize, DynIndex>::new();
     let mut requested = SiteIndexNetwork::<usize, DynIndex>::new();
     let mut offset = 0;
     for positions in axes {
-        let operator = quantics_fourier_operator(positions.len(), options.clone())?;
+        let operator = build_axis(positions.len())?;
         let renames: Vec<_> = (0..positions.len()).map(|j| (j, offset + j)).collect();
         let operator = operator.rename_nodes(&renames)?;
         for (bit, position) in positions.into_iter().enumerate() {
@@ -136,7 +243,7 @@ pub fn quantics_fourier_operator_multiaxis(
                 .mpo()
                 .site_index_network()
                 .site_space(&node)
-                .ok_or_else(|| invalid("Fourier operator is missing its internal site space"))?;
+                .ok_or_else(|| invalid("operator is missing its internal site space"))?;
             separated.add_node(node, space.clone())?;
             requested.add_node(position, space.clone())?;
         }
@@ -157,34 +264,29 @@ pub fn quantics_fourier_operator_multiaxis(
         });
         offset = next_offset;
     }
-    for j in 1..layout.len() {
+    for j in 1..total_nodes {
         requested.add_edge(&(j - 1), &j)?;
     }
-    let product = product.ok_or_else(|| invalid("Fourier layout must contain an axis"))?;
+    let product = product.ok_or_else(|| invalid("layout must contain an axis"))?;
     Ok(product.restructure_to(&requested, &RestructureOptions::default())?)
 }
 
-/// [`quantics_fourier_operator_multiaxis`] executed on a caller-owned explicit
-/// [`Session`](tensor4all_tensorbackend::explicit::Session) without entering
-/// the process-global execution backend.
 #[cfg(feature = "partitioned")]
-pub(crate) fn quantics_fourier_operator_multiaxis_on_session(
-    layout: &[AxisBit],
-    options: FourierOptions,
+fn compose_separated_multiaxis_on_session(
+    total_nodes: usize,
+    axes: Vec<Vec<usize>>,
     session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    mut build_axis: impl FnMut(
+        usize,
+        &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    ) -> Result<QuanticsOperator, QuanticsTransformError>,
 ) -> Result<QuanticsOperator, QuanticsTransformError> {
-    options.validate()?;
-    let (nodes, axes) = fourier_multiaxis_plan(layout)?;
-    if axes.iter().all(|positions| is_monotone(positions)) {
-        return interleaved_fourier_operator(&nodes, &axes, &options, Some(session));
-    }
     let mut product: Option<QuanticsOperator> = None;
     let mut separated = SiteIndexNetwork::<usize, DynIndex>::new();
-    let mut target_positions = Vec::with_capacity(layout.len());
+    let mut target_positions = Vec::with_capacity(total_nodes);
     let mut offset = 0;
     for positions in axes {
-        let operator =
-            quantics_fourier_operator_on_session(positions.len(), options.clone(), session)?;
+        let operator = build_axis(positions.len(), session)?;
         let renames: Vec<_> = (0..positions.len()).map(|j| (j, offset + j)).collect();
         let operator = operator.rename_nodes(&renames)?;
         for (bit, position) in positions.into_iter().enumerate() {
@@ -193,7 +295,7 @@ pub(crate) fn quantics_fourier_operator_multiaxis_on_session(
                 .mpo()
                 .site_index_network()
                 .site_space(&node)
-                .ok_or_else(|| invalid("Fourier operator is missing its internal site space"))?;
+                .ok_or_else(|| invalid("operator is missing its internal site space"))?;
             separated.add_node(node, space.clone())?;
             target_positions.push(position);
         }
@@ -201,6 +303,7 @@ pub(crate) fn quantics_fourier_operator_multiaxis_on_session(
         for j in offset.max(1)..next_offset {
             separated.add_edge(&(j - 1), &j)?;
         }
+        // Pairwise composition as in `compose_separated_multiaxis`: see its comment.
         product = Some(match product {
             None => operator,
             Some(prefix) => tensor4all_treetn::compose_exclusive_linear_operators_on_session(
@@ -212,7 +315,7 @@ pub(crate) fn quantics_fourier_operator_multiaxis_on_session(
         });
         offset = next_offset;
     }
-    let product = product.ok_or_else(|| invalid("Fourier layout must contain an axis"))?;
+    let product = product.ok_or_else(|| invalid("layout must contain an axis"))?;
     restructure_chain_on_session(product, &target_positions, session)
 }
 
@@ -360,14 +463,40 @@ fn interleaved_fourier_operator(
     assemble_interleaved_trains(nodes, axes, &trains)
 }
 
+fn interleaved_cosine_operator(
+    nodes: &[NodeAxisBits],
+    axes: &[Vec<usize>],
+    options: &CosineOptions,
+    mut session: Option<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
+) -> Result<QuanticsOperator, QuanticsTransformError> {
+    let mut trains = try_vec_with_capacity("Cosine axis trains", axes.len())?;
+    for positions in axes {
+        #[cfg(feature = "partitioned")]
+        let cores = match session.as_deref_mut() {
+            Some(session) => cosine_cores_on_session(positions.len(), options, session)?,
+            None => cosine_cores(positions.len(), options)?,
+        };
+        #[cfg(not(feature = "partitioned"))]
+        let cores = {
+            let _ = &mut session;
+            cosine_cores(positions.len(), options)?
+        };
+        trains.push(cores);
+    }
+    assemble_interleaved_trains(nodes, axes, &trains)
+}
+
 /// Embed per-axis trains (`trains[a]` for `axes[a]`) in `nodes` order. Each
 /// product core only copies entries of one axis core, so the result represents
 /// exactly the product of the trains' operators.
-fn assemble_interleaved_trains(
+fn assemble_interleaved_trains<T>(
     nodes: &[NodeAxisBits],
     axes: &[Vec<usize>],
-    trains: &[Vec<tensor4all_core::ColMajorArray<num_complex::Complex64>>],
-) -> Result<QuanticsOperator, QuanticsTransformError> {
+    trains: &[Vec<tensor4all_core::ColMajorArray<T>>],
+) -> Result<QuanticsOperator, QuanticsTransformError>
+where
+    T: Copy + Default + tensor4all_tensorbackend::TensorElement,
+{
     let mut bonds = vec![1usize; axes.len()];
     let mut cores = try_vec_with_capacity("Fourier product cores", nodes.len())?;
     // Each node of a multi-axis Fourier layout carries exactly one input bit.
@@ -392,7 +521,11 @@ fn assemble_interleaved_trains(
         // Mixed radix with axis 0 least significant on both sides.
         let left_stride: usize = bonds[..axis].iter().product();
         let right_stride: usize = right_bonds[..axis].iter().product();
-        let mut product = zero_fourier_core(left_dim, right_dim, "Fourier product core")?;
+        let total = checked_allocation_len::<T>(&[left_dim, 4, right_dim], "product core")?;
+        let mut data = try_vec_with_capacity::<T>("product core", total)?;
+        data.resize(total, T::default());
+        let mut product = tensor4all_core::ColMajorArray::new(data, vec![left_dim, 4, right_dim])
+            .map_err(anyhow::Error::from)?;
         for left in 0..left_dim {
             let low = left % left_stride;
             let digit = (left / left_stride) % bonds[axis];
