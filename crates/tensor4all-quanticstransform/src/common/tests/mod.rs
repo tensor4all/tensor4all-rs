@@ -41,8 +41,9 @@ fn asymmetric_conversion_skips_empty_site_payload() {
 
 #[test]
 fn checked_allocation_len_rejects_complex_byte_limit_before_allocation() {
-    let elements = isize::MAX as usize / std::mem::size_of::<Complex64>() + 1;
-    let error = checked_allocation_len::<Complex64>(&[elements], "complex tensor").unwrap_err();
+    let elements = isize::MAX as usize / std::mem::size_of::<num_complex::Complex64>() + 1;
+    let error = checked_allocation_len::<num_complex::Complex64>(&[elements], "complex tensor")
+        .unwrap_err();
     assert!(error.to_string().contains("byte length"));
 }
 
