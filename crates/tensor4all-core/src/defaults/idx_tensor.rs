@@ -5376,6 +5376,13 @@ impl IdxTensor {
     /// // sum = [[2, 3, 4], [5, 6, 7]]
     /// ```
     pub fn add(&self, other: &Self) -> std::result::Result<Self, IdxTensorError> {
+        // Two dense payloads, in whichever index order, are added in place of
+        // the lazy permutation below, which the dense kernel cannot read (#1857).
+        // The kernel takes only operands that the checks below would accept.
+        let one = AnyScalar::new_real(1.0);
+        if let Some(result) = self.try_dense_axpby(&one, other, &one) {
+            return result;
+        }
         // Validate that both tensors have the same number of indices
         if self.indices.len() != other.indices.len() {
             return Err(anyhow::anyhow!(

@@ -90,6 +90,195 @@ fn dense_vectors_all_floating_dtypes() {
     check_dense_vectors::<Complex32>();
 }
 
+/// A pair holding the same indices in another order takes the dense kernels
+/// and gives what the same pair gives with `rhs` first put in `lhs`'s order.
+fn check_pair_in_another_order<T: StorageScalar + std::fmt::Debug>() {
+    let (i, j, k) = (
+        DynIndex::new_dyn(2),
+        DynIndex::new_dyn(3),
+        DynIndex::new_dyn(4),
+    );
+    let value = |n: usize, shift: f64| T::from_widened_parts(n as f64 + shift, 2.0 - n as f64);
+    // Column-major [i, j, k]: entry (a, b, c) sits at a + 2 b + 6 c.
+    let x: Vec<T> = (0..24).map(|n| value(n, 0.5)).collect();
+    let y_ijk: Vec<T> = (0..24).map(|n| value(n, -3.0)).collect();
+    // The same y stored as [k, i, j]: entry (c, a, b) sits at c + 4 a + 8 b.
+    let mut y_kij = vec![y_ijk[0]; 24];
+    for (a, b, c) in (0..2).flat_map(|a| (0..3).flat_map(move |b| (0..4).map(move |c| (a, b, c)))) {
+        y_kij[c + 4 * a + 8 * b] = y_ijk[a + 2 * b + 6 * c];
+    }
+    let ijk = vec![i.clone(), j.clone(), k.clone()];
+    let kij = vec![k, i, j];
+    let (a, b) = (AnyScalar::new_real(2.0), AnyScalar::new_real(-1.5));
+    for (lhs, rhs, aligned) in [
+        (
+            IdxTensor::from_dense(ijk.clone(), x.clone()).unwrap(),
+            IdxTensor::from_dense(kij.clone(), y_kij.clone()).unwrap(),
+            IdxTensor::from_dense(ijk.clone(), y_ijk.clone()).unwrap(),
+        ),
+        (
+            IdxTensor::from_dense_compact(ijk.clone(), x.clone()).unwrap(),
+            IdxTensor::from_dense_compact(kij.clone(), y_kij.clone()).unwrap(),
+            IdxTensor::from_dense_compact(ijk.clone(), y_ijk.clone()).unwrap(),
+        ),
+    ] {
+        let combined = lhs.axpby(a.clone(), &rhs, b.clone()).unwrap();
+        assert_eq!(combined.indices(), lhs.indices());
+        let expected: Vec<T> = x
+            .iter()
+            .zip(&y_ijk)
+            .map(|(&x, &y)| {
+                T::from_widened_parts(2.0, 0.0) * x + T::from_widened_parts(-1.5, 0.0) * y
+            })
+            .collect();
+        assert_eq!(combined.dense_host_values::<T>().unwrap(), expected);
+        // `add` and `sub` reach the same kernel, in `lhs`'s order.
+        for (result, sign) in [
+            (lhs.add(&rhs).unwrap(), 1.0),
+            (lhs.sub(&rhs).unwrap(), -1.0),
+        ] {
+            assert_eq!(result.indices(), lhs.indices());
+            let expected: Vec<T> = x
+                .iter()
+                .zip(&y_ijk)
+                .map(|(&x, &y)| {
+                    T::from_widened_parts(1.0, 0.0) * x + T::from_widened_parts(sign, 0.0) * y
+                })
+                .collect();
+            assert_eq!(result.dense_host_values::<T>().unwrap(), expected);
+        }
+        // Unlike a same-order pair, two materialized operands in different
+        // orders never reach the compact-storage kernel, so they take the
+        // dense one too.
+        assert!(lhs.try_dense_axpby(&a, &rhs, &b).is_some());
+        assert!(lhs.try_dense_inner_product(&rhs).is_some());
+        assert_eq!(
+            Complex64::from(lhs.inner_product(&rhs).unwrap()),
+            Complex64::from(lhs.inner_product(&aligned).unwrap())
+        );
+    }
+}
+
+#[test]
+fn pair_in_another_order_all_floating_dtypes() {
+    check_pair_in_another_order::<f64>();
+    check_pair_in_another_order::<f32>();
+    check_pair_in_another_order::<Complex64>();
+    check_pair_in_another_order::<Complex32>();
+}
+
+#[test]
+fn pair_in_another_order_matches_whole_index_identity() {
+    let i = DynIndex::new_dyn(2);
+    let j = DynIndex::new_dyn(3);
+    let x_values: Vec<f64> = (1..=6).map(f64::from).collect();
+    // `x` transposed: column-major [j, i].
+    let y_values = vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0];
+    let x = IdxTensor::from_dense(vec![i.clone(), j.clone()], x_values.clone()).unwrap();
+    let one = AnyScalar::new_real(1.0);
+
+    // Same id as `j` but another prime level, tag set or dimension: `y` is not
+    // a permutation of `x`'s indices, and the general path reports it.
+    let mut j_tagged = j.clone();
+    j_tagged.tags = crate::TagSet::from_tags(&["other"]).unwrap();
+    let mut j_wider = j.clone();
+    j_wider.dim = 4;
+    for other_j in [j.prime(), j_tagged, j_wider] {
+        let len = 2 * other_j.dim();
+        let y = IdxTensor::from_dense(vec![other_j, i.clone()], vec![1.0_f64; len]).unwrap();
+        assert!(x.vector_pair_order(&y).is_none());
+        assert!(x.try_dense_axpby(&one, &y, &one).is_none());
+        assert!(x.try_dense_inner_product(&y).is_none());
+        assert!(x.axpby(one.clone(), &y, one.clone()).is_err());
+        assert!(x.add(&y).is_err());
+        assert!(x.sub(&y).is_err());
+    }
+
+    // A primed index is an index like any other: [i, j'] against [j', i].
+    let xp = IdxTensor::from_dense(vec![i.clone(), j.prime()], x_values.clone()).unwrap();
+    let yp = IdxTensor::from_dense(vec![j.prime(), i.clone()], y_values).unwrap();
+    assert!(xp.try_dense_axpby(&one, &yp, &one).is_some());
+    assert_eq!(
+        xp.add(&yp).unwrap().to_vec::<f64>().unwrap(),
+        x_values.iter().map(|v| 2.0 * v).collect::<Vec<_>>()
+    );
+    assert_eq!(xp.inner_product(&yp).unwrap().real(), 91.0);
+
+    // `other` repeating an index of `self`'s is no permutation of it.
+    let k = DynIndex::new_dyn(2);
+    let ik = IdxTensor::from_dense(vec![i.clone(), k.clone()], vec![1.0_f64; 4]).unwrap();
+    let repeated = IdxTensor::from_dense(vec![k.clone(), i.clone()], vec![1.0_f64; 4])
+        .unwrap()
+        .replaceind(&k, &i)
+        .unwrap();
+    assert!(ik.vector_pair_order(&repeated).is_none());
+    assert!(ik.try_dense_axpby(&one, &repeated, &one).is_none());
+    assert!(ik.add(&repeated).is_err());
+    assert!(ik.sub(&repeated).is_err());
+}
+
+#[test]
+fn structured_pairs_in_another_order_skip_stride_planning() {
+    // Diagonal operands in another order: no gather is planned for them, since
+    // only dense payloads are gathered.
+    let indices: Vec<DynIndex> = (0..4).map(|_| DynIndex::new_dyn(3)).collect();
+    let rotated = vec![
+        indices[3].clone(),
+        indices[0].clone(),
+        indices[1].clone(),
+        indices[2].clone(),
+    ];
+    let x = IdxTensor::from_diag(indices, vec![1.0_f64; 3]).unwrap();
+    let y = IdxTensor::from_diag(rotated, vec![2.0_f64; 3]).unwrap();
+    let one = AnyScalar::new_real(1.0);
+    assert!(x.vector_pair_order(&y).is_none());
+    assert!(x.try_dense_axpby(&one, &y, &one).is_none());
+    assert!(x.try_dense_inner_product(&y).is_none());
+
+    // Small diagonal pairs in another order keep the general path's results.
+    let (i, j) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let x = IdxTensor::from_diag(vec![i.clone(), j.clone()], vec![3.0_f64, 4.0]).unwrap();
+    let y = IdxTensor::from_diag(vec![j, i], vec![3.0_f64, 4.0]).unwrap();
+    assert!(x.vector_pair_order(&y).is_none());
+    assert_eq!(
+        x.axpby(2.0.into(), &y, (-1.0).into())
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap(),
+        vec![3.0, 0.0, 0.0, 4.0]
+    );
+    assert_eq!(x.inner_product(&y).unwrap().real(), 25.0);
+}
+
+#[test]
+fn col_major_strides_reports_overflow() {
+    use super::super::vector_ops::col_major_strides;
+    assert_eq!(col_major_strides(&[2, 3, 4]), Some(vec![1, 2, 6]));
+    assert_eq!(col_major_strides(&[]), Some(vec![]));
+    assert_eq!(col_major_strides(&[usize::MAX, 2]), None);
+    assert_eq!(col_major_strides(&[100_000; 4]), None);
+}
+
+#[test]
+fn gather_strided_transposes_and_handles_empty_shapes() {
+    use super::super::vector_ops::gather_strided;
+    // A 2 x 3 column-major matrix read as its 3 x 2 transpose.
+    let values = [1, 2, 3, 4, 5, 6];
+    assert_eq!(
+        gather_strided(&values, &[3, 2], &[2, 1]),
+        vec![1, 3, 5, 2, 4, 6]
+    );
+    // Identity strides return the payload unchanged.
+    assert_eq!(gather_strided(&values, &[2, 3], &[1, 2]), values.to_vec());
+    // One axis.
+    assert_eq!(gather_strided(&values[..3], &[3], &[1]), vec![1, 2, 3]);
+    // Rank 0: the single entry.
+    assert_eq!(gather_strided(&[7], &[], &[]), vec![7]);
+    // A zero-length axis anywhere: no entries.
+    assert!(gather_strided::<i32>(&[], &[0, 3], &[3, 1]).is_empty());
+    assert!(gather_strided::<i32>(&[], &[3, 0], &[1, 3]).is_empty());
+}
+
 #[test]
 fn complex_coefficients_and_dtype_promotion() {
     let i = DynIndex::new_dyn(2);
