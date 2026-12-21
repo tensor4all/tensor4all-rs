@@ -108,6 +108,18 @@ struct Stats {
     splits: usize,
     error: f64,
     node_seconds: f64,
+    /// Local joins tried and accepted after this node's merge.
+    join_tries: usize,
+    joins: usize,
+    /// Boxes the children had joined, and how many of them this merge split
+    /// again before its own joins.
+    joined_before: usize,
+    resplit: usize,
+    /// Largest bond of the node's partition after its joins.
+    kept_bond: usize,
+    /// Guided boxes above the cap that the original k tree cannot split.
+    over_cap: usize,
+    over_cap_bond: usize,
 }
 
 impl Stats {
@@ -121,6 +133,13 @@ impl Stats {
         self.splits += other.splits;
         self.error += other.error;
         self.node_seconds += other.node_seconds;
+        self.join_tries += other.join_tries;
+        self.joins += other.joins;
+        self.joined_before += other.joined_before;
+        self.resplit += other.resplit;
+        self.kept_bond = self.kept_bond.max(other.kept_bond);
+        self.over_cap += other.over_cap;
+        self.over_cap_bond = self.over_cap_bond.max(other.over_cap_bond);
     }
 }
 
@@ -142,6 +161,46 @@ struct Node<'a, 's> {
     /// and the first split axis.
     trial: (usize, bool, Option<usize>),
     log: Vec<Candidate>,
+    /// Absolute L2 error the local joins of this node may add.
+    join_budget: f64,
+    /// Squared deviation the accepted local joins added, by disjoint boxes.
+    join_dev2: f64,
+    /// Boxes this node joined.
+    joined: Vec<RBox>,
+    /// The original k tree: the axis it splits each internal box on. With it,
+    /// a box splits only there, so every partition is a cut of that tree.
+    guide: Option<&'a BTreeMap<RBox, usize>>,
+}
+
+impl<'a, 's> Node<'a, 's> {
+    fn new(
+        layout: Layout,
+        direction: Direction,
+        sites: &'a [DynIndex],
+        rule: Rule,
+        budget: f64,
+        session: &'a mut Session<'s>,
+    ) -> Self {
+        Self {
+            layout,
+            direction,
+            sites,
+            rule,
+            budget,
+            session,
+            stats: Stats::default(),
+            error2: 0.0,
+            joins: 0,
+            join_error: 0.0,
+            visited: 0,
+            trial: (0, false, None),
+            log: Vec::new(),
+            join_budget: 0.0,
+            join_dev2: 0.0,
+            joined: Vec::new(),
+            guide: None,
+        }
+    }
 }
 
 /// One box as it was before any further r split, and what became of it.
@@ -486,9 +545,18 @@ impl Node<'_, '_> {
             return Ok(tree);
         }
         let bond = value.as_ref().map_or(0, Sub::max_bond_dim);
-        let axes: Vec<usize> = (0..region.len())
-            .filter(|&a| region[a].0 < self.layout.bits)
-            .collect();
+        let axes: Vec<usize> = match self.guide {
+            Some(guide) => guide.get(region).copied().into_iter().collect(),
+            None => (0..region.len())
+                .filter(|&a| region[a].0 < self.layout.bits)
+                .collect(),
+        };
+        if let (Some(_), Rule::Cap(cap), true) = (self.guide, self.rule, axes.is_empty()) {
+            if bond > cap {
+                self.stats.over_cap += 1;
+                self.stats.over_cap_bond = self.stats.over_cap_bond.max(bond);
+            }
+        }
         // A capped box splits without comparison; otherwise the halves must be
         // cheaper than this value, so keep it until they are known.
         let limit = match self.rule {
@@ -614,6 +682,69 @@ impl Node<'_, '_> {
 }
 
 impl Node<'_, '_> {
+    /// Local joins after a node (tensor4all-meta#194, experiment 2): rejoin
+    /// sibling leaves bottom-up where the joined box fits the cap, stores no
+    /// more parameters than its halves and fits what is left of its join
+    /// budget. Returns the partition and the squared deviation it added.
+    ///
+    /// A box may deviate by its volume share of [`Self::join_budget`]. A
+    /// joined box inherits the deviation of its halves (in quadrature, as they
+    /// are disjoint) and adds its own compression by the triangle inequality,
+    /// so repeated joins on one path are charged too. Only the compressed
+    /// parent is passed on.
+    fn join_pass(&mut self, tree: RTree, region: &RBox) -> Result<(RTree, f64)> {
+        let RTree::Split(axis, children) = tree else {
+            return Ok((tree, 0.0));
+        };
+        let [low, high] = *children;
+        let (low, low_dev2) = self.join_pass(low, &half(region, axis, 0))?;
+        let (high, high_dev2) = self.join_pass(high, &half(region, axis, 1))?;
+        let dev2 = low_dev2 + high_dev2;
+        let (low, high) = match (low, high) {
+            (RTree::Leaf(None), RTree::Leaf(None)) => return Ok((RTree::Leaf(None), dev2)),
+            (RTree::Leaf(low), RTree::Leaf(high)) => (low, high),
+            (low, high) => return Ok((RTree::Split(axis, Box::new([low, high])), dev2)),
+        };
+        let keep = |low, high| RTree::Split(axis, Box::new([RTree::Leaf(low), RTree::Leaf(high)]));
+        let bits: usize = region.iter().map(|r| r.0).sum();
+        let allowance = self.join_budget * 0.5f64.powf(bits as f64 / 2.0) - dev2.sqrt();
+        if allowance <= 0.0 {
+            return Ok((keep(low, high), dev2));
+        }
+        self.stats.join_tries += 1;
+        let stored = low.as_ref().map_or(0, parameters) + high.as_ref().map_or(0, parameters);
+        let projector = self.projector(region)?;
+        let mut joined: Option<Sub> = None;
+        for part in [&low, &high].into_iter().flatten() {
+            let part = Sub::new_on_session(part.data().clone(), projector.clone(), self.session)?;
+            joined = Some(match joined {
+                Some(sum) => sum.add_on_session(&part, self.session)?,
+                None => part,
+            });
+        }
+        let joined = joined.context("one half holds a value")?;
+        let norm = joined.norm_on_session(self.session)?;
+        let (value, residual) = if norm <= allowance {
+            (None, norm)
+        } else {
+            let (value, residual) =
+                truncate_toward_allowance_on_session(&joined, &0, allowance, self.session)?;
+            (Some(value), residual)
+        };
+        let bond = value.as_ref().map_or(0, Sub::max_bond_dim);
+        let fits = match self.rule {
+            Rule::Cap(cap) => bond <= cap,
+            _ => true,
+        };
+        if fits && residual <= allowance && value.as_ref().map_or(0, parameters) <= stored {
+            self.joins += 1;
+            self.joined.push(region.clone());
+            let dev = residual + dev2.sqrt();
+            return Ok((RTree::Leaf(value), dev * dev));
+        }
+        Ok((keep(low, high), dev2))
+    }
+
     /// Rejoin sibling boxes bottom-up (Method D) where the joined box stays
     /// within the cap and stores no more parameters than its two halves.
     ///
@@ -660,6 +791,23 @@ impl Node<'_, '_> {
     }
 }
 
+/// Whether one leaf of `tree` (on `region`) covers all of `target`, that is,
+/// whether the partition is not split inside `target`.
+fn leaf_covers(tree: &RTree, region: &RBox, target: &RBox) -> bool {
+    match tree {
+        RTree::Leaf(_) => true,
+        RTree::Split(axis, children) => {
+            let (depth, value) = target[*axis];
+            let at = region[*axis].0;
+            if depth <= at {
+                return false;
+            }
+            let side = (value >> (depth - at - 1)) & 1;
+            leaf_covers(&children[side], &half(region, *axis, side), target)
+        }
+    }
+}
+
 fn half(region: &RBox, axis: usize, side: usize) -> RBox {
     let mut child = region.clone();
     child[axis] = (region[axis].0 + 1, 2 * region[axis].1 + side);
@@ -682,6 +830,8 @@ enum Source {
 struct Job {
     prefix: Vec<usize>,
     source: Source,
+    /// Boxes the children joined, to count how many this merge splits again.
+    joined: Vec<RBox>,
 }
 
 /// Which way a transform goes.
@@ -798,6 +948,13 @@ struct Settings {
     power: Option<f64>,
     coarsen: bool,
     finish: bool,
+    /// Local joins after every node (tensor4all-meta#194, experiment 2).
+    join: bool,
+    /// Share of each node budget kept for local joins; the merges get the
+    /// rest. Set it alike in runs that compare joins on and off.
+    join_share: f64,
+    /// Split only along the original k tree.
+    guided: bool,
 }
 
 impl Settings {
@@ -847,6 +1004,9 @@ impl Settings {
             power,
             coarsen,
             finish,
+            join: false,
+            join_share: 0.0,
+            guided: false,
         })
     }
 
@@ -863,17 +1023,46 @@ impl Settings {
             power: self.power,
             coarsen: self.coarsen,
             finish: self.finish,
+            join: self.join,
+            join_share: self.join_share,
+            guided: self.guided,
         })
     }
 
     /// Settings for an inverse with `rule`. A plain rule skips the last step and
     /// keeps the work rule through the root (tensor4all-meta#194); `RULE+f`
     /// runs the last step as the forward does.
+    ///
+    /// Further suffixes, in any order: `+j` joins locally after every node,
+    /// `+g` splits only along the original k tree. `JOIN_SHARE` (default 0)
+    /// is the share of every node budget kept for joins, with or without `+j`.
     fn inverse(&self, rule: &str) -> Result<Self> {
         if let Some(rule) = rule.strip_suffix("+f") {
             return self.with_work(rule);
         }
-        let mut settings = self.with_work(rule)?;
+        let mut parts = rule.split('+');
+        let base = parts.next().context("empty inverse rule")?;
+        let mut settings = self.with_work(base)?;
+        for flag in parts {
+            match flag {
+                "j" => settings.join = true,
+                "g" => settings.guided = true,
+                other => return Err(anyhow!("unknown inverse flag +{other}; use +j, +g or +f")),
+            }
+        }
+        settings.work_name = rule.into();
+        settings.join_share = match std::env::var("JOIN_SHARE") {
+            Ok(share) => share.parse()?,
+            Err(_) => 0.0,
+        };
+        ensure!(
+            (0.0..1.0).contains(&settings.join_share),
+            "JOIN_SHARE must lie in [0, 1)"
+        );
+        ensure!(
+            !settings.join || settings.join_share > 0.0,
+            "+j needs a positive JOIN_SHARE"
+        );
         settings.last = settings.work;
         settings.last_name = rule.into();
         settings.finish = false;
@@ -1054,6 +1243,7 @@ fn transform_tree(
     sites: &[DynIndex],
     leaves: &[Leaf],
     settings: &Settings,
+    guide: Option<&BTreeMap<RBox, usize>>,
 ) -> Result<(Vec<Leaf>, Value)> {
     let layout = settings.layout;
     let lanes_count = settings.lanes;
@@ -1086,6 +1276,7 @@ fn transform_tree(
     }
     let quadrature = remaining / (norm * (rounds as f64).sqrt());
     let mut ready: BTreeMap<Vec<usize>, RTree> = BTreeMap::new();
+    let mut joined_boxes: BTreeMap<Vec<usize>, Vec<RBox>> = BTreeMap::new();
     let mut waves: Vec<Vec<Vec<usize>>> = vec![Vec::new(); rounds];
     for (node, height) in &heights {
         waves[*height].push(node.clone());
@@ -1106,6 +1297,12 @@ fn transform_tree(
         };
         let mut jobs = Vec::with_capacity(wave.len());
         for prefix in wave {
+            let mut joined = Vec::new();
+            for bit in 0..2 {
+                let mut child = prefix.clone();
+                child.push(bit);
+                joined.extend(joined_boxes.remove(&child).unwrap_or_default());
+            }
             let source = if let Some(image) = images.remove(&prefix) {
                 Source::Image(image)
             } else {
@@ -1121,14 +1318,18 @@ fn transform_tree(
                 };
                 Source::Pair(take(0)?, take(1)?)
             };
-            jobs.push(Mutex::new(Some(Job { prefix, source })));
+            jobs.push(Mutex::new(Some(Job {
+                prefix,
+                source,
+                joined,
+            })));
         }
         let next = AtomicUsize::new(0);
         let results = std::thread::scope(|scope| -> Result<Vec<_>> {
             let workers: Vec<_> = (0..lanes_count)
                 .map(|_| {
                     scope.spawn(
-                        || -> Result<Vec<(Vec<usize>, RTree, Stats, Vec<Candidate>)>> {
+                        || -> Result<Vec<(Vec<usize>, RTree, Stats, Vec<Candidate>, Vec<RBox>)>> {
                             let mut engine = CpuEngine::serial();
                             let mut session = Session::new(&mut engine);
                             let mut done = Vec::new();
@@ -1139,39 +1340,56 @@ fn transform_tree(
                                     .take()
                                     .context("job taken twice")?;
                                 let start = Instant::now();
-                                let mut node = Node {
+                                let rule = if job.prefix.is_empty() && !finish {
+                                    last
+                                } else {
+                                    work
+                                };
+                                let budget = scale * weights[&job.prefix].sqrt();
+                                // Merges and local joins split the node budget,
+                                // and their errors add by the triangle inequality.
+                                let share = settings.join_share;
+                                let mut node = Node::new(
                                     layout,
                                     direction,
                                     sites,
-                                    rule: if job.prefix.is_empty() && !finish {
-                                        last
-                                    } else {
-                                        work
-                                    },
-                                    budget: scale * weights[&job.prefix].sqrt(),
-                                    session: &mut session,
-                                    stats: Stats::default(),
-                                    error2: 0.0,
-                                    joins: 0,
-                                    join_error: 0.0,
-                                    visited: 0,
-                                    trial: (0, false, None),
-                                    log: Vec::new(),
-                                };
+                                    rule,
+                                    budget * (1.0 - share),
+                                    &mut session,
+                                );
+                                node.join_budget = budget * share;
+                                node.guide = guide;
                                 let root: RBox = vec![(0, 0); layout.dims];
-                                let tree = match job.source {
+                                let mut tree = match job.source {
                                     Source::Image(image) => {
                                         node.candidate(&root, Some(image), false, None)?
                                     }
                                     Source::Pair(a, b) => node.merge(&root, a, b)?,
                                 };
+                                node.stats.joined_before = job.joined.len();
+                                node.stats.resplit = job
+                                    .joined
+                                    .iter()
+                                    .filter(|target| !leaf_covers(&tree, &root, target))
+                                    .count();
+                                if settings.join {
+                                    let (joined_tree, dev2) = node.join_pass(tree, &root)?;
+                                    tree = joined_tree;
+                                    node.join_dev2 = dev2;
+                                }
                                 if node.visited > 0 && job.prefix.is_empty() {
                                     eprintln!("deep search looked at {} boxes", node.visited);
                                 }
+                                let mut kept = Vec::new();
+                                visit(&tree, &mut kept);
+                                node.stats.kept_bond =
+                                    kept.iter().map(Sub::max_bond_dim).max().unwrap_or(0);
                                 node.stats.nodes = 1;
-                                node.stats.error = node.error2.sqrt();
+                                node.stats.error = node.error2.sqrt() + node.join_dev2.sqrt();
+                                node.stats.joins = node.joins;
                                 node.stats.node_seconds = start.elapsed().as_secs_f64();
-                                done.push((job.prefix, tree, node.stats, node.log));
+                                let joined = std::mem::take(&mut node.joined);
+                                done.push((job.prefix, tree, node.stats, node.log, joined));
                             }
                             Ok(done)
                         },
@@ -1197,7 +1415,8 @@ fn transform_tree(
             eprintln!("cap from Level 0: {cap}");
             work = Rule::Cap(cap);
         }
-        for (prefix, tree, one, log) in results {
+        for (prefix, tree, one, log, joined) in results {
+            joined_boxes.insert(prefix.clone(), joined);
             // Widths multiply to 2^(2 bits - fixed input bits - fixed output
             // bits), over N.
             let free: Vec<i64> = node_boxes[&prefix]
@@ -1251,21 +1470,14 @@ fn transform_tree(
     if settings.coarsen {
         let mut engine = CpuEngine::serial();
         let mut session = Session::new(&mut engine);
-        let mut node = Node {
+        let mut node = Node::new(
             layout,
             direction,
             sites,
-            rule: last,
-            budget: quadrature * norm,
-            session: &mut session,
-            stats: Stats::default(),
-            error2: 0.0,
-            joins: 0,
-            join_error: 0.0,
-            visited: 0,
-            trial: (0, false, None),
-            log: Vec::new(),
-        };
+            last,
+            quadrature * norm,
+            &mut session,
+        );
         root = node.coarsen(root, &root_box)?;
         (joins, join_error) = (node.joins, node.join_error);
     }
@@ -1304,21 +1516,14 @@ fn transform_tree(
         );
         let mut engine = CpuEngine::serial();
         let mut session = Session::new(&mut engine);
-        let mut node = Node {
+        let mut node = Node::new(
             layout,
             direction,
             sites,
-            rule: last,
-            budget: allowance - measured,
-            session: &mut session,
-            stats: Stats::default(),
-            error2: 0.0,
-            joins: 0,
-            join_error: 0.0,
-            visited: 0,
-            trial: (0, false, None),
-            log: Vec::new(),
-        };
+            last,
+            allowance - measured,
+            &mut session,
+        );
         // FINISH_CARRY=reduced carries reduced sums upward. It bounded the
         // carried bond poorly (456 -> 291 at R = 12) and doubled the time, so
         // exact sums stay the default.
@@ -1392,6 +1597,11 @@ fn transform_tree(
         "finish_carry": if std::env::var("FINISH_CARRY").as_deref() == Ok("reduced") { "reduced" } else { "raw" },
         "finish_max_sum_bond": finish_bonds.0, "finish_max_carried_bond": finish_bonds.1,
         "joins": joins, "join_error": join_error,
+        "local_joins": {"enabled": settings.join, "share": settings.join_share,
+            "guided": settings.guided, "tries": sum.join_tries, "accepted": sum.joins,
+            "joined_before": sum.joined_before, "resplit": sum.resplit,
+            "over_cap": sum.over_cap, "over_cap_bond": sum.over_cap_bond},
+        "kept_peak": rows.iter().map(|(h, s, _)| (s.kept_bond, *h)).max_by_key(|&(b, h)| (b, std::cmp::Reverse(h))).map(|(b, h)| json!({"bond": b, "height": h})),
         "final": {"regions": out.len(), "max_bond": final_bond, "params": final_params,
             "bonds": bond_histogram(out.iter().map(|l| &l.value))},
         "rounds": rows.iter().zip(&live_rows).map(|((height, s, seconds), live)| json!({
@@ -1399,6 +1609,9 @@ fn transform_tree(
             "height": height, "nodes": s.nodes, "active": s.active, "max_bond": s.max_bond,
             "transient": s.transient, "params": s.params, "bond_cube_sum": s.cubes,
             "splits": s.splits, "seconds": seconds, "node_seconds": s.node_seconds,
+            "kept_bond": s.kept_bond, "join_tries": s.join_tries, "joins": s.joins,
+            "joined_before": s.joined_before, "resplit": s.resplit,
+            "over_cap": s.over_cap, "over_cap_bond": s.over_cap_bond,
         })).collect::<Vec<_>>(),
         "width_products": bins.iter().map(|((height, eta), b)| json!({
             "height": height, "log2_eta": eta, "count": b.count, "pairs": b.pairs,
@@ -1550,21 +1763,14 @@ fn oracle_inverse(
                     || -> Result<(Vec<(usize, Option<Sub>)>, Vec<OracleLevel>)> {
                         let mut engine = CpuEngine::serial();
                         let mut session = Session::new(&mut engine);
-                        let mut node = Node {
+                        let mut node = Node::new(
                             layout,
                             direction,
                             sites,
-                            rule: Rule::Cap(usize::MAX),
-                            budget: 0.0,
-                            session: &mut session,
-                            stats: Stats::default(),
-                            error2: 0.0,
-                            joins: 0,
-                            join_error: 0.0,
-                            visited: 0,
-                            trial: (0, false, None),
-                            log: Vec::new(),
-                        };
+                            Rule::Cap(usize::MAX),
+                            0.0,
+                            &mut session,
+                        );
                         let mut levels = vec![OracleLevel::default(); rounds];
                         let mut out = Vec::new();
                         loop {
@@ -1881,7 +2087,8 @@ pub(super) fn run(
         .sum::<Result<f64>>()?;
     // TT-SVD projects orthogonally, so the lost norm is the input error.
     let input_error = ((norm2 - kept).max(0.0) / norm2).sqrt();
-    let (output, mut report) = transform_tree(Direction::Forward, &sites, &leaves, &settings)?;
+    let (output, mut report) =
+        transform_tree(Direction::Forward, &sites, &leaves, &settings, None)?;
     // Three dense arrays no longer fit beyond 2^26 points; the measured error
     // still covers those runs.
     let (mut true_error, mut dense_error) = (None, None);
@@ -1961,7 +2168,16 @@ pub(super) fn roundtrip(
     let input_error = ((norm2 - kept).max(0.0) / norm2).sqrt();
     eprintln!("input: {} k patches, {input_seconds:.1} s", x.len());
 
-    let (y, mut forward) = transform_tree(Direction::Forward, &sites, &x, &settings)?;
+    let (y, mut forward) = transform_tree(Direction::Forward, &sites, &x, &settings, None)?;
+    // The original k tree: the axis it splits every internal box on.
+    let mut guide = BTreeMap::<RBox, usize>::new();
+    for leaf in &x {
+        let mut region: RBox = vec![(0, 0); layout.dims];
+        for &(axis, side) in &leaf.splits {
+            guide.insert(region.clone(), axis);
+            region = half(&region, axis, side);
+        }
+    }
     eprintln!("forward done: {} r regions", y.len());
     let mut inverses = Vec::new();
     for rule in inverse_rules.split(',') {
@@ -1969,7 +2185,8 @@ pub(super) fn roundtrip(
             oracle_inverse(&sites, &y, &x, &settings)?
         } else {
             let inverse_settings = settings.inverse(rule)?;
-            transform_tree(Direction::Inverse, &sites, &y, &inverse_settings)?
+            let guide = inverse_settings.guided.then_some(&guide);
+            transform_tree(Direction::Inverse, &sites, &y, &inverse_settings, guide)?
         };
         eprintln!("inverse {rule} done: {} k regions", z.len());
         inverses.push((z, report));
