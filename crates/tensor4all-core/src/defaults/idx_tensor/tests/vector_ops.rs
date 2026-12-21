@@ -132,6 +132,21 @@ fn check_pair_in_another_order<T: StorageScalar + std::fmt::Debug>() {
             })
             .collect();
         assert_eq!(combined.dense_host_values::<T>().unwrap(), expected);
+        // `add` and `sub` reach the same kernel, in `lhs`'s order.
+        for (result, sign) in [
+            (lhs.add(&rhs).unwrap(), 1.0),
+            (lhs.sub(&rhs).unwrap(), -1.0),
+        ] {
+            assert_eq!(result.indices(), lhs.indices());
+            let expected: Vec<T> = x
+                .iter()
+                .zip(&y_ijk)
+                .map(|(&x, &y)| {
+                    T::from_widened_parts(1.0, 0.0) * x + T::from_widened_parts(sign, 0.0) * y
+                })
+                .collect();
+            assert_eq!(result.dense_host_values::<T>().unwrap(), expected);
+        }
         // Unlike a same-order pair, two materialized operands in different
         // orders never reach the compact-storage kernel, so they take the
         // dense one too.
@@ -150,6 +165,98 @@ fn pair_in_another_order_all_floating_dtypes() {
     check_pair_in_another_order::<f32>();
     check_pair_in_another_order::<Complex64>();
     check_pair_in_another_order::<Complex32>();
+}
+
+#[test]
+fn pair_in_another_order_matches_whole_index_identity() {
+    let i = DynIndex::new_dyn(2);
+    let j = DynIndex::new_dyn(3);
+    let x_values: Vec<f64> = (1..=6).map(f64::from).collect();
+    // `x` transposed: column-major [j, i].
+    let y_values = vec![1.0, 3.0, 5.0, 2.0, 4.0, 6.0];
+    let x = IdxTensor::from_dense(vec![i.clone(), j.clone()], x_values.clone()).unwrap();
+    let one = AnyScalar::new_real(1.0);
+
+    // Same id as `j` but another prime level, tag set or dimension: `y` is not
+    // a permutation of `x`'s indices, and the general path reports it.
+    let mut j_tagged = j.clone();
+    j_tagged.tags = crate::TagSet::from_tags(&["other"]).unwrap();
+    let mut j_wider = j.clone();
+    j_wider.dim = 4;
+    for other_j in [j.prime(), j_tagged, j_wider] {
+        let len = 2 * other_j.dim();
+        let y = IdxTensor::from_dense(vec![other_j, i.clone()], vec![1.0_f64; len]).unwrap();
+        assert!(x.vector_pair_order(&y).is_none());
+        assert!(x.try_dense_axpby(&one, &y, &one).is_none());
+        assert!(x.try_dense_inner_product(&y).is_none());
+        assert!(x.axpby(one.clone(), &y, one.clone()).is_err());
+        assert!(x.add(&y).is_err());
+        assert!(x.sub(&y).is_err());
+    }
+
+    // A primed index is an index like any other: [i, j'] against [j', i].
+    let xp = IdxTensor::from_dense(vec![i.clone(), j.prime()], x_values.clone()).unwrap();
+    let yp = IdxTensor::from_dense(vec![j.prime(), i.clone()], y_values).unwrap();
+    assert!(xp.try_dense_axpby(&one, &yp, &one).is_some());
+    assert_eq!(
+        xp.add(&yp).unwrap().to_vec::<f64>().unwrap(),
+        x_values.iter().map(|v| 2.0 * v).collect::<Vec<_>>()
+    );
+    assert_eq!(xp.inner_product(&yp).unwrap().real(), 91.0);
+
+    // `other` repeating an index of `self`'s is no permutation of it.
+    let k = DynIndex::new_dyn(2);
+    let ik = IdxTensor::from_dense(vec![i.clone(), k.clone()], vec![1.0_f64; 4]).unwrap();
+    let repeated = IdxTensor::from_dense(vec![k.clone(), i.clone()], vec![1.0_f64; 4])
+        .unwrap()
+        .replaceind(&k, &i)
+        .unwrap();
+    assert!(ik.vector_pair_order(&repeated).is_none());
+    assert!(ik.try_dense_axpby(&one, &repeated, &one).is_none());
+    assert!(ik.add(&repeated).is_err());
+    assert!(ik.sub(&repeated).is_err());
+}
+
+#[test]
+fn structured_pairs_in_another_order_skip_stride_planning() {
+    // Diagonal operands in another order: no gather is planned for them, since
+    // only dense payloads are gathered.
+    let indices: Vec<DynIndex> = (0..4).map(|_| DynIndex::new_dyn(3)).collect();
+    let rotated = vec![
+        indices[3].clone(),
+        indices[0].clone(),
+        indices[1].clone(),
+        indices[2].clone(),
+    ];
+    let x = IdxTensor::from_diag(indices, vec![1.0_f64; 3]).unwrap();
+    let y = IdxTensor::from_diag(rotated, vec![2.0_f64; 3]).unwrap();
+    let one = AnyScalar::new_real(1.0);
+    assert!(x.vector_pair_order(&y).is_none());
+    assert!(x.try_dense_axpby(&one, &y, &one).is_none());
+    assert!(x.try_dense_inner_product(&y).is_none());
+
+    // Small diagonal pairs in another order keep the general path's results.
+    let (i, j) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let x = IdxTensor::from_diag(vec![i.clone(), j.clone()], vec![3.0_f64, 4.0]).unwrap();
+    let y = IdxTensor::from_diag(vec![j, i], vec![3.0_f64, 4.0]).unwrap();
+    assert!(x.vector_pair_order(&y).is_none());
+    assert_eq!(
+        x.axpby(2.0.into(), &y, (-1.0).into())
+            .unwrap()
+            .to_vec::<f64>()
+            .unwrap(),
+        vec![3.0, 0.0, 0.0, 4.0]
+    );
+    assert_eq!(x.inner_product(&y).unwrap().real(), 25.0);
+}
+
+#[test]
+fn col_major_strides_reports_overflow() {
+    use super::super::vector_ops::col_major_strides;
+    assert_eq!(col_major_strides(&[2, 3, 4]), Some(vec![1, 2, 6]));
+    assert_eq!(col_major_strides(&[]), Some(vec![]));
+    assert_eq!(col_major_strides(&[usize::MAX, 2]), None);
+    assert_eq!(col_major_strides(&[100_000; 4]), None);
 }
 
 #[test]

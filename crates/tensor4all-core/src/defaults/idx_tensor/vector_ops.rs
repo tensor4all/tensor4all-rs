@@ -76,13 +76,20 @@ impl IdxTensor {
         if self.same_ordered_indices(other) {
             return Some(VectorPairOrder::Same);
         }
-        if self.indices.len() != other.indices.len() || !self.has_unique_indices() {
+        // Only two dense payloads can be gathered. Checking that first also
+        // keeps the stride planning below away from structured operands, whose
+        // logical extent need not fit in `usize`.
+        if self.indices.len() != other.indices.len()
+            || self.storage.storage_kind() != StorageKind::Dense
+            || other.storage.storage_kind() != StorageKind::Dense
+            || !self.has_unique_indices()
+        {
             return None;
         }
         // With `self`'s indices unique and the lengths equal, finding every one
         // of them in `other` makes `other` a permutation of `self`.
         let other_dims: Vec<usize> = other.indices.iter().map(IndexLike::dim).collect();
-        let other_strides = col_major_strides(&other_dims);
+        let other_strides = col_major_strides(&other_dims)?;
         let strides = self
             .indices
             .iter()
@@ -319,14 +326,15 @@ pub(super) enum VectorPairOrder {
     Permuted { strides: Vec<usize> },
 }
 
-/// Column-major strides of a payload with dimensions `dims`.
-fn col_major_strides(dims: &[usize]) -> Vec<usize> {
-    let mut stride = 1;
+/// Column-major strides of a payload with dimensions `dims`, or `None` when
+/// the extent overflows `usize`.
+pub(super) fn col_major_strides(dims: &[usize]) -> Option<Vec<usize>> {
+    let mut stride = 1_usize;
     dims.iter()
         .map(|&dim| {
             let current = stride;
-            stride *= dim;
-            current
+            stride = stride.checked_mul(dim)?;
+            Some(current)
         })
         .collect()
 }
