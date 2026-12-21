@@ -921,6 +921,12 @@ fn transform_tree(
         lanes_count,
         Some(0),
         direction.options(),
+        // The forward output omits r boxes that fell below their budget; they
+        // are zero.
+        match direction {
+            Direction::Forward => CoverageContract::Complete,
+            Direction::Inverse => CoverageContract::ZeroForMissingLeaves,
+        },
     )?;
     let level0_seconds = begin.elapsed().as_secs_f64();
     let allowance = level0.report().absolute_tolerance;

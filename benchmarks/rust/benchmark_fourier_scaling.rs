@@ -34,8 +34,8 @@ use tensor4all_core::{
 };
 use tensor4all_partitionedtreetn::{
     reconstruction::{
-        MergePolicy, MergeRefineLiveRegion, MergeRefineResult, OperatorApplication,
-        ReconstructionTolerance,
+        CoverageContract, MergePolicy, MergeRefineLiveRegion, MergeRefineResult,
+        OperatorApplication, ReconstructionTolerance,
     },
     PartitionedTreeTN, Projector, SubDomainTreeTN, TenferroLanes,
 };
@@ -543,6 +543,7 @@ fn transform(
     lanes_count: usize,
     output_depth: Option<usize>,
     fourier: FourierOptions,
+    coverage: CoverageContract,
 ) -> Result<MergeRefineResult<usize>> {
     let mut options = PatchedFourierOptions {
         tolerance: ReconstructionTolerance {
@@ -561,6 +562,7 @@ fn transform(
     options.merge_refine.max_work_items = options.merge_refine.max_work_items.max(state.len());
     options.merge_refine.max_parallel_leaf_applications = NonZeroUsize::new(lanes_count);
     options.merge_refine.output_depth = output_depth;
+    options.merge_refine.coverage = coverage;
     Ok(patched_fourier_transform_on_lanes(
         lanes, state, &0, axes, fourier, &options,
     )?)
@@ -623,6 +625,7 @@ fn run(
         lanes_count,
         Some(0),
         FourierOptions::forward(),
+        CoverageContract::Complete,
     )?;
     let level0_seconds = begin.elapsed().as_secs_f64();
     let level0_regions = result_regions(&level0, layout, &sites);
@@ -637,6 +640,7 @@ fn run(
         lanes_count,
         None,
         FourierOptions::forward(),
+        CoverageContract::Complete,
     )?;
     let seconds = begin.elapsed().as_secs_f64();
     let report = result.report().clone();
