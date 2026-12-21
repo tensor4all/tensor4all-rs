@@ -1357,9 +1357,21 @@ fn dense_of(
 
 /// Where the boxes of a k partition lie relative to the Fermi surface
 /// ξ = Re(1/G) = 0: per box its fixed bits per axis, bond, parameters, whether
-/// ξ changes sign on its grid points and the smallest |ξ| there.
-fn fermi_boxes(leaves: &[Leaf], xi: &[f64], sites: &[DynIndex], layout: Layout) -> Value {
+/// ξ changes sign on its grid points, the smallest |ξ| there and how many of
+/// its points are near the surface, |ξ| <= `near`.
+///
+/// If a partition refines at the surface, its fixed bits averaged over the
+/// near points exceed its fixed bits averaged over all points.
+fn fermi_boxes(
+    leaves: &[Leaf],
+    xi: &impl Fn(usize) -> f64,
+    near: f64,
+    sites: &[DynIndex],
+    layout: Layout,
+) -> Value {
     let mut rows = Vec::with_capacity(leaves.len());
+    // Fixed bits summed over all points, over near points, and the near count.
+    let (mut over_all, mut over_near, mut near_points) = (0.0, 0.0, 0usize);
     // Per total number of fixed bits: [crossing boxes, other boxes].
     let mut by_depth = BTreeMap::<usize, [usize; 2]>::new();
     let mut groups = [(0usize, 0usize, 0usize, 0usize); 2];
@@ -1370,6 +1382,7 @@ fn fermi_boxes(leaves: &[Leaf], xi: &[f64], sites: &[DynIndex], layout: Layout) 
         let widths: Vec<usize> = region.iter().map(|r| layout.bits - r.0).collect();
         let count: usize = widths.iter().map(|w| 1usize << w).product();
         let (mut low, mut high, mut least) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY);
+        let mut close = 0usize;
         for flat in 0..count {
             let mut rest = flat;
             let mut natural = 0;
@@ -1379,13 +1392,17 @@ fn fermi_boxes(leaves: &[Leaf], xi: &[f64], sites: &[DynIndex], layout: Layout) 
                 rest >>= width;
                 natural |= ((value << width) | offset) << (layout.bits * (layout.dims - 1 - axis));
             }
-            let x = xi[natural];
+            let x = xi(natural);
             low = low.min(x);
             high = high.max(x);
             least = least.min(x.abs());
+            close += usize::from(x.abs() <= near);
         }
         let crossing = low <= 0.0 && high >= 0.0;
         let fixed: usize = region.iter().map(|r| r.0).sum();
+        over_all += (fixed * count) as f64;
+        over_near += (fixed * close) as f64;
+        near_points += close;
         by_depth.entry(fixed).or_default()[usize::from(!crossing)] += 1;
         let bond = leaf.value.max_bond_dim();
         let params = parameters(&leaf.value);
@@ -1398,7 +1415,13 @@ fn fermi_boxes(leaves: &[Leaf], xi: &[f64], sites: &[DynIndex], layout: Layout) 
         for &(depth, value) in &region {
             row.extend([json!(depth), json!(value)]);
         }
-        row.extend([json!(bond), json!(params), json!(crossing), json!(least)]);
+        row.extend([
+            json!(bond),
+            json!(params),
+            json!(crossing),
+            json!(least),
+            json!(close),
+        ]);
         rows.push(Value::Array(row));
     }
     let group = |g: (usize, usize, usize, usize)| {
@@ -1408,6 +1431,9 @@ fn fermi_boxes(leaves: &[Leaf], xi: &[f64], sites: &[DynIndex], layout: Layout) 
     json!({
         "crossing": group(groups[0]), "other": group(groups[1]),
         "by_fixed_bits": by_depth,
+        "near": near, "near_points": near_points,
+        "mean_fixed_bits_over_points": over_all / (1usize << layout.sites()) as f64,
+        "mean_fixed_bits_over_near_points": over_near / near_points.max(1) as f64,
         "rows": rows,
     })
 }
@@ -1475,7 +1501,8 @@ pub(super) fn run(
 
 /// Forward k -> r with one rule, then r -> k with each of `inverse_rules` on the
 /// same forward output, as it is: its partition is the inverse input
-/// partition, and the inverse finds its own k partition.
+/// partition, and the inverse finds its own k partition. Dense checks run after
+/// all transforms, so that their arrays do not count in the transform peaks.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn roundtrip(
     name: &str,
@@ -1496,11 +1523,24 @@ pub(super) fn roundtrip(
     };
     let settings = Settings::parse(layout, eps, lanes_count, forward_rule, final_rule, policy)?;
     let dense = layout.sites() <= 26;
+    let size = 1usize << bits;
+    // ξ = Re(1/G) at a row-major natural k index; near the surface |ξ| <= πT.
+    let xi = |natural: usize| {
+        let k: Vec<f64> = (0..layout.dims)
+            .map(|axis| {
+                let n = (natural >> (bits * (layout.dims - 1 - axis))) & (size - 1);
+                2.0 * PI * n as f64 / size as f64
+            })
+            .collect();
+        model.green(&k, temperature).inv().re
+    };
+    let near = PI * temperature;
     let begin = Instant::now();
     let g = model_grid(model, layout, temperature);
     let norm2: f64 = g.iter().map(Complex64::norm_sqr).sum();
     let sites: Vec<DynIndex> = (0..layout.sites()).map(|_| DynIndex::new_dyn(2)).collect();
     let x = input_leaves(&g, layout, &sites, eps, cap, lanes_count)?;
+    drop(g);
     let input_seconds = begin.elapsed().as_secs_f64();
     let input_rss = peak_rss_gib();
     let kept: f64 = x
@@ -1508,22 +1548,28 @@ pub(super) fn roundtrip(
         .map(|l| Ok(l.value.norm()?.powi(2)))
         .sum::<Result<f64>>()?;
     let input_error = ((norm2 - kept).max(0.0) / norm2).sqrt();
-    let xi: Vec<f64> = g.iter().map(|v| v.inv().re).collect();
-    let input_fermi = fermi_boxes(&x, &xi, &sites, layout);
-    let g = dense.then_some(g);
     eprintln!("input: {} k patches, {input_seconds:.1} s", x.len());
 
     let (y, mut forward) = transform_tree(Direction::Forward, &sites, &x, &settings)?;
+    eprintln!("forward done: {} r regions", y.len());
+    let mut inverses = Vec::new();
+    for rule in inverse_rules.split(',') {
+        let inverse_settings = settings.with_work(rule)?;
+        let (z, report) = transform_tree(Direction::Inverse, &sites, &y, &inverse_settings)?;
+        eprintln!("inverse {rule} done: {} k regions", z.len());
+        inverses.push((z, report));
+    }
+
     // Dense references: x, F^-1 y and the analytic G, all in natural k order.
-    let mut x_dense = None;
-    let mut inverse_of_y = None;
+    let begin = Instant::now();
     if dense {
+        let g = model_grid(model, layout, temperature);
         let xd = dense_of(&x, &sites, layout, true)?;
         let yd = dense_of(&y, &sites, layout, false)?;
         let mut reference = xd.clone();
         dft(&mut reference, layout);
         let vs_input = rel_l2(&yd, &reference);
-        reference.clone_from(g.as_ref().context("dense grid")?);
+        reference.clone_from(&g);
         dft(&mut reference, layout);
         let vs_true = rel_l2(&yd, &reference);
         drop(reference);
@@ -1533,36 +1579,29 @@ pub(super) fn roundtrip(
             report.insert("error_vs_input_dft".into(), json!(vs_input));
             report.insert("error_vs_true".into(), json!(vs_true));
         }
-        x_dense = Some(xd);
-        inverse_of_y = Some(back);
-    }
-    eprintln!("forward done: {} r regions", y.len());
-
-    let mut inverses = Vec::new();
-    for rule in inverse_rules.split(',') {
-        let inverse_settings = settings.with_work(rule)?;
-        let (z, mut report) = transform_tree(Direction::Inverse, &sites, &y, &inverse_settings)?;
-        if let (Some(xd), Some(back), Some(g)) = (&x_dense, &inverse_of_y, &g) {
-            let zd = dense_of(&z, &sites, layout, true)?;
-            if let Value::Object(report) = &mut report {
-                report.insert("error_vs_inverse_dft".into(), json!(rel_l2(&zd, back)));
-                report.insert("roundtrip_error_vs_input".into(), json!(rel_l2(&zd, xd)));
-                report.insert("roundtrip_error_vs_true".into(), json!(rel_l2(&zd, g)));
+        for (z, report) in &mut inverses {
+            let zd = dense_of(z, &sites, layout, true)?;
+            if let Value::Object(report) = report {
+                report.insert("error_vs_inverse_dft".into(), json!(rel_l2(&zd, &back)));
+                report.insert("roundtrip_error_vs_input".into(), json!(rel_l2(&zd, &xd)));
+                report.insert("roundtrip_error_vs_true".into(), json!(rel_l2(&zd, &g)));
             }
         }
-        if let Value::Object(report) = &mut report {
-            report.insert("fermi".into(), fermi_boxes(&z, &xi, &sites, layout));
-        }
-        eprintln!("inverse {rule} done: {} k regions", z.len());
-        inverses.push(report);
     }
+    for (z, report) in &mut inverses {
+        if let Value::Object(report) = report {
+            report.insert("fermi".into(), fermi_boxes(z, &xi, near, &sites, layout));
+        }
+    }
+    let input_fermi = fermi_boxes(&x, &xi, near, &sites, layout);
+    let check_seconds = begin.elapsed().as_secs_f64();
     println!(
         "{}",
         json!({
             "method": "C", "command": "roundtrip", "model": name, "bits": bits,
             "temperature": temperature, "eps": eps, "cap": cap, "lanes": lanes_count,
             "level0_application": std::env::var("LEVEL0").unwrap_or_else(|_| "fit".into()),
-            "dense_checks": dense,
+            "dense_checks": dense, "check_seconds": check_seconds,
             "input": {
                 "patches": x.len(), "seconds": input_seconds, "peak_rss_gib": input_rss,
                 "error_vs_true": input_error,
@@ -1572,7 +1611,7 @@ pub(super) fn roundtrip(
                 "fermi": input_fermi,
             },
             "forward": forward,
-            "inverse": inverses,
+            "inverse": inverses.into_iter().map(|(_, report)| report).collect::<Vec<_>>(),
         })
     );
     Ok(())
