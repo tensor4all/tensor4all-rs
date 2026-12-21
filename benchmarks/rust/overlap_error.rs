@@ -331,10 +331,12 @@ fn parallel_sum(
     })
 }
 
-/// `|y - F x|` for output regions `y` and input `patches` (sorted by prefix).
+/// `|y - F x|` for output regions `y` and input `patches`, each with the
+/// fixed leading sites whose cores are the scalar one (possibly none). Patches
+/// sorted by that prefix share their left environments.
 pub(super) fn measure(
     regions: &[SubDomainTreeTN<usize>],
-    patches: &[KPatch],
+    patches: &[(Vec<usize>, &SubDomainTreeTN<usize>)],
     layout: Layout,
     sites: &[DynIndex],
     threads: usize,
@@ -352,10 +354,10 @@ pub(super) fn measure(
     let single: Vec<Vec<DynIndex>> = sites.iter().map(|s| vec![s.clone()]).collect();
     let inputs: Vec<Vec<Core>> = patches
         .iter()
-        .map(|p| cores(p.tree.data(), &single))
+        .map(|p| cores(p.1.data(), &single))
         .collect::<Result<_>>()?;
     for (patch, chain) in patches.iter().zip(&inputs) {
-        for (core, &bit) in chain.iter().zip(&patch.prefix) {
+        for (core, &bit) in chain.iter().zip(&patch.0) {
             let one = core[bit].as_ref().context("zero prefix core")?;
             ensure!(
                 one.data.len() == 1 && (one.data[0] - 1.0).norm() < 1e-15,
@@ -404,7 +406,7 @@ pub(super) fn measure(
         for (patch, chain) in patches[range.clone()].iter().zip(&inputs[range.clone()]) {
             let common = before
                 .iter()
-                .zip(&patch.prefix)
+                .zip(&patch.0)
                 .take_while(|(a, b)| a == b)
                 .count();
             shared
@@ -415,14 +417,14 @@ pub(super) fn measure(
                 let operator = &fourier[s / layout.dims];
                 env.step(s % layout.dims, operator, &output[s], core, bit, pool)
             };
-            for s in common..patch.prefix.len() {
+            for s in common..patch.0.len() {
                 let env = shared[s]
                     .as_ref()
-                    .and_then(|env| step(env, s, None, patch.prefix[s], pool));
+                    .and_then(|env| step(env, s, None, patch.0[s], pool));
                 shared.push(env);
             }
-            before = &patch.prefix;
-            let depth = patch.prefix.len();
+            before = &patch.0;
+            let depth = patch.0.len();
             let mut env: Option<Env> = None;
             for s in depth..total {
                 let from = if s == depth {

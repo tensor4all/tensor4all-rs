@@ -542,6 +542,7 @@ fn transform(
     eps: f64,
     lanes_count: usize,
     output_depth: Option<usize>,
+    fourier: FourierOptions,
 ) -> Result<MergeRefineResult<usize>> {
     let mut options = PatchedFourierOptions {
         tolerance: ReconstructionTolerance {
@@ -561,12 +562,7 @@ fn transform(
     options.merge_refine.max_parallel_leaf_applications = NonZeroUsize::new(lanes_count);
     options.merge_refine.output_depth = output_depth;
     Ok(patched_fourier_transform_on_lanes(
-        lanes,
-        state,
-        &0,
-        axes,
-        FourierOptions::forward(),
-        &options,
+        lanes, state, &0, axes, fourier, &options,
     )?)
 }
 
@@ -619,13 +615,29 @@ fn run(
 
     let mut lanes = TenferroLanes::new((0..lanes_count).map(|_| CpuEngine::serial()).collect())?;
     let begin = Instant::now();
-    let level0 = transform(&mut lanes, &state, &axes, eps, lanes_count, Some(0))?;
+    let level0 = transform(
+        &mut lanes,
+        &state,
+        &axes,
+        eps,
+        lanes_count,
+        Some(0),
+        FourierOptions::forward(),
+    )?;
     let level0_seconds = begin.elapsed().as_secs_f64();
     let level0_regions = result_regions(&level0, layout, &sites);
     drop(level0);
 
     let begin = Instant::now();
-    let result = transform(&mut lanes, &state, &axes, eps, lanes_count, None)?;
+    let result = transform(
+        &mut lanes,
+        &state,
+        &axes,
+        eps,
+        lanes_count,
+        None,
+        FourierOptions::forward(),
+    )?;
     let seconds = begin.elapsed().as_secs_f64();
     let report = result.report().clone();
     let final_regions = result_regions(&result, layout, &sites);
@@ -721,8 +733,24 @@ fn main() -> Result<()> {
                 policy,
             )
         }
+        [command, model, bits, temperature, eps, cap, lanes, forward, inverse, final_cap, policy]
+            if command == "roundtrip" =>
+        {
+            method_c::roundtrip(
+                model,
+                bits.parse()?,
+                temperature.parse()?,
+                eps.parse()?,
+                cap.parse()?,
+                lanes.parse()?,
+                forward,
+                inverse,
+                final_cap,
+                policy,
+            )
+        }
         _ => Err(anyhow!(
-            "usage: run MODEL R T EPS CAP LANES | method-c MODEL R T EPS CAP LANES WORK_RULE FINAL_RULE (a cap, work, params, cheap, grown, look:LEVELS or level0) cert|half|round|quad"
+            "usage: roundtrip MODEL R T EPS CAP LANES FORWARD_RULE INVERSE_RULE[,INVERSE_RULE...] FINAL_RULE POLICY | run MODEL R T EPS CAP LANES | method-c MODEL R T EPS CAP LANES WORK_RULE FINAL_RULE (a cap, work, params, cheap, grown, look:LEVELS or level0) cert|half|round|quad"
         )),
     }
 }

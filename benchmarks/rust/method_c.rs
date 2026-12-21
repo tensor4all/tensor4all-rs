@@ -18,7 +18,8 @@ use tensor4all_partitionedtreetn::reconstruction::truncate_toward_allowance_on_s
 use super::*;
 
 type Sub = SubDomainTreeTN<usize>;
-/// Per axis: number of fixed leading r bits and their value.
+/// Per axis: number of fixed leading bits and their value (output bits in a
+/// node's partition, input bits for a node of the merge tree).
 type RBox = Vec<(usize, usize)>;
 /// A half box, its uncompressed part and, if known, its compressed value.
 type DeepBox = (RBox, Option<Sub>, f64, (Option<Sub>, f64));
@@ -125,6 +126,7 @@ impl Stats {
 
 struct Node<'a, 's> {
     layout: Layout,
+    direction: Direction,
     sites: &'a [DynIndex],
     rule: Rule,
     /// Absolute L2 error this node may make over the whole r domain.
@@ -177,7 +179,7 @@ impl Node<'_, '_> {
         let mut pairs = Vec::new();
         for (axis, &(depth, value)) in region.iter().enumerate() {
             for p in 0..depth {
-                let site = self.layout.dims * (self.layout.bits - 1 - p) + axis;
+                let site = self.direction.output_site(self.layout, axis, p);
                 pairs.push((self.sites[site].clone(), (value >> (depth - 1 - p)) & 1));
             }
         }
@@ -639,17 +641,6 @@ fn visit(tree: &RTree, out: &mut Vec<Sub>) {
     }
 }
 
-fn collect(tree: RTree, out: &mut Vec<Sub>) {
-    match tree {
-        RTree::Leaf(value) => out.extend(value),
-        RTree::Split(_, children) => {
-            for child in *children {
-                collect(child, out);
-            }
-        }
-    }
-}
-
 enum Source {
     Image(Sub),
     Pair(RTree, RTree),
@@ -660,122 +651,282 @@ struct Job {
     source: Source,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run(
-    name: &str,
-    bits: usize,
-    temperature: f64,
+/// Which way a transform goes.
+///
+/// Along the axis sites it is given, the library transform reads its input
+/// most significant bit first and writes its output least significant bit
+/// first. The forward transform is given each axis in site order, so k is
+/// natural and r reversed. The inverse is given the same sites in reverse, so it
+/// reads the forward output as it is stored and writes k back in natural order.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Direction {
+    Forward,
+    Inverse,
+}
+
+impl Direction {
+    /// Site of input bit `p` (most significant first) of `axis`.
+    fn input_site(self, layout: Layout, axis: usize, p: usize) -> usize {
+        let level = match self {
+            Self::Forward => p,
+            Self::Inverse => layout.bits - 1 - p,
+        };
+        level * layout.dims + axis
+    }
+
+    /// Site of output bit `p` (most significant first) of `axis`.
+    fn output_site(self, layout: Layout, axis: usize, p: usize) -> usize {
+        let level = match self {
+            Self::Forward => layout.bits - 1 - p,
+            Self::Inverse => p,
+        };
+        level * layout.dims + axis
+    }
+
+    fn options(self) -> FourierOptions {
+        match self {
+            Self::Forward => FourierOptions::forward(),
+            Self::Inverse => FourierOptions::inverse(),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Inverse => "inverse",
+        }
+    }
+}
+
+/// One input patch of a transform: the (axis, side) of every split on the way
+/// to it in the merge tree, and its value.
+pub(super) struct Leaf {
+    splits: Vec<(usize, usize)>,
+    value: Sub,
+}
+
+impl Leaf {
+    fn path(&self) -> Vec<usize> {
+        self.splits.iter().map(|s| s.1).collect()
+    }
+}
+
+/// The leaves of a partition, with the splits that lead to them.
+fn leaves_of(tree: RTree, splits: &mut Vec<(usize, usize)>, out: &mut Vec<Leaf>) {
+    match tree {
+        RTree::Leaf(None) => {}
+        RTree::Leaf(Some(value)) => out.push(Leaf {
+            splits: splits.clone(),
+            value,
+        }),
+        RTree::Split(axis, children) => {
+            for (side, child) in (*children).into_iter().enumerate() {
+                splits.push((axis, side));
+                leaves_of(child, splits, out);
+                splits.pop();
+            }
+        }
+    }
+}
+
+/// The box a projector fixes, where bit `p` of `axis` sits at `site(axis, p)`.
+fn fixed_box(
+    projector: &Projector,
+    sites: &[DynIndex],
+    layout: Layout,
+    site: impl Fn(usize, usize) -> usize,
+) -> RBox {
+    (0..layout.dims)
+        .map(|axis| {
+            let (mut depth, mut value) = (0, 0);
+            while depth < layout.bits {
+                let Some(bit) = projector.get(&sites[site(axis, depth)]) else {
+                    break;
+                };
+                value = 2 * value + bit;
+                depth += 1;
+            }
+            (depth, value)
+        })
+        .collect()
+}
+
+/// Settings shared by both directions.
+struct Settings {
+    layout: Layout,
     eps: f64,
-    cap: usize,
-    lanes_count: usize,
-    work_rule: &str,
-    final_rule: &str,
-    policy: &str,
-) -> Result<()> {
-    // A trailing "+d" rejoins r boxes of the final result.
-    // "+f" instead measures the error before the last compression, which then
-    // gets everything that is left of the allowance.
-    let (policy, coarsen, finish) = match (policy.strip_suffix("+d"), policy.strip_suffix("+f")) {
-        (Some(base), _) => (base, true, false),
-        (_, Some(base)) => (base, false, true),
-        _ => (policy, false, false),
-    };
-    let (mut work, last) = (Rule::parse(work_rule)?, Rule::parse(final_rule)?);
-    let model = Model::parse(name)?;
-    let layout = Layout {
-        dims: model.dims(),
-        bits,
-    };
-    let size = 1usize << bits;
-    let grid = || -> Vec<Complex64> {
-        (0..1usize << layout.sites())
-            .map(|natural| {
-                let k: Vec<f64> = (0..layout.dims)
-                    .map(|axis| {
-                        let n = (natural >> (bits * (layout.dims - 1 - axis))) & (size - 1);
-                        2.0 * PI * n as f64 / size as f64
-                    })
-                    .collect();
-                model.green(&k, temperature)
-            })
-            .collect()
-    };
-    let begin = Instant::now();
-    let g = grid();
-    let norm2: f64 = g.iter().map(Complex64::norm_sqr).sum();
-    let sites: Vec<DynIndex> = (0..layout.sites()).map(|_| DynIndex::new_dyn(2)).collect();
-    let axes: Vec<Vec<DynIndex>> = (0..layout.dims)
-        .map(|axis| layout.axis_sites(axis).map(|s| sites[s].clone()).collect())
-        .collect();
-    let total2 = (INPUT_FRACTION * eps).powi(2) * norm2;
-    let patches = build_patches_from(
-        &g,
-        layout,
-        &sites,
-        total2,
-        cap,
-        // PATCH_START is for checking that the skipped boxes change nothing.
-        match std::env::var("PATCH_START") {
-            Ok(depth) => depth.parse()?,
-            Err(_) => layout.sites().saturating_sub(22),
-        },
-        lanes_count,
-    )?;
-    drop(g);
-    let input_seconds = begin.elapsed().as_secs_f64();
-    let input_rss = peak_rss_gib();
-    // Restart the peak, so that it describes the transform and not its input.
+    lanes: usize,
+    work: Rule,
+    work_name: String,
+    last: Rule,
+    last_name: String,
+    policy: String,
+    /// Certified power, or `None` for the quadrature budget.
+    power: Option<f64>,
+    coarsen: bool,
+    finish: bool,
+}
+
+impl Settings {
+    fn parse(
+        layout: Layout,
+        eps: f64,
+        lanes: usize,
+        work_rule: &str,
+        final_rule: &str,
+        policy: &str,
+    ) -> Result<Self> {
+        // A trailing "+d" rejoins r boxes of the final result.
+        // "+f" instead measures the error before the last compression, which then
+        // gets everything that is left of the allowance.
+        let (policy, coarsen, finish) = match (policy.strip_suffix("+d"), policy.strip_suffix("+f"))
+        {
+            (Some(base), _) => (base, true, false),
+            (_, Some(base)) => (base, false, true),
+            _ => (policy, false, false),
+        };
+        // Certified policies split the allowance over the rounds in proportion to
+        // S_h^p, where S_h sums the node norms |F_K| of round h, and inside a round
+        // in proportion to |F_K|. Node errors then add to at most the allowance by
+        // the triangle inequality, and what a round does not spend passes to later
+        // rounds.
+        let power = match policy {
+            "cert" => Some(1.0),
+            "half" => Some(0.5),
+            "round" => Some(0.0),
+            // Not certified: assumes node errors add in quadrature.
+            "quad" => None,
+            other => {
+                return Err(anyhow!(
+                    "unknown budget policy {other}; use cert, half, round or quad"
+                ))
+            }
+        };
+        Ok(Self {
+            layout,
+            eps,
+            lanes,
+            work: Rule::parse(work_rule)?,
+            work_name: work_rule.into(),
+            last: Rule::parse(final_rule)?,
+            last_name: final_rule.into(),
+            policy: policy.into(),
+            power,
+            coarsen,
+            finish,
+        })
+    }
+
+    fn with_work(&self, work_rule: &str) -> Result<Self> {
+        Ok(Self {
+            layout: self.layout,
+            eps: self.eps,
+            lanes: self.lanes,
+            work: Rule::parse(work_rule)?,
+            work_name: work_rule.into(),
+            last: self.last,
+            last_name: self.last_name.clone(),
+            policy: self.policy.clone(),
+            power: self.power,
+            coarsen: self.coarsen,
+            finish: self.finish,
+        })
+    }
+}
+
+/// Bond histogram of a set of terms.
+fn bond_histogram<'a>(terms: impl Iterator<Item = &'a Sub>) -> BTreeMap<usize, usize> {
+    let mut bonds = BTreeMap::new();
+    for term in terms {
+        *bonds.entry(term.max_bond_dim()).or_default() += 1;
+    }
+    bonds
+}
+
+/// Transform `leaves` with per-term output partitions, merging along the tree
+/// their splits describe. Returns the final output partition and a report.
+fn transform_tree(
+    direction: Direction,
+    sites: &[DynIndex],
+    leaves: &[Leaf],
+    settings: &Settings,
+) -> Result<(Vec<Leaf>, Value)> {
+    let layout = settings.layout;
+    let lanes_count = settings.lanes;
+    let (last, finish) = (settings.last, settings.finish);
+    let mut work = settings.work;
+    // Restart the peak, so that it describes this transform only.
     std::fs::write("/proc/self/clear_refs", "5")?;
+    let begin_all = Instant::now();
     let state =
-        PartitionedTreeTN::from_subdomains(patches.iter().map(|p| p.tree.clone()).collect())?;
+        PartitionedTreeTN::from_subdomains(leaves.iter().map(|l| l.value.clone()).collect())?;
 
     // |F_K|^2 of every tree node. The transform is unitary and input patches are
     // orthogonal, so a node's norm is the norm of the input below it.
+    let root_box: RBox = vec![(0, 0); layout.dims];
+    let input_site = |axis, p| direction.input_site(layout, axis, p);
     let mut weights = BTreeMap::<Vec<usize>, f64>::new();
     let mut heights = BTreeMap::<Vec<usize>, usize>::new();
-    for patch in &patches {
-        let weight = patch.tree.norm()?.powi(2);
-        for depth in 0..=patch.prefix.len() {
-            let node = patch.prefix[..depth].to_vec();
+    let mut node_boxes = BTreeMap::<Vec<usize>, RBox>::new();
+    let mut paths = BTreeMap::<RBox, Vec<usize>>::new();
+    for leaf in leaves {
+        let weight = leaf.value.norm()?.powi(2);
+        let path = leaf.path();
+        let mut region = root_box.clone();
+        for depth in 0..=path.len() {
+            if depth > 0 {
+                let (axis, side) = leaf.splits[depth - 1];
+                region = half(&region, axis, side);
+            }
+            let node = path[..depth].to_vec();
             *weights.entry(node.clone()).or_default() += weight;
-            let height = heights.entry(node).or_default();
-            *height = (*height).max(patch.prefix.len() - depth);
+            let height = heights.entry(node.clone()).or_default();
+            *height = (*height).max(path.len() - depth);
+            node_boxes.insert(node, region.clone());
         }
+        ensure!(
+            fixed_box(leaf.value.projector(), sites, layout, input_site) == region,
+            "a leaf's projector does not match its path"
+        );
+        paths.insert(region, path);
     }
     let rounds = heights[&Vec::new()] + 1;
-    let mut patch_depths = BTreeMap::<String, usize>::new();
-    for patch in &patches {
-        *patch_depths
-            .entry(format!("{:02}", patch.prefix.len()))
+    let mut leaf_depths = BTreeMap::<String, usize>::new();
+    for leaf in leaves {
+        *leaf_depths
+            .entry(format!("{:02}", leaf.splits.len()))
             .or_default() += 1;
     }
-    // TT-SVD projects orthogonally, so the lost norm is the input error.
-    let input_error = ((norm2 - weights[&Vec::new()]).max(0.0) / norm2).sqrt();
+    let input_params: usize = leaves.iter().map(|l| parameters(&l.value)).sum();
+    let input_bond = leaves
+        .iter()
+        .map(|l| l.value.max_bond_dim())
+        .max()
+        .unwrap_or(0);
+    let axes: Vec<Vec<DynIndex>> = (0..layout.dims)
+        .map(|axis| {
+            (0..layout.bits)
+                .map(|p| sites[input_site(axis, p)].clone())
+                .collect()
+        })
+        .collect();
 
     let mut lanes = TenferroLanes::new((0..lanes_count).map(|_| CpuEngine::serial()).collect())?;
     let begin = Instant::now();
-    let level0 = transform(&mut lanes, &state, &axes, eps, lanes_count, Some(0))?;
+    let level0 = transform(
+        &mut lanes,
+        &state,
+        &axes,
+        settings.eps,
+        lanes_count,
+        Some(0),
+        direction.options(),
+    )?;
     let level0_seconds = begin.elapsed().as_secs_f64();
     let allowance = level0.report().absolute_tolerance;
     let application_error = level0.report().error_bound;
     let mut remaining = allowance - application_error;
     let norm = weights[&Vec::new()].sqrt();
-    // Certified policies split the allowance over the rounds in proportion to
-    // S_h^p, where S_h sums the node norms |F_K| of round h, and inside a round in
-    // proportion to |F_K|. Node errors then add to at most the allowance by the
-    // triangle inequality, and what a round does not spend passes to later rounds.
-    let power = match policy {
-        "cert" => Some(1.0),
-        "half" => Some(0.5),
-        "round" => Some(0.0),
-        // Not certified: assumes node errors add in quadrature.
-        "quad" => None,
-        other => {
-            return Err(anyhow!(
-                "unknown budget policy {other}; use cert, half, round or quad"
-            ))
-        }
-    };
     let mut round_norms = vec![0.0f64; rounds];
     for (node, height) in &heights {
         round_norms[*height] += weights[node].sqrt();
@@ -786,23 +937,30 @@ pub(super) fn run(
     for (node, height) in &heights {
         waves[*height].push(node.clone());
     }
-    let mut images: BTreeMap<Vec<usize>, Sub> = level0
-        .items()
-        .map(|(input, _, term)| {
-            let prefix = sites.iter().map_while(|s| input.get(s)).collect();
-            (prefix, term.clone())
-        })
-        .collect();
+    let mut images = BTreeMap::<Vec<usize>, Sub>::new();
+    for (input, _, term) in level0.items() {
+        let region = fixed_box(input, sites, layout, input_site);
+        let path = paths
+            .get(&region)
+            .context("a Level 0 image of no input patch")?;
+        ensure!(
+            images.insert(path.clone(), term.clone()).is_none(),
+            "two Level 0 images of one input patch"
+        );
+    }
+    ensure!(images.len() == leaves.len(), "an input patch without image");
     let image_bond = images.values().map(Sub::max_bond_dim).max().unwrap_or(0);
     let image_params: usize = images.values().map(parameters).sum();
     let image_cubes: f64 = images
         .values()
         .map(|v| (v.max_bond_dim() as f64).powi(3))
         .sum();
+    let image_bonds = bond_histogram(images.values());
     drop(level0);
     eprintln!(
-        "level 0 done: {} patches, {level0_seconds:.1} s",
-        patches.len()
+        "{} level 0 done: {} patches, raw bond {image_bond}, {level0_seconds:.1} s",
+        direction.name(),
+        leaves.len()
     );
 
     let begin = Instant::now();
@@ -811,7 +969,7 @@ pub(super) fn run(
     let mut bins: BTreeMap<(usize, Vec<i64>), Bin> = BTreeMap::new();
     for (height, wave) in waves.into_iter().enumerate() {
         let wave_begin = Instant::now();
-        let scale = match power {
+        let scale = match settings.power {
             Some(p) => {
                 let left: f64 = round_norms[height..].iter().map(|n| n.powf(p)).sum();
                 remaining * round_norms[height].powf(p) / left / round_norms[height]
@@ -823,10 +981,15 @@ pub(super) fn run(
             let source = if let Some(image) = images.remove(&prefix) {
                 Source::Image(image)
             } else {
-                let mut take = |bit| {
+                // A child that no leaf lies under is zero.
+                let mut take = |bit| -> Result<RTree> {
                     let mut child = prefix.clone();
                     child.push(bit);
-                    ready.remove(&child).context("missing sibling")
+                    if heights.contains_key(&child) {
+                        ready.remove(&child).context("missing sibling")
+                    } else {
+                        Ok(RTree::Leaf(None))
+                    }
                 };
                 Source::Pair(take(0)?, take(1)?)
             };
@@ -850,7 +1013,8 @@ pub(super) fn run(
                                 let start = Instant::now();
                                 let mut node = Node {
                                     layout,
-                                    sites: &sites,
+                                    direction,
+                                    sites,
                                     rule: if job.prefix.is_empty() && !finish {
                                         last
                                     } else {
@@ -906,15 +1070,11 @@ pub(super) fn run(
             work = Rule::Cap(cap);
         }
         for (prefix, tree, one, log) in results {
-            // Widths multiply to 2^(2 bits - fixed k bits - fixed r bits), over N.
-            let free: Vec<i64> = (0..layout.dims)
-                .map(|axis| {
-                    let fixed = layout
-                        .axis_sites(axis)
-                        .filter(|&s| s < prefix.len())
-                        .count();
-                    (bits - fixed) as i64
-                })
+            // Widths multiply to 2^(2 bits - fixed input bits - fixed output
+            // bits), over N.
+            let free: Vec<i64> = node_boxes[&prefix]
+                .iter()
+                .map(|&(fixed, _)| (layout.bits - fixed) as i64)
                 .collect();
             for c in log {
                 let eta: Vec<i64> = free
@@ -946,8 +1106,12 @@ pub(super) fn run(
         ready.values().for_each(|tree| visit(tree, &mut live));
         live_rows.push((live.len(), live.iter().map(parameters).sum::<usize>()));
         eprintln!(
-            "height {height}: nodes {} boxes {} bond {} {seconds:.1} s",
-            stats.nodes, stats.active, stats.max_bond
+            "{} height {height}: nodes {} boxes {} bond {} transient {} {seconds:.1} s",
+            direction.name(),
+            stats.nodes,
+            stats.active,
+            stats.max_bond,
+            stats.transient
         );
         rows.push((height, stats, seconds));
     }
@@ -956,12 +1120,13 @@ pub(super) fn run(
     let mut root = ready.remove(&Vec::new()).context("missing root")?;
     let begin = Instant::now();
     let (mut joins, mut join_error) = (0usize, 0.0f64);
-    if coarsen {
+    if settings.coarsen {
         let mut engine = CpuEngine::serial();
         let mut session = Session::new(&mut engine);
         let mut node = Node {
             layout,
-            sites: &sites,
+            direction,
+            sites,
             rule: last,
             budget: quadrature * norm,
             session: &mut session,
@@ -973,16 +1138,34 @@ pub(super) fn run(
             trial: (0, false, None),
             log: Vec::new(),
         };
-        root = node.coarsen(root, &vec![(0, 0); layout.dims])?;
+        root = node.coarsen(root, &root_box)?;
         (joins, join_error) = (node.joins, node.join_error);
     }
     let coarsen_seconds = begin.elapsed().as_secs_f64();
     let begin = Instant::now();
     let mut kept = Vec::new();
     visit(&root, &mut kept);
-    let measured = overlap_error::measure(&kept, &patches, layout, &sites, lanes_count)?;
+    // |y - F x| for the forward; for the inverse |z - F^-1 y| = |F z - y|, as F
+    // is unitary, so the output plays the input part.
+    let measured = match direction {
+        Direction::Forward => {
+            let inputs: Vec<(Vec<usize>, &Sub)> =
+                leaves.iter().map(|l| (l.path(), &l.value)).collect();
+            overlap_error::measure(&kept, &inputs, layout, sites, lanes_count)?
+        }
+        Direction::Inverse => {
+            let outputs: Vec<Sub> = leaves.iter().map(|l| l.value.clone()).collect();
+            let inputs: Vec<(Vec<usize>, &Sub)> = kept.iter().map(|k| (Vec::new(), k)).collect();
+            overlap_error::measure(&outputs, &inputs, layout, sites, lanes_count)?
+        }
+    };
     let measure_seconds = begin.elapsed().as_secs_f64();
     drop(kept);
+    eprintln!(
+        "{} measured error {:.3e} in {measure_seconds:.1} s",
+        direction.name(),
+        measured / norm
+    );
     let begin = Instant::now();
     let mut guaranteed = measured;
     if finish {
@@ -994,7 +1177,8 @@ pub(super) fn run(
         let mut session = Session::new(&mut engine);
         let mut node = Node {
             layout,
-            sites: &sites,
+            direction,
+            sites,
             rule: last,
             budget: allowance - measured,
             session: &mut session,
@@ -1006,7 +1190,7 @@ pub(super) fn run(
             trial: (0, false, None),
             log: Vec::new(),
         };
-        let (tree, _, error2, _) = node.finish(root, &vec![(0, 0); layout.dims])?;
+        let (tree, _, error2, _) = node.finish(root, &root_box)?;
         root = tree;
         guaranteed += error2.sqrt();
         joins = node.joins;
@@ -1017,70 +1201,372 @@ pub(super) fn run(
         );
     }
     let finish_seconds = begin.elapsed().as_secs_f64();
-    let mut regions = Vec::new();
-    collect(root, &mut regions);
-    let final_params: usize = regions.iter().map(parameters).sum();
-    let final_bond = regions.iter().map(Sub::max_bond_dim).max().unwrap_or(0);
-    let final_regions = regions.len();
-    let transform_rss = peak_rss_gib();
-    // Three dense arrays no longer fit beyond 2^26 points; the measured error
-    // still covers those runs.
-    let (mut true_error, mut dense_error) = (None, None);
-    if layout.sites() <= 26 {
-        let output = dense_values(&PartitionedTreeTN::from_subdomains(regions)?, &sites, |s| {
-            layout.weight_out(s)
-        })?;
-        let mut reference = dense_values(&state, &sites, |s| layout.weight_in(s))?;
-        dft(&mut reference, layout);
-        dense_error = Some(rel_l2(&output, &reference));
-        drop(reference);
-        let mut reference = grid();
-        dft(&mut reference, layout);
-        true_error = Some(rel_l2(&output, &reference));
-    }
+    let total_seconds = begin_all.elapsed().as_secs_f64();
+    let mut out = Vec::new();
+    leaves_of(root, &mut Vec::new(), &mut out);
+    let final_params: usize = out.iter().map(|l| parameters(&l.value)).sum();
+    let final_bond = out
+        .iter()
+        .map(|l| l.value.max_bond_dim())
+        .max()
+        .unwrap_or(0);
+    let peak_rss = peak_rss_gib();
     let mut sum = Stats::default();
     for (_, stats, _) in &rows {
         sum.add(*stats);
     }
+    let (retained_height, retained) = rows
+        .iter()
+        .map(|(h, s, _)| (*h, s.max_bond))
+        .max_by_key(|&(h, b)| (b, std::cmp::Reverse(h)))
+        .unwrap_or((0, 0));
+    let transient_height = rows
+        .iter()
+        .max_by_key(|(h, s, _)| (s.transient, std::cmp::Reverse(*h)))
+        .map_or(0, |r| r.0);
+    let report = json!({
+        "direction": direction.name(), "work_rule": settings.work_name,
+        "resolved_cap": match work { Rule::Cap(cap) => Some(cap), _ => None },
+        "final_rule": settings.last_name, "policy": settings.policy,
+        "finish": finish, "coarsen": settings.coarsen,
+        "input": {
+            "leaves": leaves.len(), "max_bond": input_bond, "params": input_params,
+            "bonds": bond_histogram(leaves.iter().map(|l| &l.value)),
+            "depths": leaf_depths, "rounds": rounds,
+        },
+        "level0_seconds": level0_seconds, "merge_seconds": merge_seconds,
+        "measure_seconds": measure_seconds, "finish_seconds": finish_seconds,
+        "coarsen_seconds": coarsen_seconds, "total_seconds": total_seconds,
+        "peak_rss_gib": peak_rss,
+        "level0_raw": {"items": leaves.len(), "max_bond": image_bond,
+            "params": image_params, "bond_cube_sum": image_cubes, "bonds": image_bonds},
+        "retained_peak": {"bond": retained, "height": retained_height},
+        "transient_peak": {"bond": sum.transient, "height": transient_height},
+        "root_bond_before_finish": rows[rows.len() - 1].1.max_bond,
+        "boxes": sum.active,
+        "active_per_leaf": sum.active as f64 / leaves.len() as f64,
+        "bond_cube_sum": sum.cubes,
+        "bond_cube_sum_per_leaf": sum.cubes / leaves.len() as f64,
+        "params": sum.params,
+        "peak_live_params": live_rows.iter().map(|l| l.1).max(),
+        "absolute_tolerance": allowance, "application_error_bound": application_error,
+        "error_bound": application_error + sum.error,
+        "measured_error": measured / norm, "guaranteed_error": guaranteed / norm,
+        "joins": joins, "join_error": join_error,
+        "final": {"regions": out.len(), "max_bond": final_bond, "params": final_params,
+            "bonds": bond_histogram(out.iter().map(|l| &l.value))},
+        "rounds": rows.iter().zip(&live_rows).map(|((height, s, seconds), live)| json!({
+            "live_boxes": live.0, "live_params": live.1,
+            "height": height, "nodes": s.nodes, "active": s.active, "max_bond": s.max_bond,
+            "transient": s.transient, "params": s.params, "bond_cube_sum": s.cubes,
+            "splits": s.splits, "seconds": seconds, "node_seconds": s.node_seconds,
+        })).collect::<Vec<_>>(),
+        "width_products": bins.iter().map(|((height, eta), b)| json!({
+            "height": height, "log2_eta": eta, "count": b.count, "pairs": b.pairs,
+            "zero": b.zero, "probed": b.probed, "split": b.split, "bond_sum": b.bond_sum,
+            "bond_max": b.bond_max, "transient_max": b.transient_max,
+            "cubes_before": b.cubes_before, "cubes_kept": b.cubes_kept,
+            "boxes_kept": b.boxes_kept,
+        })).collect::<Vec<_>>(),
+    });
+    Ok((out, report))
+}
+
+/// The sampled model on the full grid, in row-major natural k order.
+fn model_grid(model: Model, layout: Layout, temperature: f64) -> Vec<Complex64> {
+    let size = 1usize << layout.bits;
+    (0..1usize << layout.sites())
+        .map(|natural| {
+            let k: Vec<f64> = (0..layout.dims)
+                .map(|axis| {
+                    let n = (natural >> (layout.bits * (layout.dims - 1 - axis))) & (size - 1);
+                    2.0 * PI * n as f64 / size as f64
+                })
+                .collect();
+            model.green(&k, temperature)
+        })
+        .collect()
+}
+
+/// The input k patches of the forward transform, as merge-tree leaves.
+fn input_leaves(
+    g: &[Complex64],
+    layout: Layout,
+    sites: &[DynIndex],
+    eps: f64,
+    cap: usize,
+    lanes: usize,
+) -> Result<Vec<Leaf>> {
+    let norm2: f64 = g.iter().map(Complex64::norm_sqr).sum();
+    let total2 = (INPUT_FRACTION * eps).powi(2) * norm2;
+    let patches = build_patches_from(
+        g,
+        layout,
+        sites,
+        total2,
+        cap,
+        // PATCH_START is for checking that the skipped boxes change nothing.
+        match std::env::var("PATCH_START") {
+            Ok(depth) => depth.parse()?,
+            Err(_) => layout.sites().saturating_sub(22),
+        },
+        lanes,
+    )?;
+    Ok(patches
+        .into_iter()
+        .map(|p| Leaf {
+            splits: p
+                .prefix
+                .iter()
+                .enumerate()
+                .map(|(site, &bit)| (site % layout.dims, bit))
+                .collect(),
+            value: p.tree,
+        })
+        .collect())
+}
+
+/// Normalized inverse DFT over all axes of a row-major array.
+fn idft(values: &mut [Complex64], layout: Layout) {
+    values.iter_mut().for_each(|v| *v = v.conj());
+    dft(values, layout);
+    values.iter_mut().for_each(|v| *v = v.conj());
+}
+
+/// Dense values of k leaves (natural order) or r leaves (reversed order).
+fn dense_of(
+    leaves: &[Leaf],
+    sites: &[DynIndex],
+    layout: Layout,
+    k: bool,
+) -> Result<Vec<Complex64>> {
+    let partition =
+        PartitionedTreeTN::from_subdomains(leaves.iter().map(|l| l.value.clone()).collect())?;
+    if k {
+        dense_values(&partition, sites, |s| layout.weight_in(s))
+    } else {
+        dense_values(&partition, sites, |s| layout.weight_out(s))
+    }
+}
+
+/// Where the boxes of a k partition lie relative to the Fermi surface
+/// ξ = Re(1/G) = 0: per box its fixed bits per axis, bond, parameters, whether
+/// ξ changes sign on its grid points and the smallest |ξ| there.
+fn fermi_boxes(leaves: &[Leaf], xi: &[f64], sites: &[DynIndex], layout: Layout) -> Value {
+    let mut rows = Vec::with_capacity(leaves.len());
+    // Per total number of fixed bits: [crossing boxes, other boxes].
+    let mut by_depth = BTreeMap::<usize, [usize; 2]>::new();
+    let mut groups = [(0usize, 0usize, 0usize, 0usize); 2];
+    for leaf in leaves {
+        let region = fixed_box(leaf.value.projector(), sites, layout, |axis, p| {
+            Direction::Forward.input_site(layout, axis, p)
+        });
+        let widths: Vec<usize> = region.iter().map(|r| layout.bits - r.0).collect();
+        let count: usize = widths.iter().map(|w| 1usize << w).product();
+        let (mut low, mut high, mut least) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY);
+        for flat in 0..count {
+            let mut rest = flat;
+            let mut natural = 0;
+            for (axis, &(_, value)) in region.iter().enumerate().rev() {
+                let width = widths[axis];
+                let offset = rest & ((1 << width) - 1);
+                rest >>= width;
+                natural |= ((value << width) | offset) << (layout.bits * (layout.dims - 1 - axis));
+            }
+            let x = xi[natural];
+            low = low.min(x);
+            high = high.max(x);
+            least = least.min(x.abs());
+        }
+        let crossing = low <= 0.0 && high >= 0.0;
+        let fixed: usize = region.iter().map(|r| r.0).sum();
+        by_depth.entry(fixed).or_default()[usize::from(!crossing)] += 1;
+        let bond = leaf.value.max_bond_dim();
+        let params = parameters(&leaf.value);
+        let group = &mut groups[usize::from(!crossing)];
+        group.0 += 1;
+        group.1 += params;
+        group.2 = group.2.max(bond);
+        group.3 += fixed;
+        let mut row: Vec<Value> = Vec::new();
+        for &(depth, value) in &region {
+            row.extend([json!(depth), json!(value)]);
+        }
+        row.extend([json!(bond), json!(params), json!(crossing), json!(least)]);
+        rows.push(Value::Array(row));
+    }
+    let group = |g: (usize, usize, usize, usize)| {
+        json!({"boxes": g.0, "params": g.1, "max_bond": g.2,
+            "mean_fixed_bits": if g.0 > 0 { g.3 as f64 / g.0 as f64 } else { 0.0 }})
+    };
+    json!({
+        "crossing": group(groups[0]), "other": group(groups[1]),
+        "by_fixed_bits": by_depth,
+        "rows": rows,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(
+    name: &str,
+    bits: usize,
+    temperature: f64,
+    eps: f64,
+    cap: usize,
+    lanes_count: usize,
+    work_rule: &str,
+    final_rule: &str,
+    policy: &str,
+) -> Result<()> {
+    let model = Model::parse(name)?;
+    let layout = Layout {
+        dims: model.dims(),
+        bits,
+    };
+    let settings = Settings::parse(layout, eps, lanes_count, work_rule, final_rule, policy)?;
+    let begin = Instant::now();
+    let g = model_grid(model, layout, temperature);
+    let norm2: f64 = g.iter().map(Complex64::norm_sqr).sum();
+    let sites: Vec<DynIndex> = (0..layout.sites()).map(|_| DynIndex::new_dyn(2)).collect();
+    let leaves = input_leaves(&g, layout, &sites, eps, cap, lanes_count)?;
+    drop(g);
+    let input_seconds = begin.elapsed().as_secs_f64();
+    let input_rss = peak_rss_gib();
+    let kept: f64 = leaves
+        .iter()
+        .map(|l| Ok(l.value.norm()?.powi(2)))
+        .sum::<Result<f64>>()?;
+    // TT-SVD projects orthogonally, so the lost norm is the input error.
+    let input_error = ((norm2 - kept).max(0.0) / norm2).sqrt();
+    let (output, mut report) = transform_tree(Direction::Forward, &sites, &leaves, &settings)?;
+    // Three dense arrays no longer fit beyond 2^26 points; the measured error
+    // still covers those runs.
+    let (mut true_error, mut dense_error) = (None, None);
+    if layout.sites() <= 26 {
+        let y = dense_of(&output, &sites, layout, false)?;
+        let mut reference = dense_of(&leaves, &sites, layout, true)?;
+        dft(&mut reference, layout);
+        dense_error = Some(rel_l2(&y, &reference));
+        drop(reference);
+        let mut reference = model_grid(model, layout, temperature);
+        dft(&mut reference, layout);
+        true_error = Some(rel_l2(&y, &reference));
+    }
+    let extra = json!({
+        "method": "C", "model": name, "bits": bits, "temperature": temperature, "eps": eps,
+        "cap": cap, "lanes": lanes_count,
+        "level0_application": std::env::var("LEVEL0").unwrap_or_else(|_| "fit".into()),
+        "input_peak_rss_gib": input_rss, "input_seconds": input_seconds,
+        "input_error": input_error, "patches": leaves.len(),
+        "error_vs_true": true_error, "error_vs_input_dft": dense_error,
+    });
+    if let (Value::Object(report), Value::Object(extra)) = (&mut report, extra) {
+        report.extend(extra);
+    }
+    println!("{report}");
+    Ok(())
+}
+
+/// Forward k -> r with one rule, then r -> k with each of `inverse_rules` on the
+/// same forward output, as it is: its partition is the inverse input
+/// partition, and the inverse finds its own k partition.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn roundtrip(
+    name: &str,
+    bits: usize,
+    temperature: f64,
+    eps: f64,
+    cap: usize,
+    lanes_count: usize,
+    forward_rule: &str,
+    inverse_rules: &str,
+    final_rule: &str,
+    policy: &str,
+) -> Result<()> {
+    let model = Model::parse(name)?;
+    let layout = Layout {
+        dims: model.dims(),
+        bits,
+    };
+    let settings = Settings::parse(layout, eps, lanes_count, forward_rule, final_rule, policy)?;
+    let dense = layout.sites() <= 26;
+    let begin = Instant::now();
+    let g = model_grid(model, layout, temperature);
+    let norm2: f64 = g.iter().map(Complex64::norm_sqr).sum();
+    let sites: Vec<DynIndex> = (0..layout.sites()).map(|_| DynIndex::new_dyn(2)).collect();
+    let x = input_leaves(&g, layout, &sites, eps, cap, lanes_count)?;
+    let input_seconds = begin.elapsed().as_secs_f64();
+    let input_rss = peak_rss_gib();
+    let kept: f64 = x
+        .iter()
+        .map(|l| Ok(l.value.norm()?.powi(2)))
+        .sum::<Result<f64>>()?;
+    let input_error = ((norm2 - kept).max(0.0) / norm2).sqrt();
+    let xi: Vec<f64> = g.iter().map(|v| v.inv().re).collect();
+    let input_fermi = fermi_boxes(&x, &xi, &sites, layout);
+    let g = dense.then_some(g);
+    eprintln!("input: {} k patches, {input_seconds:.1} s", x.len());
+
+    let (y, mut forward) = transform_tree(Direction::Forward, &sites, &x, &settings)?;
+    // Dense references: x, F^-1 y and the analytic G, all in natural k order.
+    let mut x_dense = None;
+    let mut inverse_of_y = None;
+    if dense {
+        let xd = dense_of(&x, &sites, layout, true)?;
+        let yd = dense_of(&y, &sites, layout, false)?;
+        let mut reference = xd.clone();
+        dft(&mut reference, layout);
+        let vs_input = rel_l2(&yd, &reference);
+        reference.clone_from(g.as_ref().context("dense grid")?);
+        dft(&mut reference, layout);
+        let vs_true = rel_l2(&yd, &reference);
+        drop(reference);
+        let mut back = yd;
+        idft(&mut back, layout);
+        if let Value::Object(report) = &mut forward {
+            report.insert("error_vs_input_dft".into(), json!(vs_input));
+            report.insert("error_vs_true".into(), json!(vs_true));
+        }
+        x_dense = Some(xd);
+        inverse_of_y = Some(back);
+    }
+    eprintln!("forward done: {} r regions", y.len());
+
+    let mut inverses = Vec::new();
+    for rule in inverse_rules.split(',') {
+        let inverse_settings = settings.with_work(rule)?;
+        let (z, mut report) = transform_tree(Direction::Inverse, &sites, &y, &inverse_settings)?;
+        if let (Some(xd), Some(back), Some(g)) = (&x_dense, &inverse_of_y, &g) {
+            let zd = dense_of(&z, &sites, layout, true)?;
+            if let Value::Object(report) = &mut report {
+                report.insert("error_vs_inverse_dft".into(), json!(rel_l2(&zd, back)));
+                report.insert("roundtrip_error_vs_input".into(), json!(rel_l2(&zd, xd)));
+                report.insert("roundtrip_error_vs_true".into(), json!(rel_l2(&zd, g)));
+            }
+        }
+        if let Value::Object(report) = &mut report {
+            report.insert("fermi".into(), fermi_boxes(&z, &xi, &sites, layout));
+        }
+        eprintln!("inverse {rule} done: {} k regions", z.len());
+        inverses.push(report);
+    }
     println!(
         "{}",
         json!({
-            "method": "C", "model": name, "bits": bits, "temperature": temperature, "eps": eps,
-            "cap": cap, "lanes": lanes_count, "work_cap": work_rule, "resolved_cap": match work { Rule::Cap(cap) => Some(cap), _ => None }, "final_cap": final_rule,
-            "policy": policy, "patches": patches.len(), "level0_image_bond": image_bond,
+            "method": "C", "command": "roundtrip", "model": name, "bits": bits,
+            "temperature": temperature, "eps": eps, "cap": cap, "lanes": lanes_count,
             "level0_application": std::env::var("LEVEL0").unwrap_or_else(|_| "fit".into()),
-            "level0_seconds": level0_seconds, "merge_seconds": merge_seconds,
-            "peak_rss_gib": transform_rss, "input_peak_rss_gib": input_rss,
-            "input_seconds": input_seconds, "input_error": input_error,
-            "patch_depths": patch_depths, "level0_raw": {"items": patches.len(),
-                "max_bond": image_bond, "params": image_params, "bond_cube_sum": image_cubes},
-            "root_bond_before_finish": rows[rows.len() - 1].1.max_bond,
-            "peak_live_params": live_rows.iter().map(|l| l.1).max(), "absolute_tolerance": allowance,
-            "application_error_bound": application_error,
-            "error_bound": application_error + sum.error,
-            "active_per_leaf": sum.active as f64 / patches.len() as f64,
-            "max_bond": rows[..rows.len() - 1].iter().map(|r| r.1.max_bond).max(),
-            "max_transient_bond": sum.transient, "params": sum.params, "bond_cube_sum": sum.cubes,
-            "final": {"regions": final_regions, "max_bond": final_bond, "params": final_params},
-            "rounds": rows.iter().zip(&live_rows).map(|((height, s, seconds), live)| json!({
-                "live_boxes": live.0, "live_params": live.1,
-                "height": height, "nodes": s.nodes, "active": s.active, "max_bond": s.max_bond,
-                "transient": s.transient, "params": s.params, "bond_cube_sum": s.cubes,
-                "splits": s.splits, "seconds": seconds, "node_seconds": s.node_seconds,
-            })).collect::<Vec<_>>(),
-            "width_products": bins.iter().map(|((height, eta), b)| json!({
-                "height": height, "log2_eta": eta, "count": b.count, "pairs": b.pairs,
-                "zero": b.zero, "probed": b.probed, "split": b.split, "bond_sum": b.bond_sum,
-                "bond_max": b.bond_max, "transient_max": b.transient_max,
-                "cubes_before": b.cubes_before, "cubes_kept": b.cubes_kept,
-                "boxes_kept": b.boxes_kept,
-            })).collect::<Vec<_>>(),
-            "error_vs_true": true_error,
-            "error_vs_input_dft": dense_error,
-            "measured_error": measured / norm, "measure_seconds": measure_seconds,
-            "finish_seconds": finish_seconds, "guaranteed_error": guaranteed / norm,
-            "coarsen": coarsen, "joins": joins, "join_error": join_error,
-            "coarsen_seconds": coarsen_seconds,
+            "dense_checks": dense,
+            "input": {
+                "patches": x.len(), "seconds": input_seconds, "peak_rss_gib": input_rss,
+                "error_vs_true": input_error,
+                "params": x.iter().map(|l| parameters(&l.value)).sum::<usize>(),
+                "max_bond": x.iter().map(|l| l.value.max_bond_dim()).max(),
+                "bonds": bond_histogram(x.iter().map(|l| &l.value)),
+                "fermi": input_fermi,
+            },
+            "forward": forward,
+            "inverse": inverses,
         })
     );
     Ok(())
