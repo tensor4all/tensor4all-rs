@@ -324,7 +324,7 @@ impl Node<'_, '_> {
     ///
     /// The last value is the input on `region` as it is carried upward, with
     /// the norm it may lack; absent where a join below did not pay. Unless `raw`
-    /// is set, a joined input is first reduced to the rank it needs at a small
+    /// is set (the default), a joined input is first reduced to the rank it needs at a small
     /// fraction of its box budget, so that the carried bond follows the function
     /// instead of adding up the bonds of every box below. What the reduction
     /// loses enters the error of the joined box by the triangle inequality, and
@@ -865,6 +865,21 @@ impl Settings {
             finish: self.finish,
         })
     }
+
+    /// Settings for an inverse with `rule`. A plain rule skips the last step and
+    /// keeps the work rule through the root (tensor4all-meta#194); `RULE+f`
+    /// runs the last step as the forward does.
+    fn inverse(&self, rule: &str) -> Result<Self> {
+        if let Some(rule) = rule.strip_suffix("+f") {
+            return self.with_work(rule);
+        }
+        let mut settings = self.with_work(rule)?;
+        settings.last = settings.work;
+        settings.last_name = rule.into();
+        settings.finish = false;
+        settings.coarsen = false;
+        Ok(settings)
+    }
 }
 
 /// Bond histogram of a set of terms.
@@ -876,18 +891,38 @@ fn bond_histogram<'a>(terms: impl Iterator<Item = &'a Sub>) -> BTreeMap<usize, u
     bonds
 }
 
-/// Transform `leaves` with per-term output partitions, merging along the tree
-/// their splits describe. Returns the final output partition and a report.
-fn transform_tree(
+/// The input of a transform, its merge tree and its Level 0 images.
+struct Prepared {
+    begin_all: Instant,
+    /// |F_K|^2, height and input box of every merge-tree node.
+    weights: BTreeMap<Vec<usize>, f64>,
+    heights: BTreeMap<Vec<usize>, usize>,
+    node_boxes: BTreeMap<Vec<usize>, RBox>,
+    rounds: usize,
+    leaf_depths: BTreeMap<String, usize>,
+    input_params: usize,
+    input_bond: usize,
+    level0_seconds: f64,
+    allowance: f64,
+    application_error: f64,
+    norm: f64,
+    /// The Level 0 image of every input leaf, by its path.
+    images: BTreeMap<Vec<usize>, Sub>,
+    image_bond: usize,
+    image_params: usize,
+    image_cubes: f64,
+    image_bonds: BTreeMap<usize, usize>,
+}
+
+/// Restart the peak RSS, index the merge tree of `leaves` and run Level 0.
+fn level_zero(
     direction: Direction,
     sites: &[DynIndex],
     leaves: &[Leaf],
     settings: &Settings,
-) -> Result<(Vec<Leaf>, Value)> {
+) -> Result<Prepared> {
     let layout = settings.layout;
     let lanes_count = settings.lanes;
-    let (last, finish) = (settings.last, settings.finish);
-    let mut work = settings.work;
     // Restart the peak, so that it describes this transform only.
     std::fs::write("/proc/self/clear_refs", "5")?;
     let begin_all = Instant::now();
@@ -964,18 +999,7 @@ fn transform_tree(
     let level0_seconds = begin.elapsed().as_secs_f64();
     let allowance = level0.report().absolute_tolerance;
     let application_error = level0.report().error_bound;
-    let mut remaining = allowance - application_error;
     let norm = weights[&Vec::new()].sqrt();
-    let mut round_norms = vec![0.0f64; rounds];
-    for (node, height) in &heights {
-        round_norms[*height] += weights[node].sqrt();
-    }
-    let quadrature = remaining / (norm * (rounds as f64).sqrt());
-    let mut ready: BTreeMap<Vec<usize>, RTree> = BTreeMap::new();
-    let mut waves: Vec<Vec<Vec<usize>>> = vec![Vec::new(); rounds];
-    for (node, height) in &heights {
-        waves[*height].push(node.clone());
-    }
     let mut images = BTreeMap::<Vec<usize>, Sub>::new();
     for (input, _, term) in level0.items() {
         let region = fixed_box(input, sites, layout, input_site);
@@ -1001,6 +1025,71 @@ fn transform_tree(
         direction.name(),
         leaves.len()
     );
+
+    Ok(Prepared {
+        begin_all,
+        weights,
+        heights,
+        node_boxes,
+        rounds,
+        leaf_depths,
+        input_params,
+        input_bond,
+        level0_seconds,
+        allowance,
+        application_error,
+        norm,
+        images,
+        image_bond,
+        image_params,
+        image_cubes,
+        image_bonds,
+    })
+}
+
+/// Transform `leaves` with per-term output partitions, merging along the tree
+/// their splits describe. Returns the final output partition and a report.
+fn transform_tree(
+    direction: Direction,
+    sites: &[DynIndex],
+    leaves: &[Leaf],
+    settings: &Settings,
+) -> Result<(Vec<Leaf>, Value)> {
+    let layout = settings.layout;
+    let lanes_count = settings.lanes;
+    let (last, finish) = (settings.last, settings.finish);
+    let mut work = settings.work;
+    let Prepared {
+        begin_all,
+        weights,
+        heights,
+        node_boxes,
+        rounds,
+        leaf_depths,
+        input_params,
+        input_bond,
+        level0_seconds,
+        allowance,
+        application_error,
+        norm,
+        mut images,
+        image_bond,
+        image_params,
+        image_cubes,
+        image_bonds,
+    } = level_zero(direction, sites, leaves, settings)?;
+    let root_box: RBox = vec![(0, 0); layout.dims];
+    let mut remaining = allowance - application_error;
+    let mut round_norms = vec![0.0f64; rounds];
+    for (node, height) in &heights {
+        round_norms[*height] += weights[node].sqrt();
+    }
+    let quadrature = remaining / (norm * (rounds as f64).sqrt());
+    let mut ready: BTreeMap<Vec<usize>, RTree> = BTreeMap::new();
+    let mut waves: Vec<Vec<Vec<usize>>> = vec![Vec::new(); rounds];
+    for (node, height) in &heights {
+        waves[*height].push(node.clone());
+    }
 
     let begin = Instant::now();
     let mut rows = Vec::new();
@@ -1230,8 +1319,10 @@ fn transform_tree(
             trial: (0, false, None),
             log: Vec::new(),
         };
-        // FINISH_CARRY=raw carries exact sums upward, as before the reduction.
-        let raw = std::env::var("FINISH_CARRY").as_deref() == Ok("raw");
+        // FINISH_CARRY=reduced carries reduced sums upward. It bounded the
+        // carried bond poorly (456 -> 291 at R = 12) and doubled the time, so
+        // exact sums stay the default.
+        let raw = std::env::var("FINISH_CARRY").as_deref() != Ok("reduced");
         let (tree, _, error2, _) = node.finish(root, &root_box, raw)?;
         root = tree;
         guaranteed += error2.sqrt();
@@ -1298,7 +1389,7 @@ fn transform_tree(
         "absolute_tolerance": allowance, "application_error_bound": application_error,
         "error_bound": application_error + sum.error,
         "measured_error": measured / norm, "guaranteed_error": guaranteed / norm,
-        "finish_carry": if std::env::var("FINISH_CARRY").as_deref() == Ok("raw") { "raw" } else { "reduced" },
+        "finish_carry": if std::env::var("FINISH_CARRY").as_deref() == Ok("reduced") { "reduced" } else { "raw" },
         "finish_max_sum_bond": finish_bonds.0, "finish_max_carried_bond": finish_bonds.1,
         "joins": joins, "join_error": join_error,
         "final": {"regions": out.len(), "max_bond": final_bond, "params": final_params,
@@ -1315,6 +1406,284 @@ fn transform_tree(
             "bond_max": b.bond_max, "transient_max": b.transient_max,
             "cubes_before": b.cubes_before, "cubes_kept": b.cubes_kept,
             "boxes_kept": b.boxes_kept,
+        })).collect::<Vec<_>>(),
+    });
+    Ok((out, report))
+}
+
+/// Per-height totals of the fixed-k-tree oracle, over all k leaves.
+#[derive(Default, Clone)]
+struct OracleLevel {
+    /// Nonzero retained terms v_{A,B} and their parameters.
+    terms: usize,
+    params: usize,
+    /// Largest retained bond, after compression.
+    max_bond: usize,
+    /// Largest bond before compression: a restricted Level 0 image at height
+    /// 0, the sum of the two children above it.
+    raw: usize,
+    cubes: f64,
+    error2: f64,
+    /// Work summed over threads, excluding the children.
+    seconds: f64,
+}
+
+impl OracleLevel {
+    fn add(&mut self, other: &Self) {
+        self.terms += other.terms;
+        self.params += other.params;
+        self.max_bond = self.max_bond.max(other.max_bond);
+        self.raw = self.raw.max(other.raw);
+        self.cubes += other.cubes;
+        self.error2 += other.error2;
+        self.seconds += other.seconds;
+    }
+}
+
+/// What the oracle needs on every k leaf.
+struct OracleTree<'a> {
+    images: &'a BTreeMap<Vec<usize>, Sub>,
+    heights: &'a BTreeMap<Vec<usize>, usize>,
+    weights: &'a BTreeMap<Vec<usize>, f64>,
+    scale: f64,
+}
+
+/// v_{A,B} = P_B F^-1 (P_A y) for the r subtree `path` (A) on the k leaf
+/// `region` (B), compressed within the node budget share of B.
+fn oracle_term(
+    node: &mut Node,
+    tree: &OracleTree,
+    path: &mut Vec<usize>,
+    region: &RBox,
+    levels: &mut [OracleLevel],
+) -> Result<Option<Sub>> {
+    let height = tree.heights[&*path];
+    let mut children = Vec::new();
+    if !tree.images.contains_key(&*path) {
+        for bit in 0..2 {
+            path.push(bit);
+            if tree.heights.contains_key(&*path) {
+                children.extend(oracle_term(node, tree, path, region, levels)?);
+            }
+            path.pop();
+        }
+    }
+    let start = Instant::now();
+    let source = match tree.images.get(&*path) {
+        Some(image) => node.project(image, region)?,
+        None => {
+            let mut sum: Option<Sub> = None;
+            for child in children {
+                sum = Some(match sum {
+                    Some(sum) => sum.add_on_session(&child, node.session)?,
+                    None => child,
+                });
+            }
+            sum
+        }
+    };
+    let level = &mut levels[height];
+    let value = match source {
+        Some(source) => {
+            level.raw = level.raw.max(source.max_bond_dim());
+            node.budget = tree.scale * tree.weights[&*path].sqrt();
+            let (value, residual) = node.compress(&source, region)?;
+            level.error2 += residual * residual;
+            if let Some(value) = &value {
+                let bond = value.max_bond_dim();
+                level.terms += 1;
+                level.params += parameters(value);
+                level.max_bond = level.max_bond.max(bond);
+                level.cubes += (bond as f64).powi(3);
+            }
+            value
+        }
+        None => None,
+    };
+    level.seconds += start.elapsed().as_secs_f64();
+    Ok(value)
+}
+
+/// Experiment 1 of tensor4all-meta#194: the inverse on the fixed k leaves of
+/// the original input, `k_leaves`, of which only the geometry is used.
+///
+/// Every k leaf B runs the whole r merge tree of `leaves` on its own: Level 0
+/// images restricted to B, then sums of siblings on B, each recompressed
+/// within the node budget share of B. No cap, split or join; no last step. The
+/// leaves are streamed over the lanes, so at most one tree path per lane is
+/// alive besides the shared Level 0 images.
+fn oracle_inverse(
+    sites: &[DynIndex],
+    leaves: &[Leaf],
+    k_leaves: &[Leaf],
+    settings: &Settings,
+) -> Result<(Vec<Leaf>, Value)> {
+    let direction = Direction::Inverse;
+    let layout = settings.layout;
+    let prepared = level_zero(direction, sites, leaves, settings)?;
+    let rounds = prepared.rounds;
+    // The quadrature policy: the same per-node budget as the merges of
+    // `transform_tree`, through the root.
+    let scale = (prepared.allowance - prepared.application_error)
+        / (prepared.norm * (rounds as f64).sqrt());
+    let boxes: Vec<RBox> = k_leaves
+        .iter()
+        .map(|l| {
+            fixed_box(l.value.projector(), sites, layout, |axis, p| {
+                direction.output_site(layout, axis, p)
+            })
+        })
+        .collect();
+    let tree = OracleTree {
+        images: &prepared.images,
+        heights: &prepared.heights,
+        weights: &prepared.weights,
+        scale,
+    };
+    let begin = Instant::now();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let results = std::thread::scope(|scope| -> Result<Vec<_>> {
+        let workers: Vec<_> = (0..settings.lanes)
+            .map(|_| {
+                scope.spawn(
+                    || -> Result<(Vec<(usize, Option<Sub>)>, Vec<OracleLevel>)> {
+                        let mut engine = CpuEngine::serial();
+                        let mut session = Session::new(&mut engine);
+                        let mut node = Node {
+                            layout,
+                            direction,
+                            sites,
+                            rule: Rule::Cap(usize::MAX),
+                            budget: 0.0,
+                            session: &mut session,
+                            stats: Stats::default(),
+                            error2: 0.0,
+                            joins: 0,
+                            join_error: 0.0,
+                            visited: 0,
+                            trial: (0, false, None),
+                            log: Vec::new(),
+                        };
+                        let mut levels = vec![OracleLevel::default(); rounds];
+                        let mut out = Vec::new();
+                        loop {
+                            let job = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(region) = boxes.get(job) else {
+                                return Ok((out, levels));
+                            };
+                            let value = oracle_term(
+                                &mut node,
+                                &tree,
+                                &mut Vec::new(),
+                                region,
+                                &mut levels,
+                            )?;
+                            out.push((job, value));
+                            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if finished % 256 == 0 {
+                                eprintln!(
+                                    "oracle: {finished} of {} k leaves, {:.1} s",
+                                    boxes.len(),
+                                    begin.elapsed().as_secs_f64()
+                                );
+                            }
+                        }
+                    },
+                )
+            })
+            .collect();
+        let mut all = Vec::new();
+        for worker in workers {
+            all.push(worker.join().map_err(|_| anyhow!("a worker panicked"))??);
+        }
+        Ok(all)
+    })?;
+    let merge_seconds = begin.elapsed().as_secs_f64();
+    let mut levels = vec![OracleLevel::default(); rounds];
+    let mut out = Vec::new();
+    for (values, worker_levels) in results {
+        for (level, other) in levels.iter_mut().zip(&worker_levels) {
+            level.add(other);
+        }
+        for (job, value) in values {
+            if let Some(value) = value {
+                out.push((job, value));
+            }
+        }
+    }
+    out.sort_by_key(|o| o.0);
+    let out: Vec<Leaf> = out
+        .into_iter()
+        .map(|(job, value)| Leaf {
+            splits: k_leaves[job].splits.clone(),
+            value,
+        })
+        .collect();
+    eprintln!("oracle merges done: {merge_seconds:.1} s");
+
+    let begin = Instant::now();
+    let outputs: Vec<Sub> = leaves.iter().map(|l| l.value.clone()).collect();
+    let inputs: Vec<(Vec<usize>, &Sub)> = out.iter().map(|k| (Vec::new(), &k.value)).collect();
+    let measured = overlap_error::measure(&outputs, &inputs, layout, sites, settings.lanes)?;
+    let measure_seconds = begin.elapsed().as_secs_f64();
+    let total_seconds = prepared.begin_all.elapsed().as_secs_f64();
+    let peak_rss = peak_rss_gib();
+    let norm = prepared.norm;
+    let error2: f64 = levels.iter().map(|l| l.error2).sum();
+    let chi_p = k_leaves
+        .iter()
+        .map(|l| l.value.max_bond_dim())
+        .max()
+        .unwrap_or(0);
+    let (peak_height, peak) = levels
+        .iter()
+        .enumerate()
+        .map(|(h, l)| (h, l.max_bond))
+        .max_by_key(|&(h, b)| (b, std::cmp::Reverse(h)))
+        .unwrap_or((0, 0));
+    let mut node_counts = vec![0usize; rounds];
+    for height in prepared.heights.values() {
+        node_counts[*height] += 1;
+    }
+    let final_bond = out
+        .iter()
+        .map(|l| l.value.max_bond_dim())
+        .max()
+        .unwrap_or(0);
+    eprintln!(
+        "oracle: retained peak {peak} at height {peak_height}, measured error {:.3e}",
+        measured / norm
+    );
+    let report = json!({
+        "direction": "inverse", "work_rule": "oracle", "policy": settings.policy,
+        "finish": false,
+        "input": {
+            "leaves": leaves.len(), "max_bond": prepared.input_bond,
+            "params": prepared.input_params,
+            "bonds": bond_histogram(leaves.iter().map(|l| &l.value)),
+            "depths": prepared.leaf_depths, "rounds": rounds,
+        },
+        "k_leaves": k_leaves.len(), "chi_p": chi_p,
+        "level0_seconds": prepared.level0_seconds, "merge_seconds": merge_seconds,
+        "measure_seconds": measure_seconds, "finish_seconds": 0.0,
+        "total_seconds": total_seconds, "peak_rss_gib": peak_rss,
+        "level0_raw": {"items": leaves.len(), "max_bond": prepared.image_bond,
+            "params": prepared.image_params, "bond_cube_sum": prepared.image_cubes,
+            "bonds": prepared.image_bonds},
+        "retained_peak": {"bond": peak, "height": peak_height},
+        "chi_ratio": peak as f64 / chi_p.max(1) as f64,
+        "absolute_tolerance": prepared.allowance,
+        "application_error_bound": prepared.application_error,
+        "error_bound": prepared.application_error + error2.sqrt(),
+        "measured_error": measured / norm,
+        "final": {"regions": out.len(), "max_bond": final_bond,
+            "params": out.iter().map(|l| parameters(&l.value)).sum::<usize>(),
+            "bonds": bond_histogram(out.iter().map(|l| &l.value))},
+        "rounds": levels.iter().enumerate().map(|(height, l)| json!({
+            "height": height, "nodes": node_counts[height], "terms": l.terms,
+            "params": l.params, "max_bond": l.max_bond, "raw_bond": l.raw,
+            "bond_cube_sum": l.cubes, "error": l.error2.sqrt(), "cpu_seconds": l.seconds,
         })).collect::<Vec<_>>(),
     });
     Ok((out, report))
@@ -1596,8 +1965,12 @@ pub(super) fn roundtrip(
     eprintln!("forward done: {} r regions", y.len());
     let mut inverses = Vec::new();
     for rule in inverse_rules.split(',') {
-        let inverse_settings = settings.with_work(rule)?;
-        let (z, report) = transform_tree(Direction::Inverse, &sites, &y, &inverse_settings)?;
+        let (z, report) = if rule == "oracle" {
+            oracle_inverse(&sites, &y, &x, &settings)?
+        } else {
+            let inverse_settings = settings.inverse(rule)?;
+            transform_tree(Direction::Inverse, &sites, &y, &inverse_settings)?
+        };
         eprintln!("inverse {rule} done: {} k regions", z.len());
         inverses.push((z, report));
     }
