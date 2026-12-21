@@ -322,23 +322,33 @@ impl Node<'_, '_> {
     /// Re-partition a finished result within this node's budget: search every
     /// box to full depth, and join siblings where the whole stores no more.
     ///
-    /// Every candidate is compressed from the unreduced input, so the squared
-    /// error returned bounds the change of the result. The last value is that
-    /// input on `region`, absent where a join below did not pay.
-    fn finish(&mut self, tree: RTree, region: &RBox) -> Result<(RTree, f64, f64, Option<Sub>)> {
+    /// The last value is the input on `region` as it is carried upward, with
+    /// the norm it may lack; absent where a join below did not pay. Unless `raw`
+    /// is set, a joined input is first reduced to the rank it needs at a small
+    /// fraction of its box budget, so that the carried bond follows the function
+    /// instead of adding up the bonds of every box below. What the reduction
+    /// loses enters the error of the joined box by the triangle inequality, and
+    /// losses of disjoint halves add in quadrature. With `raw` the input is the
+    /// exact sum, as before, and loses nothing.
+    fn finish(
+        &mut self,
+        tree: RTree,
+        region: &RBox,
+        raw: bool,
+    ) -> Result<(RTree, f64, f64, Option<(Sub, f64)>)> {
         match tree {
             RTree::Leaf(None) => Ok((RTree::Leaf(None), 0.0, 0.0, None)),
             RTree::Leaf(Some(source)) => {
                 let done = self.compress(&source, region)?;
                 let (tree, cost, error2) =
                     self.deep(region, Some(source.clone()), 0.0, done, usize::MAX)?;
-                Ok((tree, cost, error2, Some(source)))
+                Ok((tree, cost, error2, Some((source, 0.0))))
             }
             RTree::Split(axis, children) => {
                 let [low, high] = *children;
                 let empty = [&low, &high].map(|c| matches!(c, RTree::Leaf(None)));
-                let low = self.finish(low, &half(region, axis, 0))?;
-                let high = self.finish(high, &half(region, axis, 1))?;
+                let low = self.finish(low, &half(region, axis, 0), raw)?;
+                let high = self.finish(high, &half(region, axis, 1), raw)?;
                 let (total, error2) = (low.1 + high.1, low.2 + high.2);
                 let split = RTree::Split(axis, Box::new([low.0, high.0]));
                 if (low.3.is_none() && !empty[0]) || (high.3.is_none() && !empty[1]) {
@@ -346,7 +356,9 @@ impl Node<'_, '_> {
                 }
                 let projector = self.projector(region)?;
                 let mut joined: Option<Sub> = None;
-                for part in [low.3, high.3].into_iter().flatten() {
+                let mut lost2 = 0.0;
+                for (part, lost) in [low.3, high.3].into_iter().flatten() {
+                    lost2 += lost * lost;
                     let part =
                         Sub::new_on_session(part.into_data(), projector.clone(), self.session)?;
                     joined = Some(match joined {
@@ -357,11 +369,32 @@ impl Node<'_, '_> {
                 let Some(joined) = joined else {
                     return Ok((split, total, error2, None));
                 };
-                let (value, residual) = self.compress(&joined, region)?;
+                self.stats.transient = self.stats.transient.max(joined.max_bond_dim());
+                let (carried, lost) = if raw {
+                    (Some(joined), lost2.sqrt())
+                } else {
+                    let full = self.budget;
+                    self.budget = full * REDUCE;
+                    let reduced = self.compress(&joined, region);
+                    self.budget = full;
+                    let (reduced, reduction) = reduced?;
+                    (reduced, lost2.sqrt() + reduction)
+                };
+                let Some(carried) = carried else {
+                    return Ok((split, total, error2, None));
+                };
+                self.stats.max_bond = self.stats.max_bond.max(carried.max_bond_dim());
+                let (value, residual) = self.compress(&carried, region)?;
                 let own = value.as_ref().map_or(0.0, |v| self.rule.cost(v));
                 if own <= total {
                     self.joins += 1;
-                    return Ok((RTree::Leaf(value), own, residual * residual, Some(joined)));
+                    let error = residual + lost;
+                    return Ok((
+                        RTree::Leaf(value),
+                        own,
+                        error * error,
+                        Some((carried, lost)),
+                    ));
                 }
                 Ok((split, total, error2, None))
             }
@@ -1174,6 +1207,7 @@ fn transform_tree(
     );
     let begin = Instant::now();
     let mut guaranteed = measured;
+    let mut finish_bonds = (0usize, 0usize);
     if finish {
         ensure!(
             measured < allowance,
@@ -1196,11 +1230,17 @@ fn transform_tree(
             trial: (0, false, None),
             log: Vec::new(),
         };
-        let (tree, _, error2, _) = node.finish(root, &root_box)?;
+        // FINISH_CARRY=raw carries exact sums upward, as before the reduction.
+        let raw = std::env::var("FINISH_CARRY").as_deref() == Ok("raw");
+        let (tree, _, error2, _) = node.finish(root, &root_box, raw)?;
         root = tree;
         guaranteed += error2.sqrt();
         joins = node.joins;
-        eprintln!("finish looked at {} boxes", node.visited);
+        finish_bonds = (node.stats.transient, node.stats.max_bond);
+        eprintln!(
+            "finish looked at {} boxes; largest sum bond {}, largest carried bond {}",
+            node.visited, finish_bonds.0, finish_bonds.1
+        );
         ensure!(
             guaranteed <= allowance * (1.0 + 1e-2),
             "the last step missed its budget"
@@ -1258,6 +1298,8 @@ fn transform_tree(
         "absolute_tolerance": allowance, "application_error_bound": application_error,
         "error_bound": application_error + sum.error,
         "measured_error": measured / norm, "guaranteed_error": guaranteed / norm,
+        "finish_carry": if std::env::var("FINISH_CARRY").as_deref() == Ok("raw") { "raw" } else { "reduced" },
+        "finish_max_sum_bond": finish_bonds.0, "finish_max_carried_bond": finish_bonds.1,
         "joins": joins, "join_error": join_error,
         "final": {"regions": out.len(), "max_bond": final_bond, "params": final_params,
             "bonds": bond_histogram(out.iter().map(|l| &l.value))},
