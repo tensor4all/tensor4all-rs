@@ -1100,10 +1100,10 @@ impl Direction {
     }
 
     fn options(self) -> FourierOptions {
-        match self {
+        super::loosened(match self {
             Self::Forward => FourierOptions::forward(),
             Self::Inverse => FourierOptions::inverse(),
-        }
+        })
     }
 
     fn name(self) -> &'static str {
@@ -1209,6 +1209,11 @@ struct Settings {
     /// How the merges split the budget over the nodes, with the absolute error
     /// of the input; `None` keeps the policy.
     budget: Option<(NodeBudget, f64)>,
+    /// Give each of the N Level 0 terms a share 1/√N of the Level 0 allowance
+    /// instead of 1/N, and add their errors in quadrature.
+    level0_quadrature: bool,
+    /// Split the result once more, down to this bond; see [`final_split`].
+    final_split: Option<usize>,
 }
 
 impl Settings {
@@ -1265,6 +1270,8 @@ impl Settings {
             flat: false,
             last_axis_first: false,
             budget: None,
+            level0_quadrature: false,
+            final_split: None,
         })
     }
 
@@ -1286,7 +1293,9 @@ impl Settings {
     /// the partitions as plain sets of boxes without joining (a check of `+a`),
     /// `+g` splits only along the original k tree, `+bSHARE` puts a floor under
     /// the node budgets ([`NodeBudget::Floor`]) from `input_error`, the absolute
-    /// error of the r input. `JOIN_SHARE` (default 0)
+    /// error of the r input, `+n` divides the Level 0 allowance by √N instead of
+    /// N, `+sCAP` splits the final result once more, down to bond CAP.
+    /// `JOIN_SHARE` (default 0)
     /// is the share of every node budget kept for joins, with or without `+j`.
     fn inverse(&self, rule: &str, input_error: f64) -> Result<Self> {
         if let Some(rule) = rule.strip_suffix("+f") {
@@ -1302,10 +1311,14 @@ impl Settings {
                 "o" => settings.flat = true,
                 "y" => settings.last_axis_first = true,
                 "g" => settings.guided = true,
+                "n" => settings.level0_quadrature = true,
+                other if other.starts_with('s') => {
+                    settings.final_split = Some(other[1..].parse()?);
+                }
                 other => {
                     let share = other.strip_prefix('b').with_context(|| {
                         format!(
-                            "unknown inverse flag +{other}; use +j, +a, +y, +o, +g, +bSHARE or +f"
+                            "unknown inverse flag +{other}; use +j, +a, +y, +o, +g, +n, +bSHARE, +sCAP or +f"
                         )
                     })?;
                     ensure!(self.power.is_none(), "+b needs the policy quad");
@@ -1433,11 +1446,18 @@ fn level_zero(
 
     let mut lanes = TenferroLanes::new((0..lanes_count).map(|_| CpuEngine::serial()).collect())?;
     let begin = Instant::now();
+    // The library divides its Level 0 allowance by the number of terms. A
+    // tolerance larger by √N turns that into 1/√N of the true allowance.
+    let widen = if settings.level0_quadrature {
+        (leaves.len() as f64).sqrt()
+    } else {
+        1.0
+    };
     let level0 = transform(
         &mut lanes,
         &state,
         &axes,
-        settings.eps,
+        settings.eps * widen,
         lanes_count,
         Some(0),
         direction.options(),
@@ -1449,8 +1469,15 @@ fn level_zero(
         },
     )?;
     let level0_seconds = begin.elapsed().as_secs_f64();
-    let allowance = level0.report().absolute_tolerance;
-    let application_error = level0.report().error_bound;
+    let allowance = level0.report().absolute_tolerance / widen;
+    let level0_sum = level0.report().error_bound;
+    let application_error = if settings.level0_quadrature {
+        // Every term error is at most `each`, so Σe² <= each · Σe.
+        let each = LEAF_SHARE * allowance / widen;
+        (each * level0_sum).sqrt()
+    } else {
+        level0_sum
+    };
     let norm = weights[&Vec::new()].sqrt();
     let mut images = BTreeMap::<Vec<usize>, Sub>::new();
     for (input, _, term) in level0.items() {
@@ -1869,6 +1896,7 @@ fn transform_tree(
         "bond_cube_sum": sum.cubes,
         "bond_cube_sum_per_leaf": sum.cubes / leaves.len() as f64,
         "params": sum.params,
+        "round_budget": quadrature * norm, "level0_quadrature": settings.level0_quadrature,
         "peak_live_params": live_rows.iter().map(|l| l.1).max(),
         "absolute_tolerance": allowance, "application_error_bound": application_error,
         "error_bound": application_error + sum.error,
@@ -2666,6 +2694,45 @@ fn forward_norm(leaves: &[Leaf]) -> Result<f64> {
     Ok(squares.sum::<Result<f64>>()?.sqrt())
 }
 
+/// Split every k patch while its bond exceeds `cap`, within `budget` for the
+/// whole grid. Returns the patches and a report.
+fn final_split(
+    leaves: &[Leaf],
+    cap: usize,
+    budget: f64,
+    sites: &[DynIndex],
+    layout: Layout,
+) -> Result<(Vec<Leaf>, Value)> {
+    let begin = Instant::now();
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let direction = Direction::Inverse;
+    let mut node = Node::new(
+        layout,
+        direction,
+        sites,
+        Rule::Cap(cap),
+        budget,
+        &mut session,
+    );
+    let mut out = Vec::new();
+    for leaf in leaves {
+        let region = fixed_box(leaf.value.projector(), sites, layout, |axis, p| {
+            direction.output_site(layout, axis, p)
+        });
+        let tree = node.candidate(&region, Some(leaf.value.clone()), false, None)?;
+        leaves_of(tree, &mut leaf.splits.clone(), &mut out);
+    }
+    let report = json!({
+        "cap": cap, "budget": budget, "regions": out.len(),
+        "params": out.iter().map(|l| parameters(&l.value)).sum::<usize>(),
+        "max_bond": out.iter().map(|l| l.value.max_bond_dim()).max(),
+        "bonds": bond_histogram(out.iter().map(|l| &l.value)),
+        "seconds": begin.elapsed().as_secs_f64(),
+    });
+    Ok((out, report))
+}
+
 /// An inverse rule with its suffixes: `RULE[~TAU][@TOL]`.
 struct InverseRule<'a> {
     base: &'a str,
@@ -2842,6 +2909,17 @@ pub(super) fn roundtrip(
             let guide = inverse_settings.guided.then_some(&guide);
             transform_tree(Direction::Inverse, &sites, input, &inverse_settings, guide)?
         };
+        let cap = match NodeBudget::parse(base)? {
+            Some(_) => None,
+            None => settings.inverse(base, forward_error)?.final_split,
+        };
+        let split = match cap {
+            Some(cap) => {
+                let budget = report["round_budget"].as_f64().context("no round budget")?;
+                Some(final_split(&z, cap, budget, &sites, layout)?)
+            }
+            None => None,
+        };
         if let Value::Object(report) = &mut report {
             report.insert("rule".into(), json!(rule));
             report.insert("inverse_eps".into(), json!(eps.unwrap_or(settings.eps)));
@@ -2851,7 +2929,7 @@ pub(super) fn roundtrip(
             std::fs::write(path, report.to_string())?;
         }
         eprintln!("inverse {rule} done: {} k regions", z.len());
-        inverses.push((z, report, rounded));
+        inverses.push((z, report, rounded, split));
     }
 
     // Dense references: x, F^-1 y and the analytic G, all in natural k order.
@@ -2880,7 +2958,7 @@ pub(super) fn roundtrip(
             report.insert("error_vs_input_dft".into(), json!(vs_input));
             report.insert("error_vs_true".into(), json!(vs_true));
         }
-        for (number, (z, report, rounded)) in inverses.iter_mut().enumerate() {
+        for (number, (z, report, rounded, split)) in inverses.iter_mut().enumerate() {
             let zd = dense_of(z, &sites, layout, true)?;
             if let Some(path) = dump_path(&format!("inverse{number}.z.c128")) {
                 write_complex(&path, &zd)?;
@@ -2911,11 +2989,20 @@ pub(super) fn roundtrip(
                 report.insert("roundtrip_error_vs_input".into(), json!(rel_l2(&zd, &xd)));
                 report.insert("roundtrip_error_vs_true".into(), json!(rel_l2(&zd, &g)));
             }
+            if let Some((z, report)) = split {
+                let zd = dense_of(z, &sites, layout, true)?;
+                report["error_vs_inverse_dft"] = json!(rel_l2(&zd, back));
+                report["roundtrip_error_vs_input"] = json!(rel_l2(&zd, &xd));
+            }
         }
     }
-    for (z, report, _) in &mut inverses {
+    for (z, report, _, split) in &mut inverses {
+        if let Some((z, report)) = split {
+            report["fermi"] = fermi_boxes(z, &xi, near, &sites, layout);
+        }
         if let Value::Object(report) = report {
             report.insert("fermi".into(), fermi_boxes(z, &xi, near, &sites, layout));
+            report.insert("final_split".into(), json!(split.as_ref().map(|s| &s.1)));
         }
     }
     let input_fermi = fermi_boxes(&x, &xi, near, &sites, layout);
@@ -2936,7 +3023,7 @@ pub(super) fn roundtrip(
                 "fermi": input_fermi,
             },
             "forward": forward,
-            "inverse": inverses.into_iter().map(|(_, report, _)| report).collect::<Vec<_>>(),
+            "inverse": inverses.into_iter().map(|(_, report, ..)| report).collect::<Vec<_>>(),
         })
     );
     Ok(())

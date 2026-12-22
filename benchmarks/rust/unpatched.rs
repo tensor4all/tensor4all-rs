@@ -51,15 +51,11 @@ impl Direction {
                 AxisBit { axis, bit }
             })
             .collect();
-        let mut options = if forward {
+        let options = loosened(if forward {
             FourierOptions::forward()
         } else {
             FourierOptions::inverse()
-        };
-        // OPERATOR_TOL loosens the operator, whose bond SRC pays for.
-        if let Ok(tolerance) = std::env::var("OPERATOR_TOL") {
-            options.tolerance = tolerance.parse()?;
-        }
+        });
         let operator = quantics_fourier_operator_multiaxis(&bits, options)?;
         let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
         for node in 0..layout.sites() {

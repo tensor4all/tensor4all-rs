@@ -62,6 +62,16 @@ const INPUT_FRACTION: f64 = 0.1;
 /// A patch keeps at least this many free sites.
 const MIN_FREE: usize = 2;
 
+/// `options` with the operator tolerance `OPERATOR_TOL`, if that is set to a
+/// number. The default resolves the operator to 1e-14, at a larger bond.
+fn loosened(mut options: FourierOptions) -> FourierOptions {
+    let set = std::env::var("OPERATOR_TOL").ok();
+    if let Some(tolerance) = set.and_then(|t| t.parse().ok()) {
+        options.tolerance = tolerance;
+    }
+    options
+}
+
 /// Test dispersion and its number of axes.
 #[derive(Clone, Copy)]
 enum Model {
