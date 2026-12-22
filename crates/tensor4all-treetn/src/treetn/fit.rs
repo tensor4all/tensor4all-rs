@@ -1177,24 +1177,6 @@ where
 // ============================================================================
 // Shared Euler-tour sweep loop
 // ============================================================================
-fn run_fit_sweeps<T, V, U>(
-    treetn: &mut TreeTN<T, V>,
-    plan: &LocalUpdateSweepPlan<V>,
-    updater: &mut U,
-    nfullsweeps: usize,
-    convergence_tol: Option<f64>,
-) -> Result<()>
-where
-    T: TensorLike,
-    <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
-    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
-    U: LocalUpdater<T, V>,
-{
-    run_fit_sweeps_with_log_norm(treetn, plan, updater, nfullsweeps, convergence_tol, |tn| {
-        tn.log_norm().map_err(anyhow::Error::from)
-    })
-}
-
 fn run_fit_sweeps_with_log_norm<T, V, U>(
     treetn: &mut TreeTN<T, V>,
     plan: &LocalUpdateSweepPlan<V>,
@@ -2445,7 +2427,7 @@ where
     }
 
     let zipup_started = profile_enabled.then(Instant::now);
-    let mut tn_c = tn_a.contract_zipup_impl_with_center_ops(
+    let tn_c = tn_a.contract_zipup_impl_with_center_ops(
         tn_b,
         center,
         CanonicalForm::Unitary,
@@ -2462,39 +2444,28 @@ where
         });
     }
 
-    tn_c.set_canonical_region([center.clone()])?;
-    if options.nfullsweeps == 0 {
-        finish_fit_profile("contract_fit");
-        return Ok(tn_c);
-    }
+    run_fit_from_state(tn_a, tn_b, center, options, tn_c, leaves, |tn| {
+        session_log_norm(tn, session_cell)
+    })
+}
 
-    let mut updater = FitUpdater::new(
-        tn_a.clone(),
-        tn_b.clone(),
-        options.max_bond_dim,
-        options.svd_policy,
-    )
-    .with_leaves(leaves)
-    .with_qr_rtol(options.qr_rtol)
-    .with_factorize_alg(options.factorize_alg);
-    updater.randomized = options.randomized;
+/// The convergence norm of the session routes, evaluated on the caller's session.
+fn session_log_norm(
+    tn: &mut TreeTN<IdxTensor, impl Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug>,
+    session_cell: &std::cell::RefCell<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
+) -> Result<f64> {
+    tn.log_norm_on_session(&mut session_cell.borrow_mut())
+        .map_err(anyhow::Error::from)
+}
 
-    let plan = LocalUpdateSweepPlan::from_treetn(&tn_c, center, 2)
-        .ok_or_else(|| anyhow::anyhow!("Failed to create sweep plan"))?;
-
-    run_fit_sweeps_with_log_norm(
-        &mut tn_c,
-        &plan,
-        &mut updater,
-        options.nfullsweeps,
-        options.convergence_tol,
-        |tn| {
-            tn.log_norm_on_session(&mut session_cell.borrow_mut())
-                .map_err(anyhow::Error::from)
-        },
-    )?;
-    finish_fit_profile("contract_fit");
-    Ok(tn_c)
+/// The convergence norm of the global routes.
+fn global_log_norm<T, V>(tn: &mut TreeTN<T, V>) -> Result<f64>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    tn.log_norm().map_err(anyhow::Error::from)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2547,14 +2518,15 @@ where
     }
 
     // The zip-up initializer already returns a network centered at `center`.
-    run_fit_from_state_with_leaves(tn_a, tn_b, center, options, tn_c, leaves)
+    run_fit_from_state(tn_a, tn_b, center, options, tn_c, leaves, global_log_norm)
 }
 
 /// Contract two TreeTNs from a caller-supplied initial state, with the contraction leaves owned here.
 ///
 /// The same sweep engine as [`contract_fit_with_leaves`]; what differs is that `C₀` is supplied rather than built
 /// from the zip-up contraction. That is what lets a caller start from a small-rank network instead of the exact
-/// product bond - see [`contract_fit_from_initial`] and [`low_rank_initializer_tree_tn`].
+/// product bond - see [`contract_fit_from_initial`] and [`low_rank_initializer_tree_tn`]. `log_norm_fn` evaluates
+/// the convergence norm on the route the caller runs on.
 pub(super) fn contract_fit_from_initial_with_leaves<'a, T, V>(
     tn_a: &TreeTN<T, V>,
     tn_b: &TreeTN<T, V>,
@@ -2562,6 +2534,7 @@ pub(super) fn contract_fit_from_initial_with_leaves<'a, T, V>(
     options: FitContractionOptions,
     tn_c: TreeTN<T, V>,
     leaves: Box<dyn LeafOps<T> + 'a>,
+    log_norm_fn: impl FnMut(&mut TreeTN<T, V>) -> Result<f64>,
 ) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>
 where
     T: TensorLike,
@@ -2574,32 +2547,61 @@ where
     reset_contract_profile();
     reset_native_einsum_profile();
 
-    if !tn_a.same_topology(tn_b) {
-        return Err(
-            anyhow::anyhow!("TreeTNs must have the same topology for fit contraction").into(),
-        );
-    }
-    if !tn_a.same_topology(&tn_c) {
-        return Err(anyhow::anyhow!(
-            "fit initial TreeTN must have the same topology as the input TreeTNs"
-        )
-        .into());
-    }
+    ensure_fit_initial_state(tn_a, tn_b, &tn_c)?;
+    run_fit_from_state(tn_a, tn_b, center, options, tn_c, leaves, log_norm_fn)
+}
 
-    run_fit_from_state_with_leaves(tn_a, tn_b, center, options, tn_c, leaves)
+/// Refuse a starting state the sweeps cannot fit to `A B`.
+///
+/// The three networks must share one topology, and every node of the start must carry exactly the output site
+/// indices of the contraction there: the site indices of `A` and of `B` at that node that the other operand does
+/// not also carry (full index equality, the rule [`low_rank_initializer_tree_tn`] builds with). A start with
+/// another site index would leave a leg of `C` without a partner in the environments.
+fn ensure_fit_initial_state<T, V>(
+    tn_a: &TreeTN<T, V>,
+    tn_b: &TreeTN<T, V>,
+    tn_c: &TreeTN<T, V>,
+) -> Result<()>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    if !tn_a.same_topology(tn_b) {
+        anyhow::bail!("TreeTNs must have the same topology for fit contraction");
+    }
+    if !tn_a.same_topology(tn_c) {
+        anyhow::bail!("fit initial TreeTN must have the same topology as the input TreeTNs");
+    }
+    let no_sites = Default::default();
+    for node in tn_c.site_index_network().node_names() {
+        let a_sites = tn_a.site_index_network().site_space(node).unwrap_or(&no_sites);
+        let b_sites = tn_b.site_index_network().site_space(node).unwrap_or(&no_sites);
+        let c_sites = tn_c.site_index_network().site_space(node).unwrap_or(&no_sites);
+        let output_sites: FxHashSet<&T::Index> = a_sites.symmetric_difference(b_sites).collect();
+        let start_sites: FxHashSet<&T::Index> = c_sites.iter().collect();
+        if output_sites != start_sites {
+            anyhow::bail!(
+                "fit initial TreeTN must carry the contraction's output site indices; node {node:?} differs"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Run the variational sweeps on an already-initialized `C₀`.
 ///
-/// One sweep engine for both entries: the initialization is the only difference between them, so the sweeps, the
-/// zero-sweep shortcut, the convergence handling and the profile bookkeeping stay in one place.
-pub(super) fn run_fit_from_state_with_leaves<'a, T, V>(
+/// One sweep engine for every entry: the initialization and the route of the convergence norm (`log_norm_fn`) are
+/// the only differences between them, so the sweeps, the zero-sweep shortcut, the convergence handling and the
+/// profile bookkeeping stay in one place.
+fn run_fit_from_state<'a, T, V>(
     tn_a: &TreeTN<T, V>,
     tn_b: &TreeTN<T, V>,
     center: &V,
     options: FitContractionOptions,
     mut tn_c: TreeTN<T, V>,
     leaves: Box<dyn LeafOps<T> + 'a>,
+    log_norm_fn: impl FnMut(&mut TreeTN<T, V>) -> Result<f64>,
 ) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>
 where
     T: TensorLike,
@@ -2632,12 +2634,13 @@ where
     let plan = LocalUpdateSweepPlan::from_treetn(&tn_c, center, 2)
         .ok_or_else(|| anyhow::anyhow!("Failed to create sweep plan"))?;
 
-    run_fit_sweeps(
+    run_fit_sweeps_with_log_norm(
         &mut tn_c,
         &plan,
         &mut updater,
         options.nfullsweeps,
         options.convergence_tol,
+        log_norm_fn,
     )?;
     finish_fit_profile("contract_fit");
 
@@ -2656,8 +2659,9 @@ where
 /// * `tn_b` - Second input TreeTN
 /// * `center` - Node to use as canonical center
 /// * `options` - Fit algorithm options
-/// * `tn_c` - The starting state; it must have the same topology as the inputs, and it is used as-is when
-///   `options.nfullsweeps` is zero
+/// * `tn_c` - The starting state; it must have the same topology as the inputs and carry, on every node, exactly
+///   the output site indices of the contraction there (the site indices of `tn_a` and `tn_b` at that node that the
+///   other operand does not carry). It is used as-is when `options.nfullsweeps` is zero
 ///
 /// # Returns
 /// A new TreeTN representing the contracted result.
@@ -2665,8 +2669,8 @@ where
 /// # Errors
 ///
 /// Returns [`TreeTNOperationError`] when `tn_a`, `tn_b`, and `tn_c` do not share the same
-/// topology, or when setting the canonical center or running the variational
-/// sweeps fails.
+/// topology, when `tn_c` does not carry the output site indices, or when setting the canonical
+/// center or running the variational sweeps fails.
 ///
 /// # Examples
 ///
@@ -2714,9 +2718,140 @@ where
             &mut rng,
         );
         validate_fit_sum_options(&options)?;
-        return contract_fit_from_initial_with_leaves(tn_a, tn_b, center, options, tn_c, leaves);
+        return contract_fit_from_initial_with_leaves(
+            tn_a,
+            tn_b,
+            center,
+            options,
+            tn_c,
+            leaves,
+            global_log_norm,
+        );
     }
-    contract_fit_from_initial_with_leaves(tn_a, tn_b, center, options, tn_c, Box::new(GlobalLeaves))
+    contract_fit_from_initial_with_leaves(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        tn_c,
+        Box::new(GlobalLeaves),
+        global_log_norm,
+    )
+}
+
+/// [`contract_fit_from_initial`] on a caller-owned explicit
+/// [`Session`](tensor4all_tensorbackend::explicit::Session).
+///
+/// The same algorithm, arguments and validation as [`contract_fit_from_initial`]; what differs is the resource the
+/// work runs in. The environment contractions, the per-step factorizations (including
+/// [`FactorizeAlg::RSVD`], seeded from `options.rsvd_seed`) and the convergence norm all run on `session`, so no
+/// stage enters the process-global execution backend. Use it to warm-start a fit from an earlier result (for
+/// example the previous iteration of an outer loop) instead of the zip-up start that
+/// [`contract_on_session`](crate::contraction::contract_on_session) builds.
+///
+/// The sweeps take `tn_c` as it is: it is not re-canonicalized first, and its canonical center is recorded at
+/// `center`.
+///
+/// # Arguments
+/// * `tn_a` - First input TreeTN
+/// * `tn_b` - Second input TreeTN, with the topology of `tn_a`
+/// * `center` - Node to use as canonical center
+/// * `options` - Fit algorithm options; `initial_max_bond_dim` is ignored, since there is no zip-up start
+/// * `tn_c` - The starting state; it must have the topology of the inputs and carry, on every node, exactly the
+///   output site indices of the contraction there. It is returned as-is when `options.nfullsweeps` is zero
+/// * `session` - Caller-owned explicit execution session
+///
+/// # Returns
+/// The fitted TreeTN, with its canonical center at `center`.
+///
+/// # Errors
+///
+/// Returns [`TreeTNOperationError`] when `tn_a`, `tn_b` and `tn_c` do not share one topology, when `tn_c` does not
+/// carry the output site indices, when the RSVD options are invalid, when `center` is not a node, or when a
+/// contraction or factorization on `session` fails.
+///
+/// # Examples
+///
+/// ```
+/// use tenferro_cpu::CpuEngine;
+/// use tensor4all_core::{DynIndex, IdxTensor, SvdTruncationPolicy};
+/// use tensor4all_tensorbackend::explicit::Session;
+/// use tensor4all_treetn::{
+///     contract_fit_from_initial_on_session, low_rank_initializer_tree_tn, FitOptions, TreeTN,
+/// };
+///
+/// // Two-node chains A (sites i, k) and B (sites k, j); their contraction sums over k.
+/// let index = || DynIndex::new_dyn(2);
+/// let (i0, i1, k0, k1, j0, j1, bond_a, bond_b) =
+///     (index(), index(), index(), index(), index(), index(), index(), index());
+/// let values = |shift: f64| (0..8).map(|v| (v as f64 + shift).sin()).collect::<Vec<f64>>();
+/// let a = TreeTN::from_tensors(
+///     vec![
+///         IdxTensor::from_dense(vec![i0, k0.clone(), bond_a.clone()], values(0.0))?,
+///         IdxTensor::from_dense(vec![bond_a, i1, k1.clone()], values(1.0))?,
+///     ],
+///     vec![0usize, 1],
+/// )?;
+/// let b = TreeTN::from_tensors(
+///     vec![
+///         IdxTensor::from_dense(vec![k0, j0, bond_b.clone()], values(2.0))?,
+///         IdxTensor::from_dense(vec![bond_b, k1, j1], values(3.0))?,
+///     ],
+///     vec![0usize, 1],
+/// )?;
+/// // A rank-1 start: the sweeps grow it to the exact product bond.
+/// let start = low_rank_initializer_tree_tn(&a, &b, 1, 7)?;
+/// let options = FitOptions::new(2).with_svd_policy(SvdTruncationPolicy::new(1e-12));
+///
+/// let mut engine = CpuEngine::serial();
+/// let mut session = Session::new(&mut engine);
+/// let c = contract_fit_from_initial_on_session(&a, &b, &1, options, start, &mut session)?;
+/// let exact = a.contract_naive(&b)?;
+/// assert!(c.to_dense()?.distance(&exact)? < 1e-10);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn contract_fit_from_initial_on_session<V>(
+    tn_a: &TreeTN<IdxTensor, V>,
+    tn_b: &TreeTN<IdxTensor, V>,
+    center: &V,
+    options: FitContractionOptions,
+    tn_c: TreeTN<IdxTensor, V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let session_cell = std::cell::RefCell::new(session);
+    let shared = super::contraction::SharedSessionLeaves::new(&session_cell);
+    let log_norm_fn = |tn: &mut TreeTN<IdxTensor, V>| session_log_norm(tn, &session_cell);
+    if options.factorize_alg == FactorizeAlg::RSVD {
+        use rand::SeedableRng;
+        validate_fit_sum_options(&options)?;
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(options.rsvd_seed);
+        let leaves = super::contraction::randomized::leaves(
+            Box::new(shared),
+            options.randomized,
+            &mut rng,
+        );
+        return contract_fit_from_initial_with_leaves(
+            tn_a,
+            tn_b,
+            center,
+            options,
+            tn_c,
+            leaves,
+            log_norm_fn,
+        );
+    }
+    contract_fit_from_initial_with_leaves(
+        tn_a,
+        tn_b,
+        center,
+        options,
+        tn_c,
+        Box::new(shared),
+        log_norm_fn,
+    )
 }
 
 /// Build a deterministic small-rank starting state for [`contract_fit_from_initial`].

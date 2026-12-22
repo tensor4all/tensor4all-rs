@@ -108,6 +108,7 @@ pub use treetn::{
     apply_local_update_sweep,
     contract_fit,
     contract_fit_from_initial,
+    contract_fit_from_initial_on_session,
     contract_fit_in,
     // Decomposition
     factorize_tensor_to_treetn,
