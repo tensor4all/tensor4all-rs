@@ -25,6 +25,8 @@ use tenferro_linalg::EagerLinalgOps;
 use tensor4all_tensorbackend::native_tensor_primal_to_dense_col_major;
 use thiserror::Error;
 
+mod householder_truncated_svd;
+
 /// Error type for SVD operations in tensor4all-linalg.
 #[derive(Debug, Error)]
 pub enum SvdError {
