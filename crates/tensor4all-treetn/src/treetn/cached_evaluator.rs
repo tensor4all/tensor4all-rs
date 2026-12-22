@@ -1445,6 +1445,8 @@ where
     prepared_branch_slices_f64: PreparedBranchSliceCache<V, f64>,
     prepared_branch_slices_c64: PreparedBranchSliceCache<V, Complex64>,
     raw_messages: bool,
+    candidate_volatility: candidates::CandidateSiteVolatility,
+    last_candidate_cut: Option<(V, V)>,
 }
 
 impl<'a, V> TreeTNCachedEvaluator<'a, V>
@@ -1614,6 +1616,10 @@ where
                 std::mem::size_of::<Complex64>(),
             )),
             raw_messages: false,
+            candidate_volatility: candidates::CandidateSiteVolatility::new(
+                plan.inner.layout.n_indices,
+            ),
+            last_candidate_cut: None,
         })
     }
 
