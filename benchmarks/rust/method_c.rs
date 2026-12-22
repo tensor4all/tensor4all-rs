@@ -1206,6 +1206,9 @@ struct Settings {
     flat: bool,
     /// See [`Node::last_axis_first`].
     last_axis_first: bool,
+    /// How the merges split the budget over the nodes, with the absolute error
+    /// of the input; `None` keeps the policy.
+    budget: Option<(NodeBudget, f64)>,
 }
 
 impl Settings {
@@ -1261,6 +1264,7 @@ impl Settings {
             any_axis: false,
             flat: false,
             last_axis_first: false,
+            budget: None,
         })
     }
 
@@ -1280,9 +1284,11 @@ impl Settings {
     /// `+a` joins along any axis instead of between tree siblings only, `+y`
     /// refines on the last axis first where two partitions disagree, `+o` keeps
     /// the partitions as plain sets of boxes without joining (a check of `+a`),
-    /// `+g` splits only along the original k tree. `JOIN_SHARE` (default 0)
+    /// `+g` splits only along the original k tree, `+bSHARE` puts a floor under
+    /// the node budgets ([`NodeBudget::Floor`]) from `input_error`, the absolute
+    /// error of the r input. `JOIN_SHARE` (default 0)
     /// is the share of every node budget kept for joins, with or without `+j`.
-    fn inverse(&self, rule: &str) -> Result<Self> {
+    fn inverse(&self, rule: &str, input_error: f64) -> Result<Self> {
         if let Some(rule) = rule.strip_suffix("+f") {
             return self.with_work(rule);
         }
@@ -1297,9 +1303,13 @@ impl Settings {
                 "y" => settings.last_axis_first = true,
                 "g" => settings.guided = true,
                 other => {
-                    return Err(anyhow!(
-                        "unknown inverse flag +{other}; use +j, +a, +y, +o, +g or +f"
-                    ))
+                    let share = other.strip_prefix('b').with_context(|| {
+                        format!(
+                            "unknown inverse flag +{other}; use +j, +a, +y, +o, +g, +bSHARE or +f"
+                        )
+                    })?;
+                    ensure!(self.power.is_none(), "+b needs the policy quad");
+                    settings.budget = Some((NodeBudget::floor(share)?, input_error));
                 }
             }
         }
@@ -1528,6 +1538,11 @@ fn transform_tree(
         round_norms[*height] += weights[node].sqrt();
     }
     let quadrature = remaining / (norm * (rounds as f64).sqrt());
+    let split = match settings.budget {
+        Some((budget, error)) => Some(budget.split(&weights, &node_boxes, quadrature, error)?),
+        None => None,
+    };
+    let (node_budgets, budget_report) = split.unzip();
     let mut ready: BTreeMap<Vec<usize>, RTree> = BTreeMap::new();
     let mut joined_boxes: BTreeMap<Vec<usize>, Vec<RBox>> = BTreeMap::new();
     let mut waves: Vec<Vec<Vec<usize>>> = vec![Vec::new(); rounds];
@@ -1598,7 +1613,10 @@ fn transform_tree(
                                 } else {
                                     work
                                 };
-                                let budget = scale * weights[&job.prefix].sqrt();
+                                let budget = match &node_budgets {
+                                    Some(budgets) => budgets[&job.prefix],
+                                    None => scale * weights[&job.prefix].sqrt(),
+                                };
                                 // Merges and local joins split the node budget,
                                 // and their errors add by the triangle inequality.
                                 let share = settings.join_share;
@@ -1831,7 +1849,7 @@ fn transform_tree(
         "direction": direction.name(), "work_rule": settings.work_name,
         "resolved_cap": match work { Rule::Cap(cap) => Some(cap), _ => None },
         "final_rule": settings.last_name, "policy": settings.policy,
-        "finish": finish, "coarsen": settings.coarsen,
+        "finish": finish, "coarsen": settings.coarsen, "node_budget": budget_report,
         "input": {
             "leaves": leaves.len(), "max_bond": input_bond, "params": input_params,
             "bonds": bond_histogram(leaves.iter().map(|l| &l.value)),
@@ -1938,10 +1956,10 @@ struct OracleWork {
     records: Vec<OracleRecord>,
 }
 
-/// How the oracle splits its error budget over the r nodes. Every split has the
+/// How an inverse splits its error budget over the r nodes. Every split has the
 /// same sum of squared node budgets, that of [`Self::Norm`].
 #[derive(Clone, Copy)]
-enum OracleBudget {
+enum NodeBudget {
     /// In proportion to the node norm |F_A|, as the merges of `transform_tree`.
     Norm,
     /// The same absolute budget for every node.
@@ -1953,36 +1971,35 @@ enum OracleBudget {
     Floor(f64),
 }
 
-impl OracleBudget {
+impl NodeBudget {
     /// `oracle`, `oracle-equal` or `oracle-floor:SHARE`; `None` for other rules.
     fn parse(rule: &str) -> Result<Option<Self>> {
         Ok(match rule {
             "oracle" => Some(Self::Norm),
             "oracle-equal" => Some(Self::Equal),
             _ => match rule.strip_prefix("oracle-floor:") {
-                Some(share) => {
-                    let share: f64 = share.parse()?;
-                    ensure!(share > 0.0 && share < 1.0, "a floor share lies in (0, 1)");
-                    Some(Self::Floor(share))
-                }
+                Some(share) => Some(Self::floor(share)?),
                 None => None,
             },
         })
+    }
+
+    fn floor(share: &str) -> Result<Self> {
+        let share: f64 = share.parse()?;
+        ensure!(share > 0.0 && share < 1.0, "a floor share lies in (0, 1)");
+        Ok(Self::Floor(share))
     }
 
     /// The budget of every r node, and a report. `scale` is the norm budget per
     /// unit of node norm, `input_error` the absolute error of the r input.
     fn split(
         self,
-        prepared: &Prepared,
+        weights: &BTreeMap<Vec<usize>, f64>,
+        node_boxes: &BTreeMap<Vec<usize>, RBox>,
         scale: f64,
         input_error: f64,
     ) -> Result<(BTreeMap<Vec<usize>, f64>, Value)> {
-        let norm: Vec<f64> = prepared
-            .weights
-            .values()
-            .map(|w| scale * w.sqrt())
-            .collect();
+        let norm: Vec<f64> = weights.values().map(|w| scale * w.sqrt()).collect();
         let square = |b: &[f64]| b.iter().map(|b| b * b).sum::<f64>();
         let total = square(&norm);
         let (budgets, detail) = match self {
@@ -1993,11 +2010,10 @@ impl OracleBudget {
             }
             Self::Floor(share) => {
                 ensure!(input_error > 0.0, "the floor needs a forward error");
-                let mut floor: Vec<f64> = prepared
-                    .weights
+                let mut floor: Vec<f64> = weights
                     .keys()
                     .map(|path| {
-                        let bits: usize = prepared.node_boxes[path].iter().map(|b| b.0).sum();
+                        let bits: usize = node_boxes[path].iter().map(|b| b.0).sum();
                         input_error * 0.5f64.powf(bits as f64 / 2.0)
                     })
                     .collect();
@@ -2028,7 +2044,7 @@ impl OracleBudget {
             (used / total - 1.0).abs() < 1e-9,
             "the split changes the total budget"
         );
-        let paths = prepared.weights.keys().cloned();
+        let paths = weights.keys().cloned();
         Ok((paths.zip(budgets).collect(), detail))
     }
 }
@@ -2125,7 +2141,7 @@ fn oracle_inverse(
     leaves: &[Leaf],
     k_leaves: &[Leaf],
     settings: &Settings,
-    (budget, input_error): (OracleBudget, f64),
+    (budget, input_error): (NodeBudget, f64),
     dump: Option<&str>,
 ) -> Result<(Vec<Leaf>, Value)> {
     let direction = Direction::Inverse;
@@ -2136,7 +2152,8 @@ fn oracle_inverse(
     // `transform_tree`, through the root.
     let scale = (prepared.allowance - prepared.application_error)
         / (prepared.norm * (rounds as f64).sqrt());
-    let (budgets, budget_report) = budget.split(&prepared, scale, input_error)?;
+    let (budgets, budget_report) =
+        budget.split(&prepared.weights, &prepared.node_boxes, scale, input_error)?;
     let boxes: Vec<RBox> = k_leaves
         .iter()
         .map(|l| {
@@ -2802,25 +2819,25 @@ pub(super) fn roundtrip(
             None => (None, None),
         };
         let input = rounded.as_ref().unwrap_or(&y);
-        let (z, mut report) = if let Some(budget) = OracleBudget::parse(base)? {
+        // What the forward run knows about its error without a reference.
+        let forward_error = forward["guaranteed_error"]
+            .as_f64()
+            .context("the forward report has no error")?
+            * forward_norm(&x)?;
+        let (z, mut report) = if let Some(budget) = NodeBudget::parse(base)? {
             let mut oracle_settings = settings.clone();
             oracle_settings.eps = eps.unwrap_or(settings.eps);
             let dump = dump_path(&format!("inverse{number}"));
-            // What the forward run knows about its error without a reference.
-            let forward_error = forward["guaranteed_error"]
-                .as_f64()
-                .context("the forward report has no error")?;
-            let norm = forward_norm(&x)?;
             oracle_inverse(
                 &sites,
                 input,
                 &x,
                 &oracle_settings,
-                (budget, forward_error * norm),
+                (budget, forward_error),
                 dump.as_deref(),
             )?
         } else {
-            let mut inverse_settings = settings.inverse(base)?;
+            let mut inverse_settings = settings.inverse(base, forward_error)?;
             inverse_settings.eps = eps.unwrap_or(settings.eps);
             let guide = inverse_settings.guided.then_some(&guide);
             transform_tree(Direction::Inverse, &sites, input, &inverse_settings, guide)?
