@@ -735,6 +735,42 @@ impl Node<'_, '_> {
         self.add_pair(region, left, right)
     }
 
+    /// The common refinement of [`Self::merge`] without its sums: every box
+    /// where two leaves meet becomes a task.
+    fn plan(
+        &mut self,
+        region: &RBox,
+        left: RTree,
+        right: RTree,
+        tasks: &mut Vec<Task>,
+    ) -> Result<Plan> {
+        let axis = match (&left, &right) {
+            (RTree::Flat(_), _) | (_, RTree::Flat(_)) => {
+                tasks.push(Task::Flat(left, right));
+                return Ok(Plan::Task(tasks.len() - 1));
+            }
+            (RTree::Leaf(_), RTree::Leaf(_)) => None,
+            (RTree::Split(a, _), RTree::Leaf(_)) | (RTree::Leaf(_), RTree::Split(a, _)) => Some(*a),
+            (RTree::Split(a, _), RTree::Split(b, _)) => Some(if self.last_axis_first {
+                *a.max(b)
+            } else {
+                *a.min(b)
+            }),
+        };
+        if let Some(axis) = axis {
+            let [l0, l1] = self.restrict(left, region, axis)?;
+            let [r0, r1] = self.restrict(right, region, axis)?;
+            let low = self.plan(&half(region, axis, 0), l0, r0, tasks)?;
+            let high = self.plan(&half(region, axis, 1), l1, r1, tasks)?;
+            return Ok(Plan::Split(axis, Box::new([low, high])));
+        }
+        let (RTree::Leaf(left), RTree::Leaf(right)) = (left, right) else {
+            unreachable!("split and flat trees were handled above")
+        };
+        tasks.push(Task::Pair(region.clone(), left, right));
+        Ok(Plan::Task(tasks.len() - 1))
+    }
+
     /// Sum both children on one box, then compress and split it.
     fn add_pair(&mut self, region: &RBox, left: Option<Sub>, right: Option<Sub>) -> Result<RTree> {
         let before = left
@@ -1534,6 +1570,74 @@ fn level_zero(
     })
 }
 
+/// One independent piece of an r node.
+enum Task {
+    Image(Sub),
+    Pair(RBox, Option<Sub>, Option<Sub>),
+    /// Partitions without a tree, merged as a whole.
+    Flat(RTree, RTree),
+}
+
+/// The common refinement of an r node; a leaf names its task.
+enum Plan {
+    Task(usize),
+    Split(usize, Box<[Plan; 2]>),
+}
+
+impl Plan {
+    fn assemble(self, parts: &mut [Option<RTree>]) -> Result<RTree> {
+        Ok(match self {
+            Self::Task(index) => parts[index].take().context("a task without result")?,
+            Self::Split(axis, children) => {
+                let [low, high] = *children;
+                let low = low.assemble(parts)?;
+                RTree::Split(axis, Box::new([low, high.assemble(parts)?]))
+            }
+        })
+    }
+}
+
+/// Run `work` on every job, each lane taking the next free one. Results keep
+/// the order of the jobs.
+fn on_lanes<J: Send, R: Send>(
+    lanes: usize,
+    jobs: Vec<J>,
+    work: impl Fn(J, &mut Session) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let slots: Vec<Mutex<Option<J>>> = jobs.into_iter().map(|j| Mutex::new(Some(j))).collect();
+    let next = AtomicUsize::new(0);
+    let mut all = std::thread::scope(|scope| -> Result<Vec<(usize, R)>> {
+        let workers: Vec<_> = (0..lanes.min(slots.len()))
+            .map(|_| {
+                scope.spawn(|| -> Result<Vec<(usize, R)>> {
+                    let mut engine = CpuEngine::serial();
+                    let mut session = Session::new(&mut engine);
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(slot) = slots.get(index) else {
+                            return Ok(done);
+                        };
+                        let job = slot
+                            .lock()
+                            .map_err(|_| anyhow!("a worker panicked"))?
+                            .take()
+                            .context("job taken twice")?;
+                        done.push((index, work(job, &mut session)?));
+                    }
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for worker in workers {
+            all.extend(worker.join().map_err(|_| anyhow!("a worker panicked"))??);
+        }
+        Ok(all)
+    })?;
+    all.sort_by_key(|(index, _)| *index);
+    Ok(all.into_iter().map(|(_, result)| result).collect())
+}
+
 /// Transform `leaves` with per-term output partitions, merging along the tree
 /// their splits describe. Returns the final output partition and a report.
 fn transform_tree(
@@ -1621,103 +1725,142 @@ fn transform_tree(
                 };
                 Source::Pair(take(0)?, take(1)?)
             };
-            jobs.push(Mutex::new(Some(Job {
+            jobs.push(Job {
                 prefix,
                 source,
                 joined,
-            })));
+            });
         }
-        let next = AtomicUsize::new(0);
-        let results = std::thread::scope(|scope| -> Result<Vec<_>> {
-            let workers: Vec<_> = (0..lanes_count)
-                .map(|_| {
-                    scope.spawn(
-                        || -> Result<Vec<(Vec<usize>, RTree, Stats, Vec<Candidate>, Vec<RBox>)>> {
-                            let mut engine = CpuEngine::serial();
-                            let mut session = Session::new(&mut engine);
-                            let mut done = Vec::new();
-                            while let Some(slot) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                                let job = slot
-                                    .lock()
-                                    .map_err(|_| anyhow!("a worker panicked"))?
-                                    .take()
-                                    .context("job taken twice")?;
-                                let start = Instant::now();
-                                let rule = if height == 0 && settings.whole_level0 {
-                                    Rule::Cap(usize::MAX)
-                                } else if job.prefix.is_empty() && !finish {
-                                    last
-                                } else {
-                                    work
-                                };
-                                let budget = match &node_budgets {
-                                    Some(budgets) => budgets[&job.prefix],
-                                    None => scale * weights[&job.prefix].sqrt(),
-                                };
-                                // Merges and local joins split the node budget,
-                                // and their errors add by the triangle inequality.
-                                let share = settings.join_share;
-                                let mut node = Node::new(
-                                    layout,
-                                    direction,
-                                    sites,
-                                    rule,
-                                    budget * (1.0 - share),
-                                    &mut session,
-                                );
-                                node.join_budget = budget * share;
-                                node.guide = guide;
-                                node.last_axis_first = settings.last_axis_first;
-                                let root: RBox = vec![(0, 0); layout.dims];
-                                let mut tree = match job.source {
-                                    Source::Image(image) => {
-                                        node.candidate(&root, Some(image), false, None)?
-                                    }
-                                    Source::Pair(a, b) => node.merge(&root, a, b)?,
-                                };
-                                node.stats.joined_before = job.joined.len();
-                                node.stats.resplit = job
-                                    .joined
-                                    .iter()
-                                    .filter(|target| !leaf_covers(&tree, &root, target))
-                                    .count();
-                                if settings.flat {
-                                    tree = RTree::Flat(node.flat(tree));
-                                }
-                                if settings.join {
-                                    let (joined_tree, dev2) = if settings.any_axis {
-                                        node.join_any(tree)?
-                                    } else {
-                                        node.join_pass(tree, &root)?
-                                    };
-                                    tree = joined_tree;
-                                    node.join_dev2 = dev2;
-                                }
-                                if node.visited > 0 && job.prefix.is_empty() {
-                                    eprintln!("deep search looked at {} boxes", node.visited);
-                                }
-                                let mut kept = Vec::new();
-                                visit(&tree, &mut kept);
-                                node.stats.kept_bond =
-                                    kept.iter().map(Sub::max_bond_dim).max().unwrap_or(0);
-                                node.stats.nodes = 1;
-                                node.stats.error = node.error2.sqrt() + node.join_dev2.sqrt();
-                                node.stats.joins = node.joins;
-                                node.stats.node_seconds = start.elapsed().as_secs_f64();
-                                let joined = std::mem::take(&mut node.joined);
-                                done.push((job.prefix, tree, node.stats, node.log, joined));
-                            }
-                            Ok(done)
-                        },
-                    )
-                })
-                .collect();
-            let mut all = Vec::new();
-            for worker in workers {
-                all.extend(worker.join().map_err(|_| anyhow!("a worker panicked"))??);
-            }
-            Ok(all)
+        let root: RBox = vec![(0, 0); layout.dims];
+        let node_for = |prefix: &Vec<usize>| {
+            let rule = if height == 0 && settings.whole_level0 {
+                Rule::Cap(usize::MAX)
+            } else if prefix.is_empty() && !finish {
+                last
+            } else {
+                work
+            };
+            let budget = match &node_budgets {
+                Some(budgets) => budgets[prefix],
+                None => scale * weights[prefix].sqrt(),
+            };
+            (rule, budget)
+        };
+        // Merges and local joins split the node budget, and their errors add by
+        // the triangle inequality.
+        let share = settings.join_share;
+        // 1. Refine both children of every r node to common boxes.
+        let planned = on_lanes(lanes_count, jobs, |job: Job, session| {
+            let start = Instant::now();
+            let (rule, budget) = node_for(&job.prefix);
+            let mut tasks = Vec::new();
+            let plan = match job.source {
+                Source::Image(image) => {
+                    tasks.push(Task::Image(image));
+                    Plan::Task(0)
+                }
+                Source::Pair(a, b) => {
+                    let mut node = Node::new(layout, direction, sites, rule, budget, session);
+                    node.last_axis_first = settings.last_axis_first;
+                    node.plan(&root, a, b, &mut tasks)?
+                }
+            };
+            let seconds = start.elapsed().as_secs_f64();
+            Ok((job.prefix, job.joined, plan, tasks, seconds))
         })?;
+        let mut nodes = Vec::with_capacity(planned.len());
+        let mut tasks = Vec::new();
+        for (index, (prefix, joined, plan, own, seconds)) in planned.into_iter().enumerate() {
+            let first = tasks.len();
+            tasks.extend(own.into_iter().map(|task| (index, task)));
+            nodes.push((prefix, joined, plan, first..tasks.len(), seconds));
+        }
+        // 2. Add, compress and split every (r node, k box) on its own.
+        let done = on_lanes(
+            lanes_count,
+            tasks,
+            |(index, task): (usize, Task), session| {
+                let start = Instant::now();
+                let (rule, budget) = node_for(&nodes[index].0);
+                let budget = budget * (1.0 - share);
+                let mut node = Node::new(layout, direction, sites, rule, budget, session);
+                node.guide = guide;
+                node.last_axis_first = settings.last_axis_first;
+                let tree = match task {
+                    Task::Image(image) => node.candidate(&root, Some(image), false, None)?,
+                    Task::Pair(region, a, b) => node.add_pair(&region, a, b)?,
+                    Task::Flat(a, b) => node.merge(&root, a, b)?,
+                };
+                node.stats.node_seconds = start.elapsed().as_secs_f64();
+                Ok((tree, node.stats, node.error2, node.log, node.visited))
+            },
+        )?;
+        // 3. Put the boxes of every r node together and join them.
+        let mut done = done.into_iter();
+        let jobs: Vec<_> = nodes
+            .into_iter()
+            .map(|(prefix, joined, plan, range, seconds)| {
+                let own: Vec<_> = done.by_ref().take(range.len()).collect();
+                (prefix, joined, plan, own, seconds)
+            })
+            .collect();
+        let results = on_lanes(
+            lanes_count,
+            jobs,
+            |(prefix, joined, plan, own, seconds), session| {
+                let start = Instant::now();
+                let (rule, budget) = node_for(&prefix);
+                let mut node = Node::new(
+                    layout,
+                    direction,
+                    sites,
+                    rule,
+                    budget * (1.0 - share),
+                    session,
+                );
+                node.join_budget = budget * share;
+                node.guide = guide;
+                node.last_axis_first = settings.last_axis_first;
+                let mut parts = Vec::with_capacity(own.len());
+                for (tree, stats, error2, log, visited) in own {
+                    parts.push(Some(tree));
+                    node.stats.add(stats);
+                    node.error2 += error2;
+                    node.log.extend(log);
+                    node.visited += visited;
+                }
+                let mut tree = plan.assemble(&mut parts)?;
+                node.stats.joined_before = joined.len();
+                node.stats.resplit = joined
+                    .iter()
+                    .filter(|target| !leaf_covers(&tree, &root, target))
+                    .count();
+                if settings.flat {
+                    tree = RTree::Flat(node.flat(tree));
+                }
+                if settings.join {
+                    let (joined_tree, dev2) = if settings.any_axis {
+                        node.join_any(tree)?
+                    } else {
+                        node.join_pass(tree, &root)?
+                    };
+                    tree = joined_tree;
+                    node.join_dev2 = dev2;
+                }
+                if node.visited > 0 && prefix.is_empty() {
+                    eprintln!("deep search looked at {} boxes", node.visited);
+                }
+                let mut kept = Vec::new();
+                visit(&tree, &mut kept);
+                node.stats.kept_bond = kept.iter().map(Sub::max_bond_dim).max().unwrap_or(0);
+                node.stats.nodes = 1;
+                node.stats.error = node.error2.sqrt() + node.join_dev2.sqrt();
+                node.stats.joins = node.joins;
+                node.stats.node_seconds += seconds + start.elapsed().as_secs_f64();
+                let joined = std::mem::take(&mut node.joined);
+                Ok((prefix, tree, node.stats, node.log, joined))
+            },
+        )?;
         let mut stats = Stats::default();
         if height == 0 && matches!(work, Rule::Level0) {
             let mut bonds: Vec<usize> = results
