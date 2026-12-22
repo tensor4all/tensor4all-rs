@@ -1252,6 +1252,9 @@ struct Settings {
     /// Give each of the N Level 0 terms a share 1/√N of the Level 0 allowance
     /// instead of 1/N, and add their errors in quadrature.
     level0_quadrature: bool,
+    /// Give each Level 0 term this multiple of its merge-tree node budget and
+    /// add the errors in quadrature.
+    level0_factor: Option<f64>,
     /// Never split a Level 0 image; the cap applies to merged boxes only.
     whole_level0: bool,
     /// Split the result once more, down to this bond; see [`final_split`].
@@ -1313,6 +1316,7 @@ impl Settings {
             last_axis_first: false,
             budget: None,
             level0_quadrature: false,
+            level0_factor: None,
             whole_level0: false,
             final_split: None,
         })
@@ -1337,7 +1341,7 @@ impl Settings {
     /// `+g` splits only along the original k tree, `+bSHARE` puts a floor under
     /// the node budgets ([`NodeBudget::Floor`]) from `input_error`, the absolute
     /// error of the r input, `+n` divides the Level 0 allowance by √N instead of
-    /// N, `+u` keeps every Level 0 image in one box, `+sCAP` splits the final result once more, down to bond CAP.
+    /// N, `+lF` gives every Level 0 term F times its node budget, `+u` keeps every Level 0 image in one box, `+sCAP` splits the final result once more, down to bond CAP.
     /// `JOIN_SHARE` (default 0)
     /// is the share of every node budget kept for joins, with or without `+j`.
     fn inverse(&self, rule: &str, input_error: f64) -> Result<Self> {
@@ -1356,13 +1360,16 @@ impl Settings {
                 "g" => settings.guided = true,
                 "n" => settings.level0_quadrature = true,
                 "u" => settings.whole_level0 = true,
+                other if other.starts_with('l') => {
+                    settings.level0_factor = Some(other[1..].parse()?);
+                }
                 other if other.starts_with('s') => {
                     settings.final_split = Some(other[1..].parse()?);
                 }
                 other => {
                     let share = other.strip_prefix('b').with_context(|| {
                         format!(
-                            "unknown inverse flag +{other}; use +j, +a, +y, +o, +g, +n, +u, +bSHARE, +sCAP or +f"
+                            "unknown inverse flag +{other}; use +j, +a, +y, +o, +g, +n, +lF, +u, +bSHARE, +sCAP or +f"
                         )
                     })?;
                     ensure!(self.power.is_none(), "+b needs the policy quad");
@@ -1490,41 +1497,9 @@ fn level_zero(
 
     let mut lanes = TenferroLanes::new((0..lanes_count).map(|_| CpuEngine::serial()).collect())?;
     let begin = Instant::now();
-    // The library divides its Level 0 allowance by the number of terms. A
-    // tolerance larger by √N turns that into 1/√N of the true allowance.
-    let widen = if settings.level0_quadrature {
-        (leaves.len() as f64).sqrt()
-    } else {
-        1.0
-    };
-    let level0 = transform(
-        &mut lanes,
-        &state,
-        &axes,
-        settings.eps * widen,
-        lanes_count,
-        Some(0),
-        direction.options(),
-        // The forward output omits r boxes that fell below their budget; they
-        // are zero.
-        match direction {
-            Direction::Forward => CoverageContract::Complete,
-            Direction::Inverse => CoverageContract::ZeroForMissingLeaves,
-        },
-    )?;
-    let level0_seconds = begin.elapsed().as_secs_f64();
-    let allowance = level0.report().absolute_tolerance / widen;
-    let level0_sum = level0.report().error_bound;
-    let application_error = if settings.level0_quadrature {
-        // Every term error is at most `each`, so Σe² <= each · Σe.
-        let each = LEAF_SHARE * allowance / widen;
-        (each * level0_sum).sqrt()
-    } else {
-        level0_sum
-    };
     let norm = weights[&Vec::new()].sqrt();
     let mut images = BTreeMap::<Vec<usize>, Sub>::new();
-    for (input, _, term) in level0.items() {
+    let mut place = |input: &Projector, term: &Sub| -> Result<()> {
         let region = fixed_box(input, sites, layout, input_site);
         let path = paths
             .get(&region)
@@ -1533,7 +1508,81 @@ fn level_zero(
             images.insert(path.clone(), term.clone()).is_none(),
             "two Level 0 images of one input patch"
         );
-    }
+        Ok(())
+    };
+    // The forward output omits r boxes that fell below their budget; they are
+    // zero.
+    let coverage = match direction {
+        Direction::Forward => CoverageContract::Complete,
+        Direction::Inverse => CoverageContract::ZeroForMissingLeaves,
+    };
+    let (allowance, application_error) = if let Some(factor) = settings.level0_factor {
+        let (split, error) = settings.budget.context("+l needs +b")?;
+        let allowance = settings.eps * norm;
+        // Node budgets are proportional to what Level 0 leaves of the
+        // allowance A: b = (A - e) s, with e² = Σ (F b)² over the terms.
+        let unit = 1.0 / (norm * (rounds as f64).sqrt());
+        let (shape, _) = split.split(&weights, &node_boxes, unit, error)?;
+        let own: Vec<f64> = leaves.iter().map(|l| factor * shape[&l.path()]).collect();
+        let total = own.iter().map(|b| b * b).sum::<f64>().sqrt();
+        let left = allowance / (1.0 + total);
+        let jobs: Vec<(&Leaf, f64)> = leaves.iter().zip(own.iter().map(|b| b * left)).collect();
+        let done = on_lanes(lanes_count, jobs, |(leaf, budget), _| {
+            let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()])?;
+            let state = PartitionedTreeTN::from_subdomain(leaf.value.clone())?;
+            // The library spends LEAF_SHARE of the tolerance on Level 0.
+            let rtol = (budget / (LEAF_SHARE * leaf.value.norm()?)).min(0.5);
+            transform(
+                &mut lanes,
+                &state,
+                &axes,
+                rtol,
+                1,
+                Some(0),
+                direction.options(),
+                coverage,
+            )
+        })?;
+        let mut error2 = 0.0;
+        for level0 in &done {
+            error2 += level0.report().error_bound.powi(2);
+            for (input, _, term) in level0.items() {
+                place(input, term)?;
+            }
+        }
+        (allowance, error2.sqrt())
+    } else {
+        // The library divides its Level 0 allowance by the number of terms. A
+        // tolerance larger by √N turns that into 1/√N of the true allowance.
+        let widen = if settings.level0_quadrature {
+            (leaves.len() as f64).sqrt()
+        } else {
+            1.0
+        };
+        let level0 = transform(
+            &mut lanes,
+            &state,
+            &axes,
+            settings.eps * widen,
+            lanes_count,
+            Some(0),
+            direction.options(),
+            coverage,
+        )?;
+        let allowance = level0.report().absolute_tolerance / widen;
+        let sum = level0.report().error_bound;
+        for (input, _, term) in level0.items() {
+            place(input, term)?;
+        }
+        if settings.level0_quadrature {
+            // Every term error is at most `each`, so Σe² <= each · Σe.
+            let each = LEAF_SHARE * allowance / widen;
+            (allowance, (each * sum).sqrt())
+        } else {
+            (allowance, sum)
+        }
+    };
+    let level0_seconds = begin.elapsed().as_secs_f64();
     ensure!(images.len() == leaves.len(), "an input patch without image");
     let image_bond = images.values().map(Sub::max_bond_dim).max().unwrap_or(0);
     let image_params: usize = images.values().map(parameters).sum();
@@ -1542,7 +1591,6 @@ fn level_zero(
         .map(|v| (v.max_bond_dim() as f64).powi(3))
         .sum();
     let image_bonds = bond_histogram(images.values());
-    drop(level0);
     eprintln!(
         "{} level 0 done: {} patches, raw bond {image_bond}, {level0_seconds:.1} s",
         direction.name(),
