@@ -1938,11 +1938,107 @@ struct OracleWork {
     records: Vec<OracleRecord>,
 }
 
+/// How the oracle splits its error budget over the r nodes. Every split has the
+/// same sum of squared node budgets, that of [`Self::Norm`].
+#[derive(Clone, Copy)]
+enum OracleBudget {
+    /// In proportion to the node norm |F_A|, as the merges of `transform_tree`.
+    Norm,
+    /// The same absolute budget for every node.
+    Equal,
+    /// `max(lambda * norm budget, phi * E * sqrt(volume of A))`. `E` bounds the
+    /// error of the forward output, and its share by volume estimates the
+    /// forward error inside A. `phi` is set so that the floors of all nodes
+    /// together take this share of the total, and `lambda` by the total.
+    Floor(f64),
+}
+
+impl OracleBudget {
+    /// `oracle`, `oracle-equal` or `oracle-floor:SHARE`; `None` for other rules.
+    fn parse(rule: &str) -> Result<Option<Self>> {
+        Ok(match rule {
+            "oracle" => Some(Self::Norm),
+            "oracle-equal" => Some(Self::Equal),
+            _ => match rule.strip_prefix("oracle-floor:") {
+                Some(share) => {
+                    let share: f64 = share.parse()?;
+                    ensure!(share > 0.0 && share < 1.0, "a floor share lies in (0, 1)");
+                    Some(Self::Floor(share))
+                }
+                None => None,
+            },
+        })
+    }
+
+    /// The budget of every r node, and a report. `scale` is the norm budget per
+    /// unit of node norm, `input_error` the absolute error of the r input.
+    fn split(
+        self,
+        prepared: &Prepared,
+        scale: f64,
+        input_error: f64,
+    ) -> Result<(BTreeMap<Vec<usize>, f64>, Value)> {
+        let norm: Vec<f64> = prepared
+            .weights
+            .values()
+            .map(|w| scale * w.sqrt())
+            .collect();
+        let square = |b: &[f64]| b.iter().map(|b| b * b).sum::<f64>();
+        let total = square(&norm);
+        let (budgets, detail) = match self {
+            Self::Norm => (norm, json!({"rule": "norm"})),
+            Self::Equal => {
+                let each = (total / norm.len() as f64).sqrt();
+                (vec![each; norm.len()], json!({"rule": "equal"}))
+            }
+            Self::Floor(share) => {
+                ensure!(input_error > 0.0, "the floor needs a forward error");
+                let mut floor: Vec<f64> = prepared
+                    .weights
+                    .keys()
+                    .map(|path| {
+                        let bits: usize = prepared.node_boxes[path].iter().map(|b| b.0).sum();
+                        input_error * 0.5f64.powf(bits as f64 / 2.0)
+                    })
+                    .collect();
+                let phi = (share * total / square(&floor)).sqrt();
+                floor.iter_mut().for_each(|f| *f *= phi);
+                let with = |lambda: f64| -> Vec<f64> {
+                    let pairs = norm.iter().zip(&floor);
+                    pairs.map(|(b, f)| (lambda * b).max(*f)).collect()
+                };
+                let (mut low, mut high) = (0.0, 1.0);
+                for _ in 0..60 {
+                    let middle = 0.5 * (low + high);
+                    if square(&with(middle)) <= total {
+                        low = middle;
+                    } else {
+                        high = middle;
+                    }
+                }
+                let raised = norm.iter().zip(&floor).filter(|(b, f)| low * **b < **f);
+                let detail = json!({"rule": "floor", "share": share, "phi": phi,
+                    "lambda": low, "nodes_on_floor": raised.count(),
+                    "input_error": input_error});
+                (with(low), detail)
+            }
+        };
+        let used = square(&budgets);
+        ensure!(
+            (used / total - 1.0).abs() < 1e-9,
+            "the split changes the total budget"
+        );
+        let paths = prepared.weights.keys().cloned();
+        Ok((paths.zip(budgets).collect(), detail))
+    }
+}
+
 /// What the oracle needs on every k leaf.
 struct OracleTree<'a> {
     images: &'a BTreeMap<Vec<usize>, Sub>,
     heights: &'a BTreeMap<Vec<usize>, usize>,
-    weights: &'a BTreeMap<Vec<usize>, f64>,
+    /// Absolute L2 error every r node may make over the whole k domain.
+    budgets: &'a BTreeMap<Vec<usize>, f64>,
     scale: f64,
 }
 
@@ -1985,7 +2081,7 @@ fn oracle_term(
         Some(source) => {
             let raw = source.max_bond_dim();
             level.raw = level.raw.max(raw);
-            node.budget = tree.scale * tree.weights[&*path].sqrt();
+            node.budget = tree.budgets[&*path];
             let (value, residual) = node.compress(&source, region)?;
             level.error2 += residual * residual;
             let fixed: usize = region.iter().map(|b| b.0).sum();
@@ -2029,6 +2125,7 @@ fn oracle_inverse(
     leaves: &[Leaf],
     k_leaves: &[Leaf],
     settings: &Settings,
+    (budget, input_error): (OracleBudget, f64),
     dump: Option<&str>,
 ) -> Result<(Vec<Leaf>, Value)> {
     let direction = Direction::Inverse;
@@ -2039,6 +2136,7 @@ fn oracle_inverse(
     // `transform_tree`, through the root.
     let scale = (prepared.allowance - prepared.application_error)
         / (prepared.norm * (rounds as f64).sqrt());
+    let (budgets, budget_report) = budget.split(&prepared, scale, input_error)?;
     let boxes: Vec<RBox> = k_leaves
         .iter()
         .map(|l| {
@@ -2050,7 +2148,7 @@ fn oracle_inverse(
     let tree = OracleTree {
         images: &prepared.images,
         heights: &prepared.heights,
-        weights: &prepared.weights,
+        budgets: &budgets,
         scale,
     };
     let begin = Instant::now();
@@ -2174,6 +2272,7 @@ fn oracle_inverse(
     );
     let report = json!({
         "direction": "inverse", "work_rule": "oracle", "policy": settings.policy,
+        "node_budget": budget_report,
         "eps": settings.eps,
         "finish": false,
         "input": {
@@ -2306,7 +2405,7 @@ fn dump_oracle(
             "allowance": peak.allowance, "links": links},
         "nodes": prepared.heights.iter().map(|(path, height)| json!({
             "path": path, "height": height, "box": prepared.node_boxes[path],
-            "weight": prepared.weights[path],
+            "weight": prepared.weights[path], "budget": tree.budgets[path],
         })).collect::<Vec<_>>(),
         "k_leaves": boxes,
         "roots": out.iter().map(|l| json!({
@@ -2544,6 +2643,12 @@ pub(super) fn run(
     Ok(())
 }
 
+/// The norm of a partition into orthogonal patches.
+fn forward_norm(leaves: &[Leaf]) -> Result<f64> {
+    let squares = leaves.iter().map(|l| Ok(l.value.norm()?.powi(2)));
+    Ok(squares.sum::<Result<f64>>()?.sqrt())
+}
+
 /// An inverse rule with its suffixes: `RULE[~TAU][@TOL]`.
 struct InverseRule<'a> {
     base: &'a str,
@@ -2697,11 +2802,23 @@ pub(super) fn roundtrip(
             None => (None, None),
         };
         let input = rounded.as_ref().unwrap_or(&y);
-        let (z, mut report) = if base == "oracle" {
+        let (z, mut report) = if let Some(budget) = OracleBudget::parse(base)? {
             let mut oracle_settings = settings.clone();
             oracle_settings.eps = eps.unwrap_or(settings.eps);
             let dump = dump_path(&format!("inverse{number}"));
-            oracle_inverse(&sites, input, &x, &oracle_settings, dump.as_deref())?
+            // What the forward run knows about its error without a reference.
+            let forward_error = forward["guaranteed_error"]
+                .as_f64()
+                .context("the forward report has no error")?;
+            let norm = forward_norm(&x)?;
+            oracle_inverse(
+                &sites,
+                input,
+                &x,
+                &oracle_settings,
+                (budget, forward_error * norm),
+                dump.as_deref(),
+            )?
         } else {
             let mut inverse_settings = settings.inverse(base)?;
             inverse_settings.eps = eps.unwrap_or(settings.eps);
