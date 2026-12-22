@@ -354,7 +354,7 @@ fn scalar_prefactor_non_identity_unit_bond_falls_back_and_nonunit_is_bit_identic
     let options = exact_bounded(ContractionMethod::Zipup);
     let pairs = product
         .a
-        .contract_pairs(&product.b, &0, &options, None)
+        .contract_pairs(&product.b, &0, &options, None, &Default::default())
         .unwrap();
     for (a, b, c) in pairs {
         assert!(a.max_bond_dim() > 1 && b.max_bond_dim() > 1);
@@ -916,7 +916,9 @@ fn scalar_prefactor_add_and_mixed_sum_behavior() {
     let right = PartitionedTreeTN::from_subdomains(vec![r0, r1]).unwrap();
 
     let options = exact_bounded(ContractionMethod::Zipup);
-    let pairs = left.contract_pairs(&right, &0, &options, None).unwrap();
+    let pairs = left
+        .contract_pairs(&right, &0, &options, None, &Default::default())
+        .unwrap();
     assert_eq!(pairs.len(), 2);
     let terms: Vec<_> = pairs.iter().map(|(_, _, c)| c).collect();
     let mut expected = SubDomainTreeTN::exact_sum_checked(&terms, SumEngine::Binary).unwrap();

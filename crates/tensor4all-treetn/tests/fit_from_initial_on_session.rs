@@ -84,8 +84,7 @@ fn session_fit_from_initial_matches_global_and_exact_product() {
         .with_convergence_tol(1e-14);
     let init = low_rank_initializer_tree_tn(&a, &b, 1, 7).unwrap();
 
-    let global =
-        contract_fit_from_initial(&a, &b, &center, options.clone(), init.clone()).unwrap();
+    let global = contract_fit_from_initial(&a, &b, &center, options.clone(), init.clone()).unwrap();
     let on_session = with_session(|session| {
         contract_fit_from_initial_on_session(&a, &b, &center, options, init, session).unwrap()
     });
@@ -122,8 +121,7 @@ fn session_fit_from_initial_rsvd_matches_global() {
         .with_factorize_alg(FactorizeAlg::RSVD);
     let init = low_rank_initializer_tree_tn(&a, &b, 2, 5).unwrap();
 
-    let global =
-        contract_fit_from_initial(&a, &b, &center, options.clone(), init.clone()).unwrap();
+    let global = contract_fit_from_initial(&a, &b, &center, options.clone(), init.clone()).unwrap();
     let on_session = with_session(|session| {
         contract_fit_from_initial_on_session(&a, &b, &center, options, init, session).unwrap()
     });
@@ -139,7 +137,9 @@ fn session_fit_from_initial_rsvd_matches_global() {
 
 #[test]
 fn fit_from_initial_rejects_a_start_with_another_topology() {
-    let Pair { a, b, out_a, out_b, .. } = pair(3);
+    let Pair {
+        a, b, out_a, out_b, ..
+    } = pair(3);
     let two_nodes = chain(
         &[
             vec![out_a[0].clone(), out_b[0].clone()],
@@ -175,10 +175,9 @@ fn fit_from_initial_rejects_a_start_with_other_site_indices() {
     let a_primed = chain(&a_primed_sites, 2, 0);
     let wrong_start = low_rank_initializer_tree_tn(&a_primed, &b, 1, 1).unwrap();
 
-    let global_err =
-        contract_fit_from_initial(&a, &b, &0, FitOptions::new(1), wrong_start.clone())
-            .unwrap_err()
-            .to_string();
+    let global_err = contract_fit_from_initial(&a, &b, &0, FitOptions::new(1), wrong_start.clone())
+        .unwrap_err()
+        .to_string();
     assert!(
         global_err.contains("site indices"),
         "unexpected error: {global_err}"

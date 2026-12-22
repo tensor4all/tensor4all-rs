@@ -1666,8 +1666,8 @@ where
     /// an earlier result for the pair's output projector.
     ///
     /// The seed must have this pair's topology and dtype; the Fit entry then
-    /// checks that it carries the pair's output site indices. Its bonds are
-    /// free, and the sweeps take it without re-canonicalizing it.
+    /// checks that it carries the pair's output site indices and brings it to
+    /// canonical form at the center. Its bonds are free.
     fn warm_start_from(&self, seed: &Self) -> Result<TreeTN<IdxTensor, V>> {
         ensure_same_topology(&self.data, &seed.data)?;
         ensure_same_dtype(self.scalar_kind()?, seed.scalar_kind()?)?;

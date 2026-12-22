@@ -106,8 +106,8 @@ fn rank_one_seeds(product: &Product, keys: &[Projector]) -> PartitionedTreeTN<us
         keys.iter()
             .enumerate()
             .map(|(seed, key)| {
-                let start = low_rank_initializer_tree_tn(&product.a, &product.b, 1, seed as u64)
-                    .unwrap();
+                let start =
+                    low_rank_initializer_tree_tn(&product.a, &product.b, 1, seed as u64).unwrap();
                 SubDomainTreeTN::new(start, key.clone()).unwrap()
             })
             .collect(),
@@ -182,7 +182,10 @@ fn rank_one_seed_replaces_the_zip_up_start() {
             "the zip-up start should have bonds above 1: {cold_dims:?}"
         );
         assert_eq!(warm.get(key).unwrap().data().link_dims(), vec![1, 1]);
-        assert_eq!(warm_session.get(key).unwrap().data().link_dims(), vec![1, 1]);
+        assert_eq!(
+            warm_session.get(key).unwrap().data().link_dims(),
+            vec![1, 1]
+        );
     }
 }
 
@@ -231,7 +234,10 @@ fn warm_start_from_the_cold_result_reproduces_it() {
         let reference = cold.get(key).unwrap();
         for (route, result) in [("global", &warm), ("session", &warm_session)] {
             let distance = patch_distance(result.get(key).unwrap(), reference);
-            assert!(distance < 1e-10, "{route} warm start at {key:?}: {distance:.3e}");
+            assert!(
+                distance < 1e-10,
+                "{route} warm start at {key:?}: {distance:.3e}"
+            );
         }
         // The lane executor runs the session route item by item.
         assert_same_patch_bits(warm_lanes.get(key).unwrap(), warm_session.get(key).unwrap());
@@ -291,13 +297,8 @@ fn warm_start_requires_the_fit_method() {
     let initial = rank_one_seeds(&product, &wanted);
     let options = ContractionOptions::zipup();
 
-    let global = left.contract_selected_from_initial(
-        &right,
-        &CENTER,
-        options.clone(),
-        &wanted,
-        &initial,
-    );
+    let global =
+        left.contract_selected_from_initial(&right, &CENTER, options.clone(), &wanted, &initial);
     assert!(
         matches!(global, Err(PartitionedTreeTNError::InvalidOptions { .. })),
         "unexpected result: {global:?}"
@@ -308,7 +309,10 @@ fn warm_start_requires_the_fit_method() {
         )
     });
     assert!(
-        matches!(on_session, Err(PartitionedTreeTNError::InvalidOptions { .. })),
+        matches!(
+            on_session,
+            Err(PartitionedTreeTNError::InvalidOptions { .. })
+        ),
         "unexpected result: {on_session:?}"
     );
 }
@@ -323,17 +327,11 @@ fn incompatible_seeds_are_refused() {
     let options = ContractionOptions::fit().with_nfullsweeps(1);
     let start = low_rank_initializer_tree_tn(&product.a, &product.b, 1, 0).unwrap();
     let seeded = |tree: TreeTN<IdxTensor, usize>| {
-        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(tree, key.clone()).unwrap())
-            .unwrap()
+        PartitionedTreeTN::from_subdomain(SubDomainTreeTN::new(tree, key.clone()).unwrap()).unwrap()
     };
     let run = |initial: &PartitionedTreeTN<usize>| {
-        let global = left.contract_selected_from_initial(
-            &right,
-            &CENTER,
-            options.clone(),
-            &wanted,
-            initial,
-        );
+        let global =
+            left.contract_selected_from_initial(&right, &CENTER, options.clone(), &wanted, initial);
         let on_session = with_session(|session| {
             left.contract_selected_from_initial_on_session(
                 &right,
@@ -391,6 +389,9 @@ fn incompatible_seeds_are_refused() {
             message.push_str(&format!(": {cause}"));
             source = cause.source();
         }
-        assert!(message.contains("site indices"), "unexpected error: {message}");
+        assert!(
+            message.contains("site indices"),
+            "unexpected error: {message}"
+        );
     }
 }

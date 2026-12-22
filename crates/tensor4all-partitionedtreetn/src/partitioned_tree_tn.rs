@@ -2712,7 +2712,7 @@ where
             None => FxHashMap::default(),
         };
         for (left, right, contracted) in
-            self.contract_pairs_seeded(other, center, &options, wanted, &seeds)?
+            self.contract_pairs(other, center, &options, wanted, &seeds)?
         {
             let projector = contracted.projector().clone();
             match positions.get(&projector) {
@@ -2806,19 +2806,9 @@ where
     /// operand gives no pairs. The operand checks of [`Self::contract`] run
     /// once on the patch templates, so a selection that skips every pair
     /// still reports an invalid center, topology, dtype, or site assignment.
+    /// The Fit of each pair whose output has a patch in `seeds` starts from
+    /// that patch; an empty map starts every Fit from its zip-up start.
     pub(crate) fn contract_pairs<'a>(
-        &'a self,
-        other: &'a Self,
-        center: &V,
-        options: &ContractionOptions,
-        wanted: Option<&FxHashSet<Projector>>,
-    ) -> Result<Vec<ContractedPair<'a, V>>> {
-        self.contract_pairs_seeded(other, center, options, wanted, &FxHashMap::default())
-    }
-
-    /// [`Self::contract_pairs`], with the Fit of each pair whose output has a
-    /// patch in `seeds` started from that patch.
-    fn contract_pairs_seeded<'a>(
         &'a self,
         other: &'a Self,
         center: &V,

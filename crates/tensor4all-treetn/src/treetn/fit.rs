@@ -2450,12 +2450,31 @@ where
 }
 
 /// The convergence norm of the session routes, evaluated on the caller's session.
-fn session_log_norm(
-    tn: &mut TreeTN<IdxTensor, impl Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug>,
+fn session_log_norm<V>(
+    tn: &mut TreeTN<IdxTensor, V>,
     session_cell: &std::cell::RefCell<&mut tensor4all_tensorbackend::explicit::Session<'_>>,
-) -> Result<f64> {
+) -> Result<f64>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
     tn.log_norm_on_session(&mut session_cell.borrow_mut())
         .map_err(anyhow::Error::from)
+}
+
+/// Bring a start to unitary canonical form at `center` on the global route.
+fn global_canonicalize<T, V>(
+    tn: &mut TreeTN<T, V>,
+    center: &V,
+) -> std::result::Result<(), TreeTNOperationError>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    tn.canonicalize_mut(
+        std::iter::once(center.clone()),
+        crate::options::CanonicalizationOptions::forced(),
+    )
 }
 
 /// The convergence norm of the global routes.
@@ -2525,15 +2544,18 @@ where
 ///
 /// The same sweep engine as [`contract_fit_with_leaves`]; what differs is that `C₀` is supplied rather than built
 /// from the zip-up contraction. That is what lets a caller start from a small-rank network instead of the exact
-/// product bond - see [`contract_fit_from_initial`] and [`low_rank_initializer_tree_tn`]. `log_norm_fn` evaluates
-/// the convergence norm on the route the caller runs on.
+/// product bond - see [`contract_fit_from_initial`] and [`low_rank_initializer_tree_tn`]. `canonicalize_fn` brings
+/// the start to unitary canonical form at `center` and `log_norm_fn` evaluates the convergence norm, both on the
+/// route the caller runs on.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn contract_fit_from_initial_with_leaves<'a, T, V>(
     tn_a: &TreeTN<T, V>,
     tn_b: &TreeTN<T, V>,
     center: &V,
     options: FitContractionOptions,
-    tn_c: TreeTN<T, V>,
+    mut tn_c: TreeTN<T, V>,
     leaves: Box<dyn LeafOps<T> + 'a>,
+    canonicalize_fn: impl FnOnce(&mut TreeTN<T, V>, &V) -> std::result::Result<(), TreeTNOperationError>,
     log_norm_fn: impl FnMut(&mut TreeTN<T, V>) -> Result<f64>,
 ) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>
 where
@@ -2548,6 +2570,12 @@ where
     reset_native_einsum_profile();
 
     ensure_fit_initial_state(tn_a, tn_b, &tn_c)?;
+    // The sweeps start from a single unitary canonical center at `center`, as the zip-up start already is; the
+    // convergence norm would otherwise canonicalize the start towards another node. Zero sweeps keep it as given.
+    if options.nfullsweeps > 0 {
+        canonicalize_fn(&mut tn_c, center)
+            .context("contract_fit_from_initial: failed to canonicalize the initial TreeTN")?;
+    }
     run_fit_from_state(tn_a, tn_b, center, options, tn_c, leaves, log_norm_fn)
 }
 
@@ -2555,8 +2583,7 @@ where
 ///
 /// The three networks must share one topology, and every node of the start must carry exactly the output site
 /// indices of the contraction there: the site indices of `A` and of `B` at that node that the other operand does
-/// not also carry (full index equality, the rule [`low_rank_initializer_tree_tn`] builds with). A start with
-/// another site index would leave a leg of `C` without a partner in the environments.
+/// not also carry (full index equality, the rule [`low_rank_initializer_tree_tn`] builds with).
 fn ensure_fit_initial_state<T, V>(
     tn_a: &TreeTN<T, V>,
     tn_b: &TreeTN<T, V>,
@@ -2575,9 +2602,18 @@ where
     }
     let no_sites = Default::default();
     for node in tn_c.site_index_network().node_names() {
-        let a_sites = tn_a.site_index_network().site_space(node).unwrap_or(&no_sites);
-        let b_sites = tn_b.site_index_network().site_space(node).unwrap_or(&no_sites);
-        let c_sites = tn_c.site_index_network().site_space(node).unwrap_or(&no_sites);
+        let a_sites = tn_a
+            .site_index_network()
+            .site_space(node)
+            .unwrap_or(&no_sites);
+        let b_sites = tn_b
+            .site_index_network()
+            .site_space(node)
+            .unwrap_or(&no_sites);
+        let c_sites = tn_c
+            .site_index_network()
+            .site_space(node)
+            .unwrap_or(&no_sites);
         let output_sites: FxHashSet<&T::Index> = a_sites.symmetric_difference(b_sites).collect();
         let start_sites: FxHashSet<&T::Index> = c_sites.iter().collect();
         if output_sites != start_sites {
@@ -2652,7 +2688,8 @@ where
 /// [`contract_fit`] builds its starting state with the SVD-based zip-up contraction, which materializes the full
 /// product bond (up to `χ_A·χ_B` per edge) when no truncation policy is supplied. A caller that does not want
 /// that can build a small-rank starting state with [`low_rank_initializer_tree_tn`] - or any other network with
-/// the input topology - and pass it here.
+/// the input topology - and pass it here. Before the sweeps, `tn_c` is brought to unitary canonical form at
+/// `center`, a change of gauge that leaves the network it represents unchanged.
 ///
 /// # Arguments
 /// * `tn_a` - First input TreeTN
@@ -2669,8 +2706,8 @@ where
 /// # Errors
 ///
 /// Returns [`TreeTNOperationError`] when `tn_a`, `tn_b`, and `tn_c` do not share the same
-/// topology, when `tn_c` does not carry the output site indices, or when setting the canonical
-/// center or running the variational sweeps fails.
+/// topology, when `tn_c` does not carry the output site indices, or when canonicalizing `tn_c`
+/// at `center` or running the variational sweeps fails.
 ///
 /// # Examples
 ///
@@ -2725,6 +2762,7 @@ where
             options,
             tn_c,
             leaves,
+            global_canonicalize,
             global_log_norm,
         );
     }
@@ -2735,6 +2773,7 @@ where
         options,
         tn_c,
         Box::new(GlobalLeaves),
+        global_canonicalize,
         global_log_norm,
     )
 }
@@ -2749,8 +2788,8 @@ where
 /// example the previous iteration of an outer loop) instead of the zip-up start that
 /// [`contract_on_session`](crate::contraction::contract_on_session) builds.
 ///
-/// The sweeps take `tn_c` as it is: it is not re-canonicalized first, and its canonical center is recorded at
-/// `center`.
+/// Before the sweeps, `tn_c` is brought to unitary canonical form at `center`, a change of gauge that leaves the
+/// network it represents unchanged.
 ///
 /// # Arguments
 /// * `tn_a` - First input TreeTN
@@ -2823,16 +2862,20 @@ where
 {
     let session_cell = std::cell::RefCell::new(session);
     let shared = super::contraction::SharedSessionLeaves::new(&session_cell);
+    let canonicalize_fn = |tn: &mut TreeTN<IdxTensor, V>, center: &V| {
+        tn.canonicalize_mut_on_session(
+            std::iter::once(center.clone()),
+            crate::options::CanonicalizationOptions::forced(),
+            &mut session_cell.borrow_mut(),
+        )
+    };
     let log_norm_fn = |tn: &mut TreeTN<IdxTensor, V>| session_log_norm(tn, &session_cell);
     if options.factorize_alg == FactorizeAlg::RSVD {
         use rand::SeedableRng;
         validate_fit_sum_options(&options)?;
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(options.rsvd_seed);
-        let leaves = super::contraction::randomized::leaves(
-            Box::new(shared),
-            options.randomized,
-            &mut rng,
-        );
+        let leaves =
+            super::contraction::randomized::leaves(Box::new(shared), options.randomized, &mut rng);
         return contract_fit_from_initial_with_leaves(
             tn_a,
             tn_b,
@@ -2840,6 +2883,7 @@ where
             options,
             tn_c,
             leaves,
+            canonicalize_fn,
             log_norm_fn,
         );
     }
@@ -2850,6 +2894,7 @@ where
         options,
         tn_c,
         Box::new(shared),
+        canonicalize_fn,
         log_norm_fn,
     )
 }
