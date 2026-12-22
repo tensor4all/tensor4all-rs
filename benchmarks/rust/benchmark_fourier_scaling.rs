@@ -51,6 +51,8 @@ mod dense_fft;
 mod method_c;
 #[path = "overlap_error.rs"]
 mod overlap_error;
+#[path = "unpatched.rs"]
+mod unpatched;
 
 const PI: f64 = std::f64::consts::PI;
 /// Level 0 share of the allowance, as in the 2D benchmark.
@@ -753,8 +755,18 @@ fn main() -> Result<()> {
                 policy,
             )
         }
+        [command, model, bits, temperature, eps, rules, threads] if command == "unpatched" => {
+            unpatched::run(
+                model,
+                bits.parse()?,
+                temperature.parse()?,
+                eps.parse()?,
+                rules,
+                threads,
+            )
+        }
         _ => Err(anyhow!(
-            "usage: roundtrip MODEL R T EPS CAP LANES FORWARD_RULE INVERSE_RULE[~TAU][@TOL][,...] FINAL_RULE POLICY | run MODEL R T EPS CAP LANES | method-c MODEL R T EPS CAP LANES WORK_RULE FINAL_RULE (a cap, work, params, cheap, grown, look:LEVELS or level0) cert|half|round|quad"
+            "usage: unpatched MODEL R T EPS RTOL[+SWEEP][/RTOL[+SWEEP]][,...] THREADS[,...] | roundtrip MODEL R T EPS CAP LANES FORWARD_RULE INVERSE_RULE[~TAU][@TOL][,...] FINAL_RULE POLICY | run MODEL R T EPS CAP LANES | method-c MODEL R T EPS CAP LANES WORK_RULE FINAL_RULE (a cap, work, params, cheap, grown, look:LEVELS or level0) cert|half|round|quad"
         )),
     }
 }

@@ -2439,7 +2439,7 @@ fn dump_oracle(
 }
 
 /// The sampled model on the full grid, in row-major natural k order.
-fn model_grid(model: Model, layout: Layout, temperature: f64) -> Vec<Complex64> {
+pub(super) fn model_grid(model: Model, layout: Layout, temperature: f64) -> Vec<Complex64> {
     let size = 1usize << layout.bits;
     (0..1usize << layout.sites())
         .map(|natural| {
@@ -2493,7 +2493,7 @@ fn input_leaves(
 }
 
 /// Normalized inverse DFT over all axes of a row-major array.
-fn idft(values: &mut [Complex64], layout: Layout) {
+pub(super) fn idft(values: &mut [Complex64], layout: Layout) {
     values.iter_mut().for_each(|v| *v = v.conj());
     dft(values, layout);
     values.iter_mut().for_each(|v| *v = v.conj());
