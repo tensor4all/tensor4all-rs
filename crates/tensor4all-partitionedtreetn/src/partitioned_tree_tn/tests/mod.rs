@@ -9,12 +9,14 @@
 
 use super::*;
 use crate::patching::{contract_adaptive, contract_adaptive_selected, BudgetAllocation};
+use crate::subdomain_tree_tn::EXACT_SUMS_BUILT;
 use crate::PatchingOptions;
 use tensor4all_core::{DynIndex, IdxTensor};
 use tensor4all_treetn::TreeTN;
 
 mod certified_disjoint_replace_selected;
 mod exact_unit_bond;
+mod group_sum_by_size;
 mod group_sum_limit;
 mod implicit_identity;
 mod iteration_order;
@@ -157,6 +159,30 @@ fn select(patches: &PartitionedTreeTN, index: &DynIndex, coordinate: usize) -> P
         .cloned()
         .collect();
     PartitionedTreeTN::from_subdomains(kept).unwrap()
+}
+
+/// Keep the patches of `patches` whose `mid` coordinate is not 2, and those
+/// whose `other` coordinate is 2.
+fn without_mid_2(
+    patches: &PartitionedTreeTN,
+    mid: &DynIndex,
+    other: &DynIndex,
+) -> PartitionedTreeTN {
+    let kept = patches
+        .values()
+        .filter(|patch| {
+            patch.projector().get(mid) != Some(2) || patch.projector().get(other) == Some(2)
+        })
+        .cloned()
+        .collect();
+    PartitionedTreeTN::from_subdomains(kept).unwrap()
+}
+
+/// Run `operation` and count the exact sums it builds.
+fn count_sums<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+    EXACT_SUMS_BUILT.with(|count| count.set(0));
+    let result = operation();
+    (result, EXACT_SUMS_BUILT.with(|count| count.get()))
 }
 
 fn dense_difference(left: &SubDomainTreeTN, right: &SubDomainTreeTN) -> f64 {
