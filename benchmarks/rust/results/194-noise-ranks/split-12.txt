@@ -1,0 +1,7 @@
+allowance 0.0001805133047094697
+exact (14, 0.42211948768117546) r norm 53.981
+exact, dropped half set to 0 (14, 0.4221185993115578) r norm 53.980
+exact + noise on the kept half (250, 0.4233699378678824) r norm 53.980
+computed y (250, 0.4233687655037912) r norm 53.979
+noise alone (kept half) (250, 0.03343532359346573) r norm 0.160
+dropped part alone (9, 0.0016462307305589387) r norm 0.254
