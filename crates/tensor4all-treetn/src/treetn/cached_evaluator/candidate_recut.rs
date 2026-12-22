@@ -29,6 +29,21 @@ const CANDIDATE_WARM_OTHER_MAX_KEYS: usize = 1;
 /// directed edges when comparing one-time cache fill against recurring work.
 const CANDIDATE_VOLATILE_WEIGHT_CAP: usize = 256;
 
+/// Last recut edge chosen for a caller split edge, reused on the warm-cut fast
+/// path only when the caller repeats the same undirected split edge.
+#[derive(Clone, Debug)]
+pub(super) struct LastCandidateCut<V> {
+    caller_edge: (V, V),
+    cut_edge: (V, V),
+}
+
+#[cfg(test)]
+impl<V> LastCandidateCut<V> {
+    pub(super) fn caller_edge(&self) -> &(V, V) {
+        &self.caller_edge
+    }
+}
+
 /// Tracks which sites change across `evaluate_candidates_cached` calls so
 /// multi-batch sweeps distinguish stable subtrees (cached once) from volatile
 /// subtrees (recomputed on every batch).
@@ -50,6 +65,11 @@ impl CandidateSiteVolatility {
         }
     }
 
+    /// Inspects a strided sample of at most ~513 candidates per side (always
+    /// including the first and last selected entry) to detect sites that are
+    /// constant within a batch but change across batches. Because this is a
+    /// bounded-cost heuristic used only for cut-edge scoring, an unsampled
+    /// variation can at worst affect cut selection and never scalar accuracy.
     pub(super) fn observe(
         &mut self,
         left: CandidateSide<'_>,
@@ -160,11 +180,15 @@ where
         // warm-cut probe, edge scoring, and evaluation all share the buffer.
         let mut assembled_all: Option<Vec<usize>> = None;
 
-        // Warm-cut fast path: if the previous recut edge still has one side
-        // completely cached and the other side tiny, reuse it without re-scoring.
+        // Warm-cut fast path: if the caller repeats the same split edge and the
+        // previous recut edge still has one side completely cached and the other
+        // side tiny, reuse it without re-scoring.
         if n_entries <= CANDIDATE_RECUT_BLOCK_ENTRIES {
-            if let Some((u, v)) = self.last_candidate_cut.clone() {
-                if !same_undirected(&u, &v, from, to) {
+            if let Some(last) = self.last_candidate_cut.clone() {
+                let (u, v) = last.cut_edge;
+                if same_undirected(&last.caller_edge.0, &last.caller_edge.1, from, to)
+                    && !same_undirected(&u, &v, from, to)
+                {
                     let data = assemble_candidate_points(
                         n_indices,
                         left,
@@ -232,7 +256,10 @@ where
             let Some((u, v)) = self.choose_candidate_cut_edge(from, to, values, n_entries)? else {
                 return Ok(None);
             };
-            self.last_candidate_cut = Some((u.clone(), v.clone()));
+            self.last_candidate_cut = Some(LastCandidateCut {
+                caller_edge: (from.clone(), to.clone()),
+                cut_edge: (u.clone(), v.clone()),
+            });
             let out = self.evaluate_candidates_via_edge_cut(
                 &u,
                 &v,
@@ -268,7 +295,10 @@ where
         let Some((u, v)) = self.choose_candidate_cut_edge(from, to, values, n_entries)? else {
             return Ok(None);
         };
-        self.last_candidate_cut = Some((u.clone(), v.clone()));
+        self.last_candidate_cut = Some(LastCandidateCut {
+            caller_edge: (from.clone(), to.clone()),
+            cut_edge: (u.clone(), v.clone()),
+        });
         let out = self.evaluate_candidates_via_edge_cut(
             &u,
             &v,
@@ -346,6 +376,9 @@ where
                 } else {
                     e.distinct
                 };
+                // `sampled.edges` contains both directed orientations `(u, v)`
+                // and `(v, u)` independently, so each direction tests only the
+                // subtree sites on its own `from` side.
                 let is_volatile = directed_layouts
                     .get(&(u_name.clone(), v_name.clone()))
                     .is_some_and(|layout| {
@@ -620,10 +653,17 @@ where
                 .get_mut(&directed)
                 .ok_or_else(|| anyhow::anyhow!("directed message cache disappeared"))?;
             Self::note_message_cache_use(&mut self.message_cache_order, &directed, cache, epoch);
+            ensure!(
+                cache.bond_dim == bond_dim,
+                "TreeTNCachedEvaluator: cached recut message bond dimension {} does not match edge bond dimension {}",
+                cache.bond_dim,
+                bond_dim
+            );
             for (slot, key) in edge_batch.keys.iter().enumerate() {
                 if let Some(pos) = cache.position(key) {
+                    let col = cache.checked_column(pos)?;
                     let dst = slot * bond_dim;
-                    columns[dst..dst + bond_dim].copy_from_slice(cache.column(pos));
+                    columns[dst..dst + bond_dim].copy_from_slice(col);
                     hit_count += 1;
                 } else {
                     missing_indices.push(slot);

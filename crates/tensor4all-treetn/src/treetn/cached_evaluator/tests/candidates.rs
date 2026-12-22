@@ -1259,3 +1259,85 @@ fn recut_deduplicates_volatile_side_under_small_batch_point_limit() {
         }
     }
 }
+
+#[test]
+fn warm_recut_is_scoped_to_matching_caller_split_edge() {
+    let (tree, physical) = three_chain_comb::<Complex64>();
+    let left_sites_0 = [0usize];
+    let right_sites_0: Vec<usize> = (1..13).collect();
+    let left_candidates_0 = vec![vec![0usize]];
+
+    let mut evaluator = TreeTNCachedEvaluator::new(
+        &tree,
+        &physical,
+        CachedEvaluatorOptions {
+            center: Some(12),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for batch in 0..6usize {
+        let right_candidates: Vec<Vec<usize>> = (0..8usize)
+            .map(|row| {
+                let mut vals = vec![0usize; 12];
+                vals[3 - 1] = row & 1;
+                vals[6 - 1] = (row >> 1) & 1;
+                vals[9 - 1] = (row >> 2) & 1;
+                vals[1 - 1] = batch & 1;
+                vals[4 - 1] = (batch >> 1) & 1;
+                vals[7 - 1] = (batch >> 2) & 1;
+                vals
+            })
+            .collect();
+        let left = CandidateSide {
+            sites: &left_sites_0,
+            candidates: &left_candidates_0,
+        };
+        let right = CandidateSide {
+            sites: &right_sites_0,
+            candidates: &right_candidates,
+        };
+        let values = evaluator
+            .evaluate_candidates_typed::<Complex64>(left, right, CandidateEntries::All)
+            .unwrap();
+        let expected = reference::<Complex64>(&tree, &physical, left, right, &all_pairs(1, 8));
+        assert_close(&values, &expected);
+    }
+
+    let previous_caller = *evaluator
+        .last_candidate_cut
+        .as_ref()
+        .expect("plane sweep should record a recut edge")
+        .caller_edge();
+    assert!(previous_caller == (0, 3) || previous_caller == (3, 0));
+
+    // Switch to a different split edge `(1, 4)` with a single already-cached
+    // point: warm reuse must not keep the `(0, 3)` recut entry.
+    let left_sites_1 = [1usize];
+    let right_sites_1: Vec<usize> = (0..13).filter(|&s| s != 1).collect();
+    let left_candidates_1 = vec![vec![0usize]];
+    let right_candidates_1 = vec![vec![0usize; 12]];
+    let left = CandidateSide {
+        sites: &left_sites_1,
+        candidates: &left_candidates_1,
+    };
+    let right = CandidateSide {
+        sites: &right_sites_1,
+        candidates: &right_candidates_1,
+    };
+    let values = evaluator
+        .evaluate_candidates_typed::<Complex64>(left, right, CandidateEntries::All)
+        .unwrap();
+    let expected = reference::<Complex64>(&tree, &physical, left, right, &all_pairs(1, 1));
+    assert_close(&values, &expected);
+
+    if let Some(last) = evaluator.last_candidate_cut.as_ref() {
+        let edge = last.caller_edge();
+        assert!(
+            *edge == (1, 4) || *edge == (4, 1),
+            "stale caller split {:?} persisted after switching to (1, 4)",
+            edge
+        );
+    }
+}
