@@ -251,10 +251,10 @@ pub(super) fn householder_truncated_svd(
     }
 }
 
-/// Calls of [`householder_truncated_svd`] on this thread, so a test can tell which route ran: both
-/// routes return the same factors up to rounding.
 #[cfg(test)]
 thread_local! {
+    /// Calls of [`householder_truncated_svd`] on this thread, so a test can tell which route ran:
+    /// both routes return the same factors up to rounding.
     pub(super) static HOUSEHOLDER_ROUTE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
