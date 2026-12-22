@@ -20,4 +20,4 @@ for i, (n, b) in enumerate((("height 0 (splitting and joining the Level 0 images
 a[2].set_xticks(range(3), [11, 12, 13]); a[0].set_xticks([11, 12, 13]); a[1].set_xticks([11, 12, 13]); a[0].set_xlim(10.9, 13.35)
 style(a[0], "Whole inverse (T halves per step)", "R", "seconds"); style(a[1], r"Merge work $\Sigma\chi^3$ per input k patch", "R", r"$\Sigma\chi^3$ / patch"); style(a[2], "Cap 32, floor, 3e-4: where the merge time goes", "R", "seconds")
 for q in a: q.legend(frameon=False, fontsize=8, loc="upper left", handlelength=4.5)
-a[0].set_ylim(6, 6000); a[1].set_ylim(1e4, 1.5e7); fig.savefig(D + "/own-floor-scaling.png", dpi=130)
+a[2].set_ylim(0, 95); a[0].set_ylim(6, 6000); a[1].set_ylim(1e4, 1.5e7); fig.savefig(D + "/own-floor-scaling.png", dpi=130)
