@@ -137,6 +137,75 @@ pub fn result_dense<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
         .reduce(|a, b| a.add(&b).unwrap())
         .expect("nonzero output")
 }
+/// Deterministic values uniform in `[-1, 1)` from a 64-bit linear congruential
+/// generator.
+pub fn deterministic_real_values(len: usize, seed: u64) -> Vec<f64> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            2.0 * ((state >> 11) as f64 / (1u64 << 53) as f64) - 1.0
+        })
+        .collect()
+}
+/// [`deterministic_real_values`] taken in (real, imaginary) pairs.
+pub fn deterministic_complex_values(len: usize, seed: u64) -> Vec<Complex64> {
+    deterministic_real_values(2 * len, seed)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[re, im]| Complex64::new(re, im))
+        .collect()
+}
+/// Input patch prefixes of unequal depth that cover every axis: per axis the
+/// leaves `0`, `10`, `110`, ..., `1...1`, combined as a Cartesian product.
+pub fn asym(axes: &[Vec<DynIndex>]) -> Vec<Vec<(DynIndex, usize)>> {
+    let mut prefixes = vec![vec![]];
+    for axis in axes {
+        let mut local = Vec::new();
+        for depth in 1..=axis.len() {
+            let mut key: Vec<_> = axis
+                .iter()
+                .take(depth - 1)
+                .cloned()
+                .map(|s| (s, 1))
+                .collect();
+            key.push((axis[depth - 1].clone(), 0));
+            local.push(key);
+        }
+        local.push(axis.iter().cloned().map(|s| (s, 1)).collect());
+        prefixes = prefixes
+            .iter()
+            .flat_map(|prefix| {
+                local
+                    .iter()
+                    .map(move |key| prefix.iter().chain(key).cloned().collect())
+            })
+            .collect();
+    }
+    prefixes
+}
+/// Disjoint dyadic graded tiling of `[0, 2^R)` around `0 mod 2^R` with
+/// depths `2..=max_depth` (`2 * max_depth` regions, Kraft sum = 1).
+#[cfg(feature = "partitioned")]
+pub fn graded_periodic_regions(
+    max_depth: usize,
+) -> Vec<tensor4all_quanticstransform::OutputRegion> {
+    use tensor4all_quanticstransform::OutputRegion;
+    assert!(max_depth >= 2);
+    let mut regions = Vec::with_capacity(2 * max_depth);
+    for d in 2..max_depth {
+        regions.push(OutputRegion::new(d, 1));
+        regions.push(OutputRegion::new(d, (1usize << d) - 2));
+    }
+    regions.push(OutputRegion::new(max_depth, 0));
+    regions.push(OutputRegion::new(max_depth, 1));
+    regions.push(OutputRegion::new(max_depth, (1usize << max_depth) - 2));
+    regions.push(OutputRegion::new(max_depth, (1usize << max_depth) - 1));
+    regions
+}
 #[cfg(feature = "partitioned")]
 pub fn partition<V: Clone + Hash + Eq + Ord + Send + Sync + Debug>(
     tree: &TreeTN<IdxTensor, V>,

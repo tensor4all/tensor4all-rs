@@ -36,32 +36,6 @@ use tensor4all_treetn::{
     RestructureOptions, SiteIndexNetwork, TreeTN,
 };
 
-fn asym(axes: &[Vec<DynIndex>]) -> Vec<Vec<(DynIndex, usize)>> {
-    let mut prefixes = vec![vec![]];
-    for axis in axes {
-        let mut local = Vec::new();
-        for depth in 1..=axis.len() {
-            let mut key: Vec<_> = axis
-                .iter()
-                .take(depth - 1)
-                .cloned()
-                .map(|s| (s, 1))
-                .collect();
-            key.push((axis[depth - 1].clone(), 0));
-            local.push(key);
-        }
-        local.push(axis.iter().cloned().map(|s| (s, 1)).collect());
-        prefixes = prefixes
-            .iter()
-            .flat_map(|prefix| {
-                local
-                    .iter()
-                    .map(move |key| prefix.iter().chain(key).cloned().collect())
-            })
-            .collect();
-    }
-    prefixes
-}
 fn logical_layout(sites: &[DynIndex], axes: &[Vec<DynIndex>]) -> Vec<Option<AxisBit>> {
     sites
         .iter()
@@ -2279,18 +2253,6 @@ fn patched_fourier_transform_uniform_separable_triangular_spectator_filter() {
             "lane parity mismatch for n_lanes={n_lanes}"
         );
     }
-}
-
-fn deterministic_complex_values(len: usize, seed: u64) -> Vec<Complex64> {
-    let mut state = seed;
-    let mut next = || {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
-        2.0 * bits - 1.0
-    };
-    (0..len).map(|_| Complex64::new(next(), next())).collect()
 }
 
 fn build_partitioned_chain(
