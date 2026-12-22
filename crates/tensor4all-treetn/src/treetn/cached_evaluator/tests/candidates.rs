@@ -1312,12 +1312,22 @@ fn warm_recut_is_scoped_to_matching_caller_split_edge() {
         .caller_edge();
     assert!(previous_caller == (0, 3) || previous_caller == (3, 0));
 
-    // Switch to a different split edge `(1, 4)` with a single already-cached
-    // point: warm reuse must not keep the `(0, 3)` recut entry.
-    let left_sites_1 = [1usize];
-    let right_sites_1: Vec<usize> = (0..13).filter(|&s| s != 1).collect();
-    let left_candidates_1 = vec![vec![0usize]];
-    let right_candidates_1 = vec![vec![0usize; 12]];
+    // Switch to the split edge `(3, 6)`, repeating points of the last batch
+    // so that the `(0, 3)` recut is warm: it must not be reused, and a cut must
+    // be recorded for the new caller edge.
+    let left_sites_1 = [0usize, 3];
+    let right_sites_1: Vec<usize> = (0..13).filter(|&s| s != 0 && s != 3).collect();
+    let left_candidates_1 = vec![vec![0usize, 0]];
+    let right_candidates_1: Vec<Vec<usize>> = (0..4usize)
+        .map(|row| {
+            let mut vals = vec![0usize; 11];
+            vals[6 - 2] = row & 1;
+            vals[9 - 2] = (row >> 1) & 1;
+            vals[1 - 1] = 1;
+            vals[7 - 2] = 1;
+            vals
+        })
+        .collect();
     let left = CandidateSide {
         sites: &left_sites_1,
         candidates: &left_candidates_1,
@@ -1329,15 +1339,16 @@ fn warm_recut_is_scoped_to_matching_caller_split_edge() {
     let values = evaluator
         .evaluate_candidates_typed::<Complex64>(left, right, CandidateEntries::All)
         .unwrap();
-    let expected = reference::<Complex64>(&tree, &physical, left, right, &all_pairs(1, 1));
+    let expected = reference::<Complex64>(&tree, &physical, left, right, &all_pairs(1, 4));
     assert_close(&values, &expected);
 
-    if let Some(last) = evaluator.last_candidate_cut.as_ref() {
-        let edge = last.caller_edge();
-        assert!(
-            *edge == (1, 4) || *edge == (4, 1),
-            "stale caller split {:?} persisted after switching to (1, 4)",
-            edge
-        );
-    }
+    let edge = *evaluator
+        .last_candidate_cut
+        .as_ref()
+        .expect("the (3, 6) request should record a recut edge")
+        .caller_edge();
+    assert!(
+        edge == (3, 6) || edge == (6, 3),
+        "stale caller split {edge:?} persisted after switching to (3, 6)"
+    );
 }

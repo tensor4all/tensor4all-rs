@@ -351,6 +351,7 @@ where
             .collect();
 
         let cache_budget = self.options.message_cache_max_bytes;
+        // `w_volatile` charges cross-batch-volatile work as recurring: 1 + 8 per volatile batch, capped.
         let w_volatile = if cache_budget == 0 || self.candidate_volatility.volatile_batches == 0 {
             1.0
         } else {
@@ -369,6 +370,7 @@ where
             .map(|e| {
                 let u_name = &names[e.from];
                 let v_name = &names[e.to];
+                // A sample that is at least 0.9 distinct is taken to keep growing, so scale it up.
                 let distinct = if sample_len == n_entries {
                     e.distinct
                 } else if e.distinct >= 0.9 * sample_len as f64 {
