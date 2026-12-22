@@ -199,6 +199,7 @@ use super::TreeTN;
 use crate::interpolation::Parallelism;
 use rayon::prelude::*;
 
+mod candidate_recut;
 mod candidates;
 mod centre_choice;
 pub use candidates::{CandidateEntries, CandidateInputError, CandidateSide};
@@ -1445,7 +1446,7 @@ where
     prepared_branch_slices_f64: PreparedBranchSliceCache<V, f64>,
     prepared_branch_slices_c64: PreparedBranchSliceCache<V, Complex64>,
     raw_messages: bool,
-    candidate_volatility: candidates::CandidateSiteVolatility,
+    candidate_volatility: candidate_recut::CandidateSiteVolatility,
     last_candidate_cut: Option<(V, V)>,
 }
 
@@ -1616,7 +1617,7 @@ where
                 std::mem::size_of::<Complex64>(),
             )),
             raw_messages: false,
-            candidate_volatility: candidates::CandidateSiteVolatility::new(
+            candidate_volatility: candidate_recut::CandidateSiteVolatility::new(
                 plan.inner.layout.n_indices,
             ),
             last_candidate_cut: None,
