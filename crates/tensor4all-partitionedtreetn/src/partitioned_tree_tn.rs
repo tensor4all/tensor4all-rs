@@ -145,6 +145,10 @@ use tensor4all_treetn::{
 /// - Under [`GroupSum::FitWithPairwiseSeed`], a truncated pairwise reduction
 ///   builds the seed and variational fit sweeps refine it against all original
 ///   contributions using the cutoff and `max_bond_dim` of `contraction`.
+/// - Under [`GroupSum::ExactUpTo`], each group is summed by its number of
+///   contributions: exactly, as under [`GroupSum::Exact`], when it has at
+///   most `max_terms`, and with the [`ApproximateGroupSum`] method `beyond`
+///   when it has more.
 ///
 /// Before building any group sum, every group of two or more contributions is
 /// checked against `group_sum_limit_bytes`. A single contribution is returned
@@ -222,6 +226,8 @@ pub struct PartitionedContractionOptions {
     ///   exceeds the limit is refused with
     ///   [`PartitionedTreeTNError::GroupSumLimit`] rather than falling back to
     ///   an exact sum.
+    /// - Under [`GroupSum::ExactUpTo`], each group is checked as under the
+    ///   method its number of contributions selects.
     ///
     /// The limit bounds the built sum, not peak memory. With a
     /// [`SumEngine::NaryWithin`] limit at or above this one, every sum within
@@ -251,6 +257,11 @@ pub struct PartitionedContractionOptions {
 /// - [`Self::FitWithPairwiseSeed`] builds a truncated pairwise seed and refines
 ///   it against all original contributions with variational sweeps; it is the
 ///   recommended approximate path when summing many contributions.
+/// - [`Self::ExactUpTo`] sums groups of at most `max_terms` contributions as
+///   [`Self::Exact`] does and larger groups with an [`ApproximateGroupSum`],
+///   so the bond of a sum built before truncation stays bounded by the
+///   contributions of at most `max_terms` terms, or by the approximate
+///   method's bound.
 ///
 /// # Examples
 ///
@@ -292,6 +303,107 @@ pub enum GroupSum {
         /// [`Self::fit_with_pairwise_seed`]).
         sweeps: usize,
     },
+    /// Exact sum, as [`Self::Exact`], for a group of at most `max_terms`
+    /// contributions; the approximate sum `beyond` for a larger group.
+    ///
+    /// The choice is made for each output projector of one call. A
+    /// `max_terms` below two sends every summed group to `beyond`. Like
+    /// [`Self::Pairwise`] and [`Self::FitWithPairwiseSeed`], this variant
+    /// requires a relative SVD policy, and uniform merge-refine refuses it.
+    ExactUpTo {
+        /// Largest number of contributions summed exactly.
+        max_terms: usize,
+        /// Engine of the exact sums.
+        engine: SumEngine,
+        /// Sum of a group with more than `max_terms` contributions.
+        beyond: ApproximateGroupSum,
+    },
+}
+
+/// An approximate group sum: the sum [`GroupSum::ExactUpTo`] uses for a group
+/// with more than `max_terms` contributions.
+///
+/// Its variants sum as the [`GroupSum`] variants of the same name.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_partitionedtreetn::{ApproximateGroupSum, GroupSum, PairwiseSumOrder};
+///
+/// let fit = ApproximateGroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Balanced);
+/// assert_eq!(
+///     GroupSum::from(fit),
+///     GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Balanced)
+/// );
+/// let pairwise = ApproximateGroupSum::Pairwise {
+///     order: PairwiseSumOrder::Sequential,
+/// };
+/// assert_eq!(
+///     GroupSum::from(pairwise),
+///     GroupSum::Pairwise {
+///         order: PairwiseSumOrder::Sequential,
+///     }
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApproximateGroupSum {
+    /// As [`GroupSum::Pairwise`].
+    Pairwise {
+        /// Reduction order (`Sequential` or `Balanced`).
+        order: tensor4all_treetn::PairwiseSumOrder,
+    },
+    /// As [`GroupSum::FitWithPairwiseSeed`].
+    FitWithPairwiseSeed {
+        /// Reduction order for the initial pairwise seed.
+        order: tensor4all_treetn::PairwiseSumOrder,
+        /// Number of full fit sweeps (default: `1` via
+        /// [`Self::fit_with_pairwise_seed`]).
+        sweeps: usize,
+    },
+}
+
+impl ApproximateGroupSum {
+    /// Pairwise seed in `order` followed by one variational fit sweep
+    /// (`sweeps = 1`), as [`GroupSum::fit_with_pairwise_seed`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_partitionedtreetn::{ApproximateGroupSum, PairwiseSumOrder};
+    ///
+    /// assert_eq!(
+    ///     ApproximateGroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential),
+    ///     ApproximateGroupSum::FitWithPairwiseSeed {
+    ///         order: PairwiseSumOrder::Sequential,
+    ///         sweeps: 1,
+    ///     }
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn fit_with_pairwise_seed(order: tensor4all_treetn::PairwiseSumOrder) -> Self {
+        Self::FitWithPairwiseSeed { order, sweeps: 1 }
+    }
+}
+
+impl From<ApproximateGroupSum> for GroupSum {
+    fn from(approximate: ApproximateGroupSum) -> Self {
+        match approximate {
+            ApproximateGroupSum::Pairwise { order } => Self::Pairwise { order },
+            ApproximateGroupSum::FitWithPairwiseSeed { order, sweeps } => {
+                Self::FitWithPairwiseSeed { order, sweeps }
+            }
+        }
+    }
+}
+
+/// The sum of one group: [`GroupSum`] resolved for the group's number of
+/// contributions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupSumMethod {
+    /// Exact sum with this engine, then one truncation.
+    Exact(SumEngine),
+    /// Approximate sum.
+    Approximate(ApproximateGroupSum),
 }
 
 impl Default for GroupSum {
@@ -326,6 +438,62 @@ impl GroupSum {
     #[must_use]
     pub const fn fit_with_pairwise_seed(order: tensor4all_treetn::PairwiseSumOrder) -> Self {
         Self::FitWithPairwiseSeed { order, sweeps: 1 }
+    }
+
+    /// Exact sum with [`SumEngine::Binary`] for a group of at most
+    /// `max_terms` contributions; `beyond` for a larger group.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_partitionedtreetn::{
+    ///     ApproximateGroupSum, GroupSum, PairwiseSumOrder, SumEngine,
+    /// };
+    ///
+    /// let beyond = ApproximateGroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Balanced);
+    /// assert_eq!(
+    ///     GroupSum::exact_up_to(4, beyond),
+    ///     GroupSum::ExactUpTo {
+    ///         max_terms: 4,
+    ///         engine: SumEngine::Binary,
+    ///         beyond,
+    ///     }
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn exact_up_to(max_terms: usize, beyond: ApproximateGroupSum) -> Self {
+        Self::ExactUpTo {
+            max_terms,
+            engine: SumEngine::Binary,
+            beyond,
+        }
+    }
+
+    /// The sum of a group of `terms` contributions.
+    pub(crate) fn method_for(self, terms: usize) -> GroupSumMethod {
+        match self {
+            Self::Exact(engine) => GroupSumMethod::Exact(engine),
+            Self::Pairwise { order } => {
+                GroupSumMethod::Approximate(ApproximateGroupSum::Pairwise { order })
+            }
+            Self::FitWithPairwiseSeed { order, sweeps } => {
+                GroupSumMethod::Approximate(ApproximateGroupSum::FitWithPairwiseSeed {
+                    order,
+                    sweeps,
+                })
+            }
+            Self::ExactUpTo {
+                max_terms,
+                engine,
+                beyond,
+            } => {
+                if terms <= max_terms {
+                    GroupSumMethod::Exact(engine)
+                } else {
+                    GroupSumMethod::Approximate(beyond)
+                }
+            }
+        }
     }
 }
 

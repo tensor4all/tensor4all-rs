@@ -110,7 +110,10 @@ fn exact_up_to_resolves_each_group_by_its_number_of_contributions() {
             ))
         );
     }
-    assert_eq!(GroupSum::from(beyond), GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential));
+    assert_eq!(
+        GroupSum::from(beyond),
+        GroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential)
+    );
 }
 
 #[test]

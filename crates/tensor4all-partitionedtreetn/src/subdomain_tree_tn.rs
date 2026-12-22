@@ -8,7 +8,7 @@ use std::hash::Hash;
 pub(crate) mod implicit_identity;
 
 use crate::error::{PartitionedTreeTNError, Result};
-use crate::partitioned_tree_tn::GroupSum;
+use crate::partitioned_tree_tn::{ApproximateGroupSum, GroupSum, GroupSumMethod};
 use crate::projector::Projector;
 use tensor4all_core::{
     default_svd_truncation_policy, validate_svd_truncation_options, AnyScalar, DynIndex, IdxTensor,
@@ -984,11 +984,11 @@ where
             return Ok(());
         }
         Self::validate_sum_terms(terms)?;
-        match (group_sum, contraction.max_bond_dim) {
-            (GroupSum::Exact(_), _) | (_, None) => {
+        match (group_sum.method_for(terms.len()), contraction.max_bond_dim) {
+            (GroupSumMethod::Exact(_), _) | (_, None) => {
                 Self::check_sum_size(terms, limit_bytes, operation)
             }
-            (GroupSum::Pairwise { .. } | GroupSum::FitWithPairwiseSeed { .. }, Some(cap)) => {
+            (GroupSumMethod::Approximate(_), Some(cap)) => {
                 if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
                     return Self::check_sum_size(terms, limit_bytes, operation);
                 }
@@ -1047,8 +1047,8 @@ where
         Ok(())
     }
 
-    /// Sum validated `terms` using `group_sum` and `contraction`'s truncation
-    /// settings (serial path).
+    /// Sum validated `terms` using `group_sum`, resolved for their number, and
+    /// `contraction`'s truncation settings (serial path).
     pub(crate) fn sum_group_checked(
         terms: &[&Self],
         center: &V,
@@ -1056,13 +1056,13 @@ where
         contraction: &ContractionOptions,
     ) -> Result<Self> {
         let truncation = Self::group_sum_truncation(contraction);
-        match group_sum {
-            GroupSum::Exact(engine) => {
+        match group_sum.method_for(terms.len()) {
+            GroupSumMethod::Exact(engine) => {
                 let mut combined = Self::exact_sum_checked(terms, engine)?;
                 combined.truncate(center, truncation)?;
                 Ok(combined)
             }
-            GroupSum::Pairwise { order } => {
+            GroupSumMethod::Approximate(ApproximateGroupSum::Pairwise { order }) => {
                 let first = terms.first().ok_or(PartitionedTreeTNError::Empty)?;
                 if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
                     let mut combined = Self::exact_sum_checked(terms, SumEngine::Binary)?;
@@ -1077,7 +1077,10 @@ where
                 let masked = rebuild_masked_tree(&network, &first.projector)?;
                 Self::from_masked_data(masked, first.projector.clone(), first.budget_squared)
             }
-            GroupSum::FitWithPairwiseSeed { order, sweeps } => {
+            GroupSumMethod::Approximate(ApproximateGroupSum::FitWithPairwiseSeed {
+                order,
+                sweeps,
+            }) => {
                 let first = terms.first().ok_or(PartitionedTreeTNError::Empty)?;
                 if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
                     let mut combined = Self::exact_sum_checked(terms, SumEngine::Binary)?;
@@ -1109,13 +1112,13 @@ where
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     ) -> Result<Self> {
         let truncation = Self::group_sum_truncation(contraction);
-        match group_sum {
-            GroupSum::Exact(engine) => {
+        match group_sum.method_for(terms.len()) {
+            GroupSumMethod::Exact(engine) => {
                 let mut combined = Self::exact_sum_checked_on_session(terms, engine, session)?;
                 combined.truncate_on_session(center, truncation, session)?;
                 Ok(combined)
             }
-            GroupSum::Pairwise { order } => {
+            GroupSumMethod::Approximate(ApproximateGroupSum::Pairwise { order }) => {
                 let first = terms.first().ok_or(PartitionedTreeTNError::Empty)?;
                 if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
                     let mut combined =
@@ -1131,7 +1134,10 @@ where
                 let masked = rebuild_masked_tree_on_session(&network, &first.projector, session)?;
                 Self::from_masked_data(masked, first.projector.clone(), first.budget_squared)
             }
-            GroupSum::FitWithPairwiseSeed { order, sweeps } => {
+            GroupSumMethod::Approximate(ApproximateGroupSum::FitWithPairwiseSeed {
+                order,
+                sweeps,
+            }) => {
                 let first = terms.first().ok_or(PartitionedTreeTNError::Empty)?;
                 if terms.iter().any(|t| t.has_implicit_identity_nodes()) {
                     let mut combined =
@@ -1264,7 +1270,7 @@ where
         if policy.scale == ThresholdScale::Absolute {
             return Err(PartitionedTreeTNError::InvalidOptions {
                 operation: "contract",
-                reason: "approximate GroupSum (Pairwise / FitWithPairwiseSeed) requires a relative SvdTruncationPolicy; absolute threshold scaling is not supported",
+                reason: "approximate GroupSum (Pairwise / FitWithPairwiseSeed / ExactUpTo) requires a relative SvdTruncationPolicy; absolute threshold scaling is not supported",
             });
         }
         let cutoff = match policy.measure {
@@ -2383,7 +2389,7 @@ pub(crate) fn validate_group_sum_options(
         if policy.scale == ThresholdScale::Absolute {
             return Err(PartitionedTreeTNError::InvalidOptions {
                 operation: "contract",
-                reason: "approximate GroupSum (Pairwise / FitWithPairwiseSeed) requires a relative SvdTruncationPolicy; absolute threshold scaling is not supported",
+                reason: "approximate GroupSum (Pairwise / FitWithPairwiseSeed / ExactUpTo) requires a relative SvdTruncationPolicy; absolute threshold scaling is not supported",
             });
         }
     }

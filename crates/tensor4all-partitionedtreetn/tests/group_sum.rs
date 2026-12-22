@@ -4,8 +4,8 @@
 use num_complex::Complex64;
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike, SvdTruncationPolicy};
 use tensor4all_partitionedtreetn::{
-    ApproximateGroupSum, GroupSum, PairwiseSumOrder, PartitionedContractionOptions, PartitionedTreeTN,
-    PartitionedTreeTNError, Projector, SubDomainTreeTN,
+    ApproximateGroupSum, GroupSum, PairwiseSumOrder, PartitionedContractionOptions,
+    PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
 use tensor4all_treetn::{contraction::ContractionOptions, SumEngine, TreeTN};
 
