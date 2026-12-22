@@ -196,7 +196,9 @@ pub(super) fn gather_rows<T: Copy>(
     rows: usize,
     row_indices: &[usize],
 ) -> Result<Vec<T>, SvdError> {
-    if row_indices.iter().any(|&row| row >= rows) || (rows > 0 && values.len() % rows != 0) {
+    if row_indices.iter().any(|&row| row >= rows)
+        || (rows > 0 && !values.len().is_multiple_of(rows))
+    {
         return Err(SvdError::ComputationError(anyhow::anyhow!(
             "SVD rows {row_indices:?} do not fit a matrix of {rows} rows and {} values",
             values.len()
