@@ -149,6 +149,7 @@ struct Stats {
     max_bond: usize,
     transient: usize,
     params: usize,
+    squares: f64,
     cubes: f64,
     splits: usize,
     error: f64,
@@ -176,6 +177,7 @@ impl Stats {
         self.max_bond = self.max_bond.max(other.max_bond);
         self.transient = self.transient.max(other.transient);
         self.params += other.params;
+        self.squares += other.squares;
         self.cubes += other.cubes;
         self.splits += other.splits;
         self.error += other.error;
@@ -522,6 +524,7 @@ impl Node<'_, '_> {
                 self.stats.active += 1;
                 self.stats.max_bond = self.stats.max_bond.max(bond);
                 self.stats.params += parameters(value);
+                self.stats.squares += (bond as f64).powi(2);
                 self.stats.cubes += (bond as f64).powi(3);
             }
             RTree::Split(_, children) => children.iter().for_each(|c| self.tally(c)),
@@ -661,6 +664,7 @@ impl Node<'_, '_> {
                 self.stats.active += 1;
                 self.stats.max_bond = self.stats.max_bond.max(bond);
                 self.stats.params += parameters(value);
+                self.stats.squares += (bond as f64).powi(2);
                 self.stats.cubes += (bond as f64).powi(3);
             }
             return Ok(RTree::Leaf(value));
@@ -1212,6 +1216,8 @@ struct Settings {
     /// Give each of the N Level 0 terms a share 1/√N of the Level 0 allowance
     /// instead of 1/N, and add their errors in quadrature.
     level0_quadrature: bool,
+    /// Never split a Level 0 image; the cap applies to merged boxes only.
+    whole_level0: bool,
     /// Split the result once more, down to this bond; see [`final_split`].
     final_split: Option<usize>,
 }
@@ -1271,6 +1277,7 @@ impl Settings {
             last_axis_first: false,
             budget: None,
             level0_quadrature: false,
+            whole_level0: false,
             final_split: None,
         })
     }
@@ -1294,7 +1301,7 @@ impl Settings {
     /// `+g` splits only along the original k tree, `+bSHARE` puts a floor under
     /// the node budgets ([`NodeBudget::Floor`]) from `input_error`, the absolute
     /// error of the r input, `+n` divides the Level 0 allowance by √N instead of
-    /// N, `+sCAP` splits the final result once more, down to bond CAP.
+    /// N, `+u` keeps every Level 0 image in one box, `+sCAP` splits the final result once more, down to bond CAP.
     /// `JOIN_SHARE` (default 0)
     /// is the share of every node budget kept for joins, with or without `+j`.
     fn inverse(&self, rule: &str, input_error: f64) -> Result<Self> {
@@ -1312,13 +1319,14 @@ impl Settings {
                 "y" => settings.last_axis_first = true,
                 "g" => settings.guided = true,
                 "n" => settings.level0_quadrature = true,
+                "u" => settings.whole_level0 = true,
                 other if other.starts_with('s') => {
                     settings.final_split = Some(other[1..].parse()?);
                 }
                 other => {
                     let share = other.strip_prefix('b').with_context(|| {
                         format!(
-                            "unknown inverse flag +{other}; use +j, +a, +y, +o, +g, +n, +bSHARE, +sCAP or +f"
+                            "unknown inverse flag +{other}; use +j, +a, +y, +o, +g, +n, +u, +bSHARE, +sCAP or +f"
                         )
                     })?;
                     ensure!(self.power.is_none(), "+b needs the policy quad");
@@ -1635,7 +1643,9 @@ fn transform_tree(
                                     .take()
                                     .context("job taken twice")?;
                                 let start = Instant::now();
-                                let rule = if job.prefix.is_empty() && !finish {
+                                let rule = if height == 0 && settings.whole_level0 {
+                                    Rule::Cap(usize::MAX)
+                                } else if job.prefix.is_empty() && !finish {
                                     last
                                 } else {
                                     work
@@ -1893,7 +1903,7 @@ fn transform_tree(
         "root_bond_before_finish": rows[rows.len() - 1].1.max_bond,
         "boxes": sum.active,
         "active_per_leaf": sum.active as f64 / leaves.len() as f64,
-        "bond_cube_sum": sum.cubes,
+        "bond_square_sum": sum.squares, "bond_cube_sum": sum.cubes,
         "bond_cube_sum_per_leaf": sum.cubes / leaves.len() as f64,
         "params": sum.params,
         "round_budget": quadrature * norm, "level0_quadrature": settings.level0_quadrature,
@@ -1916,7 +1926,7 @@ fn transform_tree(
         "rounds": rows.iter().zip(&live_rows).map(|((height, s, seconds), live)| json!({
             "live_boxes": live.0, "live_params": live.1,
             "height": height, "nodes": s.nodes, "active": s.active, "max_bond": s.max_bond,
-            "transient": s.transient, "params": s.params, "bond_cube_sum": s.cubes,
+            "transient": s.transient, "params": s.params, "bond_square_sum": s.squares, "bond_cube_sum": s.cubes,
             "splits": s.splits, "seconds": seconds, "node_seconds": s.node_seconds,
             "kept_bond": s.kept_bond, "join_tries": s.join_tries, "joins": s.joins, "axis_joins": s.axis_joins,
             "joined_before": s.joined_before, "resplit": s.resplit,
