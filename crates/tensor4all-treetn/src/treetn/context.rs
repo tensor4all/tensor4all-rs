@@ -20,7 +20,8 @@ where
     /// Every tensor is re-published through
     /// [`TensorConstructionLike::adopt_into`](tensor4all_core::TensorConstructionLike::adopt_into)
     /// with the same index objects, so the topology, the site space and every
-    /// bond rank are unchanged. The context-scoped truncation entry
+    /// bond rank are unchanged, and so is the recorded canonical form. The
+    /// context-scoped truncation entry
     /// ([`TreeTN::truncate_in`](crate::TreeTN::truncate_in)) calls this itself,
     /// so a caller-side rebuild is not needed there.
     ///
@@ -31,7 +32,8 @@ where
     /// that refuses the publication, or a tensor whose eager runtime already
     /// belongs to a *different* execution context. Such a tensor cannot be
     /// re-bound without a readback and re-publish, i.e. a copy, so it is an
-    /// error rather than a silent copy; build it in `context` instead.
+    /// error rather than a silent copy; build it in `context` instead. On error
+    /// the network is unchanged.
     ///
     /// # Examples
     ///
@@ -72,14 +74,21 @@ where
         &mut self,
         context: &tensor4all_tensorbackend::ExecutionContext,
     ) -> Result<(), TreeTNOperationError> {
+        // Adopt every tensor before replacing any, so that a failure leaves the
+        // network unchanged.
+        let mut adopted = Vec::with_capacity(self.node_count());
         for node in self.node_indices() {
-            let Some(slot) = self.tensor_mut(node) else {
+            let Some(tensor) = self.tensor(node) else {
                 continue;
             };
-            let adopted = slot.adopt_into(context).with_context(|| {
+            let tensor = tensor.adopt_into(context).with_context(|| {
                 format!("adopt_into_in: failed to adopt the tensor at node {node:?}")
             })?;
-            *slot = adopted;
+            adopted.push((node, tensor));
+        }
+        for (node, tensor) in adopted {
+            // The values and indices are the same, so an isometry stays one.
+            self.replace_tensor_preserving_gauge(node, tensor)?;
         }
         Ok(())
     }
