@@ -14,8 +14,9 @@
 //! operator input indices from `get_input_mapping()`. The result then carries
 //! the operator output indices.
 //!
-//! Fourier constructors are available with any supported CPU provider. Enable
-//! `partitioned` for patched Fourier transforms, and disable default features
+//! Fourier and cosine constructors are available with any supported CPU
+//! provider. Enable `partitioned` for patched Fourier transforms and the
+//! patched uniform cosine transform of real `f64` states, and disable default features
 //! and select a provider explicitly to build without SimpleTT.
 //!
 //! ## Available Transformations
@@ -91,6 +92,8 @@ mod fourier;
 mod layout;
 mod multiaxis_fourier;
 #[cfg(feature = "partitioned")]
+mod patched_cosine;
+#[cfg(feature = "partitioned")]
 mod patched_fourier;
 #[cfg(feature = "simplett-transforms")]
 mod phase_rotation;
@@ -132,6 +135,10 @@ pub use layout::{
 };
 pub use multiaxis_fourier::{
     quantics_cosine_operator_multiaxis, quantics_fourier_operator_multiaxis,
+};
+#[cfg(feature = "partitioned")]
+pub use patched_cosine::{
+    patched_cosine_transform_uniform, patched_cosine_transform_uniform_on_lanes,
 };
 #[cfg(feature = "partitioned")]
 pub use patched_fourier::{
