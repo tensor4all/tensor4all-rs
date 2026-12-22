@@ -247,9 +247,10 @@ const CANDIDATE_RECUT_SAMPLE_CAP: usize = 2_048;
 /// Require a clear cost win before switching away from the caller's edge.
 const CANDIDATE_RECUT_HYSTERESIS: f64 = 0.75;
 
-/// Warm-cut fast path: reuse the last chosen cut without re-scoring when one
-/// side is 100% cached and the other has at most this many distinct keys.
-const CANDIDATE_WARM_OTHER_MAX_KEYS: usize = 4;
+/// Warm-cut fast path: reuse the last chosen cut without re-scoring when both
+/// sides are 100% cached or one side is 100% cached and the other has only a
+/// single distinct key (the minimum possible for a volatile side).
+const CANDIDATE_WARM_OTHER_MAX_KEYS: usize = 1;
 
 /// Upper bound on the ski-rental multiplier applied to cross-batch-volatile
 /// directed edges when comparing one-time cache fill against recurring work.
@@ -302,7 +303,11 @@ impl CandidateSiteVolatility {
                     }
                     pos += step;
                 }
-                if constant && side.candidates[*selected.last().unwrap()][local_idx] != expected {
+                if constant
+                    && selected
+                        .last()
+                        .is_some_and(|&last| side.candidates[last][local_idx] != expected)
+                {
                     constant = false;
                 }
                 if constant {
@@ -316,14 +321,19 @@ impl CandidateSiteVolatility {
             return;
         }
         let mut changed = false;
-        for site in 0..n_indices {
-            if let Some(prev) = self.prev_constant[site] {
-                if cur_constant[site] != Some(prev) {
-                    self.volatile_sites[site] = true;
+        for ((prev_slot, volatile_slot), cur) in self
+            .prev_constant
+            .iter_mut()
+            .zip(&mut self.volatile_sites)
+            .zip(cur_constant)
+        {
+            if let Some(prev) = *prev_slot {
+                if cur != Some(prev) {
+                    *volatile_slot = true;
                     changed = true;
                 }
             }
-            self.prev_constant[site] = cur_constant[site];
+            *prev_slot = cur;
         }
         if changed {
             self.volatile_batches = self.volatile_batches.saturating_add(1);
@@ -956,8 +966,7 @@ where
         }
 
         let n_indices = self.layout().n_indices;
-        let same_undirected =
-            |a: &V, b: &V, c: &V, d: &V| (a == c && b == d) || (a == d && b == c);
+        let same_undirected = |a: &V, b: &V, c: &V, d: &V| (a == c && b == d) || (a == d && b == c);
 
         // Assemble once when the whole request fits a single recut block so the
         // warm-cut probe, edge scoring, and evaluation all share the buffer.
@@ -982,18 +991,20 @@ where
                         ColMajorArrayRef::new(&data, &shape).map_err(anyhow::Error::from)?;
                     let u_batch = self.build_directed_assignment_batch(&u, &v, values)?;
                     let v_batch = self.build_directed_assignment_batch(&v, &u, values)?;
-                    let u_warm = self.message_caches.get(&(u.clone(), v.clone())).is_some_and(
-                        |cache| {
+                    let u_warm = self
+                        .message_caches
+                        .get(&(u.clone(), v.clone()))
+                        .is_some_and(|cache| {
                             cache.key_count() > 0
                                 && u_batch.keys.iter().all(|key| cache.contains(key))
-                        },
-                    );
-                    let v_warm = self.message_caches.get(&(v.clone(), u.clone())).is_some_and(
-                        |cache| {
+                        });
+                    let v_warm = self
+                        .message_caches
+                        .get(&(v.clone(), u.clone()))
+                        .is_some_and(|cache| {
                             cache.key_count() > 0
                                 && v_batch.keys.iter().all(|key| cache.contains(key))
-                        },
-                    );
+                        });
                     let fast_reuse = (u_warm && v_warm)
                         || (u_warm && v_batch.keys.len() <= CANDIDATE_WARM_OTHER_MAX_KEYS)
                         || (v_warm && u_batch.keys.len() <= CANDIDATE_WARM_OTHER_MAX_KEYS);
@@ -1015,7 +1026,7 @@ where
         }
 
         // Build the sample points used by the edge-cut cost model.
-        let (sample_data, sample_len) = if n_entries <= CANDIDATE_RECUT_BLOCK_ENTRIES {
+        if n_entries <= CANDIDATE_RECUT_BLOCK_ENTRIES {
             let data = match assembled_all.take() {
                 Some(data) => data,
                 None => assemble_candidate_points(
@@ -1028,23 +1039,7 @@ where
                     0..n_entries,
                 ),
             };
-            assembled_all = Some(data);
-            (assembled_all.as_deref().unwrap(), n_entries)
-        } else {
-            // Strided sample across the full request, bounded by CANDIDATE_RECUT_SAMPLE_CAP.
-            let step = n_entries.div_ceil(CANDIDATE_RECUT_SAMPLE_CAP);
-            let sample_indices: Vec<usize> = (0..n_entries).step_by(step).collect();
-            let sample_len = sample_indices.len();
-            let data = assemble_candidate_points_indexed(
-                n_indices,
-                left,
-                right,
-                left_selected,
-                right_selected,
-                request,
-                &sample_indices,
-            );
-            let shape = [n_indices, sample_len];
+            let shape = [n_indices, n_entries];
             let values = ColMajorArrayRef::new(&data, &shape).map_err(anyhow::Error::from)?;
             let Some((u, v)) = self.choose_candidate_cut_edge(from, to, values, n_entries)? else {
                 return Ok(None);
@@ -1059,16 +1054,29 @@ where
                 right_selected,
                 request,
                 n_entries,
-                None,
+                Some(data),
                 kind,
                 parallelism,
                 route,
             )?;
             return Ok(Some(out));
-        };
+        }
 
+        // Strided sample across the full request, bounded by CANDIDATE_RECUT_SAMPLE_CAP.
+        let step = n_entries.div_ceil(CANDIDATE_RECUT_SAMPLE_CAP);
+        let sample_iter = (0..n_entries).step_by(step);
+        let sample_len = sample_iter.len();
+        let data = assemble_candidate_points(
+            n_indices,
+            left,
+            right,
+            left_selected,
+            right_selected,
+            request,
+            sample_iter,
+        );
         let shape = [n_indices, sample_len];
-        let values = ColMajorArrayRef::new(sample_data, &shape).map_err(anyhow::Error::from)?;
+        let values = ColMajorArrayRef::new(&data, &shape).map_err(anyhow::Error::from)?;
         let Some((u, v)) = self.choose_candidate_cut_edge(from, to, values, n_entries)? else {
             return Ok(None);
         };
@@ -1082,7 +1090,7 @@ where
             right_selected,
             request,
             n_entries,
-            assembled_all,
+            None,
             kind,
             parallelism,
             route,
@@ -1129,7 +1137,7 @@ where
             1.0
         } else {
             (1usize
-                .saturating_add(4usize.saturating_mul(self.candidate_volatility.volatile_batches)))
+                .saturating_add(8usize.saturating_mul(self.candidate_volatility.volatile_batches)))
             .min(CANDIDATE_VOLATILE_WEIGHT_CAP) as f64
         };
         let scalar_bytes = std::mem::size_of::<CachedScalar>() as f64;
@@ -1404,7 +1412,10 @@ where
             return Ok(Vec::new());
         }
         let directed = (from.clone(), to.clone());
-        let mut columns = vec![CachedScalar::F64(0.0); bond_dim.saturating_mul(n_unique)];
+        let total_scalars = bond_dim.checked_mul(n_unique).ok_or_else(|| {
+            anyhow::anyhow!("TreeTNCachedEvaluator: recut message column buffer overflows usize")
+        })?;
+        let mut columns = vec![CachedScalar::F64(0.0); total_scalars];
         let mut missing_indices = Vec::new();
         let mut hit_count = 0usize;
 
@@ -1503,6 +1514,12 @@ where
                 bond_dim,
                 "recut message",
             )?;
+            ensure!(
+                batch.point_to_assignment.len() == chunk.len(),
+                "TreeTNCachedEvaluator: recut assignment count {} does not match chunk length {}",
+                batch.point_to_assignment.len(),
+                chunk.len()
+            );
             for (local_point, &slot) in chunk.iter().enumerate() {
                 let assignment = batch.point_to_assignment[local_point];
                 let src = assignment * bond_dim;
@@ -1514,8 +1531,8 @@ where
     }
 }
 
-/// Assembles global points for entries in `range` in column-major layout
-/// (`[n_indices, range.len()]`).
+/// Assembles global points for an arbitrary exact-size iterator of entry
+/// positions in column-major layout (`[n_indices, entries.len()]`).
 fn assemble_candidate_points(
     n_indices: usize,
     left: CandidateSide<'_>,
@@ -1523,43 +1540,11 @@ fn assemble_candidate_points(
     left_selected: &[usize],
     right_selected: &[usize],
     request: Option<&[(usize, usize)]>,
-    range: std::ops::Range<usize>,
-) -> Vec<usize> {
-    let n_left = left_selected.len();
-    let mut data = vec![0usize; n_indices * range.len()];
-    for (out_idx, entry) in range.enumerate() {
-        let (li, rj) = match request {
-            Some(pairs) => pairs[entry],
-            None => (entry % n_left, entry / n_left),
-        };
-        let base = out_idx * n_indices;
-        for (&site, &val) in left.sites.iter().zip(&left.candidates[left_selected[li]]) {
-            data[base + site] = val;
-        }
-        for (&site, &val) in right
-            .sites
-            .iter()
-            .zip(&right.candidates[right_selected[rj]])
-        {
-            data[base + site] = val;
-        }
-    }
-    data
-}
-
-/// Assembles global points for an arbitrary list of entry positions.
-fn assemble_candidate_points_indexed(
-    n_indices: usize,
-    left: CandidateSide<'_>,
-    right: CandidateSide<'_>,
-    left_selected: &[usize],
-    right_selected: &[usize],
-    request: Option<&[(usize, usize)]>,
-    entries: &[usize],
+    entries: impl ExactSizeIterator<Item = usize>,
 ) -> Vec<usize> {
     let n_left = left_selected.len();
     let mut data = vec![0usize; n_indices * entries.len()];
-    for (out_idx, &entry) in entries.iter().enumerate() {
+    for (out_idx, entry) in entries.enumerate() {
         let (li, rj) = match request {
             Some(pairs) => pairs[entry],
             None => (entry % n_left, entry / n_left),
@@ -1595,6 +1580,10 @@ fn dot_product_mapped_columns<W>(
 where
     W: Copy + Default + std::ops::AddAssign + std::ops::Mul<Output = W> + Send + Sync,
 {
+    ensure!(
+        u_map.len() == n_points && v_map.len() == n_points,
+        "recut assignment maps do not match point count {n_points}"
+    );
     let decode_all = |columns: &[CachedScalar]| {
         columns
             .iter()
@@ -1606,6 +1595,16 @@ where
             .collect::<Result<Vec<W>>>()
     };
     let (u_vals, v_vals) = (decode_all(u_columns)?, decode_all(v_columns)?);
+    ensure!(
+        bond_dim == 0 || (u_vals.len() % bond_dim == 0 && v_vals.len() % bond_dim == 0),
+        "recut message columns are not multiples of bond dimension {bond_dim}"
+    );
+    let u_cols = u_vals.len().checked_div(bond_dim).unwrap_or(0);
+    let v_cols = v_vals.len().checked_div(bond_dim).unwrap_or(0);
+    ensure!(
+        bond_dim == 0 || (u_map.iter().all(|&a| a < u_cols) && v_map.iter().all(|&a| a < v_cols)),
+        "recut assignment index out of bounds"
+    );
     run_point_shards(n_points, 1, parallelism, |first, end| {
         (first..end)
             .map(|point| {
