@@ -62,10 +62,12 @@ pub(crate) fn zero_cosine_core(
 /// Chen–Lindsey cores `F̃_R`. [`crate::fourier_operator_error_bound`] (enabled by the
 /// `partitioned` feature) certifies a different object: the compressed complex
 /// QFT (route B in `docs/design/fourier-mpo-error-bound.md`). Route B contains
-/// the interpolation error, so its bound also covers `Re(F̃_R)`. Slice 1
-/// exposes state-free operator constructors; rejecting non-f64 input states is
-/// left to the state-taking front ends, so the operator-norm bound does not
-/// apply to arbitrary complex input.
+/// the interpolation error, so its bound also covers `Re(F̃_R)`. The operator
+/// constructors take no state; the patched front ends
+/// [`crate::patched_cosine_transform_uniform`] and
+/// [`crate::patched_cosine_transform_uniform_on_lanes`] (enabled by the
+/// `partitioned` feature) reject non-`f64` input
+/// states, so the operator-norm bound is never applied to complex input.
 /// The compressed real QCT has no certified bound. `tolerance` is the relative
 /// LU pivot threshold of the real `f64` compression (`ChainLuOptions`, with
 /// optional `max_bond_dim`); its measured effect is tested, not bounded.
@@ -163,9 +165,11 @@ impl CosineOptions {
 /// real cores inherit the interpolation error of `F̃_R`.
 /// [`crate::fourier_operator_error_bound`] (enabled by the `partitioned`
 /// feature) certifies the compressed complex QFT, whose bound also covers that
-/// error. Slice 1 exposes state-free operator constructors; rejecting non-f64
-/// input states is left to the state-taking front ends, so the operator-norm
-/// bound does not apply to arbitrary complex input.
+/// error. This constructor takes no state; the patched front ends
+/// [`crate::patched_cosine_transform_uniform`] and
+/// [`crate::patched_cosine_transform_uniform_on_lanes`] (enabled by the
+/// `partitioned` feature) reject non-`f64` input
+/// states, so the operator-norm bound is never applied to complex input.
 /// The compressed real operator has no
 /// certified bound: `options.tolerance` is the LU pivot threshold, and its
 /// measured effect is tested, not bounded.
@@ -212,10 +216,6 @@ pub fn quantics_cosine_operator(
 }
 
 #[cfg(feature = "partitioned")]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Slice 2 patched cosine front ends")
-)]
 pub(crate) fn quantics_cosine_operator_on_session(
     r: usize,
     options: CosineOptions,
