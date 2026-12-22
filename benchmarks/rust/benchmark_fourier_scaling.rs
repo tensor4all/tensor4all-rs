@@ -754,7 +754,7 @@ fn main() -> Result<()> {
             )
         }
         _ => Err(anyhow!(
-            "usage: roundtrip MODEL R T EPS CAP LANES FORWARD_RULE INVERSE_RULE[,INVERSE_RULE...] FINAL_RULE POLICY | run MODEL R T EPS CAP LANES | method-c MODEL R T EPS CAP LANES WORK_RULE FINAL_RULE (a cap, work, params, cheap, grown, look:LEVELS or level0) cert|half|round|quad"
+            "usage: roundtrip MODEL R T EPS CAP LANES FORWARD_RULE INVERSE_RULE[~TAU][@TOL][,...] FINAL_RULE POLICY | run MODEL R T EPS CAP LANES | method-c MODEL R T EPS CAP LANES WORK_RULE FINAL_RULE (a cap, work, params, cheap, grown, look:LEVELS or level0) cert|half|round|quad"
         )),
     }
 }
