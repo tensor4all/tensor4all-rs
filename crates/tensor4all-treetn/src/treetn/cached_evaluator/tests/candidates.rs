@@ -982,3 +982,362 @@ fn every_call_reports_its_own_stats() {
         .unwrap_err();
     assert_eq!(evaluator.stats_for_test(), CachedEvaluationStats::default());
 }
+
+/// Three-branch comb mirroring `e_bond468_tree.h5` (#1859):
+/// - Chain 0: `0 - 3 - 6 - 9 - 12` with wider interior bonds `(3,6)=8`, `(6,9)=12`
+///   tapering to `(0,3)=2` at the leaf and `(9,12)=4` at the junction;
+/// - Chain 1: `1 - 4 - 7 - 10 - 12` (bonds `2, 4, 4, 4`);
+/// - Chain 2: `2 - 5 - 8 - 11 - 12` (bonds `2, 4, 4, 4`);
+/// - Junction `12` has a dimension-2 site (fixed to 0 in plane sweeps).
+fn three_chain_comb<T: CachedEvaluatorTestScalar>() -> (TreeTN<IdxTensor, usize>, Vec<DynIndex>) {
+    let edges = [
+        (0, 3),
+        (3, 6),
+        (6, 9),
+        (9, 12),
+        (1, 4),
+        (4, 7),
+        (7, 10),
+        (10, 12),
+        (2, 5),
+        (5, 8),
+        (8, 11),
+        (11, 12),
+    ];
+    let bonds = [2, 8, 12, 4, 2, 4, 4, 4, 2, 4, 4, 4];
+    typed_tree_from_edges::<T>(&edges, &bonds)
+}
+
+#[test]
+fn leaf_split_plane_sweep_recuts_to_avoid_repeated_downward_contractions() {
+    // Regression test for #1859:
+    // Each batch varies the upper 3 sites of Chain 0 (`[3, 6, 9]` -> 8 points)
+    // while leaf `0` is constant (`1 x 8` `All` across leaf edge `(0, 3)`), and
+    // Chain 1 (`[1, 4, 7, 10]`) changes across the 16 batches.
+    //
+    // Without recutting, `3 -> 0` routes every batch downward through `(9, 6)`,
+    // `(6, 3)`, and `(3, 0)` with 0% cross-batch cache reuse (>= 8 misses per
+    // batch on `(3, 0)` and `(6, 3)` alone). With adaptive recutting, the
+    // evaluator moves the cut toward the junction, reuses Chain 0's stable
+    // upward messages across batches, and never routes downward through `(3, 0)`.
+    let (tree, physical) = three_chain_comb::<Complex64>();
+    let left_sites = [0usize];
+    let right_sites: Vec<usize> = (1..13).collect();
+    let left_candidates = vec![vec![0usize]];
+
+    let mut evaluator = TreeTNCachedEvaluator::new(
+        &tree,
+        &physical,
+        CachedEvaluatorOptions {
+            center: Some(12),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut steady_state_max_misses = 0usize;
+    let mut downward_leaf_keys_at_warmup = None;
+    for batch in 0..16usize {
+        let mut right_candidates = Vec::with_capacity(8);
+        for row in 0..8usize {
+            let mut vals = vec![0usize; 12];
+            // Upper Chain 0 sites `[3, 6, 9]` (positions 2, 5, 8 in `right_sites = 1..13`).
+            vals[3 - 1] = row & 1;
+            vals[6 - 1] = (row >> 1) & 1;
+            vals[9 - 1] = (row >> 2) & 1;
+            // Chain 1 sites `[1, 4, 7, 10]` vary across batches.
+            vals[1 - 1] = batch & 1;
+            vals[4 - 1] = (batch >> 1) & 1;
+            vals[7 - 1] = (batch >> 2) & 1;
+            vals[10 - 1] = (batch >> 3) & 1;
+            right_candidates.push(vals);
+        }
+        let left = CandidateSide {
+            sites: &left_sites,
+            candidates: &left_candidates,
+        };
+        let right = CandidateSide {
+            sites: &right_sites,
+            candidates: &right_candidates,
+        };
+        let values = evaluator
+            .evaluate_candidates_typed::<Complex64>(left, right, CandidateEntries::All)
+            .unwrap();
+        let expected = reference::<Complex64>(&tree, &physical, left, right, &all_pairs(1, 8));
+        assert_close(&values, &expected);
+
+        let stats = evaluator.stats_for_test();
+        if batch == 3 {
+            downward_leaf_keys_at_warmup = Some(
+                evaluator
+                    .message_caches
+                    .get(&(3, 0))
+                    .map_or(0, PackedMessageCache::key_count),
+            );
+        }
+        if batch >= 4 {
+            steady_state_max_misses = steady_state_max_misses.max(stats.message_cache_misses);
+            // Only the 1 volatile key along Chain 1 + junction (`1 -> 4 -> 7 -> 10 -> 12 -> 9`)
+            // can miss per steady-state batch (at most 5 misses), never the 8 Chain-0 points.
+            assert!(
+                stats.message_cache_misses <= 6,
+                "batch {batch} had {} cache misses (expected <= 6 in steady state)",
+                stats.message_cache_misses
+            );
+            assert!(
+                stats.message_cache_hits >= 8,
+                "batch {batch} had only {} cache hits (expected stable Chain-0 reuse)",
+                stats.message_cache_hits
+            );
+        }
+    }
+    // After warmup, downward leaf edge `(3, 0)` receives zero new misses across
+    // all 12 remaining batches (without recutting it would accumulate 16 * 8 = 128).
+    let downward_leaf_keys_end = evaluator
+        .message_caches
+        .get(&(3, 0))
+        .map_or(0, PackedMessageCache::key_count);
+    assert_eq!(
+        downward_leaf_keys_end,
+        downward_leaf_keys_at_warmup.unwrap()
+    );
+    assert!(downward_leaf_keys_end <= 16);
+    // Steady-state misses stayed tightly bounded (well below the 8+8+4 = 20+
+    // downward misses per batch that `(3, 0)` would incur).
+    assert!(steady_state_max_misses <= 6);
+}
+
+#[test]
+fn recut_matches_flat_for_all_pairs_parallelism_and_uncached_mode() {
+    let (tree, physical) = three_chain_comb::<Complex64>();
+    let left_sites = [0usize];
+    let right_sites: Vec<usize> = (1..13).collect();
+    let left_candidates = vec![vec![0usize], vec![1usize]];
+    // 8 right candidates varying upper Chain 0 (`2 x 8` `All` on leaf edge `(0, 3)`).
+    let right_candidates: Vec<Vec<usize>> = (0..8usize)
+        .map(|row| {
+            let mut vals = vec![0usize; 12];
+            vals[3 - 1] = row & 1;
+            vals[6 - 1] = (row >> 1) & 1;
+            vals[9 - 1] = (row >> 2) & 1;
+            vals[4 - 1] = 1;
+            vals
+        })
+        .collect();
+    let left = CandidateSide {
+        sites: &left_sites,
+        candidates: &left_candidates,
+    };
+    let right = CandidateSide {
+        sites: &right_sites,
+        candidates: &right_candidates,
+    };
+    let full = all_pairs(left_candidates.len(), right_candidates.len());
+    let expected_all = reference::<Complex64>(&tree, &physical, left, right, &full);
+    let pairs = [(1, 7), (0, 0), (1, 3), (0, 5), (1, 7), (0, 2)];
+    let expected_pairs = reference::<Complex64>(&tree, &physical, left, right, &pairs);
+
+    let pool = pool(2);
+    let mut serial_pairs = None;
+    for parallelism in [
+        Parallelism::Serial,
+        Parallelism::Pool {
+            pool: &pool,
+            budget: 2,
+        },
+    ] {
+        let mut evaluator =
+            TreeTNCachedEvaluator::new(&tree, &physical, CachedEvaluatorOptions::default())
+                .unwrap();
+        let all = evaluator
+            .evaluate_candidates_typed_with_parallelism::<Complex64>(
+                left,
+                right,
+                CandidateEntries::All,
+                parallelism,
+            )
+            .unwrap();
+        assert_close(&all, &expected_all);
+        let some = evaluator
+            .evaluate_candidates_typed_with_parallelism::<Complex64>(
+                left,
+                right,
+                CandidateEntries::Pairs(&pairs),
+                parallelism,
+            )
+            .unwrap();
+        assert_close(&some, &expected_pairs);
+        match &serial_pairs {
+            None => serial_pairs = Some(some),
+            Some(serial) => assert_eq!(&some, serial),
+        }
+    }
+
+    // Disabled message cache (`message_cache_max_bytes = 0`) also agrees.
+    let mut uncached = TreeTNCachedEvaluator::new(
+        &tree,
+        &physical,
+        CachedEvaluatorOptions {
+            message_cache_max_bytes: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let all = uncached
+        .evaluate_candidates_typed::<Complex64>(left, right, CandidateEntries::All)
+        .unwrap();
+    assert_close(&all, &expected_all);
+    let some = uncached
+        .evaluate_candidates_typed::<Complex64>(left, right, CandidateEntries::Pairs(&pairs))
+        .unwrap();
+    assert_close(&some, &expected_pairs);
+}
+
+#[test]
+fn recut_deduplicates_volatile_side_under_small_batch_point_limit() {
+    // Pins the mid-batch chunking amplification from #1859: even with
+    // `max_batch_points = Some(2)` (forcing 4 chunks for 8 points), the
+    // deduplicated recut path resolves the 1 volatile key on the junction side
+    // once per batch instead of once per chunk.
+    let (tree, physical) = three_chain_comb::<Complex64>();
+    let left_sites = [0usize];
+    let right_sites: Vec<usize> = (1..13).collect();
+    let left_candidates = vec![vec![0usize]];
+
+    let mut evaluator = TreeTNCachedEvaluator::new(
+        &tree,
+        &physical,
+        CachedEvaluatorOptions {
+            center: Some(12),
+            max_batch_points: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for batch in 0..8usize {
+        let right_candidates: Vec<Vec<usize>> = (0..8usize)
+            .map(|row| {
+                let mut vals = vec![0usize; 12];
+                vals[3 - 1] = row & 1;
+                vals[6 - 1] = (row >> 1) & 1;
+                vals[9 - 1] = (row >> 2) & 1;
+                vals[1 - 1] = batch & 1;
+                vals[4 - 1] = (batch >> 1) & 1;
+                vals[7 - 1] = (batch >> 2) & 1;
+                vals
+            })
+            .collect();
+        let left = CandidateSide {
+            sites: &left_sites,
+            candidates: &left_candidates,
+        };
+        let right = CandidateSide {
+            sites: &right_sites,
+            candidates: &right_candidates,
+        };
+        let values = evaluator
+            .evaluate_candidates_typed::<Complex64>(left, right, CandidateEntries::All)
+            .unwrap();
+        let expected = reference::<Complex64>(&tree, &physical, left, right, &all_pairs(1, 8));
+        assert_close(&values, &expected);
+
+        if batch >= 4 {
+            let stats = evaluator.stats_for_test();
+            // Steady-state batch computes the 1 volatile message chain once, not
+            // repeated across `8 / 2 = 4` chunks.
+            assert!(
+                stats.message_cache_misses <= 5,
+                "batch {batch} had {} misses under max_batch_points=2",
+                stats.message_cache_misses
+            );
+            assert!(
+                stats.batched_message_contract_count <= 7,
+                "batch {batch} ran {} batched message contractions under max_batch_points=2",
+                stats.batched_message_contract_count
+            );
+        }
+    }
+}
+
+#[test]
+fn warm_recut_is_scoped_to_matching_caller_split_edge() {
+    let (tree, physical) = three_chain_comb::<Complex64>();
+    let left_sites_0 = [0usize];
+    let right_sites_0: Vec<usize> = (1..13).collect();
+    let left_candidates_0 = vec![vec![0usize]];
+
+    let mut evaluator = TreeTNCachedEvaluator::new(
+        &tree,
+        &physical,
+        CachedEvaluatorOptions {
+            center: Some(12),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for batch in 0..6usize {
+        let right_candidates: Vec<Vec<usize>> = (0..8usize)
+            .map(|row| {
+                let mut vals = vec![0usize; 12];
+                vals[3 - 1] = row & 1;
+                vals[6 - 1] = (row >> 1) & 1;
+                vals[9 - 1] = (row >> 2) & 1;
+                vals[1 - 1] = batch & 1;
+                vals[4 - 1] = (batch >> 1) & 1;
+                vals[7 - 1] = (batch >> 2) & 1;
+                vals
+            })
+            .collect();
+        let left = CandidateSide {
+            sites: &left_sites_0,
+            candidates: &left_candidates_0,
+        };
+        let right = CandidateSide {
+            sites: &right_sites_0,
+            candidates: &right_candidates,
+        };
+        let values = evaluator
+            .evaluate_candidates_typed::<Complex64>(left, right, CandidateEntries::All)
+            .unwrap();
+        let expected = reference::<Complex64>(&tree, &physical, left, right, &all_pairs(1, 8));
+        assert_close(&values, &expected);
+    }
+
+    let previous_caller = *evaluator
+        .last_candidate_cut
+        .as_ref()
+        .expect("plane sweep should record a recut edge")
+        .caller_edge();
+    assert!(previous_caller == (0, 3) || previous_caller == (3, 0));
+
+    // Switch to a different split edge `(1, 4)` with a single already-cached
+    // point: warm reuse must not keep the `(0, 3)` recut entry.
+    let left_sites_1 = [1usize];
+    let right_sites_1: Vec<usize> = (0..13).filter(|&s| s != 1).collect();
+    let left_candidates_1 = vec![vec![0usize]];
+    let right_candidates_1 = vec![vec![0usize; 12]];
+    let left = CandidateSide {
+        sites: &left_sites_1,
+        candidates: &left_candidates_1,
+    };
+    let right = CandidateSide {
+        sites: &right_sites_1,
+        candidates: &right_candidates_1,
+    };
+    let values = evaluator
+        .evaluate_candidates_typed::<Complex64>(left, right, CandidateEntries::All)
+        .unwrap();
+    let expected = reference::<Complex64>(&tree, &physical, left, right, &all_pairs(1, 1));
+    assert_close(&values, &expected);
+
+    if let Some(last) = evaluator.last_candidate_cut.as_ref() {
+        let edge = last.caller_edge();
+        assert!(
+            *edge == (1, 4) || *edge == (4, 1),
+            "stale caller split {:?} persisted after switching to (1, 4)",
+            edge
+        );
+    }
+}

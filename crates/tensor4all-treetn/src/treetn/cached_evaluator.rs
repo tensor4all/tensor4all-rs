@@ -199,6 +199,7 @@ use super::TreeTN;
 use crate::interpolation::Parallelism;
 use rayon::prelude::*;
 
+mod candidate_recut;
 mod candidates;
 mod centre_choice;
 pub use candidates::{CandidateEntries, CandidateInputError, CandidateSide};
@@ -859,8 +860,15 @@ impl ScalarKind {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CachedEvaluationStats {
     subtree_environment_count: usize,
+    /// Number of directed message columns resolved (cache hits plus newly
+    /// computed miss messages, including on the adaptive candidate-recut path).
     directed_message_count: usize,
+    /// Number of batched directed-message contraction dispatches (under
+    /// adaptive candidate recut, counts once for an all-hit cut side and once
+    /// per miss-chunk contraction).
     batched_message_contract_count: usize,
+    /// Number of batched center contractions (under adaptive candidate recut,
+    /// counts once per assembled recut block).
     batched_center_contract_count: usize,
     message_cache_hits: usize,
     message_cache_misses: usize,
@@ -1445,6 +1453,8 @@ where
     prepared_branch_slices_f64: PreparedBranchSliceCache<V, f64>,
     prepared_branch_slices_c64: PreparedBranchSliceCache<V, Complex64>,
     raw_messages: bool,
+    candidate_volatility: candidate_recut::CandidateSiteVolatility,
+    last_candidate_cut: Option<candidate_recut::LastCandidateCut<V>>,
 }
 
 impl<'a, V> TreeTNCachedEvaluator<'a, V>
@@ -1614,6 +1624,10 @@ where
                 std::mem::size_of::<Complex64>(),
             )),
             raw_messages: false,
+            candidate_volatility: candidate_recut::CandidateSiteVolatility::new(
+                plan.inner.layout.n_indices,
+            ),
+            last_candidate_cut: None,
         })
     }
 

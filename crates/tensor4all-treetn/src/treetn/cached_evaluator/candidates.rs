@@ -495,15 +495,42 @@ where
         if left_selected.is_empty() || right_selected.is_empty() {
             return Ok(Vec::new());
         }
+        self.candidate_volatility
+            .observe(left, &left_selected, right, &right_selected);
+
+        let kind = self.tree_scalar_kind()?;
+        let mut route = CachedEvaluationRoute::global();
+        let n_entries = request
+            .as_deref()
+            .map_or(left_selected.len() * right_selected.len(), |pairs| {
+                pairs.len()
+            });
+        if let Some(values) = self.try_evaluate_candidates_via_recut(
+            &from,
+            &to,
+            left,
+            right,
+            &left_selected,
+            &right_selected,
+            request.as_deref(),
+            n_entries,
+            kind,
+            parallelism,
+            &mut route,
+        )? {
+            #[cfg(test)]
+            self.update_cache_storage_stats();
+            return Ok(values);
+        }
+        self.last_candidate_cut = None;
+
         // The filler of each direction is the other side's first candidate in
         // the caller's order: deterministic, and valid by the checks above.
         // Both sides have a candidate here: a selection is never larger than
         // its side.
         let (left_filler, right_filler) = (&left.candidates[0], &right.candidates[0]);
 
-        let kind = self.tree_scalar_kind()?;
         let bond_dim = self.candidate_bond_dim(&from, &to)?;
-        let mut route = CachedEvaluationRoute::global();
         let left_columns = self.candidate_messages(
             &from,
             &to,
@@ -694,7 +721,7 @@ where
         kind.ok_or_else(|| anyhow::anyhow!("TreeTNCachedEvaluator: the tree has no nodes"))
     }
 
-    fn candidate_bond_dim(&self, from: &V, to: &V) -> Result<usize> {
+    pub(super) fn candidate_bond_dim(&self, from: &V, to: &V) -> Result<usize> {
         let edge = self.tree.edge_between(from, to).ok_or_else(|| {
             anyhow::anyhow!("TreeTNCachedEvaluator: no edge between {from:?} and {to:?}")
         })?;

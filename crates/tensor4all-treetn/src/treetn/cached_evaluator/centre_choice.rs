@@ -27,15 +27,15 @@ use super::*;
 /// quantics comb (13 and 15 levels, six batch shapes each, 552 timed choices).
 /// Halving or doubling any one weight leaves every one of those twelve shapes
 /// within 1.1x of the better fixed choice at the top or the leaf.
-mod weights {
+pub(super) mod weights {
     /// One point's key on one directed edge, built for every edge in every chunk.
-    pub(super) const KEY: f64 = 53.0;
+    pub(in crate::treetn::cached_evaluator) const KEY: f64 = 53.0;
     /// One distinct key looked up and gathered on a visited edge in one chunk.
     pub(super) const LOOKUP: f64 = 1720.0;
     /// One multiply-add of a message computed for a key not cached yet.
     pub(super) const MESSAGE: f64 = 1.0;
     /// One multiply-add of the per-point centre contraction or cut product.
-    pub(super) const CENTRE: f64 = 3.6;
+    pub(in crate::treetn::cached_evaluator) const CENTRE: f64 = 3.6;
 }
 
 /// Bounds on the points of the spread sample that estimates each edge's
@@ -586,7 +586,7 @@ pub(super) fn edge_statistics(
 
 /// For every node `c`, the sum of `per_edge` over the directed edges oriented
 /// toward `c`, by rerooting from node 0.
-fn sums_toward_each_node(
+pub(super) fn sums_toward_each_node(
     neighbors: &[Vec<usize>],
     edge_of: &FxHashMap<(usize, usize), usize>,
     per_edge: &[[f64; 3]],
