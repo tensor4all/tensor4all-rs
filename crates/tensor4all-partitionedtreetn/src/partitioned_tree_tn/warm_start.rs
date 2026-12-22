@@ -53,9 +53,9 @@ where
     /// - an output whose pair is contracted exactly (an operand whose bonds all
     ///   have dimension one, or an implicit-identity pair), which runs no Fit.
     ///
-    /// The seed's bond dimensions are free. The sweeps take it as it is,
-    /// without re-canonicalizing it, so its convergence settings
-    /// (`nfullsweeps`, `convergence_tol`) are those of `options`. Patches of
+    /// The seed's bond dimensions are free, and the sweeps take it as it is,
+    /// without re-canonicalizing it. `options` sets the sweeps as for a cold
+    /// start (`nfullsweeps`, `convergence_tol`, truncation). Patches of
     /// `initial` that no wanted output uses are ignored.
     ///
     /// # Arguments
