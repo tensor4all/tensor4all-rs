@@ -163,8 +163,10 @@ where
 /// Draw one random probe state `z` with bond dimension `rank`.
 ///
 /// The state uses the exact site indices of `solution`, so it can be
-/// contracted with the solution. Bond indices are fresh, and node/edge order
-/// is sorted by `Debug` so equal seeds reproduce the same state.
+/// contracted with the solution. Bond indices are fresh. Nodes and edges are
+/// ordered by the `Debug` text of their node names, and each node's site
+/// indices by their position in the solution's node tensor, so equal seeds
+/// reproduce the same state for the same network, whatever its index ids.
 fn random_probe_state<T, V>(
     solution: &TreeTN<T, V>,
     rank: usize,
@@ -215,14 +217,12 @@ where
 
     let mut tensors = Vec::with_capacity(node_names.len());
     for node in &node_names {
+        // Site legs in the order the solution's node tensor holds them. An
+        // index's `Debug` text has its random id as first field, so ordering
+        // by that text would draw another state for the same seed.
         let mut indices: Vec<T::Index> = solution
-            .site_index_network()
-            .site_space(node)
-            .with_context(|| format!("random probe: node {node:?} has no site space"))?
-            .iter()
-            .cloned()
-            .collect();
-        indices.sort_by_key(|index| format!("{index:?}"));
+            .node_site_indices(node)
+            .with_context(|| format!("random probe: node {node:?} has no tensor"))?;
 
         let mut node_bonds: Vec<((V, V), T::Index)> = edge_indices
             .iter()
