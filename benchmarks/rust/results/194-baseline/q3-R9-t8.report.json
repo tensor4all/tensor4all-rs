@@ -1,0 +1,32 @@
+{
+  "mode": "measure",
+  "cmd": "timeout 12000 ./bfs-base4 baseline q3 9 0.05 1e-4 1e-5 8 dense",
+  "cwd": "/root/projects/tensor4all-rust/p-fermi-routes-scratch/method-c/baseline",
+  "label": null,
+  "unit": "ai-run-measure-190133-1798032571.scope",
+  "cpus": "8-15",
+  "mem_limit": 15032385536,
+  "started": "2026-12-23T14:29:31+0100",
+  "pre_guard": {
+    "ok": true,
+    "mean_busy": 0.0,
+    "peak_busy": 0.0
+  },
+  "exit": 0,
+  "wall_sec": 1057.8,
+  "mem_peak": 5232340992,
+  "mem_peak_anon_sampled": 5168840704,
+  "oom_kills": 0,
+  "verdict": "CLEAN",
+  "reasons": [],
+  "job_cpu_sec": 4728.74,
+  "foreign_cpu_sec_on_measure_cpus": 2.38,
+  "foreign_frac": 0.0003,
+  "others_busy_cpus": 0.07,
+  "mem_stall_frac": 0.0,
+  "thresholds": {
+    "foreign_frac": 0.03,
+    "others_busy_cpus": 1.0,
+    "mem_stall_frac": 0.01
+  }
+}
