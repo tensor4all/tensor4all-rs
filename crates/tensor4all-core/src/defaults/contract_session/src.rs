@@ -5,7 +5,10 @@ use num_complex::Complex64;
 use tenferro::{Tensor, TensorRead};
 use tenferro_linalg::{LinalgOps, RankRevealingQrOptions};
 use tenferro_tensor::SliceConfig;
-use tensor4all_tensorbackend::{explicit::Session, Matrix, SrcErrorEstimate};
+use tensor4all_tensorbackend::{
+    explicit::{field_factor, kernel, note_sketch, phase, qr_operations, Session},
+    Matrix, SrcErrorEstimate,
+};
 
 use super::{
     dense_values_on_session, materialize_on_session, permute_indices_on_session, session_error,
@@ -164,7 +167,7 @@ fn factorize_src_batch(
             cap.dim(),
             previous_batch.dim(),
         )?;
-        let reconstructed = session.contraction(&q, &[1], &r, &[0])?;
+        let reconstructed = phase("qr rebuild", || session.contraction(&q, &[1], &r, &[0]))?;
         session.engine().concatenate_read(
             &[
                 TensorRead::from_tensor(&reconstructed),
@@ -176,14 +179,25 @@ fn factorize_src_batch(
         appended
     };
     let width = full.shape()[1];
-    let decomposition = full.rank_revealing_qr_with(
-        &RankRevealingQrOptions::default().rtol(src_rank_tolerance(rows, width)),
-        session.engine(),
-    )?;
+    let operations = field_factor(full.dtype()) * qr_operations(rows, width);
+    let decomposition = phase("qr factor", || {
+        kernel(1, operations, || {
+            full.rank_revealing_qr_with(
+                &RankRevealingQrOptions::default().rtol(src_rank_tolerance(rows, width)),
+                session.engine(),
+            )
+        })
+    })?;
     let [rank] = decomposition.rank.as_slice::<i64>()? else {
         anyhow::bail!("SRC RRQR did not return one rank value");
     };
     let rank = usize::try_from(*rank)?;
+    note_sketch([
+        rows,
+        previous.map_or(0, |previous| previous.rank),
+        batch.dim(),
+        rank,
+    ]);
     ensure!(
         rank <= rows.min(width),
         "SRC RRQR rank exceeds the sketch dimensions"
@@ -209,7 +223,9 @@ fn factorize_src_batch(
     };
     // As in the context route, Q^H A restores the original column order.
     let adjoint = session.conj(&q)?;
-    let right = session.contraction(&adjoint, &[0], &full, &[0])?;
+    let right = phase("qr right", || {
+        session.contraction(&adjoint, &[0], &full, &[0])
+    })?;
     let cap = DynIndex::new_bond(rank)?;
     let batch = DynIndex::new_link(width)?;
     let mut indices = left.to_vec();
@@ -260,12 +276,19 @@ pub fn src_error_estimate_on_session(
             + num_complex::ComplexFloat
             + tenferro::TensorScalar,
     {
+        let factor_dtype = if factor.is_c64() {
+            tenferro_tensor::DType::C64
+        } else {
+            tenferro_tensor::DType::F64
+        };
         let values = dense_values_on_session::<T>(session, factor, factor.indices())?;
         let matrix = Matrix::from_col_major_vec(rows, cols, values);
-        Ok(tensor4all_tensorbackend::src_error_estimate_general_in(
-            session.engine(),
-            &matrix,
-        )?)
+        // LU and a solve with as many right-hand sides as rows.
+        let n = rows as f64;
+        let operations = field_factor(factor_dtype) * (8.0 / 3.0) * n * n * n;
+        Ok(kernel(3, operations, || {
+            tensor4all_tensorbackend::src_error_estimate_general_in(session.engine(), &matrix)
+        })?)
     }
     let [rows, cols] = factor.indices() else {
         return Err(FactorizeError::ComputationError(anyhow!(

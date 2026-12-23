@@ -153,7 +153,10 @@ where
                 ops,
             },
             |start, width| {
-                let (prefix, batch_index) = prefixes.request(last - 1, start, width)?;
+                let (prefix, batch_index) =
+                    tensor4all_tensorbackend::explicit::phase("prefix", || {
+                        prefixes.request(last - 1, start, width)
+                    })?;
                 let after_a =
                     contract_retaining_using(&[&prefix, local[last].0], &batch_index, ops)
                         .map_err(|error| {
@@ -208,7 +211,10 @@ where
                 ops,
             },
             |start, width| {
-                let (stacked, batch_index) = prefixes.request(site - 1, start, width)?;
+                let (stacked, batch_index) =
+                    tensor4all_tensorbackend::explicit::phase("prefix", || {
+                        prefixes.request(site - 1, start, width)
+                    })?;
                 let after_a =
                     contract_retaining_using(&[&stacked, local[site].0], &batch_index, ops)
                         .map_err(|error| {
@@ -858,17 +864,19 @@ where
         make_batch,
         ops,
     )?;
-    let factor_conj = ops.conjugate(&factor)?;
-    let environment = if let Some(right_environment) = right_environment {
-        contract_site_pair_using(
-            operands.0,
-            operands.1,
-            &[&factor_conj, right_environment],
-            ops,
-        )
-    } else {
-        contract_site_pair_using(operands.0, operands.1, &[&factor_conj], ops)
-    }
+    let environment = tensor4all_tensorbackend::explicit::phase("projection", || {
+        let factor_conj = ops.conjugate(&factor)?;
+        if let Some(right_environment) = right_environment {
+            contract_site_pair_using(
+                operands.0,
+                operands.1,
+                &[&factor_conj, right_environment],
+                ops,
+            )
+        } else {
+            contract_site_pair_using(operands.0, operands.1, &[&factor_conj], ops)
+        }
+    })
     .map_err(|error| anyhow::anyhow!("contract_src: {label} environment failed: {error}"))?;
     Ok((factor, cap, environment))
 }

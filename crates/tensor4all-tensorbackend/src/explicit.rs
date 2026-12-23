@@ -92,6 +92,7 @@ static MARKS: std::sync::Mutex<(Option<std::time::Instant>, [u64; 3], Vec<StepMa
 /// End an interval of the running measurement and name it. Only meaningful
 /// while a single thread drives the session.
 pub fn mark_step(label: &str) {
+    mark_phases(label);
     let Ok(mut marks) = MARKS.lock() else { return };
     let now = std::time::Instant::now();
     let nanos = [0, 1, 2].map(|step| STEP_NANOS[step].load(std::sync::atomic::Ordering::Relaxed));
@@ -113,6 +114,204 @@ pub fn take_marks() -> Vec<StepMark> {
     };
     marks.0 = None;
     std::mem::take(&mut marks.2)
+}
+
+/// Kernel classes of [`PhaseRow`]: matrix product, QR, SVD, linear solve.
+pub const KERNELS: [&str; 4] = ["product", "qr", "svd", "solve"];
+
+/// Time of one phase between two marks. `seconds` is all time in the phase, and
+/// `kernels` holds seconds, real floating-point operations and calls of each
+/// class of [`KERNELS`] in it. What is left is copies, permutations and allocation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PhaseRow {
+    /// All seconds in the phase, without the phases nested in it.
+    pub seconds: f64,
+    /// Seconds, operations and calls per kernel class.
+    pub kernels: [[f64; 3]; 4],
+}
+
+/// The phases between two marks, and the sizes noted there.
+#[derive(Clone, Debug, Default)]
+pub struct PhaseMark {
+    /// Label of the mark that ended the interval.
+    pub label: String,
+    /// Rows by phase name; `""` is time outside every phase.
+    pub phases: std::collections::BTreeMap<&'static str, PhaseRow>,
+    /// Rows, old rank, new columns and new rank of every sketch factorization.
+    pub sketches: Vec<[usize; 4]>,
+}
+
+struct PhaseState {
+    since: Option<std::time::Instant>,
+    name: &'static str,
+    current: PhaseMark,
+    done: Vec<PhaseMark>,
+}
+
+static PHASES: std::sync::Mutex<PhaseState> = std::sync::Mutex::new(PhaseState {
+    since: None,
+    name: "",
+    current: PhaseMark {
+        label: String::new(),
+        phases: std::collections::BTreeMap::new(),
+        sketches: Vec::new(),
+    },
+    done: Vec::new(),
+});
+
+thread_local! {
+    static IN_KERNEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl PhaseState {
+    /// Charge the time since the last switch to the current phase.
+    fn settle(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(since) = self.since.replace(now) {
+            let row = self.current.phases.entry(self.name).or_default();
+            row.seconds += (now - since).as_secs_f64();
+        }
+    }
+}
+
+/// Run `work` as phase `name` (tensor4all-meta#194, prototype only). Like
+/// [`mark_step`], only meaningful while a single thread drives the session.
+pub fn phase<R>(name: &'static str, work: impl FnOnce() -> R) -> R {
+    fn enter(name: &'static str) -> Option<&'static str> {
+        let mut state = PHASES.lock().ok()?;
+        state.since?;
+        state.settle();
+        Some(std::mem::replace(&mut state.name, name))
+    }
+    let outer = enter(name);
+    let result = work();
+    if let Some(outer) = outer {
+        enter(outer);
+    }
+    result
+}
+
+/// Note the size of one sketch factorization: rows, old rank, new columns, new rank.
+pub fn note_sketch(size: [usize; 4]) {
+    if let Ok(mut state) = PHASES.lock() {
+        if state.since.is_some() {
+            state.current.sketches.push(size);
+        }
+    }
+}
+
+/// Run one kernel of class `class` with `operations` real floating-point
+/// operations and charge it to the current phase. Nested kernels count once.
+pub fn kernel<R>(class: usize, operations: f64, work: impl FnOnce() -> R) -> R {
+    if IN_KERNEL.replace(true) {
+        return work();
+    }
+    let begin = std::time::Instant::now();
+    let result = work();
+    let seconds = begin.elapsed().as_secs_f64();
+    IN_KERNEL.set(false);
+    if let Ok(mut state) = PHASES.lock() {
+        if state.since.is_some() {
+            let name = state.name;
+            let cell = &mut state.current.phases.entry(name).or_default().kernels[class];
+            for (sum, value) in cell.iter_mut().zip([seconds, operations, 1.0]) {
+                *sum += value;
+            }
+        }
+    }
+    result
+}
+
+/// All phase marks since the last call. Recording stops until the next `"start"`.
+pub fn take_phases() -> Vec<PhaseMark> {
+    let Ok(mut state) = PHASES.lock() else {
+        return Vec::new();
+    };
+    state.since = None;
+    state.name = "";
+    state.current = PhaseMark::default();
+    std::mem::take(&mut state.done)
+}
+
+fn mark_phases(label: &str) {
+    let Ok(mut state) = PHASES.lock() else { return };
+    if label == "start" {
+        state.current = PhaseMark::default();
+        state.since = Some(std::time::Instant::now());
+        return;
+    }
+    if state.since.is_none() {
+        return;
+    }
+    state.settle();
+    let mut mark = std::mem::take(&mut state.current);
+    label.clone_into(&mut mark.label);
+    state.done.push(mark);
+}
+
+/// Real operations of a product, from both shapes and the contracted axes of `lhs`.
+fn product_operations(
+    lhs: &[usize],
+    rhs: &[usize],
+    contracted: &[usize],
+    dtype: tenferro_tensor::DType,
+) -> f64 {
+    let size = |shape: &[usize]| shape.iter().map(|&n| n as f64).product::<f64>();
+    let shared: f64 = contracted
+        .iter()
+        .map(|&axis| lhs.get(axis).map_or(1.0, |&n| n as f64))
+        .product();
+    field_factor(dtype) * 2.0 * size(lhs) * size(rhs) / shared.max(1.0)
+}
+
+/// Real operations of an einsum along the pairwise tree the evaluation plans.
+/// Zero while nothing is recorded, to save the planning.
+fn einsum_operations(
+    subscripts: &EinsumSubscripts,
+    shapes: &[&[usize]],
+    dtype: tenferro_tensor::DType,
+) -> f64 {
+    if !PHASES.lock().is_ok_and(|state| state.since.is_some()) {
+        return 0.0;
+    }
+    let sizes: std::collections::HashMap<u32, f64> = subscripts
+        .inputs
+        .iter()
+        .zip(shapes)
+        .flat_map(|(ids, shape)| ids.iter().copied().zip(shape.iter().map(|&n| n as f64)))
+        .collect();
+    let subscripts = tenferro_einsum::Subscripts::from(subscripts);
+    let Ok(tree) = tenferro_einsum::ContractionTree::optimize(&subscripts, shapes) else {
+        return f64::NAN;
+    };
+    let steps = (0..tree.step_count()).filter_map(|step| tree.step_subscripts(step));
+    let products = steps.map(|(lhs, rhs, _)| {
+        let labels: std::collections::BTreeSet<u32> = lhs.iter().chain(rhs).copied().collect();
+        labels
+            .iter()
+            .filter_map(|label| sizes.get(label))
+            .product::<f64>()
+    });
+    field_factor(dtype) * 2.0 * products.sum::<f64>()
+}
+
+/// Real operations per real-field operation: 4 for complex numbers.
+pub fn field_factor(dtype: tenferro_tensor::DType) -> f64 {
+    use tenferro_tensor::DType;
+    if matches!(dtype, DType::C64 | DType::C32) {
+        4.0
+    } else {
+        1.0
+    }
+}
+
+/// Real-field operations of a Householder QR of `rows x cols` that also forms
+/// the thin `Q` (LAPACK counts of `geqrf` and `orgqr`).
+pub fn qr_operations(rows: usize, cols: usize) -> f64 {
+    let (m, n) = (rows as f64, cols as f64);
+    let k = m.min(n);
+    let factor = 2.0 * k * m * n - k * k * (m + n) + 2.0 * k * k * k / 3.0;
+    factor + 2.0 * m * k * k - 2.0 * k * k * k / 3.0
 }
 
 struct StepTimer(Option<(usize, std::time::Instant)>);
@@ -609,7 +808,14 @@ impl<'session> Session<'session> {
         } else {
             promoted.iter().collect::<Vec<_>>()
         };
-        Ok(operands.einsum(&subscripts, self.engine)?)
+        let shapes: Vec<&[usize]> = operands.iter().map(|tensor| tensor.shape()).collect();
+        let dtype = operands
+            .first()
+            .map_or(tenferro_tensor::DType::F64, |x| x.dtype());
+        let operations = einsum_operations(&subscripts, &shapes, dtype);
+        Ok(kernel(0, operations, || {
+            operands.einsum(&subscripts, self.engine)
+        })?)
     }
 
     /// Binary contraction of two borrowed reads that share a dtype, as one `dot_general`.
@@ -669,9 +875,11 @@ impl<'session> Session<'session> {
             lhs_batch_dims: Default::default(),
             rhs_batch_dims: Default::default(),
         };
-        self.engine
-            .dot_general_read(lhs, rhs, &config)
-            .map_err(tenferro_einsum::Error::from)
+        let operations = product_operations(lhs.shape(), rhs.shape(), lhs_axes, lhs.dtype());
+        kernel(0, operations, || {
+            self.engine.dot_general_read(lhs, rhs, &config)
+        })
+        .map_err(tenferro_einsum::Error::from)
     }
 
     /// N-ary einsum from integer labels, evaluated on this session.
@@ -745,7 +953,14 @@ impl<'session> Session<'session> {
         } else {
             promoted.iter().collect()
         };
-        Ok(operands.einsum(&subscripts, self.engine)?)
+        let shapes: Vec<&[usize]> = operands.iter().map(|tensor| tensor.shape()).collect();
+        let dtype = operands
+            .first()
+            .map_or(tenferro_tensor::DType::F64, |x| x.dtype());
+        let operations = einsum_operations(&subscripts, &shapes, dtype);
+        Ok(kernel(0, operations, || {
+            operands.einsum(&subscripts, self.engine)
+        })?)
     }
 
     /// Sum every element of a concrete tensor, returning the rank-0 result.
@@ -872,8 +1087,15 @@ impl<'session> Session<'session> {
             .map_err(invalid)?;
         let output = checked_native_einsum_labels(output_ids).map_err(invalid)?;
         let subscripts = EinsumSubscripts { inputs, output };
+        let shapes: Vec<&[usize]> = operands.iter().map(|tensor| tensor.shape()).collect();
+        let dtype = operands
+            .first()
+            .map_or(tenferro_tensor::DType::F64, |x| x.dtype());
+        let operations = einsum_operations(&subscripts, &shapes, dtype);
         let plan = ConcreteEinsumPlan::prepare(operands, &subscripts, &EinsumOptions::default())?;
-        Ok(plan.execute(operands, self.engine)?)
+        Ok(kernel(0, operations, || {
+            plan.execute(operands, self.engine)
+        })?)
     }
 
     /// Binary contraction into a caller-provided destination.
@@ -1304,7 +1526,11 @@ impl<'session> Session<'session> {
         tensor: &NativeTensor,
     ) -> tenferro_tensor::Result<(NativeTensor, NativeTensor)> {
         let _timer = StepTimer::start(1);
-        let Qr { q, r } = tensor.qr(self.engine)?;
+        let operations = match tensor.shape() {
+            &[rows, cols] => field_factor(tensor.dtype()) * qr_operations(rows, cols),
+            _ => 0.0,
+        };
+        let Qr { q, r } = kernel(1, operations, || tensor.qr(self.engine))?;
         Ok((q, r))
     }
 
@@ -1337,7 +1563,7 @@ impl<'session> Session<'session> {
         tensor: &NativeTensor,
     ) -> tenferro_tensor::Result<(NativeTensor, NativeTensor, NativeTensor)> {
         let _timer = StepTimer::start(2);
-        let Svd { u, s, vh } = tensor.svd(self.engine)?;
+        let Svd { u, s, vh } = kernel(2, 0.0, || tensor.svd(self.engine))?;
         Ok((u, s, vh))
     }
 

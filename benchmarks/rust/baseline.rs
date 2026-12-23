@@ -8,7 +8,7 @@ use tensor4all_core::{ColMajorArrayRef, IndexLike};
 use tensor4all_interpolativeqtt::{interpolate_patched_nd_on_lanes, PatchedInterpolativeOptions};
 use tensor4all_quanticstransform::{quantics_fourier_operator_along_axis, AxisBit};
 use tensor4all_tensorbackend::{
-    explicit::{mark_step, take_marks, take_step_seconds, PROBE_KIND},
+    explicit::{mark_step, take_marks, take_phases, take_step_seconds, PROBE_KIND},
     Matrix,
 };
 use tensor4all_treetn::{TreeTN, TruncationOptions};
@@ -543,6 +543,7 @@ fn transform(
         };
         take_step_seconds();
         take_marks();
+        take_phases();
         mark_step("start");
         let (next, [src, sweep, projected2]) =
             step.apply(&train, tolerance, sweep_tolerance, Some(settings), &context)?;
@@ -551,6 +552,19 @@ fn transform(
         let marks: Vec<Value> = take_marks()
             .into_iter()
             .map(|(label, [wall, contraction, qr, svd])| json!([label, wall, contraction, qr, svd]))
+            .collect();
+        // Per site and phase: all seconds, then seconds, real operations and
+        // calls of matrix products, QR, SVD and solves.
+        let phases: Vec<Value> = take_phases()
+            .into_iter()
+            .map(|mark| {
+                let rows: BTreeMap<_, _> = mark
+                    .phases
+                    .iter()
+                    .map(|(name, row)| (*name, json!([row.seconds, row.kernels])))
+                    .collect();
+                json!({"label": mark.label, "sketches": mark.sketches, "phases": rows})
+            })
             .collect();
         // The transform keeps the norm and SRC projects orthogonally, so the lost
         // squared norm estimates the squared error; the same holds for the sweep.
@@ -564,7 +578,7 @@ fn transform(
             "sweep_seconds": sweep, "increment": settings.increment,
             "operator_bond": step.bond(), "bonds": bonds,
             "largest_bond": bonds.iter().max(), "params": parameter_count(&bonds),
-            "peak_rss_gib": peak_rss_gib(), "marks": marks,
+            "peak_rss_gib": peak_rss_gib(), "marks": marks, "phases": phases,
             "src_norm_loss": src_loss, "sweep_norm_loss": sweep_loss,
         });
         let brief: Vec<&Value> = ["axis", "seconds", "src_seconds", "sweep_seconds"]
