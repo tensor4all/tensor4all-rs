@@ -844,7 +844,9 @@ where
 /// Returns [`LinearOperatorIndexApplyError::BindIndices`] when rebinding the
 /// true indices fails (see [`bind_linear_operator_indices`]), and
 /// [`LinearOperatorIndexApplyError::ApplyFailed`] when the rebound operator
-/// cannot be applied to `state`.
+/// cannot be applied to `state`. When the SRC error check
+/// ([`SrcOptions::error_check`]) refuses the result, the error is
+/// [`LinearOperatorIndexApplyError::SrcErrorAboveLimit`].
 ///
 /// # Examples
 /// ```
@@ -898,11 +900,8 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
     let rebound = bind_linear_operator_indices(operator, input_pairs, output_pairs)?;
-    apply_linear_operator(&rebound, state, options).map_err(|error| {
-        LinearOperatorIndexApplyError::ApplyFailed {
-            message: format_anyhow_error(anyhow::Error::new(error)),
-        }
-    })
+    apply_linear_operator(&rebound, state, options)
+        .map_err(LinearOperatorIndexApplyError::from_application)
 }
 
 /// Apply `operator` to `state` with explicit external index bindings on a
@@ -933,6 +932,9 @@ where
 /// [`LinearOperatorIndexApplyError::ApplyFailed`] when the rebound operator
 /// cannot be applied to `state` on `session`, including when the operator or
 /// the state holds a compact tensor other than a spectator or gap identity.
+/// When the SRC error check
+/// ([`SrcOptions::error_check`]) refuses the result, the error is
+/// [`LinearOperatorIndexApplyError::SrcErrorAboveLimit`].
 ///
 /// # Examples
 /// ```
@@ -992,11 +994,8 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
     let rebound = bind_linear_operator_indices(operator, input_pairs, output_pairs)?;
-    apply_linear_operator_on_session(&rebound, state, options, session).map_err(|error| {
-        LinearOperatorIndexApplyError::ApplyFailed {
-            message: format_anyhow_error(anyhow::Error::new(error)),
-        }
-    })
+    apply_linear_operator_on_session(&rebound, state, options, session)
+        .map_err(LinearOperatorIndexApplyError::from_application)
 }
 
 /// Fit `operator` applied to `state` and return the fitted image `y` together

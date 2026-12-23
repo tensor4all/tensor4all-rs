@@ -71,9 +71,12 @@ pub use outcome::{
     contract_with_outcome, contract_with_outcome_in, ContractionOutcome, ContractionReport,
     EdgeRank,
 };
+pub(crate) mod product_norm;
 mod src_chain;
+mod src_check;
 mod src_probe;
 mod src_tree;
+pub use src_check::{SrcErrorCheck, SrcImageNorm};
 
 fn indices_except_exact<I: IndexLike>(indices: &[I], excluded: &[I]) -> Vec<I> {
     tensor4all_core::index_ops::unique_inds(indices, excluded)
@@ -3198,7 +3201,8 @@ pub struct SrcOptions {
     /// random probes that build the sketch. A part of the result that all probes
     /// hardly see, such as a narrow peak on a long network, can be missing from
     /// the result without a warning. A larger [`Self::min_rank`] uses more probes
-    /// from the start but does not remove this risk.
+    /// from the start but does not remove this risk. [`Self::error_check`] turns
+    /// such a failure into an error.
     pub rtol: Option<f64>,
     /// Absolute stopping tolerance in adaptive mode. The default is zero.
     /// Fixed-rank mode requires this to remain zero because it has no stopping
@@ -3221,6 +3225,11 @@ pub struct SrcOptions {
     /// [`contract_src_with_rng`] ignores this field and consumes its supplied
     /// random stream directly.
     pub seed: u64,
+    /// Optional check of the error of the finished result, before the final
+    /// SVD truncation. The default `None` skips it at no cost. The check never
+    /// changes a result; it only refuses one. See [`SrcErrorCheck`] for its
+    /// cost and limits.
+    pub error_check: Option<SrcErrorCheck>,
 }
 
 impl Default for SrcOptions {
@@ -3233,6 +3242,7 @@ impl Default for SrcOptions {
             max_rank: None,
             final_svd: false,
             seed: 0,
+            error_check: None,
         }
     }
 }
@@ -3397,13 +3407,31 @@ impl SrcOptions {
         self
     }
 
+    /// Fail when the error of the finished result is above a limit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_treetn::contraction::{SrcErrorCheck, SrcOptions};
+    ///
+    /// // An operator that keeps the norm, applied to a state of norm 1.
+    /// let check = SrcErrorCheck::given(1.0e-6, 1.0);
+    /// let options = SrcOptions::adaptive(1.0e-7, 16).with_error_check(check);
+    /// assert_eq!(options.error_check, Some(check));
+    /// ```
+    pub fn with_error_check(mut self, check: SrcErrorCheck) -> Self {
+        self.error_check = Some(check);
+        self
+    }
+
     /// Validate SRC-specific options against the requested output rank.
     ///
     /// # Errors
     ///
     /// Returns an error when fixed rank has no output cap, adaptive mode has no
-    /// finite maximum rank, tolerances are invalid, or rank controls are zero
-    /// or inconsistent.
+    /// finite maximum rank, tolerances are invalid, rank controls are zero or
+    /// inconsistent, or [`Self::error_check`] has a limit below about 1.5e-8 or
+    /// an invalid norm.
     ///
     /// # Examples
     ///
@@ -3424,6 +3452,9 @@ impl SrcOptions {
         }
         if self.rank_increment == 0 {
             anyhow::bail!("SRC rank increment must be at least 1");
+        }
+        if let Some(check) = &self.error_check {
+            check.validate()?;
         }
 
         match self.rtol {
@@ -4183,7 +4214,10 @@ where
 ///
 /// Returns [`TreeTNOperationError`] when `options` fails validation (for example a zero bond cap
 /// or an invalid SRC configuration), or when the selected method's context
-/// validation, contraction, or factorization fails.
+/// validation, contraction, or factorization fails. With
+/// [`SrcOptions::error_check`] set, returns
+/// [`TreeTNOperationError::SrcErrorAboveLimit`] when the SRC error is above its
+/// limit.
 ///
 pub fn contract<T, V>(
     tn_a: &TreeTN<T, V>,

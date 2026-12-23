@@ -16,6 +16,7 @@ use std::hash::Hash;
 
 use tensor4all_core::{IndexLike, SvdTruncationPolicy, TensorLike};
 
+use super::src_check::ResolvedSrcCheck;
 use super::src_probe::{
     connect_result_edge, contract_prefix_with_probed_site_pair_batch_range_using,
     contract_retaining_using, contract_site_pair_using, factorize_probe_batches_using,
@@ -60,6 +61,10 @@ where
     if chain.is_empty() {
         anyhow::bail!("contract_src: empty chain");
     }
+    let check = src_options
+        .error_check
+        .map(|check| check.resolve(tn_a, tn_b, ops))
+        .transpose()?;
 
     let tn_a = tn_a.sim_internal_inds();
     let tn_b = tn_b.sim_internal_inds();
@@ -67,6 +72,9 @@ where
     if chain.len() == 1 {
         let mut result = TreeTN::new();
         let tensor = contract_site_pair_using(local[0].0, local[0].1, &[], ops)?;
+        if let Some(check) = &check {
+            check.verify(&tensor, ops)?;
+        }
         result.add_tensor(chain[0].clone(), tensor)?;
         ops.canonicalize(&mut result, center)?;
         return Ok(result);
@@ -106,6 +114,7 @@ where
             cut_dimensions: &cut_dimensions,
             probes: &mut probes,
             final_svd: src_options.final_svd,
+            check: check.as_ref(),
             ops,
         });
     }
@@ -236,6 +245,9 @@ where
 
     let first = contract_site_pair_using(local[0].0, local[0].1, &[&cap_environment], ops)
         .map_err(|error| anyhow::anyhow!("contract_src: first-site contraction failed: {error}"))?;
+    if let Some(check) = &check {
+        check.verify(&first, ops)?;
+    }
     factors[0] = Some(first);
 
     let mut result = TreeTN::new();
@@ -280,6 +292,7 @@ where
     cut_dimensions: &'a [usize],
     probes: &'a mut ProbeBank<T::Index, R>,
     final_svd: bool,
+    check: Option<&'a ResolvedSrcCheck>,
     ops: &'a Ops,
 }
 
@@ -303,6 +316,7 @@ where
         cut_dimensions,
         probes,
         final_svd,
+        check,
         ops,
     } = request;
     let last = chain.len() - 1;
@@ -414,6 +428,9 @@ where
 
     let first = contract_site_pair_using(local[0].0, local[0].1, &[&cap_environment], ops)
         .map_err(|error| anyhow::anyhow!("contract_src: first-site contraction failed: {error}"))?;
+    if let Some(check) = &check {
+        check.verify(&first, ops)?;
+    }
     factors[0] = Some(first);
 
     let mut result = TreeTN::new();

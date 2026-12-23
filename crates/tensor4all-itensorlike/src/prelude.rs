@@ -22,6 +22,6 @@
 
 pub use crate::{
     BiCgStabOptions, CanonicalForm, CgOptions, ContractMethod, ContractOptions, LinsolveOptions,
-    LocalSolver, SrcOptions, SvdOptions, TensorTrain, TruncateOptions,
+    LocalSolver, SrcErrorCheck, SrcOptions, SvdOptions, TensorTrain, TruncateOptions,
 };
 pub use tensor4all_core::{DynIndex, IdxTensor, IndexLike, SvdTruncationPolicy};

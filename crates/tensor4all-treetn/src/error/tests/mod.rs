@@ -188,3 +188,43 @@ fn format_anyhow_error_preserves_context_chain() {
 
     assert_eq!(format_anyhow_error(error), "outer context: root");
 }
+
+#[test]
+fn src_error_above_limit_keeps_its_payload_through_context() {
+    use std::error::Error as _;
+
+    let payload = SrcErrorAboveLimit {
+        relative_error: 0.6,
+        limit: 1.0e-3,
+        image_norm: 5.0,
+        result_norm: 4.0,
+    };
+    let text =
+        "SRC relative error 6e-1 is above the limit 1e-3 (image norm 5e0, result norm 4e0); \
+                use another seed, a larger min_rank, a smaller rtol or a larger rank cap";
+    let inner = anyhow::Error::new(TreeTNOperationError::from(payload)).context("inner");
+    let error = TreeTNOperationError::from(inner).with_context("outer");
+    assert_eq!(error.to_string(), format!("outer: inner: {text}"));
+    assert_eq!(
+        error.source().unwrap().downcast_ref::<SrcErrorAboveLimit>(),
+        Some(&payload)
+    );
+    // A typed context above the failure does not change its variant.
+    let noted = anyhow::Error::new(TreeTNOperationError::from(payload)).context(
+        TreeTNOperationError::invalid_graph(anyhow::anyhow!("a note")),
+    );
+    assert!(matches!(
+        TreeTNOperationError::from(noted),
+        TreeTNOperationError::SrcErrorAboveLimit { payload: kept, .. } if kept == payload
+    ));
+
+    let applied = LinearOperatorIndexApplyError::from_application(error);
+    assert_eq!(
+        applied,
+        LinearOperatorIndexApplyError::SrcErrorAboveLimit(payload)
+    );
+    assert_eq!(
+        applied.to_string(),
+        format!("failed to apply rebound linear operator: {text}")
+    );
+}

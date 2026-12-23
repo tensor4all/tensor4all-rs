@@ -89,6 +89,11 @@ pub(in crate::treetn::contraction) trait SrcOps<T: TensorLike> {
     fn estimate(&self, right: &T) -> Result<SrcErrorEstimate> {
         Ok(right.src_error_estimate()?)
     }
+
+    /// Frobenius norm.
+    fn norm(&self, tensor: &T) -> Result<f64> {
+        Ok(tensor.norm()?)
+    }
 }
 
 pub(in crate::treetn::contraction) trait SrcCenterOps<T, V>:
@@ -167,6 +172,10 @@ impl<T: TensorLike> SrcOps<T> for ContextSrcOps<'_> {
 
     fn estimate(&self, right: &T) -> Result<SrcErrorEstimate> {
         Ok(right.src_error_estimate_in(self.0)?)
+    }
+
+    fn norm(&self, tensor: &T) -> Result<f64> {
+        Ok(tensor.norm_in(self.0)?)
     }
 }
 
@@ -317,6 +326,10 @@ impl SrcOps<IdxTensor> for SessionViewLeaves<'_, '_> {
             &mut self.session.borrow_mut(),
             right,
         )?)
+    }
+
+    fn norm(&self, tensor: &IdxTensor) -> Result<f64> {
+        self.tensor_norm(tensor)
     }
 }
 

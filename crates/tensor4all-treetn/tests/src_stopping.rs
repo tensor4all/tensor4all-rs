@@ -11,13 +11,13 @@ use tensor4all_treetn::{
 };
 
 const SPIKES: usize = 8;
-const RTOL: f64 = 1.0e-3;
+pub(crate) const RTOL: f64 = 1.0e-3;
 
-type Network = TreeTN<IdxTensor, usize>;
+pub(crate) type Network = TreeTN<IdxTensor, usize>;
 
 /// Sum of `rank` product terms. Entry `(term, node, s)` of `value` is the
 /// factor of one term at one node, where `s` runs over the node's site legs.
-fn sum_of_products(
+pub(crate) fn sum_of_products(
     sites: &[Vec<DynIndex>],
     edges: &[(usize, usize)],
     rank: usize,
@@ -69,12 +69,8 @@ fn uniform_with_spikes(sites: &[DynIndex], edges: &[(usize, usize)]) -> Network 
     })
 }
 
-/// Relative errors of adaptive SRC for the identity operator, one per seed.
-fn identity_errors(
-    edges: &[(usize, usize)],
-    center: usize,
-    seeds: std::ops::Range<u64>,
-) -> Vec<f64> {
+/// The state on fresh sites, the identity operator and their exact product.
+pub(crate) fn spiked_identity_problem(edges: &[(usize, usize)]) -> [Network; 3] {
     let nodes = edges.len() + 1;
     let fresh = || -> Vec<DynIndex> { (0..nodes).map(|_| DynIndex::new_dyn(2)).collect() };
     let (input, output) = (fresh(), fresh());
@@ -86,6 +82,16 @@ fn identity_errors(
         .map(|(i, o)| vec![i, o])
         .collect();
     let identity = sum_of_products(&pairs, edges, 1, |_, _, s| f64::from(s == 0 || s == 3));
+    [state, identity, exact]
+}
+
+/// Relative errors of adaptive SRC for the identity operator, one per seed.
+fn identity_errors(
+    edges: &[(usize, usize)],
+    center: usize,
+    seeds: std::ops::Range<u64>,
+) -> Vec<f64> {
+    let [state, identity, exact] = spiked_identity_problem(edges);
     let norm = exact.clone().norm().unwrap();
     seeds
         .map(|seed| {
@@ -102,6 +108,18 @@ fn identity_errors(
         .collect()
 }
 
+/// A chain of 48 sites.
+pub(crate) fn long_chain() -> Vec<(usize, usize)> {
+    (1..48).map(|node| (node - 1, node)).collect()
+}
+
+/// 46 nodes: node 0 has degree three and joins three arms of 15 nodes each.
+pub(crate) fn branched_tree() -> Vec<(usize, usize)> {
+    (1..46)
+        .map(|node| (if node % 15 == 1 { 0 } else { node - 1 }, node))
+        .collect()
+}
+
 fn assert_near_tolerance(errors: &[f64]) {
     for (seed, error) in errors.iter().enumerate() {
         assert!(
@@ -113,16 +131,13 @@ fn assert_near_tolerance(errors: &[f64]) {
 
 #[test]
 fn adaptive_src_keeps_spikes_on_a_long_chain() {
-    let edges: Vec<_> = (1..48).map(|node| (node - 1, node)).collect();
+    let edges = long_chain();
     assert_near_tolerance(&identity_errors(&edges, 0, 0..5));
 }
 
 #[test]
 fn adaptive_src_keeps_spikes_on_a_branched_tree() {
-    // Node 0 has degree three: it joins three arms of 15 nodes each.
-    let edges: Vec<_> = (1..46)
-        .map(|node| (if node % 15 == 1 { 0 } else { node - 1 }, node))
-        .collect();
+    let edges = branched_tree();
     assert_eq!(edges.iter().filter(|(parent, _)| *parent == 0).count(), 3);
     assert_near_tolerance(&identity_errors(&edges, 0, 0..6));
 }

@@ -127,6 +127,11 @@ where
         );
     }
 
+    let check = src_options
+        .error_check
+        .map(|check| check.resolve(tn_a, tn_b, ops))
+        .transpose()?;
+
     let tn_a_sim = tn_a.sim_internal_inds();
     let tn_b_sim = tn_b.sim_internal_inds();
     let sketch_options = src_options.sketch_options(svd_policy.is_some());
@@ -320,6 +325,9 @@ where
         projected_children.get(center).map(Vec::as_slice),
         ops,
     )?;
+    if let Some(check) = &check {
+        check.verify(&root_tensor, ops)?;
+    }
     result_tensors.insert(center.clone(), root_tensor);
 
     let mut result = TreeTN::new();

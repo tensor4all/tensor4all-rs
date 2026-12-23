@@ -846,6 +846,50 @@ fn src_result_tensor_is_numerically_isometric_for_every_chain_center() {
 }
 
 #[test]
+fn src_factors_are_isometric_for_adaptive_rank_branches_and_complex_values() {
+    // The SRC error check reads `||Y||` from the center tensor alone, so this
+    // gauge must hold on every route, not only on fixed-rank real chains.
+    let complex = |(a, b): (TreeTN<IdxTensor, String>, TreeTN<IdxTensor, String>)| {
+        let phase = |tn: TreeTN<IdxTensor, String>, angle: f64| {
+            let names = tn.node_names();
+            let tensors = names
+                .iter()
+                .map(|name| {
+                    let tensor = tn.tensor(tn.node_index(name).unwrap()).unwrap();
+                    let values = tensor.to_vec::<f64>().unwrap().into_iter().enumerate();
+                    let data = values
+                        .map(|(k, x)| Complex64::from_polar(1.0, angle + 0.7 * k as f64) * x)
+                        .collect();
+                    IdxTensor::from_dense(tensor.indices().to_vec(), data).unwrap()
+                })
+                .collect();
+            TreeTN::from_tensors(tensors, names).unwrap()
+        };
+        (phase(a, 0.3), phase(b, 1.1))
+    };
+    let pairs = [
+        make_five_site_chain_pair(3, 3, 41),
+        complex(make_five_site_chain_pair(3, 3, 42)),
+        make_branched_pair(),
+        complex(make_branched_pair()),
+    ];
+    for (tn_a, tn_b) in &pairs {
+        for center in tn_a.node_names() {
+            for src in [SrcOptions::fixed(), SrcOptions::adaptive(1.0e-2, 4)] {
+                let options = ContractionOptions::src()
+                    .with_max_bond_dim(4)
+                    .with_src_options(src.with_seed(11));
+                let mut actual = contract(tn_a, tn_b, &center, options).unwrap();
+                assert_non_center_factors_are_isometric(&actual, &center);
+                let dense_norm = actual.to_dense().unwrap().norm().unwrap();
+                let error = (actual.norm().unwrap() - dense_norm).abs() / dense_norm;
+                assert!(error < 1.0e-10, "center {center}: relative error {error:e}");
+            }
+        }
+    }
+}
+
+#[test]
 fn src_fixed_handles_scalar_sites_in_a_chain() {
     for output_sites in [[false, true, true], [true, false, true]] {
         let (tn_a, tn_b) = make_chain_pair_with_outputs(&output_sites);
