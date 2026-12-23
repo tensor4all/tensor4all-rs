@@ -1,0 +1,34 @@
+{
+  "mode": "measure",
+  "cmd": "timeout 12000 ./bfs-base4 baseline q3 10 0.025 1e-4 1e-5 8 roundtrip",
+  "cwd": "/root/projects/tensor4all-rust/p-fermi-routes-scratch/method-c/baseline",
+  "label": null,
+  "unit": "ai-run-measure-255607-1798050424.scope",
+  "cpus": "8-15",
+  "mem_limit": 15032385536,
+  "started": "2026-12-23T19:35:42+0100",
+  "pre_guard": {
+    "ok": true,
+    "mean_busy": 0.0035,
+    "peak_busy": 0.03
+  },
+  "exit": 137,
+  "wall_sec": 2516.62,
+  "mem_peak": 15032385536,
+  "mem_peak_anon_sampled": 14387339264,
+  "oom_kills": 1,
+  "verdict": "CONTAMINATED",
+  "reasons": [
+    "the job hit its memory limit"
+  ],
+  "job_cpu_sec": 14224.8,
+  "foreign_cpu_sec_on_measure_cpus": 0.0,
+  "foreign_frac": 0.0,
+  "others_busy_cpus": 0.11,
+  "mem_stall_frac": 0.0,
+  "thresholds": {
+    "foreign_frac": 0.03,
+    "others_busy_cpus": 1.0,
+    "mem_stall_frac": 0.01
+  }
+}
