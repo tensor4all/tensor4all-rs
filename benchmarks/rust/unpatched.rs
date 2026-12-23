@@ -73,6 +73,7 @@ pub(super) struct SrcSettings {
     /// Probes before the first stopping test. Two, the default, can miss a
     /// localized function altogether; its small sketch then passes at once.
     pub probes: usize,
+    pub seed: u64,
 }
 
 impl Step {
@@ -132,6 +133,7 @@ impl Step {
         if let Some(settings) = absolute {
             src.min_rank = settings.probes;
             src.rank_increment = settings.increment;
+            src.seed = settings.seed;
         }
         if let Ok(seed) = std::env::var("SRC_SEED") {
             src.seed = seed.parse()?;
@@ -281,6 +283,7 @@ impl Transform {
                         Err(_) => 30,
                     },
                     probes: min_probes()?,
+                    seed: 0,
                 }),
                 false => None,
             };

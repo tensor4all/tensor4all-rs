@@ -8,7 +8,7 @@ use tensor4all_core::{ColMajorArrayRef, IndexLike};
 use tensor4all_interpolativeqtt::{interpolate_patched_nd_on_lanes, PatchedInterpolativeOptions};
 use tensor4all_quanticstransform::{quantics_fourier_operator_along_axis, AxisBit};
 use tensor4all_tensorbackend::{
-    explicit::{mark_step, take_marks, take_step_seconds},
+    explicit::{mark_step, take_marks, take_step_seconds, PROBE_KIND},
     Matrix,
 };
 use tensor4all_treetn::{TreeTN, TruncationOptions};
@@ -524,6 +524,7 @@ fn transform(
     threads: usize,
     increment: f64,
     probes: usize,
+    seed: u64,
 ) -> Result<(Train, Vec<Value>)> {
     let context = CpuExecutionContext::from_backend(CpuBackend::with_threads(threads)?);
     let mut train = state.clone();
@@ -538,6 +539,7 @@ fn transform(
         let settings = SrcSettings {
             increment: ((largest(&train)? as f64 * increment).ceil() as usize).max(1),
             probes,
+            seed,
         };
         take_step_seconds();
         take_marks();
@@ -598,6 +600,9 @@ pub(super) fn run(
     };
     let (degree, increment) = (setting("DEGREE", 8.0)? as usize, setting("SRC_STEP", 0.1)?);
     let probes = setting("SRC_MIN_PROBES", 100.0)? as usize;
+    let seed = setting("SRC_SEED", 0.0)? as u64;
+    let kind = setting("PROBE_KIND", 0.0)? as usize;
+    PROBE_KIND.store(kind, std::sync::atomic::Ordering::Relaxed);
     let model = Model::parse(name)?;
     let layout = Layout {
         dims: model.dims(),
@@ -710,13 +715,40 @@ pub(super) fn run(
     let axes = setting("AXES", 3.0)? as usize;
     forward.truncate(axes);
     let outputs = forward.last().context("no step")?.output_sites();
-    let (y, transforms) = transform(&forward, &x, eps, threads, increment, probes)?;
+    // SCAN=KIND:PROBES:SEED,... only reports the norm that SRC loses in every step.
+    if let Ok(scan) = std::env::var("SCAN") {
+        for entry in scan.split(',') {
+            let numbers: Vec<usize> = entry
+                .split(':')
+                .map(|n| Ok(n.parse()?))
+                .collect::<Result<_>>()?;
+            let [kind, probes, seed] = numbers[..] else {
+                return Err(anyhow!("SCAN needs KIND:PROBES:SEED"));
+            };
+            PROBE_KIND.store(kind, std::sync::atomic::Ordering::Relaxed);
+            let begin = Instant::now();
+            let (_, steps) = transform(&forward, &x, eps, threads, increment, probes, seed as u64)?;
+            let error = |step: &Value| step["src_norm_loss"].as_f64().map(|v| v.max(0.0).sqrt());
+            eprintln!(
+                "scan {entry}: {:.1} s, bonds {:?}, src errors {:?}",
+                begin.elapsed().as_secs_f64(),
+                steps.iter().map(|s| &s["largest_bond"]).collect::<Vec<_>>(),
+                steps
+                    .iter()
+                    .filter_map(error)
+                    .map(|e| format!("{e:.2e}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        return Ok(());
+    }
+    let (y, transforms) = transform(&forward, &x, eps, threads, increment, probes, seed)?;
 
     let mut errors =
         json!({"input_at_random_points": sampled_error(&x, &sites, layout, model, temperature)?});
     if matches!(check, "roundtrip" | "both") {
         let inverse = steps(layout, &outputs, &sites, false)?;
-        let (z, _) = transform(&inverse, &y, eps, threads, increment, probes)?;
+        let (z, _) = transform(&inverse, &y, eps, threads, increment, probes, seed)?;
         errors["roundtrip"] = json!(train_distance(&z, &x)?);
         eprintln!("errors: {errors}");
     }
@@ -762,7 +794,7 @@ pub(super) fn run(
         json!({"command": "baseline", "model": name, "bits": bits, "temperature": temperature,
             "eps": eps, "input_eps": input_eps, "threads": threads, "rms": rms,
             "operator_tolerance": std::env::var("OPERATOR_TOL").ok(),
-            "src_step": increment, "min_probes": probes,
+            "probe_kind": kind, "seed": seed, "src_step": increment, "min_probes": probes,
             "interpolation": interpolation, "combine": combined, "transforms": transforms,
             "errors": errors})
     );

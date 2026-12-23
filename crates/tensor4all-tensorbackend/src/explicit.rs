@@ -79,6 +79,10 @@ pub fn time_step<R>(step: usize, work: impl FnOnce() -> R) -> R {
     work()
 }
 
+/// Distribution of the SRC probes on one index (tensor4all-meta#194, prototype
+/// only): 0 Gaussian, 1 uniform on the sphere of radius sqrt(dim), 2 random signs.
+pub static PROBE_KIND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// A label and the seconds since the previous mark: wall, contractions, QR, SVD.
 pub type StepMark = (String, [f64; 4]);
 

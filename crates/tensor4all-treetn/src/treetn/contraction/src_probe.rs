@@ -150,10 +150,28 @@ where
                     .get_mut(index)
                     .ok_or_else(|| anyhow::anyhow!("SRC probe index is missing from bank"))?;
                 values.extend((0..index.dim()).map(|_| standard_normal(&mut self.rng)));
+                let start = values.len() - index.dim();
+                shape_probe(&mut values[start..]);
             }
         }
         self.width = target_width;
         Ok(())
+    }
+}
+
+/// Apply `PROBE_KIND` to one Gaussian probe vector (tensor4all-meta#194). A probe
+/// is a product over the sites, so the spread of the vector lengths multiplies
+/// up along the chain; vectors of fixed length avoid that.
+fn shape_probe(vector: &mut [f64]) {
+    use tensor4all_tensorbackend::explicit::PROBE_KIND;
+    match PROBE_KIND.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => {
+            let norm = vector.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let scale = (vector.len() as f64).sqrt() / norm.max(f64::MIN_POSITIVE);
+            vector.iter_mut().for_each(|v| *v *= scale);
+        }
+        2 => vector.iter_mut().for_each(|v| *v = v.signum()),
+        _ => {}
     }
 }
 
