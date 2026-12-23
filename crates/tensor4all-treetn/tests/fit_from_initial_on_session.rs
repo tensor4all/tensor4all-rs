@@ -10,7 +10,11 @@ use tensor4all_treetn::{
 };
 
 /// A chain whose node `k` carries `sites[k]` and fresh bonds of `bond_dim`.
-fn chain(sites: &[Vec<DynIndex>], bond_dim: usize, offset: usize) -> TreeTN<IdxTensor, usize> {
+pub(crate) fn chain(
+    sites: &[Vec<DynIndex>],
+    bond_dim: usize,
+    offset: usize,
+) -> TreeTN<IdxTensor, usize> {
     let n = sites.len();
     let bonds: Vec<DynIndex> = (0..n - 1).map(|_| DynIndex::new_dyn(bond_dim)).collect();
     let mut tensors = Vec::with_capacity(n);
@@ -32,17 +36,17 @@ fn chain(sites: &[Vec<DynIndex>], bond_dim: usize, offset: usize) -> TreeTN<IdxT
     TreeTN::from_tensors(tensors, (0..n).collect()).unwrap()
 }
 
-struct Pair {
-    a: TreeTN<IdxTensor, usize>,
-    b: TreeTN<IdxTensor, usize>,
-    out_a: Vec<DynIndex>,
-    contracted: Vec<DynIndex>,
-    out_b: Vec<DynIndex>,
+pub(crate) struct Pair {
+    pub(crate) a: TreeTN<IdxTensor, usize>,
+    pub(crate) b: TreeTN<IdxTensor, usize>,
+    pub(crate) out_a: Vec<DynIndex>,
+    pub(crate) contracted: Vec<DynIndex>,
+    pub(crate) out_b: Vec<DynIndex>,
 }
 
 /// `A` carries an output site and a contracted site on each node, `B` the
 /// contracted site and its own output site.
-fn pair(n: usize) -> Pair {
+pub(crate) fn pair(n: usize) -> Pair {
     let out_a: Vec<DynIndex> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
     let contracted: Vec<DynIndex> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
     let out_b: Vec<DynIndex> = (0..n).map(|_| DynIndex::new_dyn(2)).collect();
@@ -61,14 +65,17 @@ fn pair(n: usize) -> Pair {
     }
 }
 
-fn dense_distance(left: &TreeTN<IdxTensor, usize>, right: &TreeTN<IdxTensor, usize>) -> f64 {
+pub(crate) fn dense_distance(
+    left: &TreeTN<IdxTensor, usize>,
+    right: &TreeTN<IdxTensor, usize>,
+) -> f64 {
     left.to_dense()
         .unwrap()
         .distance(&right.to_dense().unwrap())
         .unwrap()
 }
 
-fn with_session<R>(run: impl FnOnce(&mut Session<'_>) -> R) -> R {
+pub(crate) fn with_session<R>(run: impl FnOnce(&mut Session<'_>) -> R) -> R {
     let mut engine = CpuEngine::serial();
     let mut session = Session::new(&mut engine);
     run(&mut session)

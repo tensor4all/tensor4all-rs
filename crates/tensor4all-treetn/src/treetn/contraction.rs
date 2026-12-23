@@ -3506,6 +3506,11 @@ pub struct ContractionOptions {
     /// Fit only: bond cap of the zip-up start (see [`FitContractionOptions::initial_max_bond_dim`]); `None`
     /// (default) uses `max_bond_dim`. Other methods ignore it, but every entry point rejects `0`.
     pub initial_max_bond_dim: Option<usize>,
+    /// Fit only: residual check after the sweeps (see [`FitContractionOptions::residual_check`]);
+    /// [`ResidualCheck::Off`](crate::ResidualCheck::Off) (default) runs none. A failed check makes the
+    /// contraction return [`TreeTNOperationError::FitResidualCheckFailed`]. Any other method refuses an enabled
+    /// check rather than ignore it.
+    pub residual_check: crate::ResidualCheck,
 }
 
 impl Default for ContractionOptions {
@@ -3525,6 +3530,7 @@ impl Default for ContractionOptions {
             mismatched_topology_dense_limit: None,
             src_options: SrcOptions::default(),
             initial_max_bond_dim: None,
+            residual_check: crate::ResidualCheck::Off,
         }
     }
 }
@@ -3538,8 +3544,10 @@ impl ContractionOptions {
     /// # Errors
     ///
     /// Returns [`TreeTNOperationError::InvalidConfiguration`] for a zero bond
-    /// cap, an invalid SVD threshold, inconsistent RSVD parameters, or invalid
-    /// SRC rank/tolerance settings. Tensor topology and dense reference limits
+    /// cap, an invalid SVD threshold, inconsistent RSVD parameters, invalid
+    /// SRC rank/tolerance settings, or a residual check that Fit cannot run
+    /// (`ResidualCheck::Full`, invalid probe parameters, or any check with a
+    /// method other than Fit). Tensor topology and dense reference limits
     /// are checked separately when the contraction runs.
     ///
     /// # Examples
@@ -3657,6 +3665,24 @@ impl ContractionOptions {
     /// Set convergence tolerance for Fit method.
     pub fn with_convergence_tol(mut self, tol: f64) -> Self {
         self.convergence_tol = Some(tol);
+        self
+    }
+
+    /// Check the Fit result after the sweeps (see [`Self::residual_check`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_treetn::contraction::ContractionOptions;
+    /// use tensor4all_treetn::ResidualCheck;
+    ///
+    /// let probe = ResidualCheck::random_probe(2, 4, 7, 1.0e-6);
+    /// assert!(ContractionOptions::fit().with_residual_check(probe.clone()).validate().is_ok());
+    /// // Only Fit runs the check; another method refuses it.
+    /// assert!(ContractionOptions::zipup().with_residual_check(probe).validate().is_err());
+    /// ```
+    pub fn with_residual_check(mut self, check: crate::ResidualCheck) -> Self {
+        self.residual_check = check;
         self
     }
 
@@ -3871,6 +3897,15 @@ pub(crate) fn validate_contract_options(options: &ContractionOptions) -> Result<
             .validate(options.max_bond_dim)
             .context("invalid SRC options")?;
     }
+    // Both refusals stay `InvalidConfiguration` through the `anyhow` chain of the contraction entries.
+    if options.residual_check.is_enabled() && options.method != ContractionMethod::Fit {
+        return Err(TreeTNOperationError::invalid_configuration(anyhow::anyhow!(
+            "a residual check is run by ContractionMethod::Fit only, not by {:?}",
+            options.method
+        ))
+        .into());
+    }
+    super::fit::validate_fit_residual_check(&options.residual_check)?;
     Ok(())
 }
 
@@ -3917,7 +3952,7 @@ fn fit_options_from(options: &ContractionOptions) -> FitContractionOptions {
     if let Some(start) = options.initial_max_bond_dim {
         fit_options = fit_options.with_initial_max_bond_dim(start);
     }
-    fit_options
+    fit_options.with_residual_check(options.residual_check.clone())
 }
 
 /// Contract two `IdxTensor` TreeTNs with the shared contraction options, in a
@@ -4021,7 +4056,9 @@ where
 ///
 /// Returns [`TreeTNOperationError::InvalidConfiguration`] for
 /// [`ContractionMethod::Naive`]. Propagates option validation and errors in
-/// topology, operand admission, contraction, or factorization on `session`.
+/// topology, operand admission, contraction, or factorization on `session`,
+/// and [`TreeTNOperationError::FitResidualCheckFailed`] when a Fit's
+/// [`ContractionOptions::residual_check`] probe reaches its `tol`.
 ///
 /// # Examples
 ///
@@ -4176,7 +4213,10 @@ where
 ///
 /// Returns [`TreeTNOperationError`] when `options` fails validation (for example a zero bond cap
 /// or an invalid SRC configuration), or when the selected method's context
-/// validation, contraction, or factorization fails.
+/// validation, contraction, or factorization fails. With
+/// [`ContractionMethod::Fit`] and a [`ContractionOptions::residual_check`] probe
+/// whose estimate reaches its `tol`, returns
+/// [`TreeTNOperationError::FitResidualCheckFailed`].
 ///
 pub fn contract<T, V>(
     tn_a: &TreeTN<T, V>,

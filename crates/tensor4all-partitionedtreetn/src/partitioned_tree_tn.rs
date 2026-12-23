@@ -2820,8 +2820,9 @@ where
          -> Result<()> {
             #[cfg(test)]
             CONTRACTED_PAIRS.with(|count| count.set(count.get() + 1));
-            let Some(contribution) =
-                left.contract_partition_pair(right, center, options.clone(), seed)?
+            let Some(contribution) = left
+                .contract_partition_pair(right, center, options.clone(), seed)
+                .map_err(|error| error.naming_output(&output))?
             else {
                 return Ok(());
             };

@@ -697,13 +697,15 @@ where
                                 }
                                 #[cfg(test)]
                                 LANE_CONTRACTED_PAIRS.fetch_add(1, Ordering::Relaxed);
-                                let Some(contribution) = left.contract_partition_pair_on_session(
-                                    right,
-                                    center,
-                                    options.clone(),
-                                    seed,
-                                    session,
-                                )?
+                                let Some(contribution) = left
+                                    .contract_partition_pair_on_session(
+                                        right,
+                                        center,
+                                        options.clone(),
+                                        seed,
+                                        session,
+                                    )
+                                    .map_err(|error| error.naming_output(&expected_output))?
                                 else {
                                     continue;
                                 };

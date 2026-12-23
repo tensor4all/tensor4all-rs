@@ -136,6 +136,7 @@ pub use treetn::{
     EvaluationHint,
     ExactSum,
     FitOptions,
+    FitResidualReport,
     FitSumResult,
     FitTruncation,
     // Core type

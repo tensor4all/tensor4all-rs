@@ -165,7 +165,7 @@ where
 /// The state uses the exact site indices of `solution`, so it can be
 /// contracted with the solution. Bond indices are fresh, and node/edge order
 /// is sorted by `Debug` so equal seeds reproduce the same state.
-fn random_probe_state<T, V>(
+pub(crate) fn random_probe_state<T, V>(
     solution: &TreeTN<T, V>,
     rank: usize,
     rng: &mut impl Rng,
@@ -342,22 +342,7 @@ where
     // product is conjugate-linear in its first argument.
     let p = a0.conj() * &xz + a1.conj() * &x_adjoint_z;
     let q = backend.inner(rhs, z)?;
-    let q_abs = q.abs();
-    let difference = (p - q).abs();
-
-    let value = if q_abs == 0.0 {
-        if difference == 0.0 {
-            0.0
-        } else {
-            f64::INFINITY
-        }
-    } else {
-        difference / q_abs
-    };
-    // A non-finite overlap (for example `inf / inf`) means the sample is not
-    // usable. Report it as `+inf` rather than `NaN` so the value fails closed:
-    // `max_probe_ratio` can no longer drop it and `residual < tol` is `false`.
-    let value = if value.is_nan() { f64::INFINITY } else { value };
+    let value = probe_ratio(p, q);
 
     let peak_bond = adjoint_z
         .site_index_network()
@@ -370,6 +355,33 @@ where
         .max(1);
 
     Ok(ProbeSample { value, peak_bond })
+}
+
+/// The relative probe residual `|p - q| / |q|` of one sample, where `p` is the
+/// overlap of the probe with the computed network and `q` its overlap with the
+/// target.
+///
+/// `q = 0` gives `0` when `p = q` and `+inf` otherwise. A non-finite overlap
+/// (for example `inf / inf`) means the sample is not usable: it is reported as
+/// `+inf` rather than `NaN`, so the value fails closed, [`max_probe_ratio`]
+/// cannot drop it and `value < tol` is `false`.
+pub(crate) fn probe_ratio(p: AnyScalar, q: AnyScalar) -> f64 {
+    let q_abs = q.abs();
+    let difference = (p - q).abs();
+    let value = if q_abs == 0.0 {
+        if difference == 0.0 {
+            0.0
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        difference / q_abs
+    };
+    if value.is_nan() {
+        f64::INFINITY
+    } else {
+        value
+    }
 }
 
 fn probe_values<T, V, B>(
@@ -453,15 +465,15 @@ where
 /// `residual = 0.0` and `converged = true`. A `NaN` sample is therefore mapped
 /// to `+inf`, which fails closed.
 pub(crate) fn max_probe_ratio(samples: &[ProbeSample]) -> f64 {
-    samples
-        .iter()
-        .map(|sample| {
-            if sample.value.is_nan() {
-                f64::INFINITY
-            } else {
-                sample.value
-            }
-        })
+    max_ratio(samples.iter().map(|sample| sample.value))
+}
+
+/// The maximum of probe ratios, with a `NaN` ratio counted as `+inf` as in
+/// [`max_probe_ratio`]. An empty set gives `0`.
+pub(crate) fn max_ratio(values: impl IntoIterator<Item = f64>) -> f64 {
+    values
+        .into_iter()
+        .map(|value| if value.is_nan() { f64::INFINITY } else { value })
         .fold(0.0_f64, f64::max)
 }
 

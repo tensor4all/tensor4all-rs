@@ -19,6 +19,7 @@ mod dmrg;
 mod enrichment_step;
 mod f7_zipup_context;
 mod fit_from_initial_on_session;
+mod fit_residual_check;
 mod fit_shared_bonds;
 mod fit_sum;
 mod gse;

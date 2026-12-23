@@ -361,6 +361,10 @@ mod tests;
 ///   dimension it is read from.
 /// - [`Self::ScalarKindMismatch`]: request the element type the network stores.
 /// - [`Self::InvalidCandidates`]: the payload variant names the remedy.
+/// - [`Self::FitResidualCheckFailed`]: the fit is further from its target than
+///   the check's `tol`: run more sweeps or raise the bond cap, or raise `tol`
+///   above the error the truncation allows. One probe can overestimate, so a
+///   rerun with another seed tells a real failure from an unlucky probe.
 /// - [`Self::Operation`]: the wrapped source chain identifies the failing stage.
 #[derive(Debug, thiserror::Error)]
 pub enum TreeTNOperationError {
@@ -419,6 +423,25 @@ pub enum TreeTNOperationError {
         /// The rejected input.
         #[source]
         payload: crate::CandidateInputError,
+        /// Rendered `anyhow` context layers, each followed by `": "`.
+        context: String,
+    },
+    /// The random-probe residual check of a Fit contraction or a sum fit
+    /// estimated a relative residual at or above its tolerance.
+    ///
+    /// Only entries that return a bare network fail this way; the fitted network
+    /// is not returned. Entries that return a report, such as
+    /// [`fit_sum_with_report`](crate::fit_sum_with_report), return the network
+    /// and record the same report instead. `context` works as for
+    /// [`Self::ScalarKindMismatch`].
+    #[error(
+        "{context}fit residual check failed: probe estimate {} is at or above tol {}",
+        .report.estimate,
+        .report.tol
+    )]
+    FitResidualCheckFailed {
+        /// The estimate and the tolerance it reached.
+        report: crate::FitResidualReport,
         /// Rendered `anyhow` context layers, each followed by `": "`.
         context: String,
     },
@@ -486,6 +509,13 @@ impl TreeTNOperationError {
                 payload,
                 context: format!("{context}: {outer}"),
             },
+            Self::FitResidualCheckFailed {
+                report,
+                context: outer,
+            } => Self::FitResidualCheckFailed {
+                report,
+                context: format!("{context}: {outer}"),
+            },
         }
     }
 }
@@ -506,6 +536,10 @@ enum Class {
     },
     InvalidCandidates {
         payload: crate::CandidateInputError,
+        context: String,
+    },
+    FitResidualCheckFailed {
+        report: crate::FitResidualReport,
         context: String,
     },
 }
@@ -529,14 +563,20 @@ impl Class {
                     context: context.clone(),
                 }
             }
+            TreeTNOperationError::FitResidualCheckFailed { report, context } => {
+                Self::FitResidualCheckFailed {
+                    report: *report,
+                    context: context.clone(),
+                }
+            }
         }
     }
 
-    /// The variant around `source`. `ScalarKindMismatch` and `InvalidCandidates`
-    /// have no chain to hold it, so each keeps the failure's own payload and
-    /// context unchanged: the links above it may be wrappers that already
-    /// render the failure, and prefixing their text would repeat it on every
-    /// crossing.
+    /// The variant around `source`. `ScalarKindMismatch`, `InvalidCandidates`
+    /// and `FitResidualCheckFailed` have no chain to hold it, so each keeps the
+    /// failure's own payload and context unchanged: the links above it may be
+    /// wrappers that already render the failure, and prefixing their text would
+    /// repeat it on every crossing.
     fn into_error(self, source: anyhow::Error) -> TreeTNOperationError {
         match self {
             Self::InvalidConfiguration => TreeTNOperationError::InvalidConfiguration { source },
@@ -548,6 +588,9 @@ impl Class {
             }
             Self::InvalidCandidates { payload, context } => {
                 TreeTNOperationError::InvalidCandidates { payload, context }
+            }
+            Self::FitResidualCheckFailed { report, context } => {
+                TreeTNOperationError::FitResidualCheckFailed { report, context }
             }
         }
     }
@@ -578,10 +621,10 @@ impl From<anyhow::Error> for TreeTNOperationError {
     /// recorded as the message they render (a typed context cannot be recovered
     /// from `anyhow`). When a typed context or a foreign wrapper sits between,
     /// the variant holds the received chain unchanged, except
-    /// `ScalarKindMismatch` and `InvalidCandidates`, which have no chain: each
-    /// keeps its own payload and context, and the links above it are dropped
-    /// rather than re-rendered, because a wrapper may already render the
-    /// failure.
+    /// `ScalarKindMismatch`, `InvalidCandidates` and `FitResidualCheckFailed`,
+    /// which have no chain: each keeps its own payload and context, and the
+    /// links above it are dropped rather than re-rendered, because a wrapper
+    /// may already render the failure.
     ///
     /// The classification is taken from the first `TreeTNOperationError` in the
     /// source chain (the failure), never from a typed context above it:
