@@ -3,7 +3,8 @@ mod disconnected;
 use super::{
     contract_prefix_with_probed_site_pair, contract_prefix_with_probed_site_pair_batch_range,
     contract_prefix_with_site_pair, contract_retaining, contract_site_pair, local_output_indices,
-    maximum_site_width, probed_site_pair, probed_site_pair_batch_range, ProbeBank, TreeTN,
+    maximum_site_width, probed_site_pair, probed_site_pair_batch_range, scale_to_probe_length,
+    ProbeBank, TreeTN,
 };
 use crate::treetn::contraction::SrcOptions;
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
@@ -72,6 +73,37 @@ fn probe_bank_extension_preserves_the_existing_prefix() {
     );
     assert_eq!(first.dim(), 3);
     assert_eq!(second.dim(), 2);
+}
+
+#[test]
+fn probe_vectors_have_length_sqrt_dim_in_every_column() {
+    let indices: Vec<_> = [1, 2, 3, 7].map(DynIndex::new_dyn).to_vec();
+    let mut bank = ProbeBank::from_seed(indices.clone(), 4, 1870).unwrap();
+    bank.extend_to(16).unwrap();
+    for index in &indices {
+        for column in 0..bank.width() {
+            let vector = bank.column(index, column).unwrap();
+            let squared: f64 = vector.iter().map(|value| value * value).sum();
+            assert!((squared - index.dim() as f64).abs() < 1.0e-12);
+        }
+    }
+    // A one-dimensional leg only carries a sign, and both signs occur.
+    let signs = bank.coefficients(&indices[0]).unwrap();
+    assert!(signs.iter().any(|&value| value > 0.0));
+    assert!(signs.iter().any(|&value| value < 0.0));
+}
+
+#[test]
+fn scaling_a_probe_vector_keeps_its_direction_and_replaces_a_zero_vector() {
+    let mut vector = [3.0, 0.0, -4.0, 0.0];
+    scale_to_probe_length(&mut vector);
+    for (actual, expected) in vector.iter().zip([1.2, 0.0, -1.6, 0.0]) {
+        assert!((actual - expected).abs() < 1.0e-14);
+    }
+
+    let mut zero = [0.0; 3];
+    scale_to_probe_length(&mut zero);
+    assert_eq!(zero, [1.0; 3]);
 }
 
 #[test]

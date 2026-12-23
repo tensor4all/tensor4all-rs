@@ -1,4 +1,4 @@
-//! Gaussian probe generation and column-major probe batches for SRC.
+//! Random probe generation and column-major probe batches for SRC.
 //!
 //! Provenance: the Khatri--Rao construction and the `A * Omega` sketch are
 //! derived from Algorithm 1 and Section 2.2 of Camaño--Epperly--Tropp,
@@ -8,8 +8,9 @@
 //! `chriscamano/RandomMPOMPS/code/tensornetwork/contraction.py`,
 //! `random_contraction` (lines 82--353) and `random_contraction_inc`
 //! (lines 357--593). The separate A/B probe partition is required by
-//! tensor4all-rs issue #563 comment 5396107820. Batch retention, deterministic
-//! seeding, and error handling are repository engineering choices; the audit
+//! tensor4all-rs issue #563 comment 5396107820. The paper uses Gaussian probe
+//! vectors; scaling each one to a fixed length (#1870), batch retention,
+//! deterministic seeding, and error handling are repository choices; the audit
 //! marks unsupported choices `[AI-Supplied]`.
 
 use anyhow::{Context, Result};
@@ -31,7 +32,14 @@ pub(super) use execution::{ContextSrcOps, SrcCenterOps, SrcOps};
 use super::{SrcOptions, TreeTN};
 use crate::algorithm::CanonicalForm;
 
-/// Reusable Gaussian probe columns indexed by physical tensor legs.
+/// Reusable random probe columns indexed by physical tensor legs.
+///
+/// One probe is the product over the indices of one vector per index. Each
+/// vector has a uniformly random direction and the fixed length `sqrt(dim)`, so
+/// its second moment is the identity, as for a standard Gaussian vector. The
+/// length is fixed because the lengths of Gaussian vectors multiply: the size of
+/// the product then varies over many orders of magnitude on a long network, and
+/// most probes hardly see a localized part of the function (#1870).
 ///
 /// For each index, coefficients are stored as a column-major `dim × width`
 /// matrix. Extending the bank advances one persistent RNG and appends columns,
@@ -60,7 +68,7 @@ where
     I: IndexLike,
     R: Rng,
 {
-    /// Construct a bank with `width` Gaussian columns from `rng`.
+    /// Construct a bank with `width` random columns from `rng`.
     pub(super) fn new(indices: Vec<I>, width: usize, rng: R) -> Result<Self> {
         if width == 0 {
             anyhow::bail!("SRC probe bank width must be at least 1");
@@ -107,7 +115,7 @@ where
         self.coefficients.get(index).map(Vec::as_slice)
     }
 
-    /// Return one Gaussian probe column for an index.
+    /// Return the probe vector of one column for an index.
     pub(super) fn column(&self, index: &I, column: usize) -> Result<&[f64]> {
         if column >= self.width {
             anyhow::bail!(
@@ -137,7 +145,7 @@ where
     I: IndexLike,
     R: Rng,
 {
-    /// Append Gaussian columns until the bank reaches `target_width`.
+    /// Append random columns until the bank reaches `target_width`.
     pub(super) fn extend_to(&mut self, target_width: usize) -> Result<()> {
         if target_width <= self.width {
             return Ok(());
@@ -149,12 +157,28 @@ where
                     .coefficients
                     .get_mut(index)
                     .ok_or_else(|| anyhow::anyhow!("SRC probe index is missing from bank"))?;
+                let start = values.len();
                 values.extend((0..index.dim()).map(|_| standard_normal(&mut self.rng)));
+                scale_to_probe_length(&mut values[start..]);
             }
         }
         self.width = target_width;
         Ok(())
     }
+}
+
+/// Scale one probe vector to the length `sqrt(dim)`, keeping its direction.
+///
+/// A one-dimensional vector becomes `+1` or `-1`. A zero vector has no
+/// direction and becomes the all-ones vector, which has the same length.
+fn scale_to_probe_length(vector: &mut [f64]) {
+    let norm = vector.iter().map(|value| value * value).sum::<f64>().sqrt();
+    if norm == 0.0 {
+        vector.fill(1.0);
+        return;
+    }
+    let scale = (vector.len() as f64).sqrt() / norm;
+    vector.iter_mut().for_each(|value| *value *= scale);
 }
 
 fn standard_normal<R: Rng + ?Sized>(rng: &mut R) -> f64 {
@@ -777,7 +801,7 @@ where
     // `sort_indices_deterministic` tie-breaks those by `Index::id()`, which
     // is drawn from a per-process, unseeded RNG (`generate_id()` in
     // tensor4all-core). That made this function's output order -- and thus
-    // which physical leg `ProbeBank` assigns which Gaussian sketch column to
+    // which physical leg `ProbeBank` assigns which random sketch column to
     // -- non-deterministic across process runs despite a fixed SRC seed. See
     // docs/worklogs/2026-08-30-src-probe-order-nondeterminism.md. `HashSet`s
     // below are only used for O(1) `contains` probes.
