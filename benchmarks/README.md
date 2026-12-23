@@ -109,6 +109,51 @@ measured CPU's siblings from
 `/sys/devices/system/cpu/cpu<N>/topology/thread_siblings_list` and choose
 observers outside that list.
 
+**Building on another machine.** Where nothing may be compiled on the benchmark
+host, build in a clean checkout of the same commit on another Linux machine of
+the same architecture:
+
+```bash
+python3 scripts/run-sum-benchmark.py --build-only --target-cpu znver4 \
+  --output target/sum-build
+```
+
+Name the CPU of the *benchmark host* (`rustc --print target-cpus` lists the
+names; `native` is refused, since it would mean the build machine). Without
+`--target-cpu` the worker gets rustc's baseline for the architecture. The
+option sets rustc flags only; C code built by dependencies follows `CFLAGS`.
+Copy the whole directory (`sum_benchmark`, `build.json`, `build.stdout`,
+`build.stderr`) to the host and measure there with `--prebuilt`:
+
+```bash
+taskset -c 0-4 python3 scripts/run-sum-benchmark.py \
+  --prebuilt target/sum-build --cpu 4 --observer-cpus 0-3 \
+  --output target/sum-gate
+```
+
+This never calls Cargo or rustc, so the host needs only Python, Git and a clean
+checkout. The run stops before the first sample unless the commit, the source,
+lockfile and binary hashes, the release profile, the architecture and the CPU
+features agree with `build.json`. The files are copied into the run's output.
+The build machine's Cargo configuration hashes are kept in the record and not
+compared with this host's. The binary links the build machine's glibc, whose
+version must not be newer than the host's; add `--smoke` for a short check that
+the binary runs.
+
+**Checking the host only.** `--audit-only` runs the host checks without a build
+or samples, for example inside a batch job:
+
+```bash
+taskset -c 0-4 python3 scripts/run-sum-benchmark.py --audit-only \
+  --cpu 4 --observer-cpus 0-3 --output target/sum-audit
+```
+
+It checks the process and affinity visibility, the idle load of the protected
+CPUs, and their frequency and clock policy over `--idle-seconds`. It prints
+every thread that may run on a protected CPU, writes `audit.json`, and exits
+with 0 (`AUDIT_OK`) or 2. The protected CPUs stay idle during this audit, so a
+frequency change under load shows only in a run with samples, such as `--smoke`.
+
 The runner builds the locked release example with the benchmark package’s
 `fourier` feature. It records the actual commit, build command, the worker's
 features and the resolved `tenferro-cpu` package and features as Cargo

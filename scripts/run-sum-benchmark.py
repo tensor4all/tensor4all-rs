@@ -16,6 +16,9 @@ Choose both sets from this host's thread_siblings_list; the setup instructions
 in benchmarks/README.md ("ACI summation gate (#1127)") explain how to exclude
 the measured CPU and every SMT sibling from observers. Do not copy CPU numbers
 from another host.
+Where nothing may be compiled on the benchmark host, --build-only builds on
+another machine and --prebuilt DIR measures that binary without calling Cargo.
+--audit-only runs the host checks alone, without a build or samples.
 --smoke checks plumbing only. --prepare-only records build/preflight without
 measurements. Neither can PASS. --analyze DIR checks saved records without
 building, host preflight, or Linux; it never changes the frozen protocol/raw data.
@@ -32,6 +35,7 @@ import os
 from pathlib import Path
 import platform
 import random
+import shutil
 import signal
 import statistics
 import subprocess
@@ -47,6 +51,13 @@ BUILD_COMMAND = ["cargo", "build", "--locked", "--release", "-p", "tensor4all-be
                  "--example", "sum_benchmark", "--message-format=json", "--features", "fourier"]
 # Library target whose resolved package and features identify the CPU backend.
 CPU_BACKEND_TARGET = "tenferro_cpu"
+# Files a --build-only directory holds and a --prebuilt run copies into its evidence.
+PREBUILT_FILES = ("sum_benchmark", "build.json", "build.stdout", "build.stderr")
+PROC_CPUINFO = Path("/proc/cpuinfo")
+# rustc x86-64 target features whose /proc/cpuinfo flag has another name.
+CPUINFO_FLAGS = {"cmpxchg16b": "cx16", "lzcnt": "abm", "sha": "sha_ni", "sse3": "pni", "avxvnni": "avx_vnni",
+                 **{"avx512" + name: "avx512_" + name
+                    for name in ("bf16", "bitalg", "fp16", "vbmi2", "vnni", "vp2intersect", "vpopcntdq")}}
 
 
 def canonical(value):
@@ -108,8 +119,11 @@ def cargo_config_snapshot(repo):
 
 def provenance(repo, binary, manifest):
     build_environment(dict(os.environ), "unrecorded")
-    current = clean_checkout(repo) | {"cargo_config_sha256": cargo_config_snapshot(repo)}
     build = json.loads(Path(manifest).read_text())
+    # A prebuilt binary keeps the configuration hashes of the machine that built
+    # it; this host's Cargo configuration cannot affect a run without a build.
+    configs = build.get("cargo_config_sha256") if build.get("build_only") else cargo_config_snapshot(repo)
+    current = clean_checkout(repo) | {"cargo_config_sha256": configs}
     for key in ("commit", "source_sha256", "cargo_lock_sha256", "cargo_config_sha256"):
         if build.get(key) != current[key]:
             raise ValueError(f"build provenance mismatch: {key}")
@@ -221,7 +235,12 @@ def status_affinity(path):
     raise ValueError(f"cannot verify affinity: {path}")
 
 
-def audit_affinities(proc, observers, protected, worker_pid=None, worker_cpu=None):
+def audit_affinities(proc, observers, protected, worker_pid=None, worker_cpu=None, failures=None):
+    """Affinity of every visible userspace thread.
+
+    A thread that can run on a protected CPU raises, unless the caller passes a
+    `failures` list to collect all of them.
+    """
     observations = []
     for folder in sorted(proc.iterdir()):
         if not folder.name.isdigit():
@@ -248,7 +267,10 @@ def audit_affinities(proc, observers, protected, worker_pid=None, worker_cpu=Non
                 if worker and affinity != ({worker_cpu} if worker_cpu is not None else protected):
                     raise ValueError(f"worker thread {task.name} affinity {sorted(affinity)}")
                 if not worker and affinity & protected:
-                    raise ValueError(f"userspace thread {folder.name}/{task.name} can run on protected CPUs: {sorted(affinity)}")
+                    message = f"userspace thread {folder.name}/{task.name} can run on protected CPUs: {sorted(affinity)}"
+                    if failures is None:
+                        raise ValueError(message)
+                    failures.append(message)
                 observations.append(dict(pid=int(folder.name), tid=int(task.name),
                                          executable=os.fsdecode(command.split(b"\0", 1)[0]),
                                          command_sha256=hashlib.sha256(command).hexdigest(),
@@ -463,8 +485,10 @@ def analyze(protocol, records):
     if len(principal) != 3:
         failures.append("all three principal Fourier seeds are required")
     host = protocol.get("host", {})
-    provenance = dict(protocol.get("provenance", {}), started_utc=protocol.get("started_utc"),
-                      toolchain=host.get("toolchain"), boost=host.get("boost"),
+    recorded = protocol.get("provenance", {})
+    provenance = dict(recorded, started_utc=protocol.get("started_utc"),
+                      # A host that measures a prebuilt binary needs no toolchain.
+                      toolchain=host.get("toolchain") or recorded.get("build", {}).get("toolchain"), boost=host.get("boost"),
                       clock_policy=clock_policy(host["frequencies"]) if "frequencies" in host else None)
     return dict(schema_version=1, status="INCONCLUSIVE" if failures else ("FAIL" if gate_failures else "PASS"),
                 provenance=provenance,
@@ -628,7 +652,17 @@ def check_proc_visibility(proc=Path("/proc")):
         raise ValueError("initial host PID namespace required; container-only audit is insufficient")
 
 
-def preflight(cpu, observers):
+def tool_versions(**options):
+    return {name: subprocess.check_output([name, "-Vv" if name == "rustc" else "-V"], text=True, **options).strip()
+            for name in ("rustc", "cargo")}
+
+
+def preflight(cpu, observers, toolchain=True, failures=None):
+    """Confine the runner to the observers and record the host.
+
+    `toolchain=False` is for runs without a build, on a host that may have no
+    Rust. `failures` collects affinity violations instead of raising.
+    """
     if platform.system() != "Linux" or not hasattr(os, "sched_setaffinity") or not hasattr(os, "wait4"):
         raise ValueError("Linux with sched affinity and wait4 is required")
     cpu_root = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
@@ -639,7 +673,7 @@ def preflight(cpu, observers):
     os.sched_setaffinity(0, observers)
     if os.sched_getaffinity(0) != observers:
         raise ValueError("runner observer affinity could not be set")
-    observations = audit_affinities(Path("/proc"), observers, protected)
+    observations = audit_affinities(Path("/proc"), observers, protected, failures=failures)
     topology = {}
     for sibling in sorted(protected):
         root = Path(f"/sys/devices/system/cpu/cpu{sibling}/topology")
@@ -651,12 +685,49 @@ def preflight(cpu, observers):
                 clock_ticks_per_second=os.sysconf("SC_CLK_TCK"),
                 initial_affinity=sorted(initial_affinity), runner_affinity=sorted(os.sched_getaffinity(0)),
                 affinity_audit=observations, topology=topology, kernel=platform.uname()._asdict(),
-                cpuinfo=Path("/proc/cpuinfo").read_text(),
+                cpuinfo=PROC_CPUINFO.read_text(),
                 proc_mounts=Path("/proc/mounts").read_text(),
                 kernel_command_line=Path("/proc/cmdline").read_text(),
                 frequencies=frequency, boost=boost_state(),
-                toolchain={name: subprocess.check_output([name, "-Vv" if name == "rustc" else "-V"], text=True).strip()
-                           for name in ("rustc", "cargo")})
+                toolchain=tool_versions() if toolchain else None)
+
+
+def audit_host(cpu, observers, protocol):
+    """The host checks of a run, without a build or a sample: affinities, idle load, frequency and clock policy.
+
+    The protected CPUs are idle throughout, so this cannot see a frequency
+    change under load.
+    """
+    failures = []
+    host = preflight(cpu, observers, toolchain=False, failures=failures)
+    protected = set(host["protected_cpus"])
+    bounds = frozen_frequency_bounds(host)
+    before = cpu_counters(protected)
+    deadline = time.monotonic() + protocol["idle_seconds"]
+    while True:
+        for core, value in frequency_values(frequencies(protected), protected).items():
+            low, high = bounds[core]
+            bounds[core] = (min(low, value), max(high, value))
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    after = cpu_counters(protected)
+    final = frequencies(protected)
+    idle = {str(core): cpu_busy_fraction(before[core], after[core]) for core in sorted(protected)}
+    failures += [f"protected CPU {core} busy fraction {value:g} exceeds {protocol['max_idle_busy_fraction']:g} while idle"
+                 for core, value in idle.items() if value > protocol["max_idle_busy_fraction"]]
+    failures += [f"frequency drift on protected CPU {core}: {low:g}–{high:g} kHz exceeds {protocol['max_frequency_ratio']:g}x"
+                 for core, (low, high) in bounds.items() if high / low > protocol["max_frequency_ratio"]]
+    if clock_policy(final) != clock_policy(host["frequencies"]) or boost_state() != host["boost"]:
+        failures.append("cpufreq policy or boost state changed during the audit")
+    # Threads that appeared since the preflight; the earlier ones are already listed.
+    seen = set(failures)
+    late = []
+    audit_affinities(Path("/proc"), observers, protected, failures=late)
+    failures += [message for message in late if message not in seen]
+    return dict(schema_version=1, status="AUDIT_FAILED" if failures else "AUDIT_OK", failures=failures, host=host,
+                idle_busy_fraction=idle, frequency_khz={core: list(span) for core, span in bounds.items()},
+                completed_utc=datetime.now(timezone.utc).isoformat())
 
 
 @contextmanager
@@ -729,9 +800,16 @@ def parse_build_output(lines):
     return binaries.pop(), cargo_profile, features, backends[0]
 
 
-def build_worker(repo, output):
+def build_worker(repo, output, target_cpu=None, build_only=False):
+    """Build the worker once. `build_only` leaves a directory that `load_prebuilt` accepts."""
     source = clean_checkout(repo) | {"cargo_config_sha256": cargo_config_snapshot(repo)}
     env, recorded_environment = build_environment(dict(os.environ), source["commit"])
+    if target_cpu is not None:
+        # An explicit target keeps the flags off build scripts and proc macros,
+        # which run on this machine and not on the benchmark host.
+        flags = {"RUSTFLAGS": f"-C target-cpu={target_cpu}", "CARGO_BUILD_TARGET": f"{platform.machine()}-unknown-linux-gnu"}
+        env |= flags
+        recorded_environment |= flags
     with (output / "build.stdout").open("x") as stdout, (output / "build.stderr").open("x") as stderr:
         process = subprocess.run(BUILD_COMMAND, cwd=repo, env=env, stdout=stdout, stderr=stderr, check=False)
     if process.returncode:
@@ -740,16 +818,57 @@ def build_worker(repo, output):
         (output / "build.stdout").read_text().splitlines())
     if clean_checkout(repo) | {"cargo_config_sha256": cargo_config_snapshot(repo)} != source:
         raise ValueError("checkout or Cargo configuration changed during release build")
-    toolchain = {name: subprocess.check_output([name, "-Vv" if name == "rustc" else "-V"], cwd=repo, env=env,
-                                               text=True).strip() for name in ("rustc", "cargo")}
+    toolchain = tool_versions(cwd=repo, env=env)
+    if build_only:
+        binary = Path(shutil.copy2(binary, output / PREBUILT_FILES[0]))
     build = source | dict(profile="release", cpu_backend=cpu_backend, toolchain=toolchain,
                           features=features, build_command=BUILD_COMMAND,
                           binary_sha256=digest(binary),
                           environment=recorded_environment, cargo_profile=cargo_profile,
                           build_stdout_sha256=digest(output / "build.stdout"),
                           build_stderr_sha256=digest(output / "build.stderr"))
+    if build_only:
+        cfg = subprocess.check_output(["rustc", "--print", "cfg", "-C", f"target-cpu={target_cpu or 'generic'}"],
+                                      cwd=repo, env=env, text=True)
+        build |= dict(build_only=True, machine=platform.machine(), target_cpu=target_cpu,
+                      target_features=sorted(line.split('"')[1] for line in cfg.splitlines()
+                                             if line.startswith('target_feature="')))
     manifest = output / "build.json"
     write_json(manifest, build)
+    return binary, manifest
+
+
+def missing_cpu_features(features, cpuinfo):
+    """rustc x86-64 target features that some CPU in `/proc/cpuinfo` lacks; unknown names count as missing."""
+    flags = [set(line.split(":", 1)[1].split()) for line in cpuinfo.splitlines()
+             if line.split(":", 1)[0].strip() == "flags"]
+    if not flags:
+        raise ValueError("cannot read CPU flags from /proc/cpuinfo")
+    available = set.intersection(*flags)
+    return [name for name in features if CPUINFO_FLAGS.get(name, name.replace(".", "_")) not in available]
+
+
+def load_prebuilt(repo, directory, output):
+    """Copy a --build-only directory into the evidence and check it against this checkout and host."""
+    for name in PREBUILT_FILES:
+        if not (directory / name).is_file():
+            raise ValueError(f"not a --build-only directory, missing {name}: {directory}")
+        shutil.copyfile(directory / name, output / name)
+    binary, manifest = output / PREBUILT_FILES[0], output / "build.json"
+    binary.chmod(0o755)  # The transfer may drop the mode; the content is hashed below.
+    build = json.loads(manifest.read_text())
+    if build.get("build_only") is not True:
+        raise ValueError("--prebuilt needs a directory written by --build-only")
+    verify_saved_build(dict(provenance=provenance(repo, binary, manifest)), build)
+    for stream in ("stdout", "stderr"):
+        if build["build_" + stream + "_sha256"] != digest(output / ("build." + stream)):
+            raise ValueError(f"prebuilt build.{stream} differs from its build record")
+    if build["machine"] != platform.machine():
+        raise ValueError(f"prebuilt for {build['machine']}, this host is {platform.machine()}")
+    if build["machine"] == "x86_64":
+        missing = missing_cpu_features(build["target_features"], PROC_CPUINFO.read_text())
+        if missing:
+            raise ValueError(f"prebuilt for target CPU {build['target_cpu']}, this host lacks {missing}")
     return binary, manifest
 
 
@@ -984,6 +1103,12 @@ def parser():
     result.add_argument("--cpu", type=int, help="single measured logical CPU")
     result.add_argument("--observer-cpus", help="observer CPU list/ranges, e.g. 0-1,4-7")
     result.add_argument("--analyze", type=Path, metavar="DIR", help="regenerate summary from saved immutable evidence")
+    result.add_argument("--build-only", action="store_true",
+                        help="build the worker into --output for a later --prebuilt run on another host")
+    result.add_argument("--target-cpu", help="with --build-only: rustc target-cpu of the benchmark host, e.g. znver4")
+    result.add_argument("--prebuilt", type=Path, metavar="DIR", help="measure the --build-only binary in DIR; never calls Cargo")
+    result.add_argument("--audit-only", action="store_true",
+                        help="host checks only (processes, affinities, idle load, frequency); no build, no samples")
     result.add_argument("--prepare-only", action="store_true", help="build/freeze/preflight only; no timed samples")
     result.add_argument("--smoke", action="store_true", help="small plumbing grid; can never PASS the full gate")
     result.add_argument("--repetitions", type=int, default=5)
@@ -999,8 +1124,26 @@ def parser():
     return result
 
 
+def check_modes(args):
+    """Reject option combinations that would silently ignore one of them."""
+    exclusive = [name for name in ("analyze", "build_only", "audit_only") if getattr(args, name)]
+    others = [name for name in ("prebuilt", "prepare_only", "smoke") if getattr(args, name)]
+    if len(exclusive) > 1 or (exclusive and others):
+        raise ValueError(f"options cannot be combined: {exclusive + others}")
+    if args.target_cpu is not None:
+        if not args.build_only:
+            raise ValueError("--target-cpu needs --build-only")
+        if args.target_cpu == "native" or not args.target_cpu.replace("-", "").replace("_", "").replace(".", "").isalnum():
+            raise ValueError("--target-cpu must name the benchmark host's CPU; native would mean the build machine")
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
+    try:
+        check_modes(args)
+    except ValueError as error:
+        print(f"INCONCLUSIVE: {error}", file=sys.stderr)
+        return 2
     if args.analyze:
         try:
             summary = analyze_saved(args.analyze.resolve())
@@ -1018,8 +1161,8 @@ def main(argv=None):
         if platform.system() != "Linux":
             raise ValueError("Linux is required for measurement; --analyze works on other platforms")
         build_environment(dict(os.environ), "unrecorded")
-        if args.output is None or args.cpu is None or args.observer_cpus is None:
-            raise ValueError("--output, --cpu and --observer-cpus are required for measurement")
+        if args.output is None or (not args.build_only and (args.cpu is None or args.observer_cpus is None)):
+            raise ValueError("--output is required, and --cpu and --observer-cpus for everything but --build-only")
         if args.repetitions < 1:
             raise ValueError("positive repetitions required")
         limits = {key: value for key, value in vars(args).items() if isinstance(value, float)}
@@ -1032,17 +1175,32 @@ def main(argv=None):
             raise ValueError("--max-frequency-ratio must lie in [1, time-ratio-limit ** -0.5]")
         if any(value > 1 for key, value in limits.items() if key.endswith("fraction") or key == "cancellation_fraction_min"):
             raise ValueError("invalid frequency or fractional bound")
-        observers = parse_cpu_set(args.observer_cpus)
+        observers = None if args.build_only else parse_cpu_set(args.observer_cpus)
         repo = Path(__file__).resolve().parent.parent
         output = args.output.resolve()
         output.parent.mkdir(parents=True, exist_ok=True)
         output.mkdir()  # Exclusive creation preserves earlier evidence.
         created_output = True
+        if args.build_only:
+            with checkout_lock(repo):
+                build_worker(repo, output, target_cpu=args.target_cpu, build_only=True)
+            print("BUILT")
+            return 0
+        protocol = make_protocol(args.repetitions, args.prime_seconds, args.smoke, **{key: value for key, value in limits.items() if key != "prime_seconds"})
+        if args.audit_only:
+            audit = audit_host(args.cpu, observers, protocol)
+            write_json(output / "audit.json", audit)
+            print("\n".join([*audit["failures"], audit["status"]]))
+            return 2 if audit["failures"] else 0
         (output / "raw").mkdir()
         with checkout_lock(repo):
-            host = preflight(args.cpu, observers)
-            binary, manifest = build_worker(repo, output)
-            protocol = make_protocol(args.repetitions, args.prime_seconds, args.smoke, **{key: value for key, value in limits.items() if key != "prime_seconds"})
+            if args.prebuilt:
+                # Before the preflight: a wrong binary should not cost a host audit.
+                binary, manifest = load_prebuilt(repo, args.prebuilt.resolve(), output)
+                host = preflight(args.cpu, observers, toolchain=False)
+            else:
+                host = preflight(args.cpu, observers)
+                binary, manifest = build_worker(repo, output)
             protocol.update(prepare_only=args.prepare_only, host=host,
                             started_utc=datetime.now(timezone.utc).isoformat(),
                             provenance=provenance(repo, binary, manifest))

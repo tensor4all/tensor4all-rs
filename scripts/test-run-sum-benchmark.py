@@ -578,6 +578,18 @@ class ProvenanceTests(unittest.TestCase):
                 binary.unlink(missing_ok=True)
                 manifest.unlink(missing_ok=True)
 
+    def test_mode_combinations_are_refused_before_any_output(self):
+        for options in (["--build-only", "--audit-only"], ["--build-only", "--prebuilt", "x"],
+                        ["--audit-only", "--smoke"], ["--audit-only", "--prepare-only"],
+                        ["--analyze", "x", "--build-only"], ["--target-cpu", "znver4"],
+                        ["--build-only", "--target-cpu", "native"], ["--build-only", "--target-cpu", "a -C b"]):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "must-not-create"
+                with patch.object(MODULE.platform, "system", return_value="Linux"):
+                    self.assertEqual(MODULE.main([*options, "--output", str(output), "--cpu", "2",
+                                                  "--observer-cpus", "0"]), 2)
+                self.assertFalse(output.exists())
+
     def test_cli_help_and_platform_refusal(self):
         result = subprocess.run([sys.executable, str(SCRIPT), "--help"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0)
@@ -587,6 +599,194 @@ class ProvenanceTests(unittest.TestCase):
             with patch.object(MODULE.platform, "system", return_value="Darwin"):
                 self.assertEqual(MODULE.main(["--output", str(output), "--cpu", "2", "--observer-cpus", "0"]), 2)
             self.assertFalse(output.exists())
+
+
+FAKE_CARGO = """#!/bin/sh
+if [ "$1" = -V ]; then echo "cargo 1.96.0"; exit; fi
+printf %s "$RUSTFLAGS|$CARGO_BUILD_TARGET" > "$FAKE_BUILD/worker"
+echo '{"reason":"compiler-artifact","package_id":"tenferro-cpu@0.13.0","target":{"name":"tenferro_cpu","kind":["lib"]},"features":[]}'
+echo '{"reason":"compiler-artifact","target":{"name":"sum_benchmark","kind":["example"]},"features":["fourier"],"executable":"'"$FAKE_BUILD"'/worker","profile":{"opt_level":"3","debug_assertions":false,"overflow_checks":false}}'
+"""
+FAKE_RUSTC = """#!/bin/sh
+if [ "$1" = -Vv ]; then echo "rustc 1.96.0"; exit; fi
+echo 'target_arch="x86_64"'
+echo 'target_feature="avx512vnni"'
+echo 'target_feature="sse4.1"'
+"""
+CPUINFO = "processor\t: 0\nflags\t\t: fpu sse4_1 avx512_vnni\nprocessor\t: 1\nflags\t\t: fpu sse4_1 avx512_vnni\n"
+
+
+class SeparateBuildTests(unittest.TestCase):
+    """--build-only on one machine, --prebuilt on another, with a fake Cargo."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.repo = self.root / "repo"
+        (self.root / "cpuinfo").write_text(CPUINFO)
+        tools = self.root / "tools"
+        for path in (self.repo, tools, self.root / "cargo-home"):
+            path.mkdir()
+        for name, text in (("cargo", FAKE_CARGO), ("rustc", FAKE_RUSTC)):
+            (tools / name).write_text(text)
+            (tools / name).chmod(0o755)
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / "Cargo.lock").write_text("version = 4\n")
+        self.commit("fixture")
+        environment = {"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "FAKE_BUILD": str(self.root),
+                       "CARGO_HOME": str(self.root / "cargo-home")}
+        for patcher in (patch.dict(os.environ, environment), patch.object(MODULE.platform, "machine", return_value="x86_64"),
+                        patch.object(MODULE.platform, "system", return_value="Linux"),
+                        patch.object(MODULE, "PROC_CPUINFO", self.root / "cpuinfo"),
+                        patch.object(MODULE, "__file__", str(self.repo / "scripts/run-sum-benchmark.py"))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.built = self.root / "built"
+        self.assertEqual(MODULE.main(["--build-only", "--target-cpu", "znver4", "--output", str(self.built)]), 0)
+
+    def commit(self, message):
+        git = ["git", "-C", str(self.repo), "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", message], check=True)
+
+    def load(self, name="run"):
+        output = self.root / name
+        output.mkdir()
+        return MODULE.load_prebuilt(self.repo, self.built, output)
+
+    def edit_build(self, **changes):
+        path = self.built / "build.json"
+        path.write_text(json.dumps(json.loads(path.read_text()) | changes))
+
+    def test_build_only_leaves_a_portable_directory(self):
+        self.assertEqual(sorted(path.name for path in self.built.iterdir()), sorted(MODULE.PREBUILT_FILES))
+        build = json.loads((self.built / "build.json").read_text())
+        self.assertEqual((build["target_cpu"], build["machine"], build["target_features"]),
+                         ("znver4", "x86_64", ["avx512vnni", "sse4.1"]))
+        # Cargo saw the target CPU, and the record says so.
+        flags = "-C target-cpu=znver4|x86_64-unknown-linux-gnu"
+        self.assertEqual((self.built / "sum_benchmark").read_text(), flags)
+        self.assertEqual(f"{build['environment']['RUSTFLAGS']}|{build['environment']['CARGO_BUILD_TARGET']}", flags)
+
+    def test_prebuilt_is_accepted_on_a_host_with_other_cargo_configuration(self):
+        (self.root / "cargo-home/config.toml").write_text("[build]\njobs = 1\n")
+        (self.built / "sum_benchmark").chmod(0o644)  # as after a transfer that drops modes
+        binary, manifest = self.load()
+        self.assertTrue(os.access(binary, os.X_OK))
+        self.assertEqual(binary.parent, self.root / "run")
+        frozen = MODULE.provenance(self.repo, binary, manifest)
+        MODULE.verify_saved_build(dict(provenance=frozen), frozen["build"])
+        binary.write_bytes(b"replaced")
+        with self.assertRaises(ValueError):
+            MODULE.check_immutable(self.repo, binary, manifest, frozen)
+
+    def test_prebuilt_mismatches_stop_the_run(self):
+        original = (self.built / "build.json").read_text()
+        for number, (reason, changes) in enumerate((
+                ("commit", dict(commit="a" * 40)), ("source_sha256", dict(source_sha256="b" * 64)),
+                ("cargo_lock_sha256", dict(cargo_lock_sha256="c" * 64)), ("binary hash", dict(binary_sha256="d" * 64)),
+                ("release", dict(profile="debug")), ("--build-only", dict(build_only=False)),
+                ("optimized release", dict(cargo_profile=dict(opt_level="2", debug_assertions=False, overflow_checks=False))),
+                ("build.stderr", dict(build_stderr_sha256="e" * 64)), ("aarch64", dict(machine="aarch64")),
+                ("avx512vbmi2", dict(target_features=["avx512vbmi2", "sse4.1"])))):
+            self.edit_build(**changes)
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                self.load(f"run{number}")
+            (self.built / "build.json").write_text(original)
+        (self.repo / "new.rs").write_text("")
+        self.commit("another commit")
+        with self.assertRaisesRegex(ValueError, "commit"):
+            self.load("other-commit")
+        (self.built / "build.stdout").unlink()
+        with self.assertRaisesRegex(ValueError, "missing build.stdout"):
+            self.load("incomplete")
+
+    def test_every_cpu_must_have_the_target_features(self):
+        self.assertEqual(MODULE.missing_cpu_features(["sse4.1", "avx512vnni"], CPUINFO), [])
+        hybrid = CPUINFO + "processor\t: 2\nflags\t\t: fpu sse4_1\n"
+        self.assertEqual(MODULE.missing_cpu_features(["sse4.1", "avx512vnni", "unknown"], hybrid), ["avx512vnni", "unknown"])
+        with self.assertRaises(ValueError):
+            MODULE.missing_cpu_features([], "")
+
+    def test_prebuilt_run_needs_no_rust_on_the_host(self):
+        for name in ("cargo", "rustc"):
+            (self.root / "tools" / name).write_text("#!/bin/sh\nexit 99\n")
+        toolchains = []
+
+        def preflight(cpu, observers, toolchain=True, failures=None):
+            toolchains.append(toolchain)
+            return dict(protected_cpus=[2, 3], measured_cpu=2, observer_cpus=[0], frequencies=snapshot(), boost=BOOST,
+                        toolchain=None)
+
+        def observe(binary, config, repetition, index, output, *_):
+            return dict(index=index, repetition=repetition, config=config, error="fixture", validity_failures=[])
+
+        output = self.root / "measured"
+        with patch.object(MODULE, "preflight", preflight), patch.object(MODULE, "observe", observe), \
+                patch.object(MODULE, "audit_affinities", return_value=[dict(pid=1, tid=1, affinity=[0])]):
+            self.assertEqual(MODULE.main(["--prebuilt", str(self.built), "--output", str(output), "--cpu", "2",
+                                          "--observer-cpus", "0"]), 2)
+        self.assertEqual(toolchains, [False])
+        summary = json.loads((output / "summary.json").read_text())
+        self.assertEqual(summary["recorded_samples"], 1)
+        self.assertEqual(summary["provenance"]["toolchain"]["rustc"], "rustc 1.96.0")
+
+
+class HostAuditTests(unittest.TestCase):
+
+    def audit(self, stray=(), khz=("2000000",), busy=0, policy=None):
+        speeds = iter([*khz, *[khz[-1]] * 100])
+
+        def affinities(proc, observers, protected, failures=None, **_):
+            failures.extend(stray)
+            return [dict(pid=1, tid=1, affinity=[0])]
+
+        def preflight(cpu, observers, toolchain=True, failures=None):
+            self.assertFalse(toolchain)
+            affinities(None, observers, {2, 3}, failures)
+            return dict(protected_cpus=[2, 3], measured_cpu=cpu, frequencies=snapshot(), boost=BOOST)
+
+        counters = iter([{2: [0] * 8, 3: [0] * 8}, {2: [busy, 0, 0, 100 - busy, 0, 0, 0, 0], 3: [0, 0, 0, 100, 0, 0, 0, 0]}])
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(MODULE.platform, "system", return_value="Linux"), \
+                patch.object(MODULE, "preflight", preflight), patch.object(MODULE, "audit_affinities", affinities), \
+                patch.object(MODULE, "cpu_counters", lambda _: next(counters)), \
+                patch.object(MODULE, "boost_state", return_value=policy or BOOST), \
+                patch.object(MODULE, "frequencies", lambda _: snapshot(next(speeds))), \
+                patch.object(MODULE, "build_worker", side_effect=AssertionError("audit must not build")):
+            output = Path(directory) / "audit"
+            code = MODULE.main(["--audit-only", "--output", str(output), "--cpu", "2", "--observer-cpus", "0",
+                                "--idle-seconds", "0.1"])
+            self.assertEqual([path.name for path in output.iterdir()], ["audit.json"])
+            return code, json.loads((output / "audit.json").read_text())
+
+    def test_quiet_host_passes_without_build_or_samples(self):
+        code, audit = self.audit()
+        self.assertEqual((code, audit["status"], audit["failures"]), (0, "AUDIT_OK", []))
+        self.assertEqual(audit["idle_busy_fraction"], {"2": 0.0, "3": 0.0})
+
+    def test_each_host_problem_fails_and_all_are_listed(self):
+        for count, options in ((2, dict(stray=["thread a", "thread b"])), (1, dict(busy=50)),
+                               (2, dict(khz=("2000000", "3000000"))), (1, dict(policy={"cpufreq/boost": "1"})),
+                               (2, dict(stray=["thread a"], busy=50))):
+            with self.subTest(options=options):
+                code, audit = self.audit(**options)
+                self.assertEqual((code, audit["status"]), (2, "AUDIT_FAILED"))
+                self.assertEqual(len(audit["failures"]), count, audit["failures"])
+
+    def test_affinity_audit_collects_every_stray_thread_on_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for pid in (100, 101):
+                task = Path(directory) / str(pid) / "task" / str(pid)
+                task.mkdir(parents=True)
+                (task.parents[1] / "cmdline").write_bytes(b"agent\0")
+                (task / "status").write_text("Cpus_allowed_list:\t0-2\n")
+            failures = []
+            MODULE.audit_affinities(Path(directory), {0, 1}, {2}, failures=failures)
+            self.assertEqual(len(failures), 2)
+            with self.assertRaises(ValueError):
+                MODULE.audit_affinities(Path(directory), {0, 1}, {2})
 
 
 if __name__ == "__main__":

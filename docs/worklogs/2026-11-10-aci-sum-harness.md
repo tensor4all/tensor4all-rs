@@ -16,6 +16,11 @@
   validity. The runner audits rather than reconfigures the machine. A full
   result requires all declared cells; a smoke run or an incomplete/invalid
   record cannot establish the gate.
+- Allow the build on another machine (`--build-only`, `--prebuilt`), because a
+  benchmark host may forbid compiling. The measuring host compares commit,
+  source, lockfile, binary, profile and CPU features with the build record, and
+  copies that record into the evidence. `--audit-only` runs the host checks
+  without a build or samples; it never counts as a gate result.
 - Treat the proposed 20% advantage and cancellation fraction as experiment
   settings for maintainer assessment. The original nonisolated observations
   remain historical and are not combined with this experiment.
