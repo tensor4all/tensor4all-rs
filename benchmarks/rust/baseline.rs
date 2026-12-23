@@ -138,6 +138,12 @@ fn parameter_count(bonds: &[usize]) -> usize {
 
 /// Start a new peak-memory interval.
 fn reset_peak() {
+    // Give freed pages back first, or they count for the next stage.
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: glibc's malloc_trim takes no pointers and is thread-safe.
+    unsafe { malloc_trim(0) };
     // Writing 5 resets VmHWM; without it a stage only reports an upper bound.
     let _ = std::fs::write("/proc/self/clear_refs", "5");
 }
@@ -234,19 +240,19 @@ fn on_threads<J: Send, R: Send>(
     Ok(done.into_iter().map(|(_, result)| result).collect())
 }
 
-/// Combine all patches into one train: siblings are added and truncated, one
-/// bit after the other, from the finest boxes to the whole grid. The relative
+/// Combine the patches of the box `corner` into one train: siblings are added and truncated, one
+/// bit after the other, from the finest boxes to the whole box. The relative
 /// error `rtol` of the result is shared by all levels in quadrature; within a
 /// level the boxes are disjoint, so every box may have the same relative error.
 fn combine(
     patches: Vec<tensor4all_interpolativeqtt::InterpolativePatch>,
+    corner: &[usize],
     sites: &[DynIndex],
-    rtol: f64,
+    share: f64,
     threads: usize,
-) -> Result<(Train, Value)> {
+) -> Result<(Piece, Vec<Level>)> {
     let depth = patches.iter().map(|p| 3 * p.prefix[0].len()).max();
-    let depth = depth.context("no patches")?;
-    let share = rtol / ((depth + 1) as f64).sqrt();
+    let depth = corner.len() + depth.context("no patches")?;
     let count = patches.len();
     let raw_bond = patches
         .iter()
@@ -255,9 +261,8 @@ fn combine(
     let begin = Instant::now();
     let mut pieces = on_threads(patches, threads, |patch, session| {
         let level = patch.prefix[0].len();
-        let prefix: Vec<usize> = (0..3 * level)
-            .map(|site| patch.prefix[site % 3][site / 3])
-            .collect();
+        let own = (0..3 * level).map(|site| patch.prefix[site % 3][site / 3]);
+        let prefix: Vec<usize> = corner.iter().copied().chain(own).collect();
         let cores = chain_cores(&patch.tree, 0, &patch.site_indices)?;
         let cores = cores.into_iter().flat_map(split_axes).collect();
         let mut train = chain_from(cores, prefix.len(), &sites[prefix.len()..])?;
@@ -269,55 +274,88 @@ fn combine(
         };
         truncated(piece, share, session)
     })?;
-    let mut levels = vec![json!({
-        "fixed_sites": depth, "boxes": count, "largest_bond": raw_bond,
-        "largest_bond_after": pieces.iter().map(|p| largest(&p.train)).collect::<Result<Vec<_>>>()?.into_iter().max(),
-        "seconds": begin.elapsed().as_secs_f64(),
-    })];
-    for fixed in (1..=depth).rev() {
-        let begin = Instant::now();
-        pieces.sort_by(|a, b| a.prefix.cmp(&b.prefix));
-        let (mut pairs, mut rest) = (Vec::new(), Vec::new());
-        let mut queue = pieces.into_iter();
-        while let Some(piece) = queue.next() {
-            if piece.prefix.len() < fixed {
-                rest.push(piece);
-                continue;
-            }
-            let sibling = queue.next().context("a box has no sibling")?;
-            ensure!(
-                sibling.prefix[..fixed - 1] == piece.prefix[..fixed - 1]
-                    && sibling.prefix.len() == fixed,
-                "the patches are not a dyadic partition"
-            );
-            pairs.push((piece, sibling));
-        }
-        let boxes = pairs.len();
-        let joined = on_threads(pairs, threads, |(zero, one), session| {
-            let train = join(&zero, &one, sites)?;
-            let before = cuts(&train)?;
-            let piece = Piece {
-                prefix: zero.prefix[..fixed - 1].to_vec(),
-                train,
-                norm2: zero.norm2 + one.norm2,
-            };
-            drop((zero, one));
-            Ok((before, truncated(piece, share, session)?))
-        })?;
-        let mut after = 0;
-        for (_, piece) in &joined {
-            after = after.max(largest(&piece.train)?);
-        }
-        let before = joined.iter().flat_map(|(bonds, _)| bonds).max().copied();
-        levels.push(json!({
-            "fixed_sites": fixed - 1, "boxes": boxes, "largest_bond": before,
-            "largest_bond_after": after, "seconds": begin.elapsed().as_secs_f64(),
-        }));
-        rest.extend(joined.into_iter().map(|(_, piece)| piece));
-        pieces = rest;
+    let mut after = 0;
+    for piece in &pieces {
+        after = after.max(largest(&piece.train)?);
+    }
+    let mut levels = vec![Level {
+        fixed_sites: depth,
+        patches: true,
+        boxes: count,
+        before: raw_bond.unwrap_or(1),
+        after,
+        seconds: begin.elapsed().as_secs_f64(),
+    }];
+    for fixed in (corner.len() + 1..=depth).rev() {
+        pieces = join_level(pieces, fixed, sites, share, threads, &mut levels)?;
     }
     let whole = pieces.pop().context("no box is left")?;
-    Ok((whole.train, json!(levels)))
+    Ok((whole, levels))
+}
+
+/// One level of [`combine`]: the bonds before and after truncation.
+struct Level {
+    fixed_sites: usize,
+    /// The first truncation of the patches, before any join.
+    patches: bool,
+    boxes: usize,
+    before: usize,
+    after: usize,
+    seconds: f64,
+}
+
+/// Join all sibling boxes that fix `fixed` sites; larger boxes stay.
+fn join_level(
+    mut pieces: Vec<Piece>,
+    fixed: usize,
+    sites: &[DynIndex],
+    share: f64,
+    threads: usize,
+    levels: &mut Vec<Level>,
+) -> Result<Vec<Piece>> {
+    let begin = Instant::now();
+    pieces.sort_by(|a, b| a.prefix.cmp(&b.prefix));
+    let (mut pairs, mut rest) = (Vec::new(), Vec::new());
+    let mut queue = pieces.into_iter();
+    while let Some(piece) = queue.next() {
+        if piece.prefix.len() < fixed {
+            rest.push(piece);
+            continue;
+        }
+        let sibling = queue.next().context("a box has no sibling")?;
+        ensure!(
+            sibling.prefix[..fixed - 1] == piece.prefix[..fixed - 1]
+                && sibling.prefix.len() == fixed,
+            "the patches are not a dyadic partition"
+        );
+        pairs.push((piece, sibling));
+    }
+    let boxes = pairs.len();
+    let joined = on_threads(pairs, threads, |(zero, one), session| {
+        let train = join(&zero, &one, sites)?;
+        let before = largest(&train)?;
+        let piece = Piece {
+            prefix: zero.prefix[..fixed - 1].to_vec(),
+            train,
+            norm2: zero.norm2 + one.norm2,
+        };
+        drop((zero, one));
+        Ok((before, truncated(piece, share, session)?))
+    })?;
+    let mut after = 0;
+    for (_, piece) in &joined {
+        after = after.max(largest(&piece.train)?);
+    }
+    levels.push(Level {
+        fixed_sites: fixed - 1,
+        patches: false,
+        boxes,
+        before: joined.iter().map(|(bond, _)| *bond).max().unwrap_or(0),
+        after,
+        seconds: begin.elapsed().as_secs_f64(),
+    });
+    rest.extend(joined.into_iter().map(|(_, piece)| piece));
+    Ok(rest)
 }
 
 /// The two halves of a train as matrices: site bits (first site lowest) by the
@@ -572,46 +610,88 @@ pub(super) fn run(
 
     // Half of the input error in the interpolation, the rest (in quadrature) in
     // the truncations while the patches are combined.
-    reset_peak();
-    let begin = Instant::now();
+    // One octant at a time, to hold fewer patches at once. The whole box splits
+    // into its octants in any case, so the patches are the same.
     let tolerance = 0.5 * input_eps * rms;
-    let mut lanes = TenferroLanes::new((0..threads).map(|_| CpuEngine::serial()).collect())?;
-    let patches = interpolate_patched_nd_on_lanes(
-        &mut lanes,
-        |points: ColMajorArrayRef<'_, f64>, _| {
-            let points = points.data().chunks(3);
-            Ok::<_, Infallible>(points.map(|k| model.green(k, temperature)).collect())
-        },
-        &[0.0; 3],
-        &[2.0 * PI; 3],
-        bits,
-        degree,
-        &PatchedInterpolativeOptions {
-            tolerance,
-            compression_tolerance: setting("PATCH_CUTOFF", 1e-8)?,
-            max_patches: 10_000_000,
-            ..Default::default()
-        },
-    )?;
-    drop(lanes);
+    let share = 0.75f64.sqrt() * input_eps / (layout.sites() as f64 + 1.0).sqrt();
+    let (mut interpolation_seconds, mut combine_seconds) = (0.0, 0.0);
+    let (mut interpolation_peak, mut combine_peak) = (0.0f64, 0.0f64);
+    let mut depths: BTreeMap<usize, usize> = BTreeMap::new();
+    let (mut octants, mut levels) = (Vec::new(), Vec::new());
+    for corner in 0..8usize {
+        let corner = [corner & 1, (corner >> 1) & 1, corner >> 2];
+        let lower = corner.map(|bit| PI * bit as f64);
+        reset_peak();
+        let begin = Instant::now();
+        let mut lanes = TenferroLanes::new((0..threads).map(|_| CpuEngine::serial()).collect())?;
+        let patches = interpolate_patched_nd_on_lanes(
+            &mut lanes,
+            |points: ColMajorArrayRef<'_, f64>, _| {
+                let points = points.data().chunks(3);
+                Ok::<_, Infallible>(points.map(|k| model.green(k, temperature)).collect())
+            },
+            &lower,
+            &lower.map(|k| k + PI),
+            bits - 1,
+            degree,
+            &PatchedInterpolativeOptions {
+                tolerance,
+                compression_tolerance: setting("PATCH_CUTOFF", 1e-8)?,
+                max_patches: 10_000_000,
+                ..Default::default()
+            },
+        )?;
+        drop(lanes);
+        interpolation_seconds += begin.elapsed().as_secs_f64();
+        interpolation_peak = interpolation_peak.max(peak_rss_gib().unwrap_or(0.0));
+        for patch in &patches {
+            *depths.entry(1 + patch.prefix[0].len()).or_default() += 1;
+        }
+        reset_peak();
+        let begin = Instant::now();
+        let (piece, own) = combine(patches, &corner, &sites, share, threads)?;
+        combine_seconds += begin.elapsed().as_secs_f64();
+        combine_peak = combine_peak.max(peak_rss_gib().unwrap_or(0.0));
+        octants.push(piece);
+        levels.extend(own);
+    }
     let interpolation = json!({
-        "seconds": begin.elapsed().as_secs_f64(), "patches": patches.len(), "degree": degree,
-        "absolute_tolerance": tolerance, "peak_rss_gib": peak_rss_gib(),
-        "depths": patches.iter().fold(BTreeMap::new(), |mut depths: BTreeMap<usize, usize>, p| {
-            *depths.entry(p.prefix[0].len()).or_default() += 1;
-            depths
-        }),
+        "seconds": interpolation_seconds, "patches": depths.values().sum::<usize>(),
+        "degree": degree, "absolute_tolerance": tolerance,
+        "peak_rss_gib": interpolation_peak, "depths": depths,
     });
     eprintln!("interpolation: {interpolation}");
-
     reset_peak();
     let begin = Instant::now();
-    let (x, levels) = combine(patches, &sites, 0.75f64.sqrt() * input_eps, threads)?;
+    for fixed in (1..=3).rev() {
+        octants = join_level(octants, fixed, &sites, share, threads, &mut levels)?;
+    }
+    let x = octants.pop().context("no octant")?.train;
+    combine_seconds += begin.elapsed().as_secs_f64();
+    combine_peak = combine_peak.max(peak_rss_gib().unwrap_or(0.0));
+    let mut merged: BTreeMap<(bool, usize), [f64; 4]> = BTreeMap::new();
+    for level in levels {
+        let sum = merged
+            .entry((level.patches, level.fixed_sites))
+            .or_default();
+        sum[0] += level.boxes as f64;
+        sum[1] = sum[1].max(level.before as f64);
+        sum[2] = sum[2].max(level.after as f64);
+        sum[3] += level.seconds;
+    }
+    let levels: Vec<Value> = merged
+        .iter()
+        .rev()
+        .map(|((patches, fixed), [boxes, before, after, seconds])| {
+            json!({"fixed_sites": fixed, "patches": patches, "boxes": boxes,
+                "largest_bond": before, "largest_bond_after": after, "seconds": seconds})
+        })
+        .collect();
     let bonds = cuts(&x)?;
     let combined = json!({
-        "seconds": begin.elapsed().as_secs_f64(), "levels": levels, "bonds": bonds,
+        "seconds": combine_seconds, "levels": levels, "bonds": bonds,
         "largest_bond": bonds.iter().max(), "params": parameter_count(&bonds),
-        "peak_rss_gib": peak_rss_gib(),
+        "peak_rss_gib": combine_peak,
     });
     eprintln!("combined: {combined}");
 
