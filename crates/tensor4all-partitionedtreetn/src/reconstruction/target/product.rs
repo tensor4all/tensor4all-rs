@@ -356,7 +356,7 @@ impl<V: Clone + Hash + Eq + Ord + Send + Sync + Debug> ReconstructionTarget<V> {
                 norm,
             } => (
                 ProductPasses::Isometric {
-                    options: options.clone(),
+                    options: Box::new(options.clone()),
                     defect,
                     norm,
                 },
@@ -522,7 +522,7 @@ enum ProductPasses<V> {
     /// Fit with an overlap-measured error plus, unless `||A x||^2` is
     /// measured, the defect term per pass.
     Isometric {
-        options: ApplyOptions<V>,
+        options: Box<ApplyOptions<V>>,
         defect: f64,
         norm: IsometricNorm,
     },

@@ -1,7 +1,7 @@
 //! Configuration options for tensor train operations.
 
 use tensor4all_core::{AnyScalar, SvdTruncationPolicy};
-pub use tensor4all_treetn::contraction::SrcOptions;
+pub use tensor4all_treetn::contraction::{SrcErrorCheck, SrcImageNorm, SrcOptions};
 pub use tensor4all_treetn::LocalSolver;
 
 use crate::error::{Result, TensorTrainError};

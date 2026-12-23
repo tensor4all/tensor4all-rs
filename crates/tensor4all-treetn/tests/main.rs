@@ -45,6 +45,7 @@ mod session_swap_restructure;
 mod simplett_bridge;
 mod site_free_nodes;
 mod src_context_seam;
+mod src_error_check;
 mod src_one_sided_outputs;
 mod src_stopping;
 mod swap_test;

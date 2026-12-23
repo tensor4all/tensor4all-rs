@@ -364,6 +364,29 @@ be missing from the result without a warning. This happens for some seeds and
 becomes more likely as the network gets longer. A larger `with_min_rank` uses
 more probes from the start but does not remove this risk.
 
+`SrcOptions::with_error_check` turns such a failure into an error. SRC projects
+orthogonally, so the error of its result \\(Y\\), before the optional final SVD,
+follows from two norms and needs no probes:
+\\(\lVert AX - Y\rVert^2 = \lVert AX\rVert^2 - \lVert Y\rVert^2\\). When the relative error
+\\(\lVert AX - Y\rVert / \lVert AX\rVert\\) is above the
+limit, the contraction returns `TreeTNOperationError::SrcErrorAboveLimit` with
+the measured value; there is no automatic retry. The check is off by default.
+The caller chooses where \\(\lVert AX\rVert\\) comes from:
+
+- `SrcErrorCheck::given(limit, norm)` costs almost nothing. Use it when the
+  norm is known, for example \\(\lVert AX\rVert = \lVert X\rVert\\) for a unitary Fourier
+  transform. If the operator keeps the norm only approximately, that deviation
+  limits what the check can resolve.
+- `SrcErrorCheck::computed(limit)` contracts \\(\langle AX, AX \rangle\\) first.
+  On a chain one environment holds \\(\chi_X^2 \chi_A^2\\) entries, so this can
+  cost more than SRC itself. Above a memory limit (4 GiB by default) it fails
+  instead of running.
+
+The limit must be at least \\(\sqrt{\epsilon} \approx 1.5 \times 10^{-8}\\) in
+double precision; a smaller one is rejected. Relative errors below about
+\\(6 \times 10^{-8}\\) cannot be told from rounding and count as zero. The check covers one
+contraction; over several steps the errors do not simply add up.
+
 The public placement is alongside `naive`, `zip-up`, and `fit` in
 `ContractionMethod`. It is implemented in TreeTN first, which also covers a
 chain, so SimpleTT does not maintain a second independent SRC implementation.
