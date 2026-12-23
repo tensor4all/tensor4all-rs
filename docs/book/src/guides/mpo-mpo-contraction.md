@@ -367,7 +367,8 @@ more probes from the start but does not remove this risk.
 `SrcOptions::with_error_check` turns such a failure into an error. SRC projects
 orthogonally, so the error of its result \\(Y\\), before the optional final SVD,
 follows from two norms and needs no probes:
-\\(\lVert AX - Y\rVert^2 = \lVert AX\rVert^2 - \lVert Y\rVert^2\\). When the relative error is above the
+\\(\lVert AX - Y\rVert^2 = \lVert AX\rVert^2 - \lVert Y\rVert^2\\). When the relative error
+\\(\lVert AX - Y\rVert / \lVert AX\rVert\\) is above the
 limit, the contraction returns `TreeTNOperationError::SrcErrorAboveLimit` with
 the measured value; there is no automatic retry. The check is off by default.
 The caller chooses where \\(\lVert AX\rVert\\) comes from:
@@ -381,7 +382,9 @@ The caller chooses where \\(\lVert AX\rVert\\) comes from:
   cost more than SRC itself. Above a memory limit (4 GiB by default) it fails
   instead of running.
 
-Errors below about \\(10^{-8}\\) are lost in rounding. The check covers one
+The limit must be at least \\(\sqrt{\epsilon} \approx 1.5 \times 10^{-8}\\) in
+double precision; a smaller one is rejected. Relative errors below about
+\\(6 \times 10^{-8}\\) cannot be told from rounding and count as zero. The check covers one
 contraction; over several steps the errors do not simply add up.
 
 The public placement is alongside `naive`, `zip-up`, and `fit` in

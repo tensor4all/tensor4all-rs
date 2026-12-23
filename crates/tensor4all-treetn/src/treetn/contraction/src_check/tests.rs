@@ -34,6 +34,22 @@ fn a_slightly_negative_difference_counts_as_zero() {
 }
 
 #[test]
+fn a_few_ulps_of_roundoff_pass_at_the_smallest_limit() {
+    for given in [true, false] {
+        let check = resolved(MIN_RELATIVE_ERROR, 1.0, given);
+        for ulps in [-4.0, -1.0, 1.0, 4.0] {
+            check.verify_norm(1.0 + ulps * f64::EPSILON).unwrap();
+        }
+        // A squared loss of 2e-12 is far above roundoff, in both directions.
+        assert!(matches!(
+            class(check.verify_norm(1.0 - 1.0e-12)),
+            TreeTNOperationError::SrcErrorAboveLimit { .. }
+        ));
+        check.verify_norm(1.0 + 1.0e-12).unwrap_err();
+    }
+}
+
+#[test]
 fn an_image_norm_below_the_result_norm_is_not_accepted() {
     for image_norm in [0.0, 0.9] {
         assert!(matches!(
@@ -46,6 +62,11 @@ fn an_image_norm_below_the_result_norm_is_not_accepted() {
             TreeTNOperationError::Operation { .. }
         ));
     }
+    // The square of this limit overflows.
+    assert!(matches!(
+        class(resolved(1.0e200, 0.0, true).verify_norm(1.0)),
+        TreeTNOperationError::InvalidConfiguration { .. }
+    ));
 }
 
 #[test]

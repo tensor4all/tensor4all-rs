@@ -275,52 +275,92 @@ fn a_computed_norm_above_its_memory_limit_is_refused() {
     );
 }
 
-#[test]
-fn applying_to_indices_keeps_the_typed_error() {
+/// A random state on `edges` and a random operator on the state nodes `nodes`,
+/// connected by `operator_edges`, that keeps each site index.
+fn random_application<T: RandomScalar>(
+    edges: &[(usize, usize)],
+    nodes: &[usize],
+    operator_edges: &[(usize, usize)],
+) -> (LinearOperator<IdxTensor, usize>, Network) {
     let mut rng = ChaCha8Rng::seed_from_u64(3);
-    let fresh = || -> Vec<DynIndex> { (0..5).map(|_| DynIndex::new_dyn(3)).collect() };
-    let (sites, input, output) = (fresh(), fresh(), fresh());
-    let state: Vec<_> = sites.iter().map(|site| vec![site.clone()]).collect();
-    let state = network::<f64>(&state, &CHAIN, &mut rng);
-    let mpo: Vec<_> = (0..5)
-        .map(|k| vec![input[k].clone(), output[k].clone()])
-        .collect();
-    let mpo = network::<f64>(&mpo, &CHAIN, &mut rng);
-    let mapping = |internal: &[DynIndex]| -> HashMap<_, _> {
-        (0..5)
-            .map(|k| {
-                let mapping = IndexMapping {
-                    true_index: sites[k].clone(),
-                    internal_index: internal[k].clone(),
-                };
-                (k, mapping)
-            })
-            .collect()
-    };
-    let operator = LinearOperator::new(mpo, mapping(&input), mapping(&output)).unwrap();
+    let sites: Vec<_> = (0..5).map(|_| vec![DynIndex::new_dyn(3)]).collect();
+    let state = network::<T>(&sites, edges, &mut rng);
+    let mut net = SiteIndexNetwork::new();
+    let (mut inputs, mut outputs) = (HashMap::new(), HashMap::new());
+    for &node in nodes {
+        let (input, output) = (DynIndex::new_dyn(3), DynIndex::new_dyn(3));
+        net.add_node(node, HashSet::from([input.clone(), output.clone()]))
+            .unwrap();
+        let mapping = |internal_index| IndexMapping {
+            true_index: sites[node][0].clone(),
+            internal_index,
+        };
+        inputs.insert(node, mapping(input));
+        outputs.insert(node, mapping(output));
+    }
+    for (a, b) in operator_edges {
+        net.add_edge(a, b).unwrap();
+    }
+    let mpo = random_treetn::<T, _, _>(&mut rng, &net, LinkSpace::uniform(3)).unwrap();
+    (LinearOperator::new(mpo, inputs, outputs).unwrap(), state)
+}
+
+/// Both apply routes report the typed error, measured against `||A x||`.
+fn check_application<T: RandomScalar>(
+    edges: &[(usize, usize)],
+    nodes: &[usize],
+    operator_edges: &[(usize, usize)],
+    center: usize,
+) {
+    let (operator, state) = random_application::<T>(edges, nodes, operator_edges);
+    let exact =
+        apply_linear_operator_to_indices(&operator, &state, &[], &[], ApplyOptions::naive());
+    let exact_norm = exact.unwrap().to_dense().unwrap().norm().unwrap();
     let src = SrcOptions::fixed().with_error_check(SrcErrorCheck::computed(1.0e-6));
-    let options = ApplyOptions::src()
+    let mut options = ApplyOptions::src()
         .with_max_bond_dim(2)
         .with_src_options(src);
+    options.center = Some(center);
 
-    let error =
-        apply_linear_operator_to_indices(&operator, &state, &[], &[], options.clone()).unwrap_err();
+    let default_route =
+        apply_linear_operator_to_indices(&operator, &state, &[], &[], options.clone());
     let mut engine = CpuEngine::serial();
     let mut session = Session::new(&mut engine);
-    let on_session = apply_linear_operator_to_indices_on_session(
+    let session_route = apply_linear_operator_to_indices_on_session(
         &operator,
         &state,
         &[],
         &[],
         options,
         &mut session,
-    )
-    .unwrap_err();
-    for error in [error, on_session] {
-        assert!(
-            matches!(&error, LinearOperatorIndexApplyError::SrcErrorAboveLimit(payload)
-                if payload.relative_error > payload.limit && payload.limit == 1.0e-6),
-            "{error:?}"
-        );
+    );
+    for result in [default_route, session_route] {
+        let Err(LinearOperatorIndexApplyError::SrcErrorAboveLimit(payload)) = result else {
+            panic!("operator nodes {nodes:?}, center {center}: {result:?}");
+        };
+        assert!(payload.relative_error > payload.limit && payload.limit == 1.0e-6);
+        assert!((payload.image_norm - exact_norm).abs() < 1.0e-10 * exact_norm);
+    }
+}
+
+#[test]
+fn applying_to_indices_keeps_the_typed_error() {
+    check_application::<f64>(&CHAIN, &[0, 1, 2, 3, 4], &CHAIN, 0);
+    check_application::<Complex64>(&CHAIN, &[0, 1, 2, 3, 4], &CHAIN, 0);
+}
+
+#[test]
+fn computed_norm_covers_the_structured_identities_of_a_partial_operator() {
+    // Nodes the operator does not cover hold structured identity tensors: a
+    // spectator next to it, or a bridge between two of its nodes.
+    for center in 0..5 {
+        for (edges, nodes, operator_edges) in [
+            (&CHAIN, &[1, 2], &[(1, 2)]),
+            (&CHAIN, &[1, 3], &[(1, 3)]),
+            (&TREE, &[0, 2], &[(0, 2)]),
+        ] {
+            check_application::<f64>(edges, nodes, operator_edges, center);
+            check_application::<Complex64>(edges, nodes, operator_edges, center);
+        }
     }
 }

@@ -21,6 +21,10 @@ use crate::error::{SrcErrorAboveLimit, TreeTNOperationError};
 /// about 1.5e-8.
 const MIN_RELATIVE_ERROR: f64 = 1.490_116_119_384_765_6e-8;
 
+/// Largest squared relative loss that counts as roundoff in the two norms. It
+/// corresponds to a relative error of about 6e-8.
+const ROUNDOFF: f64 = 16.0 * f64::EPSILON;
+
 /// Check the error of an SRC result from its norm, and fail when it is above a
 /// limit.
 ///
@@ -45,8 +49,8 @@ const MIN_RELATIVE_ERROR: f64 = 1.490_116_119_384_765_6e-8;
 /// can cost more than SRC itself.
 ///
 /// # Limits
-/// - Rounding hides errors below about 1e-8 relative to `||AX||`, and close to
-///   that value it can decide the outcome.
+/// - Relative errors below about 6e-8 cannot be told from rounding in the two
+///   norms and count as zero.
 /// - The error of the final SVD truncation is not included.
 /// - The check covers one contraction. Over several steps the errors do not
 ///   simply add up.
@@ -275,7 +279,7 @@ where
     }
     let squared = layers.contract(&order, |lhs, rhs, conj| {
         if conj {
-            ops.pair(lhs, &ops.conjugate(rhs)?)
+            ops.pair_conj(lhs, rhs)
         } else {
             ops.pair(lhs, rhs)
         }
@@ -322,7 +326,10 @@ impl ResolvedSrcCheck {
         // the digits of a small difference. A zero image norm gives -inf.
         let ratio = result_norm / image_norm;
         let lost = (1.0 - ratio) * (1.0 + ratio);
-        if -lost > limit * limit {
+        // Roundoff in the two norms, whatever limit the caller chose.
+        let lost = if lost.abs() <= ROUNDOFF { 0.0 } else { lost };
+        // Compare the root: `limit * limit` can overflow to infinity.
+        if (-lost).max(0.0).sqrt() > limit {
             // A projection cannot increase the norm, so the image norm is wrong.
             if given {
                 return Err(invalid(format!(

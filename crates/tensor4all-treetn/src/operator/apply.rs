@@ -446,6 +446,8 @@ impl<V> ApplyOptions<V> {
 /// is empty, or when extending/embedding the operator,
 /// transforming the state's site indices, contracting the two networks, or
 /// transforming the output indices fails.
+/// Returns [`TreeTNOperationError::SrcErrorAboveLimit`] when the SRC error is above
+/// the limit of [`SrcOptions::error_check`].
 ///
 /// # Example
 ///
@@ -1176,7 +1178,9 @@ where
 /// [`LinearOperatorTaggedApplyError::SelectedTagCountMismatch`] when a node's
 /// selected tag count differs from that node's input or output mapping count.
 /// Failures inside the underlying application are returned through
-/// [`LinearOperatorTaggedApplyError::ApplyToIndices`].
+/// [`LinearOperatorTaggedApplyError::ApplyToIndices`], including
+/// [`LinearOperatorIndexApplyError::SrcErrorAboveLimit`] from
+/// [`SrcOptions::error_check`].
 ///
 /// # Examples
 /// ```

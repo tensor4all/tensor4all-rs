@@ -3985,6 +3985,8 @@ fn fit_options_from(options: &ContractionOptions) -> FitContractionOptions {
 /// `context`, when the selected method's context-scoped twin refuses a
 /// contraction or factorization, or for the Naive method, which has no
 /// caller-owned route.
+/// Returns [`TreeTNOperationError::SrcErrorAboveLimit`] when the SRC error is above
+/// the limit of [`SrcOptions::error_check`].
 pub fn contract_in<V>(
     tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
     tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
@@ -4060,6 +4062,8 @@ where
 /// Returns [`TreeTNOperationError::InvalidConfiguration`] for
 /// [`ContractionMethod::Naive`]. Propagates option validation and errors in
 /// topology, operand admission, contraction, or factorization on `session`.
+/// Returns [`TreeTNOperationError::SrcErrorAboveLimit`] when the SRC error is above
+/// the limit of [`SrcOptions::error_check`].
 ///
 /// # Examples
 ///
@@ -4281,6 +4285,8 @@ where
 /// Returns an error when `options` does not select [`ContractionMethod::Src`],
 /// an SRC rank or tolerance is invalid, the network topologies are incompatible,
 /// or probe generation, tensor contraction, or factorization fails.
+/// Returns [`TreeTNOperationError::SrcErrorAboveLimit`] when the SRC error is above
+/// the limit of [`SrcOptions::error_check`].
 ///
 /// # Examples
 ///
@@ -4411,6 +4417,8 @@ where
 /// an option is invalid, the networks have incompatible topologies, either input
 /// fails context validation (missing tensor or foreign placement), or probe
 /// generation, contraction, or factorization fails.
+/// Returns [`TreeTNOperationError::SrcErrorAboveLimit`] when the SRC error is above
+/// the limit of [`SrcOptions::error_check`].
 pub fn contract_src_with_rng_in<T, V, R>(
     tn_a: &TreeTN<T, V>,
     tn_b: &TreeTN<T, V>,
