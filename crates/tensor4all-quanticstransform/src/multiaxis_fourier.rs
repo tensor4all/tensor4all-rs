@@ -360,6 +360,55 @@ fn interleaved_fourier_operator(
     assemble_interleaved_trains(nodes, axes, &trains)
 }
 
+/// The Fourier operator along one axis of `layout`, the identity on the others.
+///
+/// Its bonds are those of the one-axis operator. With `top` set, the operator
+/// keeps only the outputs whose most significant bit along `axis` has that
+/// value and maps the rest to zero (tensor4all-meta#194, prototype only).
+///
+/// # Errors
+///
+/// As [`quantics_fourier_operator_multiaxis`]; also for an unknown axis or bits
+/// that are not monotone along the layout.
+pub fn quantics_fourier_operator_along_axis(
+    layout: &[AxisBit],
+    axis: usize,
+    top: Option<usize>,
+    options: FourierOptions,
+) -> Result<QuanticsOperator, QuanticsTransformError> {
+    options.validate()?;
+    let (nodes, axes) = fourier_multiaxis_plan(layout)?;
+    if axis >= axes.len() || !axes.iter().all(|positions| is_monotone(positions)) {
+        return Err(invalid("one-axis transforms need a known, monotone axis"));
+    }
+    let mut trains = try_vec_with_capacity("Fourier axis trains", axes.len())?;
+    for (other, positions) in axes.iter().enumerate() {
+        let mut cores;
+        if other == axis {
+            cores = fourier_cores(positions.len(), &options)?;
+            if let (Some(top), Some(core)) = (top, cores.last_mut()) {
+                // Output significance is reversed: the last core holds the top bit.
+                let left = core.shape()[0];
+                for (position, value) in core.data_mut().iter_mut().enumerate() {
+                    if (position / left) % 4 / 2 != top {
+                        *value = num_complex::Complex64::new(0.0, 0.0);
+                    }
+                }
+            }
+        } else {
+            cores = try_vec_with_capacity("Fourier axis trains", positions.len())?;
+            for _ in positions {
+                let mut core = zero_fourier_core(1, 1, "identity core")?;
+                core.data_mut()[0] = num_complex::Complex64::new(1.0, 0.0);
+                core.data_mut()[3] = num_complex::Complex64::new(1.0, 0.0);
+                cores.push(core);
+            }
+        }
+        trains.push(cores);
+    }
+    assemble_interleaved_trains(&nodes, &axes, &trains)
+}
+
 /// Embed per-axis trains (`trains[a]` for `axes[a]`) in `nodes` order. Each
 /// product core only copies entries of one axis core, so the result represents
 /// exactly the product of the trains' operators.

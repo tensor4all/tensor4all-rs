@@ -212,7 +212,7 @@ struct Stats {
     join_tries: usize,
     joins: usize,
     /// Accepted local joins by axis.
-    axis_joins: [usize; 2],
+    axis_joins: [usize; 3],
     /// Boxes the children had joined, and how many of them this merge split
     /// again before its own joins.
     joined_before: usize,
@@ -241,7 +241,7 @@ impl Stats {
         self.node_seconds += other.node_seconds;
         self.join_tries += other.join_tries;
         self.joins += other.joins;
-        (0..2).for_each(|a| self.axis_joins[a] += other.axis_joins[a]);
+        (0..3).for_each(|a| self.axis_joins[a] += other.axis_joins[a]);
         self.joined_before += other.joined_before;
         self.resplit += other.resplit;
         self.kept_bond = self.kept_bond.max(other.kept_bond);
@@ -348,7 +348,7 @@ struct Bin {
     pairs: usize,
     zero: usize,
     probed: usize,
-    split: [usize; 2],
+    split: [usize; 3],
     bond_sum: usize,
     bond_max: usize,
     transient_max: usize,
@@ -2115,9 +2115,14 @@ fn transform_tree(
     let begin = Instant::now();
     let mut kept = Vec::new();
     visit(&root, &mut kept);
+    // MEASURE=0 skips this overlap, which is slow with three axes; the error
+    // bound of the merges then stands in for it. A dense check is still made.
+    let skip = std::env::var("MEASURE").as_deref() == Ok("0");
+    ensure!(!(skip && finish), "+f needs the measured error");
     // |y - F x| for the forward; for the inverse |z - F^-1 y| = |F z - y|, as F
     // is unitary, so the output plays the input part.
     let measured = match direction {
+        _ if skip => application_error + rows.iter().map(|(_, s, _)| s.error).sum::<f64>(),
         Direction::Forward => {
             let inputs: Vec<(Vec<usize>, &Sub)> =
                 leaves.iter().map(|l| (l.path(), &l.value)).collect();
@@ -2237,7 +2242,7 @@ fn transform_tree(
         "peak_live_params": live_rows.iter().map(|l| l.1).max(),
         "absolute_tolerance": allowance, "application_error_bound": application_error,
         "error_bound": application_error + sum.error,
-        "measured_error": measured / norm, "guaranteed_error": guaranteed / norm,
+        "measured_error": (!skip).then_some(measured / norm), "guaranteed_error": guaranteed / norm,
         "finish_carry": if std::env::var("FINISH_CARRY").as_deref() == Ok("reduced") { "reduced" } else { "raw" },
         "finish_max_sum_bond": finish_bonds.0, "finish_max_carried_bond": finish_bonds.1,
         "joins": joins, "join_error": join_error,
@@ -3130,9 +3135,10 @@ fn forward_norm(leaves: &[Leaf]) -> Result<f64> {
     Ok(squares.sum::<Result<f64>>()?.sqrt())
 }
 
-/// Split every k patch while its bond exceeds `cap`, within `budget` for the
+/// Split every output patch while its bond exceeds `cap`, within `budget` for the
 /// whole grid. Returns the patches and a report.
 fn final_split(
+    direction: Direction,
     leaves: &[Leaf],
     cap: usize,
     budget: f64,
@@ -3142,7 +3148,6 @@ fn final_split(
     let begin = Instant::now();
     let mut engine = CpuEngine::serial();
     let mut session = Session::new(&mut engine);
-    let direction = Direction::Inverse;
     let mut node = Node::new(
         layout,
         direction,
@@ -3265,13 +3270,20 @@ pub(super) fn roundtrip(
         dims: model.dims(),
         bits,
     };
+    // A forward rule with flags is read as an inverse rule: the forward then runs
+    // under the settings of the inverse.
+    let matched = match forward_rule.contains('+') {
+        true => Some(InverseRule::parse(forward_rule)?),
+        false => None,
+    };
+    let plain = matched.as_ref().map_or(forward_rule, |_| "32");
     // `RULE@TOL` runs the forward a second time at the tolerance TOL.
-    let (forward_rule, tight) = match forward_rule.split_once('@') {
+    let (forward_rule, tight) = match plain.split_once('@') {
         Some((rule, tight)) => (rule, Some(tight.parse::<f64>()?)),
-        None => (forward_rule, None),
+        None => (plain, None),
     };
     let settings = Settings::parse(layout, eps, lanes_count, forward_rule, final_rule, policy)?;
-    let dense = layout.sites() <= 26;
+    let dense = layout.sites() <= 27;
     let size = 1usize << bits;
     // ξ = Re(1/G) at a row-major natural k index; near the surface |ξ| <= πT.
     let xi = |natural: usize| {
@@ -3299,8 +3311,34 @@ pub(super) fn roundtrip(
     let input_error = ((norm2 - kept).max(0.0) / norm2).sqrt();
     eprintln!("input: {} k patches, {input_seconds:.1} s", x.len());
 
-    let (y, mut forward, _) =
-        transform_tree(Direction::Forward, &sites, &x, &settings, None, None)?;
+    let mut forward_settings = settings.clone();
+    if let Some(rule) = &matched {
+        ensure!(
+            rule.round.is_none(),
+            "~TAU rounds the input of an inverse only"
+        );
+        forward_settings = settings.inverse(rule.base, input_error * norm2.sqrt())?;
+        forward_settings.eps = rule.eps.unwrap_or(settings.eps);
+    }
+    let (mut y, mut forward, _) = transform_tree(
+        Direction::Forward,
+        &sites,
+        &x,
+        &forward_settings,
+        None,
+        None,
+    )?;
+    forward["forward_eps"] = json!(forward_settings.eps);
+    // The result before the final split; the inverse starts from the split one.
+    let mut whole_y = None;
+    if let Some(cap) = forward_settings.final_split {
+        let budget = forward["round_budget"]
+            .as_f64()
+            .context("no round budget")?;
+        let (split, report) = final_split(Direction::Forward, &y, cap, budget, &sites, layout)?;
+        forward["final_split"] = report;
+        whole_y = Some(std::mem::replace(&mut y, split));
+    }
     // The original k tree: the axis it splits every internal box on.
     let mut guide = BTreeMap::<RBox, usize>::new();
     for leaf in &x {
@@ -3419,7 +3457,14 @@ pub(super) fn roundtrip(
         let split = match cap {
             Some(cap) => {
                 let budget = report["round_budget"].as_f64().context("no round budget")?;
-                Some(final_split(&z, cap, budget, &sites, layout)?)
+                Some(final_split(
+                    Direction::Inverse,
+                    &z,
+                    cap,
+                    budget,
+                    &sites,
+                    layout,
+                )?)
             }
             None => None,
         };
@@ -3468,6 +3513,11 @@ pub(super) fn roundtrip(
         let vs_true = rel_l2(&yd, &reference);
         reference.clone_from(&xd);
         dft(&mut reference, layout);
+        if let Some(whole) = whole_y.take() {
+            let whole = dense_of(&whole, &sites, layout, false)?;
+            forward["final_split"]["error_vs_input_dft"] = json!(vs_input);
+            forward["error_before_final_split"] = json!(rel_l2(&whole, &reference));
+        }
         if let Some(path) = dump_path("x.c128") {
             write_complex(&path, &xd)?;
         }

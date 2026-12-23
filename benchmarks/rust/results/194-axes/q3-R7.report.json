@@ -1,0 +1,32 @@
+{
+  "mode": "measure",
+  "cmd": "timeout 3000 ./bfs-axes unpatched q3 7 0.2 1e-4 axes:3e-5+3e-5,split:3e-5+3e-5 1,8",
+  "cwd": "/root/projects/tensor4all-rust/p-fermi-routes-scratch/method-c/axes",
+  "label": null,
+  "unit": "ai-run-measure-104168-1798014280.scope",
+  "cpus": "8-15",
+  "mem_limit": 8589934592,
+  "started": "2026-12-23T09:24:40+0100",
+  "pre_guard": {
+    "ok": true,
+    "mean_busy": 0.0,
+    "peak_busy": 0.0
+  },
+  "exit": 0,
+  "wall_sec": 80.45,
+  "mem_peak": 1374838784,
+  "mem_peak_anon_sampled": 1338695680,
+  "oom_kills": 0,
+  "verdict": "CLEAN",
+  "reasons": [],
+  "job_cpu_sec": 210.56,
+  "foreign_cpu_sec_on_measure_cpus": 0.0,
+  "foreign_frac": 0.0,
+  "others_busy_cpus": 0.04,
+  "mem_stall_frac": 0.0,
+  "thresholds": {
+    "foreign_frac": 0.03,
+    "others_busy_cpus": 1.0,
+    "mem_stall_frac": 0.01
+  }
+}

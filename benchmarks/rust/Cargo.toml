@@ -40,7 +40,7 @@ serde_json.workspace = true
 tensor4all-core = { path = "../../crates/tensor4all-core", features = ["global-defaults"] }
 tensor4all-hdf5 = { path = "../../crates/tensor4all-hdf5", optional = true }
 tensor4all-itensorlike = { path = "../../crates/tensor4all-itensorlike", optional = true }
-tensor4all-interpolativeqtt = { path = "../../crates/tensor4all-interpolativeqtt", default-features = false, optional = true }
+tensor4all-interpolativeqtt = { path = "../../crates/tensor4all-interpolativeqtt", default-features = false, features = ["parallel"], optional = true }
 tensor4all-partitionedtreetn = { path = "../../crates/tensor4all-partitionedtreetn" }
 tensor4all-quanticstransform = { path = "../../crates/tensor4all-quanticstransform", default-features = false, optional = true }
 tensor4all-simplett = { path = "../../crates/tensor4all-simplett", optional = true }

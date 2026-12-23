@@ -1,0 +1,32 @@
+{
+  "mode": "measure",
+  "cmd": "./bfs-3d roundtrip q3 7 0.2 1e-4 32 8 256+j+u+b0.5+s32@3e-4 256+j+u+b0.5+s32@3e-4 cheap quad+f",
+  "cwd": "/root/projects/tensor4all-rust/p-fermi-routes-scratch/method-c/matched",
+  "label": null,
+  "unit": "ai-run-measure-100019-1798012371.scope",
+  "cpus": "8-15",
+  "mem_limit": 15032385536,
+  "started": "2026-12-23T08:52:51+0100",
+  "pre_guard": {
+    "ok": true,
+    "mean_busy": 0.0055,
+    "peak_busy": 0.11
+  },
+  "exit": 0,
+  "wall_sec": 256.53,
+  "mem_peak": 4845256704,
+  "mem_peak_anon_sampled": 4813398016,
+  "oom_kills": 0,
+  "verdict": "CLEAN",
+  "reasons": [],
+  "job_cpu_sec": 1025.49,
+  "foreign_cpu_sec_on_measure_cpus": 0.95,
+  "foreign_frac": 0.0005,
+  "others_busy_cpus": 0.16,
+  "mem_stall_frac": 0.0,
+  "thresholds": {
+    "foreign_frac": 0.03,
+    "others_busy_cpus": 1.0,
+    "mem_stall_frac": 0.01
+  }
+}

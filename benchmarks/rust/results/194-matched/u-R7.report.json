@@ -1,0 +1,32 @@
+{
+  "mode": "measure",
+  "cmd": "timeout 3600 ./bfs-3d unpatched q3 7 0.2 1e-4 1e-5+1e-5 1",
+  "cwd": "/root/projects/tensor4all-rust/p-fermi-routes-scratch/method-c/matched",
+  "label": null,
+  "unit": "ai-run-measure-99376-1798011717.scope",
+  "cpus": "8-15",
+  "mem_limit": 10737418240,
+  "started": "2026-12-23T08:41:57+0100",
+  "pre_guard": {
+    "ok": true,
+    "mean_busy": 0.0003,
+    "peak_busy": 0.01
+  },
+  "exit": 0,
+  "wall_sec": 257.91,
+  "mem_peak": 6000672768,
+  "mem_peak_anon_sampled": 5887975424,
+  "oom_kills": 0,
+  "verdict": "CLEAN",
+  "reasons": [],
+  "job_cpu_sec": 257.43,
+  "foreign_cpu_sec_on_measure_cpus": 1.26,
+  "foreign_frac": 0.0006,
+  "others_busy_cpus": 0.01,
+  "mem_stall_frac": 0.0,
+  "thresholds": {
+    "foreign_frac": 0.03,
+    "others_busy_cpus": 1.0,
+    "mem_stall_frac": 0.01
+  }
+}

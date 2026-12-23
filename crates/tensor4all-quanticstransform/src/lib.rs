@@ -127,7 +127,9 @@ pub use layout::{
     big_endian_layout, big_endian_layout_multivar, quantics_fourier_layout,
     quantics_fourier_layout_multiaxis, AxisBit, NodeAxisBits,
 };
-pub use multiaxis_fourier::quantics_fourier_operator_multiaxis;
+pub use multiaxis_fourier::{
+    quantics_fourier_operator_along_axis, quantics_fourier_operator_multiaxis,
+};
 #[cfg(feature = "partitioned")]
 pub use patched_fourier::{
     fourier_operator_error_bound, patched_fourier_transform, patched_fourier_transform_on_lanes,

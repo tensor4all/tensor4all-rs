@@ -789,7 +789,7 @@ where
 
         let session = std::cell::RefCell::new(&mut *self.session);
         let contract_opts = PairwiseContractionOptions::default();
-        truncate_two_site_step_with(
+        let updated = truncate_two_site_step_with(
             subtree,
             step,
             self.max_bond_dim,
@@ -814,7 +814,9 @@ where
                 )
                 .map_err(anyhow::Error::from)
             },
-        )
+        )?;
+        tensor4all_tensorbackend::explicit::mark_step(&format!("sweep {:?}", step.nodes));
+        Ok(updated)
     }
 }
 

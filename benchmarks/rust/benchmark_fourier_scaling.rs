@@ -45,6 +45,8 @@ use tensor4all_quanticstransform::{
 use tensor4all_tensorbackend::{explicit::Session, CpuBackend, CpuEngine, CpuExecutionContext};
 use tensor4all_treetn::{factorize_tensor_to_treetn_with_on_session, ApplyOptions, TreeTopology};
 
+#[path = "baseline.rs"]
+mod baseline;
 #[path = "dense_fft.rs"]
 mod dense_fft;
 #[path = "method_c.rs"]
@@ -79,6 +81,8 @@ enum Model {
     RealTime(f64),
     Square(f64, f64),
     Triangular,
+    /// Simple cubic, 2 (cos kx + cos ky + cos kz) + shift.
+    Cubic(f64),
 }
 
 impl Model {
@@ -91,8 +95,10 @@ impl Model {
             "s1" => Ok(Self::Square(1.0, 0.0)),
             "s2" => Ok(Self::Square(0.0, -1.2)),
             "t0" => Ok(Self::Triangular),
+            "q3" => Ok(Self::Cubic(-3.0)),
+            "q0" => Ok(Self::Cubic(0.0)),
             other => Err(anyhow!(
-                "unknown model {other}; use c0, c1, rt, s0, s1, s2 or t0"
+                "unknown model {other}; use c0, c1, rt, s0, s1, s2, t0, q3 or q0"
             )),
         }
     }
@@ -101,6 +107,7 @@ impl Model {
         match self {
             Self::Chain(_) | Self::RealTime(_) => 1,
             Self::Square(..) | Self::Triangular => 2,
+            Self::Cubic(_) => 3,
         }
     }
 
@@ -116,6 +123,10 @@ impl Model {
             }
             Self::Square(shift, cross) => {
                 let xi = 2.0 * (k[0].cos() + k[1].cos()) + shift + cross * k[0].cos() * k[1].cos();
+                Complex64::new(xi, omega).inv()
+            }
+            Self::Cubic(shift) => {
+                let xi = 2.0 * (k[0].cos() + k[1].cos() + k[2].cos()) + shift;
                 Complex64::new(xi, omega).inv()
             }
             Self::Triangular => {
@@ -409,8 +420,23 @@ fn dft(values: &mut [Complex64], layout: Layout) {
         dense_fft::fft(values);
         let scale = (size as f64).sqrt().recip();
         values.iter_mut().for_each(|v| *v *= scale);
-    } else {
+    } else if layout.dims == 2 {
         dense_fft::fft2_normalized(values, size);
+    } else {
+        let scale = (size as f64).sqrt().recip();
+        let mut line = vec![Complex64::new(0.0, 0.0); size];
+        for axis in 0..layout.dims {
+            let stride = 1usize << (layout.bits * axis);
+            for start in (0..values.len()).filter(|i| (i / stride) % size == 0) {
+                for (n, v) in line.iter_mut().enumerate() {
+                    *v = values[start + n * stride];
+                }
+                dense_fft::fft(&mut line);
+                for (n, v) in line.iter().enumerate() {
+                    values[start + n * stride] = v * scale;
+                }
+            }
+        }
     }
 }
 
@@ -775,8 +801,21 @@ fn main() -> Result<()> {
                 threads,
             )
         }
+        [command, model, bits, temperature, eps, input_eps, threads, check]
+            if command == "baseline" =>
+        {
+            baseline::run(
+                model,
+                bits.parse()?,
+                temperature.parse()?,
+                eps.parse()?,
+                input_eps.parse()?,
+                threads.parse()?,
+                check,
+            )
+        }
         _ => Err(anyhow!(
-            "usage: unpatched MODEL R T EPS RTOL[+SWEEP][/RTOL[+SWEEP]][,...] THREADS[,...] | roundtrip MODEL R T EPS CAP LANES FORWARD_RULE[@TIGHTER_EPS] INVERSE_RULE[~TAU][@TOL][,...] FINAL_RULE POLICY | run MODEL R T EPS CAP LANES | method-c MODEL R T EPS CAP LANES WORK_RULE FINAL_RULE (a cap, work, params, cheap, grown, look:LEVELS or level0) cert|half|round|quad"
+            "usage: baseline MODEL R T EPS INPUT_EPS THREADS dense|roundtrip|both|none | unpatched MODEL R T EPS RTOL[+SWEEP][/RTOL[+SWEEP]][,...] THREADS[,...] | roundtrip MODEL R T EPS CAP LANES FORWARD_RULE[@TIGHTER_EPS | +FLAGS[@TOL] as an inverse rule] INVERSE_RULE[~TAU][@TOL][,...] FINAL_RULE POLICY | run MODEL R T EPS CAP LANES | method-c MODEL R T EPS CAP LANES WORK_RULE FINAL_RULE (a cap, work, params, cheap, grown, look:LEVELS or level0) cert|half|round|quad"
         )),
     }
 }

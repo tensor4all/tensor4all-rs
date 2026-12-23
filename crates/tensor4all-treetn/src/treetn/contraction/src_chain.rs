@@ -171,6 +171,7 @@ where
     };
     caps[last] = Some(last_cap);
     factors[last] = Some(last_factor);
+    tensor4all_tensorbackend::explicit::mark_step(&format!("src {last}"));
 
     for site in (1..last).rev() {
         let right_environment = cap_environment;
@@ -232,11 +233,13 @@ where
         caps[site] = Some(cap);
         factors[site] = Some(factor);
         cap_environment = next_environment;
+        tensor4all_tensorbackend::explicit::mark_step(&format!("src {site}"));
     }
 
     let first = contract_site_pair_using(local[0].0, local[0].1, &[&cap_environment], ops)
         .map_err(|error| anyhow::anyhow!("contract_src: first-site contraction failed: {error}"))?;
     factors[0] = Some(first);
+    tensor4all_tensorbackend::explicit::mark_step("src 0");
 
     let mut result = TreeTN::new();
     for (site, node) in chain.iter().enumerate() {

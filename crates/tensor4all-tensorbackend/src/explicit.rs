@@ -55,6 +55,80 @@ use tenferro_linalg::{FullPivLu, LinalgOps, Qr, Svd};
 use tenferro_tensor::{DotGeneralConfig, Engine, TensorRead};
 
 use crate::context::{CpuExecutionContext, CpuExecutionContextError};
+
+/// Process-wide nanoseconds in contractions, QR and SVD (tensor4all-meta#194,
+/// prototype only). Nested calls count once.
+static STEP_NANOS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+thread_local! {
+    static IN_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Seconds in contractions, QR and SVD since the last call, summed over threads
+/// that call into a session.
+pub fn take_step_seconds() -> [f64; 3] {
+    [0, 1, 2]
+        .map(|step| STEP_NANOS[step].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9)
+}
+
+/// Run `work` and count it as contraction (0), QR (1) or SVD (2) for
+/// [`take_step_seconds`].
+pub fn time_step<R>(step: usize, work: impl FnOnce() -> R) -> R {
+    let _timer = StepTimer::start(step);
+    work()
+}
+
+/// A label and the seconds since the previous mark: wall, contractions, QR, SVD.
+pub type StepMark = (String, [f64; 4]);
+
+static MARKS: std::sync::Mutex<(Option<std::time::Instant>, [u64; 3], Vec<StepMark>)> =
+    std::sync::Mutex::new((None, [0; 3], Vec::new()));
+
+/// End an interval of the running measurement and name it. Only meaningful
+/// while a single thread drives the session.
+pub fn mark_step(label: &str) {
+    let Ok(mut marks) = MARKS.lock() else { return };
+    let now = std::time::Instant::now();
+    let nanos = [0, 1, 2].map(|step| STEP_NANOS[step].load(std::sync::atomic::Ordering::Relaxed));
+    if let Some(before) = marks.0 {
+        let step = |n: usize| nanos[n].saturating_sub(marks.1[n]) as f64 * 1e-9;
+        let seconds = [(now - before).as_secs_f64(), step(0), step(1), step(2)];
+        marks.2.push((label.to_owned(), seconds));
+    } else if label != "start" {
+        return;
+    }
+    marks.0 = Some(now);
+    marks.1 = nanos;
+}
+
+/// All intervals since the last call. Marking stops until the next `"start"`.
+pub fn take_marks() -> Vec<StepMark> {
+    let Ok(mut marks) = MARKS.lock() else {
+        return Vec::new();
+    };
+    marks.0 = None;
+    std::mem::take(&mut marks.2)
+}
+
+struct StepTimer(Option<(usize, std::time::Instant)>);
+
+impl StepTimer {
+    fn start(step: usize) -> Self {
+        let nested = IN_STEP.replace(true);
+        Self((!nested).then(|| (step, std::time::Instant::now())))
+    }
+}
+
+impl Drop for StepTimer {
+    fn drop(&mut self) {
+        if let Some((step, begin)) = self.0 {
+            let nanos = begin.elapsed().as_nanos() as u64;
+            STEP_NANOS[step].fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+            IN_STEP.set(false);
+        }
+    }
+}
 use crate::einsum_ids::{
     build_binary_einsum_ids, checked_native_einsum_labels, common_dtype, convert_native_tensor_in,
     signed_axes,
@@ -506,6 +580,7 @@ impl<'session> Session<'session> {
         rhs: &NativeTensor,
         rhs_axes: &[usize],
     ) -> tenferro_einsum::Result<NativeTensor> {
+        let _timer = StepTimer::start(0);
         if lhs.dtype() == rhs.dtype() {
             return self.contraction_reads(
                 TensorRead::from_tensor(lhs),
@@ -576,6 +651,7 @@ impl<'session> Session<'session> {
         rhs: TensorRead<'_>,
         rhs_axes: &[usize],
     ) -> tenferro_einsum::Result<NativeTensor> {
+        let _timer = StepTimer::start(0);
         // The axis validation is the einsum route's own, so both routes refuse the
         // same malformed input.
         build_binary_einsum_ids(lhs.shape().len(), lhs_axes, rhs.shape().len(), rhs_axes).map_err(
@@ -634,6 +710,7 @@ impl<'session> Session<'session> {
         input_ids: &[&[usize]],
         output_ids: &[usize],
     ) -> tenferro_einsum::Result<NativeTensor> {
+        let _timer = StepTimer::start(0);
         if operands.len() != input_ids.len() {
             return Err(tenferro_einsum::Error::InvalidSubscripts {
                 message: format!(
@@ -771,6 +848,7 @@ impl<'session> Session<'session> {
         input_ids: &[&[usize]],
         output_ids: &[usize],
     ) -> tenferro_einsum::Result<NativeTensor> {
+        let _timer = StepTimer::start(0);
         if operands.len() != input_ids.len() {
             return Err(tenferro_einsum::Error::InvalidSubscripts {
                 message: format!(
@@ -832,6 +910,7 @@ impl<'session> Session<'session> {
         rhs_axes: &[usize],
         out: tenferro_tensor::TensorWrite<'_>,
     ) -> tenferro_einsum::Result<()> {
+        let _timer = StepTimer::start(0);
         let (lhs_ids, rhs_ids, output_ids) =
             build_binary_einsum_ids(lhs.shape().len(), lhs_axes, rhs.shape().len(), rhs_axes)
                 .map_err(|error| tenferro_einsum::Error::InvalidSubscripts {
@@ -1014,6 +1093,7 @@ impl<'session> Session<'session> {
     where
         T: crate::backend::BackendLinalgScalar,
     {
+        let _timer = StepTimer::start(1);
         use tenferro::TensorScalar;
 
         let (shape, data) = a.into_vec_col_major().map_err(|error| {
@@ -1060,6 +1140,7 @@ impl<'session> Session<'session> {
     where
         T: crate::backend::BackendLinalgScalar,
     {
+        let _timer = StepTimer::start(2);
         use tenferro::TensorScalar;
 
         let tensor: NativeTensor = <T as TensorScalar>::into_tensor(
@@ -1110,6 +1191,7 @@ impl<'session> Session<'session> {
         a: &crate::matrix::Matrix<T>,
         b: &crate::matrix::Matrix<T>,
     ) -> Result<crate::matrix::Matrix<T>, crate::matrix::MatrixMulError> {
+        let _timer = StepTimer::start(0);
         crate::mat_mul_in(self.engine, a, b)
     }
 
@@ -1149,6 +1231,7 @@ impl<'session> Session<'session> {
         a: Vec<T>,
         b: Vec<T>,
     ) -> Result<Vec<T>, crate::matrix::MatrixMulError> {
+        let _timer = StepTimer::start(0);
         use crate::matrix::MatrixMulError;
 
         crate::matrix::validate_batched_mat_mul_inputs(batch, m, k, n, a.len(), b.len())?;
@@ -1216,6 +1299,7 @@ impl<'session> Session<'session> {
         &mut self,
         tensor: &NativeTensor,
     ) -> tenferro_tensor::Result<(NativeTensor, NativeTensor)> {
+        let _timer = StepTimer::start(1);
         let Qr { q, r } = tensor.qr(self.engine)?;
         Ok((q, r))
     }
@@ -1248,6 +1332,7 @@ impl<'session> Session<'session> {
         &mut self,
         tensor: &NativeTensor,
     ) -> tenferro_tensor::Result<(NativeTensor, NativeTensor, NativeTensor)> {
+        let _timer = StepTimer::start(2);
         let Svd { u, s, vh } = tensor.svd(self.engine)?;
         Ok((u, s, vh))
     }
