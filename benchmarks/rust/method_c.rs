@@ -14,7 +14,9 @@ use std::{
     },
 };
 
-use tensor4all_partitionedtreetn::reconstruction::truncate_toward_allowance_on_session;
+use tensor4all_partitionedtreetn::reconstruction::{
+    take_truncation_times, truncate_toward_allowance_on_session,
+};
 
 use super::*;
 
@@ -142,6 +144,58 @@ impl Rule {
     }
 }
 
+/// Seconds spent compressing boxes, by step.
+#[derive(Default, Clone, Copy)]
+struct Clock {
+    /// Boxes compressed.
+    count: usize,
+    /// Restricting the uncompressed box to a half.
+    project: f64,
+    /// Norm of the uncompressed box.
+    norm: f64,
+    /// Sweeps with SVD, and measuring what they lost.
+    sweep: f64,
+    check: f64,
+    /// Sweeps run; more than `count` if some missed their budget.
+    attempts: usize,
+}
+
+impl Clock {
+    fn add(&mut self, other: Self) {
+        self.count += other.count;
+        self.project += other.project;
+        self.norm += other.norm;
+        self.sweep += other.sweep;
+        self.check += other.check;
+        self.attempts += other.attempts;
+    }
+
+    fn json(&self) -> Value {
+        json!({"count": self.count, "project": self.project, "norm": self.norm,
+            "sweep": self.sweep, "check": self.check, "attempts": self.attempts})
+    }
+}
+
+/// Where the time of one merged box went, all its splits included.
+#[derive(Default, Clone, Copy)]
+struct BoxTimes {
+    /// Adding the two children.
+    add: f64,
+    /// Compressing the sum.
+    whole: Clock,
+    /// Halves along the axes that were taken, and along those only tested.
+    kept: Clock,
+    tested: Clock,
+}
+
+/// Where the local joins of a node spent their time.
+#[derive(Default, Clone, Copy)]
+struct JoinTimes {
+    add: f64,
+    accepted: Clock,
+    rejected: Clock,
+}
+
 #[derive(Default, Clone, Copy)]
 struct Stats {
     nodes: usize,
@@ -168,6 +222,9 @@ struct Stats {
     /// Guided boxes above the cap that the original k tree cannot split.
     over_cap: usize,
     over_cap_bond: usize,
+    /// Restricting the children to common boxes.
+    plan_seconds: f64,
+    join_times: JoinTimes,
 }
 
 impl Stats {
@@ -190,6 +247,10 @@ impl Stats {
         self.kept_bond = self.kept_bond.max(other.kept_bond);
         self.over_cap += other.over_cap;
         self.over_cap_bond = self.over_cap_bond.max(other.over_cap_bond);
+        self.plan_seconds += other.plan_seconds;
+        self.join_times.add += other.join_times.add;
+        self.join_times.accepted.add(other.join_times.accepted);
+        self.join_times.rejected.add(other.join_times.rejected);
     }
 }
 
@@ -223,6 +284,9 @@ struct Node<'a, 's> {
     /// Where two partitions split a box on different axes, refine on the last
     /// axis first instead of the first.
     last_axis_first: bool,
+    /// Compressions since the last [`std::mem::take`], and the box under test.
+    clock: Clock,
+    times: BoxTimes,
 }
 
 impl<'a, 's> Node<'a, 's> {
@@ -253,6 +317,8 @@ impl<'a, 's> Node<'a, 's> {
             joined: Vec::new(),
             guide: None,
             last_axis_first: false,
+            clock: Clock::default(),
+            times: BoxTimes::default(),
         }
     }
 }
@@ -269,6 +335,10 @@ struct Candidate {
     axis: Option<usize>,
     boxes: usize,
     cubes: f64,
+    splits: usize,
+    /// Seconds for the whole box, and where they went.
+    seconds: f64,
+    times: BoxTimes,
 }
 
 /// Totals of the candidates with the same height and width products.
@@ -308,13 +378,30 @@ impl Node<'_, '_> {
     fn compress(&mut self, value: &Sub, region: &RBox) -> Result<(Option<Sub>, f64)> {
         let bits: usize = region.iter().map(|r| r.0).sum();
         let budget = self.budget * 0.5f64.powf(bits as f64 / 2.0);
-        let norm = value.norm_on_session(self.session)?;
+        let norm = self.timed_norm(value)?;
         if norm <= budget {
             return Ok((None, norm));
         }
-        let (candidate, residual) =
-            truncate_toward_allowance_on_session(value, &0, budget, self.session)?;
+        let (candidate, residual) = self.timed_truncate(value, budget)?;
         Ok((Some(candidate), residual))
+    }
+
+    fn timed_norm(&mut self, value: &Sub) -> Result<f64> {
+        let begin = Instant::now();
+        let norm = value.norm_on_session(self.session)?;
+        self.clock.count += 1;
+        self.clock.norm += begin.elapsed().as_secs_f64();
+        Ok(norm)
+    }
+
+    fn timed_truncate(&mut self, value: &Sub, budget: f64) -> Result<(Sub, f64)> {
+        take_truncation_times();
+        let done = truncate_toward_allowance_on_session(value, &0, budget, self.session)?;
+        let times = take_truncation_times();
+        self.clock.sweep += times.sweep;
+        self.clock.check += times.check;
+        self.clock.attempts += times.attempts;
+        Ok(done)
     }
 
     /// Both halves of `source` along `axis`, compressed, and their total cost.
@@ -323,7 +410,9 @@ impl Node<'_, '_> {
         let mut halves: Vec<Half> = Vec::with_capacity(2);
         for side in 0..2 {
             let child = half(region, axis, side);
+            let begin = Instant::now();
             let part = self.project(source, &child)?;
+            self.clock.project += begin.elapsed().as_secs_f64();
             let done = match &part {
                 Some(part) => Some(self.compress(part, &child)?),
                 None => None,
@@ -541,11 +630,13 @@ impl Node<'_, '_> {
         before: Option<usize>,
     ) -> Result<RTree> {
         let transient = source.as_ref().map_or(0, Sub::max_bond_dim);
-        let (boxes, cubes) = (self.stats.active, self.stats.cubes);
+        let (boxes, cubes, splits) = (self.stats.active, self.stats.cubes, self.stats.splits);
+        let begin = Instant::now();
         self.trial = (0, false, None);
         let nonzero = source.is_some();
         let tree = self.refine(region, source, None, before)?;
         let (bond, probed, axis) = self.trial;
+        let times = std::mem::take(&mut self.times);
         if nonzero {
             self.log.push(Candidate {
                 fixed: region.iter().map(|axis| axis.0).collect(),
@@ -556,6 +647,9 @@ impl Node<'_, '_> {
                 axis,
                 boxes: self.stats.active - boxes,
                 cubes: self.stats.cubes - cubes,
+                splits: self.stats.splits - splits,
+                seconds: times.add + begin.elapsed().as_secs_f64(),
+                times,
             });
         }
         Ok(tree)
@@ -577,7 +671,12 @@ impl Node<'_, '_> {
         let top = ready.is_none();
         let (value, residual) = match ready {
             Some(done) => done,
-            None => self.compress(&source, region)?,
+            None => {
+                self.clock = Clock::default();
+                let done = self.compress(&source, region)?;
+                self.times.whole.add(std::mem::take(&mut self.clock));
+                done
+            }
         };
         let levels = match self.rule {
             Rule::Deep => Some(usize::MAX),
@@ -636,12 +735,17 @@ impl Node<'_, '_> {
         let mut best: Option<(f64, usize, Vec<Half>)> = None;
         if let Some(limit) = limit {
             if probe == Probe::Full {
+                let mut kept = Clock::default();
                 for axis in axes {
                     let (total, halves) = self.halves(&source, region, axis)?;
+                    let mut clock = std::mem::take(&mut self.clock);
                     if total < best.as_ref().map_or(limit, |b| b.0) {
                         best = Some((total, axis, halves));
+                        std::mem::swap(&mut kept, &mut clock);
                     }
+                    self.times.tested.add(clock);
                 }
+                self.times.kept.add(kept);
             } else if let Some(value) = &value {
                 let mut guess: Option<(f64, usize)> = None;
                 for axis in axes {
@@ -650,8 +754,10 @@ impl Node<'_, '_> {
                         guess = Some((total, axis));
                     }
                 }
+                self.times.tested.add(std::mem::take(&mut self.clock));
                 if let Some((_, axis)) = guess {
                     let (total, halves) = self.halves(&source, region, axis)?;
+                    self.times.kept.add(std::mem::take(&mut self.clock));
                     if total < limit {
                         best = Some((total, axis, halves));
                     }
@@ -778,6 +884,7 @@ impl Node<'_, '_> {
             .map_or(0, parameters)
             .max(right.as_ref().map_or(0, parameters));
         let pair = left.is_some() && right.is_some();
+        let begin = Instant::now();
         let sum = match (left, right) {
             (Some(left), Some(right)) => Some(left.add_on_session(&right, self.session)?),
             (one, other) => one.or(other),
@@ -785,6 +892,7 @@ impl Node<'_, '_> {
         if let Some(sum) = &sum {
             self.stats.transient = self.stats.transient.max(sum.max_bond_dim());
         }
+        self.times.add = begin.elapsed().as_secs_f64();
         self.candidate(region, sum, pair, Some(before))
     }
 }
@@ -850,6 +958,7 @@ impl Node<'_, '_> {
         }
         self.stats.join_tries += 1;
         let stored = low.as_ref().map_or(0, parameters) + high.as_ref().map_or(0, parameters);
+        let begin = Instant::now();
         let projector = self.projector(region)?;
         let mut joined: Option<Sub> = None;
         for part in [low, high].into_iter().flatten() {
@@ -860,23 +969,27 @@ impl Node<'_, '_> {
             });
         }
         let joined = joined.context("one half holds a value")?;
-        let norm = joined.norm_on_session(self.session)?;
+        self.stats.join_times.add += begin.elapsed().as_secs_f64();
+        self.clock = Clock::default();
+        let norm = self.timed_norm(&joined)?;
         let (value, residual) = if norm <= allowance {
             (None, norm)
         } else {
-            let (value, residual) =
-                truncate_toward_allowance_on_session(&joined, &0, allowance, self.session)?;
+            let (value, residual) = self.timed_truncate(&joined, allowance)?;
             (Some(value), residual)
         };
+        let clock = std::mem::take(&mut self.clock);
         let bond = value.as_ref().map_or(0, Sub::max_bond_dim);
         let fits = match self.rule {
             Rule::Cap(cap) => bond <= cap,
             _ => true,
         };
         if fits && residual <= allowance && value.as_ref().map_or(0, parameters) <= stored {
+            self.stats.join_times.accepted.add(clock);
             let dev = residual + dev2.sqrt();
             return Ok(Some((value, dev * dev)));
         }
+        self.stats.join_times.rejected.add(clock);
         Ok(None)
     }
 
@@ -1742,6 +1855,7 @@ fn transform_tree(
     let mut rows = Vec::new();
     let mut live_rows: Vec<(usize, usize)> = Vec::new();
     let mut bins: BTreeMap<(usize, Vec<i64>), Bin> = BTreeMap::new();
+    let mut box_times = Vec::new();
     for (height, wave) in waves.into_iter().enumerate() {
         let wave_begin = Instant::now();
         let scale = match settings.power {
@@ -1905,6 +2019,7 @@ fn transform_tree(
                 node.stats.nodes = 1;
                 node.stats.error = node.error2.sqrt() + node.join_dev2.sqrt();
                 node.stats.joins = node.joins;
+                node.stats.plan_seconds = seconds;
                 node.stats.node_seconds += seconds + start.elapsed().as_secs_f64();
                 let joined = std::mem::take(&mut node.joined);
                 Ok((prefix, tree, node.stats, node.log, joined))
@@ -1951,6 +2066,13 @@ fn transform_tree(
                 bin.cubes_before += (c.bond as f64).powi(3);
                 bin.cubes_kept += c.cubes;
                 bin.boxes_kept += c.boxes;
+                box_times.push(json!({
+                    "height": height, "fixed": c.fixed, "pair": c.pair,
+                    "transient": c.transient, "bond": c.bond, "splits": c.splits,
+                    "boxes": c.boxes, "seconds": c.seconds, "add": c.times.add,
+                    "whole": c.times.whole.json(), "kept": c.times.kept.json(),
+                    "tested": c.times.tested.json(),
+                }));
             }
             stats.add(one);
             ready.insert(prefix, tree);
@@ -2136,7 +2258,11 @@ fn transform_tree(
             "kept_bond": s.kept_bond, "join_tries": s.join_tries, "joins": s.joins, "axis_joins": s.axis_joins,
             "joined_before": s.joined_before, "resplit": s.resplit,
             "over_cap": s.over_cap, "over_cap_bond": s.over_cap_bond,
+            "plan_seconds": s.plan_seconds, "join_add_seconds": s.join_times.add,
+            "join_accepted": s.join_times.accepted.json(),
+            "join_rejected": s.join_times.rejected.json(),
         })).collect::<Vec<_>>(),
+        "box_times": box_times,
         "width_products": bins.iter().map(|((height, eta), b)| json!({
             "height": height, "log2_eta": eta, "count": b.count, "pairs": b.pairs,
             "zero": b.zero, "probed": b.probed, "split": b.split, "bond_sum": b.bond_sum,

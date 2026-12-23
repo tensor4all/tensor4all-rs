@@ -397,6 +397,29 @@ where
     Ok(())
 }
 
+/// Where the truncations of the current thread spent their time, since the last
+/// [`take_truncation_times`] (tensor4all-meta#194, prototype only).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TruncationTimes {
+    /// Seconds in the canonical sweeps with SVD.
+    pub sweep: f64,
+    /// Seconds measuring the residual against the source.
+    pub check: f64,
+    /// Truncation attempts; more than one per call after a missed allowance.
+    pub attempts: usize,
+}
+
+thread_local! {
+    static TRUNCATION_TIMES: std::cell::Cell<TruncationTimes> = const {
+        std::cell::Cell::new(TruncationTimes { sweep: 0.0, check: 0.0, attempts: 0 })
+    };
+}
+
+/// Return the truncation times of this thread and reset them.
+pub fn take_truncation_times() -> TruncationTimes {
+    TRUNCATION_TIMES.take()
+}
+
 /// Maximum number of per-edge cutoff attempts in [`MergeExecution::truncate_toward_allowance`].
 ///
 /// The first attempt budgets `allowance / sqrt(edges)` per edge, matching
@@ -509,6 +532,7 @@ impl MergeExecution<'_, '_> {
                 .with_squared_values()
                 .with_discarded_tail_sum();
             let options = TruncationOptions::default().with_svd_policy(policy);
+            let begin = std::time::Instant::now();
             let mut candidate = source.clone();
             let candidate = match self {
                 Self::Legacy => {
@@ -528,7 +552,14 @@ impl MergeExecution<'_, '_> {
                     });
                 }
             };
+            let sweep = begin.elapsed().as_secs_f64();
             let residual = self.difference_norm(source.data(), candidate.data())?;
+            let check = begin.elapsed().as_secs_f64() - sweep;
+            let mut times = TRUNCATION_TIMES.get();
+            times.sweep += sweep;
+            times.check += check;
+            times.attempts += 1;
+            TRUNCATION_TIMES.set(times);
             if residual <= allowance {
                 return Ok((candidate, residual, attempts));
             }

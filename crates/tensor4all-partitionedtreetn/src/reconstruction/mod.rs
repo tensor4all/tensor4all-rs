@@ -31,7 +31,7 @@ mod target;
 
 pub use engine::reconstruct;
 pub(crate) use engine::truncate_toward_allowance;
-pub use engine::truncate_toward_allowance_on_session;
+pub use engine::{take_truncation_times, truncate_toward_allowance_on_session, TruncationTimes};
 pub use schedule::{
     schedule_merge_refine, schedule_merge_refine_on_lanes, schedule_merge_refine_product,
     schedule_merge_refine_product_on_lanes, schedule_merge_refine_uniform,
