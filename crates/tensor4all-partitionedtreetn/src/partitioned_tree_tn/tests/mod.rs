@@ -273,7 +273,7 @@ fn predicted_output_projector_equals_the_contracted_pair_projector() {
 
     let pairs = product
         .a
-        .contract_pairs(&product.b, &0, &options, None)
+        .contract_pairs(&product.b, &0, &options, None, None)
         .unwrap();
     assert_eq!(pairs.len(), 27);
     for (left, right, contribution) in pairs {

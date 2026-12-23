@@ -19,6 +19,7 @@ mod adaptive_patch_size;
 mod adaptive_rounding_calibration;
 mod builder;
 mod certified_disjoint_replace_selected;
+mod contract_selected_from_initial;
 mod coverage;
 mod coverage_deep_graded;
 mod dense_restrict_coverage;

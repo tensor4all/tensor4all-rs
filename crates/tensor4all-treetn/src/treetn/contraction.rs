@@ -3874,6 +3874,28 @@ pub(crate) fn validate_contract_options(options: &ContractionOptions) -> Result<
     Ok(())
 }
 
+/// The Fit options a [`ContractionOptions`] stands for: its sweep count, truncation, factorization, RSVD,
+/// convergence and zip-up start settings. [`contract`] runs [`ContractionMethod::Fit`] with these, and a caller of
+/// [`contract_fit_from_initial`](crate::contract_fit_from_initial) or
+/// [`contract_fit_from_initial_on_session`](crate::contract_fit_from_initial_on_session) that holds a
+/// [`ContractionOptions`] gets the same Fit settings from it. The `method` field is not read.
+///
+/// # Examples
+///
+/// ```
+/// use tensor4all_treetn::contraction::ContractionOptions;
+/// use tensor4all_treetn::FitOptions;
+///
+/// let options = ContractionOptions::fit().with_nfullsweeps(3).with_max_bond_dim(8);
+/// let fit = FitOptions::from(&options);
+/// assert_eq!((fit.nfullsweeps, fit.max_bond_dim), (3, Some(8)));
+/// ```
+impl From<&ContractionOptions> for FitContractionOptions {
+    fn from(options: &ContractionOptions) -> Self {
+        fit_options_from(options)
+    }
+}
+
 /// Assemble the fit contraction options from the shared contraction options.
 fn fit_options_from(options: &ContractionOptions) -> FitContractionOptions {
     let mut fit_options =

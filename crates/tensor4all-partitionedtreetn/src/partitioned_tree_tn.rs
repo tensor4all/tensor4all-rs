@@ -17,6 +17,7 @@ mod map;
 mod materialize;
 mod restrict;
 mod summaries;
+mod warm_start;
 
 pub use derived::{DerivationKind, DerivedRegion, DerivedTag};
 pub(crate) use lanes_map::PatchRunner;
@@ -2458,9 +2459,9 @@ where
         if let Some((left, right)) =
             self.refined_for_contract(other, center, AUTOMATIC_REFINEMENT_LIMIT)?
         {
-            return left.contract_with_selection(&right, center, options, None);
+            return left.contract_with_selection(&right, center, options, None, None);
         }
-        self.contract_with_selection(other, center, options, None)
+        self.contract_with_selection(other, center, options, None, None)
     }
 
     /// Refine both operands if some pair output projector overlaps another
@@ -2644,20 +2645,26 @@ where
         wanted: &[Projector],
     ) -> Result<Self> {
         let wanted: FxHashSet<Projector> = wanted.iter().cloned().collect();
-        self.contract_with_selection(other, center, options.into(), Some(&wanted))
+        self.contract_with_selection(other, center, options.into(), Some(&wanted), None)
     }
 
+    /// `initial`, when given, warm-starts the Fit of each wanted output formed
+    /// by one pair (see [`Self::contract_selected_from_initial`]).
     fn contract_with_selection(
         &self,
         other: &Self,
         center: &V,
         options: PartitionedContractionOptions,
         wanted: Option<&FxHashSet<Projector>>,
+        initial: Option<&Self>,
     ) -> Result<Self> {
         let group_sum = options.resolved_group_sum();
         let group_sum_limit_bytes = options.group_sum_limit_bytes;
         let options = options.contraction;
         validate_contraction_options(&options)?;
+        if initial.is_some() {
+            warm_start::ensure_fit_method(&options)?;
+        }
         validate_group_sum_options(group_sum, &options)?;
         self.validate_contents()?;
         other.validate_contents()?;
@@ -2700,7 +2707,9 @@ where
         );
         let mut groups: Vec<(Projector, Vec<Contribution<'_, V>>)> = Vec::new();
         let mut positions: FxHashMap<Projector, usize> = FxHashMap::default();
-        for (left, right, contracted) in self.contract_pairs(other, center, &options, wanted)? {
+        for (left, right, contracted) in
+            self.contract_pairs(other, center, &options, wanted, initial)?
+        {
             let projector = contracted.projector().clone();
             match positions.get(&projector) {
                 Some(&position) => groups[position].1.push((left, right, contracted)),
@@ -2793,19 +2802,26 @@ where
     /// operand gives no pairs. The operand checks of [`Self::contract`] run
     /// once on the patch templates, so a selection that skips every pair
     /// still reports an invalid center, topology, dtype, or site assignment.
+    /// With `initial`, the Fit of a pair that alone forms its output starts
+    /// from that output's patch in `initial` (see
+    /// [`Self::contract_selected_from_initial`]); without it every Fit starts
+    /// from its zip-up start.
     pub(crate) fn contract_pairs<'a>(
         &'a self,
         other: &'a Self,
         center: &V,
         options: &ContractionOptions,
         wanted: Option<&FxHashSet<Projector>>,
+        initial: Option<&Self>,
     ) -> Result<Vec<ContractedPair<'a, V>>> {
         let mut contracted = Vec::new();
-        self.for_each_planned_pair(other, center, wanted, |(left, right, output)| {
+        let mut contract_pair = |(left, right, output): PlannedPair<'a, V>,
+                                 seed: Option<&SubDomainTreeTN<V>>|
+         -> Result<()> {
             #[cfg(test)]
             CONTRACTED_PAIRS.with(|count| count.set(count.get() + 1));
             let Some(contribution) =
-                left.contract_partition_pair(right, center, options.clone())?
+                left.contract_partition_pair(right, center, options.clone(), seed)?
             else {
                 return Ok(());
             };
@@ -2816,7 +2832,34 @@ where
             );
             contracted.push((left, right, contribution));
             Ok(())
+        };
+        if initial.is_none() {
+            self.for_each_planned_pair(other, center, wanted, |pair| contract_pair(pair, None))?;
+            return Ok(contracted);
+        }
+        // A seed depends on how many pairs form its output, which is known
+        // only once every pair is planned: plan once, then contract.
+        let mut planned = Vec::new();
+        self.for_each_planned_pair(other, center, wanted, |pair| {
+            planned.push(pair);
+            Ok(())
         })?;
+        let seeds: Vec<_> = {
+            let mut pairs_per_output: FxHashMap<&Projector, usize> = FxHashMap::default();
+            for (_, _, output) in &planned {
+                *pairs_per_output.entry(output).or_default() += 1;
+            }
+            planned
+                .iter()
+                .map(|(_, _, output)| {
+                    let pairs = pairs_per_output.get(output).copied().unwrap_or_default();
+                    warm_start::warm_start_seed(initial, output, pairs)
+                })
+                .collect()
+        };
+        for (pair, seed) in planned.into_iter().zip(seeds) {
+            contract_pair(pair, seed)?;
+        }
         Ok(contracted)
     }
 

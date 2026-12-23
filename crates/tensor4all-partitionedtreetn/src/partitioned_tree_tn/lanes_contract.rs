@@ -474,6 +474,7 @@ where
             options.into(),
             Some(&wanted),
             None,
+            None,
             &mut PatchRunner::Session(session),
         )
     }
@@ -571,17 +572,22 @@ where
             center,
             options,
             wanted,
+            None,
             item_sites,
             &mut PatchRunner::Lanes(lanes),
         )
     }
 
-    fn contract_with_selection_with(
+    /// `initial`, when given, warm-starts the Fit of each wanted output formed
+    /// by one pair (see [`Self::contract_selected_from_initial_on_session`]).
+    #[allow(clippy::too_many_arguments)] // `initial` and the runner select the two entry families.
+    pub(super) fn contract_with_selection_with(
         &self,
         other: &Self,
         center: &V,
         options: PartitionedContractionOptions,
         wanted: Option<&FxHashSet<Projector>>,
+        initial: Option<&Self>,
         item_sites: Option<&[DynIndex]>,
         runner: &mut PatchRunner<'_, '_>,
     ) -> Result<Self> {
@@ -589,6 +595,9 @@ where
         let group_sum_limit_bytes = options.group_sum_limit_bytes;
         let options = options.contraction;
         validate_session_contraction_options(&options)?;
+        if initial.is_some() {
+            super::warm_start::ensure_fit_method(&options)?;
+        }
         validate_group_sum_options(group_sum, &options)?;
         self.validate_contents()?;
         other.validate_contents()?;
@@ -676,6 +685,11 @@ where
                             if item_idx > first_error_idx.load(Ordering::Acquire) {
                                 return Ok(None);
                             }
+                            let seed = super::warm_start::warm_start_seed(
+                                initial,
+                                &expected_output,
+                                pairs.len(),
+                            );
                             let mut contributions = Vec::with_capacity(pairs.len());
                             for (left, right) in pairs {
                                 if item_idx > first_error_idx.load(Ordering::Acquire) {
@@ -687,6 +701,7 @@ where
                                     right,
                                     center,
                                     options.clone(),
+                                    seed,
                                     session,
                                 )?
                                 else {
