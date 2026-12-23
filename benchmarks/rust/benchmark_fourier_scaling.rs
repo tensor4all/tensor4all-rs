@@ -776,7 +776,7 @@ fn main() -> Result<()> {
             )
         }
         _ => Err(anyhow!(
-            "usage: unpatched MODEL R T EPS RTOL[+SWEEP][/RTOL[+SWEEP]][,...] THREADS[,...] | roundtrip MODEL R T EPS CAP LANES FORWARD_RULE INVERSE_RULE[~TAU][@TOL][,...] FINAL_RULE POLICY | run MODEL R T EPS CAP LANES | method-c MODEL R T EPS CAP LANES WORK_RULE FINAL_RULE (a cap, work, params, cheap, grown, look:LEVELS or level0) cert|half|round|quad"
+            "usage: unpatched MODEL R T EPS RTOL[+SWEEP][/RTOL[+SWEEP]][,...] THREADS[,...] | roundtrip MODEL R T EPS CAP LANES FORWARD_RULE[@TIGHTER_EPS] INVERSE_RULE[~TAU][@TOL][,...] FINAL_RULE POLICY | run MODEL R T EPS CAP LANES | method-c MODEL R T EPS CAP LANES WORK_RULE FINAL_RULE (a cap, work, params, cheap, grown, look:LEVELS or level0) cert|half|round|quad"
         )),
     }
 }

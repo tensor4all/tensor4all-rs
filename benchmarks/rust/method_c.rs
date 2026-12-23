@@ -1694,7 +1694,8 @@ fn transform_tree(
     leaves: &[Leaf],
     settings: &Settings,
     guide: Option<&BTreeMap<RBox, usize>>,
-) -> Result<(Vec<Leaf>, Value)> {
+    onto: Option<&[Leaf]>,
+) -> Result<(Vec<Leaf>, Value, Option<Onto>)> {
     let layout = settings.layout;
     let lanes_count = settings.lanes;
     let (last, finish) = (settings.last, settings.finish);
@@ -2007,6 +2008,19 @@ fn transform_tree(
         }
     };
     let measure_seconds = begin.elapsed().as_secs_f64();
+    let onto = match onto {
+        Some(target) => {
+            ensure!(
+                finish && measured < allowance,
+                "a given partition needs +f and a met tolerance"
+            );
+            let budget = allowance - measured;
+            let mut done = put_onto(&kept, target, budget, direction, sites, last, layout)?;
+            done.error = (measured + done.error) / norm;
+            Some(done)
+        }
+        None => None,
+    };
     drop(kept);
     eprintln!(
         "{} measured error {:.3e} in {measure_seconds:.1} s",
@@ -2131,7 +2145,85 @@ fn transform_tree(
             "boxes_kept": b.boxes_kept,
         })).collect::<Vec<_>>(),
     });
-    Ok((out, report))
+    Ok((out, report, onto))
+}
+
+/// A result on a given partition; see [`put_onto`].
+struct Onto {
+    leaves: Vec<Leaf>,
+    /// Bound on the error, relative once `transform_tree` returns it.
+    error: f64,
+    /// Relative norm of the pieces outside the given partition, which are lost.
+    outside: f64,
+    /// Largest bond of an exact sum before its compression.
+    sum_bond: usize,
+    seconds: f64,
+}
+
+/// Put the disjoint `pieces` of a transform on the partition of `target`
+/// instead of searching one: every target box gets the exact sum of the pieces
+/// inside it, compressed once within its volume share of `budget`, as the last
+/// step does.
+fn put_onto(
+    pieces: &[Sub],
+    target: &[Leaf],
+    budget: f64,
+    direction: Direction,
+    sites: &[DynIndex],
+    rule: Rule,
+    layout: Layout,
+) -> Result<Onto> {
+    let begin = Instant::now();
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let mut node = Node::new(layout, direction, sites, rule, budget, &mut session);
+    let box_of = |value: &Sub| {
+        fixed_box(value.projector(), sites, layout, |axis, p| {
+            direction.output_site(layout, axis, p)
+        })
+    };
+    let mut total2 = 0.0;
+    for piece in pieces {
+        total2 += piece.norm_on_session(node.session)?.powi(2);
+    }
+    let (mut leaves, mut inside2, mut error2, mut sum_bond) = (Vec::new(), 0.0, 0.0, 0);
+    for leaf in target {
+        let region = box_of(&leaf.value);
+        let projector = node.projector(&region)?;
+        let mut sum: Option<Sub> = None;
+        for piece in pieces {
+            let Some(common) = intersection(&box_of(piece), &region) else {
+                continue;
+            };
+            let Some(part) = node.project(piece, &common)? else {
+                continue;
+            };
+            inside2 += part.norm_on_session(node.session)?.powi(2);
+            let part = Sub::new_on_session(part.into_data(), projector.clone(), node.session)?;
+            sum = Some(match sum {
+                Some(sum) => sum.add_on_session(&part, node.session)?,
+                None => part,
+            });
+        }
+        let Some(sum) = sum else { continue };
+        sum_bond = sum_bond.max(sum.max_bond_dim());
+        let (value, residual) = node.compress(&sum, &region)?;
+        error2 += residual * residual;
+        if let Some(value) = value {
+            leaves.push(Leaf {
+                splits: leaf.splits.clone(),
+                value,
+            });
+        }
+    }
+    let outside2 = (total2 - inside2).max(0.0);
+    Ok(Onto {
+        leaves,
+        error: (error2 + outside2).sqrt(),
+        outside: (outside2 / total2).sqrt(),
+        sum_bond,
+        seconds: begin.elapsed().as_secs_f64(),
+    })
 }
 
 /// Per-height totals of the fixed-k-tree oracle, over all k leaves.
@@ -2859,8 +2951,8 @@ pub(super) fn run(
         .sum::<Result<f64>>()?;
     // TT-SVD projects orthogonally, so the lost norm is the input error.
     let input_error = ((norm2 - kept).max(0.0) / norm2).sqrt();
-    let (output, mut report) =
-        transform_tree(Direction::Forward, &sites, &leaves, &settings, None)?;
+    let (output, mut report, _) =
+        transform_tree(Direction::Forward, &sites, &leaves, &settings, None, None)?;
     // Three dense arrays no longer fit beyond 2^26 points; the measured error
     // still covers those runs.
     let (mut true_error, mut dense_error) = (None, None);
@@ -2890,6 +2982,23 @@ pub(super) fn run(
 }
 
 /// The norm of a partition into orthogonal patches.
+/// Give freed heap memory back to the system: glibc keeps gigabytes of it after
+/// the transforms, which the dense checks then lack.
+fn release_free_memory() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    let rss = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let line = status.lines().find(|l| l.starts_with("VmRSS"));
+        line.unwrap_or("VmRSS unknown").to_string()
+    };
+    let before = rss();
+    // SAFETY: glibc's malloc_trim takes no pointers and is thread-safe.
+    unsafe { malloc_trim(0) };
+    eprintln!("before the dense checks: {before}, trimmed to {}", rss());
+}
+
 fn forward_norm(leaves: &[Leaf]) -> Result<f64> {
     let squares = leaves.iter().map(|l| Ok(l.value.norm()?.powi(2)));
     Ok(squares.sum::<Result<f64>>()?.sqrt())
@@ -3030,6 +3139,11 @@ pub(super) fn roundtrip(
         dims: model.dims(),
         bits,
     };
+    // `RULE@TOL` runs the forward a second time at the tolerance TOL.
+    let (forward_rule, tight) = match forward_rule.split_once('@') {
+        Some((rule, tight)) => (rule, Some(tight.parse::<f64>()?)),
+        None => (forward_rule, None),
+    };
     let settings = Settings::parse(layout, eps, lanes_count, forward_rule, final_rule, policy)?;
     let dense = layout.sites() <= 26;
     let size = 1usize << bits;
@@ -3059,7 +3173,8 @@ pub(super) fn roundtrip(
     let input_error = ((norm2 - kept).max(0.0) / norm2).sqrt();
     eprintln!("input: {} k patches, {input_seconds:.1} s", x.len());
 
-    let (y, mut forward) = transform_tree(Direction::Forward, &sites, &x, &settings, None)?;
+    let (y, mut forward, _) =
+        transform_tree(Direction::Forward, &sites, &x, &settings, None, None)?;
     // The original k tree: the axis it splits every internal box on.
     let mut guide = BTreeMap::<RBox, usize>::new();
     for leaf in &x {
@@ -3075,10 +3190,61 @@ pub(super) fn roundtrip(
         ensure!(Path::new(dir).is_dir(), "DUMP_DIR is not a directory");
     }
     let dump_path = |name: &str| dump_dir.as_ref().map(|dir| format!("{dir}/{name}"));
+    // The same x transformed at the tighter tolerance, on the r patches of `y`
+    // and on its own; with the relative error bound of each.
+    let mut variants: Vec<(&str, Vec<Leaf>, f64)> = Vec::new();
+    let mut tight_report = Value::Null;
+    if let Some(tight) = tight {
+        let mut tight_settings = settings.clone();
+        tight_settings.eps = tight;
+        let (own, mut report, onto) = transform_tree(
+            Direction::Forward,
+            &sites,
+            &x,
+            &tight_settings,
+            None,
+            Some(&y),
+        )?;
+        let onto = onto.context("no result on the given partition")?;
+        let error = report["guaranteed_error"].as_f64().context("no error")?;
+        eprintln!(
+            "forward at {tight:e} done: {} r regions of its own; on the {} given ones: {} left, norm outside {:.2e}, sum bond {}, {:.1} s",
+            own.len(), y.len(), onto.leaves.len(), onto.outside, onto.sum_bond, onto.seconds
+        );
+        report["eps"] = json!(tight);
+        report["same_patches"] = json!({
+            "regions": onto.leaves.len(), "outside": onto.outside, "sum_bond": onto.sum_bond,
+            "seconds": onto.seconds, "guaranteed_error": onto.error,
+            "params": onto.leaves.iter().map(|l| parameters(&l.value)).sum::<usize>(),
+            "max_bond": onto.leaves.iter().map(|l| l.value.max_bond_dim()).max(),
+            "bonds": bond_histogram(onto.leaves.iter().map(|l| &l.value)),
+        });
+        tight_report = report;
+        variants.push(("tight forward, same r patches", onto.leaves, onto.error));
+        variants.push(("tight forward, own r patches", own, error));
+    }
     let mut inverses = Vec::new();
-    for (number, rule) in inverse_rules.split(',').enumerate() {
+    let jobs: Vec<(&str, Option<usize>)> = inverse_rules
+        .split(',')
+        .flat_map(|rule| {
+            std::iter::once((rule, None)).chain((0..variants.len()).map(move |v| (rule, Some(v))))
+        })
+        .collect();
+    for (number, (rule, variant)) in jobs.into_iter().enumerate() {
         let InverseRule { base, round, eps } = InverseRule::parse(rule)?;
+        ensure!(
+            variant.is_none() || round.is_none(),
+            "a second forward and ~TAU cannot be combined"
+        );
         let (rounded, rounding) = match round {
+            None if variant.is_some() => {
+                let leaves = variant.map(|v| &variants[v].1).into_iter().flatten();
+                let copy = leaves.map(|l| Leaf {
+                    splits: l.splits.clone(),
+                    value: l.value.clone(),
+                });
+                (Some(copy.collect::<Vec<_>>()), None)
+            }
             Some(tau) => {
                 let (rounded, report) = round_patches(&y, tau)?;
                 eprintln!("rounded y: {report}");
@@ -3088,10 +3254,12 @@ pub(super) fn roundtrip(
         };
         let input = rounded.as_ref().unwrap_or(&y);
         // What the forward run knows about its error without a reference.
-        let forward_error = forward["guaranteed_error"]
-            .as_f64()
-            .context("the forward report has no error")?
-            * forward_norm(&x)?;
+        let forward_error = match variant {
+            Some(v) => variants[v].2,
+            None => forward["guaranteed_error"]
+                .as_f64()
+                .context("the forward report has no error")?,
+        } * forward_norm(&x)?;
         let (z, mut report) = if let Some(budget) = NodeBudget::parse(base)? {
             let mut oracle_settings = settings.clone();
             oracle_settings.eps = eps.unwrap_or(settings.eps);
@@ -3108,7 +3276,15 @@ pub(super) fn roundtrip(
             let mut inverse_settings = settings.inverse(base, forward_error)?;
             inverse_settings.eps = eps.unwrap_or(settings.eps);
             let guide = inverse_settings.guided.then_some(&guide);
-            transform_tree(Direction::Inverse, &sites, input, &inverse_settings, guide)?
+            let (z, report, _) = transform_tree(
+                Direction::Inverse,
+                &sites,
+                input,
+                &inverse_settings,
+                guide,
+                None,
+            )?;
+            (z, report)
         };
         let cap = match NodeBudget::parse(base)? {
             Some(_) => None,
@@ -3123,6 +3299,8 @@ pub(super) fn roundtrip(
         };
         if let Value::Object(report) = &mut report {
             report.insert("rule".into(), json!(rule));
+            let source = variant.map_or("forward", |v| variants[v].0);
+            report.insert("r_input".into(), json!(source));
             report.insert("inverse_eps".into(), json!(eps.unwrap_or(settings.eps)));
             report.insert("extra_rounding".into(), json!(rounding));
         }
@@ -3132,6 +3310,23 @@ pub(super) fn roundtrip(
         eprintln!("inverse {rule} done: {} k regions", z.len());
         inverses.push((z, report, rounded, split));
     }
+
+    // The dense checks need the most memory. Keep the transform reports even if
+    // they do not fit.
+    if let Ok(path) = std::env::var("REPORT_BEFORE_CHECKS") {
+        let reports: Vec<Value> = inverses
+            .iter()
+            .map(|(_, report, _, split)| {
+                let mut report = report.clone();
+                report["final_split"] = json!(split.as_ref().map(|s| &s.1));
+                report
+            })
+            .collect();
+        let all = json!({"forward": forward, "tight_forward": tight_report, "inverse": reports});
+        std::fs::write(path, all.to_string())?;
+    }
+    drop(variants);
+    release_free_memory();
 
     // Dense references: x, F^-1 y and the analytic G, all in natural k order.
     let begin = Instant::now();
@@ -3153,7 +3348,7 @@ pub(super) fn roundtrip(
         if let Some(path) = dump_path("y.c128") {
             write_complex(&path, &yd)?;
         }
-        let mut back = yd.clone();
+        let mut back = yd;
         idft(&mut back, layout);
         if let Value::Object(report) = &mut forward {
             report.insert("error_vs_input_dft".into(), json!(vs_input));
@@ -3173,13 +3368,16 @@ pub(super) fn roundtrip(
                         write_complex(&path, &given)?;
                     }
                     if let Value::Object(report) = report {
-                        report.insert("rounded_vs_y".into(), json!(rel_l2(&given, &yd)));
                         report.insert(
                             "rounded_vs_input_dft".into(),
                             json!(rel_l2(&given, &reference)),
                         );
                     }
                     idft(&mut given, layout);
+                    if let Value::Object(report) = report {
+                        // F is unitary, so this is also the distance to y.
+                        report.insert("rounded_vs_y".into(), json!(rel_l2(&given, &back)));
+                    }
                     Some(given)
                 }
                 None => None,
@@ -3190,6 +3388,7 @@ pub(super) fn roundtrip(
                 report.insert("roundtrip_error_vs_input".into(), json!(rel_l2(&zd, &xd)));
                 report.insert("roundtrip_error_vs_true".into(), json!(rel_l2(&zd, &g)));
             }
+            drop(zd);
             if let Some((z, report)) = split {
                 let zd = dense_of(z, &sites, layout, true)?;
                 report["error_vs_inverse_dft"] = json!(rel_l2(&zd, back));
@@ -3223,7 +3422,7 @@ pub(super) fn roundtrip(
                 "bonds": bond_histogram(x.iter().map(|l| &l.value)),
                 "fermi": input_fermi,
             },
-            "forward": forward,
+            "forward": forward, "tight_forward": tight_report,
             "inverse": inverses.into_iter().map(|(_, report, ..)| report).collect::<Vec<_>>(),
         })
     );
