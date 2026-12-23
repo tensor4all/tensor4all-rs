@@ -1,0 +1,32 @@
+{
+  "mode": "measure",
+  "cmd": "../splittime/bfs-timers roundtrip s1 13 0.003125 1e-4 8 8 32 256+j+u+b0.5+s32@3e-4 cheap quad+f",
+  "cwd": "/root/projects/tensor4all-rust/p-fermi-routes-scratch/method-c/cap256",
+  "label": null,
+  "unit": "ai-run-measure-95020-1798009924.scope",
+  "cpus": "8-15",
+  "mem_limit": 15032385536,
+  "started": "2026-12-23T08:12:04+0100",
+  "pre_guard": {
+    "ok": true,
+    "mean_busy": 0.0005,
+    "peak_busy": 0.01
+  },
+  "exit": 0,
+  "wall_sec": 489.63,
+  "mem_peak": 8701661184,
+  "mem_peak_anon_sampled": 8673472512,
+  "oom_kills": 0,
+  "verdict": "CLEAN",
+  "reasons": [],
+  "job_cpu_sec": 2334.76,
+  "foreign_cpu_sec_on_measure_cpus": 0.86,
+  "foreign_frac": 0.0002,
+  "others_busy_cpus": 0.03,
+  "mem_stall_frac": 0.0,
+  "thresholds": {
+    "foreign_frac": 0.03,
+    "others_busy_cpus": 1.0,
+    "mem_stall_frac": 0.01
+  }
+}
