@@ -423,10 +423,18 @@ fn dft(values: &mut [Complex64], layout: Layout) {
     } else if layout.dims == 2 {
         dense_fft::fft2_normalized(values, size);
     } else {
-        let scale = (size as f64).sqrt().recip();
+        dft_axes(values, layout, 0..layout.dims);
+    }
+}
+
+/// Normalized forward DFT over some axes of a row-major array.
+fn dft_axes(values: &mut [Complex64], layout: Layout, axes: std::ops::Range<usize>) {
+    let size = 1usize << layout.bits;
+    let scale = (size as f64).sqrt().recip();
+    {
         let mut line = vec![Complex64::new(0.0, 0.0); size];
-        for axis in 0..layout.dims {
-            let stride = 1usize << (layout.bits * axis);
+        for axis in axes {
+            let stride = 1usize << (layout.bits * (layout.dims - 1 - axis));
             for start in (0..values.len()).filter(|i| (i / stride) % size == 0) {
                 for (n, v) in line.iter_mut().enumerate() {
                     *v = values[start + n * stride];

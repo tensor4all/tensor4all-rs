@@ -529,6 +529,9 @@ fn transform(
     let mut train = state.clone();
     let norm = state.clone().norm()?;
     let tolerance = eps * norm / (2.0 * steps.len() as f64).sqrt();
+    // SWEEP=0 leaves out the SVD sweep, to test the norm check of SRC alone.
+    let sweep_tolerance = (std::env::var("SWEEP").as_deref() != Ok("0")).then_some(tolerance);
+    let mut norm2 = norm * norm;
     let mut reports = Vec::new();
     for (axis, step) in steps.iter().enumerate() {
         reset_peak();
@@ -539,15 +542,20 @@ fn transform(
         take_step_seconds();
         take_marks();
         mark_step("start");
-        let begin = Instant::now();
-        let (next, src, sweep) =
-            step.apply(&train, tolerance, Some(tolerance), Some(settings), &context)?;
-        let wall = begin.elapsed().as_secs_f64();
+        let (next, [src, sweep, projected2]) =
+            step.apply(&train, tolerance, sweep_tolerance, Some(settings), &context)?;
+        let wall = src + sweep;
         mark_step("end");
         let marks: Vec<Value> = take_marks()
             .into_iter()
             .map(|(label, [wall, contraction, qr, svd])| json!([label, wall, contraction, qr, svd]))
             .collect();
+        // The transform keeps the norm and SRC projects orthogonally, so the lost
+        // squared norm estimates the squared error; the same holds for the sweep.
+        let swept2 = next.clone().norm_squared()?;
+        let lost = |before: f64, after: f64| (before - after) / (norm * norm);
+        let (src_loss, sweep_loss) = (lost(norm2, projected2), lost(projected2, swept2));
+        norm2 = swept2;
         let bonds = cuts(&next)?;
         let report = json!({
             "axis": (["x", "y", "z"][axis]), "seconds": wall, "src_seconds": src,
@@ -555,10 +563,12 @@ fn transform(
             "operator_bond": step.bond(), "bonds": bonds,
             "largest_bond": bonds.iter().max(), "params": parameter_count(&bonds),
             "peak_rss_gib": peak_rss_gib(), "marks": marks,
+            "src_norm_loss": src_loss, "sweep_norm_loss": sweep_loss,
         });
         let brief: Vec<&Value> = ["axis", "seconds", "src_seconds", "sweep_seconds"]
             .iter()
             .chain(&["increment", "operator_bond", "largest_bond", "peak_rss_gib"])
+            .chain(&["src_norm_loss", "sweep_norm_loss"])
             .map(|key| &report[*key])
             .collect();
         eprintln!("transform: {brief:?}");
@@ -695,7 +705,11 @@ pub(super) fn run(
     });
     eprintln!("combined: {combined}");
 
-    let forward = steps(layout, &sites, &outputs, true)?;
+    let mut forward = steps(layout, &sites, &outputs, true)?;
+    // AXES=1 or 2 stops after x or y, to test the norm check of one step.
+    let axes = setting("AXES", 3.0)? as usize;
+    forward.truncate(axes);
+    let outputs = forward.last().context("no step")?.output_sites();
     let (y, transforms) = transform(&forward, &x, eps, threads, increment, probes)?;
 
     let mut errors =
@@ -722,12 +736,18 @@ pub(super) fn run(
             },
         )?;
         errors["input_vs_true"] = json!((difference / norm).sqrt());
-        dft(&mut exact, layout);
+        dft_axes(&mut exact, layout, 0..axes);
         (difference, norm) = (0.0, 0.0);
         for_dense(
             &y,
             &outputs,
-            |s| layout.weight_out(s),
+            |s| {
+                if s % 3 < axes {
+                    layout.weight_out(s)
+                } else {
+                    layout.weight_in(s)
+                }
+            },
             threads,
             |n, value| {
                 difference += (value - exact[n]).norm_sqr();

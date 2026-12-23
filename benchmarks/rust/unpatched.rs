@@ -97,13 +97,19 @@ impl Step {
         })
     }
 
+    /// The site indices of the result, in chain order.
+    pub(super) fn output_sites(&self) -> Vec<DynIndex> {
+        self.outputs.iter().map(|(_, site)| site.clone()).collect()
+    }
+
     pub(super) fn bond(&self) -> Option<usize> {
         self.operator.mpo().link_dims().into_iter().max()
     }
 
     /// SRC, then one SVD sweep if `sweep` is given. With `absolute` settings, both
     /// tolerances are absolute 2-norm errors of the whole result, spread over
-    /// its bonds in quadrature. Returns the seconds of both steps.
+    /// its bonds in quadrature. Returns the seconds of both steps and the
+    /// squared norm between them.
     pub(super) fn apply(
         &self,
         state: &Train,
@@ -111,7 +117,7 @@ impl Step {
         sweep: Option<f64>,
         absolute: Option<SrcSettings>,
         context: &CpuExecutionContext,
-    ) -> Result<(Train, f64, f64)> {
+    ) -> Result<(Train, [f64; 3])> {
         let share = (state.node_count() as f64 - 1.0).sqrt().recip();
         let mut src = if absolute.is_some() {
             SrcOptions::adaptive(0.0, SRC_CAP).with_atol(tolerance * share)
@@ -148,6 +154,8 @@ impl Step {
                 &mut session,
             )?;
             let src = begin.elapsed().as_secs_f64();
+            let norm2 = image.clone().norm_squared_on_session(&mut session)?;
+            tensor4all_tensorbackend::explicit::mark_step("norm check");
             let begin = Instant::now();
             match sweep {
                 Some(tolerance) if absolute.is_some() => {
@@ -163,7 +171,7 @@ impl Step {
                 }
                 None => {}
             }
-            Ok((image, src, begin.elapsed().as_secs_f64()))
+            Ok((image, [src, begin.elapsed().as_secs_f64(), norm2]))
         })?
     }
 }
@@ -304,7 +312,7 @@ impl Transform {
             reports.push(json!({
                 "operator_bond": variants.iter().map(Step::bond).collect::<Vec<_>>(),
                 "wall_seconds": step_begin.elapsed().as_secs_f64(),
-                "parts": done.iter().map(|(_, (train, src, sweep))| {
+                "parts": done.iter().map(|(_, (train, [src, sweep, _]))| {
                     let mut part = sizes(train);
                     part["src_seconds"] = json!(src);
                     part["sweep_seconds"] = json!(sweep);
