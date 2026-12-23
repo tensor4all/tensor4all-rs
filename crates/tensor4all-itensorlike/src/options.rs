@@ -102,7 +102,7 @@ pub enum ContractMethod {
     /// Useful only for small debugging and testing cases; memory scales as the
     /// product of external dimensions.
     Naive,
-    /// Successive randomized compression using factorized Gaussian sketches.
+    /// Successive randomized compression using factorized random sketches.
     Src,
 }
 

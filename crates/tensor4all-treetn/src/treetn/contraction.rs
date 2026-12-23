@@ -3193,6 +3193,12 @@ pub enum ContractionMethod {
 pub struct SrcOptions {
     /// Relative stopping tolerance in adaptive mode; `None` selects fixed rank.
     /// Adaptive values must be finite and non-negative.
+    ///
+    /// The tolerance is not an error bound: the error is estimated from the same
+    /// random probes that build the sketch. A part of the result that all probes
+    /// hardly see, such as a narrow peak on a long network, can be missing from
+    /// the result without a warning. A larger [`Self::min_rank`] uses more probes
+    /// from the start but does not remove this risk.
     pub rtol: Option<f64>,
     /// Absolute stopping tolerance in adaptive mode. The default is zero.
     /// Fixed-rank mode requires this to remain zero because it has no stopping
@@ -3211,7 +3217,7 @@ pub struct SrcOptions {
     /// algorithm; enable it explicitly when an oversampled final round is
     /// desired.
     pub final_svd: bool,
-    /// Seed for deterministic Gaussian probe generation. The default is zero.
+    /// Seed for deterministic random probe generation. The default is zero.
     /// [`contract_src_with_rng`] ignores this field and consumes its supplied
     /// random stream directly.
     pub seed: u64,
@@ -3265,7 +3271,8 @@ impl SrcOptions {
     /// Create adaptive SRC options.
     ///
     /// # Arguments
-    /// * `rtol` - Relative stopping tolerance.
+    /// * `rtol` - Relative stopping tolerance; not an error bound, see
+    ///   [`Self::rtol`].
     /// * `max_rank` - Mandatory finite maximum sketch rank.
     ///
     /// # Examples
@@ -3375,7 +3382,7 @@ impl SrcOptions {
         self
     }
 
-    /// Set the deterministic Gaussian probe seed.
+    /// Set the deterministic random probe seed.
     ///
     /// # Examples
     ///
@@ -4232,7 +4239,7 @@ where
 
 /// Contract two TreeTNs with SRC using a caller-owned random number generator.
 ///
-/// This is the low-level counterpart of [`contract`]. It consumes Gaussian
+/// This is the low-level counterpart of [`contract`]. It consumes
 /// probe randomness directly from `rng`; [`SrcOptions::seed`] is ignored.
 ///
 /// # Errors
@@ -4320,7 +4327,7 @@ where
 /// * `tn_a`, `tn_b` - Input trees, both belonging to `context`.
 /// * `center` - Canonical center of the result.
 /// * `options` - Contraction options selecting [`ContractionMethod::Src`].
-/// * `rng` - Caller-owned RNG consumed for Gaussian probe randomness.
+/// * `rng` - Caller-owned RNG consumed for probe randomness.
 /// * `context` - Caller-owned execution context owning inputs and results.
 ///
 /// # Examples
