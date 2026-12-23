@@ -29,7 +29,7 @@ jobs:
     # This workflow's own operational bound, not the default pipeline's budget:
     # the r=9 heavy witness takes ~23 min in the `ci` profile and the
     # `--all-targets` build ~13 min on the 4-vCPU runner.
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
