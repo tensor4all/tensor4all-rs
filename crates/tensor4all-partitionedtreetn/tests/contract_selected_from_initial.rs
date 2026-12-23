@@ -288,6 +288,67 @@ fn outputs_without_a_usable_seed_start_cold() {
     );
 }
 
+/// A patch is checked only where a Fit starts from it: under an exactly
+/// contracted output, and under an output summed from several pairs, a patch
+/// that no Fit could start from is ignored, and the output equals that of
+/// `contract_selected` bit for bit.
+#[test]
+fn patches_that_no_fit_starts_from_are_not_checked() {
+    let product = product();
+    let options = ContractionOptions::fit().with_nfullsweeps(1);
+    let right = whole(&product.b);
+    let a_sites: Vec<Vec<DynIndex>> = (0..NODES)
+        .map(|n| vec![product.x[n].clone(), product.k[n].clone()])
+        .collect();
+    let unit_bond_a = chain(&a_sites, 1, 0, false);
+    // A patch on two nodes, which the Fit of a three-node product refuses.
+    let two_node_patch = |key: &Projector| {
+        let sites: Vec<Vec<DynIndex>> = (0..2).map(|n| vec![product.x[n].clone()]).collect();
+        PartitionedTreeTN::from_subdomain(
+            SubDomainTreeTN::new(chain(&sites, 1, 0, false), key.clone()).unwrap(),
+        )
+        .unwrap()
+    };
+    let cases = [
+        // Unit bonds in A make each pair an exact contraction.
+        (split_on(&unit_bond_a, &product.x[0]), on(&product.x[0], 0)),
+        // Splitting the contracted index k0 sums two pairs into one output.
+        (split_on(&product.a, &product.k[0]), Projector::new()),
+    ];
+
+    for (left, key) in cases {
+        let wanted = [key.clone()];
+        let initial = two_node_patch(&key);
+        let cold = left
+            .contract_selected(&right, &CENTER, options.clone(), &wanted)
+            .unwrap();
+        let warm = left
+            .contract_selected_from_initial(&right, &CENTER, options.clone(), &wanted, &initial)
+            .unwrap();
+        assert_same_patch_bits(warm.get(&key).unwrap(), cold.get(&key).unwrap());
+        let (cold_session, warm_session) = with_session(|session| {
+            let cold = left
+                .contract_selected_on_session(&right, &CENTER, options.clone(), &wanted, session)
+                .unwrap();
+            let warm = left
+                .contract_selected_from_initial_on_session(
+                    &right,
+                    &CENTER,
+                    options.clone(),
+                    &wanted,
+                    &initial,
+                    session,
+                )
+                .unwrap();
+            (cold, warm)
+        });
+        assert_same_patch_bits(
+            warm_session.get(&key).unwrap(),
+            cold_session.get(&key).unwrap(),
+        );
+    }
+}
+
 #[test]
 fn warm_start_requires_the_fit_method() {
     let product = product();

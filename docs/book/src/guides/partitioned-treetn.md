@@ -221,7 +221,9 @@ outputs, such as the previous iteration of an outer loop, and starts the Fit of
 each wanted output from that result's patch instead of the zip-up start. Only an
 output that one pair forms and that the pair contracts with a Fit takes a seed;
 an output with no earlier patch, one summed from several pairs, and an exactly
-contracted pair get the patch `contract_selected` returns.
+contracted pair get the patch `contract_selected` returns. A patch of the
+earlier result is checked only where a Fit starts from it; under an output
+summed from several pairs or contracted exactly it is neither used nor checked.
 
 ### Different patch layouts
 

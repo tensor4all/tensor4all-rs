@@ -685,10 +685,11 @@ where
                             if item_idx > first_error_idx.load(Ordering::Acquire) {
                                 return Ok(None);
                             }
-                            // Only an output formed by one pair takes a seed.
-                            let seed = initial
-                                .filter(|_| pairs.len() == 1)
-                                .and_then(|initial| initial.get(&expected_output));
+                            let seed = super::warm_start::warm_start_seed(
+                                initial,
+                                &expected_output,
+                                pairs.len(),
+                            );
                             let mut contributions = Vec::with_capacity(pairs.len());
                             for (left, right) in pairs {
                                 if item_idx > first_error_idx.load(Ordering::Acquire) {

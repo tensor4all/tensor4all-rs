@@ -1,6 +1,6 @@
 //! Selected-output contraction whose Fit starts from an earlier result (#1832).
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use std::fmt::Debug;
 use std::hash::Hash;
 
@@ -52,6 +52,10 @@ where
     ///   the sum and not any one pair's contribution;
     /// - an output whose pair is contracted exactly (an operand whose bonds all
     ///   have dimension one, or an implicit-identity pair), which runs no Fit.
+    ///
+    /// A patch of `initial` is checked only where a Fit starts from it: under
+    /// an output summed from several pairs or contracted exactly it is neither
+    /// used nor checked.
     ///
     /// The seed's bond dimensions are free. Before the sweeps it is brought to
     /// canonical form at `center`, a change of gauge that leaves the network it
@@ -339,25 +343,22 @@ where
             &mut PatchRunner::Lanes(lanes),
         )
     }
+}
 
-    /// The seed of each output in `wanted` that exactly one planned pair forms
-    /// and that has a patch in `initial`.
-    pub(super) fn warm_start_seeds<'i>(
-        &self,
-        other: &Self,
-        center: &V,
-        wanted: Option<&FxHashSet<Projector>>,
-        initial: &'i Self,
-    ) -> Result<FxHashMap<Projector, &'i SubDomainTreeTN<V>>> {
-        let mut pairs_per_output: FxHashMap<Projector, usize> = FxHashMap::default();
-        self.for_each_planned_pair(other, center, wanted, |(_, _, output)| {
-            *pairs_per_output.entry(output).or_default() += 1;
-            Ok(())
-        })?;
-        Ok(pairs_per_output
-            .into_iter()
-            .filter(|&(_, pairs)| pairs == 1)
-            .filter_map(|(output, _)| initial.get(&output).map(|seed| (output, seed)))
-            .collect())
-    }
+/// The seed of `output`: its patch in `initial`, when `initial` is given and
+/// one planned pair forms `output` (`pairs_forming_output == 1`).
+///
+/// Every route picks its seeds here, so the global, session and lanes entries
+/// agree on which outputs start warm.
+pub(super) fn warm_start_seed<'i, V>(
+    initial: Option<&'i PartitionedTreeTN<V>>,
+    output: &Projector,
+    pairs_forming_output: usize,
+) -> Option<&'i SubDomainTreeTN<V>>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+{
+    initial
+        .filter(|_| pairs_forming_output == 1)
+        .and_then(|initial| initial.get(output))
 }

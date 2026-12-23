@@ -354,7 +354,7 @@ fn scalar_prefactor_non_identity_unit_bond_falls_back_and_nonunit_is_bit_identic
     let options = exact_bounded(ContractionMethod::Zipup);
     let pairs = product
         .a
-        .contract_pairs(&product.b, &0, &options, None, &Default::default())
+        .contract_pairs(&product.b, &0, &options, None, None)
         .unwrap();
     for (a, b, c) in pairs {
         assert!(a.max_bond_dim() > 1 && b.max_bond_dim() > 1);
@@ -917,7 +917,7 @@ fn scalar_prefactor_add_and_mixed_sum_behavior() {
 
     let options = exact_bounded(ContractionMethod::Zipup);
     let pairs = left
-        .contract_pairs(&right, &0, &options, None, &Default::default())
+        .contract_pairs(&right, &0, &options, None, None)
         .unwrap();
     assert_eq!(pairs.len(), 2);
     let terms: Vec<_> = pairs.iter().map(|(_, _, c)| c).collect();
