@@ -8,6 +8,7 @@ mod groups;
 mod lanes_add;
 mod lanes_contract;
 mod lanes_map;
+mod lanes_patch_distances;
 mod lanes_refine_restrict;
 mod lanes_scale_axpby;
 mod lanes_summaries;
@@ -15,17 +16,20 @@ pub(crate) use lanes_summaries::treetn_inner_scalar_on_session;
 mod lanes_truncate;
 mod map;
 mod materialize;
+mod patch_distances;
 mod restrict;
 mod summaries;
 mod warm_start;
 
 pub use derived::{DerivationKind, DerivedRegion, DerivedTag};
 pub(crate) use lanes_map::PatchRunner;
+pub use lanes_patch_distances::patch_distances_borrowed_on_lanes;
 pub use lanes_truncate::{
     truncate_adaptive_on_lanes, truncate_adaptive_on_session,
     truncate_adaptive_with_budget_sites_on_lanes, truncate_adaptive_with_budget_sites_on_session,
     truncate_adaptive_with_reference_on_lanes,
 };
+pub use patch_distances::{patch_distances_borrowed, KeySet};
 
 pub(crate) use coverage::{
     canonicalize_coverage, derive_contraction_coverage, disjoint_cover, ensure_covered,

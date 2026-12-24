@@ -3,12 +3,12 @@
 use std::fmt::Debug;
 use std::hash::Hash;
 
-use tensor4all_core::AnyScalar;
-
+use super::patch_distances::{pair_patches, patch_pair_distances, KeySet};
 use super::{ensure_no_derived_regions, PartitionedTreeTN};
-use crate::error::{PartitionedTreeTNError, Result};
+#[cfg(doc)]
+use crate::error::PartitionedTreeTNError;
+use crate::error::Result;
 use crate::projector::Projector;
-use crate::subdomain_tree_tn::{ensure_same_dtype, ensure_same_tree_structure};
 
 impl<V> PartitionedTreeTN<V>
 where
@@ -114,7 +114,9 @@ where
     /// A key present in only one partition is a
     /// [`PartitionedTreeTNError::LayoutMismatch`]; this function never reads an
     /// absent patch as zero. A known-zero patch must be stored under its
-    /// projector key.
+    /// projector key. [`patch_distances_borrowed`](crate::patch_distances_borrowed)
+    /// compares selected patches of two partitions, and reads an absent patch as
+    /// zero when the caller asks for it.
     ///
     /// # Errors
     ///
@@ -169,49 +171,8 @@ where
         self.ensure_no_implicit_identity("patch_distances")?;
         other.ensure_no_implicit_identity("patch_distances")?;
 
-        let first_left_only = self
-            .iter()
-            .find(|(projector, _)| !other.contains(projector));
-        let first_right_only = other
-            .iter()
-            .find(|(projector, _)| !self.contains(projector));
-        match (first_left_only, first_right_only) {
-            (Some((left_proj, left_patch)), Some((right_proj, right_patch))) => {
-                let first = if left_patch.patch_order_key() <= right_patch.patch_order_key() {
-                    left_proj.clone()
-                } else {
-                    right_proj.clone()
-                };
-                return Err(PartitionedTreeTNError::LayoutMismatch { projector: first });
-            }
-            (Some((left_proj, _)), None) => {
-                return Err(PartitionedTreeTNError::LayoutMismatch {
-                    projector: left_proj.clone(),
-                });
-            }
-            (None, Some((right_proj, _))) => {
-                return Err(PartitionedTreeTNError::LayoutMismatch {
-                    projector: right_proj.clone(),
-                });
-            }
-            (None, None) => {}
-        }
-
-        self.iter()
-            .map(|(projector, left_patch)| {
-                let right_patch =
-                    other
-                        .get(projector)
-                        .ok_or_else(|| PartitionedTreeTNError::LayoutMismatch {
-                            projector: projector.clone(),
-                        })?;
-                ensure_same_tree_structure(left_patch.data(), right_patch.data())?;
-                ensure_same_dtype(left_patch.scalar_kind()?, right_patch.scalar_kind()?)?;
-                let neg_right = right_patch.data().scale(AnyScalar::new_real(-1.0))?;
-                let mut diff = left_patch.data().add(&neg_right)?;
-                let distance = diff.norm()?;
-                Ok((projector.clone(), distance))
-            })
-            .collect()
+        let left: Vec<_> = self.iter().collect();
+        let right: Vec<_> = other.iter().collect();
+        patch_pair_distances(&pair_patches(&left, &right, KeySet::Identical)?)
     }
 }
