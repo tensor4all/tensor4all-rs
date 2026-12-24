@@ -2416,9 +2416,12 @@ fn uniform_sequential_agrees_with_fused_two_and_three_axes_with_and_without_spec
         }
 
         // Verify unnormalized error_bound includes remaining-axis amplification.
+        // With two sites per axis only a bond cap of one truncates; without a
+        // truncation both bounds are roundoff and their ratio means nothing.
+        let amp_cap = if axis_lens.len() == 3 { 1 } else { 3 };
         let trunc_amp = TruncationOptions::default()
             .with_svd_policy(SvdTruncationPolicy::new(1e-2))
-            .with_max_bond_dim(3);
+            .with_max_bond_dim(amp_cap);
         let seq_norm = patched_fourier_transform_uniform(
             &state,
             &0,
@@ -2446,6 +2449,10 @@ fn uniform_sequential_agrees_with_fused_two_and_three_axes_with_and_without_spec
             },
         )
         .unwrap();
+        assert!(
+            seq_norm.report().error_bound > 1e-6 * state.norm().unwrap(),
+            "{label} the amplification check needs a real truncation"
+        );
         let total_bits: usize = axis_lens.iter().sum();
         let expected_scale = 2.0_f64.powf(0.5 * total_bits as f64);
         let ratio = seq_unnorm.report().error_bound / seq_norm.report().error_bound;

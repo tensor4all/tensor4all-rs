@@ -460,13 +460,14 @@ use tensor4all_core::{Canonical, FactorizeOptions, SvdTruncationPolicy};
 ///
 /// # Algorithm
 /// For each step with nodes [A, B] where B is the new center:
-/// 1. When the bond is smaller than both sides of the block AB, split A by an
-///    exact QR, `A = Q R`; otherwise take `R = A`.
-/// 2. Factorize `R` using SVD with truncation, `R = U S V^H`. This is enough when
-///    the recorded gauge is [`CanonicalForm::Unitary`] with center A, as in
-///    [`TreeTN::truncate`]: B is then an isometry, and AB has the same singular
-///    values. Without that gauge the SVD runs on `R B` instead.
-/// 3. `Q U` becomes the new A, and `S V^H B` becomes the new B.
+/// 1. If the recorded gauge is [`CanonicalForm::Unitary`] with center A, as in
+///    [`TreeTN::truncate`], B is an isometry and AB has the singular values of A.
+///    Factorize A using SVD with truncation, `A = U S V^H`. U becomes the new A,
+///    and `S V^H B` becomes the new B.
+/// 2. Without that gauge, factorize the block AB the same way. U becomes the new
+///    A, and `S V^H` becomes the new B.
+/// 3. In both cases, if the bond is small enough to make the SVD cheaper, split
+///    `A = Q R` by an exact QR first, use R in place of A, and multiply U by Q.
 /// 4. B is the orthogonality center (isometry pointing towards B).
 ///
 /// # Usage
