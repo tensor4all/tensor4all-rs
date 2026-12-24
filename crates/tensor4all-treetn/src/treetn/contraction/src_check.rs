@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use std::hash::Hash;
 
 use anyhow::Result;
-use tensor4all_core::{IndexLike, TensorLike};
+use tensor4all_core::{AnyScalar, IndexLike, TensorLike};
 
 use super::product_norm::Layers;
 use super::src_probe::SrcOps;
@@ -153,6 +153,10 @@ pub enum SrcImageNorm {
     /// [`TreeTNOperationError::InvalidConfiguration`](crate::TreeTNOperationError::InvalidConfiguration).
     Given(f64),
     /// Compute `||AX||^2 = <AX, AX>` before the SRC sweep, without forming `AX`.
+    ///
+    /// The entries are rescaled by exact powers of two where a product would
+    /// overflow or underflow. The call fails when the entries of two tensors
+    /// to be contracted span too wide a range for that.
     ///
     /// This contracts four layers. For bond dimensions `chi_x` and `chi_a` of
     /// the two networks, one environment on a chain holds `chi_x^2 chi_a^2`
@@ -334,77 +338,155 @@ fn scale_tensor<T: TensorLike>(tensor: &T, factor: f64, ops: &impl SrcOps<T>) ->
     ops.outer(tensor, &scalar)
 }
 
+/// `tensor * 2^exp`, in steps whose factor is representable in the storage
+/// precision of `tensor`.
 fn scale_tensor_by_pow2<T: TensorLike>(
     tensor: &T,
     mut exp: i32,
     ops: &impl SrcOps<T>,
 ) -> Result<T> {
+    let step = Precision::of(tensor.is_single_precision()).normal.1;
     let mut current = tensor.clone();
-    while exp > 1022 {
-        current = scale_tensor(&current, pow2_f64(1022), ops)?;
-        exp -= 1022;
-    }
-    while exp < -1022 {
-        current = scale_tensor(&current, pow2_f64(-1022), ops)?;
-        exp += 1022;
-    }
-    if exp != 0 {
-        current = scale_tensor(&current, pow2_f64(exp), ops)?;
+    while exp != 0 {
+        let part = exp.clamp(-step, step);
+        current = scale_tensor(&current, pow2_f64(part), ops)?;
+        exp -= part;
     }
     Ok(current)
 }
 
-fn is_structured_norm_refusal(error: &anyhow::Error) -> bool {
-    let message = error.to_string();
-    message.contains("structured") || message.contains("compact") || message.contains("diagonal")
+/// Binary exponent ranges of one storage precision.
+#[derive(Debug, Clone, Copy)]
+struct Precision {
+    /// Exponents of the smallest and largest finite normal numbers.
+    normal: (i32, i32),
+    /// The range preferred for pairwise products, with room below for the
+    /// digits left after cancellation and above for later rounding.
+    preferred: (i32, i32),
 }
 
-/// Rescale `tensor` by an exact power of two when its norm lies outside the
-/// safe exponent band `[-SAFE_EXP, SAFE_EXP]`, returning `(scaled, shift)` where
-/// `tensor == scaled * 2^{shift}`.
-///
-/// When `allow_unmeasurable` is set, session refusals for structured/compact
-/// input payloads (such as partial-operator identities, whose norm is O(1))
-/// leave the operand untouched so structured contraction paths remain intact;
-/// NaN and other errors are always propagated.
-fn rescale_if_extreme<T: TensorLike>(
-    tensor: &T,
-    ops: &impl SrcOps<T>,
-    allow_unmeasurable: bool,
-) -> Result<(Option<T>, i64)> {
-    let norm = match ops.norm(tensor) {
-        Ok(norm) => norm,
-        Err(error) if allow_unmeasurable && is_structured_norm_refusal(&error) => {
-            return Ok((None, 0));
+impl Precision {
+    fn of(single: bool) -> Self {
+        if single {
+            Self {
+                normal: (-126, 127),
+                preferred: (-100, 120),
+            }
+        } else {
+            Self {
+                normal: (-1022, 1022),
+                preferred: (-960, 1000),
+            }
         }
-        Err(error) => return Err(error),
+    }
+}
+
+/// `floor(log2)` of the smallest and largest nonzero entry moduli of `tensor`,
+/// or `None` for a zero tensor. Reads the stored payload, so diagonal and other
+/// compact operands are measured like dense ones.
+fn exponent_range<T: TensorLike>(tensor: &T, ops: &impl SrcOps<T>) -> Result<Option<(i32, i32)>> {
+    let not_finite = || anyhow::anyhow!("SRC error check: the computed image norm is not finite");
+    let mut largest = tensor.maxabs()?;
+    let mut offset = 0;
+    let halved;
+    let mut measured = tensor;
+    if largest.is_infinite() {
+        // A complex entry with finite parts can have a modulus above
+        // `f64::MAX`. Read the range from `tensor / 2`, which is only inspected.
+        halved = scale_tensor_by_pow2(tensor, -1, ops)?;
+        measured = &halved;
+        largest = measured.maxabs()?;
+        offset = 1;
+    }
+    if !largest.is_finite() {
+        return Err(not_finite());
+    }
+    if largest == 0.0 {
+        return Ok(None);
+    }
+    let smallest = measured
+        .min_nonzero_abs()?
+        .ok_or_else(|| anyhow::anyhow!("SRC error check: a nonzero tensor has no nonzero entry"))?;
+    Ok(Some((
+        binary_exponent(smallest) + offset,
+        binary_exponent(largest) + offset,
+    )))
+}
+
+/// Power-of-two shifts `(a, b)` that make every entrywise product of
+/// `lhs * 2^a` and `rhs * 2^b` a finite normal number, while every nonzero entry
+/// of both operands stays exactly representable. `headroom` bounds the growth
+/// of a sum of such products. The total shift is the one nearest zero, so
+/// operands that are already safe are left alone. `None` when no shifts satisfy
+/// these conditions.
+fn pair_shifts(
+    lhs: (i32, i32),
+    lhs_precision: Precision,
+    rhs: (i32, i32),
+    rhs_precision: Precision,
+    headroom: i32,
+    product: Precision,
+) -> Option<(i32, i32)> {
+    // Shifts that keep one operand exact: entries must not leave the normal
+    // range downwards, or the finite range upwards.
+    let exact = |(min, max): (i32, i32), precision: Precision| {
+        (
+            (precision.normal.0 - min).min(0),
+            (precision.normal.1 - max).max(0),
+        )
     };
-    if !norm.is_finite() {
-        anyhow::bail!("SRC error check: the computed image norm is not finite ({norm})");
+    let (a_low, a_high) = exact(lhs, lhs_precision);
+    let (b_low, b_high) = exact(rhs, rhs_precision);
+    let total = |(floor, ceiling): (i32, i32)| {
+        let low = (floor - (lhs.0 + rhs.0)).max(a_low + b_low);
+        // A product of two mantissas in `[1, 2)` is below 4.
+        let high = (ceiling - (lhs.1 + rhs.1 + 1 + headroom)).min(a_high + b_high);
+        (low <= high).then(|| 0.clamp(low, high))
+    };
+    let shift = total(product.preferred).or_else(|| total(product.normal))?;
+    let a = shift.clamp(a_low.max(shift - b_high), a_high.min(shift - b_low));
+    Some((a, shift - a))
+}
+
+/// Scale `tensor` by `2^exp`, or return `None` for `exp == 0`. A complex entry
+/// can have one part far smaller than its modulus, which scaling down may
+/// round; that is detected by scaling back, and refused.
+fn scale_exactly<T: TensorLike>(tensor: &T, exp: i32, ops: &impl SrcOps<T>) -> Result<Option<T>> {
+    if exp == 0 {
+        return Ok(None);
     }
-    if norm == 0.0 {
-        return Ok((None, 0));
+    let scaled = scale_tensor_by_pow2(tensor, exp, ops)?;
+    if exp < 0 && tensor.is_complex() {
+        let restored = scale_tensor_by_pow2(&scaled, -exp, ops)?;
+        let difference = restored.axpby(
+            AnyScalar::new_real(1.0),
+            tensor,
+            AnyScalar::new_real(-1.0),
+        )?;
+        if difference.maxabs()? != 0.0 {
+            return Err(unrepresentable_range());
+        }
     }
-    let exp = binary_exponent(norm);
-    const SAFE_EXP: i32 = 16;
-    if exp > SAFE_EXP {
-        // Divide by `2^{exp + 2}` so the rescaled norm lies in `[0.25, 0.5)`.
-        let shift = exp + 2;
-        Ok((
-            Some(scale_tensor_by_pow2(tensor, -shift, ops)?),
-            i64::from(shift),
-        ))
-    } else if exp < -SAFE_EXP {
-        // Divide by `2^{exp + 1}` (multiply by `2^{-(exp + 1)}`) so the rescaled
-        // norm lies in `[0.5, 1.0)`.
-        let shift = exp + 1;
-        Ok((
-            Some(scale_tensor_by_pow2(tensor, -shift, ops)?),
-            i64::from(shift),
-        ))
-    } else {
-        Ok((None, 0))
-    }
+    Ok(Some(scaled))
+}
+
+fn unrepresentable_range() -> anyhow::Error {
+    anyhow::anyhow!(
+        "SRC error check: the image norm cannot be computed, because the entries of two \
+         tensors span too wide a range to contract without overflow or loss; supply the norm \
+         with SrcImageNorm::Given"
+    )
+}
+
+/// Dimension of the legs that `lhs` and `rhs` contract.
+fn contracted_dim<T: TensorLike>(lhs: &T, rhs: &T) -> u128 {
+    let rhs_indices = rhs.external_indices();
+    lhs.external_indices()
+        .iter()
+        .filter(|index| rhs_indices.iter().any(|other| index.is_contractable(other)))
+        .fold(1_u128, |size, index| {
+            size.saturating_mul(index.dim() as u128)
+        })
 }
 
 fn computed_image_norm<T, V>(
@@ -429,37 +511,44 @@ where
         )));
     }
 
-    // `Layers::contract` performs `N - 1` child-environment absorptions and `3N`
-    // local contractions on a tree of `N` nodes, so `4N - 1` pairwise steps in
-    // total. Rescaling extreme operands before every pairwise contraction (and
-    // any extreme intermediate after it) prevents overflow and underflow on
-    // both earlier pairs and the final scalar contraction, while leaving
-    // structured session payloads untouched.
-    let total_steps = 4 * order.post_order.len() - 1;
-    let mut step = 0usize;
+    // Before each pairwise contraction the operands are shifted by exact powers
+    // of two, only as far as needed for the products to stay finite and normal.
+    // The shifts are undone on the final square root.
     let mut log2_squared_scale: i64 = 0;
     let mut single_precision = false;
     let squared = layers.contract(&order, |lhs, rhs, conj| {
-        step += 1;
-        single_precision |= lhs.is_single_precision() && rhs.is_single_precision();
-        let (lhs_scaled, lhs_shift) = rescale_if_extreme(lhs, ops, true)?;
-        let (rhs_scaled, rhs_shift) = rescale_if_extreme(rhs, ops, true)?;
-        log2_squared_scale += lhs_shift + rhs_shift;
-        let lhs_ref = lhs_scaled.as_ref().unwrap_or(lhs);
-        let rhs_ref = rhs_scaled.as_ref().unwrap_or(rhs);
-        let mut product = if conj {
+        let lhs_single = lhs.is_single_precision();
+        let rhs_single = rhs.is_single_precision();
+        single_precision |= lhs_single && rhs_single;
+        let mut scaled = (None, None);
+        if let (Some(lhs_range), Some(rhs_range)) =
+            (exponent_range(lhs, ops)?, exponent_range(rhs, ops)?)
+        {
+            // Two real products per complex one, over the contracted legs.
+            let headroom = (u128::BITS - contracted_dim(lhs, rhs).leading_zeros()) as i32 + 1;
+            let (lhs_shift, rhs_shift) = pair_shifts(
+                lhs_range,
+                Precision::of(lhs_single),
+                rhs_range,
+                Precision::of(rhs_single),
+                headroom,
+                Precision::of(lhs_single && rhs_single),
+            )
+            .ok_or_else(unrepresentable_range)?;
+            scaled = (
+                scale_exactly(lhs, lhs_shift, ops)?,
+                scale_exactly(rhs, rhs_shift, ops)?,
+            );
+            log2_squared_scale -= i64::from(lhs_shift) + i64::from(rhs_shift);
+        }
+        let lhs_ref = scaled.0.as_ref().unwrap_or(lhs);
+        let rhs_ref = scaled.1.as_ref().unwrap_or(rhs);
+        let product = if conj {
             ops.pair_conj(lhs_ref, rhs_ref)?
         } else {
             ops.pair(lhs_ref, rhs_ref)?
         };
         single_precision |= product.is_single_precision();
-        if step < total_steps {
-            let (prod_scaled, prod_shift) = rescale_if_extreme(&product, ops, false)?;
-            if let Some(scaled) = prod_scaled {
-                product = scaled;
-                log2_squared_scale += prod_shift;
-            }
-        }
         Ok(product)
     })?;
     // `<AX, AX>` is a non-negative scalar, so its magnitude is its value. The
