@@ -60,9 +60,13 @@ fn roundoff_allowance(single_precision: bool) -> f64 {
 /// can cost more than SRC itself.
 ///
 /// # Limits
-/// - Relative errors below about 6e-8 in double precision (about 1.4e-3 when
-///   [`SrcImageNorm::Computed`] contracts in single precision) cannot be told
-///   from rounding in the two norms and count as zero.
+/// - The roundoff allowance on the squared relative loss
+///   `|1 - (||Y|| / ||AX||)^2|` follows the contraction's scalar precision:
+///   `16 * f64::EPSILON` in double precision (about 6e-8 relative error, also
+///   used unconditionally by [`SrcImageNorm::Given`]) and `16 * f32::EPSILON`
+///   when [`SrcImageNorm::Computed`] contracts in single precision (about
+///   1.4e-3 relative error). Smaller losses cannot be told from rounding in
+///   the two norms and count as zero.
 /// - The error of the final SVD truncation is not included.
 /// - The check covers one contraction. Over several steps the errors do not
 ///   simply add up.
@@ -120,7 +124,12 @@ pub struct SrcErrorCheck {
     /// This is one bound over all sites together, while
     /// [`SrcOptions::rtol`](super::SrcOptions::rtol) controls the stopping test
     /// of each site. The errors of the sites add up, so choose a limit well
-    /// above `rtol`; 10 times `rtol` is a reasonable start.
+    /// above `rtol`; 10 times `rtol` is a reasonable start. Squared relative
+    /// losses within the precision-dependent roundoff allowance
+    /// (`16 * f64::EPSILON` in double precision or for [`SrcImageNorm::Given`];
+    /// `16 * f32::EPSILON` when [`SrcImageNorm::Computed`] contracts in single
+    /// precision) count as zero, so limits below the corresponding relative
+    /// error floor (~6e-8 or ~1.4e-3) cannot reject roundoff-level differences.
     ///
     /// The check runs on the SRC result before the final SVD truncation, so
     /// this does not bound the error that the final SVD adds to the returned
@@ -155,6 +164,10 @@ pub enum SrcImageNorm {
     /// deviation limits what the check can resolve. A value so small that `||Y||`
     /// exceeds it by more than the limit allows is rejected with
     /// [`TreeTNOperationError::InvalidConfiguration`](crate::TreeTNOperationError::InvalidConfiguration).
+    ///
+    /// Because both compared norms are `f64`, this variant always uses the
+    /// double-precision squared-loss roundoff allowance (`16 * f64::EPSILON`,
+    /// about 6e-8 relative error).
     Given(f64),
     /// Compute `||AX||^2 = <AX, AX>` before the SRC sweep, without forming `AX`.
     ///
@@ -162,6 +175,11 @@ pub enum SrcImageNorm {
     /// overflow or underflow. The call fails when the real and imaginary parts
     /// of two tensors to be contracted span too wide a range for that, even if
     /// the products that would underflow are negligible.
+    ///
+    /// The squared-loss roundoff allowance follows the contraction's scalar
+    /// precision: `16 * f64::EPSILON` (about 6e-8 relative error) in double
+    /// precision, and `16 * f32::EPSILON` (about 1.4e-3 relative error) when
+    /// this contraction runs in single precision.
     ///
     /// This contracts four layers. For bond dimensions `chi_x` and `chi_a` of
     /// the two networks, one environment on a chain holds `chi_x^2 chi_a^2`
