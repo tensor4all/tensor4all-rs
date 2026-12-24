@@ -173,6 +173,11 @@ fn power_of_two_scaling_covers_extreme_exponents() {
     assert_eq!(scale_by_pow2(0.0, -10_000), 0.0);
     assert_eq!(scale_by_pow2(1.0, 2_000), f64::INFINITY);
     assert_eq!(scale_by_pow2(1.0, -2_000), 0.0);
+    // Single IEEE-754 rounding into subnormals (no double rounding at -1024 then -1).
+    assert_eq!(
+        scale_by_pow2(1.0 + 3.0 * f64::EPSILON, -1025),
+        f64::from_bits(1_u64 << 49)
+    );
 }
 
 #[test]
@@ -220,6 +225,73 @@ fn computed_image_norm_handles_extreme_scales_and_non_finite_guards() {
         computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
     assert!(!single);
     assert_eq!(norm, 1.0e170);
+
+    // Opposing extreme scales whose product is mid-range must neither underflow
+    // nor overflow when the bra operator is absorbed.
+    let (state, op) = single_site(
+        vec![pow2_f64(770), 0.0],
+        vec![pow2_f64(-1000), 0.0, 0.0, pow2_f64(-1000)],
+    );
+    let (norm, single) =
+        computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
+    assert!(!single);
+    assert_eq!(norm, pow2_f64(-230));
+
+    let (state, op) = single_site(
+        vec![pow2_f64(-770), 0.0],
+        vec![pow2_f64(1000), 0.0, 0.0, pow2_f64(1000)],
+    );
+    let (norm, single) =
+        computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
+    assert!(!single);
+    assert_eq!(norm, pow2_f64(230));
+
+    // Extreme scale split across a two-site network stays finite and normal.
+    for &(e0, e1) in &[(-120_i32, -850_i32), (120_i32, 850_i32)] {
+        let [s0, s1, o0, o1, sb, ob] = [(); 6].map(|_| DynIndex::new_dyn(1));
+        let state = TreeTN::<IdxTensor, usize>::from_tensors(
+            vec![
+                IdxTensor::from_dense(vec![s0.clone(), sb.clone()], vec![pow2_f64(e0)]).unwrap(),
+                IdxTensor::from_dense(vec![sb, s1.clone()], vec![pow2_f64(e1)]).unwrap(),
+            ],
+            vec![0, 1],
+        )
+        .unwrap();
+        let op = TreeTN::<IdxTensor, usize>::from_tensors(
+            vec![
+                IdxTensor::from_dense(vec![s0, o0, ob.clone()], vec![1.0]).unwrap(),
+                IdxTensor::from_dense(vec![ob, s1, o1], vec![1.0]).unwrap(),
+            ],
+            vec![0, 1],
+        )
+        .unwrap();
+        let (norm, single) =
+            computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
+        assert!(!single);
+        assert_eq!(norm, pow2_f64(e0 + e1));
+    }
+
+    // Extreme f32 scales rescale safely while still tracking single precision.
+    for &target in &[1.0e-25_f32, 1.0e25_f32] {
+        let (i, o) = (DynIndex::new_dyn(1), DynIndex::new_dyn(1));
+        let state = TreeTN::<IdxTensor, usize>::from_tensors(
+            vec![IdxTensor::from_dense(vec![i.clone()], vec![target]).unwrap()],
+            vec![0],
+        )
+        .unwrap();
+        let op = TreeTN::<IdxTensor, usize>::from_tensors(
+            vec![IdxTensor::from_dense(vec![i, o], vec![1.0_f32]).unwrap()],
+            vec![0],
+        )
+        .unwrap();
+        let (norm, single) =
+            computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
+        assert!(single);
+        assert!(
+            (norm - f64::from(target)).abs() <= 4.0 * f64::from(f32::EPSILON) * f64::from(target),
+            "norm {norm:e} != {target:e}"
+        );
+    }
 
     // Overflowing true product norm (1e200 * 1e200 > f64::MAX) is still rejected as non-finite.
     let (state, op) = single_site(vec![1.0e200, 0.0], vec![1.0e200, 0.0, 0.0, 1.0e200]);

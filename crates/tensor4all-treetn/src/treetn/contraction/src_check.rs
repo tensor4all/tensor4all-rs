@@ -297,11 +297,11 @@ fn scale_by_pow2(mut value: f64, mut exp: i64) -> f64 {
         return value;
     }
     const STEP: i64 = 512;
-    while exp > STEP && value.is_finite() {
+    while exp > 1022 && value.is_finite() {
         value *= pow2_f64(STEP as i32);
         exp -= STEP;
     }
-    while exp < -STEP && value != 0.0 {
+    while exp < -1022 && value != 0.0 {
         value *= pow2_f64(-STEP as i32);
         exp += STEP;
     }
@@ -383,8 +383,8 @@ where
             }
             if norm > 0.0 {
                 let exp = binary_exponent(norm);
-                let safe_exp = if product_single { 40 } else { 256 };
-                if exp > safe_exp {
+                const SAFE_EXP: i32 = 16;
+                if exp > SAFE_EXP {
                     // `product` enters `<AX, AX>` linearly, so dividing it by
                     // `2^{2 * half}` divides `||AX|| = sqrt(<AX, AX>)` by `2^{half}`.
                     // Adding 2 keeps the rescaled norm below 0.25 so multiplying
@@ -392,7 +392,7 @@ where
                     let half = (exp / 2) + 2;
                     product = scale_tensor_by_pow2(&product, -(2 * half), ops)?;
                     log2_norm_scale += i64::from(half);
-                } else if exp < -safe_exp {
+                } else if exp < -SAFE_EXP {
                     // Flooring to an even exponent keeps the rescaled norm in
                     // `[1, 4)` so multiplying by a subsequent bra tensor down
                     // to `f64::MIN_POSITIVE` stays normal.
