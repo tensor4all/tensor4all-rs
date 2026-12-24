@@ -669,6 +669,38 @@ fn assert_computed_check_passes(state: &Network, op: &Network, expected: &[f64])
 }
 
 #[test]
+fn computed_check_keeps_an_image_norm_whose_partial_product_underflows() {
+    // `A x` is about 1e-100 and `||A x||^2` about 1e-200, both representable,
+    // but the partial product `(x A) A`, about 1e-400, is not.
+    let (i, o) = (DynIndex::new_dyn(1), DynIndex::new_dyn(1));
+    let state = Network::from_tensors(
+        vec![IdxTensor::from_dense(vec![i.clone()], vec![1.0e200_f64]).unwrap()],
+        vec![0],
+    )
+    .unwrap();
+    let op = Network::from_tensors(
+        vec![IdxTensor::from_dense(vec![i, o], vec![1.0e-300_f64]).unwrap()],
+        vec![0],
+    )
+    .unwrap();
+    let src = SrcOptions::fixed().with_error_check(SrcErrorCheck::computed(1.0e-6));
+    let default = contract(&state, &op, &0, options(src.clone(), 1)).unwrap();
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let on_session = contract_on_session(&state, &op, &0, options(src, 1), &mut session).unwrap();
+    let exact = 1.0e-100_f64;
+    for result in [default, on_session] {
+        let values = result.to_dense().unwrap().to_vec::<f64>().unwrap();
+        assert_eq!(values.len(), 1);
+        assert!(
+            (values[0] - exact).abs() <= 1.0e-12 * exact,
+            "{:e} != {exact:e}",
+            values[0]
+        );
+    }
+}
+
+#[test]
 fn computed_check_keeps_an_entry_that_rescaling_would_erase() {
     let (i, o) = (DynIndex::new_dyn(2), DynIndex::new_dyn(1));
     let state = Network::from_tensors(

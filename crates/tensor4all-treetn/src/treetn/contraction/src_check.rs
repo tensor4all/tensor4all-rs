@@ -117,10 +117,14 @@ pub struct SrcErrorCheck {
     /// Largest accepted `||AX - Y|| / ||AX||`. Must be finite and at least
     /// `sqrt(f64::EPSILON)`, about 1.5e-8.
     ///
-    /// This is a bound for the whole result, while
+    /// This is one bound over all sites together, while
     /// [`SrcOptions::rtol`](super::SrcOptions::rtol) controls the stopping test
     /// of each site. The errors of the sites add up, so choose a limit well
     /// above `rtol`; 10 times `rtol` is a reasonable start.
+    ///
+    /// The check runs on the SRC result before the final SVD truncation, so
+    /// this does not bound the error that the final SVD adds to the returned
+    /// network.
     pub max_relative_error: f64,
     /// Where `||AX||` comes from.
     pub image_norm: SrcImageNorm,
