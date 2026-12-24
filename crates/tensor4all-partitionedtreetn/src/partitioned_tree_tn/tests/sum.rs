@@ -388,6 +388,24 @@ fn every_group_is_checked_against_the_limit_before_any_sum_is_built() {
     );
     assert_eq!(refused(on_lanes), ("sum_on_lanes", 5, large));
 
+    // Keys of one term are not summed, so no limit refuses them.
+    let one_term_each = [
+        select(&terms[0], &sites.k, 1),
+        select(&terms[4], &sites.k, 2),
+    ];
+    let no_sum = with_limit(exact, 0);
+    let copied = sum(&one_term_each, &no_sum).unwrap();
+    let copied_on_lanes = PartitionedTreeTN::sum_on_lanes(
+        &one_term_each.iter().collect::<Vec<_>>(),
+        &CENTER,
+        &no_sum,
+        None,
+        &mut lanes(2),
+    )
+    .unwrap();
+    assert_same_sum(&copied, &add_chain(&one_term_each), 0.0);
+    assert_same_sum(&copied_on_lanes, &copied, 0.0);
+
     // The capped seed of an approximate sum is within it.
     let fitted = sum(
         &terms,
