@@ -300,6 +300,213 @@ fn growth_refuses_incompatible_previous_factors() {
     );
 }
 
+/// `tensor` with its first entry replaced by `value`.
+fn with_first_entry(tensor: &IdxTensor, value: f64) -> IdxTensor {
+    let mut values = tensor.dense_host_values::<f64>().unwrap();
+    values[0] = value;
+    IdxTensor::from_dense_compact(tensor.indices().to_vec(), values).unwrap()
+}
+
+/// `factor` with other tensors on the same bond.
+fn with_factors(
+    factor: &FactorizeResult<IdxTensor>,
+    left: IdxTensor,
+    right: IdxTensor,
+) -> FactorizeResult<IdxTensor> {
+    FactorizeResult::new(left, right, factor.bond_index.clone(), None, factor.rank)
+}
+
+#[test]
+fn growth_refuses_non_finite_operands() {
+    let left = [DynIndex::new_dyn(4)];
+    let (tensor, batch) = sketch(&left, columns::<f64>(4, 0..2, 1.0));
+    let first = on_session(None, &tensor, &batch, &left).unwrap();
+    let (tensor, batch) = sketch(&left, columns::<f64>(4, 2..3, 1.0));
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let bad_left = with_first_entry(&first.left, bad);
+        let bad_right = with_first_entry(&first.right, bad);
+        let bad_tensor = with_first_entry(&tensor, bad);
+        for (what, previous, tensor) in [
+            (
+                "left",
+                Some(with_factors(&first, bad_left, first.right.clone())),
+                &tensor,
+            ),
+            (
+                "right",
+                Some(with_factors(&first, first.left.clone(), bad_right)),
+                &tensor,
+            ),
+            ("sketch", Some(first.clone()), &bad_tensor),
+            ("sketch", None, &bad_tensor),
+        ] {
+            let result = on_session(previous.as_ref(), tensor, &batch, &left);
+            assert!(
+                matches!(result, Err(FactorizeError::ComputationError(_))),
+                "{bad} in {what}"
+            );
+        }
+    }
+}
+
+#[test]
+fn growth_accepts_columns_whose_norm_overflows() {
+    let left = [DynIndex::new_dyn(5)];
+    let units = (0..20)
+        .map(|k| if k % 6 == 0 { 1.0 } else { 0.0 })
+        .collect();
+    let (tensor, batch) = sketch::<f64>(&left, units);
+    let first = on_session(None, &tensor, &batch, &left).unwrap();
+    let huge = 1.2e308;
+    let (tensor, batch) = sketch(&left, vec![huge, huge, huge, huge, 0.0]);
+    let grown = on_session(Some(&first), &tensor, &batch, &left).unwrap();
+    assert_eq!(grown.rank, 4);
+    let right = grown.right.dense_host_values::<f64>().unwrap();
+    for value in &right[16..] {
+        assert!((value.abs() / huge - 1.0).abs() < 1e-14, "{value:e}");
+    }
+}
+
+fn growth_from_a_zero_batch<T: Sample + tensor4all_tensorbackend::StorageScalar>() {
+    let left = [DynIndex::new_dyn(6)];
+    let zeros = |columns: usize| vec![T::new(0.0, 0.0); 6 * columns];
+    let mut previous = None;
+    let mut all = Vec::new();
+    for (values, rank) in [
+        (zeros(2), 0),
+        (zeros(1), 0),
+        (columns::<T>(6, 0..3, 1.0), 3),
+        (zeros(1), 3),
+    ] {
+        all.extend_from_slice(&values);
+        let (tensor, batch) = sketch(&left, values);
+        let next = on_session(previous.as_ref(), &tensor, &batch, &left).unwrap();
+        assert_eq!(next.rank, rank);
+        assert_eq!(next.bond_index.dim(), rank);
+        assert_eq!(next.right.indices()[1].dim(), all.len() / 6);
+        if rank > 0 {
+            assert_factorizes(&next, &left, all.clone(), 1.0);
+        }
+        previous = Some(next);
+    }
+}
+
+#[test]
+fn growth_starts_from_an_all_zero_batch() {
+    growth_from_a_zero_batch::<f64>();
+    growth_from_a_zero_batch::<Complex64>();
+}
+
+#[test]
+fn growth_refuses_factors_of_another_scalar_type() {
+    let left = [DynIndex::new_dyn(4)];
+    let (tensor, batch) = sketch(&left, columns::<f64>(4, 0..2, 1.0));
+    let first = on_session(None, &tensor, &batch, &left).unwrap();
+    let complex = |tensor: &IdxTensor| {
+        let values = tensor.dense_host_values::<f64>().unwrap();
+        let values = values.iter().map(|&x| Complex64::new(x, 0.0)).collect();
+        IdxTensor::from_dense_compact(tensor.indices().to_vec(), values).unwrap()
+    };
+    let (complex_left, complex_right) = (complex(&first.left), complex(&first.right));
+    // Inside the old range, so that no new basis column hides a mismatch.
+    let inside = columns::<f64>(4, 0..1, 1.0);
+    let (real_sketch, batch) = sketch(&left, inside);
+    let complex_sketch = complex(&real_sketch);
+    for (what, previous, tensor) in [
+        (
+            "left, real sketch",
+            with_factors(&first, complex_left.clone(), first.right.clone()),
+            &real_sketch,
+        ),
+        (
+            "right, real sketch",
+            with_factors(&first, first.left.clone(), complex_right.clone()),
+            &real_sketch,
+        ),
+        (
+            "left, complex sketch",
+            with_factors(&first, first.left.clone(), complex_right),
+            &complex_sketch,
+        ),
+        (
+            "right, complex sketch",
+            with_factors(&first, complex_left, first.right.clone()),
+            &complex_sketch,
+        ),
+    ] {
+        let result = on_session(Some(&previous), tensor, &batch, &left);
+        let Err(FactorizeError::ComputationError(error)) = result else {
+            panic!("{what}: accepted");
+        };
+        assert!(
+            format!("{error:?}").contains("scalar type"),
+            "{what}: {error:?}"
+        );
+    }
+}
+
+/// An empty batch keeps the previous factors on a session and in a context.
+fn empty_batch_keeps_the_factors<T: Sample + tensor4all_tensorbackend::StorageScalar>() {
+    let rows = DynIndex::new_dyn(4);
+    let left = [rows.clone()];
+    // The right factor of an all-zero sketch over `rows` has no rows itself: a
+    // sketch with zero columns.
+    let (zero, zero_batch) = sketch(&[DynIndex::new_dyn(3)], vec![T::new(0.0, 0.0); 12]);
+    let zero = on_session(None, &zero, &zero_batch, &zero.indices()[..1]).unwrap();
+    let empty_batch = zero.bond_index.clone();
+    let empty = zero
+        .right
+        .replaceind(&zero.right.indices()[1].clone(), &rows)
+        .unwrap();
+    assert_eq!(empty_batch.dim(), 0);
+
+    let (tensor, batch) = sketch(&left, columns::<T>(4, 0..2, 1.0));
+    let first = on_session(None, &tensor, &batch, &left).unwrap();
+    let same = |actual: &IdxTensor, expected: &IdxTensor| {
+        assert_eq!(actual.indices(), expected.indices());
+        assert_eq!(
+            actual.dense_host_values::<T>().unwrap(),
+            expected.dense_host_values::<T>().unwrap()
+        );
+    };
+    let kept = on_session(Some(&first), &empty, &empty_batch, &left).unwrap();
+    assert_eq!(kept.rank, 2);
+    same(&kept.left, &first.left);
+    same(&kept.right, &first.right);
+
+    let context = cpu_context();
+    let kept = IdxTensor::factorize_probe_batch_incremental_in(
+        Some(&first),
+        &empty,
+        &empty_batch,
+        &left,
+        &context,
+    )
+    .unwrap();
+    kept.left.validate_context(&context).unwrap();
+    assert_eq!(
+        kept.left.to_vec::<T>().unwrap(),
+        first.left.dense_host_values::<T>().unwrap()
+    );
+    assert_eq!(
+        kept.right.to_vec::<T>().unwrap(),
+        first.right.dense_host_values::<T>().unwrap()
+    );
+
+    // Nothing to keep, and rows that are not those of the previous factors.
+    assert!(on_session(None, &empty, &empty_batch, &left).is_err());
+    let other = [DynIndex::new_dyn(4)];
+    let moved = empty.replaceind(&rows, &other[0]).unwrap();
+    assert!(on_session(Some(&first), &moved, &empty_batch, &other).is_err());
+    assert!(on_session(Some(&first), &moved, &empty_batch, &left).is_err());
+}
+
+#[test]
+fn growth_by_an_empty_batch_keeps_the_previous_factors() {
+    empty_batch_keeps_the_factors::<f64>();
+    empty_batch_keeps_the_factors::<Complex64>();
+}
+
 #[test]
 fn explicit_cpu_context_appends_like_a_session() {
     let context = cpu_context();

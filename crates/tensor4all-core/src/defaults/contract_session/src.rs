@@ -77,15 +77,18 @@ pub fn concatenate_along_index_on_session(
 /// this function returns it. The result extends that basis: its leading columns
 /// are the previous left factor, and only the part of the new columns outside
 /// its range is factorized, by rank-revealing QR. The right factor is in the
-/// original probe-column order.
+/// original probe-column order. An all-zero sketch gives factors of rank 0,
+/// which are a valid `previous`. A `batch` with zero columns returns the factors
+/// of `previous`.
 ///
 /// # Errors
 /// Returns [`FactorizeError::UnsupportedStorage`] if `sketch` has a scalar type
 /// other than `f64` or `Complex64`. [`FactorizeError::ComputationError`]
-/// carries the cause if `batch` has zero columns, the sketch axes or previous
-/// factors do not match the requested layout, the row dimension overflows,
-/// an operand cannot be read as a dense host tensor, or `previous` and `sketch`
-/// have different scalar types. It also covers session or QR failures.
+/// carries the cause if `batch` has zero columns and there is no `previous`,
+/// the sketch axes or previous factors do not match the requested layout, the
+/// row dimension overflows, an operand cannot be read as a dense host tensor or
+/// has a NaN or infinite entry, or a factor of `previous` and `sketch` have
+/// different scalar types. It also covers session or QR failures.
 ///
 /// # Examples
 /// ```
@@ -128,12 +131,10 @@ fn factorize_src_batch(
     const OP: &str = "factorize_src_batch_on_session";
     fn matrix(
         session: &mut Session<'_>,
-        tensor: &IdxTensor,
-        indices: &[DynIndex],
+        ordered: &IdxTensor,
         rows: usize,
         columns: usize,
     ) -> Result<Tensor> {
-        let ordered = permute_indices_on_session(session, tensor, indices)?;
         let value = materialize_on_session(OP, session, ordered.session_dense_operand(OP)?)?;
         Ok(session.reshape(&value, &[rows, columns])?)
     }
@@ -141,42 +142,53 @@ fn factorize_src_batch(
         .iter()
         .try_fold(1usize, |n, index| n.checked_mul(index.dim()))
         .ok_or_else(|| anyhow!("SRC sketch row dimension overflows"))?;
-    ensure!(
-        batch.dim() != 0,
-        "incremental SRC factorization requires at least one column"
-    );
     let with_last = |last: &DynIndex| {
         let mut order = left.to_vec();
         order.push(last.clone());
         order
     };
-    let appended = matrix(session, sketch, &with_last(batch), rows, batch.dim())?;
-    let (q, right) = if let Some(previous) = previous {
+    // Layouts and scalar types first: every operand is read only after all passed.
+    let appended = permute_indices_on_session(session, sketch, &with_last(batch))?;
+    let factors = if let Some(previous) = previous {
+        for (name, factor) in [("left", &previous.left), ("right", &previous.right)] {
+            ensure!(
+                (factor.is_f64(), factor.is_c64()) == (sketch.is_f64(), sketch.is_c64()),
+                "previous SRC {name} factor and the sketch have different scalar types"
+            );
+        }
         let cap = &previous.bond_index;
         let previous_batch = previous
             .right
             .indices()
             .last()
             .ok_or_else(|| anyhow!("previous SRC factor has no batch index"))?;
-        let q = matrix(session, &previous.left, &with_last(cap), rows, cap.dim())?;
-        let r = matrix(
-            session,
-            &previous.right,
-            &[cap.clone(), previous_batch.clone()],
-            cap.dim(),
-            previous_batch.dim(),
-        )?;
-        if sketch.is_c64() {
-            append_src_block::<Complex64>(session, q, &r, &appended)?
-        } else {
-            append_src_block::<f64>(session, q, &r, &appended)?
+        let right_order = [cap.clone(), previous_batch.clone()];
+        let q = permute_indices_on_session(session, &previous.left, &with_last(cap))?;
+        let r = permute_indices_on_session(session, &previous.right, &right_order)?;
+        ensure!(
+            cap.dim() <= rows,
+            "previous SRC basis has {} columns for {rows} rows",
+            cap.dim()
+        );
+        if batch.dim() == 0 {
+            return Ok(previous.clone());
         }
+        Some((
+            matrix(session, &q, rows, cap.dim())?,
+            matrix(session, &r, cap.dim(), previous_batch.dim())?,
+        ))
     } else {
-        let options = RankRevealingQrOptions::default().rtol(src_rank_tolerance(rows, batch.dim()));
-        let (q, _) = pivoted_basis(session, &appended, options)?;
-        // Q^H A is the right factor in the original column order.
-        let right = adjoint_product(session, &q, &appended)?;
-        (q, right)
+        ensure!(
+            batch.dim() != 0,
+            "incremental SRC factorization requires at least one column"
+        );
+        None
+    };
+    let appended = matrix(session, &appended, rows, batch.dim())?;
+    let (q, right) = if sketch.is_c64() {
+        grow_factors::<Complex64>(session, factors, &appended)?
+    } else {
+        grow_factors::<f64>(session, factors, &appended)?
     };
     let (rank, width) = (q.shape()[1], right.shape()[1]);
     let cap = DynIndex::new_bond(rank)?;
@@ -188,6 +200,34 @@ fn factorize_src_batch(
     Ok(FactorizeResult::new(left, right, cap, None, rank))
 }
 
+/// Factors of the sketch `[q r, block]`, or of `block` alone without `previous`.
+fn grow_factors<T>(
+    session: &mut Session<'_>,
+    previous: Option<(Tensor, Tensor)>,
+    block: &Tensor,
+) -> Result<(Tensor, Tensor)>
+where
+    T: tenferro::TensorScalar + ComplexFloat<Real = f64>,
+{
+    let old_width = match previous {
+        Some((q, r)) if q.shape()[1] > 0 => return append_src_block::<T>(session, q, &r, block),
+        // Every column so far is zero.
+        Some((_, r)) => r.shape()[1],
+        None => 0,
+    };
+    let (rows, width) = (block.shape()[0], old_width + block.shape()[1]);
+    let options = RankRevealingQrOptions::default().rtol(src_rank_tolerance(rows, width));
+    let (q, rank) = pivoted_basis(session, block, options)?;
+    // Q^H A is the right factor in the original column order.
+    let coefficients = adjoint_product(session, &q, block)?;
+    if old_width == 0 {
+        return Ok((q, coefficients));
+    }
+    let mut right = vec![<T as num_traits::Zero>::zero(); rank * old_width];
+    right.extend_from_slice(coefficients.as_slice::<T>()?);
+    Ok((q, Tensor::from_vec_col_major(vec![rank, width], right)?))
+}
+
 /// Append `block` to the sketch `q * r` without factorizing the old columns again.
 ///
 /// Returns `[q, q_new]` and `[r, q^H block; 0, q_new^H block]`. `q_new` spans the
@@ -197,7 +237,8 @@ fn factorize_src_batch(
 /// rows, `p` old and `b` new columns this costs `O(m b (p + b))`.
 ///
 /// The rank threshold is the one of a pivoted QR of the whole sketch, whose
-/// leading pivot is the largest column norm of the sketch.
+/// leading pivot is the largest column norm of the sketch. `q` has at least one
+/// column.
 fn append_src_block<T>(
     session: &mut Session<'_>,
     q: Tensor,
@@ -208,14 +249,15 @@ where
     T: tenferro::TensorScalar + ComplexFloat<Real = f64>,
 {
     let (rows, old_rank, old_width) = (q.shape()[0], q.shape()[1], r.shape()[1]);
-    ensure!(
-        (1..=rows).contains(&old_rank),
-        "previous SRC basis has {old_rank} columns for {rows} rows"
-    );
     let width = old_width + block.shape()[1];
+    ensure!(
+        q.as_slice::<T>()?.iter().all(|value| value.is_finite()),
+        "previous SRC basis has a non-finite entry"
+    );
+    let tolerance = src_rank_tolerance(rows, width);
     // Q is an isometry, so the columns of R have the norms of the old columns.
-    let largest = largest_column_norm::<T>(r)?.max(largest_column_norm::<T>(block)?);
-    let threshold = src_rank_tolerance(rows, width) * largest;
+    let threshold =
+        scaled_column_norm::<T>(r, tolerance)?.max(scaled_column_norm::<T>(block, tolerance)?);
 
     let remainder = project_out::<T>(session, &q, block)?;
     let options = RankRevealingQrOptions::default().atol(threshold);
@@ -300,27 +342,34 @@ where
     Ok(Tensor::from_vec_col_major(x.shape().to_vec(), outside)?)
 }
 
-/// Largest Euclidean column norm, scaled so that squares neither overflow nor
-/// underflow.
-fn largest_column_norm<T>(matrix: &Tensor) -> Result<f64>
+/// `factor` times the largest Euclidean column norm, or an error for a
+/// non-finite entry. The norm itself may exceed the range of `f64`.
+fn scaled_column_norm<T>(matrix: &Tensor, factor: f64) -> Result<f64>
 where
     T: tenferro::TensorScalar + ComplexFloat<Real = f64>,
 {
     let values = matrix.as_slice::<T>()?;
-    let scale = values.iter().map(|value| value.abs()).fold(0.0, f64::max);
-    if scale == 0.0 || !scale.is_finite() {
-        return Ok(scale);
+    // `f64::max` drops a NaN, so look at the entries themselves.
+    ensure!(
+        values.iter().all(|value| value.is_finite()),
+        "SRC sketch has a non-finite entry"
+    );
+    // The larger component, because `abs` of a huge complex entry overflows.
+    let size = |value: &T| value.re().abs().max(value.im().abs());
+    let scale = values.iter().map(size).fold(0.0, f64::max);
+    if scale == 0.0 {
+        return Ok(0.0);
     }
     let largest = values
         .chunks_exact(matrix.shape()[0])
         .map(|column| {
             column
                 .iter()
-                .map(|value| (value.abs() / scale).powi(2))
+                .map(|value| (value.re() / scale).powi(2) + (value.im() / scale).powi(2))
                 .sum::<f64>()
         })
         .fold(0.0, f64::max);
-    Ok(scale * largest.sqrt())
+    Ok(factor * scale * largest.sqrt())
 }
 
 pub(crate) fn src_rank_tolerance(rows: usize, width: usize) -> f64 {
