@@ -49,6 +49,8 @@
 //!   entries add without cancellation for a real exponent. For a stiff step the
 //!   spectral formula is used; its noise tends to enlarge the estimate.
 
+use std::cell::OnceCell;
+
 use num_complex::Complex64;
 use tensor4all_tensorbackend::{HermitianEigenError, Matrix};
 
@@ -87,6 +89,8 @@ pub(super) struct ProjectedExponential<'a> {
     eigenvalues: Vec<f64>,
     /// First and last row of the eigenvector matrix.
     ends: Vec<Vec<f64>>,
+    /// Eigenvalues and all rows, computed for the first accepted step.
+    full: OnceCell<(Vec<f64>, Vec<Vec<f64>>)>,
     diagonal: &'a [f64],
     subdiagonal: &'a [f64],
 }
@@ -161,6 +165,7 @@ impl<'a> ProjectedExponential<'a> {
         Ok(Self {
             eigenvalues,
             ends,
+            full: OnceCell::new(),
             diagonal,
             subdiagonal,
         })
@@ -182,7 +187,8 @@ impl<'a> ProjectedExponential<'a> {
     }
 
     /// Full decomposition by the backend, for matrices on which the QL method
-    /// fails, such as nonfinite ones. It reports what is wrong with them.
+    /// fails. For a nonfinite matrix the backend returns an error or nonfinite
+    /// values, and the step search accepts no step with the latter.
     fn decompose(
         diagonal: &[f64],
         subdiagonal: &[f64],
@@ -205,8 +211,14 @@ impl<'a> ProjectedExponential<'a> {
         &self,
         exponent: Complex64,
     ) -> Result<Vec<Complex64>, HermitianEigenError> {
-        let all: Vec<usize> = (0..self.diagonal.len()).collect();
-        let (values, rows) = Self::eigen_rows(self.diagonal, self.subdiagonal, &all)?;
+        let (values, rows) = match self.full.get() {
+            Some(full) => full,
+            None => {
+                let all: Vec<usize> = (0..self.diagonal.len()).collect();
+                let full = Self::eigen_rows(self.diagonal, self.subdiagonal, &all)?;
+                self.full.get_or_init(|| full)
+            }
+        };
         let weights: Vec<Complex64> = values
             .iter()
             .zip(&rows[0])
@@ -533,7 +545,7 @@ fn tridiagonal_eigen_rows(
     for l in 0..n {
         for sweep in 0.. {
             let m = (l..n - 1)
-                .find(|&m| e[m].abs() <= f64::EPSILON * (d[m].abs() + d[m + 1].abs()))
+                .find(|&m| e[m].abs() <= f64::EPSILON * d[m].abs() + f64::EPSILON * d[m + 1].abs())
                 .unwrap_or(n - 1);
             if m == l {
                 break;

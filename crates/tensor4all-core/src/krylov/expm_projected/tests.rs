@@ -211,9 +211,7 @@ fn ritz_ends_match_the_full_decomposition() {
             let (reference, vectors) =
                 ProjectedExponential::decompose(&diagonal, &subdiagonal).unwrap();
             // Compare spectral functions: they do not depend on order or sign.
-            let mut sorted = values.clone();
-            sorted.sort_by(f64::total_cmp);
-            for (a, b) in sorted.iter().zip(&reference) {
+            for (a, b) in values.iter().zip(&reference) {
                 assert!((a - b).abs() <= 1.0e-13 * scale * n as f64);
             }
             for t in [0.3, 2.0] {
@@ -224,6 +222,26 @@ fn ritz_ends_match_the_full_decomposition() {
                 let actual = sum(&values, &|j| ends[0][j] * ends[1][j]);
                 let expected = sum(&reference, &|j| vectors[[0, j]] * vectors[[n - 1, j]]);
                 assert!((actual - expected).abs() < 1.0e-13 * n as f64, "n={n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_nonfinite_projection_uses_the_backend_and_accepts_no_step() {
+    for value in [f64::NAN, f64::INFINITY] {
+        let (diagonal, subdiagonal) = ([1.0, value], [0.5]);
+        assert!(tridiagonal_eigen_rows(&diagonal, &subdiagonal, &[0, 1]).is_none());
+        let Ok(projection) = ProjectedExponential::new(&diagonal, &subdiagonal) else {
+            continue;
+        };
+        // Also in an invariant subspace, where the residual is zero.
+        for residual_norm in [0.0, 1.0] {
+            for exponent in [Complex64::new(1.0, 0.0), Complex64::new(0.0, -1.0)] {
+                let full = projection.full_step(exponent, residual_norm, 1.0, 1.0);
+                assert!(!matches!(full, Ok(Some(_))));
+                let longest = projection.longest_step(exponent, residual_norm, 1.0, 1.0);
+                assert!(!matches!(longest, Ok(Some(_))));
             }
         }
     }
