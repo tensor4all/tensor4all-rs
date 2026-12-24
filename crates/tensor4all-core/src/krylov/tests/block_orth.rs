@@ -14,7 +14,7 @@ fn fresh_cpu_context() -> ExecutionContext {
 }
 
 /// Build a deterministic dense Hermitian matrix `H` of size `n x n` (column-major).
-fn random_hermitian_c64(n: usize, seed: u64) -> Vec<Complex64> {
+pub(super) fn random_hermitian_c64(n: usize, seed: u64) -> Vec<Complex64> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut mat = vec![Complex64::new(0.0, 0.0); n * n];
     for c in 0..n {
@@ -32,7 +32,7 @@ fn random_hermitian_c64(n: usize, seed: u64) -> Vec<Complex64> {
 }
 
 /// Build a deterministic dense real symmetric matrix `H` of size `n x n` (column-major).
-fn random_symmetric_f64(n: usize, seed: u64) -> Vec<f64> {
+pub(super) fn random_symmetric_f64(n: usize, seed: u64) -> Vec<f64> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut mat = vec![0.0_f64; n * n];
     for c in 0..n {
@@ -48,7 +48,7 @@ fn random_symmetric_f64(n: usize, seed: u64) -> Vec<f64> {
 
 /// Dense reference for `exp(exponent * H) * v` computed once via eigendecomposition
 /// of `H` (column-major `n x n` Hermitian matrix).
-fn dense_reference_expm_c64(
+pub(super) fn dense_reference_expm_c64(
     h_col_major: &[Complex64],
     n: usize,
     exponent: Complex64,
