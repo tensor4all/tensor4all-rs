@@ -373,3 +373,63 @@ fn rooted_src_session_preserves_missing_center_error_precedence() {
         assert_eq!(format!("{actual:#}"), format!("{expected:#}"));
     }
 }
+
+/// The first site has no output leg and both operands are diagonal there, so
+/// the cached prefix is a structured tensor. A request that is not one segment
+/// must still get its columns (#1883).
+#[test]
+fn chain_src_session_splits_a_structured_prefix_segment() {
+    for complex in [false, true] {
+        let mut rng = ChaCha8Rng::seed_from_u64(31);
+        let shared = [4, 6, 6].map(DynIndex::new_dyn);
+        let output = [6, 6].map(DynIndex::new_dyn);
+        let mut network = |with_output: bool| {
+            let bonds = [4, 4].map(DynIndex::new_dyn);
+            let mut dense = |mut legs: Vec<DynIndex>, site: usize| {
+                if with_output {
+                    legs.push(output[site - 1].clone());
+                }
+                let len = legs.iter().map(IndexLike::dim).product();
+                let values: Vec<f64> = (0..len).map(|_| rng.random_range(-1.0..1.0)).collect();
+                if complex {
+                    let values = values.into_iter().map(|v| Complex64::new(v, v.cos()));
+                    IdxTensor::from_dense(legs, values.collect()).unwrap()
+                } else {
+                    IdxTensor::from_dense(legs, values).unwrap()
+                }
+            };
+            let last = dense(vec![bonds[1].clone(), shared[2].clone()], 2);
+            let middle = dense(
+                vec![bonds[0].clone(), shared[1].clone(), bonds[1].clone()],
+                1,
+            );
+            let legs = vec![shared[0].clone(), bonds[0].clone()];
+            let values = [1.0, -0.5, 2.0, 0.25];
+            let first = if complex {
+                IdxTensor::from_diag(legs, values.map(|v| Complex64::new(v, -v)).to_vec())
+            } else {
+                IdxTensor::from_diag(legs, values.to_vec())
+            };
+            TreeTN::from_tensors(vec![first.unwrap(), middle, last], vec![0, 1, 2]).unwrap()
+        };
+        let (a, b) = (network(true), network(false));
+        let exact = a.contract_naive(&b).unwrap();
+        // One segment holds the request in part; or it spans several.
+        for (min_rank, increment) in [(4, 5), (5, 2)] {
+            let options = ContractionOptions::src()
+                .with_max_bond_dim(6)
+                .with_src_options(
+                    SrcOptions::adaptive(1e-10, 6)
+                        .with_min_rank(min_rank)
+                        .with_rank_increment(increment)
+                        .with_final_svd(false)
+                        .with_seed(3),
+                );
+            let mut engine = CpuEngine::serial();
+            let result =
+                contract_on_session(&a, &b, &0, options, &mut Session::new(&mut engine)).unwrap();
+            let error = max_difference(&result.to_dense().unwrap(), &exact);
+            assert!(error < 1e-10 * exact.maxabs().unwrap(), "{error:e}");
+        }
+    }
+}

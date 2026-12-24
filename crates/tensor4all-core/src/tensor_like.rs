@@ -2741,6 +2741,76 @@ pub trait TensorConstructionLike: TensorContractionLike {
         Self::contract(&[self, &onehot])
     }
 
+    /// Select positions along one index and replace it with a new index.
+    ///
+    /// The retained-axis counterpart of [`Self::select_indices`]: the axis stays
+    /// where it is, carries `target_index`, and holds the listed positions in
+    /// order. Use it to take several columns of a batch in one operation.
+    ///
+    /// The default selects and stacks one position at a time. A type that can
+    /// copy the positions together should override it.
+    ///
+    /// # Arguments
+    /// * `source_index` - Index of this tensor to select along.
+    /// * `target_index` - New index; its dimension is `positions.len()`.
+    /// * `positions` - Coordinates along `source_index`; repeats are allowed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` when `target_index` does not have dimension
+    /// `positions.len()` (a dimension mismatch), when `source_index` is missing
+    /// from this tensor, when a position is out of range (an out of bounds
+    /// failure), or when the underlying selection or stacking reports a
+    /// failure. The default also refuses an empty list of positions.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorConstructionLike};
+    ///
+    /// let row = DynIndex::new_dyn(2);
+    /// let batch = DynIndex::new_dyn(3);
+    /// let tensor = IdxTensor::from_dense(
+    ///     vec![row.clone(), batch.clone()],
+    ///     vec![1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0],
+    /// ).unwrap();
+    /// let tail = DynIndex::new_dyn(2);
+    /// let result = <IdxTensor as TensorConstructionLike>::index_select(
+    ///     &tensor, &batch, tail.clone(), &[1, 2],
+    /// ).unwrap();
+    /// assert_eq!(result.indices(), &[row, tail]);
+    /// assert_eq!(result.to_vec::<f64>().unwrap(), vec![3.0, 4.0, 5.0, 6.0]);
+    /// ```
+    fn index_select(
+        &self,
+        source_index: &<Self as TensorIndex>::Index,
+        target_index: <Self as TensorIndex>::Index,
+        positions: &[usize],
+    ) -> std::result::Result<Self, Self::Error>
+    where
+        Self: TensorVectorSpace,
+    {
+        if target_index.dim() != positions.len() {
+            return Err(anyhow::anyhow!(
+                "index_select: target index dim {} does not match position count {}",
+                target_index.dim(),
+                positions.len()
+            )
+            .into());
+        }
+        let axis = self
+            .external_indices()
+            .iter()
+            .position(|index| index == source_index)
+            .ok_or_else(|| anyhow::anyhow!("index_select: source index is not present"))?;
+        let slices = positions
+            .iter()
+            .map(|&position| self.select_indices(std::slice::from_ref(source_index), &[position]))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let slice_refs = slices.iter().collect::<Vec<_>>();
+        Self::stack_along_new_index(&slice_refs, target_index, axis as isize)
+    }
+
     /// Create a one-hot tensor with value 1.0 at the specified index positions.
     ///
     /// # Errors
