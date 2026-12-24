@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, ensure, Result};
 use num_complex::{Complex64, ComplexFloat};
-use tenferro::{Tensor, TensorRead};
+use tenferro::{DType, Tensor, TensorRead};
 use tenferro_linalg::{LinalgOps, RankRevealingQrOptions};
 use tenferro_tensor::SliceConfig;
 use tensor4all_tensorbackend::{
@@ -10,10 +10,14 @@ use tensor4all_tensorbackend::{
 };
 
 use super::{
-    dense_values_on_session, materialize_on_session, permute_indices_on_session, read_operand,
-    session_error, with_dense_payload_on_session,
+    contiguous_input, dense_values_on_session, materialize_on_session, permute_indices_on_session,
+    read_operand, session_error, with_dense_payload_on_session,
 };
-use crate::{DynIndex, FactorizeError, FactorizeResult, IdxTensor, IdxTensorError, IndexLike};
+use crate::tensor_like::{BasisValues, SessionBasis};
+use crate::{
+    DynIndex, FactorizeError, FactorizeResult, IdxTensor, IdxTensorError, IndexLike,
+    ProbeBatchGrowth, TensorFactorizationLike,
+};
 
 /// Concatenate host tensors along corresponding indices on `session`.
 ///
@@ -125,106 +129,341 @@ pub fn factorize_src_batch_on_session(
     batch: &DynIndex,
     left: &[DynIndex],
 ) -> std::result::Result<FactorizeResult<IdxTensor>, FactorizeError> {
-    if !(sketch.is_f64() || sketch.is_c64()) {
-        return Err(FactorizeError::UnsupportedStorage(
-            "incremental SRC factorization currently supports f64 and Complex64 tensors",
-        ));
-    }
-    factorize_src_batch(session, previous, sketch, batch, left)
-        .map_err(FactorizeError::ComputationError)
+    ensure_supported(sketch)?;
+    let mut step = || {
+        let factors = match previous {
+            Some(previous) => {
+                let cap = &previous.bond_index;
+                let q = read_basis(session, &previous.left, cap, left)?;
+                Some((q, &previous.right, cap))
+            }
+            None => None,
+        };
+        match (
+            append_batch(session, factors, sketch, batch, left)?,
+            previous,
+        ) {
+            ((q, Some(right)), _) => Ok(IdxTensor::finish_probe_batch(
+                deferred_growth(q, right, left)?,
+                left,
+            )?),
+            // Nothing was appended.
+            ((_, None), Some(previous)) => Ok(previous.clone()),
+            ((_, None), None) => Err(no_columns()),
+        }
+    };
+    step().map_err(FactorizeError::ComputationError)
 }
 
-fn factorize_src_batch(
+/// Grow an adaptive SRC factorization by a batch of probe columns on `session`,
+/// taking over the previous growth value.
+///
+/// The factorization is the one of [`factorize_src_batch_on_session`], which
+/// returns a complete left factor and therefore copies it in every step. This
+/// function keeps the left factor in one buffer inside the growth value and
+/// appends the new columns there. Use it for a loop over many batches that needs
+/// only [`ProbeBatchGrowth::right`] between steps, and call
+/// [`TensorFactorizationLike::finish_probe_batch`] after the last one.
+///
+/// `left` gives the sketch rows in order and `batch` labels the appended
+/// columns. The left factor of a `previous` from another growth route, or grown
+/// with another order of `left`, is copied once. A `batch` with zero columns
+/// returns the factors of `previous`.
+///
+/// # Errors
+/// The errors of [`factorize_src_batch_on_session`]. A failed step also consumes
+/// `previous`.
+///
+/// # Examples
+/// ```
+/// use tensor4all_core::{contract_pair_on_session, grow_src_batch_on_session, DynIndex, IdxTensor, PairwiseContractionOptions, TensorFactorizationLike};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
+/// let rows = [DynIndex::new_dyn(2)];
+/// let mut engine = CpuEngine::serial();
+/// let mut session = Session::new(&mut engine);
+/// let mut growth = None;
+/// for column in [vec![2.0_f64, 0.0], vec![0.0, 3.0]] {
+///     let batch = DynIndex::new_dyn(1);
+///     let sketch = IdxTensor::from_dense(vec![rows[0].clone(), batch.clone()], column)?;
+///     growth = Some(grow_src_batch_on_session(&mut session, growth, &sketch, &batch, &rows)?);
+/// }
+/// let qr = IdxTensor::finish_probe_batch(growth.unwrap(), &rows)?;
+/// assert_eq!(qr.rank, 2);
+/// let product = contract_pair_on_session(&mut session, &qr.left, &qr.right, PairwiseContractionOptions::new())?;
+/// let values = product.dense_host_values::<f64>()?;
+/// assert!(values.iter().zip([2.0, 0.0, 0.0, 3.0]).all(|(a, b)| (a - b).abs() < 1e-14));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn grow_src_batch_on_session(
     session: &mut Session<'_>,
-    previous: Option<&FactorizeResult<IdxTensor>>,
+    previous: Option<ProbeBatchGrowth<IdxTensor>>,
     sketch: &IdxTensor,
     batch: &DynIndex,
     left: &[DynIndex],
-) -> Result<FactorizeResult<IdxTensor>> {
-    const OP: &str = "factorize_src_batch_on_session";
-    fn matrix(
-        session: &mut Session<'_>,
-        name: &str,
-        ordered: &IdxTensor,
-        rows: usize,
-        columns: usize,
-    ) -> Result<Tensor> {
-        let value = materialize_on_session(OP, session, ordered.session_dense_operand(OP)?)?;
-        let finite = if ordered.is_c64() {
-            all_finite::<Complex64>(&value)?
-        } else {
-            all_finite::<f64>(&value)?
+) -> std::result::Result<ProbeBatchGrowth<IdxTensor>, FactorizeError> {
+    ensure_supported(sketch)?;
+    let step = || {
+        let (previous, q) = match previous {
+            Some(previous) => {
+                let (previous, q) = take_basis(session, previous, left)?;
+                (Some(previous), Some(q))
+            }
+            None => (None, None),
         };
-        ensure!(finite, "{name} has a NaN or infinite entry");
-        Ok(session.reshape(&value, &[rows, columns])?)
-    }
-    let rows = left
-        .iter()
-        .try_fold(1usize, |n, index| n.checked_mul(index.dim()))
-        .ok_or_else(|| anyhow!("SRC sketch row dimension overflows"))?;
-    let with_last = |last: &DynIndex| {
-        let mut order = left.to_vec();
-        order.push(last.clone());
-        order
-    };
-    ensure!(
-        batch.dim() != 0 || previous.is_some(),
-        "incremental SRC factorization requires at least one column"
-    );
-    // Layouts and scalar types first: every operand is read only after all passed.
-    let appended = permute_indices_on_session(session, sketch, &with_last(batch))?;
-    let factors = if let Some(previous) = previous {
-        for (name, factor) in [("left", &previous.left), ("right", &previous.right)] {
-            ensure!(
-                (factor.is_f64(), factor.is_c64()) == (sketch.is_f64(), sketch.is_c64()),
-                "previous SRC {name} factor and the sketch have different scalar types"
-            );
+        let factors = previous
+            .as_ref()
+            .zip(q)
+            .map(|(previous, q)| (q, &previous.right, &previous.bond_index));
+        match (
+            append_batch(session, factors, sketch, batch, left)?,
+            previous,
+        ) {
+            ((q, Some(right)), _) => deferred_growth(q, right, left),
+            ((q, None), Some(previous)) => Ok(previous.with_session_basis(session_basis(q, left)?)),
+            ((_, None), None) => Err(no_columns()),
         }
-        let cap = &previous.bond_index;
-        let previous_batch = previous
-            .right
-            .indices()
-            .last()
-            .ok_or_else(|| anyhow!("previous SRC factor has no batch index"))?;
-        let right_order = [cap.clone(), previous_batch.clone()];
-        let q = permute_indices_on_session(session, &previous.left, &with_last(cap))?;
-        let r = permute_indices_on_session(session, &previous.right, &right_order)?;
-        ensure!(
-            cap.dim() <= rows,
-            "previous SRC basis has {} columns for {rows} rows",
-            cap.dim()
-        );
-        let q = matrix(session, "previous SRC left factor", &q, rows, cap.dim())?;
-        let columns = previous_batch.dim();
-        let r = matrix(session, "previous SRC right factor", &r, cap.dim(), columns)?;
-        Some((q, r))
-    } else {
-        None
     };
-    let appended = matrix(session, "SRC sketch", &appended, rows, batch.dim())?;
-    if let (Some(previous), 0) = (previous, batch.dim()) {
-        // Nothing to append; the operands passed the checks of every other batch.
-        return Ok(previous.clone());
+    step().map_err(FactorizeError::ComputationError)
+}
+
+const APPEND: &str = "factorize_src_batch_on_session";
+
+fn ensure_supported(sketch: &IdxTensor) -> std::result::Result<(), FactorizeError> {
+    if sketch.is_f64() || sketch.is_c64() {
+        return Ok(());
     }
-    let (q, right) = if sketch.is_c64() {
-        grow_factors::<Complex64>(session, factors, &appended)?
+    Err(FactorizeError::UnsupportedStorage(
+        "incremental SRC factorization currently supports f64 and Complex64 tensors",
+    ))
+}
+
+fn no_columns() -> anyhow::Error {
+    anyhow!("incremental SRC factorization requires at least one column")
+}
+
+/// `left` followed by `last`, the axis order of a sketch and of its left factor.
+fn with_last(left: &[DynIndex], last: &DynIndex) -> Vec<DynIndex> {
+    let mut order = left.to_vec();
+    order.push(last.clone());
+    order
+}
+
+fn row_count(left: &[DynIndex]) -> Result<usize> {
+    left.iter()
+        .try_fold(1usize, |n, index| n.checked_mul(index.dim()))
+        .ok_or_else(|| anyhow!("SRC sketch row dimension overflows"))
+}
+
+/// Move the values of `tensor` into a tensor of another shape, without a copy.
+fn into_shape<T: tenferro::TensorScalar>(tensor: Tensor, shape: Vec<usize>) -> Result<Tensor> {
+    Ok(Tensor::from_vec_col_major(
+        shape,
+        into_values::<T>(tensor)?,
+    )?)
+}
+
+fn into_values<T: tenferro::TensorScalar>(tensor: Tensor) -> Result<Vec<T>> {
+    match tensor.into_vec_col_major::<T>() {
+        Ok((_, values)) => Ok(values),
+        Err(failure) => Err(failure.into_parts().1.into()),
+    }
+}
+
+/// Copy a tensor whose last axis labels the columns into a finite matrix.
+fn read_matrix(
+    session: &mut Session<'_>,
+    name: &str,
+    ordered: &IdxTensor,
+    rows: usize,
+    columns: usize,
+) -> Result<Tensor> {
+    fn finite_matrix<T>(value: Tensor, name: &str, shape: Vec<usize>) -> Result<Tensor>
+    where
+        T: tenferro::TensorScalar + ComplexFloat<Real = f64>,
+    {
+        ensure_finite(value.as_slice::<T>()?, name)?;
+        into_shape::<T>(value, shape)
+    }
+    let value = materialize_on_session(APPEND, session, ordered.session_dense_operand(APPEND)?)?;
+    let shape = vec![rows, columns];
+    if ordered.is_c64() {
+        finite_matrix::<Complex64>(value, name, shape)
     } else {
-        grow_factors::<f64>(session, factors, &appended)?
+        finite_matrix::<f64>(value, name, shape)
+    }
+}
+
+/// Copy the left factor of a previous step into a matrix.
+fn read_basis(
+    session: &mut Session<'_>,
+    factor: &IdxTensor,
+    cap: &DynIndex,
+    left: &[DynIndex],
+) -> Result<Tensor> {
+    ensure!(
+        factor.is_f64() || factor.is_c64(),
+        "previous SRC left factor and the sketch have different scalar types"
+    );
+    let rows = row_count(left)?;
+    let ordered = permute_indices_on_session(session, factor, &with_last(left, cap))?;
+    ensure!(
+        cap.dim() <= rows,
+        "previous SRC basis has {} columns for {rows} rows",
+        cap.dim()
+    );
+    read_matrix(
+        session,
+        "previous SRC left factor",
+        &ordered,
+        rows,
+        cap.dim(),
+    )
+}
+
+/// Split the left factor off `growth` as a matrix with the rows `left`.
+fn take_basis(
+    session: &mut Session<'_>,
+    growth: ProbeBatchGrowth<IdxTensor>,
+    left: &[DynIndex],
+) -> Result<(ProbeBatchGrowth<IdxTensor>, Tensor)> {
+    let growth = match growth.take_session_basis() {
+        (growth, Some(basis)) if basis.left == left => {
+            let q = basis_tensor(basis.q, vec![row_count(left)?, growth.bond_index.dim()])?;
+            return Ok((growth, q));
+        }
+        (growth, Some(basis)) => growth.with_session_basis(basis),
+        (growth, None) => growth,
     };
+    let factors = IdxTensor::finish_probe_batch(growth, left)?;
+    let q = read_basis(session, &factors.left, &factors.bond_index, left)?;
+    Ok((ProbeBatchGrowth::from_factorization(factors), q))
+}
+
+/// A growth value that keeps `q` as its buffer.
+fn deferred_growth(
+    q: Tensor,
+    right: Tensor,
+    left: &[DynIndex],
+) -> Result<ProbeBatchGrowth<IdxTensor>> {
     let (rank, width) = (q.shape()[1], right.shape()[1]);
     let cap = DynIndex::new_bond(rank)?;
     let batch = DynIndex::new_link(width)?;
-    let indices = with_last(&cap);
-    let dims = indices.iter().map(IndexLike::dim).collect::<Vec<_>>();
-    let left = IdxTensor::publish_dense_session_result_owned(indices, session.reshape(&q, &dims)?)?;
     let right = IdxTensor::publish_dense_session_result_owned(vec![cap.clone(), batch], right)?;
-    Ok(FactorizeResult::new(left, right, cap, None, rank))
+    let basis = session_basis(q, left)?;
+    Ok(ProbeBatchGrowth::on_session(right, cap, rank, basis))
+}
+
+/// Move the matrix `q` into the buffer of a growth value.
+fn session_basis(q: Tensor, left: &[DynIndex]) -> Result<SessionBasis> {
+    let q = if q.dtype() == DType::C64 {
+        BasisValues::C64(into_values(q)?)
+    } else {
+        BasisValues::F64(into_values(q)?)
+    };
+    let left = left.to_vec();
+    Ok(SessionBasis { q, left })
+}
+
+/// Move the buffer of a growth value into a tensor.
+fn basis_tensor(values: BasisValues, shape: Vec<usize>) -> Result<Tensor> {
+    Ok(match values {
+        BasisValues::F64(values) => Tensor::from_vec_col_major(shape, values)?,
+        BasisValues::C64(values) => Tensor::from_vec_col_major(shape, values)?,
+    })
+}
+
+/// Publish the left factor of a finished growth without copying it.
+pub(crate) fn publish_basis(basis: SessionBasis, cap: &DynIndex) -> Result<IdxTensor> {
+    let SessionBasis { mut q, left } = basis;
+    // The buffer may hold room for batches that never came.
+    match &mut q {
+        BasisValues::F64(values) => values.shrink_to_fit(),
+        BasisValues::C64(values) => values.shrink_to_fit(),
+    }
+    let indices = with_last(&left, cap);
+    let shape = indices.iter().map(IndexLike::dim).collect::<Vec<_>>();
+    let q = basis_tensor(q, shape)?;
+    Ok(IdxTensor::publish_dense_session_result_owned(indices, q)?)
+}
+
+/// Append a batch to the previous basis, right factor and bond index.
+///
+/// Returns the grown basis and right factor, or the unchanged basis alone if
+/// `batch` has no columns.
+fn append_batch(
+    session: &mut Session<'_>,
+    previous: Option<(Tensor, &IdxTensor, &DynIndex)>,
+    sketch: &IdxTensor,
+    batch: &DynIndex,
+    left: &[DynIndex],
+) -> Result<(Tensor, Option<Tensor>)> {
+    let rows = row_count(left)?;
+    ensure!(batch.dim() != 0 || previous.is_some(), no_columns());
+    let appended = permute_indices_on_session(session, sketch, &with_last(left, batch))?;
+    let Some((q, right, cap)) = previous else {
+        let block = read_matrix(session, "SRC sketch", &appended, rows, batch.dim())?;
+        let (q, right) = grow(session, None, &block)?;
+        return Ok((q, Some(right)));
+    };
+    for (name, dtype) in [("left", Some(q.dtype())), ("right", scalar_type(right))] {
+        ensure!(
+            dtype == scalar_type(sketch),
+            "previous SRC {name} factor and the sketch have different scalar types"
+        );
+    }
+    let previous_batch = right
+        .indices()
+        .last()
+        .ok_or_else(|| anyhow!("previous SRC factor has no batch index"))?;
+    let right_order = [cap.clone(), previous_batch.clone()];
+    let right = permute_indices_on_session(session, right, &right_order)?;
+    ensure!(
+        q.shape() == [rows, cap.dim()],
+        "previous SRC basis has shape {:?} for {rows} rows and rank {}",
+        q.shape(),
+        cap.dim()
+    );
+    let operand = right.session_dense_operand(APPEND)?;
+    let input = contiguous_input(APPEND, session, &operand)?;
+    let r = input.as_read();
+    if sketch.is_c64() {
+        ensure_finite(r.as_slice::<Complex64>()?, "previous SRC right factor")?;
+    } else {
+        ensure_finite(r.as_slice::<f64>()?, "previous SRC right factor")?;
+    }
+    let block = read_matrix(session, "SRC sketch", &appended, rows, batch.dim())?;
+    if batch.dim() == 0 {
+        return Ok((q, None));
+    }
+    let (q, right) = grow(session, Some((q, r)), &block)?;
+    Ok((q, Some(right)))
+}
+
+/// The scalar type of a tensor this module supports, or `None`.
+fn scalar_type(tensor: &IdxTensor) -> Option<DType> {
+    if tensor.is_f64() {
+        Some(DType::F64)
+    } else {
+        tensor.is_c64().then_some(DType::C64)
+    }
+}
+
+fn grow(
+    session: &mut Session<'_>,
+    previous: Option<(Tensor, TensorRead<'_>)>,
+    block: &Tensor,
+) -> Result<(Tensor, Tensor)> {
+    if block.dtype() == DType::C64 {
+        grow_factors::<Complex64>(session, previous, block)
+    } else {
+        grow_factors::<f64>(session, previous, block)
+    }
 }
 
 /// Factors of the sketch `[q r, block]`, or of `block` alone without `previous`.
 fn grow_factors<T>(
     session: &mut Session<'_>,
-    previous: Option<(Tensor, Tensor)>,
+    previous: Option<(Tensor, TensorRead<'_>)>,
     block: &Tensor,
 ) -> Result<(Tensor, Tensor)>
 where
@@ -261,6 +500,7 @@ where
 
 /// Append `block` to the sketch `q * r` without factorizing the old columns again.
 ///
+/// Appends to the buffer of `q`, so the old columns are not copied again (#1900).
 /// Returns `[q, q_new]` and `[r, q^H block; 0, q_new^H block]`. `q_new` spans the
 /// part of `block` outside the range of `q`: a pivoted QR of the projected block
 /// finds its rank, and a second projection removes the rounding error that a
@@ -273,7 +513,7 @@ where
 fn append_src_block<T>(
     session: &mut Session<'_>,
     q: Tensor,
-    r: &Tensor,
+    r: &TensorRead<'_>,
     block: &Tensor,
 ) -> Result<(Tensor, Tensor)>
 where
@@ -283,8 +523,8 @@ where
     let width = checked_width(old_width, block)?;
     let tolerance = rank_tolerance(rows, width)?;
     // Q is an isometry, so the columns of R have the norms of the old columns.
-    let threshold =
-        scaled_column_norm::<T>(r, tolerance)?.max(scaled_column_norm::<T>(block, tolerance)?);
+    let threshold = scaled_column_norm(r.as_slice::<T>()?, old_rank, tolerance)
+        .max(scaled_column_norm(block.as_slice::<T>()?, rows, tolerance));
 
     let remainder = project_out::<T>(session, &q, block)?;
     let options = RankRevealingQrOptions::default().atol(threshold);
@@ -297,10 +537,13 @@ where
         let found = leading_columns(session, found, new_rank)?;
         let found = project_out::<T>(session, &q, &found)?;
         let found = session.qr(&found)?.0;
-        session.engine().concatenate_read(
-            &[TensorRead::from_tensor(&q), TensorRead::from_tensor(&found)],
-            1,
-        )?
+        let found = found.as_slice::<T>()?;
+        let mut values = into_values::<T>(q)?;
+        // Room grows geometrically, so all batches together move each column a
+        // bounded number of times.
+        values.try_reserve(found.len())?;
+        values.extend_from_slice(found);
+        Tensor::from_vec_col_major(vec![rows, old_rank + new_rank], values)?
     };
 
     let rank = old_rank + new_rank;
@@ -342,12 +585,12 @@ fn reserve_entries<T>(rank: usize, width: usize) -> Result<Vec<T>> {
     Ok(values)
 }
 
-fn all_finite<T>(matrix: &Tensor) -> Result<bool>
-where
-    T: tenferro::TensorScalar + ComplexFloat<Real = f64>,
-{
-    let values = matrix.as_slice::<T>()?;
-    Ok(values.iter().all(|value| value.is_finite()))
+fn ensure_finite<T: ComplexFloat>(values: &[T], name: &str) -> Result<()> {
+    ensure!(
+        values.iter().all(|value| value.is_finite()),
+        "{name} has a NaN or infinite entry"
+    );
+    Ok(())
 }
 
 /// Orthonormal basis of the numerical range of `matrix` and its rank.
@@ -405,21 +648,20 @@ where
     Ok(Tensor::from_vec_col_major(x.shape().to_vec(), outside)?)
 }
 
-/// `factor` times the largest Euclidean column norm of a finite matrix. The norm
-/// itself may exceed the range of `f64`.
-fn scaled_column_norm<T>(matrix: &Tensor, factor: f64) -> Result<f64>
+/// `factor` times the largest Euclidean norm of the columns of length `rows` in
+/// `values`, which are finite. The norm itself may exceed the range of `f64`.
+fn scaled_column_norm<T>(values: &[T], rows: usize, factor: f64) -> f64
 where
-    T: tenferro::TensorScalar + ComplexFloat<Real = f64>,
+    T: ComplexFloat<Real = f64>,
 {
-    let values = matrix.as_slice::<T>()?;
     // The larger component, because `abs` of a huge complex entry overflows.
     let size = |value: &T| value.re().abs().max(value.im().abs());
     let scale = values.iter().map(size).fold(0.0, f64::max);
     if scale == 0.0 {
-        return Ok(0.0);
+        return 0.0;
     }
     let largest = values
-        .chunks_exact(matrix.shape()[0])
+        .chunks_exact(rows)
         .map(|column| {
             column
                 .iter()
@@ -427,7 +669,7 @@ where
                 .sum::<f64>()
         })
         .fold(0.0, f64::max);
-    Ok(factor * scale * largest.sqrt())
+    factor * scale * largest.sqrt()
 }
 
 pub(crate) fn src_rank_tolerance(rows: usize, width: usize) -> f64 {
@@ -494,3 +736,6 @@ pub fn src_error_estimate_on_session(
     };
     result.map_err(FactorizeError::ComputationError)
 }
+
+#[cfg(test)]
+mod tests;

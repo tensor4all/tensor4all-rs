@@ -5,7 +5,7 @@ use std::{fmt::Debug, hash::Hash};
 use anyhow::Result;
 use tensor4all_core::{
     concatenate_along_index_on_session, contract_pair_on_session, factorize_full_rank_on_session,
-    factorize_src_batch_on_session, index_select_on_session, permute_indices_on_session,
+    grow_src_batch_on_session, index_select_on_session, permute_indices_on_session,
     src_error_estimate_on_session, Canonical, DynIndex, FactorizeAlg, FactorizeResult, IdxTensor,
     IndexLike, PairwiseContractionOptions, ProbeBatchGrowth, SvdTruncationPolicy, TensorLike,
 };
@@ -324,18 +324,13 @@ impl SrcOps<IdxTensor> for SessionViewLeaves<'_, '_> {
         batch: &DynIndex,
         left: &[DynIndex],
     ) -> Result<ProbeBatchGrowth<IdxTensor>> {
-        let previous = previous
-            .map(|growth| self.finish_batch(growth, left))
-            .transpose()?;
-        Ok(ProbeBatchGrowth::from_factorization(
-            factorize_src_batch_on_session(
-                &mut self.session.borrow_mut(),
-                previous.as_ref(),
-                tensor,
-                batch,
-                left,
-            )?,
-        ))
+        Ok(grow_src_batch_on_session(
+            &mut self.session.borrow_mut(),
+            previous,
+            tensor,
+            batch,
+            left,
+        )?)
     }
 
     fn estimate(&self, right: &IdxTensor) -> Result<SrcErrorEstimate> {
