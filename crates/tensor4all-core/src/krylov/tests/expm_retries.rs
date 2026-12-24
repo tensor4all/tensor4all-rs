@@ -234,7 +234,7 @@ fn retries_after_later_substep_fails_reuse_only_the_initial_state() {
     let options = HermitianKrylovExpmOptions {
         max_iter: 4,
         max_time_splits: 4,
-        tol: 0.002998996927307352,
+        tol: 7.0e-4,
         ..HermitianKrylovExpmOptions::default()
     };
     let single_step = HermitianKrylovExpmOptions {
@@ -269,8 +269,9 @@ fn retries_after_later_substep_fails_reuse_only_the_initial_state() {
     .unwrap();
     assert_eq!(result.time_splits, 4);
     // Four calls for the original basis, four for the rejected second half,
-    // and the remaining three accepted quarter steps (four calls each).
-    assert_eq!(result.matvecs, 16);
+    // and the remaining three accepted quarter steps (four calls each). The
+    // first quarter step accepts three of the four original columns.
+    assert_eq!(result.matvecs, 15);
     assert_eq!(calls, 20);
 
     let mut replayed = initial;

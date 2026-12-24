@@ -42,11 +42,14 @@ use std::time::{Duration, Instant};
 use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_tensorbackend::{HermitianEigenError, Matrix};
 
-use crate::implicit_route::{hermitian_exponential_first_column, lowest_hermitian_eigenpair};
+use crate::implicit_route::lowest_hermitian_eigenpair;
 
 mod cg;
+mod expm_projected;
 mod vector_ops;
+
 pub use cg::{cg, cg_on_session, CgOptions, CgResult};
+use expm_projected::ProjectedExponential;
 mod bicgstab;
 pub use bicgstab::{bicgstab, bicgstab_on_session, BiCgStabOptions, BiCgStabResult};
 use vector_ops::{DefaultKrylovOps, KrylovOps, SessionKrylovOps};
@@ -465,7 +468,15 @@ pub struct HermitianKrylovExpmOptions {
     pub max_iter: usize,
     /// Maximum number of equal time splits attempted after non-convergence.
     pub max_time_splits: usize,
-    /// Relative convergence tolerance for the Krylov residual estimate.
+    /// Error allowed in one time substep, which is accepted when its estimated
+    /// L2 error is at most `tol * max(||x||, 1)`, with `x` the vector at the
+    /// start of the substep.
+    ///
+    /// The threshold does not follow the norm of the output. When the
+    /// exponential damps `x` strongly, the relative error of the output can be
+    /// about `tol * max(||x||, 1) / ||output||`, far above `tol`. Use a smaller
+    /// `tol`, or shift the operator so that the largest eigenvalue of
+    /// `Re(exponent) * A` is near zero, when the relative error matters.
     pub tol: f64,
     /// Breakdown threshold for zero vectors and invariant Krylov subspaces.
     pub breakdown_tol: f64,
@@ -515,9 +526,19 @@ pub struct HermitianKrylovExpmResult<T> {
     /// was computed during an earlier attempt. Applications used only by
     /// rejected attempts are excluded, so this is not the callback count.
     pub matvecs: usize,
-    /// Maximum Krylov residual estimate over accepted substeps.
+    /// Largest estimated L2 error of one accepted substep.
+    ///
+    /// Each estimate accumulates the Krylov residual over the whole substep.
+    /// It covers the truncation of the Krylov space, not rounding, and it can
+    /// miss an eigenvector that grows under the exponential but has no visible
+    /// weight in the Krylov space.
+    ///
+    /// Substeps are not summed: without growth the total error is at most
+    /// about `time_splits * error_estimate`, and growth in later substeps
+    /// amplifies the errors of earlier ones.
     pub error_estimate: f64,
-    /// Whether the requested tolerance was met.
+    /// Whether every substep met `tol` or ended in an invariant Krylov
+    /// subspace (see [`HermitianKrylovExpmOptions::breakdown_tol`]).
     pub converged: bool,
     /// Number of equal time splits used.
     pub time_splits: usize,
@@ -680,6 +701,12 @@ where
 /// This routine only materializes small projected Krylov matrices. It never
 /// forms the full matrix for `A`, so it can be used by tensor-network local
 /// solvers whose operator application is available as a closure.
+/// # Convergence
+/// The Krylov space grows until the residual, accumulated over the whole time
+/// step, is within `tol`. When `max_iter` vectors are not enough, the step is
+/// split into equal substeps. A step that is too large even for
+/// `max_time_splits`, or whose result exceeds the `f64` range, is an error. See
+/// [`HermitianKrylovExpmOptions::tol`] for strongly damped outputs.
 /// # Arguments
 /// * `apply_a` - Application of the same matrix-free Hermitian operator
 ///   throughout the call. Its initial Krylov basis is reused across retries.
@@ -937,19 +964,25 @@ where
             subspace_dim,
             "hermitian_krylov_expm_multiply",
         )?;
-        let coefficients =
-            hermitian_exponential_first_column(&projected, exponent, options.hermitian_tol)
-                .map_err(|err| projected_eigen_error("hermitian_krylov_expm_multiply", err))?;
-        let error_estimate = if beta_next <= options.breakdown_tol {
+        let projection = ProjectedExponential::new(&projected, options.hermitian_tol)
+            .map_err(|err| projected_eigen_error("hermitian_krylov_expm_multiply", err))?;
+        let coefficients = projection.first_column(exponent);
+        let breakdown = beta_next <= options.breakdown_tol;
+        let error_estimate = if breakdown {
             0.0
         } else {
-            workspace.initial_norm * beta_next * coefficients[subspace_dim - 1].norm()
+            projection.step_error(exponent, beta_next, workspace.initial_norm, threshold)
         };
-        let converged = beta_next <= options.breakdown_tol || error_estimate <= threshold;
+        // An overflowing exponential must not be accepted, not even in an
+        // invariant subspace; a shorter substep may still represent it.
+        let representable = coefficients
+            .iter()
+            .all(|value| (value * workspace.initial_norm).is_finite());
+        let converged = representable && error_estimate <= threshold;
 
         if options.verbose {
             eprintln!(
-                "Hermitian Krylov expm iter {}: residual_estimate={:.6e} threshold={:.6e}",
+                "Hermitian Krylov expm iter {}: error_estimate={:.6e} threshold={:.6e}",
                 subspace_dim, error_estimate, threshold
             );
         }
@@ -968,6 +1001,10 @@ where
                 converged: true,
                 time_splits: 1,
             }));
+        }
+        if breakdown {
+            // The next basis vector would be noise.
+            return Ok(None);
         }
     }
 

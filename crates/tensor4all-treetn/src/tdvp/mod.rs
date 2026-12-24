@@ -442,7 +442,9 @@ where
     pub sweeps_completed: usize,
     /// Number of projected local exponential updates performed.
     pub local_updates: usize,
-    /// Largest Krylov residual estimate reported by local updates.
+    /// Largest estimated L2 error of one Krylov substep in a local update; see
+    /// [`HermitianKrylovExpmResult::error_estimate`](tensor4all_core::krylov::HermitianKrylovExpmResult::error_estimate).
+    /// Errors of successive local updates are not summed.
     pub max_error_estimate: f64,
     /// Largest number of Krylov iterations used by a local update.
     pub max_krylov_iterations: usize,
