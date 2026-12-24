@@ -718,3 +718,38 @@ fn computed_check_keeps_an_entry_that_rescaling_would_erase() {
     .unwrap();
     assert_computed_check_passes(&state, &op, &[1.0]);
 }
+
+#[test]
+fn computed_check_rejects_nonzero_product_whose_image_norm_underflows_to_zero() {
+    // One-site scalar product `X = A = 2^-600`: exact `||AX|| = 2^-1200` is
+    // nonzero, while both the restored image norm and the direct product
+    // round to 0.0 in f64. Must fail instead of succeeding via the 0/0 branch.
+    let (i, o) = (DynIndex::new_dyn(1), DynIndex::new_dyn(1));
+    let tiny = 2.0_f64.powi(-600);
+    let state = Network::from_tensors(
+        vec![IdxTensor::from_dense(vec![i.clone()], vec![tiny]).unwrap()],
+        vec![0],
+    )
+    .unwrap();
+    let op = Network::from_tensors(
+        vec![IdxTensor::from_dense(vec![i, o], vec![tiny]).unwrap()],
+        vec![0],
+    )
+    .unwrap();
+    let src = SrcOptions::fixed().with_error_check(SrcErrorCheck::computed(1.0e-6));
+    let default_err = contract(&state, &op, &0, options(src.clone(), 1)).unwrap_err();
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let session_err =
+        contract_on_session(&state, &op, &0, options(src, 1), &mut session).unwrap_err();
+    for err in [default_err, session_err] {
+        assert!(
+            matches!(err, TreeTNOperationError::Operation { .. }),
+            "expected Operation error on scale underflow, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("underflow"),
+            "expected underflow message, got: {err}"
+        );
+    }
+}

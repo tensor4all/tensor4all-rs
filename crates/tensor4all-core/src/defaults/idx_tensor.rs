@@ -7264,23 +7264,44 @@ impl TensorVectorSpace for IdxTensor {
     }
 
     fn component_range(&self) -> std::result::Result<(f64, Option<f64>), Self::Error> {
-        // `maxabs` performs the storage, dtype and NaN checks, and is zero only
-        // for a zero tensor.
-        if self.maxabs()? == 0.0 {
-            return Ok((0.0, None));
+        if let Some(error) = self.storage.deferred_error() {
+            return Err(IdxTensorError::Storage {
+                source: error.clone(),
+            });
         }
+        let dtype = self
+            .storage
+            .dtype()
+            .ok_or_else(|| IdxTensorError::ScalarTypeMismatch {
+                expected: "f32, f64, c32, or c64",
+                actual: "unknown".to_string(),
+            })?;
+        if !matches!(dtype, DType::F32 | DType::F64 | DType::C32 | DType::C64) {
+            return Err(IdxTensorError::ScalarTypeMismatch {
+                expected: "f32, f64, c32, or c64",
+                actual: Self::dtype_name(dtype).to_string(),
+            });
+        }
+        let mut has_nan = false;
         let mut largest = 0.0_f64;
         let mut smallest: Option<f64> = None;
         self.storage
             .for_each_payload_value(|value| {
                 for part in [value.re.abs(), value.im.abs()] {
-                    if part != 0.0 {
+                    if part.is_nan() {
+                        has_nan = true;
+                    } else if part != 0.0 {
                         largest = largest.max(part);
                         smallest = Some(smallest.map_or(part, |current| current.min(part)));
                     }
                 }
             })
             .map_err(IdxTensorError::materialization)?;
+        if has_nan {
+            return Err(IdxTensorError::NaNInput {
+                operation: "component_range",
+            });
+        }
         Ok((largest, smallest))
     }
 

@@ -509,7 +509,6 @@ where
     let squared = layers.contract(&order, |lhs, rhs, conj| {
         let lhs_single = lhs.is_single_precision();
         let rhs_single = rhs.is_single_precision();
-        single_precision |= lhs_single && rhs_single;
         let mut scaled = (None, None);
         if let (Some(lhs_range), Some(rhs_range)) =
             (exponent_range(lhs, ops)?, exponent_range(rhs, ops)?)
@@ -537,12 +536,16 @@ where
         }
         let lhs_ref = scaled.0.as_ref().unwrap_or(lhs);
         let rhs_ref = scaled.1.as_ref().unwrap_or(rhs);
+        // Track the precision of the pair actually executed: rescaling a dense
+        // f32 operand with an f64 power-of-two factor promotes it to f64, so
+        // the contraction runs in f64 rather than f32.
+        let pair_single = lhs_ref.is_single_precision() && rhs_ref.is_single_precision();
         let product = if conj {
             ops.pair_conj(lhs_ref, rhs_ref)?
         } else {
             ops.pair(lhs_ref, rhs_ref)?
         };
-        single_precision |= product.is_single_precision();
+        single_precision |= pair_single || product.is_single_precision();
         Ok(product)
     })?;
     // `<AX, AX>` is a non-negative scalar, so its largest part is its value. It
@@ -555,6 +558,13 @@ where
     let norm = sqrt_scaled_pow2(squared_norm, log2_squared_scale);
     if !norm.is_finite() {
         anyhow::bail!("SRC error check: the computed image norm is not finite ({norm})");
+    }
+    if squared_norm > 0.0 && norm == 0.0 {
+        anyhow::bail!(
+            "SRC error check: the computed image norm underflows to zero in f64 \
+             (scaled squared norm {squared_norm:e}, scale 2^{log2_squared_scale}); \
+             rescale the inputs or supply the norm with SrcImageNorm::Given"
+        );
     }
     Ok((norm, single_precision))
 }

@@ -153,6 +153,76 @@ fn single_precision_roundoff_tracks_f32_without_widening_f64_or_given() {
 }
 
 #[test]
+fn roundoff_cutoff_boundaries_per_precision_path() {
+    let lost_of = |ratio: f64| (1.0 - ratio) * (1.0 + ratio);
+
+    // Double-precision cutoff (`16 * f64::EPSILON`), shared by `Computed` in
+    // f64 and unconditionally by `Given` (even when flagged single precision).
+    let f64_cutoff = ROUNDOFF_EPSILONS * f64::EPSILON;
+    let f64_in_below = 1.0 - 8.0 * f64::EPSILON;
+    let f64_out_below = 1.0 - 8.5 * f64::EPSILON;
+    let f64_in_above = 1.0 + 7.0 * f64::EPSILON;
+    let f64_out_above = 1.0 + 8.0 * f64::EPSILON;
+    assert!(lost_of(f64_in_below) > 0.0 && lost_of(f64_in_below).abs() <= f64_cutoff);
+    assert!(lost_of(f64_out_below) > 0.0 && lost_of(f64_out_below).abs() > f64_cutoff);
+    assert!(lost_of(f64_in_above) < 0.0 && lost_of(f64_in_above).abs() <= f64_cutoff);
+    assert!(lost_of(f64_out_above) < 0.0 && lost_of(f64_out_above).abs() > f64_cutoff);
+
+    for (given, single_precision) in [(false, false), (true, false), (true, true)] {
+        let check = ResolvedSrcCheck {
+            limit: MIN_RELATIVE_ERROR,
+            image_norm: 1.0,
+            given,
+            single_precision,
+        };
+        check.verify_norm(f64_in_below).unwrap();
+        check.verify_norm(f64_in_above).unwrap();
+        assert!(matches!(
+            class(check.verify_norm(f64_out_below)),
+            TreeTNOperationError::SrcErrorAboveLimit { .. }
+        ));
+        let above_err = class(check.verify_norm(f64_out_above));
+        if given {
+            assert!(
+                matches!(above_err, TreeTNOperationError::InvalidConfiguration { .. }),
+                "{above_err:?}"
+            );
+        } else {
+            assert!(
+                matches!(above_err, TreeTNOperationError::Operation { .. }),
+                "{above_err:?}"
+            );
+        }
+    }
+
+    // Single-precision cutoff (`16 * f32::EPSILON`), used when `Computed`
+    // contracts in single precision.
+    let e32 = f64::from(f32::EPSILON);
+    let f32_cutoff = ROUNDOFF_EPSILONS * e32;
+    let step = 2.0_f64.powi(-40);
+    let f32_in_below = 1.0 - 8.0 * e32;
+    let f32_out_below = 1.0 - 8.0 * e32 - step;
+    let f32_in_above = 1.0 + 8.0 * e32 - step;
+    let f32_out_above = 1.0 + 8.0 * e32;
+    assert!(lost_of(f32_in_below) > 0.0 && lost_of(f32_in_below).abs() <= f32_cutoff);
+    assert!(lost_of(f32_out_below) > 0.0 && lost_of(f32_out_below).abs() > f32_cutoff);
+    assert!(lost_of(f32_in_above) < 0.0 && lost_of(f32_in_above).abs() <= f32_cutoff);
+    assert!(lost_of(f32_out_above) < 0.0 && lost_of(f32_out_above).abs() > f32_cutoff);
+
+    let f32_check = resolved_f32(MIN_RELATIVE_ERROR, 1.0, false);
+    f32_check.verify_norm(f32_in_below).unwrap();
+    f32_check.verify_norm(f32_in_above).unwrap();
+    assert!(matches!(
+        class(f32_check.verify_norm(f32_out_below)),
+        TreeTNOperationError::SrcErrorAboveLimit { .. }
+    ));
+    assert!(matches!(
+        class(f32_check.verify_norm(f32_out_above)),
+        TreeTNOperationError::Operation { .. }
+    ));
+}
+
+#[test]
 fn power_of_two_scaling_covers_extreme_exponents() {
     for &value in &[
         f64::from_bits(1),
@@ -614,5 +684,76 @@ mod exact_rescaling {
         )
         .unwrap();
         assert_eq!(norm, 1.0e-100);
+    }
+
+    #[test]
+    fn scale_underflow_to_zero_is_rejected() {
+        // One-site scalar product `X = A = 2^-600`: exact `||AX|| = 2^-1200` is
+        // nonzero, so the rescaled squared contraction is positive, but
+        // restoring the scale rounds to 0.0 in f64. Must error rather than
+        // returning 0.0 and triggering the zero/zero success path.
+        let (i, o) = (DynIndex::new_dyn(1), DynIndex::new_dyn(1));
+        let state = network(vec![dense(&[&i], vec![pow2_f64(-600)])]);
+        let op = network(vec![dense(&[&i, &o], vec![pow2_f64(-600)])]);
+        for result in on_both_routes(&state, &op) {
+            let err = result.unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("underflow"),
+                "expected scale underflow error, got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_pair_shift_promotes_f32_contraction_to_f64_precision() {
+        // One-site dense f32 state `2^125` with f32 identity: the first pair
+        // requires a power-of-two shift, whose f64 scalar factor promotes the
+        // shifted operand to f64. Every executed pair then runs in mixed
+        // f64/f32 -> f64 precision, so `computed_image_norm` must report f64
+        // precision (`single_precision == false`) and keep the f64 allowance.
+        let (i, o) = (DynIndex::new_dyn(1), DynIndex::new_dyn(1));
+        let scale = 2.0_f32.powi(125);
+        let state = network(vec![dense(&[&i], vec![scale])]);
+        let op = network(vec![dense(&[&i, &o], vec![1.0_f32])]);
+
+        let limit = SrcImageNorm::DEFAULT_MEMORY_LIMIT;
+        let context = ExecutionContext::Cpu(default_cpu_execution_context().unwrap());
+        let ctx_ops = ContextSrcOps(&context);
+        let mut engine = CpuEngine::serial();
+        let mut session = Session::new(&mut engine);
+        let session_ops = SessionViewLeaves::new(&mut session);
+
+        let expected_norm = f64::from(scale);
+        for (route, (norm, single)) in [
+            (
+                "context",
+                computed_image_norm(&state, &op, limit, &ctx_ops).unwrap(),
+            ),
+            (
+                "session",
+                computed_image_norm(&state, &op, limit, &session_ops).unwrap(),
+            ),
+        ] {
+            assert_eq!(norm, expected_norm, "{route}");
+            assert!(
+                !single,
+                "{route}: shifted first pair ran in f64, must not select f32 allowance"
+            );
+        }
+
+        // End-to-end resolved check: a 5e-7 norm drop (~1e-3 relative error,
+        // inside 16 * f32::EPSILON squared loss but far above 16 * f64::EPSILON)
+        // must be rejected with `SrcErrorAboveLimit`.
+        let check = SrcErrorCheck::computed(1.0e-6);
+        let resolved_ctx = check.resolve(&state, &op, &ctx_ops).unwrap();
+        let resolved_sess = check.resolve(&state, &op, &session_ops).unwrap();
+        let perturbed = expected_norm * (1.0 - 5.0e-7);
+        for resolved in [resolved_ctx, resolved_sess] {
+            assert!(matches!(
+                TreeTNOperationError::from(resolved.verify_norm(perturbed).unwrap_err()),
+                TreeTNOperationError::SrcErrorAboveLimit { .. }
+            ));
+        }
     }
 }
