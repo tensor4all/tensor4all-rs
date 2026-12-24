@@ -7373,8 +7373,8 @@ impl TensorFactorizationLike for IdxTensor {
             .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?;
         // Compatibility boundary: the process-global CPU context keeps the
         // historical host `IncrementalQr` matrix path (bitwise-identical
-        // numerics for legacy callers). Every other explicit context uses the
-        // scoped recompute path with no host round-trip.
+        // numerics for legacy callers). Any other CPU context appends on its own
+        // session; CUDA uses the resident recompute path with no host round-trip.
         if context.is_global_default_cpu() {
             return factorize_probe_batch_incremental_impl(
                 previous,
@@ -7383,7 +7383,40 @@ impl TensorFactorizationLike for IdxTensor {
                 left_inds,
             );
         }
-        Self::resident_probe_batch_qr(previous, batch_tensor, batch_index, left_inds, context)
+        match context {
+            ExecutionContext::Cpu(cpu) => {
+                let failed = |error| FactorizeError::ComputationError(anyhow::Error::new(error));
+                let factor = cpu
+                    .with_concrete_session(|session| {
+                        super::contract_session::factorize_src_batch_on_session(
+                            session,
+                            previous,
+                            batch_tensor,
+                            batch_index,
+                            left_inds,
+                        )
+                    })
+                    .map_err(|error| {
+                        FactorizeError::ComputationError(anyhow::Error::new(error))
+                    })??;
+                Ok(FactorizeResult::new(
+                    factor.left.adopt_into(context).map_err(failed)?,
+                    factor.right.adopt_into(context).map_err(failed)?,
+                    factor.bond_index,
+                    None,
+                    factor.rank,
+                ))
+            }
+            // Reachable only when the backend enables CUDA.
+            #[allow(unreachable_patterns)]
+            _ => Self::resident_probe_batch_qr(
+                previous,
+                batch_tensor,
+                batch_index,
+                left_inds,
+                context,
+            ),
+        }
     }
 
     fn grow_probe_batch(
@@ -7531,7 +7564,8 @@ impl IdxTensor {
         Ok(result)
     }
 
-    /// Resident batch-native probe factorization by full RRQR recompute.
+    /// Resident batch-native probe factorization by full RRQR recompute, the
+    /// route of a CUDA context.
     ///
     /// Reconstructs the full sketch block `[Q_prev R_prev, A_new]` with resident
     /// matmul/concatenation and runs column-pivoted rank-revealing QR in the
