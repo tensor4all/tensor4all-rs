@@ -2696,7 +2696,8 @@ where
         if initial.is_some() {
             warm_start::ensure_fit_method(&options)?;
         }
-        validate_group_sum_options(group_sum, &options)?;
+        let truncation = truncation_options_from_contraction(&options);
+        validate_group_sum_options(group_sum, truncation, "contract")?;
         self.validate_contents()?;
         other.validate_contents()?;
         nonempty_templates(self, other)?;
@@ -2777,12 +2778,11 @@ where
             SubDomainTreeTN::ensure_group_sum_within(
                 &terms,
                 group_sum,
-                &options,
+                truncation,
                 group_sum_limit_bytes,
                 "contract",
             )?;
         }
-        let duplicate_options = truncation_options_from_contraction(&options);
         let mut subdomains = Vec::with_capacity(groups.len());
         for (_, mut contributions) in groups {
             if contributions.len() == 1 {
@@ -2802,7 +2802,7 @@ where
                             .max_bond_dim
                             .is_some_and(|cap| single.max_bond_dim() > cap)
                         {
-                            single.truncate(center, duplicate_options)?;
+                            single.truncate(center, truncation)?;
                         }
                     }
                     subdomains.push(single);
@@ -2810,7 +2810,9 @@ where
                 continue;
             }
             let terms: Vec<_> = contributions.iter().map(|(_, _, s)| s).collect();
-            let combined = SubDomainTreeTN::sum_group_checked(&terms, center, group_sum, &options)?;
+            let combined = SubDomainTreeTN::sum_group_checked(
+                &terms, center, group_sum, truncation, "contract",
+            )?;
             subdomains.push(combined);
         }
 
