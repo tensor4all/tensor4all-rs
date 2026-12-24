@@ -178,6 +178,19 @@ fn power_of_two_scaling_covers_extreme_exponents() {
         scale_by_pow2(1.0 + 3.0 * f64::EPSILON, -1025),
         f64::from_bits(1_u64 << 49)
     );
+    // Odd and even squared scale exponents, including near `f64::MAX` and `f64::MIN_POSITIVE`.
+    assert_eq!(sqrt_scaled_pow2(0.0, 1001), 0.0);
+    assert!(sqrt_scaled_pow2(f64::NAN, 1).is_nan());
+    assert_eq!(sqrt_scaled_pow2(f64::INFINITY, -1001), f64::INFINITY);
+    assert_eq!(sqrt_scaled_pow2(2.0, 1), 2.0);
+    assert_eq!(sqrt_scaled_pow2(0.5, 1), 1.0);
+    assert_eq!(
+        sqrt_scaled_pow2(f64::MIN_POSITIVE / 2.0, -1021),
+        f64::MIN_POSITIVE
+    );
+    assert!(
+        (sqrt_scaled_pow2(f64::MAX, 1023) - (0.5 * f64::MAX).sqrt() * pow2_f64(512)).abs() == 0.0
+    );
 }
 
 #[test]
@@ -205,7 +218,7 @@ fn computed_image_norm_handles_extreme_scales_and_non_finite_guards() {
     };
     let identity = vec![1.0, 0.0, 0.0, 1.0];
 
-    for &target in &[f64::MIN_POSITIVE, 1.0e-170, 1.0e170, 1.0e308] {
+    for &target in &[f64::MIN_POSITIVE, 1.0e-170, 1.0e170, 1.0e308, f64::MAX] {
         let (state, op) = single_site(vec![target, 0.0], identity.clone());
         let (norm, single) =
             computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
@@ -245,6 +258,17 @@ fn computed_image_norm_handles_extreme_scales_and_non_finite_guards() {
         computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
     assert!(!single);
     assert_eq!(norm, pow2_f64(230));
+
+    // Upscaling a tiny intermediate must stay below 1.0 so multiplying by a
+    // `f64::MAX` bra state on the final step cannot overflow.
+    let (state, op) = single_site(
+        vec![f64::MAX, 0.0],
+        vec![pow2_f64(-1001), 0.0, 0.0, pow2_f64(-1001)],
+    );
+    let (norm, single) =
+        computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
+    assert!(!single);
+    assert_eq!(norm, f64::MAX * pow2_f64(-1001));
 
     // Extreme scale split across a two-site network stays finite and normal.
     for &(e0, e1) in &[(-120_i32, -850_i32), (120_i32, 850_i32)] {

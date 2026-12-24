@@ -311,6 +311,24 @@ fn scale_by_pow2(mut value: f64, mut exp: i64) -> f64 {
     value * pow2_f64(exp as i32)
 }
 
+/// Exact IEEE-754 `sqrt(squared * 2^log2_squared_scale)` in `f64` without
+/// squaring or overflowing/underflowing intermediate scale factors.
+fn sqrt_scaled_pow2(squared: f64, log2_squared_scale: i64) -> f64 {
+    if !squared.is_finite() || squared == 0.0 {
+        return squared;
+    }
+    let half = log2_squared_scale.div_euclid(2);
+    if log2_squared_scale.rem_euclid(2) == 0 {
+        scale_by_pow2(squared.sqrt(), half)
+    } else if squared > f64::MAX / 2.0 {
+        // `sqrt(squared * 2^{2*half+1}) = sqrt(squared / 2) * 2^{half+1}` avoids
+        // overflowing `2.0 * squared`.
+        scale_by_pow2((0.5 * squared).sqrt(), half + 1)
+    } else {
+        scale_by_pow2((2.0 * squared).sqrt(), half)
+    }
+}
+
 fn scale_tensor<T: TensorLike>(tensor: &T, factor: f64, ops: &impl SrcOps<T>) -> Result<T> {
     let scalar = ops.dense(vec![], vec![factor])?;
     ops.outer(tensor, &scalar)
@@ -365,7 +383,7 @@ where
     // input payloads directly.
     let total_steps = 4 * order.post_order.len() - 1;
     let mut step = 0usize;
-    let mut log2_norm_scale: i64 = 0;
+    let mut log2_squared_scale: i64 = 0;
     let mut single_precision = false;
     let squared = layers.contract(&order, |lhs, rhs, conj| {
         step += 1;
@@ -374,8 +392,7 @@ where
         } else {
             ops.pair(lhs, rhs)?
         };
-        let product_single = product.is_single_precision();
-        single_precision |= product_single;
+        single_precision |= product.is_single_precision();
         if step < total_steps {
             let norm = ops.norm(&product)?;
             if !norm.is_finite() {
@@ -386,19 +403,20 @@ where
                 const SAFE_EXP: i32 = 16;
                 if exp > SAFE_EXP {
                     // `product` enters `<AX, AX>` linearly, so dividing it by
-                    // `2^{2 * half}` divides `||AX|| = sqrt(<AX, AX>)` by `2^{half}`.
-                    // Adding 2 keeps the rescaled norm below 0.25 so multiplying
+                    // `2^{shift}` divides `<AX, AX>` by `2^{shift}`. Adding 2
+                    // brings the rescaled norm into `[0.25, 0.5)` so multiplying
                     // by a subsequent bra tensor up to `f64::MAX` cannot overflow.
-                    let half = (exp / 2) + 2;
-                    product = scale_tensor_by_pow2(&product, -(2 * half), ops)?;
-                    log2_norm_scale += i64::from(half);
+                    let shift = exp + 2;
+                    product = scale_tensor_by_pow2(&product, -shift, ops)?;
+                    log2_squared_scale += i64::from(shift);
                 } else if exp < -SAFE_EXP {
-                    // Flooring to an even exponent keeps the rescaled norm in
-                    // `[1, 4)` so multiplying by a subsequent bra tensor down
-                    // to `f64::MIN_POSITIVE` stays normal.
-                    let half = exp.div_euclid(2);
-                    product = scale_tensor_by_pow2(&product, -(2 * half), ops)?;
-                    log2_norm_scale += i64::from(half);
+                    // Adding 1 brings the rescaled norm into `[0.5, 1.0)` so
+                    // multiplying by a subsequent bra tensor up to `f64::MAX`
+                    // cannot overflow and down to `f64::MIN_POSITIVE` stays near
+                    // normal.
+                    let shift = exp + 1;
+                    product = scale_tensor_by_pow2(&product, -shift, ops)?;
+                    log2_squared_scale += i64::from(shift);
                 }
             }
         }
@@ -406,7 +424,7 @@ where
     })?;
     // `<AX, AX>` is a non-negative scalar, so its magnitude is its value. The
     // norm also reads it back from every device.
-    let norm = scale_by_pow2(ops.norm(&squared)?.sqrt(), log2_norm_scale);
+    let norm = sqrt_scaled_pow2(ops.norm(&squared)?, log2_squared_scale);
     if !norm.is_finite() {
         anyhow::bail!("SRC error check: the computed image norm is not finite ({norm})");
     }
