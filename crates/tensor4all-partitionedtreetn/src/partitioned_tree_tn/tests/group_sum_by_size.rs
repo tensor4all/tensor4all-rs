@@ -11,10 +11,20 @@ use hataori_tenferro::TenferroLanes;
 use tenferro_cpu::CpuEngine;
 use tensor4all_treetn::PairwiseSumOrder;
 
-/// A bond cap below the rank of the three-term sum, so the fitted and the
-/// exact sum of block (2, 2) differ.
+/// Bond cap of the truncated sums. A pairwise sum truncates to it after each
+/// add, so on block (2, 2) it differs from the exact sum, which truncates once.
+/// The fitted sum need not differ: on this two-node chain, one bond, a fit
+/// reaches the same best approximation as the exact sum.
 const CAP: usize = 2;
 const LARGE_BLOCK: (usize, usize) = (2, 2);
+/// Smallest entry difference that tells the pairwise from the exact sum of
+/// block (2, 2), whose entries are of order one; far above rounding.
+const DISTINCT: f64 = 1e-3;
+const PAIRWISE: ApproximateGroupSum = ApproximateGroupSum::Pairwise {
+    order: PairwiseSumOrder::Sequential,
+};
+const FIT: ApproximateGroupSum =
+    ApproximateGroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential);
 
 fn capped(group_sum: GroupSum) -> PartitionedContractionOptions {
     PartitionedContractionOptions {
@@ -25,37 +35,45 @@ fn capped(group_sum: GroupSum) -> PartitionedContractionOptions {
 }
 
 /// Check that each block of `by_size` is identical to the same block of
-/// `exact` when it has two contributions, and of `fitted` when it has three.
+/// `exact` when it has two contributions, and of `approximate` when it has
+/// three.
 fn assert_blocks_follow_group_size(
     product: &BlockProduct,
     by_size: &PartitionedTreeTN,
     exact: &PartitionedTreeTN,
-    fitted: &PartitionedTreeTN,
+    approximate: &PartitionedTreeTN,
 ) {
     assert_eq!(by_size.len(), 9);
     for block in all_blocks() {
         let key = product.key(block);
-        let patch = by_size.get(&key).unwrap();
-        let exact_patch = exact.get(&key).unwrap();
-        if block == LARGE_BLOCK {
-            assert_eq!(
-                dense_difference(patch, fitted.get(&key).unwrap()),
-                0.0,
-                "block {block:?} is not the fitted sum"
-            );
-            assert!(
-                dense_difference(patch, exact_patch) > 0.0,
-                "block {block:?} equals the exact sum, so the test cannot tell the paths apart"
-            );
-            assert!(patch.max_bond_dim() <= CAP);
+        let expected = if block == LARGE_BLOCK {
+            approximate
         } else {
-            assert_eq!(
-                dense_difference(patch, exact_patch),
-                0.0,
-                "block {block:?} is not the exact sum"
-            );
-        }
+            exact
+        };
+        let patch = by_size.get(&key).unwrap();
+        assert_eq!(
+            dense_difference(patch, expected.get(&key).unwrap()),
+            0.0,
+            "block {block:?}"
+        );
+        assert!(patch.max_bond_dim() <= CAP);
     }
+}
+
+/// Check that the exact and the pairwise sum of block (2, 2) differ by more
+/// than rounding, so that comparing with one of them excludes the other.
+fn assert_pairwise_is_distinct(
+    product: &BlockProduct,
+    exact: &PartitionedTreeTN,
+    pairwise: &PartitionedTreeTN,
+) {
+    let key = product.key(LARGE_BLOCK);
+    let difference = dense_difference(exact.get(&key).unwrap(), pairwise.get(&key).unwrap());
+    assert!(
+        difference > DISTINCT,
+        "the pairwise sum is within {difference:e} of the exact one"
+    );
 }
 
 #[test]
@@ -122,22 +140,19 @@ fn contract_selected_sums_small_groups_exactly_and_larger_groups_with_beyond() {
     let a = without_mid_2(&product.a, &product.mid, &product.row);
     let b = without_mid_2(&product.b, &product.mid, &product.col);
     let wanted = product.keys(&all_blocks());
-    let beyond = ApproximateGroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential);
-
-    let (by_size, exact_sums) = count_sums(|| {
-        a.contract_selected(&b, &0, capped(GroupSum::exact_up_to(2, beyond)), &wanted)
+    let contract = |group_sum| {
+        a.contract_selected(&b, &0, capped(group_sum), &wanted)
             .unwrap()
-    });
-    // The eight two-term groups are summed exactly; the three-term group is not.
-    assert_eq!(exact_sums, 8);
+    };
 
-    let exact = a
-        .contract_selected(&b, &0, capped(GroupSum::Exact(SumEngine::Binary)), &wanted)
-        .unwrap();
-    let fitted = a
-        .contract_selected(&b, &0, capped(beyond.into()), &wanted)
-        .unwrap();
-    assert_blocks_follow_group_size(&product, &by_size, &exact, &fitted);
+    let exact = contract(GroupSum::Exact(SumEngine::Binary));
+    assert_pairwise_is_distinct(&product, &exact, &contract(PAIRWISE.into()));
+    for beyond in [PAIRWISE, FIT] {
+        let (by_size, exact_sums) = count_sums(|| contract(GroupSum::exact_up_to(2, beyond)));
+        // The eight two-term groups are summed exactly; the three-term group is not.
+        assert_eq!(exact_sums, 8, "{beyond:?}");
+        assert_blocks_follow_group_size(&product, &by_size, &exact, &contract(beyond.into()));
+    }
 }
 
 #[test]
@@ -146,17 +161,17 @@ fn contract_selected_on_lanes_sums_small_groups_exactly_and_larger_groups_with_b
     let a = without_mid_2(&product.a, &product.mid, &product.row);
     let b = without_mid_2(&product.b, &product.mid, &product.col);
     let wanted = product.keys(&all_blocks());
-    let beyond = ApproximateGroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Sequential);
     let mut lanes = TenferroLanes::new(vec![CpuEngine::serial(), CpuEngine::serial()]).unwrap();
-    let mut on_lanes = |group_sum| {
+    let mut contract = |group_sum| {
         a.contract_selected_on_lanes(&b, &0, capped(group_sum), &wanted, None, &mut lanes)
             .unwrap()
     };
 
-    let by_size = on_lanes(GroupSum::exact_up_to(2, beyond));
-    let exact = on_lanes(GroupSum::Exact(SumEngine::Binary));
-    let fitted = on_lanes(beyond.into());
-    assert_blocks_follow_group_size(&product, &by_size, &exact, &fitted);
+    let exact = contract(GroupSum::Exact(SumEngine::Binary));
+    let pairwise = contract(PAIRWISE.into());
+    assert_pairwise_is_distinct(&product, &exact, &pairwise);
+    let by_size = contract(GroupSum::exact_up_to(2, PAIRWISE));
+    assert_blocks_follow_group_size(&product, &by_size, &exact, &pairwise);
 }
 
 #[test]
