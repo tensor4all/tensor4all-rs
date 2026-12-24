@@ -60,9 +60,9 @@ fn roundoff_allowance(single_precision: bool) -> f64 {
 /// can cost more than SRC itself.
 ///
 /// # Limits
-/// - Relative errors below about 6e-8 in double precision (about 1.4e-3 in
-///   single precision) cannot be told from rounding in the two norms and count
-///   as zero.
+/// - Relative errors below about 6e-8 in double precision (about 1.4e-3 when
+///   [`SrcImageNorm::Computed`] contracts in single precision) cannot be told
+///   from rounding in the two norms and count as zero.
 /// - The error of the final SVD truncation is not included.
 /// - The check covers one contraction. Over several steps the errors do not
 ///   simply add up.
@@ -354,6 +354,59 @@ fn scale_tensor_by_pow2<T: TensorLike>(
     Ok(current)
 }
 
+fn is_structured_norm_refusal(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message.contains("structured") || message.contains("compact") || message.contains("diagonal")
+}
+
+/// Rescale `tensor` by an exact power of two when its norm lies outside the
+/// safe exponent band `[-SAFE_EXP, SAFE_EXP]`, returning `(scaled, shift)` where
+/// `tensor == scaled * 2^{shift}`.
+///
+/// When `allow_unmeasurable` is set, session refusals for structured/compact
+/// input payloads (such as partial-operator identities, whose norm is O(1))
+/// leave the operand untouched so structured contraction paths remain intact;
+/// NaN and other errors are always propagated.
+fn rescale_if_extreme<T: TensorLike>(
+    tensor: &T,
+    ops: &impl SrcOps<T>,
+    allow_unmeasurable: bool,
+) -> Result<(Option<T>, i64)> {
+    let norm = match ops.norm(tensor) {
+        Ok(norm) => norm,
+        Err(error) if allow_unmeasurable && is_structured_norm_refusal(&error) => {
+            return Ok((None, 0));
+        }
+        Err(error) => return Err(error),
+    };
+    if !norm.is_finite() {
+        anyhow::bail!("SRC error check: the computed image norm is not finite ({norm})");
+    }
+    if norm == 0.0 {
+        return Ok((None, 0));
+    }
+    let exp = binary_exponent(norm);
+    const SAFE_EXP: i32 = 16;
+    if exp > SAFE_EXP {
+        // Divide by `2^{exp + 2}` so the rescaled norm lies in `[0.25, 0.5)`.
+        let shift = exp + 2;
+        Ok((
+            Some(scale_tensor_by_pow2(tensor, -shift, ops)?),
+            i64::from(shift),
+        ))
+    } else if exp < -SAFE_EXP {
+        // Divide by `2^{exp + 1}` (multiply by `2^{-(exp + 1)}`) so the rescaled
+        // norm lies in `[0.5, 1.0)`.
+        let shift = exp + 1;
+        Ok((
+            Some(scale_tensor_by_pow2(tensor, -shift, ops)?),
+            i64::from(shift),
+        ))
+    } else {
+        Ok((None, 0))
+    }
+}
+
 fn computed_image_norm<T, V>(
     tn_a: &TreeTN<T, V>,
     tn_b: &TreeTN<T, V>,
@@ -378,53 +431,44 @@ where
 
     // `Layers::contract` performs `N - 1` child-environment absorptions and `3N`
     // local contractions on a tree of `N` nodes, so `4N - 1` pairwise steps in
-    // total. Rescaling an intermediate before it is squared keeps the four-layer
-    // contraction inside the representable range without touching structured
-    // input payloads directly.
+    // total. Rescaling extreme operands before every pairwise contraction (and
+    // any extreme intermediate after it) prevents overflow and underflow on
+    // both earlier pairs and the final scalar contraction, while leaving
+    // structured session payloads untouched.
     let total_steps = 4 * order.post_order.len() - 1;
     let mut step = 0usize;
     let mut log2_squared_scale: i64 = 0;
     let mut single_precision = false;
     let squared = layers.contract(&order, |lhs, rhs, conj| {
         step += 1;
+        single_precision |= lhs.is_single_precision() && rhs.is_single_precision();
+        let (lhs_scaled, lhs_shift) = rescale_if_extreme(lhs, ops, true)?;
+        let (rhs_scaled, rhs_shift) = rescale_if_extreme(rhs, ops, true)?;
+        log2_squared_scale += lhs_shift + rhs_shift;
+        let lhs_ref = lhs_scaled.as_ref().unwrap_or(lhs);
+        let rhs_ref = rhs_scaled.as_ref().unwrap_or(rhs);
         let mut product = if conj {
-            ops.pair_conj(lhs, rhs)?
+            ops.pair_conj(lhs_ref, rhs_ref)?
         } else {
-            ops.pair(lhs, rhs)?
+            ops.pair(lhs_ref, rhs_ref)?
         };
         single_precision |= product.is_single_precision();
         if step < total_steps {
-            let norm = ops.norm(&product)?;
-            if !norm.is_finite() {
-                anyhow::bail!("SRC error check: the computed image norm is not finite ({norm})");
-            }
-            if norm > 0.0 {
-                let exp = binary_exponent(norm);
-                const SAFE_EXP: i32 = 16;
-                if exp > SAFE_EXP {
-                    // `product` enters `<AX, AX>` linearly, so dividing it by
-                    // `2^{shift}` divides `<AX, AX>` by `2^{shift}`. Adding 2
-                    // brings the rescaled norm into `[0.25, 0.5)` so multiplying
-                    // by a subsequent bra tensor up to `f64::MAX` cannot overflow.
-                    let shift = exp + 2;
-                    product = scale_tensor_by_pow2(&product, -shift, ops)?;
-                    log2_squared_scale += i64::from(shift);
-                } else if exp < -SAFE_EXP {
-                    // Adding 1 brings the rescaled norm into `[0.5, 1.0)` so
-                    // multiplying by a subsequent bra tensor up to `f64::MAX`
-                    // cannot overflow and down to `f64::MIN_POSITIVE` stays near
-                    // normal.
-                    let shift = exp + 1;
-                    product = scale_tensor_by_pow2(&product, -shift, ops)?;
-                    log2_squared_scale += i64::from(shift);
-                }
+            let (prod_scaled, prod_shift) = rescale_if_extreme(&product, ops, false)?;
+            if let Some(scaled) = prod_scaled {
+                product = scaled;
+                log2_squared_scale += prod_shift;
             }
         }
         Ok(product)
     })?;
     // `<AX, AX>` is a non-negative scalar, so its magnitude is its value. The
     // norm also reads it back from every device.
-    let norm = sqrt_scaled_pow2(ops.norm(&squared)?, log2_squared_scale);
+    let squared_norm = ops.norm(&squared)?;
+    if !squared_norm.is_finite() {
+        anyhow::bail!("SRC error check: the computed image norm is not finite ({squared_norm})");
+    }
+    let norm = sqrt_scaled_pow2(squared_norm, log2_squared_scale);
     if !norm.is_finite() {
         anyhow::bail!("SRC error check: the computed image norm is not finite ({norm})");
     }
@@ -446,10 +490,10 @@ impl ResolvedSrcCheck {
     /// INVARIANT: every other factor is an isometry towards the center, so the
     /// norm of `center` is the norm of the result.
     pub(super) fn verify<T: TensorLike>(&self, center: &T, ops: &impl SrcOps<T>) -> Result<()> {
-        self.verify_norm(ops.norm(center)?, center.is_single_precision())
+        self.verify_norm(ops.norm(center)?)
     }
 
-    fn verify_norm(&self, result_norm: f64, center_single_precision: bool) -> Result<()> {
+    fn verify_norm(&self, result_norm: f64) -> Result<()> {
         let Self {
             limit,
             image_norm,
@@ -466,8 +510,10 @@ impl ResolvedSrcCheck {
         // the digits of a small difference. A zero image norm gives -inf.
         let ratio = result_norm / image_norm;
         let lost = (1.0 - ratio) * (1.0 + ratio);
-        // Roundoff in the two norms, tracking the scalar precision used.
-        let roundoff = roundoff_allowance(single_precision || center_single_precision);
+        // Roundoff in the two norms: `Given` compares two `f64` norms so it
+        // always keeps the double-precision floor; `Computed` tracks whether
+        // the four-layer contraction ran in single precision.
+        let roundoff = roundoff_allowance(!given && single_precision);
         let lost = if lost.abs() <= roundoff { 0.0 } else { lost };
         // Compare the root: `limit * limit` can overflow to infinity.
         if (-lost).max(0.0).sqrt() > limit {

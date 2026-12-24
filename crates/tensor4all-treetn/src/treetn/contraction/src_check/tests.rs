@@ -25,8 +25,8 @@ fn class(result: Result<()>) -> TreeTNOperationError {
 #[test]
 fn the_error_is_the_square_root_of_the_lost_norm() {
     // ||AX|| = 5 and ||Y|| = 4 leave ||AX - Y|| = 3.
-    resolved(0.601, 5.0, true).verify_norm(4.0, false).unwrap();
-    let error = class(resolved(0.599, 5.0, true).verify_norm(4.0, false));
+    resolved(0.601, 5.0, true).verify_norm(4.0).unwrap();
+    let error = class(resolved(0.599, 5.0, true).verify_norm(4.0));
     let TreeTNOperationError::SrcErrorAboveLimit { payload, context } = error else {
         panic!("wrong variant");
     };
@@ -38,9 +38,9 @@ fn the_error_is_the_square_root_of_the_lost_norm() {
 #[test]
 fn a_slightly_negative_difference_counts_as_zero() {
     resolved(1.0e-6, 1.0, true)
-        .verify_norm(1.0 + 4.0 * f64::EPSILON, false)
+        .verify_norm(1.0 + 4.0 * f64::EPSILON)
         .unwrap();
-    resolved(1.0e-6, 0.0, true).verify_norm(0.0, false).unwrap();
+    resolved(1.0e-6, 0.0, true).verify_norm(0.0).unwrap();
 }
 
 #[test]
@@ -48,14 +48,14 @@ fn a_few_ulps_of_roundoff_pass_at_the_smallest_limit() {
     for given in [true, false] {
         let check = resolved(MIN_RELATIVE_ERROR, 1.0, given);
         for ulps in [-4.0, -1.0, 1.0, 4.0] {
-            check.verify_norm(1.0 + ulps * f64::EPSILON, false).unwrap();
+            check.verify_norm(1.0 + ulps * f64::EPSILON).unwrap();
         }
         // A squared loss of 2e-12 is far above roundoff, in both directions.
         assert!(matches!(
-            class(check.verify_norm(1.0 - 1.0e-12, false)),
+            class(check.verify_norm(1.0 - 1.0e-12)),
             TreeTNOperationError::SrcErrorAboveLimit { .. }
         ));
-        check.verify_norm(1.0 + 1.0e-12, false).unwrap_err();
+        check.verify_norm(1.0 + 1.0e-12).unwrap_err();
     }
 }
 
@@ -63,18 +63,18 @@ fn a_few_ulps_of_roundoff_pass_at_the_smallest_limit() {
 fn an_image_norm_below_the_result_norm_is_not_accepted() {
     for image_norm in [0.0, 0.9] {
         assert!(matches!(
-            class(resolved(1.0e-2, image_norm, true).verify_norm(1.0, false)),
+            class(resolved(1.0e-2, image_norm, true).verify_norm(1.0)),
             TreeTNOperationError::InvalidConfiguration { .. }
         ));
         // A computed norm is not the caller's mistake.
         assert!(matches!(
-            class(resolved(1.0e-2, image_norm, false).verify_norm(1.0, false)),
+            class(resolved(1.0e-2, image_norm, false).verify_norm(1.0)),
             TreeTNOperationError::Operation { .. }
         ));
     }
     // The square of this limit overflows.
     assert!(matches!(
-        class(resolved(1.0e200, 0.0, true).verify_norm(1.0, false)),
+        class(resolved(1.0e200, 0.0, true).verify_norm(1.0)),
         TreeTNOperationError::InvalidConfiguration { .. }
     ));
 }
@@ -83,7 +83,7 @@ fn an_image_norm_below_the_result_norm_is_not_accepted() {
 fn a_result_norm_that_is_not_finite_is_an_error() {
     for norm in [f64::NAN, f64::INFINITY] {
         assert!(matches!(
-            class(resolved(0.5, 1.0, true).verify_norm(norm, false)),
+            class(resolved(0.5, 1.0, true).verify_norm(norm)),
             TreeTNOperationError::Operation { .. }
         ));
     }
@@ -114,37 +114,40 @@ fn invalid_limits_and_norms_are_rejected() {
 }
 
 #[test]
-fn single_precision_roundoff_tracks_f32_without_widening_f64() {
+fn single_precision_roundoff_tracks_f32_without_widening_f64_or_given() {
     // `1.6_f32 * 1.6_f32` rounds up by ~0.5 ULP in f32, giving a squared
     // relative loss of ~4.1e-8 (apparent relative error ~2.02e-4).
     let x = 1.6_f32;
     let computed_image_norm = f64::from(x * x).sqrt();
     let result_norm = f64::from(x);
 
-    // Single precision treats this f32 squaring roundoff as zero.
+    // Computed single precision treats this f32 squaring roundoff as zero.
     resolved_f32(1.0e-6, computed_image_norm, false)
-        .verify_norm(result_norm, true)
-        .unwrap();
-    resolved_f32(1.0e-6, computed_image_norm, false)
-        .verify_norm(result_norm, false)
-        .unwrap();
-    resolved(1.0e-6, computed_image_norm, true)
-        .verify_norm(result_norm, true)
+        .verify_norm(result_norm)
         .unwrap();
 
-    // Double precision does NOT widen its roundoff floor.
+    // `Given` never applies the f32 roundoff allowance, even if flagged single
+    // precision, and double precision does not widen its roundoff floor.
     assert!(matches!(
-        class(resolved(1.0e-6, computed_image_norm, false).verify_norm(result_norm, false)),
+        class(resolved(1.0e-6, computed_image_norm, true).verify_norm(result_norm)),
+        TreeTNOperationError::SrcErrorAboveLimit { .. }
+    ));
+    assert!(matches!(
+        class(resolved_f32(1.0e-6, computed_image_norm, true).verify_norm(result_norm)),
+        TreeTNOperationError::SrcErrorAboveLimit { .. }
+    ));
+    assert!(matches!(
+        class(resolved(1.0e-6, computed_image_norm, false).verify_norm(result_norm)),
         TreeTNOperationError::SrcErrorAboveLimit { .. }
     ));
 
     // A genuine error well above f32 roundoff is still rejected.
     assert!(matches!(
-        class(resolved_f32(1.0e-3, 1.0, false).verify_norm(0.99, true)),
+        class(resolved_f32(1.0e-3, 1.0, false).verify_norm(0.99)),
         TreeTNOperationError::SrcErrorAboveLimit { .. }
     ));
     assert!(matches!(
-        class(resolved_f32(1.0e-3, 1.0, false).verify_norm(1.01, true)),
+        class(resolved_f32(1.0e-3, 1.0, false).verify_norm(1.01)),
         TreeTNOperationError::Operation { .. }
     ));
 }
@@ -218,7 +221,14 @@ fn computed_image_norm_handles_extreme_scales_and_non_finite_guards() {
     };
     let identity = vec![1.0, 0.0, 0.0, 1.0];
 
-    for &target in &[f64::MIN_POSITIVE, 1.0e-170, 1.0e170, 1.0e308, f64::MAX] {
+    for &target in &[
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        1.0e-170,
+        1.0e170,
+        1.0e308,
+        f64::MAX,
+    ] {
         let (state, op) = single_site(vec![target, 0.0], identity.clone());
         let (norm, single) =
             computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
@@ -269,6 +279,67 @@ fn computed_image_norm_handles_extreme_scales_and_non_finite_guards() {
         computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
     assert!(!single);
     assert_eq!(norm, f64::MAX * pow2_f64(-1001));
+
+    // Subnormal one-site scalar state `2^-1074` with operator `2^1000` has true
+    // norm `2^-74`; pre-scaling the bra state prevents the final contraction
+    // from underflowing to zero.
+    {
+        let (i, o) = (DynIndex::new_dyn(1), DynIndex::new_dyn(1));
+        let state = TreeTN::<IdxTensor, usize>::from_tensors(
+            vec![IdxTensor::from_dense(vec![i.clone()], vec![f64::from_bits(1)]).unwrap()],
+            vec![0],
+        )
+        .unwrap();
+        let op = TreeTN::<IdxTensor, usize>::from_tensors(
+            vec![IdxTensor::from_dense(vec![i, o], vec![pow2_f64(1000)]).unwrap()],
+            vec![0],
+        )
+        .unwrap();
+        let (norm, single) =
+            computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
+        assert!(!single);
+        assert_eq!(norm, pow2_f64(-74));
+    }
+
+    // Earlier-pair overflow on a one-site network (`2^-1010 * 2^1022 = 2^12` on
+    // step 1, then `2^12 * 2^1022 = 2^1034` on step 2 without pre-scaling).
+    let (state, op) = single_site(
+        vec![pow2_f64(-1010), 0.0],
+        vec![pow2_f64(1022), 0.0, 0.0, pow2_f64(1022)],
+    );
+    let (norm, single) =
+        computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
+    assert!(!single);
+    assert_eq!(norm, pow2_f64(12));
+
+    // Earlier-pair overflow (and underflow mirror) on a two-site network where
+    // site 0's unscaled local product `2^600 * 2^600 = 2^1200` overflows (or
+    // `2^-600 * 2^-600 = 2^-1200` underflows) before the callback could rescale
+    // the product, while site 1 cancels it to true norm `1.0`.
+    for &(e_site0, e_site1) in &[(600_i32, -600_i32), (-600_i32, 600_i32)] {
+        let [s0, s1, o0, o1, sb, ob] = [(); 6].map(|_| DynIndex::new_dyn(1));
+        let state = TreeTN::<IdxTensor, usize>::from_tensors(
+            vec![
+                IdxTensor::from_dense(vec![s0.clone(), sb.clone()], vec![pow2_f64(e_site0)])
+                    .unwrap(),
+                IdxTensor::from_dense(vec![sb, s1.clone()], vec![pow2_f64(e_site1)]).unwrap(),
+            ],
+            vec![0, 1],
+        )
+        .unwrap();
+        let op = TreeTN::<IdxTensor, usize>::from_tensors(
+            vec![
+                IdxTensor::from_dense(vec![s0, o0, ob.clone()], vec![pow2_f64(e_site0)]).unwrap(),
+                IdxTensor::from_dense(vec![ob, s1, o1], vec![pow2_f64(e_site1)]).unwrap(),
+            ],
+            vec![0, 1],
+        )
+        .unwrap();
+        let (norm, single) =
+            computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
+        assert!(!single);
+        assert_eq!(norm, 1.0);
+    }
 
     // Extreme scale split across a two-site network stays finite and normal.
     for &(e0, e1) in &[(-120_i32, -850_i32), (120_i32, 850_i32)] {

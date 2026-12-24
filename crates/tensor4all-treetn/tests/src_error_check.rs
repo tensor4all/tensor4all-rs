@@ -320,6 +320,62 @@ fn single_site_extreme_norms_match_given_through_computed_check() {
             session_given_dense.to_vec::<f64>().unwrap()
         );
     }
+
+    // Subnormal and opposing-scale one-site counterexamples on both routes:
+    // - state `2^-1074`, operator `2^1000` -> true norm `2^-74`
+    // - state `2^-1010`, operator `2^1022` -> true norm `2^12`
+    // - state `f64::MAX`, operator `2^-1001` -> true norm `f64::MAX * 2^-1001`
+    for &(state_val, op_val, expected_norm) in &[
+        (f64::from_bits(1), 2.0_f64.powi(1000), 2.0_f64.powi(-74)),
+        (2.0_f64.powi(-1010), 2.0_f64.powi(1022), 2.0_f64.powi(12)),
+        (
+            f64::MAX,
+            2.0_f64.powi(-1001),
+            f64::MAX * 2.0_f64.powi(-1001),
+        ),
+    ] {
+        let (s, t) = (DynIndex::new_dyn(1), DynIndex::new_dyn(1));
+        let state = Network::from_tensors(
+            vec![IdxTensor::from_dense(vec![s.clone()], vec![state_val]).unwrap()],
+            vec![0],
+        )
+        .unwrap();
+        let op = Network::from_tensors(
+            vec![IdxTensor::from_dense(vec![s, t], vec![op_val]).unwrap()],
+            vec![0],
+        )
+        .unwrap();
+        let computed_src = SrcOptions::fixed().with_error_check(SrcErrorCheck::computed(1.0e-6));
+        let given_src =
+            SrcOptions::fixed().with_error_check(SrcErrorCheck::given(1.0e-6, expected_norm));
+
+        let computed = contract(&state, &op, &0, options(computed_src.clone(), 1)).unwrap();
+        let given = contract(&state, &op, &0, options(given_src.clone(), 1)).unwrap();
+        assert_eq!(computed.to_dense().unwrap().norm().unwrap(), expected_norm);
+        assert_eq!(
+            computed.to_dense().unwrap().to_vec::<f64>().unwrap(),
+            given.to_dense().unwrap().to_vec::<f64>().unwrap()
+        );
+
+        let mut engine = CpuEngine::serial();
+        let mut session = Session::new(&mut engine);
+        let session_computed =
+            contract_on_session(&state, &op, &0, options(computed_src, 1), &mut session).unwrap();
+        let session_given =
+            contract_on_session(&state, &op, &0, options(given_src, 1), &mut session).unwrap();
+        assert_eq!(
+            session_computed.to_dense().unwrap().norm().unwrap(),
+            expected_norm
+        );
+        assert_eq!(
+            session_computed
+                .to_dense()
+                .unwrap()
+                .to_vec::<f64>()
+                .unwrap(),
+            session_given.to_dense().unwrap().to_vec::<f64>().unwrap()
+        );
+    }
 }
 
 #[test]
@@ -363,6 +419,8 @@ fn single_site_f32_exact_result_passes_with_tight_limit() {
         &mut session,
     )
     .unwrap();
+    let session_given =
+        contract_on_session(&state, &identity, &0, options(given_src, 1), &mut session).unwrap();
     assert_eq!(
         session_computed
             .to_dense()
@@ -371,11 +429,121 @@ fn single_site_f32_exact_result_passes_with_tight_limit() {
             .unwrap(),
         vec![1.6_f32]
     );
+    assert_eq!(
+        session_given.to_dense().unwrap().to_vec::<f32>().unwrap(),
+        vec![1.6_f32]
+    );
 
-    // Genuine error above single-precision roundoff is still rejected.
-    let wrong_given = SrcOptions::fixed().with_error_check(SrcErrorCheck::given(1.0e-3, 2.0));
-    let measured = payload(contract(&state, &identity, &0, options(wrong_given, 1)));
-    assert!((measured.relative_error - 0.6).abs() < 1.0e-6);
+    // `Given` must not apply the f32 roundoff allowance: a supplied-norm
+    // mismatch of 5e-7 (~1.0e-3 apparent relative error, inside 16 * f32::EPSILON
+    // squared loss) is still rejected on both routes.
+    let given_too_large = SrcOptions::fixed().with_error_check(SrcErrorCheck::given(
+        1.0e-6,
+        f64::from(1.6_f32) * (1.0 + 5.0e-7),
+    ));
+    let given_too_small = SrcOptions::fixed().with_error_check(SrcErrorCheck::given(
+        1.0e-6,
+        f64::from(1.6_f32) * (1.0 - 5.0e-7),
+    ));
+    let measured = payload(contract(
+        &state,
+        &identity,
+        &0,
+        options(given_too_large.clone(), 1),
+    ));
+    assert!(measured.relative_error > 1.0e-4 && measured.limit == 1.0e-6);
+    let session_measured = payload(contract_on_session(
+        &state,
+        &identity,
+        &0,
+        options(given_too_large, 1),
+        &mut session,
+    ));
+    assert!(session_measured.relative_error > 1.0e-4 && session_measured.limit == 1.0e-6);
+    for err in [
+        contract(&state, &identity, &0, options(given_too_small.clone(), 1)).unwrap_err(),
+        contract_on_session(
+            &state,
+            &identity,
+            &0,
+            options(given_too_small, 1),
+            &mut session,
+        )
+        .unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, TreeTNOperationError::InvalidConfiguration { .. }),
+            "{err:?}"
+        );
+    }
+
+    // Genuine approximation error in f32 with `SrcImageNorm::Computed` is still
+    // rejected on both default and session routes (rank-1 approximation of the
+    // rank-2 f32 state `4|00> + 3|11>`, losing at least 3 of 5 = 0.6).
+    let [s0, s1, t0, t1, bond] = [(); 5].map(|_| DynIndex::new_dyn(2));
+    let link = DynIndex::new_dyn(1);
+    let two_site_state = Network::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0.clone(), bond.clone()], vec![4.0_f32, 0.0, 0.0, 3.0])
+                .unwrap(),
+            IdxTensor::from_dense(vec![bond, s1.clone()], vec![1.0_f32, 0.0, 0.0, 1.0]).unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+    let two_site_identity = Network::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![s0, t0, link.clone()], vec![1.0_f32, 0.0, 0.0, 1.0])
+                .unwrap(),
+            IdxTensor::from_dense(vec![link, s1, t1], vec![1.0_f32, 0.0, 0.0, 1.0]).unwrap(),
+        ],
+        vec![0, 1],
+    )
+    .unwrap();
+    let exact_src = SrcOptions::fixed()
+        .with_seed(0)
+        .with_error_check(SrcErrorCheck::computed(1.0e-6));
+    contract(
+        &two_site_state,
+        &two_site_identity,
+        &0,
+        options(exact_src.clone(), 2),
+    )
+    .unwrap();
+    contract_on_session(
+        &two_site_state,
+        &two_site_identity,
+        &0,
+        options(exact_src, 2),
+        &mut session,
+    )
+    .unwrap();
+
+    let strict_src = SrcOptions::fixed()
+        .with_seed(0)
+        .with_error_check(SrcErrorCheck::computed(1.0e-3));
+    for measured in [
+        payload(contract(
+            &two_site_state,
+            &two_site_identity,
+            &0,
+            options(strict_src.clone(), 1),
+        )),
+        payload(contract_on_session(
+            &two_site_state,
+            &two_site_identity,
+            &0,
+            options(strict_src, 1),
+            &mut session,
+        )),
+    ] {
+        assert!(
+            measured.relative_error > 0.6 - 1.0e-5,
+            "expected >= 0.6, got {}",
+            measured.relative_error
+        );
+        assert!((measured.image_norm - 5.0).abs() < 1.0e-5);
+    }
 }
 
 #[test]
