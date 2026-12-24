@@ -94,6 +94,32 @@ fn adopt_into_in_binds_every_node_tensor_and_keeps_the_values() {
 }
 
 #[test]
+fn a_failed_adoption_leaves_the_network_unchanged() {
+    let (first, second) = (cpu_context(2), cpu_context(2));
+    let mut tree = chain(true, None);
+    let nodes = tree.node_indices();
+    let last = *nodes.last().expect("a node");
+    let bound = tree
+        .tensor(last)
+        .expect("node tensor")
+        .adopt_into(&first)
+        .expect("adoption of one tensor");
+    tree.replace_tensor(last, bound).expect("replacement");
+
+    tree.adopt_into_in(&second)
+        .expect_err("the last tensor belongs to another context");
+
+    // Host storage is valid in any context, a tensor adopted into `second` only
+    // in that one.
+    for node in nodes {
+        tree.tensor(node)
+            .expect("node tensor")
+            .validate_context(&first)
+            .expect("no tensor moved to the second context");
+    }
+}
+
+#[test]
 fn truncate_in_rejects_a_tree_bound_to_a_different_context() {
     let first = cpu_context(2);
     let second = cpu_context(2);
