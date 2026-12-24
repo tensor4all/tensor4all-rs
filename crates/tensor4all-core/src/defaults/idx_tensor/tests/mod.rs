@@ -1668,3 +1668,52 @@ mod permute_host_col_major_strided {
 }
 
 mod vector_ops;
+
+/// A batched diagonal, the form of an SRC prefix at a site without outputs, is
+/// expanded by the session column operations (#1883).
+fn check_structured_session_columns<T>(value: impl Fn(usize) -> T)
+where
+    T: TensorElement + tensor4all_tensorbackend::StorageScalar + PartialEq + std::fmt::Debug,
+{
+    use crate::{
+        concatenate_along_index_on_session, contract_pair_on_session, index_select_on_session,
+        PairwiseContractionOptions,
+    };
+    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+    let legs = [3, 3].map(DynIndex::new_dyn);
+    let batch = DynIndex::new_dyn(4);
+    let diagonal = IdxTensor::from_diag(legs.to_vec(), (1..4).map(&value).collect()).unwrap();
+    let columns =
+        IdxTensor::from_dense(vec![batch.clone()], (5..9).map(&value).collect::<Vec<T>>()).unwrap();
+    let options = PairwiseContractionOptions::new;
+    let structured =
+        contract_pair_on_session(&mut session, &diagonal, &columns, options()).unwrap();
+    assert_eq!(structured.storage_kind(), StorageKind::Structured);
+    let all = structured.dense_host_values::<T>().unwrap();
+
+    let middle = DynIndex::new_dyn(2);
+    let selected =
+        index_select_on_session(&mut session, &structured, &batch, middle.clone(), &[1, 2])
+            .unwrap();
+    let selected_values = selected.dense_host_values::<T>().unwrap();
+    assert_eq!(selected_values, all[9..27]);
+
+    let joined = concatenate_along_index_on_session(
+        &mut session,
+        &[&structured, &selected],
+        &[batch, middle],
+        DynIndex::new_dyn(6),
+    )
+    .unwrap();
+    assert_eq!(
+        joined.dense_host_values::<T>().unwrap(),
+        [all, selected_values].concat()
+    );
+}
+
+#[test]
+fn session_column_operations_expand_a_structured_operand() {
+    check_structured_session_columns::<f64>(|k| k as f64);
+    check_structured_session_columns::<Complex64>(|k| Complex64::new(k as f64, 0.5));
+}

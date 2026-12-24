@@ -122,15 +122,7 @@ pub fn contract_pair_on_session(
     let spec = prepare_contraction(&lhs_indices, lhs_dims, &rhs_indices, rhs_dims)
         .map_err(|error| IdxTensorError::operation(OP, anyhow::Error::new(error)))?;
 
-    let has_structured_payload = [lhs, rhs].iter().any(|tensor| {
-        tensor.has_compact_storage()
-            || !tensor
-                .axis_classes()
-                .iter()
-                .copied()
-                .eq(0..tensor.indices().len())
-    });
-    if has_structured_payload {
+    if has_structured_payload(lhs) || has_structured_payload(rhs) {
         return IdxTensor::contract_structured_pair_on_session(
             session, lhs, rhs, spec, options, OP,
         );
@@ -818,6 +810,33 @@ pub(crate) fn compact_on_session(
     }
 }
 
+/// Whether a tensor stores a diagonal or structured payload instead of its dense values.
+fn has_structured_payload(tensor: &IdxTensor) -> bool {
+    tensor.has_compact_storage()
+        || !tensor
+            .axis_classes()
+            .iter()
+            .copied()
+            .eq(0..tensor.indices().len())
+}
+
+/// Return an admitted tensor with a dense payload.
+///
+/// A dense tensor is shared. A diagonal or structured payload is expanded to its
+/// logical values on the caller's session.
+fn with_dense_payload_on_session(
+    op: &'static str,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    tensor: &IdxTensor,
+) -> Result<IdxTensor, IdxTensorError> {
+    tensor.validate_session_payload_operand(op)?;
+    if !has_structured_payload(tensor) {
+        return Ok(tensor.clone());
+    }
+    let value = dense_logical_value_on_session(session, tensor, op)?;
+    IdxTensor::publish_dense_session_result_owned(tensor.indices().to_vec(), value)
+}
+
 /// Extract compact host storage for one operand on the caller's session without entering any runtime.
 fn compact_storage_on_session(
     op: &'static str,
@@ -911,15 +930,7 @@ pub fn contract_with_options_on_session(
         return Ok((*tensor).clone());
     };
 
-    let has_structured_payload = tensors.iter().any(|tensor| {
-        tensor.has_compact_storage()
-            || !tensor
-                .axis_classes()
-                .iter()
-                .copied()
-                .eq(0..tensor.indices().len())
-    });
-    if has_structured_payload {
+    if tensors.iter().any(|tensor| has_structured_payload(tensor)) {
         return IdxTensor::contract_structured_payloads_nary_on_session(
             session,
             tensors,
@@ -1046,8 +1057,9 @@ pub fn stack_along_new_index_on_session(
 ///
 /// The session counterpart of [`IdxTensor::index_select`]: the gather runs on the
 /// host payload and enters no runtime. Compact host storage is read in place; an
-/// eager host value is first copied to compact host storage on `session`. All
-/// four floating dtypes are served.
+/// eager host value is first copied to compact host storage on `session`, and a
+/// diagonal or structured payload is expanded there. All four floating dtypes are
+/// served, and the result is dense.
 ///
 /// # Errors
 ///
@@ -1111,7 +1123,8 @@ pub fn index_select_on_session(
             ));
         }
     }
-    let compact = compact_on_session(OP, session, tensor)?;
+    let dense = with_dense_payload_on_session(OP, session, tensor)?;
+    let compact = compact_on_session(OP, session, &dense)?;
     compact.gather_dense_host(axis, positions, target_index)
 }
 
@@ -1649,8 +1662,7 @@ fn dense_logical_value_on_session(
     operation: &'static str,
 ) -> Result<NativeTensor, IdxTensorError> {
     let axis_classes = tensor.axis_classes();
-    let dense_axis_classes = axis_classes.iter().copied().eq(0..tensor.indices().len());
-    if dense_axis_classes && !tensor.has_compact_storage() {
+    if !has_structured_payload(tensor) {
         let operand = tensor.session_dense_operand(operation)?;
         return materialize_on_session(operation, session, operand);
     }

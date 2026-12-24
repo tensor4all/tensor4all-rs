@@ -9,13 +9,15 @@ use tensor4all_tensorbackend::{explicit::Session, Matrix, SrcErrorEstimate};
 
 use super::{
     dense_values_on_session, materialize_on_session, permute_indices_on_session, session_error,
+    with_dense_payload_on_session,
 };
 use crate::{DynIndex, FactorizeError, FactorizeResult, IdxTensor, IdxTensorError, IndexLike};
 
-/// Concatenate dense host tensors along corresponding indices on `session`.
+/// Concatenate host tensors along corresponding indices on `session`.
 ///
 /// `sources` supplies one input index per tensor. `index` replaces that axis in
-/// the result and its dimension is the sum of the input axis dimensions.
+/// the result and its dimension is the sum of the input axis dimensions. A
+/// diagonal or structured tensor is expanded first; the result is dense.
 ///
 /// # Errors
 /// Returns [`IdxTensorError::Operation`] if the tensor list is empty, the
@@ -23,7 +25,7 @@ use crate::{DynIndex, FactorizeError, FactorizeResult, IdxTensor, IdxTensorError
 /// The same variant covers source axes at different positions, mismatched
 /// indices on other axes, and an output index that duplicates a retained index
 /// or has the wrong dimension. It also covers a source dimension sum that
-/// overflows, tracked or non-dense host operands, device-resident operands,
+/// overflows, tracked operands, device-resident operands,
 /// and session concatenation failures. [`IdxTensorError::Storage`] preserves
 /// an existing deferred storage error or a failure to construct output storage.
 ///
@@ -50,7 +52,15 @@ pub fn concatenate_along_index_on_session(
 ) -> std::result::Result<IdxTensor, IdxTensorError> {
     const OP: &str = "concatenate_along_index_on_session";
     let (axis, indices) = super::super::idx_tensor::concatenation_layout(tensors, sources, index)?;
-    let operands = tensors
+    // Admit every operand before the session expands any of them.
+    for tensor in tensors {
+        tensor.validate_session_payload_operand(OP)?;
+    }
+    let dense = tensors
+        .iter()
+        .map(|tensor| with_dense_payload_on_session(OP, session, tensor))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let operands = dense
         .iter()
         .map(|tensor| tensor.session_dense_operand(OP))
         .collect::<std::result::Result<Vec<_>, _>>()?;
