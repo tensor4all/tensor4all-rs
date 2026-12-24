@@ -1,9 +1,9 @@
 mod src;
-pub(crate) use src::src_rank_tolerance;
 pub use src::{
-    concatenate_along_index_on_session, factorize_src_batch_on_session,
+    concatenate_along_index_on_session, factorize_src_batch_on_session, grow_src_batch_on_session,
     src_error_estimate_on_session,
 };
+pub(crate) use src::{publish_basis, src_rank_tolerance};
 
 use std::sync::Arc;
 

@@ -629,6 +629,7 @@ impl<T: TensorIndex> FactorizeResult<T> {
 
 mod probe_growth;
 pub use probe_growth::ProbeBatchGrowth;
+pub(crate) use probe_growth::{BasisValues, SessionBasis};
 
 // ============================================================================
 // Contraction types
