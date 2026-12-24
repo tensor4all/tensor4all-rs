@@ -18,6 +18,7 @@ use tensor4all_core::{IndexLike, TensorLike};
 
 use super::TreeTN;
 use crate::node_name_network::NodeNameNetwork;
+use crate::CanonicalForm;
 
 // ============================================================================
 // Local Update Sweep Plan
@@ -459,12 +460,14 @@ use tensor4all_core::{Canonical, FactorizeOptions, SvdTruncationPolicy};
 ///
 /// # Algorithm
 /// For each step with nodes [A, B] where B is the new center:
-/// 1. Contract tensors A and B into a single tensor AB (when the bond is
-///    smaller than both sides of the block, A is first split by an exact QR
-///    and the SVD runs on `R B`, which carries the same singular values)
-/// 2. Factorize AB using SVD with truncation (left indices = A's external + bond to A's other neighbors)
-/// 3. The left tensor becomes the new A, the right tensor becomes the new B
-/// 4. B is the orthogonality center (isometry pointing towards B)
+/// 1. When the bond is smaller than both sides of the block AB, split A by an
+///    exact QR, `A = Q R`; otherwise take `R = A`.
+/// 2. Factorize `R` using SVD with truncation, `R = U S V^H`. This is enough when
+///    the recorded gauge is [`CanonicalForm::Unitary`] with center A, as in
+///    [`TreeTN::truncate`]: B is then an isometry, and AB has the same singular
+///    values. Without that gauge the SVD runs on `R B` instead.
+/// 3. `Q U` becomes the new A, and `S V^H B` becomes the new B.
+/// 4. B is the orthogonality center (isometry pointing towards B).
 ///
 /// # Usage
 /// ```
@@ -656,8 +659,17 @@ where
         .validate()
         .map_err(|error| anyhow::anyhow!("Invalid factorization options: {error}"))?;
 
-    // Condition A by an exact QR before contracting when the bond is smaller
-    // than both matricization dimensions of the block.
+    // INVARIANT: with a unitary gauge centered at A, B is an isometry from its
+    // other indices to the bond. Then `A B` has the singular values of `A`, and
+    // `A = U S V^H` gives the SVD `U S (V^H B)` of the block, so B stays out of the
+    // SVD. The recorded gauge is trusted here as `canonicalize` trusts it.
+    let b_is_isometry = subtree.canonical_form == Some(CanonicalForm::Unitary)
+        && subtree.canonical_region.len() == 1
+        && subtree.canonical_region.contains(node_a)
+        && subtree.ortho_towards_node(edge_ab) == Some(node_a);
+
+    // Condition A by an exact QR when that makes the operand of the SVD smaller:
+    // the bond is smaller than the rows and, if B enters the SVD, than its columns.
     let columns: usize = tensor_b
         .external_indices_cow()
         .iter()
@@ -666,7 +678,12 @@ where
         .product();
     let rows: usize = left_inds.iter().map(|index| index.dim()).product();
     let qr_options = FactorizeOptions::qr().with_qr_rtol(0.0);
-    let conditioned = if rows.min(columns) <= bond_ab.dim() {
+    let operand_sides = if b_is_isometry {
+        rows
+    } else {
+        rows.min(columns)
+    };
+    let conditioned = if operand_sides <= bond_ab.dim() {
         None
     } else {
         factorize(tensor_a, &left_inds, &qr_options)
@@ -676,10 +693,15 @@ where
 
     let (left_prefix, factor_input, factor_left_inds) = match conditioned {
         Some(qr) => {
-            let reduced = contract_pair(&qr.right, tensor_b)
-                .context("Failed to contract the conditioned A with B")?;
+            let reduced = if b_is_isometry {
+                qr.right
+            } else {
+                contract_pair(&qr.right, tensor_b)
+                    .context("Failed to contract the conditioned A with B")?
+            };
             (Some(qr.left), reduced, vec![qr.bond_index])
         }
+        None if b_is_isometry => (None, tensor_a.clone(), left_inds),
         None => (
             None,
             contract_pair(tensor_a, tensor_b).context("Failed to contract A and B")?,
@@ -703,7 +725,12 @@ where
             .context("Failed to apply the conditioning QR to A")?,
         None => factorize_result.left,
     };
-    let new_tensor_b = factorize_result.right;
+    let new_tensor_b = if b_is_isometry {
+        contract_pair(&factorize_result.right, tensor_b)
+            .context("Failed to apply the truncated bond matrix to B")?
+    } else {
+        factorize_result.right
+    };
     let new_bond = factorize_result.bond_index;
 
     subtree.replace_edge_bond(edge_ab, new_bond.clone())?;
