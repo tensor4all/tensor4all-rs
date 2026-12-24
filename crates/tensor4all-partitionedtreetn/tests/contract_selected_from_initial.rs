@@ -468,9 +468,10 @@ fn a_failed_residual_check_names_the_output_patch() {
     let right = whole(&product.b);
     let wanted = [on(&product.x[0], 0), on(&product.x[0], 1)];
     let initial = rank_one_seeds(&product, &wanted);
-    // Zero sweeps keep the rank-1 seeds, which are far from the product.
+    // Without truncation options a sweep keeps the rank-1 seeds at rank 1, far
+    // from the product.
     let options = ContractionOptions::fit()
-        .with_nfullsweeps(0)
+        .with_nfullsweeps(1)
         .with_residual_check(ResidualCheck::random_probe(2, 4, 17, 1.0e-8));
 
     let global =
@@ -504,7 +505,7 @@ fn a_failed_residual_check_names_the_output_patch() {
                 output,
                 source: TreeTNOperationError::FitResidualCheckFailed { report, .. },
             }) => {
-                assert!(wanted.contains(&output), "{route}: {output:?}");
+                assert!(wanted.contains(&*output), "{route}: {output:?}");
                 assert!(!report.passed, "{route}: {report:?}");
             }
             other => panic!("{route}: expected a failed check naming its patch, got {other:?}"),

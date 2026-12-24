@@ -429,8 +429,9 @@ pub enum PartitionedTreeTNError {
     /// exactly and the sums of several pairs into one patch are not.
     #[error("Fit residual check failed for output patch {output:?}: {source}")]
     FitResidualCheckFailed {
-        /// The projector of the output patch whose Fit failed the check.
-        output: Projector,
+        /// The projector of the output patch whose Fit failed the check, boxed
+        /// to keep the error type small.
+        output: Box<Projector>,
         /// The failed check, with its estimate and tolerance.
         #[source]
         source: TreeTNOperationError,
@@ -485,7 +486,7 @@ impl PartitionedTreeTNError {
             Self::TreeTN {
                 source: source @ TreeTNOperationError::FitResidualCheckFailed { .. },
             } => Self::FitResidualCheckFailed {
-                output: output.clone(),
+                output: Box::new(output.clone()),
                 source,
             },
             error => error,
