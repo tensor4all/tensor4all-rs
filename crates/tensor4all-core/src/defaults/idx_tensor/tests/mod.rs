@@ -1281,6 +1281,89 @@ mod dense_host_borrow {
         check_session_indexed_operations::<f64>(|i| i as f64);
         check_session_indexed_operations::<Complex64>(|i| Complex64::new(i as f64, 1.0));
     }
+
+    /// Session kernels borrow contiguous dense host operands (#1883).
+    fn check_session_kernels<T>(value: impl Fn(usize) -> T)
+    where
+        T: TensorElement + tensor4all_tensorbackend::StorageScalar,
+    {
+        use crate::{
+            concatenate_along_index_on_session, conj_on_session, contract_pair_on_session,
+            contract_with_options_on_session, dense_values_on_session, inner_product_on_session,
+            norm_on_session, permute_on_session, sum_on_session, PairwiseContractionOptions,
+        };
+        const N: usize = 256;
+        let operand_bytes = N * N * size_of::<T>();
+        let [i, j] = [N, N].map(DynIndex::new_dyn);
+        let dense = |indices: Vec<DynIndex>| {
+            let len = indices.iter().map(|index| index.dim()).product();
+            IdxTensor::from_dense_compact(indices, (0..len).map(&value).collect::<Vec<T>>())
+                .unwrap()
+        };
+        let matrix = dense(vec![i.clone(), j.clone()]);
+        let (left, right) = (dense(vec![i.clone()]), dense(vec![j.clone()]));
+        let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+        let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+        let mut check = |name: &str, copies: usize, run: &mut dyn FnMut(&mut _)| {
+            // The first run fills the engine's buffer pool.
+            run(&mut session);
+            let ((), total, _, _) = allocations_during(|| run(&mut session));
+            assert!(
+                total < copies * operand_bytes + operand_bytes / 2,
+                "{name} allocated {total} bytes; an operand has {operand_bytes}, \
+                 and {copies} may be written"
+            );
+        };
+
+        check("pair", 0, &mut |session| {
+            let options = PairwiseContractionOptions::new();
+            contract_pair_on_session(session, &matrix, &right, options).unwrap();
+        });
+        check("two operands", 0, &mut |session| {
+            contract_with_options_on_session(session, &[&matrix, &right], Default::default())
+                .unwrap();
+        });
+        check("three operands", 0, &mut |session| {
+            let operands = [&left, &matrix, &right];
+            contract_with_options_on_session(session, &operands, Default::default()).unwrap();
+        });
+        check("sum", 0, &mut |session| {
+            sum_on_session(session, &matrix).unwrap();
+        });
+        check("norm", 0, &mut |session| {
+            norm_on_session(session, &matrix).unwrap();
+        });
+        // A complex left operand is conjugated into one temporary.
+        let conjugated = usize::from(matrix.is_c64());
+        check("inner product", conjugated, &mut |session| {
+            inner_product_on_session(session, &matrix, &matrix).unwrap();
+        });
+        check("permute", 1, &mut |session| {
+            permute_on_session(session, &matrix, &[1, 0]).unwrap();
+        });
+        check("conj", 1, &mut |session| {
+            conj_on_session(session, &matrix).unwrap();
+        });
+        check("dense values", 1, &mut |session| {
+            dense_values_on_session::<T>(session, &matrix, matrix.indices()).unwrap();
+        });
+        let joined = DynIndex::new_dyn(2 * N);
+        check("concatenate", 2, &mut |session| {
+            concatenate_along_index_on_session(
+                session,
+                &[&matrix, &matrix],
+                &[j.clone(), j.clone()],
+                joined.clone(),
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn session_kernels_read_dense_host_operands_in_place() {
+        check_session_kernels::<f64>(|i| (i % 7) as f64);
+        check_session_kernels::<Complex64>(|i| Complex64::new((i % 7) as f64, 1.0));
+    }
 }
 
 #[test]
