@@ -261,6 +261,12 @@ where
         connect_result_edge(&mut result, &chain[site - 1], &chain[site])?;
     }
 
+    let rooted_edges = chain
+        .windows(2)
+        .map(|sites| (sites[1].clone(), sites[0].clone()))
+        .collect::<Vec<_>>();
+    // Recorded first, so that the truncation does not repeat these QRs (#1888).
+    mark_result_canonical(&mut result, center, &rooted_edges)?;
     if src_options.final_svd {
         ops.truncate(
             &mut result,
@@ -269,12 +275,6 @@ where
             max_bond_dim,
             "contract_src: final truncate",
         )?;
-    } else {
-        let rooted_edges = chain
-            .windows(2)
-            .map(|sites| (sites[1].clone(), sites[0].clone()))
-            .collect::<Vec<_>>();
-        mark_result_canonical(&mut result, center, &rooted_edges)?;
     }
     Ok(result)
 }
@@ -443,6 +443,12 @@ where
     for site in 1..chain.len() {
         connect_result_edge(&mut result, &chain[site - 1], &chain[site])?;
     }
+    let rooted_edges = chain
+        .windows(2)
+        .map(|sites| (sites[1].clone(), sites[0].clone()))
+        .collect::<Vec<_>>();
+    // Recorded first, so that the truncation does not repeat these QRs (#1888).
+    mark_result_canonical(&mut result, center, &rooted_edges)?;
     if final_svd {
         ops.truncate(
             &mut result,
@@ -451,12 +457,6 @@ where
             max_bond_dim,
             "contract_src: final truncate",
         )?;
-    } else {
-        let rooted_edges = chain
-            .windows(2)
-            .map(|sites| (sites[1].clone(), sites[0].clone()))
-            .collect::<Vec<_>>();
-        mark_result_canonical(&mut result, center, &rooted_edges)?;
     }
     Ok(result)
 }

@@ -341,6 +341,8 @@ where
         connect_result_edge(&mut result, child, parent)?;
     }
 
+    // Recorded first, so that the truncation does not repeat these QRs (#1888).
+    mark_result_canonical(&mut result, center, &edges)?;
     if src_options.final_svd {
         ops.truncate(
             &mut result,
@@ -349,8 +351,6 @@ where
             max_bond_dim,
             "contract_src: tree final truncate",
         )?;
-    } else {
-        mark_result_canonical(&mut result, center, &edges)?;
     }
     Ok(result)
 }
