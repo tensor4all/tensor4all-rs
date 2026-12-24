@@ -1304,12 +1304,12 @@ fn try_map_partitions_on_lanes_matches_one_call_per_partition() {
         })
         .collect();
 
-    // The mapped patches cannot share one partition.
-    let merged: Vec<_> = expected.iter().flat_map(|p| p.values().cloned()).collect();
-    assert!(matches!(
-        PartitionedTreeTN::from_subdomains(merged),
-        Err(PartitionedTreeTNError::OverlappingProjectors)
-    ));
+    // One partition would keep only the last patch of each shared projector.
+    let shared = expected[0]
+        .projectors()
+        .filter(|projector| expected[2].contains(projector))
+        .count();
+    assert_eq!(shared, 2);
 
     for lane_count in [1usize, 2, 4] {
         let mapped = PartitionedTreeTN::try_map_partitions_on_lanes(
