@@ -22,9 +22,20 @@ use crate::error::{SrcErrorAboveLimit, TreeTNOperationError};
 /// about 1.5e-8.
 const MIN_RELATIVE_ERROR: f64 = 1.490_116_119_384_765_6e-8;
 
-/// Largest squared relative loss that counts as roundoff in the two norms. It
-/// corresponds to a relative error of about 6e-8.
-const ROUNDOFF: f64 = 16.0 * f64::EPSILON;
+/// Multiple of the scalar type's machine epsilon for the squared relative loss
+/// that counts as roundoff in the two norms: `16 * f64::EPSILON` (about `6e-8`
+/// relative error) in double precision and `16 * f32::EPSILON` (about `1.4e-3`
+/// relative error) in single precision.
+const ROUNDOFF_EPSILONS: f64 = 16.0;
+
+fn roundoff_allowance(single_precision: bool) -> f64 {
+    let epsilon = if single_precision {
+        f64::from(f32::EPSILON)
+    } else {
+        f64::EPSILON
+    };
+    ROUNDOFF_EPSILONS * epsilon
+}
 
 /// Check the error of an SRC result from its norm, and fail when it is above a
 /// limit.
@@ -50,8 +61,13 @@ const ROUNDOFF: f64 = 16.0 * f64::EPSILON;
 /// can cost more than SRC itself.
 ///
 /// # Limits
-/// - Relative errors below about 6e-8 cannot be told from rounding in the two
-///   norms and count as zero.
+/// - The roundoff allowance on the squared relative loss
+///   `|1 - (||Y|| / ||AX||)^2|` follows the contraction's scalar precision:
+///   `16 * f64::EPSILON` in double precision (about 6e-8 relative error, also
+///   used unconditionally by [`SrcImageNorm::Given`]) and `16 * f32::EPSILON`
+///   when [`SrcImageNorm::Computed`] contracts in single precision (about
+///   1.4e-3 relative error). Smaller losses cannot be told from rounding in
+///   the two norms and count as zero.
 /// - The error of the final SVD truncation is not included.
 /// - The check covers one contraction. Over several steps the errors do not
 ///   simply add up.
@@ -106,10 +122,19 @@ pub struct SrcErrorCheck {
     /// Largest accepted `||AX - Y|| / ||AX||`. Must be finite and at least
     /// `sqrt(f64::EPSILON)`, about 1.5e-8.
     ///
-    /// This is a bound for the whole result, while
+    /// This is one bound over all sites together, while
     /// [`SrcOptions::rtol`](super::SrcOptions::rtol) controls the stopping test
     /// of each site. The errors of the sites add up, so choose a limit well
-    /// above `rtol`; 10 times `rtol` is a reasonable start.
+    /// above `rtol`; 10 times `rtol` is a reasonable start. Squared relative
+    /// losses within the precision-dependent roundoff allowance
+    /// (`16 * f64::EPSILON` in double precision or for [`SrcImageNorm::Given`];
+    /// `16 * f32::EPSILON` when [`SrcImageNorm::Computed`] contracts in single
+    /// precision) count as zero, so limits below the corresponding relative
+    /// error floor (~6e-8 or ~1.4e-3) cannot reject roundoff-level differences.
+    ///
+    /// The check runs on the SRC result before the final SVD truncation, so
+    /// this does not bound the error that the final SVD adds to the returned
+    /// network.
     pub max_relative_error: f64,
     /// Where `||AX||` comes from.
     pub image_norm: SrcImageNorm,
@@ -140,8 +165,22 @@ pub enum SrcImageNorm {
     /// deviation limits what the check can resolve. A value so small that `||Y||`
     /// exceeds it by more than the limit allows is rejected with
     /// [`TreeTNOperationError::InvalidConfiguration`](crate::TreeTNOperationError::InvalidConfiguration).
+    ///
+    /// Because both compared norms are `f64`, this variant always uses the
+    /// double-precision squared-loss roundoff allowance (`16 * f64::EPSILON`,
+    /// about 6e-8 relative error).
     Given(f64),
     /// Compute `||AX||^2 = <AX, AX>` before the SRC sweep, without forming `AX`.
+    ///
+    /// The entries are rescaled by exact powers of two where a product would
+    /// overflow or underflow. The call fails when the real and imaginary parts
+    /// of two tensors to be contracted span too wide a range for that, even if
+    /// the products that would underflow are negligible.
+    ///
+    /// The squared-loss roundoff allowance follows the contraction's scalar
+    /// precision: `16 * f64::EPSILON` (about 6e-8 relative error) in double
+    /// precision, and `16 * f32::EPSILON` (about 1.4e-3 relative error) when
+    /// this contraction runs in single precision.
     ///
     /// This contracts four layers. For bond dimensions `chi_x` and `chi_a` of
     /// the two networks, one environment on a chain holds `chi_x^2 chi_a^2`
@@ -240,8 +279,8 @@ impl SrcErrorCheck {
         <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
         V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     {
-        let image_norm = match self.image_norm {
-            SrcImageNorm::Given(norm) => norm,
+        let (image_norm, single_precision) = match self.image_norm {
+            SrcImageNorm::Given(norm) => (norm, false),
             SrcImageNorm::Computed { memory_limit } => {
                 let [state] = states else {
                     return Err(invalid(
@@ -257,6 +296,7 @@ impl SrcErrorCheck {
             limit: self.max_relative_error,
             image_norm,
             given: matches!(self.image_norm, SrcImageNorm::Given(_)),
+            single_precision,
         })
     }
 }
@@ -265,12 +305,195 @@ fn invalid(message: String) -> anyhow::Error {
     TreeTNOperationError::invalid_configuration(anyhow::anyhow!(message)).into()
 }
 
+/// Unbiased binary exponent `e` such that `norm * 2^{-e}` lies in `[1.0, 2.0)`.
+/// Handles both normal (`-1022..=1023`) and subnormal (`-1074..=-1023`) positive `f64`.
+fn binary_exponent(norm: f64) -> i32 {
+    debug_assert!(norm > 0.0 && norm.is_finite());
+    let biased = ((norm.to_bits() >> 52) & 0x7ff) as i32;
+    if biased != 0 {
+        biased - 1023
+    } else {
+        let normalized = norm * pow2_f64(64);
+        let norm_biased = ((normalized.to_bits() >> 52) & 0x7ff) as i32;
+        (norm_biased - 1023) - 64
+    }
+}
+
+/// Exact `2^exp` as a normal `f64` for `exp` in `-1022..=1022`.
+fn pow2_f64(exp: i32) -> f64 {
+    debug_assert!((-1022..=1022).contains(&exp));
+    f64::from_bits(((exp + 1023) as u64) << 52)
+}
+
+/// Exact IEEE-754 `value * 2^exp` in `f64`, handling arbitrary `i64` exponents
+/// without overflowing or underflowing the scale factor itself and without
+/// subnormal double-rounding.
+fn scale_by_pow2(mut value: f64, mut exp: i64) -> f64 {
+    if !value.is_finite() || value == 0.0 || exp == 0 {
+        return value;
+    }
+    const STEP: i64 = 512;
+    while exp > 1022 && value.is_finite() {
+        value *= pow2_f64(STEP as i32);
+        exp -= STEP;
+    }
+    while exp < -1022 && value != 0.0 {
+        value *= pow2_f64(-STEP as i32);
+        exp += STEP;
+    }
+    if !value.is_finite() || value == 0.0 || exp == 0 {
+        return value;
+    }
+    value * pow2_f64(exp as i32)
+}
+
+/// Exact IEEE-754 `sqrt(squared * 2^log2_squared_scale)` in `f64` without
+/// squaring or overflowing/underflowing intermediate scale factors.
+fn sqrt_scaled_pow2(squared: f64, log2_squared_scale: i64) -> f64 {
+    if !squared.is_finite() || squared == 0.0 {
+        return squared;
+    }
+    let half = log2_squared_scale.div_euclid(2);
+    if log2_squared_scale.rem_euclid(2) == 0 {
+        scale_by_pow2(squared.sqrt(), half)
+    } else if squared > f64::MAX / 2.0 {
+        // `sqrt(squared * 2^{2*half+1}) = sqrt(squared / 2) * 2^{half+1}` avoids
+        // overflowing `2.0 * squared`.
+        scale_by_pow2((0.5 * squared).sqrt(), half + 1)
+    } else {
+        scale_by_pow2((2.0 * squared).sqrt(), half)
+    }
+}
+
+fn scale_tensor<T: TensorLike>(tensor: &T, factor: f64, ops: &impl SrcOps<T>) -> Result<T> {
+    let scalar = ops.dense(vec![], vec![factor])?;
+    ops.outer(tensor, &scalar)
+}
+
+/// `tensor * 2^exp`, in steps whose factor is representable in the storage
+/// precision of `tensor`.
+fn scale_tensor_by_pow2<T: TensorLike>(
+    tensor: &T,
+    mut exp: i32,
+    ops: &impl SrcOps<T>,
+) -> Result<T> {
+    let step = Precision::of(tensor.is_single_precision()).normal.1;
+    let mut current = tensor.clone();
+    while exp != 0 {
+        let part = exp.clamp(-step, step);
+        current = scale_tensor(&current, pow2_f64(part), ops)?;
+        exp -= part;
+    }
+    Ok(current)
+}
+
+/// Binary exponent ranges of one storage precision.
+#[derive(Debug, Clone, Copy)]
+struct Precision {
+    /// Exponents of the smallest and largest finite normal numbers.
+    normal: (i32, i32),
+    /// The range preferred for pairwise products, with room below for the
+    /// digits left after cancellation and above for later rounding.
+    preferred: (i32, i32),
+}
+
+impl Precision {
+    fn of(single: bool) -> Self {
+        if single {
+            Self {
+                normal: (-126, 127),
+                preferred: (-100, 120),
+            }
+        } else {
+            Self {
+                normal: (-1022, 1022),
+                preferred: (-960, 1000),
+            }
+        }
+    }
+}
+
+/// `floor(log2)` of the smallest and largest nonzero absolute value among the
+/// real and imaginary parts of `tensor`, or `None` for a zero tensor. Reads the
+/// stored payload, so diagonal and other compact operands are measured like
+/// dense ones.
+///
+/// The parts, not the moduli: a complex product is formed from products of
+/// parts, and a part far below its modulus would otherwise underflow unseen.
+fn exponent_range<T: TensorLike>(tensor: &T, ops: &impl SrcOps<T>) -> Result<Option<(i32, i32)>> {
+    let (largest, smallest) = ops.component_range(tensor)?;
+    if !largest.is_finite() {
+        anyhow::bail!("SRC error check: the computed image norm is not finite");
+    }
+    if largest == 0.0 {
+        return Ok(None);
+    }
+    let smallest = smallest
+        .ok_or_else(|| anyhow::anyhow!("SRC error check: a nonzero tensor has no nonzero entry"))?;
+    Ok(Some((binary_exponent(smallest), binary_exponent(largest))))
+}
+
+/// Power-of-two shifts `(a, b)` that make every product of a part of
+/// `lhs * 2^a` and a part of `rhs * 2^b` a finite normal number, while every
+/// nonzero part of both operands stays exactly representable. The operands are
+/// given by the exponent ranges of their parts. `headroom` bounds the growth
+/// of a sum of such products. The total shift is the one nearest zero, so
+/// operands that are already safe are left alone. `None` when no shifts satisfy
+/// these conditions.
+fn pair_shifts(
+    lhs: (i32, i32),
+    lhs_precision: Precision,
+    rhs: (i32, i32),
+    rhs_precision: Precision,
+    headroom: i32,
+    product: Precision,
+) -> Option<(i32, i32)> {
+    // Shifts that keep one operand exact: entries must not leave the normal
+    // range downwards, or the finite range upwards.
+    let exact = |(min, max): (i32, i32), precision: Precision| {
+        (
+            (precision.normal.0 - min).min(0),
+            (precision.normal.1 - max).max(0),
+        )
+    };
+    let (a_low, a_high) = exact(lhs, lhs_precision);
+    let (b_low, b_high) = exact(rhs, rhs_precision);
+    let total = |(floor, ceiling): (i32, i32)| {
+        let low = (floor - (lhs.0 + rhs.0)).max(a_low + b_low);
+        // A product of two mantissas in `[1, 2)` is below 4.
+        let high = (ceiling - (lhs.1 + rhs.1 + 1 + headroom)).min(a_high + b_high);
+        (low <= high).then(|| 0.clamp(low, high))
+    };
+    let shift = total(product.preferred).or_else(|| total(product.normal))?;
+    let a = shift.clamp(a_low.max(shift - b_high), a_high.min(shift - b_low));
+    Some((a, shift - a))
+}
+
+fn unrepresentable_range() -> anyhow::Error {
+    anyhow::anyhow!(
+        "SRC error check: the image norm cannot be computed, because the real and imaginary \
+         parts of two tensors span too wide a range to contract without overflow or loss; supply the norm \
+         with SrcImageNorm::Given"
+    )
+}
+
+/// Dimension of the legs that `lhs` and `rhs` contract.
+fn contracted_dim<T: TensorLike>(lhs: &T, rhs: &T) -> u128 {
+    let rhs_indices = rhs.external_indices();
+    lhs.external_indices()
+        .iter()
+        .filter(|index| rhs_indices.iter().any(|other| index.is_contractable(other)))
+        .fold(1_u128, |size, index| {
+            size.saturating_mul(index.dim() as u128)
+        })
+}
+
 fn computed_image_norm<T, V>(
     tn_a: &TreeTN<T, V>,
     tn_b: &TreeTN<T, V>,
     memory_limit: usize,
     ops: &impl SrcOps<T>,
-) -> Result<f64>
+) -> Result<(f64, bool)>
 where
     T: TensorLike,
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
@@ -286,20 +509,73 @@ where
              SrcImageNorm::Given"
         )));
     }
+
+    // Before each pairwise contraction the operands are shifted by exact powers
+    // of two, only as far as needed for the products to stay finite and normal.
+    // The shifts are undone on the final square root.
+    let mut log2_squared_scale: i64 = 0;
+    let mut single_precision = false;
     let squared = layers.contract(&order, |lhs, rhs, conj| {
-        if conj {
-            ops.pair_conj(lhs, rhs)
-        } else {
-            ops.pair(lhs, rhs)
+        let lhs_single = lhs.is_single_precision();
+        let rhs_single = rhs.is_single_precision();
+        let mut scaled = (None, None);
+        if let (Some(lhs_range), Some(rhs_range)) =
+            (exponent_range(lhs, ops)?, exponent_range(rhs, ops)?)
+        {
+            // Two real products per complex one, over the contracted legs.
+            let headroom = (u128::BITS - contracted_dim(lhs, rhs).leading_zeros()) as i32 + 1;
+            let (lhs_shift, rhs_shift) = pair_shifts(
+                lhs_range,
+                Precision::of(lhs_single),
+                rhs_range,
+                Precision::of(rhs_single),
+                headroom,
+                Precision::of(lhs_single && rhs_single),
+            )
+            .ok_or_else(unrepresentable_range)?;
+            // Exact: `pair_shifts` keeps every part of both operands normal
+            // when it shifts downwards.
+            let shifted = |tensor, shift| {
+                (shift != 0)
+                    .then(|| scale_tensor_by_pow2(tensor, shift, ops))
+                    .transpose()
+            };
+            scaled = (shifted(lhs, lhs_shift)?, shifted(rhs, rhs_shift)?);
+            log2_squared_scale -= i64::from(lhs_shift) + i64::from(rhs_shift);
         }
+        let lhs_ref = scaled.0.as_ref().unwrap_or(lhs);
+        let rhs_ref = scaled.1.as_ref().unwrap_or(rhs);
+        // Track the precision of the pair actually executed: rescaling a dense
+        // f32 operand with an f64 power-of-two factor promotes it to f64, so
+        // the contraction runs in f64 rather than f32.
+        let pair_single = lhs_ref.is_single_precision() && rhs_ref.is_single_precision();
+        let product = if conj {
+            ops.pair_conj(lhs_ref, rhs_ref)?
+        } else {
+            ops.pair(lhs_ref, rhs_ref)?
+        };
+        single_precision |= pair_single || product.is_single_precision();
+        Ok(product)
     })?;
-    // `<AX, AX>` is a non-negative scalar, so its magnitude is its value. The
-    // norm also reads it back from every device.
-    let norm = ops.norm(&squared)?.sqrt();
+    // `<AX, AX>` is a non-negative scalar, so its largest part is its value. It
+    // is read directly: a Frobenius norm would square it again, which underflows
+    // on CUDA. The read also brings it back from every device.
+    let squared_norm = ops.component_range(&squared)?.0;
+    if !squared_norm.is_finite() {
+        anyhow::bail!("SRC error check: the computed image norm is not finite ({squared_norm})");
+    }
+    let norm = sqrt_scaled_pow2(squared_norm, log2_squared_scale);
     if !norm.is_finite() {
         anyhow::bail!("SRC error check: the computed image norm is not finite ({norm})");
     }
-    Ok(norm)
+    if squared_norm > 0.0 && norm == 0.0 {
+        anyhow::bail!(
+            "SRC error check: the computed image norm underflows to zero in f64 \
+             (scaled squared norm {squared_norm:e}, scale 2^{log2_squared_scale}); \
+             rescale the inputs or supply the norm with SrcImageNorm::Given"
+        );
+    }
+    Ok((norm, single_precision))
 }
 
 /// Check the `center` tensor, which has the norm of the result: refuse a sum
@@ -328,6 +604,7 @@ pub(super) struct ResolvedSrcCheck {
     limit: f64,
     image_norm: f64,
     given: bool,
+    single_precision: bool,
 }
 
 impl ResolvedSrcCheck {
@@ -343,8 +620,10 @@ impl ResolvedSrcCheck {
     ) -> Result<()> {
         let result_norm = ops.norm(center)?;
         // Terms that cancel leave a rounding error relative to their own norms.
-        let roundoff = ROUNDOFF * cancellation.factor();
-        if roundoff > ROUNDOFF && self.limit * self.limit < roundoff {
+        // The norm of a sum is given, so its check runs in double precision.
+        let cancellation = cancellation.factor();
+        let roundoff = roundoff_allowance(false) * cancellation;
+        if cancellation > 1.0 && self.limit * self.limit < roundoff {
             return Err(invalid(format!(
                 "SRC error check: the terms of the sum cancel, so relative errors below {:e} \
                  cannot be told from rounding; the limit {:e} is too small",
@@ -352,14 +631,17 @@ impl ResolvedSrcCheck {
                 self.limit
             )));
         }
-        self.verify_norm(result_norm, roundoff)
+        self.verify_norm(result_norm, cancellation)
     }
 
-    fn verify_norm(&self, result_norm: f64, roundoff: f64) -> Result<()> {
+    /// Check the norm of the result. `cancellation` is how much larger than the
+    /// result the terms of a sum are; it is 1 for a single product.
+    fn verify_norm(&self, result_norm: f64, cancellation: f64) -> Result<()> {
         let Self {
             limit,
             image_norm,
             given,
+            single_precision,
         } = *self;
         if !result_norm.is_finite() {
             anyhow::bail!("SRC error check: the norm of the result is not finite ({result_norm})");
@@ -371,7 +653,10 @@ impl ResolvedSrcCheck {
         // the digits of a small difference. A zero image norm gives -inf.
         let ratio = result_norm / image_norm;
         let lost = (1.0 - ratio) * (1.0 + ratio);
-        // Roundoff in the two norms, whatever limit the caller chose.
+        // Roundoff in the two norms: `Given` compares two `f64` norms so it
+        // always keeps the double-precision floor; `Computed` tracks whether
+        // the four-layer contraction ran in single precision.
+        let roundoff = roundoff_allowance(!given && single_precision) * cancellation;
         let lost = if lost.abs() <= roundoff { 0.0 } else { lost };
         // Compare the root: `limit * limit` can overflow to infinity.
         if (-lost).max(0.0).sqrt() > limit {

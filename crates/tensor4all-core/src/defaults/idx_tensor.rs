@@ -7263,6 +7263,66 @@ impl TensorVectorSpace for IdxTensor {
         IdxTensor::norm_in(self, context)
     }
 
+    fn component_range(&self) -> std::result::Result<(f64, Option<f64>), Self::Error> {
+        if let Some(error) = self.storage.deferred_error() {
+            return Err(IdxTensorError::Storage {
+                source: error.clone(),
+            });
+        }
+        let dtype = self
+            .storage
+            .dtype()
+            .ok_or_else(|| IdxTensorError::ScalarTypeMismatch {
+                expected: "f32, f64, c32, or c64",
+                actual: "unknown".to_string(),
+            })?;
+        if !matches!(dtype, DType::F32 | DType::F64 | DType::C32 | DType::C64) {
+            return Err(IdxTensorError::ScalarTypeMismatch {
+                expected: "f32, f64, c32, or c64",
+                actual: Self::dtype_name(dtype).to_string(),
+            });
+        }
+        let mut has_nan = false;
+        let mut largest = 0.0_f64;
+        let mut smallest: Option<f64> = None;
+        self.storage
+            .for_each_payload_value(|value| {
+                for part in [value.re.abs(), value.im.abs()] {
+                    if part.is_nan() {
+                        has_nan = true;
+                    } else if part != 0.0 {
+                        largest = largest.max(part);
+                        smallest = Some(smallest.map_or(part, |current| current.min(part)));
+                    }
+                }
+            })
+            .map_err(IdxTensorError::materialization)?;
+        if has_nan {
+            return Err(IdxTensorError::NaNInput {
+                operation: "component_range",
+            });
+        }
+        Ok((largest, smallest))
+    }
+
+    fn component_range_in(
+        &self,
+        context: &ExecutionContext,
+    ) -> std::result::Result<(f64, Option<f64>), Self::Error> {
+        self.validate_context(context)?;
+        #[cfg(feature = "tenferro-cuda")]
+        if let ExecutionContext::Cuda(cuda) = context {
+            let host = self.download(cuda).map_err(|error| {
+                IdxTensorError::operation(
+                    "context-scoped component range",
+                    anyhow::Error::new(error),
+                )
+            })?;
+            return host.component_range();
+        }
+        self.component_range()
+    }
+
     fn inner_product(&self, other: &Self) -> std::result::Result<crate::AnyScalar, Self::Error> {
         IdxTensor::inner_product(self, other)
     }

@@ -383,9 +383,14 @@ The caller chooses where \\(\lVert AX\rVert\\) comes from:
   instead of running.
 
 The limit must be at least \\(\sqrt{\epsilon} \approx 1.5 \times 10^{-8}\\) in
-double precision; a smaller one is rejected. Relative errors below about
-\\(6 \times 10^{-8}\\) cannot be told from rounding and count as zero. The check covers one
-contraction; over several steps the errors do not simply add up.
+double precision; a smaller one is rejected. The roundoff allowance on the
+squared relative loss follows the contraction's scalar precision:
+`16 * f64::EPSILON` (about \\(6 \times 10^{-8}\\) relative error) in double
+precision and for `SrcErrorCheck::given`, and `16 * f32::EPSILON` (about
+\\(1.4 \times 10^{-3}\\) relative error) when `SrcErrorCheck::computed`
+contracts in single precision; smaller losses cannot be told from rounding and
+count as zero. The check covers one contraction; over several steps the errors
+do not simply add up.
 
 #### A sum of products with one operator
 
