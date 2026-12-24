@@ -130,6 +130,38 @@ fn assert_near_tolerance(errors: &[f64]) {
 }
 
 #[test]
+fn adaptive_src_global_is_scale_invariant() {
+    let edges: Vec<_> = (1..12).map(|node| (node - 1, node)).collect();
+    let [state, identity, exact] = spiked_identity_problem(&edges);
+    let run = |scale| {
+        let state = state.scale(AnyScalar::new_real(scale)).unwrap();
+        let options = ContractionOptions::src()
+            .with_max_bond_dim(64)
+            .with_src_options(SrcOptions::adaptive(RTOL, 64).with_atol(0.0).with_seed(0));
+        let result = contract(&state, &identity, &0, options).unwrap();
+        let mut exact = exact.scale(AnyScalar::new_real(scale)).unwrap();
+        let mut difference = result
+            .axpby(AnyScalar::new_real(1.0), &exact, AnyScalar::new_real(-1.0))
+            .unwrap();
+        (
+            result.link_dims(),
+            difference.norm().unwrap() / exact.norm().unwrap(),
+        )
+    };
+    let (unit_dims, unit_error) = run(1.0);
+    let (tiny_dims, tiny_error) = run(1e-12);
+    assert_eq!(tiny_dims, unit_dims);
+    assert!(
+        unit_error < 10.0 * RTOL,
+        "unit relative error: {unit_error:e}"
+    );
+    assert!(
+        (tiny_error - unit_error).abs() < 1e-10,
+        "relative errors differ: {tiny_error:e} vs {unit_error:e}"
+    );
+}
+
+#[test]
 fn adaptive_src_keeps_spikes_on_a_long_chain() {
     let edges = long_chain();
     assert_near_tolerance(&identity_errors(&edges, 0, 0..5));

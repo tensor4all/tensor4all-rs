@@ -10,6 +10,7 @@
 
 use anyhow::anyhow;
 use num_complex::{Complex64, ComplexFloat};
+use num_traits::{Float, Zero};
 
 use crate::backend::{
     qr_backend, src_error_estimate, src_error_estimate_from_inverse_adjoint, src_inverse_adjoint,
@@ -706,22 +707,25 @@ fn largest_column_norm<T: IncrementalQrScalar>(
 fn column_norm<T: IncrementalQrScalar>(
     column: &[T],
 ) -> std::result::Result<f64, BackendLinalgError> {
-    let mut scale = 0.0_f64;
+    let mut scale = <T as ComplexFloat>::Real::zero();
     for value in column {
         let (re, im) = (value.re(), value.im());
-        if !re.is_finite() || !im.is_finite() {
+        if !Float::is_finite(re) || !Float::is_finite(im) {
             return Err(anyhow!("incremental QR encountered a non-finite column").into());
         }
-        scale = scale.max(re.abs()).max(im.abs());
+        scale = scale.max(Float::abs(re)).max(Float::abs(im));
     }
-    if scale == 0.0 {
+    if scale.is_zero() {
         return Ok(0.0);
     }
     let sum = column
         .iter()
-        .map(|value| (value.re() / scale).powi(2) + (value.im() / scale).powi(2))
-        .sum::<f64>();
-    let norm = scale * sum.sqrt();
+        .map(|value| {
+            let (re, im) = (value.re() / scale, value.im() / scale);
+            re * re + im * im
+        })
+        .fold(<T as ComplexFloat>::Real::zero(), |a, b| a + b);
+    let norm = num_traits::cast::<_, f64>(scale * Float::sqrt(sum)).unwrap_or(f64::NAN);
     if !norm.is_finite() {
         return Err(anyhow!("incremental QR produced a non-finite column norm").into());
     }
@@ -735,7 +739,8 @@ where
     r.nrows() == r.ncols()
         && (0..r.ncols()).all(|diagonal| {
             let value = r[[diagonal, diagonal]];
-            let magnitude = value.re().hypot(value.im());
+            let magnitude =
+                num_traits::cast::<_, f64>(value.re().hypot(value.im())).unwrap_or(f64::NAN);
             magnitude.is_finite() && magnitude > tolerance
         })
 }

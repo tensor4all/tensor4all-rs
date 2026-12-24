@@ -273,6 +273,55 @@ fn incremental_qr_preserves_rank_for_dependent_appended_columns() {
 }
 
 #[test]
+fn incremental_qr_append_is_scale_invariant() {
+    let factor = |scale: f64| {
+        let mut qr =
+            IncrementalQr::new(Matrix::from_col_major_vec(32, 1, vec![scale; 32])).unwrap();
+        let block = (0..64)
+            .map(|i| if i == 0 || i == 33 { scale / 8.0 } else { 0.0 })
+            .collect();
+        qr.append(&Matrix::from_col_major_vec(32, 2, block))
+            .unwrap();
+        assert_eq!(qr.rank(), 3);
+        qr.q()
+    };
+    let reference = factor(1.0);
+    for scale in [1e-12, 1e12] {
+        assert!(max_abs_difference(&factor(scale), &reference) < 1e-13);
+    }
+}
+
+#[test]
+fn incremental_qr_append_uses_old_column_scale() {
+    let mut qr =
+        IncrementalQr::new(Matrix::from_col_major_vec(3, 1, vec![1e8_f64, 0.0, 0.0])).unwrap();
+    // The first column is in the span and the second differs only by a
+    // residual below the full-sketch threshold (but above a block-only one).
+    let block = Matrix::from_col_major_vec(3, 2, vec![1e-5, 0.0, 0.0, 1e-5, 1e-8, 0.0]);
+    qr.append(&block).unwrap();
+    assert_eq!(qr.rank(), 1);
+    assert_eq!(qr.r().ncols(), 3);
+}
+
+#[test]
+fn incremental_qr_append_zero_block_preserves_finite_factors() {
+    for scale in [0.0_f64, 1.0] {
+        let mut qr =
+            IncrementalQr::new(Matrix::from_col_major_vec(3, 1, vec![scale, 0.0, 0.0])).unwrap();
+        let old_q = qr.q();
+        let block = Matrix::from_col_major_vec(3, 2, vec![0.0; 6]);
+        qr.append(&block).unwrap();
+        assert_eq!(qr.rank(), 1);
+        assert_eq!(qr.q().as_col_major_slice(), old_q.as_col_major_slice());
+        let r = qr.r();
+        assert_eq!(r.as_col_major_slice().len(), 3);
+        assert!(r.as_col_major_slice().iter().all(|x| x.is_finite()));
+        assert_eq!(&r.as_col_major_slice()[1..], &[0.0, 0.0]);
+        assert!(qr.q().as_col_major_slice().iter().all(|x| x.is_finite()));
+    }
+}
+
+#[test]
 fn incremental_qr_from_factors_reconstructs_the_supplied_product() {
     let q = Matrix::from_col_major_vec(4, 2, vec![1.0_f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
     let r = Matrix::from_col_major_vec(2, 3, vec![2.0_f64, 0.0, 1.0, 3.0, -1.0, 0.5]);
