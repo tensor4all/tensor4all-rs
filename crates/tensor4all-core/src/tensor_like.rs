@@ -1189,11 +1189,47 @@ pub trait TensorVectorSpace: TensorErrorType {
         Err(anyhow::anyhow!("context-scoped norm is not supported for this tensor type").into())
     }
 
-    /// [`maxabs`](Self::maxabs) and [`min_nonzero_abs`](Self::min_nonzero_abs)
-    /// in a caller-owned execution context.
+    /// The largest and the smallest nonzero absolute value among the real and
+    /// imaginary parts of all elements.
     ///
-    /// Context-scoped counterpart of those two reads: a CPU context reads the
-    /// host entries, and a CUDA context downloads them explicitly first.
+    /// Unlike [`maxabs`](Self::maxabs) and
+    /// [`min_nonzero_abs`](Self::min_nonzero_abs), which take the modulus of a
+    /// complex element, this reads each part separately, so a tiny part next to
+    /// a large one is reported. That is what decides whether the products of a
+    /// contraction stay normal and whether a power-of-two rescaling is exact.
+    ///
+    /// # Returns
+    ///
+    /// The largest part, and the smallest nonzero part (`None` for a zero
+    /// tensor).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` with an unsupported-operation failure for tensor
+    /// types without element-wise access;
+    /// [`IdxTensor`](crate::IdxTensor) reports a NaN element or unreadable
+    /// storage.
+    ///
+    /// # Examples
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use num_complex::Complex64;
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorVectorSpace};
+    ///
+    /// let index = DynIndex::new_dyn(2);
+    /// let data = vec![Complex64::new(-3.0, 0.25), Complex64::new(0.0, 0.0)];
+    /// let tensor = IdxTensor::from_dense(vec![index], data)?;
+    /// assert_eq!(tensor.component_range()?, (3.0, Some(0.25)));
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn component_range(&self) -> std::result::Result<(f64, Option<f64>), Self::Error> {
+        Err(anyhow::anyhow!("component_range is not supported by this tensor type").into())
+    }
+
+    /// [`component_range`](Self::component_range) in a caller-owned execution
+    /// context: a CPU context reads the host entries, and a CUDA context
+    /// downloads them explicitly first.
     ///
     /// # Arguments
     ///
@@ -1201,8 +1237,8 @@ pub trait TensorVectorSpace: TensorErrorType {
     ///
     /// # Returns
     ///
-    /// The largest modulus, and the smallest nonzero modulus (`None` for a zero
-    /// tensor).
+    /// The largest real or imaginary part in absolute value, and the smallest
+    /// nonzero one (`None` for a zero tensor).
     ///
     /// # Errors
     ///
@@ -1219,16 +1255,16 @@ pub trait TensorVectorSpace: TensorErrorType {
     /// let context = ExecutionContext::Cpu(default_cpu_execution_context()?);
     /// let index = DynIndex::new_dyn(3);
     /// let tensor = IdxTensor::from_dense_in(&context, vec![index], vec![-3.0_f64, 0.0, 0.5])?;
-    /// assert_eq!(tensor.magnitude_range_in(&context)?, (3.0, Some(0.5)));
+    /// assert_eq!(tensor.component_range_in(&context)?, (3.0, Some(0.5)));
     /// # Ok(())
     /// # }
     /// ```
-    fn magnitude_range_in(
+    fn component_range_in(
         &self,
         _context: &tensor4all_tensorbackend::ExecutionContext,
     ) -> std::result::Result<(f64, Option<f64>), Self::Error> {
         Err(
-            anyhow::anyhow!("context-scoped magnitude range is not supported for this tensor type")
+            anyhow::anyhow!("context-scoped component range is not supported for this tensor type")
                 .into(),
         )
     }

@@ -7238,7 +7238,28 @@ impl TensorVectorSpace for IdxTensor {
         IdxTensor::norm_in(self, context)
     }
 
-    fn magnitude_range_in(
+    fn component_range(&self) -> std::result::Result<(f64, Option<f64>), Self::Error> {
+        // `maxabs` performs the storage, dtype and NaN checks, and is zero only
+        // for a zero tensor.
+        if self.maxabs()? == 0.0 {
+            return Ok((0.0, None));
+        }
+        let mut largest = 0.0_f64;
+        let mut smallest: Option<f64> = None;
+        self.storage
+            .for_each_payload_value(|value| {
+                for part in [value.re.abs(), value.im.abs()] {
+                    if part != 0.0 {
+                        largest = largest.max(part);
+                        smallest = Some(smallest.map_or(part, |current| current.min(part)));
+                    }
+                }
+            })
+            .map_err(IdxTensorError::materialization)?;
+        Ok((largest, smallest))
+    }
+
+    fn component_range_in(
         &self,
         context: &ExecutionContext,
     ) -> std::result::Result<(f64, Option<f64>), Self::Error> {
@@ -7247,13 +7268,13 @@ impl TensorVectorSpace for IdxTensor {
         if let ExecutionContext::Cuda(cuda) = context {
             let host = self.download(cuda).map_err(|error| {
                 IdxTensorError::operation(
-                    "context-scoped magnitude range",
+                    "context-scoped component range",
                     anyhow::Error::new(error),
                 )
             })?;
-            return Ok((host.maxabs()?, host.min_nonzero_abs()?));
+            return host.component_range();
         }
-        Ok((self.maxabs()?, self.min_nonzero_abs()?))
+        self.component_range()
     }
 
     fn inner_product(&self, other: &Self) -> std::result::Result<crate::AnyScalar, Self::Error> {

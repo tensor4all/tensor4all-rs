@@ -422,7 +422,7 @@ mod exact_rescaling {
     use tensor4all_tensorbackend::CpuEngine;
 
     use super::super::*;
-    use crate::treetn::contraction::src_probe::ContextSrcOps;
+    use crate::treetn::contraction::src_probe::{ContextSrcOps, SrcOps};
     use crate::treetn::contraction::SessionViewLeaves;
 
     type Network = TreeTN<IdxTensor, usize>;
@@ -538,5 +538,81 @@ mod exact_rescaling {
         assert!(diagonal.is_diag());
         let op = network(vec![dense(&[&s0, &o0, &ob], vec![1.0, 0.0]), diagonal]);
         assert_norm(&state, &op, 1.0);
+    }
+
+    /// `A x` cancels in the real part and leaves `i * 2^-1200` from parts whose
+    /// entry moduli are unremarkable; a second site carries `2^600`.
+    #[test]
+    fn a_tiny_imaginary_part_that_survives_cancellation_is_not_lost() {
+        let [s0, s1, o0, o1, sb, ob] = [2, 1, 1, 1, 1, 1].map(DynIndex::new_dyn);
+        let tiny = pow2_f64(-600);
+        let state = network(vec![
+            dense(
+                &[&s0, &sb],
+                vec![
+                    num_complex::Complex64::new(1.0, tiny),
+                    num_complex::Complex64::new(1.0, 0.0),
+                ],
+            ),
+            dense(&[&sb, &s1], vec![pow2_f64(600)]),
+        ]);
+        let op = network(vec![
+            dense(&[&s0, &o0, &ob], vec![tiny, -tiny]),
+            dense(&[&ob, &s1, &o1], vec![1.0]),
+        ]);
+        assert_norm(&state, &op, tiny);
+    }
+
+    #[test]
+    fn a_part_too_small_for_any_common_scale_is_refused() {
+        // The product of the two imaginary parts cannot be kept next to the
+        // product of the real parts.
+        for (real, factor) in [(1.0, pow2_f64(1022)), (pow2_f64(500), pow2_f64(16))] {
+            let (i, o) = (DynIndex::new_dyn(1), DynIndex::new_dyn(1));
+            let value = num_complex::Complex64::new(real, f64::from_bits(1));
+            let state = network(vec![dense(&[&i], vec![value])]);
+            let op = network(vec![dense(&[&i, &o], vec![factor])]);
+            assert_refused(&state, &op);
+        }
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_scaled_down_leaves_the_shift_to_the_other_operand() {
+        // Parts `1` and `2^-1074` against `2^1022`: the first operand cannot be
+        // scaled down exactly, the second one can.
+        let double = Precision::of(false);
+        let (a, b) = pair_shifts((-1074, 0), double, (1022, 1022), double, 2, double).unwrap();
+        assert_eq!((a, b), (0, -25));
+    }
+
+    /// Operations whose Frobenius norm squares the entries without scaling, as
+    /// the CUDA reduction of `norm_in` does.
+    struct SquaringNorm<'a>(ContextSrcOps<'a>);
+
+    impl SrcOps<IdxTensor> for SquaringNorm<'_> {
+        fn component_range(&self, tensor: &IdxTensor) -> anyhow::Result<(f64, Option<f64>)> {
+            self.0.component_range(tensor)
+        }
+
+        fn norm(&self, tensor: &IdxTensor) -> anyhow::Result<f64> {
+            let values = tensor.to_vec::<f64>()?;
+            Ok(values.iter().map(|value| value * value).sum::<f64>().sqrt())
+        }
+    }
+
+    #[test]
+    fn the_squared_image_norm_is_not_squared_again() {
+        let (i, o) = (DynIndex::new_dyn(1), DynIndex::new_dyn(1));
+        let state = network(vec![dense(&[&i], vec![1.0e-100])]);
+        let op = network(vec![dense(&[&i, &o], vec![1.0])]);
+        let context = ExecutionContext::Cpu(default_cpu_execution_context().unwrap());
+        let (norm, _) = computed_image_norm(
+            &state,
+            &op,
+            SrcImageNorm::DEFAULT_MEMORY_LIMIT,
+            &SquaringNorm(ContextSrcOps(&context)),
+        )
+        .unwrap();
+        assert_eq!(norm, 1.0e-100);
     }
 }

@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use std::hash::Hash;
 
 use anyhow::Result;
-use tensor4all_core::{AnyScalar, IndexLike, TensorLike};
+use tensor4all_core::{IndexLike, TensorLike};
 
 use super::product_norm::Layers;
 use super::src_probe::SrcOps;
@@ -159,8 +159,9 @@ pub enum SrcImageNorm {
     /// Compute `||AX||^2 = <AX, AX>` before the SRC sweep, without forming `AX`.
     ///
     /// The entries are rescaled by exact powers of two where a product would
-    /// overflow or underflow. The call fails when the entries of two tensors
-    /// to be contracted span too wide a range for that.
+    /// overflow or underflow. The call fails when the real and imaginary parts
+    /// of two tensors to be contracted span too wide a range for that, even if
+    /// the products that would underflow are negligible.
     ///
     /// This contracts four layers. For bond dimensions `chi_x` and `chi_a` of
     /// the two networks, one environment on a chain holds `chi_x^2 chi_a^2`
@@ -385,37 +386,30 @@ impl Precision {
     }
 }
 
-/// `floor(log2)` of the smallest and largest nonzero entry moduli of `tensor`,
-/// or `None` for a zero tensor. Reads the stored payload, so diagonal and other
-/// compact operands are measured like dense ones.
+/// `floor(log2)` of the smallest and largest nonzero absolute value among the
+/// real and imaginary parts of `tensor`, or `None` for a zero tensor. Reads the
+/// stored payload, so diagonal and other compact operands are measured like
+/// dense ones.
+///
+/// The parts, not the moduli: a complex product is formed from products of
+/// parts, and a part far below its modulus would otherwise underflow unseen.
 fn exponent_range<T: TensorLike>(tensor: &T, ops: &impl SrcOps<T>) -> Result<Option<(i32, i32)>> {
-    let not_finite = || anyhow::anyhow!("SRC error check: the computed image norm is not finite");
-    let (mut largest, mut smallest) = ops.magnitude_range(tensor)?;
-    let mut offset = 0;
-    if largest.is_infinite() {
-        // A complex entry with finite parts can have a modulus above
-        // `f64::MAX`. Read the range from `tensor / 2`, which is only inspected.
-        let halved = scale_tensor_by_pow2(tensor, -1, ops)?;
-        (largest, smallest) = ops.magnitude_range(&halved)?;
-        offset = 1;
-    }
+    let (largest, smallest) = ops.component_range(tensor)?;
     if !largest.is_finite() {
-        return Err(not_finite());
+        anyhow::bail!("SRC error check: the computed image norm is not finite");
     }
     if largest == 0.0 {
         return Ok(None);
     }
     let smallest = smallest
         .ok_or_else(|| anyhow::anyhow!("SRC error check: a nonzero tensor has no nonzero entry"))?;
-    Ok(Some((
-        binary_exponent(smallest) + offset,
-        binary_exponent(largest) + offset,
-    )))
+    Ok(Some((binary_exponent(smallest), binary_exponent(largest))))
 }
 
-/// Power-of-two shifts `(a, b)` that make every entrywise product of
-/// `lhs * 2^a` and `rhs * 2^b` a finite normal number, while every nonzero entry
-/// of both operands stays exactly representable. `headroom` bounds the growth
+/// Power-of-two shifts `(a, b)` that make every product of a part of
+/// `lhs * 2^a` and a part of `rhs * 2^b` a finite normal number, while every
+/// nonzero part of both operands stays exactly representable. The operands are
+/// given by the exponent ranges of their parts. `headroom` bounds the growth
 /// of a sum of such products. The total shift is the one nearest zero, so
 /// operands that are already safe are left alone. `None` when no shifts satisfy
 /// these conditions.
@@ -448,29 +442,10 @@ fn pair_shifts(
     Some((a, shift - a))
 }
 
-/// Scale `tensor` by `2^exp`, or return `None` for `exp == 0`. A complex entry
-/// can have one part far smaller than its modulus, which scaling down may
-/// round; that is detected by scaling back, and refused.
-fn scale_exactly<T: TensorLike>(tensor: &T, exp: i32, ops: &impl SrcOps<T>) -> Result<Option<T>> {
-    if exp == 0 {
-        return Ok(None);
-    }
-    let scaled = scale_tensor_by_pow2(tensor, exp, ops)?;
-    if exp < 0 && tensor.is_complex() {
-        let restored = scale_tensor_by_pow2(&scaled, -exp, ops)?;
-        let difference =
-            restored.axpby(AnyScalar::new_real(1.0), tensor, AnyScalar::new_real(-1.0))?;
-        if ops.magnitude_range(&difference)?.0 != 0.0 {
-            return Err(unrepresentable_range());
-        }
-    }
-    Ok(Some(scaled))
-}
-
 fn unrepresentable_range() -> anyhow::Error {
     anyhow::anyhow!(
-        "SRC error check: the image norm cannot be computed, because the entries of two \
-         tensors span too wide a range to contract without overflow or loss; supply the norm \
+        "SRC error check: the image norm cannot be computed, because the real and imaginary \
+         parts of two tensors span too wide a range to contract without overflow or loss; supply the norm \
          with SrcImageNorm::Given"
     )
 }
@@ -532,10 +507,14 @@ where
                 Precision::of(lhs_single && rhs_single),
             )
             .ok_or_else(unrepresentable_range)?;
-            scaled = (
-                scale_exactly(lhs, lhs_shift, ops)?,
-                scale_exactly(rhs, rhs_shift, ops)?,
-            );
+            // Exact: `pair_shifts` keeps every part of both operands normal
+            // when it shifts downwards.
+            let shifted = |tensor, shift| {
+                (shift != 0)
+                    .then(|| scale_tensor_by_pow2(tensor, shift, ops))
+                    .transpose()
+            };
+            scaled = (shifted(lhs, lhs_shift)?, shifted(rhs, rhs_shift)?);
             log2_squared_scale -= i64::from(lhs_shift) + i64::from(rhs_shift);
         }
         let lhs_ref = scaled.0.as_ref().unwrap_or(lhs);
@@ -548,9 +527,10 @@ where
         single_precision |= product.is_single_precision();
         Ok(product)
     })?;
-    // `<AX, AX>` is a non-negative scalar, so its magnitude is its value. The
-    // norm also reads it back from every device.
-    let squared_norm = ops.norm(&squared)?;
+    // `<AX, AX>` is a non-negative scalar, so its largest part is its value. It
+    // is read directly: a Frobenius norm would square it again, which underflows
+    // on CUDA. The read also brings it back from every device.
+    let squared_norm = ops.component_range(&squared)?.0;
     if !squared_norm.is_finite() {
         anyhow::bail!("SRC error check: the computed image norm is not finite ({squared_norm})");
     }
