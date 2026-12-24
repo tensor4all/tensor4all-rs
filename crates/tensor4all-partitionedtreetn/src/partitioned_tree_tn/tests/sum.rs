@@ -432,20 +432,36 @@ fn the_sum_on_lanes_equals_the_serial_one() {
 #[test]
 fn the_sum_on_lanes_refuses_item_sites_that_a_key_does_not_fix() {
     let sites = Sites::new();
-    let terms = five_terms(&sites);
-    let refs: Vec<_> = terms.iter().collect();
-    for index in [sites.sites[0].clone(), DynIndex::new_dyn(2)] {
-        let result = PartitionedTreeTN::sum_on_lanes(
-            &refs,
+    let mut rng = Lcg(0x5eed_0009);
+    // Each term is known on its own key only, so the sum has no key left, and
+    // the item sites are still refused.
+    let mut known_on = |value| {
+        let key = sites.key(value, None);
+        sites
+            .term(std::slice::from_ref(&key), &mut rng)
+            .with_coverage(vec![key])
+            .unwrap()
+    };
+    let without_common_key = vec![known_on(0), known_on(1)];
+    let sum_on_lanes = |terms: &[PartitionedTreeTN], item_site: &DynIndex| {
+        PartitionedTreeTN::sum_on_lanes(
+            &terms.iter().collect::<Vec<_>>(),
             &CENTER,
             &options(GroupSum::default()),
-            Some(std::slice::from_ref(&index)),
+            Some(std::slice::from_ref(item_site)),
             &mut lanes(2),
-        );
-        assert!(matches!(
-            result,
-            Err(PartitionedTreeTNError::InvalidItemSites { index: refused }) if refused == index
-        ));
+        )
+    };
+    let empty = sum_on_lanes(&without_common_key, &sites.k).unwrap();
+    assert_eq!((empty.len(), empty.coverage()), (0, Some(&[][..])));
+
+    for terms in [five_terms(&sites), without_common_key] {
+        for index in [sites.sites[0].clone(), DynIndex::new_dyn(2)] {
+            assert!(matches!(
+                sum_on_lanes(&terms, &index),
+                Err(PartitionedTreeTNError::InvalidItemSites { index: refused }) if refused == index
+            ));
+        }
     }
 }
 
