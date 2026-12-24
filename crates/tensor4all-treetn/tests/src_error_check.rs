@@ -270,7 +270,9 @@ fn single_site_extreme_norms_match_given_through_computed_check() {
 
     for &(a, b, expected_norm) in &[
         (1.0e-170_f64, 0.0_f64, 1.0e-170_f64),
+        (3.0e-171_f64, 4.0e-171_f64, 5.0e-171_f64),
         (1.0e170_f64, 0.0_f64, 1.0e170_f64),
+        (3.0e170_f64, 4.0e170_f64, 5.0e170_f64),
         (f64::MIN_POSITIVE, 0.0_f64, f64::MIN_POSITIVE),
     ] {
         let state = Network::from_tensors(
@@ -284,11 +286,17 @@ fn single_site_extreme_norms_match_given_through_computed_check() {
 
         let computed = contract(&state, &identity, &0, options(computed_src.clone(), 1)).unwrap();
         let given = contract(&state, &identity, &0, options(given_src.clone(), 1)).unwrap();
-        assert_eq!(computed.clone().norm().unwrap(), expected_norm);
-        assert_eq!(given.clone().norm().unwrap(), expected_norm);
+        let computed_dense = computed.to_dense().unwrap();
+        let given_dense = given.to_dense().unwrap();
+        let computed_norm = computed_dense.norm().unwrap();
+        assert!(
+            (computed_norm - expected_norm).abs() <= 4.0 * f64::EPSILON * expected_norm,
+            "computed_norm {computed_norm:e} != expected {expected_norm:e}"
+        );
+        assert_eq!(computed_norm, given_dense.norm().unwrap());
         assert_eq!(
-            computed.to_dense().unwrap().to_vec::<f64>().unwrap(),
-            given.to_dense().unwrap().to_vec::<f64>().unwrap()
+            computed_dense.to_vec::<f64>().unwrap(),
+            given_dense.to_vec::<f64>().unwrap()
         );
 
         let mut engine = CpuEngine::serial();
@@ -301,18 +309,15 @@ fn single_site_extreme_norms_match_given_through_computed_check() {
             &mut session,
         )
         .unwrap();
-        let session_given = contract_on_session(
-            &state,
-            &identity,
-            &0,
-            options(given_src, 1),
-            &mut session,
-        )
-        .unwrap();
-        assert_eq!(session_computed.clone().norm().unwrap(), expected_norm);
+        let session_given =
+            contract_on_session(&state, &identity, &0, options(given_src, 1), &mut session)
+                .unwrap();
+        let session_computed_dense = session_computed.to_dense().unwrap();
+        let session_given_dense = session_given.to_dense().unwrap();
+        assert_eq!(session_computed_dense.norm().unwrap(), computed_norm);
         assert_eq!(
-            session_computed.to_dense().unwrap().to_vec::<f64>().unwrap(),
-            session_given.to_dense().unwrap().to_vec::<f64>().unwrap()
+            session_computed_dense.to_vec::<f64>().unwrap(),
+            session_given_dense.to_vec::<f64>().unwrap()
         );
     }
 }
@@ -359,7 +364,11 @@ fn single_site_f32_exact_result_passes_with_tight_limit() {
     )
     .unwrap();
     assert_eq!(
-        session_computed.to_dense().unwrap().to_vec::<f32>().unwrap(),
+        session_computed
+            .to_dense()
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap(),
         vec![1.6_f32]
     );
 

@@ -269,13 +269,18 @@ fn invalid(message: String) -> anyhow::Error {
     TreeTNOperationError::invalid_configuration(anyhow::anyhow!(message)).into()
 }
 
-/// Binary exponent `e` clamped to `-1022..=1022` so that `norm * 2^{-e}` is
-/// safe to square in `f64` (in `[1, 4)` for normal `f64`, `[2^-52, 1)` for
-/// subnormal `f64`).
-fn norm_scale_exponent(norm: f64) -> i32 {
+/// Unbiased binary exponent `e` such that `norm * 2^{-e}` lies in `[1.0, 2.0)`.
+/// Handles both normal (`-1022..=1023`) and subnormal (`-1074..=-1023`) positive `f64`.
+fn binary_exponent(norm: f64) -> i32 {
     debug_assert!(norm > 0.0 && norm.is_finite());
     let biased = ((norm.to_bits() >> 52) & 0x7ff) as i32;
-    (biased - 1023).clamp(-1022, 1022)
+    if biased != 0 {
+        biased - 1023
+    } else {
+        let normalized = norm * pow2_f64(64);
+        let norm_biased = ((normalized.to_bits() >> 52) & 0x7ff) as i32;
+        (norm_biased - 1023) - 64
+    }
 }
 
 /// Exact `2^exp` as a normal `f64` for `exp` in `-1022..=1022`.
@@ -311,6 +316,26 @@ fn scale_tensor<T: TensorLike>(tensor: &T, factor: f64, ops: &impl SrcOps<T>) ->
     ops.outer(tensor, &scalar)
 }
 
+fn scale_tensor_by_pow2<T: TensorLike>(
+    tensor: &T,
+    mut exp: i32,
+    ops: &impl SrcOps<T>,
+) -> Result<T> {
+    let mut current = tensor.clone();
+    while exp > 1022 {
+        current = scale_tensor(&current, pow2_f64(1022), ops)?;
+        exp -= 1022;
+    }
+    while exp < -1022 {
+        current = scale_tensor(&current, pow2_f64(-1022), ops)?;
+        exp += 1022;
+    }
+    if exp != 0 {
+        current = scale_tensor(&current, pow2_f64(exp), ops)?;
+    }
+    Ok(current)
+}
+
 fn computed_image_norm<T, V>(
     tn_a: &TreeTN<T, V>,
     tn_b: &TreeTN<T, V>,
@@ -322,7 +347,7 @@ where
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let mut layers = Layers::new(tn_b, tn_a)?;
+    let layers = Layers::new(tn_b, tn_a)?;
     let order = layers.order(tn_a)?;
     let peak = layers.estimated_peak(&order)?;
     if peak > memory_limit as u128 {
@@ -333,85 +358,17 @@ where
         )));
     }
 
-    // Measure every node's ket and operator tensor before contracting so
-    // extreme norms are rescaled by exact powers of two before squaring in
-    // `<AX, AX>`.
-    let mut ket_exps: Vec<(V, i32)> = Vec::with_capacity(order.post_order.len());
-    let mut op_exps: Vec<(V, i32)> = Vec::with_capacity(order.post_order.len());
-    let mut total_abs_exp: u64 = 0;
-    let mut any_single_input = false;
-    for node in &order.post_order {
-        let ket = layers
-            .ket
-            .get(node)
-            .ok_or_else(|| anyhow::anyhow!("missing ket tensor at node {node:?}"))?;
-        let operator = layers
-            .operator
-            .get(node)
-            .ok_or_else(|| anyhow::anyhow!("missing operator tensor at node {node:?}"))?;
-        any_single_input |= ket.is_single_precision() || operator.is_single_precision();
-
-        let ket_norm = ops.norm(ket)?;
-        if !ket_norm.is_finite() {
-            anyhow::bail!("SRC error check: the computed image norm is not finite ({ket_norm})");
-        }
-        if ket_norm > 0.0 {
-            let exp = norm_scale_exponent(ket_norm);
-            if exp != 0 {
-                total_abs_exp = total_abs_exp.saturating_add(u64::from(exp.unsigned_abs()));
-                ket_exps.push((node.clone(), exp));
-            }
-        }
-
-        let op_norm = ops.norm(operator)?;
-        if !op_norm.is_finite() {
-            anyhow::bail!("SRC error check: the computed image norm is not finite ({op_norm})");
-        }
-        if op_norm > 0.0 {
-            let exp = norm_scale_exponent(op_norm);
-            if exp != 0 {
-                total_abs_exp = total_abs_exp.saturating_add(u64::from(exp.unsigned_abs()));
-                op_exps.push((node.clone(), exp));
-            }
-        }
-    }
-
-    let safe_input_exp: u64 = if any_single_input { 40 } else { 200 };
+    // `Layers::contract` performs `N - 1` child-environment absorptions and `3N`
+    // local contractions on a tree of `N` nodes, so `4N - 1` pairwise steps in
+    // total. Rescaling an intermediate before it is squared keeps the four-layer
+    // contraction inside the representable range without touching structured
+    // input payloads directly.
+    let total_steps = 4 * order.post_order.len() - 1;
+    let mut step = 0usize;
     let mut log2_norm_scale: i64 = 0;
-    if total_abs_exp > safe_input_exp {
-        for (node, exp) in ket_exps {
-            let factor = pow2_f64(-exp);
-            let ket = layers
-                .ket
-                .get_mut(&node)
-                .ok_or_else(|| anyhow::anyhow!("missing ket tensor at node {node:?}"))?;
-            *ket = scale_tensor(ket, factor, ops)?;
-            let ket_bra = layers
-                .ket_bra
-                .get_mut(&node)
-                .ok_or_else(|| anyhow::anyhow!("missing ket_bra tensor at node {node:?}"))?;
-            *ket_bra = scale_tensor(ket_bra, factor, ops)?;
-            log2_norm_scale += i64::from(exp);
-        }
-        for (node, exp) in op_exps {
-            let factor = pow2_f64(-exp);
-            let operator = layers
-                .operator
-                .get_mut(&node)
-                .ok_or_else(|| anyhow::anyhow!("missing operator tensor at node {node:?}"))?;
-            *operator = scale_tensor(operator, factor, ops)?;
-            let operator_bra = layers
-                .operator_bra
-                .get_mut(&node)
-                .ok_or_else(|| anyhow::anyhow!("missing operator_bra tensor at node {node:?}"))?;
-            *operator_bra = scale_tensor(operator_bra, factor, ops)?;
-            log2_norm_scale += i64::from(exp);
-        }
-    }
-
-    let multi_site = order.post_order.len() > 1;
     let mut single_precision = false;
     let squared = layers.contract(&order, |lhs, rhs, conj| {
+        step += 1;
         let mut product = if conj {
             ops.pair_conj(lhs, rhs)?
         } else {
@@ -419,20 +376,28 @@ where
         };
         let product_single = product.is_single_precision();
         single_precision |= product_single;
-        if multi_site && !product.external_indices().is_empty() {
+        if step < total_steps {
             let norm = ops.norm(&product)?;
             if !norm.is_finite() {
                 anyhow::bail!("SRC error check: the computed image norm is not finite ({norm})");
             }
             if norm > 0.0 {
-                let exp = norm_scale_exponent(norm);
-                let env_safe_exp = if product_single { 40 } else { 256 };
-                if exp.abs() > env_safe_exp {
+                let exp = binary_exponent(norm);
+                let safe_exp = if product_single { 40 } else { 256 };
+                if exp > safe_exp {
                     // `product` enters `<AX, AX>` linearly, so dividing it by
                     // `2^{2 * half}` divides `||AX|| = sqrt(<AX, AX>)` by `2^{half}`.
-                    let half = exp / 2;
-                    let even_exp = half * 2;
-                    product = scale_tensor(&product, pow2_f64(-even_exp), ops)?;
+                    // Adding 2 keeps the rescaled norm below 0.25 so multiplying
+                    // by a subsequent bra tensor up to `f64::MAX` cannot overflow.
+                    let half = (exp / 2) + 2;
+                    product = scale_tensor_by_pow2(&product, -(2 * half), ops)?;
+                    log2_norm_scale += i64::from(half);
+                } else if exp < -safe_exp {
+                    // Flooring to an even exponent keeps the rescaled norm in
+                    // `[1, 4)` so multiplying by a subsequent bra tensor down
+                    // to `f64::MIN_POSITIVE` stays normal.
+                    let half = exp.div_euclid(2);
+                    product = scale_tensor_by_pow2(&product, -(2 * half), ops)?;
                     log2_norm_scale += i64::from(half);
                 }
             }

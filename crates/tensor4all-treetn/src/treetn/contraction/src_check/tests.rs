@@ -152,18 +152,19 @@ fn single_precision_roundoff_tracks_f32_without_widening_f64() {
 #[test]
 fn power_of_two_scaling_covers_extreme_exponents() {
     for &value in &[
+        f64::from_bits(1),
         f64::MIN_POSITIVE,
         1.0e-170,
         1.0e-300,
         1.0,
         1.0e170,
         1.0e300,
-        f64::MAX / 4.0,
+        f64::MAX,
     ] {
-        let exp = norm_scale_exponent(value);
-        let scaled = value * pow2_f64(-exp);
+        let exp = binary_exponent(value);
+        let scaled = scale_by_pow2(value, -i64::from(exp));
         assert!(
-            (1.0..4.0).contains(&scaled),
+            (1.0..2.0).contains(&scaled),
             "value {value:e}, exp {exp}, scaled {scaled:e}"
         );
         assert_eq!(scale_by_pow2(scaled, i64::from(exp)), value);
@@ -172,7 +173,6 @@ fn power_of_two_scaling_covers_extreme_exponents() {
     assert_eq!(scale_by_pow2(0.0, -10_000), 0.0);
     assert_eq!(scale_by_pow2(1.0, 2_000), f64::INFINITY);
     assert_eq!(scale_by_pow2(1.0, -2_000), 0.0);
-    assert_eq!(scale_by_pow2(f64::from_bits(1) * pow2_f64(1022), -1022), f64::from_bits(1));
 }
 
 #[test]
@@ -200,7 +200,7 @@ fn computed_image_norm_handles_extreme_scales_and_non_finite_guards() {
     };
     let identity = vec![1.0, 0.0, 0.0, 1.0];
 
-    for &target in &[f64::MIN_POSITIVE, 1.0e-170, 1.0e170, 1.0e300] {
+    for &target in &[f64::MIN_POSITIVE, 1.0e-170, 1.0e170, 1.0e308] {
         let (state, op) = single_site(vec![target, 0.0], identity.clone());
         let (norm, single) =
             computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
@@ -208,10 +208,23 @@ fn computed_image_norm_handles_extreme_scales_and_non_finite_guards() {
         assert_eq!(norm, target);
     }
 
+    // Extreme scale on the operator rather than the state works symmetrically.
+    let (state, op) = single_site(vec![1.0, 0.0], vec![1.0e-170, 0.0, 0.0, 1.0e-170]);
+    let (norm, single) =
+        computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
+    assert!(!single);
+    assert_eq!(norm, 1.0e-170);
+
+    let (state, op) = single_site(vec![1.0, 0.0], vec![1.0e170, 0.0, 0.0, 1.0e170]);
+    let (norm, single) =
+        computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
+    assert!(!single);
+    assert_eq!(norm, 1.0e170);
+
     // Overflowing true product norm (1e200 * 1e200 > f64::MAX) is still rejected as non-finite.
     let (state, op) = single_site(vec![1.0e200, 0.0], vec![1.0e200, 0.0, 0.0, 1.0e200]);
-    let err = computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops)
-        .unwrap_err();
+    let err =
+        computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap_err();
     assert!(err.to_string().contains("not finite"), "{err}");
 
     // NaN / Inf inputs are rejected as non-finite operations.
@@ -228,9 +241,7 @@ fn computed_image_norm_handles_extreme_scales_and_non_finite_guards() {
 
     // Memory limit check still triggers before contraction on extreme norms.
     let (state, op) = single_site(vec![1.0e-170, 0.0], identity);
-    let err = class(
-        computed_image_norm(&state, &op, 8, &ops).map(|_| ()),
-    );
+    let err = class(computed_image_norm(&state, &op, 8, &ops).map(|_| ()));
     assert!(
         matches!(err, TreeTNOperationError::InvalidConfiguration { .. }),
         "{err:?}"
