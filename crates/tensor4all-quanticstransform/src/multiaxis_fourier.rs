@@ -482,6 +482,44 @@ fn interleaved_cosine_operator(
     assemble_interleaved_trains(nodes, axes, &trains)
 }
 
+/// The Fourier operator along one axis of `layout`, the identity on the others.
+///
+/// Its bonds are those of the one-axis operator. Benchmark
+/// prototype for tensor4all-meta#194.
+///
+/// # Errors
+///
+/// As [`quantics_fourier_operator_multiaxis`]; also for an unknown axis or bits
+/// that are not monotone along the layout.
+pub fn quantics_fourier_operator_along_axis(
+    layout: &[AxisBit],
+    axis: usize,
+    options: FourierOptions,
+) -> Result<QuanticsOperator, QuanticsTransformError> {
+    options.validate()?;
+    let (nodes, axes) = fourier_multiaxis_plan(layout)?;
+    if axis >= axes.len() || !axes.iter().all(|positions| is_monotone(positions)) {
+        return Err(invalid("one-axis transforms need a known, monotone axis"));
+    }
+    let mut trains = try_vec_with_capacity("Fourier axis trains", axes.len())?;
+    for (other, positions) in axes.iter().enumerate() {
+        let mut cores;
+        if other == axis {
+            cores = fourier_cores(positions.len(), &options)?;
+        } else {
+            cores = try_vec_with_capacity("Fourier axis trains", positions.len())?;
+            for _ in positions {
+                let mut core = crate::fourier::zero_fourier_core(1, 1, "identity core")?;
+                core.data_mut()[0] = num_complex::Complex64::new(1.0, 0.0);
+                core.data_mut()[3] = num_complex::Complex64::new(1.0, 0.0);
+                cores.push(core);
+            }
+        }
+        trains.push(cores);
+    }
+    assemble_interleaved_trains(&nodes, &axes, &trains)
+}
+
 /// Embed per-axis trains (`trains[a]` for `axes[a]`) in `nodes` order. Each
 /// product core only copies entries of one axis core, so the result represents
 /// exactly the product of the trains' operators.

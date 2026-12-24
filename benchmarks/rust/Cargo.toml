@@ -25,6 +25,8 @@ diagnostics = ["tensor4all-treeaci/diagnostics"]
 hdf5 = ["dep:tensor4all-hdf5", "itensorlike"]
 # Reconstruct and persist the 2D Fermi-surface lane benchmark fixtures.
 fermi-lanes = ["patched-fourier", "hdf5", "dep:tensor4all-interpolativeqtt"]
+# SRC of a sum of patches (benchmark_src_sum, #1867); needs no HDF5.
+src-sum = ["patched-fourier", "dep:tensor4all-interpolativeqtt", "tensor4all-interpolativeqtt/parallel"]
 # CUDA execution of the treersi sketch (benchmark_treersi_cuda_step1).
 cuda = ["tensor4all-treersi/tenferro-cuda"]
 # `tensor4all-treersi::phase_timing` attribution (benchmark_treersi_sketch, #1753).
@@ -209,3 +211,8 @@ required-features = ["fermi-lanes"]
 [[example]]
 name = "benchmark_src_copy_share"
 path = "benchmark_src_copy_share.rs"
+
+[[example]]
+name = "benchmark_src_sum"
+path = "benchmark_src_sum.rs"
+required-features = ["src-sum"]
