@@ -3,6 +3,7 @@ use std::{sync::mpsc, thread, time::Duration};
 use tensor4all_tensorbackend::{explicit::Session, with_default_backend, CpuEngine};
 
 use super::*;
+use crate::TruncationOptions;
 use std::collections::HashMap;
 
 // This guard detects operations that try to acquire the global backend lock.
@@ -430,6 +431,68 @@ fn chain_src_session_splits_a_structured_prefix_segment() {
                 contract_on_session(&a, &b, &0, options, &mut Session::new(&mut engine)).unwrap();
             let error = max_difference(&result.to_dense().unwrap(), &exact);
             assert!(error < 1e-10 * exact.maxabs().unwrap(), "{error:e}");
+        }
+    }
+}
+
+/// The factors of SRC are isometric already, so its final SVD must not repeat
+/// their QRs (#1888). Then the result is that of a separate truncation of the
+/// SRC result without a final SVD, bit for bit.
+#[test]
+fn src_final_svd_runs_no_qr_before_its_truncation_sweep() {
+    let context = cpu_context();
+    // Without a rank tolerance the sketch is the same with and without final SVD.
+    let adaptive = SrcOptions::adaptive(0.0, 4).with_min_rank(1);
+    let (path_a, path_b) = make_random_chain_pair_with(5, 2, 119, &|indices, values| {
+        in_context(&context, true, indices, values)
+    });
+    let (tree_a, tree_b) = rooted_pair_with_site_free_leaf(&context, true);
+    // An end of the path uses the chain schedule, a node inside it the tree one.
+    for (a, b, center) in [
+        (&path_a, &path_b, 4),
+        (&path_a, &path_b, 1),
+        (&tree_a, &tree_b, 0),
+    ] {
+        // A fixed rank of 4 saturates every cut, with or without oversampling.
+        for sketch in [adaptive.clone(), SrcOptions::fixed()] {
+            let options = |cap, final_svd| {
+                ContractionOptions::src()
+                    .with_max_bond_dim(cap)
+                    .with_src_options(sketch.clone().with_seed(3).with_final_svd(final_svd))
+            };
+            let truncation = TruncationOptions::default().with_max_bond_dim(2);
+            let mut engine = CpuEngine::serial();
+            let mut session = Session::new(&mut engine);
+            let on_session = [
+                contract_on_session(a, b, &center, options(2, true), &mut session).unwrap(),
+                contract_on_session(a, b, &center, options(4, false), &mut session)
+                    .unwrap()
+                    .truncate_on_session([center], truncation, &mut session)
+                    .unwrap(),
+            ];
+            let in_context = [
+                contract_in(a, b, &center, options(2, true), &context).unwrap(),
+                contract_in(a, b, &center, options(4, false), &context)
+                    .unwrap()
+                    .truncate_in([center], truncation, &context)
+                    .unwrap(),
+            ];
+            for [actual, expected] in [on_session, in_context] {
+                assert_eq!(actual.link_dims(), expected.link_dims());
+                assert!(all_bonds_at_most(&actual, 2));
+                assert_eq!(actual.canonical_form(), Some(CanonicalForm::Unitary));
+                for node in expected.node_names() {
+                    let values = |network: &TreeTN<IdxTensor, usize>| {
+                        let tensor = network.tensor(network.node_index(&node).unwrap());
+                        tensor.unwrap().to_compact().unwrap().to_vec::<Complex64>()
+                    };
+                    assert_eq!(
+                        values(&actual).unwrap(),
+                        values(&expected).unwrap(),
+                        "center {center}, node {node}: a sweep ran before the truncation"
+                    );
+                }
+            }
         }
     }
 }
