@@ -574,6 +574,30 @@ fn tensor_like_default_select_indices_fixes_a_coordinate() {
 }
 
 #[test]
+fn tensor_like_default_index_select_keeps_the_axis_in_place() {
+    let batch = DynIndex::new_dyn(3);
+    let column = DynIndex::new_dyn(2);
+    let tensor = DefaultOnlyTensor {
+        indices: vec![batch.clone(), column.clone()],
+        data: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+    };
+    let target = DynIndex::new_dyn(2);
+    let selected = tensor
+        .index_select(&batch, target.clone(), &[1, 2])
+        .unwrap();
+    assert_eq!(selected.indices, vec![target.clone(), column]);
+    assert_eq!(selected.data, vec![2.0, 3.0, 5.0, 6.0]);
+
+    assert!(tensor.index_select(&batch, target.clone(), &[1]).is_err());
+    assert!(tensor
+        .index_select(&batch, target.clone(), &[1, 3])
+        .is_err());
+    assert!(tensor
+        .index_select(&target.clone(), target, &[0, 1])
+        .is_err());
+}
+
+#[test]
 fn tensor_like_default_from_dense_any_reconstructs_column_major_payload() {
     let index = DynIndex::new_dyn(2);
     let tensor = DefaultOnlyTensor::from_dense_any(

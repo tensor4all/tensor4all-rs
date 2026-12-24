@@ -1171,6 +1171,199 @@ mod dense_host_borrow {
         check_gather!(Complex64, |i: usize| Complex64::new(i as f64, 1.0));
         check_gather!(Complex32, |i: usize| Complex32::new(i as f32, 1.0));
     }
+
+    /// Slack for index lists and tensor headers; no payload copy fits in it.
+    const METADATA_BYTES: usize = 1 << 14;
+
+    /// Run one session operation and check what it allocates against its output.
+    fn session_output_bytes<T: TensorElement + tensor4all_tensorbackend::StorageScalar>(
+        copies: usize,
+        operation: impl FnOnce(
+            &mut tensor4all_tensorbackend::explicit::Session<'_>,
+        ) -> std::result::Result<IdxTensor, IdxTensorError>,
+    ) -> Vec<T> {
+        let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+        let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+        let (out, total, _, _) = allocations_during(|| operation(&mut session).unwrap());
+        let values = out.dense_host_values::<T>().unwrap();
+        let output_bytes = values.len() * size_of::<T>();
+        assert!(
+            total <= copies * output_bytes + METADATA_BYTES,
+            "allocated {total} bytes for a {output_bytes}-byte output"
+        );
+        values
+    }
+
+    /// Indexed operations on a session read a dense host payload in place (#1883).
+    fn check_session_indexed_operations<T>(value: impl Fn(usize) -> T)
+    where
+        T: TensorElement + tensor4all_tensorbackend::StorageScalar + PartialEq + std::fmt::Debug,
+    {
+        use crate::{
+            index_select_on_session, select_indices_on_session, stack_along_new_index_on_session,
+        };
+        let dims = [64usize, 32, 48];
+        let data: Vec<T> = (0..dims.iter().product()).map(value).collect();
+        let at = |i: usize, j: usize, k: usize| data[i + dims[0] * (j + dims[1] * k)];
+        let indices = dims.map(DynIndex::new_dyn);
+        let tensor = IdxTensor::from_dense_compact(indices.to_vec(), data.clone()).unwrap();
+        let positions = [7usize, 8, 9, 3];
+
+        for axis in 0..3 {
+            let target = DynIndex::new_dyn(positions.len());
+            let gathered = session_output_bytes::<T>(1, |session| {
+                index_select_on_session(session, &tensor, &indices[axis], target, &positions)
+            });
+            let mut out_dims = dims;
+            out_dims[axis] = positions.len();
+            let mut expected = Vec::new();
+            for k in 0..out_dims[2] {
+                for j in 0..out_dims[1] {
+                    for i in 0..out_dims[0] {
+                        let mut source = [i, j, k];
+                        source[axis] = positions[source[axis]];
+                        expected.push(at(source[0], source[1], source[2]));
+                    }
+                }
+            }
+            assert_eq!(gathered, expected, "index_select on axis {axis}");
+
+            let selected = session_output_bytes::<T>(1, |session| {
+                select_indices_on_session(session, &tensor, &indices[axis..=axis], &[7])
+            });
+            out_dims[axis] = 1;
+            let mut expected = Vec::new();
+            for k in 0..out_dims[2] {
+                for j in 0..out_dims[1] {
+                    for i in 0..out_dims[0] {
+                        let mut source = [i, j, k];
+                        source[axis] = 7;
+                        expected.push(at(source[0], source[1], source[2]));
+                    }
+                }
+            }
+            assert_eq!(selected, expected, "select_indices on axis {axis}");
+        }
+
+        // Two selected axes around a kept one, and every axis at once.
+        let outer = [indices[2].clone(), indices[0].clone()];
+        let selected = session_output_bytes::<T>(1, |session| {
+            select_indices_on_session(session, &tensor, &outer, &[5, 6])
+        });
+        let expected: Vec<T> = (0..dims[1]).map(|j| at(6, j, 5)).collect();
+        assert_eq!(selected, expected);
+        let selected = session_output_bytes::<T>(1, |session| {
+            select_indices_on_session(session, &tensor, &indices, &[1, 2, 3])
+        });
+        assert_eq!(selected, vec![at(1, 2, 3)]);
+
+        // Stacking shares its operands; the largest allocation is the output.
+        let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+        let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+        let (stacked, _, _, large) = allocations_during(|| {
+            stack_along_new_index_on_session(
+                &mut session,
+                &[&tensor, &tensor],
+                DynIndex::new_dyn(2),
+                -1,
+            )
+            .unwrap()
+        });
+        assert_eq!(large, 1, "stacking copied an operand");
+        assert_eq!(
+            stacked.dense_host_values::<T>().unwrap(),
+            [data.clone(), data.clone()].concat()
+        );
+    }
+
+    #[test]
+    fn session_indexed_operations_read_a_dense_host_payload_in_place() {
+        check_session_indexed_operations::<f64>(|i| i as f64);
+        check_session_indexed_operations::<Complex64>(|i| Complex64::new(i as f64, 1.0));
+    }
+
+    /// Session kernels borrow contiguous dense host operands (#1883).
+    fn check_session_kernels<T>(value: impl Fn(usize) -> T)
+    where
+        T: TensorElement + tensor4all_tensorbackend::StorageScalar,
+    {
+        use crate::{
+            concatenate_along_index_on_session, conj_on_session, contract_pair_on_session,
+            contract_with_options_on_session, dense_values_on_session, inner_product_on_session,
+            norm_on_session, permute_on_session, sum_on_session, PairwiseContractionOptions,
+        };
+        const N: usize = 256;
+        let operand_bytes = N * N * size_of::<T>();
+        let [i, j] = [N, N].map(DynIndex::new_dyn);
+        let dense = |indices: Vec<DynIndex>| {
+            let len = indices.iter().map(|index| index.dim()).product();
+            IdxTensor::from_dense_compact(indices, (0..len).map(&value).collect::<Vec<T>>())
+                .unwrap()
+        };
+        let matrix = dense(vec![i.clone(), j.clone()]);
+        let (left, right) = (dense(vec![i.clone()]), dense(vec![j.clone()]));
+        let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+        let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+        let mut check = |name: &str, copies: usize, run: &mut dyn FnMut(&mut _)| {
+            // The first run fills the engine's buffer pool.
+            run(&mut session);
+            let ((), total, _, _) = allocations_during(|| run(&mut session));
+            assert!(
+                total < copies * operand_bytes + operand_bytes / 2,
+                "{name} allocated {total} bytes; an operand has {operand_bytes}, \
+                 and {copies} may be written"
+            );
+        };
+
+        check("pair", 0, &mut |session| {
+            let options = PairwiseContractionOptions::new();
+            contract_pair_on_session(session, &matrix, &right, options).unwrap();
+        });
+        check("two operands", 0, &mut |session| {
+            contract_with_options_on_session(session, &[&matrix, &right], Default::default())
+                .unwrap();
+        });
+        check("three operands", 0, &mut |session| {
+            let operands = [&left, &matrix, &right];
+            contract_with_options_on_session(session, &operands, Default::default()).unwrap();
+        });
+        check("sum", 0, &mut |session| {
+            sum_on_session(session, &matrix).unwrap();
+        });
+        check("norm", 0, &mut |session| {
+            norm_on_session(session, &matrix).unwrap();
+        });
+        // A complex left operand is conjugated into one temporary.
+        let conjugated = usize::from(matrix.is_c64());
+        check("inner product", conjugated, &mut |session| {
+            inner_product_on_session(session, &matrix, &matrix).unwrap();
+        });
+        check("permute", 1, &mut |session| {
+            permute_on_session(session, &matrix, &[1, 0]).unwrap();
+        });
+        check("conj", 1, &mut |session| {
+            conj_on_session(session, &matrix).unwrap();
+        });
+        check("dense values", 1, &mut |session| {
+            dense_values_on_session::<T>(session, &matrix, matrix.indices()).unwrap();
+        });
+        let joined = DynIndex::new_dyn(2 * N);
+        check("concatenate", 2, &mut |session| {
+            concatenate_along_index_on_session(
+                session,
+                &[&matrix, &matrix],
+                &[j.clone(), j.clone()],
+                joined.clone(),
+            )
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn session_kernels_read_dense_host_operands_in_place() {
+        check_session_kernels::<f64>(|i| (i % 7) as f64);
+        check_session_kernels::<Complex64>(|i| Complex64::new((i % 7) as f64, 1.0));
+    }
 }
 
 #[test]
@@ -1558,3 +1751,52 @@ mod permute_host_col_major_strided {
 }
 
 mod vector_ops;
+
+/// A batched diagonal, the form of an SRC prefix at a site without outputs, is
+/// expanded by the session column operations (#1883).
+fn check_structured_session_columns<T>(value: impl Fn(usize) -> T)
+where
+    T: TensorElement + tensor4all_tensorbackend::StorageScalar + PartialEq + std::fmt::Debug,
+{
+    use crate::{
+        concatenate_along_index_on_session, contract_pair_on_session, index_select_on_session,
+        PairwiseContractionOptions,
+    };
+    let mut engine = tensor4all_tensorbackend::CpuEngine::serial();
+    let mut session = tensor4all_tensorbackend::explicit::Session::new(&mut engine);
+    let legs = [3, 3].map(DynIndex::new_dyn);
+    let batch = DynIndex::new_dyn(4);
+    let diagonal = IdxTensor::from_diag(legs.to_vec(), (1..4).map(&value).collect()).unwrap();
+    let columns =
+        IdxTensor::from_dense(vec![batch.clone()], (5..9).map(&value).collect::<Vec<T>>()).unwrap();
+    let options = PairwiseContractionOptions::new;
+    let structured =
+        contract_pair_on_session(&mut session, &diagonal, &columns, options()).unwrap();
+    assert_eq!(structured.storage_kind(), StorageKind::Structured);
+    let all = structured.dense_host_values::<T>().unwrap();
+
+    let middle = DynIndex::new_dyn(2);
+    let selected =
+        index_select_on_session(&mut session, &structured, &batch, middle.clone(), &[1, 2])
+            .unwrap();
+    let selected_values = selected.dense_host_values::<T>().unwrap();
+    assert_eq!(selected_values, all[9..27]);
+
+    let joined = concatenate_along_index_on_session(
+        &mut session,
+        &[&structured, &selected],
+        &[batch, middle],
+        DynIndex::new_dyn(6),
+    )
+    .unwrap();
+    assert_eq!(
+        joined.dense_host_values::<T>().unwrap(),
+        [all, selected_values].concat()
+    );
+}
+
+#[test]
+fn session_column_operations_expand_a_structured_operand() {
+    check_structured_session_columns::<f64>(|k| k as f64);
+    check_structured_session_columns::<Complex64>(|k| Complex64::new(k as f64, 0.5));
+}
