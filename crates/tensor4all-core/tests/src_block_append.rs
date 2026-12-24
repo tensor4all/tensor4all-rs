@@ -7,9 +7,9 @@ use num_complex::Complex64;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use tensor4all_core::{
-    contract_pair_on_session, factorize_src_batch_on_session, AnyScalar, DynIndex,
-    ExecutionContext, FactorizeError, FactorizeResult, IdxTensor, IndexLike,
-    PairwiseContractionOptions, TensorElement, TensorFactorizationLike,
+    contract_pair_on_session, factorize_src_batch_on_session, fuse_indices_on_session, AnyScalar,
+    DynIndex, ExecutionContext, FactorizeError, FactorizeResult, IdxTensor, IndexLike,
+    LinearizationOrder, PairwiseContractionOptions, TensorElement, TensorFactorizationLike,
 };
 use tensor4all_tensorbackend::{explicit::Session, CpuBackend, CpuEngine, CpuExecutionContext};
 
@@ -445,19 +445,24 @@ fn growth_refuses_factors_of_another_scalar_type() {
     }
 }
 
+/// A sketch over `left` with zero columns.
+fn empty_sketch<T: Sample>(left: &[DynIndex; 1]) -> (IdxTensor, DynIndex) {
+    // The right factor of an all-zero sketch has zero rows; use them as columns.
+    let (zero, zero_batch) = sketch(
+        &[DynIndex::new_dyn(3)],
+        vec![T::new(0.0, 0.0); 3 * left[0].dim()],
+    );
+    let zero = on_session(None, &zero, &zero_batch, &zero.indices()[..1]).unwrap();
+    let columns = zero.right.indices()[1].clone();
+    let empty = zero.right.replaceind(&columns, &left[0]).unwrap();
+    (empty, zero.bond_index)
+}
+
 /// An empty batch keeps the previous factors on a session and in a context.
 fn empty_batch_keeps_the_factors<T: Sample + tensor4all_tensorbackend::StorageScalar>() {
     let rows = DynIndex::new_dyn(4);
     let left = [rows.clone()];
-    // The right factor of an all-zero sketch over `rows` has no rows itself: a
-    // sketch with zero columns.
-    let (zero, zero_batch) = sketch(&[DynIndex::new_dyn(3)], vec![T::new(0.0, 0.0); 12]);
-    let zero = on_session(None, &zero, &zero_batch, &zero.indices()[..1]).unwrap();
-    let empty_batch = zero.bond_index.clone();
-    let empty = zero
-        .right
-        .replaceind(&zero.right.indices()[1].clone(), &rows)
-        .unwrap();
+    let (empty, empty_batch) = empty_sketch::<T>(&left);
     assert_eq!(empty_batch.dim(), 0);
 
     let (tensor, batch) = sketch(&left, columns::<T>(4, 0..2, 1.0));
@@ -505,6 +510,141 @@ fn empty_batch_keeps_the_factors<T: Sample + tensor4all_tensorbackend::StorageSc
 fn growth_by_an_empty_batch_keeps_the_previous_factors() {
     empty_batch_keeps_the_factors::<f64>();
     empty_batch_keeps_the_factors::<Complex64>();
+}
+
+fn assert_refused(result: Result<FactorizeResult<IdxTensor>>, what: &str) {
+    match result {
+        Err(FactorizeError::ComputationError(_)) => {}
+        Err(error) => panic!("{what}: {error:?}"),
+        Ok(factor) => panic!("{what}: accepted with rank {}", factor.rank),
+    }
+}
+
+/// Factors of rank 0 of an all-zero sketch with `2^(2 + 4 * steps)` columns over
+/// `left`. They hold no entries, so the width needs no memory.
+fn wide_factors_of_rank_zero<T: Sample>(
+    left: &[DynIndex; 1],
+    steps: usize,
+) -> FactorizeResult<IdxTensor> {
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let (tensor, batch) = sketch(left, vec![T::new(0.0, 0.0); 4 * left[0].dim()]);
+    let zero = factorize_src_batch_on_session(&mut session, None, &tensor, &batch, left).unwrap();
+    let mut right = zero.right.clone();
+    for _ in 0..steps {
+        let ones =
+            IdxTensor::from_dense_compact(vec![DynIndex::new_dyn(16)], vec![T::new(1.0, 0.0); 16])
+                .unwrap();
+        right = contract_pair_on_session(
+            &mut session,
+            &right,
+            &ones,
+            PairwiseContractionOptions::new(),
+        )
+        .unwrap();
+    }
+    let columns = right.indices()[1..].to_vec();
+    let right = fuse_indices_on_session(
+        &mut session,
+        &right,
+        &columns,
+        DynIndex::new_dyn(4 << (4 * steps)),
+        LinearizationOrder::ColumnMajor,
+    )
+    .unwrap();
+    with_factors(&zero, zero.left.clone(), right)
+}
+
+fn oversized_growth<T: Sample>() {
+    let left = [DynIndex::new_dyn(4)];
+    // The rank tolerance exceeds one for the first two; the entries of the last
+    // exceed a 47-bit address space.
+    for (steps, old_width) in [(15, 1 << 62), (12, 1 << 50), (11, 1 << 46)] {
+        let previous = wide_factors_of_rank_zero::<T>(&left, steps);
+        assert_eq!(previous.right.indices()[1].dim(), old_width);
+        for block in [columns::<T>(4, 0..1, 1.0), columns::<T>(4, 0..4, 1.0)] {
+            let (tensor, batch) = sketch(&left, block);
+            let result = on_session(Some(&previous), &tensor, &batch, &left);
+            assert_refused(result, &format!("{old_width} + {}", batch.dim()));
+        }
+    }
+}
+
+#[test]
+fn growth_refuses_sizes_it_cannot_handle() {
+    oversized_growth::<f64>();
+    oversized_growth::<Complex64>();
+}
+
+#[test]
+fn empty_batch_does_not_skip_the_checks_of_the_previous_factors() {
+    let left = [DynIndex::new_dyn(2)];
+    let bond = DynIndex::new_dyn(2);
+    let left_axes = vec![left[0].clone(), bond.clone()];
+    let right_axes = vec![bond.clone(), DynIndex::new_dyn(2)];
+    let dense = |axes: &[DynIndex], first: f64| {
+        IdxTensor::from_dense_compact(axes.to_vec(), vec![first, 0.0, 0.0, 1.0]).unwrap()
+    };
+    let diagonal = |axes: &[DynIndex]| IdxTensor::from_diag(axes.to_vec(), vec![1.0, 1.0]).unwrap();
+    let (empty, empty_batch) = empty_sketch::<f64>(&left);
+    let (block, batch) = sketch(&left, columns::<f64>(2, 0..1, 1.0));
+    let context = cpu_context();
+    for (what, q, r) in [
+        (
+            "diagonal left",
+            diagonal(&left_axes),
+            dense(&right_axes, 1.0),
+        ),
+        (
+            "diagonal right",
+            dense(&left_axes, 1.0),
+            diagonal(&right_axes),
+        ),
+        (
+            "NaN left",
+            dense(&left_axes, f64::NAN),
+            dense(&right_axes, 1.0),
+        ),
+        (
+            "NaN right",
+            dense(&left_axes, 1.0),
+            dense(&right_axes, f64::NAN),
+        ),
+    ] {
+        let previous = FactorizeResult::new(q, r, bond.clone(), None, 2);
+        // The empty batch must be refused where a batch with columns is.
+        for (tensor, batch) in [(&block, &batch), (&empty, &empty_batch)] {
+            let result = on_session(Some(&previous), tensor, batch, &left);
+            assert_refused(result, &format!("{what}, {} columns", batch.dim()));
+            let result = IdxTensor::factorize_probe_batch_incremental_in(
+                Some(&previous),
+                tensor,
+                batch,
+                &left,
+                &context,
+            );
+            assert_refused(result, &format!("{what}, {} columns, context", batch.dim()));
+        }
+    }
+}
+
+#[test]
+fn growth_of_a_sketch_without_rows_does_not_panic() {
+    let wide = wide_factors_of_rank_zero::<f64>(&[DynIndex::new_dyn(4)], 15).right;
+    let (narrow, _) = sketch(&[DynIndex::new_dyn(4)], vec![0.0; 12]);
+    let narrow = on_session(None, &narrow, &narrow.indices()[1], &narrow.indices()[..1]);
+    let narrow = narrow.unwrap().right;
+    // The zero-size bonds of these right factors serve as the rows.
+    for tensor in [narrow, wide] {
+        let (left, batch) = (tensor.indices()[..1].to_vec(), tensor.indices()[1].clone());
+        // An error or factors of rank 0, then the same for a growth step.
+        if let Ok(first) = on_session(None, &tensor, &batch, &left) {
+            assert_eq!(first.rank, 0);
+            if let Ok(next) = on_session(Some(&first), &tensor, &batch, &left) {
+                assert_eq!(next.rank, 0);
+            }
+        }
+    }
 }
 
 #[test]
