@@ -633,6 +633,20 @@ fn carries_derived_regions_on_conj_scale_and_projector_preserving_map() {
         .try_map_patches_on_lanes(|patch, _| Ok(patch.clone()), &mut l)
         .unwrap();
     assert_eq!(mapped_lanes.derived_regions(), base.derived_regions());
+    let mapped_partitions = PartitionedTreeTN::try_map_partitions_on_lanes(
+        &[
+            base.clone(),
+            base.clone().without_derived_tag(DerivedTag(42)),
+        ],
+        |_, patch, _| Ok(patch.clone()),
+        &mut l,
+    )
+    .unwrap();
+    assert_eq!(
+        mapped_partitions[0].derived_regions(),
+        base.derived_regions()
+    );
+    assert!(mapped_partitions[1].derived_regions().is_empty());
 
     // Projector-changing try_map_patches refuses rather than silently dropping
     let new_s0 = DynIndex::new_dyn(2);

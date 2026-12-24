@@ -1,5 +1,6 @@
-//! Tests for `PartitionedTreeTN::try_map_patches_on_lanes` and
-//! `PartitionedTreeTN::try_map_patch_groups_on_lanes` (#1495, #1498):
+//! Tests for `PartitionedTreeTN::try_map_patches_on_lanes`,
+//! `PartitionedTreeTN::try_map_patch_groups_on_lanes` (#1495, #1498) and
+//! `PartitionedTreeTN::try_map_partitions_on_lanes` (#1736):
 //! bit-for-bit parity with serial `try_map_patches` and
 //! `try_map_patch_groups` across 1 and multiple lanes, intra-group sequential
 //! canonical order, coverage preservation / rejection / drop, and typed error
@@ -1241,6 +1242,232 @@ fn try_map_patch_groups_on_lanes_first_fault_in_group_order_four_lanes() {
 }
 
 // ============================================================================
+// try_map_partitions_on_lanes
+// ============================================================================
+
+/// Rename site `source` of `patch` to `target` in its network and projector,
+/// then truncate to bond dimension 2, all on `session`.
+fn rename_and_truncate(
+    patch: &SubDomainTreeTN<usize>,
+    source: &DynIndex,
+    target: &DynIndex,
+    session: &mut Session<'_>,
+) -> tensor4all_partitionedtreetn::Result<SubDomainTreeTN<usize>> {
+    let data = patch
+        .data()
+        .replaceind(source, target)
+        .map_err(PartitionedTreeTNError::from)?;
+    let projector = Projector::from_pairs(patch.projector().iter().map(|(index, &value)| {
+        let renamed = if index == source { target } else { index };
+        (renamed.clone(), value)
+    }))?;
+    let mut out = SubDomainTreeTN::new_on_session(data, projector, session)?;
+    out.truncate_on_session(
+        &0,
+        TruncationOptions::default().with_max_bond_dim(2),
+        session,
+    )?;
+    Ok(out)
+}
+
+#[test]
+fn try_map_partitions_on_lanes_matches_one_call_per_partition() {
+    // One source site per input, all renamed to `target`, so patches of the
+    // first and last input end on the same projectors. The input between them
+    // has no patches.
+    let sources = [
+        DynIndex::new_dyn(2),
+        DynIndex::new_dyn(2),
+        DynIndex::new_dyn(2),
+    ];
+    let target = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(3);
+    let x = DynIndex::new_dyn(2);
+    let first_specs = [(1, 2, 5, 6.0), (0, 1, 4, 2.0), (1, 0, 1, 4.0)];
+    let last_specs = [(0, 1, 3, 1.0), (1, 0, 2, 5.0), (0, 0, 4, 3.0)];
+    let inputs = [
+        make_uneven_grouped_partition(&sources[0], &s, &x, &first_specs),
+        PartitionedTreeTN::new(),
+        make_uneven_grouped_partition(&sources[2], &s, &x, &last_specs),
+    ];
+
+    let expected: Vec<PartitionedTreeTN<usize>> = inputs
+        .iter()
+        .zip(&sources)
+        .map(|(input, source)| {
+            input
+                .try_map_patches_on_lanes(
+                    |patch, session| rename_and_truncate(patch, source, &target, session),
+                    &mut make_lanes(1),
+                )
+                .unwrap()
+        })
+        .collect();
+
+    // The mapped patches cannot share one partition.
+    let merged: Vec<_> = expected.iter().flat_map(|p| p.values().cloned()).collect();
+    assert!(matches!(
+        PartitionedTreeTN::from_subdomains(merged),
+        Err(PartitionedTreeTNError::OverlappingProjectors)
+    ));
+
+    for lane_count in [1usize, 2, 4] {
+        let mapped = PartitionedTreeTN::try_map_partitions_on_lanes(
+            &inputs,
+            |position, patch, session| {
+                rename_and_truncate(patch, &sources[position], &target, session)
+            },
+            &mut make_lanes(lane_count),
+        )
+        .unwrap();
+        assert_eq!(mapped.len(), inputs.len());
+        for (actual, expected) in mapped.iter().zip(&expected) {
+            assert_partitions_bit_identical(actual, expected);
+        }
+    }
+}
+
+#[test]
+fn try_map_partitions_on_lanes_of_no_partitions_is_empty() {
+    let inputs: [PartitionedTreeTN<usize>; 0] = [];
+    let mapped = PartitionedTreeTN::try_map_partitions_on_lanes(
+        &inputs,
+        |_, _, _| Err(PartitionedTreeTNError::InvalidCenter),
+        &mut make_lanes(2),
+    )
+    .unwrap();
+    assert!(mapped.is_empty());
+}
+
+#[test]
+fn try_map_partitions_on_lanes_checks_coverage_per_partition() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+    let cell =
+        |ik: usize, is: usize| Projector::from_pairs([(k.clone(), ik), (s.clone(), is)]).unwrap();
+    let make_input = |coverage: Vec<Projector>| {
+        make_uneven_grouped_partition(&k, &s, &x, &[(0, 0, 2, 1.0)])
+            .with_coverage(coverage)
+            .unwrap()
+    };
+    // The first input covers both `s` cells at `k = 0`, the second only one.
+    let inputs = [
+        make_input(vec![cell(0, 0), cell(0, 1)]),
+        make_input(vec![cell(0, 0)]),
+        make_uneven_grouped_partition(&k, &s, &x, &[(0, 0, 2, 1.0)]),
+    ];
+    let mut lanes = make_lanes(2);
+
+    let mapped = PartitionedTreeTN::try_map_partitions_on_lanes(
+        &inputs,
+        |_, patch, _| Ok(patch.clone()),
+        &mut lanes,
+    )
+    .unwrap();
+    for (actual, input) in mapped.iter().zip(&inputs) {
+        assert_partitions_bit_identical(actual, input);
+    }
+
+    // Widening every patch to `k = 0` stays inside the first coverage only.
+    let widen = |_: usize,
+                 patch: &SubDomainTreeTN<usize>,
+                 session: &mut Session<'_>|
+     -> tensor4all_partitionedtreetn::Result<SubDomainTreeTN<usize>> {
+        SubDomainTreeTN::new_on_session(
+            patch.data().clone(),
+            Projector::from_pairs([(k.clone(), 0)])?,
+            session,
+        )
+    };
+    let widened =
+        PartitionedTreeTN::try_map_partitions_on_lanes(&inputs[..1], widen, &mut lanes).unwrap();
+    assert_eq!(widened[0].coverage(), inputs[0].coverage());
+    let err =
+        PartitionedTreeTN::try_map_partitions_on_lanes(&inputs, widen, &mut lanes).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PartitionedTreeTNError::OutsideCoverage { ref projector } if projector == &cell(0, 1)
+        ),
+        "expected OutsideCoverage on the cell missing from the second input, got {err:?}"
+    );
+}
+
+#[test]
+fn try_map_partitions_on_lanes_reports_the_first_fault_in_input_order() {
+    let k = DynIndex::new_dyn(2);
+    let s = DynIndex::new_dyn(2);
+    let x = DynIndex::new_dyn(2);
+    // The second input is heavier, so several lanes start with its patches.
+    let inputs = [
+        make_uneven_grouped_partition(&k, &s, &x, &[(0, 0, 1, 1.0), (1, 1, 1, 2.0)]),
+        make_uneven_grouped_partition(&k, &s, &x, &[(0, 0, 4, 3.0), (1, 1, 4, 4.0)]),
+    ];
+    let snapshot = inputs.clone();
+    let last = Projector::from_pairs([(k.clone(), 1), (s.clone(), 1)]).unwrap();
+
+    for lane_count in [1usize, 4] {
+        let mut lanes = make_lanes(lane_count);
+
+        // Callback errors in both inputs: the first input wins.
+        let err = PartitionedTreeTN::try_map_partitions_on_lanes(
+            &inputs,
+            |position, patch, _| match position {
+                0 if patch.projector() == &last => Err(PartitionedTreeTNError::InvalidCenter),
+                0 => Ok(patch.clone()),
+                _ => Err(PartitionedTreeTNError::Empty),
+            },
+            &mut lanes,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PartitionedTreeTNError::InvalidCenter),
+            "expected the first input's callback error, got {err:?}"
+        );
+
+        // The mapped patches of the first input overlap, and the callback
+        // fails on the second input: the first input still wins, as it does
+        // when the inputs are mapped one call after another.
+        let err = PartitionedTreeTN::try_map_partitions_on_lanes(
+            &inputs,
+            |position, patch, session| match position {
+                0 if patch.projector() == &last => {
+                    SubDomainTreeTN::new_on_session(patch.data().clone(), Projector::new(), session)
+                }
+                0 => Ok(patch.clone()),
+                _ => Err(PartitionedTreeTNError::Empty),
+            },
+            &mut lanes,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PartitionedTreeTNError::OverlappingProjectors),
+            "expected the first input's validation error, got {err:?}"
+        );
+
+        // A fault in the last input alone still fails the whole call.
+        let err = PartitionedTreeTN::try_map_partitions_on_lanes(
+            &inputs,
+            |position, patch, _| match position {
+                0 => Ok(patch.clone()),
+                _ => Err(PartitionedTreeTNError::Empty),
+            },
+            &mut lanes,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PartitionedTreeTNError::Empty),
+            "expected the second input's callback error, got {err:?}"
+        );
+    }
+
+    for (input, before) in inputs.iter().zip(&snapshot) {
+        assert_partitions_bit_identical(input, before);
+    }
+}
+
+// ============================================================================
 // SubDomainTreeTN::new_on_session and SubDomainTreeTN::project_on_session
 // ============================================================================
 
@@ -1441,7 +1668,7 @@ fn subdomain_new_and_project_on_session_parity_and_errors() {
 }
 
 #[test]
-fn try_map_patches_and_groups_on_lanes_never_enter_default_backend() {
+fn try_map_patches_groups_and_partitions_on_lanes_never_enter_default_backend() {
     let k = DynIndex::new_dyn(2);
     let s = DynIndex::new_dyn(3);
     let x = DynIndex::new_dyn(2);
@@ -1488,7 +1715,7 @@ fn try_map_patches_and_groups_on_lanes_never_enter_default_backend() {
         .unwrap();
 
     // Hold the process-global default backend lock on a background thread and run
-    // both lane dispatches on a worker thread with a bounded deadline so any
+    // the lane dispatches on a worker thread with a bounded deadline so any
     // accidental global-backend entry fails promptly instead of deadlocking CI.
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -1551,7 +1778,24 @@ fn try_map_patches_and_groups_on_lanes_never_enter_default_backend() {
             )
             .unwrap();
 
-        let _ = done_tx.send((mapped_patches, mapped_groups));
+        let mapped_partitions = PartitionedTreeTN::try_map_partitions_on_lanes(
+            &[worker_partition.clone(), worker_partition],
+            |_, patch, session| {
+                let scaled = patch
+                    .data()
+                    .scale_on_session(worker_scale.clone(), session)
+                    .map_err(PartitionedTreeTNError::from)?;
+                let rebuilt =
+                    SubDomainTreeTN::new_on_session(scaled, patch.projector().clone(), session)?;
+                Ok(rebuilt
+                    .project_on_session(&worker_proj_x0, session)?
+                    .expect("compatible projector"))
+            },
+            &mut lanes,
+        )
+        .unwrap();
+
+        let _ = done_tx.send((mapped_patches, mapped_groups, mapped_partitions));
     });
 
     let recv_result = done_rx.recv_timeout(std::time::Duration::from_secs(5));
@@ -1559,13 +1803,16 @@ fn try_map_patches_and_groups_on_lanes_never_enter_default_backend() {
     holder
         .join()
         .expect("default-backend holder thread panicked");
-    let (lanes_patches, lanes_groups) = recv_result.expect(
+    let (lanes_patches, lanes_groups, lanes_partitions) = recv_result.expect(
         "timed out waiting for lane dispatch while process-global default backend was held",
     );
     worker.join().expect("lane worker thread panicked");
 
     assert_partitions_bit_identical(&lanes_patches, &serial_patches);
     assert_partitions_bit_identical(&lanes_groups, &serial_groups);
+    for mapped in &lanes_partitions {
+        assert_partitions_bit_identical(mapped, &serial_patches);
+    }
 }
 
 #[test]
