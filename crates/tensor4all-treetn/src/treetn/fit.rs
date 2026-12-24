@@ -40,7 +40,7 @@ use tensor4all_core::{
     print_and_reset_contract_profile, print_and_reset_native_einsum_profile,
     reset_contract_profile, reset_native_einsum_profile, sort_indices_deterministic, AnyScalar,
     Canonical, DynIndex, FactorizeAlg, FactorizeOptions, IdxTensor, IndexLike, SvdTruncationPolicy,
-    TensorConstructionLike, TensorLike,
+    TensorLike,
 };
 
 use num_complex::Complex64;
