@@ -1,5 +1,7 @@
 //! Path-only canonicalization moves (#1843).
 
+mod truncate;
+
 use super::*;
 use crate::CanonicalizationOptions;
 use rand::SeedableRng;
