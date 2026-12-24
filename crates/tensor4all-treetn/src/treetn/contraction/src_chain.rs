@@ -18,11 +18,11 @@ use tensor4all_core::{IndexLike, SvdTruncationPolicy, TensorLike};
 
 use super::src_check::ResolvedSrcCheck;
 use super::src_probe::{
-    connect_result_edge, contract_prefix_with_probed_site_pair_batch_range_using,
-    contract_retaining_using, contract_site_pair_using, factorize_probe_batches_using,
-    initial_width, local_output_indices, local_site_pairs, mark_result_canonical,
-    maximum_site_width, probed_site_pair_batch_range_using, product_dim, ProbeBank, SrcCenterOps,
-    SrcOps,
+    batch_range_from_segments, connect_result_edge,
+    contract_prefix_with_probed_site_pair_batch_range_using, contract_retaining_using,
+    contract_site_pair_using, factorize_probe_batches_using, initial_width, local_output_indices,
+    local_site_pairs, mark_result_canonical, maximum_site_width,
+    probed_site_pair_batch_range_using, product_dim, ProbeBank, SrcCenterOps, SrcOps,
 };
 use super::{SrcOptions, TreeTN};
 
@@ -743,14 +743,14 @@ where
     /// `site`, growing new segments first if the requested range extends
     /// past what is cached.
     ///
-    /// The common case (the request aligns exactly with one already-grown or
-    /// newly-grown segment's boundaries) returns that segment directly, with
-    /// no `select_indices`/`stack_along_new_index` at all. A request that
-    /// only partially overlaps a segment boundary falls back to splitting and
-    /// re-stacking the covering segments; this is expected to be rare, not
-    /// routine. Only the initial segment may be narrower than `batch_size`;
-    /// later growth deliberately computes a full segment so rank increments
-    /// remain aligned across sites.
+    /// The common case (the request is exactly one stored segment) returns that
+    /// segment directly. Any other request takes the overlapping column range of
+    /// each covering segment in one operation and joins the ranges; see
+    /// [`batch_range_from_segments`]. Requests are off the segment grid whenever
+    /// a site's first width or its cap is not a multiple of `batch_size`. Only
+    /// the initial segment may be narrower than `batch_size`; later growth
+    /// deliberately computes a full segment so rank increments remain aligned
+    /// across sites.
     fn request(&mut self, site: usize, start: usize, width: usize) -> Result<(T, T::Index)> {
         let requested_end = start
             .checked_add(width)
@@ -770,57 +770,14 @@ where
         }
         self.extend_segments_to(site, requested_end)?;
 
-        let site_segments = &self.segments[site];
-        let mut cursor = 0usize;
-        for (tensor, batch_index, segment_width) in site_segments {
-            if cursor == start && *segment_width == width {
-                return Ok((tensor.clone(), batch_index.clone()));
-            }
-            cursor += segment_width;
-        }
-
-        // Misaligned fallback: split the covering segment(s) into
-        // individual columns via `select_indices` and re-stack the
-        // requested range. Reachable only when `[start, start+width)`
-        // doesn't align with a single stored segment's boundaries -- see
-        // this method's doc comment.
-        let mut collected = Vec::with_capacity(width);
-        let mut cursor = 0usize;
-        for (tensor, batch_index, segment_width) in &self.segments[site] {
-            let segment_start = cursor;
-            let segment_end = cursor + segment_width;
-            cursor = segment_end;
-            let overlap_start = segment_start.max(start);
-            let overlap_end = segment_end.min(requested_end);
-            if overlap_start >= overlap_end {
-                continue;
-            }
-            for position in (overlap_start - segment_start)..(overlap_end - segment_start) {
-                collected.push(self.ops.select(tensor, batch_index, position).map_err(
-                    |error| {
-                        anyhow::anyhow!(
-                            "contract_src: site {site} misaligned segment split at position {position} failed: {error}"
-                        )
-                    },
-                )?);
-            }
-        }
-        anyhow::ensure!(
-            collected.len() == width,
-            "contract_src: site {site} misaligned segment request [{start}, {}) only found {} of {} columns",
-            requested_end,
-            collected.len(),
-            width
-        );
-        let collected_refs = collected.iter().collect::<Vec<_>>();
-        let batch_index = T::Index::new_link(width)?;
-        let stacked = self.ops.stack(&collected_refs, batch_index.clone()).map_err(|error| {
+        let segments = self.segments[site]
+            .iter()
+            .map(|(tensor, batch, _)| (tensor, batch));
+        batch_range_from_segments(segments, start, width, self.ops).map_err(|error| {
             anyhow::anyhow!(
-                "contract_src: site {site} misaligned segment request [{start}, {}) failed: {error}",
-                start + width
+                "contract_src: site {site} segment request [{start}, {requested_end}) failed: {error}"
             )
-        })?;
-        Ok((stacked, batch_index))
+        })
     }
 }
 

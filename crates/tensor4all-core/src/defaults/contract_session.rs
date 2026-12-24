@@ -797,19 +797,25 @@ pub fn dense_values_on_session<T: TensorScalar + Copy>(
     })
 }
 
-/// Publish a compact host copy of one operand on the caller's session.
+/// Return one dense operand as compact host storage.
 ///
-/// The copy is the representation boundary the runtime-free indexed operations
+/// This is the representation boundary the runtime-free indexed operations
 /// use: once an operand is compact, selection, stacking, gathering and
-/// permutation move host values without entering any runtime.
+/// permutation move host values without entering any runtime. An operand that
+/// already is compact host storage is shared, not copied (#1883); an eager host
+/// value is copied on the caller's session.
 pub(crate) fn compact_on_session(
     op: &'static str,
     session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     tensor: &IdxTensor,
 ) -> Result<IdxTensor, IdxTensorError> {
-    let operand = tensor.session_dense_operand(op)?;
-    let value = materialize_on_session(op, session, operand)?;
-    IdxTensor::publish_dense_session_result_owned(tensor.indices().to_vec(), value)
+    match tensor.session_dense_operand(op)? {
+        SessionDenseOperand::Storage(..) => Ok(tensor.clone()),
+        operand @ SessionDenseOperand::Read(..) => {
+            let value = materialize_on_session(op, session, operand)?;
+            IdxTensor::publish_dense_session_result_owned(tensor.indices().to_vec(), value)
+        }
+    }
 }
 
 /// Extract compact host storage for one operand on the caller's session without entering any runtime.
@@ -945,10 +951,11 @@ pub fn contract_with_options_on_session(
 
 /// Select fixed coordinates of a dense host tensor on a caller-held explicit session.
 ///
-/// The session counterpart of [`IdxTensor::select_indices`]: the operand is
-/// published as compact host storage on `session` and the selection is the
-/// runtime-free host movement the compact route already uses. All four floating
-/// dtypes are served, and the result is compact host storage.
+/// The session counterpart of [`IdxTensor::select_indices`]: the selection is
+/// the runtime-free host movement the compact route already uses. Compact host
+/// storage is read in place; an eager host value is first copied to compact host
+/// storage on `session`. All four floating dtypes are served, and the result is
+/// compact host storage.
 ///
 /// # Errors
 ///
@@ -990,9 +997,10 @@ pub fn select_indices_on_session(
 
 /// Stack dense host tensors along a newly inserted index on a caller-held explicit session.
 ///
-/// The session counterpart of [`IdxTensor::stack_along_new_index`]: every operand
-/// is published as compact host storage on `session`, then the runtime-free host
-/// stacking route concatenates them. All four floating dtypes are served.
+/// The session counterpart of [`IdxTensor::stack_along_new_index`]: the
+/// runtime-free host stacking route concatenates the operands. Compact host
+/// storage is read in place; an eager host value is first copied to compact host
+/// storage on `session`. All four floating dtypes are served.
 ///
 /// # Errors
 ///
@@ -1036,9 +1044,10 @@ pub fn stack_along_new_index_on_session(
 
 /// Gather positions along one index on a caller-held explicit session.
 ///
-/// The session counterpart of [`IdxTensor::index_select`]: the operand is
-/// published as compact host storage on `session` and the gather runs on that
-/// host payload, so it enters no runtime. All four floating dtypes are served.
+/// The session counterpart of [`IdxTensor::index_select`]: the gather runs on the
+/// host payload and enters no runtime. Compact host storage is read in place; an
+/// eager host value is first copied to compact host storage on `session`. All
+/// four floating dtypes are served.
 ///
 /// # Errors
 ///

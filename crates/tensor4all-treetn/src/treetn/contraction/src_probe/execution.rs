@@ -5,10 +5,9 @@ use std::{fmt::Debug, hash::Hash};
 use anyhow::Result;
 use tensor4all_core::{
     concatenate_along_index_on_session, contract_pair_on_session, factorize_full_rank_on_session,
-    factorize_src_batch_on_session, permute_indices_on_session, select_indices_on_session,
-    src_error_estimate_on_session, stack_along_new_index_on_session, Canonical, DynIndex,
-    FactorizeAlg, FactorizeResult, IdxTensor, IndexLike, PairwiseContractionOptions,
-    ProbeBatchGrowth, SvdTruncationPolicy, TensorLike,
+    factorize_src_batch_on_session, index_select_on_session, permute_indices_on_session,
+    src_error_estimate_on_session, Canonical, DynIndex, FactorizeAlg, FactorizeResult, IdxTensor,
+    IndexLike, PairwiseContractionOptions, ProbeBatchGrowth, SvdTruncationPolicy, TensorLike,
 };
 use tensor4all_tensorbackend::{ExecutionContext, SrcErrorEstimate};
 
@@ -59,12 +58,16 @@ pub(in crate::treetn::contraction) trait SrcOps<T: TensorLike> {
         Ok(T::concatenate_along_new_index(tensors, sources, index)?)
     }
 
-    fn select(&self, tensor: &T, index: &T::Index, position: usize) -> Result<T> {
-        Ok(tensor.select_indices(std::slice::from_ref(index), &[position])?)
-    }
-
-    fn stack(&self, tensors: &[&T], index: T::Index) -> Result<T> {
-        Ok(T::stack_along_new_index(tensors, index, -1)?)
+    /// Take the listed positions of `source` in one operation; the axis stays in
+    /// place and carries `target`.
+    fn index_select(
+        &self,
+        tensor: &T,
+        source: &T::Index,
+        target: T::Index,
+        positions: &[usize],
+    ) -> Result<T> {
+        Ok(tensor.index_select(source, target, positions)?)
     }
 
     fn factorize(&self, tensor: &T, left: &[T::Index]) -> Result<FactorizeResult<T>> {
@@ -284,21 +287,19 @@ impl SrcOps<IdxTensor> for SessionViewLeaves<'_, '_> {
         )?)
     }
 
-    fn select(&self, tensor: &IdxTensor, index: &DynIndex, position: usize) -> Result<IdxTensor> {
-        Ok(select_indices_on_session(
+    fn index_select(
+        &self,
+        tensor: &IdxTensor,
+        source: &DynIndex,
+        target: DynIndex,
+        positions: &[usize],
+    ) -> Result<IdxTensor> {
+        Ok(index_select_on_session(
             &mut self.session.borrow_mut(),
             tensor,
-            std::slice::from_ref(index),
-            &[position],
-        )?)
-    }
-
-    fn stack(&self, tensors: &[&IdxTensor], index: DynIndex) -> Result<IdxTensor> {
-        Ok(stack_along_new_index_on_session(
-            &mut self.session.borrow_mut(),
-            tensors,
-            index,
-            -1,
+            source,
+            target,
+            positions,
         )?)
     }
 
