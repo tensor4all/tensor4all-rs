@@ -15,7 +15,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+use num_complex::Complex64;
 use tensor4all_core::{ColMajorArrayRef, DynIndex, IdxTensor, IndexLike};
+use tensor4all_tensorbackend::{explicit::Session, CpuEngine, TensorElement};
+use tensor4all_treetn::contraction::{contract_on_session, ContractionOptions, SrcOptions};
 use tensor4all_treetn::{CachedEvaluatorOptions, EvaluationHint, TreeTN, TreeTNCachedEvaluator};
 
 thread_local! {
@@ -297,4 +300,97 @@ fn warm_edge_cut_requested_bytes_are_independent_of_bond_dimension() {
         requested_bytes(32),
         "warm queries must borrow packed columns instead of copying bond-sized payloads"
     );
+}
+
+/// A chain operator and state. The state has bonds of dimension `bond`, and the
+/// last output leg too, so no site caps a sketch of `bond` columns.
+fn src_chain_problem<T: TensorElement>(
+    sites: usize,
+    bond: usize,
+    value: impl Fn(usize) -> T,
+) -> [TreeTN<IdxTensor, usize>; 2] {
+    let fresh = |dim| {
+        (0..sites)
+            .map(|_| DynIndex::new_dyn(dim))
+            .collect::<Vec<_>>()
+    };
+    let (input, mut output) = (fresh(2), fresh(2));
+    output[sites - 1] = DynIndex::new_dyn(bond);
+    let network = |legs: Vec<Vec<DynIndex>>, bond: usize| {
+        let bonds = fresh(bond);
+        let tensors = legs
+            .into_iter()
+            .enumerate()
+            .map(|(site, mut legs)| {
+                if site > 0 {
+                    legs.insert(0, bonds[site - 1].clone());
+                }
+                if site + 1 < sites {
+                    legs.push(bonds[site].clone());
+                }
+                let len: usize = legs.iter().map(IndexLike::dim).product();
+                // A quadratic residue pattern, so the product has full rank.
+                let data = (0..len).map(|k| value((k * k + 3 * k + site) % 101));
+                IdxTensor::from_dense_compact(legs, data.collect()).unwrap()
+            })
+            .collect();
+        TreeTN::from_tensors(tensors, (0..sites).collect()).unwrap()
+    };
+    let pairs = input.iter().zip(&output);
+    let operator = network(pairs.map(|(i, o)| vec![i.clone(), o.clone()]).collect(), 2);
+    let state = network(input.iter().map(|i| vec![i.clone()]).collect(), bond);
+    [operator, state]
+}
+
+/// Bytes one adaptive session SRC contraction requests when each site samples
+/// `width` columns in one request and the prefix cache grows by `increment`.
+fn src_session_bytes(
+    problem: &[TreeTN<IdxTensor, usize>; 2],
+    width: usize,
+    increment: usize,
+) -> usize {
+    let options = ContractionOptions::src()
+        .with_max_bond_dim(width)
+        .with_src_options(
+            SrcOptions::adaptive(1.0e-12, width)
+                .with_min_rank(width)
+                .with_rank_increment(increment)
+                .with_seed(5)
+                .with_final_svd(false),
+        );
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let run = |session: &mut Session<'_>| {
+        contract_on_session(&problem[0], &problem[1], &0, options.clone(), session).unwrap()
+    };
+    // The first run fills the engine's buffer pool.
+    run(&mut session);
+    measure_requested_bytes(|| run(&mut session)).1
+}
+
+/// A request that is not one cached segment must not cost a copy of the
+/// segment per probe column (#1883).
+fn check_misaligned_prefix_requests<T: TensorElement>(value: impl Fn(usize) -> T) {
+    let (sites, width) = (10, 32);
+    let problem = src_chain_problem(sites, width, value);
+    let aligned = src_session_bytes(&problem, width, width);
+    // Each of the `sites - 1` requests takes a whole segment of `width - 1`
+    // columns and one column of the next segment.
+    let misaligned = src_session_bytes(&problem, width, width - 1);
+    let segment = (width - 1) * 2 * width * size_of::<T>();
+    let copies = misaligned.saturating_sub(aligned) / ((sites - 1) * segment);
+    // Computing the second segment costs about ten segments of buffers. One
+    // copy per column would add `width` segments to that.
+    assert!(
+        copies < width / 2,
+        "a misaligned request allocates {copies} times its segment"
+    );
+}
+
+#[test]
+fn misaligned_prefix_requests_copy_each_column_a_bounded_number_of_times() {
+    check_misaligned_prefix_requests::<f64>(|k| k as f64 / 101.0 - 0.5);
+    check_misaligned_prefix_requests::<Complex64>(|k| {
+        Complex64::new(k as f64 / 101.0 - 0.5, (k % 7) as f64 / 7.0)
+    });
 }

@@ -1,6 +1,13 @@
+use std::cell::Cell;
+
 use super::PrefixCache;
-use crate::treetn::contraction::src_probe::{ContextSrcOps, ProbeBank};
+use crate::treetn::contraction::src_probe::{
+    batch_range_from_segments, ContextSrcOps, ProbeBank, SrcOps,
+};
+use crate::treetn::contraction::SessionViewLeaves;
+use num_complex::Complex64;
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
+use tensor4all_tensorbackend::{explicit::Session, CpuEngine, TensorElement};
 
 fn two_site_local(dim: usize) -> (IdxTensor, IdxTensor, IdxTensor, IdxTensor) {
     let s0_out = DynIndex::new_dyn(dim);
@@ -196,7 +203,7 @@ fn request_misaligned_range_spanning_a_segment_boundary_matches_a_direct_referen
         cache.segments[0].len(),
         2,
         "the misaligned request should grow a second segment covering [2,3) \
-         but still needs to fall back to splitting/restacking, since [1,3) \
+         but still needs to split and join segments, since [1,3) \
          does not align with either stored segment's boundaries"
     );
 
@@ -226,4 +233,112 @@ fn request_misaligned_range_spanning_a_segment_boundary_matches_a_direct_referen
         reference.to_vec::<f64>().unwrap(),
         "misaligned fallback result must match a directly computed reference"
     );
+}
+
+/// Counts the column movements a range request asks for and forwards them.
+struct CountingOps<'a> {
+    inner: &'a dyn SrcOps<IdxTensor>,
+    selected_columns: Cell<usize>,
+    selections: Cell<usize>,
+    concatenations: Cell<usize>,
+}
+
+impl SrcOps<IdxTensor> for CountingOps<'_> {
+    fn index_select(
+        &self,
+        tensor: &IdxTensor,
+        source: &DynIndex,
+        target: DynIndex,
+        positions: &[usize],
+    ) -> anyhow::Result<IdxTensor> {
+        self.selections.set(self.selections.get() + 1);
+        self.selected_columns
+            .set(self.selected_columns.get() + positions.len());
+        self.inner.index_select(tensor, source, target, positions)
+    }
+
+    fn concatenate(
+        &self,
+        tensors: &[&IdxTensor],
+        sources: &[DynIndex],
+        index: DynIndex,
+    ) -> anyhow::Result<IdxTensor> {
+        self.concatenations.set(self.concatenations.get() + 1);
+        self.inner.concatenate(tensors, sources, index)
+    }
+}
+
+/// Every range over segments of widths 3, 4 and 2 gives the columns of the
+/// whole batch, selects each cut segment once, and joins the pieces once.
+fn check_batch_ranges<T>(ops: &dyn SrcOps<IdxTensor>, value: impl Fn(usize) -> T)
+where
+    T: TensorElement + tensor4all_tensorbackend::StorageScalar + PartialEq + std::fmt::Debug,
+{
+    const ROWS: usize = 5;
+    let row = DynIndex::new_dyn(ROWS);
+    let all = (0..9 * ROWS).map(value).collect::<Vec<T>>();
+    let bounds = [0, 3, 7, 9];
+    let segments = bounds
+        .windows(2)
+        .map(|range| {
+            let batch = DynIndex::new_link(range[1] - range[0]).unwrap();
+            let data = all[range[0] * ROWS..range[1] * ROWS].to_vec();
+            let tensor = IdxTensor::from_dense(vec![row.clone(), batch.clone()], data).unwrap();
+            (tensor, batch)
+        })
+        .collect::<Vec<_>>();
+    let borrowed = || segments.iter().map(|(tensor, batch)| (tensor, batch));
+
+    for start in 0..9 {
+        for end in start + 1..=9 {
+            let counting = CountingOps {
+                inner: ops,
+                selected_columns: Cell::new(0),
+                selections: Cell::new(0),
+                concatenations: Cell::new(0),
+            };
+            let (tensor, batch) =
+                batch_range_from_segments(borrowed(), start, end - start, &counting).unwrap();
+            assert_eq!(tensor.indices(), &[row.clone(), batch]);
+            assert_eq!(
+                tensor.dense_host_values::<T>().unwrap(),
+                &all[start * ROWS..end * ROWS],
+                "columns [{start}, {end})"
+            );
+            let overlaps = bounds
+                .windows(2)
+                .map(|range| (range[0].max(start)..range[1].min(end), range[1] - range[0]))
+                .filter(|(columns, _)| !columns.is_empty())
+                .collect::<Vec<_>>();
+            let cut = overlaps
+                .iter()
+                .filter(|(columns, width)| columns.len() < *width)
+                .map(|(columns, _)| columns.len())
+                .collect::<Vec<_>>();
+            assert_eq!(counting.selections.get(), cut.len());
+            assert_eq!(counting.selected_columns.get(), cut.iter().sum::<usize>());
+            assert_eq!(
+                counting.concatenations.get(),
+                usize::from(overlaps.len() > 1)
+            );
+        }
+    }
+    assert!(batch_range_from_segments(borrowed(), 7, 3, ops).is_err());
+    assert!(batch_range_from_segments(borrowed(), 2, 0, ops).is_err());
+    assert!(batch_range_from_segments(borrowed(), usize::MAX, 2, ops).is_err());
+}
+
+#[test]
+fn batch_ranges_select_each_cut_segment_once() {
+    let context = tensor4all_tensorbackend::ExecutionContext::Cpu(
+        tensor4all_tensorbackend::default_cpu_execution_context(),
+    );
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let session_ops = SessionViewLeaves::new(&mut session);
+    let routes: [&dyn SrcOps<IdxTensor>; 2] = [&ContextSrcOps(&context), &session_ops];
+    for ops in routes {
+        check_batch_ranges::<f64>(ops, |k| k as f64);
+        check_batch_ranges::<Complex64>(ops, |k| Complex64::new(k as f64, -1.0));
+    }
 }

@@ -498,6 +498,68 @@ where
         .map_err(|error| anyhow::anyhow!("contract_src: prefix-B contraction failed: {error}"))
 }
 
+/// Return columns `[start, start + width)` of a batch that is cached as
+/// consecutive `segments`, each a tensor with its own batch index.
+///
+/// A range that is exactly one segment is returned as it is. Otherwise each
+/// segment the range cuts gives its columns in one `index_select`, and one
+/// `concatenate` joins the pieces, so a column is copied a bounded number of
+/// times whatever the width of its segment (#1883). The batch axis stays where
+/// the segments have it.
+pub(super) fn batch_range_from_segments<'a, T>(
+    segments: impl IntoIterator<Item = (&'a T, &'a T::Index)>,
+    start: usize,
+    width: usize,
+    ops: &dyn SrcOps<T>,
+) -> Result<(T, T::Index)>
+where
+    T: TensorLike + 'a,
+    T::Index: IndexLike + 'a,
+{
+    let end = start
+        .checked_add(width)
+        .ok_or_else(|| anyhow::anyhow!("probe range overflows"))?;
+    let mut pieces = Vec::new();
+    let mut found = 0;
+    let mut segment_start = 0usize;
+    for (tensor, batch) in segments {
+        let segment_end = segment_start
+            .checked_add(batch.dim())
+            .ok_or_else(|| anyhow::anyhow!("cached segment range overflows"))?;
+        let columns = segment_start.max(start)..segment_end.min(end);
+        if !columns.is_empty() {
+            found += columns.len();
+            pieces.push(if columns.len() == batch.dim() {
+                (tensor.clone(), batch.clone())
+            } else {
+                let positions = columns
+                    .map(|column| column - segment_start)
+                    .collect::<Vec<_>>();
+                let target = T::Index::new_link(positions.len())?;
+                let piece = ops.index_select(tensor, batch, target.clone(), &positions)?;
+                (piece, target)
+            });
+        }
+        segment_start = segment_end;
+    }
+    anyhow::ensure!(
+        width > 0 && found == width,
+        "cached segments hold {found} of the {width} requested columns"
+    );
+    if pieces.len() > 1 {
+        let tensors = pieces.iter().map(|(tensor, _)| tensor).collect::<Vec<_>>();
+        let sources = pieces
+            .iter()
+            .map(|(_, batch)| batch.clone())
+            .collect::<Vec<_>>();
+        let batch = T::Index::new_link(width)?;
+        return Ok((ops.concatenate(&tensors, &sources, batch.clone())?, batch));
+    }
+    pieces
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("cached segments hold no requested column"))
+}
+
 /// Partition local probes by the MPO operand carrying their external index.
 ///
 /// This explicit partition is important for MPO--MPO SRC. It makes the

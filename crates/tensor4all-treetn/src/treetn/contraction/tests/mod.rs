@@ -615,8 +615,7 @@ fn src_adaptive_matches_exact_contraction_on_a_small_chain() {
 /// already-batched (batch-indexed) prefix tensor via `PrefixCache::request`
 /// and contracts it through the two local site tensors and the right
 /// environment with `contract_retaining`, all in one shot -- there is no
-/// `stack_along_new_index`/`select_indices` round trip at the call site
-/// itself, since `request` already returns a single batch-indexed tensor
+/// round trip through single columns at the call site itself, since `request` already returns a single batch-indexed tensor
 /// covering the whole requested range. `rank_increment` here is 2 (unlike
 /// the sibling `src_adaptive_matches_exact_contraction_on_a_small_chain`,
 /// which uses 1 and so never requests a batch wider than a single column),
@@ -971,9 +970,8 @@ fn src_adaptive_contracts_and_honors_rank_cap() {
 /// that range and return it directly (the aligned "exact segment match"
 /// fast path -- no splitting or restacking). A later site whose own
 /// request only partially overlaps segment boundaries already grown by an
-/// earlier site's requests instead falls into `request`'s misaligned
-/// fallback, which splits the covering segment(s) via `select_indices` and
-/// re-stacks the requested range via `stack_along_new_index`. Both
+/// earlier site's requests instead takes the overlapping column range of each
+/// covering segment and concatenates the ranges. Both
 /// branches must produce identical, correct results, since they compute
 /// the same underlying probe-batch data by construction.
 ///
