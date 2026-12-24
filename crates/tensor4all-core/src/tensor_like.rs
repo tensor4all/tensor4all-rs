@@ -1050,11 +1050,12 @@ pub trait TensorVectorSpace: TensorErrorType {
     /// `basis` with projections accumulated in `Complex64`, returning
     /// `Ok(None)` when no batched dense fast path applies.
     ///
-    /// Hermitian Krylov solvers call this method to use an admitted dense CGS2
-    /// fast path while preserving two-pass modified Gram-Schmidt (MGS2) as the
-    /// generic fallback for all other vector types, non-admitted operands, and
-    /// severe-cancellation near-breakdown cases where CGS2 can lose accuracy
-    /// relative to MGS2. The default implementation always returns `Ok(None)`.
+    /// Hermitian Krylov solvers call this method to use an admitted dense fast
+    /// path, with two-pass modified Gram-Schmidt (MGS2) as the generic fallback
+    /// for all other vector types and non-admitted operands. Near a breakdown,
+    /// where cancellation makes CGS2 less accurate than MGS2, an implementation
+    /// has to run MGS2 itself or return `Ok(None)`. The default implementation
+    /// always returns `Ok(None)`.
     ///
     /// An implementation may restrict the first pass to the last two vectors of
     /// `basis`, the only ones to which the next vector of a Hermitian Krylov
@@ -1069,7 +1070,7 @@ pub trait TensorVectorSpace: TensorErrorType {
     ///
     /// `Ok(Some((residual, projections)))` when a batched dense fast path ran,
     /// with `projections.len() == basis.len()` (one entry per basis vector in
-    /// order, widened to `Complex64` before summing the two passes);
+    /// order, widened to `Complex64` before summing the passes);
     /// `Ok(None)` when the caller should run its generic MGS2 fallback (for
     /// example on unsupported layouts, nonfinite intermediates, or severe
     /// cancellation near breakdown). Callers validate `projections.len() ==

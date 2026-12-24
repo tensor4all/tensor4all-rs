@@ -830,9 +830,9 @@ where
         if options.verbose {
             eprintln!(
                 "Hermitian Krylov expm substep {time_splits}: {:.3e} of the exponent, \
-                 {:.3e} remained",
+                 {:.3e} left",
                 step.fraction * remaining,
-                remaining
+                (1.0 - step.fraction) * remaining
             );
         }
         if step.fraction == 1.0 {
@@ -923,11 +923,15 @@ where
             .map_err(|err| projected_eigen_error(solver, err))?;
         let breakdown = beta_next <= options.breakdown_tol;
         let residual_norm = if breakdown { 0.0 } else { beta_next };
-        let mut step = projection.full_step(exponent, residual_norm, initial_norm, threshold);
+        let mut step = projection
+            .full_step(exponent, residual_norm, initial_norm, threshold)
+            .map_err(|err| projected_eigen_error(solver, err))?;
         // After a breakdown the next basis vector would be noise.
         let full = breakdown || subspace_dim == options.max_iter;
         if step.is_none() && full {
-            step = projection.longest_step(exponent, residual_norm, initial_norm, threshold);
+            step = projection
+                .longest_step(exponent, residual_norm, initial_norm, threshold)
+                .map_err(|err| projected_eigen_error(solver, err))?;
         }
 
         if options.verbose {
@@ -966,14 +970,11 @@ fn finalize_hermitian_krylov_expm_output<T>(
 where
     T: TensorVectorSpace,
 {
-    let unit_output = combine_basis_with_complex_coefficients(
-        basis,
-        coefficients,
-        "hermitian_krylov_expm_multiply",
-    )?;
-    unit_output
-        .scale(AnyScalar::new_real(initial_norm))
-        .map_err(anyhow::Error::new)
+    let coefficients: Vec<Complex64> = coefficients
+        .iter()
+        .map(|value| value * initial_norm)
+        .collect();
+    combine_basis_with_complex_coefficients(basis, &coefficients, "hermitian_krylov_expm_multiply")
 }
 
 /// Solve `A x = b` using GMRES (Generalized Minimal Residual Method).
