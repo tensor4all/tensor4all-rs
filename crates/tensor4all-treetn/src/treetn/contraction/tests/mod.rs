@@ -610,6 +610,47 @@ fn src_adaptive_matches_exact_contraction_on_a_small_chain() {
     assert!(error < 1.0e-8, "adaptive SRC residual is {error}");
 }
 
+#[test]
+fn src_adaptive_global_is_scale_invariant() {
+    let (tn_a, tn_b) = make_three_node_chain_pair();
+    let run = |scale| {
+        let tn_a = tn_a
+            .scale(tensor4all_core::AnyScalar::new_real(scale))
+            .unwrap();
+        let expected = tn_a.contract_naive(&tn_b).unwrap();
+        let options = ContractionOptions::src()
+            .with_max_bond_dim(4)
+            .with_src_options(
+                SrcOptions::adaptive(1.0e-8, 4)
+                    .with_min_rank(1)
+                    .with_rank_increment(1)
+                    .with_seed(123)
+                    .with_final_svd(false),
+            );
+        let actual = contract(&tn_a, &tn_b, &"C".to_string(), options).unwrap();
+        let bonds = actual
+            .graph
+            .graph()
+            .edge_indices()
+            .map(|edge| actual.bond_index(edge).unwrap().dim())
+            .collect::<Vec<_>>();
+        let error = actual
+            .to_dense()
+            .unwrap()
+            .sub(&expected)
+            .unwrap()
+            .maxabs()
+            .unwrap()
+            / expected.maxabs().unwrap();
+        (bonds, error)
+    };
+    let (reference_bonds, reference_error) = run(1.0);
+    let (scaled_bonds, scaled_error) = run(1.0e-12);
+    assert_eq!(scaled_bonds, reference_bonds);
+    assert!(reference_error < 1.0e-8);
+    assert!((scaled_error - reference_error).abs() < 1.0e-12);
+}
+
 /// Regression for the interior-site adaptive closure's probe batching in
 /// `src_chain.rs`: at each growth step the closure fetches one
 /// already-batched (batch-indexed) prefix tensor via `PrefixCache::request`

@@ -10,6 +10,7 @@
 
 use anyhow::anyhow;
 use num_complex::{Complex64, ComplexFloat};
+use num_traits::ToPrimitive;
 
 use crate::backend::{
     qr_backend, src_error_estimate, src_error_estimate_from_inverse_adjoint, src_inverse_adjoint,
@@ -285,11 +286,36 @@ where
             .into());
         }
 
-        let new_columns_norm = frobenius_norm(new_columns)?;
-        let residual_tolerance = 32.0
-            * f64::EPSILON
-            * (self.q.nrows().max(new_columns.ncols()) as f64)
-            * new_columns_norm.max(1.0);
+        // Q is orthonormal, so the old sketch column norms are those of R.
+        let rows = self.q.nrows();
+        let old_columns = self
+            .r
+            .as_padded_slice()
+            .chunks_exact(self.r.ld())
+            .take(self.r.ncols())
+            .map(|column| &column[..self.r.nrows()]);
+        let new_columns_iter = new_columns.as_col_major_slice().chunks_exact(rows);
+        let mut max_norm = 0.0_f64;
+        for column in old_columns.chain(new_columns_iter) {
+            let norm_sq = column
+                .iter()
+                .map(|value| value.matrix_abs_sq())
+                .sum::<f64>();
+            let norm = if norm_sq.is_finite() && norm_sq > 0.0 {
+                norm_sq.sqrt()
+            } else {
+                // Squaring can overflow or underflow even for representable norms.
+                column.iter().fold(0.0_f64, |norm, value| {
+                    norm.hypot(value.abs().to_f64().unwrap_or(f64::NAN))
+                })
+            };
+            if !norm.is_finite() {
+                return Err(anyhow!("incremental QR produced a non-finite column norm").into());
+            }
+            max_norm = max_norm.max(norm);
+        }
+        // Multiplication also handles a zero sketch without dividing by its norm.
+        let residual_tolerance = 32.0 * f64::EPSILON * rows as f64 * max_norm;
 
         let (projection, residual) = project_twice(&self.q, new_columns)?;
         let (appended_q, appended_r) = factorize_backend(residual)?;

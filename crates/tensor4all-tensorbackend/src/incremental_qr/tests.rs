@@ -273,6 +273,51 @@ fn incremental_qr_preserves_rank_for_dependent_appended_columns() {
 }
 
 #[test]
+fn incremental_qr_append_is_scale_invariant() {
+    let factor = |scale| {
+        let mut qr =
+            IncrementalQr::new(Matrix::from_col_major_vec(128, 1, vec![scale; 128])).unwrap();
+        let mut column = vec![0.0; 128];
+        column[0] = scale;
+        qr.append(&Matrix::from_col_major_vec(128, 1, column))
+            .unwrap();
+        assert_eq!(qr.q().ncols(), 2);
+        qr.q().clone()
+    };
+    let reference = factor(1.0);
+    for scale in [1.0e-12, 1.0e12] {
+        assert!(max_abs_difference(&factor(scale), &reference) < 1.0e-14);
+    }
+}
+
+#[test]
+fn incremental_qr_append_uses_old_column_scale() {
+    let mut qr = IncrementalQr::new(Matrix::from_col_major_vec(3, 1, vec![1.0, 2.0, 3.0])).unwrap();
+    qr.append(&Matrix::from_col_major_vec(3, 1, vec![1e-16, 2e-16, 3e-16]))
+        .unwrap();
+    assert_eq!(qr.q().ncols(), 1);
+    // A residual below the old-column threshold but above a new-only threshold.
+    qr.append(&Matrix::from_col_major_vec(3, 1, vec![0.0, 0.0, 1e-16]))
+        .unwrap();
+    assert_eq!(qr.q().ncols(), 1);
+}
+
+#[test]
+fn incremental_qr_append_zero_block_keeps_finite_factors() {
+    let zero = Matrix::from_col_major_vec(4, 2, vec![0.0_f64; 8]);
+    for old in [0.0, 1.0, 1.0e155] {
+        let mut qr = IncrementalQr::new(Matrix::from_col_major_vec(4, 1, vec![old; 4])).unwrap();
+        let q = qr.q().clone();
+        qr.append(&zero).unwrap();
+        assert_eq!(qr.q().ncols(), 1);
+        assert_eq!(qr.q().as_col_major_slice(), q.as_col_major_slice());
+        let r = qr.r();
+        assert!(r.as_col_major_slice().iter().all(|x| x.is_finite()));
+        assert_eq!(&r.as_col_major_slice()[1..], &[0.0, 0.0]);
+    }
+}
+
+#[test]
 fn incremental_qr_from_factors_reconstructs_the_supplied_product() {
     let q = Matrix::from_col_major_vec(4, 2, vec![1.0_f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
     let r = Matrix::from_col_major_vec(2, 3, vec![2.0_f64, 0.0, 1.0, 3.0, -1.0, 0.5]);
