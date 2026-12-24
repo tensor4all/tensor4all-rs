@@ -228,3 +228,41 @@ fn src_error_above_limit_keeps_its_payload_through_context() {
         format!("failed to apply rebound linear operator: {text}")
     );
 }
+
+#[test]
+fn src_sum_below_rounding_keeps_its_payload_through_context() {
+    use std::error::Error as _;
+
+    let payload = SrcSumBelowRounding {
+        term_norm: 2.0,
+        sum_norm: 1.0e-12,
+        rounding_error: 1.0e-13,
+        tolerance: 1.0e-20,
+    };
+    let text =
+        "the terms of the SRC sum cancel: rounding error 1e-13 is above the tolerance 1e-20 \
+                (norms of the terms 2e0, norm of the sum 1e-12); use a larger rtol, or an atol of \
+                at least the rounding error";
+    let inner = anyhow::Error::new(TreeTNOperationError::from(payload)).context("inner");
+    let error = TreeTNOperationError::from(inner).with_context("outer");
+    assert_eq!(error.to_string(), format!("outer: inner: {text}"));
+    assert_eq!(
+        error
+            .source()
+            .unwrap()
+            .downcast_ref::<SrcSumBelowRounding>(),
+        Some(&payload)
+    );
+    let noted = anyhow::Error::new(TreeTNOperationError::from(payload)).context(
+        TreeTNOperationError::invalid_graph(anyhow::anyhow!("a note")),
+    );
+    assert!(matches!(
+        TreeTNOperationError::from(noted),
+        TreeTNOperationError::SrcSumBelowRounding { payload: kept, .. } if kept == payload
+    ));
+    let applied = LinearOperatorIndexApplyError::from_application(error);
+    assert_eq!(
+        applied,
+        LinearOperatorIndexApplyError::SrcSumBelowRounding(payload)
+    );
+}

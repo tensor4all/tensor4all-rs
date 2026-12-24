@@ -36,7 +36,7 @@ fn request_grows_a_fresh_segment_and_reuses_a_previously_cached_one() {
     )
     .unwrap();
     let ops = ContextSrcOps(&context);
-    let mut cache = PrefixCache::new(&local, &outputs, 3);
+    let mut cache = PrefixCache::new(&local, &outputs, 3, None);
 
     probes
         .extend_to(cache.width_after_request(0, 3).unwrap())
@@ -83,7 +83,7 @@ fn request_overgenerates_a_full_post_initial_segment_for_reuse() {
     // batch_size 3, first caller only needs width 4. The cache computes
     // a full second increment so a later width-3 request can reuse it.
     let ops = ContextSrcOps(&context);
-    let mut cache = PrefixCache::new(&local, &outputs, 3);
+    let mut cache = PrefixCache::new(&local, &outputs, 3, None);
     probes
         .extend_to(cache.width_after_request(0, 4).unwrap())
         .unwrap();
@@ -134,7 +134,7 @@ fn request_extends_only_needed_segments_to_requested_site() {
         .collect::<Vec<_>>();
     let mut probes = ProbeBank::from_seed(outputs.clone(), 1, 42).unwrap();
     let ops = ContextSrcOps(&context);
-    let mut cache = PrefixCache::new(&local, &site_outputs, 2);
+    let mut cache = PrefixCache::new(&local, &site_outputs, 2, None);
 
     probes
         .extend_to(cache.width_after_request(0, 2).unwrap())
@@ -162,7 +162,7 @@ fn request_extends_only_needed_segments_to_requested_site() {
 
     let mut direct_probes = ProbeBank::from_seed(outputs, 1, 42).unwrap();
     let ops = ContextSrcOps(&context);
-    let mut direct = PrefixCache::new(&local, &site_outputs, 2);
+    let mut direct = PrefixCache::new(&local, &site_outputs, 2, None);
     direct_probes
         .extend_to(direct.width_after_request(0, 2).unwrap())
         .unwrap();
@@ -225,7 +225,7 @@ fn request_misaligned_range_spanning_a_segment_boundary_matches_a_direct_referen
     // request re-reads an existing segment exactly and so never
     // exercises this branch).
     let ops = ContextSrcOps(&context);
-    let mut cache = PrefixCache::new(&local, &outputs, 2);
+    let mut cache = PrefixCache::new(&local, &outputs, 2, None);
     probes
         .extend_to(cache.width_after_request(0, 2).unwrap())
         .unwrap();
@@ -382,5 +382,75 @@ fn batch_ranges_select_each_cut_segment_once() {
     for ops in routes {
         check_batch_ranges::<f64>(ops, |k| k as f64);
         check_batch_ranges::<Complex64>(ops, |k| Complex64::new(k as f64, -1.0));
+    }
+}
+
+/// A cache with a stride drops environments and computes them again, but serves
+/// the same tensors as one that stores everything, in the order of the sweep.
+#[test]
+fn stride_serves_the_same_prefixes_with_fewer_stored() {
+    use rand::{Rng, SeedableRng};
+    let sites = 10;
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1867);
+    let mut chain = |inputs: &[DynIndex], outputs: Option<&[DynIndex]>| -> Vec<IdxTensor> {
+        let bonds: Vec<_> = (1..sites).map(|_| DynIndex::new_dyn(2)).collect();
+        (0..sites)
+            .map(|site| {
+                let mut indices = vec![inputs[site].clone()];
+                indices.extend(outputs.map(|outputs| outputs[site].clone()));
+                indices.extend(site.checked_sub(1).map(|left| bonds[left].clone()));
+                indices.extend(bonds.get(site).cloned());
+                let len = indices.iter().map(|index| index.dim).product::<usize>();
+                let values = (0..len).map(|_| rng.random::<f64>() - 0.5).collect();
+                IdxTensor::from_dense(indices, values).unwrap()
+            })
+            .collect()
+    };
+    let fresh = || (0..sites).map(|_| DynIndex::new_dyn(2)).collect::<Vec<_>>();
+    let (inputs, output_sites) = (fresh(), fresh());
+    let (state, operator) = (chain(&inputs, None), chain(&inputs, Some(&output_sites)));
+    let local: Vec<_> = state.iter().zip(&operator).collect();
+    let outputs: Vec<_> = output_sites.iter().map(|o| vec![o.clone()]).collect();
+    let context = tensor4all_tensorbackend::ExecutionContext::Cpu(
+        tensor4all_tensorbackend::default_cpu_execution_context(),
+    );
+    let ops = ContextSrcOps(&context);
+    let mut probes = ProbeBank::from_seed(output_sites, 1, 7).unwrap();
+    probes.extend_to(12).unwrap();
+    let same = |(a, a_batch): (IdxTensor, DynIndex), (b, b_batch): (IdxTensor, DynIndex)| {
+        let a = a.replaceind(&a_batch, &b_batch).unwrap();
+        assert!(a.distance(&b).unwrap() < 1.0e-13);
+    };
+
+    // Requests as in the sweep: growing widths, some off the segment grid.
+    let requests = [
+        (8, 0, 2),
+        (8, 2, 3),
+        (7, 0, 5),
+        (7, 5, 3),
+        (5, 0, 3),
+        (4, 1, 6),
+        (1, 0, 10),
+    ];
+    let mut full = PrefixCache::new(&local, &outputs, 3, None);
+    let mut partial = PrefixCache::new(&local, &outputs, 3, Some(3));
+    for (site, start, width) in requests {
+        same(
+            partial.request(site, start, width, &probes, &ops).unwrap(),
+            full.request(site, start, width, &probes, &ops).unwrap(),
+        );
+        for (stored, segments) in partial.segments.iter().enumerate() {
+            assert!(segments.is_empty() || stored <= site);
+        }
+    }
+
+    let mut full = super::BatchedPrefixCache::new(&local, &outputs, None);
+    let mut partial = super::BatchedPrefixCache::new(&local, &outputs, Some(3));
+    for (site, width) in [(8, 4), (7, 4), (5, 9), (4, 9), (3, 6), (0, 6)] {
+        same(
+            partial.batch(site, width, &probes, &ops).unwrap(),
+            full.batch(site, width, &probes, &ops).unwrap(),
+        );
+        assert!(partial.combined.iter().flatten().count() <= 1 + site / 3 + 1);
     }
 }

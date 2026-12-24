@@ -14,7 +14,8 @@ use tensor4all_core::{IndexLike, TensorLike};
 
 use super::product_norm::Layers;
 use super::src_probe::SrcOps;
-use super::TreeTN;
+use super::src_sum::Cancellation;
+use super::{SrcOptions, TreeTN};
 use crate::error::{SrcErrorAboveLimit, TreeTNOperationError};
 
 /// Smallest accepted [`SrcErrorCheck::max_relative_error`]: `sqrt(f64::EPSILON)`,
@@ -226,10 +227,11 @@ impl SrcErrorCheck {
         Ok(())
     }
 
-    /// Fix `||AX||` for the networks `tn_a` and `tn_b`, computing it if asked.
+    /// Fix `||AX||` for the sum of the products of `states` with `tn_b`,
+    /// computing it if asked. Only a single product can be computed.
     pub(super) fn resolve<T, V>(
         &self,
-        tn_a: &TreeTN<T, V>,
+        states: &[&TreeTN<T, V>],
         tn_b: &TreeTN<T, V>,
         ops: &impl SrcOps<T>,
     ) -> Result<ResolvedSrcCheck>
@@ -241,7 +243,14 @@ impl SrcErrorCheck {
         let image_norm = match self.image_norm {
             SrcImageNorm::Given(norm) => norm,
             SrcImageNorm::Computed { memory_limit } => {
-                computed_image_norm(tn_a, tn_b, memory_limit, ops)?
+                let [state] = states else {
+                    return Err(invalid(
+                        "SRC error check: the image norm of a sum of products cannot be computed; \
+                         supply it with SrcImageNorm::Given"
+                            .to_string(),
+                    ));
+                };
+                computed_image_norm(state, tn_b, memory_limit, ops)?
             }
         };
         Ok(ResolvedSrcCheck {
@@ -293,6 +302,26 @@ where
     Ok(norm)
 }
 
+/// Check the `center` tensor, which has the norm of the result: refuse a sum
+/// that is lost in rounding, then run the optional error check.
+///
+/// Fixed-rank mode has no tolerance, so there only the optional check applies.
+pub(super) fn verify_center<T: TensorLike>(
+    center: &T,
+    cancellation: &Cancellation,
+    src_options: &SrcOptions,
+    check: Option<&ResolvedSrcCheck>,
+    ops: &impl SrcOps<T>,
+) -> Result<()> {
+    if let (true, Some(rtol)) = (cancellation.is_sum(), src_options.rtol) {
+        cancellation.verify(ops.norm(center)?, src_options.atol, rtol)?;
+    }
+    match check {
+        Some(check) => check.verify(center, cancellation, ops),
+        None => Ok(()),
+    }
+}
+
 /// An [`SrcErrorCheck`] whose `||AX||` is known.
 #[derive(Debug)]
 pub(super) struct ResolvedSrcCheck {
@@ -306,11 +335,27 @@ impl ResolvedSrcCheck {
     ///
     /// INVARIANT: every other factor is an isometry towards the center, so the
     /// norm of `center` is the norm of the result.
-    pub(super) fn verify<T: TensorLike>(&self, center: &T, ops: &impl SrcOps<T>) -> Result<()> {
-        self.verify_norm(ops.norm(center)?)
+    pub(super) fn verify<T: TensorLike>(
+        &self,
+        center: &T,
+        cancellation: &Cancellation,
+        ops: &impl SrcOps<T>,
+    ) -> Result<()> {
+        let result_norm = ops.norm(center)?;
+        // Terms that cancel leave a rounding error relative to their own norms.
+        let roundoff = ROUNDOFF * cancellation.factor();
+        if roundoff > ROUNDOFF && self.limit * self.limit < roundoff {
+            return Err(invalid(format!(
+                "SRC error check: the terms of the sum cancel, so relative errors below {:e} \
+                 cannot be told from rounding; the limit {:e} is too small",
+                roundoff.sqrt(),
+                self.limit
+            )));
+        }
+        self.verify_norm(result_norm, roundoff)
     }
 
-    fn verify_norm(&self, result_norm: f64) -> Result<()> {
+    fn verify_norm(&self, result_norm: f64, roundoff: f64) -> Result<()> {
         let Self {
             limit,
             image_norm,
@@ -327,7 +372,7 @@ impl ResolvedSrcCheck {
         let ratio = result_norm / image_norm;
         let lost = (1.0 - ratio) * (1.0 + ratio);
         // Roundoff in the two norms, whatever limit the caller chose.
-        let lost = if lost.abs() <= ROUNDOFF { 0.0 } else { lost };
+        let lost = if lost.abs() <= roundoff { 0.0 } else { lost };
         // Compare the root: `limit * limit` can overflow to infinity.
         if (-lost).max(0.0).sqrt() > limit {
             // A projection cannot increase the norm, so the image norm is wrong.

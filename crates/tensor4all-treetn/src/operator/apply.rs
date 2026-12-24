@@ -662,24 +662,82 @@ where
                 session,
             )?
         }
-        ContractionMethod::Src => crate::treetn::contraction::contract_on_session(
-            &transformed_state,
+        ContractionMethod::Src => crate::treetn::contraction::contract_src_sum_on_session(
+            &[&transformed_state],
             full_operator.mpo(),
             &center,
-            ContractionOptions {
-                method: options.method,
-                max_bond_dim: options.max_bond_dim,
-                svd_policy: options.svd_policy,
-                qr_rtol: options.qr_rtol,
-                src_options: options.src_options,
-                ..ContractionOptions::default()
-            },
+            &src_contraction_options(options),
             session,
         )?,
     };
 
     let result = transform_output_to_true(&full_operator, contracted)?;
     Ok(result)
+}
+
+fn src_contraction_options<V>(options: ApplyOptions<V>) -> ContractionOptions {
+    ContractionOptions {
+        method: options.method,
+        max_bond_dim: options.max_bond_dim,
+        svd_policy: options.svd_policy,
+        qr_rtol: options.qr_rtol,
+        src_options: options.src_options,
+        ..ContractionOptions::default()
+    }
+}
+
+/// Compress `sum_p A X_p` for one `operator` `A` and the `states` `X_p`.
+fn apply_linear_operator_sum_on_session<V>(
+    operator: &LinearOperator<IdxTensor, V>,
+    states: &[&TreeTN<IdxTensor, V>],
+    options: ApplyOptions<V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<IdxTensor, V>, TreeTNOperationError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    const OPERATION: &str = "apply_linear_operator_sum_to_indices_on_session";
+    if options.method != ContractionMethod::Src {
+        return Err(TreeTNOperationError::invalid_configuration(
+            anyhow::anyhow!("{OPERATION} requires ContractionMethod::Src"),
+        ));
+    }
+    let Some((_, rest)) = states.split_first() else {
+        return Err(TreeTNOperationError::invalid_configuration(
+            anyhow::anyhow!("{OPERATION} requires at least one state"),
+        ));
+    };
+    let first = TreeTN::ensure_summable(states).map_err(|error| error.with_context(OPERATION))?;
+    let PreparedSessionApplication {
+        center,
+        full_operator,
+        identity_nodes: _,
+        transformed_state,
+    } = prepare_session_application(
+        operator,
+        first,
+        options.method,
+        options.center.as_ref(),
+        OPERATION,
+        session,
+    )?;
+    // The states have the same topology and site indices, so the operator
+    // prepared for the first one fits all of them.
+    let rest = rest
+        .iter()
+        .map(|state| transform_state_to_input(&full_operator, state))
+        .collect::<Result<Vec<_>>>()?;
+    let terms = std::iter::once(&transformed_state)
+        .chain(&rest)
+        .collect::<Vec<_>>();
+    let contracted = crate::treetn::contraction::contract_src_sum_on_session(
+        &terms,
+        full_operator.mpo(),
+        &center,
+        &src_contraction_options(options),
+        session,
+    )?;
+    Ok(transform_output_to_true(&full_operator, contracted)?)
 }
 
 /// The state-side preparation shared by the session applications: the
@@ -997,6 +1055,109 @@ where
 {
     let rebound = bind_linear_operator_indices(operator, input_pairs, output_pairs)?;
     apply_linear_operator_on_session(&rebound, state, options, session)
+        .map_err(LinearOperatorIndexApplyError::from_application)
+}
+
+/// Apply one `operator` to several `states` and compress the sum of the images,
+/// `sum_p A X_p`, into one network on a caller-owned explicit
+/// [`Session`](tensor4all_tensorbackend::explicit::Session).
+///
+/// Use this when one input is split into parts, for example patches, and only
+/// the image of the whole is needed. Neither the sum of the states nor the full
+/// product of a state is formed: successive randomized compression (SRC) adds
+/// small sketches of the images. The cost grows linearly with the number of
+/// states. For a single state the result equals the one of
+/// [`apply_linear_operator_to_indices_on_session`] with the same options.
+///
+/// The adaptive tolerance refers to the norm of the sum. If the images cancel,
+/// a rounding error relative to the images remains; the call fails when that
+/// error is above the tolerance.
+///
+/// # Arguments
+/// * `operator` - Operator to rebind and apply.
+/// * `states` - At least one network, all with the same topology and the same
+///   site indices. Bond dimensions may differ. The order fixes the order of the
+///   additions, so another order changes the result by rounding.
+/// * `input_pairs` - `(operator_true_input, state_input)` replacements.
+/// * `output_pairs` - `(operator_true_output, desired_output)` replacements.
+/// * `options` - Options of [`ApplyOptions::src`]. The rank cap applies to the
+///   sum. [`SrcOptions::cached_terms`] trades time for memory.
+/// * `session` - Caller-owned explicit execution session.
+///
+/// # Returns
+/// The compressed sum, canonical towards the contraction center.
+///
+/// # Errors
+///
+/// Returns [`LinearOperatorIndexApplyError::BindIndices`] when rebinding the
+/// true indices fails, and [`LinearOperatorIndexApplyError::ApplyFailed`] when
+/// `states` is empty, when the states differ in topology or site indices, when
+/// `options` select another method than SRC, or when the application fails. The
+/// error is [`LinearOperatorIndexApplyError::SrcSumBelowRounding`] when the
+/// images cancel so much that rounding exceeds the adaptive tolerance, and
+/// [`LinearOperatorIndexApplyError::SrcErrorAboveLimit`] when the SRC error
+/// check ([`SrcOptions::error_check`]) refuses the result. For more than one
+/// state that check needs a given norm, that of the sum.
+///
+/// # Examples
+/// ```
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
+/// use tensor4all_treetn::{
+///     apply_linear_operator_sum_to_indices_on_session, ApplyOptions, IndexMapping,
+///     LinearOperator, TreeTN,
+/// };
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let site = DynIndex::new_dyn(2);
+/// let state = |values: Vec<f64>| -> Result<_, Box<dyn std::error::Error>> {
+///     let tensor = IdxTensor::from_dense(vec![site.clone()], values)?;
+///     Ok(TreeTN::<IdxTensor, usize>::from_tensors(vec![tensor], vec![0])?)
+/// };
+/// // A swap of the two basis states.
+/// let (input, output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+/// let mpo = TreeTN::<IdxTensor, usize>::from_tensors(
+///     vec![IdxTensor::from_dense(
+///         vec![input.clone(), output.clone()],
+///         vec![0.0, 1.0, 1.0, 0.0],
+///     )?],
+///     vec![0],
+/// )?;
+/// let (true_in, true_out) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+/// let operator = LinearOperator::new(
+///     mpo,
+///     [(0, IndexMapping { true_index: true_in.clone(), internal_index: input })].into(),
+///     [(0, IndexMapping { true_index: true_out.clone(), internal_index: output })].into(),
+/// )?;
+/// let (left, right) = (state(vec![3.0, 0.0])?, state(vec![0.0, 4.0])?);
+/// let mut engine = CpuEngine::serial();
+/// let mut session = Session::new(&mut engine);
+/// let image = apply_linear_operator_sum_to_indices_on_session(
+///     &operator,
+///     &[&left, &right],
+///     &[(true_in, site.clone())],
+///     &[(true_out, site.clone())],
+///     ApplyOptions::src().with_max_bond_dim(1),
+///     &mut session,
+/// )?;
+/// let expected = IdxTensor::from_dense(vec![site], vec![4.0, 3.0])?;
+/// assert!(image.to_dense()?.distance(&expected)? < 1e-12);
+/// # Ok(())
+/// # }
+/// ```
+pub fn apply_linear_operator_sum_to_indices_on_session<V>(
+    operator: &LinearOperator<IdxTensor, V>,
+    states: &[&TreeTN<IdxTensor, V>],
+    input_pairs: &[(DynIndex, DynIndex)],
+    output_pairs: &[(DynIndex, DynIndex)],
+    options: ApplyOptions<V>,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+) -> std::result::Result<TreeTN<IdxTensor, V>, LinearOperatorIndexApplyError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+{
+    let rebound = bind_linear_operator_indices(operator, input_pairs, output_pairs)?;
+    apply_linear_operator_sum_on_session(&rebound, states, options, session)
         .map_err(LinearOperatorIndexApplyError::from_application)
 }
 
