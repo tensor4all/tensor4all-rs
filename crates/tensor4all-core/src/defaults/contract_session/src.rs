@@ -5,11 +5,13 @@ use num_complex::{Complex64, ComplexFloat};
 use tenferro::{Tensor, TensorRead};
 use tenferro_linalg::{LinalgOps, RankRevealingQrOptions};
 use tenferro_tensor::SliceConfig;
-use tensor4all_tensorbackend::{explicit::Session, Matrix, SrcErrorEstimate};
+use tensor4all_tensorbackend::{
+    explicit::Session, Matrix, NativeTensorReadInput, SrcErrorEstimate,
+};
 
 use super::{
-    dense_values_on_session, materialize_on_session, permute_indices_on_session, session_error,
-    with_dense_payload_on_session,
+    dense_values_on_session, materialize_on_session, permute_indices_on_session, read_operand,
+    session_error, with_dense_payload_on_session,
 };
 use crate::{DynIndex, FactorizeError, FactorizeResult, IdxTensor, IdxTensorError, IndexLike};
 
@@ -64,13 +66,13 @@ pub fn concatenate_along_index_on_session(
         .iter()
         .map(|tensor| tensor.session_dense_operand(OP))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let values = operands
-        .into_iter()
-        .map(|operand| materialize_on_session(OP, session, operand))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let refs = values
+    let inputs = operands
         .iter()
-        .map(TensorRead::from_tensor)
+        .map(|operand| read_operand(OP, operand))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let refs = inputs
+        .iter()
+        .map(NativeTensorReadInput::as_read)
         .collect::<Vec<_>>();
     let value = session
         .engine()
