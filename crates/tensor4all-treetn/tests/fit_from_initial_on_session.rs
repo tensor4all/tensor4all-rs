@@ -2,11 +2,13 @@
 //! caller-supplied starting state, run on a caller-owned `Session`.
 
 use tenferro_cpu::CpuEngine;
-use tensor4all_core::{DynIndex, FactorizeAlg, IdxTensor, IndexLike, SvdTruncationPolicy};
+use tensor4all_core::{
+    AnyScalar, DynIndex, FactorizeAlg, IdxTensor, IndexLike, SvdTruncationPolicy,
+};
 use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_treetn::{
     contract_fit_from_initial, contract_fit_from_initial_on_session, low_rank_initializer_tree_tn,
-    FitOptions, TreeTN,
+    CanonicalForm, CanonicalizationOptions, FitOptions, TreeTN,
 };
 
 /// A chain whose node `k` carries `sites[k]` and fresh bonds of `bond_dim`.
@@ -107,7 +109,85 @@ fn session_fit_from_initial_with_zero_sweeps_returns_the_start() {
             .unwrap()
     });
     assert_eq!(dense_distance(&out, &init), 0.0);
-    assert_eq!(out.canonical_region().iter().collect::<Vec<_>>(), vec![&2]);
+    assert_eq!(out.canonical_region(), init.canonical_region());
+    assert_eq!(out.canonical_form(), init.canonical_form());
+}
+
+#[test]
+fn fit_from_initial_with_zero_sweeps_preserves_canonical_center_and_log_norm() {
+    let Pair { a, b, .. } = pair(3);
+    let init = low_rank_initializer_tree_tn(&a, &b, 2, 3)
+        .unwrap()
+        .scale(AnyScalar::new_real(20.0))
+        .unwrap()
+        .canonicalize([0usize], CanonicalizationOptions::forced())
+        .unwrap();
+
+    assert_eq!(init.canonical_region().iter().collect::<Vec<_>>(), vec![&0]);
+    assert_eq!(init.canonical_form(), Some(CanonicalForm::Unitary));
+
+    let expected_log_norm = init.to_dense().unwrap().norm().unwrap().ln();
+    let root_node_log_norm = init
+        .tensor(init.node_index(&2).unwrap())
+        .unwrap()
+        .norm()
+        .unwrap()
+        .ln();
+    assert!(
+        (expected_log_norm - root_node_log_norm).abs() > 1.0,
+        "test setup must separate the true network norm from the non-center isometry norm"
+    );
+
+    let mut out_global =
+        contract_fit_from_initial(&a, &b, &2, FitOptions::new(0), init.clone()).unwrap();
+    assert_eq!(dense_distance(&out_global, &init), 0.0);
+    assert_eq!(out_global.canonical_region(), init.canonical_region());
+    assert_eq!(out_global.canonical_form(), Some(CanonicalForm::Unitary));
+    let global_log_norm = out_global.log_norm().unwrap();
+    assert!(
+        (global_log_norm - expected_log_norm).abs() < 1e-12,
+        "global zero-sweep log_norm {global_log_norm} != dense log_norm {expected_log_norm}"
+    );
+
+    with_session(|session| {
+        let mut out_session = contract_fit_from_initial_on_session(
+            &a,
+            &b,
+            &2,
+            FitOptions::new(0),
+            init.clone(),
+            session,
+        )
+        .unwrap();
+        assert_eq!(dense_distance(&out_session, &init), 0.0);
+        assert_eq!(out_session.canonical_region(), init.canonical_region());
+        assert_eq!(out_session.canonical_form(), Some(CanonicalForm::Unitary));
+        let session_log_norm = out_session.log_norm_on_session(session).unwrap();
+        assert!(
+            (session_log_norm - expected_log_norm).abs() < 1e-12,
+            "session zero-sweep log_norm_on_session {session_log_norm} != dense log_norm {expected_log_norm}"
+        );
+        let fallback_log_norm = out_session.log_norm().unwrap();
+        assert!(
+            (fallback_log_norm - expected_log_norm).abs() < 1e-12,
+            "session zero-sweep log_norm {fallback_log_norm} != dense log_norm {expected_log_norm}"
+        );
+
+        let missing_center_err = contract_fit_from_initial_on_session(
+            &a,
+            &b,
+            &99,
+            FitOptions::new(0),
+            init.clone(),
+            session,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            missing_center_err.contains("99"),
+            "unexpected error for missing center: {missing_center_err}"
+        );
+    });
 }
 
 #[test]
