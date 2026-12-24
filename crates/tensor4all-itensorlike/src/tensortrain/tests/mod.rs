@@ -1310,49 +1310,6 @@ fn test_set_tensor_preserves_replacement_index_order() {
 }
 
 #[test]
-fn test_tensor_mut_invalid_site_errors() {
-    let s0 = idx(0, 2);
-    let l01 = idx(1, 3);
-    let s1 = idx(2, 2);
-
-    let t0 = make_tensor(vec![s0, l01.clone()]);
-    let t1 = make_tensor(vec![l01, s1]);
-
-    let mut tt = TensorTrain::new(vec![t0, t1]).unwrap();
-
-    let err = tt.tensor_mut(2).unwrap_err();
-    assert!(matches!(
-        err,
-        TensorTrainError::SiteOutOfBounds { site: 2, length: 2 }
-    ));
-}
-
-#[test]
-fn test_tensors_mut_returns_all_sites_in_order() {
-    let s0 = idx(0, 2);
-    let l01 = idx(1, 3);
-    let s1 = idx(2, 2);
-
-    let t0 = make_tensor(vec![s0.clone(), l01.clone()]);
-    let t1 = make_tensor(vec![l01.clone(), s1.clone()]);
-    let mut tt = TensorTrain::new(vec![t0, t1]).unwrap();
-
-    let replacement =
-        IdxTensor::from_dense(vec![s0, l01], vec![42.0; 6]).expect("valid replacement");
-
-    {
-        let mut tensors = tt.tensors_mut().unwrap();
-        assert_eq!(tensors.len(), 2);
-        *tensors[0] = replacement.clone();
-    }
-
-    assert_eq!(
-        tt.tensor(0).unwrap().to_vec::<f64>().unwrap(),
-        vec![42.0; 6]
-    );
-}
-
-#[test]
 fn test_scale() {
     let s0 = idx(0, 2);
     let l01 = idx(1, 3);
@@ -1531,24 +1488,6 @@ fn test_tensor_out_of_bounds() {
 
     let err = tt.tensor(100).unwrap_err();
     assert!(matches!(err, TensorTrainError::SiteOutOfBounds { .. }));
-}
-
-#[test]
-fn test_tensor_mut() {
-    let s0 = idx(0, 2);
-    let l01 = idx(1, 3);
-    let s1 = idx(2, 2);
-
-    let t0 = make_tensor(vec![s0.clone(), l01.clone()]);
-    let t1 = make_tensor(vec![l01.clone(), s1.clone()]);
-
-    let mut tt = TensorTrain::new(vec![t0, t1]).unwrap();
-
-    // Mutate tensor at site 0
-    let t = tt.tensor_mut(0).unwrap();
-    assert_eq!(t.indices().len(), 2);
-    // Just verify we can get a mutable reference without panic
-    let _ = t.indices();
 }
 
 #[test]
@@ -2189,7 +2128,7 @@ fn orthogonalize_moves_an_orthogonal_train_along_the_path_only() {
 }
 
 #[test]
-fn orthogonalize_heals_a_tensor_edited_through_tensor_mut() {
+fn orthogonalize_heals_a_tensor_replaced_through_set_tensor() {
     use rand::SeedableRng;
     use tensor4all_core::AnyScalar;
 
@@ -2209,10 +2148,12 @@ fn orthogonalize_heals_a_tensor_edited_through_tensor_mut() {
     tt.orthogonalize(2).unwrap();
 
     // Site 0 stops being an isometry, but its recorded direction still points at 1.
-    {
-        let tensor = tt.tensor_mut(0).unwrap();
-        *tensor = tensor.scale(AnyScalar::new_real(3.0)).unwrap();
-    }
+    let tripled = tt
+        .tensor(0)
+        .unwrap()
+        .scale(AnyScalar::new_real(3.0))
+        .unwrap();
+    tt.set_tensor(0, tripled).unwrap();
     assert!(!tt.is_ortho());
     assert_eq!(tt.canonical_form(), None);
     let dense = tt.to_dense().unwrap();
@@ -2227,4 +2168,55 @@ fn orthogonalize_heals_a_tensor_edited_through_tensor_mut() {
     assert!((center_norm - dense_norm).abs() / dense_norm < 1e-12);
     let healed = tt.to_dense().unwrap();
     assert!(dense.distance(&healed).unwrap() / dense_norm < 1e-12);
+}
+
+#[test]
+fn set_tensor_clears_the_form_at_the_center_too() {
+    use tensor4all_core::AnyScalar;
+
+    let l01 = idx(1, 2);
+    let t0 = make_tensor(vec![idx(0, 2), l01.clone()]);
+    let t1 = make_tensor(vec![l01, idx(2, 2)]);
+    let mut tt = TensorTrain::new(vec![t0, t1]).unwrap();
+    tt.orthogonalize(1).unwrap();
+    assert_eq!(tt.canonical_form(), Some(CanonicalForm::Unitary));
+
+    let doubled = tt
+        .tensor(1)
+        .unwrap()
+        .scale(AnyScalar::new_real(2.0))
+        .unwrap();
+    tt.set_tensor(1, doubled).unwrap();
+    assert!(!tt.is_ortho());
+    assert_eq!(tt.canonical_form(), None);
+}
+
+#[test]
+fn conj_keeps_a_valid_orthogonality_center() {
+    use num_complex::Complex64;
+    use rand::SeedableRng;
+
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(17);
+    let links: Vec<DynIndex> = (0..3).map(|i| idx(300 + i, 3)).collect();
+    let tensors = (0..4_usize)
+        .map(|i| {
+            let indices = std::iter::once(idx(i as u64, 2))
+                .chain(i.checked_sub(1).map(|l| links[l].clone()))
+                .chain(links.get(i).cloned())
+                .collect();
+            IdxTensor::random::<Complex64, _>(&mut rng, indices).unwrap()
+        })
+        .collect();
+    let mut tt = TensorTrain::new(tensors).unwrap();
+    tt.orthogonalize(1).unwrap();
+
+    let conjugated = tt.conj();
+    assert_eq!(conjugated.ortho_center(), Some(1));
+    assert_eq!(conjugated.canonical_form(), Some(CanonicalForm::Unitary));
+    // The claim holds: the centre alone carries the norm of the dense tensor.
+    let dense = conjugated.to_dense().unwrap();
+    let center = conjugated.tensor(1).unwrap().norm().unwrap();
+    assert!((center / dense.norm().unwrap() - 1.0).abs() < 1e-12);
+    let expected = tt.to_dense().unwrap().conj();
+    assert!(dense.distance(&expected).unwrap() / center < 1e-12);
 }

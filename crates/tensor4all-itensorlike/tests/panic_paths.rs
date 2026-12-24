@@ -34,7 +34,8 @@ fn tensor_accessors_report_invalid_sites() {
         TensorTrainError::SiteOutOfBounds { site: 0, length: 0 }
     ));
 
-    let err = tt.tensor_mut(0).unwrap_err();
+    let scalar = IdxTensor::from_dense(vec![], vec![1.0]).unwrap();
+    let err = tt.set_tensor(0, scalar).unwrap_err();
     assert!(matches!(
         err,
         TensorTrainError::SiteOutOfBounds { site: 0, length: 0 }
