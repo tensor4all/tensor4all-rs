@@ -615,8 +615,9 @@ fn src_adaptive_matches_exact_contraction_on_a_small_chain() {
 /// already-batched (batch-indexed) prefix tensor via `PrefixCache::request`
 /// and contracts it through the two local site tensors and the right
 /// environment with `contract_retaining`, all in one shot -- there is no
-/// round trip through single columns at the call site itself, since `request` already returns a single batch-indexed tensor
-/// covering the whole requested range. `rank_increment` here is 2 (unlike
+/// round trip through single columns at the call site itself, since `request`
+/// already returns a single batch-indexed tensor covering the whole requested
+/// range. `rank_increment` here is 2 (unlike
 /// the sibling `src_adaptive_matches_exact_contraction_on_a_small_chain`,
 /// which uses 1 and so never requests a batch wider than a single column),
 /// so this forces at least one `request` call for a genuinely multi-column
