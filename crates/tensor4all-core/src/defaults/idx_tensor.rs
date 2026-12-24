@@ -2631,23 +2631,41 @@ impl IdxTensor {
         let dims = self.dims();
         let strides = Self::col_major_strides(&dims)?;
         let kept_len = checked_product(kept_dims)?;
+        // The kept axes before the first selected one are contiguous in the
+        // source, so they are copied as whole runs.
+        let run_axes = kept_axes
+            .iter()
+            .enumerate()
+            .take_while(|&(position, &axis)| position == axis)
+            .count();
+        let run = checked_product(&kept_dims[..run_axes])?;
+        let runs = checked_product(&kept_dims[run_axes..])?;
+        let mut source = vec![0usize; dims.len()];
+        for (&axis, &position) in selected_axes.iter().zip(positions) {
+            source[axis] = position;
+        }
         // The source payload is only read here, so borrow it instead of copying
         // the whole tensor into a temporary vector.
         self.with_dense_host_slice::<T, _>(|data| {
             let mut output = Vec::with_capacity(kept_len);
-            for linear in 0..kept_len {
-                let kept_coordinates = Self::col_major_coordinates(linear, kept_dims);
-                let mut source_coordinates = vec![0usize; dims.len()];
-                for (position, &axis) in kept_axes.iter().enumerate() {
-                    source_coordinates[axis] = kept_coordinates[position];
+            for _ in 0..runs {
+                let offset = Self::col_major_offset(&source, &strides)?;
+                let values = offset
+                    .checked_add(run)
+                    .and_then(|end| data.get(offset..end))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "column-major selection read offset {offset} is out of bounds"
+                        )
+                    })?;
+                output.extend_from_slice(values);
+                for &axis in &kept_axes[run_axes..] {
+                    source[axis] += 1;
+                    if source[axis] < dims[axis] {
+                        break;
+                    }
+                    source[axis] = 0;
                 }
-                for (&axis, &position) in selected_axes.iter().zip(positions.iter()) {
-                    source_coordinates[axis] = position;
-                }
-                let offset = Self::col_major_offset(&source_coordinates, &strides)?;
-                output.push(*data.get(offset).ok_or_else(|| {
-                    anyhow::anyhow!("column-major selection read offset {offset} is out of bounds")
-                })?);
             }
             Self::from_host_dense(kept_indices, output).map_err(anyhow::Error::from)
         })?
@@ -3679,6 +3697,13 @@ impl IdxTensor {
             };
         }
         self.ensure_shape_packing_preserves_ad("index_select")?;
+
+        // As in `select_indices`: compact host storage is read in place.
+        if matches!(&self.storage, IdxTensorStorage::Materialized(_))
+            && self.storage.storage_kind() == StorageKind::Dense
+        {
+            return self.gather_dense_host(axis, positions, target_index);
+        }
 
         let axis = isize::try_from(axis)
             .map_err(|_| anyhow::anyhow!("index_select: axis does not fit in isize"))?;
@@ -7373,8 +7398,8 @@ impl TensorFactorizationLike for IdxTensor {
             .map_err(|error| FactorizeError::ComputationError(anyhow::Error::new(error)))?;
         // Compatibility boundary: the process-global CPU context keeps the
         // historical host `IncrementalQr` matrix path (bitwise-identical
-        // numerics for legacy callers). Every other explicit context uses the
-        // scoped recompute path with no host round-trip.
+        // numerics for legacy callers). Any other CPU context appends on its own
+        // session; CUDA uses the resident recompute path with no host round-trip.
         if context.is_global_default_cpu() {
             return factorize_probe_batch_incremental_impl(
                 previous,
@@ -7383,7 +7408,40 @@ impl TensorFactorizationLike for IdxTensor {
                 left_inds,
             );
         }
-        Self::resident_probe_batch_qr(previous, batch_tensor, batch_index, left_inds, context)
+        match context {
+            ExecutionContext::Cpu(cpu) => {
+                let failed = |error| FactorizeError::ComputationError(anyhow::Error::new(error));
+                let factor = cpu
+                    .with_concrete_session(|session| {
+                        super::contract_session::factorize_src_batch_on_session(
+                            session,
+                            previous,
+                            batch_tensor,
+                            batch_index,
+                            left_inds,
+                        )
+                    })
+                    .map_err(|error| {
+                        FactorizeError::ComputationError(anyhow::Error::new(error))
+                    })??;
+                Ok(FactorizeResult::new(
+                    factor.left.adopt_into(context).map_err(failed)?,
+                    factor.right.adopt_into(context).map_err(failed)?,
+                    factor.bond_index,
+                    None,
+                    factor.rank,
+                ))
+            }
+            // Reachable only when the backend enables CUDA.
+            #[allow(unreachable_patterns)]
+            _ => Self::resident_probe_batch_qr(
+                previous,
+                batch_tensor,
+                batch_index,
+                left_inds,
+                context,
+            ),
+        }
     }
 
     fn grow_probe_batch(
@@ -7531,7 +7589,8 @@ impl IdxTensor {
         Ok(result)
     }
 
-    /// Resident batch-native probe factorization by full RRQR recompute.
+    /// Resident batch-native probe factorization by full RRQR recompute, the
+    /// route of a CUDA context.
     ///
     /// Reconstructs the full sketch block `[Q_prev R_prev, A_new]` with resident
     /// matmul/concatenation and runs column-pivoted rank-revealing QR in the
@@ -8398,6 +8457,15 @@ impl TensorConstructionLike for IdxTensor {
         positions: &[usize],
     ) -> std::result::Result<Self, Self::Error> {
         IdxTensor::select_indices(self, selected_indices, positions)
+    }
+
+    fn index_select(
+        &self,
+        source_index: &DynIndex,
+        target_index: DynIndex,
+        positions: &[usize],
+    ) -> std::result::Result<Self, Self::Error> {
+        IdxTensor::index_select(self, source_index, target_index, positions)
     }
 
     fn diagonal(
@@ -10433,7 +10501,6 @@ impl IdxTensor {
         target_index: DynIndex,
     ) -> std::result::Result<Self, IdxTensorError> {
         let mut result_indices = self.indices.clone();
-        let target_dim = target_index.dim();
         if let Some(slot) = result_indices.get_mut(axis) {
             *slot = target_index;
         }
@@ -10447,25 +10514,25 @@ impl IdxTensor {
         match dtype {
             DType::F64 => {
                 let gathered = self.with_dense_host_slice::<f64, _>(|data| {
-                    Self::gather_host(data, &dims, axis, positions, target_dim)
+                    Self::gather_host(data, &dims, axis, positions)
                 })??;
                 Self::from_host_dense(result_indices, gathered)
             }
             DType::F32 => {
                 let gathered = self.with_dense_host_slice::<f32, _>(|data| {
-                    Self::gather_host(data, &dims, axis, positions, target_dim)
+                    Self::gather_host(data, &dims, axis, positions)
                 })??;
                 Self::from_host_dense(result_indices, gathered)
             }
             DType::C64 => {
                 let gathered = self.with_dense_host_slice::<Complex64, _>(|data| {
-                    Self::gather_host(data, &dims, axis, positions, target_dim)
+                    Self::gather_host(data, &dims, axis, positions)
                 })??;
                 Self::from_host_dense(result_indices, gathered)
             }
             DType::C32 => {
                 let gathered = self.with_dense_host_slice::<Complex32, _>(|data| {
-                    Self::gather_host(data, &dims, axis, positions, target_dim)
+                    Self::gather_host(data, &dims, axis, positions)
                 })??;
                 Self::from_host_dense(result_indices, gathered)
             }
@@ -10476,31 +10543,33 @@ impl IdxTensor {
         }
     }
 
+    /// Copy `positions` along `axis` of a column-major buffer, one contiguous
+    /// run of the axes before `axis` at a time.
     fn gather_host<T: tensor4all_tensorbackend::StorageScalar>(
         source: &[T],
         dims: &[usize],
         axis: usize,
         positions: &[usize],
-        target_dim: usize,
     ) -> Result<Vec<T>> {
-        let mut result_dims = dims.to_vec();
-        if let Some(slot) = result_dims.get_mut(axis) {
-            *slot = target_dim;
+        let source_dim = dims[axis];
+        if positions.iter().any(|&position| position >= source_dim) {
+            return Err(anyhow::anyhow!("gather position is out of bounds"));
         }
-        let len = checked_product(&result_dims)?;
-        let strides = Self::col_major_strides(dims)?;
-        let mut output = Vec::with_capacity(len);
-        for linear in 0..len {
-            let mut coordinates = Self::col_major_coordinates(linear, &result_dims);
-            let position = positions
-                .get(coordinates[axis])
-                .copied()
-                .ok_or_else(|| anyhow::anyhow!("gather position is out of bounds"))?;
-            coordinates[axis] = position;
-            let offset = Self::col_major_offset(&coordinates, &strides)?;
-            output.push(*source.get(offset).ok_or_else(|| {
-                anyhow::anyhow!("column-major gather read offset {offset} is out of bounds")
-            })?);
+        let run = checked_product(&dims[..axis])?;
+        let outer = checked_product(&dims[axis + 1..])?;
+        let block = checked_product(&[run, source_dim])?;
+        if source.len() != checked_product(&[block, outer])? {
+            return Err(anyhow::anyhow!(
+                "gather source has {} values for dimensions {dims:?}",
+                source.len()
+            ));
+        }
+        let mut output = Vec::with_capacity(checked_product(&[run, positions.len(), outer])?);
+        for block_index in 0..outer {
+            for &position in positions {
+                let start = block_index * block + position * run;
+                output.extend_from_slice(&source[start..start + run]);
+            }
         }
         Ok(output)
     }

@@ -1,14 +1,15 @@
 mod src;
-pub(crate) use src::src_rank_tolerance;
 pub use src::{
-    concatenate_along_index_on_session, factorize_src_batch_on_session,
+    concatenate_along_index_on_session, factorize_src_batch_on_session, grow_src_batch_on_session,
     src_error_estimate_on_session,
 };
+pub(crate) use src::{publish_basis, src_rank_tolerance};
 
 use std::sync::Arc;
 
-use tenferro::{Tensor as NativeTensor, TensorScalar};
+use tenferro::{DType, Tensor as NativeTensor, TensorScalar};
 use tenferro_tensor::TensorRead;
+use tensor4all_tensorbackend::{storage_payload_native_read_input, NativeTensorReadInput};
 
 use crate::defaults::contract::PairwiseContractionOptions;
 use crate::defaults::idx_tensor::{IdxTensor, IdxTensorError, SessionDenseOperand};
@@ -31,7 +32,8 @@ const OP: &str = "contract_pair_on_session";
 /// as host storage with the planned axis classes. Neither the process-global
 /// session nor an ambient eager runtime is entered, and no graph is compiled.
 ///
-/// Dense host operands use the host/native bridge and borrowed eager reads.
+/// Contiguous dense host operands are read in place; only a conjugated complex
+/// operand, a strided payload or a pair of different dtypes is copied first.
 /// Diagonal and structured operands contract their compact payloads on the
 /// session engine, preserving axis classes without expanding logical axes.
 ///
@@ -122,15 +124,7 @@ pub fn contract_pair_on_session(
     let spec = prepare_contraction(&lhs_indices, lhs_dims, &rhs_indices, rhs_dims)
         .map_err(|error| IdxTensorError::operation(OP, anyhow::Error::new(error)))?;
 
-    let has_structured_payload = [lhs, rhs].iter().any(|tensor| {
-        tensor.has_compact_storage()
-            || !tensor
-                .axis_classes()
-                .iter()
-                .copied()
-                .eq(0..tensor.indices().len())
-    });
-    if has_structured_payload {
+    if has_structured_payload(lhs) || has_structured_payload(rhs) {
         return IdxTensor::contract_structured_pair_on_session(
             session, lhs, rhs, spec, options, OP,
         );
@@ -140,25 +134,9 @@ pub fn contract_pair_on_session(
     let lhs_operand = lhs.session_dense_operand(OP)?;
     let rhs_operand = rhs.session_dense_operand(OP)?;
 
-    // An Eager (read) operand that is not conjugated goes straight into the contraction instead of
-    // through an identity einsum; storage operands are converted as before. A dtype mismatch needs
-    // promotion, which `Session::contraction` does on owned tensors, so a mismatched pair is
-    // materialized first.
-    let lhs_held = hold_operand(session, lhs_operand, options.lhs_conj)?;
-    let rhs_held = hold_operand(session, rhs_operand, options.rhs_conj)?;
-    let value = if lhs_held.dtype() == rhs_held.dtype() {
-        session.contraction_reads(
-            lhs_held.as_read(),
-            &spec.axes_a,
-            rhs_held.as_read(),
-            &spec.axes_b,
-        )
-    } else {
-        let lhs_value = owned_operand(session, lhs_held)?;
-        let rhs_value = owned_operand(session, rhs_held)?;
-        session.contraction(&lhs_value, &spec.axes_a, &rhs_value, &spec.axes_b)
-    }
-    .map_err(|error| session_error(OP, error))?;
+    let lhs_input = read_operand_conj(OP, session, &lhs_operand, options.lhs_conj)?;
+    let rhs_input = read_operand_conj(OP, session, &rhs_operand, options.rhs_conj)?;
+    let value = contract_operands(session, lhs_input, &spec.axes_a, rhs_input, &spec.axes_b)?;
 
     IdxTensor::publish_dense_session_result_owned(spec.result_indices, value)
 }
@@ -238,31 +216,27 @@ pub fn inner_product_on_session(
         }
     };
 
-    let mut lhs_value = materialize_on_session(OP, session, lhs_operand)?;
-    let mut rhs_value = materialize_on_session(OP, session, rhs_operand)?;
     // The left operand is conjugated, exactly as the compatibility route conjugates it.
-    lhs_value = session
-        .conj(&lhs_value)
-        .map_err(|error| session_error(OP, error))?;
+    let lhs_input = read_operand_conj(OP, session, &lhs_operand, true)?;
+    let mut rhs_input = read_operand(OP, &rhs_operand)?;
 
     let product = match route {
         // Same index set: align the right operand to the left one's order and contract every axis.
         Route::Aligned(perm) => {
             let axes: Vec<usize> = (0..rhs_dims.len()).collect();
             if perm != axes {
-                rhs_value = session
-                    .permute(&rhs_value, &perm)
+                let aligned = session
+                    .engine()
+                    .transpose_read(rhs_input.as_read(), &perm)
                     .map_err(|error| session_error(OP, error))?;
+                rhs_input = NativeTensorReadInput::Owned(aligned);
             }
-            session
-                .contraction(&lhs_value, &axes, &rhs_value, &axes)
-                .map_err(|error| session_error(OP, error))?
+            contract_operands(session, lhs_input, &axes, rhs_input, &axes)?
         }
         // Different index sets: contract the shared axes and reduce the rest.
         Route::Planned(spec) => {
-            let contracted = session
-                .contraction(&lhs_value, &spec.axes_a, &rhs_value, &spec.axes_b)
-                .map_err(|error| session_error(OP, error))?;
+            let contracted =
+                contract_operands(session, lhs_input, &spec.axes_a, rhs_input, &spec.axes_b)?;
             session
                 .sum(&contracted)
                 .map_err(|error| session_error(OP, error))?
@@ -393,11 +367,17 @@ pub fn sum_on_session(
     // result is published as a rank-zero `IdxTensor` whose compact storage keeps the reduced dtype, so a
     // narrow `f32`/`c32` operand yields a narrow scalar rather than a widened one.
     let operand = tensor.session_dense_operand(SUM_OP)?;
-    let value = materialize_on_session(SUM_OP, session, operand)?;
-    // `Session::sum` reduces every axis and duplicates an already rank-zero value, so one call covers both.
-    let reduced = session
-        .sum(&value)
-        .map_err(|error| session_error(SUM_OP, error))?;
+    let input = read_operand(SUM_OP, &operand)?;
+    let axes: Vec<usize> = (0..input.shape().len()).collect();
+    // A rank-zero value has nothing to reduce; it is copied into the result.
+    let reduced = if axes.is_empty() {
+        owned_input(SUM_OP, session, input)?
+    } else {
+        session
+            .engine()
+            .reduce_sum_read(input.as_read(), &axes)
+            .map_err(|error| session_error(SUM_OP, error))?
+    };
     let published = IdxTensor::publish_dense_session_result(Vec::new(), &reduced)?;
     let scalar = match reduced.dtype() {
         tenferro::DType::F64 => {
@@ -491,12 +471,11 @@ pub fn permute_on_session(
     }
 
     let operand = tensor.session_dense_operand(PERMUTE_OP)?;
-    let value = materialize_on_session(PERMUTE_OP, session, operand)?;
+    let input = read_operand(PERMUTE_OP, &operand)?;
     let input_ids: Vec<usize> = (0..rank).collect();
-    let read = tenferro::TensorRead::from_tensor(&value);
     // Output labels in the requested order: new axis `i` takes old axis `perm[i]`.
     let permuted = session
-        .einsum_reads(&[read], &[&input_ids], perm)
+        .einsum_reads(&[input.as_read()], &[&input_ids], perm)
         .map_err(|error| session_error(PERMUTE_OP, error))?;
 
     let new_indices: Vec<crate::defaults::DynIndex> = perm
@@ -649,7 +628,8 @@ fn norm_on_session_impl<const SQUARED: bool>(
         "norm_on_session"
     };
     let operand = tensor.session_dense_operand(op)?;
-    let value = materialize_on_session(op, session, operand)?;
+    let input = contiguous_input(op, session, &operand)?;
+    let value = input.as_read();
     let reduced =
         match value.dtype() {
             // The compatibility route accumulates every accepted floating dtype in `f64`, so promoting here is
@@ -784,31 +764,70 @@ pub fn dense_values_on_session<T: TensorScalar + Copy>(
     const OP: &str = "dense_values_on_session";
     let aligned = permute_indices_on_session(session, tensor, new_indices)?;
     let operand = aligned.session_dense_operand(OP)?;
-    let value = materialize_on_session(OP, session, operand)?;
-    value.as_slice::<T>().map(<[T]>::to_vec).map_err(|source| {
-        if matches!(
-            source.kind(),
-            tenferro_tensor::ErrorKind::Validation(tenferro_tensor::ValidationKind::DTypeMismatch)
-        ) {
-            IdxTensorError::PayloadScalarTypeMismatch
-        } else {
-            IdxTensorError::operation(OP, anyhow::Error::new(source))
-        }
-    })
+    let input = contiguous_input(OP, session, &operand)?;
+    input
+        .as_read()
+        .as_slice::<T>()
+        .map(<[T]>::to_vec)
+        .map_err(|source| {
+            if matches!(
+                source.kind(),
+                tenferro_tensor::ErrorKind::Validation(
+                    tenferro_tensor::ValidationKind::DTypeMismatch
+                )
+            ) {
+                IdxTensorError::PayloadScalarTypeMismatch
+            } else {
+                IdxTensorError::operation(OP, anyhow::Error::new(source))
+            }
+        })
 }
 
-/// Publish a compact host copy of one operand on the caller's session.
+/// Return one dense operand as compact host storage.
 ///
-/// The copy is the representation boundary the runtime-free indexed operations
+/// This is the representation boundary the runtime-free indexed operations
 /// use: once an operand is compact, selection, stacking, gathering and
-/// permutation move host values without entering any runtime.
+/// permutation move host values without entering any runtime. An operand that
+/// already is compact host storage is shared, not copied (#1883); an eager host
+/// value is copied on the caller's session.
 pub(crate) fn compact_on_session(
     op: &'static str,
     session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     tensor: &IdxTensor,
 ) -> Result<IdxTensor, IdxTensorError> {
-    let operand = tensor.session_dense_operand(op)?;
-    let value = materialize_on_session(op, session, operand)?;
+    match tensor.session_dense_operand(op)? {
+        SessionDenseOperand::Storage(..) => Ok(tensor.clone()),
+        operand @ SessionDenseOperand::Read(..) => {
+            let value = materialize_on_session(op, session, operand)?;
+            IdxTensor::publish_dense_session_result_owned(tensor.indices().to_vec(), value)
+        }
+    }
+}
+
+/// Whether a tensor stores a diagonal or structured payload instead of its dense values.
+fn has_structured_payload(tensor: &IdxTensor) -> bool {
+    tensor.has_compact_storage()
+        || !tensor
+            .axis_classes()
+            .iter()
+            .copied()
+            .eq(0..tensor.indices().len())
+}
+
+/// Return an admitted tensor with a dense payload.
+///
+/// A dense tensor is shared. A diagonal or structured payload is expanded to its
+/// logical values on the caller's session.
+fn with_dense_payload_on_session(
+    op: &'static str,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    tensor: &IdxTensor,
+) -> Result<IdxTensor, IdxTensorError> {
+    tensor.validate_session_payload_operand(op)?;
+    if !has_structured_payload(tensor) {
+        return Ok(tensor.clone());
+    }
+    let value = dense_logical_value_on_session(session, tensor, op)?;
     IdxTensor::publish_dense_session_result_owned(tensor.indices().to_vec(), value)
 }
 
@@ -905,15 +924,7 @@ pub fn contract_with_options_on_session(
         return Ok((*tensor).clone());
     };
 
-    let has_structured_payload = tensors.iter().any(|tensor| {
-        tensor.has_compact_storage()
-            || !tensor
-                .axis_classes()
-                .iter()
-                .copied()
-                .eq(0..tensor.indices().len())
-    });
-    if has_structured_payload {
+    if tensors.iter().any(|tensor| has_structured_payload(tensor)) {
         return IdxTensor::contract_structured_payloads_nary_on_session(
             session,
             tensors,
@@ -931,24 +942,40 @@ pub fn contract_with_options_on_session(
         .iter()
         .map(|tensor| tensor.session_dense_operand(OP))
         .collect::<Result<Vec<_>, _>>()?;
-    let values = operands
-        .into_iter()
-        .map(|operand| materialize_on_session(OP, session, operand))
+    let inputs = operands
+        .iter()
+        .map(|operand| read_operand(OP, operand))
         .collect::<Result<Vec<_>, _>>()?;
-    let value_refs = values.iter().collect::<Vec<_>>();
     let input_ids = plan.input_ids.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let contracted = session
-        .einsum(&value_refs, &input_ids, &plan.output_ids)
-        .map_err(|error| session_error(OP, error))?;
+    let contracted = if inputs
+        .windows(2)
+        .all(|pair| pair[0].dtype() == pair[1].dtype())
+    {
+        let reads = inputs
+            .iter()
+            .map(NativeTensorReadInput::as_read)
+            .collect::<Vec<_>>();
+        session.einsum_reads(&reads, &input_ids, &plan.output_ids)
+    } else {
+        // Promotion runs in `Session::einsum`, on owned tensors.
+        let values = inputs
+            .into_iter()
+            .map(|input| owned_input(OP, session, input))
+            .collect::<Result<Vec<_>, _>>()?;
+        let values = values.iter().collect::<Vec<_>>();
+        session.einsum(&values, &input_ids, &plan.output_ids)
+    }
+    .map_err(|error| session_error(OP, error))?;
     IdxTensor::publish_dense_session_result_owned(plan.result_indices, contracted)
 }
 
 /// Select fixed coordinates of a dense host tensor on a caller-held explicit session.
 ///
-/// The session counterpart of [`IdxTensor::select_indices`]: the operand is
-/// published as compact host storage on `session` and the selection is the
-/// runtime-free host movement the compact route already uses. All four floating
-/// dtypes are served, and the result is compact host storage.
+/// The session counterpart of [`IdxTensor::select_indices`]: the selection is
+/// the runtime-free host movement the compact route already uses. Compact host
+/// storage is read in place; an eager host value is first copied to compact host
+/// storage on `session`. All four floating dtypes are served, and the result is
+/// compact host storage.
 ///
 /// # Errors
 ///
@@ -990,9 +1017,10 @@ pub fn select_indices_on_session(
 
 /// Stack dense host tensors along a newly inserted index on a caller-held explicit session.
 ///
-/// The session counterpart of [`IdxTensor::stack_along_new_index`]: every operand
-/// is published as compact host storage on `session`, then the runtime-free host
-/// stacking route concatenates them. All four floating dtypes are served.
+/// The session counterpart of [`IdxTensor::stack_along_new_index`]: the
+/// runtime-free host stacking route concatenates the operands. Compact host
+/// storage is read in place; an eager host value is first copied to compact host
+/// storage on `session`. All four floating dtypes are served.
 ///
 /// # Errors
 ///
@@ -1036,9 +1064,11 @@ pub fn stack_along_new_index_on_session(
 
 /// Gather positions along one index on a caller-held explicit session.
 ///
-/// The session counterpart of [`IdxTensor::index_select`]: the operand is
-/// published as compact host storage on `session` and the gather runs on that
-/// host payload, so it enters no runtime. All four floating dtypes are served.
+/// The session counterpart of [`IdxTensor::index_select`]: the gather runs on the
+/// host payload and enters no runtime. Compact host storage is read in place; an
+/// eager host value is first copied to compact host storage on `session`, and a
+/// diagonal or structured payload is expanded there. All four floating dtypes are
+/// served, and the result is dense.
 ///
 /// # Errors
 ///
@@ -1102,7 +1132,8 @@ pub fn index_select_on_session(
             ));
         }
     }
-    let compact = compact_on_session(OP, session, tensor)?;
+    let dense = with_dense_payload_on_session(OP, session, tensor)?;
+    let compact = compact_on_session(OP, session, &dense)?;
     compact.gather_dense_host(axis, positions, target_index)
 }
 
@@ -1464,9 +1495,10 @@ pub fn conj_on_session(
 ) -> Result<IdxTensor, IdxTensorError> {
     const OP: &str = "conj_on_session";
     let operand = tensor.session_dense_operand(OP)?;
-    let value = materialize_on_session(OP, session, operand)?;
+    let input = read_operand(OP, &operand)?;
     let conjugated = session
-        .conj(&value)
+        .engine()
+        .conj_read(input.as_read())
         .map_err(|error| session_error(OP, error))?;
     let new_indices = tensor.indices().iter().map(IndexLike::conj).collect();
     IdxTensor::publish_dense_session_result_owned(new_indices, conjugated)
@@ -1640,8 +1672,7 @@ fn dense_logical_value_on_session(
     operation: &'static str,
 ) -> Result<NativeTensor, IdxTensorError> {
     let axis_classes = tensor.axis_classes();
-    let dense_axis_classes = axis_classes.iter().copied().eq(0..tensor.indices().len());
-    if dense_axis_classes && !tensor.has_compact_storage() {
+    if !has_structured_payload(tensor) {
         let operand = tensor.session_dense_operand(operation)?;
         return materialize_on_session(operation, session, operand);
     }
@@ -1672,64 +1703,110 @@ fn dense_logical_value_on_session(
     Ok(value)
 }
 
-/// A contraction operand held for one session call: an owned value or a borrowed read.
-// Stack-only and per call: boxing the owned tensor would add an allocation to the hot path.
-#[allow(clippy::large_enum_variant)]
-enum HeldOperand<'a> {
-    Owned(tenferro::Tensor),
-    Read(Box<tenferro_tensor::TensorRead<'a>>),
-}
-
-impl<'a> HeldOperand<'a> {
-    fn dtype(&self) -> tenferro_tensor::DType {
-        match self {
-            Self::Owned(tensor) => tensor.dtype(),
-            Self::Read(read) => read.dtype(),
-        }
-    }
-
-    fn as_read(&self) -> tenferro_tensor::TensorRead<'_> {
-        match self {
-            Self::Owned(tensor) => tenferro_tensor::TensorRead::from_tensor(tensor),
-            Self::Read(read) => (**read).clone(),
-        }
-    }
-}
-
-/// Prepare one operand for contraction: a read stays borrowed unless it must be conjugated.
-fn hold_operand<'a>(
-    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
-    operand: SessionDenseOperand<'a>,
-    conj: bool,
-) -> Result<HeldOperand<'a>, IdxTensorError> {
+/// Borrow one operand as a session read.
+///
+/// Contiguous host storage and eager host values are read in place. Only host
+/// storage with other strides is copied, into a contiguous temporary (#1883).
+fn read_operand<'a>(
+    op: &'static str,
+    operand: &'a SessionDenseOperand<'a>,
+) -> Result<NativeTensorReadInput<'a>, IdxTensorError> {
     match operand {
-        SessionDenseOperand::Read(read, _) if !conj => Ok(HeldOperand::Read(read)),
-        operand => {
-            let value = materialize_on_session(OP, session, operand)?;
-            if conj {
-                session
-                    .conj(&value)
-                    .map(HeldOperand::Owned)
-                    .map_err(|error| session_error(OP, error))
-            } else {
-                Ok(HeldOperand::Owned(value))
+        SessionDenseOperand::Storage(storage, dims) => {
+            let input = storage_payload_native_read_input(storage)
+                .map_err(|error| anyhow_error(op, anyhow::Error::new(error)))?;
+            if input.shape() != dims.as_slice() {
+                return Err(anyhow_error(
+                    op,
+                    anyhow::anyhow!(
+                        "dense payload shape {:?} does not match tensor dimensions {dims:?}",
+                        input.shape()
+                    ),
+                ));
             }
+            Ok(input)
         }
+        SessionDenseOperand::Read(read, _) => Ok(NativeTensorReadInput::Borrowed((**read).clone())),
     }
 }
 
-/// Turn a held operand into an owned tensor (copying a borrowed read on the session).
-fn owned_operand(
+/// Borrow one operand as a session read, conjugated when `conj` is set.
+///
+/// Conjugation allocates for a complex operand only: a real one is its own
+/// conjugate and stays borrowed.
+fn read_operand_conj<'a>(
+    op: &'static str,
     session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
-    held: HeldOperand<'_>,
-) -> Result<tenferro::Tensor, IdxTensorError> {
-    match held {
-        HeldOperand::Owned(tensor) => Ok(tensor),
-        HeldOperand::Read(read) => {
+    operand: &'a SessionDenseOperand<'a>,
+    conj: bool,
+) -> Result<NativeTensorReadInput<'a>, IdxTensorError> {
+    let input = read_operand(op, operand)?;
+    if !conj || matches!(input.dtype(), DType::F32 | DType::F64) {
+        return Ok(input);
+    }
+    session
+        .engine()
+        .conj_read(input.as_read())
+        .map(NativeTensorReadInput::Owned)
+        .map_err(|error| session_error(op, error))
+}
+
+/// Contract two operands, promoting them to their common dtype when they differ.
+fn contract_operands(
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    lhs: NativeTensorReadInput<'_>,
+    lhs_axes: &[usize],
+    rhs: NativeTensorReadInput<'_>,
+    rhs_axes: &[usize],
+) -> Result<NativeTensor, IdxTensorError> {
+    if lhs.dtype() == rhs.dtype() {
+        session.contraction_reads(lhs.as_read(), lhs_axes, rhs.as_read(), rhs_axes)
+    } else {
+        // Promotion runs in `Session::contraction`, on owned tensors.
+        let lhs = owned_input(OP, session, lhs)?;
+        let rhs = owned_input(OP, session, rhs)?;
+        session.contraction(&lhs, lhs_axes, &rhs, rhs_axes)
+    }
+    .map_err(|error| session_error(OP, error))
+}
+
+/// Borrow one operand as a session read that has a contiguous host slice.
+///
+/// Only an eager host value with other strides is copied, on the session.
+fn contiguous_input<'a>(
+    op: &'static str,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    operand: &'a SessionDenseOperand<'a>,
+) -> Result<NativeTensorReadInput<'a>, IdxTensorError> {
+    let input = read_operand(op, operand)?;
+    let read = input.as_read();
+    let contiguous = match read.dtype() {
+        DType::F32 => read.as_slice::<f32>().is_ok(),
+        DType::F64 => read.as_slice::<f64>().is_ok(),
+        DType::C32 => read.as_slice::<num_complex::Complex32>().is_ok(),
+        DType::C64 => read.as_slice::<num_complex::Complex64>().is_ok(),
+        _ => false,
+    };
+    drop(read);
+    if contiguous {
+        return Ok(input);
+    }
+    owned_input(op, session, input).map(NativeTensorReadInput::Owned)
+}
+
+/// Turn a session read into an owned tensor (copying a borrowed one on the session).
+fn owned_input(
+    op: &'static str,
+    session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
+    input: NativeTensorReadInput<'_>,
+) -> Result<NativeTensor, IdxTensorError> {
+    match input {
+        NativeTensorReadInput::Owned(tensor) => Ok(tensor),
+        NativeTensorReadInput::Borrowed(read) => {
             let ids: Vec<usize> = (0..read.shape().len()).collect();
             session
-                .einsum_reads(&[*read], &[&ids], &ids)
-                .map_err(|error| session_error(OP, error))
+                .einsum_reads(&[read], &[&ids], &ids)
+                .map_err(|error| session_error(op, error))
         }
     }
 }

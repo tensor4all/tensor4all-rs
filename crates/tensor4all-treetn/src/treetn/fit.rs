@@ -2655,17 +2655,25 @@ where
     <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
-    // The sweep machinery requires the network to carry a single canonical center at the requested node.
-    tn_c.set_canonical_region([center.clone()])?;
-
-    // Zero sweeps means "use the initial state as-is". Positive sweep counts are honored even when no truncation
-    // override is provided, so callers can explicitly exercise the variational update path.
+    // Zero sweeps means "use the initial state as-is": return before touching the canonical center so a
+    // caller-supplied seed keeps its real gauge metadata instead of being relabeled without moving its gauge.
+    // Positive sweep counts are honored even when no truncation override is provided, so callers can explicitly
+    // exercise the variational update path.
     if options.nfullsweeps == 0 {
+        if tn_c.node_index(center).is_none() {
+            return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
+                "fit: center node {:?} does not exist in the graph",
+                center
+            )));
+        }
         finish_fit_profile("contract_fit");
         let target = FitTarget::Product { a: tn_a, b: tn_b };
         enforce_fit_check(&tn_c, target, &options.residual_check, leaves.as_ref())?;
         return Ok(tn_c);
     }
+
+    // The sweep machinery requires the network to carry a single canonical center at the requested node.
+    tn_c.set_canonical_region([center.clone()])?;
 
     // Create FitUpdater (environments are computed lazily)
     let mut updater = FitUpdater::new(
@@ -2727,10 +2735,11 @@ where
 ///
 /// Returns [`TreeTNOperationError`] when `tn_a`, `tn_b`, and `tn_c` do not share the same
 /// topology, when `tn_c` does not carry the output site indices, or when canonicalizing `tn_c`
-/// at `center` or running the variational sweeps fails, and
-/// [`TreeTNOperationError::FitResidualCheckFailed`] when `options.residual_check` is a random probe whose
-/// estimate reaches its `tol`; [`TreeTNOperationError::InvalidConfiguration`] for a
-/// [`ResidualCheck::Full`] or invalid probe parameters, before any tensor work.
+/// at `center` or running the variational sweeps fails, also when `center` is not a node and
+/// `options.nfullsweeps == 0`. Returns [`TreeTNOperationError::FitResidualCheckFailed`] when
+/// `options.residual_check` is a random probe whose estimate reaches its `tol`, and
+/// [`TreeTNOperationError::InvalidConfiguration`] for a [`ResidualCheck::Full`] or invalid probe
+/// parameters, before any tensor work.
 ///
 /// # Examples
 ///
@@ -2824,7 +2833,7 @@ where
 /// * `session` - Caller-owned explicit execution session
 ///
 /// # Returns
-/// The fitted TreeTN, with its canonical center at `center`.
+/// The fitted TreeTN, with its canonical center at `center` (or `tn_c` as-is when `options.nfullsweeps` is zero).
 ///
 /// # Errors
 ///

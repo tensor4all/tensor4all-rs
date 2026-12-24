@@ -1,11 +1,5 @@
 //! The random-probe residual check of the Fit contraction and of the sum fit:
 //! `|⟨z, C⟩ - ⟨z, target⟩| / |⟨z, target⟩|`, maximised over the probes `z`.
-//!
-//! The probe orders a node's site legs by their index text, which holds the
-//! random index id, so on an output with two or more site legs per node each
-//! run draws other probes. Tests there bound the estimate by the one of the
-//! unscaled network drawn in the same run; tests whose numbers must not depend
-//! on the run use outputs with one site leg per node.
 
 use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, SvdTruncationPolicy};
 use tensor4all_treetn::contraction::{contract, ContractionOptions};

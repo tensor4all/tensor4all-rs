@@ -336,14 +336,14 @@ dimension adaptation and for how much more easily it escapes local minima.
 
 SRC compresses the exact local MPO-MPO product through a randomized range
 finder. At each directed tree edge, the implementation contracts the component
-on the far side of the edge into a set of Gaussian probe environments. The
+on the far side of the edge into a set of random probe environments. The
 local product is sketched with those environments, QR-factorized, and projected
 onto the retained range before the result is passed to the next edge. A
 postorder pass constructs child-to-parent environments; a preorder pass adds
 the complementary parent-to-child environments, so a branch sees the complete
 tree context rather than only its local bond.
 
-`SrcOptions::fixed()` uses a deterministic seeded Gaussian sketch at the
+`SrcOptions::fixed()` uses a deterministic seeded random sketch at the
 requested rank. `SrcOptions::adaptive(rtol, max_rank)` grows the sketch in
 blocks and uses the triangular factor from QR to estimate the residual. The
 estimate is used to stop at the requested relative tolerance, while
@@ -356,6 +356,37 @@ supplied, *not* the final SVD truncation policy's own threshold. The two
 tolerances are independent and are not currently reconciled if a caller sets
 them to different values, so keep them consistent by hand when tuning both.
 
+The adaptive tolerance is not an error bound. A probe is a product of one
+random vector per site index, each of fixed length, and the residual is
+estimated from the same probes that build the sketch. A part of the result that
+all probes hardly see, such as a narrow peak on a long network, can therefore
+be missing from the result without a warning. This happens for some seeds and
+becomes more likely as the network gets longer. A larger `with_min_rank` uses
+more probes from the start but does not remove this risk.
+
+`SrcOptions::with_error_check` turns such a failure into an error. SRC projects
+orthogonally, so the error of its result \\(Y\\), before the optional final SVD,
+follows from two norms and needs no probes:
+\\(\lVert AX - Y\rVert^2 = \lVert AX\rVert^2 - \lVert Y\rVert^2\\). When the relative error
+\\(\lVert AX - Y\rVert / \lVert AX\rVert\\) is above the
+limit, the contraction returns `TreeTNOperationError::SrcErrorAboveLimit` with
+the measured value; there is no automatic retry. The check is off by default.
+The caller chooses where \\(\lVert AX\rVert\\) comes from:
+
+- `SrcErrorCheck::given(limit, norm)` costs almost nothing. Use it when the
+  norm is known, for example \\(\lVert AX\rVert = \lVert X\rVert\\) for a unitary Fourier
+  transform. If the operator keeps the norm only approximately, that deviation
+  limits what the check can resolve.
+- `SrcErrorCheck::computed(limit)` contracts \\(\langle AX, AX \rangle\\) first.
+  On a chain one environment holds \\(\chi_X^2 \chi_A^2\\) entries, so this can
+  cost more than SRC itself. Above a memory limit (4 GiB by default) it fails
+  instead of running.
+
+The limit must be at least \\(\sqrt{\epsilon} \approx 1.5 \times 10^{-8}\\) in
+double precision; a smaller one is rejected. Relative errors below about
+\\(6 \times 10^{-8}\\) cannot be told from rounding and count as zero. The check covers one
+contraction; over several steps the errors do not simply add up.
+
 The public placement is alongside `naive`, `zip-up`, and `fit` in
 `ContractionMethod`. It is implemented in TreeTN first, which also covers a
 chain, so SimpleTT does not maintain a second independent SRC implementation.
@@ -366,7 +397,7 @@ work is the cost of forming the directed environment sketches plus QR of the
 local sketched products; for a chain this reduces to the two-sided environments
 and successive local range finding described in the SRC reference. The exact
 cost depends on the retained rank, sketch oversampling, and tree degrees, so a
-single `L d^p chi^q` expression would hide the main trade-off. The Gaussian
+single `L d^p chi^q` expression would hide the main trade-off. The random
 probes are reproducible through `SrcOptions::with_seed` and should be held
 fixed when comparing implementations.
 

@@ -629,7 +629,7 @@ fn classify(
         let relative_error_bound = approximation_rms.zip(rounding).and_then(|(rms, rounding)| {
             let upper = rms_error * (1.0 + GLOBAL_ROUNDING_MARGIN) + rounding;
             let denominator = (1.0 - GLOBAL_ROUNDING_MARGIN) * rms - upper;
-            (denominator > 0.0).then(|| upper / denominator)
+            (denominator > 0.0).then_some(upper / denominator)
         });
         let basis = ToleranceNotMetBasis::ExactOrExhaustive {
             rounding_allowance_rms: rounding,

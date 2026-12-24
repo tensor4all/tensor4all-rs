@@ -1,7 +1,7 @@
 //! Configuration options for tensor train operations.
 
 use tensor4all_core::{AnyScalar, SvdTruncationPolicy};
-pub use tensor4all_treetn::contraction::SrcOptions;
+pub use tensor4all_treetn::contraction::{SrcErrorCheck, SrcImageNorm, SrcOptions};
 pub use tensor4all_treetn::LocalSolver;
 
 use crate::error::{Result, TensorTrainError};
@@ -102,7 +102,7 @@ pub enum ContractMethod {
     /// Useful only for small debugging and testing cases; memory scales as the
     /// product of external dimensions.
     Naive,
-    /// Successive randomized compression using factorized Gaussian sketches.
+    /// Successive randomized compression using factorized random sketches.
     Src,
 }
 

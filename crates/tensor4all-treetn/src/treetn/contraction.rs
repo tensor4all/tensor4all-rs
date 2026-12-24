@@ -71,9 +71,12 @@ pub use outcome::{
     contract_with_outcome, contract_with_outcome_in, ContractionOutcome, ContractionReport,
     EdgeRank,
 };
+pub(crate) mod product_norm;
 mod src_chain;
+mod src_check;
 mod src_probe;
 mod src_tree;
+pub use src_check::{SrcErrorCheck, SrcImageNorm};
 
 fn indices_except_exact<I: IndexLike>(indices: &[I], excluded: &[I]) -> Vec<I> {
     tensor4all_core::index_ops::unique_inds(indices, excluded)
@@ -3193,6 +3196,13 @@ pub enum ContractionMethod {
 pub struct SrcOptions {
     /// Relative stopping tolerance in adaptive mode; `None` selects fixed rank.
     /// Adaptive values must be finite and non-negative.
+    ///
+    /// The tolerance is not an error bound: the error is estimated from the same
+    /// random probes that build the sketch. A part of the result that all probes
+    /// hardly see, such as a narrow peak on a long network, can be missing from
+    /// the result without a warning. A larger [`Self::min_rank`] uses more probes
+    /// from the start but does not remove this risk. [`Self::error_check`] turns
+    /// such a failure into an error.
     pub rtol: Option<f64>,
     /// Absolute stopping tolerance in adaptive mode. The default is zero.
     /// Fixed-rank mode requires this to remain zero because it has no stopping
@@ -3211,10 +3221,15 @@ pub struct SrcOptions {
     /// algorithm; enable it explicitly when an oversampled final round is
     /// desired.
     pub final_svd: bool,
-    /// Seed for deterministic Gaussian probe generation. The default is zero.
+    /// Seed for deterministic random probe generation. The default is zero.
     /// [`contract_src_with_rng`] ignores this field and consumes its supplied
     /// random stream directly.
     pub seed: u64,
+    /// Optional check of the error of the finished result, before the final
+    /// SVD truncation. The default `None` skips it at no cost. The check never
+    /// changes a result; it only refuses one. See [`SrcErrorCheck`] for its
+    /// cost and limits.
+    pub error_check: Option<SrcErrorCheck>,
 }
 
 impl Default for SrcOptions {
@@ -3227,6 +3242,7 @@ impl Default for SrcOptions {
             max_rank: None,
             final_svd: false,
             seed: 0,
+            error_check: None,
         }
     }
 }
@@ -3265,7 +3281,8 @@ impl SrcOptions {
     /// Create adaptive SRC options.
     ///
     /// # Arguments
-    /// * `rtol` - Relative stopping tolerance.
+    /// * `rtol` - Relative stopping tolerance; not an error bound, see
+    ///   [`Self::rtol`].
     /// * `max_rank` - Mandatory finite maximum sketch rank.
     ///
     /// # Examples
@@ -3375,7 +3392,7 @@ impl SrcOptions {
         self
     }
 
-    /// Set the deterministic Gaussian probe seed.
+    /// Set the deterministic random probe seed.
     ///
     /// # Examples
     ///
@@ -3390,13 +3407,31 @@ impl SrcOptions {
         self
     }
 
+    /// Fail when the error of the finished result is above a limit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_treetn::contraction::{SrcErrorCheck, SrcOptions};
+    ///
+    /// // An operator that keeps the norm, applied to a state of norm 1.
+    /// let check = SrcErrorCheck::given(1.0e-6, 1.0);
+    /// let options = SrcOptions::adaptive(1.0e-7, 16).with_error_check(check);
+    /// assert_eq!(options.error_check, Some(check));
+    /// ```
+    pub fn with_error_check(mut self, check: SrcErrorCheck) -> Self {
+        self.error_check = Some(check);
+        self
+    }
+
     /// Validate SRC-specific options against the requested output rank.
     ///
     /// # Errors
     ///
     /// Returns an error when fixed rank has no output cap, adaptive mode has no
-    /// finite maximum rank, tolerances are invalid, or rank controls are zero
-    /// or inconsistent.
+    /// finite maximum rank, tolerances are invalid, rank controls are zero or
+    /// inconsistent, or [`Self::error_check`] has a limit below about 1.5e-8 or
+    /// an invalid norm.
     ///
     /// # Examples
     ///
@@ -3417,6 +3452,9 @@ impl SrcOptions {
         }
         if self.rank_increment == 0 {
             anyhow::bail!("SRC rank increment must be at least 1");
+        }
+        if let Some(check) = &self.error_check {
+            check.validate()?;
         }
 
         match self.rtol {
@@ -3982,6 +4020,8 @@ fn fit_options_from(options: &ContractionOptions) -> FitContractionOptions {
 /// `context`, when the selected method's context-scoped twin refuses a
 /// contraction or factorization, or for the Naive method, which has no
 /// caller-owned route.
+/// Returns [`TreeTNOperationError::SrcErrorAboveLimit`] when the SRC error is above
+/// the limit of [`SrcOptions::error_check`].
 pub fn contract_in<V>(
     tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
     tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
@@ -4056,8 +4096,10 @@ where
 ///
 /// Returns [`TreeTNOperationError::InvalidConfiguration`] for
 /// [`ContractionMethod::Naive`]. Propagates option validation and errors in
-/// topology, operand admission, contraction, or factorization on `session`,
-/// and [`TreeTNOperationError::FitResidualCheckFailed`] when a Fit's
+/// topology, operand admission, contraction, or factorization on `session`.
+/// Returns [`TreeTNOperationError::SrcErrorAboveLimit`] when the SRC error is above
+/// the limit of [`SrcOptions::error_check`], and
+/// [`TreeTNOperationError::FitResidualCheckFailed`] when a Fit's
 /// [`ContractionOptions::residual_check`] probe reaches its `tol`.
 ///
 /// # Examples
@@ -4214,9 +4256,11 @@ where
 /// Returns [`TreeTNOperationError`] when `options` fails validation (for example a zero bond cap
 /// or an invalid SRC configuration), or when the selected method's context
 /// validation, contraction, or factorization fails. With
-/// [`ContractionMethod::Fit`] and a [`ContractionOptions::residual_check`] probe
-/// whose estimate reaches its `tol`, returns
-/// [`TreeTNOperationError::FitResidualCheckFailed`].
+/// [`SrcOptions::error_check`] set, returns
+/// [`TreeTNOperationError::SrcErrorAboveLimit`] when the SRC error is above its
+/// limit. With [`ContractionMethod::Fit`] and a
+/// [`ContractionOptions::residual_check`] probe whose estimate reaches its
+/// `tol`, returns [`TreeTNOperationError::FitResidualCheckFailed`].
 ///
 pub fn contract<T, V>(
     tn_a: &TreeTN<T, V>,
@@ -4272,7 +4316,7 @@ where
 
 /// Contract two TreeTNs with SRC using a caller-owned random number generator.
 ///
-/// This is the low-level counterpart of [`contract`]. It consumes Gaussian
+/// This is the low-level counterpart of [`contract`]. It consumes
 /// probe randomness directly from `rng`; [`SrcOptions::seed`] is ignored.
 ///
 /// # Errors
@@ -4280,6 +4324,8 @@ where
 /// Returns an error when `options` does not select [`ContractionMethod::Src`],
 /// an SRC rank or tolerance is invalid, the network topologies are incompatible,
 /// or probe generation, tensor contraction, or factorization fails.
+/// Returns [`TreeTNOperationError::SrcErrorAboveLimit`] when the SRC error is above
+/// the limit of [`SrcOptions::error_check`].
 ///
 /// # Examples
 ///
@@ -4360,7 +4406,7 @@ where
 /// * `tn_a`, `tn_b` - Input trees, both belonging to `context`.
 /// * `center` - Canonical center of the result.
 /// * `options` - Contraction options selecting [`ContractionMethod::Src`].
-/// * `rng` - Caller-owned RNG consumed for Gaussian probe randomness.
+/// * `rng` - Caller-owned RNG consumed for probe randomness.
 /// * `context` - Caller-owned execution context owning inputs and results.
 ///
 /// # Examples
@@ -4410,6 +4456,8 @@ where
 /// an option is invalid, the networks have incompatible topologies, either input
 /// fails context validation (missing tensor or foreign placement), or probe
 /// generation, contraction, or factorization fails.
+/// Returns [`TreeTNOperationError::SrcErrorAboveLimit`] when the SRC error is above
+/// the limit of [`SrcOptions::error_check`].
 pub fn contract_src_with_rng_in<T, V, R>(
     tn_a: &TreeTN<T, V>,
     tn_b: &TreeTN<T, V>,

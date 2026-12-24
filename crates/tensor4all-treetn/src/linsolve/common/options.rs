@@ -109,10 +109,11 @@ pub enum ResidualCheck {
         samples: usize,
         /// Seed of the ChaCha8 RNG used to draw the probes.
         ///
-        /// Equal seeds reproduce the same probes within one process run. The
-        /// probe node and edge order is fixed by each node name's and index's
-        /// `Debug` string, so the guarantee does not extend across versions
-        /// that change those representations.
+        /// Equal seeds reproduce the same probes for the same network, whatever
+        /// its index ids. The probe node and edge order is fixed by each node
+        /// name's `Debug` string, and each node's site indices take the order
+        /// of the node tensor's legs, so the guarantee does not extend across
+        /// versions that change node names' `Debug` representation.
         seed: u64,
         /// A probe ratio at or above this value means "not converged".
         /// Must be finite and nonnegative.

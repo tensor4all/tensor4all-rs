@@ -114,7 +114,7 @@ pub enum LinearOperatorIndexBindingError {
 /// );
 /// assert!(err.to_string().contains("failed to bind operator indices"));
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Error)]
 pub enum LinearOperatorIndexApplyError {
     /// Explicit true-index rebinding failed before application.
     #[error("failed to bind operator indices: {0}")]
@@ -125,6 +125,60 @@ pub enum LinearOperatorIndexApplyError {
         /// Error message from the underlying apply path, including context.
         message: String,
     },
+    /// The optional SRC error check refused the result; see
+    /// [`SrcErrorCheck`](crate::contraction::SrcErrorCheck).
+    #[error("failed to apply rebound linear operator: {0}")]
+    SrcErrorAboveLimit(#[from] SrcErrorAboveLimit),
+}
+
+impl LinearOperatorIndexApplyError {
+    /// Wrap a failed application, keeping the payload of the SRC error check.
+    pub(crate) fn from_application(error: TreeTNOperationError) -> Self {
+        match error {
+            TreeTNOperationError::SrcErrorAboveLimit { payload, .. } => {
+                Self::SrcErrorAboveLimit(payload)
+            }
+            error => Self::ApplyFailed {
+                message: format_anyhow_error(anyhow::Error::new(error)),
+            },
+        }
+    }
+}
+
+/// An SRC result whose error is above the limit of its
+/// [`SrcErrorCheck`](crate::contraction::SrcErrorCheck).
+///
+/// `AX` is the exact product and `Y` the SRC result before the final SVD
+/// truncation. To get below the limit, use another seed, a larger `min_rank`, a
+/// smaller `rtol`, or a larger rank cap.
+///
+/// # Examples
+/// ```
+/// use tensor4all_treetn::SrcErrorAboveLimit;
+///
+/// let error = SrcErrorAboveLimit {
+///     relative_error: 0.6,
+///     limit: 1.0e-3,
+///     image_norm: 5.0,
+///     result_norm: 4.0,
+/// };
+/// assert!(error.to_string().contains("relative error 6e-1 is above the limit 1e-3"));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Error)]
+#[error(
+    "SRC relative error {relative_error:e} is above the limit {limit:e} (image norm \
+     {image_norm:e}, result norm {result_norm:e}); use another seed, a larger min_rank, a smaller \
+     rtol or a larger rank cap"
+)]
+pub struct SrcErrorAboveLimit {
+    /// Measured `||AX - Y|| / ||AX||`.
+    pub relative_error: f64,
+    /// The limit set by the caller.
+    pub limit: f64,
+    /// `||AX||`, given or computed.
+    pub image_norm: f64,
+    /// `||Y||`.
+    pub result_norm: f64,
 }
 
 /// Error returned by [`apply_linear_operator_certified`](crate::apply_linear_operator_certified)
@@ -232,7 +286,7 @@ pub enum CertifiedApplyError {
 /// };
 /// assert!(err.to_string().contains("input mappings"));
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Error)]
 pub enum LinearOperatorTaggedApplyError {
     /// State index selection from numbered tags failed.
     #[error("failed to select state indices by numbered tag: {0}")]
@@ -365,6 +419,7 @@ mod tests;
 ///   the check's `tol`: run more sweeps or raise the bond cap, or raise `tol`
 ///   above the error the truncation allows. One probe can overestimate, so a
 ///   rerun with another seed tells a real failure from an unlucky probe.
+/// - [`Self::SrcErrorAboveLimit`]: see [`SrcErrorAboveLimit`].
 /// - [`Self::Operation`]: the wrapped source chain identifies the failing stage.
 #[derive(Debug, thiserror::Error)]
 pub enum TreeTNOperationError {
@@ -445,6 +500,19 @@ pub enum TreeTNOperationError {
         /// Rendered `anyhow` context layers, each followed by `": "`.
         context: String,
     },
+    /// The optional error check of an SRC contraction refused the result; see
+    /// [`SrcErrorCheck`](crate::contraction::SrcErrorCheck).
+    ///
+    /// The payload holds the measured error and is reachable through
+    /// `Error::source`. `context` works as for [`Self::ScalarKindMismatch`].
+    #[error("{context}{payload}")]
+    SrcErrorAboveLimit {
+        /// The measured error and its limit.
+        #[source]
+        payload: SrcErrorAboveLimit,
+        /// Rendered `anyhow` context layers, each followed by `": "`.
+        context: String,
+    },
     /// An underlying tensor, storage, or backend operation failed, or an
     /// internal invariant was violated.
     #[error("TreeTN operation failed: {source}")]
@@ -516,6 +584,13 @@ impl TreeTNOperationError {
                 report,
                 context: format!("{context}: {outer}"),
             },
+            Self::SrcErrorAboveLimit {
+                payload,
+                context: outer,
+            } => Self::SrcErrorAboveLimit {
+                payload,
+                context: format!("{context}: {outer}"),
+            },
         }
     }
 }
@@ -540,6 +615,10 @@ enum Class {
     },
     FitResidualCheckFailed {
         report: crate::FitResidualReport,
+        context: String,
+    },
+    SrcErrorAboveLimit {
+        payload: SrcErrorAboveLimit,
         context: String,
     },
 }
@@ -569,14 +648,20 @@ impl Class {
                     context: context.clone(),
                 }
             }
+            TreeTNOperationError::SrcErrorAboveLimit { payload, context } => {
+                Self::SrcErrorAboveLimit {
+                    payload: *payload,
+                    context: context.clone(),
+                }
+            }
         }
     }
 
-    /// The variant around `source`. `ScalarKindMismatch`, `InvalidCandidates`
-    /// and `FitResidualCheckFailed` have no chain to hold it, so each keeps the
-    /// failure's own payload and context unchanged: the links above it may be
-    /// wrappers that already render the failure, and prefixing their text would
-    /// repeat it on every crossing.
+    /// The variant around `source`. `ScalarKindMismatch`, `InvalidCandidates`,
+    /// `FitResidualCheckFailed` and `SrcErrorAboveLimit` have no chain to hold
+    /// it, so each keeps the failure's own payload and context unchanged: the
+    /// links above it may be wrappers that already render the failure, and
+    /// prefixing their text would repeat it on every crossing.
     fn into_error(self, source: anyhow::Error) -> TreeTNOperationError {
         match self {
             Self::InvalidConfiguration => TreeTNOperationError::InvalidConfiguration { source },
@@ -591,6 +676,9 @@ impl Class {
             }
             Self::FitResidualCheckFailed { report, context } => {
                 TreeTNOperationError::FitResidualCheckFailed { report, context }
+            }
+            Self::SrcErrorAboveLimit { payload, context } => {
+                TreeTNOperationError::SrcErrorAboveLimit { payload, context }
             }
         }
     }
@@ -614,6 +702,15 @@ impl From<crate::CandidateInputError> for TreeTNOperationError {
     }
 }
 
+impl From<SrcErrorAboveLimit> for TreeTNOperationError {
+    fn from(payload: SrcErrorAboveLimit) -> Self {
+        Self::SrcErrorAboveLimit {
+            payload,
+            context: String::new(),
+        }
+    }
+}
+
 impl From<anyhow::Error> for TreeTNOperationError {
     /// Internal `?` conversions land in the catch-all variant with their chain
     /// intact. An error that carries a classified variant keeps that variant.
@@ -621,10 +718,10 @@ impl From<anyhow::Error> for TreeTNOperationError {
     /// recorded as the message they render (a typed context cannot be recovered
     /// from `anyhow`). When a typed context or a foreign wrapper sits between,
     /// the variant holds the received chain unchanged, except
-    /// `ScalarKindMismatch`, `InvalidCandidates` and `FitResidualCheckFailed`,
-    /// which have no chain: each keeps its own payload and context, and the
-    /// links above it are dropped rather than re-rendered, because a wrapper
-    /// may already render the failure.
+    /// `ScalarKindMismatch`, `InvalidCandidates`, `FitResidualCheckFailed` and
+    /// `SrcErrorAboveLimit`, which have no chain: each keeps its own payload and
+    /// context, and the links above it are dropped rather than re-rendered,
+    /// because a wrapper may already render the failure.
     ///
     /// The classification is taken from the first `TreeTNOperationError` in the
     /// source chain (the failure), never from a typed context above it:

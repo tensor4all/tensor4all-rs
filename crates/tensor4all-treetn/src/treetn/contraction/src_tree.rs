@@ -20,10 +20,10 @@ use tensor4all_tensorbackend::ExecutionContext;
 #[cfg(test)]
 use super::src_probe::contract_retaining;
 use super::src_probe::{
-    connect_result_edge, contract_components_using, contract_retaining_using,
-    factorize_probe_batches_using, initial_width, local_output_indices, local_site_pairs,
-    mark_result_canonical, maximum_site_width, probe_batch_tensors_using, product_dim,
-    ContextSrcOps, ProbeBank, SrcCenterOps, SrcOps,
+    batch_range_from_segments, connect_result_edge, contract_components_using,
+    contract_retaining_using, factorize_probe_batches_using, initial_width, local_output_indices,
+    local_site_pairs, mark_result_canonical, maximum_site_width, probe_batch_tensors_using,
+    product_dim, ContextSrcOps, ProbeBank, SrcCenterOps, SrcOps,
 };
 use super::{SrcOptions, TreeTN};
 
@@ -126,6 +126,11 @@ where
             edges.len()
         );
     }
+
+    let check = src_options
+        .error_check
+        .map(|check| check.resolve(tn_a, tn_b, ops))
+        .transpose()?;
 
     let tn_a_sim = tn_a.sim_internal_inds();
     let tn_b_sim = tn_b.sim_internal_inds();
@@ -320,6 +325,9 @@ where
         projected_children.get(center).map(Vec::as_slice),
         ops,
     )?;
+    if let Some(check) = &check {
+        check.verify(&root_tensor, ops)?;
+    }
     result_tensors.insert(center.clone(), root_tensor);
 
     let mut result = TreeTN::new();
@@ -333,6 +341,8 @@ where
         connect_result_edge(&mut result, child, parent)?;
     }
 
+    // Recorded first, so that the truncation does not repeat these QRs (#1888).
+    mark_result_canonical(&mut result, center, &edges)?;
     if src_options.final_svd {
         ops.truncate(
             &mut result,
@@ -341,8 +351,6 @@ where
             max_bond_dim,
             "contract_src: tree final truncate",
         )?;
-    } else {
-        mark_result_canonical(&mut result, center, &edges)?;
     }
     Ok(result)
 }
@@ -498,8 +506,7 @@ where
     /// stay aligned even when one edge caps an earlier one; [`Self::batch`]
     /// grows one segment per exact width instead, so the grid can be ragged
     /// when both entry points share a cache. The common case returns one
-    /// segment directly. A genuinely partial overlap falls back to assembling
-    /// the covering segments' environments.
+    /// segment directly; see [`batch_range_from_segments`] for the others.
     fn request(
         &mut self,
         parent: &V,
@@ -523,109 +530,24 @@ where
             self.grow_segment(next_start, next_width)?;
         }
 
-        for (segment_start, segment_width, batch_index, environments) in &self.segments {
-            if *segment_start == start && *segment_width == width {
-                let environment = environments
-                    .get(&(parent.clone(), child.clone()))
-                    .cloned()
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "contract_src: cached segment environment is missing for {:?}->{:?}",
-                            parent,
-                            child
-                        )
-                    })?;
-                return Ok((environment, batch_index.clone()));
-            }
-        }
-
-        // Misaligned fallback: assemble the requested range from the covering
-        // segments' `(parent, child)` environment tensors, one piece per
-        // segment. A whole segment is reused as it is; a segment the range
-        // cuts is split into its requested columns via `select_indices` and
-        // re-stacked. `concatenate_along_new_index` then joins the pieces'
-        // batch axes in one backend call, so assembling a prefix costs one
-        // copy rather than one select per column. Reachable only when
-        // `[start, start+width)` doesn't align with a single stored segment's
-        // boundaries -- see this method's doc comment.
-        let mut pieces = Vec::with_capacity(self.segments.len());
-        for (segment_start, segment_width, batch_index, environments) in &self.segments {
-            let segment_start = *segment_start;
-            let segment_end = segment_start
-                .checked_add(*segment_width)
-                .ok_or_else(|| anyhow::anyhow!("contract_src: cached tree segment overflows"))?;
-            let overlap_start = segment_start.max(start);
-            let overlap_end = segment_end.min(requested_end);
-            if overlap_start >= overlap_end {
-                continue;
-            }
-            let environment = environments
-                .get(&(parent.clone(), child.clone()))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "contract_src: cached segment environment is missing for {:?}->{:?}",
-                        parent,
-                        child
-                    )
-                })?;
-            if overlap_start == segment_start && overlap_end == segment_end {
-                pieces.push((environment.clone(), batch_index.clone()));
-                continue;
-            }
-            let mut columns = Vec::with_capacity(overlap_end - overlap_start);
-            for position in (overlap_start - segment_start)..(overlap_end - segment_start) {
-                columns.push(
-                    self.ops
-                        .select(environment, batch_index, position)
-                        .map_err(|error| {
-                            anyhow::anyhow!(
-                                "contract_src: {:?}->{:?} misaligned segment split at position {position} failed: {error}",
-                                parent,
-                                child
-                            )
-                        })?,
-                );
-            }
-            let column_refs = columns.iter().collect::<Vec<_>>();
-            let piece_batch = T::Index::new_link(columns.len())?;
-            let stacked = self
-                .ops
-                .stack(&column_refs, piece_batch.clone())
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "contract_src: {:?}->{:?} misaligned segment split failed: {error}",
-                        parent,
-                        child
-                    )
-                })?;
-            pieces.push((stacked, piece_batch));
-        }
-        let found = pieces
+        let edge = (parent.clone(), child.clone());
+        let segments = self
+            .segments
             .iter()
-            .map(|(_, piece_batch)| piece_batch.dim())
-            .sum::<usize>();
-        anyhow::ensure!(
-            found == width,
-            "contract_src: {:?}->{:?} misaligned segment request [{start}, {requested_end}) only found {found} of {width} columns",
-            parent,
-            child
-        );
-        let piece_tensors = pieces.iter().map(|(tensor, _)| tensor).collect::<Vec<_>>();
-        let piece_batches = pieces
-            .iter()
-            .map(|(_, piece_batch)| piece_batch.clone())
-            .collect::<Vec<_>>();
-        let batch_index = T::Index::new_link(width)?;
-        let assembled =
-            self.ops.concatenate(&piece_tensors, &piece_batches, batch_index.clone())
-                .map_err(|error| {
+            .map(|(_, _, batch, environments)| {
+                let environment = environments.get(&edge).ok_or_else(|| {
                     anyhow::anyhow!(
-                        "contract_src: {:?}->{:?} misaligned segment request [{start}, {requested_end}) failed: {error}",
-                        parent,
-                        child
+                        "contract_src: cached segment environment is missing for {parent:?}->{child:?}"
                     )
                 })?;
-        Ok((assembled, batch_index))
+                Ok((environment, batch))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        batch_range_from_segments(segments, start, width, self.ops).map_err(|error| {
+            anyhow::anyhow!(
+                "contract_src: {parent:?}->{child:?} segment request [{start}, {requested_end}) failed: {error}"
+            )
+        })
     }
 }
 

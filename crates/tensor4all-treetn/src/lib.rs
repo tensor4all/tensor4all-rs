@@ -64,7 +64,7 @@ pub use dmrg::{dmrg, dmrg_with_treetn_operator, DmrgError, DmrgOptions, DmrgResu
 pub use error::{
     CertifiedApplyError, LinearOperatorIndexApplyError, LinearOperatorIndexBindingError,
     LinearOperatorTaggedApplyError, NumberedTagSelectionError, SelectedIndexContractionError,
-    TreeTNOperationError,
+    SrcErrorAboveLimit, TreeTNOperationError,
 };
 pub use gse::{
     global_subspace_expand, global_subspace_expand_with_references, gse_tdvp, GseError, GseOptions,
@@ -72,7 +72,8 @@ pub use gse::{
 };
 pub use treetn::contraction;
 pub use treetn::contraction::{
-    contract_in, contract_src_with_rng, contract_src_with_rng_in, SrcOptions,
+    contract_in, contract_src_with_rng, contract_src_with_rng_in, SrcErrorCheck, SrcImageNorm,
+    SrcOptions,
 };
 
 // dyn_treetn exports removed - use TreeTN<IdxTensor, V> directly

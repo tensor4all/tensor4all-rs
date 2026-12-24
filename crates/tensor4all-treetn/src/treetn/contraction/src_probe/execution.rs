@@ -4,11 +4,10 @@ use std::{fmt::Debug, hash::Hash};
 
 use anyhow::Result;
 use tensor4all_core::{
-    concatenate_along_index_on_session, factorize_full_rank_on_session,
-    factorize_src_batch_on_session, permute_indices_on_session, select_indices_on_session,
-    src_error_estimate_on_session, stack_along_new_index_on_session, Canonical, DynIndex,
-    FactorizeAlg, FactorizeResult, IdxTensor, IndexLike, ProbeBatchGrowth, SvdTruncationPolicy,
-    TensorLike,
+    concatenate_along_index_on_session, contract_pair_on_session, factorize_full_rank_on_session,
+    grow_src_batch_on_session, index_select_on_session, permute_indices_on_session,
+    src_error_estimate_on_session, Canonical, DynIndex, FactorizeAlg, FactorizeResult, IdxTensor,
+    IndexLike, PairwiseContractionOptions, ProbeBatchGrowth, SvdTruncationPolicy, TensorLike,
 };
 use tensor4all_tensorbackend::{ExecutionContext, SrcErrorEstimate};
 
@@ -27,6 +26,12 @@ pub(in crate::treetn::contraction) trait SrcOps<T: TensorLike> {
 
     fn pair(&self, left: &T, right: &T) -> Result<T> {
         crate::treetn::contract_or_outer_product(left, right)
+    }
+
+    /// Contract `left` with the complex conjugate of `right`, which may hold a
+    /// structured payload such as the identity of a node outside an operator.
+    fn pair_conj(&self, left: &T, right: &T) -> Result<T> {
+        self.pair(left, &self.conjugate(right)?)
     }
 
     fn outer(&self, left: &T, right: &T) -> Result<T> {
@@ -53,12 +58,16 @@ pub(in crate::treetn::contraction) trait SrcOps<T: TensorLike> {
         Ok(T::concatenate_along_new_index(tensors, sources, index)?)
     }
 
-    fn select(&self, tensor: &T, index: &T::Index, position: usize) -> Result<T> {
-        Ok(tensor.select_indices(std::slice::from_ref(index), &[position])?)
-    }
-
-    fn stack(&self, tensors: &[&T], index: T::Index) -> Result<T> {
-        Ok(T::stack_along_new_index(tensors, index, -1)?)
+    /// Take the listed positions of `source` in one operation; the axis stays in
+    /// place and carries `target`.
+    fn index_select(
+        &self,
+        tensor: &T,
+        source: &T::Index,
+        target: T::Index,
+        positions: &[usize],
+    ) -> Result<T> {
+        Ok(tensor.index_select(source, target, positions)?)
     }
 
     fn factorize(&self, tensor: &T, left: &[T::Index]) -> Result<FactorizeResult<T>> {
@@ -88,6 +97,11 @@ pub(in crate::treetn::contraction) trait SrcOps<T: TensorLike> {
 
     fn estimate(&self, right: &T) -> Result<SrcErrorEstimate> {
         Ok(right.src_error_estimate()?)
+    }
+
+    /// Frobenius norm.
+    fn norm(&self, tensor: &T) -> Result<f64> {
+        Ok(tensor.norm()?)
     }
 }
 
@@ -168,6 +182,10 @@ impl<T: TensorLike> SrcOps<T> for ContextSrcOps<'_> {
     fn estimate(&self, right: &T) -> Result<SrcErrorEstimate> {
         Ok(right.src_error_estimate_in(self.0)?)
     }
+
+    fn norm(&self, tensor: &T) -> Result<f64> {
+        Ok(tensor.norm_in(self.0)?)
+    }
 }
 
 impl<T, V> SrcCenterOps<T, V> for ContextSrcOps<'_>
@@ -216,6 +234,16 @@ impl SrcOps<IdxTensor> for SessionViewLeaves<'_, '_> {
         }
     }
 
+    fn pair_conj(&self, left: &IdxTensor, right: &IdxTensor) -> Result<IdxTensor> {
+        // `conjugate` serves dense payloads only on a session.
+        Ok(contract_pair_on_session(
+            &mut self.session.borrow_mut(),
+            left,
+            right,
+            PairwiseContractionOptions::new().with_rhs_conj(true),
+        )?)
+    }
+
     fn outer(&self, left: &IdxTensor, right: &IdxTensor) -> Result<IdxTensor> {
         self.outer_product(left, right)
     }
@@ -259,21 +287,19 @@ impl SrcOps<IdxTensor> for SessionViewLeaves<'_, '_> {
         )?)
     }
 
-    fn select(&self, tensor: &IdxTensor, index: &DynIndex, position: usize) -> Result<IdxTensor> {
-        Ok(select_indices_on_session(
+    fn index_select(
+        &self,
+        tensor: &IdxTensor,
+        source: &DynIndex,
+        target: DynIndex,
+        positions: &[usize],
+    ) -> Result<IdxTensor> {
+        Ok(index_select_on_session(
             &mut self.session.borrow_mut(),
             tensor,
-            std::slice::from_ref(index),
-            &[position],
-        )?)
-    }
-
-    fn stack(&self, tensors: &[&IdxTensor], index: DynIndex) -> Result<IdxTensor> {
-        Ok(stack_along_new_index_on_session(
-            &mut self.session.borrow_mut(),
-            tensors,
-            index,
-            -1,
+            source,
+            target,
+            positions,
         )?)
     }
 
@@ -298,18 +324,13 @@ impl SrcOps<IdxTensor> for SessionViewLeaves<'_, '_> {
         batch: &DynIndex,
         left: &[DynIndex],
     ) -> Result<ProbeBatchGrowth<IdxTensor>> {
-        let previous = previous
-            .map(|growth| self.finish_batch(growth, left))
-            .transpose()?;
-        Ok(ProbeBatchGrowth::from_factorization(
-            factorize_src_batch_on_session(
-                &mut self.session.borrow_mut(),
-                previous.as_ref(),
-                tensor,
-                batch,
-                left,
-            )?,
-        ))
+        Ok(grow_src_batch_on_session(
+            &mut self.session.borrow_mut(),
+            previous,
+            tensor,
+            batch,
+            left,
+        )?)
     }
 
     fn estimate(&self, right: &IdxTensor) -> Result<SrcErrorEstimate> {
@@ -317,6 +338,10 @@ impl SrcOps<IdxTensor> for SessionViewLeaves<'_, '_> {
             &mut self.session.borrow_mut(),
             right,
         )?)
+    }
+
+    fn norm(&self, tensor: &IdxTensor) -> Result<f64> {
+        self.tensor_norm(tensor)
     }
 }
 
