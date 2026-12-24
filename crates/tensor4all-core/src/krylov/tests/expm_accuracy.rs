@@ -183,7 +183,7 @@ fn diffusion_of_a_point_source_matches_the_separable_solution() {
         )
         .unwrap();
         let error = result.output.sub(&expected).unwrap().norm().unwrap();
-        let bound = result.time_splits as f64 * tol + 1.0e-13;
+        let bound = tol + 1.0e-13;
         assert!(
             error <= bound,
             "tol={tol:e}: L2 error {error:e} exceeds {bound:e} (exact norm {:e}, matvecs={}, \

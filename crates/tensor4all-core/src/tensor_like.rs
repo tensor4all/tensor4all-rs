@@ -1055,6 +1055,11 @@ pub trait TensorVectorSpace: TensorErrorType {
     /// severe-cancellation near-breakdown cases where CGS2 can lose accuracy
     /// relative to MGS2. The default implementation always returns `Ok(None)`.
     ///
+    /// An implementation may restrict the first pass to the last two vectors of
+    /// `basis`, the only ones to which the next vector of a Hermitian Krylov
+    /// space is not already orthogonal up to rounding, if it detects other
+    /// operands and orthogonalizes them equally well.
+    ///
     /// # Arguments
     ///
     /// * `basis` - Orthonormal basis vectors to project out of `self`.

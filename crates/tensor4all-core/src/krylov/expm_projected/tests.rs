@@ -1,8 +1,43 @@
 use super::*;
 
-fn projected(n: usize, data: Vec<f64>) -> ProjectedExponential {
-    let data = data.into_iter().map(|x| Complex64::new(x, 0.0)).collect();
-    ProjectedExponential::new(&Matrix::from_col_major_vec(n, n, data), 1.0e-12).unwrap()
+/// Diagonal and subdiagonal of a tridiagonal matrix that lives long enough to
+/// be borrowed by the projection.
+fn projected(n: usize, data: Vec<f64>) -> ProjectedExponential<'static> {
+    let entry = |row: usize, col: usize| data[row + n * col];
+    for col in 0..n {
+        for row in 0..n {
+            assert!(row.abs_diff(col) < 2 || entry(row, col) == 0.0);
+            assert_eq!(entry(row, col), entry(col, row));
+        }
+    }
+    let diagonal: Vec<f64> = (0..n).map(|i| entry(i, i)).collect();
+    let subdiagonal: Vec<f64> = (1..n).map(|i| entry(i, i - 1)).collect();
+    ProjectedExponential::new(diagonal.leak(), subdiagonal.leak()).unwrap()
+}
+
+#[test]
+fn entries_that_break_the_hermitian_tridiagonal_form_are_rejected() {
+    let c = Complex64::new;
+    let entries = |column: &[Complex64]| tridiagonal_entries(column, 0.5, 1.0e-10);
+    assert_eq!(
+        entries(&[c(0.0, 0.0), c(0.5, 0.0), c(2.0, 0.0)]).unwrap(),
+        (2.0, 0.5)
+    );
+    assert_eq!(
+        tridiagonal_entries(&[c(3.0, 0.0)], 0.0, 0.0).unwrap(),
+        (3.0, 0.0)
+    );
+    for (column, bad_row) in [
+        ([c(0.1, 0.0), c(0.5, 0.0), c(2.0, 0.0)], 0),
+        ([c(0.0, 0.0), c(0.7, 0.0), c(2.0, 0.0)], 1),
+        ([c(0.0, 0.0), c(0.5, 0.1), c(2.0, 0.0)], 1),
+        ([c(0.0, 0.0), c(0.5, 0.0), c(2.0, 0.1)], 2),
+    ] {
+        assert!(matches!(
+            entries(&column),
+            Err(HermitianEigenError::NonHermitian { row, col: 2, .. }) if row == bad_row
+        ));
+    }
 }
 
 /// The estimate with unit `beta` and `||x||` and no early exit.

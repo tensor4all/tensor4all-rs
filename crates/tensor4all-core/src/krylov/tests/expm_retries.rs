@@ -15,167 +15,7 @@ fn apply_diagonal(x: &IdxTensor, diagonal: &[f64]) -> Result<IdxTensor> {
 }
 
 #[test]
-fn retries_reuse_original_krylov_basis_and_match_diagonal_exponential() {
-    let size = 128;
-    let index = DynIndex::new_dyn(size);
-    let diagonal: Vec<_> = (0..size)
-        .map(|i| -64.0 * i as f64 / (size - 1) as f64)
-        .collect();
-    let initial_entry = 1.0 / (size as f64).sqrt();
-    let initial = make_vector_c64(vec![Complex64::new(initial_entry, 0.0); size], &index);
-    let exponent = Complex64::new(0.0, -1.0);
-    let options = HermitianKrylovExpmOptions {
-        hermitian_tol: 1.0e-13,
-        ..HermitianKrylovExpmOptions::default()
-    };
-
-    let mut calls = 0;
-    let result = hermitian_krylov_expm_multiply(
-        |x: &IdxTensor| {
-            calls += 1;
-            scale_vector_c64(x, &diagonal)
-        },
-        exponent,
-        &initial,
-        &options,
-    )
-    .unwrap();
-    assert!(result.time_splits > 1);
-    eprintln!(
-        "time_splits={}, actual_calls={calls}, accepted_calls={}",
-        result.time_splits, result.matvecs
-    );
-
-    // The failed attempts start from `initial` and reach the iteration cap.
-    // The accepted first step can use fewer of those already computed columns.
-    let first = hermitian_krylov_expm_multiply(
-        |x: &IdxTensor| scale_vector_c64(x, &diagonal),
-        exponent / result.time_splits as f64,
-        &initial,
-        &HermitianKrylovExpmOptions {
-            max_time_splits: 1,
-            ..options.clone()
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        calls,
-        options.max_iter + result.matvecs - first.matvecs,
-        "retries must not reapply the operator to the original Krylov basis"
-    );
-
-    let actual = result.output.to_vec::<Complex64>().unwrap();
-    let error = actual
-        .iter()
-        .zip(&diagonal)
-        .map(|(value, &d)| (*value - initial_entry * (exponent * d).exp()).norm_sqr())
-        .sum::<f64>()
-        .sqrt();
-    assert!(error < 5.0e-12, "relative L2 error: {error:e}");
-}
-
-#[test]
-fn retries_reuse_a_real_rank_two_basis_and_promote_later_steps() {
-    let size = 64;
-    let indices = vec![DynIndex::new_dyn(8), DynIndex::new_dyn(8)];
-    let initial_entry = 1.0 / (size as f64).sqrt();
-    let initial = IdxTensor::from_dense(indices, vec![initial_entry; size]).unwrap();
-    let diagonal: Vec<_> = (0..size)
-        .map(|i| -32.0 * i as f64 / (size - 1) as f64)
-        .collect();
-    let exponent = Complex64::new(0.0, -1.0);
-    let options = HermitianKrylovExpmOptions {
-        max_iter: 20,
-        tol: 1.0e-10,
-        hermitian_tol: 1.0e-13,
-        ..HermitianKrylovExpmOptions::default()
-    };
-    let mut calls = 0;
-    let mut saw_real = false;
-    let mut saw_complex = false;
-    let result = hermitian_krylov_expm_multiply(
-        |x: &IdxTensor| {
-            calls += 1;
-            saw_real |= !x.is_complex();
-            saw_complex |= x.is_complex();
-            apply_diagonal(x, &diagonal)
-        },
-        exponent,
-        &initial,
-        &options,
-    )
-    .unwrap();
-    assert!(result.time_splits > 1);
-    assert!(saw_real && saw_complex);
-    let first = hermitian_krylov_expm_multiply(
-        |x: &IdxTensor| apply_diagonal(x, &diagonal),
-        exponent / result.time_splits as f64,
-        &initial,
-        &HermitianKrylovExpmOptions {
-            max_time_splits: 1,
-            ..options.clone()
-        },
-    )
-    .unwrap();
-    assert_eq!(calls, options.max_iter + result.matvecs - first.matvecs);
-
-    let actual = result.output.to_vec::<Complex64>().unwrap();
-    let error = actual
-        .iter()
-        .zip(&diagonal)
-        .map(|(value, &d)| (*value - initial_entry * (exponent * d).exp()).norm_sqr())
-        .sum::<f64>()
-        .sqrt();
-    assert!(error < 5.0e-10, "relative L2 error: {error:e}");
-}
-
-#[test]
-fn cached_basis_can_extend_after_an_earlier_converged_step() {
-    let index = DynIndex::new_dyn(6);
-    let initial_data = vec![Complex64::new(1.0, 0.0); 6];
-    let initial = make_vector_c64(initial_data.clone(), &index);
-    let diagonal = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
-    let options = HermitianKrylovExpmOptions {
-        max_iter: 6,
-        tol: 1.0e-6,
-        ..HermitianKrylovExpmOptions::default()
-    };
-    let mut calls = 0;
-    let mut apply = |x: &IdxTensor| {
-        calls += 1;
-        scale_vector_c64(x, &diagonal)
-    };
-    let mut workspace = None;
-    let short = hermitian_krylov_expm_multiply_once(
-        &mut apply,
-        Complex64::new(0.0, -0.01),
-        &initial,
-        &options,
-        &mut workspace,
-    )
-    .unwrap()
-    .unwrap();
-    let exponent = Complex64::new(0.0, -0.5);
-    let extended = hermitian_krylov_expm_multiply_once(
-        &mut apply,
-        exponent,
-        &initial,
-        &options,
-        &mut workspace,
-    )
-    .unwrap()
-    .unwrap();
-
-    assert!(extended.iterations > short.iterations);
-    assert_eq!(calls, extended.iterations);
-    let actual = extended.output.to_vec::<Complex64>().unwrap();
-    for (value, &d) in actual.iter().zip(&diagonal) {
-        assert!((*value - (exponent * d).exp()).norm() < 1.0e-10);
-    }
-}
-
-#[test]
-fn exhausted_schedules_reuse_the_initial_basis_and_still_report_error() {
+fn an_unreachable_tolerance_is_an_error() {
     let index = DynIndex::new_dyn(3);
     let initial = make_vector_c64(vec![Complex64::new(1.0, 0.0); 3], &index);
     let diagonal = [1.0, 2.0, 3.0];
@@ -200,8 +40,138 @@ fn exhausted_schedules_reuse_the_initial_basis_and_still_report_error() {
     assert_eq!(calls, 1);
 }
 
+fn diagonal_error(
+    output: &IdxTensor,
+    initial: &[f64],
+    diagonal: &[f64],
+    exponent: Complex64,
+) -> f64 {
+    let actual = output.to_vec::<Complex64>().unwrap_or_else(|_| {
+        let real = output.to_vec::<f64>().unwrap();
+        real.iter().map(|&x| Complex64::new(x, 0.0)).collect()
+    });
+    actual
+        .iter()
+        .zip(diagonal.iter().zip(initial))
+        .map(|(value, (&d, &x))| (*value - x * (exponent * d).exp()).norm_sqr())
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// Evolve under a diagonal operator; check that no application is discarded and
+/// that the reported estimate covers the error of all substeps together.
+fn check_substeps(
+    initial: &[f64],
+    diagonal: &[f64],
+    exponent: Complex64,
+    options: &HermitianKrylovExpmOptions,
+) -> HermitianKrylovExpmResult<IdxTensor> {
+    let index = DynIndex::new_dyn(diagonal.len());
+    let start = IdxTensor::from_dense(vec![index], initial.to_vec()).unwrap();
+    let mut calls = 0;
+    let result = hermitian_krylov_expm_multiply(
+        |x: &IdxTensor| {
+            calls += 1;
+            apply_diagonal(x, diagonal)
+        },
+        exponent,
+        &start,
+        options,
+    )
+    .unwrap();
+    assert!(result.converged);
+    assert!(
+        result.time_splits > 1,
+        "the case must need several substeps"
+    );
+    assert_eq!(calls, result.matvecs, "no application may be discarded");
+    assert_eq!(result.iterations, result.matvecs);
+    let error = diagonal_error(&result.output, initial, diagonal, exponent);
+    let size = start.norm().unwrap().max(result.output.norm().unwrap());
+    assert!(
+        error <= result.error_estimate + 2.0e-13 * size,
+        "exponent={exponent}: error {error:e} exceeds estimate {:e}",
+        result.error_estimate
+    );
+    result
+}
+
+fn uniform_levels(size: usize, width: f64) -> (Vec<f64>, Vec<f64>) {
+    let entry = 1.0 / (size as f64).sqrt();
+    let diagonal = (0..size)
+        .map(|i| -width * i as f64 / (size - 1) as f64)
+        .collect();
+    (vec![entry; size], diagonal)
+}
+
 #[test]
-fn retries_after_later_substep_fails_reuse_only_the_initial_state() {
+fn the_error_of_all_substeps_together_stays_within_tol() {
+    let (initial, diagonal) = uniform_levels(256, 200.0);
+    for exponent in [
+        Complex64::new(0.0, -1.0),
+        Complex64::new(1.0, 0.0),
+        Complex64::new(3.0, -0.5),
+    ] {
+        for tol in [1.0e-4, 1.0e-8, 1.0e-11] {
+            let options = HermitianKrylovExpmOptions {
+                max_iter: 16,
+                tol,
+                ..Default::default()
+            };
+            let result = check_substeps(&initial, &diagonal, exponent, &options);
+            assert!(
+                result.error_estimate <= tol * (1.0 + 1.0e-12),
+                "exponent={exponent} tol={tol:e}: {:e}",
+                result.error_estimate
+            );
+        }
+    }
+}
+
+#[test]
+fn the_estimate_includes_growth_of_earlier_errors() {
+    let (initial, diagonal) = uniform_levels(64, 60.0);
+    let options = HermitianKrylovExpmOptions {
+        max_iter: 12,
+        tol: 1.0e-8,
+        ..Default::default()
+    };
+    // The largest eigenvalue of `exponent * A` is 60.
+    let result = check_substeps(&initial, &diagonal, Complex64::new(-1.0, 0.0), &options);
+    let relative = result.error_estimate / result.output.norm().unwrap();
+    assert!(relative <= 1.0e-7, "relative estimate {relative:e}");
+}
+
+#[test]
+fn a_long_damped_step_takes_growing_substeps() {
+    // Levels like those of a diffusion operator: the fast modes limit the first
+    // substep only, because they have decayed after it.
+    let (initial, levels) = uniform_levels(256, 1.0);
+    let diagonal: Vec<f64> = levels.iter().map(|x| -x * x).collect();
+    let options = HermitianKrylovExpmOptions {
+        tol: 1.0e-10,
+        ..Default::default()
+    };
+    let exponent = Complex64::new(2000.0, 0.0);
+    let result = check_substeps(&initial, &diagonal, exponent, &options);
+    // Twice as many equal substeps would still fail in the first one.
+    let equal = 2 * result.time_splits;
+    let start = IdxTensor::from_dense(vec![DynIndex::new_dyn(256)], initial).unwrap();
+    let first = hermitian_krylov_expm_multiply(
+        |x: &IdxTensor| apply_diagonal(x, &diagonal),
+        exponent / equal as f64,
+        &start,
+        &HermitianKrylovExpmOptions {
+            max_time_splits: 1,
+            tol: options.tol / equal as f64,
+            ..options.clone()
+        },
+    );
+    assert!(first.is_err(), "{} substeps", result.time_splits);
+}
+
+#[test]
+fn a_later_substep_that_is_harder_than_the_first_converges() {
     let diagonal = [
         -3.667565872423426,
         -2.641996514267295,
@@ -222,82 +192,12 @@ fn retries_after_later_substep_fails_reuse_only_the_initial_state() {
         0.0002388507902176921,
         4.712684175467358e-6,
     ];
-    let index = DynIndex::new_dyn(diagonal.len());
-    let initial = make_vector_c64(
-        initial_data
-            .iter()
-            .map(|&x| Complex64::new(x, 0.0))
-            .collect(),
-        &index,
-    );
-    let exponent = Complex64::new(0.9634589438846537, -1.5921113234781263);
     let options = HermitianKrylovExpmOptions {
         max_iter: 4,
-        max_time_splits: 4,
+        max_time_splits: 8,
         tol: 7.0e-4,
-        ..HermitianKrylovExpmOptions::default()
+        ..Default::default()
     };
-    let single_step = HermitianKrylovExpmOptions {
-        max_time_splits: 1,
-        ..options.clone()
-    };
-    let first_half = hermitian_krylov_expm_multiply(
-        |x: &IdxTensor| scale_vector_c64(x, &diagonal),
-        exponent / 2.0,
-        &initial,
-        &single_step,
-    )
-    .unwrap();
-    let second_half = hermitian_krylov_expm_multiply(
-        |x: &IdxTensor| scale_vector_c64(x, &diagonal),
-        exponent / 2.0,
-        &first_half.output,
-        &single_step,
-    );
-    assert!(second_half.is_err(), "the second half must force a retry");
-
-    let mut calls = 0;
-    let result = hermitian_krylov_expm_multiply(
-        |x: &IdxTensor| {
-            calls += 1;
-            scale_vector_c64(x, &diagonal)
-        },
-        exponent,
-        &initial,
-        &options,
-    )
-    .unwrap();
-    assert_eq!(result.time_splits, 4);
-    // Four calls for the original basis, four for the rejected second half,
-    // and the remaining three accepted quarter steps (four calls each). The
-    // first quarter step accepts three of the four original columns.
-    assert_eq!(result.matvecs, 15);
-    assert_eq!(calls, 20);
-
-    let mut replayed = initial;
-    let mut replayed_matvecs = 0;
-    let mut replayed_error = 0.0_f64;
-    for _ in 0..result.time_splits {
-        let step = hermitian_krylov_expm_multiply(
-            |x: &IdxTensor| scale_vector_c64(x, &diagonal),
-            exponent / result.time_splits as f64,
-            &replayed,
-            &single_step,
-        )
-        .unwrap();
-        replayed = step.output;
-        replayed_matvecs += step.matvecs;
-        replayed_error = replayed_error.max(step.error_estimate);
-    }
-    let actual = result.output.to_vec::<Complex64>().unwrap();
-    assert_eq!(actual, replayed.to_vec::<Complex64>().unwrap());
-    assert_eq!(result.matvecs, replayed_matvecs);
-    assert_eq!(result.error_estimate, replayed_error);
-    let error = actual
-        .iter()
-        .zip(diagonal.iter().zip(initial_data))
-        .map(|(value, (&d, x))| (*value - x * (exponent * d).exp()).norm_sqr())
-        .sum::<f64>()
-        .sqrt();
-    assert!(error < 0.002, "absolute L2 error: {error:e}");
+    let exponent = Complex64::new(0.9634589438846537, -1.5921113234781263);
+    check_substeps(&initial_data, &diagonal, exponent, &options);
 }

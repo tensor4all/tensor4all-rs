@@ -83,53 +83,219 @@ const MAX_EXTRA_TAYLOR_TERMS: usize = 40;
 const MAX_PANELS: usize = 4096;
 
 /// Spectral form of `T`, from which `exp(s z T) e_1` is cheap for every `s`.
-pub(super) struct ProjectedExponential {
+pub(super) struct ProjectedExponential<'a> {
     eigenvalues: Vec<f64>,
-    /// Conjugated first row of the eigenvector matrix.
-    first_row: Vec<Complex64>,
-    eigenvectors: Matrix<Complex64>,
-    /// Diagonal of `T`.
-    diagonal: Vec<f64>,
-    /// Moduli of the subdiagonal of `T`; their phases do not affect `|c_k|`.
-    subdiagonal: Vec<f64>,
+    eigenvectors: Matrix<f64>,
+    diagonal: &'a [f64],
+    subdiagonal: &'a [f64],
 }
 
-impl ProjectedExponential {
-    /// Decompose a Hermitian Krylov projection, which is tridiagonal up to
-    /// rounding.
+/// Check that column `col` of a Hermitian Krylov projection is the conjugate of
+/// row `col`, and return `T[col, col]` and, unless `col` is zero,
+/// `T[col, col - 1]`.
+///
+/// `column` holds the projections of `A v_col` onto the first `col + 1` basis
+/// vectors and `previous_residual` the norm `T[col, col - 1]` found one step
+/// earlier. The rest of row `col` vanishes by construction, so entries of
+/// `column` further from the diagonal must vanish as well.
+pub(super) fn tridiagonal_entries(
+    column: &[Complex64],
+    previous_residual: f64,
+    hermitian_tol: f64,
+) -> Result<(f64, f64), HermitianEigenError> {
+    let col = column.len() - 1;
+    for (row, &value) in column.iter().enumerate() {
+        let mirrored = if row == col {
+            value.conj()
+        } else if row + 1 == col {
+            Complex64::new(previous_residual, 0.0)
+        } else {
+            Complex64::new(0.0, 0.0)
+        };
+        let difference = (value - mirrored).norm();
+        let tolerance = hermitian_tol * value.norm().max(mirrored.norm()).max(1.0);
+        if difference > tolerance {
+            return Err(HermitianEigenError::NonHermitian {
+                row,
+                col,
+                difference,
+                tolerance,
+            });
+        }
+    }
+    let coupling = if col == 0 {
+        0.0
+    } else {
+        0.5 * (column[col - 1].re + previous_residual)
+    };
+    Ok((column[col].re, coupling))
+}
+
+/// Part of a requested step that one Krylov space can take.
+pub(super) struct AcceptedStep {
+    /// Fraction of the requested exponent, in `(0, 1]`.
+    pub(super) fraction: f64,
+    /// `exp(fraction * exponent * T) e_1`.
+    pub(super) coefficients: Vec<Complex64>,
+    /// Error estimate of this step alone.
+    pub(super) error: f64,
+}
+
+/// Evaluations of the error estimate spent on finding a shorter step.
+const MAX_STEP_SEARCHES: usize = 64;
+
+/// The search stops at an estimate within this factor of the allowed error.
+/// The estimate grows with a high power of the step, so the step is then
+/// already close to the longest one.
+const STEP_SEARCH_SLACK: f64 = 0.1;
+
+impl<'a> ProjectedExponential<'a> {
+    /// Decompose the real symmetric tridiagonal projection `T`.
     pub(super) fn new(
-        projected: &Matrix<Complex64>,
-        hermitian_tol: f64,
+        diagonal: &'a [f64],
+        subdiagonal: &'a [f64],
     ) -> Result<Self, HermitianEigenError> {
-        let decomposition = hermitian_eigendecomposition(projected, hermitian_tol)?;
-        let eigenvectors = decomposition.eigenvectors;
-        let first_row = (0..eigenvectors.ncols())
-            .map(|col| eigenvectors[[0, col]].conj())
-            .collect();
+        let dim = diagonal.len();
+        let mut matrix = Matrix::zeros(dim, dim);
+        for (row, &value) in diagonal.iter().enumerate() {
+            matrix[[row, row]] = value;
+        }
+        for (col, &value) in subdiagonal.iter().enumerate() {
+            matrix[[col + 1, col]] = value;
+            matrix[[col, col + 1]] = value;
+        }
+        let decomposition = hermitian_eigendecomposition(&matrix, 0.0)?;
         Ok(Self {
             eigenvalues: decomposition.eigenvalues,
-            first_row,
-            eigenvectors,
-            diagonal: (0..projected.nrows())
-                .map(|row| projected[[row, row]].re)
-                .collect(),
-            subdiagonal: (1..projected.nrows())
-                .map(|row| projected[[row, row - 1]].norm())
-                .collect(),
+            eigenvectors: decomposition.eigenvectors,
+            diagonal,
+            subdiagonal,
         })
     }
 
     /// `exp(exponent * T) e_1`. Entries are not finite when it overflows.
     pub(super) fn first_column(&self, exponent: Complex64) -> Vec<Complex64> {
         let mut column = vec![Complex64::new(0.0, 0.0); self.eigenvalues.len()];
-        for (col, (&eigenvalue, &first)) in self.eigenvalues.iter().zip(&self.first_row).enumerate()
-        {
-            let phase = (exponent * eigenvalue).exp();
+        for (col, &eigenvalue) in self.eigenvalues.iter().enumerate() {
+            let weight = (exponent * eigenvalue).exp() * self.eigenvectors[[0, col]];
             for (row, value) in column.iter_mut().enumerate() {
-                *value += self.eigenvectors[[row, col]] * phase * first;
+                *value += weight * self.eigenvectors[[row, col]];
             }
         }
         column
+    }
+
+    /// Largest exponent `mu` of the estimate for the step `exp(exponent * A)`:
+    /// errors made before the step grow by at most about `exp(mu)` in it.
+    pub(super) fn growth(&self, exponent: Complex64) -> f64 {
+        self.eigenvalues
+            .iter()
+            .fold(0.0, |max: f64, &value| max.max(exponent.re * value))
+    }
+
+    /// The step `fraction * exponent`, if it is representable and its error
+    /// estimate is at most `fraction * allowed`.
+    fn try_step(
+        &self,
+        exponent: Complex64,
+        fraction: f64,
+        residual_norm: f64,
+        initial_norm: f64,
+        allowed: f64,
+    ) -> Option<AcceptedStep> {
+        let step = exponent * fraction;
+        let limit = allowed * fraction;
+        let error = if residual_norm == 0.0 {
+            0.0
+        } else {
+            self.step_error(step, residual_norm, initial_norm, limit)
+        };
+        if error.is_nan() || error > limit {
+            return None;
+        }
+        // An overflowing exponential must not be accepted, not even in an
+        // invariant subspace; a shorter step may still represent it.
+        let coefficients = self.first_column(step);
+        if !coefficients
+            .iter()
+            .all(|value| (value * initial_norm).is_finite())
+        {
+            return None;
+        }
+        Some(AcceptedStep {
+            fraction,
+            coefficients,
+            error,
+        })
+    }
+
+    /// The whole step `exponent`, if its error estimate is at most `allowed`.
+    /// `residual_norm` is zero for an invariant subspace.
+    pub(super) fn full_step(
+        &self,
+        exponent: Complex64,
+        residual_norm: f64,
+        initial_norm: f64,
+        allowed: f64,
+    ) -> Option<AcceptedStep> {
+        self.try_step(exponent, 1.0, residual_norm, initial_norm, allowed)
+    }
+
+    /// Nearly the longest part of a rejected step `exponent` whose estimate is
+    /// at most its share of `allowed`, or `None` if no usable part exists.
+    ///
+    /// The estimate increases with the step, for short steps like its `k`-th
+    /// power with `k` the dimension of `T`, so the search brackets the limit.
+    pub(super) fn longest_step(
+        &self,
+        exponent: Complex64,
+        residual_norm: f64,
+        initial_norm: f64,
+        allowed: f64,
+    ) -> Option<AcceptedStep> {
+        // Only an invariant subspace can meet a zero limit.
+        if allowed == 0.0 && residual_norm > 0.0 {
+            return None;
+        }
+        let order = self.eigenvalues.len() as f64;
+        let mut rejected = 1.0_f64;
+        let mut accepted: Option<AcceptedStep> = None;
+        let mut candidate = 0.5_f64;
+        for _ in 0..MAX_STEP_SEARCHES {
+            let next =
+                match self.try_step(exponent, candidate, residual_norm, initial_norm, allowed) {
+                    Some(step) => {
+                        let (lower, ratio) =
+                            (step.fraction, step.error / (allowed * step.fraction));
+                        accepted = Some(step);
+                        if ratio >= STEP_SEARCH_SLACK {
+                            break;
+                        }
+                        // Aim inside the slack with the short-step power law.
+                        let predicted = lower * (0.3 / ratio).powf(1.0 / order);
+                        if predicted > lower && predicted < rejected {
+                            predicted
+                        } else {
+                            (lower * rejected).sqrt()
+                        }
+                    }
+                    None => {
+                        rejected = candidate;
+                        match &accepted {
+                            Some(step) => (step.fraction * rejected).sqrt(),
+                            None => 0.5 * rejected,
+                        }
+                    }
+                };
+            if accepted
+                .as_ref()
+                .is_some_and(|step| step.fraction > 0.95 * rejected)
+            {
+                break;
+            }
+            candidate = next;
+        }
+        accepted
     }
 
     /// Estimate the error of the whole step `exp(exponent * A) * x`; see the
@@ -234,7 +400,7 @@ impl ProjectedExponential {
                 std::mem::swap(&mut term, &mut next);
                 for (value, increment) in state.iter_mut().zip(&term) {
                     *value += increment;
-                    settled &= increment.norm() <= f64::EPSILON * value.norm();
+                    settled &= increment.l1_norm() <= 0.5 * f64::EPSILON * value.l1_norm();
                 }
                 series.push(term[dim - 1]);
                 if settled {
@@ -269,15 +435,17 @@ impl ProjectedExponential {
     ) -> f64 {
         // Every rate has a non-positive real part: no term can overflow.
         let last = self.eigenvalues.len() - 1;
-        let terms: Vec<(Complex64, Complex64)> = self
+        let terms: Vec<(f64, Complex64)> = self
             .eigenvalues
             .iter()
-            .zip(&self.first_row)
             .enumerate()
-            .map(|(col, (&value, &first))| {
+            .map(|(col, &value)| {
                 let rate =
                     Complex64::new(exponent.re * value - growth, exponent.im * (value - center));
-                (self.eigenvectors[[last, col]] * first, rate)
+                (
+                    self.eigenvectors[[last, col]] * self.eigenvectors[[0, col]],
+                    rate,
+                )
             })
             .collect();
         let damping = terms
@@ -286,7 +454,7 @@ impl ProjectedExponential {
         let integrand = |s: f64| {
             terms
                 .iter()
-                .map(|(weight, rate)| weight * (rate * s).exp())
+                .map(|(weight, rate)| (rate * s).exp() * weight)
                 .sum::<Complex64>()
                 .norm()
         };
