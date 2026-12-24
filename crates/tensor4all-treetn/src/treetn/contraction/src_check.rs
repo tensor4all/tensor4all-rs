@@ -386,16 +386,13 @@ impl Precision {
 /// compact operands are measured like dense ones.
 fn exponent_range<T: TensorLike>(tensor: &T, ops: &impl SrcOps<T>) -> Result<Option<(i32, i32)>> {
     let not_finite = || anyhow::anyhow!("SRC error check: the computed image norm is not finite");
-    let mut largest = tensor.maxabs()?;
+    let (mut largest, mut smallest) = ops.magnitude_range(tensor)?;
     let mut offset = 0;
-    let halved;
-    let mut measured = tensor;
     if largest.is_infinite() {
         // A complex entry with finite parts can have a modulus above
         // `f64::MAX`. Read the range from `tensor / 2`, which is only inspected.
-        halved = scale_tensor_by_pow2(tensor, -1, ops)?;
-        measured = &halved;
-        largest = measured.maxabs()?;
+        let halved = scale_tensor_by_pow2(tensor, -1, ops)?;
+        (largest, smallest) = ops.magnitude_range(&halved)?;
         offset = 1;
     }
     if !largest.is_finite() {
@@ -404,8 +401,7 @@ fn exponent_range<T: TensorLike>(tensor: &T, ops: &impl SrcOps<T>) -> Result<Opt
     if largest == 0.0 {
         return Ok(None);
     }
-    let smallest = measured
-        .min_nonzero_abs()?
+    let smallest = smallest
         .ok_or_else(|| anyhow::anyhow!("SRC error check: a nonzero tensor has no nonzero entry"))?;
     Ok(Some((
         binary_exponent(smallest) + offset,
@@ -458,12 +454,9 @@ fn scale_exactly<T: TensorLike>(tensor: &T, exp: i32, ops: &impl SrcOps<T>) -> R
     let scaled = scale_tensor_by_pow2(tensor, exp, ops)?;
     if exp < 0 && tensor.is_complex() {
         let restored = scale_tensor_by_pow2(&scaled, -exp, ops)?;
-        let difference = restored.axpby(
-            AnyScalar::new_real(1.0),
-            tensor,
-            AnyScalar::new_real(-1.0),
-        )?;
-        if difference.maxabs()? != 0.0 {
+        let difference =
+            restored.axpby(AnyScalar::new_real(1.0), tensor, AnyScalar::new_real(-1.0))?;
+        if ops.magnitude_range(&difference)?.0 != 0.0 {
             return Err(unrepresentable_range());
         }
     }

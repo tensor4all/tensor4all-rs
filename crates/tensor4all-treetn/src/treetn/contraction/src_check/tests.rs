@@ -414,3 +414,129 @@ fn computed_image_norm_handles_extreme_scales_and_non_finite_guards() {
         "{err:?}"
     );
 }
+
+mod exact_rescaling {
+    use tensor4all_core::legacy::default_cpu_execution_context;
+    use tensor4all_core::{DynIndex, ExecutionContext, IdxTensor, TensorElement};
+    use tensor4all_tensorbackend::explicit::Session;
+    use tensor4all_tensorbackend::CpuEngine;
+
+    use super::super::*;
+    use crate::treetn::contraction::src_probe::ContextSrcOps;
+    use crate::treetn::contraction::SessionViewLeaves;
+
+    type Network = TreeTN<IdxTensor, usize>;
+
+    fn network(tensors: Vec<IdxTensor>) -> Network {
+        let names = (0..tensors.len()).collect();
+        TreeTN::from_tensors(tensors, names).unwrap()
+    }
+
+    fn dense<T: TensorElement>(indices: &[&DynIndex], data: Vec<T>) -> IdxTensor {
+        IdxTensor::from_dense(indices.iter().map(|&i| i.clone()).collect(), data).unwrap()
+    }
+
+    /// The computed image norm on the context and on the session operations.
+    fn on_both_routes(state: &Network, op: &Network) -> [anyhow::Result<f64>; 2] {
+        let limit = SrcImageNorm::DEFAULT_MEMORY_LIMIT;
+        let context = ExecutionContext::Cpu(default_cpu_execution_context().unwrap());
+        let by_context = computed_image_norm(state, op, limit, &ContextSrcOps(&context));
+        let mut engine = CpuEngine::serial();
+        let mut session = Session::new(&mut engine);
+        let by_session =
+            computed_image_norm(state, op, limit, &SessionViewLeaves::new(&mut session));
+        [by_context, by_session].map(|result| result.map(|(norm, _)| norm))
+    }
+
+    fn assert_norm(state: &Network, op: &Network, expected: f64) {
+        for result in on_both_routes(state, op) {
+            assert_eq!(result.unwrap(), expected);
+        }
+    }
+
+    fn assert_refused(state: &Network, op: &Network) {
+        for result in on_both_routes(state, op) {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("SrcImageNorm::Given"), "{message}");
+        }
+    }
+
+    #[test]
+    fn rescaling_keeps_an_entry_far_below_the_largest() {
+        // The operator selects the small entry, so `A x = 2^-600 * 2^600`.
+        let (i, o) = (DynIndex::new_dyn(2), DynIndex::new_dyn(1));
+        let state = network(vec![dense(&[&i], vec![pow2_f64(600), pow2_f64(-600)])]);
+        let op = network(vec![dense(&[&i, &o], vec![0.0, pow2_f64(600)])]);
+        assert_norm(&state, &op, 1.0);
+    }
+
+    #[test]
+    fn a_range_too_wide_for_any_scale_is_refused() {
+        let (i, o) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+        let state = network(vec![dense(&[&i], vec![pow2_f64(600), pow2_f64(-600)])]);
+        let op = network(vec![dense(
+            &[&i, &o],
+            vec![pow2_f64(600), 0.0, 0.0, pow2_f64(-600)],
+        )]);
+        assert_refused(&state, &op);
+
+        // Scaling down would round the small imaginary part of one entry.
+        let (i, o) = (DynIndex::new_dyn(1), DynIndex::new_dyn(1));
+        let value = num_complex::Complex64::new(pow2_f64(1000), pow2_f64(-1000));
+        let state = network(vec![dense(&[&i], vec![value])]);
+        let op = network(vec![dense(&[&i, &o], vec![pow2_f64(100)])]);
+        assert_refused(&state, &op);
+    }
+
+    /// Two sites whose local factors are `2^exps[0]` and `2^exps[1]`, in `T`.
+    fn scalar_pair<T: TensorElement + Copy>(values: [T; 2]) -> (Network, Network) {
+        let [s0, s1, o0, o1, sb, ob] = [(); 6].map(|_| DynIndex::new_dyn(1));
+        let state = network(vec![
+            dense(&[&s0, &sb], vec![values[0]]),
+            dense(&[&sb, &s1], vec![values[1]]),
+        ]);
+        let op = network(vec![
+            dense(&[&s0, &o0, &ob], vec![values[0]]),
+            dense(&[&ob, &s1, &o1], vec![values[1]]),
+        ]);
+        (state, op)
+    }
+
+    #[test]
+    fn mirrored_sites_neither_overflow_nor_underflow() {
+        for values in [
+            [pow2_f64(600), pow2_f64(-600)],
+            [pow2_f64(-600), pow2_f64(600)],
+        ] {
+            let (state, op) = scalar_pair(values);
+            assert_norm(&state, &op, 1.0);
+        }
+        for values in [
+            [2.0_f32.powi(100), 2.0_f32.powi(-100)],
+            [2.0_f32.powi(-100), 2.0_f32.powi(100)],
+        ] {
+            let (state, op) = scalar_pair(values);
+            assert_norm(&state, &op, 1.0);
+        }
+    }
+
+    #[test]
+    fn a_compact_diagonal_operand_is_rescaled_not_contracted_unchanged() {
+        let [s0, o0, sb] = [(); 3].map(|_| DynIndex::new_dyn(1));
+        let [s1, o1, ob] = [(); 3].map(|_| DynIndex::new_dyn(2));
+        // Leaf: `16 * 2^1022` overflows; the root factor `2^-1026` brings the
+        // exact image norm back to 1.
+        let state = network(vec![
+            dense(&[&s0, &sb], vec![pow2_f64(-513) * pow2_f64(-513)]),
+            dense(&[&sb, &s1], vec![16.0, 16.0]),
+        ]);
+        let diagonal = IdxTensor::from_diag(
+            vec![s1.clone(), o1.clone(), ob.clone()],
+            vec![pow2_f64(1022), pow2_f64(1022)],
+        )
+        .unwrap();
+        assert!(diagonal.is_diag());
+        let op = network(vec![dense(&[&s0, &o0, &ob], vec![1.0, 0.0]), diagonal]);
+        assert_norm(&state, &op, 1.0);
+    }
+}

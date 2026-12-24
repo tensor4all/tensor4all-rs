@@ -1189,6 +1189,50 @@ pub trait TensorVectorSpace: TensorErrorType {
         Err(anyhow::anyhow!("context-scoped norm is not supported for this tensor type").into())
     }
 
+    /// [`maxabs`](Self::maxabs) and [`min_nonzero_abs`](Self::min_nonzero_abs)
+    /// in a caller-owned execution context.
+    ///
+    /// Context-scoped counterpart of those two reads: a CPU context reads the
+    /// host entries, and a CUDA context downloads them explicitly first.
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The execution context that owns the tensor.
+    ///
+    /// # Returns
+    ///
+    /// The largest modulus, and the smallest nonzero modulus (`None` for a zero
+    /// tensor).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` with an unsupported-operation failure for tensor
+    /// types without element-wise access; other failures report a tensor
+    /// outside the context, a NaN entry, or a failed download.
+    ///
+    /// # Examples
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use tensor4all_core::legacy::default_cpu_execution_context;
+    /// use tensor4all_core::{DynIndex, ExecutionContext, IdxTensor, TensorVectorSpace};
+    ///
+    /// let context = ExecutionContext::Cpu(default_cpu_execution_context()?);
+    /// let index = DynIndex::new_dyn(3);
+    /// let tensor = IdxTensor::from_dense_in(&context, vec![index], vec![-3.0_f64, 0.0, 0.5])?;
+    /// assert_eq!(tensor.magnitude_range_in(&context)?, (3.0, Some(0.5)));
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn magnitude_range_in(
+        &self,
+        _context: &tensor4all_tensorbackend::ExecutionContext,
+    ) -> std::result::Result<(f64, Option<f64>), Self::Error> {
+        Err(
+            anyhow::anyhow!("context-scoped magnitude range is not supported for this tensor type")
+                .into(),
+        )
+    }
+
     /// Compute the maximum absolute value of all tensor elements.
     ///
     /// # Errors

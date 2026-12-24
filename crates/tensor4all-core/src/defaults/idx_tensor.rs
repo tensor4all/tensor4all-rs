@@ -7238,6 +7238,24 @@ impl TensorVectorSpace for IdxTensor {
         IdxTensor::norm_in(self, context)
     }
 
+    fn magnitude_range_in(
+        &self,
+        context: &ExecutionContext,
+    ) -> std::result::Result<(f64, Option<f64>), Self::Error> {
+        self.validate_context(context)?;
+        #[cfg(feature = "tenferro-cuda")]
+        if let ExecutionContext::Cuda(cuda) = context {
+            let host = self.download(cuda).map_err(|error| {
+                IdxTensorError::operation(
+                    "context-scoped magnitude range",
+                    anyhow::Error::new(error),
+                )
+            })?;
+            return Ok((host.maxabs()?, host.min_nonzero_abs()?));
+        }
+        Ok((self.maxabs()?, self.min_nonzero_abs()?))
+    }
+
     fn inner_product(&self, other: &Self) -> std::result::Result<crate::AnyScalar, Self::Error> {
         IdxTensor::inner_product(self, other)
     }

@@ -651,3 +651,38 @@ fn computed_norm_covers_the_structured_identities_of_a_partial_operator() {
         }
     }
 }
+
+/// Run the computed check through the default and the session route, and
+/// compare the dense result with `expected`.
+fn assert_computed_check_passes(state: &Network, op: &Network, expected: &[f64]) {
+    let src = SrcOptions::fixed().with_error_check(SrcErrorCheck::computed(1.0e-6));
+    let default = contract(state, op, &0, options(src.clone(), 1)).unwrap();
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let on_session = contract_on_session(state, op, &0, options(src, 1), &mut session).unwrap();
+    for result in [default, on_session] {
+        assert_eq!(
+            result.to_dense().unwrap().to_vec::<f64>().unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn computed_check_keeps_an_entry_that_rescaling_would_erase() {
+    let (i, o) = (DynIndex::new_dyn(2), DynIndex::new_dyn(1));
+    let state = Network::from_tensors(
+        vec![
+            IdxTensor::from_dense(vec![i.clone()], vec![2.0_f64.powi(600), 2.0_f64.powi(-600)])
+                .unwrap(),
+        ],
+        vec![0],
+    )
+    .unwrap();
+    let op = Network::from_tensors(
+        vec![IdxTensor::from_dense(vec![i, o], vec![0.0, 2.0_f64.powi(600)]).unwrap()],
+        vec![0],
+    )
+    .unwrap();
+    assert_computed_check_passes(&state, &op, &[1.0]);
+}

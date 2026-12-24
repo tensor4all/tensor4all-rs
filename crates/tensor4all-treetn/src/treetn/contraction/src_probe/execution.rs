@@ -96,6 +96,11 @@ pub(in crate::treetn::contraction) trait SrcOps<T: TensorLike> {
         Ok(right.src_error_estimate()?)
     }
 
+    /// The largest and the smallest nonzero entry modulus.
+    fn magnitude_range(&self, tensor: &T) -> Result<(f64, Option<f64>)> {
+        Ok((tensor.maxabs()?, tensor.min_nonzero_abs()?))
+    }
+
     /// Frobenius norm.
     fn norm(&self, tensor: &T) -> Result<f64> {
         Ok(tensor.norm()?)
@@ -182,6 +187,10 @@ impl<T: TensorLike> SrcOps<T> for ContextSrcOps<'_> {
 
     fn norm(&self, tensor: &T) -> Result<f64> {
         Ok(tensor.norm_in(self.0)?)
+    }
+
+    fn magnitude_range(&self, tensor: &T) -> Result<(f64, Option<f64>)> {
+        Ok(tensor.magnitude_range_in(self.0)?)
     }
 }
 
