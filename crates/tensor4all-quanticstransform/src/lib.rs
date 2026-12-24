@@ -134,7 +134,8 @@ pub use layout::{
     quantics_fourier_layout_multiaxis, AxisBit, NodeAxisBits,
 };
 pub use multiaxis_fourier::{
-    quantics_cosine_operator_multiaxis, quantics_fourier_operator_multiaxis,
+    quantics_cosine_operator_multiaxis, quantics_fourier_operator_along_axis,
+    quantics_fourier_operator_multiaxis,
 };
 #[cfg(feature = "partitioned")]
 pub use patched_cosine::{

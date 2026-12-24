@@ -162,7 +162,10 @@ where
                 ops,
             },
             |start, width| {
-                let (prefix, batch_index) = prefixes.request(last - 1, start, width)?;
+                let (prefix, batch_index) =
+                    tensor4all_tensorbackend::explicit::phase("prefix", || {
+                        prefixes.request(last - 1, start, width)
+                    })?;
                 let after_a =
                     contract_retaining_using(&[&prefix, local[last].0], &batch_index, ops)
                         .map_err(|error| {
@@ -180,6 +183,7 @@ where
     };
     caps[last] = Some(last_cap);
     factors[last] = Some(last_factor);
+    tensor4all_tensorbackend::explicit::mark_step(&format!("src {last}"));
 
     for site in (1..last).rev() {
         let right_environment = cap_environment;
@@ -216,7 +220,10 @@ where
                 ops,
             },
             |start, width| {
-                let (stacked, batch_index) = prefixes.request(site - 1, start, width)?;
+                let (stacked, batch_index) =
+                    tensor4all_tensorbackend::explicit::phase("prefix", || {
+                        prefixes.request(site - 1, start, width)
+                    })?;
                 let after_a =
                     contract_retaining_using(&[&stacked, local[site].0], &batch_index, ops)
                         .map_err(|error| {
@@ -241,6 +248,7 @@ where
         caps[site] = Some(cap);
         factors[site] = Some(factor);
         cap_environment = next_environment;
+        tensor4all_tensorbackend::explicit::mark_step(&format!("src {site}"));
     }
 
     let first = contract_site_pair_using(local[0].0, local[0].1, &[&cap_environment], ops)
@@ -249,6 +257,7 @@ where
         check.verify(&first, ops)?;
     }
     factors[0] = Some(first);
+    tensor4all_tensorbackend::explicit::mark_step("src 0");
 
     let mut result = TreeTN::new();
     for (site, node) in chain.iter().enumerate() {
@@ -829,17 +838,19 @@ where
         make_batch,
         ops,
     )?;
-    let factor_conj = ops.conjugate(&factor)?;
-    let environment = if let Some(right_environment) = right_environment {
-        contract_site_pair_using(
-            operands.0,
-            operands.1,
-            &[&factor_conj, right_environment],
-            ops,
-        )
-    } else {
-        contract_site_pair_using(operands.0, operands.1, &[&factor_conj], ops)
-    }
+    let environment = tensor4all_tensorbackend::explicit::phase("projection", || {
+        let factor_conj = ops.conjugate(&factor)?;
+        if let Some(right_environment) = right_environment {
+            contract_site_pair_using(
+                operands.0,
+                operands.1,
+                &[&factor_conj, right_environment],
+                ops,
+            )
+        } else {
+            contract_site_pair_using(operands.0, operands.1, &[&factor_conj], ops)
+        }
+    })
     .map_err(|error| anyhow::anyhow!("contract_src: {label} environment failed: {error}"))?;
     Ok((factor, cap, environment))
 }

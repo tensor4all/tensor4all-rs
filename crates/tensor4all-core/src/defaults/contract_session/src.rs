@@ -6,7 +6,8 @@ use tenferro::{Tensor, TensorRead};
 use tenferro_linalg::{LinalgOps, RankRevealingQrOptions};
 use tenferro_tensor::SliceConfig;
 use tensor4all_tensorbackend::{
-    explicit::Session, Matrix, NativeTensorReadInput, SrcErrorEstimate,
+    explicit::{field_factor, kernel, note_sketch, phase, qr_operations, Session},
+    Matrix, NativeTensorReadInput, SrcErrorEstimate,
 };
 
 use super::{
@@ -158,6 +159,7 @@ fn factorize_src_batch(
         ensure!(finite, "{name} has a NaN or infinite entry");
         Ok(session.reshape(&value, &[rows, columns])?)
     }
+    let old_rank = previous.map_or(0, |previous| previous.rank);
     let rows = left
         .iter()
         .try_fold(1usize, |n, index| n.checked_mul(index.dim()))
@@ -212,6 +214,7 @@ fn factorize_src_batch(
         grow_factors::<f64>(session, factors, &appended)?
     };
     let (rank, width) = (q.shape()[1], right.shape()[1]);
+    note_sketch([rows, old_rank, appended.shape()[1], rank]);
     let cap = DynIndex::new_bond(rank)?;
     let batch = DynIndex::new_link(width)?;
     let indices = with_last(&cap);
@@ -248,7 +251,7 @@ where
     let options = RankRevealingQrOptions::default().rtol(rank_tolerance(rows, width)?);
     let (q, rank) = pivoted_basis(session, block, options)?;
     // Q^H A is the right factor in the original column order.
-    let coefficients = adjoint_product(session, &q, block)?;
+    let coefficients = phase("qr right", || adjoint_product(session, &q, block))?;
     if old_width == 0 {
         return Ok((q, coefficients));
     }
@@ -286,7 +289,7 @@ where
     let threshold =
         scaled_column_norm::<T>(r, tolerance)?.max(scaled_column_norm::<T>(block, tolerance)?);
 
-    let remainder = project_out::<T>(session, &q, block)?;
+    let remainder = phase("qr project", || project_out::<T>(session, &q, block))?;
     let options = RankRevealingQrOptions::default().atol(threshold);
     let (found, found_rank) = pivoted_basis(session, &remainder, options)?;
     // At most `rows - old_rank` directions are left; more can only be rounding.
@@ -295,8 +298,8 @@ where
         q
     } else {
         let found = leading_columns(session, found, new_rank)?;
-        let found = project_out::<T>(session, &q, &found)?;
-        let found = session.qr(&found)?.0;
+        let found = phase("qr project", || project_out::<T>(session, &q, &found))?;
+        let found = phase("qr factor", || session.qr(&found))?.0;
         session.engine().concatenate_read(
             &[TensorRead::from_tensor(&q), TensorRead::from_tensor(&found)],
             1,
@@ -304,7 +307,7 @@ where
     };
 
     let rank = old_rank + new_rank;
-    let coefficients = adjoint_product(session, &q, block)?;
+    let coefficients = phase("qr right", || adjoint_product(session, &q, block))?;
     let mut right = reserve_entries::<T>(rank, width)?;
     for column in r.as_slice::<T>()?.chunks_exact(old_rank) {
         right.extend_from_slice(column);
@@ -356,7 +359,13 @@ fn pivoted_basis(
     matrix: &Tensor,
     options: RankRevealingQrOptions,
 ) -> Result<(Tensor, usize)> {
-    let decomposition = matrix.rank_revealing_qr_with(&options, session.engine())?;
+    let operations =
+        field_factor(matrix.dtype()) * qr_operations(matrix.shape()[0], matrix.shape()[1]);
+    let decomposition = phase("qr factor", || {
+        kernel(1, operations, || {
+            matrix.rank_revealing_qr_with(&options, session.engine())
+        })
+    })?;
     let [rank] = decomposition.rank.as_slice::<i64>()? else {
         anyhow::bail!("SRC RRQR did not return one rank value");
     };
@@ -472,10 +481,12 @@ pub fn src_error_estimate_on_session(
     {
         let values = dense_values_on_session::<T>(session, factor, factor.indices())?;
         let matrix = Matrix::from_col_major_vec(rows, cols, values);
-        Ok(tensor4all_tensorbackend::src_error_estimate_general_in(
-            session.engine(),
-            &matrix,
-        )?)
+        // LU and a solve with as many right-hand sides as rows.
+        let field = if factor.is_c64() { 4.0 } else { 1.0 };
+        let operations = field * (8.0 / 3.0) * (rows as f64).powi(3);
+        Ok(kernel(3, operations, || {
+            tensor4all_tensorbackend::src_error_estimate_general_in(session.engine(), &matrix)
+        })?)
     }
     let [rows, cols] = factor.indices() else {
         return Err(FactorizeError::ComputationError(anyhow!(
