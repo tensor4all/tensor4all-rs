@@ -2715,7 +2715,8 @@ where
 ///
 /// Returns [`TreeTNOperationError`] when `tn_a`, `tn_b`, and `tn_c` do not share the same
 /// topology, when `tn_c` does not carry the output site indices, or when canonicalizing `tn_c`
-/// at `center` or running the variational sweeps fails.
+/// at `center` or running the variational sweeps fails. A `center` node that does not exist in
+/// the graph is rejected with [`TreeTNOperationError`], even when `options.nfullsweeps == 0`.
 ///
 /// # Examples
 ///
