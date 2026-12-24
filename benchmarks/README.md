@@ -149,10 +149,18 @@ taskset -c 0-4 python3 scripts/run-sum-benchmark.py --audit-only \
 ```
 
 It checks the process and affinity visibility, the idle load of the protected
-CPUs, and their frequency and clock policy over `--idle-seconds`. It prints
+CPUs over `--idle-seconds`, and the clock policy. It then keeps the measured CPU
+busy for `--prime-seconds` and checks its frequency under that load. It prints
 every thread that may run on a protected CPU, writes `audit.json`, and exits
-with 0 (`AUDIT_OK`) or 2. The protected CPUs stay idle during this audit, so a
-frequency change under load shows only in a run with samples, such as `--smoke`.
+with 0 (`AUDIT_OK`) or 2.
+
+**Inside a Slurm job.** Slurm starts a `slurmstepd` for every job step and lets
+its threads run on every CPU. The audit and the runs accept these threads for
+the job in `SLURM_JOB_ID` only: the process must belong to root, be named
+`slurmstepd`, and carry the job id in its title or cgroup. They are marked with
+`slurm_job` in the records and listed in `audit.json` as `accepted_slurm_threads`.
+Every other thread that may run on a protected CPU is still a failure, and time
+that `slurmstepd` spends on a protected CPU still counts as external activity.
 
 The runner builds the locked release example with the benchmark package’s
 `fourier` feature. It records the actual commit, build command, the worker's
@@ -168,10 +176,13 @@ retries a cell. Use host-visible `/proc` without `hidepid` in the initial PID
 namespace; container-only process visibility cannot prove host isolation. The
 default guards require readable, positive `scaling_cur_freq` observations on
 every protected CPU, stable frequency, low protected-core idle activity and
-low timing dispersion. For each protected CPU, the ratio of the highest to
-the lowest frequency across the frozen preflight observation, every sample's
-endpoints and the polls taken while each sample runs (about every 50 ms) must
-stay within `--max-frequency-ratio`. Its default and ceiling is
+low timing dispersion. The frequency is compared under load only, because an
+idle CPU may report its lowest clock: a poll (about every 50 ms while a sample
+runs) counts if the measured CPU was at least 90% busy since the previous one.
+The ratio of the highest to the lowest of these frequencies over all samples
+must stay within `--max-frequency-ratio`; a sample without any is invalid. The
+idle readings before and after each sample are recorded, not compared. The
+default and ceiling of the ratio is
 `time-ratio-limit ** -0.5` (1.118 for the 0.8 gate): run time scales at most
 like 1/frequency, so a 1.25x clock gap could by itself produce a 0.8 time
 ratio, while at the ceiling the clock explains at most half of the gate's

@@ -18,7 +18,8 @@ the measured CPU and every SMT sibling from observers. Do not copy CPU numbers
 from another host.
 Where nothing may be compiled on the benchmark host, --build-only builds on
 another machine and --prebuilt DIR measures that binary without calling Cargo.
---audit-only runs the host checks alone, without a build or samples.
+--audit-only runs the host checks alone, without a build or samples. Inside a
+Slurm job, the slurmstepd threads of that job may run on the protected CPUs.
 --smoke checks plumbing only. --prepare-only records build/preflight without
 measurements. Neither can PASS. --analyze DIR checks saved records without
 building, host preflight, or Linux; it never changes the frozen protocol/raw data.
@@ -35,6 +36,7 @@ import os
 from pathlib import Path
 import platform
 import random
+import re
 import shutil
 import signal
 import statistics
@@ -235,13 +237,43 @@ def status_affinity(path):
     raise ValueError(f"cannot verify affinity: {path}")
 
 
+def slurm_job_id():
+    """The Slurm job this runner belongs to, or None."""
+    job = os.environ.get("SLURM_JOB_ID", "")
+    return job if job.isdigit() else None
+
+
+def is_slurm_step_daemon(folder, command, job):
+    """Whether this process is a `slurmstepd` of Slurm job `job`.
+
+    Slurm starts one for every step of a job and lets it run on every CPU. The
+    title alone proves nothing, so the real user must be root, and the job must
+    be named by the title (`slurmstepd: [<job>.<step>]`) or by the cgroup.
+    """
+    title = os.fsdecode(command.replace(b"\0", b" ")).strip()
+    name = re.match(r"(?:\S*/)?slurmstepd(?::| |$)", title)
+    if job is None or not name:
+        return False
+    uid = next((line.split()[1] for line in (folder / "status").read_text().splitlines()
+                if line.startswith("Uid:")), None)
+    if uid != "0":
+        return False
+    titled = re.match(r"\s*\[(\d+)[.\]]", title[name.end():])
+    if titled:
+        return titled[1] == job
+    return f"job_{job}" in re.split(r"[/\n]", (folder / "cgroup").read_text())
+
+
 def audit_affinities(proc, observers, protected, worker_pid=None, worker_cpu=None, failures=None):
     """Affinity of every visible userspace thread.
 
     A thread that can run on a protected CPU raises, unless the caller passes a
-    `failures` list to collect all of them.
+    `failures` list to collect all of them. The `slurmstepd` threads of the
+    runner's own Slurm job are accepted and marked with `slurm_job`; what they
+    do on a protected CPU still counts as external activity.
     """
     observations = []
+    job = slurm_job_id()
     for folder in sorted(proc.iterdir()):
         if not folder.name.isdigit():
             continue
@@ -253,6 +285,7 @@ def audit_affinities(proc, observers, protected, worker_pid=None, worker_cpu=Non
                 fields = (folder / "stat").read_text().rsplit(") ", 1)[1].split()
                 if fields[0] == "Z" or int(fields[6]) & 0x00200000:
                     continue
+            step_daemon = is_slurm_step_daemon(folder, command, job)
             for task in sorted((folder / "task").iterdir()):
                 try:
                     affinity = status_affinity(task / "status")
@@ -266,15 +299,17 @@ def audit_affinities(proc, observers, protected, worker_pid=None, worker_cpu=Non
                 worker = int(folder.name) == worker_pid
                 if worker and affinity != ({worker_cpu} if worker_cpu is not None else protected):
                     raise ValueError(f"worker thread {task.name} affinity {sorted(affinity)}")
-                if not worker and affinity & protected:
-                    message = f"userspace thread {folder.name}/{task.name} can run on protected CPUs: {sorted(affinity)}"
+                accepted = not worker and step_daemon and bool(affinity & protected)
+                executable = os.fsdecode(command.split(b"\0", 1)[0])
+                if not worker and not accepted and affinity & protected:
+                    message = f"userspace thread {folder.name}/{task.name} ({executable}) can run on protected CPUs: {sorted(affinity)}"
                     if failures is None:
                         raise ValueError(message)
                     failures.append(message)
                 observations.append(dict(pid=int(folder.name), tid=int(task.name),
-                                         executable=os.fsdecode(command.split(b"\0", 1)[0]),
+                                         executable=executable,
                                          command_sha256=hashlib.sha256(command).hexdigest(),
-                                         affinity=sorted(affinity)))
+                                         affinity=sorted(affinity)) | (dict(slurm_job=job) if accepted else {}))
         except (FileNotFoundError, ProcessLookupError):
             if folder.exists():
                 raise ValueError(f"cannot audit process/thread in {folder}")
@@ -290,8 +325,10 @@ def compact_affinity_audit(tasks, worker_pid, cpu, protected):
     return dict(monotonic=time.monotonic(), tasks_sha256=hashlib.sha256(canonical(tasks).encode()).hexdigest(),
                 task_count=len(tasks), worker_thread_count=len(workers),
                 worker_cpus=sorted({core for task in workers for core in task["affinity"]}),
+                slurm_protected_thread_count=sum("slurm_job" in task for task in tasks),
                 other_protected_thread_count=sum(bool(set(task["affinity"]) & protected)
-                                                 for task in tasks if task["pid"] != worker_pid))
+                                                 for task in tasks if task["pid"] != worker_pid
+                                                 and "slurm_job" not in task))
 
 
 def finite(value, name, minimum=0.0, positive=False):
@@ -374,16 +411,9 @@ def ratio_intervals(pools, protocol):
 
 
 def measured_frequency_range(rows, protocol):
-    """[lowest, highest] kHz observed on the measured CPU over these samples, or None."""
+    """[lowest, highest] kHz of the measured CPU while busy in these samples, or None."""
     cpu = str(protocol.get("host", {}).get("measured_cpu"))
-    values = []
-    for row in rows:
-        for endpoint in ("frequency_before", "frequency_after"):
-            try:
-                values.append(float(row[endpoint][cpu]["scaling_cur_freq"]))
-            except (KeyError, TypeError, ValueError):
-                pass
-        values.extend(row.get("frequency_during", {}).get(cpu, []))
+    values = [value for row in rows for value in row.get("frequency_during", {}).get(cpu, [])]
     return [min(values), max(values)] if values else None
 
 
@@ -567,18 +597,54 @@ def frequency_values(snapshot, protected):
     return current
 
 
-def frozen_frequency_bounds(host):
-    """Per-CPU frequency range seeded with the frozen preflight observation.
+# Share of the time between two polls that the measured CPU must be busy for the
+# second poll to count as a frequency under load.
+MIN_BUSY_POLL_FRACTION = 0.9
 
-    Every sample endpoint is folded into this range, so the declared
-    `max_frequency_ratio` applies across all compared arms and to the host
-    observation recorded before sampling.
+
+class BusyFrequency:
+    """Frequency range of the measured CPU over the polls at which it is busy.
+
+    An idle CPU may report its lowest clock even under the `performance`
+    governor, so an idle reading says nothing about the clock of the work.
     """
-    protected = set(host["protected_cpus"])
-    return {core: (value, value) for core, value in frequency_values(host["frequencies"], protected).items()}
+
+    def __init__(self, cpu):
+        self.cpu, self.counters, self.range, self.polls = cpu, None, None, 0
+
+    def poll(self):
+        counters = cpu_counters({self.cpu})[self.cpu]
+        before, self.counters = self.counters, counters
+        if before is None:
+            return
+        try:
+            busy = cpu_busy_fraction(before, counters)
+        except ValueError:
+            # No tick since the last poll, or iowait went backwards.
+            return
+        if busy < MIN_BUSY_POLL_FRACTION:
+            return
+        value = frequency_values(frequencies({self.cpu}), {self.cpu})[str(self.cpu)]
+        low, high = self.range or (value, value)
+        self.range, self.polls = (min(low, value), max(high, value)), self.polls + 1
+
+    def observed(self):
+        """The range as recorded; empty if the CPU was never seen busy."""
+        return {str(self.cpu): list(self.range)} if self.range else {}
+
+
+def frequency_drift(cpu, low, high, limit):
+    if high / low > limit:
+        return [f"frequency drift on measured CPU {cpu}: {low:g}–{high:g} kHz under load exceeds {limit:g}x"]
+    return []
 
 
 def host_noise_failures(record, protocol, frequency_bounds):
+    """Host problems of one sample.
+
+    `frequency_bounds` collects the measured CPU's range under load over the
+    samples, so `max_frequency_ratio` applies across all compared arms.
+    """
     protected = set(protocol["host"]["protected_cpus"])
     cpu = protocol["host"]["measured_cpu"]
     tick = protocol["host"]["clock_ticks_per_second"]
@@ -615,24 +681,19 @@ def host_noise_failures(record, protocol, frequency_bounds):
             failures.append(f"host boost/turbo state changed at {endpoint}: {record[endpoint]} vs {host['boost']}")
     limit = protocol["max_frequency_ratio"]
     finite(limit, "max_frequency_ratio", minimum=1.0)
-    observed = [frequency_values(record[endpoint], protected) for endpoint in ("frequency_before", "frequency_after")]
+    for endpoint in ("frequency_before", "frequency_after"):
+        frequency_values(record[endpoint], protected)
     during = record["frequency_during"]
-    if not isinstance(during, dict) or set(during) != {str(core) for core in protected}:
-        raise ValueError("complete in-sample protected-CPU frequency range required")
-    for core, span in during.items():
-        if not isinstance(span, list) or len(span) != 2:
-            raise ValueError(f"in-sample frequency range for CPU {core} must be [low, high]")
-        for value in span:
-            finite(value, f"CPU {core} in-sample frequency", positive=True)
-        observed.append({core: span[0]})
-        observed.append({core: span[1]})
-    for snapshot in observed:
-        for core, value in snapshot.items():
-            low, high = frequency_bounds.get(core, (value, value))
-            frequency_bounds[core] = (min(low, value), max(high, value))
-    for core, (low, high) in frequency_bounds.items():
-        if high / low > limit:
-            failures.append(f"frequency drift on protected CPU {core}: run range {low:g}–{high:g} kHz exceeds {limit:g}x")
+    if not isinstance(during, dict) or set(during) != {str(cpu)}:
+        raise ValueError("no frequency of the measured CPU observed under load")
+    span = during[str(cpu)]
+    if not isinstance(span, list) or len(span) != 2:
+        raise ValueError(f"in-sample frequency range for CPU {cpu} must be [low, high]")
+    for value in span:
+        finite(value, f"CPU {cpu} in-sample frequency", positive=True)
+    low, high = frequency_bounds.get(cpu, span)
+    frequency_bounds[cpu] = (min(low, *span), max(high, *span))
+    failures += frequency_drift(cpu, *frequency_bounds[cpu], limit)
     return failures
 
 
@@ -689,44 +750,59 @@ def preflight(cpu, observers, toolchain=True, failures=None):
                 proc_mounts=Path("/proc/mounts").read_text(),
                 kernel_command_line=Path("/proc/cmdline").read_text(),
                 frequencies=frequency, boost=boost_state(),
-                toolchain=tool_versions() if toolchain else None)
+                slurm_job_id=slurm_job_id(), toolchain=tool_versions() if toolchain else None)
+
+
+def frequency_under_load(cpu, seconds):
+    """Keep `cpu` busy for `seconds` with a child process and observe its frequency."""
+    loop = "import sys, time\nend = time.monotonic() + float(sys.argv[1])\nwhile time.monotonic() < end: pass"
+    process = subprocess.Popen([sys.executable, "-I", "-c", loop, str(seconds)], stdin=subprocess.DEVNULL,
+                               preexec_fn=lambda: os.sched_setaffinity(0, {cpu}))
+    frequency = BusyFrequency(cpu)
+    try:
+        while process.poll() is None:
+            frequency.poll()
+            time.sleep(0.05)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+    if process.returncode:
+        raise ValueError(f"priming loop on CPU {cpu} failed with exit {process.returncode}")
+    return frequency
 
 
 def audit_host(cpu, observers, protocol):
     """The host checks of a run, without a build or a sample: affinities, idle load, frequency and clock policy.
 
-    The protected CPUs are idle throughout, so this cannot see a frequency
-    change under load.
+    The protected CPUs stay idle for `idle_seconds`. A busy loop then runs on
+    the measured CPU for `prime_seconds`, to observe its frequency under load.
     """
     failures = []
     host = preflight(cpu, observers, toolchain=False, failures=failures)
     protected = set(host["protected_cpus"])
-    bounds = frozen_frequency_bounds(host)
     before = cpu_counters(protected)
-    deadline = time.monotonic() + protocol["idle_seconds"]
-    while True:
-        for core, value in frequency_values(frequencies(protected), protected).items():
-            low, high = bounds[core]
-            bounds[core] = (min(low, value), max(high, value))
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.05)
+    time.sleep(protocol["idle_seconds"])
     after = cpu_counters(protected)
-    final = frequencies(protected)
     idle = {str(core): cpu_busy_fraction(before[core], after[core]) for core in sorted(protected)}
     failures += [f"protected CPU {core} busy fraction {value:g} exceeds {protocol['max_idle_busy_fraction']:g} while idle"
                  for core, value in idle.items() if value > protocol["max_idle_busy_fraction"]]
-    failures += [f"frequency drift on protected CPU {core}: {low:g}–{high:g} kHz exceeds {protocol['max_frequency_ratio']:g}x"
-                 for core, (low, high) in bounds.items() if high / low > protocol["max_frequency_ratio"]]
-    if clock_policy(final) != clock_policy(host["frequencies"]) or boost_state() != host["boost"]:
+    frequency = frequency_under_load(cpu, protocol["prime_seconds"])
+    if frequency.range:
+        failures += frequency_drift(cpu, *frequency.range, protocol["max_frequency_ratio"])
+    else:
+        failures.append(f"no frequency of CPU {cpu} observed under load")
+    if clock_policy(frequencies(protected)) != clock_policy(host["frequencies"]) or boost_state() != host["boost"]:
         failures.append("cpufreq policy or boost state changed during the audit")
     # Threads that appeared since the preflight; the earlier ones are already listed.
     seen = set(failures)
     late = []
-    audit_affinities(Path("/proc"), observers, protected, failures=late)
+    final = audit_affinities(Path("/proc"), observers, protected, failures=late)
     failures += [message for message in late if message not in seen]
-    return dict(schema_version=1, status="AUDIT_FAILED" if failures else "AUDIT_OK", failures=failures, host=host,
-                idle_busy_fraction=idle, frequency_khz={core: list(span) for core, span in bounds.items()},
+    accepted = {(task["pid"], task["tid"]): task for task in [*host["affinity_audit"], *final] if "slurm_job" in task}
+    return dict(schema_version=2, status="AUDIT_FAILED" if failures else "AUDIT_OK", failures=failures, host=host,
+                accepted_slurm_threads=[accepted[key] for key in sorted(accepted)],
+                idle_busy_fraction=idle, frequency_khz=frequency.observed(), busy_polls=frequency.polls,
                 completed_utc=datetime.now(timezone.utc).isoformat())
 
 
@@ -941,13 +1017,10 @@ def observe(binary, config, repetition, index, output, protocol, repo, manifest,
         return record
     counters_before = cpu_counters(protected)
     worker_audits = []
-    during = {}
+    frequency = BusyFrequency(cpu)
 
     def monitor(pid):
-        # The endpoints alone cannot see a clock ramp inside a sample.
-        for core, value in frequency_values(frequencies(protected), protected).items():
-            low, high = during.get(core, (value, value))
-            during[core] = (min(low, value), max(high, value))
+        frequency.poll()
         tasks = audit_affinities(Path("/proc"), observers, protected, worker_pid=pid, worker_cpu=cpu)
         # Audit every task at every poll; repeated full snapshots need not be retained.
         worker_audits.append(compact_affinity_audit(tasks, pid, cpu, protected))
@@ -959,9 +1032,7 @@ def observe(binary, config, repetition, index, output, protocol, repo, manifest,
     record["affinity_audit_after"] = audit_affinities(Path("/proc"), observers, protected)
     record["frequency_after"] = frequencies(protected)
     record["boost_after"] = boost_state()
-    after = frequency_values(record["frequency_after"], protected)
-    # A sample shorter than one poll still has its endpoints as its range.
-    record["frequency_during"] = {core: list(during.get(core, (after[core], after[core]))) for core in sorted(after)}
+    record["frequency_during"] = frequency.observed()
     counters_after = cpu_counters(protected)
     tick = protocol["host"]["clock_ticks_per_second"]
     busy_seconds = {key: sum(right - left for i, (left, right) in enumerate(zip(counters_before[key][:8], counters_after[key][:8]))
@@ -992,6 +1063,8 @@ def verify_saved_host(protocol, records, completion):
     if set(host["runner_affinity"]) != observers:
         raise ValueError("missing runner observer affinity proof")
 
+    job = host.get("slurm_job_id")
+
     def audit(tasks, worker_pid=None):
         if not tasks:
             raise ValueError("missing host affinity audit")
@@ -1002,13 +1075,13 @@ def verify_saved_host(protocol, records, completion):
                 found = True
                 if affinity != {cpu}:
                     raise ValueError("saved worker thread affinity changed")
-            elif affinity & protected:
+            elif affinity & protected and not (job and task.get("slurm_job") == job):
                 raise ValueError("saved userspace thread overlaps protected CPUs")
         return found
 
     audit(host["affinity_audit"])
     audit(completion["final_affinity_audit"])
-    frequency_bounds = frozen_frequency_bounds(host)
+    frequency_bounds = {}
     for record in records:
         if record.get("error"):
             continue
@@ -1119,7 +1192,7 @@ def parser():
                           ("idle-seconds", 0.5), ("timeout-seconds", 900.0)):
         result.add_argument("--" + name, type=float, default=default)
     result.add_argument("--max-frequency-ratio", type=float, default=None,
-                        help="highest/lowest protected-CPU frequency over the run; default and ceiling: "
+                        help="highest/lowest measured-CPU frequency under load over the run; default and ceiling: "
                              "time-ratio-limit ** -0.5")
     return result
 
@@ -1190,6 +1263,8 @@ def main(argv=None):
         if args.audit_only:
             audit = audit_host(args.cpu, observers, protocol)
             write_json(output / "audit.json", audit)
+            for task in audit["accepted_slurm_threads"]:
+                print(f"accepted: thread {task['pid']}/{task['tid']} ({task['executable']}) of this Slurm job")
             print("\n".join([*audit["failures"], audit["status"]]))
             return 2 if audit["failures"] else 0
         (output / "raw").mkdir()
@@ -1206,7 +1281,7 @@ def main(argv=None):
                             provenance=provenance(repo, binary, manifest))
             write_json(output / "protocol.json", protocol)
             frozen_protocol_hash = digest(output / "protocol.json")
-            frequency_bounds = frozen_frequency_bounds(host)
+            frequency_bounds = {}
             with (output / "samples.jsonl").open("x") as samples:
                 if not args.prepare_only:
                     total = len(list(schedule(protocol)))

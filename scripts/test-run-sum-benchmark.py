@@ -151,6 +151,41 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 MODULE.audit_affinities(proc, {0, 1}, {2})
 
+    def test_step_daemons_of_this_slurm_job_are_accepted_and_marked(self):
+        def audit(job="77", uid="0", command=b"slurmstepd: [77.batch]\0", cgroup="0::/system.slice/x\n"):
+            with tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(os.environ, {"SLURM_JOB_ID": job} if job else {}):
+                if not job:
+                    os.environ.pop("SLURM_JOB_ID", None)
+                folder = Path(directory) / "100"
+                for tid in (100, 101):
+                    (folder / "task" / str(tid)).mkdir(parents=True)
+                    (folder / "task" / str(tid) / "status").write_text("Cpus_allowed_list:\t0-2\n")
+                (folder / "cmdline").write_bytes(command)
+                (folder / "status").write_text(f"Name:\tx\nUid:\t{uid}\t1000\t0\t0\n")
+                (folder / "cgroup").write_text(cgroup)
+                failures = []
+                return MODULE.audit_affinities(Path(directory), {0, 1}, {2}, failures=failures), failures
+
+        in_job = "0::/system.slice/slurmstepd.scope/job_77/step_batch/slurm\n"
+        for options in ({}, dict(command=b"slurmstepd: [77.0]"), dict(command=b"slurmstepd: [77.extern]\0\0"),
+                        dict(command=b"/usr/sbin/slurmstepd\0", cgroup=in_job)):
+            with self.subTest(options=options):
+                tasks, failures = audit(**options)
+                self.assertEqual(failures, [])
+                self.assertEqual([task.get("slurm_job") for task in tasks], ["77", "77"])
+                compact = MODULE.compact_affinity_audit(tasks, 999, 2, {2})
+                self.assertEqual((compact["slurm_protected_thread_count"], compact["other_protected_thread_count"]), (2, 0))
+        for options in (dict(job=None), dict(job="78"), dict(job="7"), dict(uid="1000"), dict(command=b"agent\0"),
+                        dict(command=b"slurmstepd-fake\0", cgroup=in_job), dict(command=b"slurmctld\0", cgroup=in_job),
+                        dict(command=b"slurmstepd: [78.batch]\0", cgroup=in_job),
+                        dict(command=b"/usr/sbin/slurmstepd\0"),
+                        dict(command=b"/usr/sbin/slurmstepd\0", cgroup=in_job.replace("job_77", "job_770"))):
+            with self.subTest(options=options):
+                tasks, failures = audit(**options)
+                self.assertEqual(len(failures), 2)
+                self.assertFalse(any("slurm_job" in task for task in tasks))
+
     def test_worker_output_is_strict_and_finite(self):
         config = next(MODULE.schedule(MODULE.make_protocol()))[1]
         good = worker_result(config)
@@ -206,7 +241,7 @@ class AnalysisTests(unittest.TestCase):
                               affinity_audit_before=audit, affinity_audit_after=audit,
                               started_utc="2026-12-14T00:00:00+00:00", boost_before=BOOST, boost_after=BOOST,
                               frequency_before=snapshot(), frequency_after=snapshot(),
-                              frequency_during={str(cpu): [2000000.0, 2000000.0] for cpu in (2, 3)},
+                              frequency_during={"2": [2000000.0, 2000000.0]},
                               runtime_affinity_audits=[dict(monotonic=1.0, tasks_sha256="e" * 64,
                                   task_count=2, worker_thread_count=1, worker_cpus=[2], other_protected_thread_count=0)])
                 for stream, text in (("stdout", json.dumps(record["result"])), ("stderr", "")):
@@ -231,10 +266,7 @@ class AnalysisTests(unittest.TestCase):
             self.assertTrue(all(row["frequency_ratio"] == 1.0 for row in saved["principal"]))
 
             def at_frequency(record, khz, during=None):
-                endpoints = record["frequency_before"] | {"2": record["frequency_before"]["2"] | {"scaling_cur_freq": khz}}
-                span = during or [float(khz), float(khz)]
-                return record | {"frequency_before": endpoints, "frequency_after": endpoints,
-                                 "frequency_during": record["frequency_during"] | {"2": span}}
+                return record | {"frequency_during": {"2": during or [float(khz), float(khz)]}}
 
             # The default bound is 0.8 ** -0.5 = 1.118: a 1.25x clock gap (4.0 vs
             # 3.2 GHz) would by itself produce the 0.8 time ratio the gate reports.
@@ -247,11 +279,9 @@ class AnalysisTests(unittest.TestCase):
                 MODULE.verify_saved_host(protocol, [low, at_frequency(aci, "2200000")], completion)
             with self.assertRaisesRegex(ValueError, "frequency drift"):
                 MODULE.verify_saved_host(protocol, [at_frequency(baseline, "3200000"), at_frequency(aci, "4000000")], completion)
-            # Arms that agree with each other must still agree with the frozen host observation.
-            MODULE.verify_saved_host(protocol, [at_frequency(baseline, "2200000"), at_frequency(aci, "2200000")], completion)
-            with self.assertRaisesRegex(ValueError, "frequency drift"):
-                MODULE.verify_saved_host(protocol, [at_frequency(baseline, "1700000"), at_frequency(aci, "1700000")], completion)
-            # A ramp inside a sample is seen by the in-sample polls even when both endpoints agree.
+            # The endpoints are read while the CPU is idle: they are kept, but not compared.
+            MODULE.verify_saved_host(protocol, [at_frequency(baseline, "3000000"), at_frequency(aci, "2985000")], completion)
+            # A ramp inside a sample is seen by the in-sample polls.
             with self.assertRaisesRegex(ValueError, "frequency drift"):
                 MODULE.verify_saved_host(protocol, [at_frequency(aci, "2000000", [1600000.0, 2000000.0])], completion)
             # Clock policy and host boost state must stay as frozen at preflight.
@@ -270,10 +300,18 @@ class AnalysisTests(unittest.TestCase):
                                              completion)
             with self.assertRaises(ValueError):
                 MODULE.verify_saved_host(protocol, [records[0] | {"started_utc": "yesterday"}], completion)
-            for during in ({}, {"2": [2000000.0, 2000000.0]}, records[0]["frequency_during"] | {"2": [2000000.0]},
-                           records[0]["frequency_during"] | {"2": [0.0, 2000000.0]}):
+            for during in ({}, {"3": [2000000.0, 2000000.0]}, {"2": [2000000.0]}, {"2": [0.0, 2000000.0]}):
                 with self.subTest(during=during), self.assertRaises(ValueError):
                     MODULE.verify_saved_host(protocol, [records[0] | {"frequency_during": during}], completion)
+            # A step daemon of this job may overlap; one of another job, or without a job, may not.
+            stray = dict(pid=50, tid=50, affinity=[0, 2])
+            marked = records[0] | {"affinity_audit_before": [*audit, stray | {"slurm_job": "77"}]}
+            in_job = protocol | {"host": protocol["host"] | {"slurm_job_id": "77"}}
+            MODULE.verify_saved_host(in_job, [marked], completion)
+            for host, record in ((protocol, marked), (in_job, records[0] | {"affinity_audit_before": [*audit, stray]}),
+                                 (in_job, records[0] | {"affinity_audit_before": [stray | {"slurm_job": "78"}]})):
+                with self.assertRaisesRegex(ValueError, "overlaps protected"):
+                    MODULE.verify_saved_host(host, [record], completion)
             for limit in (float("nan"), 10**310):
                 with self.subTest(limit=limit):
                     (root / "protocol.json").write_text(json.dumps(protocol | {"max_frequency_ratio": limit}))
@@ -286,7 +324,6 @@ class AnalysisTests(unittest.TestCase):
             for key, value in (
                 ("frequency_before", {}),
                 ("frequency_after", {"2": {"scaling_cur_freq": "2000000"}, "3": {"scaling_cur_freq": None}}),
-                ("frequency_after", {"2": {"scaling_cur_freq": "2000000"}, "3": {"scaling_cur_freq": "4000000"}}),
                 ("protected_busy_seconds", {"2": 2.0}),
                 ("protected_busy_seconds", {"2": 2.0, "3": 1.0}),
                 ("protected_busy_seconds", {"2": 20.0, "3": 0.0}),
@@ -392,9 +429,8 @@ class AnalysisTests(unittest.TestCase):
         protocol["host"] = dict(measured_cpu=2)
         for record in records:
             khz = 2100000.0 if record["config"]["method"] == "aci" else 2000000.0
-            snapshot = {"2": {"scaling_cur_freq": str(khz)}}
-            record.update(frequency_before=snapshot, frequency_after=snapshot,
-                          frequency_during={"2": [khz - 10000.0, khz]})
+            idle = {"2": {"scaling_cur_freq": "800000"}}
+            record.update(frequency_before=idle, frequency_after=idle, frequency_during={"2": [khz - 10000.0, khz]})
         summary = MODULE.analyze(protocol, records)
         self.assertEqual(summary["status"], "PASS")
         for row in summary["principal"]:
@@ -471,6 +507,28 @@ class ProcessTests(unittest.TestCase):
                         {"2": {"scaling_cur_freq": "0"}, "3": {"scaling_cur_freq": "2000000"}}):
             with self.subTest(missing=missing), self.assertRaises(ValueError):
                 MODULE.frequency_values(missing, {2, 3})
+
+
+    def test_only_polls_of_a_busy_cpu_count_for_the_frequency(self):
+        # Idle at 2.0 GHz, one poll that is half busy, then load at 2.95 to 2.99 GHz, then idle again.
+        polls = iter([([0, 0, 0, 0], 2000000), ([0, 0, 0, 5], 2000000), ([3, 0, 0, 7], 2500000), ([8, 0, 0, 7], 2950000),
+                      ([8, 0, 0, 7], 1000000), ([13, 0, 0, 7], 2990000), ([13, 0, 0, 12], 2000000)])
+        frequency = MODULE.BusyFrequency(2)
+        for counters, khz in polls:
+            with patch.object(MODULE, "cpu_counters", lambda _: {2: [*counters, 0, 0, 0, 0]}), \
+                    patch.object(MODULE, "frequencies", lambda _: snapshot(str(khz), cpus=(2,))):
+                frequency.poll()
+        self.assertEqual((frequency.observed(), frequency.polls), ({"2": [2950000.0, 2990000.0]}, 2))
+        self.assertEqual(MODULE.BusyFrequency(2).observed(), {})
+
+    def test_priming_loop_keeps_the_cpu_busy_for_the_requested_time(self):
+        polls = []
+        with patch.object(MODULE.os, "sched_setaffinity", lambda *_: None, create=True), \
+                patch.object(MODULE.BusyFrequency, "poll", lambda _: polls.append(MODULE.time.monotonic())):
+            MODULE.frequency_under_load(2, 0.4)
+            self.assertGreaterEqual(polls[-1] - polls[0], 0.25)
+            with patch.object(MODULE.sys, "executable", "false"), self.assertRaisesRegex(ValueError, "priming loop"):
+                MODULE.frequency_under_load(2, 0.4)
 
 
 class ProvenanceTests(unittest.TestCase):
@@ -735,25 +793,30 @@ class SeparateBuildTests(unittest.TestCase):
 
 class HostAuditTests(unittest.TestCase):
 
-    def audit(self, stray=(), khz=("2000000",), busy=0, policy=None):
-        speeds = iter([*khz, *[khz[-1]] * 100])
-
+    def audit(self, stray=(), khz=(2900000.0, 2990000.0), busy=0, policy=None, daemons=()):
         def affinities(proc, observers, protected, failures=None, **_):
             failures.extend(stray)
-            return [dict(pid=1, tid=1, affinity=[0])]
+            return [dict(pid=1, tid=1, affinity=[0]), *daemons]
 
         def preflight(cpu, observers, toolchain=True, failures=None):
             self.assertFalse(toolchain)
-            affinities(None, observers, {2, 3}, failures)
-            return dict(protected_cpus=[2, 3], measured_cpu=cpu, frequencies=snapshot(), boost=BOOST)
+            tasks = affinities(None, observers, {2, 3}, failures)
+            return dict(protected_cpus=[2, 3], measured_cpu=cpu, frequencies=snapshot(), boost=BOOST, affinity_audit=tasks)
+
+        def under_load(cpu, seconds):
+            self.assertEqual((cpu, seconds), (2, 2.0))
+            frequency = MODULE.BusyFrequency(cpu)
+            frequency.range = khz
+            return frequency
 
         counters = iter([{2: [0] * 8, 3: [0] * 8}, {2: [busy, 0, 0, 100 - busy, 0, 0, 0, 0], 3: [0, 0, 0, 100, 0, 0, 0, 0]}])
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(MODULE.platform, "system", return_value="Linux"), \
                 patch.object(MODULE, "preflight", preflight), patch.object(MODULE, "audit_affinities", affinities), \
                 patch.object(MODULE, "cpu_counters", lambda _: next(counters)), \
+                patch.object(MODULE, "frequency_under_load", under_load), \
                 patch.object(MODULE, "boost_state", return_value=policy or BOOST), \
-                patch.object(MODULE, "frequencies", lambda _: snapshot(next(speeds))), \
+                patch.object(MODULE, "frequencies", lambda _: snapshot()), \
                 patch.object(MODULE, "build_worker", side_effect=AssertionError("audit must not build")):
             output = Path(directory) / "audit"
             code = MODULE.main(["--audit-only", "--output", str(output), "--cpu", "2", "--observer-cpus", "0",
@@ -762,13 +825,18 @@ class HostAuditTests(unittest.TestCase):
             return code, json.loads((output / "audit.json").read_text())
 
     def test_quiet_host_passes_without_build_or_samples(self):
-        code, audit = self.audit()
+        # The host snapshot has the idle clock, 2.0 GHz; only the clock under load is compared.
+        daemon = dict(pid=7, tid=8, affinity=[0, 2], executable="slurmstepd: [77.batch]", slurm_job="77")
+        code, audit = self.audit(daemons=[daemon])
         self.assertEqual((code, audit["status"], audit["failures"]), (0, "AUDIT_OK", []))
         self.assertEqual(audit["idle_busy_fraction"], {"2": 0.0, "3": 0.0})
+        self.assertEqual(audit["frequency_khz"], {"2": [2900000.0, 2990000.0]})
+        self.assertEqual(audit["accepted_slurm_threads"], [daemon])
 
     def test_each_host_problem_fails_and_all_are_listed(self):
         for count, options in ((2, dict(stray=["thread a", "thread b"])), (1, dict(busy=50)),
-                               (2, dict(khz=("2000000", "3000000"))), (1, dict(policy={"cpufreq/boost": "1"})),
+                               (1, dict(khz=(2000000.0, 3000000.0))), (1, dict(khz=None)),
+                               (1, dict(policy={"cpufreq/boost": "1"})),
                                (2, dict(stray=["thread a"], busy=50))):
             with self.subTest(options=options):
                 code, audit = self.audit(**options)
