@@ -134,6 +134,7 @@
   {"path": "crates/tensor4all-core/src/defaults/idx_tensor.rs", "pattern": "option-context-param", "scope": "try_contract_pairwise_default_with_options_scoped", "site": "Option<&ExecutionContext", "count": 1},
   {"path": "crates/tensor4all-core/src/defaults/idx_tensor.rs", "pattern": "option-context-param", "scope": "unfold_split_inner_scoped", "site": "Option<&ExecutionContext", "count": 1},
   {"path": "crates/tensor4all-core/src/defaults/idx_tensor.rs", "pattern": "session-call", "scope": "estimate", "site": ".with_session(", "count": 1},
+  {"path": "crates/tensor4all-core/src/defaults/idx_tensor.rs", "pattern": "session-call", "scope": "factorize_probe_batch_incremental_in", "site": "with_concrete_session(", "count": 1},
   {"path": "crates/tensor4all-core/src/defaults/qr.rs", "pattern": "context-ref-param", "scope": "qr_with_in", "site": "context:&ExecutionContext", "count": 1},
   {"path": "crates/tensor4all-core/src/defaults/qr.rs", "pattern": "context-ref-param", "scope": "resident_row_norms", "site": "context:&ExecutionContext", "count": 1},
   {"path": "crates/tensor4all-core/src/defaults/qr.rs", "pattern": "none-context-arg", "scope": "qr_with", "site": "EngineRoute::Legacy", "count": 1},
