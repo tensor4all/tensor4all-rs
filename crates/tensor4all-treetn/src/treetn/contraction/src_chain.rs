@@ -21,8 +21,9 @@ use super::src_probe::{
     batch_range_from_segments, connect_result_edge,
     contract_prefix_with_probed_site_pair_batch_range_using, contract_retaining_using,
     contract_site_pair_using, factorize_probe_batches_using, initial_width, local_output_indices,
-    local_site_pairs, mark_result_canonical, maximum_site_width,
-    probed_site_pair_batch_range_using, product_dim, ProbeBank, SrcCenterOps, SrcOps,
+    local_site_pairs, mark_result_canonical, maximum_site_width, next_segment_width,
+    probed_site_pair_batch_range_using, product_dim, width_after_request, ProbeBank, SrcCenterOps,
+    SrcOps,
 };
 use super::{SrcOptions, TreeTN};
 
@@ -119,13 +120,7 @@ where
         });
     }
     let sketch_options = src_options.sketch_options(svd_policy.is_some());
-    let mut prefixes = PrefixCache::new(
-        &local,
-        &outputs,
-        &mut probes,
-        sketch_options.rank_increment,
-        ops,
-    );
+    let mut prefixes = PrefixCache::new(&local, &outputs, sketch_options.rank_increment);
 
     let last = chain.len() - 1;
     let mut factors: Vec<Option<T>> = (0..chain.len()).map(|_| None).collect();
@@ -162,7 +157,9 @@ where
                 ops,
             },
             |start, width| {
-                let (prefix, batch_index) = prefixes.request(last - 1, start, width)?;
+                probes.extend_to(prefixes.width_after_request(start, width)?)?;
+                let (prefix, batch_index) =
+                    prefixes.request(last - 1, start, width, &probes, ops)?;
                 let after_a =
                     contract_retaining_using(&[&prefix, local[last].0], &batch_index, ops)
                         .map_err(|error| {
@@ -216,7 +213,9 @@ where
                 ops,
             },
             |start, width| {
-                let (stacked, batch_index) = prefixes.request(site - 1, start, width)?;
+                probes.extend_to(prefixes.width_after_request(start, width)?)?;
+                let (stacked, batch_index) =
+                    prefixes.request(site - 1, start, width, &probes, ops)?;
                 let after_a =
                     contract_retaining_using(&[&stacked, local[site].0], &batch_index, ops)
                         .map_err(|error| {
@@ -332,7 +331,7 @@ where
     if last_maximum_width == 0 {
         anyhow::bail!("contract_src: last-site output space has zero dimension");
     }
-    let mut prefixes = BatchedPrefixCache::new(local, outputs, probes, ops);
+    let mut prefixes = BatchedPrefixCache::new(local, outputs);
     let mut factors: Vec<Option<T>> = (0..chain.len()).map(|_| None).collect();
     let mut caps: Vec<Option<T::Index>> = (0..chain.len()).map(|_| None).collect();
 
@@ -349,13 +348,14 @@ where
         })?;
         (factor, cap, environment)
     } else {
-        let (prefix, batch) = prefixes.batch(last - 1, last_maximum_width)?;
+        probes.extend_to(last_maximum_width)?;
+        let (prefix, batch) = prefixes.batch(last - 1, last_maximum_width, probes, ops)?;
         let sketch = contract_prefix_with_probed_site_pair_batch_range_using(
             &prefix,
             local[last].0,
             local[last].1,
             &[],
-            &*prefixes.probes,
+            &*probes,
             0,
             last_maximum_width,
             &batch,
@@ -391,13 +391,14 @@ where
         }
         let mut left_indices = outputs[site].clone();
         left_indices.push(right_cap.clone());
-        let (prefix, batch) = prefixes.batch(site - 1, site_max_width)?;
+        probes.extend_to(site_max_width)?;
+        let (prefix, batch) = prefixes.batch(site - 1, site_max_width, probes, ops)?;
         let prefix_local = contract_prefix_with_probed_site_pair_batch_range_using(
             &prefix,
             local[site].0,
             local[site].1,
             &[],
-            &*prefixes.probes,
+            &*probes,
             0,
             site_max_width,
             &batch,
@@ -517,14 +518,18 @@ where
     Ok((factorized.left, factorized.bond_index))
 }
 
-struct PrefixCache<'a, T, R>
+/// Prefix environments of one pair of networks for the adaptive path.
+///
+/// The cache holds only data of this pair. The probes and the numerical
+/// operations are arguments of [`Self::request`], so several caches can read the
+/// same probes. The owner of the probes extends them first, to
+/// [`Self::width_after_request`].
+struct PrefixCache<'a, T>
 where
     T: TensorLike,
 {
     local: &'a [(&'a T, &'a T)],
     outputs: &'a [Vec<T::Index>],
-    probes: &'a mut ProbeBank<T::Index, R>,
-    ops: &'a dyn SrcOps<T>,
     batch_size: usize,
     // Per-site list of (batch tensor, batch index, width) segments, storing
     // whatever chunk each `grow_segment` call actually produced. The first
@@ -549,43 +554,43 @@ where
 /// segments already carry a batch axis from their own construction).
 /// Mirrors how the reference Python implementation's `envs` cache needs no
 /// re-concatenation once a column is computed for a site.
-struct BatchedPrefixCache<'a, T, R>
+///
+/// Like [`PrefixCache`], it holds only data of one pair of networks.
+struct BatchedPrefixCache<'a, T>
 where
     T: TensorLike,
 {
     local: &'a [(&'a T, &'a T)],
     outputs: &'a [Vec<T::Index>],
-    probes: &'a mut ProbeBank<T::Index, R>,
     combined: Vec<T>,
     combined_batch: Option<T::Index>,
     generated_width: usize,
-    ops: &'a dyn SrcOps<T>,
 }
 
-impl<'a, T, R> BatchedPrefixCache<'a, T, R>
+impl<'a, T> BatchedPrefixCache<'a, T>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
-    R: Rng,
 {
-    fn new(
-        local: &'a [(&'a T, &'a T)],
-        outputs: &'a [Vec<T::Index>],
-        probes: &'a mut ProbeBank<T::Index, R>,
-        ops: &'a dyn SrcOps<T>,
-    ) -> Self {
+    fn new(local: &'a [(&'a T, &'a T)], outputs: &'a [Vec<T::Index>]) -> Self {
         Self {
             local,
             outputs,
-            probes,
-            ops,
             combined: Vec::new(),
             combined_batch: None,
             generated_width: 0,
         }
     }
 
-    fn batch(&mut self, site: usize, width: usize) -> Result<(T, T::Index)> {
+    /// Return the first `width` columns of the prefix at `site`. `probes` must
+    /// hold at least `width` columns.
+    fn batch<R>(
+        &mut self,
+        site: usize,
+        width: usize,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
+    ) -> Result<(T, T::Index)> {
         if width < self.generated_width {
             // The chain schedule normally grows the requested width while
             // sweeping right-to-left. Reset on a decrease so growth stays a
@@ -596,7 +601,6 @@ where
             self.generated_width = 0;
         }
         if width > self.generated_width {
-            self.probes.extend_to(width)?;
             let start = self.generated_width;
             let segment_width = width - start;
             let segment_batch = T::Index::new_link(segment_width)?;
@@ -604,11 +608,11 @@ where
                 self.local[0].0,
                 self.local[0].1,
                 &self.outputs[0],
-                self.probes,
+                probes,
                 start,
                 segment_width,
                 &segment_batch,
-                self.ops,
+                ops,
             )?;
             let mut segment_prefixes = vec![prefix.clone()];
             for prefix_site in 1..self.local.len() - 1 {
@@ -617,11 +621,11 @@ where
                     self.local[prefix_site].0,
                     self.local[prefix_site].1,
                     &self.outputs[prefix_site],
-                    self.probes,
+                    probes,
                     start,
                     segment_width,
                     &segment_batch,
-                    self.ops,
+                    ops,
                 )?;
                 segment_prefixes.push(prefix.clone());
             }
@@ -641,7 +645,7 @@ where
                     .ok_or_else(|| anyhow::anyhow!("contract_src: prefix batch is missing"))?;
                 let combined_batch = T::Index::new_link(width)?;
                 for (prefix_site, segment) in segment_prefixes.into_iter().enumerate() {
-                    self.combined[prefix_site] = self.ops.concatenate(
+                    self.combined[prefix_site] = ops.concatenate(
                         &[&self.combined[prefix_site], &segment],
                         &[previous_batch.clone(), segment_batch.clone()],
                         combined_batch.clone(),
@@ -664,24 +668,15 @@ where
     }
 }
 
-impl<'a, T, R> PrefixCache<'a, T, R>
+impl<'a, T> PrefixCache<'a, T>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
-    R: Rng,
 {
-    fn new(
-        local: &'a [(&'a T, &'a T)],
-        outputs: &'a [Vec<T::Index>],
-        probes: &'a mut ProbeBank<T::Index, R>,
-        batch_size: usize,
-        ops: &'a dyn SrcOps<T>,
-    ) -> Self {
+    fn new(local: &'a [(&'a T, &'a T)], outputs: &'a [Vec<T::Index>], batch_size: usize) -> Self {
         Self {
             local,
             outputs,
-            probes,
-            ops,
             batch_size: batch_size.max(1),
             segments: (0..local.len() - 1).map(|_| Vec::new()).collect(),
             segment_total_width: 0,
@@ -690,17 +685,23 @@ where
 
     /// Compute one new segment covering `[start, start + width)` at site 0.
     /// [`Self::extend_segments_to`] propagates it farther only when requested.
-    fn grow_segment(&mut self, start: usize, width: usize) -> Result<()> {
+    fn grow_segment<R>(
+        &mut self,
+        start: usize,
+        width: usize,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
+    ) -> Result<()> {
         let batch = T::Index::new_link(width)?;
         let prefix = probed_site_pair_batch_range_using(
             self.local[0].0,
             self.local[0].1,
             &self.outputs[0],
-            self.probes,
+            probes,
             start,
             width,
             &batch,
-            self.ops,
+            ops,
         )?;
         self.segments[0].push((prefix, batch, width));
         self.segment_total_width += width;
@@ -708,7 +709,13 @@ where
     }
 
     /// Extend cached segments just far enough to serve `site` through `end`.
-    fn extend_segments_to(&mut self, site: usize, end: usize) -> Result<()> {
+    fn extend_segments_to<R>(
+        &mut self,
+        site: usize,
+        end: usize,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
+    ) -> Result<()> {
         let mut covered = 0;
         for segment in 0..self.segments[0].len() {
             if covered >= end {
@@ -725,11 +732,11 @@ where
                     self.local[next_site].0,
                     self.local[next_site].1,
                     &self.outputs[next_site],
-                    self.probes,
+                    probes,
                     covered,
                     width,
                     &batch,
-                    self.ops,
+                    ops,
                 )?;
                 debug_assert_eq!(self.segments[next_site].len(), segment);
                 self.segments[next_site].push((extended, batch, width));
@@ -737,6 +744,12 @@ where
             covered += width;
         }
         Ok(())
+    }
+
+    /// Number of columns the cache holds after a request for
+    /// `[start, start + width)`, and so the width the probes need for it.
+    fn width_after_request(&self, start: usize, width: usize) -> Result<usize> {
+        width_after_request(self.segment_total_width, self.batch_size, start, width)
     }
 
     /// Return `[start, start + width)` as one batch-indexed tensor for
@@ -751,29 +764,28 @@ where
     /// the initial segment may be narrower than `batch_size`; later growth
     /// deliberately computes a full segment so rank increments remain aligned
     /// across sites.
-    fn request(&mut self, site: usize, start: usize, width: usize) -> Result<(T, T::Index)> {
+    fn request<R>(
+        &mut self,
+        site: usize,
+        start: usize,
+        width: usize,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
+    ) -> Result<(T, T::Index)> {
         let requested_end = start
             .checked_add(width)
             .ok_or_else(|| anyhow::anyhow!("contract_src: requested probe range overflows"))?;
         while self.segment_total_width < requested_end {
             let next_start = self.segment_total_width;
-            let next_width = if next_start == 0 {
-                self.batch_size.min(requested_end)
-            } else {
-                self.batch_size
-            };
-            let next_end = next_start
-                .checked_add(next_width)
-                .ok_or_else(|| anyhow::anyhow!("contract_src: cached probe range overflows"))?;
-            self.probes.extend_to(next_end)?;
-            self.grow_segment(next_start, next_width)?;
+            let next_width = next_segment_width(next_start, self.batch_size, requested_end);
+            self.grow_segment(next_start, next_width, probes, ops)?;
         }
-        self.extend_segments_to(site, requested_end)?;
+        self.extend_segments_to(site, requested_end, probes, ops)?;
 
         let segments = self.segments[site]
             .iter()
             .map(|(tensor, batch, _)| (tensor, batch));
-        batch_range_from_segments(segments, start, width, self.ops).map_err(|error| {
+        batch_range_from_segments(segments, start, width, ops).map_err(|error| {
             anyhow::anyhow!(
                 "contract_src: site {site} segment request [{start}, {requested_end}) failed: {error}"
             )

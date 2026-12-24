@@ -36,9 +36,12 @@ fn request_grows_a_fresh_segment_and_reuses_a_previously_cached_one() {
     )
     .unwrap();
     let ops = ContextSrcOps(&context);
-    let mut cache = PrefixCache::new(&local, &outputs, &mut probes, 3, &ops);
+    let mut cache = PrefixCache::new(&local, &outputs, 3);
 
-    let (first, first_batch) = cache.request(0, 0, 3).unwrap();
+    probes
+        .extend_to(cache.width_after_request(0, 3).unwrap())
+        .unwrap();
+    let (first, first_batch) = cache.request(0, 0, 3, &probes, &ops).unwrap();
     assert_eq!(first_batch.dim(), 3);
     // Site 0's own output index (`s0_out`) is one of `outputs[0]`, so it
     // is contracted away against the probe columns rather than kept --
@@ -52,7 +55,10 @@ fn request_grows_a_fresh_segment_and_reuses_a_previously_cached_one() {
     // identical here since ProbeBank is deterministic, so this alone
     // isn't proof of reuse; the ragged-boundary test below adds a
     // segment-count assertion that actually proves it).
-    let (again, again_batch) = cache.request(0, 0, 3).unwrap();
+    probes
+        .extend_to(cache.width_after_request(0, 3).unwrap())
+        .unwrap();
+    let (again, again_batch) = cache.request(0, 0, 3, &probes, &ops).unwrap();
     assert_eq!(again_batch.dim(), first_batch.dim());
     assert_eq!(
         again.to_vec::<f64>().unwrap(),
@@ -77,8 +83,11 @@ fn request_overgenerates_a_full_post_initial_segment_for_reuse() {
     // batch_size 3, first caller only needs width 4. The cache computes
     // a full second increment so a later width-3 request can reuse it.
     let ops = ContextSrcOps(&context);
-    let mut cache = PrefixCache::new(&local, &outputs, &mut probes, 3, &ops);
-    let (_first, _) = cache.request(0, 0, 4).unwrap();
+    let mut cache = PrefixCache::new(&local, &outputs, 3);
+    probes
+        .extend_to(cache.width_after_request(0, 4).unwrap())
+        .unwrap();
+    let (_first, _) = cache.request(0, 0, 4, &probes, &ops).unwrap();
     assert_eq!(cache.segments[0].len(), 2, "expected two width-3 segments");
     assert_eq!(
         cache.segments[0][1].2, 3,
@@ -86,7 +95,10 @@ fn request_overgenerates_a_full_post_initial_segment_for_reuse() {
     );
 
     // A later caller can reuse that full segment directly.
-    let (_second, second_batch) = cache.request(0, 3, 3).unwrap();
+    probes
+        .extend_to(cache.width_after_request(3, 3).unwrap())
+        .unwrap();
+    let (_second, second_batch) = cache.request(0, 3, 3, &probes, &ops).unwrap();
     assert_eq!(second_batch.dim(), 3);
     assert_eq!(
         cache.segments[0].len(),
@@ -122,17 +134,26 @@ fn request_extends_only_needed_segments_to_requested_site() {
         .collect::<Vec<_>>();
     let mut probes = ProbeBank::from_seed(outputs.clone(), 1, 42).unwrap();
     let ops = ContextSrcOps(&context);
-    let mut cache = PrefixCache::new(&local, &site_outputs, &mut probes, 2, &ops);
+    let mut cache = PrefixCache::new(&local, &site_outputs, 2);
 
-    cache.request(0, 0, 2).unwrap();
-    cache.request(0, 2, 2).unwrap();
+    probes
+        .extend_to(cache.width_after_request(0, 2).unwrap())
+        .unwrap();
+    cache.request(0, 0, 2, &probes, &ops).unwrap();
+    probes
+        .extend_to(cache.width_after_request(2, 2).unwrap())
+        .unwrap();
+    cache.request(0, 2, 2, &probes, &ops).unwrap();
     assert_eq!(cache.segments[0].len(), 2);
     assert!(
         cache.segments[1].is_empty(),
         "site 1 must stay lazy while only site 0 is requested"
     );
 
-    let (lazy, _) = cache.request(1, 0, 2).unwrap();
+    probes
+        .extend_to(cache.width_after_request(0, 2).unwrap())
+        .unwrap();
+    let (lazy, _) = cache.request(1, 0, 2, &probes, &ops).unwrap();
     assert_eq!(
         cache.segments[1].len(),
         1,
@@ -141,23 +162,38 @@ fn request_extends_only_needed_segments_to_requested_site() {
 
     let mut direct_probes = ProbeBank::from_seed(outputs, 1, 42).unwrap();
     let ops = ContextSrcOps(&context);
-    let mut direct = PrefixCache::new(&local, &site_outputs, &mut direct_probes, 2, &ops);
-    let (expected, _) = direct.request(1, 0, 2).unwrap();
+    let mut direct = PrefixCache::new(&local, &site_outputs, 2);
+    direct_probes
+        .extend_to(direct.width_after_request(0, 2).unwrap())
+        .unwrap();
+    let (expected, _) = direct.request(1, 0, 2, &direct_probes, &ops).unwrap();
     assert_eq!(
         lazy.to_vec::<f64>().unwrap(),
         expected.to_vec::<f64>().unwrap()
     );
 
-    let (later, _) = cache.request(1, 4, 2).unwrap();
+    probes
+        .extend_to(cache.width_after_request(4, 2).unwrap())
+        .unwrap();
+    let (later, _) = cache.request(1, 4, 2, &probes, &ops).unwrap();
     assert_eq!(
         cache.segments[1].len(),
         3,
         "growing while ragged must fill the missing segment before appending"
     );
-    let (middle, _) = cache.request(1, 2, 2).unwrap();
+    probes
+        .extend_to(cache.width_after_request(2, 2).unwrap())
+        .unwrap();
+    let (middle, _) = cache.request(1, 2, 2, &probes, &ops).unwrap();
 
-    let (expected_middle, _) = direct.request(1, 2, 2).unwrap();
-    let (expected_later, _) = direct.request(1, 4, 2).unwrap();
+    direct_probes
+        .extend_to(direct.width_after_request(2, 2).unwrap())
+        .unwrap();
+    let (expected_middle, _) = direct.request(1, 2, 2, &direct_probes, &ops).unwrap();
+    direct_probes
+        .extend_to(direct.width_after_request(4, 2).unwrap())
+        .unwrap();
+    let (expected_later, _) = direct.request(1, 4, 2, &direct_probes, &ops).unwrap();
     assert_eq!(
         middle.to_vec::<f64>().unwrap(),
         expected_middle.to_vec::<f64>().unwrap()
@@ -189,15 +225,21 @@ fn request_misaligned_range_spanning_a_segment_boundary_matches_a_direct_referen
     // request re-reads an existing segment exactly and so never
     // exercises this branch).
     let ops = ContextSrcOps(&context);
-    let mut cache = PrefixCache::new(&local, &outputs, &mut probes, 2, &ops);
-    let (_first, _) = cache.request(0, 0, 2).unwrap();
+    let mut cache = PrefixCache::new(&local, &outputs, 2);
+    probes
+        .extend_to(cache.width_after_request(0, 2).unwrap())
+        .unwrap();
+    let (_first, _) = cache.request(0, 0, 2, &probes, &ops).unwrap();
     assert_eq!(
         cache.segments[0].len(),
         1,
         "first request should be a single aligned segment"
     );
 
-    let (misaligned, misaligned_batch) = cache.request(0, 1, 2).unwrap();
+    probes
+        .extend_to(cache.width_after_request(1, 2).unwrap())
+        .unwrap();
+    let (misaligned, misaligned_batch) = cache.request(0, 1, 2, &probes, &ops).unwrap();
     assert_eq!(misaligned_batch.dim(), 2);
     assert_eq!(
         cache.segments[0].len(),

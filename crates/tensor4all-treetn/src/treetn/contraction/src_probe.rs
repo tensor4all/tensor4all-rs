@@ -504,6 +504,39 @@ where
         .map_err(|error| anyhow::anyhow!("contract_src: prefix-B contraction failed: {error}"))
 }
 
+/// Width of the segment that a growing cache appends at column `start` to serve
+/// a request that ends at `requested_end`.
+///
+/// Only the first segment may be narrower than `batch_size`; the others stay on
+/// the rank-increment grid.
+pub(super) fn next_segment_width(start: usize, batch_size: usize, requested_end: usize) -> usize {
+    if start == 0 {
+        batch_size.min(requested_end)
+    } else {
+        batch_size
+    }
+}
+
+/// Number of columns a cache of `cached` columns holds after it has served
+/// `[start, start + width)` in the segments of [`next_segment_width`].
+pub(super) fn width_after_request(
+    cached: usize,
+    batch_size: usize,
+    start: usize,
+    width: usize,
+) -> Result<usize> {
+    let requested_end = start
+        .checked_add(width)
+        .ok_or_else(|| anyhow::anyhow!("contract_src: requested probe range overflows"))?;
+    let mut total = cached;
+    while total < requested_end {
+        total = total
+            .checked_add(next_segment_width(total, batch_size, requested_end))
+            .ok_or_else(|| anyhow::anyhow!("contract_src: cached probe range overflows"))?;
+    }
+    Ok(total)
+}
+
 /// Return columns `[start, start + width)` of a batch that is cached as
 /// consecutive `segments`, each a tensor with its own batch index.
 ///

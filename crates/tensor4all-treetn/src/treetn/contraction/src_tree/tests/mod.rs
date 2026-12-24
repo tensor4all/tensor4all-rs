@@ -105,27 +105,27 @@ fn request_grows_a_fresh_segment_and_re_reads_an_aligned_one() {
         tensor4all_tensorbackend::default_cpu_execution_context(),
     );
     let ops = ContextSrcOps(&context);
-    let mut cache = EnvironmentCache::new(
-        &tn_a,
-        &edges,
-        &nodes,
-        &local,
-        &outputs,
-        &mut probes,
-        5,
-        &ops,
-    );
+    let mut cache = EnvironmentCache::new(&tn_a, &edges, &nodes, &local, &outputs, 5);
+    probes
+        .extend_to(cache.width_after_request(0, 0).unwrap())
+        .unwrap();
     assert!(cache
-        .request(&"B".to_string(), &"A".to_string(), 0, 0)
+        .request(&"B".to_string(), &"A".to_string(), 0, 0, &probes, &ops)
         .is_err());
 
+    probes
+        .extend_to(cache.width_after_request(0, 3).unwrap())
+        .unwrap();
     let (first, first_batch) = cache
-        .request(&"B".to_string(), &"A".to_string(), 0, 3)
+        .request(&"B".to_string(), &"A".to_string(), 0, 3, &probes, &ops)
         .unwrap();
     assert_eq!(first_batch.dim(), 3);
 
+    probes
+        .extend_to(cache.width_after_request(0, 3).unwrap())
+        .unwrap();
     let (again, again_batch) = cache
-        .request(&"B".to_string(), &"A".to_string(), 0, 3)
+        .request(&"B".to_string(), &"A".to_string(), 0, 3, &probes, &ops)
         .unwrap();
     assert_eq!(again_batch.dim(), first_batch.dim());
     let difference = again.sub(&first).unwrap().maxabs().unwrap();
@@ -183,19 +183,13 @@ fn request_shared_across_edges_replays_a_misaligned_range_exactly() {
         tensor4all_tensorbackend::default_cpu_execution_context(),
     );
     let ops = ContextSrcOps(&context);
-    let mut cache = EnvironmentCache::new(
-        &tn_a,
-        &edges,
-        &nodes,
-        &local,
-        &outputs,
-        &mut probes,
-        2,
-        &ops,
-    );
+    let mut cache = EnvironmentCache::new(&tn_a, &edges, &nodes, &local, &outputs, 2);
 
+    probes
+        .extend_to(cache.width_after_request(0, 5).unwrap())
+        .unwrap();
     let (_wide, wide_batch) = cache
-        .request(&"B".to_string(), &"A".to_string(), 0, 5)
+        .request(&"B".to_string(), &"A".to_string(), 0, 5, &probes, &ops)
         .unwrap();
     assert_eq!(wide_batch.dim(), 5);
     assert_eq!(cache.segments.len(), 3);
@@ -211,8 +205,11 @@ fn request_shared_across_edges_replays_a_misaligned_range_exactly() {
     assert_eq!(cache.segment_total_width - 5, 1);
     assert!(cache.segment_total_width - 5 < cache.batch_size);
 
+    probes
+        .extend_to(cache.width_after_request(0, 3).unwrap())
+        .unwrap();
     let (narrow, narrow_batch) = cache
-        .request(&"B".to_string(), &"C".to_string(), 0, 3)
+        .request(&"B".to_string(), &"C".to_string(), 0, 3, &probes, &ops)
         .unwrap();
     assert_eq!(narrow_batch.dim(), 3);
     assert_eq!(
@@ -221,8 +218,11 @@ fn request_shared_across_edges_replays_a_misaligned_range_exactly() {
         "edge C's narrower request is already covered by edge A's growth and needs no new segment"
     );
 
+    probes
+        .extend_to(cache.width_after_request(0, 3).unwrap())
+        .unwrap();
     let (replayed, replayed_batch) = cache
-        .request(&"B".to_string(), &"C".to_string(), 0, 3)
+        .request(&"B".to_string(), &"C".to_string(), 0, 3, &probes, &ops)
         .unwrap();
     assert_eq!(replayed_batch.dim(), narrow_batch.dim());
     assert_eq!(cache.segments.len(), 3);
@@ -232,8 +232,11 @@ fn request_shared_across_edges_replays_a_misaligned_range_exactly() {
         "misaligned fallback must replay cached columns exactly"
     );
 
+    probes
+        .extend_to(cache.width_after_request(4, 2).unwrap())
+        .unwrap();
     let (_aligned, aligned_batch) = cache
-        .request(&"B".to_string(), &"C".to_string(), 4, 2)
+        .request(&"B".to_string(), &"C".to_string(), 4, 2, &probes, &ops)
         .unwrap();
     assert_eq!(aligned_batch, cache.segments[2].2);
 }
@@ -389,23 +392,15 @@ fn batch_materializes_only_the_missing_probe_columns() {
     // Every width below is on the segment grid this cache builds, so each
     // miss is expected to add exactly `width - already` columns.
     let ops = ContextSrcOps(&context);
-    let mut cache = EnvironmentCache::new(
-        &tn_a,
-        &edges,
-        &nodes,
-        &local,
-        &outputs,
-        &mut probes,
-        2,
-        &ops,
-    );
+    let mut cache = EnvironmentCache::new(&tn_a, &edges, &nodes, &local, &outputs, 2);
 
     let parent = "B".to_string();
     let child = "C".to_string();
     let mut already = 0usize;
     for width in [2usize, 4, 6] {
         let before = cache.columns_computed;
-        let (_environment, batch) = cache.batch(&parent, &child, width).unwrap();
+        probes.extend_to(width).unwrap();
+        let (_environment, batch) = cache.batch(&parent, &child, width, &probes, &ops).unwrap();
         assert_eq!(batch.dim(), width);
         let materialized = cache.columns_computed - before;
         assert_eq!(
@@ -473,16 +468,7 @@ fn incremental_batch_matches_a_from_zero_rebuild_reference() {
     let mut incremental_probes =
         ProbeBank::from_seed(probe_indices(&nodes, &outputs), 1, 23).unwrap();
     let ops = ContextSrcOps(&context);
-    let mut cache = EnvironmentCache::new(
-        &tn_a,
-        &edges,
-        &nodes,
-        &local,
-        &outputs,
-        &mut incremental_probes,
-        2,
-        &ops,
-    );
+    let mut cache = EnvironmentCache::new(&tn_a, &edges, &nodes, &local, &outputs, 2);
     let parent = "B".to_string();
     let child = "C".to_string();
 
@@ -527,7 +513,10 @@ fn incremental_batch_matches_a_from_zero_rebuild_reference() {
     let mut width_four_batch = None;
     for width in [2usize, 3, 6, 4] {
         let (expected, expected_batch) = rebuild_from_zero(width);
-        let (actual, actual_batch) = cache.batch(&parent, &child, width).unwrap();
+        incremental_probes.extend_to(width).unwrap();
+        let (actual, actual_batch) = cache
+            .batch(&parent, &child, width, &incremental_probes, &ops)
+            .unwrap();
         assert_eq!(actual_batch.dim(), width);
         let max_difference = max_column_difference(
             &actual,
@@ -549,7 +538,10 @@ fn incremental_batch_matches_a_from_zero_rebuild_reference() {
     // The exact-width entry now holds this edge at width 4, so the repeat must
     // take the fast path: the same batch index comes back instead of a freshly
     // assembled one.
-    let (_, cached_batch) = cache.batch(&parent, &child, 4).unwrap();
+    incremental_probes.extend_to(4).unwrap();
+    let (_, cached_batch) = cache
+        .batch(&parent, &child, 4, &incremental_probes, &ops)
+        .unwrap();
     assert_eq!(
         Some(cached_batch),
         width_four_batch,
@@ -560,7 +552,9 @@ fn incremental_batch_matches_a_from_zero_rebuild_reference() {
     // from the tail of one segment, whole segments, and the head of another,
     // which is the split-and-concatenate path `batch` never takes.
     let (expected, expected_batch) = rebuild_from_zero(6);
-    let (actual, actual_batch) = cache.request(&parent, &child, 1, 4).unwrap();
+    let (actual, actual_batch) = cache
+        .request(&parent, &child, 1, 4, &incremental_probes, &ops)
+        .unwrap();
     assert_eq!(actual_batch.dim(), 4);
     let max_difference =
         max_column_difference(&actual, &actual_batch, &expected, &expected_batch, 0..4, 1);
@@ -637,20 +631,14 @@ fn bench_batch_cost_per_call_by_width() {
         for _ in 0..repetitions {
             let mut probes = ProbeBank::from_seed(probe_indices(&nodes, &outputs), 1, 31).unwrap();
             let ops = ContextSrcOps(&context);
-            let mut cache = EnvironmentCache::new(
-                &tn_a,
-                &edges,
-                &nodes,
-                &local,
-                &outputs,
-                &mut probes,
-                batch_size,
-                &ops,
-            );
+            let mut cache =
+                EnvironmentCache::new(&tn_a, &edges, &nodes, &local, &outputs, batch_size);
             let start_time = std::time::Instant::now();
             for (slot, (parent, child, width)) in requests.iter().enumerate() {
                 let call = std::time::Instant::now();
-                let (_environment, batch_index) = cache.batch(parent, child, *width).unwrap();
+                probes.extend_to(*width).unwrap();
+                let (_environment, batch_index) =
+                    cache.batch(parent, child, *width, &probes, &ops).unwrap();
                 assert_eq!(batch_index.dim(), *width);
                 per_call[slot].push(call.elapsed().as_secs_f64() * 1e6);
             }
