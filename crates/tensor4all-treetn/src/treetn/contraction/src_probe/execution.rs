@@ -99,6 +99,12 @@ pub(in crate::treetn::contraction) trait SrcOps<T: TensorLike> {
         Ok(right.src_error_estimate()?)
     }
 
+    /// The largest and the smallest nonzero absolute value among the real and
+    /// imaginary parts.
+    fn component_range(&self, tensor: &T) -> Result<(f64, Option<f64>)> {
+        Ok(tensor.component_range()?)
+    }
+
     /// Frobenius norm.
     fn norm(&self, tensor: &T) -> Result<f64> {
         Ok(tensor.norm()?)
@@ -185,6 +191,10 @@ impl<T: TensorLike> SrcOps<T> for ContextSrcOps<'_> {
 
     fn norm(&self, tensor: &T) -> Result<f64> {
         Ok(tensor.norm_in(self.0)?)
+    }
+
+    fn component_range(&self, tensor: &T) -> Result<(f64, Option<f64>)> {
+        Ok(tensor.component_range_in(self.0)?)
     }
 }
 
