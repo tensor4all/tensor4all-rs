@@ -21,9 +21,20 @@ use crate::error::{SrcErrorAboveLimit, TreeTNOperationError};
 /// about 1.5e-8.
 const MIN_RELATIVE_ERROR: f64 = 1.490_116_119_384_765_6e-8;
 
-/// Largest squared relative loss that counts as roundoff in the two norms. It
-/// corresponds to a relative error of about 6e-8.
-const ROUNDOFF: f64 = 16.0 * f64::EPSILON;
+/// Multiple of the scalar type's machine epsilon for the squared relative loss
+/// that counts as roundoff in the two norms: `16 * f64::EPSILON` (about `6e-8`
+/// relative error) in double precision and `16 * f32::EPSILON` (about `1.4e-3`
+/// relative error) in single precision.
+const ROUNDOFF_EPSILONS: f64 = 16.0;
+
+fn roundoff_allowance(single_precision: bool) -> f64 {
+    let epsilon = if single_precision {
+        f64::from(f32::EPSILON)
+    } else {
+        f64::EPSILON
+    };
+    ROUNDOFF_EPSILONS * epsilon
+}
 
 /// Check the error of an SRC result from its norm, and fail when it is above a
 /// limit.
@@ -49,8 +60,9 @@ const ROUNDOFF: f64 = 16.0 * f64::EPSILON;
 /// can cost more than SRC itself.
 ///
 /// # Limits
-/// - Relative errors below about 6e-8 cannot be told from rounding in the two
-///   norms and count as zero.
+/// - Relative errors below about 6e-8 in double precision (about 1.4e-3 in
+///   single precision) cannot be told from rounding in the two norms and count
+///   as zero.
 /// - The error of the final SVD truncation is not included.
 /// - The check covers one contraction. Over several steps the errors do not
 ///   simply add up.
@@ -238,8 +250,8 @@ impl SrcErrorCheck {
         <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
         V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
     {
-        let image_norm = match self.image_norm {
-            SrcImageNorm::Given(norm) => norm,
+        let (image_norm, single_precision) = match self.image_norm {
+            SrcImageNorm::Given(norm) => (norm, false),
             SrcImageNorm::Computed { memory_limit } => {
                 computed_image_norm(tn_a, tn_b, memory_limit, ops)?
             }
@@ -248,6 +260,7 @@ impl SrcErrorCheck {
             limit: self.max_relative_error,
             image_norm,
             given: matches!(self.image_norm, SrcImageNorm::Given(_)),
+            single_precision,
         })
     }
 }
@@ -256,18 +269,60 @@ fn invalid(message: String) -> anyhow::Error {
     TreeTNOperationError::invalid_configuration(anyhow::anyhow!(message)).into()
 }
 
+/// Binary exponent `e` clamped to `-1022..=1022` so that `norm * 2^{-e}` is
+/// safe to square in `f64` (in `[1, 4)` for normal `f64`, `[2^-52, 1)` for
+/// subnormal `f64`).
+fn norm_scale_exponent(norm: f64) -> i32 {
+    debug_assert!(norm > 0.0 && norm.is_finite());
+    let biased = ((norm.to_bits() >> 52) & 0x7ff) as i32;
+    (biased - 1023).clamp(-1022, 1022)
+}
+
+/// Exact `2^exp` as a normal `f64` for `exp` in `-1022..=1022`.
+fn pow2_f64(exp: i32) -> f64 {
+    debug_assert!((-1022..=1022).contains(&exp));
+    f64::from_bits(((exp + 1023) as u64) << 52)
+}
+
+/// Exact IEEE-754 `value * 2^exp` in `f64`, handling arbitrary `i64` exponents
+/// without overflowing or underflowing the scale factor itself and without
+/// subnormal double-rounding.
+fn scale_by_pow2(mut value: f64, mut exp: i64) -> f64 {
+    if !value.is_finite() || value == 0.0 || exp == 0 {
+        return value;
+    }
+    const STEP: i64 = 512;
+    while exp > STEP && value.is_finite() {
+        value *= pow2_f64(STEP as i32);
+        exp -= STEP;
+    }
+    while exp < -STEP && value != 0.0 {
+        value *= pow2_f64(-STEP as i32);
+        exp += STEP;
+    }
+    if !value.is_finite() || value == 0.0 || exp == 0 {
+        return value;
+    }
+    value * pow2_f64(exp as i32)
+}
+
+fn scale_tensor<T: TensorLike>(tensor: &T, factor: f64, ops: &impl SrcOps<T>) -> Result<T> {
+    let scalar = ops.dense(vec![], vec![factor])?;
+    ops.outer(tensor, &scalar)
+}
+
 fn computed_image_norm<T, V>(
     tn_a: &TreeTN<T, V>,
     tn_b: &TreeTN<T, V>,
     memory_limit: usize,
     ops: &impl SrcOps<T>,
-) -> Result<f64>
+) -> Result<(f64, bool)>
 where
     T: TensorLike,
     <T::Index as IndexLike>::Id: Clone + Hash + Eq + Ord + Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
-    let layers = Layers::new(tn_b, tn_a)?;
+    let mut layers = Layers::new(tn_b, tn_a)?;
     let order = layers.order(tn_a)?;
     let peak = layers.estimated_peak(&order)?;
     if peak > memory_limit as u128 {
@@ -277,20 +332,120 @@ where
              SrcImageNorm::Given"
         )));
     }
-    let squared = layers.contract(&order, |lhs, rhs, conj| {
-        if conj {
-            ops.pair_conj(lhs, rhs)
-        } else {
-            ops.pair(lhs, rhs)
+
+    // Measure every node's ket and operator tensor before contracting so
+    // extreme norms are rescaled by exact powers of two before squaring in
+    // `<AX, AX>`.
+    let mut ket_exps: Vec<(V, i32)> = Vec::with_capacity(order.post_order.len());
+    let mut op_exps: Vec<(V, i32)> = Vec::with_capacity(order.post_order.len());
+    let mut total_abs_exp: u64 = 0;
+    let mut any_single_input = false;
+    for node in &order.post_order {
+        let ket = layers
+            .ket
+            .get(node)
+            .ok_or_else(|| anyhow::anyhow!("missing ket tensor at node {node:?}"))?;
+        let operator = layers
+            .operator
+            .get(node)
+            .ok_or_else(|| anyhow::anyhow!("missing operator tensor at node {node:?}"))?;
+        any_single_input |= ket.is_single_precision() || operator.is_single_precision();
+
+        let ket_norm = ops.norm(ket)?;
+        if !ket_norm.is_finite() {
+            anyhow::bail!("SRC error check: the computed image norm is not finite ({ket_norm})");
         }
+        if ket_norm > 0.0 {
+            let exp = norm_scale_exponent(ket_norm);
+            if exp != 0 {
+                total_abs_exp = total_abs_exp.saturating_add(u64::from(exp.unsigned_abs()));
+                ket_exps.push((node.clone(), exp));
+            }
+        }
+
+        let op_norm = ops.norm(operator)?;
+        if !op_norm.is_finite() {
+            anyhow::bail!("SRC error check: the computed image norm is not finite ({op_norm})");
+        }
+        if op_norm > 0.0 {
+            let exp = norm_scale_exponent(op_norm);
+            if exp != 0 {
+                total_abs_exp = total_abs_exp.saturating_add(u64::from(exp.unsigned_abs()));
+                op_exps.push((node.clone(), exp));
+            }
+        }
+    }
+
+    let safe_input_exp: u64 = if any_single_input { 40 } else { 200 };
+    let mut log2_norm_scale: i64 = 0;
+    if total_abs_exp > safe_input_exp {
+        for (node, exp) in ket_exps {
+            let factor = pow2_f64(-exp);
+            let ket = layers
+                .ket
+                .get_mut(&node)
+                .ok_or_else(|| anyhow::anyhow!("missing ket tensor at node {node:?}"))?;
+            *ket = scale_tensor(ket, factor, ops)?;
+            let ket_bra = layers
+                .ket_bra
+                .get_mut(&node)
+                .ok_or_else(|| anyhow::anyhow!("missing ket_bra tensor at node {node:?}"))?;
+            *ket_bra = scale_tensor(ket_bra, factor, ops)?;
+            log2_norm_scale += i64::from(exp);
+        }
+        for (node, exp) in op_exps {
+            let factor = pow2_f64(-exp);
+            let operator = layers
+                .operator
+                .get_mut(&node)
+                .ok_or_else(|| anyhow::anyhow!("missing operator tensor at node {node:?}"))?;
+            *operator = scale_tensor(operator, factor, ops)?;
+            let operator_bra = layers
+                .operator_bra
+                .get_mut(&node)
+                .ok_or_else(|| anyhow::anyhow!("missing operator_bra tensor at node {node:?}"))?;
+            *operator_bra = scale_tensor(operator_bra, factor, ops)?;
+            log2_norm_scale += i64::from(exp);
+        }
+    }
+
+    let multi_site = order.post_order.len() > 1;
+    let mut single_precision = false;
+    let squared = layers.contract(&order, |lhs, rhs, conj| {
+        let mut product = if conj {
+            ops.pair_conj(lhs, rhs)?
+        } else {
+            ops.pair(lhs, rhs)?
+        };
+        let product_single = product.is_single_precision();
+        single_precision |= product_single;
+        if multi_site && !product.external_indices().is_empty() {
+            let norm = ops.norm(&product)?;
+            if !norm.is_finite() {
+                anyhow::bail!("SRC error check: the computed image norm is not finite ({norm})");
+            }
+            if norm > 0.0 {
+                let exp = norm_scale_exponent(norm);
+                let env_safe_exp = if product_single { 40 } else { 256 };
+                if exp.abs() > env_safe_exp {
+                    // `product` enters `<AX, AX>` linearly, so dividing it by
+                    // `2^{2 * half}` divides `||AX|| = sqrt(<AX, AX>)` by `2^{half}`.
+                    let half = exp / 2;
+                    let even_exp = half * 2;
+                    product = scale_tensor(&product, pow2_f64(-even_exp), ops)?;
+                    log2_norm_scale += i64::from(half);
+                }
+            }
+        }
+        Ok(product)
     })?;
     // `<AX, AX>` is a non-negative scalar, so its magnitude is its value. The
     // norm also reads it back from every device.
-    let norm = ops.norm(&squared)?.sqrt();
+    let norm = scale_by_pow2(ops.norm(&squared)?.sqrt(), log2_norm_scale);
     if !norm.is_finite() {
         anyhow::bail!("SRC error check: the computed image norm is not finite ({norm})");
     }
-    Ok(norm)
+    Ok((norm, single_precision))
 }
 
 /// An [`SrcErrorCheck`] whose `||AX||` is known.
@@ -299,6 +454,7 @@ pub(super) struct ResolvedSrcCheck {
     limit: f64,
     image_norm: f64,
     given: bool,
+    single_precision: bool,
 }
 
 impl ResolvedSrcCheck {
@@ -307,14 +463,15 @@ impl ResolvedSrcCheck {
     /// INVARIANT: every other factor is an isometry towards the center, so the
     /// norm of `center` is the norm of the result.
     pub(super) fn verify<T: TensorLike>(&self, center: &T, ops: &impl SrcOps<T>) -> Result<()> {
-        self.verify_norm(ops.norm(center)?)
+        self.verify_norm(ops.norm(center)?, center.is_single_precision())
     }
 
-    fn verify_norm(&self, result_norm: f64) -> Result<()> {
+    fn verify_norm(&self, result_norm: f64, center_single_precision: bool) -> Result<()> {
         let Self {
             limit,
             image_norm,
             given,
+            single_precision,
         } = *self;
         if !result_norm.is_finite() {
             anyhow::bail!("SRC error check: the norm of the result is not finite ({result_norm})");
@@ -326,8 +483,9 @@ impl ResolvedSrcCheck {
         // the digits of a small difference. A zero image norm gives -inf.
         let ratio = result_norm / image_norm;
         let lost = (1.0 - ratio) * (1.0 + ratio);
-        // Roundoff in the two norms, whatever limit the caller chose.
-        let lost = if lost.abs() <= ROUNDOFF { 0.0 } else { lost };
+        // Roundoff in the two norms, tracking the scalar precision used.
+        let roundoff = roundoff_allowance(single_precision || center_single_precision);
+        let lost = if lost.abs() <= roundoff { 0.0 } else { lost };
         // Compare the root: `limit * limit` can overflow to infinity.
         if (-lost).max(0.0).sqrt() > limit {
             // A projection cannot increase the norm, so the image norm is wrong.

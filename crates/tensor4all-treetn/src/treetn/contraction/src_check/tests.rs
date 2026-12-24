@@ -5,6 +5,16 @@ fn resolved(limit: f64, image_norm: f64, given: bool) -> ResolvedSrcCheck {
         limit,
         image_norm,
         given,
+        single_precision: false,
+    }
+}
+
+fn resolved_f32(limit: f64, image_norm: f64, given: bool) -> ResolvedSrcCheck {
+    ResolvedSrcCheck {
+        limit,
+        image_norm,
+        given,
+        single_precision: true,
     }
 }
 
@@ -15,8 +25,8 @@ fn class(result: Result<()>) -> TreeTNOperationError {
 #[test]
 fn the_error_is_the_square_root_of_the_lost_norm() {
     // ||AX|| = 5 and ||Y|| = 4 leave ||AX - Y|| = 3.
-    resolved(0.601, 5.0, true).verify_norm(4.0).unwrap();
-    let error = class(resolved(0.599, 5.0, true).verify_norm(4.0));
+    resolved(0.601, 5.0, true).verify_norm(4.0, false).unwrap();
+    let error = class(resolved(0.599, 5.0, true).verify_norm(4.0, false));
     let TreeTNOperationError::SrcErrorAboveLimit { payload, context } = error else {
         panic!("wrong variant");
     };
@@ -28,9 +38,9 @@ fn the_error_is_the_square_root_of_the_lost_norm() {
 #[test]
 fn a_slightly_negative_difference_counts_as_zero() {
     resolved(1.0e-6, 1.0, true)
-        .verify_norm(1.0 + 4.0 * f64::EPSILON)
+        .verify_norm(1.0 + 4.0 * f64::EPSILON, false)
         .unwrap();
-    resolved(1.0e-6, 0.0, true).verify_norm(0.0).unwrap();
+    resolved(1.0e-6, 0.0, true).verify_norm(0.0, false).unwrap();
 }
 
 #[test]
@@ -38,14 +48,14 @@ fn a_few_ulps_of_roundoff_pass_at_the_smallest_limit() {
     for given in [true, false] {
         let check = resolved(MIN_RELATIVE_ERROR, 1.0, given);
         for ulps in [-4.0, -1.0, 1.0, 4.0] {
-            check.verify_norm(1.0 + ulps * f64::EPSILON).unwrap();
+            check.verify_norm(1.0 + ulps * f64::EPSILON, false).unwrap();
         }
         // A squared loss of 2e-12 is far above roundoff, in both directions.
         assert!(matches!(
-            class(check.verify_norm(1.0 - 1.0e-12)),
+            class(check.verify_norm(1.0 - 1.0e-12, false)),
             TreeTNOperationError::SrcErrorAboveLimit { .. }
         ));
-        check.verify_norm(1.0 + 1.0e-12).unwrap_err();
+        check.verify_norm(1.0 + 1.0e-12, false).unwrap_err();
     }
 }
 
@@ -53,18 +63,18 @@ fn a_few_ulps_of_roundoff_pass_at_the_smallest_limit() {
 fn an_image_norm_below_the_result_norm_is_not_accepted() {
     for image_norm in [0.0, 0.9] {
         assert!(matches!(
-            class(resolved(1.0e-2, image_norm, true).verify_norm(1.0)),
+            class(resolved(1.0e-2, image_norm, true).verify_norm(1.0, false)),
             TreeTNOperationError::InvalidConfiguration { .. }
         ));
         // A computed norm is not the caller's mistake.
         assert!(matches!(
-            class(resolved(1.0e-2, image_norm, false).verify_norm(1.0)),
+            class(resolved(1.0e-2, image_norm, false).verify_norm(1.0, false)),
             TreeTNOperationError::Operation { .. }
         ));
     }
     // The square of this limit overflows.
     assert!(matches!(
-        class(resolved(1.0e200, 0.0, true).verify_norm(1.0)),
+        class(resolved(1.0e200, 0.0, true).verify_norm(1.0, false)),
         TreeTNOperationError::InvalidConfiguration { .. }
     ));
 }
@@ -73,7 +83,7 @@ fn an_image_norm_below_the_result_norm_is_not_accepted() {
 fn a_result_norm_that_is_not_finite_is_an_error() {
     for norm in [f64::NAN, f64::INFINITY] {
         assert!(matches!(
-            class(resolved(0.5, 1.0, true).verify_norm(norm)),
+            class(resolved(0.5, 1.0, true).verify_norm(norm, false)),
             TreeTNOperationError::Operation { .. }
         ));
     }
@@ -101,4 +111,128 @@ fn invalid_limits_and_norms_are_rejected() {
             "{check:?}"
         );
     }
+}
+
+#[test]
+fn single_precision_roundoff_tracks_f32_without_widening_f64() {
+    // `1.6_f32 * 1.6_f32` rounds up by ~0.5 ULP in f32, giving a squared
+    // relative loss of ~4.1e-8 (apparent relative error ~2.02e-4).
+    let x = 1.6_f32;
+    let computed_image_norm = f64::from(x * x).sqrt();
+    let result_norm = f64::from(x);
+
+    // Single precision treats this f32 squaring roundoff as zero.
+    resolved_f32(1.0e-6, computed_image_norm, false)
+        .verify_norm(result_norm, true)
+        .unwrap();
+    resolved_f32(1.0e-6, computed_image_norm, false)
+        .verify_norm(result_norm, false)
+        .unwrap();
+    resolved(1.0e-6, computed_image_norm, true)
+        .verify_norm(result_norm, true)
+        .unwrap();
+
+    // Double precision does NOT widen its roundoff floor.
+    assert!(matches!(
+        class(resolved(1.0e-6, computed_image_norm, false).verify_norm(result_norm, false)),
+        TreeTNOperationError::SrcErrorAboveLimit { .. }
+    ));
+
+    // A genuine error well above f32 roundoff is still rejected.
+    assert!(matches!(
+        class(resolved_f32(1.0e-3, 1.0, false).verify_norm(0.99, true)),
+        TreeTNOperationError::SrcErrorAboveLimit { .. }
+    ));
+    assert!(matches!(
+        class(resolved_f32(1.0e-3, 1.0, false).verify_norm(1.01, true)),
+        TreeTNOperationError::Operation { .. }
+    ));
+}
+
+#[test]
+fn power_of_two_scaling_covers_extreme_exponents() {
+    for &value in &[
+        f64::MIN_POSITIVE,
+        1.0e-170,
+        1.0e-300,
+        1.0,
+        1.0e170,
+        1.0e300,
+        f64::MAX / 4.0,
+    ] {
+        let exp = norm_scale_exponent(value);
+        let scaled = value * pow2_f64(-exp);
+        assert!(
+            (1.0..4.0).contains(&scaled),
+            "value {value:e}, exp {exp}, scaled {scaled:e}"
+        );
+        assert_eq!(scale_by_pow2(scaled, i64::from(exp)), value);
+    }
+    assert_eq!(scale_by_pow2(0.0, 10_000), 0.0);
+    assert_eq!(scale_by_pow2(0.0, -10_000), 0.0);
+    assert_eq!(scale_by_pow2(1.0, 2_000), f64::INFINITY);
+    assert_eq!(scale_by_pow2(1.0, -2_000), 0.0);
+    assert_eq!(scale_by_pow2(f64::from_bits(1) * pow2_f64(1022), -1022), f64::from_bits(1));
+}
+
+#[test]
+fn computed_image_norm_handles_extreme_scales_and_non_finite_guards() {
+    use tensor4all_core::legacy::default_cpu_execution_context;
+    use tensor4all_core::{DynIndex, ExecutionContext, IdxTensor};
+
+    use crate::treetn::contraction::src_probe::ContextSrcOps;
+
+    let context = ExecutionContext::Cpu(default_cpu_execution_context().unwrap());
+    let ops = ContextSrcOps(&context);
+    let single_site = |state_vals: Vec<f64>, op_vals: Vec<f64>| {
+        let (i, o) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+        let state = TreeTN::<IdxTensor, usize>::from_tensors(
+            vec![IdxTensor::from_dense(vec![i.clone()], state_vals).unwrap()],
+            vec![0],
+        )
+        .unwrap();
+        let op = TreeTN::<IdxTensor, usize>::from_tensors(
+            vec![IdxTensor::from_dense(vec![i, o], op_vals).unwrap()],
+            vec![0],
+        )
+        .unwrap();
+        (state, op)
+    };
+    let identity = vec![1.0, 0.0, 0.0, 1.0];
+
+    for &target in &[f64::MIN_POSITIVE, 1.0e-170, 1.0e170, 1.0e300] {
+        let (state, op) = single_site(vec![target, 0.0], identity.clone());
+        let (norm, single) =
+            computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).unwrap();
+        assert!(!single);
+        assert_eq!(norm, target);
+    }
+
+    // Overflowing true product norm (1e200 * 1e200 > f64::MAX) is still rejected as non-finite.
+    let (state, op) = single_site(vec![1.0e200, 0.0], vec![1.0e200, 0.0, 0.0, 1.0e200]);
+    let err = computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops)
+        .unwrap_err();
+    assert!(err.to_string().contains("not finite"), "{err}");
+
+    // NaN / Inf inputs are rejected as non-finite operations.
+    for bad in [f64::NAN, f64::INFINITY] {
+        let (state, op) = single_site(vec![bad, 0.0], identity.clone());
+        let err = class(
+            computed_image_norm(&state, &op, SrcImageNorm::DEFAULT_MEMORY_LIMIT, &ops).map(|_| ()),
+        );
+        assert!(
+            matches!(err, TreeTNOperationError::Operation { .. }),
+            "{err:?}"
+        );
+    }
+
+    // Memory limit check still triggers before contraction on extreme norms.
+    let (state, op) = single_site(vec![1.0e-170, 0.0], identity);
+    let err = class(
+        computed_image_norm(&state, &op, 8, &ops).map(|_| ()),
+    );
+    assert!(
+        matches!(err, TreeTNOperationError::InvalidConfiguration { .. }),
+        "{err:?}"
+    );
 }

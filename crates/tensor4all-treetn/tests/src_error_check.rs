@@ -260,6 +260,116 @@ fn single_site_product_passes_and_a_wrong_given_norm_is_rejected() {
 }
 
 #[test]
+fn single_site_extreme_norms_match_given_through_computed_check() {
+    let (i, o) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let identity = Network::from_tensors(
+        vec![IdxTensor::from_dense(vec![i.clone(), o], vec![1.0_f64, 0.0, 0.0, 1.0]).unwrap()],
+        vec![0],
+    )
+    .unwrap();
+
+    for &(a, b, expected_norm) in &[
+        (1.0e-170_f64, 0.0_f64, 1.0e-170_f64),
+        (1.0e170_f64, 0.0_f64, 1.0e170_f64),
+        (f64::MIN_POSITIVE, 0.0_f64, f64::MIN_POSITIVE),
+    ] {
+        let state = Network::from_tensors(
+            vec![IdxTensor::from_dense(vec![i.clone()], vec![a, b]).unwrap()],
+            vec![0],
+        )
+        .unwrap();
+        let computed_src = SrcOptions::fixed().with_error_check(SrcErrorCheck::computed(1.0e-6));
+        let given_src =
+            SrcOptions::fixed().with_error_check(SrcErrorCheck::given(1.0e-6, expected_norm));
+
+        let computed = contract(&state, &identity, &0, options(computed_src.clone(), 1)).unwrap();
+        let given = contract(&state, &identity, &0, options(given_src.clone(), 1)).unwrap();
+        assert_eq!(computed.clone().norm().unwrap(), expected_norm);
+        assert_eq!(given.clone().norm().unwrap(), expected_norm);
+        assert_eq!(
+            computed.to_dense().unwrap().to_vec::<f64>().unwrap(),
+            given.to_dense().unwrap().to_vec::<f64>().unwrap()
+        );
+
+        let mut engine = CpuEngine::serial();
+        let mut session = Session::new(&mut engine);
+        let session_computed = contract_on_session(
+            &state,
+            &identity,
+            &0,
+            options(computed_src, 1),
+            &mut session,
+        )
+        .unwrap();
+        let session_given = contract_on_session(
+            &state,
+            &identity,
+            &0,
+            options(given_src, 1),
+            &mut session,
+        )
+        .unwrap();
+        assert_eq!(session_computed.clone().norm().unwrap(), expected_norm);
+        assert_eq!(
+            session_computed.to_dense().unwrap().to_vec::<f64>().unwrap(),
+            session_given.to_dense().unwrap().to_vec::<f64>().unwrap()
+        );
+    }
+}
+
+#[test]
+fn single_site_f32_exact_result_passes_with_tight_limit() {
+    let (i, o) = (DynIndex::new_dyn(1), DynIndex::new_dyn(1));
+    let state = Network::from_tensors(
+        vec![IdxTensor::from_dense(vec![i.clone()], vec![1.6_f32]).unwrap()],
+        vec![0],
+    )
+    .unwrap();
+    let identity = Network::from_tensors(
+        vec![IdxTensor::from_dense(vec![i, o], vec![1.0_f32]).unwrap()],
+        vec![0],
+    )
+    .unwrap();
+
+    // `1.6_f32 * 1.6_f32` rounds in f32 to a ~2.0e-4 apparent relative error;
+    // precision-tracked roundoff accepts the exact result even with a 1e-6 limit.
+    let computed_src = SrcOptions::fixed().with_error_check(SrcErrorCheck::computed(1.0e-6));
+    let given_src =
+        SrcOptions::fixed().with_error_check(SrcErrorCheck::given(1.0e-6, f64::from(1.6_f32)));
+
+    let computed = contract(&state, &identity, &0, options(computed_src.clone(), 1)).unwrap();
+    let given = contract(&state, &identity, &0, options(given_src.clone(), 1)).unwrap();
+    assert_eq!(
+        computed.to_dense().unwrap().to_vec::<f32>().unwrap(),
+        vec![1.6_f32]
+    );
+    assert_eq!(
+        given.to_dense().unwrap().to_vec::<f32>().unwrap(),
+        vec![1.6_f32]
+    );
+
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let session_computed = contract_on_session(
+        &state,
+        &identity,
+        &0,
+        options(computed_src, 1),
+        &mut session,
+    )
+    .unwrap();
+    assert_eq!(
+        session_computed.to_dense().unwrap().to_vec::<f32>().unwrap(),
+        vec![1.6_f32]
+    );
+
+    // Genuine error above single-precision roundoff is still rejected.
+    let wrong_given = SrcOptions::fixed().with_error_check(SrcErrorCheck::given(1.0e-3, 2.0));
+    let measured = payload(contract(&state, &identity, &0, options(wrong_given, 1)));
+    assert!((measured.relative_error - 0.6).abs() < 1.0e-6);
+}
+
+#[test]
 fn a_computed_norm_above_its_memory_limit_is_refused() {
     let (state, operator) = random_problem::<f64>(&CHAIN);
     let check = SrcErrorCheck {
