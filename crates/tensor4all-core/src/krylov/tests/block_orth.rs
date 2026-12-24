@@ -138,33 +138,26 @@ fn krylov_expm_basis_is_orthonormal_for_complex_and_real_rank2_operators() {
         ..Default::default()
     };
 
-    let mut ws_c64 = None;
-    let mut apply_c64 = |x: &IdxTensor| Ok(op_c64.contract_pair(x)?.replaceind(&ip, &i)?);
-    let _ = hermitian_krylov_expm_multiply_once(
-        &mut apply_c64,
-        Complex64::new(0.0, -2.0),
-        &v_c64,
-        &options,
-        &mut ws_c64,
-    )
-    .unwrap();
-    let basis_c64 = &ws_c64.as_ref().unwrap().basis;
-    assert_eq!(basis_c64.len(), options.max_iter);
-    assert_basis_orthonormal(basis_c64, 1.0e-13);
-
-    let mut ws_f64 = None;
-    let mut apply_f64 = |x: &IdxTensor| Ok(op_f64.contract_pair(x)?.replaceind(&ip, &i)?);
-    let _ = hermitian_krylov_expm_multiply_once(
-        &mut apply_f64,
-        Complex64::new(-1.5, 0.0),
-        &v_f64,
-        &options,
-        &mut ws_f64,
-    )
-    .unwrap();
-    let basis_f64 = &ws_f64.as_ref().unwrap().basis;
-    assert_eq!(basis_f64.len(), options.max_iter);
-    assert_basis_orthonormal(basis_f64, 1.0e-13);
+    // The operator is applied to every basis vector. The zero tolerance cannot
+    // be met, so the whole basis is built and the call then fails.
+    for (op, exponent, initial) in [
+        (&op_c64, Complex64::new(0.0, -2.0), &v_c64),
+        (&op_f64, Complex64::new(-1.5, 0.0), &v_f64),
+    ] {
+        let mut basis = Vec::new();
+        let result = hermitian_krylov_expm_multiply(
+            |x: &IdxTensor| {
+                basis.push(x.clone());
+                Ok(op.contract_pair(x)?.replaceind(&ip, &i)?)
+            },
+            exponent,
+            initial,
+            &options,
+        );
+        assert!(result.is_err());
+        assert_eq!(basis.len(), options.max_iter);
+        assert_basis_orthonormal(&basis, 1.0e-13);
+    }
 }
 
 #[test]
@@ -1872,4 +1865,39 @@ fn regression_cgs2_single_precision_projection_overflow_widens_in_owning_context
         .unwrap()
         .validate_context(&ctx2)
         .is_err());
+}
+
+#[test]
+fn hermitian_orthogonalization_handles_operands_outside_the_krylov_recurrence() {
+    // The first pass covers the last two basis vectors only; large components
+    // along the earlier ones need, and must trigger, an additional full pass.
+    let n = 200usize;
+    let index = DynIndex::new_dyn(n);
+    let mut rng = ChaCha8Rng::seed_from_u64(1901);
+    let mut random = || -> IdxTensor {
+        let data = (0..n)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect::<Vec<f64>>();
+        IdxTensor::from_dense(vec![index.clone()], data).unwrap()
+    };
+    let mut basis: Vec<IdxTensor> = Vec::new();
+    for _ in 0..8 {
+        let refs: Vec<&IdxTensor> = basis.iter().collect();
+        let (v, _) = random().orthogonalize_cgs2(&refs).unwrap();
+        let norm = v.norm().unwrap();
+        basis.push(v.scale(AnyScalar::new_real(1.0 / norm)).unwrap());
+    }
+    let refs: Vec<&IdxTensor> = basis.iter().collect();
+    let mut w = random();
+    for v in &basis {
+        w = w
+            .axpby(AnyScalar::new_real(1.0), v, AnyScalar::new_real(1.0e3))
+            .unwrap();
+    }
+    let (residual, projections) = w.try_orthogonalize_cgs2_complex(&refs).unwrap().unwrap();
+    let norm = residual.norm().unwrap();
+    for (v, projection) in basis.iter().zip(&projections) {
+        assert!((projection.re - v.inner_product(&w).unwrap().real()).abs() < 1.0e-10);
+        assert!(v.inner_product(&residual).unwrap().real().abs() < 1.0e-14 * norm);
+    }
 }
