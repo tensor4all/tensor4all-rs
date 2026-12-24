@@ -23,6 +23,12 @@ fn canonical_comb(center: usize) -> Tree {
         .unwrap()
 }
 
+fn one_thread_context() -> ExecutionContext {
+    ExecutionContext::Cpu(Arc::new(CpuExecutionContext::from_backend(
+        CpuBackend::with_threads(1).unwrap(),
+    )))
+}
+
 fn options() -> TruncationOptions {
     TruncationOptions::default()
         .with_svd_policy(SvdTruncationPolicy::new(RTOL))
@@ -74,6 +80,49 @@ fn truncate_on_session_at_the_current_center_runs_only_the_svd_sweep() {
     assert_center_carries_norm(&actual, 1);
 }
 
+/// Moving the tensors into a context changes no value, so the gauge stays known.
+#[test]
+fn adoption_keeps_the_recorded_gauge() {
+    let context = one_thread_context();
+    let tree = canonical_comb(1);
+    let mut adopted = tree.clone();
+    adopted.adopt_into_in(&context).unwrap();
+    assert_eq!(region(&adopted), vec![1]);
+    assert_eq!(adopted.canonical_form(), Some(CanonicalForm::Unitary));
+    for edge in comb_edges() {
+        let index = bond(&tree, edge);
+        assert!(tree.ortho_towards_for_index(&index).is_some());
+        assert_eq!(
+            adopted.ortho_towards_for_index(&index),
+            tree.ortho_towards_for_index(&index)
+        );
+    }
+}
+
+/// Holds for a tree already bound to the context and for one that
+/// `truncate_in` has to adopt first.
+#[test]
+fn truncate_in_at_the_current_center_runs_only_the_svd_sweep() {
+    let context = one_thread_context();
+    let unbound = canonical_comb(1);
+    let mut bound = unbound.clone();
+    for node in unbound.node_indices() {
+        let tensor = unbound.tensor(node).unwrap().adopt_into(&context).unwrap();
+        bound.replace_tensor_preserving_gauge(node, tensor).unwrap();
+    }
+    let plan = LocalUpdateSweepPlan::from_treetn(&bound, &1, 2).unwrap();
+    let mut expected = bound.clone();
+    let policy = Some(SvdTruncationPolicy::new(RTOL));
+    let mut updater = TruncateUpdater::new_in(Some(3), policy, context.clone());
+    apply_local_update_sweep(&mut expected, &plan, &mut updater).unwrap();
+
+    for input in [bound, unbound] {
+        let actual = input.truncate_in([1], options(), &context).unwrap();
+        assert_same_values(&actual, &expected);
+        assert_center_carries_norm(&actual, 1);
+    }
+}
+
 /// Relative distance taken on host values, since the routes leave their results
 /// in different execution contexts.
 fn host_distance(a: &Tree, b: &Tree) -> f64 {
@@ -89,9 +138,7 @@ fn host_distance(a: &Tree, b: &Tree) -> f64 {
 /// gives a canonical result as accurate as after a full sweep.
 #[test]
 fn truncate_from_any_gauge_matches_a_full_sweep() {
-    let context = ExecutionContext::Cpu(Arc::new(CpuExecutionContext::from_backend(
-        CpuBackend::with_threads(1).unwrap(),
-    )));
+    let context = one_thread_context();
     let ungauged = random_tree(NODES, &comb_edges(), 5, 41);
     for start in [Some(1), Some(9), None] {
         let input = start.map_or_else(|| ungauged.clone(), canonical_comb);
