@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use num_complex::Complex64;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
-use tensor4all_core::{tensor::RandomScalar, AnyScalar, DynIndex, IdxTensor, SvdTruncationPolicy};
+use tensor4all_core::{
+    tensor::RandomScalar, AnyScalar, DynId, DynIndex, IdxTensor, SvdTruncationPolicy,
+};
 use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
 use tensor4all_treetn::{
     apply_linear_operator_to_indices, apply_linear_operator_to_indices_on_session,
@@ -36,11 +38,20 @@ pub(crate) fn network<T: RandomScalar>(
     random_treetn::<T, _, _>(rng, &net, LinkSpace::uniform(3)).unwrap()
 }
 
+/// `count` indices with the IDs `first..first + count`.
+///
+/// `random_treetn` orders the site legs of a node by index identity. With the
+/// random IDs of `new_dyn`, one seed gives another network in every run.
+pub(crate) fn fixed_indices(first: u64, count: u64, dim: usize) -> Vec<DynIndex> {
+    (first..first + count)
+        .map(|id| DynIndex::new(DynId(id), dim))
+        .collect()
+}
+
 /// A random state and a random operator, which does not keep the norm.
 fn random_problem<T: RandomScalar>(edges: &[(usize, usize)]) -> (Network, Network) {
     let mut rng = ChaCha8Rng::seed_from_u64(1872);
-    let fresh = || -> Vec<DynIndex> { (0..5).map(|_| DynIndex::new_dyn(3)).collect() };
-    let (input, output) = (fresh(), fresh());
+    let (input, output) = (fixed_indices(0, 5, 3), fixed_indices(5, 5, 3));
     let state: Vec<_> = input.iter().map(|i| vec![i.clone()]).collect();
     let operator: Vec<_> = input
         .into_iter()
@@ -570,12 +581,16 @@ fn random_application<T: RandomScalar>(
     operator_edges: &[(usize, usize)],
 ) -> (LinearOperator<IdxTensor, usize>, Network) {
     let mut rng = ChaCha8Rng::seed_from_u64(3);
-    let sites: Vec<_> = (0..5).map(|_| vec![DynIndex::new_dyn(3)]).collect();
+    let sites: Vec<_> = fixed_indices(0, 5, 3)
+        .into_iter()
+        .map(|i| vec![i])
+        .collect();
+    let (input, output) = (fixed_indices(5, 5, 3), fixed_indices(10, 5, 3));
     let state = network::<T>(&sites, edges, &mut rng);
     let mut net = SiteIndexNetwork::new();
     let (mut inputs, mut outputs) = (HashMap::new(), HashMap::new());
     for &node in nodes {
-        let (input, output) = (DynIndex::new_dyn(3), DynIndex::new_dyn(3));
+        let (input, output) = (input[node].clone(), output[node].clone());
         net.add_node(node, HashSet::from([input.clone(), output.clone()]))
             .unwrap();
         let mapping = |internal_index| IndexMapping {
