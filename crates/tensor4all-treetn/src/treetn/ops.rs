@@ -442,7 +442,7 @@ where
             };
             // Conjugation keeps the index set and a left isometry, and the doc above
             // promises the cached region and directions stay valid, so replace through
-            // the gauge-preserving path instead of `tensor_mut`, which invalidates the
+            // the gauge-preserving path instead of `replace_tensor`, which invalidates the
             // cache. Conjugation cannot change the external indices, so the connection
             // check cannot reject the replacement; a rejection would leave that node
             // unconjugated rather than panic in a method advertised as infallible.

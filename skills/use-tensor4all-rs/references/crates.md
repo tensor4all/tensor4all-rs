@@ -230,6 +230,10 @@ engine implementing `tensor4all_treetn::interpolation::TreeInterpolator`
   `contract_selected(&other, &center, options, &wanted)` forms only the output
   projectors in `wanted` and never contracts the pairs of other outputs; each
   returned patch equals the one `contract` returns under that key.
+  `contract_selected_from_initial(&other, &center, options, &wanted, &initial)`
+  (also `_on_session`, `_on_lanes`) needs `ContractionMethod::Fit` and starts
+  the Fit of each wanted output formed by one pair from `initial`'s patch under
+  that key (an earlier result) instead of the zip-up start.
   `contract`/`contract_selected` take `impl Into<PartitionedContractionOptions>`
   (a plain treetn `ContractionOptions` uses the partitioned defaults);
   `PartitionedContractionOptions::sum_engine` chooses how contributions to one

@@ -24,6 +24,10 @@
 //! printed for review. Any additional or nested panic in that file or function
 //! remains a finding.
 //!
+//! Production sources must not import `panic!`, `unreachable!` or that helper
+//! under another name. Since Rust 1.101 Clippy reports no call through such an
+//! alias, so the audit refuses the import itself.
+//!
 //! A baseline entry is keyed on the normalized path, the kind, the enclosing
 //! item, and the ordinal of that kind inside the item, ordered by line. The line
 //! is recorded but never matched on: code inserted above an assertion keeps the
@@ -65,6 +69,8 @@ const ASSERTION_KINDS: [&str; 6] = [
     "debug_assert_eq",
     "debug_assert_ne",
 ];
+/// Macros whose calls Clippy reports only under their own name.
+const NAMED_PANIC_MACROS: [&str; 2] = ["panic", "unreachable"];
 /// Exact normalized path of the one sanctioned invariant-panic helper.
 const SANCTIONED_INVARIANT_PATH: &str = "crates/tensor4all-tensorbackend/src/lib.rs";
 /// Top-level function whose single direct `panic!` is allowlisted.
@@ -2498,12 +2504,15 @@ impl<'ast> Visit<'ast> for InvariantCallVisitor<'_> {
     }
 
     fn visit_use_rename(&mut self, node: &'ast syn::UseRename) {
-        // A renamed import would hide call sites from this report.
-        if node.ident == SANCTIONED_INVARIANT_FUNCTION && self.error.is_none() {
+        // A renamed import would hide call sites from this report or, for the
+        // panic macros, from Clippy.
+        let hides_calls = node.ident == SANCTIONED_INVARIANT_FUNCTION
+            || NAMED_PANIC_MACROS.iter().any(|name| node.ident == name);
+        if hides_calls && self.error.is_none() {
             self.error = Some(anyhow!(
                 "{}: `{}` must not be imported under another name",
                 self.path,
-                SANCTIONED_INVARIANT_FUNCTION
+                node.ident
             ));
         }
         syn::visit::visit_use_rename(self, node);

@@ -469,8 +469,6 @@ struct Plan<'a, T: InterpolativeScalar> {
     /// Per-axis validation coordinates in `[0, 1]`, increasing.
     test_points_1d: Vec<f64>,
     num_test_points: usize,
-    /// Per-axis basis indices of each flattened Chebyshev node, axis zero fastest.
-    nodes: Vec<Vec<usize>>,
     /// One axis of the tensor-product stencil, shape `[2 * order, order]`.
     weights: Matrix<T>,
     options: &'a PatchedInterpolativeOptions,
@@ -483,10 +481,12 @@ struct BoxSpec {
     depth: usize,
 }
 
+#[derive(Debug)]
 struct PatchOutcome {
-    patch: InterpolativePatch,
-    domain: NInterval,
-    depth: usize,
+    spec: BoxSpec,
+    /// `None` if the interpolation error alone forces a split. Only a box below
+    /// the depth limit may report it.
+    patch: Option<InterpolativePatch>,
 }
 
 impl<T: InterpolativeScalar> Plan<'_, T> {
@@ -546,7 +546,6 @@ impl<T: InterpolativeScalar> Plan<'_, T> {
         )?;
         let basis = get_chebyshev_grid(degree)?;
         let test_points_1d = dense_test_points(order)?;
-        let nodes = product_indices(order, ndims, basis_dim);
         let mut weights = Vec::with_capacity(stencil_len);
         for alpha in 0..order {
             for &point in &test_points_1d {
@@ -563,7 +562,6 @@ impl<T: InterpolativeScalar> Plan<'_, T> {
             basis,
             test_points_1d,
             num_test_points: test_dim,
-            nodes,
             weights: Matrix::from_col_major_vec(tests, order, weights),
             options,
         })
@@ -623,25 +621,22 @@ impl WaveState {
             .len()
             .checked_add(results.len())
             .ok_or_else(|| invalid_argument("patch count overflows"))?;
-        for PatchOutcome {
-            patch,
-            domain,
-            depth,
-        } in results
-        {
-            let rank = patch.tree.link_dims().into_iter().max().unwrap_or(1);
-            if patch.error_estimate <= plan.options.tolerance
-                && plan.options.max_bond_dim.is_none_or(|cap| rank <= cap)
-            {
-                self.accepted.push(patch);
-                continue;
-            }
-            if depth >= plan.max_depth {
-                return Err(InterpolativeQttError::NotConverged {
-                    prefix: patch.prefix,
-                    error_estimate: patch.error_estimate,
-                    rank,
-                });
+        for PatchOutcome { spec, patch } in results {
+            if let Some(patch) = patch {
+                let rank = patch.tree.link_dims().into_iter().max().unwrap_or(1);
+                if patch.error_estimate <= plan.options.tolerance
+                    && plan.options.max_bond_dim.is_none_or(|cap| rank <= cap)
+                {
+                    self.accepted.push(patch);
+                    continue;
+                }
+                if spec.depth >= plan.max_depth {
+                    return Err(InterpolativeQttError::NotConverged {
+                        prefix: patch.prefix,
+                        error_estimate: patch.error_estimate,
+                        rank,
+                    });
+                }
             }
             leaves = leaves
                 .checked_add(plan.site_dim - 1)
@@ -651,16 +646,16 @@ impl WaveState {
                     limit: plan.options.max_patches,
                 });
             }
-            let children = domain.split()?;
+            let children = spec.domain.split()?;
             for (mask, domain) in children.into_iter().enumerate() {
-                let mut prefix = patch.prefix.clone();
+                let mut prefix = spec.prefix.clone();
                 for (axis, bits) in prefix.iter_mut().enumerate() {
                     bits.push((mask >> axis) & 1);
                 }
                 next.push(BoxSpec {
                     domain,
                     prefix,
-                    depth: depth + 1,
+                    depth: spec.depth + 1,
                 });
             }
         }
@@ -741,6 +736,14 @@ where
         )?;
         (cores, error)
     };
+    // Compression only adds to the error, so this box must split. At the depth
+    // limit it goes on, to report its compressed rank and full error.
+    if interpolation_error > plan.options.tolerance && patch.depth < plan.max_depth {
+        return Ok(PatchOutcome {
+            spec: patch,
+            patch: None,
+        });
+    }
     // The discarded Frobenius weight covers the whole patch tensor and grows
     // with its grid size, so it is not comparable with the per-value tolerance.
     // Measure the change per value on the train actually returned instead.
@@ -769,15 +772,14 @@ where
         unfuse_external_index::<T>(&mut tree, &mut site_indices, ext, plan.site_dim)?;
     }
     Ok(PatchOutcome {
-        patch: InterpolativePatch {
-            prefix: patch.prefix,
+        patch: Some(InterpolativePatch {
+            prefix: patch.prefix.clone(),
             tree,
             site_indices,
             external_index: plan.external_index.clone(),
             error_estimate,
-        },
-        domain: patch.domain,
-        depth: patch.depth,
+        }),
+        spec: patch,
     })
 }
 
@@ -814,8 +816,8 @@ fn compression_check_indices(test_points_1d: &[f64], sites: usize) -> Vec<u64> {
 ///
 /// Every box of the patch driver is safe, so the uncompressed multiscale train
 /// equals, at each grid point, the Chebyshev interpolant of the immediate child
-/// that owns the point. That interpolant costs `(degree + 1)^D` products per
-/// point, against `L r^2` for evaluating the uncompressed rank-`r` train.
+/// that owns the point. The points of one child form a tensor-product grid, so
+/// its interpolant is applied one axis at a time.
 fn compression_change<T: InterpolativeScalar>(
     plan: &Plan<'_, T>,
     domain: &NInterval,
@@ -845,61 +847,59 @@ fn compression_change<T: InterpolativeScalar>(
                 })
         })
         .collect();
-    let half = 1u64 << (sites - 1);
     let axis = compression_check_indices(&plan.test_points_1d, sites);
-    let count = checked_power(axis.len(), ndims)?;
     let num_components = plan.num_components;
-    let eval_count = checked_product(num_components, count)?;
+    let eval_count = checked_product(num_components, checked_power(axis.len(), ndims)?)?;
     checked_product(
         eval_count,
         checked_product(sites, std::mem::size_of::<usize>())?,
     )?;
     checked_product(eval_count, std::mem::size_of::<T>())?;
-    // Every axis uses the same normalized child coordinates. Compute this
-    // table once and share it across axes and all tensor-product points.
-    let mut lagrange = Vec::with_capacity(checked_product(axis.len(), plan.basis.len())?);
-    for &k in &axis {
-        let local = (k % half) as f64 / half as f64;
-        for alpha in 0..plan.basis.len() {
-            lagrange.push(plan.basis.evaluate(alpha, local)?);
+    // Both halves of the axis hold the same local positions, so one stencil
+    // serves every child and every axis.
+    let halves = axis.split_at(axis.len() / 2);
+    let points = halves.0.len();
+    let size = (1u64 << (sites - 1)) as f64;
+    let mut weights = Vec::with_capacity(checked_product(points, plan.basis.len())?);
+    for alpha in 0..plan.basis.len() {
+        for &k in halves.0 {
+            weights.push(T::from_f64(plan.basis.evaluate(alpha, k as f64 / size)?));
         }
     }
+    let weights = Matrix::from_col_major_vec(points, plan.basis.len(), weights);
+    let child_points = product_indices(points, ndims, checked_power(points, ndims)?);
     let mut interpolants = Vec::with_capacity(eval_count);
     let mut indices = Vec::with_capacity(checked_product(sites, eval_count)?);
-    let mut point_interp = vec![T::zero(); num_components];
     let mut quantics = vec![0usize; sites];
-    for multi in product_indices(axis.len(), ndims, count) {
-        let child = multi.iter().enumerate().fold(0, |mask, (d, &i)| {
-            mask | (usize::from(axis[i] >= half) << d)
-        });
-        point_interp.fill(T::zero());
-        for (node, values_at_node) in plan
-            .nodes
-            .iter()
-            .zip(node_values[child].chunks_exact(num_components))
-        {
-            let weight: f64 = node
-                .iter()
-                .enumerate()
-                .map(|(d, &alpha)| lagrange[multi[d] * plan.basis.len() + alpha])
-                .product();
-            let w = T::from_f64(weight);
-            for (interp, &value) in point_interp.iter_mut().zip(values_at_node) {
-                *interp = *interp + value * w;
+    for (child, values) in node_values.into_iter().enumerate() {
+        interpolants.extend(apply_stencil_vector(
+            std::slice::from_ref(&weights),
+            plan.basis.len(),
+            ndims,
+            num_components,
+            values,
+            session,
+        )?);
+        for multi in &child_points {
+            for (level, site) in quantics.iter_mut().enumerate() {
+                let shift = sites - 1 - level;
+                *site = multi
+                    .iter()
+                    .enumerate()
+                    .map(|(d, &i)| {
+                        let half = if (child >> d) & 1 == 0 {
+                            halves.0
+                        } else {
+                            halves.1
+                        };
+                        (((half[i] >> shift) & 1) as usize) << d
+                    })
+                    .sum::<usize>();
             }
-        }
-        interpolants.extend_from_slice(&point_interp);
-        for (level, site) in quantics.iter_mut().enumerate() {
-            let shift = sites - 1 - level;
-            *site = multi
-                .iter()
-                .enumerate()
-                .map(|(d, &i)| (((axis[i] >> shift) & 1) as usize) << d)
-                .sum::<usize>();
-        }
-        for comp in 0..num_components {
-            indices.push(comp + num_components * quantics[0]);
-            indices.extend_from_slice(&quantics[1..]);
+            for comp in 0..num_components {
+                indices.push(comp + num_components * quantics[0]);
+                indices.extend_from_slice(&quantics[1..]);
+            }
         }
     }
     let shape = [sites, eval_count];

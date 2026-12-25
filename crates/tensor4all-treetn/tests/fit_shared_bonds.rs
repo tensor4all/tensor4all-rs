@@ -3,7 +3,9 @@ use tenferro_cpu::CpuEngine;
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike, TensorContractionLike, TensorIndex};
 use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_treetn::contraction::{contract, contract_on_session, ContractionOptions};
-use tensor4all_treetn::{contract_fit_from_initial, FitOptions, TreeTN};
+use tensor4all_treetn::{
+    contract_fit_from_initial, contract_fit_from_initial_on_session, FitOptions, TreeTN,
+};
 
 fn make_chain_tn(sites: &[DynIndex], bond_dim: usize) -> TreeTN<IdxTensor, usize> {
     let n = sites.len();
@@ -151,5 +153,21 @@ fn fit_contraction_handles_shared_internal_bonds_between_operands() {
     assert!(
         rel_from_init < 1e-12,
         "contract_fit_from_initial diverged from Zipup when initial shares internal bond IDs: rel={rel_from_init:.3e}"
+    );
+
+    // The same start on a caller-owned session.
+    let fit_from_init_session = contract_fit_from_initial_on_session(
+        &tn_a,
+        &tn_b,
+        &center,
+        FitOptions::new(2).with_max_bond_dim(16),
+        base.clone(),
+        &mut session,
+    )
+    .unwrap();
+    let rel_from_init_session = dense_rel_err(&zipup, &fit_from_init_session);
+    assert!(
+        rel_from_init_session < 1e-12,
+        "contract_fit_from_initial_on_session diverged from Zipup when initial shares internal bond IDs: rel={rel_from_init_session:.3e}"
     );
 }

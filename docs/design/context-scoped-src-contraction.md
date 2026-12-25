@@ -272,6 +272,13 @@ so the Appendix-C estimator uses a general solve for this small sketch matrix;
 the legacy global-CPU `IncrementalQr` path and its triangular update remain
 unchanged.
 
+A growth step on a CPU session, or in an explicit CPU context, does not repeat
+that factorization for the columns it already has (#1878). It keeps the previous
+`Q` and `right`, projects the new columns onto the complement of `Q`, factorizes
+only that remainder with RRQR, projects its basis once more, and appends it. The
+rank threshold stays the one above, relative to the largest column norm of the
+whole sketch. A CUDA context still factorizes the whole sketch.
+
 ## Review and verification gates
 
 Pre-implementation design review:

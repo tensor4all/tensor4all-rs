@@ -36,32 +36,6 @@ use tensor4all_treetn::{
     RestructureOptions, SiteIndexNetwork, TreeTN,
 };
 
-fn asym(axes: &[Vec<DynIndex>]) -> Vec<Vec<(DynIndex, usize)>> {
-    let mut prefixes = vec![vec![]];
-    for axis in axes {
-        let mut local = Vec::new();
-        for depth in 1..=axis.len() {
-            let mut key: Vec<_> = axis
-                .iter()
-                .take(depth - 1)
-                .cloned()
-                .map(|s| (s, 1))
-                .collect();
-            key.push((axis[depth - 1].clone(), 0));
-            local.push(key);
-        }
-        local.push(axis.iter().cloned().map(|s| (s, 1)).collect());
-        prefixes = prefixes
-            .iter()
-            .flat_map(|prefix| {
-                local
-                    .iter()
-                    .map(move |key| prefix.iter().chain(key).cloned().collect())
-            })
-            .collect();
-    }
-    prefixes
-}
 fn logical_layout(sites: &[DynIndex], axes: &[Vec<DynIndex>]) -> Vec<Option<AxisBit>> {
     sites
         .iter()
@@ -2281,18 +2255,6 @@ fn patched_fourier_transform_uniform_separable_triangular_spectator_filter() {
     }
 }
 
-fn deterministic_complex_values(len: usize, seed: u64) -> Vec<Complex64> {
-    let mut state = seed;
-    let mut next = || {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
-        2.0 * bits - 1.0
-    };
-    (0..len).map(|_| Complex64::new(next(), next())).collect()
-}
-
 fn build_partitioned_chain(
     sites: &[DynIndex],
     prefixes: &[Vec<(DynIndex, usize)>],
@@ -2454,9 +2416,12 @@ fn uniform_sequential_agrees_with_fused_two_and_three_axes_with_and_without_spec
         }
 
         // Verify unnormalized error_bound includes remaining-axis amplification.
+        // With two sites per axis only a bond cap of one truncates; without a
+        // truncation both bounds are roundoff and their ratio means nothing.
+        let amp_cap = if axis_lens.len() == 3 { 1 } else { 3 };
         let trunc_amp = TruncationOptions::default()
             .with_svd_policy(SvdTruncationPolicy::new(1e-2))
-            .with_max_bond_dim(3);
+            .with_max_bond_dim(amp_cap);
         let seq_norm = patched_fourier_transform_uniform(
             &state,
             &0,
@@ -2484,6 +2449,10 @@ fn uniform_sequential_agrees_with_fused_two_and_three_axes_with_and_without_spec
             },
         )
         .unwrap();
+        assert!(
+            seq_norm.report().error_bound > 1e-6 * state.norm().unwrap(),
+            "{label} the amplification check needs a real truncation"
+        );
         let total_bits: usize = axis_lens.iter().sum();
         let expected_scale = 2.0_f64.powf(0.5 * total_bits as f64);
         let ratio = seq_unnorm.report().error_bound / seq_norm.report().error_bound;

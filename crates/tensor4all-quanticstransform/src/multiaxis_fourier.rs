@@ -205,10 +205,6 @@ pub fn quantics_cosine_operator_multiaxis(
 /// [`Session`](tensor4all_tensorbackend::explicit::Session) without entering
 /// the process-global execution backend.
 #[cfg(feature = "partitioned")]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Slice 2 patched cosine front ends")
-)]
 pub(crate) fn quantics_cosine_operator_multiaxis_on_session(
     layout: &[AxisBit],
     options: CosineOptions,

@@ -22,7 +22,7 @@ use crate::options::CanonicalizationOptions;
 
 /// Which edges a canonicalization sweep factorizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SweepScope {
+pub(super) enum SweepScope {
     /// Every edge, leaves towards the center.
     Full,
     /// Only the edges not already oriented towards the new region; requires a
@@ -250,7 +250,7 @@ where
     /// The path-only move applies only when the call is not forced, the
     /// network is already canonical in the requested form, and that form is
     /// [`CanonicalForm::Unitary`]. Everything else sweeps every edge.
-    fn sweep_scope_for(&self, options: &CanonicalizationOptions) -> SweepScope {
+    pub(super) fn sweep_scope_for(&self, options: &CanonicalizationOptions) -> SweepScope {
         if !options.force
             && options.form == CanonicalForm::Unitary
             && self.canonical_form == Some(CanonicalForm::Unitary)
@@ -405,7 +405,7 @@ where
         Ok(())
     }
 
-    fn canonicalize_impl_scoped(
+    pub(super) fn canonicalize_impl_scoped(
         &mut self,
         canonical_region: impl IntoIterator<Item = V>,
         form: CanonicalForm,
@@ -598,7 +598,7 @@ where
         )
     }
 
-    fn canonicalize_impl_on_session_scoped(
+    pub(super) fn canonicalize_impl_on_session_scoped(
         &mut self,
         canonical_region: impl IntoIterator<Item = V>,
         form: CanonicalForm,

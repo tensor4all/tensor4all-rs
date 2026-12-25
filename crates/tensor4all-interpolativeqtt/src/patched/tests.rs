@@ -13,6 +13,12 @@ pub(in crate::patched) fn patch_cores<T: InterpolativeScalar>(
     patch.tree.chain_cores(&patch.site_indices).unwrap()
 }
 
+/// Per-axis basis indices of each flattened Chebyshev node, axis zero fastest.
+fn node_indices<T: InterpolativeScalar>(plan: &Plan<'_, T>) -> Vec<Vec<usize>> {
+    let (order, ndims) = (plan.basis.len(), plan.domain.ndims());
+    product_indices(order, ndims, checked_power(order, ndims).unwrap())
+}
+
 pub(in crate::patched) fn patch_rank(patch: &InterpolativePatch) -> usize {
     patch.tree.link_dims().into_iter().max().unwrap_or(1)
 }
@@ -401,6 +407,46 @@ fn compression_change_counts_against_the_tolerance() {
         assert!(patches.len() > 1);
         check_partition(&patches, 1, bits, f, options.tolerance);
     }
+}
+
+#[test]
+fn a_box_that_must_split_is_not_compressed_below_the_depth_limit() {
+    let run = |max_depth, tolerance| {
+        let options = PatchedInterpolativeOptions {
+            max_depth: Some(max_depth),
+            tolerance,
+            ..Default::default()
+        };
+        let plan = Plan::<f64>::new(&[0.0], &[1.0], 6, 3, &options).unwrap();
+        let root = WaveState::new(&plan).wave.remove(0);
+        let mut backend = CpuBackend::with_threads(1).unwrap();
+        patch_body(
+            &plan,
+            &|p: ColMajorArrayRef<'_, f64>, _: Exec<'_>| batch(p, lorentzian),
+            root,
+            backend.engine_mut(),
+        )
+        .unwrap()
+    };
+    let split = run(1, 1e-8);
+    assert!(split.patch.is_none());
+    assert_eq!((split.spec.depth, &split.spec.prefix), (0, &vec![vec![]]));
+    // At the depth limit the error report needs the compressed train, and an
+    // accepted box returns it. Both are the same train here.
+    let limit = run(0, 1e-8).patch.unwrap();
+    let accepted = run(1, 1e3).patch.unwrap();
+    assert!(limit.error_estimate > 1e-8);
+    assert_eq!(limit.error_estimate, accepted.error_estimate);
+    assert_eq!(patch_cores::<f64>(&limit), patch_cores::<f64>(&accepted));
+    let options = PatchedInterpolativeOptions {
+        max_depth: Some(0),
+        ..Default::default()
+    };
+    assert!(matches!(
+        serial(|p, _| batch(p, lorentzian), &[0.0], &[1.0], 6, 3, &options),
+        Err(InterpolativeQttError::NotConverged { error_estimate, rank, .. })
+            if error_estimate == limit.error_estimate && rank == patch_rank(&limit)
+    ));
 }
 
 #[test]

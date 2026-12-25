@@ -1612,7 +1612,7 @@ pub extern "C" fn t4a_treetn_add(
 /// For `t4a_contract_method::Fit`, `nfullsweeps == 0` means "use the backend
 /// default", which currently resolves to one variational sweep.
 /// For `t4a_contract_method::Src`, `maxdim` must be nonzero and selects the
-/// fixed-rank Gaussian-sketch path with default SRC controls. Adaptive SRC
+/// fixed-rank random-sketch path with default SRC controls. Adaptive SRC
 /// controls are currently available through the Rust API only.
 #[cfg_attr(not(test), unsafe(no_mangle))]
 pub extern "C" fn t4a_treetn_contract(
@@ -1723,7 +1723,7 @@ pub extern "C" fn t4a_treetn_contract(
 /// For `t4a_contract_method::Fit`, `nfullsweeps == 0` means "use the backend
 /// default", which currently resolves to one variational sweep.
 /// For `t4a_contract_method::Src`, `maxdim` must be nonzero and selects the
-/// fixed-rank Gaussian-sketch path with default SRC controls. Adaptive SRC
+/// fixed-rank random-sketch path with default SRC controls. Adaptive SRC
 /// controls are currently available through the Rust API only.
 #[cfg_attr(not(test), unsafe(no_mangle))]
 #[allow(clippy::too_many_arguments)]
@@ -1854,7 +1854,7 @@ pub extern "C" fn t4a_treetn_partial_contract(
 /// `t4a_contract_method::Naive` uses the dedicated local-exact apply path here,
 /// not the generic full-dense TreeTN contraction used by `t4a_treetn_contract`.
 /// For `t4a_contract_method::Src`, `maxdim` must be nonzero and selects the
-/// fixed-rank Gaussian-sketch path with default SRC controls.
+/// fixed-rank random-sketch path with default SRC controls.
 #[cfg_attr(not(test), unsafe(no_mangle))]
 pub extern "C" fn t4a_treetn_apply_operator_chain(
     operator: *const t4a_treetn,

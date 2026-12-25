@@ -240,7 +240,7 @@ requirements onto unrelated generic code.
 
 | Crate | Description |
 |-------|-------------|
-| **quanticstransform** | Constructs TreeTN Fourier operators (including explicit multi-axis layouts). The optional `partitioned` feature provides lazy patched Fourier transforms on one tree path. The default `simplett-transforms` feature provides shift, flip, affine, and other transforms that use SimpleTT. |
+| **quanticstransform** | Constructs TreeTN Fourier operators and real `f64` periodic cosine operators (including explicit multi-axis layouts). The optional `partitioned` feature provides lazy patched Fourier transforms on one tree path and the patched uniform cosine transform of real `f64` states. The default `simplett-transforms` feature provides shift, flip, affine, and other transforms that use SimpleTT. |
 | **interpolativeqtt** | Native TreeTN interpolative QTT construction on a coarse grid, returning ordered physical indices; adaptive dyadic patches can be distributed over caller-owned lanes and MPI ranks. See the [interpolative-QTT tutorial](tutorials/quantics-basics/interpolative-qtt.md). |
 
 ### Applications

@@ -13,7 +13,7 @@ pub use error::{Result, TensorTrainError};
 pub use linsolve::linsolve;
 pub use options::{
     CanonicalForm, ContractMethod, ContractOptions, FitInitializer, LinsolveOptions, LocalSolver,
-    SrcOptions, TruncateOptions, DEFAULT_FIT_INITIALIZER_SEED,
+    SrcErrorCheck, SrcImageNorm, SrcOptions, TruncateOptions, DEFAULT_FIT_INITIALIZER_SEED,
 };
 pub use tensor4all_core::krylov::{BiCgStabOptions, CgOptions};
 pub use tensor4all_core::SvdOptions;

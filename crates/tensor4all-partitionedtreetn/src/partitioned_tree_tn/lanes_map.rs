@@ -932,8 +932,9 @@ where
     }
     let mut data = patch.data().clone();
     for node in data.node_indices() {
-        if let Some(tensor) = data.tensor_mut(node) {
-            *tensor = tensor4all_core::conj_on_session(session, tensor)?;
+        if let Some(tensor) = data.tensor(node) {
+            let conjugated = tensor4all_core::conj_on_session(session, tensor)?;
+            data.replace_tensor(node, conjugated)?;
         }
     }
     SubDomainTreeTN::new_on_session(data, patch.projector().clone(), session)

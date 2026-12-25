@@ -683,3 +683,83 @@ fn max_probe_ratio_fails_closed_on_nan() {
     ];
     assert_eq!(max_probe_ratio(&samples), f64::INFINITY);
 }
+
+/// One node holding two site legs of equal dimension, on fresh indices: the
+/// state `x`, the right-hand side `b` and an identity operator over both legs.
+/// The data are laid out in the same leg order on every call, so every call
+/// builds the same linear system and only the index ids differ.
+fn two_leg_node_system() -> (
+    LinearOperator<IdxTensor, String>,
+    TreeTN<IdxTensor, String>,
+    TreeTN<IdxTensor, String>,
+) {
+    let row = DynIndex::new_dyn(2);
+    let col = DynIndex::new_dyn(2);
+    let node = || vec!["node".to_string()];
+    let tensor = |data: Vec<f64>| IdxTensor::from_dense(vec![row.clone(), col.clone()], data);
+    let x = TreeTN::from_tensors(vec![tensor(vec![1.0, 2.0, 3.0, 4.0]).unwrap()], node()).unwrap();
+    let b =
+        TreeTN::from_tensors(vec![tensor(vec![0.5, -1.0, 2.0, 0.25]).unwrap()], node()).unwrap();
+
+    let (row_in, row_out) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let (col_in, col_out) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let identity = IdxTensor::delta(
+        &[row_in.clone(), col_in.clone()],
+        &[row_out.clone(), col_out.clone()],
+    )
+    .unwrap();
+    let mpo = TreeTN::from_tensors(vec![identity], node()).unwrap();
+    let mapping = |true_index: &DynIndex, internal_index: DynIndex| IndexMapping {
+        true_index: true_index.clone(),
+        internal_index,
+    };
+    let input = HashMap::from([(
+        "node".to_string(),
+        vec![mapping(&row, row_in), mapping(&col, col_in)],
+    )]);
+    let output = HashMap::from([(
+        "node".to_string(),
+        vec![mapping(&row, row_out), mapping(&col, col_out)],
+    )]);
+    let operator = LinearOperator::new_multi(mpo, input, output).unwrap();
+    (operator, x, b)
+}
+
+#[test]
+fn probe_estimate_does_not_depend_on_index_ids() {
+    // The same system rebuilt on fresh index ids must draw the same probe
+    // state for one seed, so every estimate agrees bit for bit. Ordering the
+    // two site legs by an id-dependent key passes 16 rebuilds with
+    // probability 2^-15.
+    let spec = ProbeSpec {
+        rank: 2,
+        samples: 3,
+        seed: 7,
+    };
+    let estimates: Vec<Vec<u64>> = (0..16)
+        .map(|_| {
+            let (operator, x, b) = two_leg_node_system();
+            random_probe(
+                &operator,
+                &x,
+                &b,
+                AnyScalar::new_real(0.0),
+                AnyScalar::new_real(1.0),
+                spec,
+            )
+            .unwrap()
+            .iter()
+            .map(|sample| sample.value.to_bits())
+            .collect()
+        })
+        .collect();
+
+    // x is not the solution, so every sample sees a nonzero residual.
+    assert!(estimates[0].iter().all(|&bits| f64::from_bits(bits) > 0.0));
+    for (rebuild, values) in estimates.iter().enumerate() {
+        assert_eq!(
+            values, &estimates[0],
+            "rebuild {rebuild} drew another probe state for the same seed"
+        );
+    }
+}

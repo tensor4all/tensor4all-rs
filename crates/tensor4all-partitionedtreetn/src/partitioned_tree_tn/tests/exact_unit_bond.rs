@@ -221,7 +221,9 @@ fn exact_unit_bond_pairs_sum_exactly_then_truncate_once() {
         .unwrap(),
     );
     let options = truncating(ContractionMethod::Zipup);
-    let pairs = left.contract_pairs(&right, &0, &options, None).unwrap();
+    let pairs = left
+        .contract_pairs(&right, &0, &options, None, None)
+        .unwrap();
     assert_eq!(pairs.len(), 3);
     for (a, b, c) in &pairs {
         assert_eq!(c.data().link_dims(), vec![2]);
@@ -282,7 +284,7 @@ fn exact_unit_bond_does_not_bypass_nonunit_pairs_or_option_validation() {
     let options = truncating(ContractionMethod::Zipup);
     let pairs = product
         .a
-        .contract_pairs(&product.b, &0, &options, None)
+        .contract_pairs(&product.b, &0, &options, None, None)
         .unwrap();
     assert_eq!(pairs.len(), BRANCHES.pow(3));
     for (a, b, c) in pairs {
@@ -461,7 +463,9 @@ fn exact_unit_bond_mixed_pairs_reconcile_scalar_branches_in_every_output() {
             let options = ContractionOptions::new(method)
                 .with_max_bond_dim(8)
                 .with_svd_policy(SvdTruncationPolicy::new(0.0));
-            let pairs = left.contract_pairs(&right, &0, &options, None).unwrap();
+            let pairs = left
+                .contract_pairs(&right, &0, &options, None, None)
+                .unwrap();
             assert_eq!(pairs.len(), if summed { 4 } else { 2 });
             let mut exact_count = 0;
             let mut compressed_count = 0;
@@ -762,7 +766,9 @@ fn single_unit_bond_implicit_identity_contribution_truncates_touched_edge_when_c
 
     // Multi-contribution check: `contract_pairs` must NOT pre-truncate unit-bond
     // implicit-identity pairs before group summation.
-    let pairs = left.contract_pairs(&right, &0, &options, None).unwrap();
+    let pairs = left
+        .contract_pairs(&right, &0, &options, None, None)
+        .unwrap();
     assert_eq!(pairs.len(), 1);
     let raw_touched_edge = pairs[0].2.data().edge_between(&0, &1).unwrap();
     assert_eq!(

@@ -65,7 +65,7 @@ mod safe_local_panic {
 }
 
 use std::option::Option as Maybe;
-use std::panic as fail;
+// No renamed panic macro here: the audit refuses the import (unit-tested in Rust).
 
 struct Custom;
 impl Custom {
@@ -118,7 +118,7 @@ pub fn raw_expect(option: Option<bool>) {
 
 pub fn aliases(option: Maybe<bool>) {
     let _ = Maybe::unwrap(option);
-    fail!("aliased panic");
+    core::panic!("path-qualified panic");
 }
 
 pub fn local_macro(option: Option<bool>) {
@@ -386,7 +386,7 @@ def test_dep_info_selects_each_production_source_once() -> None:
     allow_panic_line = _line(FIXTURE_LIB, '    panic!("allow cannot hide this");')
     unreachable_line = _line(FIXTURE_LIB, '    unreachable!("production unreachable");')
     expect_line = _line(FIXTURE_LIB, '    let _ = option.expect("production expect");')
-    aliased_panic_line = _line(FIXTURE_LIB, '    fail!("aliased panic");')
+    qualified_panic_line = _line(FIXTURE_LIB, '    core::panic!("path-qualified panic");')
     macro_argument_line = _line(FIXTURE_LIB, '    passthrough!(panic!("invoked macro argument"));')
     bin_panic_line = _line(FIXTURE_SHARED, '    std::panic!("production binary");')
     assert findings[len(baseline) :][:14] == [
@@ -396,7 +396,7 @@ def test_dep_info_selects_each_production_source_once() -> None:
         f"crates/demo/src/lib.rs:{unreachable_line}:unreachable",
         f"crates/demo/src/lib.rs:{expect_line}:expect",
         f"crates/demo/src/lib.rs:{_line(FIXTURE_LIB, '    let _ = Maybe::unwrap(option);')}:unwrap",
-        f"crates/demo/src/lib.rs:{aliased_panic_line}:panic",
+        f"crates/demo/src/lib.rs:{qualified_panic_line}:panic",
         f"crates/demo/src/lib.rs:{_line(FIXTURE_LIB, '    passthrough!(option.unwrap());')}:unwrap",
         f"crates/demo/src/lib.rs:{macro_argument_line}:panic",
         f"crates/demo/src/macro_fixture.rs:{_line(FIXTURE_MACRO, '        assert!(true);')}:assert",

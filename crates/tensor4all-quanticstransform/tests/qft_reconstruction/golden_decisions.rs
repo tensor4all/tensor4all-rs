@@ -8,6 +8,10 @@
 //! #1407 review follow-ups, so a later change to tolerance-only code that alters
 //! an exact or rank-goal decision fails here.
 //!
+//! #1892 lowered the bond dimensions and parameter counts of the two-axis case:
+//! `truncate` no longer turns exact zeros into singular values near 1e-17, which
+//! a zero cutoff keeps. No other decision changed.
+//!
 //! Integer decisions are compared exactly. Floating-point report fields come
 //! from backend factorizations, whose last bits may depend on the host's SIMD
 //! dispatch, so they are compared to `1e-10` relative to the reference scale;
@@ -145,30 +149,31 @@ fn golden_two_axis_exact_and_rank_goal_decisions() {
     let operator = chain_axis_fourier_operator(&lengths, &sites);
     let groups = axis_groups(&lengths, &sites);
     let selection = OutputRegion::per_axis([(1, 0), (1, 0)]);
+    let (reference_indices, reference) = applied_dense(&operator, &tree, &sites);
     let cases: [(MergePolicy, bool, &str, &[f64]); 4] = [
         (
             MergePolicy::Exact,
             false,
             concat!(
-                "policy Exact; levels 2 applied 2 additions 4 projections 48 dropped 0 attempts 0 compressions 0 peak 16; work [2, 4, 16]; refined 5 stopped 0 pruned 0 regions 16 terms 16 bond 8 transient 8 parameters 2304\n",
+                "policy Exact; levels 2 applied 2 additions 4 projections 48 dropped 0 attempts 0 compressions 0 peak 16; work [2, 4, 16]; refined 5 stopped 0 pruned 0 regions 16 terms 16 bond 6 transient 6 parameters 1792\n",
                 "level 1 left None: additions 4 attempts 0 compressions 0 dropped 0\n",
                 "level 2 left None: additions 0 attempts 0 compressions 0 dropped 0\n",
-                "region [(2, 0), (2, 0)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 0), (2, 1)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 0), (2, 2)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 0), (2, 3)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 1), (2, 0)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 1), (2, 1)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 1), (2, 2)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 1), (2, 3)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 2), (2, 0)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 2), (2, 1)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 2), (2, 2)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 2), (2, 3)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 3), (2, 0)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 3), (2, 1)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 3), (2, 2)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 3), (2, 3)]: [([(0, 0), (0, 0)], 8)]",
+                "region [(2, 0), (2, 0)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 0), (2, 1)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 0), (2, 2)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 0), (2, 3)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 1), (2, 0)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 1), (2, 1)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 1), (2, 2)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 1), (2, 3)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 2), (2, 0)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 2), (2, 1)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 2), (2, 2)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 2), (2, 3)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 3), (2, 0)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 3), (2, 1)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 3), (2, 2)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 3), (2, 3)]: [([(0, 0), (0, 0)], 6)]",
             ),
             &[
                 4.66476151587624,
@@ -194,13 +199,13 @@ fn golden_two_axis_exact_and_rank_goal_decisions() {
             MergePolicy::Exact,
             true,
             concat!(
-                "policy Exact; levels 2 applied 2 additions 1 projections 12 dropped 0 attempts 0 compressions 0 peak 4; work [2, 1, 4]; refined 2 stopped 0 pruned 3 regions 4 terms 4 bond 8 transient 8 parameters 576\n",
+                "policy Exact; levels 2 applied 2 additions 1 projections 12 dropped 0 attempts 0 compressions 0 peak 4; work [2, 1, 4]; refined 2 stopped 0 pruned 3 regions 4 terms 4 bond 6 transient 6 parameters 448\n",
                 "level 1 left None: additions 1 attempts 0 compressions 0 dropped 0\n",
                 "level 2 left None: additions 0 attempts 0 compressions 0 dropped 0\n",
-                "region [(2, 0), (2, 0)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 0), (2, 1)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 1), (2, 0)]: [([(0, 0), (0, 0)], 8)]\n",
-                "region [(2, 1), (2, 1)]: [([(0, 0), (0, 0)], 8)]",
+                "region [(2, 0), (2, 0)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 0), (2, 1)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 1), (2, 0)]: [([(0, 0), (0, 0)], 6)]\n",
+                "region [(2, 1), (2, 1)]: [([(0, 0), (0, 0)], 6)]",
             ),
             &[
                 4.66476151587624,
@@ -226,7 +231,7 @@ fn golden_two_axis_exact_and_rank_goal_decisions() {
             MergePolicy::RankGoal(1usize.try_into().unwrap()),
             false,
             concat!(
-                "policy RankGoal(1); levels 2 applied 2 additions 9 projections 44 dropped 2 attempts 7 compressions 7 peak 4; work [2, 4, 4]; refined 1 stopped 8 pruned 0 regions 2 terms 2 bond 1 transient 8 parameters 16\n",
+                "policy RankGoal(1); levels 2 applied 2 additions 9 projections 44 dropped 2 attempts 7 compressions 7 peak 4; work [2, 4, 4]; refined 1 stopped 8 pruned 0 regions 2 terms 2 bond 1 transient 6 parameters 16\n",
                 "level 1 left None: additions 9 attempts 7 compressions 7 dropped 2\n",
                 "level 2 left None: additions 0 attempts 0 compressions 0 dropped 0\n",
                 "region [(1, 0), (1, 0)]: [([(0, 0), (0, 0)], 1)]\n",
@@ -256,7 +261,7 @@ fn golden_two_axis_exact_and_rank_goal_decisions() {
             MergePolicy::RankGoal(1usize.try_into().unwrap()),
             true,
             concat!(
-                "policy RankGoal(1); levels 2 applied 2 additions 4 projections 18 dropped 0 attempts 4 compressions 4 peak 2; work [2, 1, 1]; refined 1 stopped 2 pruned 3 regions 1 terms 1 bond 1 transient 8 parameters 8\n",
+                "policy RankGoal(1); levels 2 applied 2 additions 4 projections 18 dropped 0 attempts 4 compressions 4 peak 2; work [2, 1, 1]; refined 1 stopped 2 pruned 3 regions 1 terms 1 bond 1 transient 6 parameters 8\n",
                 "level 1 left None: additions 4 attempts 4 compressions 4 dropped 0\n",
                 "level 2 left None: additions 0 attempts 0 compressions 0 dropped 0\n",
                 "region [(1, 0), (1, 0)]: [([(0, 0), (0, 0)], 1)]",
@@ -303,6 +308,21 @@ fn golden_two_axis_exact_and_rank_goal_decisions() {
         )
         .unwrap();
         check(&result, &groups, expected_text, expected_floats);
+        // The pinned bonds may only be this small if the value is still right.
+        if !selected {
+            let (indices, values) = dense_of_regions(&result);
+            let reference = reorder(&reference, &reference_indices, &indices);
+            let report = result.report();
+            let allowed = match policy {
+                MergePolicy::Exact => 0.0,
+                _ => report.error_bound,
+            } + 1e-12 * report.reference_scale;
+            let error = l2_error(&values, &reference);
+            assert!(
+                error <= allowed,
+                "{policy:?}: error {error} above {allowed}"
+            );
+        }
     }
 }
 

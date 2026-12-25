@@ -321,7 +321,7 @@ fn dense_heisenberg_matrix(n_sites: usize, edges: &[(usize, usize)]) -> Matrix<C
 fn exact_evolve(
     hamiltonian: &Matrix<Complex64>,
     initial: &[Complex64],
-    time: f64,
+    exponent: Complex64,
 ) -> Vec<Complex64> {
     let decomp = hermitian_eigendecomposition(hamiltonian, 1.0e-12).unwrap();
     let n = hamiltonian.nrows();
@@ -335,7 +335,7 @@ fn exact_evolve(
 
     let mut result = vec![Complex64::new(0.0, 0.0); n];
     for col in 0..n {
-        let phase = (Complex64::new(0.0, -time) * decomp.eigenvalues[col]).exp();
+        let phase = (exponent * decomp.eigenvalues[col]).exp();
         let coeff = phase * coefficients[col];
         for row in 0..n {
             result[row] += vectors[row + col * n] * coeff;
@@ -657,7 +657,11 @@ fn two_site_tdvp_heisenberg_chain_matches_dense_exact_evolution() {
     .unwrap();
 
     let actual = state_vector(&result.state, &sites);
-    let expected = exact_evolve(&dense_heisenberg_matrix(2, &[(0, 1)]), &initial, dt);
+    let expected = exact_evolve(
+        &dense_heisenberg_matrix(2, &[(0, 1)]),
+        &initial,
+        Complex64::new(0.0, -dt),
+    );
     let error = l2_error(&actual, &expected);
     assert!(
         error < 1.0e-9,
@@ -687,12 +691,127 @@ fn two_site_tdvp_heisenberg_star_tracks_dense_exact_evolution() {
     .unwrap();
 
     let actual = state_vector(&result.state, &sites);
-    let expected = exact_evolve(&dense_heisenberg_matrix(3, &[(0, 1), (0, 2)]), &initial, dt);
+    let expected = exact_evolve(
+        &dense_heisenberg_matrix(3, &[(0, 1), (0, 2)]),
+        &initial,
+        Complex64::new(0.0, -dt),
+    );
     let error = l2_error(&actual, &expected);
     assert!(
         error < 5.0e-6,
         "star Heisenberg TDVP error {error:.3e} exceeds tolerance"
     );
+}
+
+/// `H = u |00><00| - X_0 - X_1` as a two-node MPO and as a dense matrix.
+fn penalized_flip_operator(
+    sites: &[DynIndex; 2],
+    u: f64,
+) -> (LinearOperator<IdxTensor, &'static str>, Matrix<Complex64>) {
+    let names = ["site0", "site1"];
+    let projector = [1.0, 0.0, 0.0, 0.0];
+    let flip = [0.0, 1.0, 1.0, 0.0];
+    let identity = [1.0, 0.0, 0.0, 1.0];
+    // One operator per value of the bond index, in (output, input, bond) order.
+    let factors = [
+        [
+            projector.map(|x| u * x),
+            flip.map(|x: f64| -x),
+            identity.map(|x: f64| -x),
+        ],
+        [projector, identity, flip],
+    ];
+    let bond = DynIndex::new_dyn(3);
+    let mut mpo = TreeTN::<IdxTensor, &'static str>::new();
+    let mut nodes = Vec::new();
+    let mut input_mapping = HashMap::new();
+    let mut output_mapping = HashMap::new();
+    for ((name, site), terms) in names.into_iter().zip(sites).zip(factors) {
+        let (output, input) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+        let tensor = IdxTensor::from_dense(
+            vec![output.clone(), input.clone(), bond.clone()],
+            terms.concat(),
+        )
+        .unwrap();
+        nodes.push(mpo.add_tensor(name, tensor).unwrap());
+        for (mapping, internal_index) in
+            [(&mut input_mapping, input), (&mut output_mapping, output)]
+        {
+            mapping.insert(
+                name,
+                IndexMapping {
+                    true_index: site.clone(),
+                    internal_index,
+                },
+            );
+        }
+    }
+    mpo.connect(nodes[0], &bond, nodes[1], &bond).unwrap();
+
+    let mut dense = vec![Complex64::new(0.0, 0.0); 16];
+    dense[0] = Complex64::new(u, 0.0);
+    for basis in 0..4usize {
+        for site in 0..2 {
+            dense[(basis ^ (1 << site)) + 4 * basis] = Complex64::new(-1.0, 0.0);
+        }
+    }
+    (
+        LinearOperator::new(mpo, input_mapping, output_mapping).unwrap(),
+        Matrix::from_col_major_vec(4, 4, dense),
+    )
+}
+
+#[test]
+fn two_site_imaginary_time_tdvp_resolves_a_strongly_damped_start() {
+    // On two sites the two-site projection is exact, so the only error is the
+    // local exponential. The start |00> has energy u and decays within the
+    // step, while weight of order 1/u leaks to the low-energy states early on.
+    for u in [1.0, 25.0, 30.0, 40.0, 60.0, 1.0e3] {
+        for complex in [false, true] {
+            let sites = [DynIndex::new_dyn(2), DynIndex::new_dyn(2)];
+            let bond = DynIndex::new_dyn(1);
+            let mut state = TreeTN::<IdxTensor, &'static str>::new();
+            let nodes = ["site0", "site1"].map(|name| {
+                let site = &sites[usize::from(name == "site1")];
+                let indices = vec![site.clone(), bond.clone()];
+                let tensor = if complex {
+                    let data = vec![Complex64::new(1.0, 0.0), Complex64::new(0.0, 0.0)];
+                    IdxTensor::from_dense(indices, data).unwrap()
+                } else {
+                    IdxTensor::from_dense(indices, vec![1.0, 0.0]).unwrap()
+                };
+                state.add_tensor(name, tensor).unwrap()
+            });
+            state.connect(nodes[0], &bond, nodes[1], &bond).unwrap();
+
+            let (operator, dense) = penalized_flip_operator(&sites, u);
+            let exponent = Complex64::new(-1.0, 0.0);
+            let result = tdvp(
+                &operator,
+                state,
+                &"site0",
+                TdvpOptions::default()
+                    .with_order(1)
+                    .with_exponent_step(exponent),
+            )
+            .unwrap();
+
+            let mut start = [Complex64::new(0.0, 0.0); 4];
+            start[0] = Complex64::new(1.0, 0.0);
+            let expected = exact_evolve(&dense, &start, exponent);
+            let evolved = result.state.contract_to_tensor().unwrap();
+            let expected_tensor = IdxTensor::from_dense(sites.to_vec(), expected).unwrap();
+            let error = evolved.sub(&expected_tensor).unwrap().norm().unwrap();
+            let relative = error / expected_tensor.norm().unwrap();
+            assert!(
+                relative < 1.0e-10,
+                "u={u} complex={complex}: relative error {relative:.3e}, reported estimate \
+                 {:.3e}, krylov iterations {}",
+                result.max_error_estimate,
+                result.max_krylov_iterations
+            );
+        }
+    }
 }
 
 #[test]

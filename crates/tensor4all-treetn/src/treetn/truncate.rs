@@ -3,7 +3,8 @@
 //! This module provides methods for truncating tree tensor networks.
 //!
 //! The truncation algorithm uses a two-site sweep (nsite=2) based on Euler tour traversal:
-//! 1. First, canonicalize the network towards the specified center
+//! 1. First, canonicalize the network towards the specified center, starting from
+//!    its recorded unitary gauge when it has one
 //! 2. Generate a sweep plan that visits each edge twice (forward and backward)
 //! 3. For each step: extract two adjacent nodes, perform SVD-based truncation, replace
 //! 4. The canonical center moves along the sweep path
@@ -339,10 +340,12 @@ where
                         return Err(error
                             .context(format!("{context_name}: context adoption failed: {cause}")));
                     }
-                    tree.canonicalize_impl_in([center_node], form, label, execution)
-                } else {
-                    tree.canonicalize_impl([center_node], form, label)
                 }
+                // Truncation needs a gauge, not a fresh one: sweep only what the
+                // recorded one leaves open.
+                let options = CanonicalizationOptions::default().with_form(form);
+                let scope = tree.sweep_scope_for(&options);
+                tree.canonicalize_impl_scoped([center_node], form, label, context, scope)
             },
             |tree, plan| {
                 let mut updater = match context {
@@ -545,11 +548,14 @@ where
             max_bond_dim,
             context_name,
             |tree, center_node, form, label| {
-                tree.canonicalize_impl_on_session(
+                let options = CanonicalizationOptions::default().with_form(form);
+                let scope = tree.sweep_scope_for(&options);
+                tree.canonicalize_impl_on_session_scoped(
                     [center_node],
                     form,
                     label,
                     &mut session.borrow_mut(),
+                    scope,
                 )
             },
             |tree, plan| {

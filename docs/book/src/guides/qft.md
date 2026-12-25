@@ -310,6 +310,21 @@ as one-hot sites, split any fused levels, and use the same full index identities
 and named topology for every patch. A prefix projector alone cannot introduce
 missing site indices.
 
+### Real cosine transform of periodic-even states
+
+A real state that is even along every transformed axis,
+`f((N - m) mod N) = f(m)` with `N = 2^R`, has a real Fourier transform: the
+periodic symmetric cosine transform `C[r, m] = cos(2 pi r m / N)` (scaled by
+`1/sqrt(N)` when normalized). `patched_cosine_transform_uniform` and
+`patched_cosine_transform_uniform_on_lanes` take `CosineOptions` and the same
+`UniformMergeRefineOptions` as `patched_fourier_transform_uniform`, and build
+each axis operator with `quantics_cosine_operator`, so every operator, patch
+and spectator site stays `f64` instead of being promoted to complex. They
+refuse a state with any non-`f64` tensor with
+`QuanticsTransformError::InvalidConfiguration`. On a state that is not
+periodic-even the result is the real part of the Fourier transform, not the
+transform itself.
+
 ## Large periodic-Gaussian validation
 
 `patched_fourier_large` builds shifted periodic Gaussians by single-scale

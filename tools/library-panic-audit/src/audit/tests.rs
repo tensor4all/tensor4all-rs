@@ -605,6 +605,40 @@ fn invariant_call_visitor_sees_macro_arguments_and_rejects_renames() {
     assert!(visitor.error.is_some());
 }
 
+/// Clippy 1.101 no longer reports a panic macro called under another name, so
+/// the scan has to refuse the import.
+#[test]
+fn scan_sources_refuses_renamed_panic_macros() {
+    let scan = |source: &str| {
+        let root = TempRoot::new();
+        let lib = root.path.join("crates/demo/src/lib.rs");
+        fs::create_dir_all(lib.parent().expect("source parent")).expect("create source dir");
+        fs::write(&lib, source).expect("write source");
+        let sources = BTreeSet::from([fs::canonicalize(lib).expect("canonical source")]);
+        scan_sources(&root.path, &sources).map(|_| ())
+    };
+    for (source, name) in [
+        ("use std::panic as fail;\n", "panic"),
+        (
+            "pub use core::{fmt, unreachable as never};\n",
+            "unreachable",
+        ),
+        ("fn f() { use std::panic as fail; fail!(); }\n", "panic"),
+    ] {
+        let error = scan(source).expect_err(source).to_string();
+        assert_eq!(
+            error,
+            format!("crates/demo/src/lib.rs: `{name}` must not be imported under another name")
+        );
+    }
+    for source in [
+        "use std::panic::{catch_unwind, AssertUnwindSafe as Safe};\n",
+        "#[cfg(test)]\nmod tests { use std::panic as fail; }\n",
+    ] {
+        scan(source).expect(source);
+    }
+}
+
 #[test]
 fn assertion_only_helper_ignores_format_arguments() {
     let block = |source: &str| match &syn::parse_file(source).expect("parse source").items[0] {

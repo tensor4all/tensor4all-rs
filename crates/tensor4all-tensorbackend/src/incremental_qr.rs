@@ -10,6 +10,7 @@
 
 use anyhow::anyhow;
 use num_complex::{Complex64, ComplexFloat};
+use num_traits::{Float, Zero};
 
 use crate::backend::{
     qr_backend, src_error_estimate, src_error_estimate_from_inverse_adjoint, src_inverse_adjoint,
@@ -285,11 +286,24 @@ where
             .into());
         }
 
-        let new_columns_norm = frobenius_norm(new_columns)?;
-        let residual_tolerance = 32.0
-            * f64::EPSILON
-            * (self.q.nrows().max(new_columns.ncols()) as f64)
-            * new_columns_norm.max(1.0);
+        let largest_new =
+            largest_column_norm(new_columns.as_col_major_slice(), new_columns.nrows())?;
+        if largest_new == 0.0 {
+            self.r.push_zero_columns(new_columns.ncols())?;
+            self.inverse_adjoint = None;
+            return Ok(());
+        }
+
+        // The old sketch is Q R. Its column norms are those of R because Q
+        // has orthonormal columns; there is no need to reconstruct the sketch.
+        let largest_old = largest_column_norm(self.r.as_padded_slice(), self.r.ld())?;
+        let width = self
+            .r
+            .ncols()
+            .checked_add(new_columns.ncols())
+            .ok_or_else(|| anyhow!("incremental QR R column count overflow"))?;
+        let residual_tolerance =
+            32.0 * f64::EPSILON * self.q.nrows().max(width) as f64 * largest_old.max(largest_new);
 
         let (projection, residual) = project_twice(&self.q, new_columns)?;
         let (appended_q, appended_r) = factorize_backend(residual)?;
@@ -300,7 +314,7 @@ where
         for column in 0..new_columns.ncols() {
             let column = matrix_column(new_columns, column)?;
             let (projection, residual) = project_twice(&self.q, &column)?;
-            let residual_norm = frobenius_norm(&residual)?;
+            let residual_norm = column_norm(residual.as_col_major_slice())?;
             if residual_norm <= residual_tolerance {
                 self.commit_dependent_column(projection)?;
                 continue;
@@ -679,18 +693,41 @@ where
     .map_err(|error| anyhow!("incremental QR column extraction failed: {error}").into())
 }
 
-fn frobenius_norm<T>(matrix: &Matrix<T>) -> std::result::Result<f64, BackendLinalgError>
-where
-    T: IncrementalQrScalar,
-{
-    let norm = matrix
-        .as_col_major_slice()
+fn largest_column_norm<T: IncrementalQrScalar>(
+    values: &[T],
+    stride: usize,
+) -> std::result::Result<f64, BackendLinalgError> {
+    values
+        .chunks_exact(stride)
+        .try_fold(0.0_f64, |largest, column| {
+            Ok(largest.max(column_norm(column)?))
+        })
+}
+
+fn column_norm<T: IncrementalQrScalar>(
+    column: &[T],
+) -> std::result::Result<f64, BackendLinalgError> {
+    let mut scale = <T as ComplexFloat>::Real::zero();
+    for value in column {
+        let (re, im) = (value.re(), value.im());
+        if !Float::is_finite(re) || !Float::is_finite(im) {
+            return Err(anyhow!("incremental QR encountered a non-finite column").into());
+        }
+        scale = scale.max(Float::abs(re)).max(Float::abs(im));
+    }
+    if scale.is_zero() {
+        return Ok(0.0);
+    }
+    let sum = column
         .iter()
-        .map(|value| value.matrix_abs_sq())
-        .sum::<f64>()
-        .sqrt();
+        .map(|value| {
+            let (re, im) = (value.re() / scale, value.im() / scale);
+            re * re + im * im
+        })
+        .fold(<T as ComplexFloat>::Real::zero(), |a, b| a + b);
+    let norm = num_traits::cast::<_, f64>(scale * Float::sqrt(sum)).unwrap_or(f64::NAN);
     if !norm.is_finite() {
-        return Err(anyhow!("incremental QR produced a non-finite residual norm").into());
+        return Err(anyhow!("incremental QR produced a non-finite column norm").into());
     }
     Ok(norm)
 }
@@ -701,7 +738,9 @@ where
 {
     r.nrows() == r.ncols()
         && (0..r.ncols()).all(|diagonal| {
-            let magnitude = r[[diagonal, diagonal]].matrix_abs_sq().sqrt();
+            let value = r[[diagonal, diagonal]];
+            let magnitude =
+                num_traits::cast::<_, f64>(value.re().hypot(value.im())).unwrap_or(f64::NAN);
             magnitude.is_finite() && magnitude > tolerance
         })
 }

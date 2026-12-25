@@ -3,11 +3,13 @@
 
 use super::*;
 use crate::random::{random_treetn, LinkSpace};
+use crate::treetn::contraction::product_norm::{bytes, step, ENTRY_BYTES};
 use crate::{apply_linear_operator, ApplyOptions, IndexMapping, SiteIndexNetwork};
 use num_complex::Complex64;
 use rand::SeedableRng;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tensor4all_core::tensor::RandomScalar;
+use tensor4all_core::IndexLike;
 use tensor4all_tensorbackend::CpuEngine;
 
 fn network(sites: &[DynIndex], edges: &[(usize, usize)]) -> SiteIndexNetwork<String, DynIndex> {
@@ -92,7 +94,7 @@ fn estimated_peak_u128(
         session,
     )
     .unwrap();
-    let layers = Layers::new(&prepared.full_operator, &prepared.transformed_state).unwrap();
+    let layers = Layers::new(prepared.full_operator.mpo(), &prepared.transformed_state).unwrap();
     let order = layers.order(&prepared.transformed_state).unwrap();
     layers.estimated_peak(&order).unwrap()
 }
@@ -272,7 +274,7 @@ fn an_estimate_beyond_u128_saturates_and_is_refused() {
     assert_eq!(bytes(&[huge, DynIndex::new_dyn(1 << 62)]), None);
     let mut peak = 0;
     assert_eq!(
-        step(u128::MAX, &[], 1, &[], 1, &mut peak),
+        step::<DynIndex>(u128::MAX, &[], 1, &[], 1, &mut peak),
         None,
         "an overflowing step is reported, not wrapped"
     );

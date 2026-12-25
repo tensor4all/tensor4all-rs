@@ -596,7 +596,7 @@ pub enum t4a_contract_method {
     /// for this method. `t4a_treetn_apply_operator_chain` uses a dedicated
     /// local-exact apply path instead of generic full-dense TreeTN contraction.
     Naive = 2,
-    /// Successive randomized compression with Gaussian sketching.
+    /// Successive randomized compression with random sketching.
     Src = 3,
 }
 

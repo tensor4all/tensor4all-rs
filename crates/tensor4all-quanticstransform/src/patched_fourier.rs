@@ -6,7 +6,7 @@ use crate::fourier::{
 use crate::multiaxis_fourier::{
     certified_fourier_operator_on_session, invalid, quantics_fourier_operator_multiaxis_on_session,
 };
-use crate::{AxisBit, FourierOptions, QuanticsTransformError};
+use crate::{AxisBit, FourierOptions, QuanticsOperator, QuanticsTransformError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -978,6 +978,43 @@ pub fn patched_fourier_transform_uniform_on_lanes<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
 {
+    let normalize = options.normalize;
+    patched_transform_uniform_on_lanes_with(
+        lanes,
+        state,
+        center,
+        axes,
+        normalize,
+        uniform,
+        item_sites,
+        |layout, session| {
+            quantics_fourier_operator_multiaxis_on_session(layout, options.clone(), session)
+        },
+    )
+}
+
+/// Run the uniform butterfly schedule of
+/// [`patched_fourier_transform_uniform_on_lanes`] with the per-axis-layout
+/// operator that `build_operator` constructs on a caller lane.
+///
+/// `normalize` states that every one-axis operator has induced 2-norm 1, which
+/// sets the scheduler's amplification factor to 1 (`SubsetOperatorOptions::unitary`);
+/// otherwise an `n`-bit axis is taken to amplify by at most `2^(n/2)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn patched_transform_uniform_on_lanes_with<V, F>(
+    lanes: &mut TenferroLanes,
+    state: &PartitionedTreeTN<V>,
+    center: &V,
+    axes: &[Vec<DynIndex>],
+    normalize: bool,
+    uniform: &UniformMergeRefineOptions<V>,
+    item_sites: Option<&[DynIndex]>,
+    build_operator: F,
+) -> Result<MergeRefineResult<V>, QuanticsTransformError>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    F: Fn(&[AxisBit], &mut Session<'_>) -> Result<QuanticsOperator, QuanticsTransformError> + Sync,
+{
     let (selection, layout) = patched_path_layout(state, center, axes, &uniform.merge_refine)?;
     if uniform.axis_order == AxisOrder::Sequential
         && matches!(
@@ -994,8 +1031,17 @@ where
     let axis_lengths: Vec<usize> = axes.iter().map(Vec::len).collect();
     uniform.validate_for_axes(&axis_lengths)?;
     if uniform.axis_order == AxisOrder::Sequential && axes.len() >= 2 {
-        return patched_fourier_transform_uniform_sequential_on_lanes(
-            lanes, state, center, axes, &selection, &layout, options, uniform, item_sites,
+        return patched_transform_uniform_sequential_on_lanes_with(
+            lanes,
+            state,
+            center,
+            axes,
+            &selection,
+            &layout,
+            normalize,
+            uniform,
+            item_sites,
+            &build_operator,
         );
     }
     // Build the operator on one of the caller's lanes, like every other step of
@@ -1003,11 +1049,7 @@ where
     let operator = hataori::map_in_lanes(lanes, vec![()], |(), engine| {
         tensor4all_tensorbackend::with_lane_scope(|| {
             let mut session = Session::new(engine);
-            Ok::<_, Infallible>(quantics_fourier_operator_multiaxis_on_session(
-                &layout,
-                options.clone(),
-                &mut session,
-            ))
+            Ok::<_, Infallible>(build_operator(&layout, &mut session))
         })
     })
     .map_err(|err| QuanticsTransformError::Operation {
@@ -1028,28 +1070,28 @@ where
         center,
         &operator,
         &selection,
-        &SubsetOperatorOptions {
-            unitary: options.normalize,
-        },
+        &SubsetOperatorOptions { unitary: normalize },
         &schedule,
         item_sites,
     )?)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn patched_fourier_transform_uniform_sequential_on_lanes<V>(
+fn patched_transform_uniform_sequential_on_lanes_with<V, F>(
     lanes: &mut TenferroLanes,
     state: &PartitionedTreeTN<V>,
     center: &V,
     axes: &[Vec<DynIndex>],
     selection: &[DynIndex],
     layout: &[AxisBit],
-    options: FourierOptions,
+    normalize: bool,
     uniform: &UniformMergeRefineOptions<V>,
     item_sites: Option<&[DynIndex]>,
+    build_operator: &F,
 ) -> Result<MergeRefineResult<V>, QuanticsTransformError>
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + Debug,
+    F: Fn(&[AxisBit], &mut Session<'_>) -> Result<QuanticsOperator, QuanticsTransformError> + Sync,
 {
     // Each pass sees only its own axis as transformed, so check both site
     // lists against every axis here, in the fused path's order.
@@ -1125,11 +1167,7 @@ where
             let mut session = Session::new(engine);
             let mut built = Vec::with_capacity(axis_layouts.len());
             for axis_layout in &axis_layouts {
-                match quantics_fourier_operator_multiaxis_on_session(
-                    axis_layout,
-                    options.clone(),
-                    &mut session,
-                ) {
+                match build_operator(axis_layout, &mut session) {
                     Ok(op) => built.push(op),
                     Err(err) => return Ok::<_, Infallible>(Err(err)),
                 }
@@ -1145,9 +1183,7 @@ where
         source: anyhow::anyhow!("operator construction on the caller's lanes produced no result"),
     })??;
 
-    let subset = SubsetOperatorOptions {
-        unitary: options.normalize,
-    };
+    let subset = SubsetOperatorOptions { unitary: normalize };
     let mut current_state = state.clone();
     let mut total_error_bound = 0.0_f64;
     let last_idx = axes.len() - 1;
@@ -1187,7 +1223,7 @@ where
 
     for axis_idx in 0..last_idx {
         let mut pass_result = run_pass(lanes, &current_state, axis_idx)?;
-        let amplification = if options.normalize {
+        let amplification = if normalize {
             1.0
         } else {
             let remaining_bits: usize = axes[axis_idx + 1..].iter().map(Vec::len).sum();

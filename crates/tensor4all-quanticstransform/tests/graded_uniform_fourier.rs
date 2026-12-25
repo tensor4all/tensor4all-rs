@@ -2,6 +2,8 @@
 //! and heterogeneous-depth input-merge continuation in the uniform butterfly
 //! Fourier transform.
 
+mod support;
+
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -20,21 +22,7 @@ use tensor4all_quanticstransform::{
 use tensor4all_tensorbackend::CpuEngine;
 use tensor4all_treetn::{TreeTN, TruncationOptions};
 
-/// Disjoint dyadic graded tiling of `[0, 2^R)` around `0 mod 2^R` with
-/// depths `2..=max_depth` (`2 * max_depth` regions, Kraft sum = 1).
-fn graded_periodic_regions(max_depth: usize) -> Vec<OutputRegion> {
-    assert!(max_depth >= 2);
-    let mut regions = Vec::with_capacity(2 * max_depth);
-    for d in 2..max_depth {
-        regions.push(OutputRegion::new(d, 1));
-        regions.push(OutputRegion::new(d, (1usize << d) - 2));
-    }
-    regions.push(OutputRegion::new(max_depth, 0));
-    regions.push(OutputRegion::new(max_depth, 1));
-    regions.push(OutputRegion::new(max_depth, (1usize << max_depth) - 2));
-    regions.push(OutputRegion::new(max_depth, (1usize << max_depth) - 1));
-    regions
-}
+use support::graded_periodic_regions;
 
 fn uniform_regions(depth: usize) -> Vec<OutputRegion> {
     (0..(1usize << depth))

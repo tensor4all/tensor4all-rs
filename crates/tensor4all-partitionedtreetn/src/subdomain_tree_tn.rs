@@ -1509,18 +1509,22 @@ where
         center: &V,
         options: ContractionOptions,
     ) -> Result<Option<Self>> {
-        self.contract_pair(other, center, options, false)
+        self.contract_pair(other, center, options, false, None)
     }
 
     /// Partition algebra preserves exact unit-bond pairs; adaptive probes and
     /// standalone subdomain contraction retain their compressed-pair policy.
+    ///
+    /// A `seed` replaces the zip-up start of a compressed Fit pair (see
+    /// [`Self::warm_start_from`]); an exact pair ignores it.
     pub(crate) fn contract_partition_pair(
         &self,
         other: &Self,
         center: &V,
         options: ContractionOptions,
+        seed: Option<&Self>,
     ) -> Result<Option<Self>> {
-        self.contract_pair(other, center, options, true)
+        self.contract_pair(other, center, options, true, seed)
     }
 
     /// [`contract_partition_pair`](Self::contract_partition_pair) executed on a
@@ -1531,6 +1535,7 @@ where
         other: &Self,
         center: &V,
         options: ContractionOptions,
+        seed: Option<&Self>,
         session: &mut tensor4all_tensorbackend::explicit::Session<'_>,
     ) -> Result<Option<Self>> {
         validate_session_contraction_options(&options)?;
@@ -1585,6 +1590,15 @@ where
                     session,
                 )?
             }
+        } else if let Some(seed) = seed {
+            tensor4all_treetn::contract_fit_from_initial_on_session(
+                &self.data,
+                &other.data,
+                center,
+                FitOptions::from(&options),
+                self.warm_start_from(seed)?,
+                session,
+            )?
         } else {
             contraction::contract_on_session(&self.data, &other.data, center, options, session)?
         };
@@ -1598,6 +1612,7 @@ where
         center: &V,
         options: ContractionOptions,
         exact_unit_bonds: bool,
+        seed: Option<&Self>,
     ) -> Result<Option<Self>> {
         let Some(merged) = self.prepare_pair_contraction(other, center, &options)? else {
             return Ok(None);
@@ -1633,10 +1648,30 @@ where
                 };
                 contraction::contract_local_exact(&self.data, &other.data, center, topology)?
             }
+        } else if let Some(seed) = seed {
+            tensor4all_treetn::contract_fit_from_initial(
+                &self.data,
+                &other.data,
+                center,
+                FitOptions::from(&options),
+                self.warm_start_from(seed)?,
+            )?
         } else {
             contraction::contract(&self.data, &other.data, center, options)?
         };
         self.finish_pair_contraction(data, merged, None).map(Some)
+    }
+
+    /// The network a warm-started Fit of this pair sweeps from: `seed`'s data,
+    /// an earlier result for the pair's output projector.
+    ///
+    /// The seed must have this pair's topology and dtype; the Fit entry then
+    /// checks that it carries the pair's output site indices and brings it to
+    /// canonical form at the center. Its bonds are free.
+    fn warm_start_from(&self, seed: &Self) -> Result<TreeTN<IdxTensor, V>> {
+        ensure_same_topology(&self.data, &seed.data)?;
+        ensure_same_dtype(self.scalar_kind()?, seed.scalar_kind()?)?;
+        Ok(seed.data.clone())
     }
 
     /// Detect whether either unit-bond operand acts as a scalar multiple of the

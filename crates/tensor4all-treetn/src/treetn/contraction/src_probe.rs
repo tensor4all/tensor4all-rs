@@ -1,4 +1,4 @@
-//! Gaussian probe generation and column-major probe batches for SRC.
+//! Random probe generation and column-major probe batches for SRC.
 //!
 //! Provenance: the Khatri--Rao construction and the `A * Omega` sketch are
 //! derived from Algorithm 1 and Section 2.2 of Camaño--Epperly--Tropp,
@@ -8,8 +8,9 @@
 //! `chriscamano/RandomMPOMPS/code/tensornetwork/contraction.py`,
 //! `random_contraction` (lines 82--353) and `random_contraction_inc`
 //! (lines 357--593). The separate A/B probe partition is required by
-//! tensor4all-rs issue #563 comment 5396107820. Batch retention, deterministic
-//! seeding, and error handling are repository engineering choices; the audit
+//! tensor4all-rs issue #563 comment 5396107820. The paper uses Gaussian probe
+//! vectors; scaling each one to a fixed length (#1870), batch retention,
+//! deterministic seeding, and error handling are repository choices; the audit
 //! marks unsupported choices `[AI-Supplied]`.
 
 use anyhow::{Context, Result};
@@ -28,10 +29,18 @@ use tensor4all_tensorbackend::ExecutionContext;
 mod execution;
 pub(super) use execution::{ContextSrcOps, SrcCenterOps, SrcOps};
 
+use super::src_sum::{Cancellation, SketchBatch, SumNorms};
 use super::{SrcOptions, TreeTN};
 use crate::algorithm::CanonicalForm;
 
-/// Reusable Gaussian probe columns indexed by physical tensor legs.
+/// Reusable random probe columns indexed by physical tensor legs.
+///
+/// One probe is the product over the indices of one vector per index. Each
+/// vector has a uniformly random direction and the fixed length `sqrt(dim)`, so
+/// its second moment is the identity, as for a standard Gaussian vector. The
+/// length is fixed because the lengths of Gaussian vectors multiply: the size of
+/// the product then varies over many orders of magnitude on a long network, and
+/// most probes hardly see a localized part of the function (#1870).
 ///
 /// For each index, coefficients are stored as a column-major `dim × width`
 /// matrix. Extending the bank advances one persistent RNG and appends columns,
@@ -60,7 +69,7 @@ where
     I: IndexLike,
     R: Rng,
 {
-    /// Construct a bank with `width` Gaussian columns from `rng`.
+    /// Construct a bank with `width` random columns from `rng`.
     pub(super) fn new(indices: Vec<I>, width: usize, rng: R) -> Result<Self> {
         if width == 0 {
             anyhow::bail!("SRC probe bank width must be at least 1");
@@ -107,7 +116,7 @@ where
         self.coefficients.get(index).map(Vec::as_slice)
     }
 
-    /// Return one Gaussian probe column for an index.
+    /// Return the probe vector of one column for an index.
     pub(super) fn column(&self, index: &I, column: usize) -> Result<&[f64]> {
         if column >= self.width {
             anyhow::bail!(
@@ -137,7 +146,7 @@ where
     I: IndexLike,
     R: Rng,
 {
-    /// Append Gaussian columns until the bank reaches `target_width`.
+    /// Append random columns until the bank reaches `target_width`.
     pub(super) fn extend_to(&mut self, target_width: usize) -> Result<()> {
         if target_width <= self.width {
             return Ok(());
@@ -149,12 +158,28 @@ where
                     .coefficients
                     .get_mut(index)
                     .ok_or_else(|| anyhow::anyhow!("SRC probe index is missing from bank"))?;
+                let start = values.len();
                 values.extend((0..index.dim()).map(|_| standard_normal(&mut self.rng)));
+                scale_to_probe_length(&mut values[start..]);
             }
         }
         self.width = target_width;
         Ok(())
     }
+}
+
+/// Scale one probe vector to the length `sqrt(dim)`, keeping its direction.
+///
+/// A one-dimensional vector becomes `+1` or `-1`. A zero vector has no
+/// direction and becomes the all-ones vector, which has the same length.
+fn scale_to_probe_length(vector: &mut [f64]) {
+    let norm = vector.iter().map(|value| value * value).sum::<f64>().sqrt();
+    if norm == 0.0 {
+        vector.fill(1.0);
+        return;
+    }
+    let scale = (vector.len() as f64).sqrt() / norm;
+    vector.iter_mut().for_each(|value| *value *= scale);
 }
 
 fn standard_normal<R: Rng + ?Sized>(rng: &mut R) -> f64 {
@@ -480,6 +505,101 @@ where
         .map_err(|error| anyhow::anyhow!("contract_src: prefix-B contraction failed: {error}"))
 }
 
+/// Width of the segment that a growing cache appends at column `start` to serve
+/// a request that ends at `requested_end`.
+///
+/// Only the first segment may be narrower than `batch_size`; the others stay on
+/// the rank-increment grid.
+pub(super) fn next_segment_width(start: usize, batch_size: usize, requested_end: usize) -> usize {
+    if start == 0 {
+        batch_size.min(requested_end)
+    } else {
+        batch_size
+    }
+}
+
+/// Number of columns a cache of `cached` columns holds after it has served
+/// `[start, start + width)` in the segments of [`next_segment_width`].
+pub(super) fn width_after_request(
+    cached: usize,
+    batch_size: usize,
+    start: usize,
+    width: usize,
+) -> Result<usize> {
+    let requested_end = start
+        .checked_add(width)
+        .ok_or_else(|| anyhow::anyhow!("contract_src: requested probe range overflows"))?;
+    let mut total = cached;
+    while total < requested_end {
+        total = total
+            .checked_add(next_segment_width(total, batch_size, requested_end))
+            .ok_or_else(|| anyhow::anyhow!("contract_src: cached probe range overflows"))?;
+    }
+    Ok(total)
+}
+
+/// Return columns `[start, start + width)` of a batch that is cached as
+/// consecutive `segments`, each a tensor with its own batch index.
+///
+/// A range that is exactly one segment is returned as it is. Otherwise each
+/// segment the range cuts gives its columns in one `index_select`, and one
+/// `concatenate` joins the pieces, so a column is copied a bounded number of
+/// times whatever the width of its segment (#1883). The batch axis stays where
+/// the segments have it.
+pub(super) fn batch_range_from_segments<'a, T>(
+    segments: impl IntoIterator<Item = (&'a T, &'a T::Index)>,
+    start: usize,
+    width: usize,
+    ops: &dyn SrcOps<T>,
+) -> Result<(T, T::Index)>
+where
+    T: TensorLike + 'a,
+    T::Index: IndexLike + 'a,
+{
+    let end = start
+        .checked_add(width)
+        .ok_or_else(|| anyhow::anyhow!("probe range overflows"))?;
+    let mut pieces = Vec::new();
+    let mut found = 0;
+    let mut segment_start = 0usize;
+    for (tensor, batch) in segments {
+        let segment_end = segment_start
+            .checked_add(batch.dim())
+            .ok_or_else(|| anyhow::anyhow!("cached segment range overflows"))?;
+        let columns = segment_start.max(start)..segment_end.min(end);
+        if !columns.is_empty() {
+            found += columns.len();
+            pieces.push(if columns.len() == batch.dim() {
+                (tensor.clone(), batch.clone())
+            } else {
+                let positions = columns
+                    .map(|column| column - segment_start)
+                    .collect::<Vec<_>>();
+                let target = T::Index::new_link(positions.len())?;
+                let piece = ops.index_select(tensor, batch, target.clone(), &positions)?;
+                (piece, target)
+            });
+        }
+        segment_start = segment_end;
+    }
+    anyhow::ensure!(
+        width > 0 && found == width,
+        "cached segments hold {found} of the {width} requested columns"
+    );
+    if pieces.len() > 1 {
+        let tensors = pieces.iter().map(|(tensor, _)| tensor).collect::<Vec<_>>();
+        let sources = pieces
+            .iter()
+            .map(|(_, batch)| batch.clone())
+            .collect::<Vec<_>>();
+        let batch = T::Index::new_link(width)?;
+        return Ok((ops.concatenate(&tensors, &sources, batch.clone())?, batch));
+    }
+    pieces
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("cached segments hold no requested column"))
+}
+
 /// Partition local probes by the MPO operand carrying their external index.
 ///
 /// This explicit partition is important for MPO--MPO SRC. It makes the
@@ -777,7 +897,7 @@ where
     // `sort_indices_deterministic` tie-breaks those by `Index::id()`, which
     // is drawn from a per-process, unseeded RNG (`generate_id()` in
     // tensor4all-core). That made this function's output order -- and thus
-    // which physical leg `ProbeBank` assigns which Gaussian sketch column to
+    // which physical leg `ProbeBank` assigns which random sketch column to
     // -- non-deterministic across process runs despite a fixed SRC seed. See
     // docs/worklogs/2026-08-30-src-probe-order-nondeterminism.md. `HashSet`s
     // below are only used for O(1) `contains` probes.
@@ -844,7 +964,13 @@ pub(super) fn initial_width(maximum_width: usize, src_options: &SrcOptions) -> u
 /// Grow an adaptive sketch in batches using the supplied SRC operations.
 ///
 /// `make_batch` must produce tensors accepted by `ops`, which factorizes the
-/// growing sketch and estimates its error.
+/// growing sketch and estimates its error. `cancellation` collects the norms of
+/// the terms and stops an edge at the rounding error of a sum that cancels.
+///
+/// An exactly zero sketch of a sum has no range. It gets one arbitrary unit
+/// vector, so that the network stays connected; the sum there is zero.
+// INVARIANT: all arguments describe one edge; the two callers name them.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn factorize_probe_batches_using<T, F>(
     left_indices: &[T::Index],
     initial_width: usize,
@@ -852,12 +978,13 @@ pub(super) fn factorize_probe_batches_using<T, F>(
     src_options: &SrcOptions,
     label: &str,
     mut make_batch: F,
+    cancellation: &mut Cancellation,
     ops: &dyn SrcOps<T>,
 ) -> Result<(T, T::Index)>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
-    F: FnMut(usize, usize) -> Result<(T, T::Index)>,
+    F: FnMut(usize, usize) -> Result<SketchBatch<T>>,
 {
     if maximum_width == 0 {
         anyhow::bail!("contract_src: {label} has no usable probe columns");
@@ -865,8 +992,13 @@ where
     let mut width = initial_width.min(maximum_width).max(1);
     let mut previous_width = 0;
     let mut previous = None;
+    let rows = product_dim(left_indices)?;
+    let mut sketch_norms = SumNorms::default();
     loop {
-        let (batch_tensor, batch_index) = make_batch(previous_width, width - previous_width)?;
+        let (batch_tensor, batch_index, batch_norms) =
+            make_batch(previous_width, width - previous_width)?;
+        sketch_norms = sketch_norms.joined(batch_norms);
+        let (side, norms) = (rows.max(width), sketch_norms.per_column(width));
         let factorized = ops
             .factorize_batch(previous.take(), &batch_tensor, &batch_index, left_indices)
             .map_err(|error| anyhow::anyhow!("contract_src: {label} QR failed: {error}"))?;
@@ -876,8 +1008,9 @@ where
         } else {
             match ops.estimate(&factorized.right) {
                 Ok(estimate) => {
-                    estimate.error
-                        <= src_options.atol + src_options.rtol.unwrap_or(0.0) * estimate.norm
+                    cancellation.sketch_is_rounding(side, norms, estimate.error)
+                        || estimate.error
+                            <= src_options.atol + src_options.rtol.unwrap_or(0.0) * estimate.norm
                 }
                 Err(error) => {
                     return Err(anyhow::anyhow!(
@@ -894,11 +1027,27 @@ where
                 .min(maximum_width);
             continue;
         }
+        cancellation.record(side, norms);
+        if factorized.rank == 0 && cancellation.is_sum() {
+            return unit_vector(left_indices, ops);
+        }
         let factorized = ops
             .finish_batch(factorized, left_indices)
             .map_err(|error| anyhow::anyhow!("contract_src: {label} QR failed: {error}"))?;
         return Ok((factorized.left, factorized.bond_index));
     }
+}
+
+/// The first unit vector over `rows` with a cap index of dimension one.
+fn unit_vector<T: TensorLike>(rows: &[T::Index], ops: &dyn SrcOps<T>) -> Result<(T, T::Index)> {
+    let cap = T::Index::new_link(1)?;
+    let mut data = vec![0.0; product_dim(rows)?];
+    if let Some(first) = data.first_mut() {
+        *first = 1.0;
+    }
+    let mut indices = rows.to_vec();
+    indices.push(cap.clone());
+    Ok((ops.dense(indices, data)?, cap))
 }
 
 /// Connect two result tensors through their single shared SRC cap index.

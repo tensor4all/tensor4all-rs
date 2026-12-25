@@ -11,12 +11,9 @@
 
 use super::IdxTensor;
 use crate::defaults::DynIndex;
-use crate::tensor_like::{FactorizeError, ProbeBatchGrowth};
+use crate::tensor_like::{FactorizeError, FactorizeResult, ProbeBatchGrowth};
 #[cfg(feature = "global-defaults")]
-use crate::{
-    index_like::IndexLike,
-    tensor_like::{FactorizeResult, IncrementalQrState},
-};
+use crate::{index_like::IndexLike, tensor_like::IncrementalQrState};
 #[cfg(feature = "global-defaults")]
 use num_complex::Complex64;
 #[cfg(feature = "global-defaults")]
@@ -142,8 +139,28 @@ where
 }
 
 /// Materialize the left factor of `growth` if it is still deferred.
-#[cfg(feature = "global-defaults")]
 pub(super) fn finish_probe_batch_host(
+    growth: ProbeBatchGrowth<IdxTensor>,
+    left_inds: &[DynIndex],
+) -> Result<FactorizeResult<IdxTensor>, FactorizeError> {
+    let (growth, basis) = growth.take_session_basis();
+    let Some(basis) = basis else {
+        return finish_host_state(growth, left_inds);
+    };
+    let left = crate::defaults::contract_session::publish_basis(basis, &growth.bond_index)
+        .map_err(FactorizeError::ComputationError)?;
+    Ok(FactorizeResult::new(
+        left,
+        growth.right,
+        growth.bond_index,
+        None,
+        growth.rank,
+    ))
+}
+
+/// Materialize a left factor that is deferred in the host update state.
+#[cfg(feature = "global-defaults")]
+fn finish_host_state(
     growth: ProbeBatchGrowth<IdxTensor>,
     left_inds: &[DynIndex],
 ) -> Result<FactorizeResult<IdxTensor>, FactorizeError> {
@@ -164,12 +181,12 @@ pub(super) fn finish_probe_batch_host(
     )
 }
 
-/// Explicit-only build: growth values are always materialized.
+/// Explicit-only build: there is no host update state.
 #[cfg(not(feature = "global-defaults"))]
-pub(super) fn finish_probe_batch_host(
+fn finish_host_state(
     growth: ProbeBatchGrowth<IdxTensor>,
     _left_inds: &[DynIndex],
-) -> Result<crate::tensor_like::FactorizeResult<IdxTensor>, FactorizeError> {
+) -> Result<FactorizeResult<IdxTensor>, FactorizeError> {
     growth.into_materialized()
 }
 
