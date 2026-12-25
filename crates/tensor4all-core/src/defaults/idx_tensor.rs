@@ -5259,6 +5259,18 @@ impl IdxTensor {
         let other_inner = other.try_materialized_inner()?;
         let self_dtype = self_inner.dtype();
         let other_dtype = other_inner.dtype();
+        // Small independent products must not wait for the engine that their
+        // runtime shares between threads (#1906).
+        let on_host = Self::common_eager_dtype(&[self_dtype, other_dtype])
+            .ok()
+            .and_then(|target| vector_ops::dense_outer_payload(self_inner, other_inner, target));
+        if let Some(result) = on_host {
+            return Self::from_inner_with_axis_classes(
+                result_indices,
+                result?,
+                result_axis_classes,
+            );
+        }
         // Mixed dtypes are promoted inside the operands' own runtimes so the
         // caller's execution context and AD metadata survive; the promoted
         // pair then runs the same eager einsum as the same-dtype path.
@@ -5572,7 +5584,8 @@ impl IdxTensor {
 
     /// Scalar multiplication.
     ///
-    /// Multiplies every element by `scalar`.
+    /// Multiplies every element by `scalar`. The result keeps the width of the
+    /// tensor's dtype and becomes complex when `scalar` is complex.
     ///
     /// # Errors
     /// Returns [`IdxTensorError`] when the storage cannot be materialized, when
@@ -5588,6 +5601,10 @@ impl IdxTensor {
     /// let t = IdxTensor::from_dense(vec![i], vec![1.0, 2.0, 3.0]).unwrap();
     /// let scaled = t.scale(AnyScalar::new_real(2.0)).unwrap();
     /// assert_eq!(scaled.to_vec::<f64>().unwrap(), vec![2.0, 4.0, 6.0]);
+    ///
+    /// let rotated = t.scale(AnyScalar::new_complex(0.0, 1.0)).unwrap();
+    /// assert!(rotated.is_complex());
+    /// assert_eq!(rotated.sum().unwrap().imag(), 6.0);
     /// ```
     pub fn scale(&self, scalar: AnyScalar) -> std::result::Result<Self, IdxTensorError> {
         if let Some(result) = self.try_dense_scale(&scalar) {

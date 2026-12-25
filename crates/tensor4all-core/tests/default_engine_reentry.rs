@@ -6,8 +6,10 @@
 
 use std::sync::Arc;
 
+use num_complex::Complex64;
 use tensor4all_core::{
-    factorize_in, DynIndex, ExecutionContext, FactorizeOptions, IdxTensor, IdxTensorError,
+    factorize_in, outer_product, AnyScalar, DynIndex, ExecutionContext, FactorizeOptions,
+    IdxTensor, IdxTensorError,
 };
 use tensor4all_tensorbackend::{
     with_default_backend, CpuBackend, CpuExecutionContext, CpuExecutionContextError,
@@ -56,4 +58,63 @@ fn context_factorization_runs_while_the_default_engine_is_borrowed() {
         assert_eq!(result.left.dims()[0], 4);
         assert_eq!(result.right.dims().last().copied(), Some(3));
     }
+}
+
+/// Dense outer products and scalings with a change of dtype do not enter the
+/// engine, so threads that work on independent tensors do not wait for each
+/// other (#1906). An entry would be refused here, because this thread already
+/// holds the engine that the operands' runtime belongs to.
+#[test]
+fn dense_outer_product_and_scale_run_while_their_engine_is_borrowed() {
+    let context = Arc::new(CpuExecutionContext::from_backend(
+        CpuBackend::with_threads(1).unwrap(),
+    ));
+    let execution = ExecutionContext::Cpu(Arc::clone(&context));
+    let (i, j) = (DynIndex::new_dyn(2), DynIndex::new_dyn(1));
+    let core = vec![Complex64::new(1.0, 2.0), Complex64::new(3.0, -4.0)];
+    let onehot = vec![0.0_f64, 1.0];
+    let alpha = AnyScalar::new_complex(2.0, -1.0);
+    let check = |core: &IdxTensor, ones: &IdxTensor, onehot: &IdxTensor| {
+        for product in [outer_product(core, ones), outer_product(ones, core)] {
+            let product = product.expect("a dense outer product needs no engine");
+            assert_eq!(
+                product.dense_host_values::<Complex64>().unwrap(),
+                core.dense_host_values::<Complex64>().unwrap()
+            );
+        }
+        let scaled = onehot
+            .scale(alpha.clone())
+            .expect("a dense scaling needs no engine");
+        assert_eq!(
+            scaled.dense_host_values::<Complex64>().unwrap(),
+            vec![Complex64::new(0.0, 0.0), Complex64::new(2.0, -1.0)]
+        );
+        // The engine is really held: an operation that enters it is refused.
+        assert!(matches!(
+            outer_product(core, ones).unwrap().permute(&[1, 0]),
+            Err(IdxTensorError::EngineEntry {
+                source: ExecutionContextEntryError::Cpu(CpuExecutionContextError::Reentered),
+            })
+        ));
+    };
+
+    let owned = (
+        IdxTensor::from_dense_in(&execution, vec![i.clone()], core.clone()).unwrap(),
+        IdxTensor::from_dense_in(&execution, vec![j.clone()], vec![1.0_f64]).unwrap(),
+        IdxTensor::from_dense_in(&execution, vec![i.clone()], onehot.clone()).unwrap(),
+    );
+    context
+        .with_session(|_engine| check(&owned.0, &owned.1, &owned.2))
+        .unwrap();
+    outer_product(&owned.0, &owned.1)
+        .unwrap()
+        .validate_context(&execution)
+        .unwrap();
+
+    let global = (
+        IdxTensor::from_dense(vec![i.clone()], core).unwrap(),
+        IdxTensor::from_dense(vec![j], vec![1.0_f64]).unwrap(),
+        IdxTensor::from_dense(vec![i], onehot).unwrap(),
+    );
+    with_default_backend(|_engine| check(&global.0, &global.1, &global.2));
 }

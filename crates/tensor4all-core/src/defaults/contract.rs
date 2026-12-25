@@ -616,12 +616,49 @@ pub fn tensordot(
 /// Compute the outer product of two tensors.
 ///
 /// This is an explicit tensor product, not a dense-only operation. Compact
-/// structured storage is preserved when the operand layouts allow it.
+/// structured storage is preserved when the operand layouts allow it. The
+/// result carries the indices of `lhs` followed by those of `rhs`, and operands
+/// of different dtypes are promoted to their common dtype.
+///
+/// A result of up to 512 KiB from two dense, contiguous host tensors without
+/// gradient tracking is computed on the calling thread. Any other product runs
+/// on the engine that the operands' runtime shares between threads, so such
+/// calls from several threads wait for each other. A caller that holds a
+/// session of its own can use
+/// [`contract_pair_on_session`](crate::contract_pair_on_session), which returns
+/// the outer product when the operands share no index.
+///
 /// # Errors
 ///
 /// Returns [`IdxTensorError::Operation`] when the two tensors share a
 /// contractable index or when the backend construction fails.
 ///
+/// # Examples
+///
+/// ```
+/// use num_complex::Complex64;
+/// use tensor4all_core::{outer_product, DynIndex, IdxTensor};
+///
+/// let (i, j) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+/// let a = IdxTensor::from_dense(vec![i.clone()], vec![1.0_f64, 2.0])?;
+/// let b = IdxTensor::from_dense(
+///     vec![j.clone()],
+///     vec![Complex64::new(3.0, 0.0), Complex64::new(0.0, 1.0)],
+/// )?;
+/// let product = outer_product(&a, &b)?;
+/// assert_eq!(product.indices(), &[i, j]);
+/// assert_eq!(
+///     product.to_vec::<Complex64>()?,
+///     vec![
+///         Complex64::new(3.0, 0.0),
+///         Complex64::new(6.0, 0.0),
+///         Complex64::new(0.0, 1.0),
+///         Complex64::new(0.0, 2.0),
+///     ]
+/// );
+/// assert!(outer_product(&a, &a).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn outer_product(
     lhs: &IdxTensor,
     rhs: &IdxTensor,
