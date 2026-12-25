@@ -142,7 +142,8 @@ where
     /// and projector provided all returned patches share one named topology,
     /// site-index placement, and scalar dtype, and have pairwise disjoint
     /// projectors. The collected patches are validated through
-    /// [`Self::from_subdomains`].
+    /// [`Self::from_subdomains`], except that two patches with equal projectors
+    /// are refused, not replaced.
     ///
     /// When [`Self::coverage`] is `Some(cov)` and `cov` remains valid on the
     /// mapped site space, `cov` is preserved and every output projector must
