@@ -410,7 +410,8 @@ pub(crate) type ContractionPreparation<'a, V> = (
 #[cfg(test)]
 thread_local! {
     /// Numeric pair attempts in partition contraction and adaptive groups;
-    /// planning pairs alone does not advance this counter.
+    /// planning pairs alone does not advance this counter. A contraction on
+    /// lanes or on a session adds its pairs on the thread that called it.
     pub(crate) static CONTRACTED_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

@@ -24,9 +24,6 @@ use crate::subdomain_tree_tn::{
     validate_group_sum_options, validate_session_contraction_options, SubDomainTreeTN,
 };
 
-#[cfg(test)]
-pub(super) static LANE_CONTRACTED_PAIRS: AtomicUsize = AtomicUsize::new(0);
-
 /// Logical position `(node_name, side, axis, dim)` of an output site index in
 /// the contraction's uncontracted site space (`side = 0` for left operand,
 /// `side = 1` for right operand), independent of `DynIndex` allocation IDs.
@@ -670,6 +667,8 @@ where
             });
         let duplicate_options = truncation_options_from_contraction(&options);
         let first_error_idx = AtomicUsize::new(usize::MAX);
+        #[cfg(test)]
+        let contracted_pairs = AtomicUsize::new(0);
 
         let outcome = runner.map_items(
             dispatch_items,
@@ -696,7 +695,7 @@ where
                                     return Ok(None);
                                 }
                                 #[cfg(test)]
-                                LANE_CONTRACTED_PAIRS.fetch_add(1, Ordering::Relaxed);
+                                contracted_pairs.fetch_add(1, Ordering::Relaxed);
                                 let Some(contribution) = left.contract_partition_pair_on_session(
                                     right,
                                     center,
@@ -777,6 +776,10 @@ where
                 }
             },
         )?;
+        // The items run on lane threads; the count belongs to the calling thread.
+        #[cfg(test)]
+        super::CONTRACTED_PAIRS
+            .with(|count| count.set(count.get() + contracted_pairs.into_inner()));
         let per_item = restore_canonical_order(dispatch_order, outcome)?;
 
         let mut subdomains = Vec::new();
