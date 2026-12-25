@@ -146,6 +146,8 @@ where
         })
         .expect("session");
 
+    // The saving of #1830: the QR is that of the tall side, and no discarded column is multiplied.
+    assert_eq!(REFLECTOR_WORK.get(), [m.max(n), k, rank], "{case}");
     assert_eq!(result.u.shape(), &[m, rank], "{case}");
     assert_eq!(result.s.shape(), &[rank], "{case}");
     assert_eq!(result.vh.shape(), &[rank, n], "{case}");
@@ -293,6 +295,40 @@ fn checked_retained_rank_accepts_one_through_k() {
     assert!(checked_retained_rank(0, 3).is_err());
     assert!(checked_retained_rank(4, 3).is_err());
     assert_eq!(checked_retained_rank(0, 0).unwrap(), 0);
+}
+
+/// #1028 without a backend: the SVD of a `3 x 2` matrix with its directions in increasing order. The
+/// larger value and its own vectors come first, at full rank and truncated.
+#[test]
+fn keep_leading_directions_sorts_an_unsorted_svd() {
+    let i = Complex64::new(0.0, 1.0);
+    let one = Complex64::new(1.0, 0.0);
+    let zero = Complex64::new(0.0, 0.0);
+    // Column-major: `U = [e_1, i e_0]`, `S = (2, 5)`, `V^H = [e_1; -i e_0]`.
+    let u = Tensor::from_vec_col_major(vec![3, 2], vec![zero, one, zero, i, zero, zero]).unwrap();
+    let s = Tensor::from_vec_col_major(vec![2], vec![2.0_f64, 5.0]).unwrap();
+    let vh = Tensor::from_vec_col_major(vec![2, 2], vec![zero, -i, one, zero]).unwrap();
+
+    let seen = std::cell::RefCell::new(Vec::new());
+    let keep = |rank| {
+        keep_leading_directions::<Complex64>(&u, &s, &vh, |values, width| {
+            seen.borrow_mut().push((values.to_vec(), width));
+            Ok(rank)
+        })
+        .unwrap()
+    };
+    let full = keep(2);
+    assert_eq!(full.u, [i, zero, zero, zero, one, zero]);
+    assert_eq!(full.s, [5.0, 2.0]);
+    assert_eq!(full.singular_values, [5.0, 2.0]);
+    assert_eq!(full.vh, [-i, zero, zero, one]);
+
+    let truncated = keep(1);
+    assert_eq!(truncated.u, [i, zero, zero]);
+    assert_eq!(truncated.s, [5.0]);
+    assert_eq!(truncated.singular_values, [5.0]);
+    assert_eq!(truncated.vh, [-i, zero]);
+    assert_eq!(seen.into_inner(), vec![(vec![5.0, 2.0], 2); 2]);
 }
 
 /// The reorder of an unsorted spectrum reaches the factors through these two gathers.

@@ -27,8 +27,8 @@ use thiserror::Error;
 
 mod householder_truncated_svd;
 use householder_truncated_svd::{
-    checked_retained_rank, gather_columns, gather_rows, householder_truncated_svd,
-    householder_truncated_svd_applies, HostTruncatedSvd,
+    householder_truncated_svd, householder_truncated_svd_applies, keep_leading_directions,
+    HostTruncatedSvd, KeptDirections,
 };
 
 /// Error type for SVD operations in tensor4all-linalg.
@@ -857,7 +857,6 @@ where
         .map_err(SvdError::ComputationError)?;
     let n = crate::defaults::idx_tensor::checked_product(&dims[left_len..])
         .map_err(SvdError::ComputationError)?;
-    let k = m.min(n);
     let matrix = tenferro::Tensor::from_vec_col_major(vec![m, n], data)
         .map_err(|error| SvdError::ComputationError(anyhow::Error::new(error)))?;
     let host_error = |error: tenferro_tensor::Error| SvdError::ComputationError(error.into());
@@ -887,34 +886,19 @@ where
     let (u_value, s_value, vt_value) = session
         .svd(&matrix)
         .map_err(|error| SvdError::ComputationError(anyhow::anyhow!("{error}")))?;
-    // The session returns singular values in the operand's own real dtype, so a
-    // narrow operand must not be read as `f64`.
-    let s_full: Vec<f64> = s_value
-        .as_slice::<<T as TensorScalar>::Real>()
-        .map_err(host_error)?
-        .iter()
-        .map(|&value| value.into())
-        .collect();
-    let order = descending_order(&s_full);
-    let s_full = match &order {
-        Some(order) => order.iter().map(|&i| s_full[i]).collect(),
-        None => s_full,
-    };
-    let rank = checked_retained_rank(rank_of(&s_full, k)?, k)?;
-    // Source column of `U` (and row of `V^H`) for each kept bond position.
-    let kept: Vec<usize> = match &order {
-        Some(order) => order[..rank].to_vec(),
-        None => (0..rank).collect(),
-    };
     // `U` is column-major `[m, k]` and `V^H` column-major `[k, n]`: kept columns of `U` and rows of
     // `V^H` are the bond axes of the factors.
-    let u_data = gather_columns(u_value.as_slice::<T>().map_err(host_error)?, m, &kept)?;
-    let vt_data = gather_rows(vt_value.as_slice::<T>().map_err(host_error)?, k, &kept)?;
+    let KeptDirections {
+        u: u_data,
+        vh: vt_data,
+        singular_values,
+        ..
+    } = keep_leading_directions::<T>(&u_value, &s_value, &vt_value, rank_of)?;
     publish_session_svd_factors(
         left_indices,
         right_indices,
         u_data,
-        s_full[..rank].to_vec(),
+        singular_values,
         vt_data,
     )
 }

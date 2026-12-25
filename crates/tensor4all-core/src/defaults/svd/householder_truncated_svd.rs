@@ -80,6 +80,8 @@ where
         TensorRead::from_tensor(&adjoint)
     };
 
+    #[cfg(test)]
+    let operand_shape = [operand.shape()[0], operand.shape()[1]];
     let options = QrOptions::default();
     let qr = operand.householder_qr(engine).map_err(computation_error)?;
     let r_factor = qr.r(options, engine).map_err(computation_error)?;
@@ -89,33 +91,21 @@ where
         vh: vh_r,
     } = r_factor.svd(engine).map_err(computation_error)?;
 
-    let s_backend = s_r
-        .as_slice::<<T as TensorScalar>::Real>()
-        .map_err(computation_error)?;
-    let order = descending_order(
-        &s_backend
-            .iter()
-            .map(|&value| value.into())
-            .collect::<Vec<f64>>(),
-    );
-    // Backend position of each bond position, in nonincreasing order of the singular values.
-    let sorted: Vec<usize> = match order {
-        Some(order) => order,
-        None => (0..k).collect(),
-    };
-    let s_sorted: Vec<f64> = sorted.iter().map(|&i| s_backend[i].into()).collect();
-    let rank = checked_retained_rank(rank_of(&s_sorted, k)?, k)?;
-    let kept = &sorted[..rank];
+    let KeptDirections {
+        u: u_r_kept,
+        s,
+        vh: vh_r_kept,
+        singular_values,
+    } = keep_leading_directions::<T>(&u_r, &s_r, &vh_r, rank_of)?;
+    let rank = singular_values.len();
 
-    let u_r_kept = Tensor::from_vec_col_major(
-        vec![k, rank],
-        gather_columns(u_r.as_slice::<T>().map_err(computation_error)?, k, kept)?,
-    )
-    .map_err(computation_error)?;
+    let u_r_kept =
+        Tensor::from_vec_col_major(vec![k, rank], u_r_kept).map_err(computation_error)?;
+    #[cfg(test)]
+    REFLECTOR_WORK.with(|work| work.set([operand_shape[0], operand_shape[1], u_r_kept.shape()[1]]));
     let q_u_r_kept = qr
         .apply_q_left(&u_r_kept, options, engine)
         .map_err(computation_error)?;
-    let vh_r_kept = gather_rows(vh_r.as_slice::<T>().map_err(computation_error)?, k, kept)?;
 
     let (u, vh) = if tall {
         // `A = (Q U_R) S V_R^H`.
@@ -130,17 +120,68 @@ where
             .map_err(computation_error)?;
         (u, vh)
     };
-    let s = Tensor::from_vec_col_major(
-        vec![rank],
-        kept.iter().map(|&i| s_backend[i]).collect::<Vec<_>>(),
-    )
-    .map_err(computation_error)?;
+    let s = Tensor::from_vec_col_major(vec![rank], s).map_err(computation_error)?;
 
     Ok(HostTruncatedSvd {
         u,
         s,
         vh,
-        singular_values: s_sorted[..rank].to_vec(),
+        singular_values,
+    })
+}
+
+/// The leading directions of a thin SVD whose factors are on the host.
+pub(super) struct KeptDirections<T: TensorScalar> {
+    /// The kept columns of `U`, column-major `[rows of U, rank]`.
+    pub(super) u: Vec<T>,
+    /// The kept singular values, nonincreasing, in the backend's real dtype.
+    pub(super) s: Vec<<T as TensorScalar>::Real>,
+    /// The kept rows of `V^H`, column-major `[rank, columns of V^H]`.
+    pub(super) vh: Vec<T>,
+    /// The kept singular values as `f64`, the same values as `s`.
+    pub(super) singular_values: Vec<f64>,
+}
+
+/// Sorts the thin SVD `u: [m, k]`, `s: [k]`, `vh: [k, n]` by nonincreasing singular value and keeps
+/// the leading directions, as many as `rank_of` returns.
+///
+/// A backend may return the singular values out of order (#1028), so the rank is chosen on the
+/// sorted values and each kept value takes its own column of `U` and row of `V^H` with it.
+///
+/// # Errors
+///
+/// Returns the error of `rank_of`, and [`SvdError::ComputationError`] for a rank outside `1..=k` or
+/// when a factor is not a host tensor of the matching dtype and shape.
+pub(super) fn keep_leading_directions<T>(
+    u: &Tensor,
+    s: &Tensor,
+    vh: &Tensor,
+    rank_of: impl FnOnce(&[f64], usize) -> Result<usize, SvdError>,
+) -> Result<KeptDirections<T>, SvdError>
+where
+    T: TensorScalar,
+    <T as TensorScalar>::Real: Into<f64>,
+{
+    let backend_s = s
+        .as_slice::<<T as TensorScalar>::Real>()
+        .map_err(computation_error)?;
+    let k = backend_s.len();
+    let backend_values: Vec<f64> = backend_s.iter().map(|&value| value.into()).collect();
+    // Backend position of each bond position.
+    let sorted = descending_order(&backend_values).unwrap_or_else(|| (0..k).collect());
+    let mut singular_values: Vec<f64> = sorted.iter().map(|&i| backend_values[i]).collect();
+    let rank = checked_retained_rank(rank_of(&singular_values, k)?, k)?;
+    singular_values.truncate(rank);
+    let kept = &sorted[..rank];
+    Ok(KeptDirections {
+        u: gather_columns(
+            u.as_slice::<T>().map_err(computation_error)?,
+            u.shape()[0],
+            kept,
+        )?,
+        s: kept.iter().map(|&i| backend_s[i]).collect(),
+        vh: gather_rows(vh.as_slice::<T>().map_err(computation_error)?, k, kept)?,
+        singular_values,
     })
 }
 
@@ -149,7 +190,7 @@ where
 /// # Errors
 ///
 /// Returns [`SvdError::ComputationError`] for a rank outside that range.
-pub(super) fn checked_retained_rank(rank: usize, k: usize) -> Result<usize, SvdError> {
+fn checked_retained_rank(rank: usize, k: usize) -> Result<usize, SvdError> {
     if rank > k || (rank == 0 && k > 0) {
         return Err(SvdError::ComputationError(anyhow::anyhow!(
             "retained SVD rank {rank} is outside 1..={k}"
@@ -163,7 +204,7 @@ pub(super) fn checked_retained_rank(rank: usize, k: usize) -> Result<usize, SvdE
 /// # Errors
 ///
 /// Returns [`SvdError::ComputationError`] when a column lies outside `values`.
-pub(super) fn gather_columns<T: Copy>(
+fn gather_columns<T: Copy>(
     values: &[T],
     rows: usize,
     columns: &[usize],
@@ -191,7 +232,7 @@ pub(super) fn gather_columns<T: Copy>(
 ///
 /// Returns [`SvdError::ComputationError`] when a row lies outside the matrix or `values` is not a
 /// whole number of columns.
-pub(super) fn gather_rows<T: Copy>(
+fn gather_rows<T: Copy>(
     values: &[T],
     rows: usize,
     row_indices: &[usize],
@@ -258,6 +299,11 @@ thread_local! {
     /// Calls of [`householder_truncated_svd`] on this thread, so a test can tell which route ran:
     /// both routes return the same factors up to rounding.
     pub(super) static HOUSEHOLDER_ROUTE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// `[rows, columns]` of the matrix the last call on this thread factored by QR, and the number
+    /// of columns it applied the reflectors to. Extra columns, or the QR of a wide matrix, give the
+    /// same factors and only cost time.
+    static REFLECTOR_WORK: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
 #[cfg(test)]
