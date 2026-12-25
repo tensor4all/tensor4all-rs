@@ -6,8 +6,9 @@ use anyhow::Result;
 use tensor4all_core::{
     concatenate_along_index_on_session, contract_pair_on_session, factorize_full_rank_on_session,
     grow_src_batch_on_session, index_select_on_session, permute_indices_on_session,
-    src_error_estimate_on_session, Canonical, DynIndex, FactorizeAlg, FactorizeResult, IdxTensor,
-    IndexLike, PairwiseContractionOptions, ProbeBatchGrowth, SvdTruncationPolicy, TensorLike,
+    src_error_estimate_on_session, AnyScalar, Canonical, DynIndex, FactorizeAlg, FactorizeResult,
+    IdxTensor, IndexLike, PairwiseContractionOptions, ProbeBatchGrowth, SvdTruncationPolicy,
+    TensorLike,
 };
 use tensor4all_tensorbackend::{ExecutionContext, SrcErrorEstimate};
 
@@ -97,6 +98,11 @@ pub(in crate::treetn::contraction) trait SrcOps<T: TensorLike> {
 
     fn estimate(&self, right: &T) -> Result<SrcErrorEstimate> {
         Ok(right.src_error_estimate()?)
+    }
+
+    fn add(&self, left: &T, right: &T) -> Result<T> {
+        let one = || AnyScalar::new_real(1.0);
+        Ok(left.axpby(one(), right, one())?)
     }
 
     /// The largest and the smallest nonzero absolute value among the real and
@@ -348,6 +354,11 @@ impl SrcOps<IdxTensor> for SessionViewLeaves<'_, '_> {
             &mut self.session.borrow_mut(),
             right,
         )?)
+    }
+
+    fn add(&self, left: &IdxTensor, right: &IdxTensor) -> Result<IdxTensor> {
+        let one = || AnyScalar::new_real(1.0);
+        self.axpby(left, one(), right, one())
     }
 
     fn norm(&self, tensor: &IdxTensor) -> Result<f64> {

@@ -661,3 +661,96 @@ fn bench_batch_cost_per_call_by_width() {
         );
     }
 }
+
+/// A cache with a stride serves the environments of the sweep that a full cache
+/// serves, while it stores fewer of them.
+#[test]
+fn stride_serves_the_same_environments_with_fewer_stored() {
+    use rand::{Rng, SeedableRng};
+    // A path of nine nodes with side branches at nodes 2 and 5.
+    let edges = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 8),
+        (2, 9),
+        (9, 10),
+        (5, 11),
+    ];
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1867);
+    let mut network = |sites: Vec<Vec<DynIndex>>| {
+        let mut indices = sites;
+        for (a, b) in edges {
+            let bond = DynIndex::new_dyn(2);
+            indices[a].push(bond.clone());
+            indices[b].push(bond);
+        }
+        let nodes = (0..indices.len()).map(|node| format!("{node:02}"));
+        let nodes = nodes.collect::<Vec<_>>();
+        let tensors = indices
+            .into_iter()
+            .map(|indices| {
+                let len = indices.iter().map(|index| index.dim).product::<usize>();
+                let values = (0..len).map(|_| rng.random::<f64>() - 0.5).collect();
+                IdxTensor::from_dense(indices, values).unwrap()
+            })
+            .collect();
+        TreeTN::from_tensors(tensors, nodes).unwrap()
+    };
+    let input: Vec<_> = (0..12).map(|_| DynIndex::new_dyn(2)).collect();
+    let state = network(input.iter().map(|i| vec![i.clone()]).collect());
+    let operator = network(
+        input
+            .into_iter()
+            .map(|i| vec![i, DynIndex::new_dyn(2)])
+            .collect(),
+    );
+    let (nodes, edges, local, outputs) = tree_inputs(&state, &operator, "00");
+    let depths = super::edge_depths(&edges);
+    assert_eq!(depths["08"], 8);
+    assert_eq!(depths["10"], 4);
+
+    let context = cpu_context();
+    let ops = ContextSrcOps(&context);
+    let mut probes = ProbeBank::from_seed(probe_indices(&nodes, &outputs), 1, 5).unwrap();
+    probes.extend_to(30).unwrap();
+    let cache = || EnvironmentCache::new(&operator, &edges, &nodes, &local, &outputs, 3);
+    let same = |(a, a_batch): (IdxTensor, DynIndex), (b, b_batch): (IdxTensor, DynIndex)| {
+        let a = a.replaceind(&a_batch, &b_batch).unwrap();
+        assert!(a.distance(&b).unwrap() < 1.0e-13);
+    };
+    let stored = |cache: &EnvironmentCache<'_, IdxTensor, String>| {
+        let messages = cache.segments.iter().map(|segment| segment.3.len());
+        messages.max().unwrap()
+    };
+
+    let (mut full, mut partial) = (cache(), cache().with_stride(Some(3), &depths));
+    for (position, (child, parent)) in edges.iter().enumerate() {
+        // The width grows and shrinks, and leaves the segment grid.
+        for (start, width) in [(0, 2), (2, 3 + position % 4)] {
+            same(
+                partial
+                    .request(parent, child, start, width, &probes, &ops)
+                    .unwrap(),
+                full.request(parent, child, start, width, &probes, &ops)
+                    .unwrap(),
+            );
+        }
+        // Four side branches, the depths 3 and 6, and the served one.
+        assert!(stored(&partial) <= 4 + 3, "{}", stored(&partial));
+    }
+    assert_eq!(stored(&full), 2 * edges.len());
+
+    let (mut full, mut partial) = (cache(), cache().with_stride(Some(3), &depths));
+    for (position, (child, parent)) in edges.iter().enumerate() {
+        let width = 4 + (3 * position) % 7;
+        same(
+            partial.batch(parent, child, width, &probes, &ops).unwrap(),
+            full.batch(parent, child, width, &probes, &ops).unwrap(),
+        );
+    }
+}

@@ -29,6 +29,7 @@ use tensor4all_tensorbackend::ExecutionContext;
 mod execution;
 pub(super) use execution::{ContextSrcOps, SrcCenterOps, SrcOps};
 
+use super::src_sum::{Cancellation, SketchBatch, SumNorms};
 use super::{SrcOptions, TreeTN};
 use crate::algorithm::CanonicalForm;
 
@@ -963,7 +964,13 @@ pub(super) fn initial_width(maximum_width: usize, src_options: &SrcOptions) -> u
 /// Grow an adaptive sketch in batches using the supplied SRC operations.
 ///
 /// `make_batch` must produce tensors accepted by `ops`, which factorizes the
-/// growing sketch and estimates its error.
+/// growing sketch and estimates its error. `cancellation` collects the norms of
+/// the terms and stops an edge at the rounding error of a sum that cancels.
+///
+/// An exactly zero sketch of a sum has no range. It gets one arbitrary unit
+/// vector, so that the network stays connected; the sum there is zero.
+// INVARIANT: all arguments describe one edge; the two callers name them.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn factorize_probe_batches_using<T, F>(
     left_indices: &[T::Index],
     initial_width: usize,
@@ -971,12 +978,13 @@ pub(super) fn factorize_probe_batches_using<T, F>(
     src_options: &SrcOptions,
     label: &str,
     mut make_batch: F,
+    cancellation: &mut Cancellation,
     ops: &dyn SrcOps<T>,
 ) -> Result<(T, T::Index)>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
-    F: FnMut(usize, usize) -> Result<(T, T::Index)>,
+    F: FnMut(usize, usize) -> Result<SketchBatch<T>>,
 {
     if maximum_width == 0 {
         anyhow::bail!("contract_src: {label} has no usable probe columns");
@@ -984,8 +992,13 @@ where
     let mut width = initial_width.min(maximum_width).max(1);
     let mut previous_width = 0;
     let mut previous = None;
+    let rows = product_dim(left_indices)?;
+    let mut sketch_norms = SumNorms::default();
     loop {
-        let (batch_tensor, batch_index) = make_batch(previous_width, width - previous_width)?;
+        let (batch_tensor, batch_index, batch_norms) =
+            make_batch(previous_width, width - previous_width)?;
+        sketch_norms = sketch_norms.joined(batch_norms);
+        let (side, norms) = (rows.max(width), sketch_norms.per_column(width));
         let factorized = ops
             .factorize_batch(previous.take(), &batch_tensor, &batch_index, left_indices)
             .map_err(|error| anyhow::anyhow!("contract_src: {label} QR failed: {error}"))?;
@@ -995,8 +1008,9 @@ where
         } else {
             match ops.estimate(&factorized.right) {
                 Ok(estimate) => {
-                    estimate.error
-                        <= src_options.atol + src_options.rtol.unwrap_or(0.0) * estimate.norm
+                    cancellation.sketch_is_rounding(side, norms, estimate.error)
+                        || estimate.error
+                            <= src_options.atol + src_options.rtol.unwrap_or(0.0) * estimate.norm
                 }
                 Err(error) => {
                     return Err(anyhow::anyhow!(
@@ -1013,11 +1027,27 @@ where
                 .min(maximum_width);
             continue;
         }
+        cancellation.record(side, norms);
+        if factorized.rank == 0 && cancellation.is_sum() {
+            return unit_vector(left_indices, ops);
+        }
         let factorized = ops
             .finish_batch(factorized, left_indices)
             .map_err(|error| anyhow::anyhow!("contract_src: {label} QR failed: {error}"))?;
         return Ok((factorized.left, factorized.bond_index));
     }
+}
+
+/// The first unit vector over `rows` with a cap index of dimension one.
+fn unit_vector<T: TensorLike>(rows: &[T::Index], ops: &dyn SrcOps<T>) -> Result<(T, T::Index)> {
+    let cap = T::Index::new_link(1)?;
+    let mut data = vec![0.0; product_dim(rows)?];
+    if let Some(first) = data.first_mut() {
+        *first = 1.0;
+    }
+    let mut indices = rows.to_vec();
+    indices.push(cap.clone());
+    Ok((ops.dense(indices, data)?, cap))
 }
 
 /// Connect two result tensors through their single shared SRC cap index.

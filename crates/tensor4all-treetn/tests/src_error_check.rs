@@ -20,7 +20,7 @@ const CHAIN: [(usize, usize); 4] = [(0, 1), (1, 2), (2, 3), (3, 4)];
 /// Node 1 has degree three.
 const TREE: [(usize, usize); 4] = [(0, 1), (1, 2), (1, 3), (3, 4)];
 
-fn network<T: RandomScalar>(
+pub(crate) fn network<T: RandomScalar>(
     sites: &[Vec<DynIndex>],
     edges: &[(usize, usize)],
     rng: &mut ChaCha8Rng,

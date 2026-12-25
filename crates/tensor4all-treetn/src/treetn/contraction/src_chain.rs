@@ -16,6 +16,7 @@ use std::hash::Hash;
 
 use tensor4all_core::{IndexLike, SvdTruncationPolicy, TensorLike};
 
+use super::src_check::verify_center;
 use super::src_check::ResolvedSrcCheck;
 use super::src_probe::{
     batch_range_from_segments, connect_result_edge,
@@ -25,13 +26,18 @@ use super::src_probe::{
     probed_site_pair_batch_range_using, product_dim, width_after_request, ProbeBank, SrcCenterOps,
     SrcOps,
 };
+use super::src_sum::{kept_stride, sum_centers, sum_sketches, Cancellation, SketchBatch};
 use super::{SrcOptions, TreeTN};
 
+/// Compress `sum_p X_p A` for the `states` `X_p` and the shared `operator` `A`.
+///
+/// Every state has the topology of the operator and the same external indices.
+/// One product is a sum of one term.
 // INVARIANT: all modes share the same chain recurrence and ordered probe stream.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn contract_using<T, V, R>(
-    tn_a: &TreeTN<T, V>,
-    tn_b: &TreeTN<T, V>,
+pub(super) fn contract_terms_using<T, V, R>(
+    states: &[&TreeTN<T, V>],
+    operator: &TreeTN<T, V>,
     center: &V,
     svd_policy: Option<SvdTruncationPolicy>,
     max_bond_dim: usize,
@@ -46,7 +52,10 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
     R: Rng,
 {
-    let mut chain = tn_a
+    let first = states
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("contract_src: a sum needs at least one term"))?;
+    let mut chain = first
         .chain_order(center)
         .ok_or_else(|| anyhow::anyhow!("contract_src: expected a chain containing center"))?;
     // `chain_order` returns the path ending at the requested center, but the
@@ -56,7 +65,7 @@ where
     // recorded canonical center and edge directions describe the opposite
     // endpoint.
     chain.reverse();
-    if !tn_a.same_topology(tn_b) {
+    if states.iter().any(|state| !state.same_topology(operator)) {
         anyhow::bail!("contract_src: networks have incompatible topologies");
     }
     if chain.is_empty() {
@@ -64,29 +73,37 @@ where
     }
     let check = src_options
         .error_check
-        .map(|check| check.resolve(tn_a, tn_b, ops))
+        .map(|check| check.resolve(states, operator, ops))
         .transpose()?;
 
-    let tn_a = tn_a.sim_internal_inds();
-    let tn_b = tn_b.sim_internal_inds();
-    let local = local_site_pairs(&tn_a, &tn_b, &chain)?;
+    let states = states
+        .iter()
+        .map(|state| state.sim_internal_inds())
+        .collect::<Vec<_>>();
+    let operator = operator.sim_internal_inds();
+    let terms = states
+        .iter()
+        .map(|state| local_site_pairs(state, &operator, &chain))
+        .collect::<Result<Vec<_>>>()?;
+    let cached_terms = src_options.cached_terms.unwrap_or(terms.len());
+    let mut cancellation = Cancellation::new(terms.len());
     if chain.len() == 1 {
         let mut result = TreeTN::new();
-        let tensor = contract_site_pair_using(local[0].0, local[0].1, &[], ops)?;
-        if let Some(check) = &check {
-            check.verify(&tensor, ops)?;
-        }
+        let tensor = sum_centers(terms.len(), &mut cancellation, ops, |term| {
+            contract_site_pair_using(terms[term][0].0, terms[term][0].1, &[], ops)
+        })?;
+        verify_center(&tensor, &cancellation, src_options, check.as_ref(), ops)?;
         result.add_tensor(chain[0].clone(), tensor)?;
         ops.canonicalize(&mut result, center)?;
         return Ok(result);
     }
 
-    let outputs = local
+    // Every term has the same outputs; the order of the first one is used.
+    let outputs = chain
         .iter()
-        .enumerate()
-        .map(|(site, _)| local_output_indices(&tn_a, &tn_b, &chain[site]))
+        .map(|node| local_output_indices(&states[0], &operator, node))
         .collect::<Result<Vec<_>>>()?;
-    let cut_dimensions = chain_cut_dimensions(&tn_a, &tn_b, &chain)?;
+    let cut_dimensions = chain_cut_dimensions(&states, &operator, &chain)?;
     let probe_indices = outputs[..outputs.len() - 1]
         .iter()
         .flat_map(|site| site.iter().cloned())
@@ -110,17 +127,29 @@ where
             svd_policy,
             max_bond_dim,
             chain: &chain,
-            local: &local,
+            terms: &terms,
+            cached_terms,
             outputs: &outputs,
             cut_dimensions: &cut_dimensions,
             probes: &mut probes,
-            final_svd: src_options.final_svd,
+            src_options,
             check: check.as_ref(),
             ops,
         });
     }
     let sketch_options = src_options.sketch_options(svd_policy.is_some());
-    let mut prefixes = PrefixCache::new(&local, &outputs, sketch_options.rank_increment);
+    let mut prefixes = terms
+        .iter()
+        .enumerate()
+        .map(|(term, local)| {
+            PrefixCache::new(
+                local,
+                &outputs,
+                sketch_options.rank_increment,
+                kept_stride(term, cached_terms, chain.len() - 1),
+            )
+        })
+        .collect::<Vec<_>>();
 
     let last = chain.len() - 1;
     let mut factors: Vec<Option<T>> = (0..chain.len()).map(|_| None).collect();
@@ -131,47 +160,46 @@ where
     } else {
         last_maximum_width
     };
-    let (last_factor, last_cap, mut cap_environment) = if outputs[last].is_empty() {
+    let (last_factor, last_cap, mut cap_environments) = if outputs[last].is_empty() {
         let cap = T::Index::new_link(1)?;
         let factor = ops.ones(std::slice::from_ref(&cap)).map_err(|error| {
             anyhow::anyhow!("contract_src: scalar last-site cap construction failed: {error}")
         })?;
-        let local_product = contract_site_pair_using(local[last].0, local[last].1, &[], ops)?;
-        let environment = ops.outer(&local_product, &factor).map_err(|error| {
-            anyhow::anyhow!(
-                "contract_src: scalar last-site environment construction failed: {error}"
-            )
-        })?;
-        (factor, cap, environment)
+        let environments = scalar_environments(&terms, last, &factor, ops)?;
+        (factor, cap, environments)
     } else {
         factorize_site_adaptive(
             FactorizeSiteRequest {
                 outputs: &outputs[last],
                 right_cap: None,
-                operands: local[last],
-                right_environment: None,
+                terms: &terms,
+                site: last,
+                right_environments: None,
                 initial_width: last_initial_width,
                 maximum_width: last_maximum_width,
                 src_options: &sketch_options,
                 label: "last-site",
+                cancellation: &mut cancellation,
                 ops,
             },
             |start, width| {
-                probes.extend_to(prefixes.width_after_request(start, width)?)?;
-                let (prefix, batch_index) =
-                    prefixes.request(last - 1, start, width, &probes, ops)?;
-                let after_a =
-                    contract_retaining_using(&[&prefix, local[last].0], &batch_index, ops)
+                probes.extend_to(prefixes[0].width_after_request(start, width)?)?;
+                sum_sketches(terms.len(), ops, |term| {
+                    let (prefix, batch_index) =
+                        prefixes[term].request(last - 1, start, width, &probes, ops)?;
+                    let local = terms[term][last];
+                    let after_a = contract_retaining_using(&[&prefix, local.0], &batch_index, ops)
                         .map_err(|error| {
                             anyhow::anyhow!(
                                 "contract_src: last-site prefix-A contraction failed: {error}"
                             )
                         })?;
-                contract_retaining_using(&[&after_a, local[last].1], &batch_index, ops)
-                    .map(|tensor| (tensor, batch_index))
-                    .map_err(|error| {
-                        anyhow::anyhow!("contract_src: last-site sketch failed: {error}")
-                    })
+                    contract_retaining_using(&[&after_a, local.1], &batch_index, ops)
+                        .map(|tensor| (tensor, batch_index))
+                        .map_err(|error| {
+                            anyhow::anyhow!("contract_src: last-site sketch failed: {error}")
+                        })
+                })
             },
         )?
     };
@@ -179,7 +207,7 @@ where
     factors[last] = Some(last_factor);
 
     for site in (1..last).rev() {
-        let right_environment = cap_environment;
+        let right_environments = cap_environments;
         let right_cap = caps[site + 1]
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("contract_src: missing right cap at site {site}"))?;
@@ -200,53 +228,62 @@ where
             site_max_width
         };
         let label = format!("site {site}");
-        let (factor, cap, next_environment) = factorize_site_adaptive(
+        let (factor, cap, next_environments) = factorize_site_adaptive(
             FactorizeSiteRequest {
                 outputs: &outputs[site],
                 right_cap: Some(right_cap),
-                operands: local[site],
-                right_environment: Some(&right_environment),
+                terms: &terms,
+                site,
+                right_environments: Some(&right_environments),
                 initial_width: site_initial_width,
                 maximum_width: site_max_width,
                 src_options: &sketch_options,
                 label: &label,
+                cancellation: &mut cancellation,
                 ops,
             },
             |start, width| {
-                probes.extend_to(prefixes.width_after_request(start, width)?)?;
-                let (stacked, batch_index) =
-                    prefixes.request(site - 1, start, width, &probes, ops)?;
-                let after_a =
-                    contract_retaining_using(&[&stacked, local[site].0], &batch_index, ops)
+                probes.extend_to(prefixes[0].width_after_request(start, width)?)?;
+                sum_sketches(terms.len(), ops, |term| {
+                    let (stacked, batch_index) =
+                        prefixes[term].request(site - 1, start, width, &probes, ops)?;
+                    let local = terms[term][site];
+                    let after_a = contract_retaining_using(&[&stacked, local.0], &batch_index, ops)
                         .map_err(|error| {
                             anyhow::anyhow!(
                                 "contract_src: site {site} prefix-A contraction failed: {error}"
                             )
                         })?;
-                let after_b =
-                    contract_retaining_using(&[&after_a, local[site].1], &batch_index, ops)
+                    let after_b = contract_retaining_using(&[&after_a, local.1], &batch_index, ops)
                         .map_err(|error| {
                             anyhow::anyhow!(
                                 "contract_src: site {site} prefix-B contraction failed: {error}"
                             )
                         })?;
-                contract_retaining_using(&[&after_b, &right_environment], &batch_index, ops)
+                    contract_retaining_using(
+                        &[&after_b, &right_environments[term]],
+                        &batch_index,
+                        ops,
+                    )
                     .map(|tensor| (tensor, batch_index))
                     .map_err(|error| {
                         anyhow::anyhow!("contract_src: site {site} sketch failed: {error}")
                     })
+                })
             },
         )?;
         caps[site] = Some(cap);
         factors[site] = Some(factor);
-        cap_environment = next_environment;
+        cap_environments = next_environments;
     }
 
-    let first = contract_site_pair_using(local[0].0, local[0].1, &[&cap_environment], ops)
-        .map_err(|error| anyhow::anyhow!("contract_src: first-site contraction failed: {error}"))?;
-    if let Some(check) = &check {
-        check.verify(&first, ops)?;
-    }
+    let first = sum_centers(terms.len(), &mut cancellation, ops, |term| {
+        let local = terms[term][0];
+        contract_site_pair_using(local.0, local.1, &[&cap_environments[term]], ops).map_err(
+            |error| anyhow::anyhow!("contract_src: first-site contraction failed: {error}"),
+        )
+    })?;
+    verify_center(&first, &cancellation, src_options, check.as_ref(), ops)?;
     factors[0] = Some(first);
 
     let mut result = TreeTN::new();
@@ -278,6 +315,9 @@ where
     Ok(result)
 }
 
+/// The local tensors `(X_p, A)` of one term at every site of the chain.
+type LocalPairs<'a, T> = Vec<(&'a T, &'a T)>;
+
 struct FixedContractionRequest<'a, T, V, R, Ops>
 where
     T: TensorLike,
@@ -286,11 +326,12 @@ where
     svd_policy: Option<SvdTruncationPolicy>,
     max_bond_dim: usize,
     chain: &'a [V],
-    local: &'a [(&'a T, &'a T)],
+    terms: &'a [LocalPairs<'a, T>],
+    cached_terms: usize,
     outputs: &'a [Vec<T::Index>],
     cut_dimensions: &'a [usize],
     probes: &'a mut ProbeBank<T::Index, R>,
-    final_svd: bool,
+    src_options: &'a SrcOptions,
     check: Option<&'a ResolvedSrcCheck>,
     ops: &'a Ops,
 }
@@ -310,15 +351,18 @@ where
         svd_policy,
         max_bond_dim,
         chain,
-        local,
+        terms,
+        cached_terms,
         outputs,
         cut_dimensions,
         probes,
-        final_svd,
+        src_options,
         check,
         ops,
     } = request;
     let last = chain.len() - 1;
+    let final_svd = src_options.final_svd;
+    let mut cancellation = Cancellation::new(terms.len());
     let fixed_options = SrcOptions::fixed().with_final_svd(final_svd);
     let last_maximum_width = maximum_site_width(
         max_bond_dim,
@@ -331,50 +375,51 @@ where
     if last_maximum_width == 0 {
         anyhow::bail!("contract_src: last-site output space has zero dimension");
     }
-    let mut prefixes = BatchedPrefixCache::new(local, outputs);
+    let mut prefixes = terms
+        .iter()
+        .enumerate()
+        .map(|(term, local)| {
+            BatchedPrefixCache::new(local, outputs, kept_stride(term, cached_terms, last))
+        })
+        .collect::<Vec<_>>();
     let mut factors: Vec<Option<T>> = (0..chain.len()).map(|_| None).collect();
     let mut caps: Vec<Option<T::Index>> = (0..chain.len()).map(|_| None).collect();
 
-    let (last_factor, last_cap, mut cap_environment) = if outputs[last].is_empty() {
+    let (last_factor, last_cap, mut cap_environments) = if outputs[last].is_empty() {
         let cap = T::Index::new_link(1)?;
         let factor = ops.ones(std::slice::from_ref(&cap)).map_err(|error| {
             anyhow::anyhow!("contract_src: scalar last-site cap construction failed: {error}")
         })?;
-        let local_product = contract_site_pair_using(local[last].0, local[last].1, &[], ops)?;
-        let environment = ops.outer(&local_product, &factor).map_err(|error| {
-            anyhow::anyhow!(
-                "contract_src: scalar last-site environment construction failed: {error}"
-            )
-        })?;
-        (factor, cap, environment)
+        let environments = scalar_environments(terms, last, &factor, ops)?;
+        (factor, cap, environments)
     } else {
         probes.extend_to(last_maximum_width)?;
-        let (prefix, batch) = prefixes.batch(last - 1, last_maximum_width, probes, ops)?;
-        let sketch = contract_prefix_with_probed_site_pair_batch_range_using(
-            &prefix,
-            local[last].0,
-            local[last].1,
-            &[],
-            &*probes,
-            0,
-            last_maximum_width,
-            &batch,
-            ops,
-        )
-        .map_err(|error| anyhow::anyhow!("contract_src: last-site sketch failed: {error}"))?;
+        let (sketch, _, _) = sum_sketches(terms.len(), ops, |term| {
+            let (prefix, batch) =
+                prefixes[term].batch(last - 1, last_maximum_width, probes, ops)?;
+            contract_prefix_with_probed_site_pair_batch_range_using(
+                &prefix,
+                terms[term][last].0,
+                terms[term][last].1,
+                &[],
+                &*probes,
+                0,
+                last_maximum_width,
+                &batch,
+                ops,
+            )
+            .map(|sketch| (sketch, batch))
+            .map_err(|error| anyhow::anyhow!("contract_src: last-site sketch failed: {error}"))
+        })?;
         let (factor, cap) = factorize_fixed_batch(&sketch, &outputs[last], "last-site", ops)?;
-        let factor_conj = ops.conjugate(&factor)?;
-        let environment =
-            contract_site_pair_using(local[last].0, local[last].1, &[&factor_conj], ops).map_err(
-                |error| anyhow::anyhow!("contract_src: last-site environment failed: {error}"),
-            )?;
-        (factor, cap, environment)
+        let environments = project_terms(terms, last, &factor, None, "last-site", ops)?;
+        (factor, cap, environments)
     };
     caps[last] = Some(last_cap);
     factors[last] = Some(last_factor);
 
     for site in (1..last).rev() {
-        let right_environment = cap_environment;
+        let right_environments = cap_environments;
         let right_cap = caps[site + 1]
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("contract_src: missing right cap at site {site}"))?;
@@ -392,46 +437,44 @@ where
         let mut left_indices = outputs[site].clone();
         left_indices.push(right_cap.clone());
         probes.extend_to(site_max_width)?;
-        let (prefix, batch) = prefixes.batch(site - 1, site_max_width, probes, ops)?;
-        let prefix_local = contract_prefix_with_probed_site_pair_batch_range_using(
-            &prefix,
-            local[site].0,
-            local[site].1,
-            &[],
-            &*probes,
-            0,
-            site_max_width,
-            &batch,
-            ops,
-        )
-        .map_err(|error| {
-            anyhow::anyhow!("contract_src: site {site} prefix contraction failed: {error}")
+        let (sketch, _, _) = sum_sketches(terms.len(), ops, |term| {
+            let (prefix, batch) = prefixes[term].batch(site - 1, site_max_width, probes, ops)?;
+            let prefix_local = contract_prefix_with_probed_site_pair_batch_range_using(
+                &prefix,
+                terms[term][site].0,
+                terms[term][site].1,
+                &[],
+                &*probes,
+                0,
+                site_max_width,
+                &batch,
+                ops,
+            )
+            .map_err(|error| {
+                anyhow::anyhow!("contract_src: site {site} prefix contraction failed: {error}")
+            })?;
+            ops.contract(&[&prefix_local, &right_environments[term]])
+                .map(|sketch| (sketch, batch))
+                .map_err(|error| {
+                    anyhow::anyhow!("contract_src: site {site} sketch failed: {error}")
+                })
         })?;
-        let sketch = ops
-            .contract(&[&prefix_local, &right_environment])
-            .map_err(|error| anyhow::anyhow!("contract_src: site {site} sketch failed: {error}"))?;
-        let (factor, cap) =
-            factorize_fixed_batch(&sketch, &left_indices, &format!("site {site}"), ops)?;
-        let factor_conj = ops.conjugate(&factor)?;
-        let next_environment = contract_site_pair_using(
-            local[site].0,
-            local[site].1,
-            &[&factor_conj, &right_environment],
-            ops,
-        )
-        .map_err(|error| {
-            anyhow::anyhow!("contract_src: site {site} environment failed: {error}")
-        })?;
+        let label = format!("site {site}");
+        let (factor, cap) = factorize_fixed_batch(&sketch, &left_indices, &label, ops)?;
+        let next_environments =
+            project_terms(terms, site, &factor, Some(&right_environments), &label, ops)?;
         caps[site] = Some(cap);
         factors[site] = Some(factor);
-        cap_environment = next_environment;
+        cap_environments = next_environments;
     }
 
-    let first = contract_site_pair_using(local[0].0, local[0].1, &[&cap_environment], ops)
-        .map_err(|error| anyhow::anyhow!("contract_src: first-site contraction failed: {error}"))?;
-    if let Some(check) = &check {
-        check.verify(&first, ops)?;
-    }
+    let first = sum_centers(terms.len(), &mut cancellation, ops, |term| {
+        let local = terms[term][0];
+        contract_site_pair_using(local.0, local.1, &[&cap_environments[term]], ops).map_err(
+            |error| anyhow::anyhow!("contract_src: first-site contraction failed: {error}"),
+        )
+    })?;
+    verify_center(&first, &cancellation, src_options, check, ops)?;
     factors[0] = Some(first);
 
     let mut result = TreeTN::new();
@@ -462,9 +505,10 @@ where
     Ok(result)
 }
 
+/// Largest rank of the summed product at every cut: the ranks of the terms add.
 fn chain_cut_dimensions<T, V>(
-    tn_a: &TreeTN<T, V>,
-    tn_b: &TreeTN<T, V>,
+    states: &[TreeTN<T, V>],
+    operator: &TreeTN<T, V>,
     chain: &[V],
 ) -> Result<Vec<usize>>
 where
@@ -472,30 +516,76 @@ where
     T::Index: IndexLike + Clone + Hash + Eq,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
+    let bond_dim = |tree: &TreeTN<T, V>, left: &V, right: &V| {
+        let edge = tree
+            .edge_between(left, right)
+            .ok_or_else(|| anyhow::anyhow!("contract_src: chain edge is missing"))?;
+        tree.bond_index(edge)
+            .map(IndexLike::dim)
+            .ok_or_else(|| anyhow::anyhow!("contract_src: chain bond is missing"))
+    };
     chain
         .windows(2)
         .map(|sites| {
-            let left = &sites[0];
-            let right = &sites[1];
-            let edge_a = tn_a
-                .edge_between(left, right)
-                .ok_or_else(|| anyhow::anyhow!("contract_src: A chain edge is missing"))?;
-            let edge_b = tn_b
-                .edge_between(left, right)
-                .ok_or_else(|| anyhow::anyhow!("contract_src: B chain edge is missing"))?;
-            let dim_a = tn_a
-                .bond_index(edge_a)
-                .ok_or_else(|| anyhow::anyhow!("contract_src: A chain bond is missing"))?
-                .dim();
-            let dim_b = tn_b
-                .bond_index(edge_b)
-                .ok_or_else(|| anyhow::anyhow!("contract_src: B chain bond is missing"))?
-                .dim();
-            dim_a
-                .checked_mul(dim_b)
+            let state_dim = states.iter().try_fold(0usize, |sum, state| {
+                sum.checked_add(bond_dim(state, &sites[0], &sites[1])?)
+                    .ok_or_else(|| anyhow::anyhow!("contract_src: chain cut dimension overflow"))
+            })?;
+            state_dim
+                .checked_mul(bond_dim(operator, &sites[0], &sites[1])?)
                 .ok_or_else(|| anyhow::anyhow!("contract_src: chain cut dimension overflow"))
         })
         .collect()
+}
+
+/// Environments of a last site without outputs: the local product of each term
+/// with the shared cap `factor`.
+fn scalar_environments<T: TensorLike>(
+    terms: &[LocalPairs<'_, T>],
+    last: usize,
+    factor: &T,
+    ops: &dyn SrcOps<T>,
+) -> Result<Vec<T>> {
+    terms
+        .iter()
+        .map(|local| {
+            let product = contract_site_pair_using(local[last].0, local[last].1, &[], ops)?;
+            ops.outer(&product, factor).map_err(|error| {
+                anyhow::anyhow!(
+                    "contract_src: scalar last-site environment construction failed: {error}"
+                )
+            })
+        })
+        .collect()
+}
+
+/// Project every term on the shared `factor` of `site`.
+fn project_terms<T: TensorLike>(
+    terms: &[LocalPairs<'_, T>],
+    site: usize,
+    factor: &T,
+    right_environments: Option<&[T]>,
+    label: &str,
+    ops: &dyn SrcOps<T>,
+) -> Result<Vec<T>> {
+    let factor_conj = ops.conjugate(factor)?;
+    terms
+        .iter()
+        .enumerate()
+        .map(|(term, local)| {
+            let mut factors = vec![&factor_conj];
+            factors.extend(right_environments.map(|environments| &environments[term]));
+            contract_site_pair_using(local[site].0, local[site].1, &factors, ops).map_err(|error| {
+                anyhow::anyhow!("contract_src: {label} environment failed: {error}")
+            })
+        })
+        .collect()
+}
+
+/// Whether a prefix cache that serves `requested` stores `site`: all sites
+/// without a stride, else the multiples of the stride and the requested site.
+fn is_stored(stride: Option<usize>, site: usize, requested: usize) -> bool {
+    stride.is_none_or(|stride| site == requested || site.is_multiple_of(stride))
 }
 
 fn factorize_fixed_batch<T>(
@@ -531,6 +621,8 @@ where
     local: &'a [(&'a T, &'a T)],
     outputs: &'a [Vec<T::Index>],
     batch_size: usize,
+    /// Which sites are stored; see [`is_stored`].
+    stride: Option<usize>,
     // Per-site list of (batch tensor, batch index, width) segments, storing
     // whatever chunk each `grow_segment` call actually produced. The first
     // segment may be narrower than `batch_size`; subsequent segments stay on
@@ -562,7 +654,10 @@ where
 {
     local: &'a [(&'a T, &'a T)],
     outputs: &'a [Vec<T::Index>],
-    combined: Vec<T>,
+    /// Which sites are stored; see [`is_stored`]. The others are `None` in
+    /// `combined`.
+    stride: Option<usize>,
+    combined: Vec<Option<T>>,
     combined_batch: Option<T::Index>,
     generated_width: usize,
 }
@@ -572,10 +667,15 @@ where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
 {
-    fn new(local: &'a [(&'a T, &'a T)], outputs: &'a [Vec<T::Index>]) -> Self {
+    fn new(
+        local: &'a [(&'a T, &'a T)],
+        outputs: &'a [Vec<T::Index>],
+        stride: Option<usize>,
+    ) -> Self {
         Self {
             local,
             outputs,
+            stride,
             combined: Vec::new(),
             combined_batch: None,
             generated_width: 0,
@@ -614,8 +714,13 @@ where
                 &segment_batch,
                 ops,
             )?;
-            let mut segment_prefixes = vec![prefix.clone()];
-            for prefix_site in 1..self.local.len() - 1 {
+            let mut segment_prefixes = vec![Some(prefix.clone())];
+            // The sweep never returns to a site right of the request.
+            let last_prefix = match self.stride {
+                Some(_) => site,
+                None => self.local.len() - 2,
+            };
+            for prefix_site in 1..=last_prefix {
                 prefix = contract_prefix_with_probed_site_pair_batch_range_using(
                     &prefix,
                     self.local[prefix_site].0,
@@ -627,7 +732,8 @@ where
                     &segment_batch,
                     ops,
                 )?;
-                segment_prefixes.push(prefix.clone());
+                let stored = is_stored(self.stride, prefix_site, site);
+                segment_prefixes.push(stored.then(|| prefix.clone()));
             }
             if start == 0 {
                 // The first segment already spans the whole requested width,
@@ -644,12 +750,15 @@ where
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("contract_src: prefix batch is missing"))?;
                 let combined_batch = T::Index::new_link(width)?;
-                for (prefix_site, segment) in segment_prefixes.into_iter().enumerate() {
-                    self.combined[prefix_site] = ops.concatenate(
-                        &[&self.combined[prefix_site], &segment],
-                        &[previous_batch.clone(), segment_batch.clone()],
-                        combined_batch.clone(),
-                    )?;
+                self.combined.truncate(segment_prefixes.len());
+                for (combined, segment) in self.combined.iter_mut().zip(segment_prefixes) {
+                    if let (Some(old), Some(new)) = (&*combined, &segment) {
+                        *combined = Some(ops.concatenate(
+                            &[old, new],
+                            &[previous_batch.clone(), segment_batch.clone()],
+                            combined_batch.clone(),
+                        )?);
+                    }
                 }
                 self.combined_batch = Some(combined_batch);
             }
@@ -659,12 +768,31 @@ where
             .combined_batch
             .clone()
             .ok_or_else(|| anyhow::anyhow!("contract_src: prefix batch is missing"))?;
-        let result = self
+        if self.stride.is_some() {
+            self.combined.truncate(site + 1);
+        }
+        let (nearest, mut prefix) = self
             .combined
-            .get(site)
-            .cloned()
+            .iter()
+            .enumerate()
+            .take(site + 1)
+            .rev()
+            .find_map(|(kept, prefix)| Some((kept, prefix.clone()?)))
             .ok_or_else(|| anyhow::anyhow!("contract_src: prefix batch is missing"))?;
-        Ok((result, batch))
+        for next in nearest + 1..=site {
+            prefix = contract_prefix_with_probed_site_pair_batch_range_using(
+                &prefix,
+                self.local[next].0,
+                self.local[next].1,
+                &self.outputs[next],
+                probes,
+                0,
+                self.generated_width,
+                &batch,
+                ops,
+            )?;
+        }
+        Ok((prefix, batch))
     }
 }
 
@@ -673,10 +801,16 @@ where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
 {
-    fn new(local: &'a [(&'a T, &'a T)], outputs: &'a [Vec<T::Index>], batch_size: usize) -> Self {
+    fn new(
+        local: &'a [(&'a T, &'a T)],
+        outputs: &'a [Vec<T::Index>],
+        batch_size: usize,
+        stride: Option<usize>,
+    ) -> Self {
         Self {
             local,
             outputs,
+            stride,
             batch_size: batch_size.max(1),
             segments: (0..local.len() - 1).map(|_| Vec::new()).collect(),
             segment_total_width: 0,
@@ -709,6 +843,9 @@ where
     }
 
     /// Extend cached segments just far enough to serve `site` through `end`.
+    ///
+    /// With a stride, only its multiples and `site` itself are stored. The
+    /// sweep never returns to a site right of `site`, so those are dropped.
     fn extend_segments_to<R>(
         &mut self,
         site: usize,
@@ -716,18 +853,23 @@ where
         probes: &ProbeBank<T::Index, R>,
         ops: &dyn SrcOps<T>,
     ) -> Result<()> {
+        if self.stride.is_some() {
+            for passed in &mut self.segments[site + 1..] {
+                passed.clear();
+            }
+        }
         let mut covered = 0;
         for segment in 0..self.segments[0].len() {
             if covered >= end {
                 break;
             }
-            let width = self.segments[0][segment].2;
-            while self.segments[site].len() <= segment {
-                let next_site = (1..=site)
-                    .find(|&candidate| self.segments[candidate].len() <= segment)
-                    .ok_or_else(|| anyhow::anyhow!("contract_src: missing prefix segment"))?;
-                let (prefix, batch, _) = self.segments[next_site - 1][segment].clone();
-                let extended = contract_prefix_with_probed_site_pair_batch_range_using(
+            let nearest = (0..=site)
+                .rev()
+                .find(|&stored| self.segments[stored].len() > segment)
+                .ok_or_else(|| anyhow::anyhow!("contract_src: missing prefix segment"))?;
+            let (mut prefix, batch, width) = self.segments[nearest][segment].clone();
+            for next_site in nearest + 1..=site {
+                prefix = contract_prefix_with_probed_site_pair_batch_range_using(
                     &prefix,
                     self.local[next_site].0,
                     self.local[next_site].1,
@@ -738,8 +880,10 @@ where
                     &batch,
                     ops,
                 )?;
-                debug_assert_eq!(self.segments[next_site].len(), segment);
-                self.segments[next_site].push((extended, batch, width));
+                if is_stored(self.stride, next_site, site) {
+                    debug_assert_eq!(self.segments[next_site].len(), segment);
+                    self.segments[next_site].push((prefix.clone(), batch.clone(), width));
+                }
             }
             covered += width;
         }
@@ -799,33 +943,37 @@ where
 {
     outputs: &'a [T::Index],
     right_cap: Option<&'a T::Index>,
-    operands: (&'a T, &'a T),
-    right_environment: Option<&'a T>,
+    terms: &'a [LocalPairs<'a, T>],
+    site: usize,
+    right_environments: Option<&'a [T]>,
     initial_width: usize,
     maximum_width: usize,
     src_options: &'a SrcOptions,
     label: &'a str,
+    cancellation: &'a mut Cancellation,
     ops: &'a dyn SrcOps<T>,
 }
 
 fn factorize_site_adaptive<T, F>(
     request: FactorizeSiteRequest<'_, T>,
     make_batch: F,
-) -> Result<(T, T::Index, T)>
+) -> Result<(T, T::Index, Vec<T>)>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
-    F: FnMut(usize, usize) -> Result<(T, T::Index)>,
+    F: FnMut(usize, usize) -> Result<SketchBatch<T>>,
 {
     let FactorizeSiteRequest {
         outputs,
         right_cap,
-        operands,
-        right_environment,
+        terms,
+        site,
+        right_environments,
         initial_width,
         maximum_width,
         src_options,
         label,
+        cancellation,
         ops,
     } = request;
     let mut left = outputs.to_vec();
@@ -839,21 +987,11 @@ where
         src_options,
         label,
         make_batch,
+        cancellation,
         ops,
     )?;
-    let factor_conj = ops.conjugate(&factor)?;
-    let environment = if let Some(right_environment) = right_environment {
-        contract_site_pair_using(
-            operands.0,
-            operands.1,
-            &[&factor_conj, right_environment],
-            ops,
-        )
-    } else {
-        contract_site_pair_using(operands.0, operands.1, &[&factor_conj], ops)
-    }
-    .map_err(|error| anyhow::anyhow!("contract_src: {label} environment failed: {error}"))?;
-    Ok((factor, cap, environment))
+    let environments = project_terms(terms, site, &factor, right_environments, label, ops)?;
+    Ok((factor, cap, environments))
 }
 
 #[cfg(test)]

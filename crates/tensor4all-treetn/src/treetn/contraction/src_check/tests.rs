@@ -25,8 +25,8 @@ fn class(result: Result<()>) -> TreeTNOperationError {
 #[test]
 fn the_error_is_the_square_root_of_the_lost_norm() {
     // ||AX|| = 5 and ||Y|| = 4 leave ||AX - Y|| = 3.
-    resolved(0.601, 5.0, true).verify_norm(4.0).unwrap();
-    let error = class(resolved(0.599, 5.0, true).verify_norm(4.0));
+    resolved(0.601, 5.0, true).verify_norm(4.0, 1.0).unwrap();
+    let error = class(resolved(0.599, 5.0, true).verify_norm(4.0, 1.0));
     let TreeTNOperationError::SrcErrorAboveLimit { payload, context } = error else {
         panic!("wrong variant");
     };
@@ -38,9 +38,9 @@ fn the_error_is_the_square_root_of_the_lost_norm() {
 #[test]
 fn a_slightly_negative_difference_counts_as_zero() {
     resolved(1.0e-6, 1.0, true)
-        .verify_norm(1.0 + 4.0 * f64::EPSILON)
+        .verify_norm(1.0 + 4.0 * f64::EPSILON, 1.0)
         .unwrap();
-    resolved(1.0e-6, 0.0, true).verify_norm(0.0).unwrap();
+    resolved(1.0e-6, 0.0, true).verify_norm(0.0, 1.0).unwrap();
 }
 
 #[test]
@@ -48,14 +48,14 @@ fn a_few_ulps_of_roundoff_pass_at_the_smallest_limit() {
     for given in [true, false] {
         let check = resolved(MIN_RELATIVE_ERROR, 1.0, given);
         for ulps in [-4.0, -1.0, 1.0, 4.0] {
-            check.verify_norm(1.0 + ulps * f64::EPSILON).unwrap();
+            check.verify_norm(1.0 + ulps * f64::EPSILON, 1.0).unwrap();
         }
         // A squared loss of 2e-12 is far above roundoff, in both directions.
         assert!(matches!(
-            class(check.verify_norm(1.0 - 1.0e-12)),
+            class(check.verify_norm(1.0 - 1.0e-12, 1.0)),
             TreeTNOperationError::SrcErrorAboveLimit { .. }
         ));
-        check.verify_norm(1.0 + 1.0e-12).unwrap_err();
+        check.verify_norm(1.0 + 1.0e-12, 1.0).unwrap_err();
     }
 }
 
@@ -63,18 +63,18 @@ fn a_few_ulps_of_roundoff_pass_at_the_smallest_limit() {
 fn an_image_norm_below_the_result_norm_is_not_accepted() {
     for image_norm in [0.0, 0.9] {
         assert!(matches!(
-            class(resolved(1.0e-2, image_norm, true).verify_norm(1.0)),
+            class(resolved(1.0e-2, image_norm, true).verify_norm(1.0, 1.0)),
             TreeTNOperationError::InvalidConfiguration { .. }
         ));
         // A computed norm is not the caller's mistake.
         assert!(matches!(
-            class(resolved(1.0e-2, image_norm, false).verify_norm(1.0)),
+            class(resolved(1.0e-2, image_norm, false).verify_norm(1.0, 1.0)),
             TreeTNOperationError::Operation { .. }
         ));
     }
     // The square of this limit overflows.
     assert!(matches!(
-        class(resolved(1.0e200, 0.0, true).verify_norm(1.0)),
+        class(resolved(1.0e200, 0.0, true).verify_norm(1.0, 1.0)),
         TreeTNOperationError::InvalidConfiguration { .. }
     ));
 }
@@ -83,7 +83,7 @@ fn an_image_norm_below_the_result_norm_is_not_accepted() {
 fn a_result_norm_that_is_not_finite_is_an_error() {
     for norm in [f64::NAN, f64::INFINITY] {
         assert!(matches!(
-            class(resolved(0.5, 1.0, true).verify_norm(norm)),
+            class(resolved(0.5, 1.0, true).verify_norm(norm, 1.0)),
             TreeTNOperationError::Operation { .. }
         ));
     }
@@ -123,31 +123,31 @@ fn single_precision_roundoff_tracks_f32_without_widening_f64_or_given() {
 
     // Computed single precision treats this f32 squaring roundoff as zero.
     resolved_f32(1.0e-6, computed_image_norm, false)
-        .verify_norm(result_norm)
+        .verify_norm(result_norm, 1.0)
         .unwrap();
 
     // `Given` never applies the f32 roundoff allowance, even if flagged single
     // precision, and double precision does not widen its roundoff floor.
     assert!(matches!(
-        class(resolved(1.0e-6, computed_image_norm, true).verify_norm(result_norm)),
+        class(resolved(1.0e-6, computed_image_norm, true).verify_norm(result_norm, 1.0)),
         TreeTNOperationError::SrcErrorAboveLimit { .. }
     ));
     assert!(matches!(
-        class(resolved_f32(1.0e-6, computed_image_norm, true).verify_norm(result_norm)),
+        class(resolved_f32(1.0e-6, computed_image_norm, true).verify_norm(result_norm, 1.0)),
         TreeTNOperationError::SrcErrorAboveLimit { .. }
     ));
     assert!(matches!(
-        class(resolved(1.0e-6, computed_image_norm, false).verify_norm(result_norm)),
+        class(resolved(1.0e-6, computed_image_norm, false).verify_norm(result_norm, 1.0)),
         TreeTNOperationError::SrcErrorAboveLimit { .. }
     ));
 
     // A genuine error well above f32 roundoff is still rejected.
     assert!(matches!(
-        class(resolved_f32(1.0e-3, 1.0, false).verify_norm(0.99)),
+        class(resolved_f32(1.0e-3, 1.0, false).verify_norm(0.99, 1.0)),
         TreeTNOperationError::SrcErrorAboveLimit { .. }
     ));
     assert!(matches!(
-        class(resolved_f32(1.0e-3, 1.0, false).verify_norm(1.01)),
+        class(resolved_f32(1.0e-3, 1.0, false).verify_norm(1.01, 1.0)),
         TreeTNOperationError::Operation { .. }
     ));
 }
@@ -175,13 +175,13 @@ fn roundoff_cutoff_boundaries_per_precision_path() {
             given,
             single_precision,
         };
-        check.verify_norm(f64_in_below).unwrap();
-        check.verify_norm(f64_in_above).unwrap();
+        check.verify_norm(f64_in_below, 1.0).unwrap();
+        check.verify_norm(f64_in_above, 1.0).unwrap();
         assert!(matches!(
-            class(check.verify_norm(f64_out_below)),
+            class(check.verify_norm(f64_out_below, 1.0)),
             TreeTNOperationError::SrcErrorAboveLimit { .. }
         ));
-        let above_err = class(check.verify_norm(f64_out_above));
+        let above_err = class(check.verify_norm(f64_out_above, 1.0));
         if given {
             assert!(
                 matches!(above_err, TreeTNOperationError::InvalidConfiguration { .. }),
@@ -210,14 +210,14 @@ fn roundoff_cutoff_boundaries_per_precision_path() {
     assert!(lost_of(f32_out_above) < 0.0 && lost_of(f32_out_above).abs() > f32_cutoff);
 
     let f32_check = resolved_f32(MIN_RELATIVE_ERROR, 1.0, false);
-    f32_check.verify_norm(f32_in_below).unwrap();
-    f32_check.verify_norm(f32_in_above).unwrap();
+    f32_check.verify_norm(f32_in_below, 1.0).unwrap();
+    f32_check.verify_norm(f32_in_above, 1.0).unwrap();
     assert!(matches!(
-        class(f32_check.verify_norm(f32_out_below)),
+        class(f32_check.verify_norm(f32_out_below, 1.0)),
         TreeTNOperationError::SrcErrorAboveLimit { .. }
     ));
     assert!(matches!(
-        class(f32_check.verify_norm(f32_out_above)),
+        class(f32_check.verify_norm(f32_out_above, 1.0)),
         TreeTNOperationError::Operation { .. }
     ));
 }
@@ -746,12 +746,12 @@ mod exact_rescaling {
         // inside 16 * f32::EPSILON squared loss but far above 16 * f64::EPSILON)
         // must be rejected with `SrcErrorAboveLimit`.
         let check = SrcErrorCheck::computed(1.0e-6);
-        let resolved_ctx = check.resolve(&state, &op, &ctx_ops).unwrap();
-        let resolved_sess = check.resolve(&state, &op, &session_ops).unwrap();
+        let resolved_ctx = check.resolve(&[&state], &op, &ctx_ops).unwrap();
+        let resolved_sess = check.resolve(&[&state], &op, &session_ops).unwrap();
         let perturbed = expected_norm * (1.0 - 5.0e-7);
         for resolved in [resolved_ctx, resolved_sess] {
             assert!(matches!(
-                TreeTNOperationError::from(resolved.verify_norm(perturbed).unwrap_err()),
+                TreeTNOperationError::from(resolved.verify_norm(perturbed, 1.0).unwrap_err()),
                 TreeTNOperationError::SrcErrorAboveLimit { .. }
             ));
         }

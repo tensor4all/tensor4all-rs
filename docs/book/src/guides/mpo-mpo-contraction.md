@@ -392,6 +392,30 @@ contracts in single precision; smaller losses cannot be told from rounding and
 count as zero. The check covers one contraction; over several steps the errors
 do not simply add up.
 
+#### A sum of products with one operator
+
+`apply_linear_operator_sum_to_indices_on_session` compresses
+\\(\sum_p A X_p\\) for one operator \\(A\\) and several states \\(X_p\\) with the
+same topology and site indices, for example the patches of one function. All
+states share the random probes, so the sum of their sketches is a sketch of the
+sum. Neither \\(\sum_p X_p\\) nor a product \\(A X_p\\) is formed. For one state the
+result is the one of the single application.
+
+- **Number of states.** The time grows linearly with it, so combine many small
+  patches into a few larger states first and sum those. In a Fourier transform
+  benchmark (#1867), summing 8 states was faster than combining them into one,
+  and summing 64 was slower.
+- **Memory.** Each state keeps its own environments. With
+  `SrcOptions::with_cached_terms(n)` only the first `n` states keep all of them;
+  the others keep about \\(\sqrt{N}\\) of \\(N\\) sites and compute the rest again at
+  every site. The result changes at most by rounding.
+- **Cancellation.** The adaptive tolerance refers to the norm of the sum. When
+  the images cancel, their rounding errors stay. If these exceed the tolerance,
+  the call fails with `LinearOperatorIndexApplyError::SrcSumBelowRounding`, which
+  reports the rounding error. A fixed rank has no tolerance and no such test.
+- **Error check.** Only `SrcErrorCheck::given` works for more than one state,
+  with the norm of the whole sum.
+
 The public placement is alongside `naive`, `zip-up`, and `fit` in
 `ContractionMethod`. It is implemented in TreeTN first, which also covers a
 chain, so SimpleTT does not maintain a second independent SRC implementation.
