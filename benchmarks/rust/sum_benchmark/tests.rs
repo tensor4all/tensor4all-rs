@@ -333,3 +333,27 @@ fn exact_preserves_direct_sum_rank_and_truncating_methods_compress() {
         assert_eq!(outcome.network.link_dims(), vec![expected], "{method}");
     }
 }
+
+#[test]
+fn timed_interval_carries_its_own_clock_readings() {
+    let file = std::env::temp_dir().join(format!("t4a-khz-{}", std::process::id()));
+    std::fs::write(&file, "2990000\n").unwrap();
+    let pause = std::time::Duration::from_millis(20);
+    let (output, seconds, clock) = timed(Some(&file), || {
+        std::thread::sleep(pause);
+        // The clock changes during the work: only the second reading sees it.
+        std::fs::write(&file, "2000000\n")?;
+        Ok(7)
+    })
+    .unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(output, 7);
+    assert_eq!(clock["before_khz"], 2_990_000.0);
+    assert_eq!(clock["after_khz"], 2_000_000.0);
+    let interval = clock["end_unix"].as_f64().unwrap() - clock["start_unix"].as_f64().unwrap();
+    assert!(seconds >= 0.02 && (interval - seconds).abs() < 0.01);
+
+    let (_, _, clock) = timed(None, || Ok(())).unwrap();
+    assert!(clock["before_khz"].is_null() && clock["after_khz"].is_null());
+    assert!(timed(None, || Err::<(), _>("failed".into())).is_err());
+}

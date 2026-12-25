@@ -21,6 +21,13 @@
   source, lockfile, binary, profile and CPU features with the build record, and
   copies that record into the evidence. `--audit-only` runs the host checks
   without a build or samples; it never counts as a gate result.
+- Tie the clock evidence to the timed summation. The worker reads its CPU's
+  frequency directly before and after it and reports the wall-clock interval;
+  the runner's busy polls inside that interval cover the time between, with no
+  gap above one second. Polls from priming or validation cannot replace them.
+  A busy baseline measured before the first sample is frozen in the protocol
+  and starts the frequency range in the run and in the replay, so samples that
+  agree with each other but not with the baseline are rejected.
 - Treat the proposed 20% advantage and cancellation fraction as experiment
   settings for maintainer assessment. The original nonisolated observations
   remain historical and are not combined with this experiment.

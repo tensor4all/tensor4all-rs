@@ -179,9 +179,16 @@ every protected CPU, stable frequency, low protected-core idle activity and
 low timing dispersion. The frequency is compared under load only, because an
 idle CPU may report its lowest clock: a poll (about every 50 ms while a sample
 runs) counts if the measured CPU was at least 90% busy since the previous one.
-The ratio of the highest to the lowest of these frequencies over all samples
-must stay within `--max-frequency-ratio`; a sample without any is invalid. The
-idle readings before and after each sample are recorded, not compared. The
+The worker also reads the clock directly before and after the timed summation
+and records its wall-clock interval, so readings from priming or validation
+cannot stand in for the summation: these two readings and the polls inside the
+interval must leave no gap above one second, or the sample is invalid. Clock
+changes shorter than the kernel's own averaging (a few milliseconds) stay
+invisible. Before the first sample, the runner keeps the measured CPU busy for
+`--prime-seconds` and freezes that range in `protocol.json`. The ratio of the
+highest to the lowest frequency over this baseline and all samples must stay
+within `--max-frequency-ratio`, in the run and when it is replayed. The idle
+readings before and after each sample are recorded, not compared. The
 default and ceiling of the ratio is
 `time-ratio-limit ** -0.5` (1.118 for the 0.8 gate): run time scales at most
 like 1/frequency, so a 1.25x clock gap could by itself produce a 0.8 time
@@ -197,7 +204,8 @@ start time. `build.json` records `rustc -Vv` and `cargo -V` as the build ran
 them, and the C toolchain variables a build script reads (`CC`, `CFLAGS`,
 `CXX`, `CXXFLAGS`, ... and their per-target forms). Cargo configuration
 files are recorded by path and SHA-256 rather than by content, since a
-`config.toml` may hold a registry token. `summary.json` repeats the run's
+`config.toml` may hold a registry token; the hash identifies the file, but the
+configuration cannot be reconstructed from it. `summary.json` repeats the run's
 provenance (commit, source, lockfile, binary and build hashes, toolchain,
 clock policy, boost state) and the run-wide frequency spread.
 Missing frequency observations invalidate the run. Configure

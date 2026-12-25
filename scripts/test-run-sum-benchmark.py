@@ -20,13 +20,23 @@ assert SPEC.loader is not None
 SPEC.loader.exec_module(MODULE)
 
 
+def clock(seconds, khz=2000000.0, start=1000.0):
+    return dict(start_unix=start, end_unix=start + seconds, before_khz=khz, after_khz=khz)
+
+
+def scale_seconds(record, factor):
+    result = record["result"]
+    result["seconds"] *= factor
+    result["clock"] = clock(result["seconds"])
+
+
 def worker_result(config, seconds=1.0, error=1e-12):
     checksum = dict(sum_re=1.0, sum_im=0.0, sum_sq=1.0, maxabs=1.0,
                     weighted_re=1.0, weighted_im=0.0)
     return dict(schema_version=1, config=config, build_commit="a" * 40,
                 release=True, scalar="c64", sites=config["size"] + 3 if
                 config["family"] == "fourier" else config["size"], terms=config["terms"],
-                seconds=seconds, max_bond_dim=4, relative_error=error,
+                seconds=seconds, clock=clock(seconds), max_bond_dim=4, relative_error=error,
                 maxabs_relative_error=error, maxabs_error=error,
                 cancellation_fraction=0.5, cancellation_maxabs_relative_error=error,
                 discarded_weight=0.0 if config["method"] == "density" else None,
@@ -198,6 +208,9 @@ class ProtocolTests(unittest.TestCase):
                 bad = good | {field: value}
                 with self.assertRaises(ValueError):
                     MODULE.validate_result(json.dumps(bad), config, "a" * 40)
+        for timing in ({}, clock(2.0), clock(1.0, khz=None), clock(1.0, khz=0.0), clock(1.0) | {"start_unix": None}):
+            with self.subTest(clock=timing), self.assertRaises(ValueError):
+                MODULE.validate_result(json.dumps(good | {"clock": timing}), config, "a" * 40)
         for bad in ("{}", "[]", "garbage", json.dumps(good) + "\n{}"):
             with self.assertRaises(ValueError):
                 MODULE.validate_result(bad, config, "a" * 40)
@@ -232,7 +245,7 @@ class AnalysisTests(unittest.TestCase):
             protocol["host"] = dict(measured_cpu=2, observer_cpus=[0], protected_cpus=[2, 3],
                                     initial_affinity=[0, 2], runner_affinity=[0], affinity_audit=audit,
                                     kernel=dict(system="Linux"), clock_ticks_per_second=100,
-                                    frequencies=snapshot(), boost=BOOST,
+                                    frequencies=snapshot(), boost=BOOST, busy_frequency_khz=[2000000.0, 2000000.0],
                                     toolchain=dict(rustc="rustc 1.96.0", cargo="cargo 1.96.0"))
             for index, record in enumerate(records):
                 record.update(index=index, pid=101, process_seconds=2.1, user_seconds=2.0, system_seconds=0.0,
@@ -241,7 +254,7 @@ class AnalysisTests(unittest.TestCase):
                               affinity_audit_before=audit, affinity_audit_after=audit,
                               started_utc="2026-12-14T00:00:00+00:00", boost_before=BOOST, boost_after=BOOST,
                               frequency_before=snapshot(), frequency_after=snapshot(),
-                              frequency_during={"2": [2000000.0, 2000000.0]},
+                              frequency_polls=[[999.0, 2000000.0]],
                               runtime_affinity_audits=[dict(monotonic=1.0, tasks_sha256="e" * 64,
                                   task_count=2, worker_thread_count=1, worker_cpus=[2], other_protected_thread_count=0)])
                 for stream, text in (("stdout", json.dumps(record["result"])), ("stderr", "")):
@@ -266,7 +279,10 @@ class AnalysisTests(unittest.TestCase):
             self.assertTrue(all(row["frequency_ratio"] == 1.0 for row in saved["principal"]))
 
             def at_frequency(record, khz, during=None):
-                return record | {"frequency_during": {"2": during or [float(khz), float(khz)]}}
+                # The runner's poll during priming, then the worker's two readings.
+                first, second = during or (float(khz), float(khz))
+                timing = record["result"]["clock"] | dict(before_khz=first, after_khz=second)
+                return record | {"frequency_polls": [[999.0, float(khz)]], "result": record["result"] | {"clock": timing}}
 
             # The default bound is 0.8 ** -0.5 = 1.118: a 1.25x clock gap (4.0 vs
             # 3.2 GHz) would by itself produce the 0.8 time ratio the gate reports.
@@ -280,7 +296,29 @@ class AnalysisTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "frequency drift"):
                 MODULE.verify_saved_host(protocol, [at_frequency(baseline, "3200000"), at_frequency(aci, "4000000")], completion)
             # The endpoints are read while the CPU is idle: they are kept, but not compared.
-            MODULE.verify_saved_host(protocol, [at_frequency(baseline, "3000000"), at_frequency(aci, "2985000")], completion)
+            at_3ghz = protocol | {"host": protocol["host"] | {"busy_frequency_khz": [2990000.0, 3000000.0]}}
+            MODULE.verify_saved_host(at_3ghz, [at_frequency(baseline, "3000000"), at_frequency(aci, "2985000")], completion)
+            # Samples that agree with each other must also agree with the busy baseline.
+            with self.assertRaisesRegex(ValueError, "frequency drift"):
+                MODULE.verify_saved_host(at_3ghz, [at_frequency(baseline, "2000000"), at_frequency(aci, "2000000")], completion)
+            for bad in (None, [], [2000000.0], [0.0, 2000000.0], {"2": [2000000.0, 2000000.0]}):
+                with self.subTest(baseline=bad), self.assertRaises(ValueError):
+                    MODULE.verify_saved_host(protocol | {"host": protocol["host"] | {"busy_frequency_khz": bad}},
+                                             [records[0]], completion)
+            # Priming and validation at 3 GHz cannot hide a summation at 2 GHz between two polls.
+            slow = at_frequency(aci, "3000000", [2000000.0, 2000000.0])
+            slow["frequency_polls"].append([1002.0, 3000000.0])
+            with self.assertRaisesRegex(ValueError, "frequency drift"):
+                MODULE.verify_saved_host(at_3ghz, [slow], completion)
+            # A poll inside the interval sees a dip between the worker's two readings.
+            dip = records[0] | {"frequency_polls": [[999.0, 2000000.0], [1000.2, 1600000.0]]}
+            with self.assertRaisesRegex(ValueError, "frequency drift"):
+                MODULE.verify_saved_host(protocol, [dip], completion)
+            # A long summation needs polls inside it; those outside do not count.
+            long = records[0] | {"result": records[0]["result"] | {"seconds": 1.8, "clock": clock(1.8)}}
+            MODULE.verify_saved_host(protocol, [long | {"frequency_polls": [[999.0, 2e6], [1000.9, 2e6]]}], completion)
+            with self.assertRaisesRegex(ValueError, "no frequency reading for 1.8 s"):
+                MODULE.verify_saved_host(protocol, [long | {"frequency_polls": [[999.0, 2e6], [1001.9, 2e6]]}], completion)
             # A ramp inside a sample is seen by the in-sample polls.
             with self.assertRaisesRegex(ValueError, "frequency drift"):
                 MODULE.verify_saved_host(protocol, [at_frequency(aci, "2000000", [1600000.0, 2000000.0])], completion)
@@ -300,9 +338,9 @@ class AnalysisTests(unittest.TestCase):
                                              completion)
             with self.assertRaises(ValueError):
                 MODULE.verify_saved_host(protocol, [records[0] | {"started_utc": "yesterday"}], completion)
-            for during in ({}, {"3": [2000000.0, 2000000.0]}, {"2": [2000000.0]}, {"2": [0.0, 2000000.0]}):
-                with self.subTest(during=during), self.assertRaises(ValueError):
-                    MODULE.verify_saved_host(protocol, [records[0] | {"frequency_during": during}], completion)
+            for polls in ([], {}, [2000000.0], [[999.0]], [[999.0, 0.0]], [[999.0, None]]):
+                with self.subTest(polls=polls), self.assertRaises(ValueError):
+                    MODULE.verify_saved_host(protocol, [records[0] | {"frequency_polls": polls}], completion)
             # A step daemon of this job may overlap; one of another job, or without a job, may not.
             stray = dict(pid=50, tid=50, affinity=[0, 2])
             marked = records[0] | {"affinity_audit_before": [*audit, stray | {"slurm_job": "77"}]}
@@ -371,7 +409,7 @@ class AnalysisTests(unittest.TestCase):
         for record in records:
             if record["config"]["method"] == "aci":
                 loose = record["config"]["tolerance"] == 1e-8
-                record["result"]["seconds"] = 0.1 if loose else 0.6
+                scale_seconds(record, (0.1 if loose else 0.6) / record["result"]["seconds"])
                 if loose and record["repetition"] == 4:
                     record["result"]["relative_error"] = 1.0
         summary = MODULE.analyze(protocol, records)
@@ -392,7 +430,7 @@ class AnalysisTests(unittest.TestCase):
         protocol, records = report_fixture()
         for record in records:
             if record["config"]["method"] == "balanced":
-                record["result"]["seconds"] = 0.55
+                scale_seconds(record, (0.55) / record["result"]["seconds"])
         self.assertEqual(MODULE.analyze(protocol, records)["status"], "FAIL")
         protocol, records = report_fixture()
         for record in records:
@@ -430,14 +468,16 @@ class AnalysisTests(unittest.TestCase):
         for record in records:
             khz = 2100000.0 if record["config"]["method"] == "aci" else 2000000.0
             idle = {"2": {"scaling_cur_freq": "800000"}}
-            record.update(frequency_before=idle, frequency_after=idle, frequency_during={"2": [khz - 10000.0, khz]})
+            # The polls before and after the interval are not part of the arm's range.
+            record.update(frequency_before=idle, frequency_after=idle,
+                          frequency_polls=[[999.0, 1.0], [1000.1, khz - 10000.0], [1002.0, 9e9]])
+            record["result"]["clock"].update(before_khz=khz, after_khz=khz)
         summary = MODULE.analyze(protocol, records)
         self.assertEqual(summary["status"], "PASS")
         for row in summary["principal"]:
             self.assertAlmostEqual(row["frequency_ratio"], 2100000.0 / 1990000.0)
         self.assertIn(summary["arms"][0]["frequency_khz"][1], (2000000.0, 2100000.0))
-        protocol, records = report_fixture()
-        self.assertIsNone(MODULE.analyze(protocol, records)["principal"][0]["frequency_ratio"])
+        self.assertIsNone(MODULE.measured_frequency_range([{}]))
 
     def test_host_noise_and_invalid_output_cannot_pass(self):
         protocol, records = report_fixture()
@@ -451,7 +491,7 @@ class AnalysisTests(unittest.TestCase):
         protocol, records = report_fixture()
         for record in records:
             if record["repetition"] in (0, 1):
-                record["result"]["seconds"] *= 10
+                scale_seconds(record, 10)
         summary = MODULE.analyze(protocol, records)
         self.assertEqual(summary["status"], "PASS", summary["validity_failures"])
         self.assertTrue(all(arm["relative_mad"] == 0 for arm in summary["arms"]))
@@ -459,7 +499,7 @@ class AnalysisTests(unittest.TestCase):
         # invalidates the experiment, for the dispersion reason alone.
         protocol, records = report_fixture()
         for record in records:
-            record["result"]["seconds"] *= (1 + record["repetition"])
+            scale_seconds(record, (1 + record["repetition"]))
         summary = MODULE.analyze(protocol, records)
         self.assertEqual(summary["status"], "INCONCLUSIVE")
         self.assertTrue(summary["validity_failures"])
@@ -518,8 +558,21 @@ class ProcessTests(unittest.TestCase):
             with patch.object(MODULE, "cpu_counters", lambda _: {2: [*counters, 0, 0, 0, 0]}), \
                     patch.object(MODULE, "frequencies", lambda _: snapshot(str(khz), cpus=(2,))):
                 frequency.poll()
-        self.assertEqual((frequency.observed(), frequency.polls), ({"2": [2950000.0, 2990000.0]}, 2))
-        self.assertEqual(MODULE.BusyFrequency(2).observed(), {})
+        self.assertEqual(frequency.range(), [2950000.0, 2990000.0])
+        self.assertEqual([khz for _, khz in frequency.polls], [2950000.0, 2990000.0])
+        self.assertAlmostEqual(frequency.polls[0][0], time.time(), delta=5)
+        self.assertIsNone(MODULE.BusyFrequency(2).range())
+
+    def test_busy_baseline_is_required_and_stable(self):
+        def baseline(*khz):
+            frequency = MODULE.BusyFrequency(2)
+            frequency.polls = [[1.0, value] for value in khz]
+            with patch.object(MODULE, "frequency_under_load", return_value=frequency):
+                return MODULE.busy_baseline(2, 2.0, 1.1)
+        self.assertEqual(baseline(2990000.0, 2900000.0), [2900000.0, 2990000.0])
+        for khz in ((), (2000000.0, 2990000.0)):
+            with self.subTest(khz=khz), self.assertRaises(ValueError):
+                baseline(*khz)
 
     def test_priming_loop_keeps_the_cpu_busy_for_the_requested_time(self):
         polls = []
@@ -782,12 +835,15 @@ class SeparateBuildTests(unittest.TestCase):
 
         output = self.root / "measured"
         with patch.object(MODULE, "preflight", preflight), patch.object(MODULE, "observe", observe), \
+                patch.object(MODULE, "busy_baseline", return_value=[2900000.0, 2990000.0]), \
                 patch.object(MODULE, "audit_affinities", return_value=[dict(pid=1, tid=1, affinity=[0])]):
             self.assertEqual(MODULE.main(["--prebuilt", str(self.built), "--output", str(output), "--cpu", "2",
                                           "--observer-cpus", "0"]), 2)
         self.assertEqual(toolchains, [False])
         summary = json.loads((output / "summary.json").read_text())
         self.assertEqual(summary["recorded_samples"], 1)
+        frozen = json.loads((output / "protocol.json").read_text())
+        self.assertEqual(frozen["host"]["busy_frequency_khz"], [2900000.0, 2990000.0])
         self.assertEqual(summary["provenance"]["toolchain"]["rustc"], "rustc 1.96.0")
 
 
@@ -806,7 +862,7 @@ class HostAuditTests(unittest.TestCase):
         def under_load(cpu, seconds):
             self.assertEqual((cpu, seconds), (2, 2.0))
             frequency = MODULE.BusyFrequency(cpu)
-            frequency.range = khz
+            frequency.polls = [[1.0, value] for value in khz or ()]
             return frequency
 
         counters = iter([{2: [0] * 8, 3: [0] * 8}, {2: [busy, 0, 0, 100 - busy, 0, 0, 0, 0], 3: [0, 0, 0, 100, 0, 0, 0, 0]}])
@@ -830,7 +886,7 @@ class HostAuditTests(unittest.TestCase):
         code, audit = self.audit(daemons=[daemon])
         self.assertEqual((code, audit["status"], audit["failures"]), (0, "AUDIT_OK", []))
         self.assertEqual(audit["idle_busy_fraction"], {"2": 0.0, "3": 0.0})
-        self.assertEqual(audit["frequency_khz"], {"2": [2900000.0, 2990000.0]})
+        self.assertEqual((audit["frequency_khz"], audit["busy_polls"]), ([2900000.0, 2990000.0], 2))
         self.assertEqual(audit["accepted_slurm_threads"], [daemon])
 
     def test_each_host_problem_fails_and_all_are_listed(self):
