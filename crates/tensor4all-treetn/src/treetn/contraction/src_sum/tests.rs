@@ -1,7 +1,11 @@
 use super::*;
 
 fn norms(terms: f64, sum: f64) -> SumNorms {
-    SumNorms { terms, sum }
+    SumNorms {
+        terms,
+        sum,
+        single_precision: false,
+    }
 }
 
 #[test]
@@ -65,6 +69,12 @@ fn a_sum_that_is_exactly_zero_is_refused_without_an_absolute_tolerance() {
     assert_eq!(cancellation.factor(), f64::INFINITY);
     cancellation.verify(0.0, 0.0, 1.0e-3).unwrap_err();
     cancellation.verify(0.0, 1.0e-12, 0.0).unwrap();
+    // An earlier sketch of the sum was only close to zero.
+    let mut cancellation = Cancellation::new(2);
+    cancellation.record(10, norms(2.0, 1.0e-16));
+    cancellation.record(1, norms(0.0, 0.0));
+    cancellation.verify(0.0, 0.0, 1.0e-3).unwrap_err();
+    cancellation.verify(0.0, 1.0e-12, 0.0).unwrap();
     // Terms that are all zero do not cancel.
     let mut cancellation = Cancellation::new(2);
     cancellation.record(10, norms(0.0, 0.0));
@@ -77,4 +87,25 @@ fn one_term_never_cancels() {
     cancellation.record(10, SumNorms::default());
     assert!(!cancellation.sketch_is_rounding(10, SumNorms::default(), 0.0));
     cancellation.verify(0.0, 0.0, 0.0).unwrap();
+}
+
+#[test]
+fn single_precision_raises_the_rounding_error() {
+    let double = norms(2.0, 1.0e-3);
+    let single = SumNorms {
+        single_precision: true,
+        ..double
+    };
+    // One part in single precision is enough.
+    assert!(double.joined(single).per_column(4).single_precision);
+    let cancellation = |norms| {
+        let mut cancellation = Cancellation::new(2);
+        cancellation.record(1, norms);
+        cancellation
+    };
+    let (double, single) = (cancellation(double), cancellation(single));
+    double.verify(1.0e-3, 0.0, 1.0e-6).unwrap();
+    single.verify(1.0e-3, 0.0, 1.0e-6).unwrap_err();
+    let ratio = f64::from(f32::EPSILON) / f64::EPSILON;
+    assert_eq!(single.factor(), ratio * double.factor());
 }

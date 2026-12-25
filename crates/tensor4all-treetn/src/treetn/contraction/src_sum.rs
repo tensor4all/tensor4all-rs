@@ -29,6 +29,9 @@ pub(super) struct SumNorms {
     pub(super) terms: f64,
     /// `||sum_p W_p||`.
     pub(super) sum: f64,
+    /// Whether one of the `W_p` has single precision. The probes have double
+    /// precision, so this only happens in a network of one node.
+    pub(super) single_precision: bool,
 }
 
 impl SumNorms {
@@ -37,6 +40,7 @@ impl SumNorms {
         Self {
             terms: self.terms.hypot(other.terms),
             sum: self.sum.hypot(other.sum),
+            single_precision: self.single_precision || other.single_precision,
         }
     }
 
@@ -46,7 +50,14 @@ impl SumNorms {
         Self {
             terms: scale * self.terms,
             sum: scale * self.sum,
+            ..self
         }
+    }
+
+    /// Bound of the rounding error in this sum of tensors of the given `side`.
+    /// The factor is the one of the rank decision of the sketch QR.
+    fn rounding_error(self, side: usize) -> f64 {
+        32.0 * epsilon(self.single_precision) * side as f64 * self.terms
     }
 }
 
@@ -87,10 +98,12 @@ fn add_terms<T: TensorLike>(
     let mut norms = SumNorms {
         terms: ops.norm(&sum)?,
         sum: 0.0,
+        single_precision: sum.is_single_precision(),
     };
     for term in 1..terms {
         let tensor = term_tensor(term)?;
         norms.terms += ops.norm(&tensor)?;
+        norms.single_precision |= tensor.is_single_precision();
         sum = ops.add(&sum, &tensor)?;
     }
     norms.sum = ops.norm(&sum)?;
@@ -126,6 +139,7 @@ pub(super) struct Cancellation {
     term_norm: f64,
     /// Largest side of a sketch.
     side: usize,
+    single_precision: bool,
 }
 
 impl Cancellation {
@@ -135,6 +149,7 @@ impl Cancellation {
             factor: 1.0,
             term_norm: 0.0,
             side: 1,
+            single_precision: false,
         }
     }
 
@@ -149,6 +164,7 @@ impl Cancellation {
         }
         self.term_norm = self.term_norm.max(norms.terms);
         self.side = self.side.max(side);
+        self.single_precision |= norms.single_precision;
     }
 
     /// Terms that are orthogonal to each other satisfy
@@ -162,13 +178,14 @@ impl Cancellation {
     /// error: its terms cancel, and `error` is not above the rounding error
     /// that they leave in the sum. `norms` are the ones per column.
     pub(super) fn sketch_is_rounding(&self, side: usize, norms: SumNorms, error: f64) -> bool {
-        self.cancels(norms.terms / norms.sum) && error <= rounding_error(side, norms.terms)
+        self.cancels(norms.terms / norms.sum) && error <= norms.rounding_error(side)
     }
 
-    /// `sum_p ||W_p|| / ||sum_p W_p||` if the terms cancel, and 1 otherwise.
+    /// How much larger the rounding error of the sum is than that of one
+    /// double-precision tensor of its norm. It is 1 if the terms do not cancel.
     pub(super) fn factor(&self) -> f64 {
         if self.cancels(self.factor) {
-            self.factor
+            self.factor * epsilon(self.single_precision) / f64::EPSILON
         } else {
             1.0
         }
@@ -180,13 +197,20 @@ impl Cancellation {
         if !self.cancels(self.factor) {
             return Ok(());
         }
-        let term_norm = if self.factor.is_finite() {
+        // A sum of zero says nothing about the terms, even if an earlier sketch
+        // of it was only close to zero.
+        let term_norm = if self.factor.is_finite() && sum_norm > 0.0 {
             self.factor * sum_norm
         } else {
             self.term_norm
         };
         let tolerance = atol + rtol * sum_norm;
-        let rounding_error = rounding_error(self.side, term_norm);
+        let norms = SumNorms {
+            terms: term_norm,
+            sum: sum_norm,
+            single_precision: self.single_precision,
+        };
+        let rounding_error = norms.rounding_error(self.side);
         if rounding_error <= tolerance {
             return Ok(());
         }
@@ -200,10 +224,12 @@ impl Cancellation {
     }
 }
 
-/// Bound of the rounding error in a sum whose terms have norms that add up to
-/// `term_norm`. The factor is the one of the rank decision of the sketch QR.
-fn rounding_error(side: usize, term_norm: f64) -> f64 {
-    32.0 * f64::EPSILON * side as f64 * term_norm
+fn epsilon(single_precision: bool) -> f64 {
+    if single_precision {
+        f64::from(f32::EPSILON)
+    } else {
+        f64::EPSILON
+    }
 }
 
 #[cfg(test)]
