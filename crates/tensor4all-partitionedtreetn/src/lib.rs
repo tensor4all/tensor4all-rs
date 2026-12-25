@@ -54,9 +54,9 @@ pub use linsolve::{
 pub use partitioned_tree_tn::{
     truncate_adaptive_on_lanes, truncate_adaptive_on_session,
     truncate_adaptive_with_budget_sites_on_lanes, truncate_adaptive_with_budget_sites_on_session,
-    truncate_adaptive_with_reference_on_lanes, DerivationKind, DerivedRegion, DerivedTag, GroupSum,
-    PartitionedContractionOptions, PartitionedTreeTN, AUTOMATIC_REFINEMENT_LIMIT,
-    DEFAULT_GROUP_SUM_LIMIT_BYTES,
+    truncate_adaptive_with_reference_on_lanes, ApproximateGroupSum, DerivationKind, DerivedRegion,
+    DerivedTag, GroupSum, PartitionedContractionOptions, PartitionedTreeTN,
+    AUTOMATIC_REFINEMENT_LIMIT, DEFAULT_GROUP_SUM_LIMIT_BYTES,
 };
 pub use patching::{
     add_with_patching, add_with_patching_with_report, contract_adaptive,

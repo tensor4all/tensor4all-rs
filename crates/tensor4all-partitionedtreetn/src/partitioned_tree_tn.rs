@@ -4,6 +4,7 @@ mod builder;
 pub(crate) mod coverage;
 pub(crate) mod derived;
 mod evaluate;
+mod group_sum;
 mod groups;
 mod lanes_add;
 mod lanes_contract;
@@ -20,6 +21,8 @@ mod summaries;
 mod warm_start;
 
 pub use derived::{DerivationKind, DerivedRegion, DerivedTag};
+pub use group_sum::ApproximateGroupSum;
+pub(crate) use group_sum::GroupSumMethod;
 pub(crate) use lanes_map::PatchRunner;
 pub use lanes_truncate::{
     truncate_adaptive_on_lanes, truncate_adaptive_on_session,
@@ -145,6 +148,10 @@ use tensor4all_treetn::{
 /// - Under [`GroupSum::FitWithPairwiseSeed`], a truncated pairwise reduction
 ///   builds the seed and variational fit sweeps refine it against all original
 ///   contributions using the cutoff and `max_bond_dim` of `contraction`.
+/// - Under [`GroupSum::ExactUpTo`], each group is summed by its number of
+///   contributions: exactly, as under [`GroupSum::Exact`], when it has at
+///   most `max_terms`, and with the [`ApproximateGroupSum`] method `beyond`
+///   when it has more.
 ///
 /// Before building any group sum, every group of two or more contributions is
 /// checked against `group_sum_limit_bytes`. A single contribution is returned
@@ -222,6 +229,8 @@ pub struct PartitionedContractionOptions {
     ///   exceeds the limit is refused with
     ///   [`PartitionedTreeTNError::GroupSumLimit`] rather than falling back to
     ///   an exact sum.
+    /// - Under [`GroupSum::ExactUpTo`], each group is checked as under the
+    ///   method its number of contributions selects.
     ///
     /// The limit bounds the built sum, not peak memory. With a
     /// [`SumEngine::NaryWithin`] limit at or above this one, every sum within
@@ -251,6 +260,11 @@ pub struct PartitionedContractionOptions {
 /// - [`Self::FitWithPairwiseSeed`] builds a truncated pairwise seed and refines
 ///   it against all original contributions with variational sweeps; it is the
 ///   recommended approximate path when summing many contributions.
+/// - [`Self::ExactUpTo`] sums groups of at most `max_terms` contributions as
+///   [`Self::Exact`] does and larger groups with an [`ApproximateGroupSum`],
+///   so the bond of a sum built before truncation stays bounded by the
+///   contributions of at most `max_terms` terms, or by the approximate
+///   method's bound.
 ///
 /// # Examples
 ///
@@ -291,6 +305,22 @@ pub enum GroupSum {
         /// Number of full fit sweeps (default: `1` via
         /// [`Self::fit_with_pairwise_seed`]).
         sweeps: usize,
+    },
+    /// Exact sum, as [`Self::Exact`], for a group of at most `max_terms`
+    /// contributions; the approximate sum `beyond` for a larger group.
+    ///
+    /// The choice is made for each output projector of one call. The bound is
+    /// inclusive: a group of exactly `max_terms` contributions is summed
+    /// exactly. A `max_terms` below two sends every summed group to `beyond`. Like
+    /// [`Self::Pairwise`] and [`Self::FitWithPairwiseSeed`], this variant
+    /// requires a relative SVD policy, and uniform merge-refine refuses it.
+    ExactUpTo {
+        /// Largest number of contributions summed exactly (inclusive).
+        max_terms: usize,
+        /// Engine of the exact sums.
+        engine: SumEngine,
+        /// Sum of a group with more than `max_terms` contributions.
+        beyond: ApproximateGroupSum,
     },
 }
 
