@@ -24,7 +24,7 @@
 
 pub(crate) mod local_linop;
 mod pow2_scaling;
-mod probe;
+pub(crate) mod probe;
 mod projected_state;
 mod updater;
 

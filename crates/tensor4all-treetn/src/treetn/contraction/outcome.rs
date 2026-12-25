@@ -130,7 +130,10 @@ where
 /// sources, or when a completed network's edge metadata cannot form a report.
 /// Option validation precedes cancellation; the caller-context counterpart
 /// also validates both inputs' ownership up front. Errors from work skipped
-/// after an early stop are not evaluated or returned.
+/// after an early stop are not evaluated or returned. A Fit whose
+/// [`ContractionOptions::residual_check`] fails returns
+/// [`TreeTNOperationError::FitResidualCheckFailed`] here too: the rank report
+/// does not carry the check.
 ///
 /// # Examples
 ///
@@ -216,7 +219,10 @@ where
 /// Returns [`TreeTNOperationError`] for all errors of [`super::contract_in`]
 /// (including foreign contexts and unsupported storage), with preserved sources,
 /// or invalid completed-output metadata. Numerical work skipped after a tree
-/// zip-up stop is not evaluated, so its errors cannot be returned.
+/// zip-up stop is not evaluated, so its errors cannot be returned. A failed
+/// Fit residual check returns
+/// [`TreeTNOperationError::FitResidualCheckFailed`], as from
+/// [`contract_with_outcome`].
 ///
 /// # Examples
 ///

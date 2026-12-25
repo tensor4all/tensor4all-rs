@@ -27,6 +27,7 @@
 //! - ITensorNetworks.jl: `contract` with fitting algorithm
 
 use crate::error::TreeTNOperationError;
+use crate::ResidualCheck;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::Hash;
 use std::time::{Duration, Instant};
@@ -39,7 +40,7 @@ use tensor4all_core::{
     print_and_reset_contract_profile, print_and_reset_native_einsum_profile,
     reset_contract_profile, reset_native_einsum_profile, sort_indices_deterministic, AnyScalar,
     Canonical, DynIndex, FactorizeAlg, FactorizeOptions, IdxTensor, IndexLike, SvdTruncationPolicy,
-    TensorConstructionLike, TensorLike,
+    TensorLike,
 };
 
 use num_complex::Complex64;
@@ -1525,6 +1526,22 @@ pub struct FitContractionOptions {
     /// own start ([`contract_fit`], [`contract_fit_in`]); [`contract_fit_from_initial`] and [`fit_sum`] take the
     /// start from the caller.
     pub initial_max_bond_dim: Option<usize>,
+    /// Residual check after the sweeps; [`ResidualCheck::Off`] (default) runs none and costs nothing.
+    ///
+    /// [`ResidualCheck::RandomProbe`] estimates `max |⟨z, C⟩ - ⟨z, target⟩| / |⟨z, target⟩|` over `samples` random
+    /// tensor trains `z` of bond dimension `rank` on the output's site indices, where `C` is the fitted network and
+    /// `target` is `A B` for a Fit contraction or the sum of the terms for [`fit_sum`]. Neither the product nor the
+    /// sum is formed: one sample contracts `z` node by node with the operands, as an environment pass of the sweeps
+    /// does with `C`, and with `C` itself, and runs no factorization. An entry that returns a report records the
+    /// estimate, `tol` and the verdict there and returns the network either way; an entry that returns a bare
+    /// network returns [`TreeTNOperationError::FitResidualCheckFailed`] when the estimate is at or above `tol`.
+    /// Nothing is retried.
+    ///
+    /// Choose `tol` above the error the truncation allows: a fit cut by `max_bond_dim` or `svd_policy` has a
+    /// nonzero residual by construction, and a `tol` below it always fails. The estimate is not a bound: one probe
+    /// whose overlap `|⟨z, target⟩|` is small inflates it, so a failed check is a reason to look at the result, not
+    /// a proof that it is wrong. [`ResidualCheck::Full`] is refused, because it would form the exact target.
+    pub residual_check: ResidualCheck,
 }
 
 impl Default for FitContractionOptions {
@@ -1540,6 +1557,7 @@ impl Default for FitContractionOptions {
 
             convergence_tol: None,
             initial_max_bond_dim: None,
+            residual_check: ResidualCheck::Off,
         }
     }
 }
@@ -1605,6 +1623,22 @@ impl FitContractionOptions {
         self
     }
 
+    /// Check the fitted network after the sweeps (see [`Self::residual_check`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_treetn::{FitOptions, ResidualCheck};
+    ///
+    /// let options = FitOptions::new(2).with_residual_check(ResidualCheck::random_probe(2, 4, 7, 1.0e-6));
+    /// assert!(options.residual_check.is_random_probe());
+    /// assert!(!FitOptions::default().residual_check.is_enabled());
+    /// ```
+    pub fn with_residual_check(mut self, check: ResidualCheck) -> Self {
+        self.residual_check = check;
+        self
+    }
+
     /// The bond cap of the zip-up start: `initial_max_bond_dim`, never above `max_bond_dim`.
     fn start_max_bond_dim(&self) -> Option<usize> {
         match (self.initial_max_bond_dim, self.max_bond_dim) {
@@ -1636,6 +1670,7 @@ pub(super) fn validate_fit_sum_options(options: &FitContractionOptions) -> Resul
         factorize_alg: options.factorize_alg,
         randomized: options.randomized,
     })?;
+    validate_fit_residual_check(&options.residual_check)?;
     Ok(())
 }
 
@@ -1658,7 +1693,10 @@ pub(super) fn validate_fit_sum_options(options: &FitContractionOptions) -> Resul
 ///
 /// Returns [`TreeTNOperationError`] when validation, site reindexing,
 /// environment construction, tensor contraction, accumulation, or
-/// factorization fails.
+/// factorization fails, and
+/// [`TreeTNOperationError::FitResidualCheckFailed`] when `options.residual_check` is a random probe whose
+/// estimate reaches its `tol`; [`TreeTNOperationError::InvalidConfiguration`] for a
+/// [`ResidualCheck::Full`] or invalid probe parameters, before any tensor work.
 ///
 /// # Examples
 /// ```
@@ -1696,7 +1734,7 @@ where
     <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
-    fit_sum_impl(
+    let (network, residual_check) = fit_sum_impl(
         targets,
         initial,
         center,
@@ -1712,7 +1750,9 @@ where
             },
             |tn| tn.log_norm().map_err(anyhow::Error::from),
         ),
-    )
+    )?;
+    failed_check(residual_check)?;
+    Ok(network)
 }
 
 /// Truncation loss at one two-node update of [`fit_sum_with_report`].
@@ -1761,6 +1801,10 @@ where
     pub network: TreeTN<T, V>,
     /// Local split losses in execution order; empty for zero sweeps or one node.
     pub truncations: Vec<FitTruncation<V>>,
+    /// The residual check [`FitOptions::residual_check`](crate::FitOptions::residual_check) asked for: the
+    /// estimate, the tolerance and whether it passed; `None` when the check is [`ResidualCheck::Off`]. A failed
+    /// check is reported here, never as an error, so the fitted network is kept.
+    pub residual_check: Option<FitResidualReport>,
 }
 
 /// Fit all `targets` from `initial`, reporting the loss of every local split.
@@ -1787,7 +1831,9 @@ where
 ///
 /// # Errors
 /// Returns [`TreeTNOperationError`] for the validation and numerical failures
-/// of [`fit_sum`], or if a local residual contraction or norm fails.
+/// of [`fit_sum`], or if a local residual contraction or norm fails. A failed
+/// residual check is not an error here: it is reported in
+/// [`FitSumResult::residual_check`] with the network.
 ///
 /// # Examples
 /// ```
@@ -1812,7 +1858,7 @@ where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
     let mut truncations = Vec::new();
-    let network = fit_sum_impl(
+    let (network, residual_check) = fit_sum_impl(
         targets,
         initial,
         center,
@@ -1832,6 +1878,7 @@ where
     Ok(FitSumResult {
         network,
         truncations,
+        residual_check,
     })
 }
 
@@ -1901,7 +1948,7 @@ where
     let session_cell = std::cell::RefCell::new(session);
     let leaves = super::contraction::SharedSessionLeaves::new(&session_cell);
     let mut truncations = Vec::new();
-    let network = fit_sum_impl(
+    let (network, residual_check) = fit_sum_impl(
         targets,
         initial,
         center,
@@ -1925,6 +1972,7 @@ where
     Ok(FitSumResult {
         network,
         truncations,
+        residual_check,
     })
 }
 
@@ -1968,7 +2016,7 @@ fn fit_sum_impl<T, V, CanonFn, LogNormFn>(
     options: FitContractionOptions,
     truncations: Option<&mut Vec<FitTruncation<V>>>,
     route: FitRoute<'_, T, CanonFn, LogNormFn>,
-) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>
+) -> std::result::Result<(TreeTN<T, V>, Option<FitResidualReport>), TreeTNOperationError>
 where
     T: TensorLike,
     <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
@@ -1976,13 +2024,8 @@ where
     CanonFn: FnOnce(&mut TreeTN<T, V>, &V) -> std::result::Result<(), TreeTNOperationError>,
     LogNormFn: FnMut(&mut TreeTN<T, V>) -> Result<f64>,
 {
-    let FitRoute {
-        leaves,
-        canonicalize: canonicalize_fn,
-        log_norm: log_norm_fn,
-    } = route;
-    let profile_enabled = fit_profile_enabled();
-    if profile_enabled {
+    let leaves = route.leaves;
+    if fit_profile_enabled() {
         fit_profile_reset();
     }
     reset_contract_profile();
@@ -2024,12 +2067,10 @@ where
         aligned_targets.push(aligned.sim_internal_inds());
     }
 
-    if options.nfullsweeps == 0 {
+    let network = if options.nfullsweeps == 0 {
         finish_fit_profile("fit_sum");
-        return Ok(initial.clone());
-    }
-
-    if initial.node_count() == 1 {
+        initial.clone()
+    } else if initial.node_count() == 1 {
         let node = initial.node_names().into_iter().next().ok_or_else(|| {
             anyhow::anyhow!("fit_sum: initial node disappeared during validation")
         })?;
@@ -2061,10 +2102,45 @@ where
             .context("fit_sum: failed to replace one-node result tensor")?
             .ok_or_else(|| anyhow::anyhow!("fit_sum: one-node result disappeared"))?;
         finish_fit_profile("fit_sum");
-        return Ok(result);
-    }
+        result
+    } else {
+        fit_aligned_sum(
+            aligned_targets,
+            initial,
+            center,
+            &options,
+            truncations,
+            route,
+        )?
+    };
+    // The sweeps took the aligned terms; the check aligns them again, one at a time.
+    let target = FitTarget::Sum(targets);
+    let report = check_fit(&network, target, &options.residual_check, leaves)?;
+    Ok((network, report))
+}
 
-    let canonicalize_started = profile_enabled.then(Instant::now);
+/// The sweeps of [`fit_sum_impl`] over `aligned_targets` from `initial`, for a network of two or more nodes.
+fn fit_aligned_sum<T, V, CanonFn, LogNormFn>(
+    aligned_targets: Vec<TreeTN<T, V>>,
+    initial: &TreeTN<T, V>,
+    center: &V,
+    options: &FitContractionOptions,
+    truncations: Option<&mut Vec<FitTruncation<V>>>,
+    route: FitRoute<'_, T, CanonFn, LogNormFn>,
+) -> std::result::Result<TreeTN<T, V>, TreeTNOperationError>
+where
+    T: TensorLike,
+    <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
+    V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
+    CanonFn: FnOnce(&mut TreeTN<T, V>, &V) -> std::result::Result<(), TreeTNOperationError>,
+    LogNormFn: FnMut(&mut TreeTN<T, V>) -> Result<f64>,
+{
+    let FitRoute {
+        leaves,
+        canonicalize: canonicalize_fn,
+        log_norm: log_norm_fn,
+    } = route;
+    let canonicalize_started = fit_profile_enabled().then(Instant::now);
     let mut psi = initial.clone();
     canonicalize_fn(&mut psi, center).context("fit_sum: failed to canonicalize initial TreeTN")?;
     if let Some(canonicalize_started) = canonicalize_started {
@@ -2121,7 +2197,10 @@ where
 ///
 /// Returns [`TreeTNOperationError`] when the two inputs have different topologies, when the
 /// initial zip-up contraction fails, when a canonical center cannot be set, or
-/// when creating the sweep plan or running the variational sweeps fails.
+/// when creating the sweep plan or running the variational sweeps fails, and
+/// [`TreeTNOperationError::FitResidualCheckFailed`] when `options.residual_check` is a random probe whose
+/// estimate reaches its `tol`; [`TreeTNOperationError::InvalidConfiguration`] for a
+/// [`ResidualCheck::Full`] or invalid probe parameters, before any tensor work.
 ///
 pub fn contract_fit<T, V>(
     tn_a: &TreeTN<T, V>,
@@ -2187,7 +2266,10 @@ where
 /// when an operand does not validate against `context`, when the
 /// context-scoped factorization refuses an operand (see the refusal contract
 /// above), or when the caller-owned context refuses a contraction or
-/// factorization.
+/// factorization, and
+/// [`TreeTNOperationError::FitResidualCheckFailed`] when `options.residual_check` is a random probe whose
+/// estimate reaches its `tol`; [`TreeTNOperationError::InvalidConfiguration`] for a
+/// [`ResidualCheck::Full`] or invalid probe parameters, before any tensor work.
 pub fn contract_fit_in<V>(
     tn_a: &TreeTN<tensor4all_core::IdxTensor, V>,
     tn_b: &TreeTN<tensor4all_core::IdxTensor, V>,
@@ -2315,81 +2397,7 @@ fn contract_fit_target_overlap<V>(
 where
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
-    if !tn_a.same_topology(tn_b) || !tn_a.same_topology(tn_c) {
-        anyhow::bail!("fit target overlap requires matching tree topologies");
-    }
-    let tn_a = tn_a.sim_internal_inds();
-    let tn_b = tn_b.sim_internal_inds();
-    let tn_a = &tn_a;
-    let tn_b = &tn_b;
-    let network = tn_c.site_index_network();
-    let root = tn_c
-        .node_names()
-        .into_iter()
-        .min()
-        .ok_or_else(|| anyhow::anyhow!("fit target overlap requires a nonempty tree"))?;
-    let post_order = network
-        .post_order_dfs(&root)
-        .ok_or_else(|| anyhow::anyhow!("fit target overlap could not traverse the tree"))?;
-
-    // Parent of every node toward the root; children in ascending name order.
-    let mut parent_of: FxHashMap<V, V> = FxHashMap::default();
-    let mut children_of: FxHashMap<V, Vec<V>> = FxHashMap::default();
-    let mut stack = vec![root.clone()];
-    let mut seen: FxHashSet<V> = FxHashSet::default();
-    seen.insert(root.clone());
-    while let Some(node) = stack.pop() {
-        let mut neighbors: Vec<V> = network.neighbors(&node).collect();
-        neighbors.sort();
-        for neighbor in neighbors {
-            if seen.insert(neighbor.clone()) {
-                parent_of.insert(neighbor.clone(), node.clone());
-                children_of
-                    .entry(node.clone())
-                    .or_default()
-                    .push(neighbor.clone());
-                stack.push(neighbor);
-            }
-        }
-    }
-
-    let mut environments: FxHashMap<V, IdxTensor> = FxHashMap::default();
-    let take_children = |node: &V, environments: &mut FxHashMap<V, IdxTensor>| {
-        children_of
-            .get(node)
-            .map(|children| {
-                children
-                    .iter()
-                    .map(|child| {
-                        environments.remove(child).ok_or_else(|| {
-                            anyhow::anyhow!("fit target overlap is missing a child environment")
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .unwrap_or_else(|| Ok(Vec::new()))
-    };
-    for node in post_order.iter().filter(|node| **node != root) {
-        let parent = parent_of
-            .get(node)
-            .ok_or_else(|| anyhow::anyhow!("fit target overlap is missing a parent node"))?;
-        let child_envs = take_children(node, &mut environments)?;
-        let env =
-            compute_single_node_environment(node, parent, tn_a, tn_b, tn_c, &child_envs, leaves)?;
-        environments.insert(node.clone(), env);
-    }
-    let child_envs = take_children(&root, &mut environments)?;
-    if !environments.is_empty() {
-        anyhow::bail!("fit target overlap left unused environments");
-    }
-    let a = tensor_at_node(tn_a, &root, "tn_a")?;
-    let b = tensor_at_node(tn_b, &root, "tn_b")?;
-    let c_conj = leaves.conj(tensor_at_node(tn_c, &root, "tn_c")?)?;
-    let mut refs: Vec<&IdxTensor> = vec![a, b, &c_conj];
-    refs.extend(child_envs.iter());
-    contract_fit_tensor_refs(&refs, leaves)?
-        .to_scalar()
-        .map_err(anyhow::Error::from)
+    residual_check::overlap(tn_c, &[tn_a, tn_b], leaves).context("fit target overlap")
 }
 
 #[allow(clippy::too_many_arguments)] // The identity-node set scopes the partial-operator path.
@@ -2425,6 +2433,7 @@ where
     if options.initial_max_bond_dim == Some(0) {
         return Err(anyhow::anyhow!("fit: initial_max_bond_dim must be at least 1").into());
     }
+    validate_fit_residual_check(&options.residual_check)?;
 
     let zipup_started = profile_enabled.then(Instant::now);
     let tn_c = tn_a.contract_zipup_impl_with_center_ops(
@@ -2518,6 +2527,7 @@ where
     if options.initial_max_bond_dim == Some(0) {
         return Err(anyhow::anyhow!("fit: initial_max_bond_dim must be at least 1").into());
     }
+    validate_fit_residual_check(&options.residual_check)?;
 
     // Initialize C using the SVD-based zipup contraction while preserving
     // the input topology required by variational sweeps.
@@ -2569,6 +2579,7 @@ where
     reset_contract_profile();
     reset_native_einsum_profile();
 
+    validate_fit_residual_check(&options.residual_check)?;
     ensure_fit_initial_state(tn_a, tn_b, &tn_c)?;
     // The sweeps start from a single unitary canonical center at `center`, as the zip-up start already is; the
     // convergence norm would otherwise canonicalize the start towards another node. Zero sweeps keep it as given.
@@ -2656,6 +2667,8 @@ where
             )));
         }
         finish_fit_profile("contract_fit");
+        let target = FitTarget::Product { a: tn_a, b: tn_b };
+        enforce_fit_check(&tn_c, target, &options.residual_check, leaves.as_ref())?;
         return Ok(tn_c);
     }
 
@@ -2688,6 +2701,13 @@ where
     )?;
     finish_fit_profile("contract_fit");
 
+    let target = FitTarget::Product { a: tn_a, b: tn_b };
+    enforce_fit_check(
+        &tn_c,
+        target,
+        &options.residual_check,
+        updater.leaves.as_ref(),
+    )?;
     Ok(tn_c)
 }
 
@@ -2715,8 +2735,11 @@ where
 ///
 /// Returns [`TreeTNOperationError`] when `tn_a`, `tn_b`, and `tn_c` do not share the same
 /// topology, when `tn_c` does not carry the output site indices, or when canonicalizing `tn_c`
-/// at `center` or running the variational sweeps fails. This also returns an error when
-/// `center` is not a node, even when `options.nfullsweeps == 0`.
+/// at `center` or running the variational sweeps fails, also when `center` is not a node and
+/// `options.nfullsweeps == 0`. Returns [`TreeTNOperationError::FitResidualCheckFailed`] when
+/// `options.residual_check` is a random probe whose estimate reaches its `tol`, and
+/// [`TreeTNOperationError::InvalidConfiguration`] for a [`ResidualCheck::Full`] or invalid probe
+/// parameters, before any tensor work.
 ///
 /// # Examples
 ///
@@ -2816,7 +2839,10 @@ where
 ///
 /// Returns [`TreeTNOperationError`] when `tn_a`, `tn_b` and `tn_c` do not share one topology, when `tn_c` does not
 /// carry the output site indices, when the RSVD options are invalid, when `center` is not a node, or when a
-/// contraction or factorization on `session` fails.
+/// contraction or factorization on `session` fails, and
+/// [`TreeTNOperationError::FitResidualCheckFailed`] when `options.residual_check` is a random probe whose
+/// estimate reaches its `tol`; [`TreeTNOperationError::InvalidConfiguration`] for a
+/// [`ResidualCheck::Full`] or invalid probe parameters, before any tensor work.
 ///
 /// # Examples
 ///
@@ -3032,6 +3058,11 @@ where
     }
     complex
 }
+
+mod residual_check;
+pub(crate) use residual_check::validate_fit_residual_check;
+pub use residual_check::FitResidualReport;
+use residual_check::{check_fit, enforce_fit_check, failed_check, FitTarget};
 
 #[cfg(test)]
 mod tests;

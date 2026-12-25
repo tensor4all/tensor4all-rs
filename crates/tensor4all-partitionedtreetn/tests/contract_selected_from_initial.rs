@@ -12,7 +12,9 @@ use tensor4all_partitionedtreetn::{
 };
 use tensor4all_tensorbackend::explicit::Session;
 use tensor4all_treetn::contraction::ContractionOptions;
-use tensor4all_treetn::{low_rank_initializer_tree_tn, TreeTN};
+use tensor4all_treetn::{
+    low_rank_initializer_tree_tn, ResidualCheck, TreeTN, TreeTNOperationError,
+};
 
 const NODES: usize = 3;
 const CENTER: usize = 1;
@@ -454,5 +456,84 @@ fn incompatible_seeds_are_refused() {
             message.contains("site indices"),
             "unexpected error: {message}"
         );
+    }
+}
+
+/// A pair whose Fit fails the residual check names its output patch in the
+/// error, on every route.
+#[test]
+fn a_failed_residual_check_names_the_output_patch() {
+    let product = product();
+    let left = split_on(&product.a, &product.x[0]);
+    let right = whole(&product.b);
+    let wanted = [on(&product.x[0], 0), on(&product.x[0], 1)];
+    let initial = rank_one_seeds(&product, &wanted);
+    // Without truncation options a sweep keeps the rank-1 seeds at rank 1, far
+    // from the product.
+    let options = ContractionOptions::fit()
+        .with_nfullsweeps(1)
+        .with_residual_check(ResidualCheck::random_probe(2, 4, 17, 1.0e-8));
+
+    let global =
+        left.contract_selected_from_initial(&right, &CENTER, options.clone(), &wanted, &initial);
+    let on_session = with_session(|session| {
+        left.contract_selected_from_initial_on_session(
+            &right,
+            &CENTER,
+            options.clone(),
+            &wanted,
+            &initial,
+            session,
+        )
+    });
+    let on_lanes = left.contract_selected_from_initial_on_lanes(
+        &right,
+        &CENTER,
+        options,
+        &wanted,
+        &initial,
+        None,
+        &mut lanes(2),
+    );
+    for (route, result) in [
+        ("global", global),
+        ("session", on_session),
+        ("lanes", on_lanes),
+    ] {
+        match result.err() {
+            Some(PartitionedTreeTNError::FitResidualCheckFailed {
+                output,
+                source: TreeTNOperationError::FitResidualCheckFailed { report, .. },
+            }) => {
+                assert!(wanted.contains(&*output), "{route}: {output:?}");
+                assert!(!report.passed, "{route}: {report:?}");
+            }
+            other => panic!("{route}: expected a failed check naming its patch, got {other:?}"),
+        }
+    }
+}
+
+/// A check that passes leaves every patch as it is without the check.
+#[test]
+fn a_passing_residual_check_leaves_the_patches_unchanged() {
+    let product = product();
+    let left = split_on(&product.a, &product.x[0]);
+    let right = whole(&product.b);
+    let wanted = [on(&product.x[0], 0), on(&product.x[0], 1)];
+    let options = ContractionOptions::fit().with_nfullsweeps(2);
+
+    let off = left
+        .contract_selected(&right, &CENTER, options.clone(), &wanted)
+        .unwrap();
+    let checked = left
+        .contract_selected(
+            &right,
+            &CENTER,
+            options.with_residual_check(ResidualCheck::random_probe(2, 4, 17, 1.0e-6)),
+            &wanted,
+        )
+        .unwrap();
+    for key in &wanted {
+        assert_same_patch_bits(checked.get(key).unwrap(), off.get(key).unwrap());
     }
 }
