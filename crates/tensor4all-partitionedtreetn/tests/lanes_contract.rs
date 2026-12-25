@@ -40,8 +40,18 @@ fn make_lanes(count: usize) -> TenferroLanes {
     TenferroLanes::new(engines).expect("one serial CpuEngine per lane")
 }
 
+fn z(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
 trait TestScalar: Scalar + TensorElement + Copy + 'static {
     fn make(re: f64, im: f64) -> Self;
+    /// `+0.0` and `-0.0` are the same value and differ only in their sign bit,
+    /// so they are normalized. All other values are compared bitwise.
     fn assert_bits_eq(actual: &[Self], expected: &[Self], ctx: &str);
     fn max_abs_diff(actual: &[Self], expected: &[Self]) -> f64;
     fn max_abs(values: &[Self]) -> f64;
@@ -55,7 +65,11 @@ impl TestScalar for f64 {
     fn assert_bits_eq(actual: &[Self], expected: &[Self], ctx: &str) {
         assert_eq!(actual.len(), expected.len(), "len mismatch: {ctx}");
         for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
-            assert_eq!(a.to_bits(), e.to_bits(), "bit mismatch at {i}: {ctx}");
+            assert_eq!(
+                z(*a).to_bits(),
+                z(*e).to_bits(),
+                "bit mismatch at {i}: {ctx}"
+            );
         }
     }
 
@@ -81,13 +95,13 @@ impl TestScalar for Complex64 {
         assert_eq!(actual.len(), expected.len(), "len mismatch: {ctx}");
         for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
             assert_eq!(
-                a.re.to_bits(),
-                e.re.to_bits(),
+                z(a.re).to_bits(),
+                z(e.re).to_bits(),
                 "real bit mismatch at {i}: {ctx}"
             );
             assert_eq!(
-                a.im.to_bits(),
-                e.im.to_bits(),
+                z(a.im).to_bits(),
+                z(e.im).to_bits(),
                 "imag bit mismatch at {i}: {ctx}"
             );
         }
