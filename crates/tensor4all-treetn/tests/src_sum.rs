@@ -544,3 +544,36 @@ fn single_precision_states_are_added_in_double_precision() {
         }
     }
 }
+
+/// A network of one node has no probes, so its single-precision images are
+/// added in single precision.
+#[test]
+fn a_single_node_sum_knows_the_precision_of_its_images() {
+    fn check<T: TensorElement>(value: impl Fn(f64) -> T) -> Applied {
+        let site = DynIndex::new_dyn(2);
+        let network = |indices: Vec<DynIndex>, values: &[f64]| {
+            let values = values.iter().map(|&x| value(x)).collect();
+            let tensor = IdxTensor::from_dense(indices, values).unwrap();
+            Network::from_tensors(vec![tensor], vec![0]).unwrap()
+        };
+        let (input, output) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+        let mapping = |internal_index: &DynIndex| {
+            let mapping = IndexMapping {
+                true_index: site.clone(),
+                internal_index: internal_index.clone(),
+            };
+            [(0, mapping)].into()
+        };
+        let mpo = network(vec![input.clone(), output.clone()], &[1.0, 0.0, 0.0, 1.0]);
+        let operator = LinearOperator::new(mpo, mapping(&input), mapping(&output)).unwrap();
+        let state = |values: [f64; 2]| network(vec![site.clone()], &values);
+        let (x, y) = (state([1.0, 0.3]), state([-0.999, -0.3]));
+        let src = SrcOptions::adaptive(1.0e-6, 4);
+        apply_sum(&operator, &[&x, &y], options(src, 4, 0))
+    }
+    let sum = check(|x| x).unwrap().to_dense().unwrap();
+    let values = sum.to_vec::<f64>().unwrap();
+    assert!((values[0] - 1.0e-3).abs() < 1.0e-15 && values[1] == 0.0);
+    let refused = cancelled(check(|x| x as f32));
+    assert!(refused.rounding_error > refused.tolerance);
+}
