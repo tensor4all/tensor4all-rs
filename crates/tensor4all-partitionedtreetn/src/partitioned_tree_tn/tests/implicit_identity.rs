@@ -719,6 +719,22 @@ fn documented_refusals_return_typed_error() {
         imp.patch_distances_on_lanes(&imp, &mut lanes),
         Err(PartitionedTreeTNError::ImplicitIdentityUnsupported { .. })
     ));
+    for keys in [KeySet::Identical, KeySet::Union] {
+        assert!(matches!(
+            patch_distances_borrowed(imp.iter(), imp.iter(), keys),
+            Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "patch_distances_borrowed",
+                ..
+            })
+        ));
+        assert!(matches!(
+            patch_distances_borrowed_on_lanes(imp.iter(), imp.iter(), keys, &mut lanes),
+            Err(PartitionedTreeTNError::ImplicitIdentityUnsupported {
+                operation: "patch_distances_borrowed_on_lanes",
+                ..
+            })
+        ));
+    }
     let pts = [0usize, 0];
     let shape = [2usize, 1];
     let arr = tensor4all_core::ColMajorArrayRef::new(&pts, &shape).unwrap();

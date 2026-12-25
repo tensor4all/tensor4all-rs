@@ -49,6 +49,7 @@ mod merge_refine_unsplit;
 mod operator_state_network;
 mod output_region_contract;
 mod partitioned_tree_tn;
+mod patch_distances_borrowed;
 mod patch_order_determinism;
 mod patching;
 mod project_first_add;

@@ -12,9 +12,11 @@ use tensor4all_core::{
     conj_on_session, contract_pair_on_session, dense_values_on_session, AnyScalar, IdxTensor,
     PairwiseContractionOptions, TensorElement, TensorVectorSpace,
 };
-use tensor4all_treetn::{SumEngine, TreeTN, TreeTNOperationError};
+use tensor4all_treetn::{TreeTN, TreeTNOperationError};
 
 use super::lanes_map::run_in_lanes_lpt;
+use super::lanes_patch_distances::patch_pair_distances_on_lanes;
+use super::patch_distances::{pair_patches, KeySet};
 use super::{
     ensure_covered, ensure_no_derived_regions, ensure_refinement_within, ensure_union_disjoint,
     nonempty_templates, PartitionedTreeTN, AUTOMATIC_REFINEMENT_LIMIT,
@@ -543,68 +545,9 @@ where
         self.ensure_no_implicit_identity("patch_distances_on_lanes")?;
         other.ensure_no_implicit_identity("patch_distances_on_lanes")?;
 
-        let first_left_only = self
-            .iter()
-            .find(|(projector, _)| !other.contains(projector));
-        let first_right_only = other
-            .iter()
-            .find(|(projector, _)| !self.contains(projector));
-        match (first_left_only, first_right_only) {
-            (Some((left_proj, left_patch)), Some((right_proj, right_patch))) => {
-                let first = if left_patch.patch_order_key() <= right_patch.patch_order_key() {
-                    left_proj.clone()
-                } else {
-                    right_proj.clone()
-                };
-                return Err(PartitionedTreeTNError::LayoutMismatch { projector: first });
-            }
-            (Some((left_proj, _)), None) => {
-                return Err(PartitionedTreeTNError::LayoutMismatch {
-                    projector: left_proj.clone(),
-                });
-            }
-            (None, Some((right_proj, _))) => {
-                return Err(PartitionedTreeTNError::LayoutMismatch {
-                    projector: right_proj.clone(),
-                });
-            }
-            (None, None) => {}
-        }
-
-        let mut pairs = Vec::with_capacity(self.len());
-        for (projector, left_patch) in self.iter() {
-            let right_patch =
-                other
-                    .get(projector)
-                    .ok_or_else(|| PartitionedTreeTNError::LayoutMismatch {
-                        projector: projector.clone(),
-                    })?;
-            ensure_same_tree_structure(left_patch.data(), right_patch.data())?;
-            ensure_same_dtype(left_patch.scalar_kind()?, right_patch.scalar_kind()?)?;
-            pairs.push((projector, left_patch, right_patch));
-        }
-
-        let results = run_in_lanes_lpt(
-            lanes,
-            pairs,
-            |(_, left_patch, right_patch)| {
-                WorkCost::of_subdomain(left_patch).add(WorkCost::of_subdomain(right_patch))
-            },
-            |(projector, left_patch, right_patch), session| {
-                let neg_right = right_patch
-                    .data()
-                    .scale_on_session(AnyScalar::new_real(-1.0), session)?;
-                let mut diff = TreeTN::exact_sum_on_session(
-                    &[left_patch.data(), &neg_right],
-                    SumEngine::Binary,
-                    session,
-                )?
-                .network;
-                let distance = diff.norm_on_session(session)?;
-                Ok((projector.clone(), distance))
-            },
-        )?;
-        results.into_iter().collect()
+        let left: Vec<_> = self.iter().collect();
+        let right: Vec<_> = other.iter().collect();
+        patch_pair_distances_on_lanes(pair_patches(&left, &right, KeySet::Identical)?, lanes)
     }
 
     /// Compute the exact inner product `⟨self, other⟩ = Σ conj(self)_i * other_i`
