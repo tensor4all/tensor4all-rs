@@ -5259,6 +5259,18 @@ impl IdxTensor {
         let other_inner = other.try_materialized_inner()?;
         let self_dtype = self_inner.dtype();
         let other_dtype = other_inner.dtype();
+        // Small independent products must not wait for the engine that their
+        // runtime shares between threads (#1906).
+        let on_host = Self::common_eager_dtype(&[self_dtype, other_dtype])
+            .ok()
+            .and_then(|target| vector_ops::dense_outer_payload(self_inner, other_inner, target));
+        if let Some(result) = on_host {
+            return Self::from_inner_with_axis_classes(
+                result_indices,
+                result?,
+                result_axis_classes,
+            );
+        }
         // Mixed dtypes are promoted inside the operands' own runtimes so the
         // caller's execution context and AD metadata survive; the promoted
         // pair then runs the same eager einsum as the same-dtype path.
@@ -5572,12 +5584,26 @@ impl IdxTensor {
 
     /// Scalar multiplication.
     ///
-    /// Multiplies every element by `scalar`.
+    /// Multiplies every element by `scalar`. The result keeps the width of the
+    /// tensor's dtype and becomes complex when `scalar` is complex.
+    ///
+    /// A result of up to 512 KiB from a dense, contiguous host tensor and a
+    /// scalar, both without gradient tracking, is computed on the calling
+    /// thread. With the `global-defaults` feature this holds for any size when
+    /// the result has the tensor's dtype. Any other scaling runs on the engine
+    /// that the tensor's runtime shares between threads, so such calls from
+    /// several threads wait for each other.
     ///
     /// # Errors
     /// Returns [`IdxTensorError`] when the storage cannot be materialized, when
     /// `scalar` cannot be converted to a tensor of the element type, or when
     /// the backend scaling fails.
+    ///
+    /// Returns [`IdxTensorError::EngineEntry`] when the scaling needs the engine
+    /// and cannot enter it, because the calling thread already holds it or
+    /// because the context that owns the tensor is gone. A result computed on
+    /// the calling thread succeeds in both cases, so code that works for small
+    /// tensors can fail with this error once they grow.
     ///
     /// # Examples
     ///
@@ -5588,6 +5614,10 @@ impl IdxTensor {
     /// let t = IdxTensor::from_dense(vec![i], vec![1.0, 2.0, 3.0]).unwrap();
     /// let scaled = t.scale(AnyScalar::new_real(2.0)).unwrap();
     /// assert_eq!(scaled.to_vec::<f64>().unwrap(), vec![2.0, 4.0, 6.0]);
+    ///
+    /// let rotated = t.scale(AnyScalar::new_complex(0.0, 1.0)).unwrap();
+    /// assert!(rotated.is_complex());
+    /// assert_eq!(rotated.sum().unwrap().imag(), 6.0);
     /// ```
     pub fn scale(&self, scalar: AnyScalar) -> std::result::Result<Self, IdxTensorError> {
         if let Some(result) = self.try_dense_scale(&scalar) {
