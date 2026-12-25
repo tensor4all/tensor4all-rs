@@ -764,18 +764,19 @@ fn orthogonalize_cgs2_typed<T: BlockScalar>(
     Some(Ok((residual, scalars)))
 }
 
-fn orthogonalize_cgs2_complex_typed<T: BlockScalar>(
-    base: &IdxTensor,
-    basis: &[&IdxTensor],
-) -> Option<std::result::Result<(IdxTensor, Vec<Complex64>), IdxTensorError>> {
-    let (self_slice, basis_slices) = collect_dense_slices::<T>(base, basis, true)?;
-    let mut out = self_slice.to_vec();
+/// Two in-place CGS passes for the next vector of a Hermitian Krylov space, the
+/// first one over the last two basis vectors only. Returns `None` near a
+/// breakdown, where modified Gram-Schmidt is needed.
+fn hermitian_cgs2_in_place<T: BlockScalar>(
+    out: &mut [T],
+    basis: &[&[T]],
+) -> Option<Vec<Complex64>> {
     let mut projections = vec![Complex64::zero(); basis.len()];
     // Project out `basis[start..]`, widening to `Complex64` before summing the
     // passes, and return the norm of the projections of this pass.
     let mut project = |out: &mut [T], start: usize| -> Option<f64> {
-        let correction = inner_products_tiled(&basis_slices[start..], out);
-        axpy_many_in_place_tiled::<T, true>(out, &basis_slices[start..], &correction);
+        let correction = inner_products_tiled(&basis[start..], out);
+        axpy_many_in_place_tiled::<T, true>(out, &basis[start..], &correction);
         for (sum, &value) in projections[start..].iter_mut().zip(&correction) {
             *sum += value.to_complex64();
         }
@@ -785,28 +786,54 @@ fn orthogonalize_cgs2_complex_typed<T: BlockScalar>(
     // vectors of a Hermitian Krylov basis. A first pass over these two thus
     // does the work of a full one. If the operand has other components after
     // all, the correction of the full pass is not small and one more follows.
-    let first_norm = project(&mut out, basis.len().saturating_sub(2))?;
+    let first_norm = project(out, basis.len().saturating_sub(2))?;
     let sqrt_eps = T::sqrt_epsilon();
-    let mut accurate = false;
     for _ in 0..2 {
-        let correction_norm = project(&mut out, 0)?;
-        let residual_norm = plain_norm(&out)?;
+        let correction_norm = project(out, 0)?;
+        let residual_norm = plain_norm(out)?;
         // Numerical reliability guard: decline when cancellation reduces the
         // residual norm below `sqrt(eps)` of the projection scale, or when the
         // last pass had to remove a correction larger than `sqrt(eps)` times
-        // the final residual norm. In those near-breakdown regimes the solver
-        // runs the exact two-pass MGS2 fallback, preserving stopping and
-        // breakdown decisions for real/complex and f32/f64 inputs.
+        // the final residual norm.
         if residual_norm <= sqrt_eps * first_norm.max(correction_norm) {
             return None;
         }
-        accurate = correction_norm <= sqrt_eps * residual_norm;
-        if accurate {
-            break;
+        if correction_norm <= sqrt_eps * residual_norm {
+            return Some(projections);
         }
     }
+    None
+}
+
+/// Two in-place passes of modified Gram-Schmidt, the arithmetic of the generic
+/// fallback of the Hermitian Krylov solvers without its temporaries.
+fn mgs2_in_place<T: BlockScalar>(out: &mut [T], basis: &[&[T]]) -> Vec<Complex64> {
+    let mut projections = vec![Complex64::zero(); basis.len()];
+    for _ in 0..2 {
+        for (sum, vector) in projections.iter_mut().zip(basis) {
+            let projection = dot_conj_single(vector, out);
+            axpy_many_in_place_tiled::<T, true>(out, &[*vector], &[projection]);
+            *sum += projection.to_complex64();
+        }
+    }
+    projections
+}
+
+fn orthogonalize_cgs2_complex_typed<T: BlockScalar>(
+    base: &IdxTensor,
+    basis: &[&IdxTensor],
+) -> Option<std::result::Result<(IdxTensor, Vec<Complex64>), IdxTensorError>> {
+    let (self_slice, basis_slices) = collect_dense_slices::<T>(base, basis, true)?;
+    let mut out = self_slice.to_vec();
+    let projections = match hermitian_cgs2_in_place(&mut out, &basis_slices) {
+        Some(projections) => projections,
+        None => {
+            out.copy_from_slice(self_slice);
+            mgs2_in_place(&mut out, &basis_slices)
+        }
+    };
     let finite = |sum: &Complex64| sum.re.is_finite() && sum.im.is_finite();
-    if !accurate || !projections.iter().all(finite) {
+    if !projections.iter().all(finite) || !slice_all_finite(&out) {
         return None;
     }
     let residual = match base.publish_vector(base.indices.clone(), out) {
@@ -1021,7 +1048,8 @@ impl IdxTensor {
     }
 
     /// Attempt in-place CGS2 orthogonalization for Hermitian Krylov solvers,
-    /// with a first pass over the last two basis vectors only. Returns
+    /// with a first pass over the last two basis vectors only, and in-place
+    /// MGS2 near a breakdown, where CGS2 is less accurate. Returns
     /// `Ok(None)` when operands do not qualify for the dense host-contiguous
     /// fast path so the solver falls back to two-pass MGS2.
     ///

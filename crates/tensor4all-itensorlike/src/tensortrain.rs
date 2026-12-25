@@ -792,61 +792,6 @@ impl TensorTrain {
             })
     }
 
-    /// Get a mutable reference to the tensor at the given site.
-    ///
-    /// Mutating a tensor through this accessor invalidates the recorded
-    /// canonical form: the train's form and the underlying gauge state are
-    /// cleared, because the new tensor need not be the isometry the recorded
-    /// directions assume. A later non-forced [`Self::orthogonalize`] therefore
-    /// sweeps every bond again instead of moving along the path only.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TensorTrainError::SiteOutOfBounds`] when `site >= self.len()`,
-    /// and [`TensorTrainError::InvalidStructure`] when the mapped node has no
-    /// tensor.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use tensor4all_core::{DynId, Index, IdxTensor};
-    /// use tensor4all_itensorlike::TensorTrain;
-    ///
-    /// let s0 = Index::new_with_size(DynId(0), 2);
-    /// let link = Index::new_with_size(DynId(1), 3);
-    /// let s1 = Index::new_with_size(DynId(2), 2);
-    /// let t0 = IdxTensor::from_dense(vec![s0.clone(), link.clone()], vec![1.0; 6]).unwrap();
-    /// let t1 = IdxTensor::from_dense(vec![link, s1], vec![2.0; 6]).unwrap();
-    /// let mut tt = TensorTrain::new(vec![t0, t1]).unwrap();
-    ///
-    /// assert_eq!(tt.tensor_mut(0).unwrap().indices()[0], s0);
-    /// assert!(tt.tensor_mut(2).is_err());
-    /// ```
-    #[inline]
-    pub fn tensor_mut(&mut self, site: usize) -> Result<&mut IdxTensor> {
-        if site >= self.len() {
-            return Err(TensorTrainError::SiteOutOfBounds {
-                site,
-                length: self.len(),
-            });
-        }
-        let length = self.len();
-        let node_idx = self
-            .treetn
-            .node_index(&site)
-            .ok_or(TensorTrainError::SiteOutOfBounds { site, length })?;
-        let tensor =
-            self.treetn
-                .tensor_mut(node_idx)
-                .ok_or_else(|| TensorTrainError::InvalidStructure {
-                    message: format!("missing tensor storage for site {site}"),
-                })?;
-        // `TreeTN::tensor_mut` cleared the recorded gauge; the train's own form
-        // claim goes with it.
-        self.canonical_form = None;
-        Ok(tensor)
-    }
-
     /// Get a reference to all tensors.
     #[inline]
     pub fn tensors(&self) -> Vec<&IdxTensor> {
@@ -856,66 +801,6 @@ impl TensorTrain {
                 self.treetn.tensor(node_idx)
             })
             .collect()
-    }
-
-    /// Get a mutable reference to all tensors.
-    ///
-    /// Mutating a tensor through this accessor invalidates the recorded
-    /// canonical form: the train's form and the underlying gauge state are
-    /// cleared, because a new tensor need not be the isometry the recorded
-    /// directions assume. A later non-forced [`Self::orthogonalize`] therefore
-    /// sweeps every bond again instead of moving along the path only.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TensorTrainError::SiteOutOfBounds`] when a site in `0..len`
-    /// has no mapped node, and [`TensorTrainError::InvalidStructure`] when a
-    /// mapped node has no tensor.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use tensor4all_core::{DynId, Index, IdxTensor};
-    /// use tensor4all_itensorlike::TensorTrain;
-    ///
-    /// let s0 = Index::new_with_size(DynId(0), 2);
-    /// let link = Index::new_with_size(DynId(1), 3);
-    /// let s1 = Index::new_with_size(DynId(2), 2);
-    /// let t0 = IdxTensor::from_dense(vec![s0, link.clone()], vec![1.0; 6]).unwrap();
-    /// let t1 = IdxTensor::from_dense(vec![link, s1], vec![2.0; 6]).unwrap();
-    /// let mut tt = TensorTrain::new(vec![t0, t1]).unwrap();
-    ///
-    /// let tensors = tt.tensors_mut().unwrap();
-    /// assert_eq!(tensors.len(), 2);
-    /// assert_eq!(tensors[0].indices().len(), 2);
-    /// assert_eq!(tensors[1].indices().len(), 2);
-    /// ```
-    #[inline]
-    pub fn tensors_mut(&mut self) -> Result<Vec<&mut IdxTensor>> {
-        self.canonical_form = None;
-        let length = self.len();
-        let node_indices: Vec<_> = (0..length)
-            .map(|site| {
-                self.treetn
-                    .node_index(&site)
-                    .ok_or(TensorTrainError::SiteOutOfBounds { site, length })
-            })
-            .collect::<Result<_>>()?;
-        let mut tensor_ptrs = Vec::with_capacity(node_indices.len());
-        for (site, node_idx) in node_indices.into_iter().enumerate() {
-            let tensor = self.treetn.tensor_mut(node_idx).ok_or_else(|| {
-                TensorTrainError::InvalidStructure {
-                    message: format!("missing tensor storage for site {site}"),
-                }
-            })?;
-            tensor_ptrs.push(tensor as *mut IdxTensor);
-        }
-
-        // SAFETY: TensorTrain site names are unique, so each site resolves to a
-        // distinct TreeTN node. We collect at most one pointer per node and do
-        // not mutate the network structure before converting those pointers back
-        // into mutable references.
-        Ok(unsafe { tensor_ptrs.into_iter().map(|tensor| &mut *tensor).collect() })
     }
 
     /// Get the link index between sites `i` and `i+1`.
@@ -1183,7 +1068,10 @@ impl TensorTrain {
 
     /// Replace the tensor at the given site.
     ///
-    /// This invalidates orthogonality tracking.
+    /// The tensors of a train are immutable: build the new tensor from
+    /// [`Self::tensor`] and put it in place here. This invalidates orthogonality
+    /// tracking and the recorded canonical form, because the new tensor need not
+    /// be the isometry they assume.
     ///
     /// # Errors
     ///
@@ -1211,6 +1099,7 @@ impl TensorTrain {
     pub fn set_tensor(&mut self, site: usize, tensor: IdxTensor) -> Result<()> {
         self.set_tensor_raw(site, tensor)?;
         // Invalidate orthogonality
+        self.canonical_form = None;
         self.treetn
             .set_canonical_region(Vec::<usize>::new())
             .map_err(|source| {
@@ -2479,14 +2368,11 @@ impl TensorContractionLike for TensorTrain {
     // ========================================================================
 
     fn conj(&self) -> Self {
-        let mut result = self.clone();
-        if let Ok(tensors) = result.tensors_mut() {
-            for tensor in tensors {
-                let conjugated = tensor.conj();
-                *tensor = conjugated;
-            }
+        // Conjugation keeps an isometry one, so the recorded form stays valid.
+        Self {
+            treetn: self.treetn.conj(),
+            canonical_form: self.canonical_form,
         }
-        result
     }
 
     fn contract(_tensors: &[&Self]) -> std::result::Result<Self, Self::Error> {

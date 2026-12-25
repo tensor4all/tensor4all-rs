@@ -49,6 +49,7 @@ mod src_context_seam;
 mod src_error_check;
 mod src_one_sided_outputs;
 mod src_stopping;
+mod src_sum;
 mod swap_test;
 mod tdvp;
 mod tensor_like;

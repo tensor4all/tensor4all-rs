@@ -129,14 +129,20 @@ pub enum LinearOperatorIndexApplyError {
     /// [`SrcErrorCheck`](crate::contraction::SrcErrorCheck).
     #[error("failed to apply rebound linear operator: {0}")]
     SrcErrorAboveLimit(#[from] SrcErrorAboveLimit),
+    /// The terms of a sum cancel below the requested tolerance.
+    #[error("failed to apply rebound linear operator: {0}")]
+    SrcSumBelowRounding(#[from] SrcSumBelowRounding),
 }
 
 impl LinearOperatorIndexApplyError {
-    /// Wrap a failed application, keeping the payload of the SRC error check.
+    /// Wrap a failed application, keeping the payload of a refused SRC result.
     pub(crate) fn from_application(error: TreeTNOperationError) -> Self {
         match error {
             TreeTNOperationError::SrcErrorAboveLimit { payload, .. } => {
                 Self::SrcErrorAboveLimit(payload)
+            }
+            TreeTNOperationError::SrcSumBelowRounding { payload, .. } => {
+                Self::SrcSumBelowRounding(payload)
             }
             error => Self::ApplyFailed {
                 message: format_anyhow_error(anyhow::Error::new(error)),
@@ -179,6 +185,42 @@ pub struct SrcErrorAboveLimit {
     pub image_norm: f64,
     /// `||Y||`.
     pub result_norm: f64,
+}
+
+/// An SRC sum `sum_p A X_p` whose terms cancel so much that rounding errors
+/// exceed the requested tolerance.
+///
+/// The smallest relative tolerance this sum can reach is about
+/// `rounding_error / sum_norm`. To accept the sum, raise `rtol` to that value,
+/// or set `atol` to at least `rounding_error`.
+///
+/// # Examples
+/// ```
+/// use tensor4all_treetn::SrcSumBelowRounding;
+///
+/// let error = SrcSumBelowRounding {
+///     term_norm: 2.0,
+///     sum_norm: 1.0e-12,
+///     rounding_error: 1.0e-13,
+///     tolerance: 1.0e-20,
+/// };
+/// assert!(error.to_string().contains("rounding error 1e-13 is above the tolerance 1e-20"));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Error)]
+#[error(
+    "the terms of the SRC sum cancel: rounding error {rounding_error:e} is above the tolerance \
+     {tolerance:e} (norms of the terms {term_norm:e}, norm of the sum {sum_norm:e}); use a larger \
+     rtol, or an atol of at least the rounding error"
+)]
+pub struct SrcSumBelowRounding {
+    /// Estimated sum of the norms of the images, `sum_p ||A X_p||`.
+    pub term_norm: f64,
+    /// Norm of the result.
+    pub sum_norm: f64,
+    /// Estimated rounding error of the sum.
+    pub rounding_error: f64,
+    /// `atol + rtol * sum_norm`.
+    pub tolerance: f64,
 }
 
 /// Error returned by [`apply_linear_operator_certified`](crate::apply_linear_operator_certified)
@@ -420,6 +462,7 @@ mod tests;
 ///   above the error the truncation allows. One probe can overestimate, so a
 ///   rerun with another seed tells a real failure from an unlucky probe.
 /// - [`Self::SrcErrorAboveLimit`]: see [`SrcErrorAboveLimit`].
+/// - [`Self::SrcSumBelowRounding`]: see [`SrcSumBelowRounding`].
 /// - [`Self::Operation`]: the wrapped source chain identifies the failing stage.
 #[derive(Debug, thiserror::Error)]
 pub enum TreeTNOperationError {
@@ -513,6 +556,19 @@ pub enum TreeTNOperationError {
         /// Rendered `anyhow` context layers, each followed by `": "`.
         context: String,
     },
+    /// The terms of an SRC sum cancel below the requested tolerance.
+    ///
+    /// The payload names the accuracy that is reachable and is available
+    /// through `Error::source`. `context` works as for
+    /// [`Self::ScalarKindMismatch`].
+    #[error("{context}{payload}")]
+    SrcSumBelowRounding {
+        /// The norms, the rounding error and the tolerance.
+        #[source]
+        payload: SrcSumBelowRounding,
+        /// Rendered `anyhow` context layers, each followed by `": "`.
+        context: String,
+    },
     /// An underlying tensor, storage, or backend operation failed, or an
     /// internal invariant was violated.
     #[error("TreeTN operation failed: {source}")]
@@ -591,6 +647,13 @@ impl TreeTNOperationError {
                 payload,
                 context: format!("{context}: {outer}"),
             },
+            Self::SrcSumBelowRounding {
+                payload,
+                context: outer,
+            } => Self::SrcSumBelowRounding {
+                payload,
+                context: format!("{context}: {outer}"),
+            },
         }
     }
 }
@@ -619,6 +682,10 @@ enum Class {
     },
     SrcErrorAboveLimit {
         payload: SrcErrorAboveLimit,
+        context: String,
+    },
+    SrcSumBelowRounding {
+        payload: SrcSumBelowRounding,
         context: String,
     },
 }
@@ -654,14 +721,21 @@ impl Class {
                     context: context.clone(),
                 }
             }
+            TreeTNOperationError::SrcSumBelowRounding { payload, context } => {
+                Self::SrcSumBelowRounding {
+                    payload: *payload,
+                    context: context.clone(),
+                }
+            }
         }
     }
 
     /// The variant around `source`. `ScalarKindMismatch`, `InvalidCandidates`,
-    /// `FitResidualCheckFailed` and `SrcErrorAboveLimit` have no chain to hold
-    /// it, so each keeps the failure's own payload and context unchanged: the
-    /// links above it may be wrappers that already render the failure, and
-    /// prefixing their text would repeat it on every crossing.
+    /// `FitResidualCheckFailed`, `SrcErrorAboveLimit` and `SrcSumBelowRounding`
+    /// have no chain to hold it, so each keeps the failure's own payload and
+    /// context unchanged: the links above it may be wrappers that already
+    /// render the failure, and prefixing their text would repeat it on every
+    /// crossing.
     fn into_error(self, source: anyhow::Error) -> TreeTNOperationError {
         match self {
             Self::InvalidConfiguration => TreeTNOperationError::InvalidConfiguration { source },
@@ -679,6 +753,9 @@ impl Class {
             }
             Self::SrcErrorAboveLimit { payload, context } => {
                 TreeTNOperationError::SrcErrorAboveLimit { payload, context }
+            }
+            Self::SrcSumBelowRounding { payload, context } => {
+                TreeTNOperationError::SrcSumBelowRounding { payload, context }
             }
         }
     }
@@ -711,6 +788,15 @@ impl From<SrcErrorAboveLimit> for TreeTNOperationError {
     }
 }
 
+impl From<SrcSumBelowRounding> for TreeTNOperationError {
+    fn from(payload: SrcSumBelowRounding) -> Self {
+        Self::SrcSumBelowRounding {
+            payload,
+            context: String::new(),
+        }
+    }
+}
+
 impl From<anyhow::Error> for TreeTNOperationError {
     /// Internal `?` conversions land in the catch-all variant with their chain
     /// intact. An error that carries a classified variant keeps that variant.
@@ -718,10 +804,11 @@ impl From<anyhow::Error> for TreeTNOperationError {
     /// recorded as the message they render (a typed context cannot be recovered
     /// from `anyhow`). When a typed context or a foreign wrapper sits between,
     /// the variant holds the received chain unchanged, except
-    /// `ScalarKindMismatch`, `InvalidCandidates`, `FitResidualCheckFailed` and
-    /// `SrcErrorAboveLimit`, which have no chain: each keeps its own payload and
-    /// context, and the links above it are dropped rather than re-rendered,
-    /// because a wrapper may already render the failure.
+    /// `ScalarKindMismatch`, `InvalidCandidates`, `FitResidualCheckFailed`,
+    /// `SrcErrorAboveLimit` and `SrcSumBelowRounding`, which have no chain: each
+    /// keeps its own payload and context, and the links above it are dropped
+    /// rather than re-rendered, because a wrapper may already render the
+    /// failure.
     ///
     /// The classification is taken from the first `TreeTNOperationError` in the
     /// source chain (the failure), never from a typed context above it:

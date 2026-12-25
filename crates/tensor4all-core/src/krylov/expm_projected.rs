@@ -49,6 +49,8 @@
 //!   entries add without cancellation for a real exponent. For a stiff step the
 //!   spectral formula is used; its noise tends to enlarge the estimate.
 
+use std::cell::OnceCell;
+
 use num_complex::Complex64;
 use tensor4all_tensorbackend::{HermitianEigenError, Matrix};
 
@@ -85,7 +87,10 @@ const MAX_PANELS: usize = 4096;
 /// Spectral form of `T`, from which `exp(s z T) e_1` is cheap for every `s`.
 pub(super) struct ProjectedExponential<'a> {
     eigenvalues: Vec<f64>,
-    eigenvectors: Matrix<f64>,
+    /// First and last row of the eigenvector matrix.
+    ends: Vec<Vec<f64>>,
+    /// Eigenvalues and all rows, computed for the first accepted step.
+    full: OnceCell<(Vec<f64>, Vec<Vec<f64>>)>,
     diagonal: &'a [f64],
     subdiagonal: &'a [f64],
 }
@@ -94,8 +99,8 @@ pub(super) struct ProjectedExponential<'a> {
 /// row `col`, and return `T[col, col]` and, unless `col` is zero,
 /// `T[col, col - 1]`.
 ///
-/// `column` holds the projections of `A v_col` onto the first `col + 1` basis
-/// vectors and `previous_residual` the norm `T[col, col - 1]` found one step
+/// `column`, which must not be empty, holds the projections of `A v_col` onto
+/// the first `col + 1` basis vectors and `previous_residual` the norm `T[col, col - 1]` found one step
 /// earlier. The rest of row `col` vanishes by construction, so entries of
 /// `column` further from the diagonal must vanish as well.
 pub(super) fn tridiagonal_entries(
@@ -155,6 +160,39 @@ impl<'a> ProjectedExponential<'a> {
         diagonal: &'a [f64],
         subdiagonal: &'a [f64],
     ) -> Result<Self, HermitianEigenError> {
+        let (eigenvalues, ends) =
+            Self::eigen_rows(diagonal, subdiagonal, &[0, diagonal.len() - 1])?;
+        Ok(Self {
+            eigenvalues,
+            ends,
+            full: OnceCell::new(),
+            diagonal,
+            subdiagonal,
+        })
+    }
+
+    /// Eigenvalues of `T` and the given rows of its eigenvector matrix.
+    fn eigen_rows(
+        diagonal: &[f64],
+        subdiagonal: &[f64],
+        rows: &[usize],
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), HermitianEigenError> {
+        if let Some(eigen) = tridiagonal_eigen_rows(diagonal, subdiagonal, rows) {
+            return Ok(eigen);
+        }
+        let (values, vectors) = Self::decompose(diagonal, subdiagonal)?;
+        let row = |&row: &usize| (0..values.len()).map(|col| vectors[[row, col]]).collect();
+        let rows = rows.iter().map(row).collect();
+        Ok((values, rows))
+    }
+
+    /// Full decomposition by the backend, for matrices on which the QL method
+    /// fails. For a nonfinite matrix the backend returns an error or nonfinite
+    /// values, and the step search accepts no step with the latter.
+    fn decompose(
+        diagonal: &[f64],
+        subdiagonal: &[f64],
+    ) -> Result<(Vec<f64>, Matrix<f64>), HermitianEigenError> {
         let dim = diagonal.len();
         let mut matrix = Matrix::zeros(dim, dim);
         for (row, &value) in diagonal.iter().enumerate() {
@@ -165,24 +203,29 @@ impl<'a> ProjectedExponential<'a> {
             matrix[[col, col + 1]] = value;
         }
         let decomposition = hermitian_eigendecomposition(&matrix, 0.0)?;
-        Ok(Self {
-            eigenvalues: decomposition.eigenvalues,
-            eigenvectors: decomposition.eigenvectors,
-            diagonal,
-            subdiagonal,
-        })
+        Ok((decomposition.eigenvalues, decomposition.eigenvectors))
     }
 
     /// `exp(exponent * T) e_1`. Entries are not finite when it overflows.
-    pub(super) fn first_column(&self, exponent: Complex64) -> Vec<Complex64> {
-        let mut column = vec![Complex64::new(0.0, 0.0); self.eigenvalues.len()];
-        for (col, &eigenvalue) in self.eigenvalues.iter().enumerate() {
-            let weight = (exponent * eigenvalue).exp() * self.eigenvectors[[0, col]];
-            for (row, value) in column.iter_mut().enumerate() {
-                *value += weight * self.eigenvectors[[row, col]];
+    pub(super) fn first_column(
+        &self,
+        exponent: Complex64,
+    ) -> Result<Vec<Complex64>, HermitianEigenError> {
+        let (values, rows) = match self.full.get() {
+            Some(full) => full,
+            None => {
+                let all: Vec<usize> = (0..self.diagonal.len()).collect();
+                let full = Self::eigen_rows(self.diagonal, self.subdiagonal, &all)?;
+                self.full.get_or_init(|| full)
             }
-        }
-        column
+        };
+        let weights: Vec<Complex64> = values
+            .iter()
+            .zip(&rows[0])
+            .map(|(&value, &first)| (exponent * value).exp() * first)
+            .collect();
+        let entry = |row: &Vec<f64>| weights.iter().zip(row).map(|(w, &x)| w * x).sum();
+        Ok(rows.iter().map(entry).collect())
     }
 
     /// Largest exponent `mu` of the estimate for the step `exp(exponent * A)`:
@@ -202,7 +245,7 @@ impl<'a> ProjectedExponential<'a> {
         residual_norm: f64,
         initial_norm: f64,
         allowed: f64,
-    ) -> Option<AcceptedStep> {
+    ) -> Result<Option<AcceptedStep>, HermitianEigenError> {
         let step = exponent * fraction;
         let limit = allowed * fraction;
         let error = if residual_norm == 0.0 {
@@ -211,22 +254,22 @@ impl<'a> ProjectedExponential<'a> {
             self.step_error(step, residual_norm, initial_norm, limit)
         };
         if error.is_nan() || error > limit {
-            return None;
+            return Ok(None);
         }
         // An overflowing exponential must not be accepted, not even in an
         // invariant subspace; a shorter step may still represent it.
-        let coefficients = self.first_column(step);
+        let coefficients = self.first_column(step)?;
         if !coefficients
             .iter()
             .all(|value| (value * initial_norm).is_finite())
         {
-            return None;
+            return Ok(None);
         }
-        Some(AcceptedStep {
+        Ok(Some(AcceptedStep {
             fraction,
             coefficients,
             error,
-        })
+        }))
     }
 
     /// The whole step `exponent`, if its error estimate is at most `allowed`.
@@ -237,7 +280,7 @@ impl<'a> ProjectedExponential<'a> {
         residual_norm: f64,
         initial_norm: f64,
         allowed: f64,
-    ) -> Option<AcceptedStep> {
+    ) -> Result<Option<AcceptedStep>, HermitianEigenError> {
         self.try_step(exponent, 1.0, residual_norm, initial_norm, allowed)
     }
 
@@ -252,10 +295,10 @@ impl<'a> ProjectedExponential<'a> {
         residual_norm: f64,
         initial_norm: f64,
         allowed: f64,
-    ) -> Option<AcceptedStep> {
+    ) -> Result<Option<AcceptedStep>, HermitianEigenError> {
         // Only an invariant subspace can meet a zero limit.
         if allowed == 0.0 && residual_norm > 0.0 {
-            return None;
+            return Ok(None);
         }
         let order = self.eigenvalues.len() as f64;
         let mut rejected = 1.0_f64;
@@ -263,10 +306,15 @@ impl<'a> ProjectedExponential<'a> {
         let mut candidate = 0.5_f64;
         for _ in 0..MAX_STEP_SEARCHES {
             let next =
-                match self.try_step(exponent, candidate, residual_norm, initial_norm, allowed) {
+                match self.try_step(exponent, candidate, residual_norm, initial_norm, allowed)? {
                     Some(step) => {
-                        let (lower, ratio) =
-                            (step.fraction, step.error / (allowed * step.fraction));
+                        let lower = step.fraction;
+                        // `allowed` may be zero in an invariant subspace.
+                        let ratio = if step.error == 0.0 {
+                            0.0
+                        } else {
+                            step.error / (allowed * lower)
+                        };
                         accepted = Some(step);
                         if ratio >= STEP_SEARCH_SLACK {
                             break;
@@ -295,7 +343,7 @@ impl<'a> ProjectedExponential<'a> {
             }
             candidate = next;
         }
-        accepted
+        Ok(accepted)
     }
 
     /// Estimate the error of the whole step `exp(exponent * A) * x`; see the
@@ -434,7 +482,6 @@ impl<'a> ProjectedExponential<'a> {
         limit: f64,
     ) -> f64 {
         // Every rate has a non-positive real part: no term can overflow.
-        let last = self.eigenvalues.len() - 1;
         let terms: Vec<(f64, Complex64)> = self
             .eigenvalues
             .iter()
@@ -442,10 +489,7 @@ impl<'a> ProjectedExponential<'a> {
             .map(|(col, &value)| {
                 let rate =
                     Complex64::new(exponent.re * value - growth, exponent.im * (value - center));
-                (
-                    self.eigenvectors[[last, col]] * self.eigenvectors[[0, col]],
-                    rate,
-                )
+                (self.ends[0][col] * self.ends[1][col], rate)
             })
             .collect();
         let damping = terms
@@ -477,6 +521,83 @@ impl<'a> ProjectedExponential<'a> {
         // |c_k(s)| <= exp(s growth) on the rest of the step.
         sum + end
     }
+}
+
+/// Eigenvalues of a symmetric tridiagonal matrix in ascending order, and the
+/// requested `rows` of its orthogonal eigenvector matrix, by the implicit QL
+/// method. The cost is `O(k^2)` for each row. `None` if an eigenvalue does not
+/// converge.
+fn tridiagonal_eigen_rows(
+    diagonal: &[f64],
+    subdiagonal: &[f64],
+    rows: &[usize],
+) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
+    let n = diagonal.len();
+    let mut d = diagonal.to_vec();
+    let mut e = subdiagonal.to_vec();
+    e.push(0.0);
+    // Column `col` of the eigenvector matrix, restricted to `rows`.
+    let count = rows.len();
+    let mut z = vec![0.0; count * n];
+    for (position, &row) in rows.iter().enumerate() {
+        z[position + count * row] = 1.0;
+    }
+    for l in 0..n {
+        for sweep in 0.. {
+            let m = (l..n - 1)
+                .find(|&m| e[m].abs() <= f64::EPSILON * d[m].abs() + f64::EPSILON * d[m + 1].abs())
+                .unwrap_or(n - 1);
+            if m == l {
+                break;
+            }
+            if sweep == 60 {
+                return None;
+            }
+            let g = (d[l + 1] - d[l]) / (2.0 * e[l]);
+            let root = g.hypot(1.0).copysign(g);
+            let mut g = d[m] - d[l] + e[l] / (g + root);
+            let (mut s, mut c, mut p) = (1.0, 1.0, 0.0);
+            let mut split = false;
+            for i in (l..m).rev() {
+                let f = s * e[i];
+                let b = c * e[i];
+                let r = f.hypot(g);
+                e[i + 1] = r;
+                if r == 0.0 {
+                    d[i + 1] -= p;
+                    e[m] = 0.0;
+                    split = true;
+                    break;
+                }
+                s = f / r;
+                c = g / r;
+                g = d[i + 1] - p;
+                let r = (d[i] - g) * s + 2.0 * c * b;
+                p = s * r;
+                d[i + 1] = g + p;
+                g = c * r - b;
+                let (low, high) = z[count * i..count * (i + 2)].split_at_mut(count);
+                for (low, high) in low.iter_mut().zip(high) {
+                    (*low, *high) = (c * *low - s * *high, s * *low + c * *high);
+                }
+            }
+            if !split {
+                d[l] -= p;
+                e[l] = g;
+                e[m] = 0.0;
+            }
+        }
+    }
+    if !d.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| d[a].total_cmp(&d[b]));
+    let row = |position: usize| order.iter().map(|&col| z[position + count * col]).collect();
+    Some((
+        order.iter().map(|&col| d[col]).collect(),
+        (0..count).map(row).collect(),
+    ))
 }
 
 /// Integrate `f` over `[start, end]` with the 8-point Gauss-Legendre rule.

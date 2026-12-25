@@ -134,15 +134,14 @@ impl<T: InterpolativeScalar> WirePatch<T> {
             .collect::<Result<Vec<_>>>()?;
         let (tree, site_indices) = TreeTN::from_chain_cores(cores)?;
         Ok(PatchOutcome {
-            patch: InterpolativePatch {
-                prefix: spec.prefix,
+            patch: Some(InterpolativePatch {
+                prefix: spec.prefix.clone(),
                 tree,
                 site_indices,
                 external_index: None,
                 error_estimate: self.error_estimate,
-            },
-            domain: spec.domain,
-            depth: spec.depth,
+            }),
+            spec,
         })
     }
 }
@@ -213,7 +212,8 @@ impl WireFailure {
     }
 }
 
-type WireOutcome<T> = std::result::Result<WirePatch<T>, WireFailure>;
+/// `None` is a box that must split, see [`PatchOutcome::patch`].
+type WireOutcome<T> = std::result::Result<Option<WirePatch<T>>, WireFailure>;
 
 /// Bitwise comparison avoids accepting different near-threshold configurations.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -414,7 +414,7 @@ where
                 let outcome = wire
                     .decode(&plan)
                     .and_then(|spec| patch_body(&plan, &evaluate, spec, engine))
-                    .and_then(|outcome| WirePatch::encode(outcome.patch))
+                    .and_then(|outcome| outcome.patch.map(WirePatch::encode).transpose())
                     .map_err(|error| WireFailure::new(rank, prefix, error));
                 // Keep numerical failures as data, preserving canonical failure selection.
                 Ok::<WireOutcome<T>, Infallible>(outcome)
@@ -448,10 +448,13 @@ fn decode_wave<T: InterpolativeScalar>(
         .zip(wave)
         .enumerate()
         .map(|(position, (outcome, spec))| {
-            outcome
-                .map_err(|error| error.into_error(position))?
-                .decode(spec, plan.num_bits, plan.site_dim)
-                .map_err(|e| fan_out(format!("root decode: {e}")))
+            match outcome.map_err(|error| error.into_error(position))? {
+                Some(patch) => patch
+                    .decode(spec, plan.num_bits, plan.site_dim)
+                    .map_err(|e| fan_out(format!("root decode: {e}"))),
+                None if spec.depth < plan.max_depth => Ok(PatchOutcome { spec, patch: None }),
+                None => Err(fan_out("root decode: split of a box at the depth limit")),
+            }
         })
         .collect()
 }
