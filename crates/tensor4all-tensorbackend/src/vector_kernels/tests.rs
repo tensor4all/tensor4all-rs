@@ -1,26 +1,44 @@
 use super::*;
+use num_complex::ComplexFloat;
+use num_traits::ToPrimitive;
 
-#[test]
-fn kernels_match_scalar_loops_at_every_remainder_length() {
-    let value = |i: usize, s: f64| Complex64::new((i as f64 + s).sin(), (i as f64 * s).cos());
+fn check<T: HostVectorScalar + ComplexFloat>(make: impl Fn(f64, f64) -> T, epsilon: f64) {
+    let column = |len: usize, s: f64| -> Vec<T> {
+        let entry = |i: usize| make((i as f64 + s).sin(), (i as f64 * s).cos());
+        (0..len).map(entry).collect()
+    };
+    let magnitude = |x: T| -> f64 { ToPrimitive::to_f64(&x.abs()).unwrap() };
+    let coefficient = make(0.4, -1.1);
     for len in (0..70).chain([1023, 1024]) {
-        let a: Vec<Complex64> = (0..len).map(|i| value(i, 0.3)).collect();
-        let b: Vec<Complex64> = (0..len).map(|i| value(i, 1.7)).collect();
-        let c = Complex64::new(0.4, -1.1);
-        let expected: Complex64 = a.iter().zip(&b).map(|(x, y)| x.conj() * y).sum();
-        assert!((Complex64::dot_conj(&a, &b) - expected).norm() < 1.0e-12);
+        let (a, b) = (column(len, 0.3), column(len, 1.7));
+        let expected = a
+            .iter()
+            .zip(&b)
+            .fold(T::zero(), |sum, (&x, &y)| sum + x.conj() * y);
+        let actual = T::dot_conj(&a, &b).unwrap();
+        assert!(magnitude(actual - expected) <= 8.0 * (len as f64 + 1.0) * epsilon);
+
         let mut y = b.clone();
-        Complex64::add_scaled(&mut y, c, &a);
+        T::add_scaled(&mut y, coefficient, &a).unwrap();
         for i in 0..len {
-            assert!((y[i] - (b[i] + c * a[i])).norm() < 1.0e-14);
-        }
-        let (re, im): (Vec<f64>, Vec<f64>) = a.iter().map(|z| (z.re, z.im)).unzip();
-        let expected: f64 = re.iter().zip(&im).map(|(x, y)| x * y).sum();
-        assert!((f64::dot_conj(&re, &im) - expected).abs() < 1.0e-12);
-        let mut y = im.clone();
-        f64::add_scaled(&mut y, c.re, &re);
-        for i in 0..len {
-            assert!((y[i] - (im[i] + c.re * re[i])).abs() < 1.0e-14);
+            let expected = b[i] + coefficient * a[i];
+            assert!(magnitude(y[i] - expected) <= 16.0 * epsilon);
         }
     }
+
+    let (long, short) = (column(3, 0.3), column(2, 1.7));
+    let mismatch = VectorLengthMismatch { left: 3, right: 2 };
+    assert_eq!(T::dot_conj(&long, &short).err(), Some(mismatch));
+    let mut y = long.clone();
+    assert_eq!(T::add_scaled(&mut y, coefficient, &short), Err(mismatch));
+    assert!(y == long);
+}
+
+#[test]
+fn kernels_match_scalar_loops_and_reject_different_lengths() {
+    let single = f64::from(f32::EPSILON);
+    check(|re, _| re as f32, single);
+    check(|re, _| re, f64::EPSILON);
+    check(|re, im| Complex32::new(re as f32, im as f32), single);
+    check(Complex64::new, f64::EPSILON);
 }

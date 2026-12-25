@@ -159,7 +159,7 @@ pub use tenferro_gpu::cuda::{CudaDeviceId, CudaEngine};
 #[cfg(feature = "explicit-context")]
 pub use tensor_element::TensorElement;
 
-pub use vector_kernels::HostVectorScalar;
+pub use vector_kernels::{HostVectorScalar, VectorLengthMismatch};
 
 /// Report a violated internal invariant that no public input can reach.
 ///

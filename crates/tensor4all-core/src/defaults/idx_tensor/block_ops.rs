@@ -8,6 +8,11 @@
 //! passes over borrowed host-contiguous payloads, reusing the dense admission,
 //! runtime-ownership, coefficient, and publication guards from `vector_ops`.
 //!
+//! `try_orthogonalize_cgs2_complex` promises no exact agreement with the
+//! per-vector operations. For vectors of at least `LIBRARY_KERNEL_MIN_LEN`
+//! elements it uses the library kernels of [`HostVectorScalar`] in the same
+//! tiles: the dot product, and the update for complex scalars.
+//!
 //! Any operand outside that fast path (tracked AD tensors/scalars, structured
 //! or diagonal storage, non-contiguous or device-resident payloads, permuted
 //! indices, duplicate indices, mismatched per-axis dimensions, mixed dtypes,
@@ -22,7 +27,9 @@ use num_complex::{Complex32, Complex64};
 use num_traits::Zero;
 use std::sync::Arc;
 use tenferro::DType;
-use tensor4all_tensorbackend::{HostVectorScalar, ScalarTensorElement, StorageScalar};
+use tensor4all_tensorbackend::{
+    HostVectorScalar, ScalarTensorElement, StorageScalar, VectorLengthMismatch,
+};
 
 /// Tile length (in elements) chosen so a single `Complex64` tile (16 KiB)
 /// remains resident in L1 data cache while sweeping across basis vectors.
@@ -781,33 +788,42 @@ fn orthogonalize_cgs2_typed<T: BlockScalar>(
 
 /// [`inner_products_tiled`] with the kernels of the dense library. Rounding may
 /// differ between processors, so only code that tolerates this may call it.
-fn library_inner_products<T: BlockScalar>(basis: &[&[T]], vector: &[T]) -> Vec<T> {
+fn library_inner_products<T: BlockScalar>(
+    basis: &[&[T]],
+    vector: &[T],
+) -> Result<Vec<T>, VectorLengthMismatch> {
     if vector.len() < LIBRARY_KERNEL_MIN_LEN {
-        return inner_products_tiled(basis, vector);
+        return Ok(inner_products_tiled(basis, vector));
     }
     let mut out = vec![T::zero(); basis.len()];
     for (tile, vector) in vector.chunks(BLOCK_TILE_LEN).enumerate() {
         let start = tile * BLOCK_TILE_LEN;
         for (sum, column) in out.iter_mut().zip(basis) {
-            let dot = T::dot_conj(&column[start..start + vector.len()], vector);
+            let dot = T::dot_conj(&column[start..start + vector.len()], vector)?;
             *sum = T::add_val(*sum, dot);
         }
     }
-    out
+    Ok(out)
 }
 
 /// `out -= sum_i coeffs[i] * basis[i]`, with the kernels of the dense library
 /// where they are faster. See [`library_inner_products`] for the rounding.
-fn library_subtract<T: BlockScalar>(out: &mut [T], basis: &[&[T]], coeffs: &[T]) {
+fn library_subtract<T: BlockScalar>(
+    out: &mut [T],
+    basis: &[&[T]],
+    coeffs: &[T],
+) -> Result<(), VectorLengthMismatch> {
     if T::FUSED_UPDATE || out.len() < LIBRARY_KERNEL_MIN_LEN {
-        return axpy_many_in_place_tiled::<T, true>(out, basis, coeffs);
+        axpy_many_in_place_tiled::<T, true>(out, basis, coeffs);
+        return Ok(());
     }
     for (tile, out) in out.chunks_mut(BLOCK_TILE_LEN).enumerate() {
         let start = tile * BLOCK_TILE_LEN;
         for (column, &coeff) in basis.iter().zip(coeffs) {
-            T::add_scaled(out, coeff.neg_val(), &column[start..start + out.len()]);
+            T::add_scaled(out, coeff.neg_val(), &column[start..start + out.len()])?;
         }
     }
+    Ok(())
 }
 
 /// Two in-place CGS passes for the next vector of a Hermitian Krylov space, the
@@ -816,39 +832,43 @@ fn library_subtract<T: BlockScalar>(out: &mut [T], basis: &[&[T]], coeffs: &[T])
 fn hermitian_cgs2_in_place<T: BlockScalar>(
     out: &mut [T],
     basis: &[&[T]],
-) -> Option<Vec<Complex64>> {
+) -> Result<Option<Vec<Complex64>>, VectorLengthMismatch> {
     let mut projections = vec![Complex64::zero(); basis.len()];
     // Project out `basis[start..]`, widening to `Complex64` before summing the
     // passes, and return the norm of the projections of this pass.
-    let mut project = |out: &mut [T], start: usize| -> Option<f64> {
-        let correction = library_inner_products(&basis[start..], out);
-        library_subtract(out, &basis[start..], &correction);
+    let mut project = |out: &mut [T], start: usize| -> Result<Option<f64>, VectorLengthMismatch> {
+        let correction = library_inner_products(&basis[start..], out)?;
+        library_subtract(out, &basis[start..], &correction)?;
         for (sum, &value) in projections[start..].iter_mut().zip(&correction) {
             *sum += value.to_complex64();
         }
-        slice_norm(&correction)
+        Ok(slice_norm(&correction))
     };
     // `A v_k` has only rounding-level components along all but the last two
     // vectors of a Hermitian Krylov basis. A first pass over these two thus
     // does the work of a full one. If the operand has other components after
     // all, the correction of the full pass is not small and one more follows.
-    let first_norm = project(out, basis.len().saturating_sub(2))?;
+    let Some(first_norm) = project(out, basis.len().saturating_sub(2))? else {
+        return Ok(None);
+    };
     let sqrt_eps = T::sqrt_epsilon();
     for _ in 0..2 {
-        let correction_norm = project(out, 0)?;
-        let residual_norm = plain_norm(out)?;
+        let (Some(correction_norm), Some(residual_norm)) = (project(out, 0)?, plain_norm(out))
+        else {
+            return Ok(None);
+        };
         // Numerical reliability guard: decline when cancellation reduces the
         // residual norm below `sqrt(eps)` of the projection scale, or when the
         // last pass had to remove a correction larger than `sqrt(eps)` times
         // the final residual norm.
         if residual_norm <= sqrt_eps * first_norm.max(correction_norm) {
-            return None;
+            return Ok(None);
         }
         if correction_norm <= sqrt_eps * residual_norm {
-            return Some(projections);
+            return Ok(Some(projections));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Two in-place passes of modified Gram-Schmidt, the arithmetic of the generic
@@ -872,10 +892,17 @@ fn orthogonalize_cgs2_complex_typed<T: BlockScalar>(
     let (self_slice, basis_slices) = collect_dense_slices::<T>(base, basis, true)?;
     let mut out = self_slice.to_vec();
     let projections = match hermitian_cgs2_in_place(&mut out, &basis_slices) {
-        Some(projections) => projections,
-        None => {
+        Ok(Some(projections)) => projections,
+        Ok(None) => {
             out.copy_from_slice(self_slice);
             mgs2_in_place(&mut out, &basis_slices)
+        }
+        Err(error) => {
+            return Some(Err(IdxTensorError::ShapeMismatch {
+                operation: "try_orthogonalize_cgs2_complex",
+                expected: format!("{} elements", error.left),
+                actual: format!("{} elements", error.right),
+            }))
         }
     };
     let finite = |sum: &Complex64| sum.re.is_finite() && sum.im.is_finite();

@@ -24,11 +24,14 @@ fn check<T: BlockScalar>(make: impl Fn(f64, f64) -> T, epsilon: f64) {
         };
 
         let coefficients = inner_products_tiled(&basis, &vector);
-        close(&library_inner_products(&basis, &vector), &coefficients);
+        close(
+            &library_inner_products(&basis, &vector).unwrap(),
+            &coefficients,
+        );
         let mut expected = vector.clone();
         axpy_many_in_place_tiled::<T, true>(&mut expected, &basis, &coefficients);
         let mut actual = vector.clone();
-        library_subtract(&mut actual, &basis, &coefficients);
+        library_subtract(&mut actual, &basis, &coefficients).unwrap();
         close(&actual, &expected);
     }
 }
