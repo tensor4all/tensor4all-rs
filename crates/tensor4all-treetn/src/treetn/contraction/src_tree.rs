@@ -24,8 +24,8 @@ use super::src_probe::{
     batch_range_from_segments, connect_result_edge, contract_components_using,
     contract_retaining_using, factorize_probe_batches_using, initial_width, local_output_indices,
     local_site_pairs, mark_result_canonical, maximum_site_width, next_segment_width,
-    probe_batch_tensors_using, product_dim, width_after_request, ContextSrcOps, ProbeBank,
-    SrcCenterOps, SrcOps,
+    probe_batch_tensors_using, product_dim, project_terms_using, width_after_request,
+    ContextSrcOps, ProbeBank, SrcCenterOps, SrcOps,
 };
 use super::src_sum::{kept_stride, sum_centers, sum_sketches, Cancellation};
 use super::{SrcOptions, TreeTN};
@@ -222,7 +222,7 @@ where
 
     // Rooted edges are in child-to-parent postorder. Every projected child
     // bridge therefore exists before its parent source is assembled.
-    for (child, parent) in &edges {
+    for (position, (child, parent)) in edges.iter().enumerate() {
         // The projections of the children are used here for the last time.
         let children = projected
             .iter_mut()
@@ -271,7 +271,7 @@ where
                 site_max_width
             };
             let label = format!("tree edge {:?}->{:?}", child, parent);
-            let (factor, _cap) = if sketch_options.rtol.is_none() {
+            let (factor, cap) = if sketch_options.rtol.is_none() {
                 probes.extend_to(site_max_width)?;
                 let (sketch, _, _) = sum_sketches(terms.len(), ops, |term| {
                     let (environment, batch) =
@@ -321,22 +321,15 @@ where
                     ops,
                 )?
             };
-            let factor_conj = ops.conjugate(&factor)?;
-            let projections = sources
-                .iter()
-                .map(|source| {
-                    let mut factors = Vec::with_capacity(source.len() + 1);
-                    factors.push(&factor_conj);
-                    factors.extend(source.iter().copied());
-                    contract_components_using(&factors, None, ops).map_err(|error| {
-                        anyhow::anyhow!(
-                            "contract_src: tree projection for {:?}->{:?} failed: {error}",
-                            child,
-                            parent
-                        )
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+            for cache in &mut environments {
+                cache.release(&edges[position + 1..]);
+            }
+            let projections =
+                project_terms_using(&sources, &factor, &cap, ops).map_err(|error| {
+                    anyhow::anyhow!(
+                        "contract_src: tree projection for {child:?}->{parent:?} failed: {error}"
+                    )
+                })?;
             (factor, projections)
         };
 
@@ -418,14 +411,13 @@ where
 /// Rule for a cache that does not store all environments.
 ///
 /// It stores the environments towards the nodes whose depth is a multiple of
-/// `stride`, the environment served last, and the upward messages into nodes
-/// with several children, which are the side branches of an environment. The
-/// others are computed again from the nearest stored one above.
+/// `stride`, the environment of the edge in work, and the upward messages into
+/// nodes with several children, which are the side branches of an environment.
+/// The others are computed again from the nearest stored one above.
 struct PartialStorage<'a, V> {
     stride: usize,
     depths: &'a FxHashMap<V, usize>,
     parents: FxHashMap<&'a V, &'a V>,
-    served: Option<(V, V)>,
 }
 
 impl<'a, T, V> EnvironmentCache<'a, T, V>
@@ -465,7 +457,6 @@ where
             stride,
             depths,
             parents: self.edges.iter().map(|(c, p)| (c, p)).collect(),
-            served: None,
         });
         self
     }
@@ -641,8 +632,32 @@ where
         )
     }
 
+    /// Keep only what the edges `later`, the rest of the sweep, still read
+    /// (#1917).
+    ///
+    /// A full cache reads only their environments: its upward messages were
+    /// needed to compute these. A partial cache computes environments later and
+    /// also reads the side branches at their parents.
+    fn release(&mut self, later: &[(V, V)]) {
+        let environments = later
+            .iter()
+            .map(|(child, parent)| (parent, child))
+            .collect::<FxHashSet<_>>();
+        let branching = later
+            .iter()
+            .filter(|_| self.partial.is_some())
+            .map(|(_, parent)| parent)
+            .collect::<FxHashSet<_>>();
+        for (_, _, _, messages) in &mut self.segments {
+            messages.retain(|(from, to), _| {
+                environments.contains(&(from, to)) || branching.contains(to)
+            });
+        }
+        self.batched_environments.clear();
+    }
+
     /// Make a partial cache hold the environment `parent -> child` for all
-    /// columns below `end`, and drop the one served before.
+    /// columns below `end`.
     fn compute_environment<R>(
         &mut self,
         parent: &V,
@@ -652,18 +667,6 @@ where
         ops: &dyn SrcOps<T>,
     ) -> Result<()> {
         let edge = (parent.clone(), child.clone());
-        let Some(partial) = self.partial.as_mut() else {
-            return Ok(());
-        };
-        // Children come before their parents, so no later environment needs the
-        // one of an edge that is done.
-        if let Some(done) = partial.served.replace(edge.clone()) {
-            if done != edge {
-                for (_, _, _, messages) in &mut self.segments {
-                    messages.remove(&done);
-                }
-            }
-        }
         for position in 0..self.segments.len() {
             let mut segment = std::mem::take(&mut self.segments[position].3);
             let (start, width, batch, _) = &self.segments[position];

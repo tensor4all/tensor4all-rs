@@ -23,10 +23,10 @@ use super::src_probe::{
     contract_prefix_with_probed_site_pair_batch_range_using, contract_retaining_using,
     contract_site_pair_using, factorize_probe_batches_using, initial_width, local_output_indices,
     local_site_pairs, mark_result_canonical, maximum_site_width, next_segment_width,
-    probed_site_pair_batch_range_using, product_dim, width_after_request, ProbeBank, SrcCenterOps,
-    SrcOps,
+    probed_site_pair_batch_range_using, product_dim, project_terms_using, width_after_request,
+    ProbeBank, SrcCenterOps, SrcOps,
 };
-use super::src_sum::{kept_stride, sum_centers, sum_sketches, Cancellation, SketchBatch};
+use super::src_sum::{kept_stride, sum_centers, sum_sketches, Cancellation};
 use super::{SrcOptions, TreeTN};
 
 /// Compress `sum_p X_p A` for the `states` `X_p` and the shared `operator` `A`.
@@ -168,20 +168,12 @@ where
         let environments = scalar_environments(&terms, last, &factor, ops)?;
         (factor, cap, environments)
     } else {
-        factorize_site_adaptive(
-            FactorizeSiteRequest {
-                outputs: &outputs[last],
-                right_cap: None,
-                terms: &terms,
-                site: last,
-                right_environments: None,
-                initial_width: last_initial_width,
-                maximum_width: last_maximum_width,
-                src_options: &sketch_options,
-                label: "last-site",
-                cancellation: &mut cancellation,
-                ops,
-            },
+        let (factor, cap) = factorize_probe_batches_using(
+            &outputs[last],
+            last_initial_width,
+            last_maximum_width,
+            &sketch_options,
+            "last-site",
             |start, width| {
                 probes.extend_to(prefixes[0].width_after_request(start, width)?)?;
                 sum_sketches(terms.len(), ops, |term| {
@@ -201,7 +193,14 @@ where
                         })
                 })
             },
-        )?
+            &mut cancellation,
+            ops,
+        )?;
+        for cache in &mut prefixes {
+            cache.release(last - 1);
+        }
+        let environments = project_terms(&terms, last, &factor, &cap, None, "last-site", ops)?;
+        (factor, cap, environments)
     };
     caps[last] = Some(last_cap);
     factors[last] = Some(last_factor);
@@ -228,20 +227,14 @@ where
             site_max_width
         };
         let label = format!("site {site}");
-        let (factor, cap, next_environments) = factorize_site_adaptive(
-            FactorizeSiteRequest {
-                outputs: &outputs[site],
-                right_cap: Some(right_cap),
-                terms: &terms,
-                site,
-                right_environments: Some(&right_environments),
-                initial_width: site_initial_width,
-                maximum_width: site_max_width,
-                src_options: &sketch_options,
-                label: &label,
-                cancellation: &mut cancellation,
-                ops,
-            },
+        let mut left_indices = outputs[site].clone();
+        left_indices.push(right_cap.clone());
+        let (factor, cap) = factorize_probe_batches_using(
+            &left_indices,
+            site_initial_width,
+            site_max_width,
+            &sketch_options,
+            &label,
             |start, width| {
                 probes.extend_to(prefixes[0].width_after_request(start, width)?)?;
                 sum_sketches(terms.len(), ops, |term| {
@@ -271,10 +264,23 @@ where
                     })
                 })
             },
+            &mut cancellation,
+            ops,
+        )?;
+        for cache in &mut prefixes {
+            cache.release(site - 1);
+        }
+        cap_environments = project_terms(
+            &terms,
+            site,
+            &factor,
+            &cap,
+            Some(&right_environments),
+            &label,
+            ops,
         )?;
         caps[site] = Some(cap);
         factors[site] = Some(factor);
-        cap_environments = next_environments;
     }
 
     let first = sum_centers(terms.len(), &mut cancellation, ops, |term| {
@@ -412,7 +418,11 @@ where
             .map_err(|error| anyhow::anyhow!("contract_src: last-site sketch failed: {error}"))
         })?;
         let (factor, cap) = factorize_fixed_batch(&sketch, &outputs[last], "last-site", ops)?;
-        let environments = project_terms(terms, last, &factor, None, "last-site", ops)?;
+        drop(sketch);
+        for cache in &mut prefixes {
+            cache.release(last - 1);
+        }
+        let environments = project_terms(terms, last, &factor, &cap, None, "last-site", ops)?;
         (factor, cap, environments)
     };
     caps[last] = Some(last_cap);
@@ -461,11 +471,21 @@ where
         })?;
         let label = format!("site {site}");
         let (factor, cap) = factorize_fixed_batch(&sketch, &left_indices, &label, ops)?;
-        let next_environments =
-            project_terms(terms, site, &factor, Some(&right_environments), &label, ops)?;
+        drop(sketch);
+        for cache in &mut prefixes {
+            cache.release(site - 1);
+        }
+        cap_environments = project_terms(
+            terms,
+            site,
+            &factor,
+            &cap,
+            Some(&right_environments),
+            &label,
+            ops,
+        )?;
         caps[site] = Some(cap);
         factors[site] = Some(factor);
-        cap_environments = next_environments;
     }
 
     let first = sum_centers(terms.len(), &mut cancellation, ops, |term| {
@@ -559,27 +579,27 @@ fn scalar_environments<T: TensorLike>(
         .collect()
 }
 
-/// Project every term on the shared `factor` of `site`.
+/// Project every term on the shared `factor` of `site`, whose new bond is `cap`.
 fn project_terms<T: TensorLike>(
     terms: &[LocalPairs<'_, T>],
     site: usize,
     factor: &T,
+    cap: &T::Index,
     right_environments: Option<&[T]>,
     label: &str,
     ops: &dyn SrcOps<T>,
 ) -> Result<Vec<T>> {
-    let factor_conj = ops.conjugate(factor)?;
-    terms
+    let sources = terms
         .iter()
         .enumerate()
         .map(|(term, local)| {
-            let mut factors = vec![&factor_conj];
-            factors.extend(right_environments.map(|environments| &environments[term]));
-            contract_site_pair_using(local[site].0, local[site].1, &factors, ops).map_err(|error| {
-                anyhow::anyhow!("contract_src: {label} environment failed: {error}")
-            })
+            let mut source = vec![local[site].0, local[site].1];
+            source.extend(right_environments.map(|environments| &environments[term]));
+            source
         })
-        .collect()
+        .collect::<Vec<_>>();
+    project_terms_using(&sources, factor, cap, ops)
+        .map_err(|error| anyhow::anyhow!("contract_src: {label} environment failed: {error}"))
 }
 
 /// Whether a prefix cache that serves `requested` stores `site`: all sites
@@ -716,11 +736,7 @@ where
             )?;
             let mut segment_prefixes = vec![Some(prefix.clone())];
             // The sweep never returns to a site right of the request.
-            let last_prefix = match self.stride {
-                Some(_) => site,
-                None => self.local.len() - 2,
-            };
-            for prefix_site in 1..=last_prefix {
+            for prefix_site in 1..=site {
                 prefix = contract_prefix_with_probed_site_pair_batch_range_using(
                     &prefix,
                     self.local[prefix_site].0,
@@ -768,9 +784,6 @@ where
             .combined_batch
             .clone()
             .ok_or_else(|| anyhow::anyhow!("contract_src: prefix batch is missing"))?;
-        if self.stride.is_some() {
-            self.combined.truncate(site + 1);
-        }
         let (nearest, mut prefix) = self
             .combined
             .iter()
@@ -793,6 +806,12 @@ where
             )?;
         }
         Ok((prefix, batch))
+    }
+
+    /// Drop the prefixes at `site` and right of it, which the sweep no longer
+    /// reads. Site 0 stays, as in [`PrefixCache::release`].
+    fn release(&mut self, site: usize) {
+        self.combined.truncate(site.max(1));
     }
 }
 
@@ -844,8 +863,7 @@ where
 
     /// Extend cached segments just far enough to serve `site` through `end`.
     ///
-    /// With a stride, only its multiples and `site` itself are stored. The
-    /// sweep never returns to a site right of `site`, so those are dropped.
+    /// With a stride, only its multiples and `site` itself are stored.
     fn extend_segments_to<R>(
         &mut self,
         site: usize,
@@ -853,11 +871,6 @@ where
         probes: &ProbeBank<T::Index, R>,
         ops: &dyn SrcOps<T>,
     ) -> Result<()> {
-        if self.stride.is_some() {
-            for passed in &mut self.segments[site + 1..] {
-                passed.clear();
-            }
-        }
         let mut covered = 0;
         for segment in 0..self.segments[0].len() {
             if covered >= end {
@@ -888,6 +901,14 @@ where
             covered += width;
         }
         Ok(())
+    }
+
+    /// Drop the prefixes at `site` and right of it, which the sweep no longer
+    /// reads. Site 0 stays: every later computation starts from it.
+    fn release(&mut self, site: usize) {
+        for passed in self.segments.iter_mut().skip(site.max(1)) {
+            passed.clear();
+        }
     }
 
     /// Number of columns the cache holds after a request for
@@ -935,63 +956,6 @@ where
             )
         })
     }
-}
-
-struct FactorizeSiteRequest<'a, T>
-where
-    T: TensorLike,
-{
-    outputs: &'a [T::Index],
-    right_cap: Option<&'a T::Index>,
-    terms: &'a [LocalPairs<'a, T>],
-    site: usize,
-    right_environments: Option<&'a [T]>,
-    initial_width: usize,
-    maximum_width: usize,
-    src_options: &'a SrcOptions,
-    label: &'a str,
-    cancellation: &'a mut Cancellation,
-    ops: &'a dyn SrcOps<T>,
-}
-
-fn factorize_site_adaptive<T, F>(
-    request: FactorizeSiteRequest<'_, T>,
-    make_batch: F,
-) -> Result<(T, T::Index, Vec<T>)>
-where
-    T: TensorLike,
-    T::Index: IndexLike + Clone + Hash + Eq,
-    F: FnMut(usize, usize) -> Result<SketchBatch<T>>,
-{
-    let FactorizeSiteRequest {
-        outputs,
-        right_cap,
-        terms,
-        site,
-        right_environments,
-        initial_width,
-        maximum_width,
-        src_options,
-        label,
-        cancellation,
-        ops,
-    } = request;
-    let mut left = outputs.to_vec();
-    if let Some(right_cap) = right_cap {
-        left.push(right_cap.clone());
-    }
-    let (factor, cap) = factorize_probe_batches_using(
-        &left,
-        initial_width,
-        maximum_width,
-        src_options,
-        label,
-        make_batch,
-        cancellation,
-        ops,
-    )?;
-    let environments = project_terms(terms, site, &factor, right_environments, label, ops)?;
-    Ok((factor, cap, environments))
 }
 
 #[cfg(test)]

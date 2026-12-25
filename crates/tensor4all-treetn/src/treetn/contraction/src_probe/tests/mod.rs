@@ -1,4 +1,5 @@
 mod disconnected;
+mod projection;
 
 use super::{
     contract_prefix_with_probed_site_pair, contract_prefix_with_probed_site_pair_batch_range,

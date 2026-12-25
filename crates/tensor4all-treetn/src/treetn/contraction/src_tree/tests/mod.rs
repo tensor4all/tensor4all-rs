@@ -728,8 +728,11 @@ fn stride_serves_the_same_environments_with_fewer_stored() {
         messages.max().unwrap()
     };
 
-    let (mut full, mut partial) = (cache(), cache().with_stride(Some(3), &depths));
+    let (mut full, mut swept) = (cache(), cache());
+    let mut partial = cache().with_stride(Some(3), &depths);
     for (position, (child, parent)) in edges.iter().enumerate() {
+        swept.release(&edges[position..]);
+        partial.release(&edges[position..]);
         // The width grows and shrinks, and leaves the segment grid.
         for (start, width) in [(0, 2), (2, 3 + position % 4)] {
             same(
@@ -739,15 +742,41 @@ fn stride_serves_the_same_environments_with_fewer_stored() {
                 full.request(parent, child, start, width, &probes, &ops)
                     .unwrap(),
             );
+            same(
+                swept
+                    .request(parent, child, start, width, &probes, &ops)
+                    .unwrap(),
+                full.request(parent, child, start, width, &probes, &ops)
+                    .unwrap(),
+            );
         }
         // Four side branches, the depths 3 and 6, and the served one.
         assert!(stored(&partial) <= 4 + 3, "{}", stored(&partial));
+        // What is held when the projection of this edge starts.
+        let later = &edges[position + 1..];
+        swept.release(later);
+        partial.release(later);
+        for (_, _, _, messages) in &swept.segments {
+            let mut held = messages.keys().cloned().collect::<Vec<_>>();
+            let mut needed = later
+                .iter()
+                .map(|(child, parent)| (parent.clone(), child.clone()))
+                .collect::<Vec<_>>();
+            held.sort();
+            needed.sort();
+            assert_eq!(held, needed);
+        }
+        for (_, _, _, messages) in &partial.segments {
+            assert!(!messages.contains_key(&(parent.clone(), child.clone())));
+        }
     }
     assert_eq!(stored(&full), 2 * edges.len());
+    assert_eq!(stored(&partial), 0);
 
     let (mut full, mut partial) = (cache(), cache().with_stride(Some(3), &depths));
     for (position, (child, parent)) in edges.iter().enumerate() {
         let width = 4 + (3 * position) % 7;
+        partial.release(&edges[position..]);
         same(
             partial.batch(parent, child, width, &probes, &ops).unwrap(),
             full.batch(parent, child, width, &probes, &ops).unwrap(),
