@@ -401,6 +401,10 @@ states share the random probes, so the sum of their sketches is a sketch of the
 sum. Neither \\(\sum_p X_p\\) nor a product \\(A X_p\\) is formed. For one state the
 result is the one of the single application.
 
+- **Number of states.** The time grows linearly with it, so combine many small
+  patches into a few larger states first and sum those. In a Fourier transform
+  benchmark (#1867), summing 8 states was faster than combining them into one,
+  and summing 64 was slower.
 - **Memory.** Each state keeps its own environments. With
   `SrcOptions::with_cached_terms(n)` only the first `n` states keep all of them;
   the others keep about \\(\sqrt{N}\\) of \\(N\\) sites and compute the rest again at

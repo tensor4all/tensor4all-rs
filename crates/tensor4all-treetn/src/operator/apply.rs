@@ -1065,9 +1065,13 @@ where
 /// Use this when one input is split into parts, for example patches, and only
 /// the image of the whole is needed. Neither the sum of the states nor the full
 /// product of a state is formed: successive randomized compression (SRC) adds
-/// small sketches of the images. The cost grows linearly with the number of
-/// states. For a single state the result equals the one of
+/// small sketches of the images. For a single state the result equals the one of
 /// [`apply_linear_operator_to_indices_on_session`] with the same options.
+///
+/// The cost grows linearly with the number of states, so a few states work
+/// best. Combine many small patches into a few larger states first and sum
+/// those: in a Fourier transform benchmark, summing 8 states was faster than
+/// combining them into one, and summing 64 was slower.
 ///
 /// The adaptive tolerance refers to the norm of the sum. If the images cancel,
 /// a rounding error relative to the images remains; the call fails when that
