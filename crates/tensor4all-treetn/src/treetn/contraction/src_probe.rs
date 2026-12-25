@@ -1095,14 +1095,14 @@ where
             make_batch(previous_width, width - previous_width)?;
         sketch_norms = sketch_norms.joined(batch_norms);
         let (side, norms) = (rows.max(width), sketch_norms.per_column(width));
-        let factorized = ops
+        let mut factorized = ops
             .factorize_batch(previous.take(), &batch_tensor, &batch_index, left_indices)
             .map_err(|error| anyhow::anyhow!("contract_src: {label} QR failed: {error}"))?;
         let saturated = factorized.rank < width || width == maximum_width;
         let stop = if src_options.rtol.is_none() || saturated {
             true
         } else {
-            match ops.estimate(&factorized.right) {
+            match ops.estimate(&mut factorized) {
                 Ok(estimate) => {
                     cancellation.sketch_is_rounding(side, norms, estimate.error)
                         || estimate.error

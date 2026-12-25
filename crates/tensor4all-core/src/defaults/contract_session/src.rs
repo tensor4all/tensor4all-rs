@@ -13,7 +13,7 @@ use super::{
     contiguous_input, dense_values_on_session, materialize_on_session, permute_indices_on_session,
     read_operand, session_error, with_dense_payload_on_session,
 };
-use crate::tensor_like::{BasisValues, SessionBasis};
+use crate::tensor_like::{BasisValues, InverseAdjoint, SessionBasis};
 use crate::{
     DynIndex, FactorizeError, FactorizeResult, IdxTensor, IdxTensorError, IndexLike,
     ProbeBatchGrowth, TensorFactorizationLike,
@@ -202,6 +202,10 @@ pub fn grow_src_batch_on_session(
     left: &[DynIndex],
 ) -> std::result::Result<ProbeBatchGrowth<IdxTensor>, FactorizeError> {
     ensure_supported(sketch)?;
+    let mut previous = previous;
+    let inverse_adjoint = previous
+        .as_mut()
+        .and_then(ProbeBatchGrowth::take_inverse_adjoint);
     let step = || {
         let (previous, q) = match previous {
             Some(previous) => {
@@ -223,7 +227,9 @@ pub fn grow_src_batch_on_session(
             ((_, None), None) => Err(no_columns()),
         }
     };
-    step().map_err(FactorizeError::ComputationError)
+    let mut growth = step().map_err(FactorizeError::ComputationError)?;
+    growth.set_inverse_adjoint(inverse_adjoint);
+    Ok(growth)
 }
 
 const APPEND: &str = "factorize_src_batch_on_session";
@@ -526,34 +532,46 @@ where
     let threshold = scaled_column_norm(r.as_slice::<T>()?, old_rank, tolerance)
         .max(scaled_column_norm(block.as_slice::<T>()?, rows, tolerance));
 
-    let remainder = project_out::<T>(session, &q, block)?;
+    let (coefficients, remainder) = project_out::<T>(session, &q, block)?;
     let options = RankRevealingQrOptions::default().atol(threshold);
     let (found, found_rank) = pivoted_basis(session, &remainder, options)?;
     // At most `rows - old_rank` directions are left; more can only be rounding.
     let new_rank = found_rank.min(rows - old_rank);
-    let q = if new_rank == 0 {
-        q
+    let (q, new_coefficients) = if new_rank == 0 {
+        (q, None)
     } else {
         let found = leading_columns(session, found, new_rank)?;
-        let found = project_out::<T>(session, &q, &found)?;
+        let (_, found) = project_out::<T>(session, &q, &found)?;
         let found = session.qr(&found)?.0;
+        let new_coefficients = adjoint_product(session, &found, block)?;
         let found = found.as_slice::<T>()?;
         let mut values = into_values::<T>(q)?;
         // Room grows geometrically, so all batches together move each column a
         // bounded number of times.
         values.try_reserve(found.len())?;
         values.extend_from_slice(found);
-        Tensor::from_vec_col_major(vec![rows, old_rank + new_rank], values)?
+        let q = Tensor::from_vec_col_major(vec![rows, old_rank + new_rank], values)?;
+        (q, Some(new_coefficients))
     };
 
     let rank = old_rank + new_rank;
-    let coefficients = adjoint_product(session, &q, block)?;
     let mut right = reserve_entries::<T>(rank, width)?;
     for column in r.as_slice::<T>()?.chunks_exact(old_rank) {
         right.extend_from_slice(column);
         right.resize(right.len() + new_rank, <T as num_traits::Zero>::zero());
     }
-    right.extend_from_slice(coefficients.as_slice::<T>()?);
+    let new_coefficients = match &new_coefficients {
+        Some(values) => values.as_slice::<T>()?,
+        None => &[],
+    };
+    for (column, values) in coefficients
+        .as_slice::<T>()?
+        .chunks_exact(old_rank)
+        .enumerate()
+    {
+        right.extend_from_slice(values);
+        right.extend_from_slice(&new_coefficients[column * new_rank..(column + 1) * new_rank]);
+    }
     Ok((q, Tensor::from_vec_col_major(vec![rank, width], right)?))
 }
 
@@ -632,8 +650,8 @@ fn adjoint_product(session: &mut Session<'_>, q: &Tensor, x: &Tensor) -> Result<
     Ok(session.conj(&product)?)
 }
 
-/// `x - q (q^H x)`.
-fn project_out<T>(session: &mut Session<'_>, q: &Tensor, x: &Tensor) -> Result<Tensor>
+/// `q^H x` and `x - q (q^H x)`.
+fn project_out<T>(session: &mut Session<'_>, q: &Tensor, x: &Tensor) -> Result<(Tensor, Tensor)>
 where
     T: tenferro::TensorScalar + ComplexFloat<Real = f64>,
 {
@@ -645,7 +663,8 @@ where
         .zip(inside.as_slice::<T>()?)
         .map(|(&value, &inside)| value - inside)
         .collect();
-    Ok(Tensor::from_vec_col_major(x.shape().to_vec(), outside)?)
+    let outside = Tensor::from_vec_col_major(x.shape().to_vec(), outside)?;
+    Ok((coefficients, outside))
 }
 
 /// `factor` times the largest Euclidean norm of the columns of length `rows` in
@@ -676,65 +695,90 @@ pub(crate) fn src_rank_tolerance(rows: usize, width: usize) -> f64 {
     32.0 * f64::EPSILON * rows.max(width) as f64
 }
 
-/// Evaluate the adaptive SRC stopping estimate for a square probe factor.
+/// Evaluate the adaptive SRC stopping estimate for the current step of `growth`.
 ///
-/// The factor's indexed axes are its column-major row and column axes. The
-/// general solve uses the caller's session and accepts restored column order.
+/// The estimate needs the inverse of [`ProbeBatchGrowth::right`]. It is kept in
+/// `growth`, and [`grow_src_batch_on_session`] hands it to the next step, whose
+/// estimate then computes only the part of the new columns. An inverse that has
+/// lost accuracy is computed again.
 ///
 /// # Errors
-/// Returns a typed error for a nonsquare or singular factor, unsupported host
-/// dtype or storage, or a failed solve.
+/// Returns [`FactorizeError::ComputationError`] for a right factor that is not
+/// square, because the rank is smaller than the number of probe columns, that is
+/// singular or that cannot be read as a dense host tensor, and for a failed
+/// solve. Returns [`FactorizeError::UnsupportedStorage`] for a scalar type other
+/// than `f64` or `Complex64`.
 ///
 /// # Examples
 /// ```
-/// use tensor4all_core::{src_error_estimate_on_session, DynIndex, IdxTensor};
+/// use tensor4all_core::{grow_src_batch_on_session, src_batch_error_estimate_on_session, DynIndex, IdxTensor};
 /// use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
-/// let tensor = IdxTensor::from_dense(
-///     vec![DynIndex::new_dyn(2), DynIndex::new_dyn(2)], vec![2.0_f64, 0.0, 0.0, 3.0],
-/// )?;
+/// let rows = [DynIndex::new_dyn(3)];
 /// let mut engine = CpuEngine::serial();
-/// let estimate = src_error_estimate_on_session(&mut Session::new(&mut engine), &tensor)?;
-/// assert!((estimate.norm - 6.5_f64.sqrt()).abs() < 1e-12);
+/// let mut session = Session::new(&mut engine);
+/// let mut growth = None;
+/// for (column, expected) in [(vec![2.0_f64, 0.0, 0.0], 2.0), (vec![0.0, 3.0, 0.0], 6.5_f64.sqrt())] {
+///     let batch = DynIndex::new_dyn(1);
+///     let sketch = IdxTensor::from_dense(vec![rows[0].clone(), batch.clone()], column)?;
+///     let mut next = grow_src_batch_on_session(&mut session, growth, &sketch, &batch, &rows)?;
+///     let estimate = src_batch_error_estimate_on_session(&mut session, &mut next)?;
+///     assert!((estimate.error - expected).abs() < 1e-12);
+///     assert!((estimate.norm - expected).abs() < 1e-12);
+///     growth = Some(next);
+/// }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn src_error_estimate_on_session(
+pub fn src_batch_error_estimate_on_session(
     session: &mut Session<'_>,
-    factor: &IdxTensor,
+    growth: &mut ProbeBatchGrowth<IdxTensor>,
 ) -> std::result::Result<SrcErrorEstimate, FactorizeError> {
     fn estimate<T>(
         session: &mut Session<'_>,
         factor: &IdxTensor,
-        rows: usize,
-        cols: usize,
-    ) -> Result<SrcErrorEstimate>
+        inverse_adjoint: Option<Matrix<T>>,
+    ) -> Result<(SrcErrorEstimate, Matrix<T>)>
     where
         T: tensor4all_tensorbackend::MatrixSolveScalar
-            + num_complex::ComplexFloat
+            + tensor4all_tensorbackend::BlasMul
+            + ComplexFloat
             + tenferro::TensorScalar,
     {
+        let [rows, cols] = factor.indices() else {
+            return Err(anyhow!(
+                "SRC QR factor must have rank 2, got {}",
+                factor.indices().len(),
+            ));
+        };
         let values = dense_values_on_session::<T>(session, factor, factor.indices())?;
-        let matrix = Matrix::from_col_major_vec(rows, cols, values);
-        Ok(tensor4all_tensorbackend::src_error_estimate_general_in(
+        Ok(tensor4all_tensorbackend::src_error_estimate_updated_in(
             session.engine(),
-            &matrix,
+            &Matrix::from_col_major_vec(rows.dim(), cols.dim(), values),
+            inverse_adjoint.as_ref(),
         )?)
     }
-    let [rows, cols] = factor.indices() else {
-        return Err(FactorizeError::ComputationError(anyhow!(
-            "SRC QR factor must have rank 2, got {}",
-            factor.indices().len(),
-        )));
-    };
-    let result = if factor.is_f64() {
-        estimate::<f64>(session, factor, rows.dim(), cols.dim())
-    } else if factor.is_c64() {
-        estimate::<Complex64>(session, factor, rows.dim(), cols.dim())
+    let kept = growth.take_inverse_adjoint();
+    let result = if growth.right.is_f64() {
+        let kept = match kept {
+            Some(InverseAdjoint::F64(kept)) => Some(kept),
+            _ => None,
+        };
+        estimate(session, &growth.right, kept)
+            .map(|(estimate, inverse)| (estimate, InverseAdjoint::F64(inverse)))
+    } else if growth.right.is_c64() {
+        let kept = match kept {
+            Some(InverseAdjoint::C64(kept)) => Some(kept),
+            _ => None,
+        };
+        estimate(session, &growth.right, kept)
+            .map(|(estimate, inverse)| (estimate, InverseAdjoint::C64(inverse)))
     } else {
         return Err(FactorizeError::UnsupportedStorage(
             "SRC adaptive estimation currently supports f64 and Complex64 QR factors",
         ));
     };
-    result.map_err(FactorizeError::ComputationError)
+    let (estimate, inverse) = result.map_err(FactorizeError::ComputationError)?;
+    growth.set_inverse_adjoint(Some(inverse));
+    Ok(estimate)
 }
 
 #[cfg(test)]

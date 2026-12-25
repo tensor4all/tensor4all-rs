@@ -7520,6 +7520,12 @@ impl TensorFactorizationLike for IdxTensor {
         probe_growth::finish_probe_batch_host(growth, left_inds)
     }
 
+    fn probe_batch_error_estimate(
+        growth: &mut ProbeBatchGrowth<Self>,
+    ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
+        probe_growth::error_estimate_host(growth)
+    }
+
     fn src_error_estimate(
         &self,
     ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
