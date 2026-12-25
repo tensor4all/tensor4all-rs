@@ -584,3 +584,54 @@ fn vector_patched_serial_and_lanes_match_bitwise_real_and_complex() {
     .unwrap();
     assert_patches_bitwise_equal::<Complex64>(&serial_c, &lane_c);
 }
+
+#[test]
+fn patches_are_canonical_at_the_last_site_and_own_their_site_indices() {
+    use std::collections::HashSet;
+    use tensor4all_core::IndexLike;
+    let options = PatchedInterpolativeOptions {
+        tolerance: 1e-4,
+        ..Default::default()
+    };
+    let vector = interpolate_patched_nd_vector(
+        &mut engine(),
+        |p, _| {
+            batch_vector(
+                p,
+                |x, out: &mut Vec<f64>| out.extend([lorentzian(x), x[0]]),
+                2,
+            )
+        },
+        2,
+        &[0.0],
+        &[1.0],
+        5,
+        5,
+        &options,
+    )
+    .unwrap();
+    let scalar = serial(|p, _| batch(p, lorentzian), &[0.0], &[1.0], 5, 5, &options).unwrap();
+    for patches in [vector, scalar] {
+        assert!(patches.len() > 1);
+        let mut sites = HashSet::new();
+        for patch in &patches {
+            let last = patch.site_indices.len() - 1;
+            for site in &patch.site_indices {
+                assert!(sites.insert(*site.id()), "site shared between patches");
+            }
+            if last == 0 {
+                continue;
+            }
+            assert_eq!(patch.tree.canonical_region(), &HashSet::from([last]));
+            assert_eq!(
+                patch.tree.canonical_form(),
+                Some(tensor4all_treetn::CanonicalForm::Unitary)
+            );
+            patch.tree.validate_ortho_consistency().unwrap();
+            // The center carries the norm only if every other core is an isometry.
+            let center = patch.tree.tensor_by_name(&last).unwrap().norm().unwrap();
+            let norm = patch.tree.contract_to_tensor().unwrap().norm().unwrap();
+            assert!((center - norm).abs() <= 1e-13 * norm);
+        }
+    }
+}
