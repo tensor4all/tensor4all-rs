@@ -5,7 +5,9 @@ use num_complex::Complex64;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use tenferro_cpu::Pool;
-use tensor4all_core::{tensor::RandomScalar, AnyScalar, DynIndex, IdxTensor, TensorElement};
+use tensor4all_core::{
+    tensor::RandomScalar, AnyScalar, DynIndex, IdxTensor, TensorElement, TensorIndex,
+};
 use tensor4all_tensorbackend::{explicit::Session, CpuEngine};
 use tensor4all_treetn::{
     apply_linear_operator_sum_to_indices_on_session, apply_linear_operator_to_indices,
@@ -505,5 +507,40 @@ fn disjoint_peaks_do_not_count_as_cancelling() {
         let sum = apply_sum(&operator, &refs(&peaks), options(src, 8, 0)).unwrap();
         let exact = peaks[0].add(&peaks[1]).unwrap().to_dense().unwrap();
         assert!(difference(&sum.to_dense().unwrap(), &exact) < 1.0e-12);
+    }
+}
+
+/// The same network with its values rounded to `f32`.
+fn single_precision(network: &Network) -> Network {
+    let mut rounded = network.clone();
+    for name in network.node_names() {
+        let node = network.node_index(&name).unwrap();
+        let tensor = network.tensor(node).unwrap();
+        let values = tensor.to_vec::<f64>().unwrap();
+        let values = values.into_iter().map(|value| value as f32).collect();
+        let tensor = IdxTensor::from_dense(tensor.external_indices(), values).unwrap();
+        rounded.replace_tensor(node, tensor).unwrap();
+    }
+    rounded
+}
+
+/// The probes have double precision, so SRC adds the images of single-precision
+/// states in double precision. Its estimate of the rounding error relies on it.
+#[test]
+fn single_precision_states_are_added_in_double_precision() {
+    for (edges, center) in CASES {
+        let (operator, states) = problem::<f64>(edges, 2, &[]);
+        let mpo = single_precision(operator.mpo());
+        let (inputs, outputs) = (operator.input_mappings(), operator.output_mappings());
+        let operator = LinearOperator::new_multi(mpo, inputs.clone(), outputs.clone()).unwrap();
+        let rest = combine(1.0e-2, &states[1], -1.0, &states[0]);
+        let states = [single_precision(&states[0]), single_precision(&rest)];
+        for src in [SrcOptions::fixed(), SrcOptions::adaptive(1.0e-7, 64)] {
+            let sum = apply_sum(&operator, &refs(&states), options(src, 64, center)).unwrap();
+            for node in 0..NODES {
+                let node = sum.node_index(&node).unwrap();
+                assert!(!sum.tensor(node).unwrap().is_f32());
+            }
+        }
     }
 }
