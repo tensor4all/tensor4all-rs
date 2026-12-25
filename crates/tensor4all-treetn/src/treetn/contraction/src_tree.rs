@@ -322,7 +322,7 @@ where
                 )?
             };
             for cache in &mut environments {
-                cache.release(&edges[position + 1..]);
+                cache.release(position + 1);
             }
             let projections =
                 project_terms_using(&sources, &factor, &cap, ops).map_err(|error| {
@@ -400,6 +400,8 @@ where
     batch_size: usize,
     segments: Vec<EnvironmentSegment<T, V>>,
     segment_total_width: usize,
+    /// How many of `edges` the sweep has passed; see [`Self::release`].
+    passed: usize,
     /// Set if the cache stores only part of the environments.
     partial: Option<PartialStorage<'a, V>>,
     /// Probe columns this cache materialized, read only by the incremental
@@ -444,6 +446,7 @@ where
             batch_size: batch_size.max(1),
             segments: Vec::new(),
             segment_total_width: 0,
+            passed: 0,
             partial: None,
             #[cfg(test)]
             columns_computed: 0,
@@ -523,7 +526,10 @@ where
             .ok_or_else(|| anyhow::anyhow!("contract_src: tree cached width overflows"))?;
         let batch = T::Index::new_link(width)?;
         if self.partial.is_some() {
-            let messages = self.side_messages(start, width, &batch, probes, ops)?;
+            let mut messages = self.side_messages(start, width, &batch, probes, ops)?;
+            if self.passed > 0 {
+                self.keep_unpassed([&mut messages]);
+            }
             self.segments.push((start, width, batch, messages));
             self.segment_total_width = next_total_width;
             return Ok(());
@@ -554,14 +560,18 @@ where
         // `batch` in the result -- every tensor in `directed` carries this
         // exact `batch` index, so it is safe to store and hand back later
         // without re-deriving it from any one tensor's own index list.
-        let directed = directed_messages_batched_from_factors(
+        let mut directed = directed_messages_batched_from_factors(
             self.tn,
             self.edges,
+            &self.edges[self.passed..],
             self.local,
             &probe_batches,
             &batch,
             ops,
         )?;
+        if self.passed > 0 {
+            self.keep_unpassed([&mut directed]);
+        }
         self.segments.push((start, width, batch, directed));
         self.segment_total_width = next_total_width;
         Ok(())
@@ -632,13 +642,32 @@ where
         )
     }
 
-    /// Keep only what the edges `later`, the rest of the sweep, still read
-    /// (#1917).
+    /// Drop what the edges from position `passed` on, the rest of the sweep, no
+    /// longer read (#1917).
+    ///
+    /// Segments that grow afterwards store no more than that either. Computing
+    /// one still needs the upward messages of passed edges for a moment.
+    fn release(&mut self, passed: usize) {
+        self.passed = passed;
+        let mut segments = std::mem::take(&mut self.segments);
+        self.keep_unpassed(segments.iter_mut().map(|segment| &mut segment.3));
+        self.segments = segments;
+        self.batched_environments.clear();
+    }
+
+    /// Keep in `segments` only what the edges that are not passed read.
     ///
     /// A full cache reads only their environments: its upward messages were
     /// needed to compute these. A partial cache computes environments later and
     /// also reads the side branches at their parents.
-    fn release(&mut self, later: &[(V, V)]) {
+    fn keep_unpassed<'s>(
+        &self,
+        segments: impl IntoIterator<Item = &'s mut DirectedEnvironment<T, V>>,
+    ) where
+        T: 's,
+        V: 's,
+    {
+        let later = &self.edges[self.passed..];
         let environments = later
             .iter()
             .map(|(child, parent)| (parent, child))
@@ -648,12 +677,11 @@ where
             .filter(|_| self.partial.is_some())
             .map(|(_, parent)| parent)
             .collect::<FxHashSet<_>>();
-        for (_, _, _, messages) in &mut self.segments {
+        for messages in segments {
             messages.retain(|(from, to), _| {
                 environments.contains(&(from, to)) || branching.contains(to)
             });
         }
-        self.batched_environments.clear();
     }
 
     /// Make a partial cache hold the environment `parent -> child` for all
@@ -952,9 +980,12 @@ where
         .map_err(|error| anyhow::anyhow!("contract_src: site-free batch broadcast failed: {error}"))
 }
 
+/// The upward messages of all `edges` and the downward ones of `later`, a tail
+/// of `edges`. The edges above an edge of `later` are in `later` too.
 fn directed_messages_batched_from_factors<T, V>(
     tn: &TreeTN<T, V>,
     edges: &[(V, V)],
+    later: &[(V, V)],
     local: &FxHashMap<V, (&T, &T)>,
     probe_batches: &FxHashMap<V, Vec<T>>,
     batch: &T::Index,
@@ -967,7 +998,7 @@ where
 {
     let mut messages = FxHashMap::with_capacity_and_hasher(edges.len() * 2, Default::default());
     let upward = edges.iter().map(|(child, parent)| (child, parent));
-    let downward = edges.iter().rev().map(|(child, parent)| (parent, child));
+    let downward = later.iter().rev().map(|(child, parent)| (parent, child));
     for (from, to) in upward.chain(downward) {
         let probes = probe_batches
             .get(from)
