@@ -3232,7 +3232,8 @@ pub struct SrcOptions {
     /// cost and limits.
     pub error_check: Option<SrcErrorCheck>,
     /// Number of terms of a sum, counted from the first, that keep all their
-    /// environments in memory. The default `None` keeps them for every term.
+    /// environments in memory until the sweep has used them. The default `None`
+    /// keeps them for every term.
     ///
     /// Each other term keeps about the square root of the number of sites and
     /// computes the rest again at every site. This trades time for memory; the

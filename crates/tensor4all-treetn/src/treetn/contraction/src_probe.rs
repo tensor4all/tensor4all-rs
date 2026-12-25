@@ -788,6 +788,102 @@ where
     Ok(result)
 }
 
+/// Largest number of column blocks in one projection.
+///
+/// Joining the blocks needs the result twice, so blocks whose workspace is
+/// already smaller than the result do not lower the peak further.
+const MAX_PROJECTION_BLOCKS: usize = 8;
+
+/// Elements of the result below which a projection is not divided further.
+const MIN_PROJECTION_BLOCK_ELEMENTS: usize = 1 << 20;
+
+/// Number of column blocks for a projection onto `columns` columns whose
+/// result has `elements` elements.
+fn projection_blocks(elements: usize, columns: usize) -> usize {
+    (elements / MIN_PROJECTION_BLOCK_ELEMENTS)
+        .clamp(1, MAX_PROJECTION_BLOCKS)
+        .min(columns.max(1))
+}
+
+/// Project the local factors `sources` of every term on the shared `factor`,
+/// whose columns are labelled by `cap`.
+///
+/// The projection is linear in the columns of `factor`. A large one is computed
+/// for one block of columns at a time, so that neither its workspace nor the
+/// conjugated copy of `factor` exists for all columns at once (#1917).
+pub(super) fn project_terms_using<T: TensorLike>(
+    sources: &[Vec<&T>],
+    factor: &T,
+    cap: &T::Index,
+    ops: &dyn SrcOps<T>,
+) -> Result<Vec<T>> {
+    let mut elements = 0;
+    for source in sources {
+        elements = elements.max(projection_elements(source, factor)?);
+    }
+    let blocks = projection_blocks(elements, cap.dim());
+    project_in_blocks(sources, factor, cap, blocks, ops)
+}
+
+/// Number of elements of the product of `source` and `factor`: the indices that
+/// occur in one of the tensors only survive.
+fn projection_elements<T: TensorLike>(source: &[&T], factor: &T) -> Result<usize> {
+    let mut counts = FxHashMap::<T::Index, usize>::default();
+    for index in factor.external_indices() {
+        *counts.entry(index).or_default() += 1;
+    }
+    for index in source.iter().flat_map(|tensor| tensor.external_indices()) {
+        *counts.entry(index).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .filter(|(_, count)| *count == 1)
+        .try_fold(1usize, |size, (index, _)| size.checked_mul(index.dim()))
+        .ok_or_else(|| anyhow::anyhow!("contract_src: projection size overflow"))
+}
+
+fn project_in_blocks<T: TensorLike>(
+    sources: &[Vec<&T>],
+    factor: &T,
+    cap: &T::Index,
+    blocks: usize,
+    ops: &dyn SrcOps<T>,
+) -> Result<Vec<T>> {
+    let project = |source: &[&T], columns: &T| {
+        let mut factors = source.to_vec();
+        // After the two local operands, before the environments.
+        factors.insert(source.len().min(2), columns);
+        contract_components_using(&factors, None, ops)
+    };
+    if blocks <= 1 {
+        let columns = ops.conjugate(factor)?;
+        return sources
+            .iter()
+            .map(|source| project(source, &columns))
+            .collect();
+    }
+    let mut block_caps = Vec::with_capacity(blocks);
+    let mut parts = vec![Vec::with_capacity(blocks); sources.len()];
+    let width = cap.dim().div_ceil(blocks);
+    for start in (0..cap.dim()).step_by(width) {
+        let positions = (start..cap.dim().min(start + width)).collect::<Vec<_>>();
+        let block_cap = T::Index::new_link(positions.len())?;
+        let columns = ops.index_select(factor, cap, block_cap.clone(), &positions)?;
+        let columns = ops.conjugate(&columns)?;
+        for (source, parts) in sources.iter().zip(&mut parts) {
+            parts.push(project(source, &columns)?);
+        }
+        block_caps.push(block_cap.conj());
+    }
+    parts
+        .into_iter()
+        .map(|parts| {
+            let parts = parts.iter().collect::<Vec<_>>();
+            ops.concatenate(&parts, &block_caps, cap.conj())
+        })
+        .collect()
+}
+
 /// Contract SRC factors while retaining the batch index as the final axis.
 #[cfg(test)]
 pub(super) fn contract_retaining<T: TensorLike>(tensors: &[&T], batch: &T::Index) -> Result<T> {

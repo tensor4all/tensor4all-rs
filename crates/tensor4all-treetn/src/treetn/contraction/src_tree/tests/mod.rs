@@ -310,6 +310,7 @@ fn factorized_directed_messages_match_prepaired_reference() {
     let actual = directed_messages_batched_from_factors(
         &tn_a,
         &edges,
+        &edges,
         &local,
         &probe_batches,
         &batch,
@@ -494,6 +495,7 @@ fn incremental_batch_matches_a_from_zero_rebuild_reference() {
             .collect::<HashMap<_, _>>();
         let directed = directed_messages_batched_from_factors(
             &tn_a,
+            &edges,
             &edges,
             &local,
             &probe_batches,
@@ -728,8 +730,13 @@ fn stride_serves_the_same_environments_with_fewer_stored() {
         messages.max().unwrap()
     };
 
-    let (mut full, mut partial) = (cache(), cache().with_stride(Some(3), &depths));
+    let (mut full, mut swept) = (cache(), cache());
+    let mut partial = cache().with_stride(Some(3), &depths);
+    let mut grown = 0;
     for (position, (child, parent)) in edges.iter().enumerate() {
+        swept.release(position);
+        partial.release(position);
+        let segments = swept.segments.len();
         // The width grows and shrinks, and leaves the segment grid.
         for (start, width) in [(0, 2), (2, 3 + position % 4)] {
             same(
@@ -739,17 +746,59 @@ fn stride_serves_the_same_environments_with_fewer_stored() {
                 full.request(parent, child, start, width, &probes, &ops)
                     .unwrap(),
             );
+            same(
+                swept
+                    .request(parent, child, start, width, &probes, &ops)
+                    .unwrap(),
+                full.request(parent, child, start, width, &probes, &ops)
+                    .unwrap(),
+            );
         }
+        // Segments that grew for this edge hold nothing of the passed ones.
+        grown += usize::from(position > 0 && swept.segments.len() > segments);
+        let passed = &edges[..position];
+        for (_, _, _, messages) in swept.segments.iter().chain(&partial.segments) {
+            assert!(passed
+                .iter()
+                .all(|(child, parent)| !messages.contains_key(&(parent.clone(), child.clone()))));
+        }
+        assert!(position == 0 || stored(&swept) == edges.len() - position);
         // Four side branches, the depths 3 and 6, and the served one.
         assert!(stored(&partial) <= 4 + 3, "{}", stored(&partial));
+        // What is held when the projection of this edge starts.
+        let later = &edges[position + 1..];
+        swept.release(position + 1);
+        partial.release(position + 1);
+        for (_, _, _, messages) in &swept.segments {
+            let mut held = messages.keys().cloned().collect::<Vec<_>>();
+            let mut needed = later
+                .iter()
+                .map(|(child, parent)| (parent.clone(), child.clone()))
+                .collect::<Vec<_>>();
+            held.sort();
+            needed.sort();
+            assert_eq!(held, needed);
+        }
+        for (_, _, _, messages) in &partial.segments {
+            assert!(!messages.contains_key(&(parent.clone(), child.clone())));
+        }
     }
+    assert!(grown > 0, "no segment grew after the first edge");
     assert_eq!(stored(&full), 2 * edges.len());
+    assert_eq!(stored(&partial), 0);
 
-    let (mut full, mut partial) = (cache(), cache().with_stride(Some(3), &depths));
+    let (mut full, mut swept) = (cache(), cache());
+    let mut partial = cache().with_stride(Some(3), &depths);
     for (position, (child, parent)) in edges.iter().enumerate() {
         let width = 4 + (3 * position) % 7;
+        partial.release(position);
+        swept.release(position);
         same(
             partial.batch(parent, child, width, &probes, &ops).unwrap(),
+            full.batch(parent, child, width, &probes, &ops).unwrap(),
+        );
+        same(
+            swept.batch(parent, child, width, &probes, &ops).unwrap(),
             full.batch(parent, child, width, &probes, &ops).unwrap(),
         );
     }
