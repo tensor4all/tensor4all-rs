@@ -22,13 +22,20 @@ use num_complex::{Complex32, Complex64};
 use num_traits::Zero;
 use std::sync::Arc;
 use tenferro::DType;
-use tensor4all_tensorbackend::{ScalarTensorElement, StorageScalar};
+use tensor4all_tensorbackend::{HostVectorScalar, ScalarTensorElement, StorageScalar};
 
 /// Tile length (in elements) chosen so a single `Complex64` tile (16 KiB)
 /// remains resident in L1 data cache while sweeping across basis vectors.
 const BLOCK_TILE_LEN: usize = 1024;
 
-trait BlockScalar: Copy + ScalarTensorElement + StorageScalar {
+/// Length from which one library call per vector is faster than the loops here.
+const LIBRARY_KERNEL_MIN_LEN: usize = 128;
+
+trait BlockScalar: Copy + HostVectorScalar + ScalarTensorElement + StorageScalar {
+    /// Whether four updates in one pass over the output beat four library updates.
+    /// They do for real scalars, where loading and storing the output dominates.
+    const FUSED_UPDATE: bool;
+
     /// Square root of this scalar type's machine epsilon, used for the CGS2
     /// severe-cancellation reliability threshold.
     fn sqrt_epsilon() -> f64;
@@ -53,6 +60,8 @@ trait BlockScalar: Copy + ScalarTensorElement + StorageScalar {
 }
 
 impl BlockScalar for f32 {
+    const FUSED_UPDATE: bool = true;
+
     #[inline(always)]
     fn sqrt_epsilon() -> f64 {
         f64::from(f32::EPSILON).sqrt()
@@ -80,6 +89,8 @@ impl BlockScalar for f32 {
 }
 
 impl BlockScalar for f64 {
+    const FUSED_UPDATE: bool = true;
+
     #[inline(always)]
     fn sqrt_epsilon() -> f64 {
         f64::EPSILON.sqrt()
@@ -107,6 +118,8 @@ impl BlockScalar for f64 {
 }
 
 impl BlockScalar for Complex32 {
+    const FUSED_UPDATE: bool = false;
+
     #[inline(always)]
     fn sqrt_epsilon() -> f64 {
         f64::from(f32::EPSILON).sqrt()
@@ -140,6 +153,8 @@ impl BlockScalar for Complex32 {
 }
 
 impl BlockScalar for Complex64 {
+    const FUSED_UPDATE: bool = false;
+
     #[inline(always)]
     fn sqrt_epsilon() -> f64 {
         f64::EPSILON.sqrt()
@@ -764,6 +779,37 @@ fn orthogonalize_cgs2_typed<T: BlockScalar>(
     Some(Ok((residual, scalars)))
 }
 
+/// [`inner_products_tiled`] with the kernels of the dense library. Rounding may
+/// differ between processors, so only code that tolerates this may call it.
+fn library_inner_products<T: BlockScalar>(basis: &[&[T]], vector: &[T]) -> Vec<T> {
+    if vector.len() < LIBRARY_KERNEL_MIN_LEN {
+        return inner_products_tiled(basis, vector);
+    }
+    let mut out = vec![T::zero(); basis.len()];
+    for (tile, vector) in vector.chunks(BLOCK_TILE_LEN).enumerate() {
+        let start = tile * BLOCK_TILE_LEN;
+        for (sum, column) in out.iter_mut().zip(basis) {
+            let dot = T::dot_conj(&column[start..start + vector.len()], vector);
+            *sum = T::add_val(*sum, dot);
+        }
+    }
+    out
+}
+
+/// `out -= sum_i coeffs[i] * basis[i]`, with the kernels of the dense library
+/// where they are faster. See [`library_inner_products`] for the rounding.
+fn library_subtract<T: BlockScalar>(out: &mut [T], basis: &[&[T]], coeffs: &[T]) {
+    if T::FUSED_UPDATE || out.len() < LIBRARY_KERNEL_MIN_LEN {
+        return axpy_many_in_place_tiled::<T, true>(out, basis, coeffs);
+    }
+    for (tile, out) in out.chunks_mut(BLOCK_TILE_LEN).enumerate() {
+        let start = tile * BLOCK_TILE_LEN;
+        for (column, &coeff) in basis.iter().zip(coeffs) {
+            T::add_scaled(out, coeff.neg_val(), &column[start..start + out.len()]);
+        }
+    }
+}
+
 /// Two in-place CGS passes for the next vector of a Hermitian Krylov space, the
 /// first one over the last two basis vectors only. Returns `None` near a
 /// breakdown, where modified Gram-Schmidt is needed.
@@ -775,8 +821,8 @@ fn hermitian_cgs2_in_place<T: BlockScalar>(
     // Project out `basis[start..]`, widening to `Complex64` before summing the
     // passes, and return the norm of the projections of this pass.
     let mut project = |out: &mut [T], start: usize| -> Option<f64> {
-        let correction = inner_products_tiled(&basis[start..], out);
-        axpy_many_in_place_tiled::<T, true>(out, &basis[start..], &correction);
+        let correction = library_inner_products(&basis[start..], out);
+        library_subtract(out, &basis[start..], &correction);
         for (sum, &value) in projections[start..].iter_mut().zip(&correction) {
             *sum += value.to_complex64();
         }
@@ -1082,3 +1128,6 @@ impl IdxTensor {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests;

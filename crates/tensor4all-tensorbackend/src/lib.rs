@@ -66,6 +66,8 @@ pub(crate) mod tenferro_bridge;
 /// Supported public tensor element types and native constructor hooks.
 mod tensor_element;
 
+mod vector_kernels;
+
 #[cfg(feature = "explicit-context")]
 pub use any_scalar::{BackendScalar, ScalarTensorElement, ScalarValue};
 #[cfg(feature = "global-defaults")]
@@ -156,6 +158,8 @@ pub use tenferro_bridge::{
 pub use tenferro_gpu::cuda::{CudaDeviceId, CudaEngine};
 #[cfg(feature = "explicit-context")]
 pub use tensor_element::TensorElement;
+
+pub use vector_kernels::HostVectorScalar;
 
 /// Report a violated internal invariant that no public input can reach.
 ///
