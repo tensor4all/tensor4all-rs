@@ -633,6 +633,12 @@ pub fn tensordot(
 /// Returns [`IdxTensorError::Operation`] when the two tensors share a
 /// contractable index or when the backend construction fails.
 ///
+/// Returns [`IdxTensorError::EngineEntry`] when the product needs the engine and
+/// cannot enter it, because the calling thread already holds it or because the
+/// context that owns the operands is gone. A result of up to 512 KiB as
+/// described above does not need the engine and succeeds in both cases, so code
+/// that works for small tensors can fail with this error once they grow.
+///
 /// # Examples
 ///
 /// ```

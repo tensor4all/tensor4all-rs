@@ -5587,10 +5587,23 @@ impl IdxTensor {
     /// Multiplies every element by `scalar`. The result keeps the width of the
     /// tensor's dtype and becomes complex when `scalar` is complex.
     ///
+    /// A result of up to 512 KiB from a dense, contiguous host tensor and a
+    /// scalar, both without gradient tracking, is computed on the calling
+    /// thread. With the `global-defaults` feature this holds for any size when
+    /// the result has the tensor's dtype. Any other scaling runs on the engine
+    /// that the tensor's runtime shares between threads, so such calls from
+    /// several threads wait for each other.
+    ///
     /// # Errors
     /// Returns [`IdxTensorError`] when the storage cannot be materialized, when
     /// `scalar` cannot be converted to a tensor of the element type, or when
     /// the backend scaling fails.
+    ///
+    /// Returns [`IdxTensorError::EngineEntry`] when the scaling needs the engine
+    /// and cannot enter it, because the calling thread already holds it or
+    /// because the context that owns the tensor is gone. A result computed on
+    /// the calling thread succeeds in both cases, so code that works for small
+    /// tensors can fail with this error once they grow.
     ///
     /// # Examples
     ///

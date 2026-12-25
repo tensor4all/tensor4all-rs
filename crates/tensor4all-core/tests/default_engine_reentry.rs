@@ -118,3 +118,50 @@ fn dense_outer_product_and_scale_run_while_their_engine_is_borrowed() {
     );
     with_default_backend(|_engine| check(&global.0, &global.1, &global.2));
 }
+
+/// Above 512 KiB both operations need the engine, so the documented limit
+/// decides whether a thread that already holds the engine gets a result.
+#[test]
+fn large_outer_product_and_scale_are_refused_while_their_engine_is_borrowed() {
+    let context = Arc::new(CpuExecutionContext::from_backend(
+        CpuBackend::with_threads(1).unwrap(),
+    ));
+    let execution = ExecutionContext::Cpu(Arc::clone(&context));
+    let one = IdxTensor::from_dense_in(
+        &execution,
+        vec![DynIndex::new_dyn(1)],
+        vec![Complex64::new(1.0, 0.0)],
+    )
+    .unwrap();
+    // 2^15 Complex64 values are exactly 512 KiB.
+    for (len, succeeds) in [(1 << 15, true), ((1 << 15) + 1, false)] {
+        let real =
+            IdxTensor::from_dense_in(&execution, vec![DynIndex::new_dyn(len)], vec![1.0_f64; len])
+                .unwrap();
+        let results = context
+            .with_session(|_engine| {
+                [
+                    outer_product(&real, &one),
+                    real.scale(AnyScalar::new_complex(0.0, 1.0)),
+                ]
+            })
+            .unwrap();
+        for result in results {
+            match result {
+                Ok(_) => assert!(succeeds, "{len} values"),
+                Err(error) => assert!(
+                    !succeeds
+                        && matches!(
+                            error,
+                            IdxTensorError::EngineEntry {
+                                source: ExecutionContextEntryError::Cpu(
+                                    CpuExecutionContextError::Reentered
+                                ),
+                            }
+                        ),
+                    "{len} values: {error:?}"
+                ),
+            }
+        }
+    }
+}
