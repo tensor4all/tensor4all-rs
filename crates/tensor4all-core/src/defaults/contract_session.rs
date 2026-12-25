@@ -1,7 +1,7 @@
 mod src;
 pub use src::{
     concatenate_along_index_on_session, factorize_src_batch_on_session, grow_src_batch_on_session,
-    src_error_estimate_on_session,
+    src_batch_error_estimate_on_session,
 };
 pub(crate) use src::{publish_basis, src_rank_tolerance};
 

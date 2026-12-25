@@ -629,7 +629,7 @@ impl<T: TensorIndex> FactorizeResult<T> {
 
 mod probe_growth;
 pub use probe_growth::ProbeBatchGrowth;
-pub(crate) use probe_growth::{BasisValues, SessionBasis};
+pub(crate) use probe_growth::{BasisValues, InverseAdjoint, SessionBasis};
 
 // ============================================================================
 // Contraction types
@@ -2170,6 +2170,41 @@ pub trait TensorFactorizationLike: TensorIndex {
             left_inds,
         )
         .map(ProbeBatchGrowth::from_factorization)
+    }
+
+    /// Error estimate of the current step of a [`ProbeBatchGrowth`].
+    ///
+    /// The estimate is the one of [`Self::src_error_estimate`] for
+    /// [`ProbeBatchGrowth::right`]. An implementation may keep what it computed in
+    /// `growth`, so that the estimate of the next step costs less. The default
+    /// implementation keeps nothing. [`ProbeBatchGrowth::right`] must be the one
+    /// that the growth step returned.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::src_error_estimate`]; in particular, the rank of
+    /// `growth` must equal its number of probe columns.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorFactorizationLike};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let row = DynIndex::new_dyn(2);
+    /// let batch = DynIndex::new_dyn(1);
+    /// let column = IdxTensor::from_dense(vec![row.clone(), batch.clone()], vec![0.0_f64, 2.0])?;
+    /// let mut growth = IdxTensor::grow_probe_batch(None, &column, &batch, &[row])?;
+    /// let estimate = IdxTensor::probe_batch_error_estimate(&mut growth)?;
+    /// assert!((estimate.error - 2.0).abs() < 1e-12);
+    /// assert!((estimate.norm - 2.0).abs() < 1e-12);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn probe_batch_error_estimate(
+        growth: &mut ProbeBatchGrowth<Self>,
+    ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
+        growth.right.src_error_estimate()
     }
 
     /// Turn a [`ProbeBatchGrowth`] into a complete [`FactorizeResult`],
