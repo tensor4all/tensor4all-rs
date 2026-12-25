@@ -335,25 +335,31 @@ fn exact_preserves_direct_sum_rank_and_truncating_methods_compress() {
 }
 
 #[test]
-fn timed_interval_carries_its_own_clock_readings() {
-    let file = std::env::temp_dir().join(format!("t4a-khz-{}", std::process::id()));
-    std::fs::write(&file, "2990000\n").unwrap();
+fn timed_work_carries_its_own_cycle_count() {
+    let readings = |values: &[u64]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect()
+    };
+    let bytes = readings(&[1_000, 20, 10, 61_000, 50, 40]);
     let pause = std::time::Duration::from_millis(20);
-    let (output, seconds, clock) = timed(Some(&file), || {
+    let (output, seconds, used) = timed(Some(&bytes[..]), || {
         std::thread::sleep(pause);
-        // The clock changes during the work: only the second reading sees it.
-        std::fs::write(&file, "2000000\n")?;
         Ok(7)
     })
     .unwrap();
-    std::fs::remove_file(&file).unwrap();
     assert_eq!(output, 7);
-    assert_eq!(clock["before_khz"], 2_990_000.0);
-    assert_eq!(clock["after_khz"], 2_000_000.0);
-    let interval = clock["end_unix"].as_f64().unwrap() - clock["start_unix"].as_f64().unwrap();
-    assert!(seconds >= 0.02 && (interval - seconds).abs() < 0.01);
+    assert!(seconds >= 0.02);
+    assert_eq!(
+        used,
+        json!({"cycles": 60_000, "enabled_ns": 30, "running_ns": 30})
+    );
 
-    let (_, _, clock) = timed(None, || Ok(())).unwrap();
-    assert!(clock["before_khz"].is_null() && clock["after_khz"].is_null());
-    assert!(timed(None, || Err::<(), _>("failed".into())).is_err());
+    // Without a counter there is no count; the runner rejects such a record.
+    let (_, _, used) = timed(None::<&[u8]>, || Ok(())).unwrap();
+    assert!(used.is_null());
+    // A counter that stops delivering is an error, not a count.
+    assert!(timed(Some(&bytes[..24]), || Ok(())).is_err());
+    assert!(timed(Some(&bytes[..]), || Err::<(), _>("failed".into())).is_err());
 }

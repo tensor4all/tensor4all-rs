@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import ctypes
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -40,6 +41,7 @@ import re
 import shutil
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -166,7 +168,7 @@ def make_protocol(repetitions=5, prime_seconds=2.0, smoke=False, **limits):
                 relative_error_limit=1e-8, maxabs_error_limit=1e-8,
                 cancellation_fraction_min=0.1, time_ratio_limit=0.8,
                 max_relative_mad=0.20, max_idle_busy_fraction=0.02,
-                max_external_busy_fraction=0.02, max_frequency_ratio=None, max_frequency_gap_seconds=1.0,
+                max_external_busy_fraction=0.02, max_frequency_ratio=None,
                 idle_seconds=0.5, timeout_seconds=900.0,
                 bootstrap_samples=2000, bootstrap_seed=1127,
                 selection="fastest median config with every repeat accurate; paired bootstrap reselects configs and pairwise order",
@@ -349,11 +351,7 @@ def validate_result(output, config, commit):
                 or result["sites"] != config["size"] + (3 if config["family"] == "fourier" else 0)):
             raise ValueError("worker configuration/build/thread identity mismatch")
         finite(result["seconds"], "seconds", positive=True)
-        clock = result["clock"]
-        for name in ("start_unix", "end_unix", "before_khz", "after_khz"):
-            finite(clock[name], f"clock.{name}", positive=True)
-        if abs(clock["end_unix"] - clock["start_unix"] - result["seconds"]) > 0.01 + 1e-3 * result["seconds"]:
-            raise ValueError("wall-clock interval of the timed operation does not match its duration")
+        average_khz(result["cpu_cycles"], result["seconds"])
         if type(result["max_bond_dim"]) is not int or result["max_bond_dim"] < 1:
             raise ValueError("invalid max_bond_dim")
         for name in ("relative_error", "maxabs_relative_error", "maxabs_error",
@@ -415,32 +413,9 @@ def ratio_intervals(pools, protocol):
     return intervals
 
 
-def timed_polls(record):
-    """The runner's busy polls `[unix time, kHz]` that lie inside the timed interval."""
-    clock = record["result"]["clock"]
-    return [poll for poll in record.get("frequency_polls", []) if clock["start_unix"] <= poll[0] <= clock["end_unix"]]
-
-
-def timed_frequencies(record):
-    """Every kHz reading that belongs to the timed operation of a sample.
-
-    The worker reads the clock directly before and after the operation; the
-    runner's busy polls cover the time between.
-    """
-    clock = record["result"]["clock"]
-    return [clock["before_khz"], *(khz for _, khz in timed_polls(record)), clock["after_khz"]]
-
-
-def timed_frequency_gap(record):
-    """Longest part of the timed interval, in seconds, without a frequency reading."""
-    clock = record["result"]["clock"]
-    times = [clock["start_unix"], *sorted(time for time, _ in timed_polls(record)), clock["end_unix"]]
-    return max(right - left for left, right in zip(times, times[1:]))
-
-
 def measured_frequency_range(rows):
-    """[lowest, highest] kHz of the measured CPU during the timed operations of these samples, or None."""
-    values = [value for row in rows if row.get("result") for value in timed_frequencies(row)]
+    """[lowest, highest] average kHz of the timed operations of these samples, or None."""
+    values = [average_khz(row["result"]["cpu_cycles"], row["result"]["seconds"]) for row in rows if row.get("result")]
     return [min(values), max(values)] if values else None
 
 
@@ -461,7 +436,7 @@ def analyze(protocol, records):
         failures.append("full gate requires >=5 repetitions and >=2s priming")
     for key in ("relative_error_limit", "maxabs_error_limit", "time_ratio_limit",
                 "max_relative_mad", "max_idle_busy_fraction", "max_external_busy_fraction",
-                "max_frequency_ratio", "max_frequency_gap_seconds"):
+                "max_frequency_ratio"):
         if protocol[key] > defaults[key]:
             failures.append(f"full gate bound weakened: {key}")
     if not protocol["max_frequency_ratio"] <= frequency_ratio_ceiling(protocol["time_ratio_limit"]):
@@ -471,7 +446,8 @@ def analyze(protocol, records):
     if protocol["bootstrap_samples"] < 2000 or protocol["idle_seconds"] < 0.5:
         failures.append("full gate bootstrap/idle observation weakened")
     for key in ("prime_seconds", "relative_error_limit", "maxabs_error_limit", "time_ratio_limit",
-                "max_relative_mad", "max_idle_busy_fraction", "max_external_busy_fraction", "idle_seconds"):
+                "max_relative_mad", "max_idle_busy_fraction", "max_external_busy_fraction", "idle_seconds",
+                "cancellation_fraction_min"):
         finite(protocol[key], key, positive=True)
     expected = {(repetition, canonical(config)) for repetition, config in schedule(protocol)}
     indexed = {}
@@ -585,12 +561,56 @@ POLICY_KEYS = ("scaling_governor", "scaling_driver", "scaling_min_freq", "scalin
 BOOST_FILES = ("cpufreq/boost", "intel_pstate/no_turbo")
 
 
-# Tells the worker where to read the frequency of its CPU around the timed operation.
-FREQUENCY_FILE_VARIABLE = "T4A_BENCH_FREQUENCY_FILE"
+# Tells the worker that its standard input is the cycle counter.
+CYCLE_COUNTER_VARIABLE = "T4A_BENCH_CYCLE_COUNTER"
+LIBC = ctypes.CDLL(None, use_errno=True)
+PERF_EVENT_OPEN = {"x86_64": 298, "aarch64": 241}
+# Least share of an interval that the counter must have covered.
+MIN_COUNTER_COVERAGE = 0.9
 
 
-def frequency_file(cpu):
-    return Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq")
+def open_cycle_counter():
+    """File descriptor of a perf counter of the CPU cycles of this process and its later children.
+
+    A read returns three native u64: cycles, and the nanoseconds the counter
+    was enabled and running, which advance only while the process is on a CPU.
+    Kernel cycles count too, because the kernel's time is part of the run time.
+    The process reads the counter itself, so no other CPU interrupts it.
+    """
+    number = PERF_EVENT_OPEN.get(platform.machine())
+    if platform.system() != "Linux" or number is None:
+        raise ValueError(f"no CPU cycle counter on {platform.system()} {platform.machine()}")
+    # struct perf_event_attr, PERF_ATTR_SIZE_VER0: PERF_TYPE_HARDWARE,
+    # PERF_COUNT_HW_CPU_CYCLES, total time enabled and running, flag `inherit`.
+    attributes = struct.pack("=IIQQQQQIIQ", 0, 64, 0, 0, 0, 1 | 2, 1 << 1, 0, 0, 0)
+    descriptor = LIBC.syscall(ctypes.c_long(number), ctypes.create_string_buffer(attributes, 64), ctypes.c_int(0),
+                              ctypes.c_int(-1), ctypes.c_int(-1), ctypes.c_ulong(0))
+    if descriptor < 0:
+        raise ValueError(f"cannot count CPU cycles ({os.strerror(ctypes.get_errno())}): hardware counters and "
+                         "kernel.perf_event_paranoid <= 1 are required")
+    return descriptor
+
+
+def pin_and_count(cpu):
+    """In a new child: run on `cpu` only, with the child's cycle counter as standard input."""
+    os.sched_setaffinity(0, {cpu})
+    descriptor = open_cycle_counter()
+    os.dup2(descriptor, 0)
+    if descriptor:
+        os.close(descriptor)
+
+
+def average_khz(used, seconds):
+    """Average frequency over an interval of `seconds`, from the counter's increase over it."""
+    values = [used.get(key) if isinstance(used, dict) else None for key in ("cycles", "enabled_ns", "running_ns")]
+    if any(type(value) is not int or value <= 0 for value in values):
+        raise ValueError("no CPU cycle count of the timed operation")
+    cycles, enabled, running = values
+    if running < MIN_COUNTER_COVERAGE * max(enabled, seconds * 1e9):
+        raise ValueError(f"the cycle counter covered only {running / 1e9:.3g} s of {seconds:.3g} s")
+    khz = cycles / running * 1e6
+    finite(khz, "average frequency", positive=True)
+    return khz
 
 
 def frequencies(cpus):
@@ -632,47 +652,9 @@ def frequency_values(snapshot, protected):
     return current
 
 
-# Share of the time between two polls that the measured CPU must be busy for the
-# second poll to count as a frequency under load.
-MIN_BUSY_POLL_FRACTION = 0.9
-
-
-class BusyFrequency:
-    """Frequency of the measured CPU at the polls at which it is busy.
-
-    An idle CPU may report its lowest clock even under the `performance`
-    governor, so an idle reading says nothing about the clock of the work.
-    """
-
-    def __init__(self, cpu):
-        # Each busy poll is `[unix time, kHz]`.
-        self.cpu, self.counters, self.polls = cpu, None, []
-
-    def poll(self):
-        counters = cpu_counters({self.cpu})[self.cpu]
-        before, self.counters = self.counters, counters
-        if before is None:
-            return
-        try:
-            busy = cpu_busy_fraction(before, counters)
-        except ValueError:
-            # No tick since the last poll, or iowait went backwards.
-            return
-        if busy >= MIN_BUSY_POLL_FRACTION:
-            value = frequency_values(frequencies({self.cpu}), {self.cpu})[str(self.cpu)]
-            self.polls.append([time.time(), value])
-
-    def range(self):
-        """[lowest, highest] kHz, or None if the CPU was never seen busy."""
-        values = [khz for _, khz in self.polls]
-        return [min(values), max(values)] if values else None
-
-
 def busy_baseline(cpu, seconds, limit):
     """Frequency range of the measured CPU under load, frozen before the first sample."""
-    span = frequency_under_load(cpu, seconds).range()
-    if span is None:
-        raise ValueError(f"no frequency of CPU {cpu} observed under load before sampling")
+    span = frequency_under_load(cpu, seconds)
     drift = frequency_drift(cpu, *span, limit)
     if drift:
         raise ValueError(f"before sampling: {drift[0]}")
@@ -698,8 +680,9 @@ def frequency_drift(cpu, low, high, limit):
 def host_noise_failures(record, protocol, frequency_bounds):
     """Host problems of one sample.
 
-    `frequency_bounds` starts from the busy baseline and collects the measured
-    CPU's range under load over the samples, so `max_frequency_ratio` applies across all compared arms.
+    `frequency_bounds` starts from the busy baseline and collects the average
+    frequency of every timed operation, so `max_frequency_ratio` applies across
+    all compared arms.
     """
     protected = set(protocol["host"]["protected_cpus"])
     cpu = protocol["host"]["measured_cpu"]
@@ -739,23 +722,9 @@ def host_noise_failures(record, protocol, frequency_bounds):
     finite(limit, "max_frequency_ratio", minimum=1.0)
     for endpoint in ("frequency_before", "frequency_after"):
         frequency_values(record[endpoint], protected)
-    polls = record["frequency_polls"]
-    if not isinstance(polls, list) or not polls:
-        raise ValueError("no frequency of the measured CPU observed under load")
-    for poll in polls:
-        if not isinstance(poll, list) or len(poll) != 2:
-            raise ValueError("a frequency poll must be [unix time, kHz]")
-        for value in poll:
-            finite(value, f"CPU {cpu} frequency poll", positive=True)
-    values = [khz for _, khz in polls]
-    if record.get("result"):
-        # Polls during priming or validation say nothing about the timed operation.
-        values += timed_frequencies(record)
-        gap = timed_frequency_gap(record)
-        if gap > protocol["max_frequency_gap_seconds"]:
-            failures.append(f"no frequency reading for {gap:.3g} s of the timed operation")
+    khz = average_khz(record["result"]["cpu_cycles"], record["result"]["seconds"])
     low, high = frequency_bounds[cpu]
-    frequency_bounds[cpu] = (min(low, *values), max(high, *values))
+    frequency_bounds[cpu] = (min(low, khz), max(high, khz))
     failures += frequency_drift(cpu, *frequency_bounds[cpu], limit)
     return failures
 
@@ -816,23 +785,38 @@ def preflight(cpu, observers, toolchain=True, failures=None):
                 slurm_job_id=slurm_job_id(), toolchain=tool_versions() if toolchain else None)
 
 
+# Reads its own cycle counter (standard input) at the ends of 20 equal slices of a
+# busy loop, and prints [increase of the three words, seconds] for each slice.
+BUSY_LOOP = """
+import json, os, struct, sys, time
+def now():
+    return struct.unpack("=3Q", os.read(0, 24)), time.monotonic()
+slices, before = [], now()
+for _ in range(20):
+    end = before[1] + float(sys.argv[1]) / 20
+    while time.monotonic() < end:
+        pass
+    after = now()
+    slices.append([[b - a for a, b in zip(before[0], after[0])], after[1] - before[1]])
+    before = after
+print(json.dumps(slices))
+"""
+
+
 def frequency_under_load(cpu, seconds):
-    """Keep `cpu` busy for `seconds` with a child process and observe its frequency."""
-    loop = "import sys, time\nend = time.monotonic() + float(sys.argv[1])\nwhile time.monotonic() < end: pass"
-    process = subprocess.Popen([sys.executable, "-I", "-c", loop, str(seconds)], stdin=subprocess.DEVNULL,
-                               preexec_fn=lambda: os.sched_setaffinity(0, {cpu}))
-    frequency = BusyFrequency(cpu)
-    try:
-        while process.poll() is None:
-            frequency.poll()
-            time.sleep(0.05)
-    finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
+    """[lowest, highest] average kHz of `cpu` over the slices of a busy loop of `seconds`.
+
+    The first slice is left out: the clock may still rise from idle.
+    """
+    os.close(open_cycle_counter())  # Reports a missing counter better than the child can.
+    process = subprocess.run([sys.executable, "-I", "-c", BUSY_LOOP, str(seconds)], stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, preexec_fn=lambda: pin_and_count(cpu),
+                             timeout=10 * seconds + 30)
     if process.returncode:
-        raise ValueError(f"priming loop on CPU {cpu} failed with exit {process.returncode}")
-    return frequency
+        raise ValueError(f"busy loop on CPU {cpu} failed with exit {process.returncode}: {process.stderr[-300:]}")
+    values = [average_khz(dict(zip(("cycles", "enabled_ns", "running_ns"), used)), length)
+              for used, length in json.loads(process.stdout)[1:]]
+    return [min(values), max(values)]
 
 
 def audit_host(cpu, observers, protocol):
@@ -850,12 +834,12 @@ def audit_host(cpu, observers, protocol):
     idle = {str(core): cpu_busy_fraction(before[core], after[core]) for core in sorted(protected)}
     failures += [f"protected CPU {core} busy fraction {value:g} exceeds {protocol['max_idle_busy_fraction']:g} while idle"
                  for core, value in idle.items() if value > protocol["max_idle_busy_fraction"]]
-    frequency = frequency_under_load(cpu, protocol["prime_seconds"])
-    span = frequency.range()
-    if span:
+    span = None
+    try:
+        span = frequency_under_load(cpu, protocol["prime_seconds"])
         failures += frequency_drift(cpu, *span, protocol["max_frequency_ratio"])
-    else:
-        failures.append(f"no frequency of CPU {cpu} observed under load")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        failures.append(f"no frequency of CPU {cpu} observed under load: {error}")
     if clock_policy(frequencies(protected)) != clock_policy(host["frequencies"]) or boost_state() != host["boost"]:
         failures.append("cpufreq policy or boost state changed during the audit")
     # Threads that appeared since the preflight; the earlier ones are already listed.
@@ -866,7 +850,7 @@ def audit_host(cpu, observers, protocol):
     accepted = {(task["pid"], task["tid"]): task for task in [*host["affinity_audit"], *final] if "slurm_job" in task}
     return dict(schema_version=2, status="AUDIT_FAILED" if failures else "AUDIT_OK", failures=failures, host=host,
                 accepted_slurm_threads=[accepted[key] for key in sorted(accepted)],
-                idle_busy_fraction=idle, frequency_khz=span, busy_polls=len(frequency.polls),
+                idle_busy_fraction=idle, frequency_khz=span,
                 completed_utc=datetime.now(timezone.utc).isoformat())
 
 
@@ -1034,10 +1018,9 @@ def run_process(command, stem, env, timeout, before_exec=None, monitor=None, cwd
                     try:
                         monitor(process.pid)
                     except (ValueError, OSError) as error:
+                        # The sample is invalid, but the worker finishes and its evidence is kept.
                         failures.append(str(error))
-                        os.killpg(process.pid, signal.SIGKILL)
-                        _, status, usage = os.wait4(process.pid, 0)
-                        break
+                        monitor = None
                 time.sleep(0.05)
         except BaseException:
             try:
@@ -1081,23 +1064,20 @@ def observe(binary, config, repetition, index, output, protocol, repo, manifest,
         return record
     counters_before = cpu_counters(protected)
     worker_audits = []
-    frequency = BusyFrequency(cpu)
 
     def monitor(pid):
-        frequency.poll()
         tasks = audit_affinities(Path("/proc"), observers, protected, worker_pid=pid, worker_cpu=cpu)
         # Audit every task at every poll; repeated full snapshots need not be retained.
         worker_audits.append(compact_affinity_audit(tasks, pid, cpu, protected))
 
     record.update(run_process([str(binary), canonical(config)], stem,
-                             os.environ | protocol["thread_env"] | {FREQUENCY_FILE_VARIABLE: str(frequency_file(cpu))},
+                             os.environ | protocol["thread_env"] | {CYCLE_COUNTER_VARIABLE: "stdin"},
                              protocol["timeout_seconds"],
-                             before_exec=lambda: os.sched_setaffinity(0, {cpu}), monitor=monitor, cwd=repo))
+                             before_exec=lambda: pin_and_count(cpu), monitor=monitor, cwd=repo))
     record["runtime_affinity_audits"] = worker_audits
     record["affinity_audit_after"] = audit_affinities(Path("/proc"), observers, protected)
     record["frequency_after"] = frequencies(protected)
     record["boost_after"] = boost_state()
-    record["frequency_polls"] = frequency.polls
     counters_after = cpu_counters(protected)
     tick = protocol["host"]["clock_ticks_per_second"]
     busy_seconds = {key: sum(right - left for i, (left, right) in enumerate(zip(counters_before[key][:8], counters_after[key][:8]))
@@ -1115,7 +1095,11 @@ def observe(binary, config, repetition, index, output, protocol, repo, manifest,
             record["result"] = validate_result(Path(str(stem) + ".stdout").read_text(), config, protocol["provenance"]["commit"])
         except (ValueError, UnicodeError) as error:
             record["error"] = str(error)
-    record["validity_failures"].extend(host_noise_failures(record, protocol, frequency_bounds))
+    if "error" not in record:
+        try:
+            record["validity_failures"].extend(host_noise_failures(record, protocol, frequency_bounds))
+        except ValueError as error:
+            record["validity_failures"].append(str(error))
     check_immutable(repo, binary, manifest, protocol["provenance"])
     return record
 

@@ -1,10 +1,6 @@
 //! One fresh-process summation measurement for the bounded #1127 experiment.
 
-use std::{
-    hint::black_box,
-    path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{fs::File, hint::black_box, io::Read, os::fd::AsFd, time::Instant};
 
 use num_complex::Complex64 as C;
 use serde_json::{json, Value};
@@ -362,36 +358,37 @@ fn prime_cpu(seconds: f64) {
     black_box(state);
 }
 
-/// The sysfs `scaling_cur_freq` of the measured CPU, set by the runner.
-const FREQUENCY_FILE: &str = "T4A_BENCH_FREQUENCY_FILE";
+/// Set by the runner when standard input is a Linux perf counter of this process's CPU cycles.
+const CYCLE_COUNTER: &str = "T4A_BENCH_CYCLE_COUNTER";
 
-fn read_khz(file: Option<&Path>) -> Option<f64> {
-    std::fs::read_to_string(file?).ok()?.trim().parse().ok()
+/// One reading of the counter: cycles, then the nanoseconds it was enabled and running.
+fn read_counter(counter: &mut impl Read) -> Result<[u64; 3]> {
+    let mut words = [[0; 8]; 3];
+    let bytes = words.as_flattened_mut();
+    // The kernel returns a whole reading or nothing.
+    if counter.read(bytes)? != bytes.len() {
+        return Err("incomplete reading of the CPU cycle counter".into());
+    }
+    Ok(words.map(u64::from_ne_bytes))
 }
 
-fn unix_seconds() -> Result<f64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64())
-}
-
-/// Runs `work` and returns its result, its duration, and the evidence that ties clock readings to
-/// it: the CPU frequency read directly before and after, and the wall-clock interval, in which the
-/// runner looks up its own readings. The readings are outside the measured duration.
+/// Runs `work` and returns its result, its duration, and the counter's increase over it. The
+/// readings are outside the measured duration, and nothing reads the counter in between.
 fn timed<T>(
-    frequency_file: Option<&Path>,
+    mut counter: Option<impl Read>,
     work: impl FnOnce() -> Result<T>,
 ) -> Result<(T, f64, Value)> {
-    let before_khz = read_khz(frequency_file);
-    let start_unix = unix_seconds()?;
+    let before = counter.as_mut().map(read_counter).transpose()?;
     let start = Instant::now();
     let output = black_box(work()?);
     let seconds = start.elapsed().as_secs_f64();
-    let end_unix = unix_seconds()?;
-    let after_khz = read_khz(frequency_file);
-    let clock = json!({
-        "start_unix": start_unix, "end_unix": end_unix,
-        "before_khz": before_khz, "after_khz": after_khz,
+    let after = counter.as_mut().map(read_counter).transpose()?;
+    let used = before.zip(after).map(|(before, after)| {
+        let [cycles, enabled, running] =
+            std::array::from_fn(|i| after[i].saturating_sub(before[i]));
+        json!({"cycles": cycles, "enabled_ns": enabled, "running_ns": running})
     });
-    Ok((output, seconds, clock))
+    Ok((output, seconds, json!(used)))
 }
 
 fn main() -> Result<()> {
@@ -405,12 +402,14 @@ fn main() -> Result<()> {
     let config = parse_config(serde_json::from_str(&argument)?)?;
     prime_cpu(config.prime_seconds);
     let case = inputs::build_case(&config)?;
-    let frequency_file = std::env::var_os(FREQUENCY_FILE).map(PathBuf::from);
-    let (outcome, seconds, clock) = timed(frequency_file.as_deref(), || {
-        run_method(&config, black_box(&case.terms))
-    })?;
+    let counter = match std::env::var_os(CYCLE_COUNTER) {
+        Some(_) => Some(File::from(std::io::stdin().as_fd().try_clone_to_owned()?)),
+        None => None,
+    };
+    let (outcome, seconds, cpu_cycles) =
+        timed(counter, || run_method(&config, black_box(&case.terms)))?;
     let mut result = report(&config, &case, outcome, seconds)?;
-    result["clock"] = clock;
+    result["cpu_cycles"] = cpu_cycles;
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
 }

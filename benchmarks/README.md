@@ -149,10 +149,11 @@ taskset -c 0-4 python3 scripts/run-sum-benchmark.py --audit-only \
 ```
 
 It checks the process and affinity visibility, the idle load of the protected
-CPUs over `--idle-seconds`, and the clock policy. It then keeps the measured CPU
-busy for `--prime-seconds` and checks its frequency under that load. It prints
-every thread that may run on a protected CPU, writes `audit.json`, and exits
-with 0 (`AUDIT_OK`) or 2.
+CPUs over `--idle-seconds`, and the clock policy. It then keeps the measured
+CPU busy for `--prime-seconds` and checks its frequency under that load with a
+CPU cycle counter, which needs `kernel.perf_event_paranoid` of at most 1. It
+prints every thread that may run on a protected CPU, writes `audit.json`, and
+exits with 0 (`AUDIT_OK`) or 2.
 
 **Inside a Slurm job.** Slurm starts a `slurmstepd` for every job step and lets
 its threads run on every CPU. The audit and the runs accept these threads for
@@ -176,25 +177,32 @@ retries a cell. Use host-visible `/proc` without `hidepid` in the initial PID
 namespace; container-only process visibility cannot prove host isolation. The
 default guards require readable, positive `scaling_cur_freq` observations on
 every protected CPU, stable frequency, low protected-core idle activity and
-low timing dispersion. The frequency is compared under load only, because an
-idle CPU may report its lowest clock: a poll (about every 50 ms while a sample
-runs) counts if the measured CPU was at least 90% busy since the previous one.
-The worker also reads the clock directly before and after the timed summation
-and records its wall-clock interval, so readings from priming or validation
-cannot stand in for the summation: these two readings and the polls inside the
-interval must leave no gap above one second, or the sample is invalid. Clock
-changes shorter than the kernel's own averaging (a few milliseconds) stay
-invisible. Before the first sample, the runner keeps the measured CPU busy for
-`--prime-seconds` and freezes that range in `protocol.json`. The ratio of the
-highest to the lowest frequency over this baseline and all samples must stay
-within `--max-frequency-ratio`, in the run and when it is replayed. The idle
-readings before and after each sample are recorded, not compared. The
-default and ceiling of the ratio is
+low timing dispersion.
+
+The frequency of a sample is the average over its timed summation. The worker
+reads a Linux perf counter of its own CPU cycles directly before and after the
+summation and divides the increase by the time the counter ran. Nothing reads
+the clock in between: a read of `scaling_cur_freq` from another CPU can
+interrupt the measured one. Priming and validation do not enter this average.
+An average does not show short dips, but it is the frequency that determines
+the run time. The counter must cover at least 90% of the summation, or the
+sample is invalid. It includes kernel cycles and therefore needs hardware
+counters and `kernel.perf_event_paranoid` of at most 1; `--audit-only` reports
+if the host does not allow it. Before the first sample, the runner measures 20
+slices of a busy loop of `--prime-seconds` on the measured CPU with the same
+counter and freezes their range, without the first slice, in `protocol.json`.
+The ratio of the highest to the lowest frequency over this baseline and all
+samples must stay within `--max-frequency-ratio`, in the run and when it is
+replayed. The baseline is part of this check but not of the reported range of
+an arm, so a run can be rejected although its arms agree. The
+`scaling_cur_freq` readings before and after each sample are recorded, not
+compared. An error of the affinity audit during a sample invalidates the sample
+but does not stop the worker. The default and ceiling of the ratio is
 `time-ratio-limit ** -0.5` (1.118 for the 0.8 gate): run time scales at most
 like 1/frequency, so a 1.25x clock gap could by itself produce a 0.8 time
 ratio, while at the ceiling the clock explains at most half of the gate's
-logarithmic gap. `summary.json` reports each arm's measured-CPU frequency
-range and, for each principal case, the spread across the selected arms.
+logarithmic gap. `summary.json` reports each arm's measured-CPU frequency range
+and, for each principal case, the spread across the selected arms.
 The clock policy is frozen at preflight and checked at every sample: each
 protected CPU's governor, driver, `scaling_min_freq`, `scaling_max_freq`,
 `cpuinfo_max_freq` and per-policy `boost`, and the host-wide

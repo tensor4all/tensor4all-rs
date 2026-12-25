@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import shutil
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -20,14 +21,16 @@ assert SPEC.loader is not None
 SPEC.loader.exec_module(MODULE)
 
 
-def clock(seconds, khz=2000000.0, start=1000.0):
-    return dict(start_unix=start, end_unix=start + seconds, before_khz=khz, after_khz=khz)
+def cycle_count(seconds, khz=2000000.0):
+    """The counter's increase over an operation of `seconds` at an average of `khz`."""
+    nanoseconds = round(seconds * 1e9)
+    return dict(cycles=round(khz * nanoseconds / 1e6), enabled_ns=nanoseconds, running_ns=nanoseconds)
 
 
 def scale_seconds(record, factor):
     result = record["result"]
     result["seconds"] *= factor
-    result["clock"] = clock(result["seconds"])
+    result["cpu_cycles"] = cycle_count(result["seconds"])
 
 
 def worker_result(config, seconds=1.0, error=1e-12):
@@ -36,7 +39,7 @@ def worker_result(config, seconds=1.0, error=1e-12):
     return dict(schema_version=1, config=config, build_commit="a" * 40,
                 release=True, scalar="c64", sites=config["size"] + 3 if
                 config["family"] == "fourier" else config["size"], terms=config["terms"],
-                seconds=seconds, clock=clock(seconds), max_bond_dim=4, relative_error=error,
+                seconds=seconds, cpu_cycles=cycle_count(seconds), max_bond_dim=4, relative_error=error,
                 maxabs_relative_error=error, maxabs_error=error,
                 cancellation_fraction=0.5, cancellation_maxabs_relative_error=error,
                 discarded_weight=0.0 if config["method"] == "density" else None,
@@ -208,9 +211,12 @@ class ProtocolTests(unittest.TestCase):
                 bad = good | {field: value}
                 with self.assertRaises(ValueError):
                     MODULE.validate_result(json.dumps(bad), config, "a" * 40)
-        for timing in ({}, clock(2.0), clock(1.0, khz=None), clock(1.0, khz=0.0), clock(1.0) | {"start_unix": None}):
-            with self.subTest(clock=timing), self.assertRaises(ValueError):
-                MODULE.validate_result(json.dumps(good | {"clock": timing}), config, "a" * 40)
+        full = cycle_count(1.0)
+        # Missing, zero or partial counts: the counter was off, never ran, or shared its hardware.
+        for used in (None, {}, 5, full | {"cycles": 0}, full | {"cycles": 2e9}, full | {"cycles": True},
+                     full | {"running_ns": 0}, full | {"running_ns": 800_000_000}, cycle_count(0.8), cycle_count(-1.0)):
+            with self.subTest(cpu_cycles=used), self.assertRaises(ValueError):
+                MODULE.validate_result(json.dumps(good | {"cpu_cycles": used}), config, "a" * 40)
         for bad in ("{}", "[]", "garbage", json.dumps(good) + "\n{}"):
             with self.assertRaises(ValueError):
                 MODULE.validate_result(bad, config, "a" * 40)
@@ -254,7 +260,6 @@ class AnalysisTests(unittest.TestCase):
                               affinity_audit_before=audit, affinity_audit_after=audit,
                               started_utc="2026-12-14T00:00:00+00:00", boost_before=BOOST, boost_after=BOOST,
                               frequency_before=snapshot(), frequency_after=snapshot(),
-                              frequency_polls=[[999.0, 2000000.0]],
                               runtime_affinity_audits=[dict(monotonic=1.0, tasks_sha256="e" * 64,
                                   task_count=2, worker_thread_count=1, worker_cpus=[2], other_protected_thread_count=0)])
                 for stream, text in (("stdout", json.dumps(record["result"])), ("stderr", "")):
@@ -278,11 +283,9 @@ class AnalysisTests(unittest.TestCase):
             self.assertEqual(saved["frequency_ratio"], 1.0)
             self.assertTrue(all(row["frequency_ratio"] == 1.0 for row in saved["principal"]))
 
-            def at_frequency(record, khz, during=None):
-                # The runner's poll during priming, then the worker's two readings.
-                first, second = during or (float(khz), float(khz))
-                timing = record["result"]["clock"] | dict(before_khz=first, after_khz=second)
-                return record | {"frequency_polls": [[999.0, float(khz)]], "result": record["result"] | {"clock": timing}}
+            def at_frequency(record, khz):
+                result = record["result"]
+                return record | {"result": result | {"cpu_cycles": cycle_count(result["seconds"], float(khz))}}
 
             # The default bound is 0.8 ** -0.5 = 1.118: a 1.25x clock gap (4.0 vs
             # 3.2 GHz) would by itself produce the 0.8 time ratio the gate reports.
@@ -305,23 +308,9 @@ class AnalysisTests(unittest.TestCase):
                 with self.subTest(baseline=bad), self.assertRaises(ValueError):
                     MODULE.verify_saved_host(protocol | {"host": protocol["host"] | {"busy_frequency_khz": bad}},
                                              [records[0]], completion)
-            # Priming and validation at 3 GHz cannot hide a summation at 2 GHz between two polls.
-            slow = at_frequency(aci, "3000000", [2000000.0, 2000000.0])
-            slow["frequency_polls"].append([1002.0, 3000000.0])
+            # A summation at 2 GHz after priming at 3 GHz: only its own cycles count.
             with self.assertRaisesRegex(ValueError, "frequency drift"):
-                MODULE.verify_saved_host(at_3ghz, [slow], completion)
-            # A poll inside the interval sees a dip between the worker's two readings.
-            dip = records[0] | {"frequency_polls": [[999.0, 2000000.0], [1000.2, 1600000.0]]}
-            with self.assertRaisesRegex(ValueError, "frequency drift"):
-                MODULE.verify_saved_host(protocol, [dip], completion)
-            # A long summation needs polls inside it; those outside do not count.
-            long = records[0] | {"result": records[0]["result"] | {"seconds": 1.8, "clock": clock(1.8)}}
-            MODULE.verify_saved_host(protocol, [long | {"frequency_polls": [[999.0, 2e6], [1000.9, 2e6]]}], completion)
-            with self.assertRaisesRegex(ValueError, "no frequency reading for 1.8 s"):
-                MODULE.verify_saved_host(protocol, [long | {"frequency_polls": [[999.0, 2e6], [1001.9, 2e6]]}], completion)
-            # A ramp inside a sample is seen by the in-sample polls.
-            with self.assertRaisesRegex(ValueError, "frequency drift"):
-                MODULE.verify_saved_host(protocol, [at_frequency(aci, "2000000", [1600000.0, 2000000.0])], completion)
+                MODULE.verify_saved_host(at_3ghz, [at_frequency(aci, "2000000")], completion)
             # Clock policy and host boost state must stay as frozen at preflight.
             for key, value in (
                 ("frequency_after", snapshot() | {"2": snapshot()["2"] | {"scaling_max_freq": "3500000"}}),
@@ -338,9 +327,10 @@ class AnalysisTests(unittest.TestCase):
                                              completion)
             with self.assertRaises(ValueError):
                 MODULE.verify_saved_host(protocol, [records[0] | {"started_utc": "yesterday"}], completion)
-            for polls in ([], {}, [2000000.0], [[999.0]], [[999.0, 0.0]], [[999.0, None]]):
-                with self.subTest(polls=polls), self.assertRaises(ValueError):
-                    MODULE.verify_saved_host(protocol, [records[0] | {"frequency_polls": polls}], completion)
+            for used in (None, {}, cycle_count(0.5) | {"enabled_ns": 10**9}):
+                broken = records[0] | {"result": records[0]["result"] | {"cpu_cycles": used}}
+                with self.subTest(cpu_cycles=used), self.assertRaises(ValueError):
+                    MODULE.verify_saved_host(protocol, [broken], completion)
             # A step daemon of this job may overlap; one of another job, or without a job, may not.
             stray = dict(pid=50, tid=50, affinity=[0, 2])
             marked = records[0] | {"affinity_audit_before": [*audit, stray | {"slurm_job": "77"}]}
@@ -468,14 +458,12 @@ class AnalysisTests(unittest.TestCase):
         for record in records:
             khz = 2100000.0 if record["config"]["method"] == "aci" else 2000000.0
             idle = {"2": {"scaling_cur_freq": "800000"}}
-            # The polls before and after the interval are not part of the arm's range.
-            record.update(frequency_before=idle, frequency_after=idle,
-                          frequency_polls=[[999.0, 1.0], [1000.1, khz - 10000.0], [1002.0, 9e9]])
-            record["result"]["clock"].update(before_khz=khz, after_khz=khz)
+            record.update(frequency_before=idle, frequency_after=idle)
+            record["result"]["cpu_cycles"] = cycle_count(record["result"]["seconds"], khz)
         summary = MODULE.analyze(protocol, records)
         self.assertEqual(summary["status"], "PASS")
         for row in summary["principal"]:
-            self.assertAlmostEqual(row["frequency_ratio"], 2100000.0 / 1990000.0)
+            self.assertAlmostEqual(row["frequency_ratio"], 1.05)
         self.assertIn(summary["arms"][0]["frequency_khz"][1], (2000000.0, 2100000.0))
         self.assertIsNone(MODULE.measured_frequency_range([{}]))
 
@@ -549,39 +537,95 @@ class ProcessTests(unittest.TestCase):
                 MODULE.frequency_values(missing, {2, 3})
 
 
-    def test_only_polls_of_a_busy_cpu_count_for_the_frequency(self):
-        # Idle at 2.0 GHz, one poll that is half busy, then load at 2.95 to 2.99 GHz, then idle again.
-        polls = iter([([0, 0, 0, 0], 2000000), ([0, 0, 0, 5], 2000000), ([3, 0, 0, 7], 2500000), ([8, 0, 0, 7], 2950000),
-                      ([8, 0, 0, 7], 1000000), ([13, 0, 0, 7], 2990000), ([13, 0, 0, 12], 2000000)])
-        frequency = MODULE.BusyFrequency(2)
-        for counters, khz in polls:
-            with patch.object(MODULE, "cpu_counters", lambda _: {2: [*counters, 0, 0, 0, 0]}), \
-                    patch.object(MODULE, "frequencies", lambda _: snapshot(str(khz), cpus=(2,))):
-                frequency.poll()
-        self.assertEqual(frequency.range(), [2950000.0, 2990000.0])
-        self.assertEqual([khz for _, khz in frequency.polls], [2950000.0, 2990000.0])
-        self.assertAlmostEqual(frequency.polls[0][0], time.time(), delta=5)
-        self.assertIsNone(MODULE.BusyFrequency(2).range())
+    def test_failed_monitor_invalidates_the_sample_but_not_the_run(self):
+        calls = []
 
-    def test_busy_baseline_is_required_and_stable(self):
-        def baseline(*khz):
-            frequency = MODULE.BusyFrequency(2)
-            frequency.polls = [[1.0, value] for value in khz]
-            with patch.object(MODULE, "frequency_under_load", return_value=frequency):
-                return MODULE.busy_baseline(2, 2.0, 1.1)
-        self.assertEqual(baseline(2990000.0, 2900000.0), [2900000.0, 2990000.0])
-        for khz in ((), (2000000.0, 2990000.0)):
-            with self.subTest(khz=khz), self.assertRaises(ValueError):
-                baseline(*khz)
+        def monitor(pid):
+            calls.append(pid)
+            raise ValueError("audit failed")
 
-    def test_priming_loop_keeps_the_cpu_busy_for_the_requested_time(self):
-        polls = []
-        with patch.object(MODULE.os, "sched_setaffinity", lambda *_: None, create=True), \
-                patch.object(MODULE.BusyFrequency, "poll", lambda _: polls.append(MODULE.time.monotonic())):
-            MODULE.frequency_under_load(2, 0.4)
-            self.assertGreaterEqual(polls[-1] - polls[0], 0.25)
-            with patch.object(MODULE.sys, "executable", "false"), self.assertRaisesRegex(ValueError, "priming loop"):
-                MODULE.frequency_under_load(2, 0.4)
+        with tempfile.TemporaryDirectory() as directory:
+            result = MODULE.run_process([sys.executable, "-c", "import time; time.sleep(0.3); print('done')"],
+                Path(directory) / "sample", os.environ.copy(), timeout=30, monitor=monitor)
+            self.assertEqual((Path(directory) / "sample.stdout").read_text(), "done\n")
+        self.assertEqual((result["exit_code"], result["validity_failures"], len(calls)), (0, ["audit failed"], 1))
+
+    def test_failed_worker_keeps_its_record(self):
+        def observe(script):
+            with tempfile.TemporaryDirectory() as directory:
+                output = Path(directory)
+                (output / "raw").mkdir()
+                binary = output / "worker"
+                binary.write_text("#!/bin/sh\n" + script)
+                binary.chmod(0o755)
+                protocol = MODULE.make_protocol(idle_seconds=0.01)
+                protocol.update(host=dict(measured_cpu=2, protected_cpus=[2, 3], observer_cpus=[0], frequencies=snapshot(),
+                                          boost=BOOST, clock_ticks_per_second=100), provenance=dict(commit="a" * 40))
+                config = next(iter(MODULE.schedule(protocol)))[1]
+                self.result = json.dumps(worker_result(config))
+                (output / "result.json").write_text(self.result)
+                ticks = iter(range(0, 1000, 100))
+                with patch.object(MODULE, "check_immutable"), patch.object(MODULE, "pin_and_count"), \
+                        patch.object(MODULE, "audit_affinities", return_value=[dict(pid=1, tid=1, affinity=[0])]), \
+                        patch.object(MODULE, "cpu_counters", lambda _: (lambda t: {k: [0, 0, 0, t, 0, 0, 0, 0] for k in (2, 3)})(next(ticks))), \
+                        patch.object(MODULE, "frequencies", lambda _: snapshot()), \
+                        patch.object(MODULE, "boost_state", return_value=BOOST):
+                    return MODULE.observe(binary, config, 0, 0, output, protocol, output, None, {2: (2e6, 2e6)})
+        record = observe("echo broken >&2; exit 3\n")
+        self.assertEqual((record["exit_code"], record["error"]), (3, "worker exit 3 (raw stderr retained)"))
+        self.assertEqual((record["validity_failures"], len(record["stderr_sha256"])), ([], 64))
+        record = observe('cat "$(dirname "$0")/result.json"\n')
+        self.assertNotIn("error", record)
+        self.assertEqual(record["validity_failures"], [])
+
+    @staticmethod
+    def counter_file(root, khz):
+        """Readings as the kernel returns them, one slice of 0.05 s at each of these kHz."""
+        words, rows = [0, 0, 0], [[0, 0, 0]]
+        for value in khz:
+            words = [old + new for old, new in zip(words, cycle_count(0.05, value).values())]
+            rows.append(words)
+        path = root / "counter"
+        path.write_bytes(b"".join(struct.pack("=3Q", *row) for row in rows))
+        return path
+
+    def test_busy_loop_reads_its_own_counter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def measure(khz):
+                path = self.counter_file(Path(directory), khz)
+
+                def pin_and_count(cpu):
+                    self.assertEqual(cpu, 2)
+                    os.dup2(os.open(path, os.O_RDONLY), 0)
+
+                with patch.object(MODULE, "open_cycle_counter", lambda: os.open(os.devnull, os.O_RDONLY)), \
+                        patch.object(MODULE, "pin_and_count", pin_and_count):
+                    return MODULE.busy_baseline(2, 1.0, 1.1)
+            # The first slice, in which the clock may still rise, does not count.
+            low, high = measure([800000.0] + [2900000.0] * 9 + [2990000.0] * 10)
+            self.assertAlmostEqual(low, 2900000.0, delta=1)
+            self.assertAlmostEqual(high, 2990000.0, delta=1)
+            with self.assertRaisesRegex(ValueError, "before sampling: frequency drift"):
+                measure([2990000.0] * 19 + [2000000.0])
+            with self.assertRaisesRegex(ValueError, "busy loop"):
+                measure([2990000.0] * 5)
+
+    def test_cycle_counter_counts_or_names_the_requirement(self):
+        try:
+            descriptor = MODULE.open_cycle_counter()
+        except ValueError as error:
+            self.assertRegex(str(error), "perf_event_paranoid|no CPU cycle counter")
+            return
+        try:
+            before = struct.unpack("=3Q", os.read(descriptor, 24))
+            end = time.monotonic() + 0.1
+            while time.monotonic() < end:
+                pass
+            after = struct.unpack("=3Q", os.read(descriptor, 24))
+        finally:
+            os.close(descriptor)
+        used = dict(zip(("cycles", "enabled_ns", "running_ns"), (b - a for a, b in zip(before, after))))
+        self.assertGreater(MODULE.average_khz(used, 0.05), 100000.0)
 
 
 class ProvenanceTests(unittest.TestCase):
@@ -861,9 +905,9 @@ class HostAuditTests(unittest.TestCase):
 
         def under_load(cpu, seconds):
             self.assertEqual((cpu, seconds), (2, 2.0))
-            frequency = MODULE.BusyFrequency(cpu)
-            frequency.polls = [[1.0, value] for value in khz or ()]
-            return frequency
+            if khz is None:
+                raise ValueError("cannot count CPU cycles")
+            return list(khz)
 
         counters = iter([{2: [0] * 8, 3: [0] * 8}, {2: [busy, 0, 0, 100 - busy, 0, 0, 0, 0], 3: [0, 0, 0, 100, 0, 0, 0, 0]}])
         with tempfile.TemporaryDirectory() as directory, \
@@ -886,7 +930,7 @@ class HostAuditTests(unittest.TestCase):
         code, audit = self.audit(daemons=[daemon])
         self.assertEqual((code, audit["status"], audit["failures"]), (0, "AUDIT_OK", []))
         self.assertEqual(audit["idle_busy_fraction"], {"2": 0.0, "3": 0.0})
-        self.assertEqual((audit["frequency_khz"], audit["busy_polls"]), ([2900000.0, 2990000.0], 2))
+        self.assertEqual(audit["frequency_khz"], [2900000.0, 2990000.0])
         self.assertEqual(audit["accepted_slurm_threads"], [daemon])
 
     def test_each_host_problem_fails_and_all_are_listed(self):
