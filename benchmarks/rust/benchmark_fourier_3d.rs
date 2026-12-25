@@ -11,7 +11,11 @@
 //! One JSON object goes to stdout; `fourier_3d_phases.py FILE` prints the time
 //! per part. Environment, with the defaults of the published table: `DEGREE` (5),
 //! `OPERATOR_TOL` (1e-8), `SRC_STEP` (sketch increment over the input bond, 0.1),
-//! `SRC_MIN_PROBES` (100), `SRC_SEED` (0).
+//! `SRC_MIN_PROBES` (100), `SRC_SEED` (0), `SRC_CAP` (largest bond that SRC may
+//! use; default 2^(sites / 2), the largest bond a chain of two-level sites can
+//! have, so that only the tolerance decides). A run that reaches a smaller cap
+//! goes on, but prints a warning and sets `src_cap_reached`: its bonds, times and
+//! errors are then not those of the asked tolerance.
 #![recursion_limit = "256"]
 use std::{collections::BTreeMap, convert::Infallible, time::Instant};
 
@@ -38,7 +42,6 @@ use tensor4all_treetn::{
 mod dense_fft;
 
 const PI: f64 = std::f64::consts::PI;
-const SRC_CAP: usize = 4096;
 
 type Train = TreeTN<IdxTensor, usize>;
 
@@ -138,6 +141,8 @@ struct SrcSettings {
     /// localized function altogether; its small sketch then passes at once.
     pub probes: usize,
     pub seed: u64,
+    /// Largest bond of the SRC result.
+    pub cap: usize,
 }
 
 impl Step {
@@ -167,17 +172,17 @@ impl Step {
     }
 
     /// SRC, then one SVD sweep. Both have the absolute 2-norm error `tolerance`,
-    /// spread over the bonds in quadrature. Returns the seconds of both steps and
-    /// the squared norm between them.
+    /// spread over the bonds in quadrature. Returns the seconds of both steps, and
+    /// the squared norm and the largest bond between them.
     fn apply(
         &self,
         state: &Train,
         tolerance: f64,
         settings: SrcSettings,
         context: &CpuExecutionContext,
-    ) -> Result<(Train, [f64; 3])> {
+    ) -> Result<(Train, [f64; 3], usize)> {
         let share = (state.node_count() as f64 - 1.0).sqrt().recip();
-        let mut src = SrcOptions::adaptive(0.0, SRC_CAP)
+        let mut src = SrcOptions::adaptive(0.0, settings.cap)
             .with_atol(tolerance * share)
             .with_final_svd(false);
         src.min_rank = settings.probes;
@@ -185,7 +190,7 @@ impl Step {
         src.seed = settings.seed;
         let options = ApplyOptions::src()
             .with_src_options(src)
-            .with_max_bond_dim(SRC_CAP);
+            .with_max_bond_dim(settings.cap);
         context.with_session(|exec| -> Result<_> {
             let mut session = Session::new(exec);
             let begin = Instant::now();
@@ -199,6 +204,7 @@ impl Step {
             )?;
             let src = begin.elapsed().as_secs_f64();
             let norm2 = image.clone().norm_squared_on_session(&mut session)?;
+            let src_bond = largest(&image)?;
             mark_step("norm check");
             let begin = Instant::now();
             let policy = SvdTruncationPolicy::new((tolerance * share).powi(2))
@@ -207,7 +213,7 @@ impl Step {
                 .with_discarded_tail_sum();
             let options = TruncationOptions::default().with_svd_policy(policy);
             image = image.truncate_on_session([0], options, &mut session)?;
-            Ok((image, [src, begin.elapsed().as_secs_f64(), norm2]))
+            Ok((image, [src, begin.elapsed().as_secs_f64(), norm2], src_bond))
         })?
     }
 }
@@ -717,18 +723,31 @@ fn transform(
     let tolerance = eps * norm / (2.0 * steps.len() as f64).sqrt();
     let mut norm2 = norm * norm;
     let mut reports = Vec::new();
+    // No bond of a chain of two-level sites is larger, so this cap cuts nothing.
+    let exact = 1usize << (state.node_count() / 2);
+    let cap = (setting("SRC_CAP", exact as f64)? as usize).min(exact);
     for (axis, step) in steps.iter().enumerate() {
         reset_peak();
         let settings = SrcSettings {
             increment: ((largest(&train)? as f64 * increment).ceil() as usize).max(1),
             probes,
             seed,
+            cap,
         };
         take_step_seconds();
         take_marks();
         take_phases();
         mark_step("start");
-        let (next, [src, sweep, projected2]) = step.apply(&train, tolerance, settings, &context)?;
+        let (next, [src, sweep, projected2], src_bond) =
+            step.apply(&train, tolerance, settings, &context)?;
+        let cap_reached = cap < exact && src_bond >= cap;
+        if cap_reached {
+            eprintln!(
+                "WARNING: SRC reached its bond cap {cap} on axis {}; bonds, times and errors \
+                 from here on are not those of the asked tolerance. Raise SRC_CAP.",
+                ["x", "y", "z"][axis]
+            );
+        }
         let wall = src + sweep;
         mark_step("end");
         let marks: Vec<Value> = take_marks()
@@ -762,6 +781,7 @@ fn transform(
             "largest_bond": bonds.iter().max(), "params": parameter_count(&bonds),
             "peak_rss_gib": peak_rss_gib(), "marks": marks, "phases": phases,
             "src_norm_loss": src_loss, "sweep_norm_loss": sweep_loss,
+            "src_bond": src_bond, "src_cap": cap, "src_cap_reached": cap_reached,
         });
         let brief: Vec<&Value> = ["axis", "seconds", "src_seconds", "sweep_seconds"]
             .iter()
