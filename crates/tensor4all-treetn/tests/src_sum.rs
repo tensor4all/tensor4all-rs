@@ -15,7 +15,10 @@ use tensor4all_treetn::{
     LinearOperatorIndexApplyError, SrcErrorCheck, SrcOptions, SrcSumBelowRounding, TreeTN,
 };
 
-use crate::{src_error_check::network, src_stopping::Network};
+use crate::{
+    src_error_check::{fixed_indices, network},
+    src_stopping::Network,
+};
 
 type Operator = LinearOperator<IdxTensor, usize>;
 type Applied = Result<Network, LinearOperatorIndexApplyError>;
@@ -37,8 +40,8 @@ fn problem<T: RandomScalar>(
 ) -> (Operator, Vec<Network>) {
     let mut rng = ChaCha8Rng::seed_from_u64(1867);
     let nodes = edges.len() + 1;
-    let fresh = || (0..nodes).map(|_| DynIndex::new_dyn(2)).collect::<Vec<_>>();
-    let (sites, input, output) = (fresh(), fresh(), fresh());
+    let fixed = |block: usize| fixed_indices((block * nodes) as u64, nodes as u64, 2);
+    let (sites, input, output) = (fixed(0), fixed(1), fixed(2));
     let mapping = |internal: &[DynIndex], node: usize| IndexMapping {
         true_index: sites[node].clone(),
         internal_index: internal[node].clone(),
@@ -392,7 +395,7 @@ fn an_operator_on_part_of_the_nodes_acts_on_every_state() {
             .unwrap()
             .clone()
     };
-    let internal: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let internal = fixed_indices(100, 4, 2);
     let sites = [
         vec![internal[0].clone(), internal[1].clone()],
         vec![internal[2].clone(), internal[3].clone()],
@@ -437,18 +440,18 @@ fn real_and_complex_states_can_be_mixed() {
 #[test]
 fn unusable_requests_are_refused() {
     let (operator, states) = problem::<f64>(&CHAIN, 1, &[]);
-    let (_, other_sites) = problem::<f64>(&CHAIN, 1, &[]);
+    let other_sites: Vec<_> = fixed_indices(100, NODES as u64, 2)
+        .into_iter()
+        .map(|site| vec![site])
+        .collect();
+    let other_sites = network::<f64>(&other_sites, &CHAIN, &mut ChaCha8Rng::seed_from_u64(1));
     let (_, other_edges) = problem::<f64>(&TREE, 1, &[]);
     let src = || options(SrcOptions::fixed(), 8, 0);
     let state = &states[0];
     for (states, options, text) in [
         (vec![], src(), "at least one state"),
         (vec![state], ApplyOptions::zipup(), "ContractionMethod::Src"),
-        (
-            vec![state, &other_sites[0]],
-            src(),
-            "different site indices",
-        ),
+        (vec![state, &other_sites], src(), "different site indices"),
         (vec![state, &other_edges[0]], src(), "different topologies"),
     ] {
         let error = apply_sum(&operator, &states, options).unwrap_err();
