@@ -41,6 +41,7 @@ mod lanes_refine_restrict;
 mod lanes_scale_axpby;
 mod lanes_swap_restructure;
 mod lanes_truncate;
+mod linsolve_route;
 mod map;
 mod materialize;
 mod materialize_dense;

@@ -48,8 +48,8 @@ mod subdomain_tree_tn;
 pub use error::{PartitionedTreeTNError, Result};
 pub use error_norm::{ErrorNorm, ErrorTolerance, L2Reference};
 pub use linsolve::{
-    partitioned_linsolve, partitioned_linsolve_on_lanes, partitioned_linsolve_on_session,
-    LinsolveRoute, PartitionedLinsolveResult,
+    linsolve_route, partitioned_linsolve, partitioned_linsolve_on_lanes,
+    partitioned_linsolve_on_session, LinsolveRoute, PartitionedLinsolveResult,
 };
 pub use partitioned_tree_tn::{
     truncate_adaptive_on_lanes, truncate_adaptive_on_session,
