@@ -262,24 +262,32 @@ fn cancelling_images_are_accurate_or_refused() {
         }
 
         let rest = combine(1.0e-12, y, -1.0, x);
-        let src = SrcOptions::adaptive(1.0e-8, 64);
-        let refused = cancelled(apply_sum(
-            &operator,
-            &[x, &rest],
-            options(src.clone(), 64, center),
-        ));
-        assert!(refused.rounding_error > refused.tolerance);
-        assert!(refused.term_norm > 1.0e10 * refused.sum_norm);
-        // The error names an absolute tolerance that is enough.
-        let src = src.with_atol(2.0 * refused.rounding_error);
-        let sum = apply_sum(&operator, &[x, &rest], options(src, 64, center)).unwrap();
         let exact = image.scale(AnyScalar::new_real(1.0e-12)).unwrap();
-        let error = difference(&sum.to_dense().unwrap(), &exact);
-        // Each of the six edges may add its own share of the tolerance.
-        let allowed = 6.0_f64.sqrt() * 2.0 * refused.rounding_error;
+        let mut ratios: Vec<f64> = (0..9)
+            .map(|seed| {
+                let src = SrcOptions::adaptive(1.0e-8, 64).with_seed(seed);
+                let refused = cancelled(apply_sum(
+                    &operator,
+                    &[x, &rest],
+                    options(src.clone(), 64, center),
+                ));
+                assert!(refused.rounding_error > refused.tolerance);
+                assert!(refused.term_norm > 1.0e10 * refused.sum_norm);
+                // The error names an absolute tolerance that is enough.
+                let src = src.with_atol(2.0 * refused.rounding_error);
+                let sum = apply_sum(&operator, &[x, &rest], options(src, 64, center)).unwrap();
+                // Each of the six edges may add its own share of the tolerance.
+                let allowed = 6.0_f64.sqrt() * 2.0 * refused.rounding_error;
+                difference(&sum.to_dense().unwrap(), &exact) / allowed
+            })
+            .collect();
+        // SRC stops on a randomized estimate of the error, so a single run may
+        // exceed the tolerance (up to 3 times in 300 seeds). The median may not.
+        ratios.sort_by(f64::total_cmp);
+        let median = ratios[ratios.len() / 2];
         assert!(
-            error < allowed,
-            "{edges:?} center {center}: {error:e} above {allowed:e}"
+            median < 1.0,
+            "{edges:?} center {center}: median {median} of {ratios:?}"
         );
     }
 }
