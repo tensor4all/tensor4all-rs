@@ -22,8 +22,9 @@ use super::src_probe::contract_retaining;
 use super::src_probe::{
     batch_range_from_segments, connect_result_edge, contract_components_using,
     contract_retaining_using, factorize_probe_batches_using, initial_width, local_output_indices,
-    local_site_pairs, mark_result_canonical, maximum_site_width, probe_batch_tensors_using,
-    product_dim, ContextSrcOps, ProbeBank, SrcCenterOps, SrcOps,
+    local_site_pairs, mark_result_canonical, maximum_site_width, next_segment_width,
+    probe_batch_tensors_using, product_dim, width_after_request, ContextSrcOps, ProbeBank,
+    SrcCenterOps, SrcOps,
 };
 use super::{SrcOptions, TreeTN};
 
@@ -185,9 +186,7 @@ where
         &nodes,
         &local,
         &outputs,
-        &mut probes,
         sketch_options.rank_increment,
-        ops,
     );
 
     let mut result_tensors = FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
@@ -248,8 +247,9 @@ where
             };
             let label = format!("tree edge {:?}->{:?}", child, parent);
             let (factor, _cap) = if sketch_options.rtol.is_none() {
+                probes.extend_to(site_max_width)?;
                 let (environment, batch) =
-                    environment_cache.batch(parent, child, site_max_width)?;
+                    environment_cache.batch(parent, child, site_max_width, &probes, ops)?;
                 let mut sketch_factors = source_factors.clone();
                 sketch_factors.push(&environment);
                 let sketch =
@@ -276,8 +276,9 @@ where
                     &sketch_options,
                     &label,
                     |start, width| {
+                        probes.extend_to(environment_cache.width_after_request(start, width)?)?;
                         let (environment, batch_index) =
-                            environment_cache.request(parent, child, start, width)?;
+                            environment_cache.request(parent, child, start, width, &probes, ops)?;
                         let mut factors = source_factors.clone();
                         factors.push(&environment);
                         contract_retaining_using(&factors, &batch_index, ops)
@@ -355,7 +356,13 @@ where
     Ok(result)
 }
 
-struct EnvironmentCache<'a, T, V, R>
+/// Environments of all directed edges for one pair of networks.
+///
+/// The cache holds only data of this pair. The probes and the numerical
+/// operations are arguments of [`Self::request`] and [`Self::batch`], so several
+/// caches can read the same probes. The owner of the probes extends them first:
+/// to [`Self::width_after_request`], or to the width asked of [`Self::batch`].
+struct EnvironmentCache<'a, T, V>
 where
     T: TensorLike,
     V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
@@ -365,7 +372,6 @@ where
     nodes: &'a [V],
     local: &'a FxHashMap<V, (&'a T, &'a T)>,
     outputs: &'a FxHashMap<V, Vec<T::Index>>,
-    probes: &'a mut ProbeBank<T::Index, R>,
     batched_environments: FxHashMap<usize, BatchedEnvironment<T, V>>,
     batch_size: usize,
     segments: Vec<EnvironmentSegment<T, V>>,
@@ -374,26 +380,21 @@ where
     /// growth test; production builds carry no counter.
     #[cfg(test)]
     columns_computed: usize,
-    ops: &'a dyn SrcOps<T>,
 }
 
-impl<'a, T, V, R> EnvironmentCache<'a, T, V, R>
+impl<'a, T, V> EnvironmentCache<'a, T, V>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
     V: Clone + Hash + Eq + Send + Sync + std::fmt::Debug,
-    R: Rng,
 {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         tn: &'a TreeTN<T, V>,
         edges: &'a [(V, V)],
         nodes: &'a [V],
         local: &'a FxHashMap<V, (&'a T, &'a T)>,
         outputs: &'a FxHashMap<V, Vec<T::Index>>,
-        probes: &'a mut ProbeBank<T::Index, R>,
         batch_size: usize,
-        ops: &'a dyn SrcOps<T>,
     ) -> Self {
         Self {
             tn,
@@ -401,8 +402,6 @@ where
             nodes,
             local,
             outputs,
-            probes,
-            ops,
             batched_environments: FxHashMap::default(),
             batch_size: batch_size.max(1),
             segments: Vec::new(),
@@ -417,7 +416,14 @@ where
     /// The exact-width entry is the edge last served at that width; any other
     /// edge falls through to [`Self::request`], which reads the cached
     /// segments instead of recomputing anything.
-    fn batch(&mut self, parent: &V, child: &V, width: usize) -> Result<(T, T::Index)> {
+    fn batch<R>(
+        &mut self,
+        parent: &V,
+        child: &V,
+        width: usize,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
+    ) -> Result<(T, T::Index)> {
         if width == 0 {
             anyhow::bail!("contract_src: tree environment batch must be non-empty");
         }
@@ -432,9 +438,9 @@ where
         // tensor (and the graph behind it) per step for no column saving.
         if self.segment_total_width < width {
             let next_start = self.segment_total_width;
-            self.grow_segment(next_start, width - next_start)?;
+            self.grow_segment(next_start, width - next_start, probes, ops)?;
         }
-        let (environment, batch) = self.request(parent, child, 0, width)?;
+        let (environment, batch) = self.request(parent, child, 0, width, probes, ops)?;
         self.batched_environments
             .insert(width, (batch.clone(), edge, environment.clone()));
         Ok((environment, batch))
@@ -443,15 +449,17 @@ where
     /// Compute one new segment covering `[start, start + width)`'s
     /// per-edge environment tensors, without ever materializing a
     /// per-column (`width == 1`) representation.
-    fn grow_segment(&mut self, start: usize, width: usize) -> Result<()> {
-        let end = start
-            .checked_add(width)
-            .ok_or_else(|| anyhow::anyhow!("contract_src: tree segment range overflows"))?;
+    fn grow_segment<R>(
+        &mut self,
+        start: usize,
+        width: usize,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
+    ) -> Result<()> {
         #[cfg(test)]
         {
             self.columns_computed += width;
         }
-        self.probes.extend_to(end)?;
         let next_total_width = self
             .segment_total_width
             .checked_add(width)
@@ -469,11 +477,11 @@ where
                     node.clone(),
                     probe_batch_tensors_using::<T, R>(
                         site_outputs,
-                        self.probes,
+                        probes,
                         start,
                         width,
                         &batch,
-                        self.ops,
+                        ops,
                     )?,
                 ))
             })
@@ -489,11 +497,17 @@ where
             self.local,
             &probe_batches,
             &batch,
-            self.ops,
+            ops,
         )?;
         self.segments.push((start, width, batch, directed));
         self.segment_total_width = next_total_width;
         Ok(())
+    }
+
+    /// Number of columns the cache holds after [`Self::request`] for
+    /// `[start, start + width)`, and so the width the probes need for it.
+    fn width_after_request(&self, start: usize, width: usize) -> Result<usize> {
+        width_after_request(self.segment_total_width, self.batch_size, start, width)
     }
 
     /// Return the environment tensor for `(parent, child)` covering
@@ -507,12 +521,14 @@ where
     /// grows one segment per exact width instead, so the grid can be ragged
     /// when both entry points share a cache. The common case returns one
     /// segment directly; see [`batch_range_from_segments`] for the others.
-    fn request(
+    fn request<R>(
         &mut self,
         parent: &V,
         child: &V,
         start: usize,
         width: usize,
+        probes: &ProbeBank<T::Index, R>,
+        ops: &dyn SrcOps<T>,
     ) -> Result<(T, T::Index)> {
         if width == 0 {
             anyhow::bail!("contract_src: tree environment request must be non-empty");
@@ -522,12 +538,8 @@ where
             .ok_or_else(|| anyhow::anyhow!("contract_src: requested tree probe range overflows"))?;
         while self.segment_total_width < requested_end {
             let next_start = self.segment_total_width;
-            let next_width = if next_start == 0 {
-                self.batch_size.min(requested_end)
-            } else {
-                self.batch_size
-            };
-            self.grow_segment(next_start, next_width)?;
+            let next_width = next_segment_width(next_start, self.batch_size, requested_end);
+            self.grow_segment(next_start, next_width, probes, ops)?;
         }
 
         let edge = (parent.clone(), child.clone());
@@ -543,7 +555,7 @@ where
                 Ok((environment, batch))
             })
             .collect::<Result<Vec<_>>>()?;
-        batch_range_from_segments(segments, start, width, self.ops).map_err(|error| {
+        batch_range_from_segments(segments, start, width, ops).map_err(|error| {
             anyhow::anyhow!(
                 "contract_src: {parent:?}->{child:?} segment request [{start}, {requested_end}) failed: {error}"
             )
