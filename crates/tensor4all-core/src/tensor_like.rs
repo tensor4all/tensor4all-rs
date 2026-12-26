@@ -1050,8 +1050,8 @@ pub trait TensorVectorSpace: TensorErrorType {
     /// `basis` with projections accumulated in `Complex64`, returning
     /// `Ok(None)` when no batched dense fast path applies.
     ///
-    /// Hermitian Krylov solvers call this method to use an admitted dense fast
-    /// path, with two-pass modified Gram-Schmidt (MGS2) as the generic fallback
+    /// Hermitian Krylov solvers and GMRES call this method to use an admitted dense
+    /// fast path, with two-pass modified Gram-Schmidt (MGS2) as the generic fallback
     /// for all other vector types and non-admitted operands. Near a breakdown,
     /// where cancellation makes CGS2 less accurate than MGS2, an implementation
     /// has to run MGS2 itself or return `Ok(None)`. The default implementation

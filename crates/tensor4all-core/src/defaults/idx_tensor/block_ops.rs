@@ -33,7 +33,8 @@ use std::sync::Arc;
 use tenferro::DType;
 use tenferro_tensor::{TensorView, TypedTensorView};
 use tensor4all_tensorbackend::{
-    HostVectorScalar, ScalarTensorElement, StorageKind, StorageScalar, VectorLengthMismatch,
+    HostVectorScalar, ScalarTensorElement, Storage, StorageKind, StorageScalar,
+    VectorLengthMismatch,
 };
 
 /// Tile length (in elements) chosen so a single `Complex64` tile (16 KiB)
@@ -972,20 +973,23 @@ fn mgs2_in_place<T: BlockScalar>(out: &mut [T], basis: &[&[T]]) -> Vec<Complex64
     projections
 }
 
-fn orthogonalize_cgs2_complex_typed<T: BlockScalar>(
-    base: &IdxTensor,
-    basis: &[&IdxTensor],
-) -> Option<std::result::Result<(IdxTensor, Vec<Complex64>), IdxTensorError>> {
-    let basis_slices = collect_matching_slices::<T>(base, basis, true)?;
-    let mut out = copy_dense_eager_values::<T>(base)?;
-    if basis_slices.iter().any(|slice| slice.len() != out.len()) {
+/// Orthogonalize a copy of a vector against `basis`, with MGS2 near a breakdown.
+/// `copy` returns the vector's values. `None` means that the lengths differ or a
+/// result is not finite.
+#[allow(clippy::type_complexity)]
+fn orthogonalize_copy<T: BlockScalar>(
+    copy: impl Fn() -> Option<Vec<T>>,
+    basis: &[&[T]],
+) -> Option<std::result::Result<(Vec<T>, Vec<Complex64>), IdxTensorError>> {
+    let mut out = copy()?;
+    if basis.iter().any(|slice| slice.len() != out.len()) {
         return None;
     }
-    let projections = match hermitian_cgs2_in_place(&mut out, &basis_slices) {
+    let projections = match hermitian_cgs2_in_place(&mut out, basis) {
         Ok(Some(projections)) => projections,
         Ok(None) => {
-            out = copy_dense_eager_values::<T>(base)?;
-            mgs2_in_place(&mut out, &basis_slices)
+            out = copy()?;
+            mgs2_in_place(&mut out, basis)
         }
         Err(error) => {
             return Some(Err(IdxTensorError::ShapeMismatch {
@@ -996,14 +1000,40 @@ fn orthogonalize_cgs2_complex_typed<T: BlockScalar>(
         }
     };
     let finite = |sum: &Complex64| sum.re.is_finite() && sum.im.is_finite();
-    if !projections.iter().all(finite) || !slice_all_finite(&out) {
+    (projections.iter().all(finite) && slice_all_finite(&out)).then_some(Ok((out, projections)))
+}
+
+fn orthogonalize_cgs2_complex_typed<T: BlockScalar>(
+    base: &IdxTensor,
+    basis: &[&IdxTensor],
+) -> Option<std::result::Result<(IdxTensor, Vec<Complex64>), IdxTensorError>> {
+    let basis_slices = collect_matching_slices::<T>(base, basis, true)?;
+    let orthogonalized = orthogonalize_copy(|| copy_dense_eager_values::<T>(base), &basis_slices)?;
+    Some(orthogonalized.and_then(|(out, projections)| {
+        let residual = base.publish_vector(base.indices.clone(), out)?;
+        Ok((residual, projections))
+    }))
+}
+
+/// The same for operands in runtime-free host storage. The result is host
+/// storage too, so no runtime is entered.
+fn orthogonalize_host_typed<T: BlockScalar>(
+    base: &IdxTensor,
+    basis: &[&IdxTensor],
+) -> Option<std::result::Result<(IdxTensor, Vec<Complex64>), IdxTensorError>> {
+    let is_host = |tensor: &IdxTensor| tensor.existing_compact_storage().is_some();
+    if !is_host(base) || !basis.iter().all(|tensor| is_host(tensor)) {
         return None;
     }
-    let residual = match base.publish_vector(base.indices.clone(), out) {
-        Ok(tensor) => tensor,
-        Err(err) => return Some(Err(err)),
-    };
-    Some(Ok((residual, projections)))
+    let basis_slices = collect_matching_slices::<T>(base, basis, false)?;
+    let values = base.dense_vector_slice::<T>()?;
+    let orthogonalized = orthogonalize_copy(|| Some(values.to_vec()), &basis_slices)?;
+    Some(orthogonalized.and_then(|(out, projections)| {
+        let storage =
+            Storage::from_dense_col_major(out, &base.dims()).map_err(IdxTensorError::from)?;
+        let residual = IdxTensor::from_storage(base.indices.clone(), Arc::new(storage))?;
+        Ok((residual, projections))
+    }))
 }
 
 impl IdxTensor {
@@ -1243,6 +1273,28 @@ impl IdxTensor {
         }
 
         Ok(None)
+    }
+
+    /// [`Self::try_orthogonalize_cgs2_complex_batched`] for operands in
+    /// runtime-free double-precision host storage, as explicit sessions use them.
+    /// Single precision is left to the per-vector route, which computes in double
+    /// precision.
+    ///
+    /// # Errors
+    /// Returns [`IdxTensorError`] if the result cannot be stored.
+    pub(crate) fn try_orthogonalize_cgs2_complex_host(
+        &self,
+        basis: &[&Self],
+    ) -> std::result::Result<Option<(Self, Vec<Complex64>)>, IdxTensorError> {
+        if basis.is_empty() || self.indices.is_empty() {
+            return Ok(None);
+        }
+        match self.storage.dtype() {
+            Some(DType::F64) => orthogonalize_host_typed::<f64>(self, basis),
+            Some(DType::C64) => orthogonalize_host_typed::<Complex64>(self, basis),
+            _ => None,
+        }
+        .transpose()
     }
 }
 

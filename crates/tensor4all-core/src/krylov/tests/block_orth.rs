@@ -1901,3 +1901,214 @@ fn hermitian_orthogonalization_handles_operands_outside_the_krylov_recurrence() 
         assert!(v.inner_product(&residual).unwrap().real().abs() < 1.0e-14 * norm);
     }
 }
+
+/// Solve a random system that is far from Hermitian and check the solution and
+/// that every iteration took the block path.
+fn gmres_block_case<T>(n: usize, entry: impl Fn(f64, f64) -> T, permuted: bool)
+where
+    T: tensor4all_tensorbackend::TensorElement + num_traits::Zero,
+{
+    let (a, b) = (DynIndex::new_dyn(n / 5), DynIndex::new_dyn(5));
+    let (a_in, b_in) = (DynIndex::new_dyn(n / 5), DynIndex::new_dyn(5));
+    let mut rng = ChaCha8Rng::seed_from_u64(1938);
+    let mut random = |scale: f64| {
+        entry(
+            rng.random_range(-scale..scale),
+            rng.random_range(-scale..scale),
+        )
+    };
+    // Far from Hermitian, with a dominant diagonal.
+    let data: Vec<T> = (0..n * n)
+        .map(|k| {
+            if k % n == k / n {
+                entry(3.0, 1.0)
+            } else {
+                random(2.0 / n as f64)
+            }
+        })
+        .collect();
+    let rows = if permuted { [&b, &a] } else { [&a, &b] };
+    let columns = if permuted {
+        [&b_in, &a_in]
+    } else {
+        [&a_in, &b_in]
+    };
+    let operator =
+        IdxTensor::from_dense(rows.into_iter().chain(columns).cloned().collect(), data).unwrap();
+    let order = [a.clone(), b.clone()];
+    let apply = |x: &IdxTensor| -> anyhow::Result<IdxTensor> {
+        let x = x.replaceind(&a, &a_in)?.replaceind(&b, &b_in)?;
+        Ok(operator.contract_pair(&x)?.permute_indices(&order)?)
+    };
+    let rhs = IdxTensor::from_dense(order.to_vec(), (0..n).map(|_| random(1.0)).collect()).unwrap();
+    let x0 = IdxTensor::from_dense(order.to_vec(), vec![T::zero(); n]).unwrap();
+    let options = GmresOptions {
+        max_iter: 25,
+        max_restarts: 1,
+        rtol: 1.0e-12,
+        check_true_residual: true,
+        ..Default::default()
+    };
+    let result = super::with_gmres_profile(|| {
+        gmres_affine(
+            apply,
+            &rhs,
+            &x0,
+            AnyScalar::new_real(0.5),
+            AnyScalar::new_real(1.0),
+            &options,
+        )
+    })
+    .unwrap();
+    assert!(result.converged, "residual {}", result.residual_norm);
+    let residual = rhs
+        .axpby(
+            AnyScalar::new_real(1.0),
+            &apply(&result.solution).unwrap(),
+            AnyScalar::new_real(-1.0),
+        )
+        .unwrap()
+        .axpby(
+            AnyScalar::new_real(1.0),
+            &result.solution,
+            AnyScalar::new_real(-0.5),
+        )
+        .unwrap();
+    assert!(residual.norm().unwrap() <= 2.0e-12 * rhs.norm().unwrap());
+    let profile = LAST_GMRES_PROFILE
+        .with(|last| last.borrow().clone())
+        .unwrap();
+    assert!(profile.contains(&format!(" block_orth_calls={} ", result.iterations)));
+    assert!(profile.contains(" inner_calls=0 "), "{profile}");
+}
+
+#[test]
+fn gmres_uses_the_block_orthogonalization_for_dense_vectors() {
+    for permuted in [false, true] {
+        gmres_block_case(40, |re, _| re, permuted);
+        gmres_block_case(40, Complex64::new, permuted);
+    }
+}
+
+/// Orthogonality of the block path on a sequence of nearly dependent vectors,
+/// down to the size at which GMRES stops, against two passes of MGS.
+#[test]
+fn block_orthogonalization_is_as_orthogonal_as_mgs2_near_breakdown() {
+    let n = 300;
+    let index = DynIndex::new_dyn(n);
+    let mut rng = ChaCha8Rng::seed_from_u64(19380);
+    let mut random = || -> IdxTensor {
+        let data: Vec<f64> = (0..n).map(|_| rng.random_range(-1.0..1.0)).collect();
+        IdxTensor::from_dense(vec![index.clone()], data).unwrap()
+    };
+    let one = || AnyScalar::new_real(1.0);
+    let mut basis: Vec<IdxTensor> = Vec::new();
+    for _ in 0..12 {
+        let (v, _) = orthogonalize_gmres(&mut DefaultKrylovOps, random(), &basis, None).unwrap();
+        let norm = v.norm().unwrap();
+        basis.push(v.scale(AnyScalar::new_real(1.0 / norm)).unwrap());
+    }
+    for exponent in [0, -4, -7, -8, -9, -12, -14] {
+        // Components along the whole basis, and a small independent part.
+        let mut w = random()
+            .scale(AnyScalar::new_real(10.0_f64.powi(exponent)))
+            .unwrap();
+        for v in &basis {
+            w = w.axpby(one(), v, one()).unwrap();
+        }
+        let loss = |q: &IdxTensor| {
+            let norm = q.norm().unwrap();
+            basis
+                .iter()
+                .map(|v| v.inner_product(q).unwrap().abs() / norm)
+                .fold(0.0, f64::max)
+        };
+        let mut mgs2 = w.clone();
+        for _ in 0..2 {
+            for v in &basis {
+                let h = v.inner_product(&mgs2).unwrap();
+                mgs2 = mgs2
+                    .axpby(one(), v, AnyScalar::new_real(-h.real()))
+                    .unwrap();
+            }
+        }
+        let refs: Vec<&IdxTensor> = basis.iter().collect();
+        assert!(w.try_orthogonalize_cgs2_complex(&refs).unwrap().is_some());
+        let (block, h) = orthogonalize_gmres(&mut DefaultKrylovOps, w, &basis, None).unwrap();
+        assert_eq!(h.len(), basis.len());
+        let (block_loss, mgs2_loss) = (loss(&block), loss(&mgs2));
+        assert!(
+            block_loss <= (2.0 * mgs2_loss).max(4.0 * f64::EPSILON),
+            "1e{exponent}: block {block_loss:e}, MGS2 {mgs2_loss:e}"
+        );
+    }
+}
+
+#[test]
+fn session_gmres_uses_the_block_orthogonalization() {
+    use crate::defaults::contract::PairwiseContractionOptions;
+    use tensor4all_tensorbackend::explicit::Session;
+    let n = 12;
+    let (a, a_in) = (DynIndex::new_dyn(n), DynIndex::new_dyn(n));
+    let mut rng = ChaCha8Rng::seed_from_u64(7);
+    let data: Vec<f64> = (0..n * n)
+        .map(|k| {
+            if k % n == k / n {
+                3.0
+            } else {
+                rng.random_range(-0.2..0.2)
+            }
+        })
+        .collect();
+    let operator = IdxTensor::from_dense(vec![a.clone(), a_in.clone()], data).unwrap();
+    let rhs: Vec<f64> = (0..n).map(|i| (i as f64).cos()).collect();
+    let rhs = IdxTensor::from_dense(vec![a.clone()], rhs).unwrap();
+    let x0 = IdxTensor::from_dense(vec![a.clone()], vec![0.0; n]).unwrap();
+    let options = GmresOptions {
+        max_iter: n,
+        max_restarts: 1,
+        rtol: 1.0e-12,
+        ..Default::default()
+    };
+    let (zero, one) = (AnyScalar::new_real(0.0), AnyScalar::new_real(1.0));
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+    let on_session = super::with_gmres_profile(|| {
+        gmres_affine_on_session(
+            &mut session,
+            |session, x| {
+                Ok(crate::contract_pair_on_session(
+                    session,
+                    &operator,
+                    &x.replaceind(&a, &a_in)?,
+                    PairwiseContractionOptions::new(),
+                )?)
+            },
+            &rhs,
+            &x0,
+            zero.clone(),
+            one.clone(),
+            &options,
+        )
+    })
+    .unwrap();
+    let profile = LAST_GMRES_PROFILE
+        .with(|last| last.borrow().clone())
+        .unwrap();
+    assert!(
+        profile.contains(&format!(" block_orth_calls={} ", on_session.iterations)),
+        "{profile}"
+    );
+    let apply = |x: &IdxTensor| -> anyhow::Result<IdxTensor> {
+        Ok(operator.contract_pair(&x.replaceind(&a, &a_in)?)?)
+    };
+    let default = gmres_affine(apply, &rhs, &x0, zero, one, &options).unwrap();
+    assert_eq!(on_session.iterations, default.iterations);
+    assert!(on_session
+        .solution
+        .to_vec::<f64>()
+        .unwrap()
+        .iter()
+        .zip(default.solution.to_vec::<f64>().unwrap())
+        .all(|(x, y)| (x - y).abs() < 1.0e-13));
+}

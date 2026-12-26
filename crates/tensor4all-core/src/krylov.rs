@@ -150,6 +150,7 @@ struct GmresOpProfile {
     started: Instant,
     b_norm: Duration,
     apply: Duration,
+    block_orth: Duration,
     inner_product: Duration,
     axpby: Duration,
     norm: Duration,
@@ -157,6 +158,7 @@ struct GmresOpProfile {
     triangular_solve: Duration,
     solution_update: Duration,
     apply_calls: usize,
+    block_orth_calls: usize,
     inner_product_calls: usize,
     axpby_calls: usize,
     norm_calls: usize,
@@ -171,6 +173,7 @@ impl Default for GmresOpProfile {
             started: Instant::now(),
             b_norm: Duration::ZERO,
             apply: Duration::ZERO,
+            block_orth: Duration::ZERO,
             inner_product: Duration::ZERO,
             axpby: Duration::ZERO,
             norm: Duration::ZERO,
@@ -178,6 +181,7 @@ impl Default for GmresOpProfile {
             triangular_solve: Duration::ZERO,
             solution_update: Duration::ZERO,
             apply_calls: 0,
+            block_orth_calls: 0,
             inner_product_calls: 0,
             axpby_calls: 0,
             norm_calls: 0,
@@ -192,6 +196,7 @@ impl GmresOpProfile {
     fn measured(&self) -> Duration {
         self.b_norm
             + self.apply
+            + self.block_orth
             + self.inner_product
             + self.axpby
             + self.norm
@@ -204,10 +209,12 @@ impl GmresOpProfile {
         let total = self.started.elapsed();
         let other = total.saturating_sub(self.measured());
         let report = format!(
-            "T4A gmres_op_profile #{id}: iterations={iterations} residual={residual_norm:.6e} converged={converged} total_ms={:.3} apply_ms={:.3} apply_calls={} inner_ms={:.3} inner_calls={} axpby_ms={:.3} axpby_calls={} norm_ms={:.3} norm_calls={} scale_ms={:.3} scale_calls={} update_ms={:.3} update_calls={} triangular_ms={:.3} triangular_calls={} b_norm_ms={:.3} other_ms={:.3}",
+            "T4A gmres_op_profile #{id}: iterations={iterations} residual={residual_norm:.6e} converged={converged} total_ms={:.3} apply_ms={:.3} apply_calls={} block_orth_ms={:.3} block_orth_calls={} inner_ms={:.3} inner_calls={} axpby_ms={:.3} axpby_calls={} norm_ms={:.3} norm_calls={} scale_ms={:.3} scale_calls={} update_ms={:.3} update_calls={} triangular_ms={:.3} triangular_calls={} b_norm_ms={:.3} other_ms={:.3}",
             total.as_secs_f64() * 1000.0,
             self.apply.as_secs_f64() * 1000.0,
             self.apply_calls,
+            self.block_orth.as_secs_f64() * 1000.0,
+            self.block_orth_calls,
             self.inner_product.as_secs_f64() * 1000.0,
             self.inner_product_calls,
             self.axpby.as_secs_f64() * 1000.0,
@@ -1699,41 +1706,12 @@ where
                 profile.apply += started.elapsed();
                 profile.apply_calls += 1;
             }
-            let mut h_a_col: Vec<AnyScalar> = krylov_workspace(j + 2, "gmres")?;
-            let mut w_orth = w;
-
-            for v_i in v_basis.iter().take(j + 1) {
-                let started = Instant::now();
-                let h_ij = ops.inner_product(v_i, &w_orth)?;
-                if profile_enabled {
-                    profile.inner_product += started.elapsed();
-                    profile.inner_product_calls += 1;
-                }
-                h_a_col.push(h_ij.clone());
-                let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
-                let started = Instant::now();
-                w_orth = ops.axpby(&w_orth, AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
-                if profile_enabled {
-                    profile.axpby += started.elapsed();
-                    profile.axpby_calls += 1;
-                }
-            }
-            for (i, v_i) in v_basis.iter().take(j + 1).enumerate() {
-                let started = Instant::now();
-                let correction = ops.inner_product(v_i, &w_orth)?;
-                if profile_enabled {
-                    profile.inner_product += started.elapsed();
-                    profile.inner_product_calls += 1;
-                }
-                h_a_col[i] = h_a_col[i].clone() + correction.clone();
-                let neg_correction = AnyScalar::new_real(0.0) - correction;
-                let started = Instant::now();
-                w_orth = ops.axpby(&w_orth, AnyScalar::new_real(1.0), v_i, neg_correction)?;
-                if profile_enabled {
-                    profile.axpby += started.elapsed();
-                    profile.axpby_calls += 1;
-                }
-            }
+            let (w_orth, mut h_a_col) = orthogonalize_gmres(
+                ops,
+                w,
+                &v_basis[..=j],
+                profile_enabled.then_some(&mut profile),
+            )?;
 
             let started = Instant::now();
             let h_jp1_j_real = ops.norm(&w_orth)?;
@@ -2109,27 +2087,7 @@ where
             // w = A * v_j
             let w = apply_a(ops, &v_basis[j])?;
 
-            // Modified Gram-Schmidt orthogonalization
-            let mut h_col: Vec<AnyScalar> = krylov_workspace(j + 2, "gmres")?;
-            let mut w_orth = w;
-
-            for v_i in v_basis.iter().take(j + 1) {
-                let h_ij = ops.inner_product(v_i, &w_orth)?;
-                h_col.push(h_ij.clone());
-                // w_orth = w_orth - h_ij * v_i = 1.0 * w_orth + (-h_ij) * v_i
-                let neg_h_ij = AnyScalar::new_real(0.0) - h_ij;
-                w_orth = ops.axpby(&w_orth, AnyScalar::new_real(1.0), v_i, neg_h_ij)?;
-            }
-
-            // KrylovKit's default orthogonalizer is ModifiedGramSchmidt2.
-            // The second pass is important for long Krylov bases and complex
-            // non-Hermitian local problems.
-            for (i, v_i) in v_basis.iter().take(j + 1).enumerate() {
-                let correction = ops.inner_product(v_i, &w_orth)?;
-                h_col[i] = h_col[i].clone() + correction.clone();
-                let neg_correction = AnyScalar::new_real(0.0) - correction;
-                w_orth = ops.axpby(&w_orth, AnyScalar::new_real(1.0), v_i, neg_correction)?;
-            }
+            let (w_orth, mut h_col) = orthogonalize_gmres(ops, w, &v_basis[..=j], None)?;
 
             let h_jp1_j_real = ops.norm(&w_orth)?;
             let h_jp1_j = AnyScalar::new_real(h_jp1_j_real);
@@ -3380,20 +3338,17 @@ where
     })
 }
 
-/// Orthogonalize `w` against `basis` for Hermitian Krylov solvers.
-///
-/// Uses an admitted dense CGS2 fast path when [`TensorVectorSpace::try_orthogonalize_cgs2_complex`]
-/// returns `Some`, and otherwise preserves the exact two-pass modified
-/// Gram-Schmidt (MGS2) fallback with `Complex64` projection accumulation.
-fn orthogonalize_hermitian_two_pass<T: TensorVectorSpace>(
-    w: T,
+/// Call [`TensorVectorSpace::try_orthogonalize_cgs2_complex`] and check the
+/// number of projections it returns.
+fn block_orthogonalize<T: TensorVectorSpace>(
+    w: &T,
     basis: &[T],
     solver: &'static str,
-) -> Result<(T, Vec<Complex64>)> {
+) -> Result<Option<(T, Vec<Complex64>)>> {
     let mut basis_refs = krylov_workspace(basis.len(), solver)?;
     basis_refs.extend(basis.iter());
-    let mut h_col = krylov_workspace(basis.len() + 1, solver)?;
-    if let Some((w_orth, projections)) = w.try_orthogonalize_cgs2_complex(&basis_refs)? {
+    let result = w.try_orthogonalize_cgs2_complex(&basis_refs)?;
+    if let Some((_, projections)) = &result {
         if projections.len() != basis.len() {
             return Err(anyhow::Error::new(KrylovError::Operation {
                 solver,
@@ -3404,6 +3359,80 @@ fn orthogonalize_hermitian_two_pass<T: TensorVectorSpace>(
                 ),
             }));
         }
+    }
+    Ok(result)
+}
+
+/// Orthogonalize the new GMRES vector `w` against `basis`.
+///
+/// Returns the remaining vector and its projections, with capacity for one more
+/// entry. Operands without a block path get two passes of modified Gram-Schmidt.
+/// The second pass is important for long Krylov bases and complex non-Hermitian
+/// local problems.
+fn orthogonalize_gmres<T: Clone, Ops: KrylovOps<T>>(
+    ops: &mut Ops,
+    w: T,
+    basis: &[T],
+    mut profile: Option<&mut GmresOpProfile>,
+) -> Result<(T, Vec<AnyScalar>)> {
+    let mut h_col: Vec<AnyScalar> = krylov_workspace(basis.len() + 1, "gmres")?;
+    let started = Instant::now();
+    let block = ops.try_block_orthogonalize(&w, basis)?;
+    if let Some(profile) = profile.as_deref_mut() {
+        profile.block_orth += started.elapsed();
+        profile.block_orth_calls += usize::from(block.is_some());
+    }
+    if let Some((w_orth, projections)) = block {
+        // Real vectors have real projections, and the small problem stays real.
+        let is_real = projections.iter().all(|h| h.im == 0.0);
+        h_col.extend(projections.into_iter().map(|h| {
+            if is_real {
+                AnyScalar::new_real(h.re)
+            } else {
+                AnyScalar::from_value(h)
+            }
+        }));
+        return Ok((w_orth, h_col));
+    }
+
+    let mut w_orth = w;
+    for pass in 0..2 {
+        for (i, v_i) in basis.iter().enumerate() {
+            let started = Instant::now();
+            let projection = ops.inner_product(v_i, &w_orth)?;
+            if let Some(profile) = profile.as_deref_mut() {
+                profile.inner_product += started.elapsed();
+                profile.inner_product_calls += 1;
+            }
+            if pass == 0 {
+                h_col.push(projection.clone());
+            } else {
+                h_col[i] = h_col[i].clone() + projection.clone();
+            }
+            let neg_projection = AnyScalar::new_real(0.0) - projection;
+            let started = Instant::now();
+            w_orth = ops.axpby(&w_orth, AnyScalar::new_real(1.0), v_i, neg_projection)?;
+            if let Some(profile) = profile.as_deref_mut() {
+                profile.axpby += started.elapsed();
+                profile.axpby_calls += 1;
+            }
+        }
+    }
+    Ok((w_orth, h_col))
+}
+
+/// Orthogonalize `w` against `basis` for Hermitian Krylov solvers.
+///
+/// Uses an admitted dense CGS2 fast path when [`TensorVectorSpace::try_orthogonalize_cgs2_complex`]
+/// returns `Some`, and otherwise preserves the exact two-pass modified
+/// Gram-Schmidt (MGS2) fallback with `Complex64` projection accumulation.
+fn orthogonalize_hermitian_two_pass<T: TensorVectorSpace>(
+    w: T,
+    basis: &[T],
+    solver: &'static str,
+) -> Result<(T, Vec<Complex64>)> {
+    let mut h_col = krylov_workspace(basis.len() + 1, solver)?;
+    if let Some((w_orth, projections)) = block_orthogonalize(&w, basis, solver)? {
         h_col.extend(projections);
         return Ok((w_orth, h_col));
     }

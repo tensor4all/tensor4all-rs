@@ -206,3 +206,54 @@ fn hermitian_solvers_use_the_block_path_for_a_transposed_operator_output() {
         expected.output.to_vec::<Complex64>().unwrap()
     );
 }
+
+fn check_host_operands<T: BlockScalar + PartialEq + std::fmt::Debug>(
+    make: impl Fn(f64, f64) -> T,
+    admitted: bool,
+) {
+    let index = DynIndex::new_dyn(300);
+    let values = |seed: f64| -> Vec<T> {
+        (0..300)
+            .map(|i| make((i as f64 * seed).sin(), (i as f64 * seed).cos()))
+            .collect()
+    };
+    let unit = |k: usize| {
+        let mut data = vec![make(0.0, 0.0); 300];
+        data[k] = make(1.0, 0.0);
+        data
+    };
+    let host = |data: Vec<T>| {
+        let storage = Storage::from_dense_col_major(data, &[300]).unwrap();
+        IdxTensor::from_storage(vec![index.clone()], Arc::new(storage)).unwrap()
+    };
+    let eager = |data: Vec<T>| IdxTensor::from_dense(vec![index.clone()], data).unwrap();
+    let (w, basis) = (host(values(0.7)), [host(unit(3)), host(unit(200))]);
+    let refs = [&basis[0], &basis[1]];
+    let result = w.try_orthogonalize_cgs2_complex_host(&refs).unwrap();
+    assert_eq!(result.is_some(), admitted);
+    let Some((residual, h)) = result else { return };
+    assert!(residual.existing_compact_storage().is_some());
+    let eager_basis = [eager(unit(3)), eager(unit(200))];
+    let (expected, expected_h) = eager(values(0.7))
+        .try_orthogonalize_cgs2_complex_batched(&[&eager_basis[0], &eager_basis[1]])
+        .unwrap()
+        .unwrap();
+    assert_eq!(h, expected_h);
+    assert_eq!(
+        residual.to_vec::<T>().unwrap(),
+        expected.to_vec::<T>().unwrap()
+    );
+    // Eager operands belong to a runtime and take the other entry.
+    assert!(eager(values(0.7))
+        .try_orthogonalize_cgs2_complex_host(&refs)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn host_operands_give_the_result_of_eager_operands() {
+    check_host_operands::<f64>(|re, _| re, true);
+    check_host_operands::<Complex64>(Complex64::new, true);
+    check_host_operands::<f32>(|re, _| re as f32, false);
+    check_host_operands::<Complex32>(|re, im| Complex32::new(re as f32, im as f32), false);
+}

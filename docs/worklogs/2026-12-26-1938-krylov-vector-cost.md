@@ -16,6 +16,14 @@
 - Clones of a scalar share the tensor through an `Arc`. Without that, scaling
   many tensors by clones of one scalar built a tensor each time: 23% slower for a
   4×4 diagonal tensor. The `Arc` costs about 12 ns per new scalar.
+- **Block orthogonalization of GMRES.** GMRES calls the existing
+  `try_orthogonalize_cgs2_complex`. For a vector that does not come from a
+  Hermitian recurrence it adds a second full pass, so no new public operation was
+  needed. `orthogonalize_cgs2` was tried first: it has no breakdown guard and uses
+  the portable loops, and made these solves 1.1 to 2.0 times slower.
+- Explicit sessions use the same kernels on runtime-free host storage. They accept
+  only double precision, because the per-vector route computes single-precision
+  projections in double precision.
 - Without `global-defaults` there is no runtime for the tensor. `from_value` still
   records that error at once there, so fallible operations report what they
   reported before.
@@ -30,6 +38,14 @@ Timings are on an AMD Ryzen 9 6900HX, one thread, isolated runs, against main at
 - #1941: a new scalar takes 19 ns instead of 818 ns, and an addition 151 ns
   instead of 949 ns. `square_linsolve` takes 0.49 to 0.89 of the time with the same
   residuals, and TDVP states are bit for bit the same.
+- Block orthogonalization of GMRES: together with the other two parts,
+  `square_linsolve` takes 0.19 to 0.68 of the time for real and complex vectors,
+  and 0.20 to 0.71 with four threads. The residuals agree to rounding. With random
+  operators the ratio is 0.46 to 0.91; the operator dominates there when its bond
+  dimension is 16 or more.
+- Near a breakdown, down to an independent part of 1e-14, the loss of orthogonality
+  is no larger than twice that of two passes of modified Gram-Schmidt, or it is at
+  rounding level.
 - A product of a tracked scalar and a new one takes about 3% longer, because the
   tensor is needed anyway.
 
