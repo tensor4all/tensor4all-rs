@@ -89,7 +89,9 @@ pub(crate) fn lift<T: InterpolativeScalar>(core: &ColMajorArray<f64>) -> Result<
 /// # Errors
 /// Returns [`crate::error::InterpolativeQttError::InvalidArgument`] when the
 /// domain bounds, `num_bits`, `polynomial_degree`, or `options` are invalid,
-/// and [`crate::error::InterpolativeQttError::Tree`] when a core
+/// [`crate::error::InterpolativeQttError::NonFinite`] when `f` returns NaN or
+/// infinity at a sample point, and
+/// [`crate::error::InterpolativeQttError::Tree`] when a core
 /// construction or the compression fails.
 /// # Examples
 /// ```
@@ -142,7 +144,9 @@ where
 /// # Errors
 /// Returns [`crate::error::InterpolativeQttError::InvalidArgument`] when the
 /// domain bounds, `num_bits`, `polynomial_degree`, or `options` are invalid,
-/// and [`crate::error::InterpolativeQttError::Tree`] when a core
+/// [`crate::error::InterpolativeQttError::NonFinite`] when `f` returns NaN or
+/// infinity at a sample point, and
+/// [`crate::error::InterpolativeQttError::Tree`] when a core
 /// construction or the compression fails.
 /// # Examples
 /// ```
@@ -318,7 +322,9 @@ where
 /// # Errors
 /// Returns [`crate::error::InterpolativeQttError::InvalidArgument`] when the
 /// domain bounds, `num_bits`, `polynomial_degree`, `options`, adaptive
-/// tolerance, or a singularity is invalid, and
+/// tolerance, or a singularity is invalid,
+/// [`crate::error::InterpolativeQttError::NonFinite`] when no interval needs
+/// refinement and the final sampling returns NaN or infinity, and
 /// [`crate::error::InterpolativeQttError::Tree`] when a core
 /// construction or the compression fails.
 /// # Examples
@@ -380,7 +386,9 @@ where
 /// # Errors
 /// Returns [`crate::error::InterpolativeQttError::InvalidArgument`] when the
 /// domain bounds, `num_bits`, `polynomial_degree`, `options`, adaptive
-/// tolerance, or a singularity is invalid, and
+/// tolerance, or a singularity is invalid,
+/// [`crate::error::InterpolativeQttError::NonFinite`] when no interval needs
+/// refinement and the final sampling returns NaN or infinity, and
 /// [`crate::error::InterpolativeQttError::Tree`] when a core
 /// construction or the compression fails.
 /// # Examples
@@ -444,7 +452,9 @@ where
 /// # Errors
 /// Returns [`crate::error::InterpolativeQttError::InvalidArgument`] when the
 /// domain bounds, `num_bits`, `polynomial_degree`, `window_radius`, or
-/// `options` are invalid, and
+/// `options` are invalid,
+/// [`crate::error::InterpolativeQttError::NonFinite`] when `f` returns NaN or
+/// infinity at a sample point, and
 /// [`crate::error::InterpolativeQttError::Tree`] when a core
 /// construction or the compression fails.
 /// # Examples
@@ -501,7 +511,9 @@ where
 /// # Errors
 /// Returns [`crate::error::InterpolativeQttError::InvalidArgument`] when the
 /// domain bounds, `num_bits`, `polynomial_degree`, `window_radius`, or
-/// `options` are invalid, and
+/// `options` are invalid,
+/// [`crate::error::InterpolativeQttError::NonFinite`] when `f` returns NaN or
+/// infinity at a sample point, and
 /// [`crate::error::InterpolativeQttError::Tree`] when a core
 /// construction or the compression fails.
 /// # Examples
@@ -967,6 +979,15 @@ where
     Ok(values)
 }
 
+/// Reject NaN and infinite function values.
+pub(crate) fn require_finite<T: InterpolativeScalar>(values: &[T]) -> Result<()> {
+    if values.iter().all(|value| value.abs_val().is_finite()) {
+        Ok(())
+    } else {
+        Err(InterpolativeQttError::NonFinite)
+    }
+}
+
 pub(crate) fn left_core_nd_vector<T, F>(
     evaluate: &F,
     num_components: usize,
@@ -1006,6 +1027,7 @@ where
     let points_ref =
         ColMajorArrayRef::new(&points, &shape).map_err(|e| invalid_argument(e.to_string()))?;
     let values = eval_batch_vector(evaluate, points_ref, num_components)?;
+    require_finite(&values)?;
     Ok(ColMajorArray::new(
         values,
         vec![1, fused_site_dim, basis_dim],
