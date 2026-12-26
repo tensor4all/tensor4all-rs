@@ -42,7 +42,7 @@ pub enum InterpolativeQttError {
     },
 
     /// A function value or interpolation residual was non-finite.
-    #[error("patch evaluation or residual is non-finite")]
+    #[error("function value or interpolation residual is non-finite")]
     NonFinite,
 
     /// A box cannot be split further within the configured limits.
