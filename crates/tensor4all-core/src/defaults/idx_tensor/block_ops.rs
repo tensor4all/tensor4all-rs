@@ -1275,15 +1275,25 @@ impl IdxTensor {
         Ok(None)
     }
 
-    /// Whether [`Self::try_orthogonalize_cgs2_complex_host`] takes this element type.
-    pub(crate) fn is_block_host_dtype(&self) -> bool {
-        matches!(self.storage.dtype(), Some(DType::F64 | DType::C64))
-    }
-
-    /// Whether this can be a basis vector of
-    /// [`Self::try_orthogonalize_cgs2_complex_host`], apart from its shape and layout.
-    pub(crate) fn has_block_host_storage(&self) -> bool {
-        self.is_block_host_dtype() && self.existing_compact_storage().is_some()
+    /// Whether [`Self::try_orthogonalize_cgs2_complex_host`] can take this vector
+    /// against `basis` once it has the index order of `basis`. Lets a caller decline
+    /// before it permutes the vector.
+    pub(crate) fn admits_host_block(&self, basis: &[Self]) -> bool {
+        fn admits<T: BlockScalar>(basis: &[IdxTensor]) -> bool {
+            basis.iter().all(|vector| {
+                vector.existing_compact_storage().is_some()
+                    && vector.dense_vector_slice::<T>().is_some()
+                    && vector.same_ordered_indices(&basis[0])
+            })
+        }
+        if self.tracks_grad() || self.storage.storage_kind() != StorageKind::Dense {
+            return false;
+        }
+        match self.storage.dtype() {
+            Some(DType::F64) => admits::<f64>(basis),
+            Some(DType::C64) => admits::<Complex64>(basis),
+            _ => false,
+        }
     }
 
     /// [`Self::try_orthogonalize_cgs2_complex_batched`] for operands in

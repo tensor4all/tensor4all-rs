@@ -153,7 +153,7 @@ impl KrylovOps<IdxTensor> for SessionKrylovOps<'_, '_> {
             return Ok(None);
         };
         // Permute only what the block path can take.
-        if !w.is_block_host_dtype() || !basis.iter().all(IdxTensor::has_block_host_storage) {
+        if !w.admits_host_block(basis) {
             return Ok(None);
         }
         // The per-vector route reports an operand that cannot be aligned.

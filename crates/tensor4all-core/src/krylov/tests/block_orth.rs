@@ -2175,3 +2175,36 @@ fn session_block_path_takes_transposed_double_precision_only() {
     assert!(block(Complex64::new(1.0, 0.0), Complex64::new(0.0, 0.0)).is_some());
     assert!(block(1.0_f32, 0.0).is_none());
 }
+
+#[test]
+fn host_block_admission_matches_what_the_block_path_takes() {
+    use tensor4all_tensorbackend::{explicit::Session, Storage};
+    let (a, b) = (DynIndex::new_dyn(2), DynIndex::new_dyn(2));
+    let host = |indices: &[&DynIndex], storage: Storage| {
+        let indices = indices.iter().map(|&i| i.clone()).collect();
+        IdxTensor::from_storage(indices, Arc::new(storage)).unwrap()
+    };
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let dense = Storage::from_dense_col_major(vec![half, 0.0, 0.0, half], &[2, 2]).unwrap();
+    let diagonal = Storage::from_diag_col_major(vec![half, half], 2).unwrap();
+    let complex =
+        Storage::from_dense_col_major(vec![Complex64::new(0.5, 0.0); 4], &[2, 2]).unwrap();
+    let w = Storage::from_dense_col_major(vec![1.0, 2.0, 3.0, 4.0], &[2, 2]).unwrap();
+    // `w` has the other index order, so admission has to come before a permutation.
+    let w = host(&[&b, &a], w);
+    let same = host(&[&a, &b], dense.clone());
+    let cases = [
+        (vec![same.clone()], true),
+        (vec![host(&[&a, &b], diagonal)], false),
+        (vec![host(&[&a, &b], complex)], false),
+        (vec![same, host(&[&b, &a], dense)], false),
+    ];
+    let mut backend = CpuBackend::with_threads(1).unwrap();
+    let mut session = Session::new(backend.engine_mut());
+    let mut ops = SessionKrylovOps::new(&mut session);
+    for (basis, expected) in cases {
+        assert_eq!(w.admits_host_block(&basis), expected);
+        let block = ops.try_block_orthogonalize(&w, &basis).unwrap();
+        assert_eq!(block.is_some(), expected);
+    }
+}
