@@ -36,9 +36,12 @@ fn request_grows_a_fresh_segment_and_reuses_a_previously_cached_one() {
     )
     .unwrap();
     let ops = ContextSrcOps(&context);
-    let mut cache = PrefixCache::new(&local, &outputs, &mut probes, 3, &ops);
+    let mut cache = PrefixCache::new(&local, &outputs, 3, None);
 
-    let (first, first_batch) = cache.request(0, 0, 3).unwrap();
+    probes
+        .extend_to(cache.width_after_request(0, 3).unwrap())
+        .unwrap();
+    let (first, first_batch) = cache.request(0, 0, 3, &probes, &ops).unwrap();
     assert_eq!(first_batch.dim(), 3);
     // Site 0's own output index (`s0_out`) is one of `outputs[0]`, so it
     // is contracted away against the probe columns rather than kept --
@@ -52,7 +55,10 @@ fn request_grows_a_fresh_segment_and_reuses_a_previously_cached_one() {
     // identical here since ProbeBank is deterministic, so this alone
     // isn't proof of reuse; the ragged-boundary test below adds a
     // segment-count assertion that actually proves it).
-    let (again, again_batch) = cache.request(0, 0, 3).unwrap();
+    probes
+        .extend_to(cache.width_after_request(0, 3).unwrap())
+        .unwrap();
+    let (again, again_batch) = cache.request(0, 0, 3, &probes, &ops).unwrap();
     assert_eq!(again_batch.dim(), first_batch.dim());
     assert_eq!(
         again.to_vec::<f64>().unwrap(),
@@ -77,8 +83,11 @@ fn request_overgenerates_a_full_post_initial_segment_for_reuse() {
     // batch_size 3, first caller only needs width 4. The cache computes
     // a full second increment so a later width-3 request can reuse it.
     let ops = ContextSrcOps(&context);
-    let mut cache = PrefixCache::new(&local, &outputs, &mut probes, 3, &ops);
-    let (_first, _) = cache.request(0, 0, 4).unwrap();
+    let mut cache = PrefixCache::new(&local, &outputs, 3, None);
+    probes
+        .extend_to(cache.width_after_request(0, 4).unwrap())
+        .unwrap();
+    let (_first, _) = cache.request(0, 0, 4, &probes, &ops).unwrap();
     assert_eq!(cache.segments[0].len(), 2, "expected two width-3 segments");
     assert_eq!(
         cache.segments[0][1].2, 3,
@@ -86,7 +95,10 @@ fn request_overgenerates_a_full_post_initial_segment_for_reuse() {
     );
 
     // A later caller can reuse that full segment directly.
-    let (_second, second_batch) = cache.request(0, 3, 3).unwrap();
+    probes
+        .extend_to(cache.width_after_request(3, 3).unwrap())
+        .unwrap();
+    let (_second, second_batch) = cache.request(0, 3, 3, &probes, &ops).unwrap();
     assert_eq!(second_batch.dim(), 3);
     assert_eq!(
         cache.segments[0].len(),
@@ -122,17 +134,26 @@ fn request_extends_only_needed_segments_to_requested_site() {
         .collect::<Vec<_>>();
     let mut probes = ProbeBank::from_seed(outputs.clone(), 1, 42).unwrap();
     let ops = ContextSrcOps(&context);
-    let mut cache = PrefixCache::new(&local, &site_outputs, &mut probes, 2, &ops);
+    let mut cache = PrefixCache::new(&local, &site_outputs, 2, None);
 
-    cache.request(0, 0, 2).unwrap();
-    cache.request(0, 2, 2).unwrap();
+    probes
+        .extend_to(cache.width_after_request(0, 2).unwrap())
+        .unwrap();
+    cache.request(0, 0, 2, &probes, &ops).unwrap();
+    probes
+        .extend_to(cache.width_after_request(2, 2).unwrap())
+        .unwrap();
+    cache.request(0, 2, 2, &probes, &ops).unwrap();
     assert_eq!(cache.segments[0].len(), 2);
     assert!(
         cache.segments[1].is_empty(),
         "site 1 must stay lazy while only site 0 is requested"
     );
 
-    let (lazy, _) = cache.request(1, 0, 2).unwrap();
+    probes
+        .extend_to(cache.width_after_request(0, 2).unwrap())
+        .unwrap();
+    let (lazy, _) = cache.request(1, 0, 2, &probes, &ops).unwrap();
     assert_eq!(
         cache.segments[1].len(),
         1,
@@ -141,23 +162,38 @@ fn request_extends_only_needed_segments_to_requested_site() {
 
     let mut direct_probes = ProbeBank::from_seed(outputs, 1, 42).unwrap();
     let ops = ContextSrcOps(&context);
-    let mut direct = PrefixCache::new(&local, &site_outputs, &mut direct_probes, 2, &ops);
-    let (expected, _) = direct.request(1, 0, 2).unwrap();
+    let mut direct = PrefixCache::new(&local, &site_outputs, 2, None);
+    direct_probes
+        .extend_to(direct.width_after_request(0, 2).unwrap())
+        .unwrap();
+    let (expected, _) = direct.request(1, 0, 2, &direct_probes, &ops).unwrap();
     assert_eq!(
         lazy.to_vec::<f64>().unwrap(),
         expected.to_vec::<f64>().unwrap()
     );
 
-    let (later, _) = cache.request(1, 4, 2).unwrap();
+    probes
+        .extend_to(cache.width_after_request(4, 2).unwrap())
+        .unwrap();
+    let (later, _) = cache.request(1, 4, 2, &probes, &ops).unwrap();
     assert_eq!(
         cache.segments[1].len(),
         3,
         "growing while ragged must fill the missing segment before appending"
     );
-    let (middle, _) = cache.request(1, 2, 2).unwrap();
+    probes
+        .extend_to(cache.width_after_request(2, 2).unwrap())
+        .unwrap();
+    let (middle, _) = cache.request(1, 2, 2, &probes, &ops).unwrap();
 
-    let (expected_middle, _) = direct.request(1, 2, 2).unwrap();
-    let (expected_later, _) = direct.request(1, 4, 2).unwrap();
+    direct_probes
+        .extend_to(direct.width_after_request(2, 2).unwrap())
+        .unwrap();
+    let (expected_middle, _) = direct.request(1, 2, 2, &direct_probes, &ops).unwrap();
+    direct_probes
+        .extend_to(direct.width_after_request(4, 2).unwrap())
+        .unwrap();
+    let (expected_later, _) = direct.request(1, 4, 2, &direct_probes, &ops).unwrap();
     assert_eq!(
         middle.to_vec::<f64>().unwrap(),
         expected_middle.to_vec::<f64>().unwrap()
@@ -189,15 +225,21 @@ fn request_misaligned_range_spanning_a_segment_boundary_matches_a_direct_referen
     // request re-reads an existing segment exactly and so never
     // exercises this branch).
     let ops = ContextSrcOps(&context);
-    let mut cache = PrefixCache::new(&local, &outputs, &mut probes, 2, &ops);
-    let (_first, _) = cache.request(0, 0, 2).unwrap();
+    let mut cache = PrefixCache::new(&local, &outputs, 2, None);
+    probes
+        .extend_to(cache.width_after_request(0, 2).unwrap())
+        .unwrap();
+    let (_first, _) = cache.request(0, 0, 2, &probes, &ops).unwrap();
     assert_eq!(
         cache.segments[0].len(),
         1,
         "first request should be a single aligned segment"
     );
 
-    let (misaligned, misaligned_batch) = cache.request(0, 1, 2).unwrap();
+    probes
+        .extend_to(cache.width_after_request(1, 2).unwrap())
+        .unwrap();
+    let (misaligned, misaligned_batch) = cache.request(0, 1, 2, &probes, &ops).unwrap();
     assert_eq!(misaligned_batch.dim(), 2);
     assert_eq!(
         cache.segments[0].len(),
@@ -341,4 +383,100 @@ fn batch_ranges_select_each_cut_segment_once() {
         check_batch_ranges::<f64>(ops, |k| k as f64);
         check_batch_ranges::<Complex64>(ops, |k| Complex64::new(k as f64, -1.0));
     }
+}
+
+/// A cache with a stride drops environments and computes them again, but serves
+/// the same tensors as one that stores everything, in the order of the sweep.
+#[test]
+fn stride_serves_the_same_prefixes_with_fewer_stored() {
+    use rand::{Rng, SeedableRng};
+    let sites = 10;
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1867);
+    let mut chain = |inputs: &[DynIndex], outputs: Option<&[DynIndex]>| -> Vec<IdxTensor> {
+        let bonds: Vec<_> = (1..sites).map(|_| DynIndex::new_dyn(2)).collect();
+        (0..sites)
+            .map(|site| {
+                let mut indices = vec![inputs[site].clone()];
+                indices.extend(outputs.map(|outputs| outputs[site].clone()));
+                indices.extend(site.checked_sub(1).map(|left| bonds[left].clone()));
+                indices.extend(bonds.get(site).cloned());
+                let len = indices.iter().map(|index| index.dim).product::<usize>();
+                let values = (0..len).map(|_| rng.random::<f64>() - 0.5).collect();
+                IdxTensor::from_dense(indices, values).unwrap()
+            })
+            .collect()
+    };
+    let fresh = || (0..sites).map(|_| DynIndex::new_dyn(2)).collect::<Vec<_>>();
+    let (inputs, output_sites) = (fresh(), fresh());
+    let (state, operator) = (chain(&inputs, None), chain(&inputs, Some(&output_sites)));
+    let local: Vec<_> = state.iter().zip(&operator).collect();
+    let outputs: Vec<_> = output_sites.iter().map(|o| vec![o.clone()]).collect();
+    let context = tensor4all_tensorbackend::ExecutionContext::Cpu(
+        tensor4all_tensorbackend::default_cpu_execution_context(),
+    );
+    let ops = ContextSrcOps(&context);
+    let mut probes = ProbeBank::from_seed(output_sites, 1, 7).unwrap();
+    probes.extend_to(12).unwrap();
+    let same = |(a, a_batch): (IdxTensor, DynIndex), (b, b_batch): (IdxTensor, DynIndex)| {
+        let a = a.replaceind(&a_batch, &b_batch).unwrap();
+        assert!(a.distance(&b).unwrap() < 1.0e-13);
+    };
+
+    // Requests as in the sweep: growing widths, some off the segment grid.
+    let requests = [
+        (8, 0, 2),
+        (8, 2, 3),
+        (7, 0, 5),
+        (7, 5, 3),
+        (5, 0, 3),
+        (4, 1, 6),
+        (1, 0, 10),
+    ];
+    let mut full = PrefixCache::new(&local, &outputs, 3, None);
+    let mut swept = PrefixCache::new(&local, &outputs, 3, None);
+    let mut partial = PrefixCache::new(&local, &outputs, 3, Some(3));
+    for (site, start, width) in requests {
+        // The sweep is done with everything right of `site`.
+        swept.release(site + 1);
+        partial.release(site + 1);
+        same(
+            swept.request(site, start, width, &probes, &ops).unwrap(),
+            full.request(site, start, width, &probes, &ops).unwrap(),
+        );
+        same(
+            partial.request(site, start, width, &probes, &ops).unwrap(),
+            full.request(site, start, width, &probes, &ops).unwrap(),
+        );
+        for cache in [&swept, &partial] {
+            for (stored, segments) in cache.segments.iter().enumerate() {
+                assert!(segments.is_empty() || stored <= site);
+            }
+        }
+    }
+    // Only site 0, where every later computation starts, outlives the sweep.
+    for cache in [&mut swept, &mut partial] {
+        cache.release(0);
+        assert!(!cache.segments[0].is_empty());
+        assert!(cache.segments[1..].iter().all(Vec::is_empty));
+    }
+
+    let mut full = super::BatchedPrefixCache::new(&local, &outputs, None);
+    let mut swept = super::BatchedPrefixCache::new(&local, &outputs, None);
+    let mut partial = super::BatchedPrefixCache::new(&local, &outputs, Some(3));
+    for (site, width) in [(8, 4), (7, 4), (5, 9), (4, 9), (3, 6), (0, 6)] {
+        swept.release(site + 1);
+        partial.release(site + 1);
+        same(
+            swept.batch(site, width, &probes, &ops).unwrap(),
+            full.batch(site, width, &probes, &ops).unwrap(),
+        );
+        assert!(swept.combined.len() <= site + 1);
+        same(
+            partial.batch(site, width, &probes, &ops).unwrap(),
+            full.batch(site, width, &probes, &ops).unwrap(),
+        );
+        assert!(partial.combined.iter().flatten().count() <= 1 + site / 3 + 1);
+    }
+    swept.release(0);
+    assert_eq!(swept.combined.len(), 1);
 }

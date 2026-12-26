@@ -5,9 +5,10 @@ use std::{fmt::Debug, hash::Hash};
 use anyhow::Result;
 use tensor4all_core::{
     concatenate_along_index_on_session, contract_pair_on_session, factorize_full_rank_on_session,
-    factorize_src_batch_on_session, index_select_on_session, permute_indices_on_session,
-    src_error_estimate_on_session, Canonical, DynIndex, FactorizeAlg, FactorizeResult, IdxTensor,
-    IndexLike, PairwiseContractionOptions, ProbeBatchGrowth, SvdTruncationPolicy, TensorLike,
+    grow_src_batch_on_session, index_select_on_session, permute_indices_on_session,
+    src_batch_error_estimate_on_session, AnyScalar, Canonical, DynIndex, FactorizeAlg,
+    FactorizeResult, IdxTensor, IndexLike, PairwiseContractionOptions, ProbeBatchGrowth,
+    SvdTruncationPolicy, TensorLike,
 };
 use tensor4all_tensorbackend::{ExecutionContext, SrcErrorEstimate};
 
@@ -95,8 +96,20 @@ pub(in crate::treetn::contraction) trait SrcOps<T: TensorLike> {
         Ok(T::finish_probe_batch(growth, left)?)
     }
 
-    fn estimate(&self, right: &T) -> Result<SrcErrorEstimate> {
-        Ok(right.src_error_estimate()?)
+    /// Error estimate of the current step; `growth` may keep state for the next.
+    fn estimate(&self, growth: &mut ProbeBatchGrowth<T>) -> Result<SrcErrorEstimate> {
+        Ok(T::probe_batch_error_estimate(growth)?)
+    }
+
+    fn add(&self, left: &T, right: &T) -> Result<T> {
+        let one = || AnyScalar::new_real(1.0);
+        Ok(left.axpby(one(), right, one())?)
+    }
+
+    /// The largest and the smallest nonzero absolute value among the real and
+    /// imaginary parts.
+    fn component_range(&self, tensor: &T) -> Result<(f64, Option<f64>)> {
+        Ok(tensor.component_range()?)
     }
 
     /// Frobenius norm.
@@ -179,12 +192,21 @@ impl<T: TensorLike> SrcOps<T> for ContextSrcOps<'_> {
         ))
     }
 
-    fn estimate(&self, right: &T) -> Result<SrcErrorEstimate> {
-        Ok(right.src_error_estimate_in(self.0)?)
+    fn estimate(&self, growth: &mut ProbeBatchGrowth<T>) -> Result<SrcErrorEstimate> {
+        // Only the process-global CPU route keeps update state in `growth`.
+        if self.0.is_global_default_cpu() {
+            growth.right.validate_context(self.0)?;
+            return Ok(T::probe_batch_error_estimate(growth)?);
+        }
+        Ok(growth.right.src_error_estimate_in(self.0)?)
     }
 
     fn norm(&self, tensor: &T) -> Result<f64> {
         Ok(tensor.norm_in(self.0)?)
+    }
+
+    fn component_range(&self, tensor: &T) -> Result<(f64, Option<f64>)> {
+        Ok(tensor.component_range_in(self.0)?)
     }
 }
 
@@ -324,25 +346,25 @@ impl SrcOps<IdxTensor> for SessionViewLeaves<'_, '_> {
         batch: &DynIndex,
         left: &[DynIndex],
     ) -> Result<ProbeBatchGrowth<IdxTensor>> {
-        let previous = previous
-            .map(|growth| self.finish_batch(growth, left))
-            .transpose()?;
-        Ok(ProbeBatchGrowth::from_factorization(
-            factorize_src_batch_on_session(
-                &mut self.session.borrow_mut(),
-                previous.as_ref(),
-                tensor,
-                batch,
-                left,
-            )?,
-        ))
+        Ok(grow_src_batch_on_session(
+            &mut self.session.borrow_mut(),
+            previous,
+            tensor,
+            batch,
+            left,
+        )?)
     }
 
-    fn estimate(&self, right: &IdxTensor) -> Result<SrcErrorEstimate> {
-        Ok(src_error_estimate_on_session(
+    fn estimate(&self, growth: &mut ProbeBatchGrowth<IdxTensor>) -> Result<SrcErrorEstimate> {
+        Ok(src_batch_error_estimate_on_session(
             &mut self.session.borrow_mut(),
-            right,
+            growth,
         )?)
+    }
+
+    fn add(&self, left: &IdxTensor, right: &IdxTensor) -> Result<IdxTensor> {
+        let one = || AnyScalar::new_real(1.0);
+        self.axpby(left, one(), right, one())
     }
 
     fn norm(&self, tensor: &IdxTensor) -> Result<f64> {

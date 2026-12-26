@@ -85,10 +85,12 @@ fn roundtrip<T: InterpolativeScalar + std::fmt::Debug>() {
             let decoded = WirePatch::<T>::encode(patch)
                 .unwrap()
                 .decode(spec, sites + 1, 2)
+                .unwrap()
+                .patch
                 .unwrap();
-            assert_eq!(decoded.patch.error_estimate, 0.125);
+            assert_eq!(decoded.error_estimate, 0.125);
             assert_eq!(
-                patch_cores::<T>(&decoded.patch),
+                patch_cores::<T>(&decoded),
                 before,
                 "wire must preserve gauge, values and layout exactly"
             );
@@ -124,7 +126,8 @@ fn host_core_roundtrip_preserves_compressed_real_and_complex_gauge() {
         .unwrap()
         .decode(spec, 1, 2)
         .unwrap()
-        .patch;
+        .patch
+        .unwrap();
     assert_eq!(patch_cores::<Complex64>(&patch), before);
 }
 
@@ -537,6 +540,26 @@ fn failures<C: Communicator>(world: &C) {
     }
 }
 
+#[test]
+fn a_split_travels_without_a_train_and_only_below_the_depth_limit() {
+    for (max_depth, allowed) in [(1, true), (0, false)] {
+        let options = PatchedInterpolativeOptions {
+            max_depth: Some(max_depth),
+            ..Default::default()
+        };
+        let plan = Plan::<f64>::new(&[0.0], &[1.0], 3, 2, &options).unwrap();
+        let decoded = decode_wave::<f64>(vec![Ok(None)], vec![spec()], &plan);
+        if allowed {
+            let [outcome] = <[_; 1]>::try_from(decoded.unwrap()).unwrap();
+            assert!(outcome.patch.is_none());
+            assert_eq!(outcome.spec.prefix, spec().prefix);
+        } else {
+            let error = decoded.unwrap_err().to_string();
+            assert!(error.contains("depth limit"), "{error}");
+        }
+    }
+}
+
 fn root_only_failures<C: Communicator>(world: &C) {
     let plan = plan();
     for malformed_count in [true, false] {
@@ -548,7 +571,7 @@ fn root_only_failures<C: Communicator>(world: &C) {
                     cores: vec![],
                     error_estimate: 0.0,
                 };
-                decode_wave(vec![Ok(malformed)], vec![spec()], &plan).map(|_| ())
+                decode_wave(vec![Ok(Some(malformed))], vec![spec()], &plan).map(|_| ())
             }
         } else {
             Ok(())

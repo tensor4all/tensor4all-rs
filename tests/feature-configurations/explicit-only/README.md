@@ -43,6 +43,8 @@ CI runs the same command in the Lint job of `.github/workflows/CI_rs.yml`.
 - a context-free construction from host data refuses with the typed
   `IdxTensorError::EngineEntry { source: NoContext }`, and a context-free
   contraction works on values whose context is alive and refuses once it is gone;
+- dense outer products and scalings of context-owned values do not enter the
+  context's engine, and refuse host-only operands (#1906);
 - `IdxTensor::with_owning_cpu_engine` lends the creating context's engine;
 - `TensorTrain::norm_squared`/`norm` of a chain built in a context run on that
   context and match a hand-computed value, and a chain whose context was dropped

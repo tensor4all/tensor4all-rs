@@ -31,8 +31,11 @@ use crate::partitioned_tree_tn::{group_patch_keys, template_site_positions, Part
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
 
-/// The route [`partitioned_linsolve`] took, chosen from the operator's
+/// The route [`partitioned_linsolve`] takes, chosen from the operator's
 /// projectors before any numerical work.
+///
+/// [`linsolve_route`] reports it before a solve, and
+/// [`PartitionedLinsolveResult::route`] after one.
 ///
 /// # Examples
 ///
@@ -205,6 +208,18 @@ where
     },
 }
 
+impl<V> RoutePlan<'_, V>
+where
+    V: Clone + Hash + Eq + Send + Sync + Debug,
+{
+    fn route(&self) -> LinsolveRoute {
+        match self {
+            Self::PatchLocal { .. } => LinsolveRoute::PatchLocal,
+            Self::GlobalKrylov { .. } => LinsolveRoute::GlobalKrylov,
+        }
+    }
+}
+
 fn analyze_route<'a, V>(
     operation: &'static str,
     operator: &'a PartitionedTreeTN<V>,
@@ -262,6 +277,108 @@ where
             op_output_projectors,
         })
     }
+}
+
+/// Report the route [`partitioned_linsolve`] and
+/// [`partitioned_linsolve_on_lanes`] take for `operator` and `rhs`, without
+/// solving.
+///
+/// The solvers choose their route with the same analysis, so the reported route
+/// is the one they take for the same `operator`, `rhs` and mappings. The query
+/// compares projectors only: it reads no tensor and runs no tensor operation.
+///
+/// Call it before [`partitioned_linsolve_on_lanes`] when a serial solve is not
+/// acceptable: on [`LinsolveRoute::GlobalKrylov`] that function solves the whole
+/// system on the calling thread and leaves its lanes idle. The caller decides
+/// whether to run that solve.
+///
+/// # Arguments
+///
+/// * `operator` - Patched linear operator `A`.
+/// * `rhs` - Right-hand side `b`.
+/// * `input_mapping` - Optional per-node mapping from state site index to operator input index.
+/// * `output_mapping` - Optional per-node mapping from state site index to operator output index.
+///
+/// The mappings are the ones the solvers take, borrowed here so that the caller
+/// can pass them on.
+///
+/// # Errors
+///
+/// Returns the errors of the analysis it shares with the solvers:
+/// [`PartitionedTreeTNError::InvalidOptions`] when only one of the two mappings
+/// is given, [`PartitionedTreeTNError::Empty`] if `rhs` is empty,
+/// [`PartitionedTreeTNError::OutsideCoverage`] when `rhs` carries a partial
+/// coverage that does not cover the full domain,
+/// [`PartitionedTreeTNError::DerivedRegion`] when `operator` or `rhs` carries
+/// derived regions, and
+/// [`PartitionedTreeTNError::ProjectorCoordinateOutOfBounds`] when a mapping
+/// pairs an operator index with a state index too small for a coordinate the
+/// operator fixes. It does not check the solver options, the initial guess or
+/// `item_sites`.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::HashMap;
+/// use tensor4all_core::{DynIndex, IdxTensor};
+/// use tensor4all_partitionedtreetn::{
+///     linsolve_route, LinsolveRoute, PartitionedTreeTN, Projector, SubDomainTreeTN,
+/// };
+/// use tensor4all_treetn::{IndexMapping, TreeTN};
+///
+/// let site = DynIndex::new_dyn(2);
+/// let input = DynIndex::new_dyn(2);
+/// let output = DynIndex::new_dyn(2);
+/// let patch = |indices: Vec<DynIndex>, values: Vec<f64>, fixed: Vec<(DynIndex, usize)>| {
+///     let tree = TreeTN::from_tensors(vec![IdxTensor::from_dense(indices, values)?], vec![0usize])?;
+///     Ok::<_, Box<dyn std::error::Error>>(SubDomainTreeTN::new(tree, Projector::from_pairs(fixed)?)?)
+/// };
+/// let rhs = PartitionedTreeTN::from_subdomains(vec![
+///     patch(vec![site.clone()], vec![3.0, 0.0], vec![(site.clone(), 0)])?,
+///     patch(vec![site.clone()], vec![0.0, 2.0], vec![(site.clone(), 1)])?,
+/// ])?;
+/// let to = |internal: &DynIndex| {
+///     HashMap::from([(0usize, IndexMapping { true_index: site.clone(), internal_index: internal.clone() })])
+/// };
+/// let (input_mapping, output_mapping) = (to(&input), to(&output));
+///
+/// // This block maps input patch 1 to output patch 0, so it couples two patches:
+/// // `partitioned_linsolve_on_lanes` would solve on the calling thread.
+/// let coupled = PartitionedTreeTN::from_subdomain(patch(
+///     vec![output.clone(), input.clone()],
+///     vec![0.0, 0.0, 0.5, 0.0],
+///     vec![(output.clone(), 0), (input.clone(), 1)],
+/// )?)?;
+/// let route = linsolve_route(&coupled, &rhs, Some(&input_mapping), Some(&output_mapping))?;
+/// assert_eq!(route, LinsolveRoute::GlobalKrylov);
+///
+/// // This block stays within patch 1, so the lanes solve the patches independently.
+/// let patch_local = PartitionedTreeTN::from_subdomain(patch(
+///     vec![output.clone(), input.clone()],
+///     vec![0.0, 0.0, 0.0, 0.5],
+///     vec![(output, 1), (input, 1)],
+/// )?)?;
+/// let route = linsolve_route(&patch_local, &rhs, Some(&input_mapping), Some(&output_mapping))?;
+/// assert_eq!(route, LinsolveRoute::PatchLocal);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn linsolve_route<V>(
+    operator: &PartitionedTreeTN<V>,
+    rhs: &PartitionedTreeTN<V>,
+    input_mapping: Option<&HashMap<V, IndexMapping<DynIndex>>>,
+    output_mapping: Option<&HashMap<V, IndexMapping<DynIndex>>>,
+) -> Result<LinsolveRoute>
+where
+    V: Clone + Hash + Eq + Ord + Send + Sync + Debug + 'static,
+{
+    Ok(analyze_route(
+        "linsolve_route",
+        operator,
+        rhs,
+        input_mapping,
+        output_mapping,
+    )?
+    .route())
 }
 
 /// Solve `(a0 + a1 A) x = b` for patched `operator` `A`, right-hand side `rhs`
@@ -423,7 +540,9 @@ where
 /// - On [`LinsolveRoute::GlobalKrylov`] (when any operator block couples
 ///   distinct state patches or overlaps a state patch non-exactly), this
 ///   function falls back to the serial [`partitioned_linsolve`] global Krylov
-///   path and produces bit-for-bit identical output.
+///   path and produces bit-for-bit identical output. That solve runs on the
+///   calling thread and leaves the lanes idle; call [`linsolve_route`] first to
+///   learn the route before solving.
 ///
 /// On both routes, [`PartitionedLinsolveResult::solution`] preserves
 /// `rhs.coverage()` when compatible (`None` stays `None`, and full-domain
@@ -625,7 +744,8 @@ where
 /// for bit. [`LinsolveRoute::GlobalKrylov`] has no session form: when the
 /// operator's projectors select it (any operator block couples distinct state
 /// patches or overlaps a state patch non-exactly), this function returns an
-/// error before any numerical work.
+/// error before any numerical work. [`linsolve_route`] reports the route
+/// without building the arguments of a solve.
 ///
 /// # Arguments
 ///

@@ -10,6 +10,7 @@ use std::sync::Mutex;
 mod bicgstab;
 mod block_orth;
 mod cg;
+mod expm_accuracy;
 mod expm_retries;
 mod hermitian_errors;
 
@@ -620,7 +621,7 @@ fn hermitian_krylov_expm_multiply_retries_with_time_splits() {
         &HermitianKrylovExpmOptions {
             max_iter: 3,
             max_time_splits: 8,
-            tol: 1.0e-3,
+            tol: 2.0e-5,
             verbose: true,
             ..HermitianKrylovExpmOptions::default()
         },
@@ -630,7 +631,7 @@ fn hermitian_krylov_expm_multiply_retries_with_time_splits() {
     assert!(result.converged, "error={:.3e}", result.error_estimate);
     assert_eq!(result.time_splits, 2);
     assert!(
-        result.error_estimate <= 1.0e-3 * initial.norm().unwrap().max(1.0),
+        result.error_estimate <= 2.0e-5 * initial.norm().unwrap().max(1.0),
         "error={:e}",
         result.error_estimate
     );

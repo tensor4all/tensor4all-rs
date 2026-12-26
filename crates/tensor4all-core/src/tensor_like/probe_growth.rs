@@ -3,7 +3,10 @@
 #[cfg(feature = "global-defaults")]
 use super::IncrementalQrState;
 use super::{FactorizeError, FactorizeResult};
+use crate::defaults::DynIndex;
 use crate::tensor_index::TensorIndex;
+use num_complex::Complex64;
+use tensor4all_tensorbackend::Matrix;
 
 /// A growing probe-batch QR factorization owned by one adaptive SRC loop.
 ///
@@ -58,6 +61,34 @@ pub struct ProbeBatchGrowth<T: TensorIndex> {
     left: Option<T>,
     #[cfg(feature = "global-defaults")]
     incremental_qr_state: Option<IncrementalQrState>,
+    /// The left factor while a session route grows it (#1900). At most one of
+    /// this, `left` and the state above holds the current left factor.
+    session_basis: Option<SessionBasis>,
+    /// `R^{-H}` of the last error estimate, for the next one (#1918).
+    inverse_adjoint: Option<InverseAdjoint>,
+}
+
+/// `R^{-H}` for the leading columns of a growing right factor `R`.
+#[derive(Debug, Clone)]
+pub(crate) enum InverseAdjoint {
+    F64(Matrix<f64>),
+    C64(Matrix<Complex64>),
+}
+
+/// Left factor of a growth on a caller's session: one column-major buffer that
+/// each step extends.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionBasis {
+    /// Orthonormal columns; the rows run over `left`.
+    pub(crate) q: BasisValues,
+    /// Row indices in the order of the buffer.
+    pub(crate) left: Vec<DynIndex>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum BasisValues {
+    F64(Vec<f64>),
+    C64(Vec<Complex64>),
 }
 
 impl<T: TensorIndex> ProbeBatchGrowth<T> {
@@ -92,6 +123,8 @@ impl<T: TensorIndex> ProbeBatchGrowth<T> {
             left: Some(result.left),
             #[cfg(feature = "global-defaults")]
             incremental_qr_state,
+            session_basis: None,
+            inverse_adjoint: None,
         }
     }
 
@@ -132,6 +165,58 @@ impl<T: TensorIndex> ProbeBatchGrowth<T> {
         Ok(result)
     }
 
+    /// A growth value whose left factor lives only in `basis`.
+    pub(crate) fn on_session(
+        right: T,
+        bond_index: T::Index,
+        rank: usize,
+        basis: SessionBasis,
+    ) -> Self {
+        Self {
+            right,
+            bond_index,
+            rank,
+            left: None,
+            #[cfg(feature = "global-defaults")]
+            incremental_qr_state: None,
+            session_basis: Some(basis),
+            inverse_adjoint: None,
+        }
+    }
+
+    /// Split off the basis of a session route, leaving the rest of the value.
+    pub(crate) fn take_session_basis(mut self) -> (Self, Option<SessionBasis>) {
+        let basis = self.session_basis.take();
+        (self, basis)
+    }
+
+    /// Make `basis` the left factor.
+    pub(crate) fn with_session_basis(mut self, basis: SessionBasis) -> Self {
+        self.left = None;
+        #[cfg(feature = "global-defaults")]
+        {
+            self.incremental_qr_state = None;
+        }
+        self.session_basis = Some(basis);
+        self
+    }
+
+    /// Take out what the last error estimate kept for the next one.
+    pub(crate) fn take_inverse_adjoint(&mut self) -> Option<InverseAdjoint> {
+        self.inverse_adjoint.take()
+    }
+
+    /// Keep `inverse_adjoint` for the next error estimate.
+    pub(crate) fn set_inverse_adjoint(&mut self, inverse_adjoint: Option<InverseAdjoint>) {
+        self.inverse_adjoint = inverse_adjoint;
+    }
+
+    /// The host update state, if it holds the left factor.
+    #[cfg(feature = "global-defaults")]
+    pub(crate) fn incremental_qr_state(&self) -> Option<&IncrementalQrState> {
+        self.incremental_qr_state.as_ref()
+    }
+
     /// A growth value whose left factor lives only in `state`.
     #[cfg(feature = "global-defaults")]
     pub(crate) fn deferred(
@@ -146,6 +231,8 @@ impl<T: TensorIndex> ProbeBatchGrowth<T> {
             rank,
             left: None,
             incremental_qr_state: Some(state),
+            session_basis: None,
+            inverse_adjoint: None,
         }
     }
 

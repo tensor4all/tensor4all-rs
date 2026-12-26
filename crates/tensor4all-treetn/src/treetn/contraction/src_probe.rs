@@ -29,6 +29,7 @@ use tensor4all_tensorbackend::ExecutionContext;
 mod execution;
 pub(super) use execution::{ContextSrcOps, SrcCenterOps, SrcOps};
 
+use super::src_sum::{Cancellation, SketchBatch, SumNorms};
 use super::{SrcOptions, TreeTN};
 use crate::algorithm::CanonicalForm;
 
@@ -504,6 +505,39 @@ where
         .map_err(|error| anyhow::anyhow!("contract_src: prefix-B contraction failed: {error}"))
 }
 
+/// Width of the segment that a growing cache appends at column `start` to serve
+/// a request that ends at `requested_end`.
+///
+/// Only the first segment may be narrower than `batch_size`; the others stay on
+/// the rank-increment grid.
+pub(super) fn next_segment_width(start: usize, batch_size: usize, requested_end: usize) -> usize {
+    if start == 0 {
+        batch_size.min(requested_end)
+    } else {
+        batch_size
+    }
+}
+
+/// Number of columns a cache of `cached` columns holds after it has served
+/// `[start, start + width)` in the segments of [`next_segment_width`].
+pub(super) fn width_after_request(
+    cached: usize,
+    batch_size: usize,
+    start: usize,
+    width: usize,
+) -> Result<usize> {
+    let requested_end = start
+        .checked_add(width)
+        .ok_or_else(|| anyhow::anyhow!("contract_src: requested probe range overflows"))?;
+    let mut total = cached;
+    while total < requested_end {
+        total = total
+            .checked_add(next_segment_width(total, batch_size, requested_end))
+            .ok_or_else(|| anyhow::anyhow!("contract_src: cached probe range overflows"))?;
+    }
+    Ok(total)
+}
+
 /// Return columns `[start, start + width)` of a batch that is cached as
 /// consecutive `segments`, each a tensor with its own batch index.
 ///
@@ -754,6 +788,102 @@ where
     Ok(result)
 }
 
+/// Largest number of column blocks in one projection.
+///
+/// Joining the blocks needs the result twice, so blocks whose workspace is
+/// already smaller than the result do not lower the peak further.
+const MAX_PROJECTION_BLOCKS: usize = 8;
+
+/// Elements of the result below which a projection is not divided further.
+const MIN_PROJECTION_BLOCK_ELEMENTS: usize = 1 << 20;
+
+/// Number of column blocks for a projection onto `columns` columns whose
+/// result has `elements` elements.
+fn projection_blocks(elements: usize, columns: usize) -> usize {
+    (elements / MIN_PROJECTION_BLOCK_ELEMENTS)
+        .clamp(1, MAX_PROJECTION_BLOCKS)
+        .min(columns.max(1))
+}
+
+/// Project the local factors `sources` of every term on the shared `factor`,
+/// whose columns are labelled by `cap`.
+///
+/// The projection is linear in the columns of `factor`. A large one is computed
+/// for one block of columns at a time, so that neither its workspace nor the
+/// conjugated copy of `factor` exists for all columns at once (#1917).
+pub(super) fn project_terms_using<T: TensorLike>(
+    sources: &[Vec<&T>],
+    factor: &T,
+    cap: &T::Index,
+    ops: &dyn SrcOps<T>,
+) -> Result<Vec<T>> {
+    let mut elements = 0;
+    for source in sources {
+        elements = elements.max(projection_elements(source, factor)?);
+    }
+    let blocks = projection_blocks(elements, cap.dim());
+    project_in_blocks(sources, factor, cap, blocks, ops)
+}
+
+/// Number of elements of the product of `source` and `factor`: the indices that
+/// occur in one of the tensors only survive.
+fn projection_elements<T: TensorLike>(source: &[&T], factor: &T) -> Result<usize> {
+    let mut counts = FxHashMap::<T::Index, usize>::default();
+    for index in factor.external_indices() {
+        *counts.entry(index).or_default() += 1;
+    }
+    for index in source.iter().flat_map(|tensor| tensor.external_indices()) {
+        *counts.entry(index).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .filter(|(_, count)| *count == 1)
+        .try_fold(1usize, |size, (index, _)| size.checked_mul(index.dim()))
+        .ok_or_else(|| anyhow::anyhow!("contract_src: projection size overflow"))
+}
+
+fn project_in_blocks<T: TensorLike>(
+    sources: &[Vec<&T>],
+    factor: &T,
+    cap: &T::Index,
+    blocks: usize,
+    ops: &dyn SrcOps<T>,
+) -> Result<Vec<T>> {
+    let project = |source: &[&T], columns: &T| {
+        let mut factors = source.to_vec();
+        // After the two local operands, before the environments.
+        factors.insert(source.len().min(2), columns);
+        contract_components_using(&factors, None, ops)
+    };
+    if blocks <= 1 {
+        let columns = ops.conjugate(factor)?;
+        return sources
+            .iter()
+            .map(|source| project(source, &columns))
+            .collect();
+    }
+    let mut block_caps = Vec::with_capacity(blocks);
+    let mut parts = vec![Vec::with_capacity(blocks); sources.len()];
+    let width = cap.dim().div_ceil(blocks);
+    for start in (0..cap.dim()).step_by(width) {
+        let positions = (start..cap.dim().min(start + width)).collect::<Vec<_>>();
+        let block_cap = T::Index::new_link(positions.len())?;
+        let columns = ops.index_select(factor, cap, block_cap.clone(), &positions)?;
+        let columns = ops.conjugate(&columns)?;
+        for (source, parts) in sources.iter().zip(&mut parts) {
+            parts.push(project(source, &columns)?);
+        }
+        block_caps.push(block_cap.conj());
+    }
+    parts
+        .into_iter()
+        .map(|parts| {
+            let parts = parts.iter().collect::<Vec<_>>();
+            ops.concatenate(&parts, &block_caps, cap.conj())
+        })
+        .collect()
+}
+
 /// Contract SRC factors while retaining the batch index as the final axis.
 #[cfg(test)]
 pub(super) fn contract_retaining<T: TensorLike>(tensors: &[&T], batch: &T::Index) -> Result<T> {
@@ -930,7 +1060,13 @@ pub(super) fn initial_width(maximum_width: usize, src_options: &SrcOptions) -> u
 /// Grow an adaptive sketch in batches using the supplied SRC operations.
 ///
 /// `make_batch` must produce tensors accepted by `ops`, which factorizes the
-/// growing sketch and estimates its error.
+/// growing sketch and estimates its error. `cancellation` collects the norms of
+/// the terms and stops an edge at the rounding error of a sum that cancels.
+///
+/// An exactly zero sketch of a sum has no range. It gets one arbitrary unit
+/// vector, so that the network stays connected; the sum there is zero.
+// INVARIANT: all arguments describe one edge; the two callers name them.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn factorize_probe_batches_using<T, F>(
     left_indices: &[T::Index],
     initial_width: usize,
@@ -938,12 +1074,13 @@ pub(super) fn factorize_probe_batches_using<T, F>(
     src_options: &SrcOptions,
     label: &str,
     mut make_batch: F,
+    cancellation: &mut Cancellation,
     ops: &dyn SrcOps<T>,
 ) -> Result<(T, T::Index)>
 where
     T: TensorLike,
     T::Index: IndexLike + Clone + Hash + Eq,
-    F: FnMut(usize, usize) -> Result<(T, T::Index)>,
+    F: FnMut(usize, usize) -> Result<SketchBatch<T>>,
 {
     if maximum_width == 0 {
         anyhow::bail!("contract_src: {label} has no usable probe columns");
@@ -951,12 +1088,16 @@ where
     let mut width = initial_width.min(maximum_width).max(1);
     let mut previous_width = 0;
     let mut previous = None;
+    let rows = product_dim(left_indices)?;
+    let mut sketch_norms = SumNorms::default();
     loop {
-        let (batch_tensor, batch_index) =
+        let (batch_tensor, batch_index, batch_norms) =
             tensor4all_tensorbackend::explicit::phase("sketch", || {
                 make_batch(previous_width, width - previous_width)
             })?;
-        let factorized = tensor4all_tensorbackend::explicit::time_step(1, || {
+        sketch_norms = sketch_norms.joined(batch_norms);
+        let (side, norms) = (rows.max(width), sketch_norms.per_column(width));
+        let mut factorized = tensor4all_tensorbackend::explicit::time_step(1, || {
             tensor4all_tensorbackend::explicit::phase("qr", || {
                 ops.factorize_batch(previous.take(), &batch_tensor, &batch_index, left_indices)
             })
@@ -967,11 +1108,12 @@ where
             true
         } else {
             match tensor4all_tensorbackend::explicit::phase("estimate", || {
-                ops.estimate(&factorized.right)
+                ops.estimate(&mut factorized)
             }) {
                 Ok(estimate) => {
-                    estimate.error
-                        <= src_options.atol + src_options.rtol.unwrap_or(0.0) * estimate.norm
+                    cancellation.sketch_is_rounding(side, norms, estimate.error)
+                        || estimate.error
+                            <= src_options.atol + src_options.rtol.unwrap_or(0.0) * estimate.norm
                 }
                 Err(error) => {
                     return Err(anyhow::anyhow!(
@@ -988,6 +1130,10 @@ where
                 .min(maximum_width);
             continue;
         }
+        cancellation.record(side, norms);
+        if factorized.rank == 0 && cancellation.is_sum() {
+            return unit_vector(left_indices, ops);
+        }
         let factorized = tensor4all_tensorbackend::explicit::time_step(1, || {
             tensor4all_tensorbackend::explicit::phase("qr", || {
                 ops.finish_batch(factorized, left_indices)
@@ -996,6 +1142,18 @@ where
         .map_err(|error| anyhow::anyhow!("contract_src: {label} QR failed: {error}"))?;
         return Ok((factorized.left, factorized.bond_index));
     }
+}
+
+/// The first unit vector over `rows` with a cap index of dimension one.
+fn unit_vector<T: TensorLike>(rows: &[T::Index], ops: &dyn SrcOps<T>) -> Result<(T, T::Index)> {
+    let cap = T::Index::new_link(1)?;
+    let mut data = vec![0.0; product_dim(rows)?];
+    if let Some(first) = data.first_mut() {
+        *first = 1.0;
+    }
+    let mut indices = rows.to_vec();
+    indices.push(cap.clone());
+    Ok((ops.dense(indices, data)?, cap))
 }
 
 /// Connect two result tensors through their single shared SRC cap index.

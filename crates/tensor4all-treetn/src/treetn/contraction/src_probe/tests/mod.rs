@@ -1,4 +1,5 @@
 mod disconnected;
+mod projection;
 
 use super::{
     contract_prefix_with_probed_site_pair, contract_prefix_with_probed_site_pair_batch_range,
@@ -6,7 +7,10 @@ use super::{
     maximum_site_width, probed_site_pair, probed_site_pair_batch_range, scale_to_probe_length,
     ProbeBank, TreeTN,
 };
-use crate::treetn::contraction::SrcOptions;
+use crate::treetn::contraction::{
+    src_sum::{Cancellation, SumNorms},
+    SrcOptions,
+};
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike};
 
 /// `local_output_indices` used to order same-dimension output legs by
@@ -430,11 +434,12 @@ fn factorize_probe_batches_grows_by_rank_increment_and_stops_on_error_estimate()
         |start, width| {
             calls.push((start, width));
             if start == 0 {
-                Ok((first_two.clone(), batch0.clone()))
+                Ok((first_two.clone(), batch0.clone(), SumNorms::default()))
             } else {
-                Ok((last_two.clone(), batch1.clone()))
+                Ok((last_two.clone(), batch1.clone(), SumNorms::default()))
             }
         },
+        &mut Cancellation::new(1),
         &ContextSrcOps(&context),
     )
     .unwrap();

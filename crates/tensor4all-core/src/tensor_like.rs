@@ -629,6 +629,7 @@ impl<T: TensorIndex> FactorizeResult<T> {
 
 mod probe_growth;
 pub use probe_growth::ProbeBatchGrowth;
+pub(crate) use probe_growth::{BasisValues, InverseAdjoint, SessionBasis};
 
 // ============================================================================
 // Contraction types
@@ -1049,11 +1050,17 @@ pub trait TensorVectorSpace: TensorErrorType {
     /// `basis` with projections accumulated in `Complex64`, returning
     /// `Ok(None)` when no batched dense fast path applies.
     ///
-    /// Hermitian Krylov solvers call this method to use an admitted dense CGS2
-    /// fast path while preserving two-pass modified Gram-Schmidt (MGS2) as the
-    /// generic fallback for all other vector types, non-admitted operands, and
-    /// severe-cancellation near-breakdown cases where CGS2 can lose accuracy
-    /// relative to MGS2. The default implementation always returns `Ok(None)`.
+    /// Hermitian Krylov solvers call this method to use an admitted dense fast
+    /// path, with two-pass modified Gram-Schmidt (MGS2) as the generic fallback
+    /// for all other vector types and non-admitted operands. Near a breakdown,
+    /// where cancellation makes CGS2 less accurate than MGS2, an implementation
+    /// has to run MGS2 itself or return `Ok(None)`. The default implementation
+    /// always returns `Ok(None)`.
+    ///
+    /// An implementation may restrict the first pass to the last two vectors of
+    /// `basis`, the only ones to which the next vector of a Hermitian Krylov
+    /// space is not already orthogonal up to rounding, if it detects other
+    /// operands and orthogonalizes them equally well.
     ///
     /// # Arguments
     ///
@@ -1063,7 +1070,7 @@ pub trait TensorVectorSpace: TensorErrorType {
     ///
     /// `Ok(Some((residual, projections)))` when a batched dense fast path ran,
     /// with `projections.len() == basis.len()` (one entry per basis vector in
-    /// order, widened to `Complex64` before summing the two passes);
+    /// order, widened to `Complex64` before summing the passes);
     /// `Ok(None)` when the caller should run its generic MGS2 fallback (for
     /// example on unsupported layouts, nonfinite intermediates, or severe
     /// cancellation near breakdown). Callers validate `projections.len() ==
@@ -1187,6 +1194,86 @@ pub trait TensorVectorSpace: TensorErrorType {
         _context: &tensor4all_tensorbackend::ExecutionContext,
     ) -> std::result::Result<f64, Self::Error> {
         Err(anyhow::anyhow!("context-scoped norm is not supported for this tensor type").into())
+    }
+
+    /// The largest and the smallest nonzero absolute value among the real and
+    /// imaginary parts of all elements.
+    ///
+    /// Unlike [`maxabs`](Self::maxabs) and
+    /// [`min_nonzero_abs`](Self::min_nonzero_abs), which take the modulus of a
+    /// complex element, this reads each part separately, so a tiny part next to
+    /// a large one is reported. That is what decides whether the products of a
+    /// contraction stay normal and whether a power-of-two rescaling is exact.
+    ///
+    /// # Returns
+    ///
+    /// The largest part, and the smallest nonzero part (`None` for a zero
+    /// tensor).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` with an unsupported-operation failure for tensor
+    /// types without element-wise access;
+    /// [`IdxTensor`](crate::IdxTensor) reports a NaN element or unreadable
+    /// storage.
+    ///
+    /// # Examples
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use num_complex::Complex64;
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorVectorSpace};
+    ///
+    /// let index = DynIndex::new_dyn(2);
+    /// let data = vec![Complex64::new(-3.0, 0.25), Complex64::new(0.0, 0.0)];
+    /// let tensor = IdxTensor::from_dense(vec![index], data)?;
+    /// assert_eq!(tensor.component_range()?, (3.0, Some(0.25)));
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn component_range(&self) -> std::result::Result<(f64, Option<f64>), Self::Error> {
+        Err(anyhow::anyhow!("component_range is not supported by this tensor type").into())
+    }
+
+    /// [`component_range`](Self::component_range) in a caller-owned execution
+    /// context: a CPU context reads the host entries, and a CUDA context
+    /// downloads them explicitly first.
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The execution context that owns the tensor.
+    ///
+    /// # Returns
+    ///
+    /// The largest real or imaginary part in absolute value, and the smallest
+    /// nonzero one (`None` for a zero tensor).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Self::Error` with an unsupported-operation failure for tensor
+    /// types without element-wise access; other failures report a tensor
+    /// outside the context, a NaN entry, or a failed download.
+    ///
+    /// # Examples
+    /// ```
+    /// # fn main() -> anyhow::Result<()> {
+    /// use tensor4all_core::legacy::default_cpu_execution_context;
+    /// use tensor4all_core::{DynIndex, ExecutionContext, IdxTensor, TensorVectorSpace};
+    ///
+    /// let context = ExecutionContext::Cpu(default_cpu_execution_context()?);
+    /// let index = DynIndex::new_dyn(3);
+    /// let tensor = IdxTensor::from_dense_in(&context, vec![index], vec![-3.0_f64, 0.0, 0.5])?;
+    /// assert_eq!(tensor.component_range_in(&context)?, (3.0, Some(0.5)));
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn component_range_in(
+        &self,
+        _context: &tensor4all_tensorbackend::ExecutionContext,
+    ) -> std::result::Result<(f64, Option<f64>), Self::Error> {
+        Err(
+            anyhow::anyhow!("context-scoped component range is not supported for this tensor type")
+                .into(),
+        )
     }
 
     /// Compute the maximum absolute value of all tensor elements.
@@ -2083,6 +2170,41 @@ pub trait TensorFactorizationLike: TensorIndex {
             left_inds,
         )
         .map(ProbeBatchGrowth::from_factorization)
+    }
+
+    /// Error estimate of the current step of a [`ProbeBatchGrowth`].
+    ///
+    /// The estimate is the one of [`Self::src_error_estimate`] for
+    /// [`ProbeBatchGrowth::right`]. An implementation may keep what it computed in
+    /// `growth`, so that the estimate of the next step costs less. The default
+    /// implementation keeps nothing. [`ProbeBatchGrowth::right`] must be the one
+    /// that the growth step returned.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::src_error_estimate`]; in particular, the rank of
+    /// `growth` must equal its number of probe columns.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tensor4all_core::{DynIndex, IdxTensor, TensorFactorizationLike};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let row = DynIndex::new_dyn(2);
+    /// let batch = DynIndex::new_dyn(1);
+    /// let column = IdxTensor::from_dense(vec![row.clone(), batch.clone()], vec![0.0_f64, 2.0])?;
+    /// let mut growth = IdxTensor::grow_probe_batch(None, &column, &batch, &[row])?;
+    /// let estimate = IdxTensor::probe_batch_error_estimate(&mut growth)?;
+    /// assert!((estimate.error - 2.0).abs() < 1e-12);
+    /// assert!((estimate.norm - 2.0).abs() < 1e-12);
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn probe_batch_error_estimate(
+        growth: &mut ProbeBatchGrowth<Self>,
+    ) -> std::result::Result<tensor4all_tensorbackend::SrcErrorEstimate, FactorizeError> {
+        growth.right.src_error_estimate()
     }
 
     /// Turn a [`ProbeBatchGrowth`] into a complete [`FactorizeResult`],

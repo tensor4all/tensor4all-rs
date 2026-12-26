@@ -98,21 +98,22 @@ where
     where
         F: Fn(&SubDomainTreeTN<V>) -> Result<SubDomainTreeTN<V>> + Sync,
     {
-        let mut mapped = Vec::with_capacity(self.len());
-        let mut projectors_preserved = true;
-        for (projector, patch) in self.iter() {
-            let out = f(patch)?;
-            if out.projector() != projector {
-                projectors_preserved = false;
-            }
-            mapped.push(out);
-        }
-        if !projectors_preserved {
-            ensure_no_derived_regions(self.derived_regions())?;
-        }
+        let mapped = self.values().map(f).collect::<Result<Vec<_>>>()?;
+        self.collect_mapped_patches(mapped)
+    }
+
+    /// Collect the outputs of a per-patch map, given in the order of
+    /// [`Self::iter`], into a validated partition that carries the coverage and
+    /// derived regions of `self`. Shared by the serial, session and lanes maps.
+    pub(super) fn collect_mapped_patches(&self, mapped: Vec<SubDomainTreeTN<V>>) -> Result<Self> {
+        let projectors_preserved = self
+            .projectors()
+            .zip(&mapped)
+            .all(|(projector, patch)| patch.projector() == projector);
         let result = if projectors_preserved {
             Self::from_disjoint_subdomains(mapped)?
         } else {
+            ensure_no_derived_regions(self.derived_regions())?;
             Self::from_subdomains(mapped)?
         }
         .transport_coverage_strict(self.coverage())?;

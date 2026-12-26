@@ -1023,6 +1023,16 @@ pub(crate) fn right_core_1d(basis: &LagrangePolynomials) -> Result<ColMajorArray
     Ok(ColMajorArray::new(data, dims.to_vec())?)
 }
 
+/// Fused center core `[(p+1)^D, 2^D, (p+1)^D]` of `ndims` equal axes.
+pub(crate) fn center_core(basis: &LagrangePolynomials, ndims: usize) -> Result<ColMajorArray<f64>> {
+    direct_product_core_tensors(&vec![interpolation_tensor(basis)?; ndims])
+}
+
+/// Fused last core `[(p+1)^D, 2^D, 1]` of `ndims` equal axes.
+pub(crate) fn right_core(basis: &LagrangePolynomials, ndims: usize) -> Result<ColMajorArray<f64>> {
+    direct_product_core_tensors(&vec![right_core_1d(basis)?; ndims])
+}
+
 pub(crate) fn compress_train_impl<T: InterpolativeScalar>(
     exec: &mut dyn ExecutionEngine,
     cores: Vec<ColMajorArray<T>>,
@@ -1065,6 +1075,8 @@ pub(crate) enum SampleBatch<'a> {
     /// The tensor-product Chebyshev nodes of `interval`, flattened column-major
     /// over the per-axis basis index (axis zero fastest).
     Nodes {
+        // Only test samplers check which interval they are asked for.
+        #[cfg_attr(not(test), allow(dead_code))]
         interval: &'a NInterval,
         points: ColMajorArrayRef<'a, f64>,
     },
@@ -1178,8 +1190,7 @@ where
     )?;
     let basis_len = basis.len();
     let basis_dim = pow_usize(basis_len, ndims)?;
-    let center_1d = interpolation_tensor(basis)?;
-    let center = direct_product_core_tensors(&vec![center_1d; ndims])?;
+    let center = center_core(basis, ndims)?;
     let mut cores = Vec::with_capacity(num_bits);
 
     let mut intervals = Vec::new();
@@ -1348,8 +1359,7 @@ where
     T: InterpolativeScalar,
     F: FnMut(SampleBatch<'_>) -> Result<Vec<T>>,
 {
-    let right_1d = right_core_1d(basis)?;
-    let right = direct_product_core_tensors(&vec![right_1d; ndims])?;
+    let right = right_core(basis, ndims)?;
     let unsafe_channels =
         checked_dim_mul(intervals.len(), num_components, "last core unsafe channels")?;
     let last_left_dim = checked_dim_add(basis_dim, unsafe_channels, "last core left dimension")?;

@@ -1,5 +1,5 @@
 use super::*;
-use tensor4all_core::{DynIndex, IdxTensor, TensorIndex};
+use tensor4all_core::{AnyScalar, DynIndex, IdxTensor, TensorIndex};
 
 /// Create a 4-node Y-shape TreeTN:
 ///     A
@@ -740,97 +740,203 @@ fn conditioned_fixture() -> (TreeTN<IdxTensor, String>, DynIndex) {
     (subtree, bond)
 }
 
+/// Truncation settings that keep fewer directions than the bond of the fixtures.
+fn truncating_settings() -> [(&'static str, SvdTruncationPolicy, Option<usize>); 4] {
+    let relative = SvdTruncationPolicy::new(1e-2);
+    let absolute = SvdTruncationPolicy::new(1e-4).with_absolute();
+    let squared = SvdTruncationPolicy::new(1e-4).with_squared_values();
+    [
+        ("relative cutoff", relative, None),
+        ("absolute cutoff", absolute, None),
+        ("squared values", squared, None),
+        ("bond cap", SvdTruncationPolicy::new(0.0), Some(3)),
+    ]
+}
+
+/// One step from "A" to "B" must keep the rank and the value of a single SVD of
+/// the contracted pair. Returns the shapes of the matrices the step decomposed
+/// by SVD, and the updated pair.
+fn assert_step_matches_direct_svd(
+    label: &str,
+    subtree: TreeTN<IdxTensor, String>,
+    policy: SvdTruncationPolicy,
+    max_bond_dim: Option<usize>,
+) -> (Vec<[usize; 2]>, TreeTN<IdxTensor, String>) {
+    use tensor4all_core::{FactorizeAlg, TensorContractionLike, TensorFactorizationLike};
+
+    let (name_a, name_b) = ("A".to_string(), "B".to_string());
+    let pair = |tree: &TreeTN<IdxTensor, String>| {
+        let [a, b] = [&name_a, &name_b].map(|n| tree.tensor(tree.node_index(n).unwrap()).unwrap());
+        IdxTensor::contract(&[a, b]).unwrap()
+    };
+    let bond_of = |tree: &TreeTN<IdxTensor, String>| {
+        let edge = tree.edge_between(&name_a, &name_b).unwrap();
+        tree.bond_index(edge).unwrap().clone()
+    };
+    let bond = bond_of(&subtree);
+    let mut options = FactorizeOptions::svd()
+        .with_canonical(Canonical::Left)
+        .with_svd_policy(policy);
+    if let Some(cap) = max_bond_dim {
+        options = options.with_max_bond_dim(cap);
+    }
+    let left_inds: Vec<DynIndex> = subtree
+        .tensor(subtree.node_index(&name_a).unwrap())
+        .unwrap()
+        .external_indices()
+        .into_iter()
+        .filter(|index| *index != bond)
+        .collect();
+    let expected = tensor4all_core::factorize(&pair(&subtree), &left_inds, &options).unwrap();
+    assert!(
+        expected.rank < bond.dim(),
+        "{label}: the fixture must truncate, rank {} of {}",
+        expected.rank,
+        bond.dim()
+    );
+
+    let step = LocalUpdateStep {
+        nodes: vec![name_a.clone(), name_b.clone()],
+        new_center: name_b.clone(),
+    };
+    let shapes = std::cell::RefCell::new(Vec::new());
+    let updated = truncate_two_site_step_with(
+        subtree,
+        &step,
+        max_bond_dim,
+        Some(policy),
+        |tensor, left, opts| {
+            if opts.alg == FactorizeAlg::SVD {
+                let rows: usize = left.iter().map(|index| index.dim()).product();
+                let size: usize = tensor.external_indices().iter().map(|i| i.dim()).product();
+                shapes.borrow_mut().push([rows, size / rows]);
+            }
+            tensor.factorize(left, opts)
+        },
+        |lhs, rhs| IdxTensor::contract(&[lhs, rhs]).map_err(anyhow::Error::from),
+        crate::treetn::global_stack::<IdxTensor>,
+        crate::treetn::global_select::<IdxTensor>,
+    )
+    .unwrap();
+
+    assert_eq!(
+        bond_of(&updated).dim(),
+        expected.rank,
+        "{label}: retained rank"
+    );
+    // Gauges differ between the two routes, so compare the contracted blocks.
+    let reference = IdxTensor::contract(&[&expected.left, &expected.right]).unwrap();
+    let deviation = pair(&updated).sub(&reference).unwrap().maxabs().unwrap();
+    assert!(
+        deviation <= 1e-12 * reference.maxabs().unwrap(),
+        "{label}: the step deviates by {deviation} from the direct SVD"
+    );
+    (shapes.into_inner(), updated)
+}
+
 /// The conditioned route must truncate exactly as a single SVD of the
-/// contracted pair does, for every truncation policy the updater accepts.
+/// contracted pair does, for every truncation policy the updater accepts. The
+/// fixture records no direction for its bond and B is no isometry, so B has to
+/// take part in the SVD.
 #[test]
 fn test_truncate_updater_conditioned_route_matches_the_direct_one() {
-    use tensor4all_core::{
-        Canonical, FactorizeOptions, SvdTruncationPolicy, TensorContractionLike,
-    };
+    for (label, policy, max_bond_dim) in truncating_settings() {
+        let (subtree, _) = conditioned_fixture();
+        let (shapes, _) = assert_step_matches_direct_svd(label, subtree, policy, max_bond_dim);
+        assert_eq!(shapes, [[8, 16]], "{label}");
+    }
+}
 
-    let policies = [
-        ("relative cutoff", SvdTruncationPolicy::new(1e-2), None),
-        (
-            "absolute cutoff",
-            SvdTruncationPolicy::new(1e-4).with_absolute(),
-            None,
-        ),
-        (
-            "squared values",
-            SvdTruncationPolicy::new(1e-4).with_squared_values(),
-            None,
-        ),
-        ("bond cap", SvdTruncationPolicy::new(0.0), Some(3)),
-    ];
-    for (label, policy, max_bond_dim) in policies {
-        let (subtree, bond) = conditioned_fixture();
-        let options = FactorizeOptions::svd()
-            .with_canonical(Canonical::Left)
-            .with_svd_policy(policy);
-        let options = match max_bond_dim {
-            Some(cap) => options.with_max_bond_dim(cap),
-            None => options,
-        };
-        let tensor_a = subtree
-            .tensor(subtree.node_index(&"A".to_string()).unwrap())
-            .unwrap();
-        let tensor_b = subtree
-            .tensor(subtree.node_index(&"B".to_string()).unwrap())
-            .unwrap();
-        let left_inds: Vec<DynIndex> = tensor_a
-            .external_indices()
-            .iter()
-            .filter(|index| **index != bond)
-            .cloned()
-            .collect();
-        let pair = IdxTensor::contract(&[tensor_a, tensor_b]).unwrap();
-        let expected = tensor4all_core::factorize(&pair, &left_inds, &options).unwrap();
-        assert!(
-            expected.rank < bond.dim(),
-            "{label}: the fixture must truncate, rank {} of {}",
-            expected.rank,
-            bond.dim()
-        );
+/// With a unitary gauge at A only the bond matrix is decomposed, and the result
+/// is still the one of the whole block (#1892).
+#[test]
+fn test_truncate_step_decomposes_only_the_bond_matrix_in_a_unitary_gauge() {
+    use crate::CanonicalizationOptions;
 
-        let step = LocalUpdateStep {
-            nodes: vec!["A".to_string(), "B".to_string()],
-            new_center: "B".to_string(),
-        };
-        let mut updater = TruncateUpdater::new(max_bond_dim, Some(policy));
-        let updated = updater.update(subtree, &step, &TreeTN::new()).unwrap();
+    let phase = AnyScalar::new_complex(0.6, 0.8);
+    for (label, policy, max_bond_dim) in truncating_settings() {
+        for complex in [false, true] {
+            let (mut subtree, _) = conditioned_fixture();
+            if complex {
+                // Mix a phase into every entry of B by adding a shifted copy of it.
+                let node = subtree.node_index(&"B".to_string()).unwrap();
+                let tensor = subtree.tensor(node).unwrap();
+                let mut values = tensor.to_vec::<f64>().unwrap();
+                values.rotate_left(5);
+                let shifted = IdxTensor::from_dense(tensor.external_indices(), values).unwrap();
+                let mixed = tensor
+                    .axpby(AnyScalar::new_real(1.0), &shifted, phase.clone())
+                    .unwrap();
+                subtree.replace_tensor(node, mixed).unwrap();
+            }
+            let subtree = subtree
+                .canonicalize(["A".to_string()], CanonicalizationOptions::default())
+                .unwrap();
+            let (shapes, updated) =
+                assert_step_matches_direct_svd(label, subtree, policy, max_bond_dim);
+            assert_eq!(shapes, [[8, 8]], "{label}, complex {complex}");
 
-        let updated_bond = updated
-            .bond_index(
-                updated
-                    .edge_between(&"A".to_string(), &"B".to_string())
-                    .unwrap(),
-            )
-            .unwrap();
-        assert_eq!(updated_bond.dim(), expected.rank, "{label}: retained rank");
-        // Gauges differ between the two routes, so compare the block they both
-        // produce by contracting the factors back together.
-        let actual_block = IdxTensor::contract(&[
-            updated
-                .tensor(updated.node_index(&"A".to_string()).unwrap())
-                .unwrap(),
-            updated
-                .tensor(updated.node_index(&"B".to_string()).unwrap())
-                .unwrap(),
-        ])
+            // The new A is an isometry towards the new center B.
+            assert_eq!(updated.canonical_form(), Some(CanonicalForm::Unitary));
+            let a = updated.node_index(&"A".to_string()).unwrap();
+            let b = updated.node_index(&"B".to_string()).unwrap();
+            let [a, b] = [a, b].map(|node| updated.tensor(node).unwrap().norm().unwrap());
+            let edge = updated
+                .edge_between(&"A".to_string(), &"B".to_string())
+                .unwrap();
+            let rank = updated.bond_index(edge).unwrap().dim();
+            assert!(
+                (a * a - rank as f64).abs() < 1e-12,
+                "{label}: |A|^2 = {}",
+                a * a
+            );
+            let whole = updated.contract_to_tensor().unwrap().norm().unwrap();
+            assert!(
+                (b - whole).abs() <= 1e-12 * whole,
+                "{label}: the norm sits in B"
+            );
+        }
+    }
+}
+
+/// When A has no more rows than the bond, A itself is the operand of the SVD.
+#[test]
+fn test_truncate_step_with_few_rows_decomposes_the_center_tensor() {
+    use crate::CanonicalizationOptions;
+
+    let (site_a, bond) = (DynIndex::new_dyn(4), DynIndex::new_dyn(4));
+    let (site_b, right_b) = (DynIndex::new_dyn(2), DynIndex::new_dyn(8));
+    let entry = |k: usize| ((k * 37) % 101) as f64 / 101.0 - 0.5;
+    // Rows of A shrink by a factor of ten each.
+    let data_a = (0..16)
+        .map(|k| entry(k) * 0.1_f64.powi((k % 4) as i32))
+        .collect::<Vec<_>>();
+    let a = IdxTensor::from_dense(vec![site_a, bond.clone()], data_a).unwrap();
+    let b = IdxTensor::from_dense(vec![bond, site_b, right_b], (0..64).map(entry).collect());
+    let names = vec!["A".to_string(), "B".to_string()];
+    let subtree = TreeTN::<IdxTensor, String>::from_tensors(vec![a, b.unwrap()], names)
+        .unwrap()
+        .canonicalize(["A".to_string()], CanonicalizationOptions::default())
         .unwrap();
-        let expected_block = IdxTensor::contract(&[&expected.left, &expected.right]).unwrap();
-        let actual = actual_block.to_vec::<f64>().unwrap();
-        let reference = expected_block.to_vec::<f64>().unwrap();
-        assert_eq!(actual.len(), reference.len(), "{label}: block size");
-        let scale = reference.iter().fold(0.0_f64, |acc, x| acc.max(x.abs()));
-        let deviation = actual
-            .iter()
-            .zip(&reference)
-            .fold(0.0_f64, |acc, (a, b)| acc.max((a - b).abs()));
-        assert!(
-            deviation <= 1e-12 * scale,
-            "{label}: conditioned route deviates by {deviation} from the direct one"
-        );
+    let policy = SvdTruncationPolicy::new(3e-2);
+    let (shapes, _) = assert_step_matches_direct_svd("few rows", subtree, policy, None);
+    assert_eq!(shapes, [[4, 4]]);
+}
+
+/// Only a unitary gauge makes B an isometry. An LU form orients the bond as
+/// well, and a gauge centered at B leaves A as the isometry.
+#[test]
+fn test_truncate_step_keeps_b_in_the_svd_without_a_unitary_gauge_at_a() {
+    use crate::CanonicalizationOptions;
+
+    let policy = SvdTruncationPolicy::new(1e-2);
+    let lu = CanonicalizationOptions::default().with_form(CanonicalForm::LU);
+    let at_b = CanonicalizationOptions::default();
+    for (label, center, options) in [("LU form", "A", lu), ("center at B", "B", at_b)] {
+        let (subtree, _) = conditioned_fixture();
+        let subtree = subtree.canonicalize([center.to_string()], options).unwrap();
+        let (shapes, _) = assert_step_matches_direct_svd(label, subtree, policy, None);
+        assert_eq!(shapes, [[8, 16]], "{label}");
     }
 }
 

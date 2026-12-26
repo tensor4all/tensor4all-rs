@@ -1,15 +1,13 @@
 //! Unit tests for `lanes_contract` cooperative cancellation (#1495).
 
-use std::sync::atomic::Ordering;
-
 use hataori_tenferro::TenferroLanes;
 use tenferro_cpu::CpuEngine;
 use tensor4all_core::{DynIndex, IdxTensor};
 use tensor4all_treetn::contraction::ContractionOptions;
 use tensor4all_treetn::TreeTN;
 
-use super::super::lanes_contract::LANE_CONTRACTED_PAIRS;
 use super::super::{PartitionedContractionOptions, PartitionedTreeTN};
+use super::count_pairs;
 use crate::error::PartitionedTreeTNError;
 use crate::projector::Projector;
 use crate::subdomain_tree_tn::SubDomainTreeTN;
@@ -80,11 +78,9 @@ fn lane_contract_cooperatively_cancels_later_items_after_first_error() {
     };
     let mut lanes = TenferroLanes::new(vec![CpuEngine::serial()]).expect("1 lane");
 
-    LANE_CONTRACTED_PAIRS.store(0, Ordering::SeqCst);
-    let err = left
-        .contract_on_lanes(&right, &0, opts, None, &mut lanes)
-        .expect_err("group_sum_limit_bytes=1 must fail on item 0");
-    let contracted_pairs = LANE_CONTRACTED_PAIRS.load(Ordering::SeqCst);
+    let (result, contracted_pairs) =
+        count_pairs(|| left.contract_on_lanes(&right, &0, opts, None, &mut lanes));
+    let err = result.expect_err("group_sum_limit_bytes=1 must fail on item 0");
 
     assert!(
         matches!(err, PartitionedTreeTNError::GroupSumLimit { terms: 2, .. }),

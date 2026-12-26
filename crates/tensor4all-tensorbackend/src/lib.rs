@@ -66,6 +66,8 @@ pub(crate) mod tenferro_bridge;
 /// Supported public tensor element types and native constructor hooks.
 mod tensor_element;
 
+mod vector_kernels;
+
 #[cfg(feature = "explicit-context")]
 pub use any_scalar::{BackendScalar, ScalarTensorElement, ScalarValue};
 #[cfg(feature = "global-defaults")]
@@ -77,9 +79,9 @@ pub use backend::{
 #[cfg(feature = "explicit-context")]
 pub use backend::{
     full_piv_lu_matrix_in, qr_backend_in, solve_matrix_in, src_error_estimate_general_in,
-    svd_backend_in, triangular_solve_matrix_in, BackendLinalgError, BackendLinalgScalar,
-    FullPivLuMatrixResult, FullPivLuResult, FullPivLuScalar, MatrixSolveScalar,
-    MatrixTriangularSolveScalar, SrcErrorEstimate, SvdResult,
+    src_error_estimate_updated_in, svd_backend_in, triangular_solve_matrix_in, BackendLinalgError,
+    BackendLinalgScalar, FullPivLuMatrixResult, FullPivLuResult, FullPivLuScalar,
+    MatrixSolveScalar, MatrixTriangularSolveScalar, SrcErrorEstimate, SvdResult,
 };
 #[cfg(feature = "explicit-context")]
 pub use capped_full_piv_lu::{capped_full_piv_lu, CappedFullPivLu, CappedFullPivLuScalar};
@@ -156,6 +158,8 @@ pub use tenferro_bridge::{
 pub use tenferro_gpu::cuda::{CudaDeviceId, CudaEngine};
 #[cfg(feature = "explicit-context")]
 pub use tensor_element::TensorElement;
+
+pub use vector_kernels::{HostVectorScalar, VectorLengthMismatch};
 
 /// Report a violated internal invariant that no public input can reach.
 ///

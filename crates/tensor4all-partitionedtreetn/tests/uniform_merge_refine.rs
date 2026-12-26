@@ -21,8 +21,8 @@ use tensor4all_partitionedtreetn::{
         OperatorApplication, OutputRegion, ReconstructionTarget, ReconstructionTolerance,
         SubsetOperatorOptions, UniformMergeRefineOptions,
     },
-    GroupSum, PartitionedContractionOptions, PartitionedTreeTN, PartitionedTreeTNError, Projector,
-    SubDomainTreeTN, SumEngine, TreeTN,
+    ApproximateGroupSum, GroupSum, PairwiseSumOrder, PartitionedContractionOptions,
+    PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN, SumEngine, TreeTN,
 };
 use tensor4all_tensorbackend::with_default_backend;
 use tensor4all_treetn::{
@@ -1144,24 +1144,32 @@ fn uniform_rejects_ignored_adaptive_knobs() {
     assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
 
     // Reject approximate GroupSum inside PartitionedContractionOptions
-    let err = schedule_merge_refine_uniform(
-        &preimage,
-        &0,
-        &op,
-        &sites,
-        &SubsetOperatorOptions { unitary: true },
-        &UniformMergeRefineOptions {
-            contraction: PartitionedContractionOptions {
-                group_sum: GroupSum::fit_with_pairwise_seed(
-                    tensor4all_partitionedtreetn::PairwiseSumOrder::Balanced,
-                ),
+    let balanced = PairwiseSumOrder::Balanced;
+    for group_sum in [
+        GroupSum::fit_with_pairwise_seed(balanced),
+        GroupSum::exact_up_to(4, ApproximateGroupSum::fit_with_pairwise_seed(balanced)),
+    ] {
+        let err = schedule_merge_refine_uniform(
+            &preimage,
+            &0,
+            &op,
+            &sites,
+            &SubsetOperatorOptions { unitary: true },
+            &UniformMergeRefineOptions {
+                contraction: PartitionedContractionOptions {
+                    group_sum,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(err, PartitionedTreeTNError::InvalidOptions { .. }));
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, PartitionedTreeTNError::InvalidOptions { reason, .. }
+                if reason.contains("requires GroupSum::Exact")),
+            "{group_sum:?}: {err}"
+        );
+    }
 
     // Reject AxisOrder::Sequential in both schedule_merge_refine_uniform and _on_lanes.
     let seq_opts = UniformMergeRefineOptions {

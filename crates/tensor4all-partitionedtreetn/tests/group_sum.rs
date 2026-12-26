@@ -4,8 +4,8 @@
 use num_complex::Complex64;
 use tensor4all_core::{DynIndex, IdxTensor, IndexLike, SvdTruncationPolicy};
 use tensor4all_partitionedtreetn::{
-    GroupSum, PairwiseSumOrder, PartitionedContractionOptions, PartitionedTreeTN,
-    PartitionedTreeTNError, Projector, SubDomainTreeTN,
+    ApproximateGroupSum, GroupSum, PairwiseSumOrder, PartitionedContractionOptions,
+    PartitionedTreeTN, PartitionedTreeTNError, Projector, SubDomainTreeTN,
 };
 use tensor4all_treetn::{contraction::ContractionOptions, SumEngine, TreeTN};
 
@@ -531,6 +531,42 @@ fn group_sum_capped_seed_limit_allows_approximate_when_exact_refuses() {
         assert_eq!(res.len(), 1);
         assert!(res.iter().next().unwrap().1.max_bond_dim() <= 4);
     }
+}
+
+#[test]
+fn group_sum_exact_up_to_checks_small_groups_exactly_and_larger_groups_by_their_seed() {
+    // The case of the test above: one group of 16 contributions whose exact
+    // sum is over `group_sum_limit_bytes` and whose capped pairwise seed is
+    // within it.
+    let (left, right) = many_contribution_case(6, 16, 3);
+    let options = |max_terms| PartitionedContractionOptions {
+        contraction: ContractionOptions::zipup().with_max_bond_dim(4),
+        group_sum: GroupSum::exact_up_to(
+            max_terms,
+            ApproximateGroupSum::fit_with_pairwise_seed(PairwiseSumOrder::Balanced),
+        ),
+        group_sum_limit_bytes: 200_000,
+        ..PartitionedContractionOptions::default()
+    };
+
+    // With 16 terms allowed an exact sum, the group is refused as under `Exact`.
+    let refused = left
+        .contract_selected(&right, &1, options(16), &[Projector::new()])
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            PartitionedTreeTNError::GroupSumLimit { terms: 16, .. }
+        ),
+        "expected GroupSumLimit for 16 terms, got {refused:?}"
+    );
+
+    // With 15, the group is fitted and only its seed is checked.
+    let fitted = left
+        .contract_selected(&right, &1, options(15), &[Projector::new()])
+        .unwrap();
+    assert_eq!(fitted.len(), 1);
+    assert!(fitted.iter().next().unwrap().1.max_bond_dim() <= 4);
 }
 
 #[test]

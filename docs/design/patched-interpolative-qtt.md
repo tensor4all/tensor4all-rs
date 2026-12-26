@@ -13,7 +13,7 @@ local arrays ordered `[left bond, fused physical digit, right bond]` in
 column-major layout. TreeTN assigns index identities when publishing those
 cores. Site zero is the most significant level. Within a fused digit the bit
 for axis zero varies fastest. The ordinary constructors and the patch driver
-share the same refinement and compression operations. Output storage supports
+share the same local cores and the same compression operation. Output storage supports
 real and complex values through the same TreeTN type.
 
 At zero tolerance with no bond cap, the ordinary constructors retain the
@@ -31,12 +31,10 @@ the result types.
 
 ## Construction and acceptance
 
-The driver processes dyadic boxes breadth first. Each box runs the existing
-multiscale Chebyshev core assembly with its remaining bits. The assembly's
-sampling boundary accepts fallible batches, shared with the existing pointwise
-constructors. Each batch is tagged as either the Chebyshev nodes of a named
-interval or exact last-core grid points, so the sampler never reconstructs a
-box from its points. Samples on each immediate child's Chebyshev grid also feed a
+The driver processes dyadic boxes breadth first. The train of a box is the
+multiscale Chebyshev train for its remaining bits. Every box of the driver is
+safe, so only the first core of that train holds sampled values: the values at
+the Chebyshev nodes of each immediate child. Samples on each immediate child's Chebyshev grid also feed a
 validation stencil on a grid with twice as many nodes per axis. The stencil is
 stored as one `(2p+2) × (p+1)` matrix, built once. Successive axis
 contractions run through the supplied engine's GEMM; column-major rotations
@@ -45,9 +43,25 @@ directly into one column-major `[D, n]` buffer per batch, shared by pointwise
 and batched node sampling. No dense Kronecker
 stencil is allocated.
 
+The later cores depend only on the basis and on the number of remaining sites,
+and a longer tail contains every shorter one. The driver therefore builds them
+once per run, in one QR sweep from the finest site: this gives one isometric
+core per site and, for each number of remaining sites, the square remainder of
+dimension at most `(degree + 1)^D` at the open left bond. All boxes share these
+tensors, so their memory grows linearly with `num_bits`. The first box that
+reaches compression builds them. Lanes that get there at the same time may each
+build a copy, of which one is kept, and each MPI rank builds its own.
+For each box the sampled values are contracted with the
+remainder. The result is a chain whose orthogonality center is the first site,
+with fresh site indices.
+
 Compression uses `TreeTN::compress_chain_on_session`, shared with ordinary
-construction. It sweeps towards the finest site with full-rank QR, then sweeps
-back with SVD using a threshold relative to each bond's largest singular value.
+construction. It truncates with SVD using a threshold relative to each bond's
+largest singular value. For a chain of ordinary construction it first sweeps
+towards the finest site with full-rank QR and truncates on the way back, so the
+center ends on the first site. A box train already has its center there, so the
+QR sweep is skipped, the truncation goes towards the finest site, and the center
+of a returned patch is its last site.
 The compressed train is checked per value against the uncompressed train. An axis with at
 most `2(2p+2)` grid points is checked at every point. A longer axis is checked,
 in each child half, at the grid points nearest to the validation coordinates

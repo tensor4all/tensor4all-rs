@@ -2644,15 +2644,23 @@ where
     <T::Index as IndexLike>::Id: Clone + std::hash::Hash + Eq + Ord + std::fmt::Debug + Send + Sync,
     V: Clone + Hash + Eq + Ord + Send + Sync + std::fmt::Debug,
 {
-    // The sweep machinery requires the network to carry a single canonical center at the requested node.
-    tn_c.set_canonical_region([center.clone()])?;
-
-    // Zero sweeps means "use the initial state as-is". Positive sweep counts are honored even when no truncation
-    // override is provided, so callers can explicitly exercise the variational update path.
+    // Zero sweeps means "use the initial state as-is": return before touching the canonical center so a
+    // caller-supplied seed keeps its real gauge metadata instead of being relabeled without moving its gauge.
+    // Positive sweep counts are honored even when no truncation override is provided, so callers can explicitly
+    // exercise the variational update path.
     if options.nfullsweeps == 0 {
+        if tn_c.node_index(center).is_none() {
+            return Err(TreeTNOperationError::invalid_graph(anyhow::anyhow!(
+                "fit: center node {:?} does not exist in the graph",
+                center
+            )));
+        }
         finish_fit_profile("contract_fit");
         return Ok(tn_c);
     }
+
+    // The sweep machinery requires the network to carry a single canonical center at the requested node.
+    tn_c.set_canonical_region([center.clone()])?;
 
     // Create FitUpdater (environments are computed lazily)
     let mut updater = FitUpdater::new(
@@ -2707,7 +2715,8 @@ where
 ///
 /// Returns [`TreeTNOperationError`] when `tn_a`, `tn_b`, and `tn_c` do not share the same
 /// topology, when `tn_c` does not carry the output site indices, or when canonicalizing `tn_c`
-/// at `center` or running the variational sweeps fails.
+/// at `center` or running the variational sweeps fails. This also returns an error when
+/// `center` is not a node, even when `options.nfullsweeps == 0`.
 ///
 /// # Examples
 ///
@@ -2801,7 +2810,7 @@ where
 /// * `session` - Caller-owned explicit execution session
 ///
 /// # Returns
-/// The fitted TreeTN, with its canonical center at `center`.
+/// The fitted TreeTN, with its canonical center at `center` (or `tn_c` as-is when `options.nfullsweeps` is zero).
 ///
 /// # Errors
 ///
