@@ -1,9 +1,10 @@
-use super::KrylovError;
+use super::{block_orthogonalize, krylov_workspace, KrylovError};
 use crate::{
-    axpby_on_session, inner_product_on_session, norm_on_session, scale_on_session, AnyScalar,
-    IdxTensor, TensorVectorSpace,
+    axpby_on_session, inner_product_on_session, norm_on_session, permute_indices_on_session,
+    scale_on_session, AnyScalar, IdxTensor, TensorVectorSpace,
 };
 use anyhow::Result;
+use num_complex::Complex64;
 use tensor4all_tensorbackend::explicit::Session;
 
 /// Vector-space operations parameterized so Krylov solvers share one
@@ -19,6 +20,13 @@ pub(super) trait KrylovOps<T: Clone> {
     fn maxabs(&mut self, x: &T) -> Result<f64>;
     fn is_all_finite(&mut self, x: &T) -> Result<bool>;
     fn is_single_precision(&self, x: &T) -> bool;
+    /// Orthogonalize `w` against all of `basis` at once, as well as two passes of
+    /// modified Gram-Schmidt do. `None` when the operands do not allow it.
+    fn try_block_orthogonalize(
+        &mut self,
+        w: &T,
+        basis: &[T],
+    ) -> Result<Option<(T, Vec<Complex64>)>>;
 }
 
 /// Default route delegating directly to [`TensorVectorSpace`].
@@ -59,6 +67,14 @@ impl<T: TensorVectorSpace> KrylovOps<T> for DefaultKrylovOps {
 
     fn is_single_precision(&self, x: &T) -> bool {
         x.is_single_precision()
+    }
+
+    fn try_block_orthogonalize(
+        &mut self,
+        w: &T,
+        basis: &[T],
+    ) -> Result<Option<(T, Vec<Complex64>)>> {
+        block_orthogonalize(w, basis, "gmres")
     }
 }
 
@@ -126,6 +142,28 @@ impl KrylovOps<IdxTensor> for SessionKrylovOps<'_, '_> {
 
     fn is_single_precision(&self, x: &IdxTensor) -> bool {
         x.is_single_precision()
+    }
+
+    fn try_block_orthogonalize(
+        &mut self,
+        w: &IdxTensor,
+        basis: &[IdxTensor],
+    ) -> Result<Option<(IdxTensor, Vec<Complex64>)>> {
+        let Some(first) = basis.first() else {
+            return Ok(None);
+        };
+        // Permute only what the block path can take.
+        if !w.admits_host_block(basis) {
+            return Ok(None);
+        }
+        // The per-vector route reports an operand that cannot be aligned.
+        let Ok(w) = permute_indices_on_session(self.session, w, first.indices()) else {
+            return Ok(None);
+        };
+        let mut basis_refs = krylov_workspace(basis.len(), "gmres")?;
+        basis_refs.extend(basis.iter());
+        w.try_orthogonalize_cgs2_complex_host(&basis_refs)
+            .map_err(anyhow::Error::from)
     }
 }
 
