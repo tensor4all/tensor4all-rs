@@ -1649,7 +1649,7 @@ fn contract_refines_unequal_depth_bit_partitions_via_common_refinement() {
         if key == &all_zero {
             continue;
         }
-        let fixed_ones = key.iter().filter(|(_, &value)| value == 1).count();
+        let fixed_ones = key.iter().filter(|&(_, &value)| value == 1).count();
         assert_eq!(fixed_ones, 1, "complement cell must fix one bit to 1");
         let free_bits = n_bits - key.len();
         let expected_norm_sq = 36.0 * 5.0_f64.powi(free_bits as i32);
