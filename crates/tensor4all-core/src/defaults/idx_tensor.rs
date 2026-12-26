@@ -6393,29 +6393,32 @@ impl IdxTensor {
         }
     }
 
-    fn native_sum_scalar(native: &EagerTensor) -> Result<AnyScalar> {
+    /// Apply `f` to all payload values, in column-major order of the payload.
+    ///
+    /// A payload with other strides, such as a lazily permuted one, is copied
+    /// into contiguous storage first.
+    fn with_contiguous_payload<T: TensorElement, R>(
+        native: &EagerTensor,
+        f: impl FnOnce(&[T]) -> R,
+    ) -> Result<R> {
         let value = native.value()?;
+        if let Ok(values) = value.as_slice::<T>() {
+            return Ok(f(values));
+        }
+        drop(value);
+        let value = IdxTensorStorage::materialize_eager_payload(native)?;
+        Ok(f(value.as_slice::<T>()?))
+    }
+
+    fn native_sum_scalar(native: &EagerTensor) -> Result<AnyScalar> {
+        fn sum<T: TensorElement + std::iter::Sum<T>>(native: &EagerTensor) -> Result<T> {
+            IdxTensor::with_contiguous_payload(native, |values: &[T]| values.iter().copied().sum())
+        }
         match native.dtype() {
-            DType::F32 => Ok(AnyScalar::from_value(
-                value.as_slice::<f32>()?.iter().copied().sum::<f32>(),
-            )),
-            DType::F64 => Ok(AnyScalar::from_value(
-                value.as_slice::<f64>()?.iter().copied().sum::<f64>(),
-            )),
-            DType::C32 => Ok(AnyScalar::from_value(
-                value
-                    .as_slice::<Complex32>()?
-                    .iter()
-                    .copied()
-                    .sum::<Complex32>(),
-            )),
-            DType::C64 => Ok(AnyScalar::from_value(
-                value
-                    .as_slice::<Complex64>()?
-                    .iter()
-                    .copied()
-                    .sum::<Complex64>(),
-            )),
+            DType::F32 => sum::<f32>(native).map(AnyScalar::from_value),
+            DType::F64 => sum::<f64>(native).map(AnyScalar::from_value),
+            DType::C32 => sum::<Complex32>(native).map(AnyScalar::from_value),
+            DType::C64 => sum::<Complex64>(native).map(AnyScalar::from_value),
             dtype => Err(anyhow::anyhow!("unsupported dtype {dtype:?}")),
         }
     }
@@ -6424,23 +6427,16 @@ impl IdxTensor {
         native: &EagerTensor,
         classify: impl Fn(T) -> NonfiniteFlags,
     ) -> Result<NonfiniteFlags> {
-        let fold = |values: &[T]| {
+        Self::with_contiguous_payload(native, |values: &[T]| {
             values
                 .iter()
                 .copied()
-                .map(&classify)
+                .map(classify)
                 .fold(NonfiniteFlags::default(), |flags, value| NonfiniteFlags {
                     has_nan: flags.has_nan | value.has_nan,
                     has_infinity: flags.has_infinity | value.has_infinity,
                 })
-        };
-        let value = native.value()?;
-        if let Ok(values) = value.as_slice::<T>() {
-            return Ok(fold(values));
-        }
-        drop(value);
-        let value = IdxTensorStorage::materialize_eager_payload(native)?;
-        Ok(fold(value.as_slice::<T>()?))
+        })
     }
 
     fn native_nonfinite_flags(native: &EagerTensor) -> Result<NonfiniteFlags> {
