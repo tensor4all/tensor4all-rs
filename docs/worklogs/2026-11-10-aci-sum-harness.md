@@ -57,5 +57,5 @@
   thread at every poll; trace size does not grow with a repeated full task
   list. Frequency and sibling/noise evidence are required during saved replay.
 - The benchmark package tests, focused strict Clippy and optimized worker
-  builds validate locally. The macOS checks use Accelerate; actual Linux
-  faer execution and the complete isolated performance gate remain unrun.
+  builds validate locally on macOS. Linux execution and the complete isolated
+  performance gate remain unrun.

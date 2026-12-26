@@ -606,6 +606,8 @@ def average_khz(used, seconds):
     if any(type(value) is not int or value <= 0 for value in values):
         raise ValueError("no CPU cycle count of the timed operation")
     cycles, enabled, running = values
+    if running > enabled:
+        raise ValueError("the cycle counter ran longer than it was enabled")
     if running < MIN_COUNTER_COVERAGE * max(enabled, seconds * 1e9):
         raise ValueError(f"the cycle counter covered only {running / 1e9:.3g} s of {seconds:.3g} s")
     khz = cycles / running * 1e6
@@ -1074,33 +1076,38 @@ def observe(binary, config, repetition, index, output, protocol, repo, manifest,
                              os.environ | protocol["thread_env"] | {CYCLE_COUNTER_VARIABLE: "stdin"},
                              protocol["timeout_seconds"],
                              before_exec=lambda: pin_and_count(cpu), monitor=monitor, cwd=repo))
-    record["runtime_affinity_audits"] = worker_audits
-    record["affinity_audit_after"] = audit_affinities(Path("/proc"), observers, protected)
-    record["frequency_after"] = frequencies(protected)
-    record["boost_after"] = boost_state()
-    counters_after = cpu_counters(protected)
-    tick = protocol["host"]["clock_ticks_per_second"]
-    busy_seconds = {key: sum(right - left for i, (left, right) in enumerate(zip(counters_before[key][:8], counters_after[key][:8]))
-                             if i not in (3, 4)) / tick for key in protected}
-    child_cpu = record["user_seconds"] + record["system_seconds"]
-    external = max(0.0, busy_seconds[cpu] - child_cpu - 2 / tick)
-    record["protected_busy_seconds"] = busy_seconds
-    record["external_busy_seconds"] = external
     record["stdout_sha256"] = digest(Path(str(stem) + ".stdout"))
     record["stderr_sha256"] = digest(Path(str(stem) + ".stderr"))
-    if record["exit_code"]:
-        record["error"] = f"worker exit {record['exit_code']} (raw stderr retained)"
-    else:
-        try:
-            record["result"] = validate_result(Path(str(stem) + ".stdout").read_text(), config, protocol["provenance"]["commit"])
-        except (ValueError, UnicodeError) as error:
-            record["error"] = str(error)
-    if "error" not in record:
-        try:
-            record["validity_failures"].extend(host_noise_failures(record, protocol, frequency_bounds))
-        except ValueError as error:
-            record["validity_failures"].append(str(error))
-    check_immutable(repo, binary, manifest, protocol["provenance"])
+    try:
+        record["runtime_affinity_audits"] = worker_audits
+        record["affinity_audit_after"] = audit_affinities(Path("/proc"), observers, protected)
+        record["frequency_after"] = frequencies(protected)
+        record["boost_after"] = boost_state()
+        counters_after = cpu_counters(protected)
+        tick = protocol["host"]["clock_ticks_per_second"]
+        busy_seconds = {key: sum(right - left for i, (left, right) in enumerate(zip(counters_before[key][:8], counters_after[key][:8]))
+                                 if i not in (3, 4)) / tick for key in protected}
+        child_cpu = record["user_seconds"] + record["system_seconds"]
+        external = max(0.0, busy_seconds[cpu] - child_cpu - 2 / tick)
+        record["protected_busy_seconds"] = busy_seconds
+        record["external_busy_seconds"] = external
+        if record["exit_code"]:
+            record["error"] = f"worker exit {record['exit_code']} (raw stderr retained)"
+        else:
+            try:
+                record["result"] = validate_result(Path(str(stem) + ".stdout").read_text(), config, protocol["provenance"]["commit"])
+            except (ValueError, UnicodeError) as error:
+                record["error"] = str(error)
+        if "error" not in record:
+            try:
+                record["validity_failures"].extend(host_noise_failures(record, protocol, frequency_bounds))
+            except ValueError as error:
+                record["validity_failures"].append(str(error))
+        check_immutable(repo, binary, manifest, protocol["provenance"])
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        # The sample is invalid, but what the worker left behind stays on record.
+        record.setdefault("error", str(error))
+        record["validity_failures"].append(str(error))
     return record
 
 
@@ -1209,6 +1216,8 @@ def analyze_saved(output):
         verify_saved_build(protocol, json.loads((output / "build.json").read_text()))
         verify_saved_host(protocol, records, completion)
         for record in records:
+            if record.get("error") and "exit_code" not in record:
+                continue  # Failed before the worker ran: there are no raw streams.
             for stream in ("stdout", "stderr"):
                 path = output / "raw" / f"{record['index']:04d}.{stream}"
                 if record.get(stream + "_sha256") != digest(path):

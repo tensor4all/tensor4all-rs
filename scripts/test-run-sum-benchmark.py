@@ -214,7 +214,7 @@ class ProtocolTests(unittest.TestCase):
         full = cycle_count(1.0)
         # Missing, zero or partial counts: the counter was off, never ran, or shared its hardware.
         for used in (None, {}, 5, full | {"cycles": 0}, full | {"cycles": 2e9}, full | {"cycles": True},
-                     full | {"running_ns": 0}, full | {"running_ns": 800_000_000}, cycle_count(0.8), cycle_count(-1.0)):
+                     full | {"running_ns": 0}, full | {"running_ns": 800_000_000}, full | {"running_ns": 1_000_000_001}, cycle_count(0.8), cycle_count(-1.0)):
             with self.subTest(cpu_cycles=used), self.assertRaises(ValueError):
                 MODULE.validate_result(json.dumps(good | {"cpu_cycles": used}), config, "a" * 40)
         for bad in ("{}", "[]", "garbage", json.dumps(good) + "\n{}"):
@@ -372,6 +372,21 @@ class AnalysisTests(unittest.TestCase):
             (root / "raw/0000.stdout").write_text("corrupted")
             self.assertEqual(MODULE.analyze_saved(root)["status"], "INCONCLUSIVE")
 
+            # Without a launch there are no raw streams; after one, they are always checked.
+            for path in (root / "raw").glob("0000.*"):
+                path.unlink()
+            stub = {key: records[0][key] for key in ("index", "repetition", "config")}
+            stub |= dict(error="audit failed", validity_failures=["audit failed"])
+            for record, complaint in ((stub, False), (stub | {"exit_code": 0}, True)):
+                with self.subTest(launched=complaint):
+                    lines = [record, *records[1:]]
+                    (root / "samples.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+                    completion["samples_sha256"] = MODULE.digest(root / "samples.jsonl")
+                    MODULE.write_json(root / "completion.json", completion, mode="w")
+                    summary = MODULE.analyze_saved(root)
+                    self.assertEqual(summary["status"], "INCONCLUSIVE")
+                    self.assertEqual("evidence" in " ".join(summary["validity_failures"]), complaint)
+
     def test_all_gates_pass_and_smoke_is_not_promotion(self):
         protocol, records = report_fixture()
         summary = MODULE.analyze(protocol, records)
@@ -451,6 +466,13 @@ class AnalysisTests(unittest.TestCase):
         self.assertAlmostEqual(strict["max_frequency_ratio"], 0.9 ** -0.5)
         summary = MODULE.analyze(protocol | {"time_ratio_limit": 0.9}, records)
         self.assertIn("frequency could explain the time gate", " ".join(summary["validity_failures"]))
+
+    def test_cancellation_minimum_must_be_a_positive_number(self):
+        protocol, records = report_fixture()
+        for minimum in (float("nan"), float("inf"), 0.0):
+            with self.subTest(cancellation_fraction_min=minimum), \
+                    self.assertRaisesRegex(ValueError, "cancellation_fraction_min"):
+                MODULE.analyze(protocol | {"cancellation_fraction_min": minimum}, records)
 
     def test_principal_rows_report_the_observed_frequency_spread(self):
         protocol, records = report_fixture()
@@ -551,7 +573,7 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual((result["exit_code"], result["validity_failures"], len(calls)), (0, ["audit failed"], 1))
 
     def test_failed_worker_keeps_its_record(self):
-        def observe(script):
+        def observe(script, audits=None):
             with tempfile.TemporaryDirectory() as directory:
                 output = Path(directory)
                 (output / "raw").mkdir()
@@ -566,7 +588,8 @@ class ProcessTests(unittest.TestCase):
                 (output / "result.json").write_text(self.result)
                 ticks = iter(range(0, 1000, 100))
                 with patch.object(MODULE, "check_immutable"), patch.object(MODULE, "pin_and_count"), \
-                        patch.object(MODULE, "audit_affinities", return_value=[dict(pid=1, tid=1, affinity=[0])]), \
+                        patch.object(MODULE, "audit_affinities", side_effect=audits,
+                                     return_value=[dict(pid=1, tid=1, affinity=[0])]), \
                         patch.object(MODULE, "cpu_counters", lambda _: (lambda t: {k: [0, 0, 0, t, 0, 0, 0, 0] for k in (2, 3)})(next(ticks))), \
                         patch.object(MODULE, "frequencies", lambda _: snapshot()), \
                         patch.object(MODULE, "boost_state", return_value=BOOST):
@@ -577,6 +600,17 @@ class ProcessTests(unittest.TestCase):
         record = observe('cat "$(dirname "$0")/result.json"\n')
         self.assertNotIn("error", record)
         self.assertEqual(record["validity_failures"], [])
+
+        def fail_after_exit(*_, worker_pid=None, **__):
+            calls.append(worker_pid)
+            if worker_pid is None and len(calls) > 1:
+                raise ValueError("stray thread after the sample")
+            return [dict(pid=1, tid=1, affinity=[0])]
+        calls = []
+        record = observe("exit 0\n", fail_after_exit)
+        self.assertEqual((record["exit_code"], record["error"]), (0, "stray thread after the sample"))
+        self.assertEqual(record["validity_failures"], ["stray thread after the sample"])
+        self.assertEqual((len(record["stdout_sha256"]), len(record["stderr_sha256"])), (64, 64))
 
     @staticmethod
     def counter_file(root, khz):
