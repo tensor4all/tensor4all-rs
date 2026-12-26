@@ -8,9 +8,9 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use tensor4all_core::{
     contract_pair_on_session, factorize_src_batch_on_session, fuse_indices_on_session,
-    grow_src_batch_on_session, AnyScalar, DynIndex, ExecutionContext, FactorizeError,
-    FactorizeResult, IdxTensor, IndexLike, LinearizationOrder, PairwiseContractionOptions,
-    ProbeBatchGrowth, TensorElement, TensorFactorizationLike,
+    grow_src_batch_on_session, src_batch_error_estimate_on_session, AnyScalar, DynIndex,
+    ExecutionContext, FactorizeError, FactorizeResult, IdxTensor, IndexLike, LinearizationOrder,
+    PairwiseContractionOptions, ProbeBatchGrowth, TensorElement, TensorFactorizationLike,
 };
 use tensor4all_tensorbackend::{explicit::Session, CpuBackend, CpuEngine, CpuExecutionContext};
 
@@ -822,4 +822,111 @@ fn owned_growth_checks_its_operands() {
     changed.bond_index = bond;
     refused(&changed, &next, &next_batch, &left, "bond");
     assert!(finish(changed, &left).is_err());
+}
+
+/// Where a growth step and its estimate run.
+enum Route {
+    Session,
+    ContextFree,
+}
+
+/// The estimate of every step on `route` equals the one of the whole right factor.
+fn updated_estimates_equal_whole_ones<T: Sample + tensor4all_tensorbackend::StorageScalar>(
+    route: &Route,
+) {
+    let rows = 30;
+    let left = [DynIndex::new_dyn(rows)];
+    let oracle = cpu_context();
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let mut growth = None;
+    // Batches of different width whose new directions get smaller and smaller.
+    let common = columns::<T>(rows, 100..107, 1.0);
+    for (step, range) in [0..5, 5..6, 6..13, 13..16].into_iter().enumerate() {
+        let noise = columns::<T>(rows, range.clone(), 10f64.powi(-2 * step as i32));
+        let values = noise
+            .into_iter()
+            .zip(&common)
+            .map(|(noise, &common)| if step == 0 { noise } else { noise + common })
+            .collect::<Vec<_>>();
+        let (tensor, batch) = sketch(&left, values);
+        let (next, estimate) = match route {
+            Route::Session => {
+                let mut next =
+                    grow_src_batch_on_session(&mut session, growth, &tensor, &batch, &left)
+                        .unwrap();
+                let estimate = src_batch_error_estimate_on_session(&mut session, &mut next);
+                (next, estimate)
+            }
+            Route::ContextFree => {
+                let mut next = IdxTensor::grow_probe_batch(growth, &tensor, &batch, &left).unwrap();
+                let estimate = IdxTensor::probe_batch_error_estimate(&mut next);
+                (next, estimate)
+            }
+        };
+        assert_eq!(next.rank, range.end);
+        let estimate = estimate.unwrap();
+        let right = IdxTensor::from_dense_compact(
+            next.right.indices().to_vec(),
+            next.right.dense_host_values::<T>().unwrap(),
+        )
+        .unwrap()
+        .adopt_into(&oracle)
+        .unwrap();
+        let whole = right.src_error_estimate_in(&oracle).unwrap();
+        let difference = (estimate.error / whole.error - 1.0).abs();
+        assert!(difference < 1e-9, "step {step}: {difference:e}");
+        assert!((estimate.norm / whole.norm - 1.0).abs() < 1e-14);
+        growth = Some(next);
+    }
+
+    // A dependent column: the rank stays, and no estimate exists.
+    let (tensor, batch) = sketch(&left, columns::<T>(rows, 0..1, 1.0));
+    let refused = match route {
+        Route::Session => {
+            let mut next =
+                grow_src_batch_on_session(&mut session, growth, &tensor, &batch, &left).unwrap();
+            assert_eq!(next.rank, 16);
+            src_batch_error_estimate_on_session(&mut session, &mut next)
+        }
+        Route::ContextFree => {
+            let mut next = IdxTensor::grow_probe_batch(growth, &tensor, &batch, &left).unwrap();
+            assert_eq!(next.rank, 16);
+            IdxTensor::probe_batch_error_estimate(&mut next)
+        }
+    };
+    assert!(matches!(refused, Err(FactorizeError::ComputationError(_))));
+}
+
+#[test]
+fn updated_estimates_equal_whole_ones_on_every_route() {
+    let mut routes = vec![Route::Session];
+    if cfg!(feature = "global-defaults") {
+        routes.push(Route::ContextFree);
+    }
+    for route in &routes {
+        updated_estimates_equal_whole_ones::<f64>(route);
+        updated_estimates_equal_whole_ones::<Complex64>(route);
+    }
+}
+
+/// A right factor that was replaced after its estimate gets its own estimate.
+#[test]
+fn a_replaced_right_factor_is_not_estimated_with_the_old_inverse() {
+    let left = [DynIndex::new_dyn(6)];
+    let (tensor, batch) = sketch(&left, columns::<f64>(6, 0..3, 1.0));
+    let mut engine = CpuEngine::serial();
+    let mut session = Session::new(&mut engine);
+    let mut growth = grow_src_batch_on_session(&mut session, None, &tensor, &batch, &left).unwrap();
+    let before = src_batch_error_estimate_on_session(&mut session, &mut growth).unwrap();
+    let doubled = growth
+        .right
+        .dense_host_values::<f64>()
+        .unwrap()
+        .iter()
+        .map(|value| 2.0 * value)
+        .collect();
+    growth.right = IdxTensor::from_dense_compact(growth.right.indices().to_vec(), doubled).unwrap();
+    let after = src_batch_error_estimate_on_session(&mut session, &mut growth).unwrap();
+    assert!((after.error / before.error - 2.0).abs() < 1e-12);
 }

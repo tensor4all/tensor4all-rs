@@ -11,11 +11,14 @@
 
 use super::IdxTensor;
 use crate::defaults::DynIndex;
-use crate::tensor_like::{FactorizeError, FactorizeResult, ProbeBatchGrowth};
+use crate::tensor_like::{
+    FactorizeError, FactorizeResult, ProbeBatchGrowth, TensorFactorizationLike,
+};
 #[cfg(feature = "global-defaults")]
 use crate::{index_like::IndexLike, tensor_like::IncrementalQrState};
 #[cfg(feature = "global-defaults")]
 use num_complex::Complex64;
+use tensor4all_tensorbackend::SrcErrorEstimate;
 #[cfg(feature = "global-defaults")]
 use tensor4all_tensorbackend::{IncrementalQr, Matrix};
 
@@ -136,6 +139,21 @@ where
         rank,
         S::store(state),
     ))
+}
+
+/// Estimate from the inverse that the host update state keeps, if there is one.
+pub(super) fn error_estimate_host(
+    growth: &ProbeBatchGrowth<IdxTensor>,
+) -> Result<SrcErrorEstimate, FactorizeError> {
+    #[cfg(feature = "global-defaults")]
+    if let Some(state) = growth.incremental_qr_state() {
+        return match state {
+            IncrementalQrState::F64(state) => state.error_estimate(),
+            IncrementalQrState::C64(state) => state.error_estimate(),
+        }
+        .map_err(computation_error);
+    }
+    growth.right.src_error_estimate()
 }
 
 /// Materialize the left factor of `growth` if it is still deferred.

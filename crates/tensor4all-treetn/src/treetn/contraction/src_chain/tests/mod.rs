@@ -433,24 +433,50 @@ fn stride_serves_the_same_prefixes_with_fewer_stored() {
         (1, 0, 10),
     ];
     let mut full = PrefixCache::new(&local, &outputs, 3, None);
+    let mut swept = PrefixCache::new(&local, &outputs, 3, None);
     let mut partial = PrefixCache::new(&local, &outputs, 3, Some(3));
     for (site, start, width) in requests {
+        // The sweep is done with everything right of `site`.
+        swept.release(site + 1);
+        partial.release(site + 1);
+        same(
+            swept.request(site, start, width, &probes, &ops).unwrap(),
+            full.request(site, start, width, &probes, &ops).unwrap(),
+        );
         same(
             partial.request(site, start, width, &probes, &ops).unwrap(),
             full.request(site, start, width, &probes, &ops).unwrap(),
         );
-        for (stored, segments) in partial.segments.iter().enumerate() {
-            assert!(segments.is_empty() || stored <= site);
+        for cache in [&swept, &partial] {
+            for (stored, segments) in cache.segments.iter().enumerate() {
+                assert!(segments.is_empty() || stored <= site);
+            }
         }
+    }
+    // Only site 0, where every later computation starts, outlives the sweep.
+    for cache in [&mut swept, &mut partial] {
+        cache.release(0);
+        assert!(!cache.segments[0].is_empty());
+        assert!(cache.segments[1..].iter().all(Vec::is_empty));
     }
 
     let mut full = super::BatchedPrefixCache::new(&local, &outputs, None);
+    let mut swept = super::BatchedPrefixCache::new(&local, &outputs, None);
     let mut partial = super::BatchedPrefixCache::new(&local, &outputs, Some(3));
     for (site, width) in [(8, 4), (7, 4), (5, 9), (4, 9), (3, 6), (0, 6)] {
+        swept.release(site + 1);
+        partial.release(site + 1);
+        same(
+            swept.batch(site, width, &probes, &ops).unwrap(),
+            full.batch(site, width, &probes, &ops).unwrap(),
+        );
+        assert!(swept.combined.len() <= site + 1);
         same(
             partial.batch(site, width, &probes, &ops).unwrap(),
             full.batch(site, width, &probes, &ops).unwrap(),
         );
         assert!(partial.combined.iter().flatten().count() <= 1 + site / 3 + 1);
     }
+    swept.release(0);
+    assert_eq!(swept.combined.len(), 1);
 }

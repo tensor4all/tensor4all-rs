@@ -244,13 +244,19 @@ when `group_sum` is left at its default):
   pairwise seed in `order` and runs `sweeps` variational fit sweeps (default
   `1` via `GroupSum::fit_with_pairwise_seed`) against all original
   contributions.
+- `GroupSum::ExactUpTo { max_terms, engine, beyond }`: sums a group of at most
+  `max_terms` contributions as `GroupSum::Exact(engine)` does and a larger
+  group with `beyond`, an `ApproximateGroupSum` (`Pairwise` or
+  `FitWithPairwiseSeed`), so one call keeps its small groups exact while its
+  large groups stay bounded.
 
 A plain `ContractionOptions` converts into `PartitionedContractionOptions` with
 `GroupSum::Exact(SumEngine::Binary)` and `DEFAULT_GROUP_SUM_LIMIT_BYTES`
 (4 GiB) as `group_sum_limit_bytes`, the default `PatchingOptions` shares. This
 limit applies to the estimated size of the exact sum (under `GroupSum::Exact`)
 or the pairwise seed upper bound (under `GroupSum::Pairwise` and
-`GroupSum::FitWithPairwiseSeed`) for a group with multiple contributions; a
+`GroupSum::FitWithPairwiseSeed`, and under `GroupSum::ExactUpTo` for a group
+the approximate method sums) for a group with multiple contributions; a
 group exceeding the limit is refused with `PartitionedTreeTNError::GroupSumLimit`
 before any group sum is built. A group of one contribution is returned
 unchanged regardless of `group_sum`.

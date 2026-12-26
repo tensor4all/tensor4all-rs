@@ -13,8 +13,9 @@ use num_complex::{Complex64, ComplexFloat};
 use num_traits::{Float, Zero};
 
 use crate::backend::{
-    qr_backend, src_error_estimate, src_error_estimate_from_inverse_adjoint, src_inverse_adjoint,
-    BackendLinalgError, BackendLinalgScalar, MatrixTriangularSolveScalar,
+    inverse_adjoint_is_accurate, qr_backend, src_error_estimate,
+    src_error_estimate_from_inverse_adjoint, src_inverse_adjoint, BackendLinalgError,
+    BackendLinalgScalar, MatrixTriangularSolveScalar,
 };
 use crate::matrix::{mat_mul, mat_mul_strided_rhs_in, Matrix, MatrixScalar};
 
@@ -551,10 +552,11 @@ where
         &self,
     ) -> std::result::Result<crate::SrcErrorEstimate, BackendLinalgError> {
         let r = self.r.to_matrix();
-        if let Some(inverse_adjoint) = self.inverse_adjoint.as_ref() {
-            src_error_estimate_from_inverse_adjoint(&r, &inverse_adjoint.to_matrix())
-        } else {
-            src_error_estimate(&r)
+        // Rounding errors of the updates add up in the stored inverse.
+        let stored = self.inverse_adjoint.as_ref().map(GrowthMatrix::to_matrix);
+        match stored.filter(|inverse| inverse_adjoint_is_accurate(&r, inverse)) {
+            Some(inverse) => src_error_estimate_from_inverse_adjoint(&r, &inverse),
+            None => src_error_estimate(&r),
         }
     }
 }

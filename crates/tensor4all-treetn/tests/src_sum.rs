@@ -15,7 +15,10 @@ use tensor4all_treetn::{
     LinearOperatorIndexApplyError, SrcErrorCheck, SrcOptions, SrcSumBelowRounding, TreeTN,
 };
 
-use crate::{src_error_check::network, src_stopping::Network};
+use crate::{
+    src_error_check::{fixed_indices, network},
+    src_stopping::Network,
+};
 
 type Operator = LinearOperator<IdxTensor, usize>;
 type Applied = Result<Network, LinearOperatorIndexApplyError>;
@@ -37,8 +40,8 @@ fn problem<T: RandomScalar>(
 ) -> (Operator, Vec<Network>) {
     let mut rng = ChaCha8Rng::seed_from_u64(1867);
     let nodes = edges.len() + 1;
-    let fresh = || (0..nodes).map(|_| DynIndex::new_dyn(2)).collect::<Vec<_>>();
-    let (sites, input, output) = (fresh(), fresh(), fresh());
+    let fixed = |block: usize| fixed_indices((block * nodes) as u64, nodes as u64, 2);
+    let (sites, input, output) = (fixed(0), fixed(1), fixed(2));
     let mapping = |internal: &[DynIndex], node: usize| IndexMapping {
         true_index: sites[node].clone(),
         internal_index: internal[node].clone(),
@@ -262,24 +265,32 @@ fn cancelling_images_are_accurate_or_refused() {
         }
 
         let rest = combine(1.0e-12, y, -1.0, x);
-        let src = SrcOptions::adaptive(1.0e-8, 64);
-        let refused = cancelled(apply_sum(
-            &operator,
-            &[x, &rest],
-            options(src.clone(), 64, center),
-        ));
-        assert!(refused.rounding_error > refused.tolerance);
-        assert!(refused.term_norm > 1.0e10 * refused.sum_norm);
-        // The error names an absolute tolerance that is enough.
-        let src = src.with_atol(2.0 * refused.rounding_error);
-        let sum = apply_sum(&operator, &[x, &rest], options(src, 64, center)).unwrap();
         let exact = image.scale(AnyScalar::new_real(1.0e-12)).unwrap();
-        let error = difference(&sum.to_dense().unwrap(), &exact);
-        // Each of the six edges may add its own share of the tolerance.
-        let allowed = 6.0_f64.sqrt() * 2.0 * refused.rounding_error;
+        let mut ratios: Vec<f64> = (0..9)
+            .map(|seed| {
+                let src = SrcOptions::adaptive(1.0e-8, 64).with_seed(seed);
+                let refused = cancelled(apply_sum(
+                    &operator,
+                    &[x, &rest],
+                    options(src.clone(), 64, center),
+                ));
+                assert!(refused.rounding_error > refused.tolerance);
+                assert!(refused.term_norm > 1.0e10 * refused.sum_norm);
+                // The error names an absolute tolerance that is enough.
+                let src = src.with_atol(2.0 * refused.rounding_error);
+                let sum = apply_sum(&operator, &[x, &rest], options(src, 64, center)).unwrap();
+                // Each of the six edges may add its own share of the tolerance.
+                let allowed = 6.0_f64.sqrt() * 2.0 * refused.rounding_error;
+                difference(&sum.to_dense().unwrap(), &exact) / allowed
+            })
+            .collect();
+        // SRC stops on a randomized estimate of the error, so a single run may
+        // exceed the tolerance (up to 3 times in 300 seeds). The median may not.
+        ratios.sort_by(f64::total_cmp);
+        let median = ratios[ratios.len() / 2];
         assert!(
-            error < allowed,
-            "{edges:?} center {center}: {error:e} above {allowed:e}"
+            median < 1.0,
+            "{edges:?} center {center}: median {median} of {ratios:?}"
         );
     }
 }
@@ -384,7 +395,7 @@ fn an_operator_on_part_of_the_nodes_acts_on_every_state() {
             .unwrap()
             .clone()
     };
-    let internal: Vec<_> = (0..4).map(|_| DynIndex::new_dyn(2)).collect();
+    let internal = fixed_indices(100, 4, 2);
     let sites = [
         vec![internal[0].clone(), internal[1].clone()],
         vec![internal[2].clone(), internal[3].clone()],
@@ -429,18 +440,18 @@ fn real_and_complex_states_can_be_mixed() {
 #[test]
 fn unusable_requests_are_refused() {
     let (operator, states) = problem::<f64>(&CHAIN, 1, &[]);
-    let (_, other_sites) = problem::<f64>(&CHAIN, 1, &[]);
+    let other_sites: Vec<_> = fixed_indices(100, NODES as u64, 2)
+        .into_iter()
+        .map(|site| vec![site])
+        .collect();
+    let other_sites = network::<f64>(&other_sites, &CHAIN, &mut ChaCha8Rng::seed_from_u64(1));
     let (_, other_edges) = problem::<f64>(&TREE, 1, &[]);
     let src = || options(SrcOptions::fixed(), 8, 0);
     let state = &states[0];
     for (states, options, text) in [
         (vec![], src(), "at least one state"),
         (vec![state], ApplyOptions::zipup(), "ContractionMethod::Src"),
-        (
-            vec![state, &other_sites[0]],
-            src(),
-            "different site indices",
-        ),
+        (vec![state, &other_sites], src(), "different site indices"),
         (vec![state, &other_edges[0]], src(), "different topologies"),
     ] {
         let error = apply_sum(&operator, &states, options).unwrap_err();

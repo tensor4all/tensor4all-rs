@@ -1,6 +1,9 @@
-use num_complex::Complex64;
+use num_complex::{Complex32, Complex64};
 use tensor4all_core::index::DefaultIndex as Index;
-use tensor4all_core::{compute_permutation_from_indices, DynIndex, IdxTensor};
+use tensor4all_core::{
+    compute_permutation_from_indices, factorize, DynIndex, FactorizeOptions, IdxTensor,
+    TensorContractionLike, TensorElement,
+};
 
 fn dense_f64(indices: Vec<DynIndex>, data: Vec<f64>) -> IdxTensor {
     IdxTensor::from_dense(indices, data).unwrap()
@@ -232,4 +235,78 @@ fn test_permute_indices_c64() {
         permuted.to_vec::<Complex64>().unwrap(),
         permute_col_major(&data, &dims, &[1, 0])
     );
+}
+
+/// Dense `2 x 3 x 4` tensor holding `value(1), value(2), ..., value(24)`.
+fn counting_tensor<T: TensorElement>(value: impl Fn(u8) -> T) -> IdxTensor {
+    let indices = [2, 3, 4].map(DynIndex::new_dyn).to_vec();
+    IdxTensor::from_dense(indices, (1..=24).map(value).collect()).unwrap()
+}
+
+/// `sum` must not depend on the axis order (#1933). The data are small
+/// integers, so every sum is exact in every dtype.
+fn assert_sum_ignores_axis_order<T: TensorElement>(value: impl Fn(u8) -> T, imag_per_real: f64) {
+    let tensor = counting_tensor(value);
+    for perm in [[0, 1, 2], [1, 0, 2], [0, 2, 1], [2, 1, 0], [1, 2, 0]] {
+        let sum = tensor.permute(&perm).unwrap().sum().unwrap();
+        assert_eq!(sum.real(), 300.0, "{perm:?}");
+        assert_eq!(sum.imag(), 300.0 * imag_per_real, "{perm:?}");
+    }
+
+    // Fixing the middle axis at 1 leaves 3, 4, 9, 10, 15, 16, 21, 22.
+    let middle = tensor.indices()[1].clone();
+    let selected = tensor.select_indices(&[middle], &[1]).unwrap();
+    let sum = selected.permute(&[1, 0]).unwrap().sum().unwrap();
+    assert_eq!(sum.real(), 100.0);
+    assert_eq!(sum.imag(), 100.0 * imag_per_real);
+}
+
+#[test]
+fn sum_of_a_permuted_tensor_matches_the_original() {
+    assert_sum_ignores_axis_order(f32::from, 0.0);
+    assert_sum_ignores_axis_order(f64::from, 0.0);
+    assert_sum_ignores_axis_order(|n| Complex32::new(f32::from(n), -2.0 * f32::from(n)), -2.0);
+    assert_sum_ignores_axis_order(|n| Complex64::new(f64::from(n), -2.0 * f64::from(n)), -2.0);
+}
+
+#[test]
+fn sum_of_a_permuted_tracked_tensor_has_a_unit_gradient() {
+    let tensor = counting_tensor(f64::from).enable_grad().unwrap();
+    let sum = tensor.permute(&[2, 0, 1]).unwrap().sum().unwrap();
+    assert_eq!(sum.real(), 300.0);
+    sum.backward().unwrap();
+    let gradient = tensor.grad().unwrap().unwrap();
+    assert_eq!(gradient.to_vec::<f64>().unwrap(), vec![1.0; 24]);
+}
+
+/// The other whole-tensor reductions already accepted a permuted tensor.
+#[test]
+fn other_reductions_of_a_permuted_tensor_match_the_original() {
+    let tensor = counting_tensor(f64::from);
+    let permuted = tensor.permute(&[2, 0, 1]).unwrap();
+    // 1^2 + 2^2 + ... + 24^2
+    assert_eq!(permuted.inner_product(&tensor).unwrap().real(), 4900.0);
+    assert!((permuted.norm_squared().unwrap() - 4900.0).abs() < 1e-10);
+    assert!((permuted.norm().unwrap() - 70.0).abs() < 1e-12);
+    assert_eq!(permuted.maxabs().unwrap(), 24.0);
+    assert_eq!(permuted.min_nonzero_abs().unwrap(), Some(1.0));
+}
+
+#[test]
+fn factorizations_of_a_permuted_matrix_reconstruct_it() {
+    let indices = [2, 3].map(DynIndex::new_dyn).to_vec();
+    let tensor = IdxTensor::from_dense(indices, vec![1.0, 2.0, 3.0, 4.0, 5.0, 7.0]).unwrap();
+    let permuted = tensor.permute(&[1, 0]).unwrap();
+    for options in [
+        FactorizeOptions::svd(),
+        FactorizeOptions::qr(),
+        FactorizeOptions::lu(),
+        FactorizeOptions::ci(),
+    ] {
+        let left = [permuted.indices()[0].clone()];
+        let factors = factorize(&permuted, &left, &options)
+            .unwrap_or_else(|error| panic!("{options:?}: {error}"));
+        let product = factors.left.contract_pair(&factors.right).unwrap();
+        assert!(product.sub(&tensor).unwrap().maxabs().unwrap() < 1e-12);
+    }
 }
